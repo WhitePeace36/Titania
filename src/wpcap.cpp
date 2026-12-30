@@ -1424,29 +1424,80 @@ static CDECL int tt_pcap_activate(PcapHandle *p)
 }
 
 static PcapHandle *g_retired_pcaps = nullptr;
+static PcapHandle *g_deferred_winfp_pcaps = nullptr;
+
+static void pcap_handle_close_host(PcapHandle *p)
+{
+    HostPcapApi &h = host_pcap();
+    if (p->host && h.close_fn) { h.close_fn(p->host); p->host = nullptr; }
+    if (p->fp) { fclose(p->fp); p->fp = nullptr; }
+    if (p->owned_osfd) {
+        tt_handle_close_if(p->owned_osfd, p->owned_osfd_obj.get());
+        p->owned_osfd = nullptr;
+        p->owned_osfd_obj = tt::Ref();
+    }
+    if (p->event_handle) {
+        tt_handle_close_if(p->event_handle, p->event_obj.get());
+        p->event_handle = nullptr;
+        p->event_obj = tt::Ref();
+    }
+}
 
 static void pcap_handle_destroy(PcapHandle *p)
 {
-    HostPcapApi &h = host_pcap();
-    if (p->host && h.close_fn) h.close_fn(p->host);
-    if (p->win_fp && !tt_unwind_ending && !tt_nosuspend && tt_thread_has_teb()) close_guest_fp(p->win_fp);
-    if (p->fp) fclose(p->fp);
-    if (p->owned_osfd) tt_handle_close_if(p->owned_osfd, p->owned_osfd_obj.get());
-    if (p->event_handle) tt_handle_close_if(p->event_handle, p->event_obj.get());
+    pcap_handle_close_host(p);
+    void *gfp = p->win_fp;
+    p->win_fp = nullptr;
     delete p;
+    if (gfp && !tt_unwind_ending && !tt_nosuspend && tt_thread_has_teb()) close_guest_fp(gfp);
+}
+
+static void reap_retired_pcaps_hook();
+TT_RETIRE_DRAIN_HOOK(g_wpcap_drain_hook, reap_retired_pcaps_hook)
+
+/* Host-only retire drain hook: never invokes guest CRT msvcrt!fclose inside tt_retire_obj_drain(). */
+static void reap_retired_pcaps_hook()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_pcaps, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_wpcap_drain_hook);
+        return;
+    }
+    PcapHandle *list = __atomic_exchange_n(&g_retired_pcaps, (PcapHandle *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        PcapHandle *next = list->next_retired;
+        list->next_retired = nullptr;
+        pcap_handle_close_host(list);
+        if (list->win_fp) {
+            tt::ScopedLock l(g_pcap_lock);
+            list->next_retired = g_deferred_winfp_pcaps;
+            __atomic_store_n(&g_deferred_winfp_pcaps, list, __ATOMIC_RELEASE);
+        } else {
+            delete list;
+        }
+        list = next;
+    }
 }
 
 static void reap_retired_pcaps()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_retired_pcaps, __ATOMIC_ACQUIRE), 1)) return;
-    PcapHandle *list = __atomic_exchange_n(&g_retired_pcaps, (PcapHandle *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        PcapHandle *next = list->next_retired;
-        pcap_handle_destroy(list);
-        list = next;
+    reap_retired_pcaps_hook();
+    if (__builtin_expect(!__atomic_load_n(&g_deferred_winfp_pcaps, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0)) return;
+    for (;;) {
+        PcapHandle *p = nullptr;
+        {
+            tt::ScopedLock l(g_pcap_lock);
+            p = g_deferred_winfp_pcaps;
+            if (p) __atomic_store_n(&g_deferred_winfp_pcaps, p->next_retired, __ATOMIC_RELEASE);
+        }
+        if (!p) break;
+        void *gfp = p->win_fp;
+        p->win_fp = nullptr;
+        delete p;
+        if (gfp) close_guest_fp(gfp);
     }
 }
-TT_RETIRE_DRAIN_HOOK(g_wpcap_drain_hook, reap_retired_pcaps)
 
 static void pcap_handle_release(void *vp)
 {

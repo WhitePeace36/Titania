@@ -34,7 +34,9 @@
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include "util/wire_buf.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/com_cold.h"
 #include <limits.h>
 #include <new>
@@ -7587,18 +7589,199 @@ static WINAPI void tt_ClipboardProcessUninitialize()
     if (fn) fn();
 }
 
-static thread_local tt::IUnknown *g_tls_msg_dispatcher = nullptr;
+struct MsgDispSlot {
+    tt_thread *owner = nullptr;   /* pinned via tt_thread_ref */
+    uint64_t serial = 0;
+    tt::IUnknown *disp = nullptr;
+    MsgDispSlot *prev = nullptr, *next = nullptr;
+};
+static pthread_mutex_t g_msg_disp_lock = PTHREAD_MUTEX_INITIALIZER;
+static MsgDispSlot *g_msg_disp_head = nullptr;
+static MsgDispSlot *g_msg_disp_retired = nullptr;
+static void msg_disp_drain_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_ole32_msg_disp_drain_hook, msg_disp_drain_hook)
+
+static void msg_disp_release_safe(tt::IUnknown *p)
+{
+    if (p && !tt_unwind_ending && tt_thread_has_teb() && tt_probe_com_iface(p, 3, true)) {
+        tt::AppCall app;
+        p->Release();
+    }
+}
+/* 100% host-only drain hook: moves dead threads' dispatchers onto g_msg_disp_retired in one lock. */
+static void msg_disp_drain_hook(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_msg_disp_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_ole32_msg_disp_drain_hook);
+        return;
+    }
+    for (;;) {
+        tt_thread *unrefs[32];
+        int nunref = 0;
+        MsgDispSlot *empty_dead = nullptr;
+        bool more = false;
+        bool any_live = false;
+        {
+            tt::ScopedLock l(g_msg_disp_lock);
+            for (MsgDispSlot *s = g_msg_disp_head; s; ) {
+                MsgDispSlot *nx = s->next;
+                if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
+                    if (nunref == 32) { more = true; break; }
+                    if (s->prev) s->prev->next = s->next; else g_msg_disp_head = s->next;
+                    if (s->next) s->next->prev = s->prev;
+                    s->prev = nullptr;
+                    unrefs[nunref++] = s->owner;
+                    s->owner = nullptr;
+                    if (s->disp) {
+                        s->next = g_msg_disp_retired;
+                        __atomic_store_n(&g_msg_disp_retired, s, __ATOMIC_RELEASE);
+                    } else {
+                        s->next = empty_dead;
+                        empty_dead = s;
+                    }
+                }
+                s = nx;
+            }
+            any_live = (g_msg_disp_head != nullptr);
+        }
+        for (int i = 0; i < nunref; i++) tt_thread_unref(unrefs[i]);
+        while (empty_dead) { MsgDispSlot *s = empty_dead; empty_dead = s->next; delete s; }
+        if (!more) {
+            if (any_live) tt_retire_drain_mark(&g_ole32_msg_disp_drain_hook);
+            break;
+        }
+    }
+}
+static void msg_disp_drain_retired(void)
+{
+    msg_disp_drain_hook();
+    if (__builtin_expect(!__atomic_load_n(&g_msg_disp_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0)) return;
+    for (;;) {
+        MsgDispSlot *s = nullptr;
+        {
+            tt::ScopedLock l(g_msg_disp_lock);
+            s = g_msg_disp_retired;
+            if (s) __atomic_store_n(&g_msg_disp_retired, s->next, __ATOMIC_RELEASE);
+        }
+        if (!s) break;
+        tt::IUnknown *disp = s->disp;
+        s->disp = nullptr;
+        delete s;
+        msg_disp_release_safe(disp);
+    }
+}
+struct MsgDispTls {
+    uint64_t serial = 0;
+    MsgDispSlot *slot = nullptr;
+    ~MsgDispTls()
+    {
+        if (!slot) return;
+        MsgDispSlot *target = slot;
+        slot = nullptr;
+        tt_thread *ow = nullptr;
+        MsgDispSlot *to_del = nullptr;
+        tt::IUnknown *direct_disp = nullptr;
+        {
+            tt::ScopedLock l(g_msg_disp_lock);
+            for (MsgDispSlot *s = g_msg_disp_head; s; s = s->next) {
+                if (s == target && s->serial == serial) {
+                    if (s->prev) s->prev->next = s->next; else g_msg_disp_head = s->next;
+                    if (s->next) s->next->prev = s->prev;
+                    s->prev = s->next = nullptr;
+                    ow = s->owner;
+                    s->owner = nullptr;
+                    bool finished = ow && __atomic_load_n(&ow->finished, __ATOMIC_ACQUIRE) != 0;
+                    if (s->disp) {
+                        if (!finished && !tt_unwind_ending && tt_thread_has_teb()) {
+                            direct_disp = s->disp;
+                            s->disp = nullptr;
+                            to_del = s;
+                        } else {
+                            s->next = g_msg_disp_retired;
+                            __atomic_store_n(&g_msg_disp_retired, s, __ATOMIC_RELEASE);
+                        }
+                    } else {
+                        to_del = s;
+                    }
+                    break;
+                }
+            }
+        }
+        if (ow) tt_thread_unref(ow);
+        delete to_del;
+        if (direct_disp) msg_disp_release_safe(direct_disp);
+    }
+};
+static thread_local MsgDispTls g_tls_msg_dispatcher;
 static WINAPI void tt_CoSetMessageDispatcher(tt::IUnknown *pMsgDisp)
 {
+    msg_disp_drain_retired();
     if (pMsgDisp && !tt_probe_com_iface(pMsgDisp, 3, true)) return;
     if (pMsgDisp) { tt::AppCall app; pMsgDisp->AddRef(); }
-    tt::IUnknown *old = g_tls_msg_dispatcher;
-    g_tls_msg_dispatcher = pMsgDisp;
-    if (old) { tt::AppCall app; old->Release(); }
+    MsgDispSlot *fresh_slot = nullptr;
+    if (pMsgDisp && !g_tls_msg_dispatcher.slot) {
+        fresh_slot = new (std::nothrow) MsgDispSlot();
+        if (!fresh_slot) {
+            msg_disp_release_safe(pMsgDisp);
+            return;
+        }
+    }
+    tt::IUnknown *old = nullptr;
+    bool mark_hook = false;
+    {
+        tt::NoStop ns;
+        MsgDispSlot *slot = g_tls_msg_dispatcher.slot;
+        if (pMsgDisp) {
+            if (!slot) {
+                slot = fresh_slot;
+                fresh_slot = nullptr;
+                tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+                if (me) tt_thread_ref(me);
+                uint64_t ser = me ? me->serial : ((uint64_t)(uintptr_t)pthread_self() | (1ull << 63));
+                slot->owner = me;
+                slot->serial = ser;
+                slot->disp = pMsgDisp;
+                {
+                    tt::ScopedLock l(g_msg_disp_lock);
+                    slot->next = g_msg_disp_head;
+                    if (g_msg_disp_head) g_msg_disp_head->prev = slot;
+                    g_msg_disp_head = slot;
+                }
+                g_tls_msg_dispatcher.serial = ser;
+                g_tls_msg_dispatcher.slot = slot;
+                mark_hook = (me != nullptr);
+            } else {
+                tt::ScopedLock l(g_msg_disp_lock);
+                old = slot->disp;
+                slot->disp = pMsgDisp;
+            }
+        } else if (slot) {
+            g_tls_msg_dispatcher.slot = nullptr;
+            tt_thread *ow = nullptr;
+            {
+                tt::ScopedLock l(g_msg_disp_lock);
+                if (slot->prev) slot->prev->next = slot->next; else g_msg_disp_head = slot->next;
+                if (slot->next) slot->next->prev = slot->prev;
+                slot->prev = slot->next = nullptr;
+                old = slot->disp;
+                slot->disp = nullptr;
+                ow = slot->owner;
+                slot->owner = nullptr;
+            }
+            if (ow) tt_thread_unref(ow);
+            delete slot;
+        }
+    }
+    delete fresh_slot;
+    if (mark_hook) tt_retire_drain_mark(&g_ole32_msg_disp_drain_hook);
+    msg_disp_release_safe(old);
 }
 static WINAPI void tt_CoHandlePriorityEventsFromMessagePump()
 {
-    if (!g_tls_msg_dispatcher) return;
+    msg_disp_drain_retired();
+    if (!g_tls_msg_dispatcher.slot || !g_tls_msg_dispatcher.slot->disp) return;
     struct MSG_p { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; LONG x, y; };
     MSG_p msg = {};
     auto peek = api<BOOL (WINAPI *)(MSG_p *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");

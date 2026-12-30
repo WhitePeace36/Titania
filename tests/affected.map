@@ -23575,3 +23575,16 @@ src/crt_legacy.cpp                    ^test_h49_p0_uni2_abi_1440\b
 src/p2_web_script_classes.cpp         ^test_h49_p0_uni2_abi_1440\b
 src/crypto_ncrypt.inc                 ^test_h49_p0_uni2_abi_1440\b
 tests/test_h49_p0_uni2_abi_1440.c     ^test_h49_p0_uni2_abi_1440\b
+# test_h49_p1_dlk4_6_com6_1440: Bug Hunt 49 Wave 7 (H49-DLK-04/05/06/01, H49-COM-06/07, H49-ABI-05, H49-UNI-04/09)
+src/winmm_mci.cpp                     ^test_h49_p1_dlk4_6_com6_1440\b
+src/wpcap.cpp                         ^test_h49_p1_dlk4_6_com6_1440\b
+src/threadpool.cpp                    ^test_h49_p1_dlk4_6_com6_1440\b
+src/ole32_ext.cpp                     ^test_h49_p1_dlk4_6_com6_1440\b
+src/rpcrt4_ext.cpp                    ^test_h49_p1_dlk4_6_com6_1440\b
+src/pipe.cpp                          ^test_h49_p1_dlk4_6_com6_1440\b
+src/comsvcs.cpp                       ^test_h49_p1_dlk4_6_com6_1440\b
+src/kernel32_win10_txf.cpp            ^test_h49_p1_dlk4_6_com6_1440\b
+src/session.cpp                       ^test_h49_p1_dlk4_6_com6_1440\b
+src/ntdll.cpp                         ^test_h49_p1_dlk4_6_com6_1440\b
+src/schannel.cpp                      ^test_h49_p1_dlk4_6_com6_1440\b
+tests/test_h49_p1_dlk4_6_com6_1440.c  ^test_h49_p1_dlk4_6_com6_1440\b

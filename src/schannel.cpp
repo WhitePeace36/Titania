@@ -740,38 +740,70 @@ struct CtxLock {
 
 /* Lock-free atomic slot table: state packs (gen:32 | LIVE:1 | refs:31) in the slot itself so hot
  * get()/remove() never lock a mutex and never dereference a freed object before holding a ref.
- * shortcut: capped at 65,534 concurrent live handles per table; raise MAX_CHUNKS if ever exceeded. */
+ * Dynamically grows via power-of-2 slabs (256, 512, 1024, ...) with zero artificial handle cap. */
 template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
-    static constexpr uint32_t CHUNK_BITS = 8, CHUNK_SIZE = 1u << CHUNK_BITS, CHUNK_MASK = CHUNK_SIZE - 1;
-    static constexpr uint32_t MAX_CHUNKS = 256, MAX_SLOTS = (MAX_CHUNKS * CHUNK_SIZE) - 1;
+    static constexpr uint32_t BASE_BITS = 8, BASE_SIZE = 1u << BASE_BITS;
+    static constexpr uint32_t MAX_SLABS = 24;
+    static constexpr uint32_t MAX_SLOTS = 0xFFFFFEFFu;
     static constexpr uint64_t LIVE_BIT = 1ull << 31, REF_MASK = LIVE_BIT - 1;
     struct Slot { std::atomic<uint64_t> state{0}; T *ptr = nullptr; uint32_t next_free = 0; };
 
-    std::atomic<Slot *> chunks[MAX_CHUNKS]{};
+    std::atomic<Slot *> slabs[MAX_SLABS]{};
     pthread_mutex_t alloc_lock = PTHREAD_MUTEX_INITIALIZER;
-    uint32_t next_idx = 1;   /* 1..65534: dwLower is never 0 or ~0 on 32-bit or 64-bit */
+    uint32_t next_idx = 1;   /* 1..MAX_SLOTS: dwLower is never 0 or ~0 on 32-bit or 64-bit */
     uint32_t free_head = 0, free_tail = 0;
 
+    static void locate(uint32_t idx, uint32_t *slab_out, uint32_t *off_out)
+    {
+        uint32_t pos = idx + BASE_SIZE;
+        uint32_t slab = (31u - (uint32_t)__builtin_clz(pos)) - BASE_BITS;
+        *slab_out = slab;
+        *off_out = pos - (BASE_SIZE << slab);
+    }
+    Slot *slot_ptr(uint32_t idx)
+    {
+        uint32_t slab = 0, off = 0;
+        locate(idx, &slab, &off);
+        Slot *arr = slabs[slab].load(std::memory_order_acquire);
+        return arr ? &arr[off] : nullptr;
+    }
     Slot &slot_at(uint32_t idx)
     {
-        return chunks[idx >> CHUNK_BITS].load(std::memory_order_relaxed)[idx & CHUNK_MASK];
+        uint32_t slab = 0, off = 0;
+        locate(idx, &slab, &off);
+        return slabs[slab].load(std::memory_order_relaxed)[off];
     }
+#ifdef __x86_64__
+    static constexpr uint32_t GEN_MASK = 0xFFFFFFFFu;
     static SecHandle encode(uint32_t idx, uint32_t gen)
     {
-        return { (ULONG_PTR)((idx & 0xFFFFu) | ((gen & 0xFFFFu) << 16)),
-                 (ULONG_PTR)(MAGIC_HI | ((gen >> 16) & 0xFFFFu)) };
+        return { (ULONG_PTR)idx, (ULONG_PTR)(((uint64_t)MAGIC_HI << 32) | (uint64_t)gen) };
     }
     static bool decode(SecHandle h, uint32_t *out_idx, uint32_t *out_gen)
     {
-        if ((uint64_t)h.dwLower > 0xFFFFFFFFull || (uint64_t)h.dwUpper > 0xFFFFFFFFull) return false;
-        uint32_t lo = (uint32_t)h.dwLower, hi = (uint32_t)h.dwUpper;
+        if ((uint64_t)h.dwLower == 0 || (uint64_t)h.dwLower > MAX_SLOTS) return false;
+        if (((uint64_t)h.dwUpper >> 32) != (uint64_t)MAGIC_HI) return false;
+        uint32_t gen = (uint32_t)h.dwUpper;
+        if (gen == 0) return false;
+        *out_idx = (uint32_t)h.dwLower; *out_gen = gen;
+        return true;
+    }
+#else
+    static constexpr uint32_t GEN_MASK = 0xFFFFu;
+    static SecHandle encode(uint32_t idx, uint32_t gen)
+    {
+        return { (ULONG_PTR)idx, (ULONG_PTR)(MAGIC_HI | (gen & 0xFFFFu)) };
+    }
+    static bool decode(SecHandle h, uint32_t *out_idx, uint32_t *out_gen)
+    {
+        uint32_t idx = (uint32_t)h.dwLower, hi = (uint32_t)h.dwUpper;
         if ((hi & 0xFFFF0000u) != MAGIC_HI) return false;
-        uint32_t idx = lo & 0xFFFFu;
-        uint32_t gen = (lo >> 16) | ((hi & 0xFFFFu) << 16);
-        if (idx == 0 || idx >= MAX_SLOTS || gen == 0) return false;
+        uint32_t gen = hi & 0xFFFFu;
+        if (idx == 0 || idx > MAX_SLOTS || gen == 0) return false;
         *out_idx = idx; *out_gen = gen;
         return true;
     }
+#endif
     bool insert(T *obj, SecHandle *out_h, uint32_t init_refs = 1)
     {
         tt::ScopedLock l(alloc_lock);
@@ -782,19 +814,23 @@ template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
             free_head = fs.next_free;
             if (!free_head) free_tail = 0;
             fs.next_free = 0;
-        } else if (next_idx < MAX_SLOTS) {
-            uint32_t ci = next_idx >> CHUNK_BITS;
-            if (!chunks[ci].load(std::memory_order_relaxed)) {
-                Slot *chunk = new (std::nothrow) Slot[CHUNK_SIZE]();
-                if (!chunk) return false;
-                chunks[ci].store(chunk, std::memory_order_release);
+        } else if (next_idx <= MAX_SLOTS) {
+            uint32_t slab = 0, off = 0;
+            locate(next_idx, &slab, &off);
+            if (!slabs[slab].load(std::memory_order_relaxed)) {
+                size_t count = (size_t)BASE_SIZE << slab;
+                if (count > SIZE_MAX / sizeof(Slot) || !tt::can_alloc_hw(count * sizeof(Slot)))
+                    return false;
+                Slot *arr = new (std::nothrow) Slot[count]();
+                if (!arr) return false;
+                slabs[slab].store(arr, std::memory_order_release);
             }
             idx = next_idx++;
         } else {
             return false;
         }
         Slot &s = slot_at(idx);
-        uint32_t gen = (uint32_t)(s.state.load(std::memory_order_relaxed) >> 32) + 1u;
+        uint32_t gen = ((uint32_t)(s.state.load(std::memory_order_relaxed) >> 32) + 1u) & GEN_MASK;
         if (!gen) gen = 1u;
         s.ptr = obj;
         obj->slot_idx = idx;
@@ -807,9 +843,9 @@ template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
     {
         uint32_t idx = 0, gen = 0;
         if (!decode(h, &idx, &gen)) return nullptr;
-        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
-        if (!chunk) return nullptr;
-        Slot &s = chunk[idx & CHUNK_MASK];
+        Slot *sp = slot_ptr(idx);
+        if (!sp) return nullptr;
+        Slot &s = *sp;
         uint64_t st = s.state.load(std::memory_order_acquire);
         for (;;) {
             if ((uint32_t)(st >> 32) != gen || !(st & LIVE_BIT)) return nullptr;
@@ -823,27 +859,27 @@ template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
     {
         uint32_t idx = 0, gen = 0;
         if (!decode(h, &idx, &gen)) return false;
-        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
-        if (!chunk) return false;
-        uint64_t st = chunk[idx & CHUNK_MASK].state.load(std::memory_order_acquire);
+        Slot *sp = slot_ptr(idx);
+        if (!sp) return false;
+        uint64_t st = sp->state.load(std::memory_order_acquire);
         return (uint32_t)(st >> 32) == gen && (st & LIVE_BIT) != 0;
     }
     bool known(SecHandle h)
     {
         uint32_t idx = 0, gen = 0;
         if (!decode(h, &idx, &gen) || !gen) return false;
-        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
-        if (!chunk) return false;
-        uint32_t cur_gen = (uint32_t)(chunk[idx & CHUNK_MASK].state.load(std::memory_order_acquire) >> 32);
+        Slot *sp = slot_ptr(idx);
+        if (!sp) return false;
+        uint32_t cur_gen = (uint32_t)(sp->state.load(std::memory_order_acquire) >> 32);
         return cur_gen != 0 && gen <= cur_gen;
     }
     bool remove(SecHandle h)
     {
         uint32_t idx = 0, gen = 0;
         if (!decode(h, &idx, &gen)) return false;
-        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
-        if (!chunk) return false;
-        Slot &s = chunk[idx & CHUNK_MASK];
+        Slot *sp = slot_ptr(idx);
+        if (!sp) return false;
+        Slot &s = *sp;
         uint64_t st = s.state.load(std::memory_order_acquire);
         for (;;) {
             if ((uint32_t)(st >> 32) != gen || !(st & LIVE_BIT)) return false;
@@ -856,8 +892,7 @@ template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
     }
     void unref(uint32_t idx)
     {
-        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
-        Slot &s = chunk[idx & CHUNK_MASK];
+        Slot &s = *slot_ptr(idx);
         uint64_t prev = s.state.fetch_sub(1, std::memory_order_acq_rel);
         if ((prev & REF_MASK) == 1) reclaim(idx, s);
     }

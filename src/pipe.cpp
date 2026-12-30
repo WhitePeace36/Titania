@@ -48,6 +48,7 @@
 #include "util/io_threads.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_stop_due(void);               /* process_suspend.cpp */
@@ -2342,12 +2343,80 @@ void hold_thread_gone(uint64_t serial)
  * answers its registration pipe with WriteFile and DisconnectNamedPipe at once, so Chromium's children ran
  * unregistered). sio: a synchronous handle's wait, which CancelSynchronousIo ends (ST_CANCELLED). */
 /* Synchronous poll that wakes on queued user APCs / NtAlertThread when opened with FILE_SYNCHRONOUS_IO_ALERT. */
+/* Per-thread cached eventfds for alertable synchronous pipe waits, registered in a process list
+ * so tt_pipe_thread_gone() closes them on both normal thread exit and TerminateThread (zero FD leak). */
 struct PipeEfdSlot {
-    int fd = -1;
-    ~PipeEfdSlot() { if (fd >= 0) { close(fd); fd = -1; } }
+    uint64_t serial = 0;
+    int sio_fd = -1;
+    int mqw_fd = -1;
+    PipeEfdSlot *prev = nullptr, *next = nullptr;
 };
-static thread_local PipeEfdSlot tl_sio_efd;
-static thread_local PipeEfdSlot tl_mqw_efd;
+static pthread_mutex_t g_pipe_efd_lock = PTHREAD_MUTEX_INITIALIZER;
+static PipeEfdSlot *g_pipe_efd_head = nullptr;
+static uint32_t g_pipe_efd_count = 0;
+static thread_local PipeEfdSlot *tl_pipe_efd = nullptr;
+
+static PipeEfdSlot *pipe_efd_slot_get(bool create)
+{
+    uint64_t serial = tt_issuer();
+    if (!serial) return nullptr;
+    PipeEfdSlot *s = tl_pipe_efd;
+    if (s) return s;
+    if (!create || tt_unwind_ending) return nullptr;
+    s = new (std::nothrow) PipeEfdSlot();
+    if (!s) return nullptr;
+    s->serial = serial;
+    {
+        tt::ScopedLock l(g_pipe_efd_lock);
+        s->next = g_pipe_efd_head;
+        if (g_pipe_efd_head) g_pipe_efd_head->prev = s;
+        g_pipe_efd_head = s;
+        __atomic_add_fetch(&g_pipe_efd_count, 1u, __ATOMIC_RELEASE);
+    }
+    tl_pipe_efd = s;
+    return s;
+}
+static int pipe_efd_take(bool mqw)
+{
+    PipeEfdSlot *s = pipe_efd_slot_get(false);
+    if (!s) return -1;
+    return __atomic_exchange_n(mqw ? &s->mqw_fd : &s->sio_fd, -1, __ATOMIC_ACQ_REL);
+}
+static void pipe_efd_put(bool mqw, int fd)
+{
+    if (fd < 0) return;
+    PipeEfdSlot *s = pipe_efd_slot_get(true);
+    if (!s) { close(fd); return; }
+    pipe_efd_drain(fd);
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(mqw ? &s->mqw_fd : &s->sio_fd, &expected, fd, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        close(fd);
+}
+static void pipe_efd_thread_gone(uint64_t serial)
+{
+    if (!serial || !__atomic_load_n(&g_pipe_efd_count, __ATOMIC_ACQUIRE)) return;
+    PipeEfdSlot *found = nullptr;
+    {
+        tt::ScopedLock l(g_pipe_efd_lock);
+        for (PipeEfdSlot *s = g_pipe_efd_head; s; s = s->next) {
+            if (s->serial == serial) {
+                if (s->prev) s->prev->next = s->next; else g_pipe_efd_head = s->next;
+                if (s->next) s->next->prev = s->prev;
+                s->prev = s->next = nullptr;
+                __atomic_sub_fetch(&g_pipe_efd_count, 1u, __ATOMIC_RELEASE);
+                found = s;
+                break;
+            }
+        }
+    }
+    if (!found) return;
+    if (tt_issuer() == serial) tl_pipe_efd = nullptr;
+    int f0 = __atomic_exchange_n(&found->sio_fd, -1, __ATOMIC_ACQ_REL);
+    int f1 = __atomic_exchange_n(&found->mqw_fd, -1, __ATOMIC_ACQ_REL);
+    if (f0 >= 0) close(f0);
+    if (f1 >= 0) close(f1);
+    delete found;
+}
 
 int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t nfds, int timeout_ms)
 {
@@ -2384,12 +2453,8 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
                 nanosleep(&ts, nullptr);
             }
         }
-        if (recycle && tl_sio_efd.fd < 0) {
-            pipe_efd_drain(f);
-            tl_sio_efd.fd = f;
-        } else {
-            close(f);
-        }
+        if (recycle) pipe_efd_put(false, f);
+        else close(f);
         if (fwd_prev && prev > 0) pipe_efd_signal(prev - 1);
     };
     auto undo = [&]() { disarm(false, false); };
@@ -2413,8 +2478,8 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
     bool alert_early = false;
     {
         tt::NoSuspend ns;
-        if (tl_sio_efd.fd >= 0) { efd = tl_sio_efd.fd; tl_sio_efd.fd = -1; }
-        else efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        efd = pipe_efd_take(false);
+        if (efd < 0) efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (efd >= 0) {
             prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
             if (has_alert()) {
@@ -2778,12 +2843,8 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         if (mqw.efd >= 0) {
             int f = mqw.efd;
             mqw.efd = -1;
-            if (recycle && tl_mqw_efd.fd < 0) {
-                pipe_efd_drain(f);
-                tl_mqw_efd.fd = f;
-            } else {
-                close(f);
-            }
+            if (recycle) pipe_efd_put(true, f);
+            else close(f);
         }
     };
     auto undo = [&]() { msg_qw_clear(); msg_wq_leave(false); ds_abort(); m.take_back(p); m.drop(); pipe_fd_unref(p); };   /* the caller's pin */
@@ -2845,10 +2906,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                         is_front = true;
                         break;
                     }
-                    if (efd < 0 && tl_mqw_efd.fd >= 0) {
-                        efd = tl_mqw_efd.fd;
-                        tl_mqw_efd.fd = -1;
-                    }
+                    if (efd < 0) efd = pipe_efd_take(true);
                     if (efd >= 0) {
                         mqw.efd = efd;
                         efd = -1;
@@ -2866,10 +2924,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                 efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
                 if (efd < 0) return (NTSTATUS)0xC000009A;
             }
-            if (efd >= 0) {
-                if (tl_mqw_efd.fd < 0) tl_mqw_efd.fd = efd;
-                else close(efd);
-            }
+            if (efd >= 0) pipe_efd_put(true, efd);
         }
         while (!is_front) {
             struct pollfd pfs[2] = { { mqw.efd, POLLIN, 0 }, { fd, own_close(p, POLLRDHUP), 0 } };
@@ -5980,6 +6035,7 @@ void tt_pipe_thread_gone(tt_thread *t)
     if (__atomic_load_n(&g_pipe_conn_retire, __ATOMIC_ACQUIRE)) pipe_conn_reap();
     if (__atomic_load_n(&g_pipe_cf_retire, __ATOMIC_ACQUIRE)) pipe_cf_reap();
     if (t && t->serial) hold_thread_gone(t->serial);
+    if (t && t->serial) pipe_efd_thread_gone(t->serial);
     if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_ACQUIRE)) side_drop(-1, t->serial);
     if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;
     std::vector<tt_object *> snap;

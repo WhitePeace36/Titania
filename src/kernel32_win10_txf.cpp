@@ -26,7 +26,9 @@
 #include "util/named_object.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include "codepage.h"
 
@@ -1331,15 +1333,86 @@ struct PvcActiveFrame {
     uintptr_t handle_key;
 };
 static WINAPI void tt_ReleasePackageVirtualizationContext(HANDLE context);
-struct PvcStack {
+struct PvcThreadSlot {
+    tt_thread *owner = nullptr;   /* pinned via tt_thread_ref */
+    uint64_t serial = 0;
     std::vector<PvcActiveFrame> frames;
-    ~PvcStack() {
-        if (!__atomic_load_n(&g_pvc_alive, __ATOMIC_ACQUIRE)) return;
-        while (!frames.empty()) {
-            uintptr_t key = frames.back().handle_key;
-            frames.pop_back();
+    PvcThreadSlot *prev = nullptr, *next = nullptr;
+};
+static PvcThreadSlot *g_pvc_slots_head = nullptr;   /* protected by g_pvc_lock */
+static void pvc_drain_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_pvc_drain_hook, pvc_drain_hook)
+
+static void pvc_destroy_slot(PvcThreadSlot *s)
+{
+    if (!s) return;
+    if (__atomic_load_n(&g_pvc_alive, __ATOMIC_ACQUIRE)) {
+        while (!s->frames.empty()) {
+            uintptr_t key = s->frames.back().handle_key;
+            s->frames.pop_back();
             tt_ReleasePackageVirtualizationContext((HANDLE)key);
         }
+    }
+    tt_thread *ow = s->owner;
+    s->owner = nullptr;
+    delete s;
+    if (ow) tt_thread_unref(ow);
+}
+/* 100% host-only drain hook: releases active PkgVirtCtx stacks of finished/terminated threads. */
+static void pvc_drain_hook(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_pvc_slots_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&g_pvc_alive, __ATOMIC_ACQUIRE), 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_pvc_drain_hook);
+        return;
+    }
+    PvcThreadSlot *dead = nullptr;
+    bool any_live = false;
+    {
+        tt::ScopedLock l(g_pvc_lock);
+        for (PvcThreadSlot *s = g_pvc_slots_head; s; ) {
+            PvcThreadSlot *nx = s->next;
+            if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
+                if (s->prev) s->prev->next = s->next; else g_pvc_slots_head = s->next;
+                if (s->next) s->next->prev = s->prev;
+                s->prev = nullptr;
+                s->next = dead;
+                dead = s;
+            }
+            s = nx;
+        }
+        any_live = (g_pvc_slots_head != nullptr);
+    }
+    while (dead) {
+        PvcThreadSlot *s = dead;
+        dead = s->next;
+        s->next = nullptr;
+        pvc_destroy_slot(s);
+    }
+    if (any_live) tt_retire_drain_mark(&g_pvc_drain_hook);
+}
+struct PvcStack {
+    uint64_t serial = 0;
+    PvcThreadSlot *slot = nullptr;
+    ~PvcStack() {
+        if (!slot || !__atomic_load_n(&g_pvc_alive, __ATOMIC_ACQUIRE)) return;
+        PvcThreadSlot *target = slot;
+        slot = nullptr;
+        PvcThreadSlot *found = nullptr;
+        {
+            tt::ScopedLock l(g_pvc_lock);
+            for (PvcThreadSlot *s = g_pvc_slots_head; s; s = s->next) {
+                if (s == target && s->serial == serial) {
+                    if (s->prev) s->prev->next = s->next; else g_pvc_slots_head = s->next;
+                    if (s->next) s->next->prev = s->prev;
+                    s->prev = s->next = nullptr;
+                    found = s;
+                    break;
+                }
+            }
+        }
+        pvc_destroy_slot(found);
     }
 };
 static thread_local PvcStack g_pvc_stack;
@@ -1358,12 +1431,15 @@ static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *package
     if (!pvc_read_wstr(packageFamilyName, fam) || fam.empty()) return (HRESULT)0x80070057;
     PkgVirtCtx *ctx = new (std::nothrow) PkgVirtCtx{ std::move(fam), 1 };
     if (!ctx) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
-    pthread_mutex_lock(&g_pvc_lock);
-    uintptr_t key = g_pvc_next_id;
-    g_pvc_next_id += 4;
-    if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
-    g_pvc_map[key] = ctx;
-    pthread_mutex_unlock(&g_pvc_lock);
+    uintptr_t key = 0;
+    {
+        tt::ScopedLock l(g_pvc_lock);
+        if (!tt::try_hash_insert_probe(g_pvc_map)) { delete ctx; return (HRESULT)0x8007000E; }
+        key = g_pvc_next_id;
+        g_pvc_next_id += 4;
+        if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
+        g_pvc_map[key] = ctx;
+    }
     if (!tt_poke(context, (HANDLE)key)) {
         tt_ReleasePackageVirtualizationContext((HANDLE)key);
         return (HRESULT)0x80070057;
@@ -1376,19 +1452,19 @@ static WINAPI HRESULT tt_DuplicatePackageVirtualizationContext(HANDLE sourceCont
     if (!destContext || !tt_mem_writable(destContext, sizeof(*destContext))) return (HRESULT)0x80070057;
     if (!tt_poke(destContext, (HANDLE)nullptr)) return (HRESULT)0x80070057;
     if (!sourceContext) return (HRESULT)0x80070006; /* E_HANDLE */
-    pthread_mutex_lock(&g_pvc_lock);
-    auto it = g_pvc_map.find((uintptr_t)sourceContext);
-    if (it == g_pvc_map.end()) {
-        pthread_mutex_unlock(&g_pvc_lock);
-        return (HRESULT)0x80070006;
+    uintptr_t key = 0;
+    {
+        tt::ScopedLock l(g_pvc_lock);
+        auto it = g_pvc_map.find((uintptr_t)sourceContext);
+        if (it == g_pvc_map.end()) return (HRESULT)0x80070006;
+        if (!tt::try_hash_insert_probe(g_pvc_map)) return (HRESULT)0x8007000E;
+        PkgVirtCtx *ctx = it->second;
+        __atomic_add_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL);
+        key = g_pvc_next_id;
+        g_pvc_next_id += 4;
+        if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
+        g_pvc_map[key] = ctx;
     }
-    PkgVirtCtx *ctx = it->second;
-    __atomic_add_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL);
-    uintptr_t key = g_pvc_next_id;
-    g_pvc_next_id += 4;
-    if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
-    g_pvc_map[key] = ctx;
-    pthread_mutex_unlock(&g_pvc_lock);
     if (!tt_poke(destContext, (HANDLE)key)) {
         tt_ReleasePackageVirtualizationContext((HANDLE)key);
         return (HRESULT)0x80070057;
@@ -1400,40 +1476,96 @@ static WINAPI void tt_ReleasePackageVirtualizationContext(HANDLE context)
 {
     if (!context) return;
     PkgVirtCtx *to_del = nullptr;
-    pthread_mutex_lock(&g_pvc_lock);
-    auto it = g_pvc_map.find((uintptr_t)context);
-    if (it != g_pvc_map.end()) {
-        PkgVirtCtx *ctx = it->second;
-        g_pvc_map.erase(it);
-        if (__atomic_sub_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL) == 0) to_del = ctx;
+    {
+        tt::ScopedLock l(g_pvc_lock);
+        auto it = g_pvc_map.find((uintptr_t)context);
+        if (it != g_pvc_map.end()) {
+            PkgVirtCtx *ctx = it->second;
+            g_pvc_map.erase(it);
+            if (__atomic_sub_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL) == 0) to_del = ctx;
+        }
     }
-    pthread_mutex_unlock(&g_pvc_lock);
     delete to_del;
 }
 
 static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, ULONG_PTR *cookie)
 {
+    pvc_drain_hook();
     if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return (HRESULT)0x80070057;
     if (!tt_poke(cookie, (ULONG_PTR)0)) return (HRESULT)0x80070057;
     if (!context) return (HRESULT)0x80070006;
-    pthread_mutex_lock(&g_pvc_lock);
-    auto it = g_pvc_map.find((uintptr_t)context);
-    if (it == g_pvc_map.end()) {
-        pthread_mutex_unlock(&g_pvc_lock);
-        return (HRESULT)0x80070006;
+    PvcThreadSlot *slot = g_pvc_stack.slot;
+    bool new_slot = false;
+    if (!slot) {
+        slot = new (std::nothrow) PvcThreadSlot();
+        if (!slot) return (HRESULT)0x8007000E;
+        new_slot = true;
     }
-    __atomic_add_fetch(&it->second->refs, 1, __ATOMIC_ACQ_REL);
-    uintptr_t key = g_pvc_next_id;
-    g_pvc_next_id += 4;
-    if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
-    g_pvc_map[key] = it->second;
-    pthread_mutex_unlock(&g_pvc_lock);
+    if (!tt::try_vec_grow(slot->frames, slot->frames.size() + 1u)) {
+        if (new_slot) delete slot;
+        return (HRESULT)0x8007000E;
+    }
+    uintptr_t key = 0;
     ULONG_PTR c = g_pvc_next_cookie++;
     if (!c) c = g_pvc_next_cookie++;
-    g_pvc_stack.frames.push_back({ c, key });
+    tt_thread *me = new_slot && tt_thread_has_teb() ? tt_current() : nullptr;
+    uint64_t ser = me ? me->serial : ((uint64_t)(uintptr_t)pthread_self() | (1ull << 63));
+    {
+        tt::ScopedLock l(g_pvc_lock);
+        auto it = g_pvc_map.find((uintptr_t)context);
+        if (it == g_pvc_map.end()) {
+            if (new_slot) delete slot;
+            return (HRESULT)0x80070006;
+        }
+        if (!tt::try_hash_insert_probe(g_pvc_map)) {
+            if (new_slot) delete slot;
+            return (HRESULT)0x8007000E;
+        }
+        __atomic_add_fetch(&it->second->refs, 1, __ATOMIC_ACQ_REL);
+        key = g_pvc_next_id;
+        g_pvc_next_id += 4;
+        if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
+        g_pvc_map[key] = it->second;
+        slot->frames.push_back({ c, key });
+        if (new_slot) {
+            if (me) tt_thread_ref(me);
+            slot->owner = me;
+            slot->serial = ser;
+            slot->next = g_pvc_slots_head;
+            if (g_pvc_slots_head) g_pvc_slots_head->prev = slot;
+            g_pvc_slots_head = slot;
+            g_pvc_stack.serial = ser;
+            g_pvc_stack.slot = slot;
+        }
+    }
+    if (new_slot && me) tt_retire_drain_mark(&g_pvc_drain_hook);
     if (!tt_poke(cookie, c)) {
-        g_pvc_stack.frames.pop_back();
-        tt_ReleasePackageVirtualizationContext((HANDLE)key);
+        tt::NoStop ns;
+        tt_thread *ow = nullptr;
+        PvcThreadSlot *del_slot = nullptr;
+        PkgVirtCtx *to_del = nullptr;
+        {
+            tt::ScopedLock l(g_pvc_lock);
+            slot->frames.pop_back();
+            if (slot->frames.empty()) {
+                g_pvc_stack.slot = nullptr;
+                if (slot->prev) slot->prev->next = slot->next; else g_pvc_slots_head = slot->next;
+                if (slot->next) slot->next->prev = slot->prev;
+                slot->prev = slot->next = nullptr;
+                ow = slot->owner;
+                slot->owner = nullptr;
+                del_slot = slot;
+            }
+            auto it = g_pvc_map.find(key);
+            if (it != g_pvc_map.end()) {
+                PkgVirtCtx *ctx = it->second;
+                g_pvc_map.erase(it);
+                if (__atomic_sub_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL) == 0) to_del = ctx;
+            }
+        }
+        if (ow) tt_thread_unref(ow);
+        delete del_slot;
+        delete to_del;
         return (HRESULT)0x80070057;
     }
     return 0;
@@ -1441,21 +1573,47 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
 
 static WINAPI void tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
 {
-    if (!cookie || g_pvc_stack.frames.empty()) return;
-    for (auto it = g_pvc_stack.frames.rbegin(); it != g_pvc_stack.frames.rend(); ++it) {
-        if (it->cookie == cookie) {
-            uintptr_t key = it->handle_key;
-            g_pvc_stack.frames.erase(std::next(it).base());
-            tt_ReleasePackageVirtualizationContext((HANDLE)key);
-            return;
+    PvcThreadSlot *slot = g_pvc_stack.slot;
+    if (!cookie || !slot || slot->frames.empty()) return;
+    tt::NoStop ns;
+    tt_thread *ow = nullptr;
+    PvcThreadSlot *del_slot = nullptr;
+    PkgVirtCtx *to_del = nullptr;
+    {
+        tt::ScopedLock l(g_pvc_lock);
+        for (auto it = slot->frames.rbegin(); it != slot->frames.rend(); ++it) {
+            if (it->cookie == cookie) {
+                uintptr_t key = it->handle_key;
+                slot->frames.erase(std::next(it).base());
+                if (slot->frames.empty()) {
+                    g_pvc_stack.slot = nullptr;
+                    if (slot->prev) slot->prev->next = slot->next; else g_pvc_slots_head = slot->next;
+                    if (slot->next) slot->next->prev = slot->prev;
+                    slot->prev = slot->next = nullptr;
+                    ow = slot->owner;
+                    slot->owner = nullptr;
+                    del_slot = slot;
+                }
+                auto mit = g_pvc_map.find(key);
+                if (mit != g_pvc_map.end()) {
+                    PkgVirtCtx *ctx = mit->second;
+                    g_pvc_map.erase(mit);
+                    if (__atomic_sub_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL) == 0) to_del = ctx;
+                }
+                break;
+            }
         }
     }
+    if (ow) tt_thread_unref(ow);
+    delete del_slot;
+    delete to_del;
 }
 
 static WINAPI HANDLE tt_GetCurrentPackageVirtualizationContext(void)
 {
-    if (g_pvc_stack.frames.empty()) return nullptr;
-    return (HANDLE)g_pvc_stack.frames.back().handle_key;
+    PvcThreadSlot *slot = g_pvc_stack.slot;
+    if (!slot || slot->frames.empty()) return nullptr;
+    return (HANDLE)slot->frames.back().handle_key;
 }
 
 static WINAPI HRESULT tt_GetProcessesInVirtualizationContext(const WCHAR *packageFamilyName, UINT32 *count, HANDLE **processes)

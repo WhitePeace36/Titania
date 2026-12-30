@@ -29,6 +29,14 @@
 #include <vector>
 #include <new>
 
+extern uint8_t *tt_current_peb(void);
+static DWORD live_peb_session_id(void)
+{
+    DWORD sid = tt_session_id();
+    if (uint8_t *peb = ::tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+    return sid;
+}
+
 /* ------------------------------------------------------------------ secur32 */
 
 static std::string user_name() { return tt_user_name(); }
@@ -1448,7 +1456,7 @@ bool wts_is_valid_server(HANDLE srv)
     tt::ScopedLock l(wts_srv_lock);
     return wts_srv_handles.count((uintptr_t)srv) != 0;
 }
-bool wts_is_valid_session(DWORD s) { return s == 0 || s == 1 || s == 0xFFFFFFFFu; }
+bool wts_is_valid_session(DWORD s) { return s == 0 || s == 1 || s == 0xFFFFFFFFu || s == live_peb_session_id(); }
 
 struct ProcEntry {
     DWORD pid = 0;
@@ -1476,6 +1484,9 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
     std::vector<ProcEntry> out;
     long clk = sysconf(_SC_CLK_TCK);
     if (clk <= 0) clk = 100;
+    DWORD self_pid = (DWORD)tt_self_pid();
+    DWORD live_sid = live_peb_session_id();
+    DWORD want_sid = (session_filter == 0xFFFFFFFFu) ? live_sid : session_filter;
     for (const tt_procinfo &p : tt_visible_processes()) {
         DWORD pid = p.pid;
         char path[64];
@@ -1511,12 +1522,10 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         pe.name = sl == std::string::npos ? p.image : p.image.substr(sl + 1);
         if (pe.name.empty() && !p.kernel) continue;   /* (Idle's is empty, as in SystemProcessInformation) */
         pe.threads = (unsigned)tt_process_threads(p, &pe.handles).size();
-        pe.session_id = p.session;
+        pe.session_id = (pid == self_pid) ? live_sid : p.session;
 
-        if (session_filter != 0xFFFFFFFEu /* WTS_ANY_SESSION */) {
-            DWORD want = (session_filter == 0xFFFFFFFFu) ? (tt_session_id()) : session_filter;
-            if (pe.session_id != want) continue;
-        }
+        if (session_filter != 0xFFFFFFFEu /* WTS_ANY_SESSION */ && pe.session_id != want_sid)
+            continue;
 
         pe.sid = (uid == (uid_t)-1) ? local_system_sid() : sid_for_uid(uid);
 
@@ -1879,9 +1888,10 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         return publish(p, sz);
     };
     /* WTSSessionId echoes an explicit session ID without querying the terminal server (Windows 10.0.26100) */
-    if (cls == 4) return num(session == 0xFFFFFFFFu ? (tt_session0 ? 0u : 1u) : session, 4);
+    if (cls == 4) return num(session == 0xFFFFFFFFu ? live_peb_session_id() : session, 4);
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
-    bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
+    DWORD eff_sid = (session == 0xFFFFFFFFu) ? live_peb_session_id() : session;
+    bool is_sess0 = (eff_sid == 0);
     auto str = [&](const std::string &s) -> BOOL {
         tt::U16 w(s.c_str()); size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
         void *p = wts_alloc(n);
@@ -1917,7 +1927,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         WTSINFOW_ *info = (WTSINFOW_ *)wts_alloc(sizeof(WTSINFOW_));
         if (!info) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         info->State = is_sess0 ? 4u : 0u;
-        info->SessionId = is_sess0 ? 0u : 1u;
+        info->SessionId = eff_sid;
         copy_wts_w(info->WinStationName, 32, is_sess0 ? "Services" : "Console");
         copy_wts_w(info->Domain, 17, is_sess0 ? "" : computer_name());
         copy_wts_w(info->UserName, 21, is_sess0 ? "" : user_name());
@@ -1958,11 +1968,12 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
         return TRUE;
     };
     if (cls == 24 /* WTSSessionInfo */) {
-        bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
+        DWORD eff_sid = (session == 0xFFFFFFFFu) ? live_peb_session_id() : session;
+        bool is_sess0 = (eff_sid == 0);
         WTSINFOA_ *info = (WTSINFOA_ *)wts_alloc(sizeof(WTSINFOA_));
         if (!info) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         info->State = is_sess0 ? 4u : 0u;
-        info->SessionId = is_sess0 ? 0u : 1u;
+        info->SessionId = eff_sid;
         copy_wts_a(info->WinStationName, 32, is_sess0 ? "Services" : "Console");
         copy_wts_a(info->Domain, 17, is_sess0 ? "" : computer_name());
         copy_wts_a(info->UserName, 21, is_sess0 ? "" : user_name());

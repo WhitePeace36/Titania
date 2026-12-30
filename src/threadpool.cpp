@@ -19,6 +19,7 @@
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/random.h"
+#include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/stack_sizes.h"
@@ -26,6 +27,9 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <fcntl.h>
+#include <sched.h>
+bool tt_stop_due(void);   /* process_suspend.cpp */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include <sys/prctl.h>
 #include <sys/sysinfo.h>
 #include <errno.h>
@@ -139,8 +143,29 @@ static WINAPI __attribute__((noinline, cold)) int tp_pin_enter_slow_ms(int s)
         uint32_t v;
         while (__builtin_expect((v = __atomic_load_n(&g_tp_pin_excl, __ATOMIC_ACQUIRE)) != 0u, 0)) {
             if (v == 1u) __atomic_compare_exchange_n(&g_tp_pin_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&g_tp_pin_excl, __ATOMIC_ACQUIRE) == 2u)
+            if (__atomic_load_n(&g_tp_pin_excl, __ATOMIC_ACQUIRE) == 2u) {
+                tt_nosuspend_enter();
+                uintptr_t prev_futex = tt_blocked_futex;
+                tt_blocked_futex = (uintptr_t)&g_tp_pin_excl;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_ns_blocked++;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                    tt_ns_blocked--;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_blocked_futex = prev_futex;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_nosuspend_leave();
+                    continue;
+                }
                 tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_ns_blocked--;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_nosuspend_leave();
+            }
         }
         tt_nosuspend_enter();
         __atomic_fetch_add(&g_tp_pin_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
@@ -178,12 +203,46 @@ static void tp_pin_drain(bool plain = false)
                 continue;
             z = 2u;
         }
-        if (z == 2u) tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
+        if (z == 2u) {
+            if (!plain) {
+                uintptr_t prev_futex = tt_blocked_futex;
+                tt_blocked_futex = (uintptr_t)&g_tp_pin_excl;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_ns_blocked++;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                    tt_ns_blocked--;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_blocked_futex = prev_futex;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_nosuspend_leave();
+                    tt_nosuspend_enter();
+                    z = 0u;
+                    continue;
+                }
+                tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_ns_blocked--;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            } else {
+                tt_futex_wait(&g_tp_pin_excl, 2u, nullptr);
+            }
+        }
         z = 0u;
     }
+    const uint32_t spin_cap = tt_wait_spin_budget() > 0 ? 32u : 0u;
     for (int k = 0; k < 64; k++) {
-        while (__atomic_load_n(&g_tp_pin_stripes[k].in_use, __ATOMIC_SEQ_CST) != 0u)
-            __builtin_ia32_pause();
+        uint32_t spins = 0;
+        while (__atomic_load_n(&g_tp_pin_stripes[k].in_use, __ATOMIC_SEQ_CST) != 0u) {
+            if (spins < spin_cap) {
+                __builtin_ia32_pause();
+                ++spins;
+            } else {
+                sched_yield();
+            }
+        }
     }
     if (__atomic_exchange_n(&g_tp_pin_excl, 0u, __ATOMIC_RELEASE) == 2u)
         tt_futex_wake(&g_tp_pin_excl, INT_MAX);
@@ -283,6 +342,7 @@ struct tp_pool {
     int64_t grown_ns = 0;        /* when the injector last added a worker */
     bool closed = false, is_default = false;   /* CloseThreadpool: idle workers leave, queued simple callbacks are dropped */
     SIZE_T stack_reserve = 0, stack_commit = 0;   /* SetThreadpoolStackInformation; from the program image at first */
+    tp_pool *next_retired = nullptr;
 };
 
 /* Packed atomic state for item_owner so normal submit -> dequeue -> owner_done transitions need zero o->lock:
@@ -353,6 +413,9 @@ static struct cleanup_group *retired_groups = nullptr;
 static fin_unwind *retired_fins = nullptr;
 static group_batch_state *retired_batches = nullptr;
 static stale_handle *retired_stales = nullptr;
+static tp_pool *retired_pools = nullptr;
+static void tp_drain_retired_pools();
+TT_RETIRE_DRAIN_HOOK(g_tp_pool_drain_hook, tp_drain_retired_pools)
 static void tp_free_stale(stale_handle *s);
 template <class T> static inline void tp_retire_push(T *&head, T *node)
 {
@@ -543,11 +606,16 @@ static void pool_unref(tp_pool *p, int n, bool plain)
         if (!__atomic_compare_exchange_n(&p->refs, &old, 0, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
             continue;
         __atomic_store_n(&p->magic, (uint64_t)0, __ATOMIC_SEQ_CST);
-        tp_pin_drain(plain);
-        if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
+        if (plain || tt_unwind_ending || tt_nosuspend) {
+            tp_retire_push(retired_pools, p);
+            tt_retire_drain_mark(&g_tp_pool_drain_hook);
+            return;
+        }
+        tp_pin_drain(false);
+        pthread_mutex_lock(&pools_lock);
         if (live_pools) for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
             if (*it == p) { live_pools->erase(it); break; }
-        if (plain) tt_mutex_unlock_plain(&pools_lock); else pthread_mutex_unlock(&pools_lock);
+        pthread_mutex_unlock(&pools_lock);
         pthread_mutex_destroy(&p->lock);
         delete p;
         return;
@@ -1188,9 +1256,36 @@ static inline void group_unref(cleanup_group *g, bool plain = false)
         delete g;
     }
 }
+static void tp_drain_retired_pools()
+{
+    if (__builtin_expect(__atomic_load_n(&retired_pools, __ATOMIC_RELAXED) == nullptr, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+        return;
+    }
+    tp_pool *list = __atomic_exchange_n(&retired_pools, (tp_pool *)nullptr, __ATOMIC_ACQ_REL);
+    if (!list) return;
+    tp_pin_drain(false);
+    pthread_mutex_lock(&pools_lock);
+    if (live_pools) {
+        for (tp_pool *p = list; p; p = p->next_retired) {
+            for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
+                if (*it == p) { live_pools->erase(it); break; }
+        }
+    }
+    pthread_mutex_unlock(&pools_lock);
+    while (list) {
+        tp_pool *n = list->next_retired;
+        list->next_retired = nullptr;
+        pthread_mutex_destroy(&list->lock);
+        delete list;
+        list = n;
+    }
+}
 static void tp_drain_retired()
 {
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    tp_drain_retired_pools();
     if (__builtin_expect(__atomic_load_n(&retired_batches, __ATOMIC_RELAXED) != nullptr, 0)) {
         group_batch_state *b = __atomic_exchange_n(&retired_batches, (group_batch_state *)nullptr, __ATOMIC_ACQ_REL);
         while (b) { auto *n = b->next_retired; delete b; b = n; }

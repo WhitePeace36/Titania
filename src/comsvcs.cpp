@@ -10,6 +10,7 @@
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include <cstring>
 #include <new>
 #include <string>
@@ -110,23 +111,170 @@ static ULONG g_mta_queued_items = 0;
 static ULONG g_mta_busy_threads = 0;
 static LONG  g_last_recycle_reason = 0;
 
-struct ServiceDomainTls {
+struct ServiceDomainSlot {
+    tt_thread *owner = nullptr;   /* pinned via tt_thread_ref */
+    uint64_t serial = 0;
     ServiceDomainFrame *top = nullptr;
+    ServiceDomainSlot *prev = nullptr, *next = nullptr;
+};
+static pthread_mutex_t g_sd_tls_lock = PTHREAD_MUTEX_INITIALIZER;
+static ServiceDomainSlot *g_sd_tls_head = nullptr;
+static ServiceDomainFrame *g_sd_deferred_frames = nullptr;
+static void sd_tls_drain_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_sd_tls_drain_hook, sd_tls_drain_hook)
+
+static void sd_retire_frames_locked(ServiceDomainFrame *frames, ServiceDomainFrame *&free_list)
+{
+    while (frames) {
+        ServiceDomainFrame *f = frames;
+        frames = f->prev;
+        f->prev = nullptr;
+        if (f->config) {
+            f->prev = g_sd_deferred_frames;
+            __atomic_store_n(&g_sd_deferred_frames, f, __ATOMIC_RELEASE);
+        } else {
+            f->prev = free_list;
+            free_list = f;
+        }
+    }
+}
+static void sd_free_plain_frames(ServiceDomainFrame *free_list)
+{
+    while (free_list) {
+        ServiceDomainFrame *f = free_list;
+        free_list = f->prev;
+        f->prev = nullptr;
+        f->release();
+    }
+}
+static void sd_drain_frames_rearming(void *vp)
+{
+    ServiceDomainFrame *head = static_cast<ServiceDomainFrame *>(vp);
+    while (head) {
+        ServiceDomainFrame *f = head;
+        head = f->prev;
+        f->prev = nullptr;
+        tt::IUnknown *cfg = f->config;
+        f->config = nullptr;
+        f->release();
+        if (!tt_unwind_ending && cfg && tt_thread_has_teb() && tt_probe_com_slots(cfg, {2}, false)) {
+            tt::UnwindUndo retry(head, sd_drain_frames_rearming);
+            { tt::AppCall app; cfg->Release(); }
+            retry.end();
+        }
+    }
+}
+/* 100% host-only drain hook: moves dead threads' config frames onto g_sd_deferred_frames in one lock. */
+static void sd_tls_drain_hook(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_sd_tls_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_sd_tls_drain_hook);
+        return;
+    }
+    for (;;) {
+        tt_thread *unrefs[32];
+        int nunref = 0;
+        ServiceDomainSlot *dead_slots = nullptr;
+        ServiceDomainFrame *free_frames = nullptr;
+        bool more = false;
+        bool any_live = false;
+        {
+            tt::ScopedLock l(g_sd_tls_lock);
+            for (ServiceDomainSlot *s = g_sd_tls_head; s; ) {
+                ServiceDomainSlot *nx = s->next;
+                if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
+                    if (nunref == 32) { more = true; break; }
+                    if (s->prev) s->prev->next = s->next; else g_sd_tls_head = s->next;
+                    if (s->next) s->next->prev = s->prev;
+                    s->prev = nullptr;
+                    unrefs[nunref++] = s->owner;
+                    s->owner = nullptr;
+                    sd_retire_frames_locked(s->top, free_frames);
+                    s->top = nullptr;
+                    s->next = dead_slots;
+                    dead_slots = s;
+                }
+                s = nx;
+            }
+            any_live = (g_sd_tls_head != nullptr);
+        }
+        for (int i = 0; i < nunref; i++) tt_thread_unref(unrefs[i]);
+        while (dead_slots) { ServiceDomainSlot *s = dead_slots; dead_slots = s->next; delete s; }
+        sd_free_plain_frames(free_frames);
+        if (!more) {
+            if (any_live) tt_retire_drain_mark(&g_sd_tls_drain_hook);
+            break;
+        }
+    }
+}
+static void sd_drain_deferred(void)
+{
+    sd_tls_drain_hook();
+    if (__builtin_expect(!__atomic_load_n(&g_sd_deferred_frames, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0)) return;
+    for (;;) {
+        ServiceDomainFrame *f = nullptr;
+        {
+            tt::ScopedLock l(g_sd_tls_lock);
+            f = g_sd_deferred_frames;
+            if (f) __atomic_store_n(&g_sd_deferred_frames, f->prev, __ATOMIC_RELEASE);
+        }
+        if (!f) break;
+        f->prev = nullptr;
+        tt::IUnknown *cfg = f->config;
+        f->config = nullptr;
+        f->release();
+        if (cfg && tt_probe_com_slots(cfg, {2}, false)) {
+            tt::AppCall app;
+            cfg->Release();
+        }
+    }
+}
+
+struct ServiceDomainTls {
+    uint64_t serial = 0;
+    ServiceDomainSlot *slot = nullptr;
+    ServiceDomainFrame *top() const { return slot ? slot->top : nullptr; }
     ~ServiceDomainTls()
     {
-        while (top) {
-            ServiceDomainFrame *f = top;
-            top = f->prev;
-            f->prev = nullptr;
-            tt::IUnknown *cfg = f->config;
-            f->config = nullptr;
-            if (cfg && tt_probe_com_slots(cfg, {2}, false)) { tt::AppCall app; cfg->Release(); }
-            f->release();
+        if (!slot) return;
+        ServiceDomainSlot *target = slot;
+        slot = nullptr;
+        tt_thread *ow = nullptr;
+        ServiceDomainSlot *to_del = nullptr;
+        ServiceDomainFrame *direct_frames = nullptr;
+        ServiceDomainFrame *free_frames = nullptr;
+        {
+            tt::ScopedLock l(g_sd_tls_lock);
+            for (ServiceDomainSlot *s = g_sd_tls_head; s; s = s->next) {
+                if (s == target && s->serial == serial) {
+                    if (s->prev) s->prev->next = s->next; else g_sd_tls_head = s->next;
+                    if (s->next) s->next->prev = s->prev;
+                    s->prev = s->next = nullptr;
+                    ow = s->owner;
+                    s->owner = nullptr;
+                    bool finished = ow && __atomic_load_n(&ow->finished, __ATOMIC_ACQUIRE) != 0;
+                    ServiceDomainFrame *frames = s->top;
+                    s->top = nullptr;
+                    to_del = s;
+                    if (frames) {
+                        if (!finished && !tt_unwind_ending && tt_thread_has_teb())
+                            direct_frames = frames;
+                        else
+                            sd_retire_frames_locked(frames, free_frames);
+                    }
+                    break;
+                }
+            }
         }
+        if (ow) tt_thread_unref(ow);
+        delete to_del;
+        sd_free_plain_frames(free_frames);
+        if (direct_frames) sd_drain_frames_rearming(direct_frames);
     }
 };
 
-/* Single pointer in static TLS (8 bytes on x64, 4 bytes on i386). */
 static thread_local ServiceDomainTls g_domain_tls;
 
 static pthread_mutex_t g_sc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -228,7 +376,7 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
     int   local_tx_vote_ = 0;
     SHORT local_deactivate_ = 0;
 
-    ObjectContextObj() : domain_(g_domain_tls.top)
+    ObjectContextObj() : domain_(g_domain_tls.top())
     {
         if (domain_) domain_->add_ref();
     }
@@ -397,35 +545,97 @@ struct MtsActivityTearOff final : IMTSActivity_ {
 
 static HRESULT push_service_domain(tt::IUnknown *config)
 {
+    sd_drain_deferred();
     if (config && !tt_probe_com_slots(config, {1}, false)) return E_INVALIDARG;
     auto *frame = new (std::nothrow) ServiceDomainFrame();
     if (!frame) return E_OUTOFMEMORY;
-    frame->prev = g_domain_tls.top;
     frame->config = config;
     frame->id = (ULONG_PTR)__atomic_fetch_add(&g_next_domain_id, 1, __ATOMIC_RELAXED);
+    int tx_cfg = 0;
     if (config) {
         tt::UnwindUndo undo_f(frame, [](void *p) { delete static_cast<ServiceDomainFrame *>(p); });
         { tt::AppCall app; config->AddRef(); }
-        int tx_cfg = 0;
         {
             tt::ScopedLock lk(g_sc_lock);
             if (g_sc_objs.count(static_cast<const void *>(config)))
                 tx_cfg = __atomic_load_n(&static_cast<const ServiceConfigObj *>(config)->tx_config_, __ATOMIC_ACQUIRE);
         }
-        if (tx_cfg == 2 || tx_cfg == 3) frame->in_transaction = true;
-        else if (tx_cfg == 1) frame->in_transaction = (frame->prev && frame->prev->in_transaction);
         undo_f.end();
     }
-    g_domain_tls.top = frame;
+    ServiceDomainSlot *fresh_slot = nullptr;
+    if (!g_domain_tls.slot) {
+        fresh_slot = new (std::nothrow) ServiceDomainSlot();
+        if (!fresh_slot) {
+            delete frame;
+            if (config && tt_probe_com_slots(config, {2}, false)) { tt::AppCall app; config->Release(); }
+            return E_OUTOFMEMORY;
+        }
+    }
+    bool mark_hook = false;
+    {
+        tt::NoStop ns;
+        ServiceDomainSlot *slot = g_domain_tls.slot;
+        ServiceDomainFrame *prev_top = slot ? slot->top : nullptr;
+        frame->prev = prev_top;
+        if (tx_cfg == 2 || tx_cfg == 3) frame->in_transaction = true;
+        else if (tx_cfg == 1) frame->in_transaction = (prev_top && prev_top->in_transaction);
+        if (!slot) {
+            slot = fresh_slot;
+            fresh_slot = nullptr;
+            tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+            if (me) tt_thread_ref(me);
+            uint64_t ser = me ? me->serial : ((uint64_t)(uintptr_t)pthread_self() | (1ull << 63));
+            slot->owner = me;
+            slot->serial = ser;
+            slot->top = frame;
+            {
+                tt::ScopedLock l(g_sd_tls_lock);
+                slot->next = g_sd_tls_head;
+                if (g_sd_tls_head) g_sd_tls_head->prev = slot;
+                g_sd_tls_head = slot;
+            }
+            g_domain_tls.serial = ser;
+            g_domain_tls.slot = slot;
+            mark_hook = (me != nullptr);
+        } else {
+            tt::ScopedLock l(g_sd_tls_lock);
+            slot->top = frame;
+        }
+    }
+    delete fresh_slot;
+    if (mark_hook) tt_retire_drain_mark(&g_sd_tls_drain_hook);
     return S_OK;
 }
 
 static void pop_service_domain(tt::IUnknown *pUnkStatus)
 {
-    ServiceDomainFrame *frame = g_domain_tls.top;
-    if (!frame) return;
-    g_domain_tls.top = frame->prev;
-    frame->prev = nullptr;
+    sd_drain_deferred();
+    ServiceDomainFrame *frame = nullptr;
+    {
+        tt::NoStop ns;
+        ServiceDomainSlot *slot = g_domain_tls.slot;
+        frame = slot ? slot->top : nullptr;
+        if (!frame) return;
+        if (frame->prev) {
+            tt::ScopedLock l(g_sd_tls_lock);
+            slot->top = frame->prev;
+        } else {
+            g_domain_tls.slot = nullptr;
+            tt_thread *ow = nullptr;
+            {
+                tt::ScopedLock l(g_sd_tls_lock);
+                slot->top = nullptr;
+                ow = slot->owner;
+                slot->owner = nullptr;
+                if (slot->prev) slot->prev->next = slot->next; else g_sd_tls_head = slot->next;
+                if (slot->next) slot->next->prev = slot->prev;
+                slot->prev = slot->next = nullptr;
+            }
+            if (ow) tt_thread_unref(ow);
+            delete slot;
+        }
+        frame->prev = nullptr;
+    }
     HRESULT tx_hr = (__atomic_load_n(&frame->tx_vote, __ATOMIC_ACQUIRE) != 0) ? CONTEXT_E_ABORTED_ : S_OK;
     tt::IUnknown *cfg = frame->config;
     frame->config = nullptr;
@@ -742,9 +952,10 @@ static WINAPI HRESULT tt_GetManagedExtensions(DWORD *dwExts)
 
 static WINAPI HRESULT tt_GetObjectContext(void **ppInstanceContext)
 {
+    sd_drain_deferred();
     if (!ppInstanceContext || !tt_mem_writable(ppInstanceContext, sizeof(*ppInstanceContext))) return E_POINTER;
     *ppInstanceContext = nullptr;
-    if (g_domain_tls.top) {
+    if (g_domain_tls.top()) {
         auto *ctx = new (std::nothrow) ObjectContextObj();
         if (!ctx) return E_OUTOFMEMORY;
         *ppInstanceContext = static_cast<IObjectContext_ *>(ctx);
@@ -816,7 +1027,8 @@ static WINAPI HRESULT tt_CosGetCallContext(const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (g_domain_tls.top) {
+    sd_drain_deferred();
+    if (g_domain_tls.top()) {
         auto *ctx = new (std::nothrow) ObjectContextObj();
         if (!ctx) return E_OUTOFMEMORY;
         HRESULT hr = ctx->QueryInterface(*riid, ppv);
@@ -836,8 +1048,9 @@ static WINAPI HRESULT tt_DispManGetContext(ULONG_PTR *pdwContextId, DWORD *pFlag
         if (!tt_mem_writable(pFlags, sizeof(*pFlags))) return E_POINTER;
         *pFlags = 0;
     }
-    if (g_domain_tls.top) {
-        *pdwContextId = g_domain_tls.top->id;
+    sd_drain_deferred();
+    if (ServiceDomainFrame *top = g_domain_tls.top()) {
+        *pdwContextId = top->id;
         return S_OK;
     }
     auto cgct = COMSVCS_API("ole32", CoGetContextToken, HRESULT, ULONG_PTR *);

@@ -3682,7 +3682,9 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         extern LONG tt_thread_get_nt_priority(tt_thread *t);
         proc_rec self_p;
         {
-            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"", {}, false, tt_process_get_base_priority() };
+            uint32_t self_sid = tt_session_id();
+            if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &self_sid);
+            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), self_sid, now_ft, u"", {}, false, tt_process_get_base_priority() };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = shown((const char16_t *)tt_main_module->win_path);
             else if (tt_argv && tt_argv[0])

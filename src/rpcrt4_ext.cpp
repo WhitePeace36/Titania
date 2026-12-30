@@ -163,6 +163,7 @@ struct AsyncCall {
     tt_rpc_async_conn conn = { nullptr, -1, 0, 2, false };
     int cancel_fd[2] = { -1, -1 };
     HANDLE apc_thread = nullptr;
+    tt::Ref apc_thread_obj;
     void *ndr_state = nullptr;
     bool worker_done = false;
     bool completing = false;
@@ -180,7 +181,7 @@ struct AsyncCall {
     {
         if (cancel_fd[0] >= 0) close(cancel_fd[0]);
         if (cancel_fd[1] >= 0) close(cancel_fd[1]);
-        if (apc_thread) tt_handle_close(apc_thread);
+        if (apc_thread) tt_handle_close_if(apc_thread, apc_thread_obj.get());
         tt_rpc_async_conn_close(&conn);
         if (reply_buf) rpc_free_buf(reply_buf);
         pthread_cond_destroy(&cv);
@@ -188,16 +189,9 @@ struct AsyncCall {
     }
 };
 template <class M>
-static bool rpc_map_can_insert(const M &m, size_t node_bytes)
+static inline bool rpc_map_can_insert(const M &m, size_t extra_bytes = 0)
 {
-    size_t need = node_bytes;
-    if (m.size() + 1 >= m.bucket_count()) {
-        size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
+    return tt::try_hash_insert_probe(m, extra_bytes);
 }
 
 std::unordered_map<void *, AsyncCall *> g_async_calls;   /* protected by g_rpc_ext_lock */
@@ -542,9 +536,10 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     }
     if (pipe2(ac->cancel_fd, O_CLOEXEC | O_NONBLOCK) != 0) { delete ac; return RPC_S_OUT_OF_MEMORY_; }
     if (ac->notif_type == 2 /* RpcNotificationTypeApc */ && ac->notif_u.APC.NotificationRoutine) {
+        extern bool tt_duplicate_handle_ref(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD, tt::Ref *);
         HANDLE h_proc = (HANDLE)(LONG_PTR)-1;
         HANDLE src = ac->notif_u.APC.hThread ? ac->notif_u.APC.hThread : (HANDLE)(LONG_PTR)-2;
-        if (!tt_duplicate_handle_internal(h_proc, src, h_proc, &ac->apc_thread, 0x0010 /* THREAD_SET_CONTEXT */, FALSE, 0)) {
+        if (!tt_duplicate_handle_ref(h_proc, src, h_proc, &ac->apc_thread, 0x0010 /* THREAD_SET_CONTEXT */, FALSE, 0, &ac->apc_thread_obj)) {
             delete ac;
             return RPC_S_INVALID_ARG;
         }
@@ -583,7 +578,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
                 th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
             }
             if (th) {
-                tt_handle_close(th);
+                if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
             } else {
                 {
                     tt::ScopedLock l(g_rpc_ext_lock);
@@ -1770,7 +1765,90 @@ static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
     }
     return t_rpcss.own;
 }
-thread_local HANDLE t_trans_event = nullptr;
+struct TransEventSlot {
+    tt_thread *owner = nullptr;   /* pinned via tt_thread_ref */
+    uint64_t serial = 0;
+    HANDLE ev = nullptr;
+    tt_object *ev_obj = nullptr;  /* pinned for tt_handle_close_if */
+    TransEventSlot *prev = nullptr, *next = nullptr;
+};
+static pthread_mutex_t g_trans_ev_lock = PTHREAD_MUTEX_INITIALIZER;
+static TransEventSlot *g_trans_ev_head = nullptr;
+static void trans_ev_drain_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_rpc_trans_ev_drain_hook, trans_ev_drain_hook)
+
+static void trans_ev_destroy_slot(TransEventSlot *s)
+{
+    if (!s) return;
+    HANDLE ev = s->ev;
+    tt_object *obj = s->ev_obj;
+    tt_thread *ow = s->owner;
+    s->ev = nullptr;
+    s->ev_obj = nullptr;
+    s->owner = nullptr;
+    delete s;
+    if (ev && obj) tt_handle_close_if(ev, obj);
+    if (obj) tt_object_release(obj);
+    if (ow) tt_thread_unref(ow);
+}
+/* 100% host-only drain hook: closes per-thread NT Event handles of finished/terminated threads. */
+static void trans_ev_drain_hook(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_trans_ev_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_rpc_trans_ev_drain_hook);
+        return;
+    }
+    TransEventSlot *dead = nullptr;
+    bool any_live = false;
+    {
+        tt::ScopedLock l(g_trans_ev_lock);
+        for (TransEventSlot *s = g_trans_ev_head; s; ) {
+            TransEventSlot *nx = s->next;
+            if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
+                if (s->prev) s->prev->next = s->next; else g_trans_ev_head = s->next;
+                if (s->next) s->next->prev = s->prev;
+                s->prev = nullptr;
+                s->next = dead;
+                dead = s;
+            }
+            s = nx;
+        }
+        any_live = (g_trans_ev_head != nullptr);
+    }
+    while (dead) {
+        TransEventSlot *s = dead;
+        dead = s->next;
+        s->next = nullptr;
+        trans_ev_destroy_slot(s);
+    }
+    if (any_live) tt_retire_drain_mark(&g_rpc_trans_ev_drain_hook);
+}
+struct TransEventTls {
+    uint64_t serial = 0;
+    HANDLE ev = nullptr;
+    ~TransEventTls()
+    {
+        if (!ev) return;
+        HANDLE want = ev;
+        ev = nullptr;
+        TransEventSlot *found = nullptr;
+        {
+            tt::ScopedLock l(g_trans_ev_lock);
+            for (TransEventSlot *s = g_trans_ev_head; s; s = s->next) {
+                if (s->serial == serial && s->ev == want) {
+                    if (s->prev) s->prev->next = s->next; else g_trans_ev_head = s->next;
+                    if (s->next) s->next->prev = s->prev;
+                    s->prev = s->next = nullptr;
+                    found = s;
+                    break;
+                }
+            }
+        }
+        trans_ev_destroy_slot(found);
+    }
+};
+thread_local TransEventTls t_trans_event;
 
 struct NdrPipeState {
     tt::TryBuf data;
@@ -3552,11 +3630,44 @@ static WINAPI LONG tt_I_RpcTransDatagramAllocate2(void *ep, void **buf, unsigned
 static WINAPI LONG tt_I_RpcTransDatagramFree(void *ep, void *buf) { (void)ep; tt_I_RpcFree(buf); return RPC_S_OK_LOCAL; }
 static WINAPI HANDLE tt_I_RpcTransGetThreadEvent(void)
 {
-    if (!t_trans_event) {
-        auto fn = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
-        if (fn) t_trans_event = fn(nullptr, TRUE, FALSE, nullptr);
+    trans_ev_drain_hook();
+    if (!t_trans_event.ev) {
+        auto *s = new (std::nothrow) TransEventSlot();
+        if (!s) return nullptr;
+        bool mark_hook = false;
+        {
+            tt::NoSuspend ns;
+            auto fn = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+            HANDLE h = fn ? fn(nullptr, TRUE, FALSE, nullptr) : nullptr;
+            if (!h) {
+                delete s;
+                return nullptr;
+            }
+            tt::Ref obj = tt::handle(h, TT_OBJ_EVENT);
+            if (!obj) {
+                delete s;
+                return nullptr;
+            }
+            tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+            if (me) tt_thread_ref(me);
+            uint64_t ser = me ? me->serial : ((uint64_t)(uintptr_t)pthread_self() | (1ull << 63));
+            s->owner = me;
+            s->serial = ser;
+            s->ev = h;
+            s->ev_obj = obj.release();
+            {
+                tt::ScopedLock l(g_trans_ev_lock);
+                s->next = g_trans_ev_head;
+                if (g_trans_ev_head) g_trans_ev_head->prev = s;
+                g_trans_ev_head = s;
+            }
+            t_trans_event.serial = ser;
+            t_trans_event.ev = h;
+            mark_hook = (me != nullptr);
+        }
+        if (mark_hook) tt_retire_drain_mark(&g_rpc_trans_ev_drain_hook);
     }
-    return t_trans_event;
+    return t_trans_event.ev;
 }
 static WINAPI LONG tt_I_RpcTransIoCancelled(void *conn, DWORD *nbytes)
 {

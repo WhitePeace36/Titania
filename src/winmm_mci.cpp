@@ -1642,9 +1642,17 @@ void destroy(Device *d, tt::UnwindLock *lk = nullptr)
 }
 pthread_mutex_t orphan_lock = PTHREAD_MUTEX_INITIALIZER;
 Device *closed_orphans = nullptr;
-void drain_closed_orphans_lk(tt::UnwindLock *lk)
+struct PendingHwnd { HWND h; PendingHwnd *next; };
+PendingHwnd *pending_orphan_hwnds = nullptr;
+void drain_closed_orphans(void);
+TT_RETIRE_DRAIN_HOOK(g_mci_orphan_drain_hook, drain_closed_orphans)
+void drain_closed_orphans(void)
 {
     if (__builtin_expect(!__atomic_load_n(&closed_orphans, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_mci_orphan_drain_hook);
+        return;
+    }
     Device *orphans = nullptr;
     {
         tt::ScopedLock ol(orphan_lock);
@@ -1658,11 +1666,39 @@ void drain_closed_orphans_lk(tt::UnwindLock *lk)
         HWND vh = d->video_hwnd, ch = d->child_hwnd;
         d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
         delete d;
-        destroy_video_hwnds(vh, ch, lk);
+        /* TT_RETIRE_DRAIN_HOOK must stay 100% host-only: never invoke user32!DestroyWindow here. */
+        HWND hs[2] = { ch, vh };
+        for (HWND h : hs) {
+            if (!h) continue;
+#ifdef TT_HAVE_FFMPEG
+            { tt::ScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
+#endif
+            if (auto *ph = new (std::nothrow) PendingHwnd{ h, nullptr }) {
+                tt::ScopedLock ol(orphan_lock);
+                ph->next = pending_orphan_hwnds;
+                __atomic_store_n(&pending_orphan_hwnds, ph, __ATOMIC_RELEASE);
+            }
+        }
     }
 }
-void drain_closed_orphans(void) { drain_closed_orphans_lk(nullptr); }
-TT_RETIRE_DRAIN_HOOK(g_mci_orphan_drain_hook, drain_closed_orphans)
+void drain_closed_orphans_lk(tt::UnwindLock *lk)
+{
+    drain_closed_orphans();
+    if (__builtin_expect(!__atomic_load_n(&pending_orphan_hwnds, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    for (;;) {
+        PendingHwnd *ph = nullptr;
+        {
+            tt::ScopedLock ol(orphan_lock);
+            ph = pending_orphan_hwnds;
+            if (ph) __atomic_store_n(&pending_orphan_hwnds, ph->next, __ATOMIC_RELEASE);
+        }
+        if (!ph) break;
+        HWND h = ph->h;
+        delete ph;
+        destroy_video_hwnds(h, nullptr, lk);
+    }
+}
 /* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
 void reap(tt::UnwindLock *lk = nullptr)
 {
@@ -3528,7 +3564,7 @@ static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type)
 }
 static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 {
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);
     Device *d = by_id(id);
     if (!d) return FALSE;
     d->yield_proc = proc; d->yield_data = data;
@@ -3540,7 +3576,7 @@ static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
     void *proc = nullptr;
     DWORD ydata = 0;
     {
-        tt::ScopedLock l(cmd_lock);
+        tt::UnwindLock l(cmd_lock);
         Device *d = by_id(id);
         if (!d) return nullptr;
         proc = d->yield_proc;
@@ -3551,7 +3587,7 @@ static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
 }
 static WINAPI HANDLE tt_mciGetCreatorTask(UINT id)
 {
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);
     return by_id(id) ? (HANDLE)(ULONG_PTR)K32(DWORD (WINAPI *)(void), "GetCurrentThreadId")() : nullptr;
 }
 static WINAPI BOOL tt_mciExecute(const char *cmd)
@@ -3576,7 +3612,7 @@ static WINAPI BOOL tt_mciDriverNotify(HWND cb, UINT id, UINT status)
 static WINAPI UINT tt_mciDriverYield(UINT id)
 {
     void *proc; DWORD data;
-    { tt::ScopedLock l(cmd_lock); Device *d = by_id(id); proc = d ? d->yield_proc : nullptr; data = d ? d->yield_data : 0; }
+    { tt::UnwindLock l(cmd_lock); Device *d = by_id(id); proc = d ? d->yield_proc : nullptr; data = d ? d->yield_data : 0; }
     if (!proc) {   /* no procedure: deliver pending sent messages, so a waiting driver keeps its windows answering */
         char msg[48];
         api<BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 1 /* PM_REMOVE */ | 0x400000 /* PM_QS_SENDMESSAGE */);
@@ -3588,13 +3624,13 @@ static WINAPI UINT tt_mciDriverYield(UINT id)
 }
 static WINAPI DWORD_PTR tt_mciGetDriverData(UINT id)
 {
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);
     Device *d = by_id(id);
     return d ? d->driver_data : 0;
 }
 static WINAPI BOOL tt_mciSetDriverData(UINT id, DWORD_PTR data)
 {
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);
     Device *d = by_id(id);
     if (!d) return FALSE;
     d->driver_data = data;
@@ -3612,14 +3648,14 @@ static WINAPI UINT tt_mciLoadCommandResource(HMODULE inst, const WCHAR *name, UI
     HANDLE g = rs ? K32(HANDLE (WINAPI *)(HMODULE, HANDLE), "LoadResource")(inst, rs) : nullptr;
     const void *t = g ? K32(const void *(WINAPI *)(HANDLE), "LockResource")(g) : nullptr;
     if (!t) return MCI_NO_COMMAND_TABLE;
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);
     for (UINT i = 1; i < MAX_TABLES; i++) if (!cmd_tables[i])   /* 0 is the core table */
         { cmd_tables[i] = t; return i; }
     return MCI_NO_COMMAND_TABLE;
 }
 static WINAPI BOOL tt_mciFreeCommandResource(UINT table)
 {
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);
     if (!table || table >= MAX_TABLES || !cmd_tables[table]) return FALSE;
     cmd_tables[table] = nullptr;
     return TRUE;
