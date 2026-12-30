@@ -458,14 +458,9 @@ Apt *sta_here(void)
             0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
         making = false;
     }
-    size_t extra = 64, rehash_b = 0;
     {
         tt::ScopedWrLock l(apts_lock);
-        bool probe_ok = true;
-        if (apts.size() + 1 >= apts.bucket_count())
-            probe_ok = tt::checked_mul(std::max<size_t>(apts.bucket_count(), (size_t)16), 3 * sizeof(void *), &rehash_b) &&
-                       tt::checked_add(extra, rehash_b, &extra);
-        if (!probe_ok || !tt::try_alloc_probe(extra)) {
+        if (!tt::try_hash_insert_probe(apts)) {
             l.unlock();
             if (a->hwnd) fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
             a_undo.end();
@@ -603,33 +598,17 @@ uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) 
 void record_disc_oid_locked(uint64_t oid)
 {
     if (disc_oids.count(oid)) return;
-    size_t extra = 64, rehash_b = 0;
-    bool probe_ok = true;
-    if (disc_oids.size() + 1 >= disc_oids.bucket_count())
-        probe_ok = tt::checked_mul(std::max<size_t>(disc_oids.bucket_count(), (size_t)16), 3 * sizeof(void *), &rehash_b) &&
-                   tt::checked_add(extra, rehash_b, &extra);
-    if (probe_ok && tt::try_alloc_probe(extra)) disc_oids.insert(oid);
+    if (tt::try_hash_insert_probe(disc_oids)) disc_oids.insert(oid);
 }
 template <class C>
 static bool orpc_hash_insert_bytes(const C &c, size_t *out) noexcept
 {
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_b = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_b) ||
-            !tt::checked_add(need, rehash_b, &need))
-            return false;
-    }
-    *out = need;
-    return true;
+    return tt::hash_insert_probe_bytes(c, out);
 }
 template <class C>
 static bool orpc_hash_insert_oom_ok(const C &c) noexcept
 {
-    size_t need = 0;
-    return orpc_hash_insert_bytes(c, &need) && tt::try_alloc_probe(need);
+    return tt::try_hash_insert_probe(c);
 }
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
@@ -947,7 +926,10 @@ bool ensure_server(void)
         unlink(path.c_str());
         return false;
     }
-    tt_handle_close(t);
+    if (tt_object *tobj = tt_handle_get(t, TT_OBJ_THREAD)) {
+        tt_handle_close_if(t, tobj);
+        tt_object_release(tobj);
+    }
     __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -3049,10 +3031,7 @@ struct StaCall {
     {
         HANDLE h = __atomic_exchange_n(&done, nullptr, __ATOMIC_ACQ_REL);
         tt_object *o = __atomic_exchange_n(&done_obj, nullptr, __ATOMIC_ACQ_REL);
-        if (h) {
-            if (o) tt_handle_close_if(h, o);
-            else tt_handle_close(h);
-        }
+        if (h && o) tt_handle_close_if(h, o);
         if (o) tt_object_release(o);
     }
     void unref()
@@ -3076,10 +3055,7 @@ struct MtaCall {
     {
         HANDLE h = __atomic_exchange_n(&t, nullptr, __ATOMIC_ACQ_REL);
         tt_object *o = __atomic_exchange_n(&t_obj, nullptr, __ATOMIC_ACQ_REL);
-        if (h) {
-            if (o) tt_handle_close_if(h, o);
-            else tt_handle_close(h);
-        }
+        if (h && o) tt_handle_close_if(h, o);
         if (o) tt_object_release(o);
     }
     void unref()
@@ -3249,7 +3225,6 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         c = new (std::nothrow) StaCall{ f, arg, done, done_obj, S_OK, 2, nullptr };
         if (!c) {
             if (done_obj) { tt_handle_close_if(done, done_obj); tt_object_release(done_obj); }
-            else tt_handle_close(done);
             return E_OUTOFMEMORY;
         }
         if (!run_async(apt, sta_call_run, c, sta_call_fail)) {

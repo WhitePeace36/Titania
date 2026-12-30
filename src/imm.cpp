@@ -217,16 +217,7 @@ __attribute__((constructor)) static void imm_lock_region(void) { tt_mutex_region
 template <class C>
 static bool imm_hash_insert_oom_ok(const C &c) noexcept
 {
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
+    return tt::try_hash_insert_probe(c);
 }
 std::unordered_map<DWORD, imc *> thread_default_imcs; /* per-thread default IMC (never destroyed by ImmDestroyContext) */
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
@@ -693,19 +684,9 @@ static void xproc_ime_dispatch(pid_t pid, HWND h, uint32_t sub, const void *data
             if (tt::try_vec_grow(j.data, len)) j.data.assign((const uint8_t *)data, (const uint8_t *)data + len);
             else ok = false;
         }
-        if (ok) {
-            const size_t chunk_bytes = sizeof(xproc_ime_job) > 512u ? sizeof(xproc_ime_job) : 512u;
-            const size_t per_chunk = sizeof(xproc_ime_job) < 512u ? (512u / sizeof(xproc_ime_job)) : 1u;
-            const size_t chunks = xproc_ime_q.size() / per_chunk + 2u;
-            size_t map_bytes = 0, need = 0;
-            if (tt::checked_add(chunks, (size_t)8u, &map_bytes) &&
-                tt::checked_mul(map_bytes, (size_t)4u * sizeof(void *), &map_bytes) &&
-                tt::checked_add(chunk_bytes, map_bytes, &need) &&
-                tt::checked_add(need, (size_t)128u, &need) &&
-                tt::try_alloc_probe(need)) {
-                xproc_ime_q.push_back(std::move(j));
-                pthread_cond_signal(&xproc_ime_cv);
-            }
+        if (ok && tt::try_deque_push_ok(xproc_ime_q, 128u)) {
+            xproc_ime_q.push_back(std::move(j));
+            pthread_cond_signal(&xproc_ime_cv);
         }
     }
     pthread_mutex_unlock(&xproc_ime_mu);

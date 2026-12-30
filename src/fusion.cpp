@@ -794,8 +794,13 @@ static_assert(sizeof(RefBlobHeader) == 32, "RefBlobHeader size");
 
 static bool serialize_install_ref(const StoredInstallRef &ref, tt::TryBuf &out)
 {
-    if (ref.identifier.size() > 32768 || ref.non_canonical.size() > 32768) return false;
-    size_t total = sizeof(RefBlobHeader) + (ref.identifier.size() + ref.non_canonical.size()) * sizeof(char16_t);
+    if (ref.identifier.size() > UINT32_MAX || ref.non_canonical.size() > UINT32_MAX) return false;
+    size_t chars = 0, str_bytes = 0, total = 0;
+    if (!tt::checked_add(ref.identifier.size(), ref.non_canonical.size(), &chars) ||
+        !tt::checked_mul(chars, sizeof(char16_t), &str_bytes) ||
+        !tt::checked_add(sizeof(RefBlobHeader), str_bytes, &total) ||
+        total > UINT32_MAX)
+        return false;
     out.clear();
     if (!out.resize(total)) return false;
     RefBlobHeader hdr{};
@@ -822,20 +827,29 @@ static bool deserialize_install_ref(const uint8_t *data, size_t len, StoredInsta
     RefBlobHeader hdr{};
     memcpy(&hdr, data, sizeof hdr);
     if (hdr.magic != FUSION_REF_BLOB_MAGIC) return false;
-    if (hdr.id_chars > 32768 || hdr.data_chars > 32768) return false;
-    size_t expected = sizeof(RefBlobHeader) + ((size_t)hdr.id_chars + (size_t)hdr.data_chars) * sizeof(char16_t);
-    if (len != expected) return false;
+    size_t chars = 0, id_bytes = 0, data_bytes = 0, str_bytes = 0, expected = 0;
+    if (!tt::checked_add((size_t)hdr.id_chars, (size_t)hdr.data_chars, &chars) ||
+        !tt::checked_mul((size_t)hdr.id_chars, sizeof(char16_t), &id_bytes) ||
+        !tt::checked_mul((size_t)hdr.data_chars, sizeof(char16_t), &data_bytes) ||
+        !tt::checked_mul(chars, sizeof(char16_t), &str_bytes) ||
+        !tt::checked_add(sizeof(RefBlobHeader), str_bytes, &expected) ||
+        len != expected)
+        return false;
     out.flags = hdr.flags;
     out.scheme = hdr.scheme;
-    out.identifier.assign(hdr.id_chars, u'\0');
-    size_t off = sizeof hdr;
-    if (hdr.id_chars > 0) {
-        memcpy(out.identifier.data(), data + off, (size_t)hdr.id_chars * sizeof(char16_t));
-        off += (size_t)hdr.id_chars * sizeof(char16_t);
+    if (!tt::try_str_reset_resize(out.identifier, (size_t)hdr.id_chars) ||
+        !tt::try_str_reset_resize(out.non_canonical, (size_t)hdr.data_chars)) {
+        out.identifier.clear();
+        out.non_canonical.clear();
+        return false;
     }
-    out.non_canonical.assign(hdr.data_chars, u'\0');
-    if (hdr.data_chars > 0) {
-        memcpy(out.non_canonical.data(), data + off, (size_t)hdr.data_chars * sizeof(char16_t));
+    size_t off = sizeof hdr;
+    if (id_bytes > 0) {
+        memcpy(out.identifier.data(), data + off, id_bytes);
+        off += id_bytes;
+    }
+    if (data_bytes > 0) {
+        memcpy(out.non_canonical.data(), data + off, data_bytes);
     }
     return !out.identifier.empty();
 }
@@ -910,14 +924,17 @@ static void reg_load_refs_from_hkey(const FusionRegApi &reg, HANDLE hkey, std::v
 
         DWORD vtype = 0, dlen = 0;
         if (reg.query(href, (const WCHAR *)u"data", nullptr, &vtype, nullptr, &dlen) == 0 &&
-            vtype == 3 /* REG_BINARY */ && dlen >= sizeof(RefBlobHeader) && dlen <= 256 * 1024u) {
+            vtype == 3 /* REG_BINARY */ && dlen >= sizeof(RefBlobHeader)) {
             tt::TryBuf buf;
             DWORD got_len = dlen;
             if (buf.resize(dlen) &&
                 reg.query(href, (const WCHAR *)u"data", nullptr, &vtype, buf.bytes(), &got_len) == 0 &&
                 vtype == 3) {
                 StoredInstallRef ref;
-                if (deserialize_install_ref(buf.bytes(), got_len, ref))
+                size_t want_n = 0;
+                if (deserialize_install_ref(buf.bytes(), got_len, ref) &&
+                    tt::checked_add(out.size(), (size_t)1u, &want_n) &&
+                    tt::try_vec_grow(out, want_n))
                     out.push_back(std::move(ref));
             }
         }
@@ -1010,9 +1027,18 @@ class InstallReferenceItemImpl final : public tt::Com<InstallReferenceItemImpl, 
 public:
     explicit InstallReferenceItemImpl(const StoredInstallRef &s)
     {
-        size_t id_bytes = s.identifier.empty() ? 0 : (s.identifier.size() + 1) * sizeof(WCHAR);
-        size_t data_bytes = s.non_canonical.empty() ? 0 : (s.non_canonical.size() + 1) * sizeof(WCHAR);
-        size_t total = sizeof(FUSION_INSTALL_REFERENCE_) + id_bytes + data_bytes;
+        size_t id_bytes = 0, data_bytes = 0, total = 0;
+        if (!s.identifier.empty() &&
+            (!tt::checked_add(s.identifier.size(), (size_t)1u, &id_bytes) ||
+             !tt::checked_mul(id_bytes, sizeof(WCHAR), &id_bytes)))
+            return;
+        if (!s.non_canonical.empty() &&
+            (!tt::checked_add(s.non_canonical.size(), (size_t)1u, &data_bytes) ||
+             !tt::checked_mul(data_bytes, sizeof(WCHAR), &data_bytes)))
+            return;
+        if (!tt::checked_add(sizeof(FUSION_INSTALL_REFERENCE_), id_bytes, &total) ||
+            !tt::checked_add(total, data_bytes, &total))
+            return;
         ref_ = (FUSION_INSTALL_REFERENCE_ *)tt_heap_alloc(total, true);
         if (!ref_) return;
         ref_->cbSize = sizeof(FUSION_INSTALL_REFERENCE_);
@@ -2517,17 +2543,20 @@ static void reg_query_refs_matching_locked(const AssemblyNameImpl::Snapshot &flt
 
             DWORD vtype = 0, vlen = 0;
             if (reg.query(hsub, (const WCHAR *)u"_id", nullptr, &vtype, nullptr, &vlen) == 0 &&
-                vtype == 1 /* REG_SZ */ && vlen >= sizeof(WCHAR) && vlen <= 65536) {
+                vtype == 1 /* REG_SZ */ && vlen >= sizeof(WCHAR)) {
                 tt::TryBuf idbuf;
                 if (idbuf.resize(vlen) &&
                     reg.query(hsub, (const WCHAR *)u"_id", nullptr, &vtype, idbuf.bytes(), &vlen) == 0 &&
                     vtype == 1) {
                     size_t chars = vlen / sizeof(WCHAR);
-                    std::u16string id_str((const char16_t *)idbuf.bytes(), chars);
-                    while (!id_str.empty() && id_str.back() == u'\0') id_str.pop_back();
-                    AsmIdentity parsed;
-                    if (parse_asm_identity_key(id_str, parsed) && identity_matches_snapshot(parsed, flt))
-                        reg_load_refs_from_hkey(reg, hsub, out);
+                    std::u16string id_str;
+                    if (tt::try_str_reset_resize(id_str, chars)) {
+                        if (chars) memcpy(id_str.data(), idbuf.bytes(), chars * sizeof(WCHAR));
+                        while (!id_str.empty() && id_str.back() == u'\0') id_str.pop_back();
+                        AsmIdentity parsed;
+                        if (parse_asm_identity_key(id_str, parsed) && identity_matches_snapshot(parsed, flt))
+                            reg_load_refs_from_hkey(reg, hsub, out);
+                    }
                 }
             }
             reg.close(hsub);

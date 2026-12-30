@@ -1323,17 +1323,28 @@ struct DmlStaging {
     UINT64        up_cap = 0;
     UINT64        fence_val = 0;
     HANDLE        ev = nullptr;
+    tt_object    *ev_obj = nullptr;
+
+    void close_ev()
+    {
+        HANDLE h = ev;
+        tt_object *o = ev_obj;
+        ev = nullptr;
+        ev_obj = nullptr;
+        if (h && o) tt_handle_close_if(h, o);
+        if (o) tt_object_release(o);
+    }
 
     ~DmlStaging()
     {
-        if (HANDLE h = ev) { ev = nullptr; tt_handle_close(h); }
+        close_ev();
     }
 
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *s = static_cast<DmlStaging *>(p);
         if (!s) return;
-        if (HANDLE h = s->ev) { s->ev = nullptr; tt_handle_close(h); }
+        s->close_ev();
         if (!tt_unwind_ending && (s->upload || s->readback || s->fence || s->list || s->alloc || s->queue)) {
             tt::UnwindUndo retry(s, destroy);
             auto drop_one = [](tt::IUnknown *&u) {
@@ -1409,8 +1420,14 @@ struct DmlStaging {
 
         auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
         if (!fn_ce) return false;
-        { tt::AppCall app; ev = fn_ce(nullptr, FALSE, FALSE, nullptr); }
-        return ev != nullptr;
+        HANDLE h = nullptr;
+        { tt::AppCall app; h = fn_ce(nullptr, FALSE, FALSE, nullptr); }
+        if (!h) return false;
+        tt_object *o = tt_handle_get(h, TT_OBJ_EVENT);
+        if (!o) return false;
+        ev = h;
+        ev_obj = o;
+        return true;
     }
 
     bool ensure_buf(tt::IUnknown *dev, bool is_upload, UINT64 need)

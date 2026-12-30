@@ -7985,6 +7985,9 @@ class DirectMusicScriptObj final : public DMComBase<DirectMusicScriptObj, IDirec
         return true;
     }
     std::map<std::u16string, VarHolderRef> vars_;
+    std::map<std::u16string, VarHolderRef>::const_iterator enum_it_{};
+    size_t enum_idx_ = 0;
+    bool enum_valid_ = false;
     std::vector<std::u16string> routines_;
 
     static void clear_err(DMUS_SCRIPT_ERRORINFO_ *ei, HRESULT hr = S_OK)
@@ -8060,7 +8063,8 @@ public:
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(next); }
             else {
                 if (!dm_map_can_insert(vars_)) return E_OUTOFMEMORY;
-                vars_.emplace(std::move(key), std::move(next));
+                auto ins = vars_.emplace(std::move(key), std::move(next));
+                if (enum_valid_ && ins.second && ins.first->first < enum_it_->first) enum_idx_++;
             }
         }
         return S_OK;
@@ -8123,7 +8127,8 @@ public:
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(holder); }
             else {
                 if (!dm_map_can_insert(vars_)) return E_OUTOFMEMORY;
-                vars_.emplace(std::move(key), std::move(holder));
+                auto ins = vars_.emplace(std::move(key), std::move(holder));
+                if (enum_valid_ && ins.second && ins.first->first < enum_it_->first) enum_idx_++;
             }
         }
         return S_OK;
@@ -8172,7 +8177,8 @@ public:
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(next); }
             else {
                 if (!dm_map_can_insert(vars_)) return E_OUTOFMEMORY;
-                vars_.emplace(std::move(key), std::move(next));
+                auto ins = vars_.emplace(std::move(key), std::move(next));
+                if (enum_valid_ && ins.second && ins.first->first < enum_it_->first) enum_idx_++;
             }
         }
         return S_OK;
@@ -8224,9 +8230,25 @@ public:
         if (!pwszName || !tt_mem_writable(pwszName, sizeof(WCHAR) * DMUS_MAX_NAME_)) return E_POINTER;
         tt::ScopedLock l(mtx_);
         if (dwIndex >= vars_.size()) return S_FALSE;
-        auto it = vars_.begin();
-        std::advance(it, dwIndex);
-        return write_wstr_safe(pwszName, DMUS_MAX_NAME_, it->first) ? S_OK : E_POINTER;
+        size_t idx = dwIndex;
+        if (!enum_valid_) {
+            enum_it_ = vars_.cbegin();
+            enum_idx_ = 0;
+            enum_valid_ = true;
+        }
+        size_t d_cur = idx >= enum_idx_ ? (idx - enum_idx_) : (enum_idx_ - idx);
+        size_t d_beg = idx;
+        size_t d_end = vars_.size() - idx;
+        if (d_beg < d_cur && d_beg <= d_end) {
+            enum_it_ = vars_.cbegin();
+            enum_idx_ = 0;
+        } else if (d_end < d_cur) {
+            enum_it_ = vars_.cend();
+            enum_idx_ = vars_.size();
+        }
+        std::advance(enum_it_, (ptrdiff_t)idx - (ptrdiff_t)enum_idx_);
+        enum_idx_ = idx;
+        return write_wstr_safe(pwszName, DMUS_MAX_NAME_, enum_it_->first) ? S_OK : E_POINTER;
     }
 };
 

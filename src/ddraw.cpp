@@ -531,27 +531,36 @@ void patch_rw_vtbl(void *obj, size_t nslots)
     if (!w32.VirtualAlloc) return;
     void *ro = *(void **)obj;
     if (!ro) return;
+    size_t need = 0, need_bytes = 0;
+    if (!tt::checked_add(nslots, (size_t)2u, &need) ||
+        !tt::checked_mul(need, sizeof(void *), &need_bytes) ||
+        need_bytes > SIZE_MAX - 4095u)
+        return;
     static pthread_mutex_t vt_lock = PTHREAD_MUTEX_INITIALIZER;
     static void **page = nullptr;
-    static size_t used = 0;
-    struct Entry { void *ro, *rw; };
-    static Entry map[16];
-    static int nmap = 0;
+    static size_t used = 0, cap = 0;
+    static std::unordered_map<void *, void *> *vt_map = nullptr;
     tt::ScopedLock l(vt_lock);
-    for (int i = 0; i < nmap; i++) {
-        if (map[i].ro == ro) { *(void **)obj = map[i].rw; return; }
+    if (!vt_map) {
+        vt_map = new (std::nothrow) std::unordered_map<void *, void *>();
+        if (!vt_map) return;
     }
-    if (!page) {
-        page = (void **)w32.VirtualAlloc(nullptr, 4096, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
-        if (!page) return;
+    auto it = vt_map->find(ro);
+    if (it != vt_map->end()) { *(void **)obj = it->second; return; }
+    if (!tt::try_hash_insert_probe(*vt_map)) return;
+    if (!page || cap - used < need) {
+        size_t alloc_bytes = (need_bytes + 4095u) & ~(size_t)4095u;
+        void **np = (void **)w32.VirtualAlloc(nullptr, alloc_bytes, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
+        if (!np) return;
+        page = np;
+        used = 0;
+        cap = alloc_bytes / sizeof(void *);
     }
-    size_t need = nslots + 2;
-    if (used + need > 4096 / sizeof(void *) || nmap >= 16) return;
     void **dst = page + used + 2;
     page[used] = nullptr; page[used + 1] = nullptr;
     memcpy(dst, ro, nslots * sizeof(void *));
     used += need;
-    map[nmap++] = { ro, dst };
+    (*vt_map)[ro] = dst;
     *(void **)obj = dst;
 }
 
@@ -565,27 +574,21 @@ static inline __attribute__((always_inline)) bool dd_readable(const void *p, siz
     if (!n) return true;
     if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
+    if (__builtin_expect(last < a, 0)) return false;
     uint8_t b;
-    if (__builtin_expect(!tt_peek_u8((const void *)a, &b), 0)) return false;
-    while (__builtin_expect((a | 4095u) < last, 0)) {
-        a = (a | 4095u) + 1;
-        if (!tt_peek_u8((const void *)a, &b)) return false;
-    }
-    return true;
+    if (__builtin_expect((a | 4095u) >= last, 1))
+        return tt_peek_u8((const void *)a, &b);
+    return tt_mem_readable(p, n);
 }
 static inline __attribute__((always_inline)) bool dd_writable(void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
-    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
-    while (__builtin_expect((a | 4095u) < last, 0)) {
-        a = (a | 4095u) + 1;
-        if (!tt_touch_write_byte((void *)a)) return false;
-    }
-    return true;
+    if (__builtin_expect(last < a, 0)) return false;
+    if (__builtin_expect((a | 4095u) >= last, 1))
+        return tt_touch_write_byte((void *)a);
+    return tt_mem_writable(p, n);
 }
 
 tt::CallMutex g_lock;

@@ -1071,6 +1071,14 @@ void post(channel *c, const tt_xp_msg &m, int fd = -1)
         tt_xp_msg &b = c->outq.back();
         if (b.op == m.op && b.id == m.id && b.flags == m.flags) { b = m; return; }
     }
+    size_t fd_need = 0;
+    if ((fd >= 0 && !tt::deque_push_probe_bytes(c->outfds, 1u, &fd_need)) ||
+        !tt::try_deque_push_ok(c->outq, fd_need)) {
+        if (fd >= 0) close(fd);
+        c->broken = true;
+        outq_clear(c);
+        return;
+    }
     c->outq.push_back(m);
     if (fd >= 0) { c->outq.back().flags |= XPB_SHM; c->outfds.push_back(fd); }
     flush_out(c);
@@ -1463,9 +1471,15 @@ void present(channel *c, const frame &f, uint32_t mode)
     if (!c->in_flight || mode == 0 /* IMMEDIATE: replaces what is on screen */) show(c, f);
     else if (mode == 2 || mode == 3) {   /* FIFO, FIFO_RELAXED; a peer that floats more frames than it has images loses the oldest */
         if (c->queue.size() >= max_remote_bufs) { release_now(c, c->queue.front()); c->queue.pop_front(); }
-        c->queue.push_back(f);
+        if (tt::try_deque_push_ok(c->queue)) c->queue.push_back(f);
+        else release_now(c, f);
     }
-    else { for (const frame &q : c->queue) release_now(c, q); c->queue.clear(); c->queue.push_back(f); }   /* MAILBOX: the newest */
+    else {
+        for (const frame &q : c->queue) release_now(c, q);
+        c->queue.clear();
+        if (tt::try_deque_push_ok(c->queue)) c->queue.push_back(f);
+        else release_now(c, f);
+    }   /* MAILBOX: the newest */
     tt_wl_unlock();
 }
 void drop(remote_buf *b)
@@ -1851,7 +1865,7 @@ void *channel_thread(void *arg)
         closed_channel_info ci = { c->hwnd, c->modifier, c->resent, c->had_acquire, c->committed, c->has_parked, c->park_back, c->park_min, c->send_full };
         closed_infos.erase(std::remove_if(closed_infos.begin(), closed_infos.end(), [c](const closed_channel_info &x) { return x.hwnd == c->hwnd; }), closed_infos.end());
         if (closed_infos.size() >= 16) closed_infos.pop_front();
-        closed_infos.push_back(ci);
+        if (tt::try_deque_push_ok(closed_infos)) closed_infos.push_back(ci);
     }
     channels.erase(std::remove(channels.begin(), channels.end(), c), channels.end());
     int sock = c->sock;
@@ -2686,7 +2700,7 @@ void tt_wev_send(const std::vector<pid_t> &pids, const tt_xm_hdr &h)
             while (i < wev_queue->size() && (*wev_queue)[i].h.msg != 0x800B) i++;
             wev_queue->erase(wev_queue->begin() + (long)(i < wev_queue->size() ? i : 0));
         }
-        wev_queue->push_back({ p, h });
+        if (tt::try_deque_push_ok(*wev_queue)) wev_queue->push_back({ p, h });
     }
     pthread_cond_signal(&wev_qcond);
 }

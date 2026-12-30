@@ -555,17 +555,7 @@ void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
         it->second = { st.st_dev, st.st_ino, std::move(wp) };
         return;
     }
-    size_t bbytes = 0;
-    if (known_secs_map->size() + 1 >= known_secs_map->bucket_count()) {
-        size_t nb = 0;
-        if (!tt::checked_mul(known_secs_map->bucket_count(), (size_t)2u, &nb) ||
-            !tt::checked_add(nb, (size_t)16u, &nb) ||
-            !tt::checked_mul(nb, sizeof(void *), &bbytes))
-            return;
-    }
-    size_t probe = 0;
-    if (!tt::checked_add(sizeof(std::pair<tt_object *const, known_sec_meta>) + 64u, bbytes, &probe) ||
-        !tt::try_alloc_probe(probe))
+    if (!tt::try_hash_insert_probe(*known_secs_map))
         return;
     if (known_secs_map->emplace(obj, known_sec_meta{ st.st_dev, st.st_ino, std::move(wp) }).second)
         known_secs_bloom.add_locked((uintptr_t)obj);

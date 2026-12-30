@@ -3145,18 +3145,8 @@ void disconnect(tt::IUnknown *identity)
             uint64_t oid = sm->oid;
             bool detached = false;
             if (stub_detach_or_defer_and_queue_locked(sm, &detached)) detached_sm = sm;
-            if (detached && !disc_oids.count(oid)) {
-                size_t bbytes = 0, probe = 0;
-                bool ok = true;
-                if (disc_oids.size() + 1 >= disc_oids.bucket_count()) {
-                    size_t nb = 0;
-                    ok = tt::checked_mul(disc_oids.bucket_count(), (size_t)2u, &nb) &&
-                         tt::checked_add(nb, (size_t)16u, &nb) &&
-                         tt::checked_mul(nb, sizeof(void *), &bbytes);
-                }
-                if (ok && tt::checked_add((size_t)64u, bbytes, &probe) && tt::try_alloc_probe(probe))
-                    disc_oids.insert(oid);
-            }
+            if (detached && !disc_oids.count(oid) && tt::try_hash_insert_probe(disc_oids))
+                disc_oids.insert(oid);
             break;
         }
     }

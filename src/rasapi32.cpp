@@ -44,7 +44,6 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/lru_map.h"
 #include "util/random.h"
 #include "util/retire_drain.h"
 #include "util/str_conv.h"
@@ -2098,10 +2097,8 @@ static std::unordered_set<void *> g_ras_adv_props;
 static std::unordered_set<void *> g_ddm_allocs;
 static std::unordered_set<void *> g_rna_allocs;
 static std::unordered_set<HANDLE> g_rna_macs;
-static constexpr size_t kMaxRnaDrivers = 4096;
-static constexpr size_t kMaxSuprvAccess = 4096;
-static tt::LruMap<std::string, uint8_t> g_rna_drivers;
-static tt::LruMap<std::string, DWORD> g_suprv_access;
+static std::unordered_set<std::string> g_rna_drivers;
+static std::unordered_map<std::string, DWORD> g_suprv_access;
 static DWORD g_suprv_admin_cfg = 0;
 static DWORD g_rna_dial_settings = 0;
 static DWORD g_rna_ip_info = 0;
@@ -3173,7 +3170,8 @@ static WINAPI DWORD tt_SuprvGetAccessInfo(const char *user, void *info)
     bool found_u = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        if (DWORD *p = g_suprv_access.find(u)) { flags = *p; found_u = true; }
+        auto it = g_suprv_access.find(u);
+        if (it != g_suprv_access.end()) { flags = it->second; found_u = true; }
     }
     if (!found_u) return ERROR_FILE_NOT_FOUND;
     if (!tt_probe_poke_copy(info, &flags, sizeof(flags))) return ERROR_INVALID_PARAMETER;
@@ -3187,16 +3185,16 @@ static WINAPI DWORD tt_SuprvSetAccessInfo(const char *user, void *info)
     if (!ok || !info || !tt_mem_readable(info, sizeof(DWORD)) || !tt_probe_peek_copy(&flags, info, sizeof(flags)))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(ras_conn_lock);
-    if (DWORD *p = g_suprv_access.find(u)) {
-        *p = flags;
+    auto it = g_suprv_access.find(u);
+    if (it != g_suprv_access.end()) {
+        it->second = flags;
         return 0;
     }
-    size_t key2 = 0, probe = 0;
-    if (!tt::checked_mul(u.size(), (size_t)2u, &key2) ||
-        !tt::checked_add((size_t)65536u, key2, &probe) ||
-        !tt::try_alloc_probe(probe))
+    size_t key_extra = 0;
+    if (!tt::checked_add(u.size(), (size_t)1u, &key_extra) ||
+        !tt::try_hash_insert_probe(g_suprv_access, key_extra))
         return ERROR_NOT_ENOUGH_MEMORY;
-    g_suprv_access.put(u, flags, kMaxSuprvAccess);
+    g_suprv_access.emplace(std::move(u), flags);
     return 0;
 }
 static WINAPI DWORD tt_SuprvGetAdminConfig(void *cfg)
@@ -3243,7 +3241,7 @@ static WINAPI DWORD tt_RnaFindDriver(const char *name, void *out)
     bool found_d = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        found_d = (g_rna_drivers.find(drv) != nullptr);
+        found_d = (g_rna_drivers.find(drv) != g_rna_drivers.end());
     }
     if (!found_d) return ERROR_FILE_NOT_FOUND;
     if (out) {
@@ -3258,13 +3256,12 @@ static WINAPI DWORD tt_RnaInstallDriver(const char *name)
     std::string drv = ras_ascii_lower(name, MAX_PATH_, &ok);
     if (!ok) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(ras_conn_lock);
-    if (g_rna_drivers.find(drv)) return 0;
-    size_t key2 = 0, probe = 0;
-    if (!tt::checked_mul(drv.size(), (size_t)2u, &key2) ||
-        !tt::checked_add((size_t)65536u, key2, &probe) ||
-        !tt::try_alloc_probe(probe))
+    if (g_rna_drivers.find(drv) != g_rna_drivers.end()) return 0;
+    size_t key_extra = 0;
+    if (!tt::checked_add(drv.size(), (size_t)1u, &key_extra) ||
+        !tt::try_hash_insert_probe(g_rna_drivers, key_extra))
         return ERROR_NOT_ENOUGH_MEMORY;
-    g_rna_drivers.put(drv, 1, kMaxRnaDrivers);
+    g_rna_drivers.emplace(std::move(drv));
     return 0;
 }
 static WINAPI DWORD tt_RnaGetDialSettings(void *settings)

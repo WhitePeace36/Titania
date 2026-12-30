@@ -451,12 +451,13 @@ static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 template <typename T>
 static void release_com_node(void *p)
 {
-    if (p) static_cast<tt::ComBoxNode<T> *>(p)->release();
+    if (p && !tt_unwind_ending) static_cast<tt::ComBoxNode<T> *>(p)->release();
 }
 
 /* ------------------------------------------------------------------ Completed IAsyncOperation<Obj*> */
 
-class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> {
+class CompletedAsyncObj final : public IAsyncOp_Obj {
+    LONG refs_ = 1;
     tt::ComBoxNode<IInspectable> *result_ = nullptr; /* referenced, may be nullptr */
     const GUID *iid_;
     const char16_t *name_;
@@ -476,16 +477,35 @@ class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> 
     bool closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     void close()
     {
-        tt::ComBox<IAsyncOpHandler> drop_h;
-        tt::ComBox<IInspectable> drop_r;
+        tt::ComBoxNode<IAsyncOpHandler> *h = nullptr;
+        tt::ComBoxNode<IInspectable> *r = nullptr;
         {
             tt::ScopedLock l(lock_);
             __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
-            drop_h = tt::ComBox<IAsyncOpHandler>(handler_); handler_ = nullptr;
-            drop_r = tt::ComBox<IInspectable>(result_); result_ = nullptr;
+            h = handler_; handler_ = nullptr;
+            r = result_; result_ = nullptr;
         }
-        drop_h.reset();
-        drop_r.reset();
+        tt::UnwindUndo r_undo(r, release_com_node<IInspectable>);
+        if (h) h->release();
+        r_undo.end();
+        if (r) r->release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CompletedAsyncObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->handler_ || self->result_)) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *h = self->handler_) { self->handler_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); h->release(); }
+            if (auto *r = self->result_) { self->result_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); r->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(self));
+        return 0;
     }
 public:
     CompletedAsyncObj(IInspectable *res, const GUID *iid, const char16_t *name)
@@ -496,9 +516,14 @@ public:
     }
     ~CompletedAsyncObj()
     {
-        if (handler_) { handler_->release(); handler_ = nullptr; }
-        if (result_) { result_->release(); result_ = nullptr; }
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -506,7 +531,10 @@ public:
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
         if (g == IID_IAsyncInfo_) { AddRef(); *out = static_cast<IAsyncInfo *>(&info_); return S_OK; }
-        return qi(g, out, { &IID_IInspectable, &IID_IAgileObject, iid_ });
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == *iid_) {
+            AddRef(); *out = static_cast<IAsyncOp_Obj *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { iid_, &IID_IAsyncInfo_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(name_, n); }
@@ -607,13 +635,27 @@ const ViewIids vv_usage    = { &IID_VV_NetUsage,     &IID_IT_NetUsage,     &IID_
 const ViewIids vv_intv     = { &IID_VV_ConnIntv,     &IID_IT_ConnIntv,     &IID_IR_ConnIntv,     u"Windows.Foundation.Collections.IVectorView`1<Windows.Networking.Connectivity.ConnectivityInterval>" };
 
 class ObjView;
-class ObjIterator final : public tt::Com<ObjIterator, IIterator_Obj> {
+class ObjIterator final : public IIterator_Obj {
+    LONG refs_ = 1;
     ObjView *v_;
     UINT32 i_ = 0;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(self));
+        return 0;
+    }
 public:
     explicit ObjIterator(ObjView *v);
     ~ObjIterator();
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override;
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Foundation.Collections.IIterator`1", n); }
@@ -629,9 +671,37 @@ struct TryPtrs {
     size_t size() const { return buf.size() / sizeof(IInspectable *); }
     IInspectable *operator[](size_t i) const { return reinterpret_cast<IInspectable *const *>(buf.data())[i]; }
     bool push_back(IInspectable *p) { return buf.append(&p, sizeof(p)); }
+    IInspectable *pop_back()
+    {
+        size_t n = size();
+        IInspectable *p = (*this)[n - 1];
+        buf.resize((n - 1) * sizeof(IInspectable *));
+        return p;
+    }
 };
 
-class ObjView final : public tt::Com<ObjView, IVectorView_Obj> {
+class ObjView final : public IVectorView_Obj {
+    LONG refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ObjView *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && self->items.size()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (self->items.size()) {
+                IInspectable *cur = self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(cur);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(self));
+        return 0;
+    }
 public:
     TryPtrs items;
     const ViewIids *ids;
@@ -640,7 +710,14 @@ public:
         HRESULT WINAPI First(IIterator_Obj **v) override { if (!out_ok(v)) return E_POINTER; return publish_com(v, static_cast<IIterator_Obj *>(new (std::nothrow) ObjIterator(o_))); }
     } iterable{ this };
     explicit ObjView(const ViewIids *i) : ids(i) {}
-    ~ObjView() { for (size_t i = 0; i < items.size(); i++) tt::com_release_safe(items[i]); }
+    ~ObjView() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -737,7 +814,16 @@ public:
 };
 
 ObjIterator::ObjIterator(ObjView *v) : v_(v) { v_->AddRef(); }
-ObjIterator::~ObjIterator() { v_->Release(); pthread_mutex_destroy(&lock_); }
+ObjIterator::~ObjIterator() { pthread_mutex_destroy(&lock_); }
+void ObjIterator::destroy(void *p)
+{
+    auto *self = static_cast<ObjIterator *>(p);
+    if (!self) return;
+    ObjView *v = self->v_;
+    self->v_ = nullptr;
+    delete self;
+    if (v && !tt_unwind_ending) v->Release();
+}
 HRESULT WINAPI ObjIterator::QueryInterface(const GUID &iid, void **out)
 {
     GUID g{};
@@ -1761,23 +1847,52 @@ public:
     HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (!out_ok(out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 } hostname_factory;
 
-class EndpointPairObj final : public tt::Com<EndpointPairObj, IEndpointPair> {
+class EndpointPairObj final : public IEndpointPair {
+    LONG refs_ = 1;
     tt::ComBoxNode<IHostName> *local_host_ = nullptr, *remote_host_ = nullptr;
     std::u16string local_svc_, remote_svc_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<EndpointPairObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->local_host_ || self->remote_host_)) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *lh = self->local_host_) { self->local_host_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); lh->release(); }
+            if (auto *rh = self->remote_host_) { self->remote_host_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); rh->release(); }
+            retry.end();
+        }
+        delete self;
+    }
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        destroy(reinterpret_cast<void *>(self));
+        return 0;
+    }
 public:
     EndpointPairObj(tt::ComBoxNode<IHostName> *lh, HSTRING ls, tt::ComBoxNode<IHostName> *rh, HSTRING rs)
         : local_host_(lh), remote_host_(rh), local_svc_(hstr_to_u16(ls)), remote_svc_(hstr_to_u16(rs))
     {}
     ~EndpointPairObj()
     {
-        if (local_host_) { local_host_->release(); local_host_ = nullptr; }
-        if (remote_host_) { remote_host_->release(); remote_host_ = nullptr; }
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IEndpointPair_ });
+        GUID g{};
+        HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
+        if (hr < 0) return hr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IEndpointPair_) {
+            AddRef(); *out = static_cast<IEndpointPair *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IEndpointPair_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.EndpointPair", n); }

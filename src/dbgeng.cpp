@@ -360,10 +360,15 @@ static void ensure_sym_inited_locked(DebugClientObj *o)
 
 struct TargetHandle {
     HANDLE h = nullptr;
+    tt_object *obj = nullptr;
     bool owns = false;
     bool target_64bit = false;
+    TargetHandle() = default;
+    TargetHandle(const TargetHandle &) = delete;
+    TargetHandle &operator=(const TargetHandle &) = delete;
     ~TargetHandle() {
-        if (owns && h) tt_handle_close(h);
+        if (owns && h && obj) tt_handle_close_if(h, obj);
+        if (obj) tt_object_release(obj);
     }
 };
 
@@ -382,6 +387,7 @@ static HRESULT snap_target(DebugClientObj *o, TargetHandle &th, bool require_eve
     HANDLE dup = nullptr;
     if (!tt_duplicate_handle_internal(self, o->proc_handle, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */) || !dup)
         return hr_from_win32(tt_get_last_error());
+    th.obj = tt_handle_get(dup, TT_OBJ_PROCESS);
     th.h = dup;
     th.owns = true;
     return S_OK;

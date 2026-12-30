@@ -4922,30 +4922,21 @@ struct OutlinePt { float x, y; };
 template <typename T>
 static bool try_vec_reserve(std::vector<T> &v, size_t need)
 {
-    if (need <= v.capacity()) return true;
-    size_t bytes = 0;
-    if (need > v.max_size() || !tt::checked_mul(need, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes))
-        return false;
-    v.reserve(need);
-    return true;
+    return tt::try_vec_grow(v, need);
 }
 template <typename T>
 static bool try_vec_push(std::vector<T> &v, const T &val)
 {
-    if (v.size() == v.capacity()) {
-        size_t ncap = v.capacity() ? (v.capacity() <= SIZE_MAX / 2 ? v.capacity() * 2 : v.size() + 1) : 16;
-        if (!try_vec_reserve(v, ncap) && !try_vec_reserve(v, v.size() + 1)) return false;
-    }
+    size_t want = 0;
+    if (__builtin_add_overflow(v.size(), (size_t)1u, &want) || !tt::try_vec_grow(v, want)) return false;
     v.push_back(val);
     return true;
 }
 template <typename T>
 static bool try_vec_push(std::vector<T> &v, T &&val)
 {
-    if (v.size() == v.capacity()) {
-        size_t ncap = v.capacity() ? (v.capacity() <= SIZE_MAX / 2 ? v.capacity() * 2 : v.size() + 1) : 16;
-        if (!try_vec_reserve(v, ncap) && !try_vec_reserve(v, v.size() + 1)) return false;
-    }
+    size_t want = 0;
+    if (__builtin_add_overflow(v.size(), (size_t)1u, &want) || !tt::try_vec_grow(v, want)) return false;
     v.push_back(std::move(val));
     return true;
 }

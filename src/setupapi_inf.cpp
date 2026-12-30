@@ -42,7 +42,11 @@
 #include "util/sized_read.h"
 #include "util/reg_list.h"
 #include "util/copy_over.h"
+#include "util/nosuspend.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
+extern __thread bool tt_unwind_ending;
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -3477,28 +3481,80 @@ WINAPI BOOL tt_SetupInstallFromInfSectionA(HANDLE owner, void *hinf, const char 
 
 /* ------------------------------------------------------------------ cabinets */
 
+struct CabIterPending { size_t idx = 0; std::vector<uint8_t> data; bool last = false, reread = false; };
+struct CabIterState {
+    tt_cab cab;
+    int fd = -1;
+    HANDLE out = (HANDLE)-1;
+    tt_object *out_obj = nullptr;
+    ustr cabw, full, dir, target, nm;
+    std::vector<bool> asked, delivered;
+    std::deque<CabIterPending> pending;
+    CabIterPending cur_pd;
+    CabIterState *retired_next = nullptr;
+    void close_out() {
+        tt::NoSuspend ns;
+        HANDLE h = out;
+        tt_object *o = out_obj;
+        out = (HANDLE)-1;
+        out_obj = nullptr;
+        if (h != (HANDLE)-1 && o) tt_handle_close_if(h, o);
+        if (o) tt_object_release(o);
+    }
+    ~CabIterState() {
+        close_out();
+        if (fd >= 0) { close(fd); fd = -1; }
+    }
+};
+static pthread_mutex_t g_cab_retire_lock = PTHREAD_MUTEX_INITIALIZER;
+static CabIterState *g_cab_retire_head = nullptr;
+static void drain_retired_cab_states()
+{
+    if (!__atomic_load_n(&g_cab_retire_head, __ATOMIC_ACQUIRE)) return;
+    CabIterState *list = nullptr;
+    {
+        tt::ScopedLock l(g_cab_retire_lock);
+        list = g_cab_retire_head;
+        __atomic_store_n(&g_cab_retire_head, (CabIterState *)nullptr, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        CabIterState *next = list->retired_next;
+        delete list;
+        list = next;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_cab_retire_drain_hook, drain_retired_cab_states)
+static void cab_iter_unwind(void *p)
+{
+    auto *st = static_cast<CabIterState *>(p);
+    if (!st) return;
+    if (tt_unwind_ending) {
+        {
+            tt::PlainLock l(g_cab_retire_lock);
+            st->retired_next = g_cab_retire_head;
+            __atomic_store_n(&g_cab_retire_head, st, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_cab_retire_drain_hook);
+        return;
+    }
+    delete st;
+}
+
 /* Windows' order of checks: the file (missing: ERROR_FILE_NOT_FOUND, "" ERROR_NOT_ENOUGH_MEMORY, not a
  * cabinet: ERROR_INVALID_DATA) before the callback */
 BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
 {
-    struct Pending { size_t idx = 0; std::vector<uint8_t> data; bool last = false, reread = false; };
-    struct CabIterState {
-        tt_cab cab;
-        int fd = -1;
-        HANDLE out = (HANDLE)-1;
-        ustr cabw, full, dir, target, nm;
-        std::vector<bool> asked, delivered;
-        std::deque<Pending> pending;
-        Pending cur_pd;
-        ~CabIterState() {
-            if (out != (HANDLE)-1) tt_handle_close(out);
-            if (fd >= 0) close(fd);
-        }
-    };
-    CabIterState *st = new (std::nothrow) CabIterState();
-    if (!st) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<CabIterState *>(p); });
+    drain_retired_cab_states();
+    tt::UnwindUndo st_undo(nullptr, cab_iter_unwind, /*at_end=*/true);
+    CabIterState *st = nullptr;
+    {
+        tt::NoSuspend ns;
+        st = new (std::nothrow) CabIterState();
+        if (!st) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+        st_undo.held(st);
+    }
     auto finish_ret = [&](BOOL ret) -> BOOL {
+        tt::NoSuspend ns;
         st_undo.end();
         delete st;
         return ret;
@@ -3524,7 +3580,6 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
     call_file_cb(cb, ctx, SPFILENOTIFY_CABINETINFO, (UINT_PTR)&ci, 0);
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
     typedef BOOL (WINAPI *dd_t)(WORD, WORD, uint64_t *);
     typedef BOOL (WINAPI *lf_t)(const uint64_t *, uint64_t *);
     typedef BOOL (WINAPI *sft_t)(HANDLE, const uint64_t *, const uint64_t *, const uint64_t *);
@@ -3541,9 +3596,7 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
         if (k32<dd_t>("DosDateTimeToFileTime")(f.date, f.time, &lt) && k32<lf_t>("LocalFileTimeToFileTime")(&lt, &ft))
             k32<sft_t>("SetFileTime")(st->out, nullptr, nullptr, &ft);
         if (tt_handle_close_error(st->out)) write_err = true;
-        HANDLE h = st->out;
-        st->out = (HANDLE)-1;
-        k32<ch_t>("CloseHandle")(h);
+        st->close_out();
         k32<sfa_t>("SetFileAttributesW")(wc(st->target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);
         FILEPATHS_W fp = { wc(st->target), wc(st->cabw), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
         UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
@@ -3568,7 +3621,12 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
         /* HIDDEN | SYSTEM: CREATE_ALWAYS refuses a file that has one the call does not name (bug: a hidden member could be extracted only once).
          * finish sets the member's own */
         prepare_overwrite(st->target);
-        st->out = k32<cf_t>("CreateFileW")(wc(st->target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
+        HANDLE h_out = k32<cf_t>("CreateFileW")(wc(st->target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
+        if (h_out != (HANDLE)-1) {
+            tt::NoSuspend ns;
+            st->out_obj = tt_handle_get(h_out, TT_OBJ_FILE);
+            st->out = h_out;
+        }
         if (st->out == (HANDLE)-1) {
             FILEPATHS_W fp = { wc(st->target), wc(st->cabw), last_error(), 0 };
             UINT ev = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
@@ -3628,9 +3686,9 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
         if (st->delivered[idx]) return true;
         if (cur == (size_t)-1 && st->pending.empty()) { cur = idx; if (!start(idx)) return false; }
         if (idx != cur) {
-            Pending *pd = nullptr;
+            CabIterPending *pd = nullptr;
             for (auto &x : st->pending) if (x.idx == idx) pd = &x;
-            if (!pd) { st->pending.push_back(Pending{ idx, {}, false, false }); pd = &st->pending.back(); }
+            if (!pd) { st->pending.push_back(CabIterPending{ idx, {}, false, false }); pd = &st->pending.back(); }
             if (n && !pd->reread) {
                 if (n > PENDING_MAX - pending_bytes) {
                     pending_bytes -= pd->data.size();
@@ -3645,8 +3703,8 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
         if (last) { cur = (size_t)-1; if (!finish(idx)) return false; return drain(); }
         return true;
     });
-    if (st->out != (HANDLE)-1) { HANDLE h = st->out; st->out = (HANDLE)-1; k32<ch_t>("CloseHandle")(h); k32<sfa_t>("SetFileAttributesW")(wc(st->target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
-    if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+    if (st->out != (HANDLE)-1) { st->close_out(); k32<sfa_t>("SetFileAttributesW")(wc(st->target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
+    if (st->fd >= 0) { tt::NoSuspend ns; int f = st->fd; st->fd = -1; if (f >= 0) close(f); }
     if (aborted) { set_error(abort_err ? abort_err : ERR_CANCELLED); return finish_ret(FALSE); }
     if (!ok) { set_error(ERR_INVALID_DATA); return finish_ret(FALSE); }
     set_error(0);

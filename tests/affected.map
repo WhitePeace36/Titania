@@ -23637,3 +23637,20 @@ src/shlwapi_misc.cpp                  ^test_h49_p1_av6_com4_5_1440\b
 src/thread_profiling.cpp              ^test_h49_p1_av6_com4_5_1440\b
 src/user32_mag_desk_ime_ext.cpp       ^test_h49_p1_av6_com4_5_1440\b
 tests/test_h49_p1_av6_com4_5_1440.c   ^test_h49_p1_av6_com4_5_1440\b
+
+# test_h49_p1_uni4_com5_rem_1440: Bug Hunt 49 Wave 11 (H49-UNI-04/07/09, H49-COM-05/07, H49-PRF-08)
+src/marshal.cpp                       ^test_h49_p1_uni4_com5_rem_1440\b
+src/ntdll_vm.cpp                      ^test_h49_p1_uni4_com5_rem_1440\b
+src/xwindow.cpp                       ^test_h49_p1_uni4_com5_rem_1440\b
+src/orpc.cpp                          ^test_h49_p1_uni4_com5_rem_1440\b
+src/imm.cpp                           ^test_h49_p1_uni4_com5_rem_1440\b
+src/opengl.cpp                        ^test_h49_p1_uni4_com5_rem_1440\b
+src/ddraw.cpp                         ^test_h49_p1_uni4_com5_rem_1440\b
+src/rasapi32.cpp                      ^test_h49_p1_uni4_com5_rem_1440\b
+src/fusion.cpp                        ^test_h49_p1_uni4_com5_rem_1440\b
+src/winrt_net.cpp                     ^test_h49_p1_uni4_com5_rem_1440\b
+src/setupapi_inf.cpp                  ^test_h49_p1_uni4_com5_rem_1440\b
+src/directml.cpp                      ^test_h49_p1_uni4_com5_rem_1440\b
+src/dbgeng.cpp                        ^test_h49_p1_uni4_com5_rem_1440\b
+src/dmusic.cpp                        ^test_h49_p1_uni4_com5_rem_1440\b
+tests/test_h49_p1_uni4_com5_rem_1440.c ^test_h49_p1_uni4_com5_rem_1440\b
