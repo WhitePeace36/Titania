@@ -2668,8 +2668,9 @@ static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULON
 static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size, void *out, ULONG out_size, ULONG *ret)
 {
     if (!ret || !tt_mem_writable(ret, sizeof(*ret))) return ERROR_INVALID_PARAMETER;
-    if (in && in_size && !tt_mem_readable(in, in_size > 65536 ? 65536 : in_size)) return ERROR_INVALID_PARAMETER;
-    if (out && out_size && !tt_mem_writable(out, out_size > 65536 ? 65536 : out_size)) return ERROR_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (in && in_size && !tt_probe_read_range(in, in_size, &pst)) return ERROR_INVALID_PARAMETER;
+    if (out && out_size && !tt_probe_write_range(out, out_size, &pst)) return ERROR_INVALID_PARAMETER;
     *ret = 0;
     GUID target = {};
     if (cls == 1 /* TraceGuidQueryInfo */) {

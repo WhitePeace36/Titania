@@ -16,6 +16,7 @@
 #include "util/code_ptr.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -177,37 +178,48 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
         }
         if (!d) { on_mod.end(); K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
         tt::UnwindLock s(seq);
-        bool first;
+        bool first = false, oom = false;
         {
             tt::ScopedLock l(lock);
-            first = !module_in_use(m, nullptr);
-            d->h = (HANDLE)(next_handle += 4);
-            drivers.push_back(d);
-        }
-        bool ok = !first || (call_driver(proc, 0, d->h, DRV_LOAD, 0, 0) && (call_driver(proc, 0, d->h, DRV_ENABLE, 0, 0), true));
-        DWORD_PTR id = ok ? (DWORD_PTR)call_driver(proc, 0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
-        if (id) {
-            HANDLE h;
-            {
-                tt::ScopedLock l(lock);
-                d->id = id; d->ready = true;
-                h = d->h;
-                on_open.end();
-                on_mod.end();
+            if (!tt::try_vec_grow(drivers, drivers.size() + 1u)) {
+                oom = true;
+            } else {
+                first = !module_in_use(m, nullptr);
+                d->h = (HANDLE)(next_handle += 4);
+                drivers.push_back(d);
             }
-            return h;
         }
-        if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
-        {
+        if (oom) {
             tt::NoStop ns;
-            {
-                tt::ScopedLock l(lock);
-                auto it = std::find(drivers.begin(), drivers.end(), d);
-                if (it != drivers.end()) drivers.erase(it);
-                on_open.end();
-                on_mod.end();
-            }
+            on_open.end();
+            on_mod.end();
             delete d;
+        } else {
+            bool ok = !first || (call_driver(proc, 0, d->h, DRV_LOAD, 0, 0) && (call_driver(proc, 0, d->h, DRV_ENABLE, 0, 0), true));
+            DWORD_PTR id = ok ? (DWORD_PTR)call_driver(proc, 0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
+            if (id) {
+                HANDLE h;
+                {
+                    tt::ScopedLock l(lock);
+                    d->id = id; d->ready = true;
+                    h = d->h;
+                    on_open.end();
+                    on_mod.end();
+                }
+                return h;
+            }
+            if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
+            {
+                tt::NoStop ns;
+                {
+                    tt::ScopedLock l(lock);
+                    auto it = std::find(drivers.begin(), drivers.end(), d);
+                    if (it != drivers.end()) drivers.erase(it);
+                    on_open.end();
+                    on_mod.end();
+                }
+                delete d;
+            }
         }
     }
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m);

@@ -27,6 +27,8 @@
 #include <algorithm>
 #include <vector>
 #include "util/sent_text.h"
+#include "util/try_alloc.h"
+#include <limits.h>
 extern __thread bool tt_actctx_used;
 
 void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, minimized or empty window wait for this */
@@ -1079,10 +1081,14 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
             LRESULT len = call(0x000E, 0, 0);
             size_t need = len > 0 ? (size_t)len + 1 : 1;
             if (need < rn) rn = need;
-            if (rn > 0x10000000) rn = 0x10000000;
+            if (rn > (size_t)INT_MAX) rn = (size_t)INT_MAX;
         }
         int out = n - 1 > 0x7FFFFFFE ? 0x7FFFFFFE : (int)(n - 1);   /* the sender's buffer, its NUL aside (n > 0 below) */
-        void *t = calloc(rn + 1, to_uni ? 2 : 1);
+        size_t alloc_bytes = 0;
+        void *t = (!__builtin_mul_overflow(rn + 1, (size_t)(to_uni ? 2 : 1), &alloc_bytes) &&
+                   tt::can_alloc_hw(alloc_bytes))
+                      ? calloc(rn + 1, to_uni ? 2 : 1)
+                      : nullptr;
         if (!t) return 0;
         LRESULT r = call(m, (WPARAM)rn, (LPARAM)t);
         if (n && lp && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {

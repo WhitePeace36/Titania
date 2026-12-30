@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/com_box.h"
+#include "util/box_vec.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
@@ -5764,24 +5765,26 @@ static HRESULT WINAPI tt_AVIMakeFileFromStreams(IAVIFile_ **ppfile, int nStreams
     *ppfile = nullptr;
     if (nStreams > 0 && !tt_probe_read_array(ppStreams, (size_t)nStreams, sizeof(IAVIStream_ *)))
         return AVIERR_BADPARAM_;
-    std::unique_ptr<IAVIStream_ *, decltype(&free)> raw(
-        nStreams > 0 ? (IAVIStream_ **)calloc((size_t)nStreams, sizeof(IAVIStream_ *)) : nullptr, &free);
+    IAVIStream_ **raw = nStreams > 0 ? (IAVIStream_ **)calloc((size_t)nStreams, sizeof(IAVIStream_ *)) : nullptr;
     if (nStreams > 0 && !raw) return AVIERR_MEMORY_;
-    if (nStreams > 0) memcpy(raw.get(), ppStreams, (size_t)nStreams * sizeof(IAVIStream_ *));
-    for (int i = 0; i < nStreams; i++) {
-        if (!avi_vtable_ok(raw.get()[(size_t)i], 5)) return AVIERR_BADHANDLE_;
+    tt::UnwindUndo raw_u(raw, free);
+    auto free_raw = [&]() { raw_u.end(); free(raw); raw = nullptr; };
+    if (nStreams > 0 && !tt_peek_copy(raw, ppStreams, (size_t)nStreams * sizeof(IAVIStream_ *))) {
+        free_raw();
+        return AVIERR_BADPARAM_;
     }
-    tt::CallRefs refs;
-    auto *vec = new (std::nothrow) std::vector<tt::ComBox<IAVIStream_>>();
-    if (!vec) return AVIERR_MEMORY_;
-    refs.hold(vec, [](void *p) { delete static_cast<std::vector<tt::ComBox<IAVIStream_>> *>(p); });
-    vec->reserve((size_t)nStreams);
     for (int i = 0; i < nStreams; i++) {
-        tt::ComBox<IAVIStream_> b = tt::ComBox<IAVIStream_>::retain(raw.get()[(size_t)i]);
-        if (!b) return AVIERR_MEMORY_;
-        vec->push_back(std::move(b));
+        if (!avi_vtable_ok(raw[(size_t)i], 5)) { free_raw(); return AVIERR_BADHANDLE_; }
     }
-    TmpFileImpl *tf = new (std::nothrow) TmpFileImpl(std::move(*vec));
+    tt::BoxVec<tt::ComBox<IAVIStream_>> vec;
+    if (!vec.v || !tt::try_vec_grow(*vec.v, (size_t)nStreams)) { free_raw(); return AVIERR_MEMORY_; }
+    for (int i = 0; i < nStreams; i++) {
+        tt::ComBox<IAVIStream_> b = tt::ComBox<IAVIStream_>::retain(raw[(size_t)i]);
+        if (!b) { free_raw(); return AVIERR_MEMORY_; }
+        vec.v->push_back(std::move(b));
+    }
+    free_raw();
+    TmpFileImpl *tf = new (std::nothrow) TmpFileImpl(std::move(*vec.v));
     if (!tf) return AVIERR_MEMORY_;
     if (!tt_poke(ppfile, static_cast<IAVIFile_ *>(tf))) {
         tf->Release();

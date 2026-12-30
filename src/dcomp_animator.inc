@@ -154,6 +154,7 @@ bool animator_switch(Target *t)
 }
 struct AnimatorWaitHandle {
     HANDLE h;
+    tt_object *obj = NULL;
     AnimatorWaitHandle *next = NULL;
 };
 AnimatorWaitHandle *retired_wait_handles = NULL;
@@ -163,7 +164,8 @@ void animator_drain_retired_waits()
     AnimatorWaitHandle *list = __atomic_exchange_n(&retired_wait_handles, (AnimatorWaitHandle *)NULL, __ATOMIC_ACQ_REL);
     while (list) {
         AnimatorWaitHandle *next = list->next;
-        if (list->h) tt_handle_close(list->h);
+        if (list->h && list->obj) tt_handle_close_if(list->h, list->obj);
+        if (list->obj) tt_object_release(list->obj);
         delete list;
         list = next;
     }
@@ -195,10 +197,11 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     {
         Lock l;
         if (t->latency && !t->dead) {
-            wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL };
+            wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL, NULL };
             if (wh) {
                 if (tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
                     wh->h = wait;
+                    wh->obj = tt_handle_get(wait, 0);
                     wait_u.held(wh);
                 } else {
                     delete wh;
@@ -215,8 +218,12 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
             if (left < 0 || k32_wait(wait, (DWORD)(left / 10000)) != 0) {
                 tt_nosuspend_enter();
                 wait_u.end();
+                tt_object *wobj = wh->obj;
                 delete wh;
-                tt_handle_close(wait);
+                if (wobj) {
+                    tt_handle_close_if(wait, wobj);
+                    tt_object_release(wobj);
+                }
                 tt_nosuspend_leave();
                 return;
             }
@@ -251,8 +258,12 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
         if (!chain) k32_release_sem(wait, 1, NULL);   /* (no frame: the count back) */
         tt_nosuspend_enter();
         wait_u.end();
+        tt_object *wobj = wh->obj;
         delete wh;
-        tt_handle_close(wait);
+        if (wobj) {
+            tt_handle_close_if(wait, wobj);
+            tt_object_release(wobj);
+        }
         tt_nosuspend_leave();
     }
     other_u.end(); com_unpin(other);

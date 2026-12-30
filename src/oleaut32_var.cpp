@@ -93,33 +93,6 @@ static inline __attribute__((always_inline)) float oa_floor_r4(float x)
     float d = (float)i;
     return (d > x) ? (float)(i - 1) : (i ? d : (x == 0.0f ? x : 0.0f));
 }
-static WINAPI TT_NOSP bool oa_var_readable(const void *p, size_t n)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t last = a + n - 1;
-    if (!a || last < a) return false;
-    uintptr_t cur = a;
-    for (;;) {
-        uint8_t b;
-        if (!tt_peek_u8((const void *)cur, &b)) return false;
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
-static WINAPI TT_NOSP bool oa_var_writable(void *p, size_t n)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t last = a + n - 1;
-    if (!a || last < a) return false;
-    uintptr_t cur = a;
-    for (;;) {
-        if (!tt_touch_write_byte((void *)cur)) return false;
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
 static WINAPI TT_NOSP bool oa_var_peek_copy(void *dst, const void *src, size_t n)
 {
     return tt_peek_copy(dst, src, n);
@@ -1205,9 +1178,9 @@ static WINAPI TT_NOSP HRESULT parse_num_try_int(const BYTE *rgbDig, int ndig, in
 static WINAPI TT_NOSP HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULONG dwVtBits, VARIANT *pvar)
 {
     if (!pnumprs || !rgbDig || !pvar) return E_INVALIDARG;
-    if (!oa_var_readable(pnumprs, sizeof *pnumprs) || !oa_var_writable(pvar, sizeof *pvar)) return E_INVALIDARG;
+    if (!tt_mem_readable(pnumprs, sizeof *pnumprs) || !tt_mem_writable(pvar, sizeof *pvar)) return E_INVALIDARG;
     if (pnumprs->cDig <= 0) return E_INVALIDARG;
-    if (!oa_var_readable(rgbDig, (size_t)pnumprs->cDig)) return E_INVALIDARG;
+    if (!tt_mem_readable(rgbDig, (size_t)pnumprs->cDig)) return E_INVALIDARG;
     if (!dwVtBits) return E_INVALIDARG;
 
     bool neg = (pnumprs->dwOutFlags & NUMPRS_NEG) != 0;
@@ -3540,10 +3513,10 @@ static WINAPI TT_NOSP HRESULT tt_VectorFromBstr(BSTR bstr, SAFEARRAY **ppsa)
 
 static WINAPI TT_NOSP HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
 {
-    if (!pbstr || !oa_var_writable(pbstr, sizeof(BSTR))) return E_INVALIDARG;
+    if (!pbstr || !tt_mem_writable(pbstr, sizeof(BSTR))) return E_INVALIDARG;
     *pbstr = nullptr;
     if (!psa) return S_OK;
-    if (!oa_var_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
+    if (!tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
     if (psa->cDims != 1) return DISP_E_TYPEMISMATCH;
     if (psa->cbElements != 1) return DISP_E_TYPEMISMATCH;
     VARTYPE vt = VT_EMPTY;

@@ -1865,7 +1865,7 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     struct stat st{};
     if (fstat(fd, &st) != 0) { DWORD e = tt_errno_to_win(errno); close(fd); tt_set_last_error(e); return nullptr; }
-    if (!S_ISREG(st.st_mode) || st.st_size < 0x40 || (uint64_t)st.st_size > 0xFFFFFFFFull) {
+    if (!S_ISREG(st.st_mode) || st.st_size < 0x40) {
         close(fd);
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
@@ -2231,10 +2231,10 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         }
         tail_off = target_raw + old_rsz;
         tail_len = orig_sz - tail_off;
-        if (tail_len > 0xFFFFFFFFull - (target_raw + padded_raw)) {
+        if (!tt::checked_add(target_raw + padded_raw, tail_len, &new_file_sz) ||
+            new_file_sz > (uint64_t)INT64_MAX) {
             delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
         }
-        new_file_sz = target_raw + padded_raw + tail_len;
         for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
             size_t so = sec_rel + (size_t)i * 40u;
             uint32_t sva = rd32(&hdrs[so + 12]), srptr = rd32(&hdrs[so + 20]);

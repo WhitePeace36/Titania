@@ -1253,10 +1253,7 @@ bool psn_insert_queued_locked(PsnPortState &ps, ULONG_PTR key, tt_sock *s, uint3
 {
     auto it = ps.queued_by_key.find(key);
     if (it == ps.queued_by_key.end()) {
-        size_t probe = (ps.queued_by_key.size() + 1 >= ps.queued_by_key.bucket_count())
-                           ? (ps.queued_by_key.bucket_count() * 2u + 16u) * sizeof(void *) + 128u
-                           : 128u;
-        if (!tt::try_alloc_probe(probe)) return false;
+        if (!tt::try_hash_insert_probe(ps.queued_by_key)) return false;
         it = ps.queued_by_key.emplace(key, std::vector<PsnQueuedEntry>{}).first;
     }
     auto &v = it->second;
@@ -1272,10 +1269,7 @@ std::unordered_map<tt_object *, PsnPortState>::iterator psn_ensure_port_locked(t
 {
     auto it = g_psn_ports.find(port);
     if (it != g_psn_ports.end()) return it;
-    size_t probe = (g_psn_ports.size() + 1 >= g_psn_ports.bucket_count())
-                       ? (g_psn_ports.bucket_count() * 2u + 16u) * sizeof(void *) + sizeof(PsnPortState) + 128u
-                       : sizeof(PsnPortState) + 128u;
-    if (!tt::try_alloc_probe(probe)) return g_psn_ports.end();
+    if (!tt::try_hash_insert_probe(g_psn_ports)) return g_psn_ports.end();
     return g_psn_ports.emplace(port, PsnPortState{}).first;
 }
 /* s->m held */

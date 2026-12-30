@@ -88,14 +88,16 @@ static constexpr DWORD ERR_INSUFFICIENT_BUF_   = 122u;
 static constexpr DWORD ERR_INVALID_LEVEL_      = 124u;
 static constexpr DWORD ERR_MORE_DATA_          = 234u;
 
-static bool read_cstr(const char *s, std::string &out, size_t max_len = 4096)
+static bool read_cstr(const char *s, std::string &out, size_t max_len = SIZE_MAX)
 {
-    return tt_read_guest_astr(s, out, max_len);
+    (void)max_len;
+    return tt_peek_guest_astr(s, out);
 }
 
-static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 4096)
+static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = SIZE_MAX)
 {
-    return tt_read_guest_wstr(s, out, max_len);
+    (void)max_len;
+    return tt_peek_guest_wstr(s, out);
 }
 
 static std::string str_lower(const std::string &s) { return tt_ascii_lower_str(s); }
@@ -2795,7 +2797,7 @@ static WINAPI DWORD tt_svr_NetShareSetInfo(const char *pszServer, const char *ps
     std::string new_remark;
     uint16_t new_perms = 0, new_max_uses = 0, new_flags = 0;
     if (sParmNum == 4 /* SHI_REMARK_PARMNUM */) {
-        read_cstr(pbBuffer, new_remark, cbBuffer);
+        tt_read_guest_astr(pbBuffer, new_remark, cbBuffer);
         set_remark = true;
     } else if (sLevel == 2 && cbBuffer >= sizeof(lm_share_info_2)) {
         const auto *s = (const lm_share_info_2 *)pbBuffer;

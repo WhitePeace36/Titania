@@ -785,7 +785,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             TtTexturePool *pool = nullptr;
             tt::UnwindUndo pool_undo(nullptr, [](void *p) { if (p) tt_mf_texture_pool_unpin(static_cast<TtTexturePool *>(p)); });
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (!tex_pool_) tex_pool_ = tt_mf_texture_pool_create();
                 pool = tex_pool_;
                 if (pool) { tt_mf_texture_pool_pin(pool); pool_undo.held(pool); }
@@ -2164,7 +2164,7 @@ public:
         MFT_INPUT_STREAM_INFO_ out = {};
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (is_aacdec()) {
                 out.dwFlags = 0xFu; /* WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE | HOLDS_BUFFERS */
             } else if (is_wmadec()) {
@@ -2213,7 +2213,7 @@ public:
         MFT_OUTPUT_STREAM_INFO_ out = {};
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (is_aacdec()) {
                 out.dwFlags = 0x1u; /* MFT_OUTPUT_STREAM_WHOLE_SAMPLES */
                 out.cbSize = 0xC000u;
@@ -2915,7 +2915,7 @@ public:
         if (is_videoproc() && type) {
             tt::ComBoxNode<IMFMediaType_> *in_snap = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (!in_box_) return MF_E_TRANSFORM_TYPE_NOT_SET;
                 in_snap = in_box_;
                 in_snap->pin();
@@ -3144,7 +3144,7 @@ public:
         pin_self(refs);
         tt::ComBoxNode<IMFMediaType_> *in_snap = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!in_box_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             in_snap = in_box_;
             in_snap->pin();
@@ -3168,7 +3168,7 @@ public:
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             hr = tt_mf_create_media_type(&mt);
             if (hr >= 0 && mt) out_->CopyAllItems(mt);
@@ -3203,7 +3203,7 @@ public:
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         DWORD st = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             st = (is_h264dec() || !output_ready()) ? 1 /* MFT_INPUT_STATUS_ACCEPT_DATA */ : 0;
         }
@@ -3215,7 +3215,7 @@ public:
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         DWORD st = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             st = output_ready() ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         }
@@ -3224,7 +3224,7 @@ public:
     }
     HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         out_lower_ = lower;
         out_upper_ = upper;
         return S_OK;
@@ -3256,7 +3256,7 @@ public:
             tt::ComBoxNode<IMFDXGIDeviceManager_> *old_mgr = nullptr;
             TtTexturePool *old_pool = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 old_mgr = d3d_mgr_;
                 d3d_mgr_ = next_mgr;
                 old_pool = tex_pool_;
@@ -3267,7 +3267,7 @@ public:
             return S_OK;
         }
         tt::CallRefs refs;
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         switch (msg) {
         case MFT_MESSAGE_COMMAND_FLUSH: reset_stream(refs); return S_OK;
         case MFT_MESSAGE_COMMAND_DRAIN:
@@ -3404,7 +3404,7 @@ public:
             tt::ComBoxNode<IMFDXGIDeviceManager_> *snap_mgr = nullptr;
             GUID snap_out_sub = {};
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
                 if (!dst && is_h264dec() && !d3d_mgr_) return E_INVALIDARG;
                 if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); refs.hold(snap_mgr, [](void *m) { ((tt::ComBoxNode<IMFDXGIDeviceManager_> *)m)->release(); }); }
@@ -3660,7 +3660,7 @@ public:
         } else {
             bool own = !dst;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             }
             if (dst && !tt_probe_com_iface(dst, 42, true)) return E_INVALIDARG;
@@ -3733,7 +3733,7 @@ public:
                     bool had_discont = false, incomplete = false, empty_fifo = false, oom = false, bad_ptr = false;
                     size_t peek_take = 0;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::UnwindLock l(lock_);
                         size_t cur_avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
                         empty_fifo = (cur_avail == 0);
                         peek_take = std::min<size_t>(cur_avail, dmax / align * align);
@@ -3741,7 +3741,7 @@ public:
                     if (peek_take && !dp) {
                         bad_ptr = true;
                     } else if (peek_take) {
-                        tt::ScopedLock l(lock_);
+                        tt::UnwindLock l(lock_);
                         size_t cur_avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
                         empty_fifo = (cur_avail == 0);
                         take = (DWORD)std::min<size_t>(cur_avail, dmax / align * align);
@@ -4135,7 +4135,7 @@ public:
             UINT32 w = 0, h = 0;
             LONGLONG atpf = 0;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203;
                 ULONGLONG fs = 0;
                 if (t_->geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) { w = (UINT32)(fs >> 32); h = (UINT32)fs; }
@@ -4198,7 +4198,7 @@ public:
         if (t_->is_mp3dec()) {
             UINT32 in_ch = 0, in_sr = 0;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203;
                 t_->geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
                 t_->geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
@@ -4229,7 +4229,7 @@ public:
         }
         if (t_->is_wmadec()) {
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203;
             }
             if (type_idx >= 1) return (HRESULT)0x80040206;
@@ -4284,7 +4284,7 @@ public:
             HRESULT hr = t_->SetInputType(0, mt, (flags & 1) ? (DWORD)MFT_SET_TYPE_TEST_ONLY : 0u);
             mt->Release();
             if (hr >= 0 && !(flags & 1)) {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 t_->dmo_in_mt_ = dmt;
                 t_->dmo_in_mt_.pUnk = nullptr;
                 t_->dmo_in_mt_.pbFormat = nullptr;
@@ -4325,7 +4325,7 @@ public:
             mt->Release();
             if (hr >= 0 && !(flags & 1)) {
                 release_mp3_state();
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 t_->dmo_in_mt_ = dmt;
                 t_->dmo_in_mt_.pUnk = nullptr;
                 t_->dmo_in_mt_.pbFormat = nullptr;
@@ -4373,7 +4373,7 @@ public:
                 return E_POINTER;
             }
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203; /* DMO_E_TYPE_NOT_SET */
             }
             DMO_MEDIA_TYPE_ dmt = {};
@@ -4391,7 +4391,7 @@ public:
             HRESULT hr = t_->SetOutputType(0, mt, (flags & 1) ? (DWORD)MFT_SET_TYPE_TEST_ONLY : 0u);
             mt->Release();
             if (hr >= 0 && !(flags & 1)) {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 t_->dmo_out_mt_ = dmt;
                 t_->dmo_out_mt_.pUnk = nullptr;
                 t_->dmo_out_mt_.pbFormat = nullptr;
@@ -4405,7 +4405,7 @@ public:
             if (flags == 2u /* DMO_SET_TYPEF_CLEAR */) {
                 release_mp3_state();
                 {
-                    tt::ScopedLock l(t_->lock_);
+                    tt::UnwindLock l(t_->lock_);
                     t_->has_dmo_out_mt_ = false;
                     t_->dmo_out_fmt_ = tt::TryBuf();
                 }
@@ -4420,7 +4420,7 @@ public:
             if (shr < 0) return shr;
             UINT32 in_ch = 0, in_sr = 0;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203;
                 t_->geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
                 t_->geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
@@ -4448,7 +4448,7 @@ public:
             HRESULT hr = t_->SetOutputType(0, mt, (flags & 1) ? (DWORD)MFT_SET_TYPE_TEST_ONLY : 0u);
             mt->Release();
             if (hr >= 0 && !(flags & 1)) {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 t_->dmo_out_mt_ = dmt;
                 t_->dmo_out_mt_.pUnk = nullptr;
                 t_->dmo_out_mt_.pbFormat = nullptr;
@@ -4494,7 +4494,7 @@ public:
             tt::TryBuf dmo_fmt;
             bool oom = false;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203;
                 if (t_->has_dmo_in_mt_) {
                     has_dmo = true;
@@ -4523,7 +4523,7 @@ public:
             tt::TryBuf dmo_fmt;
             bool oom = false;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->out_) return (HRESULT)0x80040203;
                 if (t_->has_dmo_out_mt_) {
                     has_dmo = true;
@@ -4552,7 +4552,7 @@ public:
             return E_POINTER;
         if (t_->is_mp3dec()) {
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
             }
             *size = 0;
@@ -4581,7 +4581,7 @@ public:
         if (t_->is_mp3dec()) {
             UINT32 bps = 16;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
                 t_->out_->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
             }
@@ -4602,7 +4602,7 @@ public:
         if (!max_lat || !tt_mem_writable(max_lat, sizeof(*max_lat))) return E_POINTER;
         LONGLONG lat;
         {
-            tt::ScopedLock l(t_->lock_);
+            tt::UnwindLock l(t_->lock_);
             lat = max_latency_;
         }
         *max_lat = lat;
@@ -4611,7 +4611,7 @@ public:
     HRESULT WINAPI SetInputMaxLatency(DWORD idx, LONGLONG max_lat) override
     {
         if (idx) return (HRESULT)0x80040201;
-        tt::ScopedLock l(t_->lock_);
+        tt::UnwindLock l(t_->lock_);
         max_latency_ = max_lat;
         return S_OK;
     }
@@ -4734,7 +4734,7 @@ public:
             if (mhr < 0 || bhr < 0 || !dst) return E_INVALIDARG;
             UINT32 out_sr = 48000, out_ba = 1;
             {
-                tt::ScopedLock l(t_->lock_);
+                tt::UnwindLock l(t_->lock_);
                 if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
                 t_->out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &out_sr);
                 t_->out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &out_ba);
@@ -4992,12 +4992,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
     ULONG WINAPI Release() override { return t_->Release(); }
-    HRESULT WINAPI SetResizerQuality(LONG lquality) override { tt::ScopedLock l(t_->lock_); t_->resizer_quality_ = lquality; return S_OK; }
-    HRESULT WINAPI SetInterlaceMode(LONG lmode) override { tt::ScopedLock l(t_->lock_); t_->resizer_interlace_ = lmode; return S_OK; }
+    HRESULT WINAPI SetResizerQuality(LONG lquality) override { tt::UnwindLock l(t_->lock_); t_->resizer_quality_ = lquality; return S_OK; }
+    HRESULT WINAPI SetInterlaceMode(LONG lmode) override { tt::UnwindLock l(t_->lock_); t_->resizer_interlace_ = lmode; return S_OK; }
     HRESULT WINAPI SetClipRegion(LONG sx, LONG sy, LONG sw, LONG sh) override
     {
         if (sw < 0 || sh < 0) return E_INVALIDARG;
-        tt::ScopedLock l(t_->lock_);
+        tt::UnwindLock l(t_->lock_);
         t_->resizer_sx_ = sx; t_->resizer_sy_ = sy; t_->resizer_sw_ = sw; t_->resizer_sh_ = sh;
         if (t_->out_) {
             t_->conv_.src_x = sx; t_->conv_.src_y = sy; t_->conv_.src_w = sw; t_->conv_.src_h = sh;
@@ -5007,7 +5007,7 @@ public:
     HRESULT WINAPI SetFullCropRegion(LONG sx, LONG sy, LONG sw, LONG sh, LONG dx, LONG dy, LONG dw, LONG dh) override
     {
         if (sw < 0 || sh < 0 || dw < 0 || dh < 0) return E_INVALIDARG;
-        tt::ScopedLock l(t_->lock_);
+        tt::UnwindLock l(t_->lock_);
         t_->resizer_sx_ = sx; t_->resizer_sy_ = sy; t_->resizer_sw_ = sw; t_->resizer_sh_ = sh;
         t_->resizer_dx_ = dx; t_->resizer_dy_ = dy; t_->resizer_dw_ = dw; t_->resizer_dh_ = dh;
         if (t_->out_) {
@@ -5026,7 +5026,7 @@ public:
             return E_POINTER;
         LONG rsx, rsy, rsw, rsh, rdx, rdy, rdw, rdh;
         {
-            tt::ScopedLock l(t_->lock_);
+            tt::UnwindLock l(t_->lock_);
             rsx = t_->resizer_sx_; rsy = t_->resizer_sy_; rsw = t_->resizer_sw_; rsh = t_->resizer_sh_;
             rdx = t_->resizer_dx_; rdy = t_->resizer_dy_; rdw = t_->resizer_dw_; rdh = t_->resizer_dh_;
         }
@@ -5059,7 +5059,7 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
     if (info_->is_dmo && *piid == IID_IMediaObject_mft) {
         DmoTearOff *d = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!dmo_) dmo_ = new (std::nothrow) DmoTearOff(this);
             d = dmo_;
         }
@@ -5071,7 +5071,7 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
     if (info_->is_dmo && *piid == IID_IPropertyStore_mft) {
         PropStoreTearOff *ps = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!propstore_) propstore_ = new (std::nothrow) PropStoreTearOff(this);
             ps = propstore_;
         }
@@ -5083,7 +5083,7 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
     if (has_propbag() && *piid == IID_IPropertyBag_mft) {
         PropBagTearOff *pb = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!propbag_) propbag_ = new (std::nothrow) PropBagTearOff(this);
             pb = propbag_;
         }
@@ -5095,7 +5095,7 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
     if (is_resizer() && *piid == IID_IWMResizerProps_mft) {
         ResizerPropsTearOff *rp = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!resizer_props_) resizer_props_ = new (std::nothrow) ResizerPropsTearOff(this);
             rp = resizer_props_;
         }
@@ -5115,7 +5115,7 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
         *piid == tt_mf_ifaces::IID_IMFClockConsumer) {
         tt_mf_ifaces::VideoProcExtState *vp = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!vp_ext_) vp_ext_ = tt_mf_ifaces::new_videoproc_ext_state(this);
             vp = vp_ext_;
         }
@@ -5303,7 +5303,7 @@ public:
         MftBox *factory = nullptr;
         GUID clsid = {};
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (object_) {
                 existing = object_;
                 existing->pin();
@@ -5352,7 +5352,7 @@ public:
         refs.give(created);
         MftBox *use = nullptr, *discard = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!object_) { object_ = nb; use = object_; use->pin(); }
             else { use = object_; use->pin(); discard = nb; }
         }
@@ -5364,7 +5364,7 @@ public:
     HRESULT WINAPI ShutdownObject() override
     {
         MftBox *obj = nullptr;
-        { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
+        { tt::UnwindLock l(lock_); obj = object_; object_ = nullptr; }
         if (obj) {
             IMFShutdown_ *sd = nullptr;
             GUID iid_sd = IID_IMFShutdown;
@@ -5381,7 +5381,7 @@ public:
     HRESULT WINAPI DetachObject() override
     {
         MftBox *obj = nullptr;
-        { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
+        { tt::UnwindLock l(lock_); obj = object_; object_ = nullptr; }
         if (obj) obj->unpin();
         return S_OK;
     }

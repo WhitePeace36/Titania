@@ -23702,3 +23702,23 @@ src/coremessaging.cpp                 ^test_h49_p1_com4_5_mshtml_1440\b
 src/dwrite_fontset.cpp                ^test_h49_p1_com4_5_mshtml_1440\b
 src/shell32_ui.cpp                    ^test_h49_p1_com4_5_mshtml_1440\b
 tests/test_h49_p1_com4_5_mshtml_1440.c ^test_h49_p1_com4_5_mshtml_1440\b
+
+# test_h49_p1_tail_abi_uni9_1440: Bug Hunt 49 Tail Wave B H49-ABI-01/02, H49-DLK-01, H49-AV-05/06, H49-COM-03/07, H49-UNI-09, H48-UNI-09
+src/dbghelp.cpp                        ^test_h49_p1_tail_abi_uni9_1440\b
+src/mftransform.cpp                    ^test_h49_p1_tail_abi_uni9_1440\b
+src/ws2_32_ext.cpp                     ^test_h49_p1_tail_abi_uni9_1440\b
+src/imagehlp.cpp                       ^test_h49_p1_tail_abi_uni9_1440\b
+src/winmm_driver.cpp                   ^test_h49_p1_tail_abi_uni9_1440\b
+src/avifil32.cpp                       ^test_h49_p1_tail_abi_uni9_1440\b
+src/dcomp_animator.inc                 ^test_h49_p1_tail_abi_uni9_1440\b
+src/kernelbase_p3_ext.cpp              ^test_h49_p1_tail_abi_uni9_1440\b
+src/p3_nobuiltin_a.cpp                 ^test_h49_p1_tail_abi_uni9_1440\b
+src/p3_zero_empty.cpp                  ^test_h49_p1_tail_abi_uni9_1440\b
+src/gdiplus_brush.cpp                  ^test_h49_p1_tail_abi_uni9_1440\b
+src/gdiplus_path.cpp                   ^test_h49_p1_tail_abi_uni9_1440\b
+src/uxtheme_ext.cpp                    ^test_h49_p1_tail_abi_uni9_1440\b
+src/oleaut32_var.cpp                   ^test_h49_p1_tail_abi_uni9_1440\b
+src/dwrite_layout.cpp                  ^test_h49_p1_tail_abi_uni9_1440\b
+src/etw.cpp                            ^test_h49_p1_tail_abi_uni9_1440\b
+src/user32_internal.h                  ^test_h49_p1_tail_abi_uni9_1440\b
+tests/test_h49_p1_tail_abi_uni9_1440.c ^test_h49_p1_tail_abi_uni9_1440\b

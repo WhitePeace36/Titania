@@ -84,16 +84,14 @@ static inline HRESULT hr_from_win32(DWORD err)
 
 static bool read_cstr(const char *p, size_t max_chars, std::string *out)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(p, max_chars, &len)) return false;
-    out->assign(p, len);
-    return true;
+    (void)max_chars;
+    return out && tt_peek_guest_astr(p, *out);
 }
 
 static bool read_wstr(const WCHAR *p, size_t max_chars, std::u16string *out)
 {
-    return out && tt_read_guest_wstr(p, *out, max_chars);
+    (void)max_chars;
+    return out && tt_peek_guest_wstr(p, *out);
 }
 
 static std::u16string to_lower_w(const std::u16string &s)

@@ -515,11 +515,6 @@ static bool acquire_file_fd(HANDLE hFile, bool need_write, tt::Ref &ref_out, int
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
-    if ((uint64_t)st.st_size > UINT32_MAX) {
-        ref_out = tt::Ref();
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return false;
-    }
     fd_out = ref_out->u.file.fd;
     size_out = (uint64_t)st.st_size;
     return true;
@@ -574,7 +569,7 @@ static bool parse_pe_from(uint64_t file_size, ReadFn &&read_at, PeInfo &pe, bool
 {
     pe = PeInfo{};
     pe.file_size = file_size;
-    if (file_size < sizeof(IMAGE_DOS_HEADER_) || file_size > UINT32_MAX) return false;
+    if (file_size < sizeof(IMAGE_DOS_HEADER_)) return false;
 
     uint8_t dos[64];
     if (!read_at(0, dos, sizeof dos)) return false;
@@ -589,12 +584,15 @@ static bool parse_pe_from(uint64_t file_size, ReadFn &&read_at, PeInfo &pe, bool
     IMAGE_FILE_HEADER_ fh;
     memcpy(&fh, nthdr + 4, sizeof fh);
     uint64_t opt_off64 = (uint64_t)lfanew + 24u;
-    if (fh.SizeOfOptionalHeader < 96u || (uint64_t)fh.SizeOfOptionalHeader > file_size - opt_off64)
+    if (opt_off64 > UINT32_MAX || fh.SizeOfOptionalHeader < 96u ||
+        (uint64_t)fh.SizeOfOptionalHeader > file_size - opt_off64)
         return false;
 
     uint64_t sections_off64 = opt_off64 + fh.SizeOfOptionalHeader;
     uint64_t sec_bytes = (uint64_t)fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER_);
-    if (sec_bytes > file_size - sections_off64) return false;
+    if (sections_off64 > UINT32_MAX || sec_bytes > UINT32_MAX - sections_off64 ||
+        sec_bytes > file_size - sections_off64)
+        return false;
 
     std::vector<uint8_t> opt(fh.SizeOfOptionalHeader);
     if (!read_at(opt_off64, opt.data(), opt.size())) return false;
@@ -685,17 +683,23 @@ static bool rva_to_file_offset(const std::vector<IMAGE_SECTION_HEADER_> &section
 
 static bool update_pe_checksum_fd(int fd, uint64_t file_size, uint32_t cks_off)
 {
-    if (file_size > UINT32_MAX || (uint64_t)cks_off + 4u > file_size) return false;
+    if ((uint64_t)cks_off > file_size || file_size - (uint64_t)cks_off < 4u) return false;
     std::vector<uint8_t> buf(STREAM_CHUNK_BYTES);
     uint32_t sum = 0;
     uint64_t pos = 0;
+    const uint64_t skip0 = cks_off, skip1 = (uint64_t)cks_off + 4u;
     while (pos < file_size) {
         size_t chunk = (size_t)std::min<uint64_t>(file_size - pos, buf.size());
         if (!tt_pread_all(fd, buf.data(), chunk, pos)) return false;
-        sum = tt_pe_checksum_update_skip(sum, (size_t)pos, buf.data(), chunk, cks_off, 4u);
+        if (pos < skip1 && pos + chunk > skip0) {
+            uint64_t s0 = std::max(pos, skip0);
+            uint64_t s1 = std::min(pos + chunk, skip1);
+            memset(buf.data() + (size_t)(s0 - pos), 0, (size_t)(s1 - s0));
+        }
+        sum = tt_pe_checksum_update(sum, (size_t)(pos & 1u), buf.data(), chunk);
         pos += chunk;
     }
-    uint32_t cks = tt_pe_checksum_finalize(sum, (size_t)file_size);
+    uint32_t cks = tt_pe_checksum_finalize(sum, (size_t)(file_size & 0xFFFFFFFFu));
     uint8_t raw[4];
     wr32(raw, cks);
     return tt_pwrite_all(fd, raw, 4, cks_off);
@@ -1654,6 +1658,7 @@ static WINAPI LOADED_IMAGE_ *tt_ImageLoad(const char *DllName, const char *DllPa
 
     LOADED_IMAGE_ *existing = nullptr;
     bool ref_overflow = false;
+    bool oom = false;
     {
         tt::ScopedLock lock(g_image_cache_lock);
         for (auto &e : g_image_cache) {
@@ -1668,11 +1673,15 @@ static WINAPI LOADED_IMAGE_ *tt_ImageLoad(const char *DllName, const char *DllPa
             }
         }
         if (!existing && !ref_overflow) {
-            g_image_cache.push_back(CachedLoadedImage{ std::move(key), li, 1 });
+            if (!tt::try_vec_grow(g_image_cache, g_image_cache.size() + 1u)) {
+                oom = true;
+            } else {
+                g_image_cache.push_back(CachedLoadedImage{ std::move(key), li, 1 });
+            }
         }
     }
 
-    if (ref_overflow) {
+    if (ref_overflow || oom) {
         tt_UnMapAndLoad(li);
         tt_heap_free(li);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

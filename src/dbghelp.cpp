@@ -139,6 +139,24 @@ struct omap_entry {
     DWORD rva = 0;
     DWORD rvaTo = 0;
 };
+struct GuestBuf {
+    void *p = nullptr;
+    GuestBuf() = default;
+    explicit GuestBuf(void *q) noexcept : p(q) {}
+    GuestBuf(GuestBuf &&o) noexcept : p(o.p) { o.p = nullptr; }
+    GuestBuf &operator=(GuestBuf &&o) noexcept
+    {
+        if (this != &o) {
+            if (p) tt_heap_free(p);
+            p = o.p;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    ~GuestBuf() { if (p) tt_heap_free(p); }
+    GuestBuf(const GuestBuf &) = delete;
+    GuestBuf &operator=(const GuestBuf &) = delete;
+};
 struct line_entry {
     DWORD64 addr = 0;
     DWORD line_num = 0;
@@ -183,6 +201,8 @@ struct module_info {
     bool line_file_map_valid = false;
     std::unordered_map<std::string, std::vector<size_t>> lines_by_path;
     std::unordered_map<std::string, std::vector<size_t>> lines_by_base;
+    std::unordered_map<std::string, GuestBuf> line_files_guest_a;
+    std::unordered_map<std::string, GuestBuf> line_files_guest_w;
     std::vector<omap_entry> omap_to;
     std::vector<omap_entry> omap_from;
     std::shared_ptr<void> omap_to_guest;
@@ -1848,34 +1868,80 @@ template <class C> struct SRCCODEINFO_T {
 static_assert(sizeof(SRCCODEINFO_T<char>) == (TT_64 ? 560 : 552), "SRCCODEINFO");
 static_assert(sizeof(SRCCODEINFO_T<WCHAR>) == (TT_64 ? 1080 : 1072), "SRCCODEINFOW");
 
-void fill_line_entry(IMAGEHLP_LINE64_ *dst, const line_entry &e, size_t idx)
+char *ensure_line_file_a(module_info &m, const std::string &s)
 {
-    dst->Key = (void *)(uintptr_t)(idx + 1);
-    dst->LineNumber = e.line_num;
-    dst->FileName = (char *)e.file.c_str();
-    dst->Address = e.addr;
+    auto it = m.line_files_guest_a.find(s);
+    if (it != m.line_files_guest_a.end()) return static_cast<char *>(it->second.p);
+    size_t n = 0;
+    if (!tt::checked_add(s.size(), (size_t)1u, &n)) return nullptr;
+    char *g = static_cast<char *>(tt_heap_alloc(n, false));
+    if (!g) return nullptr;
+    if (!tt::try_hash_insert_probe(m.line_files_guest_a, n)) {
+        tt_heap_free(g);
+        return nullptr;
+    }
+    memcpy(g, s.c_str(), n);
+    m.line_files_guest_a.emplace(s, GuestBuf(g));
+    return g;
 }
-void fill_line_entry(IMAGEHLP_LINEW64_ *dst, const line_entry &e, size_t idx)
+WCHAR *ensure_line_file_w(module_info &m, const std::string &key, const std::basic_string<WCHAR> &w)
 {
+    auto it = m.line_files_guest_w.find(key);
+    if (it != m.line_files_guest_w.end()) return static_cast<WCHAR *>(it->second.p);
+    size_t chars = 0, bytes = 0, kn = 0;
+    if (!tt::checked_add(w.size(), (size_t)1u, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes) ||
+        !tt::checked_add(key.size(), (size_t)1u, &kn))
+        return nullptr;
+    WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!g) return nullptr;
+    if (!tt::try_hash_insert_probe(m.line_files_guest_w, kn)) {
+        tt_heap_free(g);
+        return nullptr;
+    }
+    memcpy(g, w.c_str(), bytes);
+    m.line_files_guest_w.emplace(key, GuestBuf(g));
+    return g;
+}
+bool fill_line_entry(IMAGEHLP_LINE64_ *dst, module_info &m, const line_entry &e, size_t idx)
+{
+    char *fn = ensure_line_file_a(m, e.file);
+    if (!fn) return false;
     dst->Key = (void *)(uintptr_t)(idx + 1);
     dst->LineNumber = e.line_num;
-    dst->FileName = (WCHAR *)e.file_w.c_str();
+    dst->FileName = fn;
     dst->Address = e.addr;
+    return true;
+}
+bool fill_line_entry(IMAGEHLP_LINEW64_ *dst, module_info &m, const line_entry &e, size_t idx)
+{
+    WCHAR *fn = ensure_line_file_w(m, e.file, e.file_w);
+    if (!fn) return false;
+    dst->Key = (void *)(uintptr_t)(idx + 1);
+    dst->LineNumber = e.line_num;
+    dst->FileName = fn;
+    dst->Address = e.addr;
+    return true;
 }
 #ifndef __x86_64__
-void fill_line_entry(IMAGEHLP_LINE_ *dst, const line_entry &e, size_t idx)
+bool fill_line_entry(IMAGEHLP_LINE_ *dst, module_info &m, const line_entry &e, size_t idx)
 {
+    char *fn = ensure_line_file_a(m, e.file);
+    if (!fn) return false;
     dst->Key = (void *)(uintptr_t)(idx + 1);
     dst->LineNumber = e.line_num;
-    dst->FileName = (char *)e.file.c_str();
+    dst->FileName = fn;
     dst->Address = (DWORD)e.addr;
+    return true;
 }
-void fill_line_entry(IMAGEHLP_LINEW_ *dst, const line_entry &e, size_t idx)
+bool fill_line_entry(IMAGEHLP_LINEW_ *dst, module_info &m, const line_entry &e, size_t idx)
 {
+    WCHAR *fn = ensure_line_file_w(m, e.file, e.file_w);
+    if (!fn) return false;
     dst->Key = (void *)(uintptr_t)(idx + 1);
     dst->LineNumber = e.line_num;
-    dst->FileName = (WCHAR *)e.file_w.c_str();
+    dst->FileName = fn;
     dst->Address = (DWORD)e.addr;
+    return true;
 }
 #endif
 
@@ -1904,7 +1970,7 @@ BOOL line_from_addr_t(HANDLE process, DWORD64 addr, DWORD *disp, LineT *line)
         if (it == m->lines.begin()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         --it;
         size_t idx = (size_t)(it - m->lines.begin());
-        fill_line_entry(&out, *it, idx);
+        if (!fill_line_entry(&out, *m, *it, idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         out_disp = (DWORD)(addr - it->addr);
     }
     *line = out;
@@ -1931,6 +1997,7 @@ BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_nam
         }
 
         bool mod_matched = !(mod_name && *mod_name);
+        module_info *best_mod = nullptr;
         const line_entry *best = nullptr;
         size_t best_idx = 0;
         DWORD best_delta = UINT32_MAX;
@@ -1952,13 +2019,13 @@ BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_nam
                 size_t i = *lit;
                 const line_entry &e = m.lines[i];
                 DWORD d = e.line_num - line_num;
-                if (d < best_delta) { best_delta = d; best = &e; best_idx = i; }
+                if (d < best_delta) { best_delta = d; best_mod = &m; best = &e; best_idx = i; }
             }
             if (best && best_delta == 0) break;
         }
         if (!mod_matched) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         if (!best) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        fill_line_entry(&out, *best, best_idx);
+        if (!fill_line_entry(&out, *best_mod, *best, best_idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         out_disp = (LONG)best->line_num - (LONG)line_num;
     }
     *line = out;
@@ -1997,22 +2064,22 @@ BOOL line_step_t(HANDLE process, LineT *line, bool next)
                 cur_idx = (size_t)(it - m->lines.begin());
             } else if (next) {
                 if (it == m->lines.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-                fill_line_entry(&out, *it, (size_t)(it - m->lines.begin()));
+                if (!fill_line_entry(&out, *m, *it, (size_t)(it - m->lines.begin()))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 goto done;
             } else {
                 if (it == m->lines.begin()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
                 --it;
-                fill_line_entry(&out, *it, (size_t)(it - m->lines.begin()));
+                if (!fill_line_entry(&out, *m, *it, (size_t)(it - m->lines.begin()))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 goto done;
             }
         }
 
         if (next) {
             if (cur_idx + 1 >= m->lines.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-            fill_line_entry(&out, m->lines[cur_idx + 1], cur_idx + 1);
+            if (!fill_line_entry(&out, *m, m->lines[cur_idx + 1], cur_idx + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         } else {
             if (cur_idx == 0) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-            fill_line_entry(&out, m->lines[cur_idx - 1], cur_idx - 1);
+            if (!fill_line_entry(&out, *m, m->lines[cur_idx - 1], cur_idx - 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         }
     }
 done:
@@ -5948,10 +6015,25 @@ static WINAPI BOOL tt_SymUnDName(IMAGEHLP_SYMBOL_ *s, char *out, DWORD max_len)
 struct EXT_API_VERSION_ { WORD MajorVersion, MinorVersion, Revision, Reserved; };
 static_assert(sizeof(EXT_API_VERSION_) == 8, "EXT_API_VERSION");
 
+static EXT_API_VERSION_ *guest_ext_api_version()
+{
+    static EXT_API_VERSION_ *g_ver = nullptr;
+    EXT_API_VERSION_ *p = __atomic_load_n(&g_ver, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != nullptr, 1)) return p;
+    auto *n = static_cast<EXT_API_VERSION_ *>(tt_heap_alloc(sizeof(EXT_API_VERSION_), false));
+    if (!n) return nullptr;
+    *n = { 5, 5, 5, 0 };
+    EXT_API_VERSION_ *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_ver, &exp, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(n);
+        return exp;
+    }
+    return n;
+}
+
 static WINAPI EXT_API_VERSION_ *tt_ExtensionApiVersion(void)
 {
-    static EXT_API_VERSION_ ver = { 5, 5, 5, 0 };
-    return &ver;
+    return guest_ext_api_version();
 }
 
 struct WINDBG_EXTENSION_APIS64_HDR_ {
@@ -6882,9 +6964,33 @@ static WINAPI BOOL tt_MakeSureDirectoryPathExists(const char *path)
     return TRUE;                                                         /* the part after the last separator is a file name */
 }
 struct API_VERSION_ { USHORT MajorVersion, MinorVersion, Revision, Reserved; };
-static API_VERSION_ api_version = { 6, 3, 11, 0 };
-static WINAPI API_VERSION_ *tt_ImagehlpApiVersion(void) { return &api_version; }
-static WINAPI API_VERSION_ *tt_ImagehlpApiVersionEx(API_VERSION_ *v) { if (v && tt_mem_readable(v, sizeof *v)) { api_version.MajorVersion = v->MajorVersion; api_version.MinorVersion = v->MinorVersion; } return &api_version; }
+static API_VERSION_ *guest_api_version()
+{
+    static API_VERSION_ *g_ver = nullptr;
+    API_VERSION_ *p = __atomic_load_n(&g_ver, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != nullptr, 1)) return p;
+    auto *n = static_cast<API_VERSION_ *>(tt_heap_alloc(sizeof(API_VERSION_), false));
+    if (!n) return nullptr;
+    *n = { 6, 3, 11, 0 };
+    API_VERSION_ *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_ver, &exp, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(n);
+        return exp;
+    }
+    return n;
+}
+static WINAPI API_VERSION_ *tt_ImagehlpApiVersion(void) { return guest_api_version(); }
+static WINAPI API_VERSION_ *tt_ImagehlpApiVersionEx(API_VERSION_ *v)
+{
+    API_VERSION_ *p = guest_api_version();
+    if (!p) return nullptr;
+    API_VERSION_ in = {};
+    if (v && tt_peek_copy(&in, v, sizeof(in))) {
+        __atomic_store_n(&p->MajorVersion, in.MajorVersion, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->MinorVersion, in.MinorVersion, __ATOMIC_RELAXED);
+    }
+    return p;
+}
 
 /* ------------------------------------------------------------------ minidumps */
 namespace {
