@@ -1079,7 +1079,7 @@ static WINAPI BOOL tt_ClosePrinter(HANDLE hp)
         handles.erase(h);   /* new calls fail; calls in progress finish first (mu) */
     }
     {
-        tt::ScopedLock g(h->mu);
+        tt::UnwindLock g(h->mu);
         h->closed = true;
         if (h->job) {
             DWORD jid = (DWORD)tt_print_job_id(h->job);

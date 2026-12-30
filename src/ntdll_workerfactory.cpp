@@ -276,6 +276,10 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_create_wf_ms(HANDLE *out_han
 
     std::vector<BYTE> sd;
     if (oa) if (NTSTATUS st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, WF_OBJ_KIND, &sd)) return st;
+    if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    if ((desired_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 
     worker_factory_obj *wf = new (std::nothrow) worker_factory_obj();
     if (!wf) return ST_NO_MEMORY;
@@ -299,7 +303,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_create_wf_ms(HANDLE *out_han
 
     extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 0x2u /* OBJ_INHERIT */)) ? 1u : 0u, map_wf_access(desired_access));
+    HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 0x2u /* OBJ_INHERIT */)) ? 1u : 0u,
+                                            map_wf_access(desired_access) | (desired_access & 0x01000000u));
     if (!h) {
         tt_object_release(o);
         tt_object_release(o);

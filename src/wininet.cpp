@@ -5473,6 +5473,10 @@ static WINAPI BOOL tt_InternetCombineUrlA(const char *base, const char *rel, cha
 namespace {
 pthread_mutex_t g_persite_mu = PTHREAD_MUTEX_INITIALIZER;
 std::map<std::string, DWORD> *g_persite_cookies = nullptr;
+uint64_t g_persite_gen = 1;
+uint64_t g_persite_cur_gen = 0;
+ULONG g_persite_cur_idx = 0;
+std::map<std::string, DWORD>::const_iterator g_persite_cur_it;
 
 std::string norm_site_host(const std::string &in)
 {
@@ -5506,7 +5510,7 @@ std::map<uint64_t, PrivacyPref> *g_priv_prefs = nullptr;
 static WINAPI BOOL tt_InternetClearAllPerSiteCookieDecisions(void)
 {
     tt::ScopedLock lk(g_persite_mu);
-    if (g_persite_cookies) g_persite_cookies->clear();
+    if (g_persite_cookies) { g_persite_cookies->clear(); ++g_persite_gen; }
     return TRUE;
 }
 
@@ -5524,15 +5528,20 @@ static BOOL set_persite_decision(const std::string &host, DWORD decision)
         if (!g_persite_cookies) { lk.unlock(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     if (decision == 0 /* COOKIE_STATE_UNKNOWN */) {
-        g_persite_cookies->erase(k);
+        if (g_persite_cookies->erase(k)) ++g_persite_gen;
     } else {
-        if (g_persite_cookies->find(k) == g_persite_cookies->end() &&
-            !map_insert_oom_ok(*g_persite_cookies, k.size() + 32u)) {
-            lk.unlock();
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
+        auto it = g_persite_cookies->find(k);
+        if (it == g_persite_cookies->end()) {
+            if (!map_insert_oom_ok(*g_persite_cookies, k.size() + 32u)) {
+                lk.unlock();
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            (*g_persite_cookies)[k] = decision;
+            ++g_persite_gen;
+        } else {
+            it->second = decision;
         }
-        (*g_persite_cookies)[k] = decision;
     }
     return TRUE;
 }
@@ -5595,9 +5604,26 @@ template <class C> static BOOL enum_persite_decision(C *site_out, ULONG *size_in
     {
         tt::ScopedLock lk(g_persite_mu);
         if (g_persite_cookies && idx < g_persite_cookies->size()) {
-            auto it = g_persite_cookies->begin();
-            std::advance(it, idx);
-            name = it->first;
+            std::map<std::string, DWORD>::const_iterator it;
+            if (g_persite_cur_gen == g_persite_gen && g_persite_cur_idx == idx) {
+                it = g_persite_cur_it;
+            } else if (g_persite_cur_gen == g_persite_gen && idx == g_persite_cur_idx + 1u) {
+                it = std::next(g_persite_cur_it);
+            } else if (g_persite_cur_gen == g_persite_gen && g_persite_cur_idx > 0 && idx == g_persite_cur_idx - 1u) {
+                it = std::prev(g_persite_cur_it);
+            } else {
+                it = g_persite_cookies->begin();
+                std::advance(it, idx);
+            }
+            g_persite_cur_gen = g_persite_gen;
+            g_persite_cur_idx = idx;
+            g_persite_cur_it = it;
+            if (!tt::try_str_reserve(name, it->first.size())) {
+                lk.unlock();
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            name.assign(it->first);
             dec = it->second;
             found = true;
         }
@@ -11424,14 +11450,20 @@ static WINAPI DWORD tt_AppCacheGetInfo(void *h, AppCacheGroupInfo_ *info)
     if (!obj) return ERROR_INVALID_HANDLE;
     std::string man;
     AppCacheGroupInfo_ out{};
+    bool man_ok = true;
     {
         tt::ScopedLock lk(g_ac_mu);
-        man = obj->manifest_url;
-        out.last_access_lo = (DWORD)(obj->last_access & 0xFFFFFFFFu);
-        out.last_access_hi = (DWORD)(obj->last_access >> 32);
-        out.size = obj->size;
+        if (!tt::try_str_reserve(man, obj->manifest_url.size())) {
+            man_ok = false;
+        } else {
+            man.assign(obj->manifest_url);
+            out.last_access_lo = (DWORD)(obj->last_access & 0xFFFFFFFFu);
+            out.last_access_hi = (DWORD)(obj->last_access >> 32);
+            out.size = obj->size;
+        }
     }
     ac_release(obj);
+    if (!man_ok) return ERROR_NOT_ENOUGH_MEMORY;
     out.manifest_url = inet_wdup(man);
     if (!out.manifest_url) return ERROR_NOT_ENOUGH_MEMORY;
     if (!tt_poke_copy(info, &out, sizeof out)) {
@@ -11447,7 +11479,13 @@ static WINAPI DWORD tt_AppCacheGetManifestUrl(void *h, WCHAR **out)
     if (!obj) return ERROR_INVALID_HANDLE;
     *out = nullptr;
     std::string man;
-    { tt::ScopedLock lk(g_ac_mu); man = obj->manifest_url; }
+    bool man_ok = true;
+    {
+        tt::ScopedLock lk(g_ac_mu);
+        if (!tt::try_str_reserve(man, obj->manifest_url.size())) man_ok = false;
+        else man.assign(obj->manifest_url);
+    }
+    if (!man_ok) { ac_release(obj); return ERROR_NOT_ENOUGH_MEMORY; }
     WCHAR *dup = inet_wdup(man);
     ac_release(obj);
     if (!dup) return ERROR_NOT_ENOUGH_MEMORY;
@@ -11467,26 +11505,45 @@ static WINAPI DWORD tt_AppCacheGetFallbackUrl(void *h, const WCHAR *url, WCHAR *
 static WINAPI DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
-    list->count = 0; list->groups = nullptr;
+    AppCacheGroupList_ zero = { 0, nullptr };
+    if (!tt_poke_copy(list, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     std::vector<std::tuple<std::string, uint64_t, uint64_t>> snap;
     {
         tt::ScopedLock lk(g_ac_mu);
         if (g_ac_groups) {
             if (!tt::try_vec_grow(snap, g_ac_groups->size())) return ERROR_NOT_ENOUGH_MEMORY;
-            for (auto &kv : *g_ac_groups) snap.emplace_back(kv.second->manifest_url, kv.second->last_access, kv.second->size);
+            for (auto &kv : *g_ac_groups) {
+                std::string u;
+                if (!tt::try_str_reserve(u, kv.second->manifest_url.size())) return ERROR_NOT_ENOUGH_MEMORY;
+                u.assign(kv.second->manifest_url);
+                snap.emplace_back(std::move(u), kv.second->last_access, kv.second->size);
+            }
         }
     }
     if (snap.empty()) return 0;
-    auto *arr = (AppCacheGroupInfo_ *)tt_heap_alloc(snap.size() * sizeof(AppCacheGroupInfo_), true);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(snap.size(), sizeof(AppCacheGroupInfo_), &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *arr = (AppCacheGroupInfo_ *)tt_heap_alloc(arr_bytes, true);
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < snap.size(); i++) {
-        arr[i].manifest_url = inet_wdup(std::get<0>(snap[i]));
+        WCHAR *u = inet_wdup(std::get<0>(snap[i]));
+        if (!u) {
+            for (size_t j = 0; j < i; j++) inet_heap_free(arr[j].manifest_url);
+            inet_heap_free(arr);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        arr[i].manifest_url = u;
         uint64_t ft = std::get<1>(snap[i]);
         arr[i].last_access_lo = (DWORD)(ft & 0xFFFFFFFFu);
         arr[i].last_access_hi = (DWORD)(ft >> 32);
         arr[i].size = std::get<2>(snap[i]);
     }
-    list->count = (DWORD)snap.size(); list->groups = arr;
+    AppCacheGroupList_ out = { (DWORD)snap.size(), arr };
+    if (!tt_poke_copy(list, &out, sizeof out)) {
+        for (size_t i = 0; i < snap.size(); i++) inet_heap_free(arr[i].manifest_url);
+        inet_heap_free(arr);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_AppCacheGetIEGroupList(AppCacheGroupList_ *list) { return tt_AppCacheGetGroupList(list); }

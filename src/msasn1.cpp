@@ -14,6 +14,7 @@
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
@@ -452,7 +453,6 @@ void reap_retired_asn1()
     EncPinGuard *guards = nullptr;
     EncoderImpl *encs = nullptr;
     DecoderImpl *decs = nullptr;
-    std::vector<void *> bufs;
     {
         tt::ScopedLock l(g_asn1_lock);
         guards = g_retired_enc_guards;
@@ -464,54 +464,52 @@ void reap_retired_asn1()
         for (EncPinGuard *g = guards; g; g = g->next_retired) {
             if (g->buf_to_free) {
                 auto it = g_allocs.find(g->buf_to_free);
-                if (it != g_allocs.end()) {
-                    g_allocs.erase(it);
-                    bufs.push_back(g->buf_to_free);
-                }
-                g->buf_to_free = nullptr;
+                if (it != g_allocs.end()) g_allocs.erase(it);
+                else g->buf_to_free = nullptr;
             }
         }
         for (EncoderImpl *e = encs; e; e = e->next_retired) {
             if (e->close_free_buf && e->owns_buf && e->pub.buf) {
                 auto it = g_allocs.find(e->pub.buf);
-                if (it != g_allocs.end()) {
-                    g_allocs.erase(it);
-                    bufs.push_back(e->pub.buf);
-                }
-                e->pub.buf = nullptr;
+                if (it != g_allocs.end()) g_allocs.erase(it);
+                else e->pub.buf = nullptr;
                 e->owns_buf = false;
+            } else {
+                e->pub.buf = nullptr;
             }
         }
         for (DecoderImpl *d = decs; d; d = d->next_retired) {
             if ((d->pub.dwFlags & ASN1DECODE_AUTOFREEBUFFER_) && d->pub.buf) {
                 auto it = g_allocs.find(d->pub.buf);
-                if (it != g_allocs.end()) {
-                    g_allocs.erase(it);
-                    bufs.push_back(d->pub.buf);
-                }
+                if (it != g_allocs.end()) g_allocs.erase(it);
+                else d->pub.buf = nullptr;
+            } else {
                 d->pub.buf = nullptr;
             }
         }
     }
-    for (void *b : bufs) free(b);
     while (guards) {
         EncPinGuard *next = guards->next_retired;
+        if (guards->buf_to_free) free(guards->buf_to_free);
         delete guards;
         guards = next;
     }
     while (encs) {
         EncoderImpl *next = encs->next_retired;
+        if (encs->pub.buf) free(encs->pub.buf);
         encs->pub.magic = 0;
         free(encs);
         encs = next;
     }
     while (decs) {
         DecoderImpl *next = decs->next_retired;
+        if (decs->pub.buf) free(decs->pub.buf);
         decs->pub.magic = 0;
         free(decs);
         decs = next;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_msasn1_drain_hook, reap_retired_asn1)
 
 void *tracked_alloc(size_t n)
 {
@@ -1595,6 +1593,7 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         }
         g->next_retired = g_retired_enc_guards;
         __atomic_store_n(&g_retired_enc_guards, g, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_msasn1_drain_hook);
         tt_mutex_unlock_plain(&g_asn1_lock);
     }, true);
     {
@@ -1788,6 +1787,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         if (d->pins == 0 && d->closing) {
             d->next_retired = g_retired_decoders;
             __atomic_store_n(&g_retired_decoders, d, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_msasn1_drain_hook);
         }
         tt_mutex_unlock_plain(&g_asn1_lock);
     }, true);

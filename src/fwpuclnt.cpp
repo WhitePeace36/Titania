@@ -16,6 +16,7 @@
 #include "util/read_once.h"
 #include "util/sd_probe.h"
 #include "util/try_alloc.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -2177,11 +2178,35 @@ bool lifetime_ok(HANDLE referenced_owner, HANDLE new_owner)
     return !referenced_owner || referenced_owner == new_owner;
 }
 
+FwpEngine *g_fwp_engine = nullptr;
+
 FwpEngine &engine()
 {
-    static FwpEngine *e = new FwpEngine();
+    static FwpEngine *e = []() {
+        auto *p = new FwpEngine();
+        __atomic_store_n(&g_fwp_engine, p, __ATOMIC_RELEASE);
+        return p;
+    }();
     return *e;
 }
+
+void drain_retired_cbs()
+{
+    FwpEngine *eng = __atomic_load_n(&g_fwp_engine, __ATOMIC_ACQUIRE);
+    if (!eng || __builtin_expect(!__atomic_load_n(&eng->retired_cbs, __ATOMIC_ACQUIRE), 1)) return;
+    ActiveSubCb *retired = nullptr;
+    {
+        tt::ScopedLock g(eng->lock);
+        retired = eng->retired_cbs;
+        __atomic_store_n(&eng->retired_cbs, (ActiveSubCb *)nullptr, __ATOMIC_RELEASE);
+    }
+    while (retired) {
+        ActiveSubCb *nx = retired->next_retired;
+        delete retired;
+        retired = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_fwpuclnt_drain_hook, drain_retired_cbs)
 
 /* ---- Struct writers into ArenaWriter ---- */
 void write_provider(ArenaWriter &aw, const ProviderRec &r, FWPM_PROVIDER0_W *out)
@@ -2986,13 +3011,14 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
             tt::PlainLock g(engine().lock);
             sub_cb_done_locked(engine(), r);
             r->next_retired = engine().retired_cbs;
-            engine().retired_cbs = r;
+            __atomic_store_n(&engine().retired_cbs, r, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_fwpuclnt_drain_hook);
         }, true);
         ActiveSubCb *retired = nullptr;
         {
             tt::ScopedLock g(eng.lock);
             retired = eng.retired_cbs;
-            eng.retired_cbs = nullptr;
+            __atomic_store_n(&eng.retired_cbs, (ActiveSubCb *)nullptr, __ATOMIC_RELEASE);
             if (!n.sub->unsubscribed && n.sub->callback) {
                 rec = new (std::nothrow) ActiveSubCb{ n.sub, self };
                 if (rec) {

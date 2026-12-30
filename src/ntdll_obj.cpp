@@ -1843,9 +1843,9 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 if ((oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
                     return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
                 if (!(oa_copy.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
+                if (!access || (access & ~0xF30F000Fu)) return ST_ACCESS_DENIED;
                 if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                     return (NTSTATUS)0xC0000061;
-                if (!access) return ST_ACCESS_DENIED;
                 tt::Ref o(static_dir_get_or_create(DIR_ROOT));
                 if (!o) return ST_NO_MEMORY;
                 DWORD granted_root = map_dir_access(access) | (access & 0x01000000u);
@@ -1876,8 +1876,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
         if (refused && !(named && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
         if (!refused) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, sa_p, &init_sd);
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061;
+    const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     int dir_id = -99;
     bool created_new = false;
     NTSTATUS ret_st = ST_SUCCESS;
@@ -1893,7 +1892,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 if (e.subdir == -99 && !e.is_link()) return ST_OBJECT_TYPE_MISMATCH;
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
                 if (e.subdir == -99) return ST_OBJECT_TYPE_MISMATCH;
-                if (!access) return ST_ACCESS_DENIED;
+                if (!access || (access & ~0xF30F000Fu)) return ST_ACCESS_DENIED;
                 dir_id = e.subdir;
                 ret_st = ST_OBJECT_NAME_EXISTS;
                 break;
@@ -1934,7 +1933,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                     obj = tt::Ref(n.obj);
                     if (!open_if) return ST_OBJECT_NAME_COLLISION;
                     if (!n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
-                    if (!access) return ST_ACCESS_DENIED;
+                    if (!access || (access & ~0xF30F000Fu)) return ST_ACCESS_DENIED;
                     dir_id = n.id;
                     if (!n.sd.empty()) {
                         if (!tt::try_vec_grow(ex_sd, n.sd.size())) return ST_NO_MEMORY;
@@ -1947,6 +1946,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 if (!obj) {
                     if (refused) return ntobj_sec_err_to_nt(refused);
                     if (denied) return ST_ACCESS_DENIED;
+                    if (!priv_sec) return (NTSTATUS)0xC0000061;
                     if (!fresh) return ST_NO_MEMORY;
                     int new_id = dyn_next_id;
                     if (!dyn_ns_insert_locked({ parent_dir, std::move(leaf), true, new_id, {}, perm, fresh.get(), 0, std::move(init_sd) }))
@@ -1967,6 +1967,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
             }
         }
     } else {
+        if (!priv_sec) return (NTSTATUS)0xC0000061;
         {
             tt::ScopedWrLock l(dyn_ns_lock);
             dir_id = dyn_next_id++;
@@ -2063,8 +2064,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         if (refused && !(named && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
         if (!refused) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, sa_p, &init_sd);
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061;
+    const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     bool existed = false;
     std::u16string final_target = target;
     std::u16string static_name;
@@ -2080,7 +2080,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
                 /* another type, a directory too, comes first (sweep264 out.NtCreateSymbolicLinkObject.name_is_a_directory) */
                 if (!e.is_link()) return ST_OBJECT_TYPE_MISMATCH;
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
-                if (!access) return ST_ACCESS_DENIED;
+                if (!access || (access & ~0xF30F0003u)) return ST_ACCESS_DENIED;
                 final_target = e.target;
                 static_name = e.name;
                 existed = true;
@@ -2122,7 +2122,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
                     obj = tt::Ref(n.obj);
                     if (n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
                     if (!open_if) return ST_OBJECT_NAME_COLLISION;
-                    if (!access) return ST_ACCESS_DENIED;
+                    if (!access || (access & ~0xF30F0003u)) return ST_ACCESS_DENIED;
                     dyn_link_id = n.id;
                     if (!n.sd.empty()) {
                         if (!tt::try_vec_grow(ex_sd, n.sd.size())) return ST_NO_MEMORY;
@@ -2134,6 +2134,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
                 if (!obj) {
                     if (refused) return ntobj_sec_err_to_nt(refused);
                     if (denied) return ST_ACCESS_DENIED;
+                    if (!priv_sec) return (NTSTATUS)0xC0000061;
                     if (!fresh) return ST_NO_MEMORY;
                     int new_id = dyn_next_id;
                     if (!dyn_ns_insert_locked({ parent_dir, std::move(leaf), false, new_id, std::move(target), perm, fresh.get(), 0, std::move(init_sd) }))
@@ -2154,6 +2155,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
             }
         }
     } else {
+        if (!priv_sec) return (NTSTATUS)0xC0000061;
         obj = tt::Ref(symlink_object_new(std::move(final_target), -1));
         if (!obj) return ST_NO_MEMORY;
         if (!init_sd.empty())
@@ -2217,10 +2219,10 @@ static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const 
     int dir = DIR_ROOT;
     tt::Ref obj;
     if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr, nullptr, &obj)) return st;
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061;
     ACCESS_MASK mapped = map_dir_access(access) | (access & 0x01000000u);
     if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF30F000Fu)) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     if (!obj) {
         if (dir >= 100) {
             tt::ScopedRdLock l(dyn_ns_lock);
@@ -2398,10 +2400,10 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
     int static_parent = -99;
     std::u16string static_name;
     if (NTSTATUS st = resolve_open_target(oa, true, oa_copy, nullptr, &target, &dyn_link_id, &obj, &static_parent, &static_name)) return st;
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061;
     ACCESS_MASK mapped = map_symlink_access(access) | (access & 0x01000000u);
     if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF30F0003u)) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     if (!obj) {
         if (dyn_link_id >= 100) {
             tt::ScopedRdLock l(dyn_ns_lock);
@@ -3560,8 +3562,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
         refused = own.check(sa_p);
         if (refused && !(!n.empty() && tt_sa_refuses_new(refused, sa_p))) return ntobj_sec_err_to_nt(refused);
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061;
+    const bool priv_sec = !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */
     tt::U8 u(wname(n));
@@ -3569,6 +3570,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
     char *cn = u ? tt_pns_translate(u, &err) : NULL;   /* the key every named object has (shobj.cpp) */
     if (err) return ST_OBJECT_PATH_NOT_FOUND;
     const char *name = cn ? cn : u.c_str();
+    if (!name && !priv_sec) { free(cn); return (NTSTATUS)0xC0000061; }
     keyed_event *k = new (std::nothrow) keyed_event();
     if (!k) { free(cn); return ST_NO_MEMORY; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -3578,8 +3580,11 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
     DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
-        tt_object *ex = refused ? tt_named_open(name) : tt_named_insert(o);
-        if (refused && !ex) { tt_object_release(o); return ntobj_sec_err_to_nt(refused); }
+        tt_object *ex = (refused || !priv_sec) ? tt_named_open(name) : tt_named_insert(o);
+        if ((refused || !priv_sec) && !ex) {
+            tt_object_release(o);
+            return refused ? ntobj_sec_err_to_nt(refused) : (NTSTATUS)0xC0000061;
+        }
         if (ex) {
             tt_object_release(o);
             bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;

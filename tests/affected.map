@@ -23531,3 +23531,19 @@ src/iocp.cpp                          ^test_h49_p1_prf1_5_d2d_1440\b
 src/d2d1_internal.h                   ^test_h49_p1_prf1_5_d2d_1440\b
 src/d2d1.cpp                          ^test_h49_p1_prf1_5_d2d_1440\b
 tests/test_h49_p1_prf1_5_d2d_1440.c   ^test_h49_p1_prf1_5_d2d_1440\b
+
+# test_h49_p1_abi4_dlk1_1440: Bug Hunt 49 W3 (H49-ABI-04/05, H49-DLK-01/07, H49-AV-02/PRF-08, H49-UNI-04/08, H48-DLK-09, H48-TER-08 #64/#67, H49-COM-02)
+src/ntdll_workerfactory.cpp           ^test_h49_p1_abi4_dlk1_1440\b
+src/ntdll_obj.cpp                     ^test_h49_p1_abi4_dlk1_1440\b
+src/ntdll_sysadmin_syscalls.cpp       ^test_h49_p1_abi4_dlk1_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h49_p1_abi4_dlk1_1440\b
+src/proclist.cpp                      ^test_h49_p1_abi4_dlk1_1440\b
+src/winspool.cpp                      ^test_h49_p1_abi4_dlk1_1440\b
+src/dsound_fx.cpp                     ^test_h49_p1_abi4_dlk1_1440\b
+src/msvfw32.cpp                       ^test_h49_p1_abi4_dlk1_1440\b
+src/mfsinks.cpp                       ^test_h49_p1_abi4_dlk1_1440\b
+src/qedit.cpp                         ^test_h49_p1_abi4_dlk1_1440\b
+src/msasn1.cpp                        ^test_h49_p1_abi4_dlk1_1440\b
+src/fwpuclnt.cpp                      ^test_h49_p1_abi4_dlk1_1440\b
+src/wininet.cpp                       ^test_h49_p1_abi4_dlk1_1440\b
+tests/test_h49_p1_abi4_dlk1_1440.c    ^test_h49_p1_abi4_dlk1_1440\b

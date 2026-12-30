@@ -600,6 +600,14 @@ static uint64_t own_create_time(void)
     static const uint64_t created = own_created_time(tt_session_id() == 0 && !tt_parent_pid());
     return created;
 }
+static DWORD live_peb_session_id(void)
+{
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    uint32_t sid = tt_session_id();
+    if (peb) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+    return sid;
+}
 /* this process as the list shows it */
 static tt_procinfo own_info(void)
 {
@@ -607,7 +615,7 @@ static tt_procinfo own_info(void)
     tt_procinfo p{ tt_self_pid(), ppid, "", "" };
     if (tt_main_module && tt_main_module->win_path) p.image = image_path(tt_w2u(tt_main_module->win_path, -1));
     p.peb = (uint64_t)(uintptr_t)tt_peb;
-    p.session = tt_session_id();
+    p.session = live_peb_session_id();
     p.wow64 = TT_64 ? 1 : 2;
     p.create_time = own_create_time();
     return p;
@@ -645,7 +653,7 @@ void tt_proclist_register_early(const char *unix_exe, const WCHAR *cmdline, DWOR
     if (p.image.empty()) return;
     p.peb = 0;
     p.main_tid = main_tid;
-    p.session = tt_session_id();
+    p.session = live_peb_session_id();
     p.wow64 = TT_64 ? 1 : 2;
     p.create_time = creation_time(getpid());
     if (write_entry(f, ".tmp", p, true))
@@ -792,11 +800,17 @@ static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr
 {
     tt::KeepErrno keep_errno;
     tt::ScopedLock l(members_lock);
-    if (member *m = kept(pid)) { out = m->info; if (exit) *exit = exit_of(m->page); return true; }
+    if (member *m = kept(pid)) {
+        out = m->info;
+        if (pid == (DWORD)getpid()) out.session = live_peb_session_id();
+        if (exit) *exit = exit_of(m->page);
+        return true;
+    }
     errno = 0;
     uint64_t start = pid ? tt_proc_start((pid_t)pid) : 0;
     if (!start) { if (err) *err = errno; return false; }
     if (!read_entry(pid, start, out, err)) return false;
+    if (pid == (DWORD)getpid()) out.session = live_peb_session_id();
     /* (no peb: its parent wrote it, not final; no page: perhaps no descriptor was left just now) */
     page_ref pg = out.peb || exit ? map_page(pid, start, err) : nullptr;
     if (exit) *exit = exit_of(pg);
@@ -861,7 +875,15 @@ std::vector<tt_procinfo> tt_proclist(void)
     bool read = each_member([&](DWORD pid) { if (live_member(pid, pi)) r.push_back(pi); });
     tt::ScopedLock l(members_lock);
     if (!read) {   /* (no descriptor left: the ones that are kept) */
-        for (auto it = members.begin(); it != members.end(); ) { DWORD pid = (it++)->first; if (member *m = kept(pid)) r.push_back(m->info); }
+        const DWORD self = (DWORD)getpid();
+        for (auto it = members.begin(); it != members.end(); ) {
+            DWORD pid = (it++)->first;
+            if (member *m = kept(pid)) {
+                tt_procinfo cur = m->info;
+                if (pid == self) cur.session = live_peb_session_id();
+                r.push_back(std::move(cur));
+            }
+        }
         return r;
     }
     /* what is kept of processes that have ended goes */
@@ -883,7 +905,7 @@ bool tt_procinfo_of(DWORD pid, tt_procinfo &out, tt_exit_ref *exit) { return liv
 DWORD tt_process_session(DWORD pid)
 {
     tt_procinfo pi;
-    if (pid == (DWORD)getpid()) return tt_session_id();
+    if (pid == (DWORD)getpid()) return live_peb_session_id();
     return live_member(pid, pi) ? pi.session : 1;
 }
 extern std::string tt_runtime_dir();

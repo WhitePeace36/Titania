@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <stdlib.h>
@@ -208,7 +209,7 @@ public:
         FilterPin self_pin(this);
         bool do_buf = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (state_ == State_Stopped && out_->connected()) return VFW_E_WRONG_STATE;
             if (done_) return S_FALSE;
             do_buf = buffer_;
@@ -237,7 +238,7 @@ public:
             }
             BYTE *old = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (buffer_) {
                     old = buf_;
                     buf_ = staged;
@@ -273,7 +274,7 @@ public:
         }
         bool do_one_shot = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             do_one_shot = one_shot_;
             if (do_one_shot) done_ = true;
         }
@@ -291,7 +292,7 @@ public:
     }
     HRESULT end_flush(InputPin *) override
     {
-        { tt::ScopedLock l(lock_); done_ = false; }
+        { tt::UnwindLock l(lock_); done_ = false; }
         return out_->connected_locked() ? out_->deliver_end_flush() : S_OK;
     }
     HRESULT new_segment(InputPin *, REFERENCE_TIME a, REFERENCE_TIME b, double r) override
@@ -330,7 +331,7 @@ HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
     Grabber *g = (Grabber *)filter_;
     AM_MEDIA_TYPE want = {};
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         want.majortype = g->want_.majortype;
         want.subtype = g->want_.subtype;
         want.formattype = g->want_.formattype;
@@ -368,7 +369,7 @@ HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
     Grabber *g = (Grabber *)filter_;
     AM_MEDIA_TYPE want = {};
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         want.majortype = g->want_.majortype;
         want.subtype = g->want_.subtype;
         want.formattype = g->want_.formattype;
@@ -407,7 +408,7 @@ HRESULT GrabOut::on_connect(IPin_ *peer)
     bool has_up = false;
     BOOL up_ro = FALSE;
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         has_up = (g->in_->alloc_ != nullptr);
         up_ro = g->in_->readonly_ ? TRUE : FALSE;
     }
@@ -438,7 +439,7 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     Grabber *g = (Grabber *)filter_;
     FilterPin self_pin(g);
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
     }
@@ -515,7 +516,7 @@ void GrabOut::buffer_props(ALLOCATOR_PROPERTIES *p)
     if (b && (LONG)b->biSizeImage > p->cbBuffer) p->cbBuffer = (LONG)b->biSizeImage;
     ALLOCATOR_PROPERTIES up = {};
     bool has_up = false;
-    { tt::ScopedLock l(g->lock_); has_up = (g->in_->alloc_ != nullptr); }
+    { tt::UnwindLock l(g->lock_); has_up = (g->in_->alloc_ != nullptr); }
     IMemAllocator_ *up_alloc = nullptr;
     if (has_up && g->in_->mem_.GetAllocator(&up_alloc) >= 0 && up_alloc) {
         tt::CallRefs refs;
@@ -535,7 +536,7 @@ void GrabOut::buffer_props(ALLOCATOR_PROPERTIES *p)
 HRESULT GrabberImpl::QueryInterface(const GUID &iid, void **out) { return g->QueryInterface(iid, out); }
 ULONG GrabberImpl::AddRef() { return g->AddRef(); }
 ULONG GrabberImpl::Release() { return g->Release(); }
-HRESULT GrabberImpl::SetOneShot(BOOL one) { tt::ScopedLock l(g->lock_); g->one_shot_ = one != 0; return S_OK; }
+HRESULT GrabberImpl::SetOneShot(BOOL one) { tt::UnwindLock l(g->lock_); g->one_shot_ = one != 0; return S_OK; }
 HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
 {
     if (!mt) return E_POINTER;
@@ -543,7 +544,7 @@ HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
     AM_MEDIA_TYPE nt = {};
     HRESULT hr = mt_copy(&nt, &in);
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         std::swap(nt, g->want_);
     }
     mt_free(&nt);
@@ -557,7 +558,7 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
     tt::UnwindUndo pin_u(nullptr, ds::weak_pin_undo, true);
     ds::WeakStripe *st = nullptr;
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
         if (!mt) return E_POINTER;
         tmp = g->in_->mt_;
@@ -599,7 +600,11 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
         tmp.pbFormat = fmt;
     }
     if (!tt_poke_copy(mt, &tmp, sizeof tmp)) {
+        tt::UnwindUndo unk_undo(tmp.pUnk, [](void *p) {
+            if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+        }, false);
         if (tmp.pbFormat) tt_CoTaskMemFree(tmp.pbFormat);
+        unk_undo.end();
         if (tmp.pUnk) tt::com_release_safe(tmp.pUnk);
         return E_POINTER;
     }
@@ -607,7 +612,7 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
 }
 HRESULT GrabberImpl::SetBufferSamples(BOOL buffer)
 {
-    tt::ScopedLock l(g->lock_);
+    tt::UnwindLock l(g->lock_);
     g->buffer_ = buffer != 0;
     return S_OK;
 }
@@ -624,7 +629,7 @@ HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
     if (!buf) {
         size_t len = 0;
         {
-            tt::ScopedLock l(g->lock_);
+            tt::UnwindLock l(g->lock_);
             if (!g->buffer_) return E_INVALIDARG;
             if (!g->have_) return VFW_E_WRONG_STATE;
             len = g->buf_len_;
@@ -634,7 +639,7 @@ HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
         return S_OK;
     }
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         if (!g->buffer_) return E_INVALIDARG;
         if (!g->have_) return VFW_E_WRONG_STATE;
     }
@@ -643,7 +648,7 @@ HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
     BYTE *copy = nullptr;
     size_t len = 0;
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         if (!g->buffer_) return E_INVALIDARG;
         if (!g->have_) return VFW_E_WRONG_STATE;
         len = g->buf_len_;

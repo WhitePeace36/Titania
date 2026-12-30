@@ -760,7 +760,7 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
 {
     IMediaBuffer *old_held = nullptr;
     {
-        tt::ScopedLock l(d->m);
+        tt::UnwindLock l(d->m);
         WAVEFORMATEX f = {};
         memcpy(&f, wfx, n < sizeof f ? n : sizeof f);
         bool is_flt = (f.wFormatTag == 3);
@@ -780,7 +780,7 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
 }
 void dmo_detach(DmoState *d)
 {
-    tt::ScopedLock l(d->m);
+    tt::UnwindLock l(d->m);
     d->attached = d->in_set = d->out_set = d->in_float = false;
     d->mix_rate = 0;
     d->in = d->out = {};
@@ -829,7 +829,7 @@ public:
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         WAVEFORMATEX f;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->in_set) return DMO_E_TYPE_NOT_SET;
             if (type) return DMO_E_NO_MORE_ITEMS;
             if (!mt) return S_OK;
@@ -844,7 +844,7 @@ public:
         if (flags & DMO_SET_TYPEF_CLEAR) {
             IMediaBuffer *old_held = nullptr;
             {
-                tt::ScopedLock l(st->m);
+                tt::UnwindLock l(st->m);
                 if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;   /* a buffer's effect keeps the buffer's format */
                 old_held = st->drop_held_locked();
                 st->in_set = st->out_set = st->in_float = false;   /* the output type depends on the input type */
@@ -859,7 +859,7 @@ public:
         f.cbSize = 0;
         IMediaBuffer *old_held = nullptr;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (st->attached) return memcmp(&f, &st->in, sizeof f) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;   /* only the buffer's format */
             if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
             old_held = st->drop_held_locked();
@@ -875,7 +875,7 @@ public:
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (flags & ~(DMO_SET_TYPEF_TEST_ONLY | DMO_SET_TYPEF_CLEAR)) return E_INVALIDARG;
         if (flags & DMO_SET_TYPEF_CLEAR) {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;
             st->out_set = false; st->out = {};
             return S_OK;
@@ -883,7 +883,7 @@ public:
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         WAVEFORMATEX f = {};
         if (!st->acceptable(mt, &f)) return DMO_E_TYPE_NOT_ACCEPTED;
-        tt::ScopedLock l(st->m);
+        tt::UnwindLock l(st->m);
         /* in place: the output is the input format exactly */
         if (!st->in_set || f.wFormatTag != st->in.wFormatTag || f.nChannels != st->in.nChannels || f.nSamplesPerSec != st->in.nSamplesPerSec ||
             f.wBitsPerSample != st->in.wBitsPerSample || f.nBlockAlign != st->in.nBlockAlign || f.nAvgBytesPerSec != st->in.nAvgBytesPerSec)
@@ -898,7 +898,7 @@ public:
         if (!mt) return E_POINTER;
         WAVEFORMATEX f;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->in_set) return DMO_E_TYPE_NOT_SET;
             f = st->in;
         }
@@ -910,7 +910,7 @@ public:
         if (!mt) return E_POINTER;
         WAVEFORMATEX f;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->out_set) return DMO_E_TYPE_NOT_SET;
             f = st->out;
         }
@@ -922,7 +922,7 @@ public:
         if (!size || !lookahead || !align) return E_POINTER;
         DWORD sz;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->in_set) return DMO_E_TYPE_NOT_SET;
             sz = st->in.nBlockAlign;
         }
@@ -935,7 +935,7 @@ public:
         if (!size || !align) return E_POINTER;
         DWORD sz;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->out_set) return DMO_E_TYPE_NOT_SET;
             sz = st->out.nBlockAlign;
         }
@@ -949,7 +949,7 @@ public:
     {
         IMediaBuffer *old_held = nullptr;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             old_held = st->drop_held_locked();
             if (st->in_set) {   /* drops the effect's tail without allocating under dev->dsp_lock */
                 unsigned r = st->attached && st->mix_rate ? st->mix_rate : st->in.nSamplesPerSec;
@@ -975,7 +975,7 @@ public:
         if (!buf || !tt_probe_com_iface(buf, 6, true)) return E_POINTER;
         if (flags & ~DMO_INPUT_DATA_BUFFERF_ALL) return E_INVALIDARG;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
             if (st->held) return DMO_E_NOTACCEPTING;
         }
@@ -992,7 +992,7 @@ public:
         if (ghr != S_OK || (len && !p)) hr = E_FAIL;
         else if (!len) hr = S_FALSE;   /* nothing to process */
         else {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
             else if (st->held) hr = DMO_E_NOTACCEPTING;
             else { __atomic_store_n(&st->held, buf, __ATOMIC_RELEASE); st->held_pos = 0; st->held_gen = ++st->next_held_gen; refs.give(buf); }
@@ -1020,14 +1020,14 @@ public:
             auto *t = (PinTok *)p;
             IMediaBuffer *rel = nullptr;
             if (t->gen) {
-                tt::ScopedLock l(t->st->m);
+                tt::UnwindLock l(t->st->m);
                 rel = t->st->unpin_held_locked(t->gen);
             }
             delete t;
             if (rel) { tt::AppCall a; rel->Release(); }
         });
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
             if (!st->held) return S_FALSE;   /* no input: no output */
             if (!out_buf) return E_POINTER;
@@ -1116,7 +1116,7 @@ public:
         bool in_set, out_set;
         WAVEFORMATEX in_fmt;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             in_set = st->in_set; out_set = st->out_set; in_fmt = st->in;
         }
         if (mo && in_set) {   /* the types carry over */

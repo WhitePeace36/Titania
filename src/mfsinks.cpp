@@ -58,32 +58,6 @@ template <class T> static tt::ComBoxNode<T> *hold_comref(tt::CallRefs &refs, tt:
     if (b) refs.hold(b, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::ComBoxNode<T> *>(p)->release(); });
     return b;
 }
-template <class D>
-static inline bool mf_deque_can_push(const D &d) noexcept
-{
-    using T = typename D::value_type;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t chunks = d.size() / per_chunk + 2u;
-    size_t map_bytes = 0, need = 0;
-    if (!tt::checked_mul(chunks + 8u, 4u * sizeof(void *), &map_bytes) ||
-        !tt::checked_add(chunk_bytes, map_bytes, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
-template <class S>
-static inline bool mf_uset_can_insert(const S &s, size_t node_bytes = 64u) noexcept
-{
-    size_t need = node_bytes;
-    if (s.size() + 1 >= s.bucket_count()) {
-        size_t bc = s.bucket_count() < 16u ? 16u : s.bucket_count();
-        size_t rb = 0;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 }   /* namespace */
 
 TT_GUID(IID_IMFFinalizableMediaSink, 0xeaecb74a, 0x9a50, 0x42ce, 0x95, 0x41, 0x6a, 0x7f, 0x57, 0xaa, 0x4a, 0xd7);
@@ -106,7 +80,7 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
     bool reg()
     {
         tt::ScopedLock l(sink_timer_live_lock);
-        if (!mf_uset_can_insert(live_sink_timers)) return false;
+        if (!tt::try_hash_insert_probe(live_sink_timers)) return false;
         live_sink_timers.insert(static_cast<tt::IUnknown *>(this));
         return true;
     }
@@ -454,6 +428,7 @@ public:
     struct RenderToken {
         Sink *sink = nullptr;
         pthread_t tid = 0;
+        bool removed = false;
         RenderToken *next_retired = nullptr;
         static inline RenderToken *retired_head = nullptr;
         static void drain_retired()
@@ -493,9 +468,7 @@ public:
             while (requeue) {
                 RenderToken *t = requeue;
                 requeue = t->next_retired;
-                RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
-                do { t->next_retired = h; }
-                while (!__atomic_compare_exchange_n(&retired_head, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                t->retire();
             }
         }
         void retire();
@@ -519,9 +492,11 @@ public:
     {
         auto *tok = static_cast<RenderToken *>(p);
         if (!tok) return;
-        if (Sink *s = tok->sink) {
-            tt::PlainLock l(s->lock_);
-            s->render_over_locked(tok->tid, /*plain=*/true);
+        if (!tok->removed) {
+            if (Sink *s = tok->sink) {
+                tt::PlainLock l(s->lock_);
+                s->render_over_locked(tok->tid, /*plain=*/true);
+            }
         }
         tok->retire();
     }
@@ -1435,7 +1410,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             else hr = MF_E_INVALIDREQUEST;
         }
         else if (sink->state_ == Sink::PREROLLING || sink->state_ == Sink::PREROLLED) {
-            if (!mf_deque_can_push(sink->items_)) {
+            if (!tt::try_deque_push_ok(sink->items_)) {
                 hr = E_OUTOFMEMORY;
             } else {
                 if (sink->outstanding_) sink->outstanding_--;
@@ -1486,7 +1461,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
                 render_sync = true;
             }
         } else {
-            if (!mf_deque_can_push(sink->items_)) {
+            if (!tt::try_deque_push_ok(sink->items_)) {
                 hr = E_OUTOFMEMORY;
             } else {
                 if (sink->outstanding_) sink->outstanding_--;
@@ -1514,8 +1489,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             {
                 tt::NoStop ns;
                 sink->render_over_locked(tok->tid);
-                render_u.held(nullptr);
-                render_u.end();
+                tok->removed = true;
             }
             if (!sink->shutdown_ && (sink->state_ == Sink::RUNNING || (sink->r_->is_grabber() && sink->state_ == Sink::PAUSED))) {
                 if (sink->r_->is_grabber()) {
@@ -1526,8 +1500,17 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
                 }
             }
         }
-        delete tok;
-        sink->unref();
+        bool last_sink = false;
+        {
+            tt::NoStop ns;
+            render_u.held(nullptr);
+            render_u.end();
+            delete tok;
+            LONG cur = __atomic_load_n(&sink->int_refs_, __ATOMIC_ACQUIRE);
+            while (cur > 1 && !__atomic_compare_exchange_n(&sink->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (cur == 1) last_sink = true;
+        }
+        if (last_sink) sink->unref();
     } else sink->schedule_timer();
     return hr;
 }
@@ -1546,7 +1529,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) { prop_clear(&i.context); return MF_E_STREAMSINK_REMOVED; }
         bool immediate = (sink->state_ == Sink::STOPPED || sink->r_->rateless());
-        if (!immediate && !mf_deque_can_push(sink->items_)) { prop_clear(&i.context); return E_OUTOFMEMORY; }
+        if (!immediate && !tt::try_deque_push_ok(sink->items_)) { prop_clear(&i.context); return E_OUTOFMEMORY; }
         if (type == 1 /* MFSTREAMSINK_MARKER_ENDOFSEGMENT */) {
             sink->eos_pending_ = true;
             if (sink->state_ == Sink::PREROLLING) {
@@ -1911,8 +1894,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             {
                 tt::NoStop ns;
                 sink->render_over_locked(tok->tid);
-                render_u.held(nullptr);
-                render_u.end();
+                tok->removed = true;
             }
             if (!sink->shutdown_ && sink->state_ == Sink::RUNNING) {
                 if (sink->r_->is_grabber()) {
@@ -1923,9 +1905,18 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                 }
             }
         }
-        delete tok;
-        sink->unref();
         sink->schedule_timer();
+        bool last_sink = false;
+        {
+            tt::NoStop ns;
+            render_u.held(nullptr);
+            render_u.end();
+            delete tok;
+            LONG cur = __atomic_load_n(&sink->int_refs_, __ATOMIC_ACQUIRE);
+            while (cur > 1 && !__atomic_compare_exchange_n(&sink->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (cur == 1) last_sink = true;
+        }
+        if (last_sink) sink->unref();
     } else if (resched) {
         sink->schedule_timer();
     }

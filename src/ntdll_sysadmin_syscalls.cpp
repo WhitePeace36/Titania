@@ -1749,14 +1749,14 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
         break;
     }
     if (!found) return ST_OBJECT_PATH_NOT_FOUND;
+    DWORD mapped = map_rw_access(access) | (access & 0x01000000u);
+    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F0003u)) {
+        tt_object_handle_unpin(found);
+        return ST_ACCESS_DENIED;
+    }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_object_handle_unpin(found);
         return (NTSTATUS)0xC0000061;
-    }
-    DWORD mapped = map_rw_access(access) | (access & 0x01000000u);
-    if (mapped == 0x00800000u || (access & ~0xF31F0003u)) {
-        tt_object_handle_unpin(found);
-        return ST_ACCESS_DENIED;
     }
     DWORD rights = 0;
     if (DWORD se = tt_object_access_check(found, access, false, &rights)) {

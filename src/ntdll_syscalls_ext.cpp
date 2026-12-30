@@ -2165,8 +2165,12 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     OA_ oa_copy{}; std::u16string name; bool has_name = false;
     if (!tt_alpc::read_oa_name_impl(oa, oa_copy, name, has_name, &st, create, true)) return st;
     if (!bd) return ST_INVALID_PARAMETER;
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    const bool bad_access = (!create && !access) || (access & ~0xF30F000Fu);
+    if (create) {
+        if (bad_access) return ST_ACCESS_DENIED;
+        if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+            return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    }
     bool inherit = (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0;
     struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } sa = {
         (DWORD)sizeof sa, oa_copy.SecurityDescriptor, inherit ? TRUE : FALSE };
@@ -2175,15 +2179,13 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     HANDLE h = NULL;
     DWORD req_access = create
         ? (tt_dir_rights(access) | (access & 0x01000000u))
-        : ((access & 0x02000000u /* MAXIMUM_ALLOWED */)
-            ? ((tt_dir_rights(access & ~0x02000000u) & ~0x00800000u) | (access & 0x03000000u))
-            : (tt_dir_rights(access) | (access & 0x01000000u)));
+        : (bad_access
+            ? 0x04000000u
+            : ((access & 0x02000000u /* MAXIMUM_ALLOWED */)
+                ? ((tt_dir_rights(access & ~0x02000000u) & ~0x00800000u) | (access & 0x03000000u))
+                : (tt_dir_rights(access) | (access & 0x01000000u))));
     if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, req_access, inherit, &h))) return st;
     tt::Ref h_hold = tt::handle(h, 0);
-    if (!create && (!access || (access & 0x0CE00000u) || ((access & 0x001FFFFFu) & ~0x000F000Fu))) {
-        if (h_hold) tt_handle_close_if(h, h_hold.get());
-        return ST_ACCESS_DENIED;
-    }
     if (!tt_poke_copy(out, &h, sizeof h)) {
         if (h_hold) tt_handle_close_if(h, h_hold.get());
         return ST_ACCESS_VIOLATION;

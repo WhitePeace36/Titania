@@ -28,6 +28,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/nosuspend.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
@@ -386,7 +388,7 @@ static bool dib_stride(int32_t width, uint16_t bpp, size_t *out_stride)
 
 static bool dib_dims(const BITMAPINFOHEADER_ *bi, uint32_t *out_w, uint32_t *out_h, bool *out_topdown = nullptr)
 {
-    if (!bi || !tt_mem_readable(bi, sizeof(BITMAPINFOHEADER_)) || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return false;
+    if (!bi || !tt_mem_readable(bi, sizeof(BITMAPINFOHEADER_)) || bi->biSize < sizeof(BITMAPINFOHEADER_)) return false;
     /* codecs read extradata up to biSize (ffmpeg extradata, palettes): a direct ICSendMessage caller may lie */
     if (bi->biSize > sizeof(BITMAPINFOHEADER_) && !tt_mem_readable(bi, bi->biSize)) return false;
     if (bi->biWidth <= 0) return false;
@@ -440,7 +442,7 @@ static bool dib_bitfields_ok(const BITMAPINFOHEADER_ *bi)
 
 static size_t dib_header_bytes(const BITMAPINFOHEADER_ *bi)
 {
-    if (!bi || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return 0;
+    if (!bi || bi->biSize < sizeof(BITMAPINFOHEADER_)) return 0;
     if (!dib_bitfields_ok(bi)) return 0;
     size_t extra = 0;
     if (bi->biBitCount <= 8) {
@@ -450,7 +452,9 @@ static size_t dib_header_bytes(const BITMAPINFOHEADER_ *bi)
     } else if (bi->biClrUsed > 0 && bi->biClrUsed <= 256u) {
         extra = (size_t)bi->biClrUsed * sizeof(RGBQUAD_);
     }
-    return (size_t)bi->biSize + extra;
+    size_t total = 0;
+    if (!tt::checked_add((size_t)bi->biSize, extra, &total)) return 0;
+    return total;
 }
 
 static uint32_t dib_colors(const BITMAPINFOHEADER_ &h, const void *table, RGBQUAD_ *pal)   /* 0 without a readable colour table */
@@ -474,7 +478,7 @@ static bool dib_snapshot(const BITMAPINFOHEADER_ *bi, DibSnap &s)
     if (!bi || !tt_mem_readable(bi, sizeof s.h)) return false;
     memcpy(&s.h, bi, sizeof s.h);
     const DWORD size = s.h.biSize;
-    if (size < sizeof s.h || size > 65536u || (size > sizeof s.h && !tt_mem_readable(bi, size)) || !dib_bitfields_ok(&s.h)) return false;
+    if (size < sizeof s.h || (size > sizeof s.h && !tt_mem_readable(bi, size)) || !dib_bitfields_ok(&s.h)) return false;
     if (s.h.biCompression == BI_BITFIELDS_) {
         if (!tt_mem_readable(bi + 1, sizeof s.masks)) return false;
         memcpy(s.masks, bi + 1, sizeof s.masks);
@@ -1642,15 +1646,15 @@ struct FfmpegIn {
         if (!bi || !tt_mem_readable(bi, sizeof h)) return ICERR_BADFORMAT_;
         memcpy(&h, bi, sizeof h);
         const DWORD size = h.biSize;
-        if (size < sizeof h || size > 65536u) return ICERR_BADFORMAT_;
+        if (size < sizeof h) return ICERR_BADFORMAT_;
         h.biSize = sizeof h;
+        if (size > sizeof h && !tt_mem_readable(bi, size)) return ICERR_BADFORMAT_;
         ncolors = dib_colors(h, (const uint8_t *)bi + size, pal);
         if (size == sizeof h) return ICERR_OK_;
-        if (!tt_mem_readable(bi, size)) return ICERR_BADFORMAT_;
         extra_n = size - (uint32_t)sizeof h;
-        if (!(extra = (uint8_t *)malloc(extra_n))) return ICERR_MEMORY_;
+        if (!tt::can_alloc_hw(extra_n) || !(extra = (uint8_t *)malloc(extra_n))) return ICERR_MEMORY_;
         refs.hold(extra, free);
-        memcpy(extra, bi + 1, extra_n);
+        if (!tt_peek_copy(extra, bi + 1, extra_n)) return ICERR_BADFORMAT_;
         return ICERR_OK_;
     }
 };
@@ -1947,6 +1951,8 @@ static std::vector<InstalledCodec> g_installed;
 static std::vector<HicEntry *> g_hics;
 static HicEntry *g_hic_retired = nullptr;
 static ULONG_PTR g_next_hic = 0x40410000u;
+static void msvfw32_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_msvfw32_drain_hook, msvfw32_drain_retired)
 
 static void drain_retired_hics()
 {
@@ -2015,13 +2021,14 @@ static void free_hic_entry_locked(HicEntry *e)
     if (it != g_hics.end()) g_hics.erase(it);
 }
 
-static void free_hic_entry(HicEntry *e)
+static void free_hic_entry_unguard(HicEntry *e, tt::UnwindUndo &undo)
 {
     {
         tt::ScopedLock l(g_ic_lock);
         free_hic_entry_locked(e);
+        delete e;
+        undo.end();
     }
-    delete e;
     drain_retired_hics();
 }
 
@@ -2031,6 +2038,7 @@ static void free_hic_entry_plain(HicEntry *e)
     free_hic_entry_locked(e);
     e->next_retired = g_hic_retired;
     __atomic_store_n(&g_hic_retired, e, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_msvfw32_drain_hook);
 }
 
 static void free_hic_mod(void *p)
@@ -2041,12 +2049,17 @@ static void free_hic_mod(void *p)
     if (free_lib) free_lib(mod);
 }
 
-static void teardown_hic(HicEntry *e)
+static void teardown_hic(HicEntry *e, tt::UnwindUndo *handoff = nullptr)
 {
     HMODULE mod = e->mod;
     /* at_end=false for FreeLibrary (calls guest DllMain); at_end=true for host g_hics/HicEntry cleanup */
     tt::UnwindUndo undo_mod(mod, free_hic_mod);
-    tt::UnwindUndo undo_entry(e, [](void *p) { free_hic_entry_plain(static_cast<HicEntry *>(p)); }, true);
+    tt::UnwindUndo undo_entry(nullptr, [](void *p) { if (p) free_hic_entry_plain(static_cast<HicEntry *>(p)); }, true);
+    {
+        tt::NoStop ns;
+        undo_entry.held(e);
+        if (handoff) handoff->end();
+    }
 
     if (e->hdrv) {
         if (e->owns_hdrv) {
@@ -2058,8 +2071,7 @@ static void teardown_hic(HicEntry *e)
         if (tt_code_callable((const void *)e->proc)) { tt::AppCall app; e->proc(0, e->h, DRV_DISABLE_, 0, 0); }
         if (tt_code_callable((const void *)e->proc)) { tt::AppCall app; e->proc(0, e->h, DRV_FREE_, 0, 0); }
     }
-    undo_entry.end();
-    free_hic_entry(e);
+    free_hic_entry_unguard(e, undo_entry);
     undo_mod.end();
     free_hic_mod(mod);
 }
@@ -2068,19 +2080,22 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
                              HMODULE mod, const std::u16string &drv_name)
 {
     if (!tt_code_callable((const void *)proc)) return nullptr;
-    auto *e = new (std::nothrow) HicEntry();
-    if (!e) return nullptr;
-    e->fccType = fccType;
-    e->fccHandler = fccHandler;
-    e->proc = proc;
-    e->mod = mod;
-    e->driver_name = drv_name;
     HANDLE h = nullptr;
+    HicEntry *e = nullptr;
     tt::UnwindUndo undo_entry(nullptr, [](void *p) {
         if (p) free_hic_entry_plain(static_cast<HicEntry *>(p));
     }, true);
     {
         tt::ScopedLock l(g_ic_lock);
+        if (!tt::try_vec_grow(g_hics, g_hics.size() + 1)) return nullptr;
+        e = new (std::nothrow) HicEntry();
+        if (!e) return nullptr;
+        e->fccType = fccType;
+        e->fccHandler = fccHandler;
+        e->proc = proc;
+        e->mod = mod;
+        if (!tt::try_str_reserve(e->driver_name, drv_name.size())) { delete e; return nullptr; }
+        e->driver_name.assign(drv_name);
         if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
         h = (HANDLE)g_next_hic;
         e->h = h;
@@ -2092,8 +2107,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     LRESULT loaded = 0;
     { tt::AppCall app; loaded = proc(0, h, DRV_LOAD_, 0, 0); }
     if (!loaded || !tt_code_callable((const void *)proc)) {
-        undo_entry.end();
-        free_hic_entry(e);
+        free_hic_entry_unguard(e, undo_entry);
         return nullptr;
     }
     { tt::AppCall app; proc(0, h, DRV_ENABLE_, 0, 0); }
@@ -2112,8 +2126,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     if (!drv_id) {
         if (tt_code_callable((const void *)proc)) { tt::AppCall app; proc(0, h, DRV_DISABLE_, 0, 0); }
         if (tt_code_callable((const void *)proc)) { tt::AppCall app; proc(0, h, DRV_FREE_, 0, 0); }
-        undo_entry.end();
-        free_hic_entry(e);
+        free_hic_entry_unguard(e, undo_entry);
         return nullptr;
     }
 
@@ -2297,17 +2310,6 @@ static void close_dd_hic(HANDLE hic, bool begun)
     tt_ICClose(hic);
 }
 
-static void teardown_dd(DrawDibState *dd)
-{
-    if (!dd) return;
-    close_dd_hic(dd->hic, dd->hic_begun);
-    if (dd->own_pal && dd->hpal) {
-        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-        if (del_obj) del_obj(dd->hpal);
-    }
-    delete dd;
-}
-
 static DrawDibState *g_dd_retired = nullptr;
 static void drain_retired_dds()
 {
@@ -2325,6 +2327,45 @@ static void drain_retired_dds()
     }
 }
 
+static void msvfw32_drain_retired(void)
+{
+    drain_retired_hics();
+    drain_retired_dds();
+}
+
+static void retire_dd_plain(DrawDibState *d)
+{
+    if (!d) return;
+    tt::PlainLock l(g_dd_lock);
+    auto it = std::find(g_dds.begin(), g_dds.end(), d);
+    if (it != g_dds.end()) g_dds.erase(it);
+    d->next_retired = g_dd_retired;
+    __atomic_store_n(&g_dd_retired, d, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_msvfw32_drain_hook);
+}
+
+static void teardown_dd(DrawDibState *dd, tt::UnwindUndo *handoff = nullptr)
+{
+    if (!dd) return;
+    tt::UnwindUndo undo_dd(nullptr, [](void *p) { retire_dd_plain(static_cast<DrawDibState *>(p)); }, true);
+    {
+        tt::NoStop ns;
+        undo_dd.held(dd);
+        if (handoff) handoff->end();
+    }
+    close_dd_hic(dd->hic, dd->hic_begun);
+    if (dd->own_pal && dd->hpal) {
+        auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del_obj) del_obj(dd->hpal);
+    }
+    {
+        tt::NoStop ns;
+        undo_dd.end();
+        delete dd;
+    }
+    drain_retired_dds();
+}
+
 struct DdRef {
     DrawDibState *ptr = nullptr;
     tt::UnwindUndo undo_;
@@ -2333,11 +2374,13 @@ struct DdRef {
         if (!p) return;
         auto *d = static_cast<DrawDibState *>(p);
         tt::PlainLock l(g_dd_lock);
-        if (--d->inflight == 0 && d->closing) {
+        if (d->inflight > 0) d->inflight--;
+        if (d->inflight == 0 && d->closing) {
             auto it = std::find(g_dds.begin(), g_dds.end(), d);
             if (it != g_dds.end()) g_dds.erase(it);
             d->next_retired = g_dd_retired;
             __atomic_store_n(&g_dd_retired, d, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_msvfw32_drain_hook);
         }
     }
     __attribute__((always_inline)) explicit DdRef(HANDLE h)
@@ -2363,9 +2406,9 @@ struct DdRef {
                 if (it != g_dds.end()) g_dds.erase(it);
                 destroy = true;
             }
-            undo_.end();
+            if (!destroy) undo_.end();
         }
-        if (destroy) teardown_dd(ptr);
+        if (destroy) teardown_dd(ptr, &undo_);
     }
     DdRef(const DdRef &) = delete;
     DdRef &operator=(const DdRef &) = delete;
@@ -3389,14 +3432,16 @@ static WINAPI LRESULT tt_ICClose(HANDLE hic)
     drain_retired_hics();
     HicEntry *e = nullptr;
     bool now = false;
+    tt::UnwindUndo undo_td(nullptr, [](void *p) { if (p) free_hic_entry_plain(static_cast<HicEntry *>(p)); }, true);
     {
         tt::ScopedLock l(g_ic_lock);
         e = find_hic_locked(hic);
         if (!e) return ICERR_BADHANDLE_;
         e->closing = true;
         now = (e->inflight == 0);
+        if (now) undo_td.held(e);
     }
-    if (now) teardown_hic(e);
+    if (now) teardown_hic(e, &undo_td);
     return ICERR_OK_;
 }
 
@@ -3411,11 +3456,12 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
         if (!p) return;
         auto *he = static_cast<HicEntry *>(p);
         tt::PlainLock l(g_ic_lock);
-        he->inflight--;
+        if (he->inflight > 0) he->inflight--;
         if (he->inflight == 0 && he->closing) {
             free_hic_entry_locked(he);
             he->next_retired = g_hic_retired;
             __atomic_store_n(&g_hic_retired, he, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_msvfw32_drain_hook);
         }
     }, true);
     {
@@ -3442,10 +3488,10 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
     {
         tt::ScopedLock l(g_ic_lock);
         e->inflight--;
-        undo_inflight.end();
         finish = (e->inflight == 0 && e->closing);
+        if (!finish) undo_inflight.end();
     }
-    if (finish) teardown_hic(e);
+    if (finish) teardown_hic(e, &undo_inflight);
     return r;
 }
 
@@ -3707,8 +3753,10 @@ static std::vector<uint8_t> dib_header_copy(const BITMAPINFO_ *bi)
     BITMAPINFOHEADER_ h = {};
     if (!bi || !tt_peek_copy(&h, bi, sizeof h)) return {};
     size_t need = dib_header_bytes(&h);
-    if (!need) return {};
-    std::vector<uint8_t> v(need);
+    if (!need || !tt_mem_readable(bi, need)) return {};
+    std::vector<uint8_t> v;
+    if (!tt::try_vec_grow(v, need)) return {};
+    v.resize(need);
     if (!tt_peek_copy(v.data(), bi, v.size())) v.clear();
     if (v.size()) memcpy(v.data(), &h, sizeof h);
     return v;
@@ -4030,6 +4078,7 @@ static WINAPI BOOL tt_DrawDibClose(HANDLE hdd)
 {
     DrawDibState *dd = nullptr;
     bool now = false;
+    tt::UnwindUndo undo_dd(nullptr, [](void *p) { retire_dd_plain(static_cast<DrawDibState *>(p)); }, true);
     {
         tt::ScopedLock l(g_dd_lock);
         for (auto it = g_dds.begin(); it != g_dds.end(); ++it) {
@@ -4037,13 +4086,13 @@ static WINAPI BOOL tt_DrawDibClose(HANDLE hdd)
                 dd = *it;
                 dd->closing = true;
                 now = (dd->inflight == 0);
-                if (now) g_dds.erase(it);
+                if (now) { g_dds.erase(it); undo_dd.held(dd); }
                 break;
             }
         }
     }
     if (!dd) return FALSE;
-    if (now) teardown_dd(dd);
+    if (now) teardown_dd(dd, &undo_dd);
     return TRUE;
 }
 
@@ -4055,7 +4104,7 @@ static WINAPI BOOL tt_DrawDibEnd(HANDLE hdd)
     bool old_hic_begun = false;
     HANDLE old_pal = nullptr;
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
         old_hic = dd->hic; old_hic_begun = dd->hic_begun;
         dd->hic = nullptr; dd->hic_begun = false;
@@ -4131,8 +4180,11 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         /* a codec whose only output has 8 bits writes its colours too (bug: behind a bare header on our stack) */
         tt::CallRefs hic_refs;
         size_t out_cap = sizeof(BITMAPINFOHEADER_) + 256 * sizeof(RGBQUAD_);
-        size_t in_aligned = (in_hdr_sz + 7u) & ~size_t(7u);
-        uint8_t *g_hdrs = (uint8_t *)tt_heap_alloc(in_aligned + out_cap, true);
+        size_t in_aligned = 0, total_hdrs = 0;
+        if (!tt::checked_add(in_hdr_sz, (size_t)7u, &in_aligned)) return FALSE;
+        in_aligned &= ~size_t(7u);
+        if (!tt::checked_add(in_aligned, out_cap, &total_hdrs)) return FALSE;
+        uint8_t *g_hdrs = (uint8_t *)tt_heap_alloc(total_hdrs, true);
         if (!g_hdrs) return FALSE;
         hic_refs.hold(g_hdrs, [](void *p) { tt_heap_free(p); });
         memcpy(g_hdrs, lpbi, in_hdr_sz);
@@ -4449,7 +4501,7 @@ static WINAPI void *tt_DrawDibGetBuffer(HANDLE hdd, BITMAPINFOHEADER_ *lpbi, DWO
     void *frame_ptr = nullptr;
     std::vector<uint8_t> bi_copy;
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
         if (!dd->has_frame || dd->frame_buf.empty()) return nullptr;
         frame_ptr = dd->frame_buf.data();
@@ -4469,7 +4521,7 @@ static WINAPI HANDLE tt_DrawDibGetPalette(HANDLE hdd)
 {
     DdRef ref(hdd);
     if (!ref.ptr) return nullptr;
-    tt::ScopedLock op(ref.ptr->op_mtx);
+    tt::UnwindLock op(ref.ptr->op_mtx);
     return ref.ptr->hpal;
 }
 
@@ -4479,7 +4531,7 @@ static WINAPI BOOL tt_DrawDibSetPalette(HANDLE hdd, HANDLE hpal)
     if (!ref.ptr) return FALSE;
     HANDLE old_pal = nullptr;
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
         if (dd->own_pal && dd->hpal && dd->hpal != hpal) old_pal = dd->hpal;
         dd->hpal = hpal;
@@ -4504,7 +4556,7 @@ static WINAPI BOOL tt_DrawDibChangePalette(HANDLE hdd, int iStart, int iLen, PAL
     if (!ref.ptr) return FALSE;
     HANDLE hpal = nullptr;
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
         if (dd->bi_out_buf.size() >= sizeof(BITMAPINFOHEADER_)) {
             auto *bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
@@ -4533,7 +4585,7 @@ static WINAPI UINT tt_DrawDibRealize(HANDLE hdd, HDC hdc, BOOL fBackground)
     if (!hdd || !hdc) return 0;
     DdRef ref(hdd);
     if (!ref.ptr) return 0;
-    tt::ScopedLock op(ref.ptr->op_mtx);
+    tt::UnwindLock op(ref.ptr->op_mtx);
     if (!ref.ptr->hpal) return 0;
     auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
     auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
@@ -4545,7 +4597,7 @@ static WINAPI BOOL tt_DrawDibStart(HANDLE hdd, DWORD rate)
 {
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    tt::ScopedLock op(ref.ptr->op_mtx);
+    tt::UnwindLock op(ref.ptr->op_mtx);
     ref.ptr->started = true;
     ref.ptr->rate = rate;
     return TRUE;
@@ -4555,7 +4607,7 @@ static WINAPI BOOL tt_DrawDibStop(HANDLE hdd)
 {
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    tt::ScopedLock op(ref.ptr->op_mtx);
+    tt::UnwindLock op(ref.ptr->op_mtx);
     ref.ptr->started = false;
     return TRUE;
 }
@@ -4567,7 +4619,7 @@ static WINAPI BOOL tt_DrawDibTime(HANDLE hdd, DRAWDIBTIME_ *lpddtime)
     if (!ref.ptr) return FALSE;
     DRAWDIBTIME_ t = {};
     {
-        tt::ScopedLock op(ref.ptr->op_mtx);
+        tt::UnwindLock op(ref.ptr->op_mtx);
         t = ref.ptr->timing;
         ref.ptr->timing = {};
     }
