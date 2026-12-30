@@ -745,7 +745,8 @@ public:
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         Graph *g = nullptr;
         bool cleaned = false;
-        int refs = 2;   /* 1 held by Graph::async_gate_, 1 held by async_run_main */
+        bool abandoned = false;
+        int refs = 2;   /* 1 held by Graph::async_gate_ (or spawning_gate_), 1 held by async_run_main */
         AsyncGate *next_retired = nullptr;
         static inline AsyncGate *retired_head = nullptr;
         explicit AsyncGate(Graph *graph) : g(graph) {}
@@ -775,6 +776,7 @@ public:
         }
     };
     AsyncGate *async_gate_ = nullptr;     /* protected by lock_; lock order: lock_ -> gate->mu -> async_lock_ */
+    AsyncGate *spawning_gate_ = nullptr;  /* protected by async_lock_; in-flight gate while async_spawning_ is true */
     unsigned run_gen_ = 0;           /* the run that counts: a start whose number is older has been cancelled */
     FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
     struct ChangeToken {
@@ -2836,7 +2838,7 @@ public:
         auto *gate = static_cast<AsyncGate *>(p);
         if (!gate) return;
         tt_mutex_lock_plain(&gate->mu);
-        if (gate->g && !gate->cleaned) {
+        if (gate->g && !gate->cleaned && !__atomic_load_n(&gate->abandoned, __ATOMIC_ACQUIRE)) {
             gate->cleaned = true;
             gate->g->cleanup_dead_worker_locked(/*plain=*/true);
         }
@@ -2853,8 +2855,15 @@ public:
         {
             tt::ScopedLock gl(gate->mu);
             g = gate->g;
-            if (g) {
-                tt::ScopedLock al(g->async_lock_);
+        }
+        if (g) {
+            tt::ScopedLock al(g->async_lock_);
+            while (g->async_spawning_ && !__atomic_load_n(&gate->abandoned, __ATOMIC_ACQUIRE) &&
+                   !g->async_quit_ && !tt_process_only_exiter())
+                tt_cond_wait_look(&g->async_cond_, &g->async_lock_);
+            if (__atomic_load_n(&gate->abandoned, __ATOMIC_ACQUIRE) || g->async_quit_ || tt_process_only_exiter()) {
+                g = nullptr;
+            } else {
                 g->async_tid_ = pthread_self();
                 g->async_tid_set_ = true;
             }
@@ -2862,7 +2871,12 @@ public:
         if (!g) {
             {
                 tt::NoStop ns;
-                worker_undo.end();
+                {
+                    tt::ScopedLock gl(gate->mu);
+                    gate->cleaned = true;
+                    gate->g = nullptr;
+                    worker_undo.end();
+                }
                 gate->drop_deferred();
             }
             AsyncGate::drain_retired();
@@ -2958,9 +2972,16 @@ public:
     {
         auto *g = static_cast<Graph *>(p);
         if (!g) return;
-        tt::PlainLock al(g->async_lock_);
-        g->async_spawning_ = false;
-        pthread_cond_broadcast(&g->async_cond_);
+        AsyncGate *abandoned_gate = nullptr;
+        {
+            tt::PlainLock al(g->async_lock_);
+            abandoned_gate = g->spawning_gate_;
+            g->spawning_gate_ = nullptr;
+            if (abandoned_gate) __atomic_store_n(&abandoned_gate->abandoned, true, __ATOMIC_RELEASE);
+            g->async_spawning_ = false;
+            pthread_cond_broadcast(&g->async_cond_);
+        }
+        if (abandoned_gate) abandoned_gate->drop_deferred();
     }
     HRESULT schedule_run(unsigned gen)
     {
@@ -3024,8 +3045,16 @@ public:
             HANDLE new_th = nullptr;
             AsyncGate *gate = new (std::nothrow) AsyncGate(this);
             if (gate) {
+                {
+                    tt::ScopedLock al(async_lock_);
+                    spawning_gate_ = gate;
+                }
                 new_th = thread_start(async_run_main, gate);
                 if (!new_th) {
+                    {
+                        tt::ScopedLock al(async_lock_);
+                        spawning_gate_ = nullptr;
+                    }
                     gate->g = nullptr;
                     gate->drop();
                     gate->drop();
@@ -3040,6 +3069,7 @@ public:
                     have_thread = true;
                 }
                 tt::ScopedLock al(async_lock_);
+                spawning_gate_ = nullptr;
                 async_spawning_ = false;
                 spawn_undo.end();
                 pthread_cond_broadcast(&async_cond_);

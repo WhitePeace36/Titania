@@ -76,12 +76,14 @@ class CallRefs {
             return;
         }
         if (r->n) {
-            UnwindUndo retry(r, undo_all, true, true);
+            UnwindUndo retry(r, undo_all, false, true);
+            UnwindUndo end_retire(r, [](void *q) { if (q && tt_unwind_ending) retire((Refs *)q); }, true, true);
             while (r->n) {
                 Ref x = r->buf()[--r->n];
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 x.undo(x.obj);
             }
+            end_retire.end();
             retry.end();
         }
         delete r;

@@ -47,13 +47,17 @@ struct tt_completing {
     void wait(pthread_cond_t *c, pthread_mutex_t *m)
     {
         if (!under_way) return;
-        __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(m);
         tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
-        waiters++;
-        u.held(this);
-        while (under_way && !tt_process_only_exiter()) tt_cond_wait_look(c, m);
-        waiters--;
-        u.end();
+        pthread_mutex_lock(m);
+        if (under_way) {
+            __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
+            waiters++;
+            u.held(this);
+            while (under_way && !tt_process_only_exiter()) tt_cond_wait_look(c, m);
+            waiters--;
+            u.end();
+        }
     }
 };
 
