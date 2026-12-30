@@ -10350,6 +10350,9 @@ int prctl(int op, ...) {
                      kept, clobber_rc, (void *)after.sa_sigaction == g_sigsys_handler ? 1 : 0,
                      addr_in_ntdll_rx((void *)after.sa_sigaction));
             log_line(b);
+            /* Queue SIG_STACKDUMP (SIGRTMIN+6) on TID==PID so when async signals unblock with borrowed GS != 0
+             * and bound_thread == NULL, stackdump_handler must treat TID==PID as host-only (no main_thread touch). */
+            real_syscall(SYS_tgkill, getpid(), getpid(), SIGRTMIN + 6);
         }
         in_hook = 0;
     }

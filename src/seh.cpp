@@ -4657,16 +4657,13 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         FaultHandlerGuard() { tt_in_fault_handler++; }
         ~FaultHandlerGuard() { tt_in_fault_handler--; }
     } fh_guard;
-    unsigned long gs = read_gs_base();    /* async-signal-safe: is this a Titania thread? */
+    tt_thread *bt = tt_process::bound_thread;   /* async-signal-safe (host-FS TLS): parked EOS TID==PID may hold borrowed GS */
+    bool pe_thread = bt != nullptr && bt->teb != nullptr;
     bool gs_restored = false;
-    if (!gs) {
-        if (tt_thread *bt = tt_process::bound_thread; bt && bt->teb) {
-            gs = (unsigned long)(uintptr_t)bt->teb;
-            syscall(SYS_arch_prctl, ARCH_SET_GS, gs);
-            gs_restored = true;
-        }
+    if (pe_thread && !read_gs_base()) {
+        syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)(uintptr_t)bt->teb);
+        gs_restored = true;
     }
-    bool pe_thread = gs != 0;
     if (gs_restored && sig == SIGSEGV && si->si_code == SEGV_MAPERR && !(uc->uc_mcontext.gregs[REG_ERR] & 0x10)) {
         /* Program zeroed GS_BASE (e.g. push/pop %gs) then read %gs: (TEB): retry with GS_BASE restored. */
         if (insn_has_prefix(pc, 0x65)) return;
@@ -5151,8 +5148,7 @@ void tt_fault_gp(void *ucv, uint16_t err)
     /* only the program's code (a module, a function table, memory it allocated): anything else would take the host
      * crash path below, which puts back the previous SIGSEGV action for the whole process (review 172 L3); it stays
      * a Linux system call */
-    unsigned long gs = read_gs_base();
-    if (!gs) return;
+    if (!tt_process::bound_thread || !read_gs_base()) return;
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     bool known = is_known_code_signal(pc, false);
     if (!known) {
@@ -5178,8 +5174,7 @@ void tt_fault_gp(void *ucv, uint16_t err)
 void tt_fault_exec(void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
-    unsigned long gs = read_gs_base();
-    if (!gs) return;
+    if (!tt_process::bound_thread || !read_gs_base()) return;
     siginfo_t si;
     memset(&si, 0, sizeof si);
     si.si_signo = SIGSEGV; si.si_code = SEGV_MAPERR;   /* (not ACCERR: no guard page or stack zone of the runtime's) */
@@ -5285,8 +5280,7 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
         return;
     }
     if (tt_signal_foreign(sig, si, ucv)) return;
-    unsigned long gs = read_gs_base();
-    if (!gs) return;
+    if (!tt_process::bound_thread || !read_gs_base()) return;
     /* async-signal-safe: the thread may be stopped anywhere (in malloc, in the dynamic loader): no snprintf, tt_log
      * or dladdr, the line goes out with write */
     CONTEXT ctx; ucontext_to_context((ucontext_t *)ucv, &ctx);
