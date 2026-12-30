@@ -24,6 +24,9 @@
 #include "util/retire_drain.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
+#include "util/guest_copy.h"
+#include "util/guest_raise.h"
+#include "util/host_io.h"
 #include <vector>
 #include <errno.h>
 #include <limits.h>
@@ -144,6 +147,43 @@ struct KeepErrnoMs {
 };
 using tt::KeepErrno;
 #define KCALL(name, ...) ([&]() { KeepErrnoMs k_; return name##_p()(__VA_ARGS__); }())
+[[gnu::noinline]] CDECL bool file_read_host_ms(HANDLE h, void *b, DWORD n, DWORD *got)
+{
+    KeepErrnoMs k;
+    *got = 0;
+    return tt_file_read_host(h, b, n, got, nullptr);
+}
+[[gnu::noinline]] CDECL bool file_write_host_ms(HANDLE h, const void *b, DWORD n, DWORD *written)
+{
+    KeepErrnoMs k;
+    *written = 0;
+    return tt_file_write_host(h, b, n, written, nullptr);
+}
+/* Stage wide console output into < 2 GiB guest-addressable scratch with OOM check and partial-write loop. */
+[[gnu::noinline]] CDECL bool write_console_w_staged(HANDLE h, const WCHAR *p, size_t nchars)
+{
+    if (!nchars) return true;
+    constexpr DWORD kChunk = 2048;
+    struct ConStage { WCHAR buf[kChunk]; DWORD written; };
+    tt::GuestScratch<ConStage> st;
+    if (!st) {
+        SetLastError_p()(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return false;
+    }
+    KeepErrnoMs k;
+    size_t done = 0;
+    while (done < nchars) {
+        DWORD take = (nchars - done > kChunk) ? kChunk : (DWORD)(nchars - done);
+        if (take == kChunk && nchars - done > kChunk && p[done + take - 1] >= 0xD800 && p[done + take - 1] < 0xDC00)
+            take--;
+        memcpy(st->buf, p + done, (size_t)take * sizeof(WCHAR));
+        st->written = 0;
+        if (!WriteConsoleW_p()(h, st->buf, take, &st->written, nullptr) || !st->written || st->written > take)
+            return false;
+        done += st->written;
+    }
+    return true;
+}
 HANDLE cur_process() { return (HANDLE)(intptr_t)-1; }
 
 int crt_lock_n(int n);
@@ -478,7 +518,7 @@ int check_bom(HANDLE h, int oflags, bool seek)
 {
     unsigned char bom[3];
     DWORD r = 0;
-    if (!KCALL(ReadFile, h, bom, 3, &r, nullptr)) return oflags;
+    if (!file_read_host_ms(h, bom, 3, &r)) return oflags;
     if (r == 3 && !memcmp(bom, utf8_bom, 3)) oflags = (oflags & ~(O_WTEXT_ | O_U16TEXT_)) | O_U8TEXT_;
     else if (r >= 2 && !memcmp(bom, utf16_bom, 2)) {
         if (seek && r > 2) { int64_t np; KCALL(SetFilePointerEx, h, (int64_t)2, &np, 0); }
@@ -489,7 +529,10 @@ int check_bom(HANDLE h, int oflags, bool seek)
 bool write_all(HANDLE h, const void *p, DWORD n)
 {
     DWORD done = 0, w;
-    while (done < n && KCALL(WriteFile, h, (const char *)p + done, n - done, &w, nullptr) && w) done += w;
+    while (done < n && file_write_host_ms(h, (const char *)p + done, n - done, &w) && w) {
+        if (w > n - done) return false;
+        done += w;
+    }
     return done == n;
 }
 }
@@ -552,7 +595,7 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
             if (!unicode) {
                 char ch = 0;
                 DWORD nr = 0;
-                if (KCALL(ReadFile, h, &ch, 1, &nr, nullptr) && nr == 1 && ch == 0x1A) {
+                if (file_read_host_ms(h, &ch, 1, &nr) && nr == 1 && ch == 0x1A) {
                     int64_t p2 = 0;
                     if (KCALL(SetFilePointerEx, h, pos, &p2, (DWORD)0 /* FILE_BEGIN */)) KCALL(SetEndOfFile, h);
                 }
@@ -864,7 +907,19 @@ namespace {
     if (e == 5 /* ERROR_ACCESS_DENIED: not opened for reading */) *crt_errno_ptr() = EBADF_;
     return -1;
 }
-__attribute__((always_inline)) inline bool rf(HANDLE h, void *b, DWORD n, DWORD *got) { KeepErrnoMs k; *got = 0; return ReadFile_p()(h, b, n, got, nullptr); }
+__attribute__((always_inline)) inline bool rf(HANDLE h, void *b, DWORD n, DWORD *got) { return file_read_host_ms(h, b, n, got); }
+/* Guest-range reads go through ReadFile so PAGE_WRITECOPY (.bss), guard pages, and NtReadFile hooks work;
+ * host-range buffers (> tt_probe_user_max()) bypass the < 2 GiB clamp via tt_file_read_host. */
+__attribute__((always_inline)) inline bool rf_guest(HANDLE h, void *b, DWORD n, DWORD *got)
+{
+    uintptr_t p = (uintptr_t)b, umax = tt_probe_user_max();
+    if (__builtin_expect(p <= umax && (!n || umax - p >= (size_t)n - 1u), 1)) {
+        KeepErrnoMs k;
+        *got = 0;
+        return ReadFile_p()(h, b, n, got, nullptr);
+    }
+    return file_read_host_ms(h, b, n, got);
+}
 [[gnu::noinline]] CDECL TT_NOSP void seek_back(ioinfo *i, int n) { int64_t np; KCALL(SetFilePointerEx, i->handle, (int64_t)-n, &np, 1); }
 int utf8_len(unsigned char c) { return (c & 0xf8) == 0xf0 ? 4 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xe0) == 0xc0 ? 2 : 1; }
 /* one UTF-8 character: its length in bytes and code point; an invalid or cut sequence is one byte of U+FFFD */
@@ -992,9 +1047,9 @@ CDECL TT_NOSP int read_i(ioinfo *i, void *vbuf, unsigned count)
         if (u16) { buf[1] = i->lookahead[1]; i->lookahead[1] = '\n'; }
         i->exflag &= ~EF_LA_U16;
         DWORD more;
-        if (count > (unsigned)(1 + u16) && rf(i->handle, buf + 1 + u16, count - 1 - u16, &more)) n = more + 1 + u16;
+        if (count > (unsigned)(1 + u16) && rf_guest(i->handle, buf + 1 + u16, count - 1 - u16, &more)) n = more + 1 + u16;
         else n = 1 + u16;
-    } else if (!rf(i->handle, buf, count, &n)) return read_fail(i);
+    } else if (!rf_guest(i->handle, buf, count, &n)) return read_fail(i);
     if (u16 && (n & 1)) n--;   /* msvcrt drops an odd trailing byte */
     if (!n) return 0;   /* not WX_ATEOF: the file may grow (bug: a program that follows a log read nothing more) */
     if (!(i->wxflag & WX_TEXT)) return (int)n;
@@ -1052,10 +1107,8 @@ bool is_console(ioinfo *i) { DWORD m; return (i->wxflag & WX_TTY) && KCALL(GetCo
 }
 bool out_bytes(ioinfo *i, const void *p, DWORD n, bool console)
 {
-    DWORD w = 0;
-    KeepErrnoMs k;
-    if (console) return WriteConsoleW_p()(i->handle, (const WCHAR *)p, n / 2, &w, nullptr) && w == n / 2;
-    return WriteFile_p()(i->handle, p, n, &w, nullptr) && w == n;
+    if (console) return write_console_w_staged(i->handle, (const WCHAR *)p, n / 2);
+    return write_all(i->handle, p, n);
 }
 struct WriteTextBuf {
     WriteTextBuf *next;
@@ -1168,9 +1221,14 @@ CDECL TT_NOSP int write_i(int fd, ioinfo *i, const void *vbuf, unsigned count)
     if (i->wxflag & WX_APPEND) lseek_locked(i, 0, 2);
     if (!(i->wxflag & WX_TEXT)) {
         DWORD w = 0;
-        KeepErrnoMs k;
-        if (!WriteFile_p()(i->handle, s, count, &w, nullptr)) { int r = write_fail(); k.e = *crt_errno_ptr(); return r; }
-        if (!w && count) { set_dos_errno_ms(0); k.e = ENOSPC_; return -1; }
+        uintptr_t p = (uintptr_t)s, umax = tt_probe_user_max();
+        if (__builtin_expect(p <= umax && umax - p >= (size_t)count - 1u, 1)) {
+            KeepErrnoMs k;
+            if (!WriteFile_p()(i->handle, s, count, &w, nullptr)) { int r = write_fail(); k.e = *crt_errno_ptr(); return r; }
+        } else {
+            if (!file_write_host_ms(i->handle, s, count, &w)) return write_fail();
+        }
+        if (!w && count) { set_dos_errno_ms(0); return fail(ENOSPC_); }
         return (int)w;
     }
     return write_text(i, s, count, tm);
@@ -1441,13 +1499,19 @@ FILEm *get_file(int i)
 {
     if (i >= max_streams) return nullptr;
     if (i < IOB_ENTRIES) { FILEm *arr = iob_arr(); return arr ? &arr[i] : nullptr; }
-    if (!fstreams) {
-        file_crit *f = (file_crit *)calloc(MAX_STREAMS - IOB_ENTRIES, sizeof(file_crit));
+    file_crit *fs = __atomic_load_n(&fstreams, __ATOMIC_ACQUIRE);
+    if (!fs) {
+        file_crit *f = (file_crit *)tt_heap_alloc((MAX_STREAMS - IOB_ENTRIES) * sizeof(file_crit), true);
         if (!f) return nullptr;
         file_crit *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&fstreams, &expected, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(f);
+        if (!__atomic_compare_exchange_n(&fstreams, &expected, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_heap_free(f);
+            fs = expected;
+        } else {
+            fs = f;
+        }
     }
-    return &fstreams[i - IOB_ENTRIES].f;
+    return &fs[i - IOB_ENTRIES].f;
 }
 int iob_index(const void *f) { FILEm *arr = iob_arr(); const FILEm *p = (const FILEm *)f; return arr && p >= arr && p < arr + IOB_ENTRIES ? (int)(p - arr) : -1; }
 file_crit *ext_of(const void *f)
@@ -1588,7 +1652,7 @@ void ensure_ucrt_iob_locked(void)
     ensure_init();
     FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE);
     if (!us) {
-        us = (FILEu *)calloc(MAX_STREAMS, sizeof(FILEu));
+        us = (FILEu *)tt_heap_alloc((size_t)MAX_STREAMS * sizeof(FILEu), true);
         if (!us) return;
         __atomic_store_n(&ufstreams, us, __ATOMIC_RELEASE);
     }
@@ -1716,7 +1780,7 @@ __attribute__((always_inline)) inline void buffer_passed(const FView &f) { if (o
 {
     if ((f.file() == 1 || f.file() == 2) && tt__isatty(f.file())) return false;
     if (f.file() == 2 && (f.u || __atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE))) return false;
-    f.base() = (char *)calloc(1, INTERNAL_BUFSIZ);
+    f.base() = (char *)tt_heap_alloc(INTERNAL_BUFSIZ, true);
     if (f.base()) { f.bufsiz() = INTERNAL_BUFSIZ; f.flag() |= f.fl_mybuf(); f.charbuf() = BUF_NEW; }
     else { f.base() = (char *)&f.charbuf(); f.bufsiz() = 2; f.flag() |= f.fl_nbf(); }
     f.ptr() = f.base();
@@ -2025,8 +2089,7 @@ namespace {
     ioinfo *i = fdinfo(f);
     if (is_console(i)) {   /* a console: the character itself, as WriteConsoleW (the UCRT writes wide text to it so) */
         if (tt__fflush_nolock(fp)) return WEOF_;
-        DWORD done = 0;
-        return WriteConsoleW_p()(i->handle, &w, 1, &done, nullptr) && done == 1 ? wc : WEOF_;
+        return write_console_w_staged(i->handle, &w, 1) ? wc : WEOF_;
     }
     unsigned cp = crt_ctype_cp(nullptr, f.u);
     int n;
@@ -2263,8 +2326,7 @@ extern "C" int tt_crt_write_file_w(void *fp, const WCHAR *s, size_t n)
     if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, fp) == n ? (int)n : -1;
     if (ioinfo *i = fdinfo(f); !wide_raw(f) && is_console(i)) {   /* a console: the text in one WriteConsoleW (pairs stay together) */
         if (tt__fflush_nolock(fp)) return -1;
-        DWORD done = 0;
-        return n && !WriteConsoleW_p()(i->handle, s, (DWORD)n, &done, nullptr) ? -1 : (int)n;
+        return n && !write_console_w_staged(i->handle, s, n) ? -1 : (int)n;
     }
     StdBufGuard tmp(fp);
     int r = (int)n;
@@ -2440,8 +2502,12 @@ static CDECL TT_NOSP void tt_rewind(void *fp)
 static CDECL int tt_fgetpos(void *f, int64_t *pos)
 {
     if (!f || !pos) return fail_pmt(EINVAL_);
-    *pos = tt__ftelli64(f);
-    return *pos == -1 ? -1 : 0;
+    int64_t p = tt__ftelli64(f);
+    if (!tt_poke_copy(pos, &p, sizeof p)) {
+        tt_raise_guest_fault(true);
+        return fail(EINVAL_);
+    }
+    return p == -1 ? -1 : 0;
 }
 static CDECL int tt_fsetpos(void *f, const int64_t *pos) { if (!f || !pos) return fail_pmt(EINVAL_); return tt__fseeki64(f, *pos, 0); }
 
@@ -2473,13 +2539,13 @@ static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
     FLock l(fp);
     flush_buffer(f);
     if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
-    if (f.flag() & f.fl_mybuf()) free(f.base());
+    if (f.flag() & f.fl_mybuf()) tt_heap_free(f.base());
     f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf() | f.fl_setvbuf());
     f.cnt() = 0;
     if (mode == 4) { f.flag() |= f.fl_nbf(); f.base() = f.ptr() = (char *)&f.charbuf(); f.bufsiz() = 2; }
     else if (buf) { f.base() = f.ptr() = buf; f.flag() |= f.fl_userbuf(); f.bufsiz() = (int)size; }
     else {
-        f.base() = f.ptr() = (char *)malloc(size);
+        f.base() = f.ptr() = (char *)tt_heap_alloc(size, false);
         if (!f.base()) { f.bufsiz() = 0; return -1; }
         f.flag() |= f.fl_mybuf() | f.fl_setvbuf();
         f.bufsiz() = (int)size;
@@ -2763,17 +2829,27 @@ template <crt_dll D, class C> static bool not_shared(const char *list, const C *
 static CDECL void *tt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return not_shared<CRT_MSVCRT>(MS_396_W, p, m) ? nullptr : wfsopen<CRT_SHARED>(p, m, sh, false); }
 static CDECL void *tt__fsopen(const char *p, const char *m, int sh) { return not_shared<CRT_MSVCRT>(MS_396, p, m) ? nullptr : fsopen_a<CRT_SHARED>(p, m, sh, false); }
 static CDECL void *tt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen<CRT_MSVCRT>(p, m, SH_DENYNO_, false, MODES_W<CRT_MSVCRT>); }
+static CDECL TT_NOSP int tt_fclose(void *f);
+[[gnu::noinline]] static int publish_fp_out(void **out, void *fp)
+{
+    int err = fp ? 0 : errno;
+    if (!tt_poke(out, fp)) {
+        if (fp) tt_fclose(fp);
+        tt_raise_guest_fault(true);
+        errno = EINVAL_;
+        return EINVAL_;
+    }
+    return err;
+}
 template <crt_dll D> static CDECL int fopen_s_(void **out, const char *p, const char *m)
 {
     if (!out) { refuse<D>(EINVAL_); return EINVAL_; }
-    *out = fsopen_a<D>(p, m, SH_SECURE_, D == CRT_UCRT, MODES_S<D>);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, fsopen_a<D>(p, m, SH_SECURE_, D == CRT_UCRT, MODES_S<D>));
 }
 template <crt_dll D> static CDECL int wfopen_s_(void **out, const WCHAR *p, const WCHAR *m)
 {
     if (!out) { refuse<D>(EINVAL_); return EINVAL_; }
-    *out = wfsopen<D>(p, m, SH_SECURE_, D == CRT_UCRT, MODES_WS<D>);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, wfsopen<D>(p, m, SH_SECURE_, D == CRT_UCRT, MODES_WS<D>));
 }
 /* the UCRT's versions know "x" and allocate UCRT FILEu streams */
 static CDECL void *ucrt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return not_shared<CRT_UCRT>(UCRT_396, p, m) ? nullptr : wfsopen<CRT_SHARED>(p, m, sh, true); }
@@ -2784,15 +2860,21 @@ static CDECL void *o_fopen(const char *p, const char *m) { return fsopen_a<CRT_S
 static CDECL void *o__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen<CRT_SHARED>(p, m, SH_DENYNO_, true); }
 static CDECL int o_fopen_s(void **out, const char *p, const char *m)
 {
-    if (!out || !p || !*p || !m || !*m) { if (out) *out = nullptr; fail_pmt(EINVAL_); return EINVAL_; }
-    *out = fsopen_a<CRT_SHARED>(p, m, SH_SECURE_, true);
-    return *out ? 0 : errno;
+    if (!out || !p || !*p || !m || !*m) {
+        if (out && !tt_poke(out, (void *)nullptr)) tt_raise_guest_fault(true);
+        fail_pmt(EINVAL_);
+        return EINVAL_;
+    }
+    return publish_fp_out(out, fsopen_a<CRT_SHARED>(p, m, SH_SECURE_, true));
 }
 static CDECL int o__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
 {
-    if (!out || !p || !*p || !m || !*m) { if (out) *out = nullptr; fail_pmt(EINVAL_); return EINVAL_; }
-    *out = wfsopen<CRT_SHARED>(p, m, SH_SECURE_, true);
-    return *out ? 0 : errno;
+    if (!out || !p || !*p || !m || !*m) {
+        if (out && !tt_poke(out, (void *)nullptr)) tt_raise_guest_fault(true);
+        fail_pmt(EINVAL_);
+        return EINVAL_;
+    }
+    return publish_fp_out(out, wfsopen<CRT_SHARED>(p, m, SH_SECURE_, true));
 }
 static CDECL void *tt__wfdopen(int fd, const WCHAR *mode) { return wfdopen_(fd, mode, false); }
 static CDECL void *ucrt__wfdopen(int fd, const WCHAR *mode) { return wfdopen_(fd, mode, true); }
@@ -2813,6 +2895,7 @@ static CDECL void *ucrt__fdopen(int fd, const char *mode)
     return f;
 }
 [[gnu::noinline]] static CDECL void crt_free_ms(void *p) { free(p); }
+[[gnu::noinline]] static CDECL void crt_heap_free_ms(void *p) { tt_heap_free(p); }
 static CDECL TT_NOSP int fclose_nolock(void *fp, bool keep_reserved)
 {
     if (!fp) return fail_pmt(EINVAL_);
@@ -2821,7 +2904,7 @@ static CDECL TT_NOSP int fclose_nolock(void *fp, bool keep_reserved)
     char *tmpname = f.tmpfname();
     f.tmpfname() = nullptr;
     int flushed = f.flag() & f.fl_wrt() ? flush_buffer(f) : 0;   /* no commit, as the UCRT (bug: a full disk that showed up here only was a success) */
-    if (f.flag() & f.fl_mybuf()) crt_free_ms(f.base());
+    if (f.flag() & f.fl_mybuf()) crt_heap_free_ms(f.base());
     f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be used (no buffer) and closed again */
     f.ptr() = f.base() = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
     f.cnt() = 0;
@@ -2908,26 +2991,22 @@ static CDECL void *ucrt_freopen(const char *p, const char *m, void *f) { return 
 static CDECL int tt_freopen_s(void **out, const char *p, const char *m, void *f)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = tt_freopen(p, m, f);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, tt_freopen(p, m, f));
 }
 static CDECL int ucrt_freopen_s(void **out, const char *p, const char *m, void *f)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = ucrt_freopen(p, m, f);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, ucrt_freopen(p, m, f));
 }
 static CDECL int tt__wfreopen_s(void **out, const WCHAR *p, const WCHAR *m, void *f)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = tt__wfreopen(p, m, f);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, tt__wfreopen(p, m, f));
 }
 static CDECL int ucrt__wfreopen_s(void **out, const WCHAR *p, const WCHAR *m, void *f)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = ucrt__wfreopen(p, m, f);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, ucrt__wfreopen(p, m, f));
 }
 static CDECL int tt__getmaxstdio(void) { return max_streams; }
 /* msvcrt.dll allows 2048 streams, the UCRT 8192 */
@@ -2996,14 +3075,12 @@ static CDECL void *ucrt_tmpfile(void) { return tmpfile_(true); }
 static CDECL int tt_tmpfile_s(void **out)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = tmpfile_(false);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, tmpfile_(false));
 }
 static CDECL int ucrt_tmpfile_s(void **out)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = tmpfile_(true);
-    return *out ? 0 : errno;
+    return publish_fp_out(out, tmpfile_(true));
 }
 
 /* ---- the standard streams */

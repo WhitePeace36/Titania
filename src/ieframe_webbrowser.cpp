@@ -1311,13 +1311,10 @@ static HRESULT disp_finish_void_iface(void *p, VARIANT *res)
     auto *u = static_cast<tt::IUnknown *>(p);
     tt::CallRefs refs;
     refs.hold(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-    IDispatch *d = nullptr;
-    HRESULT qhr = E_NOINTERFACE;
-    if (tt_probe_com_slots(u, { 0 }, false)) {
-        tt::AppCall app;
-        qhr = u->QueryInterface(tt::DispStackGuid(tt::kDispIidDispatch), (void **)&d);
-    }
-    if (qhr >= 0 && d) {
+    void *dp = nullptr;
+    HRESULT qhr = tt::com_qi_guest(u, tt::kDispIidDispatch, &dp);
+    if (qhr >= 0 && dp) {
+        auto *d = static_cast<IDispatch *>(dp);
         refs.hold(d, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
         refs.undo(u);
         refs.give(d);

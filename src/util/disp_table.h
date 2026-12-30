@@ -29,11 +29,6 @@
 namespace tt {
 
 inline constexpr GUID kDispIidDispatch = { 0x00020400, 0x0000, 0x0000, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
-struct DispStackGuid {
-    GUID g;
-    __attribute__((always_inline)) DispStackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
-    __attribute__((always_inline)) operator const GUID &() const { return g; }
-};
 /* The IID of an interface that a method takes as an argument: specialise it next to the table. */
 template <typename I> inline constexpr const GUID *disp_iid = nullptr;
 template <> inline constexpr const GUID *disp_iid<IUnknown> = &IID_IUnknown;
@@ -136,7 +131,8 @@ template <typename T> struct DispArg {
                     if (!v->punkVal) return S_OK;   /* Nothing */
                     if (!tt_probe_com_iface(v->punkVal, 3, true)) return E_POINTER;
                     void *p = nullptr;
-                    { AppCall app; hr = v->punkVal->QueryInterface(DispStackGuid(*disp_iid<I>), &p); }
+                    hr = com_qi_guest(v->punkVal, *disp_iid<I>, &p);
+                    if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
                     if (hr < 0 || !p) return DISP_E_TYPEMISMATCH;
                     VARIANT old = *v;
                     val = static_cast<T>(p);
@@ -171,13 +167,13 @@ template <typename T> struct DispRet {
             if constexpr (std::is_base_of_v<IDispatch, std::remove_pointer_t<V>>) r->pdispVal = val;
             else {
                 /* declared as IUnknown here, although a script can call it; an enumerator stays one */
-                IDispatch *d = nullptr;
+                void *dp = nullptr;
                 if (val && id != DISPID_NEWENUM_ && tt_probe_com_iface(val, 3, true)) {
                     UnwindUndo val_u(val, [](void *p) { com_release_safe(static_cast<IUnknown *>(p)); });
-                    HRESULT qhr;
-                    { AppCall app; qhr = val->QueryInterface(DispStackGuid(kDispIidDispatch), (void **)&d); }
+                    HRESULT qhr = com_qi_guest(val, kDispIidDispatch, &dp);
                     val_u.end();
-                    if (qhr >= 0 && d) {
+                    if (qhr >= 0 && dp) {
+                        auto *d = static_cast<IDispatch *>(dp);
                         UnwindUndo d_u(d, [](void *p) { com_release_safe(static_cast<IDispatch *>(p)); });
                         com_release_safe(val);
                         d_u.end();
@@ -335,7 +331,13 @@ inline HRESULT WINAPI disp_invoke(const DispTable &t, void *self, DISPID id, LCI
             r.vt = VT_EMPTY;
             r.pdispVal = nullptr;
             UnwindUndo d_undo(d, [](void *p) { com_release_safe(static_cast<IDispatch *>(p)); });
-            { AppCall app; hr = d->Invoke(0, DispStackGuid(GUID{}), lcid, flags, params, res, ei, argerr); }
+            StackGuid sg(GUID{});
+            if (!sg) {
+                d_undo.end();
+                com_release_safe(d);
+                return E_OUTOFMEMORY;
+            }
+            { AppCall app; hr = d->Invoke(0, sg, lcid, flags, params, res, ei, argerr); }
             d_undo.end();
             com_release_safe(d);
         } else if (hr >= 0) hr = DISP_E_NOTACOLLECTION_;

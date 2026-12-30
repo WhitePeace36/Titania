@@ -25377,3 +25377,8 @@ src/propsheet.cpp                     ^test_h55_p0_uia_winrt_1440\b
 src/kernel32_p3_ext.cpp               ^test_h55_p0_uia_winrt_1440\b
 src/ntdll_obj.cpp                     ^test_h55_p0_uia_winrt_1440\b
 tests/test_h55_p0_uia_winrt_1440.c    ^test_h55_p0_uia_winrt_1440\b
+src/msvcrt_io.cpp                     ^test_h55_p0_abi_msvcrt_1440\b
+src/util/disp_table.h                 ^test_h55_p0_abi_msvcrt_1440\b
+src/ieframe_webbrowser.cpp            ^test_h55_p0_abi_msvcrt_1440\b
+src/util/winrt_storage.h              ^test_h55_p0_abi_msvcrt_1440\b
+tests/test_h55_p0_abi_msvcrt_1440.c   ^test_h55_p0_abi_msvcrt_1440\b
