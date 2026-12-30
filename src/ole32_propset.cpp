@@ -16,6 +16,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -970,6 +971,7 @@ struct OwnedPV {
 };
 
 class PropStg final : public tt::Com<PropStg, IPropertyStorage_> {
+    LONG own_refs_ = 1;
 public:
     IStream *stm;
     IStorage *holder = nullptr;      /* a non-simple set: its storage */
@@ -1052,12 +1054,49 @@ public:
     }
     ~PropStg()
     {
-        /* a non-simple set keeps only committed changes: Release drops the rest (Win11 26100) */
-        if (dirty && writable() && !holder) (void)save();   /* Release has no error to give: who wants to know calls Commit */
-        clear();
-        tt::com_release_safe(stm);
-        tt::com_release_safe(holder);
+        names.clear(); name_index.clear(); others.clear();
         pthread_mutex_destroy(&lock);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PropStg *>(p);
+        if (!self || tt_unwind_ending) return;
+        bool need_save = self->dirty && self->writable() && !self->holder;
+        if (need_save || !self->props.empty() || self->stm || self->holder) {
+            tt::UnwindUndo retry(self, destroy);
+            if (need_save) {
+                /* a non-simple set keeps only committed changes: Release drops the rest (Win11 26100) */
+                self->dirty = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                (void)self->save();   /* Release has no error to give: who wants to know calls Commit */
+            }
+            while (!self->props.empty()) {
+                auto it = self->props.begin();
+                auto pv = std::move(it->second);
+                self->props.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pv.reset();
+            }
+            if (IStream *s = self->stm) {
+                self->stm = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            if (IStorage *h = self->holder) {
+                self->holder = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(h);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     bool writable() const { return (mode & 3) != STGM_READ; }
     /* the set's stream is gone (IPropertySetStorage::Delete or Create over it, its storage reverted or released):

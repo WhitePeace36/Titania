@@ -5764,9 +5764,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI QueryService(const GUID *guidService, const GUID *riid, void **ppv) override
         {
-            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-            *ppv = nullptr;
-            if (!guidService || !riid || !tt_mem_readable(guidService, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+            if (!ppv) return E_POINTER;
+            void *z = nullptr;
+            if (!tt_probe_poke_copy(ppv, &z, sizeof(z))) return E_POINTER;
+            GUID gs{}, ri{};
+            if (!guidService || !riid || !tt_probe_read_guid(guidService, &gs) || !tt_probe_read_guid(riid, &ri))
                 return E_POINTER;
             ComPin<IInternetProtocolSink_um> sink;
             ComPin<IInternetBindInfo_um> bi;
@@ -5774,23 +5776,32 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             sink.hold(p->outer_sink_.pin_node());
             bi.hold(p->outer_bi_.pin_node());
             pthread_mutex_unlock(&p->mu_);
-            auto try_sp = [&](tt::IUnknown *u) -> HRESULT {
+            auto try_sp = [&](tt::IUnknown *u, void **out_local) -> HRESULT {
+                *out_local = nullptr;
                 if (!u || !com_vtbl_ok(u, 3)) return E_NOINTERFACE;
                 IServiceProvider_um *sp = nullptr;
                 HRESULT qhr = um_qi_local(u, IID_IServiceProvider_um, &sp);
                 if (SUCCEEDED(qhr) && sp) {
                     tt::CallRefs refs;
                     refs.hold(sp, um_rel_unk);
-                    HRESULT hr = E_NOINTERFACE;
-                    if (com_vtbl_ok(sp, 4)) { tt::AppCall app; hr = sp->QueryService(guidService, riid, ppv); }
-                    return hr;
+                    return um_qs_local(sp, gs, ri, out_local);
                 }
                 return E_NOINTERFACE;
             };
-            HRESULT hr = try_sp(sink.get());
-            if (SUCCEEDED(hr) && *ppv) return hr;
-            hr = try_sp(bi.get());
-            if (SUCCEEDED(hr) && *ppv) return hr;
+            void *res = nullptr;
+            HRESULT hr = try_sp(sink.get(), &res);
+            if (!(SUCCEEDED(hr) && res)) {
+                if (res) { tt::com_release_safe(static_cast<tt::IUnknown *>(res)); res = nullptr; }
+                hr = try_sp(bi.get(), &res);
+            }
+            if (SUCCEEDED(hr) && res) {
+                if (!tt_probe_poke_copy(ppv, &res, sizeof(res))) {
+                    tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                    return E_POINTER;
+                }
+                return hr;
+            }
+            if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
             return E_NOINTERFACE;
         }
     } sp_to_{ this };
@@ -10681,9 +10692,14 @@ HRESULT WINAPI UrlMonikerUriContainer::QueryInterface(const GUID &iid, void **ou
 }
 HRESULT WINAPI UrlMonikerUriContainer::GetIUri(IUri_ **ppIUri)
 {
-    if (!ppIUri || !tt_mem_writable(ppIUri, sizeof(IUri_ *))) return E_POINTER;
-    *ppIUri = owner_ ? owner_->get_uri_ref() : nullptr;
-    return *ppIUri ? S_OK : S_FALSE;
+    if (!ppIUri || !tt_poke(ppIUri, (IUri_ *)nullptr)) return E_POINTER;
+    IUri_ *u = owner_ ? owner_->get_uri_ref() : nullptr;
+    if (!u) return S_FALSE;
+    if (!tt_probe_poke_copy(ppIUri, &u, sizeof(u))) {
+        tt::com_release_safe(u);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 /* Helper: extract IUri from a context moniker (either via IUriContainer or GetDisplayName) */

@@ -1366,6 +1366,9 @@ struct DataCacheSink final : IAdviseSink_ {
     void WINAPI OnClose() override {}
 };
 
+[[gnu::noinline, gnu::noipa, gnu::used]] static bool WINAPI __attribute__((no_stack_protector)) poke_ptr_nc(void **dst, void *val) { return tt_poke(dst, val); }
+[[gnu::noinline, gnu::noipa, gnu::used]] static bool WINAPI __attribute__((no_stack_protector)) poke_dw_nc(DWORD *dst, DWORD val) { return tt_poke(dst, val); }
+
 class DataCache final : public IOleCache2_, public IDataObject_, public IViewObject2_, public IPersistStorage_, public IOleCacheControl_ {
     LONG refs_ = 1;
     tt::IUnknown *outer_ = nullptr; /* controlling unknown when aggregated, else nullptr */
@@ -2091,23 +2094,33 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         }
     }
 
-    HRESULT inner_qi(const GUID &iid, void **out)
+    HRESULT WINAPI __attribute__((no_stack_protector)) inner_qi(const GUID &iid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (!out || !poke_ptr_nc(out, nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown_e) {
-            if (outer_) { inner_.AddRef(); *out = &inner_; return S_OK; }
-            AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK;
+        GUID giid;
+        if (!piid || !tt_probe_read_guid(piid, &giid)) return E_POINTER;
+        if (giid == IID_IUnknown_e) {
+            if (outer_) {
+                inner_.AddRef();
+                if (!poke_ptr_nc(out, &inner_)) { inner_.Release(); return E_POINTER; }
+                return S_OK;
+            }
+            AddRef();
+            if (!poke_ptr_nc(out, static_cast<IOleCache2_ *>(this))) { Release(); return E_POINTER; }
+            return S_OK;
         }
         void *iface = nullptr;
-        if (*piid == IID_IOleCache_e || *piid == IID_IOleCache2_e) iface = static_cast<IOleCache2_ *>(this);
-        else if (*piid == IID_IDataObject_e) iface = static_cast<IDataObject_ *>(this);
-        else if (*piid == IID_IViewObject_e || *piid == IID_IViewObject2_e) iface = static_cast<IViewObject2_ *>(this);
-        else if (*piid == IID_IPersist_e || *piid == IID_IPersistStorage_e) iface = static_cast<IPersistStorage_ *>(this);
-        else if (*piid == IID_IOleCacheControl_e) iface = static_cast<IOleCacheControl_ *>(this);
-        if (iface) { AddRef(); *out = iface; return S_OK; }
-        *out = nullptr;
+        if (giid == IID_IOleCache_e || giid == IID_IOleCache2_e) iface = static_cast<IOleCache2_ *>(this);
+        else if (giid == IID_IDataObject_e) iface = static_cast<IDataObject_ *>(this);
+        else if (giid == IID_IViewObject_e || giid == IID_IViewObject2_e) iface = static_cast<IViewObject2_ *>(this);
+        else if (giid == IID_IPersist_e || giid == IID_IPersistStorage_e) iface = static_cast<IPersistStorage_ *>(this);
+        else if (giid == IID_IOleCacheControl_e) iface = static_cast<IOleCacheControl_ *>(this);
+        if (iface) {
+            AddRef();
+            if (!poke_ptr_nc(out, iface)) { Release(); return E_POINTER; }
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3352,7 +3365,7 @@ void WINAPI DataCacheSink::OnDataChange(FORMATETC_ *fmt, STGMEDIUM_ *med)
 class DefaultHandler final : public IOleObject_, public IRunnableObject_, public IPersistStorage_, public IDataObject_, public IViewObject2_, public IOleCache2_ {
     class MarshalTearOff final : public IMarshal_e {
         DefaultHandler *owner_;
-        HRESULT std_marshal(const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_e **out) const
+        [[gnu::noinline]] HRESULT WINAPI std_marshal(const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_e **out) const
         {
             const GUID *piid = tt_refiid_ptr(iid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
@@ -3376,9 +3389,9 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
             m->Release();
             return hr;
         }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
         {
-            if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+            if (!size || !poke_dw_nc(size, 0)) return E_POINTER;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags, &m);
             if (hr < 0) return hr;
@@ -3386,7 +3399,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
             m->Release();
             return hr;
         }
-        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) MarshalInterface(void *pstm, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
         {
             if (!owner_->IsRunning()) return CO_E_OBJNOTCONNECTED_;
             IMarshal_e *m = nullptr;
@@ -3396,10 +3409,9 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
             m->Release();
             return hr;
         }
-        HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-            *out = nullptr;
+            if (!out || !poke_ptr_nc(out, nullptr)) return E_POINTER;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(iid, nullptr, 0, nullptr, 0, &m);
             if (hr < 0) return hr;
@@ -3407,7 +3419,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
             m->Release();
             return hr;
         }
-        HRESULT WINAPI ReleaseMarshalData(void *pstm) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) ReleaseMarshalData(void *pstm) override
         {
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(IID_IUnknown_e, nullptr, 0, nullptr, 0, &m);
@@ -3416,7 +3428,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
             m->Release();
             return hr;
         }
-        HRESULT WINAPI DisconnectObject(DWORD reserved) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) DisconnectObject(DWORD reserved) override
         {
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(IID_IUnknown_e, static_cast<IOleObject_ *>(owner_), 0, nullptr, 0, &m);
@@ -3596,8 +3608,13 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
 
     /* IOleObject */
     HRESULT WINAPI SetClientSite(tt::IUnknown *s) override
@@ -3816,7 +3833,7 @@ public:
         return hr;
     }
     /* every embedding's storage has an "\1Ole" stream (MS-OLEDS OLEStream); a new one is empty: version, no flags */
-    static HRESULT ole_stream(IStorage *stg)
+    static HRESULT WINAPI ole_stream(IStorage *stg)
     {
         if (!stg || !tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG;
         static const WCHAR name[] = { 1, 'O', 'l', 'e', 0 };

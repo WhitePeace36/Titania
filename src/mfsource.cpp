@@ -20,6 +20,7 @@
 #include "util/file_url.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
@@ -2914,10 +2915,31 @@ HRESULT WINAPI SourceStream::GetMediaSource(IMFMediaSource_ **out)
 constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
 
 class MediaSource::RateControl final : public tt::Com<RateControl, IMFRateControl_> {
+    LONG own_refs_ = 1;
 public:
     MediaSource *s;
     explicit RateControl(MediaSource *x) : s(x) { s->grab_ref(); }
-    ~RateControl() { s->Release(); }
+    ~RateControl() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RateControl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (MediaSource *ms = self->s) {
+            tt::UnwindUndo retry(self, destroy);
+            self->s = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ms->Release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2960,10 +2982,31 @@ public:
 };
 
 class MediaSource::RateSupport final : public tt::Com<RateSupport, IMFRateSupport_> {
+    LONG own_refs_ = 1;
 public:
     MediaSource *s;
     explicit RateSupport(MediaSource *x) : s(x) { s->grab_ref(); }
-    ~RateSupport() { s->Release(); }
+    ~RateSupport() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RateSupport *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (MediaSource *ms = self->s) {
+            tt::UnwindUndo retry(self, destroy);
+            self->s = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ms->Release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2998,10 +3041,31 @@ public:
 };
 
 class MediaSource::Services final : public tt::Com<Services, IMFGetService_> {
+    LONG own_refs_ = 1;
 public:
     MediaSource *s;
     explicit Services(MediaSource *x) : s(x) { s->grab_ref(); }
-    ~Services() { s->Release(); }
+    ~Services() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Services *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (MediaSource *ms = self->s) {
+            tt::UnwindUndo retry(self, destroy);
+            self->s = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ms->Release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3506,12 +3570,25 @@ class ResolverResult final : public tt::Com<ResolverResult, IResolverResult> {
     pthread_mutex_t cancel_lock_ = PTHREAD_MUTEX_INITIALIZER;
     tt_http_req *active_http_ = nullptr;
 public:
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ResolverResult *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (tt::IUnknown *obj = self->object) {
+            tt::UnwindUndo retry(self, destroy);
+            self->object = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(obj);
+            retry.end();
+        }
+        delete self;
     }
     bool try_addref()
     {
@@ -3580,7 +3657,6 @@ public:
             tt::ScopedWrLock l(g_mfsrc_live_lock);
             g_live_resolver_results.erase(static_cast<void *>(static_cast<IResolverResult *>(this)));
         }
-        if (object) { tt::AppCall app; object->Release(); }
         pthread_mutex_destroy(&cancel_lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtResolverResult }); }
