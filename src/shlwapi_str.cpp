@@ -12,6 +12,8 @@
 #include "util/peek_len.h"
 #include <vector>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 using namespace shl;
 
 namespace {
@@ -279,7 +281,7 @@ template <class C> C WINAPI strip_mnemonic(C *s)
     return s[0];
 }
 /* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" exactly */
-template <class C> BOOL WINAPI guid_from_string(const C *s, GUID *g)
+template <class C> BOOL WINAPI TT_NOSP guid_from_string(const C *s, GUID *g)
 {
     if (!s || !g) return FALSE;
     static const char pat[] = "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}";
@@ -299,7 +301,7 @@ template <class C> BOOL WINAPI guid_from_string(const C *s, GUID *g)
     return TRUE;
 }
 /* SHStringFromGUID: 39 (the length with the NUL), or 0 when the buffer is shorter */
-template <class C> int WINAPI string_from_guid(const GUID *g, C *out, int cch)
+template <class C> int WINAPI TT_NOSP string_from_guid(const GUID *g, C *out, int cch)
 {
     if (!g || !out || cch < 39) return 0;
     tt_guid_format_impl(*g, out, (size_t)cch, true, true);
@@ -628,10 +630,10 @@ static WINAPI BOOL tt_DoesStringRoundTripA(const char *s, char *d, int n)
 }
 static WINAPI int tt_SHStripMneumonicA(char *s) { return (unsigned char)strip_mnemonic(s); }
 static WINAPI DWORD tt_SHStripMneumonicW(WCHAR *s) { return (WCHAR)strip_mnemonic(s); }
-static WINAPI BOOL tt_GUIDFromStringA(const char *s, GUID *g) { return guid_from_string(s, g); }
-static WINAPI BOOL tt_GUIDFromStringW(const WCHAR *s, GUID *g) { return guid_from_string(s, g); }
-static WINAPI int tt_SHStringFromGUIDA(const GUID *g, char *s, int n) { return string_from_guid(g, s, n); }
-static WINAPI int tt_SHStringFromGUIDW(const GUID *g, WCHAR *s, int n) { return string_from_guid(g, s, n); }
+static WINAPI TT_NOSP BOOL tt_GUIDFromStringA(const char *s, GUID *g) { return guid_from_string(s, g); }
+static WINAPI TT_NOSP BOOL tt_GUIDFromStringW(const WCHAR *s, GUID *g) { return guid_from_string(s, g); }
+static WINAPI TT_NOSP int tt_SHStringFromGUIDA(const GUID *g, char *s, int n) { return string_from_guid(g, s, n); }
+static WINAPI TT_NOSP int tt_SHStringFromGUIDW(const GUID *g, WCHAR *s, int n) { return string_from_guid(g, s, n); }
 
 /* IsChar*: the character's CT_CTYPE1 class */
 static WINAPI BOOL tt_IsCharBlankW(WCHAR c) { return (char_type(c) & C1_BLANK_) != 0; }

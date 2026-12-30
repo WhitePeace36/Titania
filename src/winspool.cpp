@@ -48,6 +48,8 @@
 #include <wctype.h>
 #include <zlib.h>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 #define ERROR_FILE_NOT_FOUND_ 2
 #define ERROR_ACCESS_DENIED_ 5
 #define ERROR_NOT_ENOUGH_MEMORY_ 8
@@ -1441,8 +1443,8 @@ template <class D> static BOOL valid_devmode(const void *p, size_t size)
     for (const auto &f : fields) if ((d.dmFields & f.flag) && d.dmSize < f.end) return FALSE;
     return TRUE;
 }
-static WINAPI BOOL tt_IsValidDevmodeW(const void *dm, size_t size) { return valid_devmode<tt_devmodew>(dm, size); }
-static WINAPI BOOL tt_IsValidDevmodeA(const void *dm, size_t size) { return valid_devmode<tt_devmodea>(dm, size); }
+static WINAPI TT_NOSP BOOL tt_IsValidDevmodeW(const void *dm, size_t size) { return valid_devmode<tt_devmodew>(dm, size); }
+static WINAPI TT_NOSP BOOL tt_IsValidDevmodeA(const void *dm, size_t size) { return valid_devmode<tt_devmodea>(dm, size); }
 
 /* ---- DeviceCapabilities */
 static int device_caps(const WCHAR *device, WORD cap, void *out, const void *devmode, bool wide)

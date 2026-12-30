@@ -16,6 +16,7 @@
 #include "nt_io.h"
 #include "util/page_writes.h"
 #include "util/handle_rights.h"
+#include <optional>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -395,7 +396,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     size_t npages = (size_t)((e - a) >> 12);
     size_t nwords = (npages + 63) >> 6;
     uint64_t dirty_stk[32] = {};
-    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } fg{ nullptr };
+    std::optional<tt::Malloc<uint64_t>> dirty_heap;
     uint64_t *dirty = dirty_stk;
     auto do_write = [&]() -> size_t {
         pid_t self = getpid();
@@ -456,11 +457,11 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
             if (do_write() < len) { errno = EFAULT; return false; }
             return true;
         }
-        if (nwords > 32 && !fg.p) {
+        if (nwords > 32 && !dirty_heap) {
             dirty = (uint64_t *)calloc(nwords, sizeof(uint64_t));
             if (!dirty) { errno = ENOMEM; return false; }
-            fg.p = dirty;
-        } else if (fg.p) {
+            dirty_heap.emplace(dirty);
+        } else if (dirty_heap) {
             memset(dirty, 0, nwords * sizeof(uint64_t));
         } else {
             memset(dirty_stk, 0, sizeof(dirty_stk));

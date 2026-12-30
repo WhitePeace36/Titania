@@ -15,6 +15,7 @@
 #include "util/clock_sync.h"
 #include "util/filetime.h"
 #include "util/guid.h"
+#include "util/guid_hash.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
@@ -187,15 +188,6 @@ constexpr ULONG PERF_REG_COUNTER_ENGLISH_NAMES = 10;
 
 /* ------------------------------------------------------------------ internal state */
 
-struct GuidHash {
-    size_t operator()(const GUID &g) const noexcept {
-        uint64_t a = 0, b = 0;
-        memcpy(&a, &g, 8);
-        memcpy(&b, (const BYTE *)&g + 8, 8);
-        uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ULL + 0x9E3779B97F4A7C15ULL + (a << 6) + (a >> 2));
-        return (size_t)(h ^ (h >> 32));
-    }
-};
 struct InstKeyView {
     GUID set_guid;
     ULONG instance_id;
@@ -208,7 +200,7 @@ struct InstKeyView {
 };
 struct InstKeyViewHash {
     size_t operator()(const InstKeyView &k) const noexcept {
-        size_t h = GuidHash{}(k.set_guid);
+        size_t h = tt::GuidHash{}(k.set_guid);
         h ^= (size_t)k.instance_id * 0x9E3779B1u + 0x9E3779B9u + (h << 6) + (h >> 2);
         /* FNV-1a over UTF-16 code units */
         uint64_t sh = 14695981039346656037ULL;
@@ -237,11 +229,11 @@ struct Provider {
     DWORD magic;
     GUID guid;
     std::vector<Counterset *> sets;
-    std::unordered_map<GUID, Counterset *, GuidHash> sets_by_guid;
+    std::unordered_map<GUID, Counterset *, tt::GuidHash> sets_by_guid;
     std::vector<InstEntry *> instances;
     std::unordered_map<PerfCountersetInstance *, InstEntry *> inst_by_ptr;
     std::unordered_map<InstKeyView, InstEntry *, InstKeyViewHash> inst_by_key;
-    std::unordered_map<GUID, size_t, GuidHash> inst_count_by_set;
+    std::unordered_map<GUID, size_t, tt::GuidHash> inst_count_by_set;
 };
 struct QueryItem {
     GUID set_guid;

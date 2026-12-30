@@ -468,7 +468,7 @@ static WINAPI NTSTATUS tt_RtlIsRangeAvailable(RTL_RANGE_LIST_ *list, ULONGLONG s
     size_t count = 0;
     if (!collect_overlapping_ranges(list, start, end, flags, attr_mask, local_snap, 16, &heap_snap, &count))
         return ST_INSUFFICIENT_RESOURCES;
-    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } snap_guard{ heap_snap };
+    tt::Malloc<RTL_RANGE_> snap_guard(heap_snap);
     tt::UnwindUndo snap_undo(heap_snap, free);
 
     if (count > 0) {
@@ -529,7 +529,7 @@ static WINAPI NTSTATUS tt_RtlFindRange(RTL_RANGE_LIST_ *list, ULONGLONG minimum,
             size_t count = 0;
             if (!collect_overlapping_ranges(list, cand, cand_end, flags, attr_mask, local_snap, 16, &heap_snap, &count))
                 return ST_INSUFFICIENT_RESOURCES;
-            struct FreeGuard { void *p; ~FreeGuard() { free(p); } } snap_guard{ heap_snap };
+            tt::Malloc<RTL_RANGE_> snap_guard(heap_snap);
             tt::UnwindUndo snap_undo(heap_snap, free);
             if (count > 0) {
                 if (!tt_code_callable((const void *)cb)) return (NTSTATUS)0xC0000005u;

@@ -99,11 +99,11 @@ public:
         tt_heap_free(h);
         if (r && sub && tt_probe_com_iface(sub, 19, true)) { tt::AppCall app; sub->RecordDestroy(r); }
     }
-    struct Field { std::basic_string<WCHAR> name; ULONG off, size; VARTYPE vt; IRecordInfo *sub; };
+    struct Field { std::u16string name; ULONG off, size; VARTYPE vt; IRecordInfo *sub; };
     std::atomic<LONG> ref{1};
     ITypeInfo *ti = nullptr;
     GUID guid{};
-    std::basic_string<WCHAR> name;
+    std::u16string name;
     bool has_name = false;
     ULONG size = 0;
     std::vector<Field> fields;
@@ -270,7 +270,7 @@ public:
     {
         if (!n) return E_INVALIDARG;
         if (!tt_mem_writable(n, sizeof *n)) return E_POINTER;
-        BSTR b = has_name ? tt_SysAllocStringLen(name.c_str(), (UINT)name.size()) : nullptr;
+        BSTR b = has_name ? tt_alloc_bstr(name) : nullptr;
         if (has_name && !b) return E_OUTOFMEMORY;
         if (!tt_poke(n, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
@@ -479,7 +479,7 @@ public:
         if (n) {
             if (!tt::try_vec_grow(staged, n)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < n; i++) {
-                BSTR b = tt_SysAllocString(fields[i].name.c_str());
+                BSTR b = tt_alloc_bstr(fields[i].name);
                 if (!b) {
                     for (BSTR s : staged) tt_SysFreeString(s);
                     return E_OUTOFMEMORY;
@@ -724,8 +724,8 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
         if (dhr >= 0 && doc_name) {
             std::u16string dn;
             if (tt_read_guest_wstr(doc_name, dn)) {
-                if (dn.size() > (size_t)UINT32_MAX || !tt::try_str_reserve(r->name, dn.size())) hr = E_OUTOFMEMORY;
-                else { r->name.assign((const WCHAR *)dn.data(), dn.size()); r->has_name = true; }
+                if (dn.size() > (size_t)UINT32_MAX) hr = E_OUTOFMEMORY;
+                else { r->name = std::move(dn); r->has_name = true; }
                 tt_SysFreeString(doc_name);
             }
         }
@@ -750,8 +750,7 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
                 std::u16string wn;
                 if (!tt_read_guest_wstr(nm, wn)) { hr = E_POINTER; }
                 else {
-                    if (!tt::try_str_reserve(f.name, wn.size())) hr = E_OUTOFMEMORY;
-                    else f.name.assign((const WCHAR *)wn.data(), wn.size());
+                    f.name = std::move(wn);
                     tt_SysFreeString(nm);
                 }
             }

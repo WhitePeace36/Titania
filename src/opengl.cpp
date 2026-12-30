@@ -4981,34 +4981,20 @@ static_assert(sizeof(GLYPHMETRICSFLOAT_) == 24, "GLYPHMETRICSFLOAT");
 namespace {
 struct OutlinePt { float x, y; };
 
-template <typename T>
-static bool try_vec_reserve(std::vector<T> &v, size_t need)
-{
-    return tt::try_vec_grow(v, need);
-}
-template <typename T>
-static bool try_vec_push(std::vector<T> &v, const T &val)
-{
-    size_t want = 0;
-    if (__builtin_add_overflow(v.size(), (size_t)1u, &want) || !tt::try_vec_grow(v, want)) return false;
-    v.push_back(val);
-    return true;
-}
-template <typename T>
-static bool try_vec_push(std::vector<T> &v, T &&val)
-{
-    size_t want = 0;
-    if (__builtin_add_overflow(v.size(), (size_t)1u, &want) || !tt::try_vec_grow(v, want)) return false;
-    v.push_back(std::move(val));
-    return true;
-}
-
 static bool flatten_qbezier(OutlinePt p0, OutlinePt p1, OutlinePt p2, float tol2, int depth, std::vector<OutlinePt> &out)
 {
-    if (depth >= 10) return try_vec_push(out, p2);
+    if (depth >= 10) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(p2);
+        return true;
+    }
     float mx = 0.5f * (p0.x + p2.x), my = 0.5f * (p0.y + p2.y);
     float dx = p1.x - mx, dy = p1.y - my;
-    if (dx * dx + dy * dy <= tol2) return try_vec_push(out, p2);
+    if (dx * dx + dy * dy <= tol2) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(p2);
+        return true;
+    }
     OutlinePt q0 = { 0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y) };
     OutlinePt q1 = { 0.5f * (p1.x + p2.x), 0.5f * (p1.y + p2.y) };
     OutlinePt m = { 0.5f * (q0.x + q1.x), 0.5f * (q0.y + q1.y) };
@@ -5017,10 +5003,18 @@ static bool flatten_qbezier(OutlinePt p0, OutlinePt p1, OutlinePt p2, float tol2
 
 static bool flatten_cbezier(OutlinePt p0, OutlinePt p1, OutlinePt p2, OutlinePt p3, float tol2, int depth, std::vector<OutlinePt> &out)
 {
-    if (depth >= 10) return try_vec_push(out, p3);
+    if (depth >= 10) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(p3);
+        return true;
+    }
     float ux = 3.f * p1.x - 2.f * p0.x - p3.x, uy = 3.f * p1.y - 2.f * p0.y - p3.y;
     float vx = 3.f * p2.x - 2.f * p3.x - p0.x, vy = 3.f * p2.y - 2.f * p3.y - p0.y;
-    if (std::max(ux * ux, vx * vx) + std::max(uy * uy, vy * vy) <= 16.f * tol2) return try_vec_push(out, p3);
+    if (std::max(ux * ux, vx * vx) + std::max(uy * uy, vy * vy) <= 16.f * tol2) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(p3);
+        return true;
+    }
     OutlinePt a = { 0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y) };
     OutlinePt b = { 0.5f * (p1.x + p2.x), 0.5f * (p1.y + p2.y) };
     OutlinePt c = { 0.5f * (p2.x + p3.x), 0.5f * (p2.y + p3.y) };
@@ -5168,7 +5162,10 @@ static bool ear_clip_ccw(std::vector<OutlinePt> poly, std::vector<OutlinePt> &tr
         if (best == n) break;
         OutlinePt a = poly[(best + n - 1) % n], b = poly[best], c = poly[(best + 1) % n];
         if (fabsf(cross2(a, b, c)) > 1e-10f) {
-            if (!try_vec_push(tris, a) || !try_vec_push(tris, b) || !try_vec_push(tris, c)) return false;
+            if (!tt::try_vec_grow(tris, tris.size() + 3u)) return false;
+            tris.push_back(a);
+            tris.push_back(b);
+            tris.push_back(c);
         }
         poly.erase(poly.begin() + (ptrdiff_t)best);
     }
@@ -5183,7 +5180,7 @@ static bool triangulate_contours(const std::vector<std::vector<OutlinePt>> &ring
 {
     struct ValidRing { size_t idx; float abs_area; int depth; };
     std::vector<ValidRing> valid;
-    if (!try_vec_reserve(valid, rings.size())) return false;
+    if (!tt::try_vec_grow(valid, rings.size())) return false;
     for (size_t i = 0; i < rings.size(); i++) {
         if (rings[i].size() < 3) continue;
         float a = fabsf(ring_area2(rings[i]));
@@ -5202,20 +5199,23 @@ static bool triangulate_contours(const std::vector<std::vector<OutlinePt>> &ring
     std::vector<Ring> outers, holes;
     for (const auto &vr : valid) {
         std::vector<OutlinePt> r;
-        if (!try_vec_reserve(r, rings[vr.idx].size())) return false;
+        if (!tt::try_vec_grow(r, rings[vr.idx].size())) return false;
         r.assign(rings[vr.idx].begin(), rings[vr.idx].end());
         float a = ring_area2(r);
         bool is_outer = (vr.depth & 1) == 0;
         if ((is_outer && a < 0.f) || (!is_outer && a > 0.f)) std::reverse(r.begin(), r.end());
-        if (!try_vec_push(oriented_rings, r)) return false;
+        if (!tt::try_vec_grow(oriented_rings, oriented_rings.size() + 1u)) return false;
+        oriented_rings.push_back(r);
         if (is_outer) {
-            if (!try_vec_push(outers, Ring{ std::move(r), vr.abs_area })) return false;
+            if (!tt::try_vec_grow(outers, outers.size() + 1u)) return false;
+            outers.push_back(Ring{ std::move(r), vr.abs_area });
         } else {
-            if (!try_vec_push(holes, Ring{ std::move(r), vr.abs_area })) return false;
+            if (!tt::try_vec_grow(holes, holes.size() + 1u)) return false;
+            holes.push_back(Ring{ std::move(r), vr.abs_area });
         }
     }
     std::vector<std::vector<size_t>> children;
-    if (!try_vec_reserve(children, outers.size())) return false;
+    if (!tt::try_vec_grow(children, outers.size())) return false;
     children.resize(outers.size());
     for (size_t hi = 0; hi < holes.size(); hi++) {
         size_t owner = outers.size();
@@ -5227,7 +5227,10 @@ static bool triangulate_contours(const std::vector<std::vector<OutlinePt>> &ring
                 owner = oi;
             }
         }
-        if (owner < outers.size() && !try_vec_push(children[owner], hi)) return false;
+        if (owner < outers.size()) {
+            if (!tt::try_vec_grow(children[owner], children[owner].size() + 1u)) return false;
+            children[owner].push_back(hi);
+        }
     }
     for (size_t oi = 0; oi < outers.size(); oi++) {
         std::vector<OutlinePt> poly = std::move(outers[oi].pts);
@@ -5246,7 +5249,7 @@ static bool triangulate_contours(const std::vector<std::vector<OutlinePt>> &ring
                 if (h[i].x > h[h_idx].x || (h[i].x == h[h_idx].x && h[i].y > h[h_idx].y)) h_idx = i;
             size_t best_o = pick_hole_bridge(h[h_idx], poly);
             std::vector<OutlinePt> merged;
-            if (!try_vec_reserve(merged, poly.size() + h.size() + 2u)) return false;
+            if (!tt::try_vec_grow(merged, poly.size() + h.size() + 2u)) return false;
             for (size_t i = 0; i <= best_o; i++) merged.push_back(poly[i]);
             for (size_t i = 0; i < h.size(); i++) merged.push_back(h[(h_idx + i) % h.size()]);
             merged.push_back(h[h_idx]);
@@ -5349,7 +5352,8 @@ static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, floa
             if (cb < 16 || o + cb > n2) break;
             std::vector<OutlinePt> ring;
             OutlinePt start = rpt(buf.p + o + 8);
-            if (!try_vec_push(ring, start)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!tt::try_vec_grow(ring, ring.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            ring.push_back(start);
             OutlinePt cur = start;
             size_t c = o + 16;
             while (c + 4 <= o + cb) {
@@ -5361,7 +5365,8 @@ static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, floa
                 if (type == 1 /* TT_PRIM_LINE */) {
                     for (WORD k = 0; k < cpfx; k++) {
                         cur = rpt(q + 8 * k);
-                        if (!try_vec_push(ring, cur)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                        if (!tt::try_vec_grow(ring, ring.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                        ring.push_back(cur);
                     }
                 } else if (type == 2 /* TT_PRIM_QSPLINE */) {
                     for (WORD k = 0; k + 1 < cpfx; k++) {
@@ -5381,7 +5386,7 @@ static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, floa
             }
             /* Deduplicate consecutive/closing coincident points */
             std::vector<OutlinePt> clean;
-            if (!try_vec_reserve(clean, ring.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!tt::try_vec_grow(clean, ring.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             for (const auto &pt : ring) {
                 if (clean.empty() || fabsf(pt.x - clean.back().x) > 1e-6f || fabsf(pt.y - clean.back().y) > 1e-6f)
                     clean.push_back(pt);
@@ -5389,9 +5394,12 @@ static BOOL use_font_outlines(HDC dc, DWORD first, DWORD count, DWORD base, floa
             if (clean.size() > 1 && fabsf(clean.front().x - clean.back().x) <= 1e-6f &&
                 fabsf(clean.front().y - clean.back().y) <= 1e-6f)
                 clean.pop_back();
-            if (clean.size() >= 2 && !try_vec_push(rings, std::move(clean))) {
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
+            if (clean.size() >= 2) {
+                if (!tt::try_vec_grow(rings, rings.size() + 1u)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                rings.push_back(std::move(clean));
             }
             o += cb;
         }

@@ -360,7 +360,7 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
         size_t chunk_sz = std::min<size_t>(length, CHUNK_SZ);
         BYTE *buf = (BYTE *)malloc(chunk_sz);
         if (!buf) return ST_NO_MEMORY;
-        struct FreeGuard { BYTE *p; ~FreeGuard() { free(p); } } buf_guard{ buf };
+        tt::Malloc<BYTE> buf_guard(buf);
         int sfd = sref->u.file.fd;
         int dfd = dref->u.file.fd;
         while (total_copied < length) {

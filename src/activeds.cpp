@@ -70,12 +70,6 @@ struct IADsSecurityDescriptor_ : IDispatch_ads {
 static pthread_mutex_t g_ads_sd_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_ads_sd_live;
 
-static WCHAR *ads_alloc_bstr(const std::u16string &s)
-{
-    if (s.size() > (size_t)UINT_MAX) return nullptr;
-    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.data()), (UINT)s.size());
-}
-
 static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
 {
     return tt_read_guest_wstr(s, out, 4096, true);
@@ -245,7 +239,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         *retval = nullptr;
         std::u16string s;
         { tt::ScopedLock lk(mu_); s = owner_; }
-        WCHAR *b = ads_alloc_bstr(s);
+        WCHAR *b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY;
         *retval = b;
         return S_OK;
@@ -274,7 +268,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         *retval = nullptr;
         std::u16string s;
         { tt::ScopedLock lk(mu_); s = group_; }
-        WCHAR *b = ads_alloc_bstr(s);
+        WCHAR *b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY;
         *retval = b;
         return S_OK;
@@ -1136,11 +1130,11 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     HRESULT hr = S_OK;
     {
         tt::CallRefs open_refs;
-        BSTR_ bp = tt_SysAllocStringLen((const WCHAR *)wpath.c_str(), (UINT)wpath.size());
+        BSTR_ bp = tt_alloc_bstr(wpath);
         if (bp) open_refs.hold(bp, [](void *p) { tt_SysFreeString((BSTR_)p); });
-        BSTR_ bu = user ? tt_SysAllocStringLen((const WCHAR *)wuser.c_str(), (UINT)wuser.size()) : nullptr;
+        BSTR_ bu = user ? tt_alloc_bstr(wuser) : nullptr;
         if (bu) open_refs.hold(bu, [](void *p) { tt_SysFreeString((BSTR_)p); });
-        BSTR_ bw = password ? tt_SysAllocStringLen((const WCHAR *)wpass.c_str(), (UINT)wpass.size()) : nullptr;
+        BSTR_ bw = password ? tt_alloc_bstr(wpass) : nullptr;
         if (bw) open_refs.hold(bw, [](void *p) {
             UINT n = *(const DWORD *)((const uint8_t *)p - 4);
             if (n) explicit_bzero(p, n);

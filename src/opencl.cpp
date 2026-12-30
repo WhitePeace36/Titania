@@ -292,7 +292,7 @@ static bool is_unsupported_interop_ctx_prop(cl_context_properties key)
     return false;
 }
 
-static cl_int validate_context_properties(const cl_context_properties *props)
+static WINAPI __attribute__((no_stack_protector)) cl_int validate_context_properties(const cl_context_properties *props)
 {
     if (!props) return CL_SUCCESS;
     for (size_t i = 0;; i += 2) {
@@ -3532,7 +3532,7 @@ static WINAPI cl_int tt_ext_clReleaseDeviceEXT(cl_device_id device)
     return fn(device);
 }
 
-static WINAPI cl_int tt_ext_clGetGLContextInfoKHR(const cl_context_properties *properties, cl_gl_context_info param_name,
+static WINAPI __attribute__((no_stack_protector)) cl_int tt_ext_clGetGLContextInfoKHR(const cl_context_properties *properties, cl_gl_context_info param_name,
                                                   size_t param_value_size, void *param_value, size_t *param_value_size_ret)
 {
     if (!probe_info_out(param_value_size, param_value, param_value_size_ret)) return CL_INVALID_VALUE;

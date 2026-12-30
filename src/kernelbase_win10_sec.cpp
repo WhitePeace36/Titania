@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guid_hash.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/pe_view.h"
@@ -394,7 +395,7 @@ static BOOL set_valid_call_targets_impl(HANDLE hProcess, void *VirtualAddress, S
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } guard{ items };
+    tt::Malloc<CFG_CALL_TARGET_INFO_> guard(items);
     if (!tt_peek_copy(items, OffsetInformation, total_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -486,7 +487,7 @@ static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USH
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } guard{ items };
+    tt::Malloc<PROCESS_DYNAMIC_EH_CONTINUATION_TARGET_> guard(items);
     if (!tt_peek_copy(items, Targets, total_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -545,7 +546,7 @@ static WINAPI BOOL tt_SetProcessDynamicEnforcedCetCompatibleRanges(HANDLE Proces
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } guard{ items };
+    tt::Malloc<PROCESS_DYNAMIC_ENFORCED_ADDRESS_RANGE_> guard(items);
     if (!tt_peek_copy(items, Ranges, total_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -1176,17 +1177,8 @@ struct GuidKey_ {
     uint64_t lo, hi;
     bool operator==(const GuidKey_ &o) const { return lo == o.lo && hi == o.hi; }
 };
-struct GuidHash_ {
-    size_t operator()(const GuidKey_ &k) const {
-        uint64_t x = k.lo ^ (k.hi * 0x9E3779B97F4A7C15ull);
-        x ^= x >> 30;
-        x *= 0xBF58476D1CE4E5B9ull;
-        return (size_t)(x ^ (x >> 31));
-    }
-};
-
 static pthread_mutex_t g_policy_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<GuidKey_, ULONG_PTR, GuidHash_> g_protected_policies;
+static std::unordered_map<GuidKey_, ULONG_PTR, tt::GuidHash> g_protected_policies;
 
 static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
 {

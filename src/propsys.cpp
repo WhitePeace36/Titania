@@ -43,6 +43,8 @@ extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <string>
 #include <vector>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 #define TT_COM_DELETE_THIS() do { \
     using tt_self_t_ = decltype(this); \
     struct tt_del_ { [[gnu::noinline, gnu::cold]] static void WINAPI run(tt_self_t_ p) { delete p; } }; \
@@ -1032,7 +1034,7 @@ class MemoryPropertyStore final : public IPropertyStoreCache_ {
     }
 
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
@@ -2006,7 +2008,7 @@ HRESULT WINAPI PersistStreamTearOff::GetSizeMax(ULONGLONG *pcbSize)
 class MemStoreFactory final : public IClassFactory_ps {
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
@@ -2301,7 +2303,7 @@ static WINAPI HRESULT tt_PSCreateMemoryPropertyStore(const GUID *riid, void **pp
     return hr;
 }
 
-static WINAPI HRESULT tt_InitPropVariantFromCLSID(const GUID *clsid, PROPVARIANT *ppropvar)
+static WINAPI TT_NOSP HRESULT tt_InitPropVariantFromCLSID(const GUID *clsid, PROPVARIANT *ppropvar)
 {
     PV pv = {};
     if (!try_write_pv(ppropvar, pv)) return E_POINTER_;
@@ -2361,7 +2363,7 @@ static WINAPI HRESULT tt_InitPropVariantFromStringVector(const WCHAR *const *str
     return S_OK;
 }
 
-static WINAPI HRESULT tt_InitPropVariantFromBuffer(const void *buf, UINT cb, PROPVARIANT *ppropvar)
+static WINAPI TT_NOSP HRESULT tt_InitPropVariantFromBuffer(const void *buf, UINT cb, PROPVARIANT *ppropvar)
 {
     PV pv = {};
     if (!try_write_pv(ppropvar, pv)) return E_POINTER_;
@@ -4038,7 +4040,7 @@ public:
     LeafConditionImpl(const PROPERTYKEY &key, std::u16string name, int op, PROPVARIANT &&val)
         : key_(key), prop_name_(std::move(name)), op_(op), val_(val) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
@@ -4153,7 +4155,7 @@ public:
         *ppszNormalization = nullptr;
         return tt_PropVariantToStringAlloc(&val_, ppszNormalization);
     }
-    HRESULT WINAPI GetInputTerms(void **ppPropertyTerm, void **ppOperationTerm, void **ppValueTerm) override
+    HRESULT WINAPI TT_NOSP GetInputTerms(void **ppPropertyTerm, void **ppOperationTerm, void **ppValueTerm) override
     {
         if ((ppPropertyTerm && !tt_mem_writable(ppPropertyTerm, sizeof(*ppPropertyTerm))) ||
             (ppOperationTerm && !tt_mem_writable(ppOperationTerm, sizeof(*ppOperationTerm))) ||
@@ -4409,7 +4411,7 @@ struct PropDescFwd : BaseIface {
     HRESULT WINAPI GetEnumTypeList(const GUID *riid, void **ppv) override;
     HRESULT WINAPI CoerceToCanonicalValue(PROPVARIANT *ppropvar) override;
     HRESULT WINAPI FormatForDisplay(const PROPVARIANT *propvar, DWORD pdfFlags, WCHAR **ppszDisplay) override;
-    HRESULT WINAPI IsValueCanonical(const PROPVARIANT *propvar) override;
+    HRESULT WINAPI TT_NOSP IsValueCanonical(const PROPVARIANT *propvar) override;
 };
 
 struct PropDescSearchInfoTearOff final : PropDescFwd<IPropertyDescriptionSearchInfo> {
@@ -4441,7 +4443,7 @@ public:
     explicit PropertyDescriptionImpl(const SysProp *p) : prop_(p) {}
     const SysProp *prop() const { return prop_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -4646,7 +4648,7 @@ public:
         if (!propvar) return E_INVALIDARG_;
         return tt_PropVariantToStringAlloc(propvar, ppszDisplay);
     }
-    HRESULT WINAPI IsValueCanonical(const PROPVARIANT *propvar) override
+    HRESULT WINAPI TT_NOSP IsValueCanonical(const PROPVARIANT *propvar) override
     {
         if (!propvar) return E_INVALIDARG_;
         PV v = {};
@@ -4752,7 +4754,7 @@ class PropertyDescriptionListImpl final : public IPropertyDescriptionList_ {
 public:
     explicit PropertyDescriptionListImpl(std::vector<const SysProp *> items) : items_(std::move(items)) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -4999,7 +5001,7 @@ class PropertySystemImpl final : public IPropertySystem_ {
     PropSysCreateObjectTearOff create_object_{ this };
     PropSysStoreFactoryTearOff store_factory_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -5066,7 +5068,7 @@ public:
         list->Release();
         return hr;
     }
-    HRESULT WINAPI FormatForDisplay(const PROPERTYKEY *key, const PROPVARIANT *propvar, DWORD pdff, WCHAR *pszText, DWORD cchText) override
+    HRESULT WINAPI TT_NOSP FormatForDisplay(const PROPERTYKEY *key, const PROPVARIANT *propvar, DWORD pdff, WCHAR *pszText, DWORD cchText) override
     {
         (void)pdff;
         if (!pszText || !cchText) return E_INVALIDARG_;
@@ -5079,7 +5081,7 @@ public:
         if (hr == HRESULT_INSUFFICIENT_BUFFER_) return INPLACE_S_TRUNCATED_;
         return hr;
     }
-    HRESULT WINAPI FormatForDisplayAlloc(const PROPERTYKEY *key, const PROPVARIANT *propvar, DWORD pdff, WCHAR **ppszDisplay) override
+    HRESULT WINAPI TT_NOSP FormatForDisplayAlloc(const PROPERTYKEY *key, const PROPVARIANT *propvar, DWORD pdff, WCHAR **ppszDisplay) override
     {
         (void)pdff;
         if (!ppszDisplay || !tt_mem_writable(ppszDisplay, sizeof(*ppszDisplay)) || !tt_poke(ppszDisplay, (WCHAR *)nullptr))
@@ -5107,7 +5109,7 @@ ULONG WINAPI PropSysStoreFactoryTearOff::Release() { return owner->Release(); }
 class PropSystemFactory final : public IClassFactory_ps {
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
@@ -5236,7 +5238,7 @@ public:
     /* Adopts caller's ref on pss so no guest COM call runs inside new. */
     PropSetStoreAdapter(IPropertySetStorage_ps *pss, DWORD mode) : pss_(pss), mode_(mode) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
@@ -5553,7 +5555,7 @@ public:
         if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
-    HRESULT WINAPI SetPropertyKey(const PROPERTYKEY *key) override {
+    HRESULT WINAPI TT_NOSP SetPropertyKey(const PROPERTYKEY *key) override {
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG_;
         key_ = read_pkey(key);
         return S_OK;
@@ -5563,7 +5565,7 @@ public:
         memcpy(pkey, &key_, sizeof(key_));
         return S_OK;
     }
-    HRESULT WINAPI ApplyToPropVariant(const PROPVARIANT *propvarIn, PROPVARIANT *ppropvarOut) override {
+    HRESULT WINAPI TT_NOSP ApplyToPropVariant(const PROPVARIANT *propvarIn, PROPVARIANT *ppropvarOut) override {
         if (!propvarIn || !ppropvarOut || !tt_mem_readable(propvarIn, sizeof(PV)) || !tt_mem_writable(ppropvarOut, sizeof(PV)))
             return E_INVALIDARG_;
         PV empty = {};
@@ -5768,7 +5770,7 @@ static HRESULT init_pv_vec_raw(const T *elems, ULONG count, PROPVARIANT *ppropva
     return S_OK;
 }
 
-static WINAPI HRESULT tt_InitPropVariantFromFileTime(const FILETIME_ps *pft, PROPVARIANT *ppropvar)
+static WINAPI TT_NOSP HRESULT tt_InitPropVariantFromFileTime(const FILETIME_ps *pft, PROPVARIANT *ppropvar)
 {
     if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PV))) return E_POINTER_;
     PV pv = {};
@@ -5780,7 +5782,7 @@ static WINAPI HRESULT tt_InitPropVariantFromFileTime(const FILETIME_ps *pft, PRO
     return S_OK;
 }
 
-static WINAPI HRESULT tt_InitPropVariantFromBooleanVector(const BOOL *prgf, ULONG cElems, PROPVARIANT *ppropvar)
+static WINAPI TT_NOSP HRESULT tt_InitPropVariantFromBooleanVector(const BOOL *prgf, ULONG cElems, PROPVARIANT *ppropvar)
 {
     if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PV))) return E_POINTER_;
     PV pv = {};
@@ -6029,7 +6031,7 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
     return hr;
 }
 
-static WINAPI HRESULT tt_InitPropVariantVectorFromPropVariant(const PROPVARIANT *single, PROPVARIANT *vec)
+static WINAPI TT_NOSP HRESULT tt_InitPropVariantVectorFromPropVariant(const PROPVARIANT *single, PROPVARIANT *vec)
 {
     if (!vec || !tt_mem_writable(vec, sizeof(PV))) return E_POINTER_;
     PV empty = {};
@@ -6367,14 +6369,14 @@ static bool var_is_empty(const void *p)
 }
 
 static WINAPI BOOL     tt_PropVariantToBooleanWithDefault(const PROPVARIANT *p, BOOL def)         { if (pv_is_empty(p)) return def; BOOL v = def; return (pv_to_bool(p, &v) >= 0) ? v : def; }
-static WINAPI SHORT    tt_PropVariantToInt16WithDefault(const PROPVARIANT *p, SHORT def)          { if (pv_is_empty(p)) return def; SHORT v = def; return (pv_to_i16(p, &v) >= 0) ? v : def; }
-static WINAPI USHORT   tt_PropVariantToUInt16WithDefault(const PROPVARIANT *p, USHORT def)        { if (pv_is_empty(p)) return def; USHORT v = def; return (pv_to_u16(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP SHORT    tt_PropVariantToInt16WithDefault(const PROPVARIANT *p, SHORT def)          { if (pv_is_empty(p)) return def; SHORT v = def; return (pv_to_i16(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP USHORT   tt_PropVariantToUInt16WithDefault(const PROPVARIANT *p, USHORT def)        { if (pv_is_empty(p)) return def; USHORT v = def; return (pv_to_u16(p, &v) >= 0) ? v : def; }
 static WINAPI LONG     tt_PropVariantToInt32WithDefault(const PROPVARIANT *p, LONG def)           { if (pv_is_empty(p)) return def; LONG v = def; return (pv_to_i32(p, &v) >= 0) ? v : def; }
 static WINAPI int64_t  tt_PropVariantToInt64WithDefault(const PROPVARIANT *p, int64_t def)        { if (pv_is_empty(p)) return def; int64_t v = def; return (pv_to_i64(p, &v) >= 0) ? v : def; }
 static WINAPI uint64_t tt_PropVariantToUInt64WithDefault(const PROPVARIANT *p, uint64_t def)      { if (pv_is_empty(p)) return def; uint64_t v = def; return (pv_to_u64(p, &v) >= 0) ? v : def; }
 static WINAPI double   tt_PropVariantToDoubleWithDefault(const PROPVARIANT *p, double def)        { if (pv_is_empty(p)) return def; double v = def; return (pv_to_dbl(p, &v) >= 0) ? v : def; }
 
-static WINAPI HRESULT tt_PropVariantToStrRet(const PROPVARIANT *p, void *pstrret_raw)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToStrRet(const PROPVARIANT *p, void *pstrret_raw)
 {
     if (!pstrret_raw || !tt_mem_writable(pstrret_raw, tt_propsys_ext::STRRET_HDR_SIZE)) return E_POINTER_;
     WCHAR *s = nullptr;

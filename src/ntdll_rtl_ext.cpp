@@ -38,6 +38,8 @@
 #include <new>
 #include <sys/sysinfo.h>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 /* Out-of-line WINAPI fault-safe probe & copy entry points for src/util/guest_copy.h & guest_probe.h
  * (keeps tt_peek_table entries in non-COMDAT .text and avoids BB0 XMM6-15 spills & stack canaries in WINAPI callers). */
 static inline __attribute__((always_inline)) bool poke_copy_raw_impl(void *dst, const void *src, size_t n, size_t *done)
@@ -798,7 +800,7 @@ static NTSTATUS check_comp_format(USHORT format, bool engine)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetCompressionWorkSpaceSize(USHORT format, ULONG *compress_ws, ULONG *decompress_ws)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetCompressionWorkSpaceSize(USHORT format, ULONG *compress_ws, ULONG *decompress_ws)
 {
     NTSTATUS st = ST_SUCCESS;
     USHORT fmt = format & COMP_FMT_MASK;
@@ -918,7 +920,7 @@ static WINAPI SIZE_T tt_AlpcGetHeaderSize(ULONG flags)
     return sz;
 }
 
-static WINAPI void *tt_AlpcGetMessageAttribute(ALPC_MESSAGE_ATTRIBUTES_ *attrs, ULONG flag)
+static WINAPI TT_NOSP void *tt_AlpcGetMessageAttribute(ALPC_MESSAGE_ATTRIBUTES_ *attrs, ULONG flag)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!attrs || !flag || (flag & (flag - 1u))) return nullptr;
@@ -929,7 +931,7 @@ static WINAPI void *tt_AlpcGetMessageAttribute(ALPC_MESSAGE_ATTRIBUTES_ *attrs, 
     return (BYTE *)attrs + off;
 }
 
-static WINAPI NTSTATUS tt_AlpcInitializeMessageAttribute(ULONG flags, ALPC_MESSAGE_ATTRIBUTES_ *buf,
+static WINAPI TT_NOSP NTSTATUS tt_AlpcInitializeMessageAttribute(ULONG flags, ALPC_MESSAGE_ATTRIBUTES_ *buf,
     SIZE_T buf_size, SIZE_T *req_size)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -947,7 +949,7 @@ static WINAPI NTSTATUS tt_AlpcInitializeMessageAttribute(ULONG flags, ALPC_MESSA
 
 /* ================================================================== Handle Table exports */
 
-static WINAPI void tt_RtlInitializeHandleTable(ULONG max_count, ULONG handle_size, RTL_HANDLE_TABLE_ *tab)
+static WINAPI TT_NOSP void tt_RtlInitializeHandleTable(ULONG max_count, ULONG handle_size, RTL_HANDLE_TABLE_ *tab)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return;
@@ -1057,7 +1059,7 @@ static WINAPI RTL_HANDLE_ *tt_RtlAllocateHandle(RTL_HANDLE_TABLE_ *tab, ULONG *i
     return ret;
 }
 
-static WINAPI BOOLEAN tt_RtlFreeHandle(RTL_HANDLE_TABLE_ *tab, RTL_HANDLE_ *h)
+static WINAPI TT_NOSP BOOLEAN tt_RtlFreeHandle(RTL_HANDLE_TABLE_ *tab, RTL_HANDLE_ *h)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !h || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
@@ -1079,7 +1081,7 @@ static WINAPI BOOLEAN tt_RtlFreeHandle(RTL_HANDLE_TABLE_ *tab, RTL_HANDLE_ *h)
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsValidHandle(const RTL_HANDLE_TABLE_ *tab, const RTL_HANDLE_ *h)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsValidHandle(const RTL_HANDLE_TABLE_ *tab, const RTL_HANDLE_ *h)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !h || !tt_probe_read_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
@@ -1096,7 +1098,7 @@ static WINAPI BOOLEAN tt_RtlIsValidHandle(const RTL_HANDLE_TABLE_ *tab, const RT
     return ((uintptr_t)nxt & 1u) ? TRUE : FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsValidIndexHandle(const RTL_HANDLE_TABLE_ *tab, ULONG index, RTL_HANDLE_ **valid_h)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsValidIndexHandle(const RTL_HANDLE_TABLE_ *tab, ULONG index, RTL_HANDLE_ **valid_h)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_read_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
@@ -1779,7 +1781,7 @@ static WINAPI NTSTATUS tt_RtlSystemTimeToLocalTime(const LONGLONG *sys_time, LON
     return ST_SUCCESS;
 }
 
-static WINAPI void tt_RtlTimeToElapsedTimeFields(const LONGLONG *time_in, TIME_FIELDS_ *tf)
+static WINAPI TT_NOSP void tt_RtlTimeToElapsedTimeFields(const LONGLONG *time_in, TIME_FIELDS_ *tf)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!time_in || !tf) return;
@@ -2485,7 +2487,7 @@ static WINAPI NTSTATUS tt_RtlInitializeExtendedContext(void *buf, ULONG flags, C
     return tt_RtlInitializeExtendedContext2(buf, flags, out_ex, ~0ull);
 }
 
-static WINAPI void *tt_RtlLocateLegacyContext(CONTEXT_EX_ *ex, ULONG *len)
+static WINAPI TT_NOSP void *tt_RtlLocateLegacyContext(CONTEXT_EX_ *ex, ULONG *len)
 {
     NTSTATUS st = ST_SUCCESS;
     CONTEXT_EX_ e = {};
@@ -2541,7 +2543,7 @@ static WINAPI void tt_RtlSetExtendedFeaturesMask(CONTEXT_EX_ *ex, ULONG64 mask)
     if (tt_probe_write_range(&xs->Mask, sizeof(val), &st)) (void)tt_poke_copy(&xs->Mask, &val, sizeof(val));
 }
 
-static WINAPI ULONG64 tt_RtlGetExtendedFeaturesMask(CONTEXT_EX_ *ex)
+static WINAPI TT_NOSP ULONG64 tt_RtlGetExtendedFeaturesMask(CONTEXT_EX_ *ex)
 {
     NTSTATUS st = ST_SUCCESS;
     CONTEXT_EX_ e = {};
@@ -2716,7 +2718,7 @@ static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask)
     tt_RtlSetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1), mask);
     return TRUE;
 }
-static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
+static WINAPI TT_NOSP BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!c || !mask) return xs_fail(ST_INVALID_PARAMETER);
@@ -2806,7 +2808,7 @@ struct WOW64_CPU_AREA_INFO_ {
 };
 static_assert(sizeof(WOW64_CPU_AREA_INFO_) == (TT_64 ? 48 : 28), "WOW64_CPU_AREA_INFO ABI");
 
-static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG reserved, WOW64_CPU_AREA_INFO_ *info)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG reserved, WOW64_CPU_AREA_INFO_ *info)
 {
     (void)reserved;
     NTSTATUS st = ST_SUCCESS;
@@ -2833,7 +2835,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlWow64GetCurrentCpuArea(USHORT *machine, void **ctx, void **ctx_ex)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWow64GetCurrentCpuArea(USHORT *machine, void **ctx, void **ctx_ex)
 {
     if (machine && !tt_mem_writable(machine, sizeof(*machine))) return ST_ACCESS_VIOLATION;
     if (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) return ST_ACCESS_VIOLATION;
@@ -2944,7 +2946,7 @@ static WINAPI ULONG tt_RtlDosSearchPath_U(const WCHAR *paths, const WCHAR *searc
     return got * sizeof(WCHAR);
 }
 
-static WINAPI void *tt_RtlAddressInSectionTable(const void *nt_hdr, void *base, DWORD rva)
+static WINAPI TT_NOSP void *tt_RtlAddressInSectionTable(const void *nt_hdr, void *base, DWORD rva)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!nt_hdr || !base) return nullptr;
@@ -3186,7 +3188,7 @@ static WINAPI BOOL tt_RtlSetCurrentTransaction(HANDLE tx)
     return TRUE;
 }
 
-static WINAPI DWORD tt_RtlConvertDeviceFamilyInfoToString(DWORD *family_sz, DWORD *form_sz, WCHAR *family, WCHAR *form)
+static WINAPI TT_NOSP DWORD tt_RtlConvertDeviceFamilyInfoToString(DWORD *family_sz, DWORD *form_sz, WCHAR *family, WCHAR *form)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!family_sz || !form_sz) return (DWORD)ST_INVALID_PARAMETER;
@@ -3208,7 +3210,7 @@ static WINAPI DWORD tt_RtlConvertDeviceFamilyInfoToString(DWORD *family_sz, DWOR
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlQueryPackageIdentity(HANDLE tok, WCHAR *fullname, SIZE_T *fullname_sz,
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryPackageIdentity(HANDLE tok, WCHAR *fullname, SIZE_T *fullname_sz,
     WCHAR *appid, SIZE_T *appid_sz, BOOLEAN *packaged)
 {
     (void)tok; (void)fullname; (void)fullname_sz; (void)appid; (void)appid_sz;
@@ -3231,7 +3233,7 @@ static WINAPI BOOLEAN tt_RtlGetNtProductType(DWORD *type)
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlGetProductInfo(DWORD maj, DWORD min, DWORD sp_maj, DWORD sp_min, DWORD *out_type)
+static WINAPI TT_NOSP BOOLEAN tt_RtlGetProductInfo(DWORD maj, DWORD min, DWORD sp_maj, DWORD sp_min, DWORD *out_type)
 {
     (void)min; (void)sp_maj; (void)sp_min;
     NTSTATUS st = ST_SUCCESS;

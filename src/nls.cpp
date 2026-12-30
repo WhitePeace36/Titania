@@ -3855,7 +3855,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL is_nls_defined_slow_len(const
     *len_out = len;
     return TRUE;
 }
-static WINAPI BOOL tt_IsNLSDefinedString(DWORD func, DWORD flags, void *ver, const WCHAR *s, int n)
+static WINAPI TT_NOSP BOOL tt_IsNLSDefinedString(DWORD func, DWORD flags, void *ver, const WCHAR *s, int n)
 {
     if (func != 1 || flags) return nls_err_zero(ERROR_INVALID_FLAGS);
     if (ver) {

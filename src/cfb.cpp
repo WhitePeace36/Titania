@@ -351,7 +351,7 @@ HRESULT File::check_writable()
     size_t n = fat.size();
     uint8_t *raw = (uint8_t *)calloc(n ? n : 1, 1);
     if (!raw) return STG_E_INSUFFICIENTMEMORY;
-    struct FreeGuard { uint8_t *p; ~FreeGuard() { free(p); } } guard{ raw };
+    tt::Malloc<uint8_t> guard(raw);
     auto claim = [&](uint32_t s) { if (s >= n || raw[s] || fat[s] == FREESECT) return false; raw[s] = 1; return true; };
     for (uint32_t s : fat_secs) if (s >= n || fat[s] != FATSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
     for (uint32_t s : difat_secs) if (s >= n || fat[s] != DIFSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
@@ -360,7 +360,7 @@ HRESULT File::check_writable()
     size_t mn = minifat.size();
     uint8_t *mini_raw = (uint8_t *)calloc(mn ? mn : 1, 1);
     if (!mini_raw) return STG_E_INSUFFICIENTMEMORY;
-    FreeGuard mini_guard{ mini_raw };
+    tt::Malloc<uint8_t> mini_guard(mini_raw);
     for (uint32_t i = 0; i < dir.size(); i++) {
         if (dir[i].type != T_STREAM && dir[i].type != T_ROOT) continue;
         const std::vector<uint32_t> *c;

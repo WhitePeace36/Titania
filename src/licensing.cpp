@@ -14,6 +14,7 @@
 #include "nt_internal.h"
 #include "com.h"
 #include "util/guest_copy.h"
+#include "util/guid_hash.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <pthread.h>
@@ -171,17 +172,6 @@ TT_GUID(WINDOWS_APP_ID,      0x55c92734, 0xd682, 0x4d71, 0x98, 0x3e, 0xd6, 0xec,
 TT_GUID(WINDOWS_PRO_SKU_ID,  0x4de7cb65, 0xcdf1, 0x4de9, 0x8a, 0xe8, 0xe3, 0xcc, 0xe2, 0x7b, 0x9f, 0x2c);
 TT_GUID(WINDOWS_PRO_PKEY_ID, 0x7f1b5208, 0x2f3e, 0x4c4b, 0x9e, 0x6a, 0x0c, 0x8b, 0x7f, 0x4d, 0x1a, 0x30);
 
-struct GuidHash {
-    size_t operator()(const GUID &g) const noexcept
-    {
-        uint64_t a = 0, b = 0;
-        memcpy(&a, &g, 8);
-        memcpy(&b, (const uint8_t *)&g + 8, 8);
-        uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ULL + 0x517CC1B727220A95ULL);
-        return (size_t)(h ^ (h >> 32));
-    }
-};
-
 struct SLLicenseEntry {
     SLID id;
     std::vector<BYTE> blob;
@@ -230,24 +220,24 @@ std::unordered_set<uintptr_t> sl_handles;
 std::unordered_set<uintptr_t> sl_consumed_handles;
 uint32_t sl_next_id = 1;
 
-std::unordered_map<GUID, SLLicenseEntry, GuidHash> sl_licenses;
-std::unordered_map<GUID, SLPKeyEntry, GuidHash> sl_pkeys;
-std::unordered_map<GUID, SLID, GuidHash> sl_current_pkey;
+std::unordered_map<GUID, SLLicenseEntry, tt::GuidHash> sl_licenses;
+std::unordered_map<GUID, SLPKeyEntry, tt::GuidHash> sl_pkeys;
+std::unordered_map<GUID, SLID, tt::GuidHash> sl_current_pkey;
 bool sl_default_pkey_uninstalled = false;
 
 std::unordered_map<uintptr_t, SLPolicyCtxEntry> sl_policy_handles;
 uint32_t sl_next_policy_id = 1;
 
 std::vector<SLEventRegEntry> sl_events;
-std::unordered_map<GUID, std::unordered_map<std::u16string, SLGenuineValue>, GuidHash> sl_genuine_store;
+std::unordered_map<GUID, std::unordered_map<std::u16string, SLGenuineValue>, tt::GuidHash> sl_genuine_store;
 std::unordered_map<uintptr_t, std::vector<BYTE>> sl_auth_data;
-std::unordered_map<GUID, std::u16string, GuidHash> sl_offline_iids;
-std::unordered_map<GUID, std::u16string, GuidHash> sl_offline_cids;
-std::unordered_map<GUID, std::vector<BYTE>, GuidHash> sl_rts_overrides;
+std::unordered_map<GUID, std::u16string, tt::GuidHash> sl_offline_iids;
+std::unordered_map<GUID, std::u16string, tt::GuidHash> sl_offline_cids;
+std::unordered_map<GUID, std::vector<BYTE>, tt::GuidHash> sl_rts_overrides;
 std::vector<std::vector<BYTE>> sl_store_tokens;
 std::unordered_map<std::u16string, SLPluginEntry> sl_plugins;
-std::unordered_map<GUID, std::vector<BYTE>, GuidHash> sl_sam_licenses;
-std::unordered_set<GUID, GuidHash> sl_activation_in_progress;
+std::unordered_map<GUID, std::vector<BYTE>, tt::GuidHash> sl_sam_licenses;
+std::unordered_set<GUID, tt::GuidHash> sl_activation_in_progress;
 DWORD sl_remaining_rearms = 1001u;
 
 std::u16string ascii_lower(const std::u16string &s)

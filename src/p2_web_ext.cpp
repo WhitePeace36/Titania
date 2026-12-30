@@ -1696,7 +1696,7 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
                 });
                 VARIANT v{}; tt_VariantInit(&v);
                 v.vt = VT_BSTR;
-                v.bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(html.c_str()), (UINT)html.size());
+                v.bstrVal = tt_alloc_bstr(html);
                 LONG i0 = 0;
                 if (v.bstrVal) {
                     sap(sa, &i0, &v);

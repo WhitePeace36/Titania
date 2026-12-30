@@ -529,7 +529,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     }
     BYTE *ubuf = (BYTE *)malloc(need);
     if (!ubuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    struct FreeGuard { BYTE *p; ~FreeGuard() { free(p); } } ug{ ubuf };
+    tt::Malloc<BYTE> ug(ubuf);
     if (!pGTI(token_handle, 1 /* TokenUser */, ubuf, need, &need)) {
         return FALSE;
     }
@@ -551,7 +551,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     if (gneed >= sizeof(DWORD)) {
         BYTE *gbuf = (BYTE *)malloc(gneed);
         if (!gbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        FreeGuard gg{ gbuf };
+        tt::Malloc<BYTE> gg(gbuf);
         DWORD ggot = 0;
         if (pGTI(token_handle, 2 /* TokenGroups */, gbuf, gneed, &ggot) && ggot >= sizeof(DWORD)) {
             size_t glen = std::min<size_t>(ggot, gneed);
