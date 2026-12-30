@@ -31,7 +31,7 @@ const WCHAR *crt_decimal_point_w(void *locale, bool ucrt = false);
 /* LC_CTYPE's multibyte encoding, which every narrow<->wide conversion of the C runtime uses: a Windows
  * code page table, 65001 (UTF-8), or 0 for the "C" locale, whose bytes are U+0000..U+00FF (as Windows'
  * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
-unsigned crt_ctype_cp(void *locale, bool ucrt = false);
+WINAPI unsigned crt_ctype_cp(void *locale, bool ucrt = false);
 const unsigned short *crt_pctype_of(void *locale, bool ucrt = false); /* LC_CTYPE's class table, -128..255 (inline macros index it with a char) */
 /* the calling thread's table for is*(): one pointer load while no thread has a locale of its own
  * (crt_pctype_fast[u] is NULL before the first locale exists and once _configthreadlocale made one per-thread); 0 = msvcrt, 1 = ucrtbase */

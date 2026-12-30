@@ -474,7 +474,7 @@ static inline const tt_nls_locale *nls_user_fast(void)
 const tt_nls_locale *tt_nls_user(void) { return nls_user_fast(); }
 /* the display (UI) language: TITANIA_UI_LANGUAGE, then LC_ALL, LC_MESSAGES and LANG, as a Linux desktop
  * picks its message language (an English desktop with German formats: en-US UI, de-AT user locale) */
-const tt_nls_locale *tt_nls_ui(void)
+WINAPI const tt_nls_locale *tt_nls_ui(void)
 {
     const tt_nls_locale *l = ui_loc.load(std::memory_order_acquire);
     if (!l) { l = env_locale({ "TITANIA_UI_LANGUAGE", "TITANIA_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG" }); ui_loc.store(l, std::memory_order_release); }
@@ -581,7 +581,7 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
     return r;
 }
 
-DWORD tt_nls_lcid(const tt_nls_locale *l) { return l->lcid; }
+WINAPI DWORD tt_nls_lcid(const tt_nls_locale *l) { return l->lcid; }
 const WCHAR *tt_nls_name(const tt_nls_locale *l) { return l->name; }
 
 /* ================================================================== locale data */

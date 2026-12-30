@@ -28,6 +28,7 @@
 #include "util/retire_drain.h"
 #include "util/box_vec.h"
 #include "util/wipe.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <netinet/in.h>
@@ -42,6 +43,7 @@
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -1319,31 +1321,135 @@ static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name)
 /* the cache table: Windows' cache always holds the hosts file's names; here they are all it holds
  * (A/AAAA per name, as /etc/hosts lists them). Each entry and its pszName are separate dns_heap_alloc
  * blocks so both per-node DnsFree(pszName/entry, DnsFreeFlat) and DnsFree(head, DnsFreeRecordList) are safe. */
+namespace {
+uint64_t dns_now_ms()
+{
+    uint64_t ms = tt_monotonic_100ns() / 10000ull;
+    return ms ? ms : 1;
+}
+std::string hosts_canon_tok(const char *tok)
+{
+    size_t n = strlen(tok);
+    if (n > 1 && tok[n - 1] == '.') n--;
+    std::string r;
+    if (!tt::try_str_reserve(r, n)) return r;
+    for (size_t i = 0; i < n; i++) {
+        char c = tok[i];
+        r.push_back((c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c);
+    }
+    return r;
+}
+struct HostsFileCache {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t checked_ms = 0;
+    bool has_file = false;
+    struct timespec mtim = {};
+    off_t size = 0;
+    ino_t ino = 0;
+    size_t line_count = 0;
+    std::vector<std::pair<std::string, WORD>> cache_names;
+    std::vector<std::string> canon_names;
+};
+HostsFileCache g_hosts_cache;
+
+void hosts_cache_ensure()
+{
+    uint64_t now = dns_now_ms();
+    bool have_cache = false, prev_has = false;
+    struct timespec prev_mtim = {};
+    off_t prev_size = 0;
+    ino_t prev_ino = 0;
+    {
+        tt::ScopedLock l(g_hosts_cache.lock);
+        if (g_hosts_cache.checked_ms && (now <= g_hosts_cache.checked_ms || now - g_hosts_cache.checked_ms < 1000u)) return;
+        have_cache = g_hosts_cache.checked_ms != 0;
+        prev_has = g_hosts_cache.has_file;
+        prev_mtim = g_hosts_cache.mtim;
+        prev_size = g_hosts_cache.size;
+        prev_ino = g_hosts_cache.ino;
+    }
+    struct stat st = {};
+    bool has_file = (stat("/etc/hosts", &st) == 0);
+    if (have_cache && has_file == prev_has &&
+        (!has_file || (st.st_mtim.tv_sec == prev_mtim.tv_sec && st.st_mtim.tv_nsec == prev_mtim.tv_nsec &&
+                       st.st_size == prev_size && st.st_ino == prev_ino))) {
+        tt::ScopedLock l(g_hosts_cache.lock);
+        if (now > g_hosts_cache.checked_ms) g_hosts_cache.checked_ms = now;
+        return;
+    }
+    std::vector<std::pair<std::string, WORD>> fresh_names;
+    std::vector<std::string> fresh_canon;
+    std::unordered_set<std::string> seen;
+    size_t line_count = 0;
+    has_file = false;
+    memset(&st, 0, sizeof st);
+    if (FILE *f = fopen("/etc/hosts", "re")) {
+        has_file = (fstat(fileno(f), &st) == 0);
+        std::string line;
+        while (tt_getline_str(f, line)) {
+            line_count++;
+            size_t h = line.find('#');
+            if (h != std::string::npos) line.resize(h);
+            char *save = nullptr, *addr = strtok_r(line.data(), " \t\r\n", &save);
+            if (!addr) continue;
+            in6_addr a6; in_addr a4;
+            WORD type = inet_pton(AF_INET, addr, &a4) == 1 ? T_A_ : inet_pton(AF_INET6, addr, &a6) == 1 ? T_AAAA_ : 0;
+            for (char *n; (n = strtok_r(nullptr, " \t\r\n", &save)); ) {
+                std::string cn = hosts_canon_tok(n);
+                if (!cn.empty() && tt::try_vec_grow(fresh_canon, fresh_canon.size() + 1))
+                    fresh_canon.push_back(std::move(cn));
+                if (!type) continue;
+                std::string key = tt_ascii_lower_str(n);
+                if (key.empty() || !tt::try_str_reserve(key, key.size() + 2)) continue;
+                key.push_back(':');
+                key.push_back(type == T_A_ ? '4' : '6');
+                if (tt::try_hash_insert_probe(seen) && seen.insert(std::move(key)).second) {
+                    std::string ns;
+                    size_t nl = strlen(n);
+                    if (tt::try_str_reserve(ns, nl) && tt::try_vec_grow(fresh_names, fresh_names.size() + 1)) {
+                        ns.assign(n, nl);
+                        fresh_names.emplace_back(std::move(ns), type);
+                    }
+                }
+            }
+        }
+        fclose(f);
+    }
+    std::sort(fresh_canon.begin(), fresh_canon.end());
+    fresh_canon.erase(std::unique(fresh_canon.begin(), fresh_canon.end()), fresh_canon.end());
+    std::vector<std::pair<std::string, WORD>> old_names;
+    std::vector<std::string> old_canon;
+    {
+        tt::ScopedLock l(g_hosts_cache.lock);
+        old_names.swap(g_hosts_cache.cache_names);
+        old_canon.swap(g_hosts_cache.canon_names);
+        g_hosts_cache.cache_names.swap(fresh_names);
+        g_hosts_cache.canon_names.swap(fresh_canon);
+        g_hosts_cache.has_file = has_file;
+        g_hosts_cache.mtim = st.st_mtim;
+        g_hosts_cache.size = st.st_size;
+        g_hosts_cache.ino = st.st_ino;
+        g_hosts_cache.line_count = line_count;
+        if (now > g_hosts_cache.checked_ms) g_hosts_cache.checked_ms = now;
+    }
+}
+} // namespace
 static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return FALSE;
     *out = nullptr;
+    hosts_cache_ensure();
     std::vector<std::pair<std::string, WORD>> names;
-    std::unordered_set<std::string> seen;
-    if (FILE *f = fopen("/etc/hosts", "re")) {
-        char *line = nullptr;
-        size_t cap = 0;
-        while (getline(&line, &cap, f) >= 0) {
-            char *h = strchr(line, '#'); if (h) *h = 0;
-            char *save = nullptr, *addr = strtok_r(line, " \t\r\n", &save);
-            if (!addr) continue;
-            in6_addr a6; in_addr a4;
-            WORD type = inet_pton(AF_INET, addr, &a4) == 1 ? T_A_ : inet_pton(AF_INET6, addr, &a6) == 1 ? T_AAAA_ : 0;
-            if (!type) continue;
-            for (char *n; (n = strtok_r(nullptr, " \t\r\n", &save)); ) {
-                std::string key = tt_ascii_lower_str(n);
-                key.push_back(':');
-                key.push_back(type == T_A_ ? '4' : '6');
-                if (seen.insert(std::move(key)).second) names.emplace_back(n, type);
+    {
+        tt::ScopedLock l(g_hosts_cache.lock);
+        if (tt::try_vec_grow(names, g_hosts_cache.cache_names.size())) {
+            for (const auto &e : g_hosts_cache.cache_names) {
+                std::string s;
+                if (!tt::try_str_reserve(s, e.first.size())) break;
+                s.assign(e.first.data(), e.first.size());
+                names.emplace_back(std::move(s), e.second);
             }
         }
-        free(line);
-        fclose(f);
     }
     DNS_CACHE_ENTRY_ *head = nullptr, **tail = &head;
     for (auto &e : names) {
@@ -1853,27 +1959,95 @@ LONG config_deliver_str(DWORD flag, void *buf, DWORD *buflen, const std::string 
     return config_deliver(flag, buf, buflen, utf8.c_str(), (DWORD)(utf8.size() + 1));
 }
 
+struct ResolvSearchCache {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t checked_ms = 0;
+    bool has_file = false;
+    struct timespec mtim = {};
+    off_t size = 0;
+    ino_t ino = 0;
+    std::vector<std::string> list;
+};
+ResolvSearchCache g_resolv_search_cache;
+
+bool copy_str_vec_safe(std::vector<std::string> &dst, const std::vector<std::string> &src)
+{
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    dst.clear();
+    for (const std::string &s : src) {
+        std::string c;
+        if (!tt::try_str_reserve(c, s.size())) return false;
+        c.assign(s.data(), s.size());
+        dst.push_back(std::move(c));
+    }
+    return true;
+}
+
 std::vector<std::string> resolv_search_list()
 {
     std::vector<std::string> out;
-    FILE *f = fopen("/etc/resolv.conf", "re");
-    if (!f) return out;
-    std::string line;
-    while (tt_getline_str(f, line)) {
-        size_t cut = line.find_first_of("#;");
-        if (cut != std::string::npos) line.resize(cut);
-        char *save = nullptr, *kw = strtok_r(line.data(), " \t\r\n", &save);
-        if (!kw) continue;
-        if (!strcmp(kw, "search") || !strcmp(kw, "domain")) {
-            out.clear();   /* last search/domain directive wins per resolv.conf(5) */
-            for (char *tok; (tok = strtok_r(nullptr, " \t\r\n", &save)); ) {
-                if (!tt::try_vec_grow(out, out.size() + 1)) break;
-                out.emplace_back(tok);
-                if (!strcmp(kw, "domain")) break;
+    uint64_t now = dns_now_ms();
+    bool have_cache = false, prev_has = false;
+    struct timespec prev_mtim = {};
+    off_t prev_size = 0;
+    ino_t prev_ino = 0;
+    {
+        tt::ScopedLock l(g_resolv_search_cache.lock);
+        if (g_resolv_search_cache.checked_ms && (now <= g_resolv_search_cache.checked_ms || now - g_resolv_search_cache.checked_ms < 1000u)) {
+            copy_str_vec_safe(out, g_resolv_search_cache.list);
+            return out;
+        }
+        have_cache = g_resolv_search_cache.checked_ms != 0;
+        prev_has = g_resolv_search_cache.has_file;
+        prev_mtim = g_resolv_search_cache.mtim;
+        prev_size = g_resolv_search_cache.size;
+        prev_ino = g_resolv_search_cache.ino;
+    }
+    struct stat st = {};
+    bool has_file = (stat("/etc/resolv.conf", &st) == 0);
+    if (have_cache && has_file == prev_has &&
+        (!has_file || (st.st_mtim.tv_sec == prev_mtim.tv_sec && st.st_mtim.tv_nsec == prev_mtim.tv_nsec &&
+                       st.st_size == prev_size && st.st_ino == prev_ino))) {
+        tt::ScopedLock l(g_resolv_search_cache.lock);
+        if (now > g_resolv_search_cache.checked_ms) g_resolv_search_cache.checked_ms = now;
+        copy_str_vec_safe(out, g_resolv_search_cache.list);
+        return out;
+    }
+    has_file = false;
+    memset(&st, 0, sizeof st);
+    if (FILE *f = fopen("/etc/resolv.conf", "re")) {
+        has_file = (fstat(fileno(f), &st) == 0);
+        std::string line;
+        while (tt_getline_str(f, line)) {
+            size_t cut = line.find_first_of("#;");
+            if (cut != std::string::npos) line.resize(cut);
+            char *save = nullptr, *kw = strtok_r(line.data(), " \t\r\n", &save);
+            if (!kw) continue;
+            if (!strcmp(kw, "search") || !strcmp(kw, "domain")) {
+                out.clear();   /* last search/domain directive wins per resolv.conf(5) */
+                for (char *tok; (tok = strtok_r(nullptr, " \t\r\n", &save)); ) {
+                    size_t tl = strlen(tok);
+                    std::string s;
+                    if (!tt::try_str_reserve(s, tl) || !tt::try_vec_grow(out, out.size() + 1)) break;
+                    s.assign(tok, tl);
+                    out.push_back(std::move(s));
+                    if (!strcmp(kw, "domain")) break;
+                }
             }
         }
+        fclose(f);
     }
-    fclose(f);
+    std::vector<std::string> cache_copy, old_list;
+    if (copy_str_vec_safe(cache_copy, out)) {
+        tt::ScopedLock l(g_resolv_search_cache.lock);
+        old_list.swap(g_resolv_search_cache.list);
+        g_resolv_search_cache.list.swap(cache_copy);
+        g_resolv_search_cache.has_file = has_file;
+        g_resolv_search_cache.mtim = st.st_mtim;
+        g_resolv_search_cache.size = st.st_size;
+        g_resolv_search_cache.ino = st.st_ino;
+        if (now > g_resolv_search_cache.checked_ms) g_resolv_search_cache.checked_ms = now;
+    }
     return out;
 }
 
@@ -5753,21 +5927,9 @@ DNS_ADAPTER_INFORMATION_ *alloc_adapter_info(const std::string &guid_name, const
 
 bool name_in_hosts_file(const std::string &canon_name)
 {
-    FILE *f = fopen("/etc/hosts", "re");
-    if (!f) return false;
-    std::string line;
-    bool found = false;
-    while (!found && tt_getline_str(f, line)) {
-        size_t h = line.find('#');
-        if (h != std::string::npos) line.resize(h);
-        char *save = nullptr;
-        if (!strtok_r(line.data(), " \t\r\n", &save)) continue;
-        for (char *tok; (tok = strtok_r(nullptr, " \t\r\n", &save)); ) {
-            if (canon_dns_name(tok) == canon_name) { found = true; break; }
-        }
-    }
-    fclose(f);
-    return found;
+    hosts_cache_ensure();
+    tt::ScopedLock l(g_hosts_cache.lock);
+    return std::binary_search(g_hosts_cache.canon_names.begin(), g_hosts_cache.canon_names.end(), canon_name);
 }
 
 LONG check_name_collision_impl(const void *name, DWORD options, int cs)
@@ -7012,7 +7174,8 @@ struct DnsQueryBlob_ {
     DNS_RECORD_ *records = nullptr;
 };
 struct HostsFileEntry_ {
-    FILE *fp = nullptr;
+    size_t line_idx = 0;
+    size_t line_count = 0;
     int refs = 1;
 };
 pthread_mutex_t g_dns26_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -9217,20 +9380,31 @@ static void hosts_entry_release(HostsFileEntry_ *e)
     pthread_mutex_lock(&g_dns26_mu);
     if (--e->refs <= 0) destroy = true;
     pthread_mutex_unlock(&g_dns26_mu);
-    if (destroy) { if (e->fp) fclose(e->fp); delete e; }
+    if (destroy) delete e;
 }
 static WINAPI BOOL tt_HostsFile_Open(HostsFileCtx_ *ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof *ctx)) return FALSE;
     ctx->magic = 0x54534F48u;
     ctx->handle = 0;
-    FILE *fp = fopen("/etc/hosts", "re");
-    if (!fp) return FALSE;
-    auto *e = new (std::nothrow) HostsFileEntry_{ fp, 1 };
-    if (!e) { fclose(fp); return FALSE; }
+    hosts_cache_ensure();
+    bool exists = false;
+    size_t lines = 0;
+    {
+        tt::ScopedLock l(g_hosts_cache.lock);
+        exists = g_hosts_cache.has_file;
+        lines = g_hosts_cache.line_count;
+    }
+    if (!exists) return FALSE;
+    auto *e = new (std::nothrow) HostsFileEntry_{ 0, lines, 1 };
+    if (!e) return FALSE;
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_hosts_map) g_dns_hosts_map = new (std::nothrow) std::unordered_map<uintptr_t, HostsFileEntry_ *>;
-    if (!g_dns_hosts_map) { pthread_mutex_unlock(&g_dns26_mu); fclose(fp); delete e; return FALSE; }
+    if (!g_dns_hosts_map || !tt::try_hash_insert_probe(*g_dns_hosts_map)) {
+        pthread_mutex_unlock(&g_dns26_mu);
+        delete e;
+        return FALSE;
+    }
     uintptr_t id = g_dns26_next_h; g_dns26_next_h += 4u;
     (*g_dns_hosts_map)[id] = e;
     pthread_mutex_unlock(&g_dns26_mu);
@@ -9243,17 +9417,16 @@ static WINAPI BOOL tt_HostsFile_ReadLine(HostsFileCtx_ *ctx)
     if (!ctx || !tt_mem_readable(ctx, sizeof *ctx) || !tt_peek_copy(&snap, ctx, sizeof snap) ||
         snap.magic != 0x54534F48u || !snap.handle)
         return FALSE;
-    HostsFileEntry_ *e = nullptr;
+    BOOL ok = FALSE;
     pthread_mutex_lock(&g_dns26_mu);
     if (g_dns_hosts_map) {
         auto it = g_dns_hosts_map->find(snap.handle);
-        if (it != g_dns_hosts_map->end()) { e = it->second; e->refs++; }
+        if (it != g_dns_hosts_map->end() && it->second->line_idx < it->second->line_count) {
+            it->second->line_idx++;
+            ok = TRUE;
+        }
     }
     pthread_mutex_unlock(&g_dns26_mu);
-    if (!e) return FALSE;
-    std::string line;
-    BOOL ok = tt_getline_str(e->fp, line) ? TRUE : FALSE;
-    hosts_entry_release(e);
     return ok;
 }
 static WINAPI void tt_HostsFile_Close(HostsFileCtx_ *ctx)

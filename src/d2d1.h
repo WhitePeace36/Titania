@@ -460,11 +460,11 @@ struct LiveEntry {
     bool (*try_ref)(void *);
     ObjKind kind;
 };
-void live_reg(const void *iface, LiveEntry e);
-void live_unreg(const void *iface);
-bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out);
-bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out);
-bool live_contains(const void *iface);
+void WINAPI live_reg(const void *iface, LiveEntry e);
+void WINAPI live_unreg(const void *iface);
+bool WINAPI live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out);
+bool WINAPI live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out);
+bool WINAPI live_contains(const void *iface);
 
 template <class RefT>
 inline void live_reg_obj(const void *iface, void *obj, RefT *ref_obj, ObjKind kind)

@@ -3559,6 +3559,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         HDC tdc = snap.hdcTarget ? snap.hdcTarget : snap.hdc;
         UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
         UI("gdi32", GetTextExtentPoint32W, BOOL (WINAPI *)(HDC, const WCHAR *, int, SIZE *));
+        UI("gdi32", GetTextExtentExPointW, BOOL (WINAPI *)(HDC, LPCWSTR, int, int, int *, int *, SIZE *));
         int dpix = tdc ? GetDeviceCaps_(tdc, 88 /* LOGPIXELSX */) : e->dpi;
         int dpiy = tdc ? GetDeviceCaps_(tdc, 90 /* LOGPIXELSY */) : e->dpi;
         if (dpix <= 0) dpix = 96;
@@ -3584,22 +3585,43 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         int64_t used_h = 0;
         while (cp < end) {
             if (used_h > 0 && used_h + line_h > avail_h) break;
-            int ls = cp, last_break = -1;
-            int64_t x = 0;
-            while (cp < end) {
-                char16_t ch = e->d.text[(size_t)cp];
-                if (ch == u'\r' || ch == 0x0B) { cp++; break; }
-                WCHAR wc = ch;
-                SIZE sz = {};
-                int cw = 8;
-                if (mdc && GetTextExtentPoint32W_(mdc, &wc, 1, &sz)) cw = (int)sz.cx;
-                if (cp > ls && x + cw > avail_w) {
-                    if (last_break > ls) cp = last_break;
-                    break;
+            int ls = cp, seg_end = ls;
+            while (seg_end < end && e->d.text[(size_t)seg_end] != u'\r' && e->d.text[(size_t)seg_end] != 0x0B)
+                seg_end++;
+            int seg_len = seg_end - ls;
+            if (seg_len == 0) {
+                cp = ls + 1;
+            } else {
+                int fit = 0;
+                bool measured = false;
+                if (mdc) {
+                    int chunk = std::min(seg_len, std::max(64, avail_w / 2));
+                    SIZE sz = {};
+                    while (true) {
+                        int cfit = 0;
+                        if (!GetTextExtentExPointW_(mdc, (LPCWSTR)(e->d.text.data() + ls), chunk, avail_w, &cfit, nullptr, &sz))
+                            break;
+                        fit = cfit;
+                        measured = true;
+                        if (fit < chunk || chunk == seg_len) break;
+                        chunk = chunk > seg_len / 2 ? seg_len : chunk * 2;
+                    }
                 }
-                x += cw;
-                cp++;
-                if (ch == u' ' || ch == u'\t') last_break = cp;
+                if (!measured)
+                    fit = avail_w >= 8 ? (int)std::min<int64_t>(seg_len, (int64_t)avail_w / 8) : 1;
+                if (fit <= 0) {
+                    cp = ls + 1;
+                } else if (fit >= seg_len) {
+                    cp = seg_end;
+                    if (cp < end) cp++;
+                } else {
+                    int last_break = -1;
+                    for (int k = ls + fit - 1; k >= ls; k--) {
+                        char16_t ch = e->d.text[(size_t)k];
+                        if (ch == u' ' || ch == u'\t') { last_break = k + 1; break; }
+                    }
+                    cp = (last_break > ls) ? last_break : (ls + fit);
+                }
             }
             used_h += line_h;
             if (used_h + line_h > avail_h) break;

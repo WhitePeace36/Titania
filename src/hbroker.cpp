@@ -1583,6 +1583,20 @@ uint64_t tt_proc_start(pid_t pid)
         if (!s) { s = start_of(pid); __atomic_store_n(&self_start, s, __ATOMIC_RELAXED); }
         return s;
     }
+    int close_fd = -1;
+    uint64_t hit = 0;
+    {
+        tt::ScopedLock l(pc_lock);
+        for (pcache &c : pc) {
+            if (c.pid != pid || c.dead || c.pidfd < 0) continue;
+            pollfd p = { c.pidfd, POLLIN, 0 };
+            int pr = poll(&p, 1, 0);
+            if (pr == 0) { hit = c.start; break; }
+            if (pr > 0) { close_fd = c.pidfd; c.pidfd = -1; c.dead = true; c.dead_tag = false; break; }
+        }
+    }
+    if (close_fd >= 0) close(close_fd);
+    if (hit) return hit;
     return start_of(pid);
 }
 /* tag: the low bits of a start time with the top bit set (never 0), what 32-bit table slots keep */
@@ -1670,22 +1684,40 @@ bool tt_proc_alive_tag(pid_t pid, uint32_t tag) { return alive_as(pid, tag, true
  * sandbox is one outside it, and its slots were held for good. */
 bool tt_pid_alive(pid_t pid)
 {
-    if (pid <= 0 || kill(pid, 0)) return false;
-    if (!proc_ours()) return true;
-    char p[48], buf[512];
-    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
-    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return tt_proc_shortage(errno);
-    ssize_t n;
-    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
-    close(fd);
-    if (n <= 0) return false;
-    buf[n] = 0;
-    const char *q = strrchr(buf, ')');
-    if (!q || q[1] != ' ' || q[2] == 'Z' || q[2] == 'X') return false;
-    q += 2;
-    for (int f = 3; f < 9 && q; f++) { q = strchr(q, ' '); if (q) q++; }   /* field 9: flags */
-    return q && !(strtoull(q, NULL, 10) & 0x00200000 /* PF_KTHREAD */);
+    if (pid <= 0) return false;
+    alignas(8) static uint64_t cache[64];   /* (now_ms << 32) | (alive << 31) | pid */
+    uint32_t upid = (uint32_t)pid;
+    uint32_t now_ms = (uint32_t)(tt_monotonic_100ns() / 10000ull);
+    uint64_t *slot = &cache[((upid * 2654435761u) >> 26) & 63u];
+    uint64_t prev = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if ((uint32_t)(prev & 0x7FFFFFFFu) == upid && (uint32_t)(now_ms - (uint32_t)(prev >> 32)) < 50u)
+        return (prev >> 31) & 1u;
+    bool alive = false;
+    if (!kill(pid, 0)) {
+        if (!proc_ours()) {
+            alive = true;
+        } else {
+            char p[48], buf[512];
+            snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
+            int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return tt_proc_shortage(errno);   /* do not cache transient shortage */
+            ssize_t n;
+            do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+            close(fd);
+            if (n > 0) {
+                buf[n] = 0;
+                const char *q = strrchr(buf, ')');
+                if (q && q[1] == ' ' && q[2] != 'Z' && q[2] != 'X') {
+                    q += 2;
+                    for (int f = 3; f < 9 && q; f++) { q = strchr(q, ' '); if (q) q++; }   /* field 9: flags */
+                    alive = q && !(strtoull(q, NULL, 10) & 0x00200000 /* PF_KTHREAD */);
+                }
+            }
+        }
+    }
+    if (upid <= 0x7FFFFFFFu)
+        __atomic_store_n(slot, ((uint64_t)now_ms << 32) | ((uint64_t)alive << 31) | upid, __ATOMIC_RELAXED);
+    return alive;
 }
 /* This PID namespace's instance: the boot and the start time of its pid 1. Namespace inodes are reused
  * (40 sandboxes in a row had 5 of them), so tables named by one carry this to tell a dead namesake's

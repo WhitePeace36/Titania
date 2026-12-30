@@ -46,7 +46,7 @@ static LiveShard &live_shard(const void *iface)
     h ^= h >> 6;
     return shards[h & 63];
 }
-void live_reg(const void *iface, LiveEntry e)
+void WINAPI live_reg(const void *iface, LiveEntry e)
 {
     auto &s = live_shard(iface);
     tt::ScopedWrLock l(s.lock);
@@ -55,7 +55,7 @@ void live_reg(const void *iface, LiveEntry e)
     if (!tt::try_hash_insert_probe(s.map)) return;
     s.map.emplace(iface, e);
 }
-void live_unreg(const void *iface)
+void WINAPI live_unreg(const void *iface)
 {
     auto &s = live_shard(iface);
     tt::ScopedWrLock l(s.lock);
@@ -141,7 +141,7 @@ void WINAPI pin_release(tt::IUnknown *u)
     }
     u->Release();
 }
-bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
+bool WINAPI live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
 {
     if (!iface) return false;
     auto &s = live_shard(iface);
@@ -153,7 +153,7 @@ bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
     *out = it->second;
     return true;
 }
-bool live_contains(const void *iface)
+bool WINAPI live_contains(const void *iface)
 {
     if (!iface) return false;
     auto &s = live_shard(iface);
@@ -1057,7 +1057,7 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
 }
 
 /* ---- brushes ---- */
-bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out)
+bool WINAPI live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out)
 {
     if (live_pin_raw(u, kind, out)) return true;
     /* Never invoke untrusted guest QI/Release while holding any Factory FLock. */

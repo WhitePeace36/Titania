@@ -22,6 +22,9 @@
 #include <math.h>
 #include <emmintrin.h>
 #include <algorithm>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 #define PF(g, n, bpp, ch, num, fl, id) { &GUID_WICPixelFormat##g, n, bpp, ch, num, fl, id }
 static const wic_pf pfs[] = {
@@ -99,7 +102,7 @@ static const wic_pf pfs[] = {
 };
 #undef PF
 
-const wic_pf *wic_pf_find(const GUID &g)
+WINAPI TT_NOSP const wic_pf *wic_pf_find(const GUID &g)
 {
     for (const wic_pf &p : pfs) if (*p.guid == g) return &p;
     return nullptr;

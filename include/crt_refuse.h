@@ -24,7 +24,7 @@ template <crt_dll D> static inline void crt_invalid(void)
     if constexpr (D == CRT_UCRT) tt_crt_invalid_or_end();
     else if constexpr (D == CRT_SHARED) tt_crt_invalid_parameter();
 }
-template <crt_dll D> static inline int crt_refuse(int e = EINVAL) { errno = e; crt_invalid<D>(); errno = e; return e; }   /* the handler sees it too */
+template <crt_dll D> static TT_CRT_WINAPI __attribute__((noinline, cold)) int crt_refuse(int e = EINVAL) { errno = e; crt_invalid<D>(); errno = e; return e; }   /* the handler sees it too */
 /* TT_X for a function of both DLLs that knows for which one it answers */
 static inline void crt_invalid(crt_dll d) { if (d == CRT_UCRT) tt_crt_invalid_or_end(); else if (d == CRT_SHARED) tt_crt_invalid_parameter(); }
 #define TT_MSVCRT(name) { #name, (void *)tt_##name<CRT_MSVCRT> }

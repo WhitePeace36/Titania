@@ -265,43 +265,100 @@ std::vector<ifc> tt_net::interfaces()
     }
     return list;
 }
+namespace {
+struct ResolvDnsCache {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t checked_ms = 0;
+    bool has_file = false;
+    struct timespec mtim = {};
+    off_t size = 0;
+    ino_t ino = 0;
+    std::vector<sockaddr_storage> servers;
+};
+ResolvDnsCache g_resolv_dns_cache;
+}
 std::vector<sockaddr_storage> tt_net::dns_servers()
 {
     tt::KeepErrno keep_errno;
     std::vector<sockaddr_storage> out;
-    FILE *f = fopen("/etc/resolv.conf", "re");
-    if (!f) return out;
-    std::string line;
-    while (tt_getline_str(f, line)) {
-        size_t c = line.find_first_of("#;");
-        if (c != std::string::npos) line.resize(c);
-        char addr[64];
-        if (sscanf(line.c_str(), " nameserver %63s", addr) != 1) continue;
-        sockaddr_storage s = {};
-        if (inet_pton(AF_INET, addr, &((sockaddr_in *)&s)->sin_addr) == 1) s.ss_family = AF_INET;
-        else {
-            uint32_t scope = 0;
-            if (char *pct = strchr(addr, '%')) {
-                *pct++ = 0;
-                if (*pct) {
-                    scope = if_nametoindex(pct);
-                    if (!scope) {
-                        char *end = nullptr;
-                        unsigned long v = strtoul(pct, &end, 10);
-                        if (end && *end == 0 && v <= 0xFFFFFFFFul) scope = (uint32_t)v;
+    uint64_t now = ifc_now_ms();
+    if (!now) now = 1;
+    bool have_cache = false, prev_has = false;
+    struct timespec prev_mtim = {};
+    off_t prev_size = 0;
+    ino_t prev_ino = 0;
+    {
+        tt::ScopedLock l(g_resolv_dns_cache.lock);
+        if (g_resolv_dns_cache.checked_ms && (now <= g_resolv_dns_cache.checked_ms || now - g_resolv_dns_cache.checked_ms < 1000u)) {
+            if (tt::try_vec_grow(out, g_resolv_dns_cache.servers.size()))
+                out.assign(g_resolv_dns_cache.servers.begin(), g_resolv_dns_cache.servers.end());
+            return out;
+        }
+        have_cache = g_resolv_dns_cache.checked_ms != 0;
+        prev_has = g_resolv_dns_cache.has_file;
+        prev_mtim = g_resolv_dns_cache.mtim;
+        prev_size = g_resolv_dns_cache.size;
+        prev_ino = g_resolv_dns_cache.ino;
+    }
+    struct stat st = {};
+    bool has_file = (stat("/etc/resolv.conf", &st) == 0);
+    if (have_cache && has_file == prev_has &&
+        (!has_file || (st.st_mtim.tv_sec == prev_mtim.tv_sec && st.st_mtim.tv_nsec == prev_mtim.tv_nsec &&
+                       st.st_size == prev_size && st.st_ino == prev_ino))) {
+        tt::ScopedLock l(g_resolv_dns_cache.lock);
+        if (now > g_resolv_dns_cache.checked_ms) g_resolv_dns_cache.checked_ms = now;
+        if (tt::try_vec_grow(out, g_resolv_dns_cache.servers.size()))
+            out.assign(g_resolv_dns_cache.servers.begin(), g_resolv_dns_cache.servers.end());
+        return out;
+    }
+    has_file = false;
+    memset(&st, 0, sizeof st);
+    if (FILE *f = fopen("/etc/resolv.conf", "re")) {
+        has_file = (fstat(fileno(f), &st) == 0);
+        std::string line;
+        while (tt_getline_str(f, line)) {
+            size_t c = line.find_first_of("#;");
+            if (c != std::string::npos) line.resize(c);
+            char addr[64];
+            if (sscanf(line.c_str(), " nameserver %63s", addr) != 1) continue;
+            sockaddr_storage s = {};
+            if (inet_pton(AF_INET, addr, &((sockaddr_in *)&s)->sin_addr) == 1) s.ss_family = AF_INET;
+            else {
+                uint32_t scope = 0;
+                if (char *pct = strchr(addr, '%')) {
+                    *pct++ = 0;
+                    if (*pct) {
+                        scope = if_nametoindex(pct);
+                        if (!scope) {
+                            char *end = nullptr;
+                            unsigned long v = strtoul(pct, &end, 10);
+                            if (end && *end == 0 && v <= 0xFFFFFFFFul) scope = (uint32_t)v;
+                        }
                     }
                 }
+                sockaddr_in6 *s6 = (sockaddr_in6 *)&s;
+                if (inet_pton(AF_INET6, addr, &s6->sin6_addr) == 1) {
+                    s.ss_family = AF_INET6;
+                    s6->sin6_scope_id = scope;
+                } else continue;
             }
-            sockaddr_in6 *s6 = (sockaddr_in6 *)&s;
-            if (inet_pton(AF_INET6, addr, &s6->sin6_addr) == 1) {
-                s.ss_family = AF_INET6;
-                s6->sin6_scope_id = scope;
-            } else continue;
+            if (!tt::try_vec_grow(out, out.size() + 1)) break;
+            out.push_back(s);
         }
-        if (!tt::try_vec_grow(out, out.size() + 1)) break;
-        out.push_back(s);
+        fclose(f);
     }
-    fclose(f);
+    std::vector<sockaddr_storage> cache_copy, old_servers;
+    if (tt::try_vec_grow(cache_copy, out.size())) {
+        cache_copy.assign(out.begin(), out.end());
+        tt::ScopedLock l(g_resolv_dns_cache.lock);
+        old_servers.swap(g_resolv_dns_cache.servers);
+        g_resolv_dns_cache.servers.swap(cache_copy);
+        g_resolv_dns_cache.has_file = has_file;
+        g_resolv_dns_cache.mtim = st.st_mtim;
+        g_resolv_dns_cache.size = st.st_size;
+        g_resolv_dns_cache.ino = st.st_ino;
+        if (now > g_resolv_dns_cache.checked_ms) g_resolv_dns_cache.checked_ms = now;
+    }
     return out;
 }
 /* NetLuidIndex: the interface index, 0 for the loopback pseudo-interface (Windows: "loopback_0", LUID 0x18000000000000) */
@@ -2880,15 +2937,61 @@ struct IPIFROW {
 };
 static_assert(sizeof(IPIFROW) == 168 && alignof(IPIFROW) == 8 && offsetof(IPIFROW, RouterDiscoveryBehavior) == 52 && offsetof(IPIFROW, ZoneIndices) == 80 &&
               offsetof(IPIFROW, Metric) == 148 && offsetof(IPIFROW, ReachableTime) == 160 && offsetof(IPIFROW, DisableDefaultRoutes) == 166, "MIB_IPINTERFACE_ROW layout");
+namespace {
+struct ProcSysEntry {
+    std::string path;
+    bool present;
+    unsigned val;
+};
+pthread_mutex_t g_proc_sys_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t g_proc_sys_gen = 0;
+uint64_t g_proc_sys_ms = 0;
+std::vector<ProcSysEntry> g_proc_sys_cache;
+}
 unsigned tt_net::proc_sys_uint(const char *fmt, const std::string &ifname, unsigned dflt)
 {
     tt::KeepErrno keep_errno;
-    char p[256]; snprintf(p, sizeof p, fmt, ifname.c_str());
-    FILE *f = fopen(p, "re");
-    if (!f) return dflt;
-    unsigned v = dflt; if (fscanf(f, "%u", &v) != 1) v = dflt;
-    fclose(f);
-    return v;
+    char p[256];
+    int plen = snprintf(p, sizeof p, fmt, ifname.c_str());
+    if (plen <= 0 || (size_t)plen >= sizeof p) return dflt;
+    uint32_t gen = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
+    uint64_t now = ifc_now_ms();
+    if (!now) now = 1;
+    {
+        tt::ScopedLock l(g_proc_sys_lock);
+        if (g_proc_sys_ms && g_proc_sys_gen == gen && (now <= g_proc_sys_ms || now - g_proc_sys_ms < 1000u)) {
+            for (const ProcSysEntry &e : g_proc_sys_cache)
+                if (e.path.size() == (size_t)plen && memcmp(e.path.data(), p, (size_t)plen) == 0)
+                    return e.present ? e.val : dflt;
+        }
+    }
+    bool present = false;
+    unsigned v = 0;
+    if (FILE *f = fopen(p, "re")) {
+        present = (fscanf(f, "%u", &v) == 1);
+        fclose(f);
+    }
+    std::string key;
+    if (tt::try_str_reserve(key, (size_t)plen)) {
+        key.assign(p, (size_t)plen);
+        std::vector<ProcSysEntry> drop;
+        tt::ScopedLock l(g_proc_sys_lock);
+        if (!g_proc_sys_ms || (int32_t)(gen - g_proc_sys_gen) >= 0) {
+            if (!g_proc_sys_ms || (int32_t)(gen - g_proc_sys_gen) > 0 ||
+                (now >= g_proc_sys_ms && now - g_proc_sys_ms >= 1000u)) {
+                drop.swap(g_proc_sys_cache);
+                g_proc_sys_gen = gen;
+                g_proc_sys_ms = now;
+            }
+            bool found = false;
+            for (ProcSysEntry &e : g_proc_sys_cache) {
+                if (e.path == key) { e.present = present; e.val = v; found = true; break; }
+            }
+            if (!found && tt::try_vec_grow(g_proc_sys_cache, g_proc_sys_cache.size() + 1))
+                g_proc_sys_cache.push_back({ std::move(key), present, v });
+        }
+    }
+    return present ? v : dflt;
 }
 static void fill_ipif(IPIFROW *w, const ifc &i, int fam)
 {

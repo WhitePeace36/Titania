@@ -2422,6 +2422,19 @@ static UINT unix_drive_type(const char *u)
         return 5;   /* ISO 9660, UDF */
     }
     if (!major(st.st_dev)) return 3;   /* anonymous device: no block device behind it */
+    struct DriveTypeSlot { dev_t dev; uint64_t ts_ms; UINT type; };
+    static pthread_mutex_t drive_type_lock = PTHREAD_MUTEX_INITIALIZER;
+    static DriveTypeSlot drive_type_cache[16];
+    static unsigned drive_type_next = 0;
+    uint64_t now_ms = tt_monotonic_100ns() / 10000ull;
+    if (!now_ms) now_ms = 1;
+    {
+        tt::ScopedLock l(drive_type_lock);
+        for (const DriveTypeSlot &e : drive_type_cache) {
+            if (e.ts_ms && e.dev == st.st_dev && (now_ms <= e.ts_ms || now_ms - e.ts_ms < 2000u)) return e.type;
+        }
+    }
+    UINT type = 3;
     char sys[96], val[8] = "";
     for (int up = 0; up < 2; up++) {   /* a partition's flag is on its disk */
         snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
@@ -2430,10 +2443,18 @@ static UINT unix_drive_type(const char *u)
         ssize_t n;
         do { n = read(fd, val, sizeof val - 1); } while (n < 0 && errno == EINTR);
         close(fd);
-        if (n > 0 && val[0] == '1') return 2;
+        if (n > 0 && val[0] == '1') { type = 2; break; }
         if (n > 0) break;
     }
-    return 3;
+    {
+        tt::ScopedLock l(drive_type_lock);
+        bool updated = false;
+        for (DriveTypeSlot &e : drive_type_cache) {
+            if (e.ts_ms && e.dev == st.st_dev) { if (now_ms > e.ts_ms) e.ts_ms = now_ms; e.type = type; updated = true; break; }
+        }
+        if (!updated) drive_type_cache[drive_type_next++ & 15u] = { st.st_dev, now_ms, type };
+    }
+    return type;
 }
 /* GetDriveType takes a root directory: "X:\", "X:" or "\" (the current drive), or an existing directory with a
  * trailing backslash ("C:\Windows\": its volume's type, Windows opens it). DRIVE_NO_ROOT_DIR (1) for a drive letter

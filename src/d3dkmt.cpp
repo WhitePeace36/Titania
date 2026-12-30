@@ -8905,7 +8905,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetDeviceState(void *p)
     else if (dw[1] == 3u /* RESET */) dw[2] = 0u;
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTQueryClockCalibration(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryClockCalibration(void *p)
 {
     struct KMT_CLOCK_CAL_ {
         uint32_t hAdapter;

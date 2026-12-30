@@ -13,7 +13,7 @@ struct tt_nls_locale;
 
 /* resolution: NULL when the identifier is not a valid locale */
 const tt_nls_locale *tt_nls_user(void);                               /* the user default locale */
-const tt_nls_locale *tt_nls_ui(void);                                 /* the user's display (UI) language */
+WINAPI const tt_nls_locale *tt_nls_ui(void);                                 /* the user's display (UI) language */
 const tt_nls_locale *tt_nls_invariant(void);                          /* LOCALE_INVARIANT / "" */
 const tt_nls_locale *tt_nls_from_lcid(DWORD lcid);                    /* default ids (0, 0x400, 0x800...) resolve */
 const tt_nls_locale *tt_nls_from_name(const WCHAR *name);             /* NULL = user default, "" = invariant */
@@ -23,7 +23,7 @@ const tt_nls_locale *tt_nls_from_name_any(const WCHAR *name);
  * "" (user default). *cp receives the code page named or implied (65001 for the UTF-8 ANSI page). */
 const tt_nls_locale *tt_nls_from_crt(const char *s, UINT *cp, bool *ok);
 
-DWORD tt_nls_lcid(const tt_nls_locale *l);                            /* 0x1000 when the name has no LCID */
+WINAPI DWORD tt_nls_lcid(const tt_nls_locale *l);                            /* 0x1000 when the name has no LCID */
 const WCHAR *tt_nls_name(const tt_nls_locale *l);                     /* "de-DE", "" for the invariant locale */
 /* the GetLocaleInfoEx value of a string LCTYPE (no flags), cached; "" when the type is unknown */
 const WCHAR *tt_nls_str(const tt_nls_locale *l, DWORD type);

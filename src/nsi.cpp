@@ -533,7 +533,7 @@ void fill_ip_interface(const ifc &i, int fam, NSI_IP_IF_KEY *key, NSI_IP_IF_RW *
     if (dyn) {
         memset(dyn, 0, sizeof *dyn);
         dyn->if_index = i.index;
-        dyn->reachable_time = tt_net::proc_sys_uint(v6 ? "/proc/sys/net/ipv6/neigh/%s/base_reachable_time_ms" : "/proc/sys/net/ipv4/neigh/%s/base_reachable_time_ms", i.name, 30000);
+        dyn->reachable_time = rw ? rw->base_reachable_time : tt_net::proc_sys_uint(v6 ? "/proc/sys/net/ipv6/neigh/%s/base_reachable_time_ms" : "/proc/sys/net/ipv4/neigh/%s/base_reachable_time_ms", i.name, 30000);
         dyn->connected = tt_net::up(i) ? 1 : 0;
     }
     if (stat) memset(stat, 0, sizeof *stat);

@@ -418,7 +418,7 @@ enum {
     PFI_RGBA128FIX, PFI_RGB128FIX, PFI_RGBA64H, PFI_PRGBA64H, PFI_RGB64H, PFI_RGB48H, PFI_RGBE, PFI_G16H, PFI_G32FIX,
     PFI_RGBA1010102, PFI_RGBA1010102XR, PFI_R10G10B10A2, PFI_CMYK64, PFI_COUNT
 };
-const wic_pf *wic_pf_find(const GUID &g);
+WINAPI const wic_pf *wic_pf_find(const GUID &g);
 const wic_pf *wic_pf_by_id(int id);
 const wic_pf *wic_pf_list(size_t *n);
 static inline uint64_t wic_row_bytes(UINT bpp, UINT w) { return ((uint64_t)bpp * (uint64_t)w + 7u) / 8u; }

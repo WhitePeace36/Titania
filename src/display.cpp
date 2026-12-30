@@ -470,7 +470,7 @@ void tt_display_set_hdr_override(int i, int mode)
     hdr_mode_override[hdr_override_len++] = { key, mode };
 }
 
-void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
+WINAPI void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
 {
     memset(out, 0, sizeof *out);
     /* sRGB / SDR baseline defaults */

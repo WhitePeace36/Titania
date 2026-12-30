@@ -10097,6 +10097,7 @@ run "test_h52_p0_com3_b_1440 (Bug Hunt 52 P0+P1 COM/WinRT/DirectShow/MSHTML: H52
 run "test_h52_p1_av6_abi5_1440 (Bug Hunt 52 P1: H52-AV-05/06/09, H52-COM-06/09, H52-ABI-03/05 across 16 modules)" "TEST_H52_P1_AV6_ABI5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_av6_abi5_1440.exe
 run "test_bdo_steam_perf_1440 (BDO steam.cpp presented_steam TTL/reg_gen cache + proclist has_entry fast path)" "TEST_BDO_STEAM_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_bdo_steam_perf_1440.exe
 run "test_h52_p1_abi2_crt_1440 (Bug Hunt 52 H52-ABI-02 i386 <2GiB data exports + CRT TLS/strerror, H52-PRF-02, H52-AV-06, H52-COM-08)" "TEST_H52_P1_ABI2_CRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_abi2_crt_1440.exe
+run "test_h52_p1_perf2_perf7_1440 (Bug Hunt 52 P1 H52-PRF-02/07/09 + H51-PRF-02 XMM6-15 spill reduction, EM_FORMATRANGE batching & #3849 hot-path caches)" "TEST_H52_P1_PERF2_PERF7_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h52_p1_perf2_perf7_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

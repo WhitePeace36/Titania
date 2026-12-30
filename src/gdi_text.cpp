@@ -2194,7 +2194,7 @@ static BOOL extent_host(HDC h, const WCHAR *s, int n, bool gi, int max_extent, i
 /* user: a program's call as Windows 11 answers it (sweep112, gdiptr.GetTextExtent*): an unreadable string is its access
  * violation, outputs are written in the order size, fit, dx up to the first one that cannot be, with last error 0.
  * raster: for a call that decides about the last error itself */
-static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz, bool user = false, bool *raster = nullptr)
+static WINAPI BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz, bool user = false, bool *raster = nullptr)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!gdi_get_shared(h, G_DC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3401,7 +3401,7 @@ static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
     for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o.get() + 16 + i * 4, r, 4); }
     return tt_mem_writable(gs, size) && tt_poke_copy(gs, o.get(), size) ? size : 0;   /* Win11: the last error stays */
 }
-static WINAPI BOOL tt_GetRasterizerCaps(void *st, UINT n)
+static WINAPI TT_NOSP BOOL tt_GetRasterizerCaps(void *st, UINT n)
 {
     UINT copy = std::min<UINT>(n, 6);
     if (!st || !tt_mem_writable(st, copy ? copy : 1)) return FALSE;
@@ -4351,8 +4351,8 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     return TRUE;
 }
 /* drawn text sets the last error to 0 */
-static BOOL text_done(BOOL ok, UINT n) { if (ok && n) tt_set_last_error(0); return ok; }
-static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
+static inline BOOL text_done(BOOL ok, UINT n) { if (ok && n) tt_set_last_error(0); return ok; }
+static WINAPI BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     if (n < 0) return FALSE;
     bool pdy = (opts & 0x2000 /* ETO_PDY */) != 0;

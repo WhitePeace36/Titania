@@ -556,7 +556,7 @@ extern __thread int wsa_error;
  * stale WSAEWOULDBLOCK of an earlier call it spun for ever). Two stores, no trace: cheap enough for send/recv. */
 inline int wsa_ok(int rc) { if (rc != SOCKET_ERROR) { wsa_error = 0; tt_set_last_error(0); } return rc; }
 extern int wsa_started;
-int wsa_swap_check(SOCKET s, const void *out, size_t sz = sizeof(USHORT));
+WINAPI int wsa_swap_check(SOCKET s, const void *out, size_t sz = sizeof(USHORT));
 WINAPI int tt_bind(SOCKET h, const void *a, int len);
 WINAPI int tt_closesocket(SOCKET h);
 tt_thread *tt_current_or_null();

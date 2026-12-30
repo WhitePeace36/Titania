@@ -4187,7 +4187,7 @@ public:
         return nullptr;
     }
     bool has_attr_locked(const std::u16string &name) const { return find_attr_locked(name) != nullptr; }
-    bool get_attr_locked(const std::u16string &name, std::u16string &out) const
+    WINAPI bool get_attr_locked(const std::u16string &name, std::u16string &out) const
     {
         DomAttr *a = find_attr_locked(name);
         if (!a) return false;
@@ -4228,7 +4228,7 @@ public:
     }
 
     /* Convenience attr getters/setters taking tree_->mu_ */
-    HRESULT set_attr_bstr(const std::u16string &name, BSTR v)
+    WINAPI HRESULT set_attr_bstr(const std::u16string &name, BSTR v)
     {
         std::u16string s;
         if (!read_bstr_d(v, s)) return E_INVALIDARG;
@@ -4238,7 +4238,7 @@ public:
         _tlk.unlock();
         return S_OK;
     }
-    HRESULT get_attr_bstr_opt(const std::u16string &name, BSTR *p, bool empty_as_null = true)
+    WINAPI HRESULT get_attr_bstr_opt(const std::u16string &name, BSTR *p, bool empty_as_null = true)
     {
         DomTreeLock _tlk(this);
         std::u16string s;
@@ -4246,7 +4246,7 @@ public:
         _tlk.unlock();
         return mshtml_alloc_bstr_opt(s, has && (!empty_as_null || !s.empty()), p);
     }
-    HRESULT get_attr_bstr_def(const std::u16string &name, const std::u16string &def_val, BSTR *p)
+    WINAPI HRESULT get_attr_bstr_def(const std::u16string &name, const std::u16string &def_val, BSTR *p)
     {
         DomTreeLock _tlk(this);
         std::u16string s;
@@ -4254,7 +4254,7 @@ public:
         _tlk.unlock();
         return mshtml_alloc_bstr(has ? s : def_val, p);
     }
-    HRESULT set_bool_attr(const std::u16string &name, bool on)
+    WINAPI HRESULT set_bool_attr(const std::u16string &name, bool on)
     {
         DomAttr *drop = nullptr;
         std::shared_ptr<VariantBox> old_box;
@@ -4265,7 +4265,7 @@ public:
         if (drop) drop->Release();
         return S_OK;
     }
-    HRESULT get_bool_attr(const std::u16string &name, VARIANT_BOOL *p)
+    WINAPI HRESULT get_bool_attr(const std::u16string &name, VARIANT_BOOL *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
         DomTreeLock _tlk(this);
@@ -4274,7 +4274,7 @@ public:
         *p = has ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
-    HRESULT set_var_attr(const char16_t *name, VARIANT v)
+    WINAPI HRESULT set_var_attr(const char16_t *name, VARIANT v)
     {
         DomSelfPin<DomNode> self_pin(this);
         std::u16string s;
@@ -4292,7 +4292,7 @@ public:
         if (drop) drop->Release();
         return S_OK;
     }
-    HRESULT get_var_attr(const std::u16string &name, VARIANT *p)
+    WINAPI HRESULT get_var_attr(const std::u16string &name, VARIANT *p)
     {
         DomTreeLock _tlk(this);
         std::u16string s;
@@ -4300,7 +4300,7 @@ public:
         _tlk.unlock();
         return variant_set_bstr_opt(s, has, p);
     }
-    HRESULT set_long_attr(const std::u16string &name, LONG v)
+    WINAPI HRESULT set_long_attr(const std::u16string &name, LONG v)
     {
         std::shared_ptr<VariantBox> old_box;
         DomTreeLock _tlk(this);
@@ -4308,7 +4308,7 @@ public:
         _tlk.unlock();
         return S_OK;
     }
-    HRESULT get_long_attr(const std::u16string &name, LONG def_val, LONG *p)
+    WINAPI HRESULT get_long_attr(const std::u16string &name, LONG def_val, LONG *p)
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
         DomTreeLock _tlk(this);
@@ -5143,7 +5143,7 @@ public:
     }
 
     /* IDispatch */
-    GUID node_disp_iid() const
+    WINAPI GUID node_disp_iid() const
     {
         if (type_ == DOM_NODE_TEXT || type_ == DOM_NODE_CDATA_SECTION) return DIID_DispHTMLDOMTextNode_d;
         if (type_ == DOM_NODE_COMMENT) return DIID_DispHTMLCommentElement_d;

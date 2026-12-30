@@ -908,7 +908,7 @@ template <bool U> static CDECL int configthreadlocale_(int mode)
     return old;
 }
 template <bool U> static CDECL void *localeconv_(void) { return current(U)->lconv; }
-unsigned crt_ctype_cp(void *locale, bool ucrt)
+WINAPI unsigned crt_ctype_cp(void *locale, bool ucrt)
 {
     crt_locinfo *li = crt_locinfo_of(locale, ucrt);
     if (locale) {   /* match Windows UCRT locinfo pointer indirection */

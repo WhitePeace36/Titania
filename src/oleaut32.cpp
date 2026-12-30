@@ -25,6 +25,9 @@
 #include <unordered_map>
 #include <wchar.h>
 #include <wctype.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 extern "C" void tt_com_safe_release(void *);
 WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
 WINAPI void tt_heap_free_ms(void *p);
@@ -379,7 +382,7 @@ static WINAPI INT tt_DosDateTimeToVariantTime(USHORT dd, USHORT dt, DATE *out)
     *out = days >= 0 ? days + frac : days - frac;
     return TRUE;
 }
-static WINAPI INT tt_VariantTimeToDosDateTime(DATE v, USHORT *dd, USHORT *dt)
+static WINAPI TT_NOSP INT tt_VariantTimeToDosDateTime(DATE v, USHORT *dd, USHORT *dt)
 {
     SYSTEMTIME_ st;
     if (!tt_VariantTimeToSystemTime(v, &st) || st.wYear < 1980 || st.wYear > 2099) return FALSE;
@@ -1122,12 +1125,12 @@ static WINAPI HRESULT tt_VarBoolFromStr(const WCHAR *s, LCID l, ULONG f, VARIANT
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI HRESULT bstr_from(VARIANT v, BSTR *o, LCID lcid = 0x409) { if (!o) return E_INVALIDARG; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, lcid, 0, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
-static WINAPI HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { if (!o) return E_INVALIDARG; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)(f | VARIANT_ALPHABOOL), VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
+static WINAPI TT_NOSP HRESULT bstr_from(VARIANT v, BSTR *o, LCID lcid = 0x409) { if (!o) return E_INVALIDARG; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, lcid, 0, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = x; return bstr_from(v, o, l); }
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o, l); }
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { if (!o) return E_INVALIDARG; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)(f | VARIANT_ALPHABOOL), VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
 static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { if (!o) return E_INVALIDARG; *o = x; return S_OK; }
 static WINAPI HRESULT tt_VarI4FromR8(double x, LONG *o) { num n = { NumKind::F64, 0, 0, x }; int64_t i; HRESULT hr = num_to_int(n, INT32_MIN, INT32_MAX, &i); if (hr >= 0) *o = (LONG)i; return hr; }
 
@@ -1397,7 +1400,7 @@ static WINAPI __attribute__((no_stack_protector)) bool sa_probe_desc(SAFEARRAY *
     if (dims_out) *dims_out = dims;
     return true;
 }
-static SAFEARRAY *sa_alloc_desc_raw(UINT dims, bool tail)
+static WINAPI SAFEARRAY *sa_alloc_desc_raw(UINT dims, bool tail)
 {
     size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1) + (tail ? sizeof(SaTail) : 0);
     uint8_t *p = (uint8_t *)tt_heap_alloc(sz, true);
@@ -1410,7 +1413,7 @@ static SAFEARRAY *sa_alloc_desc_raw(UINT dims, bool tail)
     }
     return sa;
 }
-static HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out, bool tail = true)
+static WINAPI HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out, bool tail = true)
 {
     if (!out || !dims || dims > 65535 || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     SAFEARRAY *sa = sa_alloc_desc_raw(dims, tail);
@@ -1420,7 +1423,7 @@ static HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out, bool tail = true)
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out) { return sa_alloc_descriptor(dims, out); }
-static HRESULT sa_alloc_descriptor_ex(VARTYPE vt, UINT dims, SAFEARRAY **out)
+static WINAPI HRESULT sa_alloc_descriptor_ex(VARTYPE vt, UINT dims, SAFEARRAY **out)
 {
     if (!dims || dims > 65535) return E_INVALIDARG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1440,7 +1443,7 @@ static HRESULT sa_alloc_descriptor_ex(VARTYPE vt, UINT dims, SAFEARRAY **out)
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEARRAY **out) { return sa_alloc_descriptor_ex(vt, dims, out); }
-static HRESULT sa_alloc_data(SAFEARRAY *psa)
+static WINAPI HRESULT sa_alloc_data(SAFEARRAY *psa)
 {
     if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     size_t bytes = 0;
@@ -1468,7 +1471,7 @@ static void sa_free_descriptor(SAFEARRAY *psa)
     if (t) { t->gen = 0; t->key = 0; }
     tt_heap_free((uint8_t *)psa - 16);
 }
-static HRESULT sa_destroy_descriptor(SAFEARRAY *psa, bool probed = false)
+static WINAPI HRESULT sa_destroy_descriptor(SAFEARRAY *psa, bool probed = false)
 {
     if (!psa) return S_OK;
     if (!probed && !sa_probe_desc(psa, true)) return E_INVALIDARG;
@@ -1550,7 +1553,7 @@ static void sa_free_data(void *data)
     tt_heap_free(data);
 }
 /* gone: the program has destroyed the array meanwhile, the caller frees the descriptor */
-static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
+static WINAPI HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
 {
     USHORT dims = 0;
     if (!sa_probe_desc(psa, true, &dims)) return E_INVALIDARG;
@@ -1602,13 +1605,13 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
     }
     return S_OK;
 }
-static HRESULT sa_destroy_data(SAFEARRAY *psa)
+static WINAPI TT_NOSP HRESULT sa_destroy_data(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     bool gone = false;
     return sa_drop_data(psa, &gone);
 }
-static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa) { return sa_destroy_data(psa); }
+static WINAPI TT_NOSP HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa) { return sa_destroy_data(psa); }
 static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
 {
     if (!ppDataToRelease || !tt_mem_writable(ppDataToRelease, sizeof(void *))) return E_INVALIDARG;
@@ -1689,7 +1692,7 @@ static WINAPI void tt_SafeArrayReleaseData(void *pData)
     }
     if (do_free) tt_heap_free(pData);
 }
-static HRESULT sa_destroy(SAFEARRAY *psa)
+static WINAPI TT_NOSP HRESULT sa_destroy(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     bool gone = false;
@@ -1697,8 +1700,8 @@ static HRESULT sa_destroy(SAFEARRAY *psa)
     if (!gone) return sa_destroy_descriptor(psa, false);
     return S_OK;
 }
-static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa) { return sa_destroy(psa); }
-static SAFEARRAY *sa_create_ex(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra)
+static WINAPI TT_NOSP HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa) { return sa_destroy(psa); }
+static WINAPI SAFEARRAY *sa_create_ex(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra)
 {
     ULONG rsize = 0;
     if (vt == VT_RECORD) {   /* records: Win32 ignores GetSize's HRESULT and uses the returned size */
@@ -1733,14 +1736,14 @@ static SAFEARRAY *sa_create_ex(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *boun
 }
 static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra) { return sa_create_ex(vt, dims, bounds, extra); }
 static WINAPI SAFEARRAY *tt_SafeArrayCreate(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds) { return sa_create_ex(vt, dims, bounds, NULL); }
-static WINAPI SAFEARRAY *tt_SafeArrayCreateVector(VARTYPE vt, LONG lbound, ULONG n)
+static WINAPI TT_NOSP SAFEARRAY *tt_SafeArrayCreateVector(VARTYPE vt, LONG lbound, ULONG n)
 {
     SAFEARRAYBOUND b = { n, lbound };
     SAFEARRAY *sa = sa_create_ex(vt, 1, &b, NULL);
     if (sa) sa->fFeatures |= FADF_CREATEVECTOR_;
     return sa;
 }
-static WINAPI SAFEARRAY *tt_SafeArrayCreateVectorEx(VARTYPE vt, LONG lbound, ULONG n, void *extra)
+static WINAPI TT_NOSP SAFEARRAY *tt_SafeArrayCreateVectorEx(VARTYPE vt, LONG lbound, ULONG n, void *extra)
 {
     SAFEARRAYBOUND b = { n, lbound };
     SAFEARRAY *sa = sa_create_ex(vt, 1, &b, extra);

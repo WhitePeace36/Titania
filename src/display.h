@@ -72,7 +72,7 @@ struct tt_display_adapter {
 };
 
 void tt_display_monitor(int i, tt_display_mon *out);   /* i: Wayland monitor index */
-void tt_display_monitor_hdr(int i, tt_display_hdr_info *out);
+WINAPI void tt_display_monitor_hdr(int i, tt_display_hdr_info *out);
 /* mode: -1 = auto/default, 0 = force SDR, 1 = enable WCG, 2 = enable HDR */
 void tt_display_set_hdr_override(int i, int mode);
 void tt_display_adapter_info(tt_display_adapter *out);

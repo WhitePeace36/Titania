@@ -398,7 +398,7 @@ WNDPROC dual_defproc_only(WNDPROC p, bool unicode);
 WNDPROC dual_ctrl_proc(WNDPROC p, bool unicode);
 WNDPROC dual_thunk_base(WNDPROC p, bool *is_w = nullptr);
 DWORD fix_exstyle(DWORD style, DWORD ex);
-bool foreign(HWND h, tt_xwin_info *i);
+WINAPI bool foreign(HWND h, tt_xwin_info *i);
 void foreign_children(HWND parent, std::vector<xm_win> &out);
 void foreign_descendants(HWND parent, std::vector<xm_win> &out);
 bool foreign_match(const xm_win &w, const void *cls, const void *title, bool unicode);
