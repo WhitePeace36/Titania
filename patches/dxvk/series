@@ -1,0 +1,12 @@
+# Titania DXVK patch series — pinned to upstream tag v3.2.1 (83247ae03db742faee609d31619a86dcdbfe0a3e)
+#
+# Band allocation:
+#   0001-0009: Titania native integration (WSI, ABI, host Vulkan interop)
+#   0010-0049: Isolated upstreamable CPU/latency optimizations (droppable individually)
+#   0050-0099: Temporary upstream backports/bugfixes (drop on next release rebase)
+#
+# Applied strictly with zero fuzz via packaging/apply-patches.sh (git apply --whitespace=nowarn).
+
+0010-opt-cs-gate-sync-notify.patch
+0011-opt-desc-worker-skip-zero.patch
+0012-opt-queue-offload-timed-tasks.patch

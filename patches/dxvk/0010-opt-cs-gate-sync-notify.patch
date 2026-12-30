@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 00:29:51 +0100
+Subject: [PATCH] dxvk: Gate CS thread sync mutex and notify_all on active
+ waiters
+
+Every ordered CS chunk has a non-zero sequence number, causing the dxvk-cs
+thread to lock m_counterMutex and invoke m_condOnSync.notify_all() after every
+16 KB chunk even when no thread is synchronizing.
+
+Track active waiters in an atomic m_syncWaiters counter and use seq_cst
+Dekker ordering (worker: store counter -> load m_syncWaiters; waiter under
+m_counterMutex: fetch_add m_syncWaiters -> load counter inside wait()) so
+waiters can never miss a wake-up while the uncontended fast path avoids the
+mutex and condition variable broadcast.
+
+diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
+index 5109d841..52e0bc41 100644
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -158,10 +158,13 @@ namespace dxvk {
+ 
+     if (synchronize) {
+       std::unique_lock<dxvk::mutex> lock(m_counterMutex);
++      m_syncWaiters.fetch_add(1u, std::memory_order_seq_cst);
+ 
+       m_condOnSync.wait(lock, [this, queue, timeline] {
+-        return getCounter(queue).load() >= timeline;
++        return getCounter(queue).load(std::memory_order_seq_cst) >= timeline;
+       });
++
++      m_syncWaiters.fetch_sub(1u, std::memory_order_seq_cst);
+     }
+   }
+ 
+@@ -179,9 +182,13 @@ namespace dxvk {
+       auto t0 = dxvk::high_resolution_clock::now();
+ 
+       { std::unique_lock<dxvk::mutex> lock(m_counterMutex);
++        m_syncWaiters.fetch_add(1u, std::memory_order_seq_cst);
++
+         m_condOnSync.wait(lock, [this, seq] {
+-          return m_seqOrdered.load() >= seq;
++          return m_seqOrdered.load(std::memory_order_seq_cst) >= seq;
+         });
++
++        m_syncWaiters.fetch_sub(1u, std::memory_order_seq_cst);
+       }
+ 
+       auto t1 = dxvk::high_resolution_clock::now();
+@@ -253,14 +260,15 @@ namespace dxvk {
+           entry.chunk->executeAll(m_context.ptr());
+ 
+           if (entry.seq) {
+-            // Use a separate mutex for the chunk counter, this will only
+-            // ever be contested if synchronization is actually necessary.
+-            std::lock_guard lock(m_counterMutex);
+-
+             auto& counter = isHighPrio ? m_seqHighPrio : m_seqOrdered;
+-            counter.store(entry.seq);
+-
+-            m_condOnSync.notify_all();
++            counter.store(entry.seq, std::memory_order_seq_cst);
++
++            // Only lock and wake sleepers when a thread is actively waiting;
++            // seq_cst store/load pairs with waiter's seq_cst fetch_add/load.
++            if (unlikely(m_syncWaiters.load(std::memory_order_seq_cst) != 0u)) {
++              std::lock_guard lock(m_counterMutex);
++              m_condOnSync.notify_all();
++            }
+           }
+ 
+           // Immediately free the chunk to release
+diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
+index 4414673d..a669ecdf 100644
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -579,6 +579,7 @@ namespace dxvk {
+ 
+     std::atomic<uint64_t>       m_seqHighPrio = { 0u };
+     std::atomic<uint64_t>       m_seqOrdered  = { 0u };
++    std::atomic<uint32_t>       m_syncWaiters = { 0u };
+ 
+     std::atomic<bool>           m_stopped     = { false };
+     std::atomic<bool>           m_hasHighPrio = { false };

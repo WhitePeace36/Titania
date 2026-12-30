@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 00:29:51 +0100
+Subject: [PATCH] dxvk: Avoid ~104 KB zero-fill when recycling descriptor
+ worker blocks
+
+DxvkDescriptorCopyWorker::processBlock() resets the entire Block struct via
+'block = Block()', zero-filling ~104 KB of descriptor pointers, buffer infos,
+and range headers after every flushed block even when only a few ranges were
+used.
+
+Reset only descriptorCount, bufferCount, and rangeCount instead. Every element
+within those active counts is unconditionally written in allocEntry() and
+DxvkContext::updateDescriptors() / processBlock() before being read.
+
+diff --git a/src/dxvk/dxvk_descriptor_worker.cpp b/src/dxvk/dxvk_descriptor_worker.cpp
+index ffa44aa4..852f5942 100644
+--- a/src/dxvk/dxvk_descriptor_worker.cpp
++++ b/src/dxvk/dxvk_descriptor_worker.cpp
+@@ -96,9 +96,11 @@ namespace dxvk {
+       e.buffers += range.bufferCount;
+     }
+ 
+-    // Reset entire block to avoid stale descriptors if
+-    // anything goes wrong; may improve debuggability.
+-    block = Block();
++    // Only reset active counters; every element up to rangeCount/descriptorCount/
++    // bufferCount is overwritten in allocEntry()/updateDescriptors() before read.
++    block.descriptorCount = 0u;
++    block.bufferCount = 0u;
++    block.rangeCount = 0u;
+   }
+ 
+ 

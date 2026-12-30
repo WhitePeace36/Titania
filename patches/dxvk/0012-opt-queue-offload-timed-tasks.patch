@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 00:29:51 +0100
+Subject: [PATCH] dxvk: Defer allocator timed tasks while submission queue is
+ non-empty
+
+DxvkSubmissionQueue::submitCmdLists() invokes memoryManager().performTimedTasks()
+after every submitted entry, which can acquire the global memory allocator lock
+and run defrag/eviction scans between consecutive command buffers or right before
+a queued present.
+
+Check m_submitQueue.empty() while already holding m_mutex and defer timed tasks
+when further submissions or presents are waiting, bounded by
+MaxNumQueuedCommandBuffers consecutive deferrals so VRAM defrag/eviction can
+never starve under continuous submission load.
+
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index dbbdbec1..6cf88372 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -128,6 +128,8 @@ namespace dxvk {
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
+ 
++    uint32_t deferredTasks = 0u;
++
+     while (!m_stopped.load()) {
+       DxvkSubmitEntry entry;
+ 
+@@ -173,6 +175,8 @@ namespace dxvk {
+       if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+         m_checkpoints->printHangInfo();
+ 
++      bool submitQueueEmpty = false;
++
+       // On success, pass it on to the queue thread
+       { std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+@@ -190,12 +194,16 @@ namespace dxvk {
+         }
+ 
+         m_submitQueue.pop();
++        submitQueueEmpty = m_submitQueue.empty();
+         m_submitCond.notify_all();
+       }
+ 
+-      // Good time to invoke allocator tasks now since we
+-      // expect this to get called somewhat periodically.
+-      m_device->m_objects.memoryManager().performTimedTasks();
++      // Defer allocator maintenance while further submissions/presents are
++      // already queued, with a bounded cap so VRAM defrag/eviction never starves.
++      if (submitQueueEmpty || ++deferredTasks >= MaxNumQueuedCommandBuffers) {
++        deferredTasks = 0u;
++        m_device->m_objects.memoryManager().performTimedTasks();
++      }
+     }
+   }
+   
