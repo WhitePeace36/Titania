@@ -827,6 +827,61 @@ WINAPI __attribute__((no_stack_protector)) uint8_t tt_handle_get_internal_flags_
     uint8_t fl = (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_ACQUIRE) & ~3u);
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) == o ? fl : (uint8_t)0;
 }
+/* Zero-RMW read-only peeks for exited local processes and local thread priority (H46-RMW-09),
+ * gated on even life_seq seqlock + slot/access/refs re-verification. */
+WINAPI TT_NOSP bool tt_handle_peek_proc_exit_ms(HANDLE h, DWORD *status_out)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return false;
+    uint32_t idx = (uint32_t)(v / 4);
+    tt_object *o = __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!o, 0)) return false;
+    uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(seq0 & 1u, 0)) return false;
+    DWORD acc = __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(acc && !(acc & 0x1400u /* PROCESS_QUERY_(LIMITED_)INFORMATION */), 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->type, __ATOMIC_ACQUIRE) != TT_OBJ_PROCESS, 0)) return false;
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return false;
+    DWORD st = __atomic_load_n(&o->u.process.status, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                         __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                         __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE) != acc ||
+                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0, 0))
+        return false;
+    *status_out = st;
+    return true;
+}
+WINAPI TT_NOSP bool tt_handle_peek_thread_prio_ms(HANDLE h, int *prio_out)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return false;
+    uint32_t idx = (uint32_t)(v / 4);
+    tt_object *o = __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!o, 0)) return false;
+    uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(seq0 & 1u, 0)) return false;
+    DWORD acc = __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(acc && !(acc & 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */), 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->type, __ATOMIC_ACQUIRE) != TT_OBJ_THREAD, 0)) return false;
+    tt_thread *t = __atomic_load_n(&o->u.thread.t, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) return false;
+    /* Verify life_seq + slot + liveness BEFORE dereferencing type-stable tt_thread* (prevents cross-type union ABA). */
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                         __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0, 0))
+        return false;
+    int p = __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                         __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                         __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE) != acc ||
+                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0, 0))
+        return false;
+    *prio_out = p;
+    return true;
+}
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
 bool tt_sa_inherit(const void *sa)
 {

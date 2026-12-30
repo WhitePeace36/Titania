@@ -10,6 +10,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <sddl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -290,10 +291,14 @@ static void run_port_imp_case(int is_alpc, int mode, const char *label)
     swprintf(pname, 96, L"\\RPC Control\\H46Port_%lu_%d_%d", (unsigned long)GetCurrentProcessId(), is_alpc, mode);
     US_ us;
     init_us(&us, pname);
-    OA_ oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL };
+    PSECURITY_DESCRIPTOR low_sd = NULL;
+    if (mode == 2 || mode == 3)
+        ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &low_sd, NULL);
+    OA_ oa = { sizeof oa, NULL, &us, 0x40, low_sd, NULL };
 
     HANDLE srv = NULL;
     NTSTATUS_ st = is_alpc ? pNtAlpcCreatePort(&srv, &oa, NULL) : pNtCreatePort(&srv, &oa, 64, 128, NULL);
+    if (low_sd) LocalFree(low_sd);
     CHECK(st == ST_SUCCESS && srv != NULL, "%s: create port st=0x%lx", label, (unsigned long)st);
     if (!srv) return;
 

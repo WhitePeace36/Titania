@@ -1850,12 +1850,11 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 if (!o) return ST_NO_MEMORY;
                 DWORD granted_root = map_dir_access(access) | (access & 0x01000000u);
                 std::vector<BYTE> ex_sd;
-                if (tt_object_sd_get_raw(o.get(), &ex_sd)) {
-                    DWORD gsd = 0;
-                    if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd))
-                        return ntobj_sec_err_to_nt(ae);
-                    if ((access & 0x02000000u) && gsd) granted_root = gsd | 0x00800000u;
-                }
+                tt_object_sd_get_raw(o.get(), &ex_sd);
+                DWORD gsd = 0;
+                if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd))
+                    return ntobj_sec_err_to_nt(ae);
+                if ((access & 0x02000000u) && gsd) granted_root = gsd | 0x00800000u;
                 return publish_new_handle(out, o.release(), (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_root, ST_OBJECT_NAME_EXISTS);
             }
         }
@@ -1879,7 +1878,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
-    int dir_id = -1;
+    int dir_id = -99;
     bool created_new = false;
     NTSTATUS ret_st = ST_SUCCESS;
     DWORD granted_acc = map_dir_access(access) | (access & 0x01000000u);
@@ -1900,16 +1899,15 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 break;
             }
         }
-        if (dir_id >= 0) {
+        if (dir_id != -99) {
             obj = tt::Ref(static_dir_get_or_create(dir_id));
             if (!obj) return ST_NO_MEMORY;
             std::vector<BYTE> ex_sd;
-            if (tt_object_sd_get_raw(obj.get(), &ex_sd)) {
-                DWORD gsd = 0;
-                if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd))
-                    return ntobj_sec_err_to_nt(ae);
-                if ((access & 0x02000000u) && gsd) granted_acc = gsd | 0x00800000u;
-            }
+            tt_object_sd_get_raw(obj.get(), &ex_sd);
+            DWORD gsd = 0;
+            if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd))
+                return ntobj_sec_err_to_nt(ae);
+            if ((access & 0x02000000u) && gsd) granted_acc = gsd | 0x00800000u;
         } else {
             std::vector<BYTE> ex_sd;
             bool need_check = false;
@@ -2093,12 +2091,11 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
             obj = tt::Ref(static_symlink_get_or_create(parent_dir, static_name, final_target));
             if (!obj) return ST_NO_MEMORY;
             std::vector<BYTE> ex_sd;
-            if (tt_object_sd_get_raw(obj.get(), &ex_sd)) {
-                DWORD gsd = 0;
-                if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SYMLINK_KIND, access, &gsd))
-                    return ntobj_sec_err_to_nt(ae);
-                if ((access & 0x02000000u) && gsd) granted_acc = gsd | 0x00800000u;
-            }
+            tt_object_sd_get_raw(obj.get(), &ex_sd);
+            DWORD gsd = 0;
+            if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SYMLINK_KIND, access, &gsd))
+                return ntobj_sec_err_to_nt(ae);
+            if ((access & 0x02000000u) && gsd) granted_acc = gsd | 0x00800000u;
         } else {
             std::vector<BYTE> ex_sd;
             bool need_check = false;
@@ -2238,12 +2235,11 @@ static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const 
         }
     }
     std::vector<BYTE> ex_sd;
-    if (tt_object_sd_get_raw(obj.get(), &ex_sd)) {
-        DWORD gsd = 0;
-        if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd))
-            return ntobj_sec_err_to_nt(ae);
-        if ((access & 0x02000000u) && gsd) mapped = gsd | 0x00800000u;
-    }
+    tt_object_sd_get_raw(obj.get(), &ex_sd);
+    DWORD gsd = 0;
+    if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd))
+        return ntobj_sec_err_to_nt(ae);
+    if ((access & 0x02000000u) && gsd) mapped = gsd | 0x00800000u;
     return publish_new_handle(out, obj.release(), (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
 }
 static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenDirectoryObject(out, access, oa), out, oa); }
@@ -2420,12 +2416,11 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
         }
     }
     std::vector<BYTE> ex_sd;
-    if (tt_object_sd_get_raw(obj.get(), &ex_sd)) {
-        DWORD gsd = 0;
-        if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SYMLINK_KIND, access, &gsd))
-            return ntobj_sec_err_to_nt(ae);
-        if ((access & 0x02000000u) && gsd) mapped = gsd | 0x00800000u;
-    }
+    tt_object_sd_get_raw(obj.get(), &ex_sd);
+    DWORD gsd = 0;
+    if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SYMLINK_KIND, access, &gsd))
+        return ntobj_sec_err_to_nt(ae);
+    if ((access & 0x02000000u) && gsd) mapped = gsd | 0x00800000u;
     return publish_new_handle(out, obj.release(), (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
 }
 static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenSymbolicLinkObject(out, access, oa), out, oa); }

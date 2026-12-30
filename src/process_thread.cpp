@@ -529,7 +529,8 @@ static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
     if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_priority_via_nt(fn, h, p);
     return tt_set_thread_priority_local(h, p);
 }
-static WINAPI int tt_GetThreadPriority(HANDLE h)
+extern WINAPI bool tt_handle_peek_thread_prio_ms(HANDLE h, int *prio_out);   /* sync.cpp */
+static WINAPI __attribute__((noinline, cold)) int get_thread_priority_slow_ms(HANDLE h)
 {
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_of_rights(h, href, &rights);
     if (!t) {
@@ -547,6 +548,20 @@ static WINAPI int tt_GetThreadPriority(HANDLE h)
     if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0x7FFFFFFF; }
     thread_sync_abs_prio(t);
     return __atomic_load_n(&t->priority, __ATOMIC_RELAXED);
+}
+static WINAPI __attribute__((no_stack_protector)) int tt_GetThreadPriority(HANDLE h)
+{
+    if (__builtin_expect(!__atomic_load_n(&abs_prio_cnt, __ATOMIC_ACQUIRE), 1)) {
+        if (h == (HANDLE)(LONG_PTR)-2) {
+            tt_thread *me = tt_current();
+            if (__builtin_expect(me != nullptr, 1))
+                return __atomic_load_n(&me->priority, __ATOMIC_RELAXED);
+        }
+        int prio = 0;
+        if (__builtin_expect(tt_handle_peek_thread_prio_ms(h, &prio), 1))
+            return prio;
+    }
+    return get_thread_priority_slow_ms(h);
 }
 static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b)
 {

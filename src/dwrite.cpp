@@ -61,6 +61,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 void gdi_text_init(void);   /* gdi_text.cpp: FreeType + fontconfig with Titania's own fonts */
@@ -6153,6 +6154,86 @@ FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, cons
     FcPatternDestroy(pat);
     return l;
 }
+struct FallbackTls {
+    static constexpr size_t kListSlots = 4;
+    static constexpr size_t kCpMask = 63;
+    static constexpr size_t kSymMask = 15;
+    struct ListSlot {
+        std::u16string fam, lang;
+        int weight = 0, nstyle = 0;
+        FallbackList *list = nullptr;
+    };
+    struct CpSlot {
+        FallbackList *list = nullptr;
+        UINT32 cp = 0;
+        int fi = -1;
+    };
+    struct SymSlot {
+        int mi = -1;
+        UINT32 cp = 0;
+        int8_t has = 0;
+    };
+    ListSlot lists[kListSlots];
+    size_t next_list = 0;
+    CpSlot cps[kCpMask + 1];
+    SymSlot syms[kSymMask + 1];
+};
+__thread FallbackTls *tls_fb_cache;
+pthread_key_t fb_tls_key;
+pthread_once_t fb_tls_once = PTHREAD_ONCE_INIT;
+void fb_tls_free(void *p) { tls_fb_cache = nullptr; delete static_cast<FallbackTls *>(p); }
+void fb_tls_key_init() { pthread_key_create(&fb_tls_key, fb_tls_free); }
+FallbackTls *fallback_tls()
+{
+    if (__builtin_expect(!tls_fb_cache, 0)) {
+        pthread_once(&fb_tls_once, fb_tls_key_init);
+        tls_fb_cache = new (std::nothrow) FallbackTls();
+        if (tls_fb_cache && pthread_setspecific(fb_tls_key, tls_fb_cache) != 0) {
+            delete tls_fb_cache;
+            tls_fb_cache = nullptr;
+        }
+    }
+    return tls_fb_cache;
+}
+std::atomic<int> segoe_sym_sfi{ -2 };
+
+bool u16_eq_exact(const std::u16string &a, const WCHAR *b, size_t blen)
+{
+    return a.size() == blen && (blen == 0 || memcmp(a.data(), b, blen * sizeof(WCHAR)) == 0);
+}
+bool u16_eq_ascii_ci(const std::u16string &a, const WCHAR *b, size_t blen)
+{
+    if (a.size() != blen) return false;
+    for (size_t i = 0; i < blen; i++) {
+        WCHAR c = b[i];
+        if (c >= u'A' && c <= u'Z') c = (WCHAR)(c + 32);
+        if (a[i] != c) return false;
+    }
+    return true;
+}
+bool w16_to_u8(const WCHAR *s, size_t len, bool lower_ascii, std::string &out)
+{
+    bool ascii = true;
+    for (size_t i = 0; i < len; i++) { if (s[i] >= 0x80) { ascii = false; break; } }
+    if (ascii) {
+        if (!tt::try_str_reset_resize(out, len)) return false;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)s[i];
+            out[i] = lower_ascii ? (char)tt_ascii_tolower(c) : (char)c;
+        }
+        return true;
+    }
+    if (len > (size_t)INT_MAX) return false;
+    char *u = tt_w2u(s, (int)len);
+    if (!u) return false;
+    size_t ulen = strlen(u);
+    bool ok = tt::try_str_reset_resize(out, ulen);
+    if (ok && ulen) memcpy(out.data(), u, ulen);
+    free(u);
+    if (!ok) return false;
+    if (lower_ascii) for (char &c : out) c = (char)tt_ascii_tolower((unsigned char)c);
+    return true;
+}
 } // namespace
 
 int tt_host_pixel_geometry(void)
@@ -6165,48 +6246,106 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
 {
     CollectionData *d = system_collection();
     if (!d) return -1;
+    FallbackTls *tls = fallback_tls();
     if (cp >= 0x25A0 && cp <= 0x27BF) {
-        int sfi = d->find_family(u"Segoe UI Symbol");
+        int sfi = segoe_sym_sfi.load(std::memory_order_acquire);
+        if (__builtin_expect(sfi == -2, 0)) {
+            sfi = d->find_family(u"Segoe UI Symbol");
+            segoe_sym_sfi.store(sfi, std::memory_order_release);
+        }
         if (sfi >= 0) {
             int mi = match_font(d, d->families[sfi], weight, 5, style);
             if (mi >= 0) {
-                if (auto fd = open_face_file(d->fonts[mi].path, d->fonts[mi].index)) {
-                    if (face_glyph_index(fd.get(), cp) != 0) return mi;
+                FallbackTls::SymSlot *ss = tls ? &tls->syms[((unsigned)mi ^ cp) & FallbackTls::kSymMask] : nullptr;
+                if (ss && ss->mi == mi && ss->cp == cp && ss->has != 0) {
+                    if (ss->has > 0) return mi;
+                } else {
+                    bool ok = false;
+                    if (auto fd = open_face_file(d->fonts[mi].path, d->fonts[mi].index))
+                        ok = face_glyph_index(fd.get(), cp) != 0;
+                    if (ss) { ss->mi = mi; ss->cp = cp; ss->has = ok ? 1 : -1; }
+                    if (ok) return mi;
                 }
             }
         }
     }
-    std::string fam, lang;
-    { char *u = tt_w2u(family ? family : (const WCHAR *)u"", -1); fam = u ? u : ""; free(u); }
-    { char *u = tt_w2u(locale ? locale : (const WCHAR *)u"", -1); lang = u ? u : ""; free(u); }
-    for (char &c : lang) c = (char)tt_ascii_tolower((unsigned char)c);
-    std::string key = fam + "\n" + lang + "\n" + std::to_string(weight) + "/" + std::to_string(style == 0 ? 0 : style == 1 ? 1 : 2);
+    const WCHAR *fstr = family ? family : (const WCHAR *)u"";
+    const WCHAR *lstr = locale ? locale : (const WCHAR *)u"";
+    size_t flen = 0, llen = 0;
+    while (fstr[flen]) flen++;
+    while (lstr[llen]) llen++;
+    int nstyle = style == 0 ? 0 : style == 1 ? 1 : 2;
+
+    FallbackList *l = nullptr;
+    if (tls) {
+        for (size_t i = 0; i < FallbackTls::kListSlots; i++) {
+            auto &s = tls->lists[i];
+            if (s.list && s.weight == weight && s.nstyle == nstyle &&
+                u16_eq_exact(s.fam, fstr, flen) && u16_eq_ascii_ci(s.lang, lstr, llen)) {
+                l = s.list;
+                break;
+            }
+        }
+        if (l) {
+            auto &cs = tls->cps[(((uintptr_t)l >> 4) ^ cp) & FallbackTls::kCpMask];
+            if (cs.list == l && cs.cp == cp) return cs.fi;
+        }
+    }
+
     FallbackCache &fc = fallback_cache();
-    std::shared_ptr<FallbackList> l;
+    if (!l) {
+        std::string fam, lang;
+        if (!w16_to_u8(fstr, flen, false, fam) || !w16_to_u8(lstr, llen, true, lang)) return -1;
+        std::string key = fam + "\n" + lang + "\n" + std::to_string(weight) + "/" + std::to_string(nstyle);
+        {
+            tt::ScopedRdLock g(fallback_lock);
+            auto it = fc.map.find(key);
+            if (it != fc.map.end()) l = it->second.get();
+        }
+        if (!l) {
+            auto made = tt::try_wrap_shared<FallbackList>(make_fallback_list(d, fam, lang, weight, style));
+            if (!made) return -1;
+            tt::ScopedWrLock g(fallback_lock);
+            auto [it, inserted] = fc.map.emplace(key, std::move(made));
+            l = it->second.get();
+        }
+        if (tls) {
+            auto &dst = tls->lists[tls->next_list++ % FallbackTls::kListSlots];
+            dst.list = nullptr;
+            if (tt::try_str_reset_resize(dst.fam, flen) && tt::try_str_reset_resize(dst.lang, llen)) {
+                if (flen) memcpy(dst.fam.data(), fstr, flen * sizeof(WCHAR));
+                for (size_t i = 0; i < llen; i++) {
+                    WCHAR c = lstr[i];
+                    dst.lang[i] = (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : (char16_t)c;
+                }
+                dst.weight = weight;
+                dst.nstyle = nstyle;
+                dst.list = l;
+            }
+        }
+    }
+    /* l lives inside leaked fallback_cache().map (never erased), so raw pointer is immortal. */
     int fi = -1;
     {
         tt::ScopedRdLock g(fallback_lock);
-        auto it = fc.map.find(key);
-        if (it != fc.map.end()) {
-            l = it->second;
-            auto c = l->by_cp.find(cp);
-            if (c != l->by_cp.end()) return c->second;
+        auto c = l->by_cp.find(cp);
+        if (c != l->by_cp.end()) {
+            fi = c->second;
+            if (tls) {
+                auto &cs = tls->cps[(((uintptr_t)l >> 4) ^ cp) & FallbackTls::kCpMask];
+                cs.list = l; cs.cp = cp; cs.fi = fi;
+            }
+            return fi;
         }
     }
-    if (!l) {
-        auto made = tt::try_wrap_shared<FallbackList>(make_fallback_list(d, fam, lang, weight, style));
-        if (!made) return -1;
-        {
-            tt::ScopedWrLock g(fallback_lock);
-            auto [it, inserted] = fc.map.emplace(key, made);
-            l = it->second;
-        }
-    }
-    /* l is pinned by our local shared_ptr: safe to walk unlocked */
     for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
     {
         tt::ScopedWrLock g(fallback_lock);
         l->by_cp[cp] = fi;
+    }
+    if (tls) {
+        auto &cs = tls->cps[(((uintptr_t)l >> 4) ^ cp) & FallbackTls::kCpMask];
+        cs.list = l; cs.cp = cp; cs.fi = fi;
     }
     return fi;
 }

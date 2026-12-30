@@ -1110,8 +1110,8 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             if (!po) {
                 po = process_object(pid);
                 if (po) {
-                    po->u.process.exited = pid != getpid();
                     po->u.process.status = code;
+                    __atomic_store_n(&po->u.process.exited, pid != getpid(), __ATOMIC_RELEASE);
                     po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
                 }
             }
@@ -1135,8 +1135,8 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
                 close(pfd);
                 tt_object *po = process_object(pid);
                 if (po) {
-                    po->u.process.exited = true;
                     po->u.process.status = code;
+                    __atomic_store_n(&po->u.process.exited, true, __ATOMIC_RELEASE);
                     po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
                     o = tt_object_new(TT_OBJ_THREAD);
                     if (!o) tt_object_release(po);
@@ -4459,21 +4459,33 @@ static bool process_pidfd_ready(tt_object *o)
         return pidfd_readable(pfd, 100);
     return false;
 }
-static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
+extern WINAPI bool tt_handle_peek_proc_exit_ms(HANDLE h, DWORD *status_out);   /* sync.cpp */
+static WINAPI __attribute__((noinline, cold)) BOOL get_exit_code_process_slow_ms(HANDLE h, DWORD *code)
 {
     if (!code || !tt_mem_writable(code, sizeof *code)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
-    if (h == (HANDLE)(LONG_PTR)-1) { DWORD st = STILL_ACTIVE_; memcpy(code, &st, sizeof st); return TRUE; }
     DWORD rights = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && process_pidfd_ready(o.get()))
         process_finish(o.get(), false);
-    tt_obj_lock(o.get());
-    DWORD st = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
-    tt_obj_unlock(o.get());
+    DWORD st = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)
+        ? __atomic_load_n(&o->u.process.status, __ATOMIC_RELAXED)
+        : STILL_ACTIVE_;
     memcpy(code, &st, sizeof st);
     return TRUE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
+{
+    if (__builtin_expect(!code || !tt_mem_writable(code, sizeof *code), 0))
+        return get_exit_code_process_slow_ms(h, code);
+    if (h == (HANDLE)(LONG_PTR)-1) { DWORD st = STILL_ACTIVE_; memcpy(code, &st, sizeof st); return TRUE; }
+    DWORD st = 0;
+    if (tt_handle_peek_proc_exit_ms(h, &st)) {
+        memcpy(code, &st, sizeof st);
+        return TRUE;
+    }
+    return get_exit_code_process_slow_ms(h, code);
 }
 /* the descriptor of another process or its thread (proclist.h tt_proclist_sd_get, _put) */
 bool tt_process_sd_get(tt_object *o, std::vector<BYTE> *out) { sd_place w; return sd_place_of(o, &w) && tt_proclist_sd_get(w.page, w.pid, w.start, w.tid, out); }

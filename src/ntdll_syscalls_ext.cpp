@@ -940,7 +940,7 @@ NTSTATUS lookup_named_port(const std::u16string &name, std::shared_ptr<PortChann
     std::vector<BYTE> sd = out->sd;
     pthread_mutex_unlock(&out->mu);
     DWORD granted = 0;
-    return !sd.empty() && tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, KIND_PORT_CONN, PORT_CONNECT, &granted) ? ST_ACCESS_DENIED : ST_OK;
+    return tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, KIND_PORT_CONN, PORT_CONNECT, &granted) ? ST_ACCESS_DENIED : ST_OK;
 }
 
 NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ *client_oa,

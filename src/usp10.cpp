@@ -2353,16 +2353,53 @@ UBreakIterator *break_it(UBreakIteratorType type, UBreakIterator **slot, const U
 static WINAPI __attribute__((noinline)) HRESULT script_break_ms(const WCHAR *chars, int n, const SCRIPT_ANALYSIS_ *psa, SCRIPT_LOGATTR_ *la)
 {
     if (!tt_mem_readable(psa, sizeof(*psa)) || !usp_buf_r(chars, n, sizeof(WCHAR)) || !usp_buf_w(la, n, sizeof(*la))) return E_INVALIDARG;
+    bool plain_ascii_words = true, printable_ascii = true;
+    for (int i = 0; i < n; i++) {
+        WCHAR c = chars[i];
+        if (c == 0x20 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
+        plain_ascii_words = false;
+        if (c < 0x20 || c >= 0x7F) { printable_ascii = false; break; }
+    }
+    /* Pure [A-Za-z0-9 ] has exact locale-invariant UAX #14/#29 boundaries: skip all 3 ICU iterators. */
+    if (plain_ascii_words) {
+        const WORD script = psa->eScript;
+        bool prev_sp = false;
+        for (int i = 0; i < n; i++) {
+            bool sp = chars[i] == 0x20;
+            SCRIPT_LOGATTR_ a = {};
+            a.fCharStop = 1;
+            if (sp) {
+                a.fWhiteSpace = 1;
+            } else if (prev_sp) {
+                a.fSoftBreak = 1;
+                a.fWordStop = 1;
+            } else if (i == 0 && script == SC_ARABIC) {
+                a.fSoftBreak = 1;
+            }
+            la[i] = a;
+            prev_sp = sp;
+        }
+        tt_set_last_error(0);
+        return S_OK;
+    }
     break_its *tb = thread_breaks();
     const UChar *u = (const UChar *)chars;
     memset(la, 0, (size_t)n);
-    UBreakIterator *ci = tb ? break_it(UBRK_CHARACTER, &tb->ch, u, n) : nullptr;
+    /* Printable ASCII (0x20..0x7E) never combines into multi-unit graphemes: skip UBRK_CHARACTER + N ubrk_isBoundary calls. */
+    UBreakIterator *ci = (!printable_ascii && tb) ? break_it(UBRK_CHARACTER, &tb->ch, u, n) : nullptr;
     UBreakIterator *wi = tb ? break_it(UBRK_WORD, &tb->word, u, n) : nullptr;
     UBreakIterator *li = tb ? break_it(UBRK_LINE, &tb->line, u, n) : nullptr;
-    for (int i = 0; i < n; i++) {
-        WCHAR c = chars[i];
-        la[i].fWhiteSpace = c == 0x20 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F;
-        la[i].fCharStop = ci ? (bool)ubrk_isBoundary(ci, i) : !is_low(c);
+    if (printable_ascii) {
+        for (int i = 0; i < n; i++) {
+            la[i].fWhiteSpace = chars[i] == 0x20;
+            la[i].fCharStop = 1;
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            WCHAR c = chars[i];
+            la[i].fWhiteSpace = c == 0x20 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F;
+            la[i].fCharStop = ci ? (bool)ubrk_isBoundary(ci, i) : !is_low(c);
+        }
     }
     if (wi) {
         /* a word starts at a boundary whose segment is a word (letters, numbers, ideographs) */
@@ -2376,7 +2413,8 @@ static WINAPI __attribute__((noinline)) HRESULT script_break_ms(const WCHAR *cha
     /* Windows' Arabic break engine also offers a break before the run's first character */
     if (psa->eScript == SC_ARABIC && !la[0].fWhiteSpace) la[0].fSoftBreak = 1;
     /* control characters and a lone second half of a pair are not caret stops in complex runs */
-    for (int i = 0; i < n; i++) if (is_low(chars[i]) && i > 0 && is_high(chars[i - 1])) la[i].fCharStop = 0;
+    if (!printable_ascii)
+        for (int i = 0; i < n; i++) if (is_low(chars[i]) && i > 0 && is_high(chars[i - 1])) la[i].fCharStop = 0;
     tt_set_last_error(0);
     return S_OK;
 }

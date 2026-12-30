@@ -23052,3 +23052,13 @@ src/avicap32.cpp                      ^test_h47_p0_peek_str_p0_1440\b
 src/cabinet.cpp                       ^test_h47_p0_peek_str_p0_1440\b
 src/ntdll_ldr.cpp                     ^test_h47_p0_peek_str_p0_1440\b
 tests/test_h47_p0_peek_str_p0_1440.c  ^test_h47_p0_peek_str_p0_1440\b
+
+# test_h46_p1_sec3_nls_r9_1440: H46-SEC-03 NT dir/symlink/ALPC unlabeled MIC & <2 imp, H46-NLS-10 dwrite/usp10, H46-RMW-09 GetExitCodeProcess & GetThreadPriority
+src/ntdll_obj.cpp                     ^test_h46_p1_sec3_nls_r9_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h46_p1_sec3_nls_r9_1440\b
+src/dwrite.cpp                        ^test_h46_p1_sec3_nls_r9_1440\b
+src/usp10.cpp                         ^test_h46_p1_sec3_nls_r9_1440\b
+src/sync.cpp                          ^test_h46_p1_sec3_nls_r9_1440\b
+src/spawn.cpp                         ^test_h46_p1_sec3_nls_r9_1440\b
+src/process_thread.cpp                ^test_h46_p1_sec3_nls_r9_1440\b
+tests/test_h46_p1_sec3_nls_r9_1440.c  ^test_h46_p1_sec3_nls_r9_1440\b
