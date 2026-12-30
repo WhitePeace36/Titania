@@ -10519,6 +10519,7 @@ run "test_h56_p1_dlk67_av5_1440 (Hunt 56 P1/P2: H56-DLK-06 user32 unwinds, H56-D
 run "test_h56_p1_d3dkmt_av6_1440 (Hunt 56 P1/P2: d3dkmt PRF-02/08/09, ws2_32_dns PRF-03, H56-AV-06 11-file fault-safe *out writeback)" "TEST_H56_P1_D3DKMT_AV6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p1_d3dkmt_av6_1440.exe
 run "test_h56_p1_com1b_av6_1440 (Hunt 56 P1/P2: H56-COM-01 chained-SEH destroy, H56-UNI-02 depth caps, H56-AV-02/04/06, H56-UNI-01 getline)" "TEST_H56_P1_COM1B_AV6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p1_com1b_av6_1440.exe
 run "test_h56_p0_winrt_drain_1440 (Hunt 56 P0 WinRT/AWE/retire-drain hooks, BufferFactory::Create >0x7FFFFFFF, terminated-thread COM MTA teardown)" "TEST_H56_P0_WINRT_DRAIN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p0_winrt_drain_1440.exe
+run "test_h56_p0_sib_drain_tail_1440 (Hunt 56 tail + sib-retire-drain-hooks P0/P1 siblings, H56-DLK-03 urlmon/richedit, H56-AV-06 mstask/mshtml, H56-PRF-06/07/08)" "TEST_H56_P0_SIB_DRAIN_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p0_sib_drain_tail_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

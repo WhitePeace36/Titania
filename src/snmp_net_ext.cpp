@@ -4809,7 +4809,7 @@ struct WsnmpState {
     std::unordered_map<HANDLE, WinSnmpVbl> vbls;
     std::unordered_map<HANDLE, WinSnmpPdu> pdus;
 };
-WsnmpState &wsnmp_state() { static WsnmpState s; return s; }
+WINAPI WsnmpState &wsnmp_state() { static WsnmpState s; return s; }
 
 static void wsnmp_set_err_locked(WsnmpState &st, HANDLE sess, DWORD err)
 {

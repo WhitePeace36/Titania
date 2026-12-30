@@ -446,7 +446,7 @@ void to_reap_retired()   /* to_lock held */
     while (OrderGroup *g = to_retired_groups) {
         to_retired_groups = g->retired_next;
         for (size_t i = 0; i < to_groups.size(); i++)
-            if (to_groups[i] == g) { to_groups.erase(to_groups.begin() + i); break; }
+            if (to_groups[i] == g) { if (i + 1 < to_groups.size()) to_groups[i] = to_groups.back(); to_groups.pop_back(); break; }
         delete g;
     }
 }
@@ -497,7 +497,7 @@ OrderGroup *to_group(const GUID &id)
 void to_unref(OrderGroup *g)
 {
     if (--g->refs) return;
-    for (size_t i = 0; i < to_groups.size(); i++) if (to_groups[i] == g) { to_groups.erase(to_groups.begin() + i); break; }
+    for (size_t i = 0; i < to_groups.size(); i++) if (to_groups[i] == g) { if (i + 1 < to_groups.size()) to_groups[i] = to_groups.back(); to_groups.pop_back(); break; }
     delete g;
 }
 /* the members of the current phase's role that still owe cycle k their turn; *deadline: the
@@ -617,7 +617,7 @@ void to_close(uintptr_t h, OrderCtx *c)
 {
     OrderGroup *g = c->g;
     to_handles.erase(h);
-    for (size_t i = 0; i < g->members.size(); i++) if (g->members[i] == c) { g->members.erase(g->members.begin() + i); break; }
+    for (size_t i = 0; i < g->members.size(); i++) if (g->members[i] == c) { if (i + 1 < g->members.size()) g->members[i] = g->members.back(); g->members.pop_back(); break; }
     c->closed = true;   /* a thread blocked in Wait on it wakes up below and frees it */
     if (!c->waiters) delete c;
     if (!g->dead) advance(g);   /* the others may no longer wait for it */

@@ -5995,17 +5995,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
     static void dec_outer_report_data(void *p)
     {
         auto *self = static_cast<BindProtocolObj *>(p);
-        pthread_mutex_lock(&self->mu_);
+        tt::PlainLock lk(self->mu_);
         if (self->in_outer_report_data_ > 0) self->in_outer_report_data_--;
-        pthread_mutex_unlock(&self->mu_);
     }
     static void dec_sniff_read(void *p)
     {
         auto *self = static_cast<BindProtocolObj *>(p);
-        pthread_mutex_lock(&self->mu_);
+        tt::PlainLock lk(self->mu_);
         if (self->in_sniff_read_ > 0) self->in_sniff_read_--;
-        pthread_mutex_unlock(&self->mu_);
-        self->Release();
     }
 
     HRESULT read_inner_with_buf(void *pv, ULONG cb, ULONG *pcbRead)
@@ -6090,11 +6087,12 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         AddRef();
         self_ref.hold(this);
 
-        tt::UnwindUndo rd_undo(nullptr, dec_outer_report_data);
-        pthread_mutex_lock(&mu_);
-        in_outer_report_data_++;
-        pthread_mutex_unlock(&mu_);
-        rd_undo.held(this);
+        tt::UnwindUndo rd_undo(nullptr, dec_outer_report_data, /*at_end=*/true);
+        {
+            tt::ScopedLock lk(mu_);
+            in_outer_report_data_++;
+            rd_undo.held(this);
+        }
 
         HRESULT hr = E_FAIL_;
         { tt::AppCall app; hr = s->ReportData(bscf, prog, maxp); }
@@ -6107,18 +6105,19 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         GuestBuf gstr;
         {
             std::u16string pstr;
-            pthread_mutex_lock(&mu_);
-            in_outer_report_data_--;
-            if (in_outer_report_data_ == 0 && has_pending_res_) {
-                has_pending_res_ = false;
-                flush = true;
-                phr = pending_res_hr_;
-                perr = pending_res_err_;
-                hstr = pending_res_has_str_;
-                pstr = std::move(pending_res_str_);
+            {
+                tt::ScopedLock lk(mu_);
+                in_outer_report_data_--;
+                rd_undo.end();
+                if (in_outer_report_data_ == 0 && has_pending_res_) {
+                    has_pending_res_ = false;
+                    flush = true;
+                    phr = pending_res_hr_;
+                    perr = pending_res_err_;
+                    hstr = pending_res_has_str_;
+                    pstr = std::move(pending_res_str_);
+                }
             }
-            pthread_mutex_unlock(&mu_);
-            rd_undo.end();
             if (flush && hstr) gstr.set_w(pstr);
         }
         if (flush) handle_sink_result(phr, perr, hstr ? gstr.w() : nullptr);
@@ -6326,6 +6325,9 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
     HRESULT handle_sink_data(DWORD bscf, ULONG prog, ULONG maxp)
     {
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         ComPin<IInternetProtocolSink_um> s;
         pthread_mutex_lock(&mu_);
         last_prog_ = prog;
@@ -6352,12 +6354,12 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_unlock(&mu_);
 
             if (in_p && space > 0 && com_vtbl_ok(in_p.get(), 10)) {
-                tt::UnwindUndo sn_undo(nullptr, dec_sniff_read);
-                AddRef();
-                pthread_mutex_lock(&mu_);
-                in_sniff_read_++;
-                pthread_mutex_unlock(&mu_);
-                sn_undo.held(this);
+                tt::UnwindUndo sn_undo(nullptr, dec_sniff_read, /*at_end=*/true);
+                {
+                    tt::ScopedLock lk(mu_);
+                    in_sniff_read_++;
+                    sn_undo.held(this);
+                }
 
                 uint8_t tmp[sizeof(sniff_buf_)];
                 ULONG got = 0;
@@ -6365,17 +6367,17 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 { tt::AppCall app; rhr = in_p->Read(tmp, space, &got); }
 
                 sn_undo.back();
-                pthread_mutex_lock(&mu_);
-                in_sniff_read_--;
-                ULONG cur_sp = (sniff_len_ < sizeof(sniff_buf_)) ? (ULONG)(sizeof(sniff_buf_) - sniff_len_) : 0;
-                if (got > 0 && got <= cur_sp) {
-                    memcpy(sniff_buf_ + sniff_len_, tmp, got);
-                    sniff_len_ += got;
+                {
+                    tt::ScopedLock lk(mu_);
+                    in_sniff_read_--;
+                    sn_undo.end();
+                    ULONG cur_sp = (sniff_len_ < sizeof(sniff_buf_)) ? (ULONG)(sizeof(sniff_buf_) - sniff_len_) : 0;
+                    if (got > 0 && got <= cur_sp) {
+                        memcpy(sniff_buf_ + sniff_len_, tmp, got);
+                        sniff_len_ += got;
+                    }
+                    if (rhr == S_FALSE) sniff_eof_ = true;
                 }
-                if (rhr == S_FALSE) sniff_eof_ = true;
-                pthread_mutex_unlock(&mu_);
-                sn_undo.end();
-                Release();
             }
 
             /* Re-check need_sniff_: a re-entrant ReportData(BSCF_LAST) inside Read may have already sniffed */
@@ -7859,9 +7861,15 @@ class NsBindSink final : public IInternetProtocolSink_um {
     int in_continue_ = 0;
     int in_callback_ = 0;
     int in_read_ = 0;
-    static void dec_in_read(void *p) { if (auto *s = static_cast<NsBindSink *>(p)) { s->in_read_--; s->Release(); } }
-    static void dec_in_cb(void *p) { if (auto *s = static_cast<NsBindSink *>(p)) { s->in_callback_--; s->Release(); } }
-    static void dec_in_cont(void *p) { if (auto *s = static_cast<NsBindSink *>(p)) { s->in_continue_--; s->Release(); } }
+    static void dec_in_read(void *p) { if (auto *s = static_cast<NsBindSink *>(p)) __atomic_sub_fetch(&s->in_read_, 1, __ATOMIC_ACQ_REL); }
+    static void dec_in_cb(void *p) { if (auto *s = static_cast<NsBindSink *>(p)) __atomic_sub_fetch(&s->in_callback_, 1, __ATOMIC_ACQ_REL); }
+    static void dec_in_cont(void *p) { if (auto *s = static_cast<NsBindSink *>(p)) __atomic_sub_fetch(&s->in_continue_, 1, __ATOMIC_ACQ_REL); }
+    bool in_reentrant() const
+    {
+        return __atomic_load_n(&in_continue_, __ATOMIC_ACQUIRE) != 0 ||
+               __atomic_load_n(&in_callback_, __ATOMIC_ACQUIRE) != 0 ||
+               __atomic_load_n(&in_read_, __ATOMIC_ACQUIRE) != 0;
+    }
     static void clear_bind_sink(void *p) { auto *b = static_cast<SimpleBinding *>(p); b->set_active_sink(nullptr); b->Release(); }
     static void revoke_cbinding_ctx(void *p)
     {
@@ -8113,15 +8121,19 @@ class NsBindSink final : public IInternetProtocolSink_um {
             if (code == 4 /* BINDSTATUS_BEGINDOWNLOADDATA */ && proto_ && tt_probe_com_slots(proto_, { 9 }, false)) {
                 BYTE tmp[64];
                 ULONG got = 0;
-                tt::UnwindUndo r_undo(nullptr, dec_in_read);
-                AddRef();
-                in_read_++;
-                r_undo.held(this);
+                tt::UnwindUndo r_undo(nullptr, dec_in_read, /*at_end=*/true);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&in_read_, 1, __ATOMIC_ACQ_REL);
+                    r_undo.held(this);
+                }
                 { tt::AppCall app; proto_->Read(tmp, sizeof tmp, &got); }
                 r_undo.back();
-                in_read_--;
-                r_undo.end();
-                Release();
+                {
+                    tt::NoStop ns;
+                    __atomic_sub_fetch(&in_read_, 1, __ATOMIC_ACQ_REL);
+                    r_undo.end();
+                }
             }
             return;
         }
@@ -8155,16 +8167,20 @@ class NsBindSink final : public IInternetProtocolSink_um {
         ULONG out_code = (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) ? 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ : code;
         HRESULT phr;
         {
-            tt::UnwindUndo cb_undo(nullptr, dec_in_cb);
-            AddRef();
-            in_callback_++;
-            cb_undo.held(this);
+            tt::UnwindUndo cb_undo(nullptr, dec_in_cb, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                __atomic_add_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+                cb_undo.held(this);
+            }
             phr = text.empty() ? um_bsc_progress_lit(target, 0, 0, out_code, u"")
                                : um_bsc_progress(target, 0, 0, out_code, text);
             cb_undo.back();
-            in_callback_--;
-            cb_undo.end();
-            Release();
+            {
+                tt::NoStop ns;
+                __atomic_sub_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+                cb_undo.end();
+            }
         }
         if (phr == (HRESULT)0x80004004 /* E_ABORT */ && !bind_->is_aborted()) {
             aborted_ = true;
@@ -8177,11 +8193,16 @@ class NsBindSink final : public IInternetProtocolSink_um {
     void deliver_data_to(IBindStatusCallback_ *target, DWORD bscf, ULONG maxp, bool is_last, bool sent_dl_progress = false)
     {
         if (!target) return;
-        DWORD sz = ulong_size(body_->size());
-        tt::UnwindUndo cb_undo(nullptr, dec_in_cb);
+        tt::CallRefs self_refs;
         AddRef();
-        in_callback_++;
-        cb_undo.held(this);
+        self_refs.hold(this);
+        DWORD sz = ulong_size(body_->size());
+        tt::UnwindUndo cb_undo(nullptr, dec_in_cb, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            __atomic_add_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+            cb_undo.held(this);
+        }
         {
             tt::CallRefs refs;
             if (want_file_ && !cache_file_.empty()) {
@@ -8229,9 +8250,11 @@ class NsBindSink final : public IInternetProtocolSink_um {
             }
         }
         cb_undo.back();
-        in_callback_--;
-        cb_undo.end();
-        Release();
+        {
+            tt::NoStop ns;
+            __atomic_sub_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+            cb_undo.end();
+        }
         if (bind_->is_aborted()) aborted_ = true;
     }
 
@@ -8349,15 +8372,19 @@ class NsBindSink final : public IInternetProtocolSink_um {
             if (proto_ && tt_probe_com_slots(proto_, { 9 }, false)) {
                 BYTE tmp[64];
                 ULONG got = 0;
-                tt::UnwindUndo r_undo(nullptr, dec_in_read);
-                AddRef();
-                in_read_++;
-                r_undo.held(this);
+                tt::UnwindUndo r_undo(nullptr, dec_in_read, /*at_end=*/true);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&in_read_, 1, __ATOMIC_ACQ_REL);
+                    r_undo.held(this);
+                }
                 { tt::AppCall app; proto_->Read(tmp, sizeof tmp, &got); }
                 r_undo.back();
-                in_read_--;
-                r_undo.end();
-                Release();
+                {
+                    tt::NoStop ns;
+                    __atomic_sub_fetch(&in_read_, 1, __ATOMIC_ACQ_REL);
+                    r_undo.end();
+                }
             }
             return;
         }
@@ -8368,15 +8395,19 @@ class NsBindSink final : public IInternetProtocolSink_um {
         if (!obj_mode_ && began_ && !is_last && bsc_) {
             sent_dl = true;
             if (tt_probe_com_slots(bsc_, { 6 }, false)) {
-                tt::UnwindUndo cb_undo(nullptr, dec_in_cb);
-                AddRef();
-                in_callback_++;
-                cb_undo.held(this);
+                tt::UnwindUndo cb_undo(nullptr, dec_in_cb, /*at_end=*/true);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+                    cb_undo.held(this);
+                }
                 um_bsc_progress(bsc_, prog, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, url_);
                 cb_undo.back();
-                in_callback_--;
-                cb_undo.end();
-                Release();
+                {
+                    tt::NoStop ns;
+                    __atomic_sub_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+                    cb_undo.end();
+                }
             }
             if (bind_->is_aborted()) { aborted_ = true; return; }
         }
@@ -8384,10 +8415,12 @@ class NsBindSink final : public IInternetProtocolSink_um {
         HRESULT rhr = S_OK;
         bool overflow = false;
         {
-            tt::UnwindUndo r_undo(nullptr, dec_in_read);
-            AddRef();
-            in_read_++;
-            r_undo.held(this);
+            tt::UnwindUndo r_undo(nullptr, dec_in_read, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                __atomic_add_fetch(&in_read_, 1, __ATOMIC_ACQ_REL);
+                r_undo.held(this);
+            }
             for (int iters = 0; (is_last || iters < 16384) && proto_ && !stopped_; iters++) {   /* (after the last report nobody comes back for a rest) */
                 ULONG got = 0;
                 if (!tt_probe_com_slots(proto_, { 9 }, false)) break;
@@ -8399,9 +8432,11 @@ class NsBindSink final : public IInternetProtocolSink_um {
                     break;
             }
             r_undo.back();
-            in_read_--;
-            r_undo.end();
-            Release();
+            {
+                tt::NoStop ns;
+                __atomic_sub_fetch(&in_read_, 1, __ATOMIC_ACQ_REL);
+                r_undo.end();
+            }
         }
         if (stopped_) return;
         if (overflow) {   /* no room on the disk either: the bind fails, never a truncated success */
@@ -8425,10 +8460,12 @@ class NsBindSink final : public IInternetProtocolSink_um {
             began_ = true;
             sent_dl = true; /* Win11: BEGINDOWNLOADDATA covers the first chunk; do not follow with DOWNLOADINGDATA */
             if (bsc_ && tt_probe_com_slots(bsc_, { 6 }, false)) {
-                tt::UnwindUndo cb_undo(nullptr, dec_in_cb);
-                AddRef();
-                in_callback_++;
-                cb_undo.held(this);
+                tt::UnwindUndo cb_undo(nullptr, dec_in_cb, /*at_end=*/true);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+                    cb_undo.held(this);
+                }
                 if (!mime_sent_ && !direct_bind_ && !mime_.empty()) {
                     mime_sent_ = true;
                     um_bsc_progress(bsc_, 0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime_);
@@ -8439,9 +8476,11 @@ class NsBindSink final : public IInternetProtocolSink_um {
                     um_bsc_progress(bsc_, 0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, cache_file_);
                 }
                 cb_undo.back();
-                in_callback_--;
-                cb_undo.end();
-                Release();
+                {
+                    tt::NoStop ns;
+                    __atomic_sub_fetch(&in_callback_, 1, __ATOMIC_ACQ_REL);
+                    cb_undo.end();
+                }
             }
             if (bind_->is_aborted()) { aborted_ = true; return; }
             if (!locked_ && proto_) {
@@ -8727,15 +8766,19 @@ public:
         case TK_SWITCH:
             if (!stopped_ && proto_ && tt_probe_com_slots(proto_, { 4 }, false)) {
                 PROTOCOLDATA_um pd = t->pd;
-                tt::UnwindUndo c_undo(nullptr, dec_in_cont);
-                AddRef();
-                in_continue_++;
-                c_undo.held(this);
+                tt::UnwindUndo c_undo(nullptr, dec_in_cont, /*at_end=*/true);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&in_continue_, 1, __ATOMIC_ACQ_REL);
+                    c_undo.held(this);
+                }
                 { tt::AppCall app; proto_->Continue(&pd); }
                 c_undo.back();
-                in_continue_--;
-                c_undo.end();
-                Release();
+                {
+                    tt::NoStop ns;
+                    __atomic_sub_fetch(&in_continue_, 1, __ATOMIC_ACQ_REL);
+                    c_undo.end();
+                }
             }
             break;
         case TK_PROGRESS:
@@ -8789,7 +8832,7 @@ public:
         {
             std::u16string tmp;
             if (szStatusText) read_guest_wstr(szStatusText, tmp);
-            if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
+            if (!pthread_equal(pthread_self(), main_tid_) || in_reentrant() || has_pending()) {
                 Task t{};
                 t.kind = TK_PROGRESS;
                 t.code = ulStatusCode;
@@ -8811,7 +8854,7 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(this);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_reentrant() || has_pending()) {
             Task t{};
             t.kind = TK_DATA;
             t.bscf = grfBSCF;
@@ -8833,7 +8876,7 @@ public:
         {
             std::u16string tmp;
             if (szResult) read_guest_wstr(szResult, tmp);
-            if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
+            if (!pthread_equal(pthread_self(), main_tid_) || in_reentrant() || has_pending()) {
                 Task t{};
                 t.kind = TK_RESULT;
                 t.hr = hrResult;

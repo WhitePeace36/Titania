@@ -146,11 +146,21 @@ static void destroy_scratch_dc(ScratchFontDC *s)
 }
 static void drain_retired_scratch_dcs(void);
 TT_RETIRE_DRAIN_HOOK(g_scratch_dc_drain_hook, drain_retired_scratch_dcs)
+static void gp_font_dc_retire_list(ScratchFontDC *list)
+{
+    if (!list) return;
+    ScratchFontDC *tail = list;
+    while (tail->next) tail = tail->next;
+    ScratchFontDC *head = __atomic_load_n(&g_scratch_dc_retired, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_scratch_dc_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_scratch_dc_drain_hook);
+}
 static void drain_retired_scratch_dcs(void)
 {
-    if (tt_nosuspend || tt_unwind_ending) {
-        if (__atomic_load_n(&g_scratch_dc_retired, __ATOMIC_ACQUIRE))
-            tt_retire_drain_mark(&g_scratch_dc_drain_hook);
+    if (__builtin_expect(!__atomic_load_n(&g_scratch_dc_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (tt_nosuspend || tt_unwind_ending || !tt_thread_has_teb()) {
+        tt_retire_drain_mark(&g_scratch_dc_drain_hook);
         return;
     }
     ScratchFontDC *list = __atomic_exchange_n(&g_scratch_dc_retired, (ScratchFontDC *)nullptr, __ATOMIC_SEQ_CST);
@@ -158,7 +168,9 @@ static void drain_retired_scratch_dcs(void)
         ScratchFontDC *s = list;
         list = s->next;
         s->next = nullptr;
+        tt::UnwindUndo rest(list, [](void *p) { gp_font_dc_retire_list(static_cast<ScratchFontDC *>(p)); }, /*at_end=*/true);
         destroy_scratch_dc(s);
+        rest.end();
     }
 }
 void gp_font_dc_retire(void *tok)

@@ -7391,9 +7391,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
 static __attribute__((cold)) VKT_WINAPI VkResult traced_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
 {
     VkResult r = tt_vk_vkWaitSemaphores(d, wi, timeout);
-    if (tt_debug > 2 || r != VK_SUCCESS)
-        tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
-               (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
+    if (tt_debug > 2 || r != VK_SUCCESS) {
+        static unsigned n;
+        extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+        if (tt_trace_budget_of(&n, "vulkan vkWaitSemaphores", 16))
+            tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
+                   (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
+    }
     return r;
 }
 
@@ -8294,8 +8298,13 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
     VkSwapchainKHR first_sc = VK_NULL_HANDLE;
     if (pi_copy.swapchainCount && pi_copy.pSwapchains)
         vk_read_val(pi_copy.pSwapchains, &first_sc);
-    if (r < 0) TT_TRACE("vkQueuePresentKHR: swapchain %#llx is lost (window destroyed or present fence wait failed) -> %d\n",
-             (unsigned long long)first_sc, (int)r);
+    if (r < 0 && __builtin_expect(tt_debug, 0)) {
+        static unsigned n;
+        extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+        if (tt_trace_budget_of(&n, "vulkan lost present", 16))
+            tt_log("vkQueuePresentKHR: swapchain %#llx is lost (window destroyed or present fence wait failed) -> %d\n",
+                   (unsigned long long)first_sc, (int)r);
+    }
     return r;
 }
 /* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR

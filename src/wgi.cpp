@@ -762,7 +762,7 @@ WINAPI HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
     WgiHandlerBox *box = nullptr;
     {
         tt::ScopedLock l(g_lock);
-        for (size_t i = 0; i < h.list.size(); i++) if (h.list[i].first == t.value) { box = h.list[i].second; h.list.erase(h.list.begin() + (long)i); break; }
+        for (size_t i = 0; i < h.list.size(); i++) if (h.list[i].first == t.value) { box = h.list[i].second; if (i + 1 < h.list.size()) h.list[i] = h.list.back(); h.list.pop_back(); break; }
     }
     if (box) box->release();
     return S_OK;   /* unknown tokens are ignored, as on Windows */
@@ -1863,7 +1863,8 @@ void erase_creating_locked(void *fid, Dev *d)
 {
     for (size_t i = 0; i < custom_creating.size(); i++)
         if (custom_creating[i].first == fid && custom_creating[i].second == d) {
-            custom_creating.erase(custom_creating.begin() + (long)i);
+            if (i + 1 < custom_creating.size()) custom_creating[i] = custom_creating.back();
+            custom_creating.pop_back();
             return;
         }
 }
@@ -2032,7 +2033,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
             if (c->pending_remove) {
                 remove_now = true;
                 for (size_t i = 0; i < custom_ctls.size(); i++)
-                    if (custom_ctls[i] == c) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
+                    if (custom_ctls[i] == c) { if (i + 1 < custom_ctls.size()) custom_ctls[i] = custom_ctls.back(); custom_ctls.pop_back(); break; }
             }
         }
         if (!tt_unwind_ending) {
@@ -2087,7 +2088,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         if (cc->pending_remove) {
             remove_now = true;
             for (size_t i = 0; i < custom_ctls.size(); i++)
-                if (custom_ctls[i] == cc) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
+                if (custom_ctls[i] == cc) { if (i + 1 < custom_ctls.size()) custom_ctls[i] = custom_ctls.back(); custom_ctls.pop_back(); break; }
         }
         added_u.end();
         remove_u.end();
@@ -2264,6 +2265,7 @@ void reconcile()
     if (!rw) return;
     {
         tt::ScopedLock l(g_lock);
+        size_t out_i = 0;
         for (size_t i = 0; i < ctls.size(); i++) {
             bool still = false;
             for (int ji = 0; ji < n; ji++) still = still || now_buf[(size_t)ji].id == ctls[i].dev->id;
@@ -2273,21 +2275,26 @@ void reconcile()
                 for (size_t j = 0; j < custom_ctls.size(); j++)
                     if (custom_ctls[j]->dev == gd && custom_ctls[j]->added_sent) need_gc++;
                 if (!tt::try_vec_grow(rw->gone, rw->gone.size() + 1u) ||
-                    (need_gc && !tt::try_vec_grow(rw->gone_custom, rw->gone_custom.size() + need_gc)))
+                    (need_gc && !tt::try_vec_grow(rw->gone_custom, rw->gone_custom.size() + need_gc))) {
+                    if (out_i != i) ctls[out_i] = ctls[i];
+                    out_i++;
                     continue;
+                }
                 gd->disconnect();
                 rw->gone.push_back(ctls[i]);
-                ctls.erase(ctls.begin() + (long)i);
-                i--;
-                for (size_t j = 0; j < custom_ctls.size(); j++) {
-                    if (custom_ctls[j]->dev != gd) continue;
-                    if (!custom_ctls[j]->added_sent) { custom_ctls[j]->pending_remove = true; continue; }
+                for (size_t j = 0; j < custom_ctls.size();) {
+                    if (custom_ctls[j]->dev != gd) { j++; continue; }
+                    if (!custom_ctls[j]->added_sent) { custom_ctls[j]->pending_remove = true; j++; continue; }
                     rw->gone_custom.push_back(custom_ctls[j]);
-                    custom_ctls.erase(custom_ctls.begin() + (long)j);
-                    j--;
+                    if (j + 1 < custom_ctls.size()) custom_ctls[j] = custom_ctls.back();
+                    custom_ctls.pop_back();
                 }
+                continue;
             }
+            if (out_i != i) ctls[out_i] = ctls[i];
+            out_i++;
         }
+        while (ctls.size() > out_i) ctls.pop_back();
         for (int ji = 0; ji < n; ji++) {
             const tt_joy_info &j = now_buf[(size_t)ji];
             bool known = false;

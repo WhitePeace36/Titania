@@ -2034,11 +2034,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI get_onstop(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
         HRESULT WINAPI createDocumentFragment(IHTMLDocument2_m **pNewDoc) override
         {
-            if (!pNewDoc || !tt_mem_writable(pNewDoc, sizeof(IHTMLDocument2_m *))) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)pNewDoc)) return E_POINTER;
             float dm = tt_mshtml::tt_mshtml_dom_get_document_mode(o_->dom_tree_);
             bool sm = tt_mshtml::tt_mshtml_dom_is_standards_mode(o_->dom_tree_);
-            *pNewDoc = new (std::nothrow) HtmlDocumentObj(o_->clsid_, false, true, dm, sm);
-            return *pNewDoc ? S_OK : E_OUTOFMEMORY;
+            IHTMLDocument2_m *doc = new (std::nothrow) HtmlDocumentObj(o_->clsid_, false, true, dm, sm);
+            if (!doc) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(pNewDoc, &doc, sizeof(doc))) { doc->Release(); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI get_parentDocument(IHTMLDocument2_m **p) override
         {
@@ -2558,10 +2560,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI GetUserType(DWORD, WCHAR **pszUserType) override
         {
-            if (!pszUserType || !tt_mem_writable(pszUserType, sizeof(WCHAR *))) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)pszUserType)) return E_POINTER;
             static const WCHAR kType[] = { 'H','T','M','L',' ','D','o','c','u','m','e','n','t', 0 };
-            *pszUserType = tt_co_wcsdup(kType);
-            return *pszUserType ? S_OK : E_OUTOFMEMORY;
+            WCHAR *ut = tt_co_wcsdup(kType);
+            if (!ut) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(pszUserType, &ut, sizeof(ut))) { tt_CoTaskMemFree(ut); return E_POINTER; }
+            return S_OK;
         }
         HRESULT WINAPI SetExtent(DWORD, SIZE_m *psizel) override
         {
@@ -3266,9 +3270,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumConnections_m **ppEnum) override
         {
-            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-            *ppEnum = new (std::nothrow) EnumConnectionsObj(items_, pos_);
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            if (!tt_probe_out_ptr((void **)ppEnum)) return E_POINTER;
+            IEnumConnections_m *en = new (std::nothrow) EnumConnectionsObj(items_, pos_);
+            if (!en) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(ppEnum, &en, sizeof(en))) { en->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
 
@@ -3338,16 +3344,18 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI EnumConnections(void **ppEnum) override
         {
-            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-            *ppEnum = nullptr;
+            if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
             tt::ScopedLock lk2(o_->mu_);
             for (const auto &kv : o_->event_sinks_) {
                 if (kv.diid == conn_iid_) snap.push_back({ kv.cookie, kv.sink });
             }
             lk2.unlock();
-            *ppEnum = new (std::nothrow) EnumConnectionsObj(std::move(snap));
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            IEnumConnections_m *en = new (std::nothrow) EnumConnectionsObj(std::move(snap));
+            if (!en) return E_OUTOFMEMORY;
+            void *out_p = en;
+            if (!tt_probe_poke_copy(ppEnum, &out_p, sizeof(out_p))) { en->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
 
@@ -3443,14 +3451,16 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI EnumConnections(void **ppEnum) override
         {
-            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-            *ppEnum = nullptr;
+            if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
             tt::ScopedLock lk2(o_->mu_);
             for (const auto &kv : o_->prop_sinks_) snap.push_back({ kv.first, kv.second });
             lk2.unlock();
-            *ppEnum = new (std::nothrow) EnumConnectionsObj(std::move(snap));
-            return *ppEnum ? S_OK : E_OUTOFMEMORY;
+            IEnumConnections_m *en = new (std::nothrow) EnumConnectionsObj(std::move(snap));
+            if (!en) return E_OUTOFMEMORY;
+            void *out_p = en;
+            if (!tt_probe_poke_copy(ppEnum, &out_p, sizeof(out_p))) { en->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
 

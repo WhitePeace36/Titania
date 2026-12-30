@@ -3339,7 +3339,11 @@ void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
                 for (size_t i = 0; i < exp_pinners.size();) {
                     const ExpPinner &p = exp_pinners[i];
                     const bool other = p.e == e && !pthread_equal(p.thread, self);
-                    if (other && tt_thread_tid_stopped(p.tid, false)) { exp_pinners.erase(exp_pinners.begin() + (ptrdiff_t)i); continue; }
+                    if (other && tt_thread_tid_stopped(p.tid, false)) {
+                        if (i + 1 < exp_pinners.size()) exp_pinners[i] = exp_pinners.back();
+                        exp_pinners.pop_back();
+                        continue;
+                    }
                     wait_pin |= other;
                     i++;
                 }

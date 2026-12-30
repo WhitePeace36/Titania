@@ -204,17 +204,7 @@ static inline bool rpc_map_can_insert(const M &m, size_t extra_bytes = 0)
 
 std::unordered_map<void *, AsyncCall *> g_async_calls;   /* protected by g_rpc_ext_lock */
 AsyncCall *g_async_retired = nullptr;
-void async_drain_retired()
-{
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    if (!__atomic_load_n(&g_async_retired, __ATOMIC_RELAXED)) return;
-    AsyncCall *list = __atomic_exchange_n(&g_async_retired, (AsyncCall *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        AsyncCall *next = list->retired_next;
-        delete list;
-        list = next;
-    }
-}
+void async_drain_retired();
 TT_RETIRE_DRAIN_HOOK(g_rpc_async_drain_hook, async_drain_retired)
 void async_retire_push(AsyncCall *c)
 {
@@ -223,6 +213,34 @@ void async_retire_push(AsyncCall *c)
         c->retired_next = h;
     } while (!__atomic_compare_exchange_n(&g_async_retired, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_rpc_async_drain_hook);
+}
+void async_retire_push_list(AsyncCall *list)
+{
+    if (!list) return;
+    AsyncCall *tail = list;
+    while (tail->retired_next) tail = tail->retired_next;
+    AsyncCall *h = __atomic_load_n(&g_async_retired, __ATOMIC_RELAXED);
+    do {
+        tail->retired_next = h;
+    } while (!__atomic_compare_exchange_n(&g_async_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rpc_async_drain_hook);
+}
+void async_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_async_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_rpc_async_drain_hook);
+        return;
+    }
+    AsyncCall *list = __atomic_exchange_n(&g_async_retired, (AsyncCall *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        AsyncCall *cur = list;
+        list = cur->retired_next;
+        cur->retired_next = nullptr;
+        tt::UnwindUndo rest(list, [](void *p) { async_retire_push_list(static_cast<AsyncCall *>(p)); }, /*at_end=*/true);
+        delete cur;
+        rest.end();
+    }
 }
 void async_call_unref(AsyncCall *ac)
 {

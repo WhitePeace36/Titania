@@ -5628,6 +5628,7 @@ public:
         DirectMusicPerformanceObj *self = nullptr;
         PlayerStart *ps = nullptr;
         HANDLE stale = nullptr;
+        tt_object *stale_obj = nullptr;
         bool worker_ref = false;
         bool spawner_ref = false;
         bool spawning_flag = false;
@@ -5636,21 +5637,28 @@ public:
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                mark_spawn_drain();
+                return;
+            }
             PlayerSpawnToken *list = __atomic_exchange_n(&retired_head, (PlayerSpawnToken *)nullptr, __ATOMIC_ACQ_REL);
-            using CloseFn = BOOL (WINAPI *)(HANDLE);
-            auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle");
             while (list) {
-                PlayerSpawnToken *nx = list->next_retired;
-                DirectMusicPerformanceObj *s = list->self;
-                PlayerStart *p = list->ps;
-                HANDLE st = list->stale;
-                bool wref = list->worker_ref, sref = list->spawner_ref;
-                delete list;
+                PlayerSpawnToken *cur = list;
+                list = cur->next_retired;
+                cur->next_retired = nullptr;
+                tt::UnwindUndo rest(list, [](void *q) { retire_spawn_token_list(static_cast<PlayerSpawnToken *>(q)); }, /*at_end=*/true);
+                DirectMusicPerformanceObj *s = cur->self;
+                PlayerStart *p = cur->ps;
+                HANDLE st = cur->stale;
+                tt_object *st_obj = cur->stale_obj;
+                bool wref = cur->worker_ref, sref = cur->spawner_ref;
+                delete cur;
                 delete p;
-                if (st && ch) ch(st);
+                if (st && st_obj) tt_handle_close_if(st, st_obj);
+                if (st_obj) tt_object_release(st_obj);
                 if (wref && s) s->drop_life_ref();
                 if (sref && s) s->drop_life_ref();
-                list = nx;
+                rest.end();
             }
         }
     };
@@ -5662,7 +5670,9 @@ private:
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete this;
     }
+    static void mark_spawn_drain();
     static void retire_spawn_token(PlayerSpawnToken *tok);
+    static void retire_spawn_token_list(PlayerSpawnToken *list);
     static void undo_player_spawn(void *p)
     {
         auto *tok = static_cast<PlayerSpawnToken *>(p);
@@ -5985,14 +5995,17 @@ private:
                 tok->worker_ref = false;
             }
             HANDLE h = tt_thread_create_native((void *)player_thread_entry, ps, &err);
+            tt_object *h_obj = h ? tt_handle_get(h, TT_OBJ_THREAD) : nullptr;
             if (h) {
                 tt::NoSuspend ns;
                 tok->stale = h; /* owned by tok until published to player_thr_ or closed */
+                tok->stale_obj = h_obj;
             } else {
                 delete ps;
                 if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
             }
             HANDLE stale = nullptr;
+            tt_object *drop_obj = nullptr;
             bool join_stale = false;
             {
                 tt::ScopedLock l(mtx_);
@@ -6000,6 +6013,8 @@ private:
                     if (!player_stop_ && player_gen_ == spawn_gen) {
                         player_thr_ = h;
                         tok->stale = nullptr;
+                        drop_obj = tok->stale_obj;
+                        tok->stale_obj = nullptr;
                         player_spawning_ = false;
                         tok->spawning_flag = false;
                         pthread_cond_broadcast(&player_cv_);
@@ -6018,18 +6033,21 @@ private:
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
+            if (drop_obj) tt_object_release(drop_obj);
             if (stale) {
                 if (join_stale) {
                     using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
                     if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
                         wf(stale, 0xFFFFFFFFu /* INFINITE */);
                 }
+                tt_object *stale_obj = nullptr;
                 {
                     tt::NoSuspend ns;
                     tok->stale = nullptr;
+                    stale_obj = tok->stale_obj;
+                    tok->stale_obj = nullptr;
                 }
-                using CloseFn = BOOL (WINAPI *)(HANDLE);
-                if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
+                if (stale_obj) { tt_handle_close_if(stale, stale_obj); tt_object_release(stale_obj); }
                 if (join_stale) {
                     tt::ScopedLock l(mtx_);
                     player_spawning_ = false;
@@ -9283,12 +9301,26 @@ static void dm_drain_retired_spawns(void)
     DirectMusicPerformanceObj::PlayerSpawnToken::drain_retired();
 }
 TT_RETIRE_DRAIN_HOOK(g_dmusic_spawn_drain_hook, dm_drain_retired_spawns)
+void DirectMusicPerformanceObj::mark_spawn_drain()
+{
+    tt_retire_drain_mark(&g_dmusic_spawn_drain_hook);
+}
 void DirectMusicPerformanceObj::retire_spawn_token(PlayerSpawnToken *tok)
 {
     if (!tok) return;
     PlayerSpawnToken *h = __atomic_load_n(&PlayerSpawnToken::retired_head, __ATOMIC_RELAXED);
     do { tok->next_retired = h; }
     while (!__atomic_compare_exchange_n(&PlayerSpawnToken::retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dmusic_spawn_drain_hook);
+}
+void DirectMusicPerformanceObj::retire_spawn_token_list(PlayerSpawnToken *list)
+{
+    if (!list) return;
+    PlayerSpawnToken *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    PlayerSpawnToken *h = __atomic_load_n(&PlayerSpawnToken::retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&PlayerSpawnToken::retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_dmusic_spawn_drain_hook);
 }
 

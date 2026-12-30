@@ -1046,8 +1046,12 @@ void scroll_to(re *e, int p)
             layout(e);
             e->scroll_dirty = false;
         } else {
-            tt::UnwindUndo relayout_undo(e, [](void *p) { static_cast<re *>(p)->in_relayout = false; });
-            e->in_relayout = true;
+            tt::UnwindUndo relayout_undo(nullptr, [](void *p) { __atomic_store_n(&static_cast<re *>(p)->in_relayout, false, __ATOMIC_RELEASE); }, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                __atomic_store_n(&e->in_relayout, true, __ATOMIC_RELEASE);
+                relayout_undo.held(e);
+            }
             set_scroll_dirty(e, false);
             layout(e);
             /* a scroll bar that appeared or vanished changes the width: lay out again */
@@ -1056,8 +1060,11 @@ void scroll_to(re *e, int p)
             RECT fr = format_rect(e);
             if (fr.right - fr.left != w) { e->dirty = true; layout(e); update_scrollbars(e); }
             set_scroll_dirty(e, false);
-            relayout_undo.end();
-            e->in_relayout = false;
+            {
+                tt::NoStop ns;
+                __atomic_store_n(&e->in_relayout, false, __ATOMIC_RELEASE);
+                relayout_undo.end();
+            }
         }
     }
     if (uint8_t pend = e->scroll_caret_pending) {
@@ -1198,11 +1205,19 @@ void paint(re *e, HDC dc)
     sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
     sc.seltyp = sc.chrg.cpMin == sc.chrg.cpMax ? 0 : sc.chrg.cpMax - sc.chrg.cpMin > 1 ? (1 | 4) : 1;
     {
-        tt::UnwindUndo on_unwind(e, [](void *p) { ((re *)p)->in_notify = false; });   /* an exception out of the parent's procedure */
-        e->in_notify = true;
+        tt::UnwindUndo on_unwind(nullptr, [](void *p) { __atomic_store_n(&static_cast<re *>(p)->in_notify, false, __ATOMIC_RELEASE); }, /*at_end=*/true);   /* an exception or TerminateThread out of the parent's procedure */
+        {
+            tt::NoStop ns;
+            __atomic_store_n(&e->in_notify, true, __ATOMIC_RELEASE);
+            on_unwind.held(e);
+        }
         send_notify(e, &sc, EN_SELCHANGE);
+        {
+            tt::NoStop ns;
+            __atomic_store_n(&e->in_notify, false, __ATOMIC_RELEASE);
+            on_unwind.end();
+        }
     }
-    e->in_notify = false;
 }
 void notify_changed(re *e)
 {

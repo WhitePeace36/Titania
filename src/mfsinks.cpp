@@ -541,7 +541,8 @@ public:
         retry.end();
         delete self;
     }
-    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Sink *p) { destroy(p); }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy_cold(this); }
     ULONG stream_addref_locked()
     {
         ref();
@@ -552,12 +553,12 @@ public:
         }
         return r;
     }
-    ULONG stream_addref()
+    WINAPI ULONG stream_addref()
     {
         tt::UnwindLock l(lock_);
         return stream_addref_locked();
     }
-    ULONG stream_release()
+    WINAPI ULONG stream_release()
     {
         bool drop_app = false;
         ULONG r = 0;
@@ -573,14 +574,16 @@ public:
         unref();
         return r;
     }
+    [[gnu::noinline, gnu::cold]] void WINAPI release_zero_cold()
+    {
+        Shutdown();
+        unref();
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            Shutdown();
-            unref();
-        }
+        if (__builtin_expect(!r, 0)) release_zero_cold();
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }

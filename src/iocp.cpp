@@ -302,9 +302,15 @@ static void iocp_retire_obj(void *vp)
             p->retired_next = g_retired_ports;
             g_retired_ports = p;
         }
-        __atomic_store_n(&g_iocp_retired_pending, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_iocp_retired_pending, 1u, __ATOMIC_SEQ_CST);
     }
     tt_retire_drain_mark(&g_iocp_drain_hook);
+}
+static inline void iocp_wait_q_unpin(port *p)
+{
+    if (__atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&g_iocp_retired_pending, __ATOMIC_SEQ_CST) != 0)
+        tt_retire_drain_mark(&g_iocp_drain_hook);
 }
 static void iocp_retire_pk(void *vp)
 {
@@ -664,6 +670,7 @@ static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void)
     drop_item stack_drops[16];
     size_t n_drops = 0;
     std::vector<drop_item> heap_drops;
+    bool more = false;
     {
         tt::ScopedLock lk(g_iocp_retire_lock);
         port **pp = &g_retired_ports;
@@ -691,8 +698,10 @@ static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void)
                 }
             }
         }
-        __atomic_store_n(&g_iocp_retired_pending, g_retired_ports ? 1u : 0u, __ATOMIC_RELEASE);
+        more = (g_retired_ports != nullptr);
+        __atomic_store_n(&g_iocp_retired_pending, more ? 1u : 0u, __ATOMIC_SEQ_CST);
     }
+    if (more) tt_retire_drain_mark(&g_iocp_drain_hook);
     for (size_t i = 0; i < n_drops; i++) {
         uint32_t rem = stack_drops[i].refs;
         while (rem--) tt_object_release(stack_drops[i].o);
@@ -920,7 +929,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
                         *got = ring_take(p, out, max);
                         publish_count(p);
                         __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
-                        __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+                        iocp_wait_q_unpin(p);
                         port_unlock(p);
                         for (size_t i = 0; i < *got; i++)
                             if (__builtin_expect(out[i].deferred_iosb != nullptr, 0))
@@ -936,7 +945,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
                             shared_waiting(p, has_runnable_waiter(p));
                             if (!shared_publish(p) && p->sh->parked) port_kick(p);
                             __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
-                            __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+                            iocp_wait_q_unpin(p);
                             port_unlock(p);
                             return PR_OK;
                         }
@@ -1035,7 +1044,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
     if (st == W_PACKET) out[0] = w.pk;
     tt_nosuspend_enter();
     __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);   /* (after the copy: until here the packet goes back if the thread is ended) */
-    __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+    iocp_wait_q_unpin(p);
     port_region_leave();
     if (st == W_ABANDONED) return PR_ABANDONED;
     if (st == W_CANCELLED) return PR_TIMEOUT;
@@ -1255,7 +1264,7 @@ again_lim:
         if (p->count != 0 && !full && unlink_waiter(p, &w)) {
             w.state = W_GONE;
             __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
-            __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+            iocp_wait_q_unpin(p);
             finish_take();
             return PR_OK;
         }
@@ -1267,7 +1276,7 @@ again_lim:
     if (st == W_PACKET) out[0] = w.pk;
     tt_nosuspend_enter();
     __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
-    __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+    iocp_wait_q_unpin(p);
     port_region_leave();
     if (st == W_ABANDONED) return PR_ABANDONED;
     if (st == W_CANCELLED) { restore_running(); return PR_TIMEOUT; }
@@ -1499,7 +1508,7 @@ void tt_iocp_wait_cancel(void *block, void **outer)
         uint64_t tag = w->pk.wcp_pid == (uint32_t)tt_self_pid() ? w->pk.wcp_tag : 0;
         iocp_post_wcp_ms<false, true>(obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, tag, w->pk.deferred_iosb);
     }
-    __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+    iocp_wait_q_unpin(p);
     tt_nosuspend_leave();
 }
 
