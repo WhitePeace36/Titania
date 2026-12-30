@@ -1875,6 +1875,7 @@ public:
 /* Enumerates the storage as it is now, in directory order: the position is the name of the last element reported, so
  * elements made or destroyed meanwhile come or go. It keeps the storage open, but not in the storage's count. */
 class StatEnum final : public tt::Com<StatEnum, IEnumSTATSTG> {
+    LONG own_refs_ = 1;
     Storage *stg;
     cfb::ustr last;
     bool started = false;
@@ -1895,7 +1896,27 @@ class StatEnum final : public tt::Com<StatEnum, IEnumSTATSTG> {
     }
 public:
     explicit StatEnum(Storage *s) : stg(s) { stg->hold(); }
-    ~StatEnum() { stg->unhold(); }
+    ~StatEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StatEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (Storage *s = self->stg) {
+            tt::UnwindUndo retry(self, destroy);
+            self->stg = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s->unhold();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
     HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
     {

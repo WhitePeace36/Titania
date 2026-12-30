@@ -1307,6 +1307,7 @@ public:
 
 template <class EnumIface, class ElemIface, const GUID *EnumIID>
 class TfObjEnum final : public tt::Com<TfObjEnum<EnumIface, ElemIface, EnumIID>, EnumIface> {
+    LONG own_refs_ = 1;
     std::vector<ElemIface *> items_;
     size_t pos_ = 0;
     struct AdoptTag {};
@@ -1360,8 +1361,30 @@ public:
     }
     ~TfObjEnum()
     {
-        for (auto *p : items_) com_safe_release(p);
         obj_dec();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TfObjEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                ElemIface *x = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                com_safe_release(x);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1896,6 +1919,7 @@ static TfGuidAtom tf_register_guid_atom(const GUID &g)
 
 /* Range implementing ITfRange + ITfRangeACP. */
 class RangeImpl final : public tt::Com<RangeImpl, ITfRangeACP_> {
+    LONG own_refs_ = 1;
     ContextImpl *ctx_;
     LONG start_;
     LONG end_;
@@ -1904,6 +1928,14 @@ class RangeImpl final : public tt::Com<RangeImpl, ITfRangeACP_> {
 public:
     RangeImpl(ContextImpl *ctx, LONG start, LONG end);
     ~RangeImpl();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
 
     LONG acp_start() const { return start_; }
     LONG acp_end() const { return end_; }
@@ -6533,8 +6565,20 @@ RangeImpl::RangeImpl(ContextImpl *ctx, LONG start, LONG end)
 }
 RangeImpl::~RangeImpl()
 {
-    if (ctx_) ctx_->Release();
     obj_dec();
+}
+[[gnu::noinline, gnu::cold]] void RangeImpl::destroy(void *p)
+{
+    auto *self = static_cast<RangeImpl *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (ContextImpl *c = self->ctx_) {
+        tt::UnwindUndo retry(self, destroy);
+        self->ctx_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        c->Release();
+        retry.end();
+    }
+    delete self;
 }
 static bool range_bounds_of(ITfRange_ *pRange, LONG *out_start, LONG *out_end)
 {

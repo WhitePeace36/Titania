@@ -1263,6 +1263,7 @@ public:
 class OpcRelationshipSetObj;
 
 class OpcRelationshipEnumObj final : public tt::Com<OpcRelationshipEnumObj, IOpcRelationshipEnumerator> {
+    LONG own_refs_ = 1;
     OpcRelationshipSetObj *set_;
     uint64_t gen_;
     std::vector<OpcRelationshipObj *> items_;
@@ -1271,7 +1272,15 @@ class OpcRelationshipEnumObj final : public tt::Com<OpcRelationshipEnumObj, IOpc
 public:
     OpcRelationshipEnumObj(OpcRelationshipSetObj *set, uint64_t gen,
                            std::vector<OpcRelationshipObj *> items, int64_t pos = -1);
-    ~OpcRelationshipEnumObj();
+    ~OpcRelationshipEnumObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1590,10 +1599,26 @@ OpcRelationshipEnumObj::OpcRelationshipEnumObj(OpcRelationshipSetObj *set, uint6
     set_->AddRef();
 }
 
-OpcRelationshipEnumObj::~OpcRelationshipEnumObj()
+[[gnu::noinline, gnu::cold]] void OpcRelationshipEnumObj::destroy(void *p)
 {
-    for (auto *r : items_) r->Release();
-    set_->Release();
+    auto *self = static_cast<OpcRelationshipEnumObj *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (!self->items_.empty() || self->set_) {
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->items_.empty()) {
+            OpcRelationshipObj *r = self->items_.back();
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (r) r->Release();
+        }
+        if (OpcRelationshipSetObj *s = self->set_) {
+            self->set_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s->Release();
+        }
+        retry.end();
+    }
+    delete self;
 }
 
 HRESULT WINAPI OpcRelationshipEnumObj::MoveNext(BOOL *has_next)
@@ -1645,6 +1670,7 @@ HRESULT WINAPI OpcRelationshipEnumObj::Clone(IOpcRelationshipEnumerator **enumer
 /* ================================================================== Parts & Package */
 
 class OpcPartObj final : public tt::Com<OpcPartObj, IOpcPart> {
+    LONG own_refs_ = 1;
     IOpcPartUri *name_;
     std::u16string name_lower_;
     std::u16string content_type_;
@@ -1662,9 +1688,34 @@ public:
     }
     ~OpcPartObj()
     {
-        rels_->Release();
-        buf_->release();
-        name_->Release();
+        if (SharedBuf *b = buf_) { buf_ = nullptr; b->release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<OpcPartObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->rels_ || self->name_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (OpcRelationshipSetObj *r = self->rels_) {
+                self->rels_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                r->Release();
+            }
+            if (IOpcPartUri *n = self->name_) {
+                self->name_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(n);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     const std::u16string &name_lower() const { return name_lower_; }
@@ -1720,6 +1771,7 @@ public:
 class OpcPartSetObj;
 
 class OpcPartEnumObj final : public tt::Com<OpcPartEnumObj, IOpcPartEnumerator> {
+    LONG own_refs_ = 1;
     OpcPartSetObj *set_;
     uint64_t gen_;
     std::vector<OpcPartObj *> items_;
@@ -1727,7 +1779,15 @@ class OpcPartEnumObj final : public tt::Com<OpcPartEnumObj, IOpcPartEnumerator> 
 
 public:
     OpcPartEnumObj(OpcPartSetObj *set, uint64_t gen, std::vector<OpcPartObj *> items, int64_t pos = -1);
-    ~OpcPartEnumObj();
+    ~OpcPartEnumObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcPartEnumerator }); }
     HRESULT WINAPI MoveNext(BOOL *has_next) override;
@@ -1737,6 +1797,7 @@ public:
 };
 
 class OpcPartSetObj final : public tt::Com<OpcPartSetObj, IOpcPartSet> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<OpcPartObj *> parts_;
     uint64_t gen_ = 0;
@@ -1752,8 +1813,30 @@ class OpcPartSetObj final : public tt::Com<OpcPartSetObj, IOpcPartSet> {
 public:
     ~OpcPartSetObj()
     {
-        for (auto *p : parts_) p->Release();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<OpcPartSetObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->parts_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->parts_.empty()) {
+                OpcPartObj *part = self->parts_.back();
+                self->parts_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (part) part->Release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     uint64_t generation()
@@ -1896,10 +1979,26 @@ OpcPartEnumObj::OpcPartEnumObj(OpcPartSetObj *set, uint64_t gen, std::vector<Opc
     set_->AddRef();
 }
 
-OpcPartEnumObj::~OpcPartEnumObj()
+[[gnu::noinline, gnu::cold]] void OpcPartEnumObj::destroy(void *p)
 {
-    for (auto *p : items_) p->Release();
-    set_->Release();
+    auto *self = static_cast<OpcPartEnumObj *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (!self->items_.empty() || self->set_) {
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->items_.empty()) {
+            OpcPartObj *part = self->items_.back();
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (part) part->Release();
+        }
+        if (OpcPartSetObj *s = self->set_) {
+            self->set_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s->Release();
+        }
+        retry.end();
+    }
+    delete self;
 }
 
 HRESULT WINAPI OpcPartEnumObj::MoveNext(BOOL *has_next)

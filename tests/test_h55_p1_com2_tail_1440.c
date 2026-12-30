@@ -375,6 +375,26 @@ static void test_lockbytes_backing(void)
         CHECK(lb.rel_calls == 1 && lb.refs == 1, "LockBytesBacking chained Release rel=%d refs=%ld", lb.rel_calls, lb.refs);
     }
     free(lb.buf);
+
+    /* StatEnum holding last ref to Storage over throwing ILockBytes */
+    MockLockBytes lb2 = { g_mlb_vtbl, 1, NULL, 0, 0, 0, 0, 1, 1 };
+    IStorage *stg2 = NULL;
+    hr = StgCreateDocfileOnILockBytes((ILockBytes *)&lb2, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stg2);
+    CHECK(hr == S_OK && stg2 != NULL, "StgCreateDocfileOnILockBytes(StatEnum) hr=%#lx", (unsigned long)hr);
+    if (stg2) {
+        IEnumSTATSTG *en = NULL;
+        hr = IStorage_EnumElements(stg2, 0, NULL, 0, &en);
+        CHECK(hr == S_OK && en != NULL, "IStorage::EnumElements hr=%#lx", (unsigned long)hr);
+        IStorage_Release(stg2); /* StatEnum holds last ref to Storage */
+        if (en) {
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_call(release_unk_fn, en, &sn);
+            CHECK(caught == 1 && sn.code == EXC_H55_COM2, "StatEnum->Storage SEH caught=%d code=%#lx", caught, (unsigned long)sn.code);
+            CHECK(lb2.unlock_calls == 1 && lb2.rel_calls == 1 && lb2.refs == 1,
+                  "StatEnum->LockBytesBacking unlock=%d rel=%d refs=%ld", lb2.unlock_calls, lb2.rel_calls, lb2.refs);
+        }
+    }
+    free(lb2.buf);
 }
 
 /* ============================================================================
@@ -485,6 +505,47 @@ static void test_opcservices(void)
         }
     }
     if (pkg) IUnknown_Release(pkg);
+
+    /* Multi-part chained SEH: OpcPackageObj -> OpcPartSetObj -> OpcPartObj x2 -> IUri x2 */
+    IUnknown *pkg2 = NULL;
+    if (((pCreatePkg_t)fvt[6])(fac, (void **)&pkg2) == S_OK && pkg2) {
+        void **pvt2 = *(void ***)pkg2;
+        typedef HRESULT (WINAPI *pGetSet_t)(void *, void **);
+        typedef HRESULT (WINAPI *pCreatePart_t)(void *, void *, LPCWSTR, int, void **);
+        typedef HRESULT (WINAPI *pCreateRel_t)(void *, LPCWSTR, LPCWSTR, void *, DWORD, void **);
+        IUnknown *pset2 = NULL;
+        if (((pGetSet_t)pvt2[3])(pkg2, (void **)&pset2) == S_OK && pset2) {
+            void **psvt2 = *(void ***)pset2;
+            SehMock u1 = { g_uri_vtbl, 1, 1, 0, 0 };
+            SehMock u2 = { g_uri_vtbl, 1, 1, 0, 0 };
+            const WCHAR *paths[2] = { L"/p1.xml", L"/p2.xml" };
+            SehMock *uris[2] = { &u1, &u2 };
+            for (int i = 0; i < 2; i++) {
+                IUnknown *pu = NULL, *pt = NULL, *prs = NULL, *rel = NULL;
+                if (((pCreatePartUri_t)fvt[4])(fac, paths[i], (void **)&pu) == S_OK && pu) {
+                    if (((pCreatePart_t)psvt2[4])(pset2, pu, L"application/xml", 0, (void **)&pt) == S_OK && pt) {
+                        void **ptvt = *(void ***)pt;
+                        if (((pGetSet_t)ptvt[3])(pt, (void **)&prs) == S_OK && prs) {
+                            void **prsvt = *(void ***)prs;
+                            if (((pCreateRel_t)prsvt[4])(prs, L"r1", L"http://example.com/r", uris[i], 1, (void **)&rel) == S_OK && rel)
+                                IUnknown_Release(rel);
+                            IUnknown_Release(prs);
+                        }
+                        IUnknown_Release(pt);
+                    }
+                    IUnknown_Release(pu);
+                }
+            }
+            IUnknown_Release(pset2);
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_call(release_unk_fn, pkg2, &sn);
+            CHECK(caught == 1 && sn.code == EXC_H55_COM2, "OpcPartSetObj multi-part SEH caught=%d code=%#lx", caught, (unsigned long)sn.code);
+            CHECK(u1.rel_calls == 1 && u1.refs == 1, "OpcPart1 uri rel=%d refs=%ld", u1.rel_calls, u1.refs);
+            CHECK(u2.rel_calls == 1 && u2.refs == 1, "OpcPart2 uri rel=%d refs=%ld", u2.rel_calls, u2.refs);
+            pkg2 = NULL;
+        }
+        if (pkg2) IUnknown_Release(pkg2);
+    }
     if (ro_page) VirtualFree(ro_page, 0, MEM_RELEASE);
     IUnknown_Release(fac);
 }
