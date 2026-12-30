@@ -5877,13 +5877,16 @@ static __attribute__((noinline, cold)) void log_file_back_skip(const char *n, co
     if (tt_debug || tt_anticheat_eos_game())
         tt_log("file-back %s.dll from %s skipped: %s\n", n, path[0] ? path : "(no prefix)", why);
 }
-struct core_fb_record { const char *name; char path[PATH_MAX]; };
-static core_fb_record core_fb_paths[3] = { { "ntdll", "" }, { "kernel32", "" }, { "kernelbase", "" } };
-static void record_core_fb_path(const char *n, const char *p)
+struct core_fb_record { const char *name; char path[PATH_MAX]; const uint8_t *base; uint32_t text_rva; uint32_t text_len; };
+static core_fb_record core_fb_paths[3] = { { "ntdll", "", nullptr, 0, 0 }, { "kernel32", "", nullptr, 0, 0 }, { "kernelbase", "", nullptr, 0, 0 } };
+static void record_core_fb_path(const char *n, const char *p, const uint8_t *base, uint32_t text_rva, uint32_t text_len)
 {
     for (auto &r : core_fb_paths) {
         if (!strcmp(r.name, n)) {
             snprintf(r.path, sizeof r.path, "%s", p ? p : "");
+            r.base = base;
+            r.text_rva = text_rva;
+            r.text_len = text_len;
             return;
         }
     }
@@ -5894,6 +5897,32 @@ void tt_builtin_log_core_file_back_paths(void)
     if (!tt_debug || __atomic_exchange_n(&logged, true, __ATOMIC_RELAXED)) return;
     for (const auto &r : core_fb_paths)
         if (r.path[0]) tt_log("file-back: %s.dll -> %s\n", r.name, r.path);
+}
+static long diff_core_text(const core_fb_record &r, uint32_t *first_rva)
+{
+    *first_rva = 0;
+    if (!r.path[0] || !r.base || !r.text_len) return -1;
+    int fd;
+    do { fd = open(r.path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    uint8_t dbuf[4096], lbuf[4096];
+    long diffs = 0;
+    for (uint32_t off = 0; off < r.text_len; ) {
+        size_t chunk = r.text_len - off > sizeof dbuf ? sizeof dbuf : (size_t)(r.text_len - off);
+        ssize_t n;
+        do { n = pread(fd, dbuf, chunk, (off_t)(r.text_rva + off)); } while (n < 0 && errno == EINTR);
+        if (n <= 0) { close(fd); return -1; }
+        if (!tt_peek_copy(lbuf, r.base + r.text_rva + off, (size_t)n)) { close(fd); return -1; }
+        for (ssize_t i = 0; i < n; i++) {
+            if (dbuf[i] != lbuf[i]) {
+                if (!diffs) *first_rva = r.text_rva + off + (uint32_t)i;
+                diffs++;
+            }
+        }
+        off += (uint32_t)n;
+    }
+    close(fd);
+    return diffs;
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
@@ -6252,7 +6281,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e, restore_eat_name);
                 close(fd);
                 fd = -1;
-                if (ok) { if (is_core) record_core_fb_path(n, path); }
+                if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
                 else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
             }
             if (!ok) lazy_dir_build(d, false);
@@ -6332,7 +6361,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     int e = 0;
     bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, saved_text, &e, restore_eat_name);
     close(fd);
-    if (ok) { if (is_core) record_core_fb_path(n, path); }
+    if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
     else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
 }
 /* Materialise loaded core/GUI builtin DLLs' (ntdll, kernel32, kernelbase, win32u, user32, gdi32) export directories
@@ -6437,6 +6466,32 @@ void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), 
 }
 void tt_builtin_file_back_base_dlls(void) { tt_builtin_file_back_base_dlls_cb(nullptr, nullptr); }
 #endif
+
+void tt_eos_log_diag(const char *phase)
+{
+    if (!tt_debug) return;
+    extern void tt_unixlib_eos_counters(uint64_t out[5]);   /* unixlib.cpp */
+    uint64_t c[5] = {};
+    tt_unixlib_eos_counters(c);
+    uint32_t cd = __atomic_load_n(&chain_done, __ATOMIC_ACQUIRE);
+    int nt_p = __atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) ? 1 : 0;
+    int kb_p = __atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) ? 1 : 0;
+#ifdef __x86_64__
+    uint32_t r_nt = 0, r_k32 = 0, r_kb = 0;
+    long d_nt = diff_core_text(core_fb_paths[0], &r_nt);
+    long d_k32 = diff_core_text(core_fb_paths[1], &r_k32);
+    long d_kb = diff_core_text(core_fb_paths[2], &r_kb);
+    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) text_diff[nt=%ld@0x%x k32=%ld@0x%x kb=%ld@0x%x] so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
+           phase ? phase : "", cd, nt_p, kb_p, d_nt, r_nt, d_k32, r_k32, d_kb, r_kb,
+           (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
+           (unsigned long long)c[3], (unsigned long long)c[4]);
+#else
+    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
+           phase ? phase : "", cd, nt_p, kb_p,
+           (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
+           (unsigned long long)c[3], (unsigned long long)c[4]);
+#endif
+}
 
 #ifdef __x86_64__
 extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp: the program's memory, or -1 */

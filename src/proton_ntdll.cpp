@@ -451,9 +451,18 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     memcpy(size, &need, sizeof need);
     return st;
 }
+extern "C" __attribute__((visibility("default"), used))
 NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition)
 {
     return tt_wine_nt_to_unix_file_name((const OBJECT_ATTRIBUTES_ *)attr, name, size, disposition);
+}
+NTSTATUS tt_wine_get_unix_env_unix(const char *name, char *val, unsigned int len)
+{
+    return tt___wine_get_unix_env(name, val, len);
+}
+NTSTATUS tt_wine_set_unix_env_unix(const char *name, const char *val)
+{
+    return tt___wine_set_unix_env(name, val);
 }
 static WINAPI NTSTATUS tt_wine_unix_to_nt_file_name(const char *name, WCHAR *buffer, DWORD *size)
 {
@@ -525,6 +534,10 @@ static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, un
     }
     if (f >= 0) { ssize_t w; do { w = write(f, str, len); } while (w < 0 && errno == EINTR); (void)w; }
     return ctx;
+}
+unsigned int tt_wine_dbg_ftrace_unix(char *str, unsigned int size, unsigned int ctx)
+{
+    return tt___wine_dbg_ftrace(str, size, ctx);
 }
 
 /* ================================================================== kernel32's Wine path helpers */

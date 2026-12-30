@@ -498,8 +498,13 @@ void tt_anticheat_process_start(void)
     if (!ok) { unlink(path); return; }
     memcpy(eac_pid_file, path, sizeof path);
 }
+bool tt_anticheat_eos_game(void);
 void tt_anticheat_process_exit(void)
 {
+    if (tt_debug && (tt_anticheat_eos_game() || tt_anticheat_eos_process())) {
+        extern void tt_eos_log_diag(const char *phase);   /* loader.cpp */
+        tt_eos_log_diag("exit");
+    }
     if (!eac_pid_file[0]) return;
     unlink(eac_pid_file);
     eac_pid_file[0] = 0;
@@ -574,6 +579,10 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
             tt_builtin_file_back_base_dlls();
             extern void tt_builtin_log_core_file_back_paths(void);   /* loader.cpp */
             tt_builtin_log_core_file_back_paths();
+            if (tt_debug && tt_anticheat_eos_process()) {
+                extern void tt_eos_log_diag(const char *phase);   /* loader.cpp */
+                tt_eos_log_diag("post-fb");
+            }
         }
 #endif
         tt_lazy_dir_plans_end();
@@ -1019,6 +1028,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
 #endif
         extern void tt_note_native_hooks(void);   /* loader.cpp */
         tt_note_native_hooks();
+        if (tt_debug) {
+            extern void tt_eos_log_diag(const char *phase);   /* loader.cpp */
+            tt_eos_log_diag("post-hooks");
+        }
     }
     __atomic_store_n(&game_named, 1u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_named, 1);

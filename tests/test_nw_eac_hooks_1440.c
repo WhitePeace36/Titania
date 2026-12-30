@@ -601,6 +601,113 @@ static void test_non_ac_gpac_child(void)
     CloseHandle(pi.hProcess);
 }
 
+static void test_ntdll_unix_call_funcs(HMODULE nt)
+{
+    typedef LONG (WINAPI *udisp_t)(uint64_t, unsigned int, void *);
+    const uint64_t *p_handle = (const uint64_t *)(const void *)GetProcAddress(nt, "__wine_unixlib_handle");
+    udisp_t *p_udisp = (udisp_t *)(void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+    CHECK(p_handle && p_udisp && *p_handle && *p_udisp, "resolve __wine_unixlib_handle & __wine_unix_call_dispatcher");
+    if (!p_handle || !p_udisp || !*p_handle || !*p_udisp) return;
+
+    uint64_t handle = *p_handle;
+    udisp_t udisp = *p_udisp;
+
+    struct { USHORT Length, MaximumLength; WCHAR *Buffer; } us;
+    WCHAR wpath[] = L"\\??\\C:\\windows";
+    us.Length = (USHORT)((wcslen(wpath)) * sizeof(WCHAR));
+    us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
+    us.Buffer = wpath;
+
+    struct { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SD, *SQOS; } oa;
+    memset(&oa, 0, sizeof oa);
+    oa.Length = sizeof oa;
+    oa.ObjectName = &us;
+
+    struct { const void *attr; char *name; ULONG *size; UINT disposition; } nt2u;
+    struct { const char *str; unsigned int len; } dbgw;
+    struct { const char *name; char *val; unsigned int len; } genv;
+    struct { const char *name; const char *val; } senv;
+    struct { char *str; unsigned int size; unsigned int ctx; } ftr;
+
+    char ubuf[512] = "";
+    ULONG usz = 0;
+
+    /* 1. Dispatcher call path (x64 & i386): slot 0xd (compat_wine_nt_to_unix_file_name) */
+    usz = 2;
+    nt2u.attr = &oa; nt2u.name = ubuf; nt2u.size = &usz; nt2u.disposition = 1;
+    LONG st = udisp(handle, 0xd, &nt2u);
+    CHECK(st == (LONG)0xC0000023 && usz > 2 && usz < sizeof ubuf,
+          "udisp[0xd] short buffer: st=%#lx usz=%lu", (unsigned long)st, (unsigned long)usz);
+
+    ULONG need = usz;
+    usz = sizeof ubuf;
+    st = udisp(handle, 0xd, &nt2u);
+    CHECK(st == 0 && ubuf[0] == '/' && usz == need && strlen(ubuf) + 1 == usz,
+          "udisp[0xd] translate: st=%#lx path='%s' usz=%lu need=%lu", (unsigned long)st, ubuf, (unsigned long)usz, (unsigned long)need);
+
+    /* 2. Dispatcher call path: slots 0x7, 0x8, 0x9, 0x2, 0xa, and unwired 0x3 */
+    int64_t ft = 0;
+    st = udisp(handle, 0x7, &ft);
+    CHECK(st == 0 && ft > 130000000000000000LL, "udisp[0x7] system_time_precise: st=%#lx ft=%lld", (unsigned long)st, (long long)ft);
+
+    senv.name = "TT_P19_TEST_ENV"; senv.val = "ok19_disp";
+    CHECK(udisp(handle, 0x9, &senv) == 0, "udisp[0x9] set_unix_env");
+    char ev[32] = "";
+    genv.name = "TT_P19_TEST_ENV"; genv.val = ev; genv.len = 2;
+    CHECK(udisp(handle, 0x8, &genv) == (LONG)0xC0000023, "udisp[0x8] get_unix_env short");
+    genv.len = sizeof ev;
+    CHECK(udisp(handle, 0x8, &genv) == 0 && !strcmp(ev, "ok19_disp"), "udisp[0x8] get_unix_env val='%s'", ev);
+    senv.val = NULL;
+    CHECK(udisp(handle, 0x9, &senv) == 0, "udisp[0x9] unset_unix_env");
+    CHECK(udisp(handle, 0x8, &genv) == (LONG)0xC0000100, "udisp[0x8] get_unix_env unset");
+
+    dbgw.str = ""; dbgw.len = 0;
+    CHECK(udisp(handle, 0x2, &dbgw) == 0, "udisp[0x2] dbg_write len=0");
+    ftr.str = NULL; ftr.size = 0; ftr.ctx = 0;
+    CHECK((unsigned int)udisp(handle, 0xa, &ftr) == ~0u, "udisp[0xa] ftrace NULL");
+    CHECK(udisp(handle, 0x3, NULL) == (LONG)0xC0000002, "udisp[0x3] unwired -> STATUS_NOT_IMPLEMENTED");
+
+#ifdef _WIN64
+    /* 3. Direct SysV call through ntdll.so!__wine_unix_call_funcs[slot](&params) (matches native Linux EAC) */
+    typedef LONG (__attribute__((sysv_abi)) *sysv_ucall_t)(void *);
+    const sysv_ucall_t *funcs = (const sysv_ucall_t *)(uintptr_t)handle;
+    char ubuf2[512] = "";
+    ULONG usz2 = 2;
+    nt2u.attr = &oa; nt2u.name = ubuf2; nt2u.size = &usz2; nt2u.disposition = 1;
+    st = funcs[0xd](&nt2u);
+    CHECK(st == (LONG)0xC0000023 && usz2 == need,
+          "ntdll.so[0xd] short buffer: st=%#lx usz=%lu need=%lu", (unsigned long)st, (unsigned long)usz2, (unsigned long)need);
+
+    usz2 = sizeof ubuf2;
+    st = funcs[0xd](&nt2u);
+    CHECK(st == 0 && !strcmp(ubuf2, ubuf) && usz2 == need,
+          "ntdll.so[0xd] translate: st=%#lx path='%s' expect='%s'", (unsigned long)st, ubuf2, ubuf);
+
+    CHECK(funcs[0xd](NULL) == (LONG)0xC000000D, "ntdll.so[0xd] NULL args -> INVALID_PARAMETER");
+    nt2u.attr = NULL;
+    CHECK(funcs[0xd](&nt2u) == (LONG)0xC000000D, "ntdll.so[0xd] NULL attr -> INVALID_PARAMETER");
+    CHECK(funcs[0xd]((void *)(uintptr_t)0x1000) == (LONG)0xC0000005, "ntdll.so[0xd] unmapped args -> ACCESS_VIOLATION");
+
+    /* Direct SysV calls for newly wired sibling slots 0x2, 0x7, 0x8, 0x9, 0xa, and unwired 0x3 */
+    int64_t ft2 = 0;
+    CHECK(funcs[0x7](&ft2) == 0 && ft2 >= ft, "ntdll.so[0x7] system_time_precise ft2=%lld", (long long)ft2);
+    CHECK(funcs[0x7](NULL) == (LONG)0xC000000D, "ntdll.so[0x7] NULL -> INVALID_PARAMETER");
+
+    senv.name = "TT_P19_TEST_SO"; senv.val = "ok19_so";
+    CHECK(funcs[0x9](&senv) == 0, "ntdll.so[0x9] set_unix_env");
+    ev[0] = 0;
+    genv.name = "TT_P19_TEST_SO"; genv.val = ev; genv.len = sizeof ev;
+    CHECK(funcs[0x8](&genv) == 0 && !strcmp(ev, "ok19_so"), "ntdll.so[0x8] get_unix_env val='%s'", ev);
+    senv.val = NULL;
+    CHECK(funcs[0x9](&senv) == 0, "ntdll.so[0x9] unset_unix_env");
+    CHECK(funcs[0x8](&genv) == (LONG)0xC0000100, "ntdll.so[0x8] get_unix_env unset");
+
+    CHECK(funcs[0x2](&dbgw) == 0, "ntdll.so[0x2] dbg_write len=0");
+    CHECK((unsigned int)funcs[0xa](&ftr) == ~0u, "ntdll.so[0xa] ftrace NULL");
+    CHECK(funcs[0x3](NULL) == (LONG)0xC0000002, "ntdll.so[0x3] unwired -> STATUS_NOT_IMPLEMENTED");
+#endif
+}
+
 int main(int argc, char **argv)
 {
     /* Force static imports: shell32 (pulls user32/gdi32/win32u) BEFORE version.dll (slow DLL for child-fb). */
@@ -624,7 +731,10 @@ int main(int argc, char **argv)
     CHECK(k32 && kb && nt, "base handles");
 
     /* Run EOS raw-mprotect hook test BEFORE anything calls VirtualProtect on kernelbase/ntdll */
-    if (k32 && kb && nt) test_eos_raw_mprotect_hooks(k32, kb, nt);
+    if (k32 && kb && nt) {
+        test_eos_raw_mprotect_hooks(k32, kb, nt);
+        test_ntdll_unix_call_funcs(nt);
+    }
 #ifdef _WIN64
     test_fileback_clobber_one(argc > 1 && !strcmp(argv[1], "relay"));
 #endif

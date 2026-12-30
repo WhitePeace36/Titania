@@ -265,7 +265,7 @@ $(BUILD_32)/wine64: $(BUILD_64)/titania
 # addresses stay strictly inside ntdll.so's r-x VMA (EOS EAC v1.9.0); hard-linked under lib/wine/x86_64-unix/,
 # wine/x86_64-unix/, and $(UNIXARCH)-unix/ to match Proton/Wine layout.
 $(BUILD)/ntdll.so: src/ntdll_so.c Makefile | $(BUILD)
-	$(CC) $(ARCHFLAGS) -O2 -fno-ipa-icf -fno-plt -fPIC -shared -Wall -Wextra -Wl,-Bsymbolic,--as-needed,-soname,ntdll.so,-z,now,-z,noexecstack -o $@.tmp $< -ldl
+	$(CC) $(ARCHFLAGS) -O2 -fno-ipa-icf -fno-plt -fPIC -shared -Wall -Wextra -Wl,-Bsymbolic,--as-needed,--hash-style=both,-soname,ntdll.so,-z,now,-z,noexecstack -o $@.tmp $< -ldl
 	mv -f $@.tmp $@
 $(BUILD)/lib/wine/x86_64-unix/ntdll.so $(BUILD)/wine/x86_64-unix/ntdll.so $(BUILD)/$(UNIXARCH)-unix/ntdll.so: $(BUILD)/ntdll.so
 	mkdir -p $(dir $@) && ln -f $< $@

@@ -102,6 +102,7 @@ FWD_NT(NtQueryInformationToken, (void *t, int c, void *b, unsigned int l, unsign
 FWD_NT(NtQueryInformationProcess, (void *p, int c, void *b, unsigned int l, unsigned int *r), (p, c, b, l, r))
 FWD_NT(NtOpenProcess, (void **h, unsigned int a, const void *oa, const void *cid), (h, a, oa, cid))
 FWD_NT(RtlUTF8ToUnicodeN, (WCHAR *d, unsigned int dl, unsigned int *r, const char *s, unsigned int sl), (d, dl, r, s, sl))
+FWD_NT(RtlUnicodeToUTF8N, (char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl), (d, dl, r, s, sl))
 FWD_NT(ntdll_get_unix_file_name, (const WCHAR *nt, char **u, unsigned int disp), (nt, u, disp))
 FWD_NT(ntdll_get_dos_file_name, (const char *u, WCHAR **dos, unsigned int disp), (u, dos, disp))
 FWD_NT(KeUserModeCallback, (unsigned int id, const void *args, unsigned int len, void **ret, unsigned int *ret_len), (id, args, len, ret, ret_len))
@@ -131,6 +132,7 @@ void *PsGetCurrentThreadId(void)
 #ifdef __x86_64__
 static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
 __attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
+__attribute__((used, visibility("hidden"))) uint64_t __tt_syscall_disp_hits;
 void __tt_set_syscall_dispatcher(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_syscall_dispatch_target, fn, __ATOMIC_RELEASE);
@@ -142,6 +144,7 @@ __asm__(
     "__wine_syscall_dispatcher:\n"
     "    .cfi_startproc\n"
     "    .cfi_def_cfa_offset 16\n"
+    "    lock addq $1, __tt_syscall_disp_hits(%rip)\n"
     "    movq __tt_syscall_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
     "    .cfi_endproc\n"
@@ -149,6 +152,7 @@ __asm__(
     ".popsection\n"
 );
 __attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
+__attribute__((used, visibility("hidden"))) uint64_t __tt_unix_call_disp_hits;
 void __tt_set_unix_call_dispatcher(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_unix_call_dispatch_target, fn, __ATOMIC_RELEASE);
@@ -159,6 +163,7 @@ __asm__(
     ".type __wine_unix_call_dispatcher,@function\n"
     "__wine_unix_call_dispatcher:\n"
     "    .cfi_startproc\n"
+    "    lock addq $1, __tt_unix_call_disp_hits(%rip)\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
     "    .cfi_endproc\n"
@@ -220,26 +225,84 @@ __asm__(
     ".popsection\n"
 );
 #else
+static uint64_t __tt_syscall_disp_hits;
+static uint64_t __tt_unix_call_disp_hits;
 void __wine_syscall_dispatcher(void) {}
 void __wine_unix_call_dispatcher(void) {}
 #endif
+static void *__tt_ntdll_ucall_target;
+static uint64_t ucall_hits_0xd;
+static uint64_t ucall_hits_total;
+void __tt_set_ntdll_unix_call(void *fn)
+{
+    if (fn) __atomic_store_n(&__tt_ntdll_ucall_target, fn, __ATOMIC_RELEASE);
+}
+void __tt_ntdll_get_counters(uint64_t out[4])
+{
+    if (!out) return;
+    out[0] = __atomic_load_n(&ucall_hits_0xd, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&ucall_hits_total, __ATOMIC_RELAXED);
+    out[2] = __atomic_load_n(&__tt_syscall_disp_hits, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&__tt_unix_call_disp_hits, __ATOMIC_RELAXED);
+}
+static NTSTATUS invoke_host_ucall(unsigned int code, void *args)
+{
+    typedef NTSTATUS (*ucall_fn_t)(unsigned int, void *);
+    ucall_fn_t fn = (ucall_fn_t)resolve_host(&__tt_ntdll_ucall_target, "tt_ntdll_unix_call", NULL);
+    return fn ? fn(code, args) : 0xC0000002u;
+}
 __attribute__((noinline))
 static NTSTATUS unixcall_stub(void *args)
 {
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
     __asm__ __volatile__("" : "+r"(args) :: "memory");
     return 0xC0000002u;
+}
+__attribute__((noinline))
+static NTSTATUS unixcall_wine_dbg_write(void *args)
+{
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
+    return invoke_host_ucall(0x2u, args);
+}
+__attribute__((noinline))
+static NTSTATUS unixcall_system_time_precise(void *args)
+{
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
+    return invoke_host_ucall(0x7u, args);
+}
+__attribute__((noinline))
+static NTSTATUS unixcall_wine_get_unix_env(void *args)
+{
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
+    return invoke_host_ucall(0x8u, args);
+}
+__attribute__((noinline))
+static NTSTATUS unixcall_wine_set_unix_env(void *args)
+{
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
+    return invoke_host_ucall(0x9u, args);
+}
+__attribute__((noinline))
+static NTSTATUS unixcall_wine_dbg_ftrace(void *args)
+{
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
+    return invoke_host_ucall(0xau, args);
 }
 __attribute__((noinline))
 static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
 {
-    __asm__ __volatile__("" : "+r"(args) :: "memory");
-    return 0xC0000002u;
+    __atomic_fetch_add(&ucall_hits_total, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&ucall_hits_0xd, 1, __ATOMIC_RELAXED);
+    return invoke_host_ucall(0xdu, args);
 }
-/* Proton 11 unix ntdll.so __wine_unix_call_funcs table (slot 0xd = compat_wine_nt_to_unix_file_name). */
+/* Proton 11 unix ntdll.so __wine_unix_call_funcs table (slots 0x2,0x7,0x8,0x9,0xa,0xd wired to Titania host). */
 const void *const __wine_unix_call_funcs[32] = {
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
-    (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_wine_dbg_write, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_stub,
+    (const void *)unixcall_stub, (const void *)unixcall_system_time_precise,
+    (const void *)unixcall_wine_get_unix_env, (const void *)unixcall_wine_set_unix_env,
+    (const void *)unixcall_wine_dbg_ftrace, (const void *)unixcall_stub,
     (const void *)unixcall_stub, (const void *)unixcall_compat_wine_nt_to_unix_file_name,
     (const void *)unixcall_stub, (const void *)unixcall_stub,
     (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub, (const void *)unixcall_stub,
@@ -335,13 +398,20 @@ void RtlInitUnicodeString(UNICODE_STRING *dst, const WCHAR *src)
     dst->MaximumLength = (uint16_t)((n + 1u) * 2u);
     dst->Buffer = (WCHAR *)src;
 }
-unsigned int RtlGetLastWin32Error(void) { return 0; }
-void RtlSetLastWin32Error(unsigned int e) { (void)e; }
+unsigned int RtlGetLastWin32Error(void)
+{
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+    return teb ? *(unsigned int *)(teb + (sizeof(void *) == 8 ? 0x68u : 0x34u)) : 0u;
+}
+void RtlSetLastWin32Error(unsigned int e)
+{
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+    if (teb) *(unsigned int *)(teb + (sizeof(void *) == 8 ? 0x68u : 0x34u)) = e;
+}
 unsigned int RtlNtStatusToDosError(NTSTATUS st) { return st ? 317u : 0u; }
 void RtlInitCodePageTable(uint16_t *p, void *t) { (void)p; (void)t; }
 NTSTATUS RtlCustomCPToUnicodeN(void *cp, WCHAR *d, unsigned int dl, unsigned int *r, const char *s, unsigned int sl) { (void)cp; (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
 NTSTATUS RtlUnicodeToCustomCPN(void *cp, char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl) { (void)cp; (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
-NTSTATUS RtlUnicodeToUTF8N(char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl) { (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
 
 /* ---- Proton 11.0 unix ntdll.so Nt* syscall exports ---- */
 #define STUB_NT(name) __attribute__((noinline)) NTSTATUS name(void) { __asm__ __volatile__(""); return 0xC0000002u; }

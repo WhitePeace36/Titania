@@ -29,6 +29,7 @@
  */
 #include "stack_room.h"
 #include "titania.h"
+#include "nt_due.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -240,6 +241,7 @@ static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel; /
 #else
 static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
 #endif
+extern "C" NTSTATUS tt_ntdll_unix_call(unsigned int code, void *args);
 namespace {
 using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
 using ntdll_mprotect_fn = int (*)(void *, size_t, int);
@@ -249,6 +251,7 @@ using ntdll_arch_prctl_fn = long (*)(int, unsigned long);
 using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigaction *, void *);
 using ntdll_set_sigsys_fn = void (*)(void *);
 using ntdll_set_sig_fn = void (*)(int, void *);
+using ntdll_get_counters_fn = void (*)(uint64_t[4]);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
@@ -259,10 +262,12 @@ ntdll_arch_prctl_fn shim_arch_prctl_fn; /* __tt_ntdll_arch_prctl resolved from s
 ntdll_sigaction_fn shim_sigaction_fn;   /* __tt_ntdll_sigaction resolved from shim_handle */
 ntdll_set_sigsys_fn shim_set_sigsys_fn; /* __tt_set_sigsys_handler resolved from shim_handle */
 ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_handle */
+ntdll_get_counters_fn shim_get_counters_fn; /* __tt_ntdll_get_counters resolved from shim_handle */
 void *shim_sig_trampolines[5];       /* 0:sys 1:fault 2:trap 3:ctrl 4:usr1 inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
 void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
+uint64_t g_ucall_disp_0xd_hits;
 void record_shim(void *h)
 {
     shim_handle = h;
@@ -272,6 +277,9 @@ void record_shim(void *h)
     __atomic_store_n(&shim_sigprocmask_fn, (ntdll_sigprocmask_fn)dlsym(h, "__tt_ntdll_sigprocmask"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_get_counters_fn, (ntdll_get_counters_fn)dlsym(h, "__tt_ntdll_get_counters"), __ATOMIC_RELEASE);
+    if (auto set_ucall = (void (*)(void *))dlsym(h, "__tt_set_ntdll_unix_call"))
+        set_ucall((void *)tt_ntdll_unix_call);
 #ifdef __x86_64__
     __atomic_store_n(&shim_arch_prctl_fn, (ntdll_arch_prctl_fn)dlsym(h, "__tt_ntdll_arch_prctl"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
@@ -384,6 +392,16 @@ bool tt_unixlib_is_sig_trampoline(const void *fn)
 void *tt_unixlib_syscall_dispatcher(void)
 {
     return __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
+}
+void tt_unixlib_eos_counters(uint64_t out[5])
+{
+    uint64_t so[4] = {};
+    if (auto fn = __atomic_load_n(&shim_get_counters_fn, __ATOMIC_ACQUIRE)) fn(so);
+    out[0] = so[0];
+    out[1] = so[1];
+    out[2] = __atomic_load_n(&g_ucall_disp_0xd_hits, __ATOMIC_RELAXED);
+    out[3] = so[2];
+    out[4] = so[3];
 }
 namespace {
 
@@ -572,18 +590,32 @@ static inline void ucall_pop(uintptr_t sp)
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
 
-#ifdef __x86_64__
+/* Wine 11 ntdll unixcall parameter structs (verified against Proton 11 ntdll.dll) */
+struct dbg_write_params { const char *str; unsigned int len; };
+struct wine_get_unix_env_params { const char *name; char *val; unsigned int len; };
+struct wine_set_unix_env_params { const char *name; const char *val; };
+struct wine_dbg_ftrace_params { char *str; unsigned int size; unsigned int ctx; };
 struct nt_to_unix_file_name_params {
     const void *attr;
     char *name;
     ULONG *size;
     UINT disposition;
 };
+#ifdef __x86_64__
+static_assert(offsetof(dbg_write_params, str) == 0x00 && offsetof(dbg_write_params, len) == 0x08, "dbg_write off");
+static_assert(offsetof(wine_get_unix_env_params, name) == 0x00 && offsetof(wine_get_unix_env_params, val) == 0x08 && offsetof(wine_get_unix_env_params, len) == 0x10, "get_env off");
+static_assert(offsetof(wine_set_unix_env_params, name) == 0x00 && offsetof(wine_set_unix_env_params, val) == 0x08, "set_env off");
+static_assert(offsetof(wine_dbg_ftrace_params, str) == 0x00 && offsetof(wine_dbg_ftrace_params, size) == 0x08 && offsetof(wine_dbg_ftrace_params, ctx) == 0x0c, "ftrace off");
 static_assert(offsetof(nt_to_unix_file_name_params, attr) == 0x00, "attr off");
 static_assert(offsetof(nt_to_unix_file_name_params, name) == 0x08, "name off");
 static_assert(offsetof(nt_to_unix_file_name_params, size) == 0x10, "size off");
 static_assert(offsetof(nt_to_unix_file_name_params, disposition) == 0x18, "disposition off");
 #else
+static_assert(offsetof(dbg_write_params, str) == 0x00 && offsetof(dbg_write_params, len) == 0x04, "dbg_write32 off");
+static_assert(offsetof(wine_get_unix_env_params, name) == 0x00 && offsetof(wine_get_unix_env_params, val) == 0x04 && offsetof(wine_get_unix_env_params, len) == 0x08, "get_env32 off");
+static_assert(offsetof(wine_set_unix_env_params, name) == 0x00 && offsetof(wine_set_unix_env_params, val) == 0x04, "set_env32 off");
+static_assert(offsetof(wine_dbg_ftrace_params, str) == 0x00 && offsetof(wine_dbg_ftrace_params, size) == 0x04 && offsetof(wine_dbg_ftrace_params, ctx) == 0x08, "ftrace32 off");
+static_assert(offsetof(nt_to_unix_file_name_params, attr) == 0x00 && offsetof(nt_to_unix_file_name_params, name) == 0x04 && offsetof(nt_to_unix_file_name_params, size) == 0x08 && offsetof(nt_to_unix_file_name_params, disposition) == 0x0c, "nt2u32 off");
 extern "C" void *tt_low_data_alloc(size_t size, size_t align);
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args);
 struct UnixlibLowData {
@@ -610,6 +642,64 @@ static UnixlibLowData *unixlib_low_data(void)
 }
 #endif
 
+static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len);
+extern "C" NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition);
+extern NTSTATUS tt_wine_get_unix_env_unix(const char *name, char *val, unsigned int len);
+extern NTSTATUS tt_wine_set_unix_env_unix(const char *name, const char *val);
+extern unsigned int tt_wine_dbg_ftrace_unix(char *str, unsigned int size, unsigned int ctx);
+
+static NTSTATUS ntdll_unix_call_dispatch(unsigned int code, void *args)
+{
+    NTSTATUS pst = 0;
+    switch (code) {
+    case 0x2: { /* unix_wine_dbg_write */
+        if (!args) return ST_INVALID_PARAMETER;
+        dbg_write_params p = {};
+        if (!tt_probe_read_val((const dbg_write_params *)args, &p, &pst)) return pst;
+        return (NTSTATUS)(unsigned int)tt___wine_dbg_write(p.str, p.len);
+    }
+    case 0x7: { /* unix_system_time_precise */
+        if (!args) return ST_INVALID_PARAMETER;
+        int64_t t = (int64_t)tt_now_ft100();
+        if (!tt_probe_write_range(args, sizeof t, &pst)) return pst;
+        if (!tt_poke_copy(args, &t, sizeof t)) return ST_ACCESS_VIOLATION;
+        return ST_SUCCESS;
+    }
+    case 0x8: { /* unix_wine_get_unix_env */
+        if (!args) return ST_INVALID_PARAMETER;
+        wine_get_unix_env_params p = {};
+        if (!tt_probe_read_val((const wine_get_unix_env_params *)args, &p, &pst)) return pst;
+        return tt_wine_get_unix_env_unix(p.name, p.val, p.len);
+    }
+    case 0x9: { /* unix_wine_set_unix_env */
+        if (!args) return ST_INVALID_PARAMETER;
+        wine_set_unix_env_params p = {};
+        if (!tt_probe_read_val((const wine_set_unix_env_params *)args, &p, &pst)) return pst;
+        return tt_wine_set_unix_env_unix(p.name, p.val);
+    }
+    case 0xa: { /* unix_wine_dbg_ftrace */
+        if (!args) return ST_INVALID_PARAMETER;
+        wine_dbg_ftrace_params p = {};
+        if (!tt_probe_read_val((const wine_dbg_ftrace_params *)args, &p, &pst)) return pst;
+        return (NTSTATUS)tt_wine_dbg_ftrace_unix(p.str, p.size, p.ctx);
+    }
+    case 0xd: { /* unix_compat_wine_nt_to_unix_file_name */
+        if (!args) return ST_INVALID_PARAMETER;
+        nt_to_unix_file_name_params p = {};
+        if (!tt_probe_read_val((const nt_to_unix_file_name_params *)args, &p, &pst)) return pst;
+        return tt_wine_nt_to_unix_file_name_unix(p.attr, p.name, p.size, p.disposition);
+    }
+    default:
+        return ST_NOT_IMPLEMENTED;
+    }
+}
+
+extern "C" __attribute__((visibility("default"), used))
+NTSTATUS tt_ntdll_unix_call(unsigned int code, void *args)
+{
+    return ntdll_unix_call_dispatch(code, args);
+}
+
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
 {
     if (!handle) return ST_DLL_NOT_FOUND;
@@ -617,18 +707,14 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     void *shim_funcs = __atomic_load_n(&shim_unix_call_funcs, __ATOMIC_ACQUIRE);
     if (handle == (UINT64)(uintptr_t)&ntdll_unixlib_sentinel ||
         (shim_funcs && handle == (UINT64)(uintptr_t)shim_funcs)) {
-        if (code == 0xd) {
-            if (!args) return ST_INVALID_PARAMETER;
-            nt_to_unix_file_name_params p = {};
-            NTSTATUS pst = 0;
-            if (!tt_probe_read_val((const nt_to_unix_file_name_params *)args, &p, &pst)) return pst;
-            extern NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition);
-            return tt_wine_nt_to_unix_file_name_unix(p.attr, p.name, p.size, p.disposition);
-        }
-        return ST_NOT_IMPLEMENTED;
+        if (code == 0xd) __atomic_fetch_add(&g_ucall_disp_0xd_hits, 1, __ATOMIC_RELAXED);
+        return ntdll_unix_call_dispatch(code, args);
     }
 #else
-    if (UnixlibLowData *d = unixlib_low_data(); d && handle == d->unixlib_handle_val) return ST_NOT_IMPLEMENTED;
+    if (UnixlibLowData *d = unixlib_low_data(); d && handle == d->unixlib_handle_val) {
+        if (code == 0xd) __atomic_fetch_add(&g_ucall_disp_0xd_hits, 1, __ATOMIC_RELAXED);
+        return ntdll_unix_call_dispatch(code, args);
+    }
 #endif
     if (handle != (UINT64)(ULONG_PTR)handle) return ST_INVALID_PARAMETER;
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
@@ -847,6 +933,7 @@ FWD(NTSTATUS, NtQueryInformationProcess, (HANDLE p, int c, void *b, ULONG l, ULO
 NTSTATUS tt_nt_open_process_internal(HANDLE *out, DWORD access, const void *oa, const void *cid, bool probe_out);
 HOST NTSTATUS NtOpenProcess(HANDLE *h, DWORD a, const void *oa, const void *cid) { tt_ensure_thread(); return tt_nt_open_process_internal(h, a, oa, cid, true); }
 FWD(NTSTATUS, RtlUTF8ToUnicodeN, (WCHAR *d, ULONG dl, ULONG *r, const char *s, ULONG sl), (d, dl, r, s, sl))
+FWD(NTSTATUS, RtlUnicodeToUTF8N, (char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sl), (d, dl, r, s, sl))
 HOST void *NtCurrentTeb(void) { tt_ensure_thread(); return tt_teb(); }
 
 /* the Linux file system is UTF-8: Wine's unix_cp conversions */

@@ -2109,7 +2109,18 @@ void tt_syscall_eos_register_sigsys(void)
         if (e.keep_ign && tt_ctrl_signal_ignored(e.sig)) continue;
         if (!tramps[e.slot]) continue;
         sa.sa_sigaction = (sa_fn)tramps[e.slot];
-        do_sa(e.sig, &sa);
+        if (e.sig == SIGABRT) {
+            /* Bypass glibc 2.41+ sigaction(SIGABRT) __abort_lock signal-block/unblock blip via raw SYS_rt_sigaction. */
+            tt_k_sigaction ka = {};
+            ka.k_sa_handler = (void *)sa.sa_sigaction;
+            ka.k_sa_flags = (unsigned long)sa.sa_flags | SA_RESTORER;
+            void (*rest)(void) = sud_restorer ? (void (*)(void))sud_restorer : find_libc_restorer();
+            ka.k_sa_restorer = rest ? rest : tt_raw_restore_rt;
+            memcpy(&ka.k_sa_mask, &sa.sa_mask, sizeof ka.k_sa_mask);
+            syscall(SYS_rt_sigaction, SIGABRT, &ka, (void *)nullptr, (size_t)8);
+        } else {
+            do_sa(e.sig, &sa);
+        }
     }
     if (!sud_on) return;
     sa.sa_sigaction = (sa_fn)tramps[0];
@@ -3030,7 +3041,7 @@ int tt_eos_raw_sigaction(int sig, const struct sigaction *act, struct sigaction 
         ka.k_sa_flags = (unsigned long)act->sa_flags;
         memcpy(&ka.k_sa_mask, &act->sa_mask, sizeof ka.k_sa_mask);
         if (ka.k_sa_handler != (void *)SIG_DFL && ka.k_sa_handler != (void *)SIG_IGN) {
-            auto rest = find_libc_restorer();
+            auto rest = sud_restorer ? (void (*)(void))sud_restorer : find_libc_restorer();
             ka.k_sa_restorer = rest ? rest : tt_raw_restore_rt;
             ka.k_sa_flags |= SA_RESTORER;
         }
