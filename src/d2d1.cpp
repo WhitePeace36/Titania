@@ -2107,14 +2107,14 @@ static WINAPI void tt_D2D1MakeSkewMatrix(FLOAT ax, FLOAT ay, D2D1_POINT_2F c, D2
     D2D1_MATRIX_3X2_F r = { 1, ty, tx, 1, -c.y * tx, -c.x * ty };
     tt_poke_copy(m, &r, sizeof r);
 }
-static WINAPI BOOL tt_D2D1IsMatrixInvertible(const D2D1_MATRIX_3X2_F *m)
+static WINAPI TT_NOSP BOOL tt_D2D1IsMatrixInvertible(const D2D1_MATRIX_3X2_F *m)
 {
     D2D1_MATRIX_3X2_F v;
     if (!m || !tt_peek_copy(&v, m, sizeof v)) return FALSE;
     Mat i;
     return invert(v, &i);
 }
-static WINAPI BOOL tt_D2D1InvertMatrix(D2D1_MATRIX_3X2_F *m)
+static WINAPI TT_NOSP BOOL tt_D2D1InvertMatrix(D2D1_MATRIX_3X2_F *m)
 {
     D2D1_MATRIX_3X2_F v;
     if (!m || !tt_peek_copy(&v, m, sizeof v) || !tt_mem_writable(m, sizeof(*m))) return FALSE;
@@ -2131,7 +2131,7 @@ static WINAPI void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c)
 }
 static WINAPI FLOAT tt_D2D1Tan(FLOAT a) { return tanf(a); }
 static WINAPI FLOAT tt_D2D1Vec3Length(FLOAT x, FLOAT y, FLOAT z) { return fast_sqrtf(x * x + y * y + z * z); }
-static WINAPI FLOAT tt_D2D1ComputeMaximumScaleFactor(const D2D1_MATRIX_3X2_F *m)
+static WINAPI TT_NOSP FLOAT tt_D2D1ComputeMaximumScaleFactor(const D2D1_MATRIX_3X2_F *m)
 {
     D2D1_MATRIX_3X2_F v;
     if (!m || !tt_peek_copy(&v, m, sizeof v)) return 0;

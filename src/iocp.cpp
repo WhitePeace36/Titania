@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "util/retire_drain.h"
+#include "util/retire_obj.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "nt_internal.h"
@@ -2698,15 +2699,16 @@ struct EpollSlot {
     int fd = -1;
     pending *rd = nullptr, *wr = nullptr, *acc = nullptr;
     uint32_t events = 0;
+    bool dispatching = false;
     EpollSlot *next = nullptr;
 };
 struct AsyncReactor {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    int state = 0;        /* 0 = untried, 1 = ready, -1 = unavailable */
+    alignas(64) int state = 0;        /* 0 = untried, 1 = ready, -1 = unavailable */
     int epfd = -1;
     int kick_fd = -1;
+    alignas(64) pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pending *inbox_head = nullptr, *inbox_tail = nullptr;
-    uint32_t kicked = 0;
+    alignas(64) uint32_t kicked = 0;
     uint32_t cancel_dirty = 0;
 };
 AsyncReactor g_reactor;
@@ -2801,6 +2803,8 @@ void *reactor_main(void *)
         pending **dst = p->listen_fd >= 0 ? &s->acc : (p->write ? &s->wr : &s->rd);
         if (*dst != nullptr) return false;   /* duplicate fd from a distinct tt_object: fall back to pool worker */
         *dst = p;
+        uint32_t need_ev = (p->listen_fd >= 0 || !p->write) ? (uint32_t)EPOLLIN : (uint32_t)EPOLLOUT;
+        if (s->dispatching && (s->events & need_ev) == need_ev) return true;
         if (!sync_slot(s)) {
             *dst = nullptr;
             if (fresh) erase_slot(fd);
@@ -2912,60 +2916,64 @@ void *reactor_main(void *)
         }
     };
     struct epoll_event evs[64];
+    bool kick_fired = true;
     for (;;) {
-        iocp_drain_eventfd(g_reactor.kick_fd);
-        __atomic_store_n(&g_reactor.kicked, 0u, __ATOMIC_SEQ_CST);
-        for (;;) {
-            pending *batch = nullptr;
-            {
-                tt::ScopedLock l(g_reactor.lock);
-                batch = g_reactor.inbox_head;
-                g_reactor.inbox_head = g_reactor.inbox_tail = nullptr;
-            }
-            bool do_cancel = __atomic_exchange_n(&g_reactor.cancel_dirty, 0u, __ATOMIC_SEQ_CST) != 0;
-            if (!batch && !do_cancel) break;
-            while (batch) {
-                pending *p = batch;
-                batch = p->dispatch_next;
-                p->dispatch_next = nullptr;
-                process_chain(p);
-            }
-            if (do_cancel) {
-                pending *clist = nullptr;
-                for (size_t b = 0; b < BUCKETS; b++) {
-                    for (EpollSlot **pp = &buckets[b]; *pp; ) {
-                        EpollSlot *s = *pp;
-                        auto take_if = [&](pending *&sp) {
-                            if (sp && __atomic_load_n(&sp->cancelled, __ATOMIC_ACQUIRE)) {
-                                sp->dispatch_next = clist;
-                                clist = sp;
-                                sp = nullptr;
+        if (kick_fired || __atomic_load_n(&g_reactor.kicked, __ATOMIC_ACQUIRE) != 0u) {
+            iocp_drain_eventfd(g_reactor.kick_fd);
+            kick_fired = false;
+            __atomic_store_n(&g_reactor.kicked, 0u, __ATOMIC_SEQ_CST);
+            for (;;) {
+                pending *batch = nullptr;
+                {
+                    tt::ScopedLock l(g_reactor.lock);
+                    batch = g_reactor.inbox_head;
+                    g_reactor.inbox_head = g_reactor.inbox_tail = nullptr;
+                }
+                bool do_cancel = __atomic_exchange_n(&g_reactor.cancel_dirty, 0u, __ATOMIC_SEQ_CST) != 0;
+                if (!batch && !do_cancel) break;
+                while (batch) {
+                    pending *p = batch;
+                    batch = p->dispatch_next;
+                    p->dispatch_next = nullptr;
+                    process_chain(p);
+                }
+                if (do_cancel) {
+                    pending *clist = nullptr;
+                    for (size_t b = 0; b < BUCKETS; b++) {
+                        for (EpollSlot **pp = &buckets[b]; *pp; ) {
+                            EpollSlot *s = *pp;
+                            auto take_if = [&](pending *&sp) {
+                                if (sp && __atomic_load_n(&sp->cancelled, __ATOMIC_ACQUIRE)) {
+                                    sp->dispatch_next = clist;
+                                    clist = sp;
+                                    sp = nullptr;
+                                }
+                            };
+                            take_if(s->rd); take_if(s->wr); take_if(s->acc);
+                            uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
+                            if (!want) {
+                                if (s->events) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                                *pp = s->next;
+                                delete s;
+                            } else {
+                                if (want != s->events) {
+                                    struct epoll_event ev = {};
+                                    ev.events = want;
+                                    ev.data.fd = s->fd;
+                                    if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->events = want;
+                                }
+                                pp = &s->next;
                             }
-                        };
-                        take_if(s->rd); take_if(s->wr); take_if(s->acc);
-                        uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
-                        if (!want) {
-                            if (s->events) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
-                            *pp = s->next;
-                            delete s;
-                        } else {
-                            if (want != s->events) {
-                                struct epoll_event ev = {};
-                                ev.events = want;
-                                ev.data.fd = s->fd;
-                                if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->events = want;
-                            }
-                            pp = &s->next;
                         }
                     }
-                }
-                while (clist) {
-                    pending *p = clist;
-                    clist = p->dispatch_next;
-                    p->dispatch_next = nullptr;
-                    DWORD st = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
-                    pending *next = complete_and_promote(p, st, 0, PS_REACTOR, -1);
-                    process_chain(next);
+                    while (clist) {
+                        pending *p = clist;
+                        clist = p->dispatch_next;
+                        p->dispatch_next = nullptr;
+                        DWORD st = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                        pending *next = complete_and_promote(p, st, 0, PS_REACTOR, -1);
+                        process_chain(next);
+                    }
                 }
             }
         }
@@ -2974,7 +2982,7 @@ void *reactor_main(void *)
         if (n <= 0) continue;
         for (int i = 0; i < n; i++) {
             int fd = evs[i].data.fd;
-            if (fd == g_reactor.kick_fd) continue;
+            if (fd == g_reactor.kick_fd) { kick_fired = true; continue; }
             EpollSlot *s = find_slot(fd);
             if (!s) continue;
             uint32_t rev = evs[i].events;
@@ -2984,10 +2992,12 @@ void *reactor_main(void *)
             if (acc) s->acc = nullptr;
             if (rd) s->rd = nullptr;
             if (wr) s->wr = nullptr;
-            (void)sync_slot(s);
+            s->dispatching = true;
             if (acc) handle_ready(acc, rev);
             if (rd) handle_ready(rd, rev);
             if (wr) handle_ready(wr, rev);
+            s->dispatching = false;
+            (void)sync_slot(s);
         }
     }
     return nullptr;
@@ -3927,26 +3937,71 @@ void tt_io_last_close(tt_object *o)
     tt_test_io_pause(2);
     tt_file_last_close(o);
 }
-/* LOCK-18: object reference released on TerminateThread / SEH unwind while a blocking cancel holds it */
+/* LOCK-18 / H49-DLK-02: object reference retired via lock-free tt_retire_obj_at_end on TerminateThread / SEH unwind,
+ * and released atomically (non-last CAS) or retired+drained off-tt_nosuspend on normal exit with zero leak window. */
+extern __thread bool tt_unwind_ending;
+static inline bool obj_try_unref_nonlast(tt_object *o)
+{
+    int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+    while (r > 1)
+        if (__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+    return false;
+}
+static inline bool nt_req_try_unref_nonlast(tt_nt_req *q)
+{
+    LONG r = __atomic_load_n(&q->refs, __ATOMIC_RELAXED);
+    while (r > 1)
+        if (__atomic_compare_exchange_n(&q->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+    return false;
+}
 struct UnwindRef : tt_unwind_entry {
     tt_object *p = nullptr;
-    static void drop(void *o) { if (o) tt_object_release((tt_object *)o); }
-    [[gnu::always_inline]] explicit UnwindRef(HANDLE h, int type = 0, DWORD *rights_out = nullptr) : tt_unwind_entry(nullptr, drop) {
+    tt_retire_obj_node *node = nullptr;
+    [[gnu::always_inline]] explicit UnwindRef(HANDLE h, int type = 0, DWORD *rights_out = nullptr) : tt_unwind_entry(nullptr, tt_retire_obj_at_end) {
         if (rights_out) *rights_out = 0;
+        if (!h) return;
         tt_nosuspend_enter();
-        p = rights_out ? tt_handle_get_ms(h, type, rights_out) : tt::handle(h, type).release();
-        if (p && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-            tt_unwind_locks.e[at].obj = p;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_retire_obj_node *n = tt_retire_obj_alloc(nullptr, nullptr);
+        if (n) {
+            p = rights_out ? tt_handle_get_ms(h, type, rights_out) : tt::handle(h, type).release();
+            if (p) {
+                n->obj = p;
+                node = n;
+                if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                    tt_unwind_locks.e[at].obj = n;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                }
+            } else {
+                tt_retire_obj_free(n);
+            }
         }
         tt_nosuspend_leave();
     }
     [[gnu::always_inline]] ~UnwindRef() {
+        bool need_drain = false;
         tt_nosuspend_enter();
-        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (p) tt_object_release(p);
+        tt_object *o = p;
+        tt_retire_obj_node *n = node;
+        p = nullptr;
+        node = nullptr;
+        if (o && n) {
+            if (obj_try_unref_nonlast(o)) {
+                if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_retire_obj_free(n);
+            } else {
+                tt_retire_obj_at_end(n);
+                if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                need_drain = true;
+            }
+        } else {
+            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) tt_retire_obj_free(n);
+        }
         tt_nosuspend_leave();
+        if (__builtin_expect(need_drain, 0)) tt_retire_obj_drain();
     }
     UnwindRef(const UnwindRef &) = delete;
     UnwindRef &operator=(const UnwindRef &) = delete;
@@ -3954,37 +4009,60 @@ struct UnwindRef : tt_unwind_entry {
     tt_object *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
-struct UnwindNtPins : tt_unwind_entry {
-    struct Box {
-        size_t idx, count;
-        tt_nt_req *pins[32];
-    };
-    Box *box = nullptr;
-    size_t count = 0;
-    static void drop(void *v) {
-        auto *b = (Box *)v;
-        if (!b) return;
-        for (size_t i = b->idx; i < b->count; i++)
-            if (b->pins[i]) { tt_nt_req *q = b->pins[i]; b->pins[i] = nullptr; tt_nt_req_unpin(q); }
-        free(b);
+struct NtPinsBox {
+    NtPinsBox *retire_next = nullptr;
+    size_t idx = 0, count = 0;
+    tt_nt_req *pins[32];
+};
+static NtPinsBox *g_retired_nt_pins = nullptr;
+static void unpin_nt_pins_box(NtPinsBox *b)
+{
+    if (!b) return;
+    for (size_t i = 0; i < b->count; i++)
+        if (b->pins[i]) { tt_nt_req *q = b->pins[i]; b->pins[i] = nullptr; tt_nt_req_unpin(q); }
+    free(b);
+}
+static void drain_retired_nt_pins(void)
+{
+    NtPinsBox *list = __atomic_exchange_n(&g_retired_nt_pins, (NtPinsBox *)nullptr, __ATOMIC_SEQ_CST);
+    while (list) {
+        NtPinsBox *b = list;
+        list = b->retire_next;
+        b->retire_next = nullptr;
+        unpin_nt_pins_box(b);
     }
-    [[gnu::always_inline]] explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, drop) {
-        tt_nt_req *tmp[32];
+}
+TT_RETIRE_DRAIN_HOOK(g_nt_pins_drain_hook, drain_retired_nt_pins)
+static void retire_nt_pins_box(void *v)
+{
+    auto *b = (NtPinsBox *)v;
+    if (!b) return;
+    NtPinsBox *head = __atomic_load_n(&g_retired_nt_pins, __ATOMIC_RELAXED);
+    do { b->retire_next = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_nt_pins, &head, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_nt_pins_drain_hook);
+}
+struct UnwindNtPins : tt_unwind_entry {
+    NtPinsBox *box = nullptr;
+    size_t count = 0;
+    [[gnu::always_inline]] explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, retire_nt_pins_box) {
+        if (__builtin_expect(__atomic_load_n(&tt_nt_req_live, __ATOMIC_ACQUIRE) == 0, 1)) return;
         tt_nosuspend_enter();
-        size_t n = tt_nt_req_find_pin_all(key, tmp, 32);
-        if (n) {
-            box = (Box *)malloc(sizeof(Box));
-            if (box) {
-                box->idx = 0;
-                box->count = n;
-                memcpy(box->pins, tmp, n * sizeof(tt_nt_req *));
+        NtPinsBox *pre = (NtPinsBox *)malloc(sizeof(NtPinsBox));
+        if (pre) {
+            size_t n = tt_nt_req_find_pin_all(key, pre->pins, 32);
+            if (n) {
+                pre->retire_next = nullptr;
+                pre->idx = 0;
+                pre->count = n;
+                box = pre;
                 count = n;
                 if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
                     tt_unwind_locks.e[at].obj = box;
                     __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 }
             } else {
-                for (size_t i = 0; i < n; i++) tt_nt_req_unpin(tmp[i]);
+                free(pre);
             }
         }
         tt_nosuspend_leave();
@@ -3995,19 +4073,40 @@ struct UnwindNtPins : tt_unwind_entry {
         tt_nosuspend_enter();
         if (box->idx < box->count) {
             tt_nt_req *q = box->pins[box->idx];
-            box->pins[box->idx++] = nullptr;
-            if (q) tt_nt_req_unpin(q);
+            if (!q || nt_req_try_unref_nonlast(q)) box->pins[box->idx] = nullptr;
+            box->idx++;
         }
         tt_nosuspend_leave();
     }
     [[gnu::always_inline]] ~UnwindNtPins() {
+        bool need_drain = false;
         tt_nosuspend_enter();
-        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        Box *b = box;
+        NtPinsBox *b = box;
         box = nullptr;
-        if (b) drop(b);
+        if (b) {
+            bool any_last = false;
+            for (size_t i = 0; i < b->count; i++) {
+                tt_nt_req *q = b->pins[i];
+                if (!q) continue;
+                if (nt_req_try_unref_nonlast(q)) b->pins[i] = nullptr;
+                else any_last = true;
+            }
+            if (any_last) {
+                retire_nt_pins_box(b);
+                if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                need_drain = true;
+            } else {
+                if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                free(b);
+            }
+        } else {
+            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
         tt_nosuspend_leave();
+        if (__builtin_expect(need_drain, 0)) tt_retire_obj_drain();
     }
     UnwindNtPins(const UnwindNtPins &) = delete;
     UnwindNtPins &operator=(const UnwindNtPins &) = delete;

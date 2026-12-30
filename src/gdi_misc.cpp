@@ -36,10 +36,11 @@ static WINAPI UINT tt_SetSystemPaletteUse(HDC h, UINT use)
 {
     gdi_guard g;
     if (!gdi_get_dc(h) || (use != 1 && use != 2 && use != 3)) return 0;   /* SYSPAL_ERROR */
-    UINT old = system_palette_use; system_palette_use = use;
+    UINT old = __atomic_load_n(&system_palette_use, __ATOMIC_RELAXED);
+    __atomic_store_n(&system_palette_use, use, __ATOMIC_RELEASE);
     return old;
 }
-static WINAPI UINT tt_GetSystemPaletteUse(HDC h) { (void)h; gdi_guard g; return system_palette_use; }
+static WINAPI TT_NOSP UINT tt_GetSystemPaletteUse(HDC h) { (void)h; return __atomic_load_n(&system_palette_use, __ATOMIC_ACQUIRE); }
 static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
 {
     return create_dib_pattern_brush_hglobal(mem, usage);
@@ -52,8 +53,8 @@ static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old)
     return FALSE;
 }
 static WINAPI BOOL tt_UpdateColors(HDC h) { return gdi_get_dc(h) != nullptr; }   /* a true colour display: nothing to remap */
-static WINAPI BOOL tt_GdiIsMetaFileDC(HDC h) { gdi_guard g; gdi_obj *o = gdi_get(h); return o && (o->type == G_METADC || o->type == G_ENHMETADC); }
-static WINAPI BOOL tt_GdiIsPlayMetafileDC(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->playing > 0; }
+static WINAPI TT_NOSP BOOL tt_GdiIsMetaFileDC(HDC h) { gdi_shared_guard_ms sg; gdi_obj *o = sg ? gdi_get_shared(h) : gdi_get_locked_raw(h); return o && (o->type == G_METADC || o->type == G_ENHMETADC); }
+static WINAPI TT_NOSP BOOL tt_GdiIsPlayMetafileDC(HDC h) { gdi_shared_guard_ms sg; gdi_dc *dc = static_cast<gdi_dc *>(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC)); return dc && dc->playing > 0; }
 /* EnumObjects: the solid pens and the solid and hatched brushes a display offers */
 static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPARAM), LPARAM l)
 {
@@ -426,13 +427,34 @@ static WINAPI BOOL tt_FloodFill(HDC h, int x, int y, COLORREF c) { return tt_Ext
 WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
 {
     if (!n || !out) return 0;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
-    if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
-    UINT c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
     uint32_t table[256];   /* 0x00RRGGBB is an RGBQUAD */
-    for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
+    UINT c = 0;
+    bool resolved = false;
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect((bool)sg, 1)) {
+            gdi_dc *dc = static_cast<gdi_dc *>(gdi_get_shared(h, G_DC));
+            if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+            if (gdi_obj_fast_trylock(dc)) {
+                if (gdi_get_shared(h, G_DC) == dc) {
+                    if (dc->kind == 0 && dc->surface && (dc->surface->dib || dc->surface->bpp == 1) && dc->surface->bpp <= 8) {
+                        c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
+                        for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
+                    }
+                    resolved = true;
+                }
+                gdi_obj_fast_unlock(dc);
+            }
+        }
+    }
+    if (__builtin_expect(!resolved, 0)) {
+        gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+        if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
+        if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
+        c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
+        for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
+    }
     if (c && (!tt_mem_writable(out, (size_t)c * 4) || !tt_poke_copy(out, table, (size_t)c * 4))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
@@ -487,6 +509,44 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
 {
     if (r && !tt_mem_writable(r, sizeof *r)) return 0;
+    if (!(flags & 1u /* DCB_RESET */)) {
+        RECT out_rc = {};
+        UINT ret = 0;
+        bool resolved = false;
+        {
+            gdi_shared_guard_ms sg;
+            if (__builtin_expect((bool)sg, 1)) {
+                gdi_dc *dc = static_cast<gdi_dc *>(gdi_get_shared(h, G_DC));
+                if (!dc || dc->type == G_METADC || !r) return 0;
+                if (gdi_obj_fast_trylock(dc)) {
+                    if (gdi_get_shared(h, G_DC) == dc) {
+                        if (!bounds_set(dc->bounds)) {
+                            ret = 1u /* DCB_RESET */;
+                        } else {
+                            RECT d = dc->bounds;
+                            if (dc->kind == 0 && dc->surface) {
+                                d.left = std::max<LONG>(d.left, 0);
+                                d.top = std::max<LONG>(d.top, 0);
+                                d.right = std::min(d.right, (LONG)dc->surface->w);
+                                d.bottom = std::min(d.bottom, (LONG)dc->surface->h);
+                            }
+                            double x0, y0, x1, y1;
+                            gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
+                            gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
+                            out_rc = RECT{ (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+                            ret = 3u /* DCB_SET */;
+                        }
+                        resolved = true;
+                    }
+                    gdi_obj_fast_unlock(dc);
+                }
+            }
+        }
+        if (__builtin_expect(resolved, 1)) {
+            tt_poke_struct(r, out_rc);
+            return ret;
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0;
     if (!r) {

@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/unwind_undo.h"
 #include <new>
 
 using namespace gp;
@@ -3081,19 +3082,26 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawImagePointsI(GpGraphics *g, GpImage *i
 }
 
 /* ================================================================== fonts and text */
-namespace {
-HANDLE make_font(const GpFont *f, REAL px, INT quality)
-{
-    LOGFONTW_ lf = {};
-    REAL clamped = !(px > 1.f) ? 1.f : px > 1e8f ? 1e8f : px;
-    lf.lfHeight = -(LONG)lrintf(clamped);
-    lf.lfWeight = f->style & 1 ? 700 : 400;
-    lf.lfItalic = (f->style & 2) != 0; lf.lfUnderline = (f->style & 4) != 0; lf.lfStrikeOut = (f->style & 8) != 0;
-    lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
-    lf.lfQuality = (BYTE)quality;
-    memcpy(lf.lfFaceName, f->family.name, sizeof lf.lfFaceName);
-    return gdi().CreateFontIndirectW(&lf);
+namespace gp {
+HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void **tok, tt::UnwindUndo *u);
+void gp_font_dc_release(void *tok, tt::UnwindUndo *u);
+void gp_font_dc_retire(void *tok);
 }
+namespace {
+struct GpFontDC {
+    HDC dc = nullptr;
+    void *tok = nullptr;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) GpFontDC(const GpFont *f, REAL px, INT quality)
+        : undo_(nullptr, gp::gp_font_dc_retire, /*at_end=*/true)
+    {
+        dc = gp_font_dc_acquire(f->family.name, px, f->style, (BYTE)quality, &tok, &undo_);
+    }
+    __attribute__((always_inline)) ~GpFontDC() { if (tok) gp_font_dc_release(tok, &undo_); }
+    bool ok() const { return dc != nullptr; }
+    GpFontDC(const GpFontDC &) = delete;
+    GpFontDC &operator=(const GpFontDC &) = delete;
+};
 bool wname_ieq(const WCHAR *a, const char *b)
 {
     while (*a && *b) {
@@ -3505,11 +3513,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
     }
     REAL scale, em = font_px(g, font, &scale);
     const Gdi &f = gdi();
-    HDC dc = f.CreateCompatibleDC(nullptr);
-    if (!dc) return OutOfMemory;
     bool aa = g->st.text_hint != 1 && g->st.text_hint != 2;   /* SingleBitPerPixel(GridFit) are aliased */
-    HANDLE hf = make_font(font, em, aa ? 4 /* ANTIALIASED_QUALITY */ : 3 /* NONANTIALIASED_QUALITY */);
-    HANDLE oldf = f.SelectObject(dc, hf);
+    GpFontDC fd(font, em, aa ? 4 /* ANTIALIASED_QUALITY */ : 3 /* NONANTIALIASED_QUALITY */);
+    if (!fd.ok()) return OutOfMemory;
+    HDC dc = fd.dc;
     GpPointF o = xf(dm, rc_in.X, rc_in.Y);
     REAL lw = rc_in.Width * fabsf(dm.m[0]), lh = rc_in.Height * fabsf(dm.m[3]);
     UINT dtf;
@@ -3564,9 +3571,6 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
             f.DeleteObject(dib);
         }
     }
-    f.SelectObject(dc, oldf);
-    if (hf) f.DeleteObject(hf);
-    f.DeleteDC(dc);
     return st;
 }
 
@@ -3590,12 +3594,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
     GpMatrix dm = device_matrix(g);
     if (m) dm = mul(*m, dm);
     if (dm.m[1] != 0 || dm.m[2] != 0) {
-        const Gdi &f = gdi();
-        HDC dc = f.CreateCompatibleDC(nullptr);
-        if (!dc) return OutOfMemory;
         const REAL ref = 1024.f;
-        HANDLE hf = make_font(font, ref, 4);
-        HANDLE oldf = f.SelectObject(dc, hf);
+        GpFontDC fd(font, ref, 4);
+        if (!fd.ok()) return OutOfMemory;
+        HDC dc = fd.dc;
         REAL k = font_em_world(g, font) / ref;
         auto ext = (BOOL (WINAPI *)(HDC, const WORD *, int, int, int *, int *, void *))gp_api("gdi32", (flags & 1) ? "GetTextExtentExPointW" : "GetTextExtentExPointI");
         GpPath path;
@@ -3610,9 +3612,6 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
                 cur_pos.X += (REAL)sz[0] * k;
             }
         }
-        f.SelectObject(dc, oldf);
-        if (hf) f.DeleteObject(hf);
-        f.DeleteDC(dc);
         if (st != Ok || path.pts.empty()) return st;
         std::vector<Poly> figs;
         flatten(path, dm, FlatnessDefault, figs, nullptr);
@@ -3620,33 +3619,36 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
     }
     REAL scale, em = font_px(g, font, &scale);
     const Gdi &f = gdi();
-    HDC dc = f.CreateCompatibleDC(nullptr);
-    if (!dc) return OutOfMemory;
     bool aa = g->st.text_hint != 1 && g->st.text_hint != 2;
-    HANDLE hf = make_font(font, em, aa ? 4 : 3);
-    HANDLE oldf = f.SelectObject(dc, hf);
+    GpFontDC fd(font, em, aa ? 4 : 3);
+    if (!fd.ok()) return OutOfMemory;
+    HDC dc = fd.dc;
     TEXTMETRIC_ tm = {};
     f.GetTextMetricsW(dc, &tm);
     /* the device positions of the glyph origins; with RealizedAdvance only the first is given */
-    size_t dp_bytes = 0, dx_bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &dp_bytes) || !tt::checked_mul((size_t)n, sizeof(INT), &dx_bytes)) {
-        f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory;
-    }
+    size_t dp_bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(GpPointF), &dp_bytes)) return OutOfMemory;
     std::unique_ptr<GpPointF[], decltype(&free)> dp((GpPointF *)malloc(dp_bytes), &free);
-    std::unique_ptr<INT[], decltype(&free)> dx((INT *)malloc(dx_bytes), &free);
-    if (!dp || !dx) {
-        f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory;
-    }
+    GuestStage<INT, 256> dx;
+    if (!dp || !dx.alloc((size_t)n)) return OutOfMemory;
     auto ext = (BOOL (WINAPI *)(HDC, const WORD *, int, int, int *, int *, void *))gp_api("gdi32", (flags & 1) ? "GetTextExtentExPointW" : "GetTextExtentExPointI");
-    for (INT i = 0; i < n; i++) {
-        INT fit = 0, a = 0; LONG sz[2];
-        ext(dc, text + i, 1, 0, &fit, &a, sz);
-        dx[i] = (INT)sz[0];
-        dp[i] = (flags & 4) && i ? GpPointF{ dp[i - 1].X + dx[i - 1], dp[i - 1].Y } : xf(dm, pos[i].X, pos[i].Y);
+    bool has_surr = false;
+    if (flags & 1) for (INT i = 0; i < n; i++) if (text[i] >= 0xD800 && text[i] <= 0xDFFF) { has_surr = true; break; }
+    LONG sz_tot[2] = {};
+    if (!has_surr && ext && ext(dc, text, n, 0, nullptr, dx.p, sz_tot) != FALSE) {
+        for (INT i = n - 1; i > 0; i--) dx.p[i] -= dx.p[i - 1];
+    } else {
+        for (INT i = 0; i < n; i++) {
+            INT fit = 0, a = 0; LONG sz[2] = {};
+            if (ext) ext(dc, text + i, 1, 0, &fit, &a, sz);
+            dx.p[i] = (INT)sz[0];
+        }
     }
+    for (INT i = 0; i < n; i++)
+        dp[i] = (flags & 4) && i ? GpPointF{ dp[i - 1].X + dx.p[i - 1], dp[i - 1].Y } : xf(dm, pos[i].X, pos[i].Y);
     REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
     for (INT i = 0; i < n; i++) {
-        minx = std::min(minx, dp[i].X); maxx = std::max(maxx, dp[i].X + dx[i] + tm.tmHeight);
+        minx = std::min(minx, dp[i].X); maxx = std::max(maxx, dp[i].X + dx.p[i] + tm.tmHeight);
         miny = std::min(miny, dp[i].Y - tm.tmAscent); maxy = std::max(maxy, dp[i].Y + tm.tmDescent);
     }
     INT x0 = (INT)floorf(clamp_dev(minx)) - 1, y0 = (INT)floorf(clamp_dev(miny)) - 1;
@@ -3665,9 +3667,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
             f.SetTextColor(dc, 0xffffff);
             auto textout = (BOOL (WINAPI *)(HDC, int, int, UINT, const void *, const WORD *, UINT, const INT *))gp_api("gdi32", "ExtTextOutW");
             auto align = (UINT (WINAPI *)(HDC, UINT))gp_api("gdi32", "SetTextAlign");
-            align(dc, 24 /* TA_BASELINE */);
+            UINT old_align = align(dc, 24 /* TA_BASELINE */);
             for (INT i = 0; i < n; i++)
                 textout(dc, (INT)lrintf(clamp_dev(dp[i].X)) - x0, (INT)lrintf(clamp_dev(dp[i].Y)) - y0, (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */, nullptr, text + i, 1, nullptr);
+            align(dc, old_align);
             Surf sf;
             st = surf_begin(g, x0, y0, x1, y1, sf);
             if (st == Ok) {
@@ -3691,9 +3694,6 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
             f.DeleteObject(dib);
         }
     }
-    f.SelectObject(dc, oldf);
-    if (hf) f.DeleteObject(hf);
-    f.DeleteDC(dc);
     return st;
 }
 
@@ -3722,10 +3722,9 @@ static WINAPI TT_NOSP GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *
         REAL sy = hypotf(dm.m[2], dm.m[3]);
         if (!(sy > 0)) sy = 1;
         const Gdi &f = gdi();
-        HDC dc = f.CreateCompatibleDC(nullptr);
-        if (!dc) return OutOfMemory;
-        HANDLE hf = make_font(font, em, 4);
-        HANDLE oldf = f.SelectObject(dc, hf);
+        GpFontDC fd(font, em, 4);
+        if (!fd.ok()) return OutOfMemory;
+        HDC dc = fd.dc;
         TextLayout tl = { 0, 0, 0, 0, 0 };
         UINT dtf;
         UINT dm_m[4];
@@ -3741,7 +3740,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *
                 REAL pad = fmt && fmt->typographic ? 0 : em / 6;
                 REAL inner = lw - 2 * pad;
                 GuestStage<int, 256> adv;
-                if (!adv.alloc((size_t)n)) { f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory; }
+                if (!adv.alloc((size_t)n)) return OutOfMemory;
                 SIZE_ sz = {}; int gf = 0;
                 f.GetTextExtentExPointW(dc, s, n, 0, &gf, adv.p, &sz);
                 INT k = 0;
@@ -3755,9 +3754,6 @@ static WINAPI TT_NOSP GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *
                 tl.x = lx + (align == 1 ? (lw - tl.w) / 2 : align == 2 ? lw - tl.w : 0);
             }
         }
-        f.SelectObject(dc, oldf);
-        if (hf) f.DeleteObject(hf);
-        f.DeleteDC(dc);
         if (vert) {
             out_b = GpRectF{ tl.y / sy, tl.x / sy, tl.h / sy, tl.w / sy };
             if (!noclip && rc_in.Width > 0 && out_b.Width > rc_in.Width) out_b.Width = rc_in.Width;
@@ -3777,16 +3773,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *
 /* the GDI text metrics of font at em pixels; false: no DC */
 static WINAPI TT_NOSP bool font_tm(const GpFont *font, REAL em, TEXTMETRIC_ *tm)
 {
-    const Gdi &f = gdi();
-    HDC dc = f.CreateCompatibleDC(nullptr);
-    if (!dc) return false;
-    HANDLE hf = make_font(font, em, 4);
-    HANDLE old = f.SelectObject(dc, hf);
+    GpFontDC fd(font, em, 4);
+    if (!fd.ok()) return false;
     *tm = {};
-    f.GetTextMetricsW(dc, tm);
-    f.SelectObject(dc, old);
-    if (hf) f.DeleteObject(hf);
-    f.DeleteDC(dc);
+    gdi().GetTextMetricsW(fd.dc, tm);
     return true;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetFontHeight(const GpFont *font, const GpGraphics *g, REAL *h)

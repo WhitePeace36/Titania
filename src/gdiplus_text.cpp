@@ -12,7 +12,10 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/retire_drain.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <limits.h>
 #include <algorithm>
 #include <map>
@@ -102,32 +105,201 @@ struct GuestStage {
     GuestStage(const GuestStage &) = delete;
     GuestStage &operator=(const GuestStage &) = delete;
 };
-/* a DC with the family's font at em pixels (style: FontStyle bits) */
+}
+extern "C" unsigned tt_gdi_font_generation(void);
+extern __thread bool tt_unwind_ending;
+namespace gp {
+struct ScratchFontKey {
+    LONG height;
+    BYTE style;
+    BYTE quality;
+    WCHAR face[32];
+    bool operator==(const ScratchFontKey &o) const {
+        return height == o.height && style == o.style && quality == o.quality &&
+               memcmp(face, o.face, sizeof face) == 0;
+    }
+};
+struct ScratchFontDC {
+    static constexpr int MRU = 8;
+    HDC dc = nullptr;
+    HANDLE default_font = nullptr;
+    HANDLE cur_font = nullptr;
+    unsigned font_gen = 0;
+    int mru_n = 0;
+    ScratchFontKey keys[MRU] = {};
+    HANDLE fonts[MRU] = {};
+    ScratchFontDC *next = nullptr;
+};
+static pthread_mutex_t g_scratch_dc_mu = PTHREAD_MUTEX_INITIALIZER;
+static ScratchFontDC *g_scratch_dc_free = nullptr;
+static int g_scratch_dc_cnt = 0;
+static ScratchFontDC *g_scratch_dc_retired = nullptr;
+
+static void destroy_scratch_dc(ScratchFontDC *s)
+{
+    if (!s) return;
+    const Gdi &g = gdi();
+    if (s->dc && s->default_font) g.SelectObject(s->dc, s->default_font);
+    for (int i = 0; i < s->mru_n; i++) if (s->fonts[i]) g.DeleteObject(s->fonts[i]);
+    if (s->dc) g.DeleteDC(s->dc);
+    delete s;
+}
+static void drain_retired_scratch_dcs(void);
+TT_RETIRE_DRAIN_HOOK(g_scratch_dc_drain_hook, drain_retired_scratch_dcs)
+static void drain_retired_scratch_dcs(void)
+{
+    if (tt_nosuspend || tt_unwind_ending) {
+        if (__atomic_load_n(&g_scratch_dc_retired, __ATOMIC_ACQUIRE))
+            tt_retire_drain_mark(&g_scratch_dc_drain_hook);
+        return;
+    }
+    ScratchFontDC *list = __atomic_exchange_n(&g_scratch_dc_retired, (ScratchFontDC *)nullptr, __ATOMIC_SEQ_CST);
+    while (list) {
+        ScratchFontDC *s = list;
+        list = s->next;
+        s->next = nullptr;
+        destroy_scratch_dc(s);
+    }
+}
+void gp_font_dc_retire(void *tok)
+{
+    auto *s = static_cast<ScratchFontDC *>(tok);
+    if (!s) return;
+    ScratchFontDC *head = __atomic_load_n(&g_scratch_dc_retired, __ATOMIC_RELAXED);
+    do { s->next = head; }
+    while (!__atomic_compare_exchange_n(&g_scratch_dc_retired, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_scratch_dc_drain_hook);
+}
+
+static bool scratch_dc_select(ScratchFontDC *s, const WCHAR *face, REAL em, INT style, BYTE quality)
+{
+    const Gdi &g = gdi();
+    unsigned gen = tt_gdi_font_generation();
+    if (__builtin_expect(s->font_gen != gen, 0)) {
+        if (s->default_font && s->cur_font != s->default_font) g.SelectObject(s->dc, s->default_font);
+        for (int i = 0; i < s->mru_n; i++) if (s->fonts[i]) g.DeleteObject(s->fonts[i]);
+        s->mru_n = 0;
+        s->cur_font = s->default_font;
+        s->font_gen = gen;
+    }
+    ScratchFontKey k{};
+    REAL clamped = !(em > 1.f) ? 1.f : em > 1e8f ? 1e8f : em;
+    k.height = -(LONG)lrintf(clamped);
+    k.style = (BYTE)(style & 15);
+    k.quality = quality;
+    for (int i = 0; i < 31 && face[i]; i++) k.face[i] = face[i];
+    for (int i = 0; i < s->mru_n; i++) {
+        if (s->keys[i] == k) {
+            HANDLE hf = s->fonts[i];
+            if (i > 0) {
+                for (int j = i; j > 0; j--) { s->keys[j] = s->keys[j - 1]; s->fonts[j] = s->fonts[j - 1]; }
+                s->keys[0] = k;
+                s->fonts[0] = hf;
+            }
+            if (s->cur_font != hf) {
+                g.SelectObject(s->dc, hf);
+                s->cur_font = hf;
+            }
+            return true;
+        }
+    }
+    LOGFONTW_ lf = {};
+    lf.lfHeight = k.height;
+    lf.lfWeight = (k.style & 1) ? 700 : 400;
+    lf.lfItalic = (k.style & 2) != 0;
+    lf.lfUnderline = (k.style & 4) != 0;
+    lf.lfStrikeOut = (k.style & 8) != 0;
+    lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
+    lf.lfQuality = quality;
+    memcpy(lf.lfFaceName, k.face, sizeof lf.lfFaceName);
+    HANDLE hf = g.CreateFontIndirectW(&lf);
+    if (!hf) return false;
+    HANDLE prev = g.SelectObject(s->dc, hf);
+    if (!s->default_font) s->default_font = prev;
+    s->cur_font = hf;
+    if (s->mru_n == ScratchFontDC::MRU) {
+        g.DeleteObject(s->fonts[ScratchFontDC::MRU - 1]);
+        s->mru_n--;
+    }
+    for (int j = s->mru_n; j > 0; j--) { s->keys[j] = s->keys[j - 1]; s->fonts[j] = s->fonts[j - 1]; }
+    s->keys[0] = k;
+    s->fonts[0] = hf;
+    s->mru_n++;
+    return true;
+}
+void gp_font_dc_release(void *tok, tt::UnwindUndo *u)
+{
+    auto *s = static_cast<ScratchFontDC *>(tok);
+    if (!s) return;
+    bool retired = false;
+    {
+        tt::NoStop ns;
+        bool pooled = false;
+        {
+            tt::ScopedLock l(g_scratch_dc_mu);
+            if (g_scratch_dc_cnt < 64) {
+                s->next = g_scratch_dc_free;
+                g_scratch_dc_free = s;
+                g_scratch_dc_cnt++;
+                pooled = true;
+            }
+        }
+        if (!pooled) {
+            gp_font_dc_retire(s);
+            retired = true;
+        }
+        if (u) u->end();
+    }
+    if (retired) drain_retired_scratch_dcs();
+}
+HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void **tok, tt::UnwindUndo *u)
+{
+    *tok = nullptr;
+    ScratchFontDC *s = nullptr;
+    {
+        tt::NoStop ns;
+        {
+            tt::ScopedLock l(g_scratch_dc_mu);
+            if (g_scratch_dc_free) {
+                s = g_scratch_dc_free;
+                g_scratch_dc_free = s->next;
+                s->next = nullptr;
+                g_scratch_dc_cnt--;
+            }
+        }
+        if (!s) {
+            s = new (std::nothrow) ScratchFontDC();
+            if (s) {
+                s->dc = gdi().CreateCompatibleDC(nullptr);
+                if (!s->dc) { delete s; s = nullptr; }
+            }
+        }
+        if (s && u) u->held(s);
+    }
+    if (!s) return nullptr;
+    if (!scratch_dc_select(s, face, em, style, quality)) {
+        gp_font_dc_release(s, u);
+        return nullptr;
+    }
+    *tok = s;
+    return s->dc;
+}
+}
+namespace {
+/* a pooled scratch DC with the family's font at em pixels (style: FontStyle bits) */
 struct FontDC {
     HDC dc = nullptr;
-    HANDLE font = nullptr, old = nullptr;
-    FontDC(const WCHAR *face, REAL em, INT style)
+    void *tok = nullptr;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) FontDC(const WCHAR *face, REAL em, INT style, BYTE quality = 0)
+        : undo_(nullptr, gp::gp_font_dc_retire, /*at_end=*/true)
     {
-        const Gdi &g = gdi();
-        LOGFONTW_ lf = {};
-        REAL clamped = !(em > 1.f) ? 1.f : em > 1e8f ? 1e8f : em;
-        lf.lfHeight = -(LONG)lrintf(clamped);
-        lf.lfWeight = style & 1 ? 700 : 400;
-        lf.lfItalic = (style & 2) != 0; lf.lfUnderline = (style & 4) != 0; lf.lfStrikeOut = (style & 8) != 0;
-        lf.lfCharSet = 1;
-        for (int i = 0; i < 31 && face[i]; i++) lf.lfFaceName[i] = face[i];
-        dc = g.CreateCompatibleDC(nullptr);
-        font = g.CreateFontIndirectW(&lf);
-        if (dc && font) old = g.SelectObject(dc, font);
+        dc = gp::gp_font_dc_acquire(face, em, style, quality, &tok, &undo_);
     }
-    ~FontDC()
-    {
-        const Gdi &g = gdi();
-        if (old) g.SelectObject(dc, old);
-        if (font) g.DeleteObject(font);
-        if (dc) g.DeleteDC(dc);
-    }
-    bool ok() const { return dc && font; }
+    __attribute__((always_inline)) ~FontDC() { if (tok) gp::gp_font_dc_release(tok, &undo_); }
+    bool ok() const { return dc != nullptr; }
+    FontDC(const FontDC &) = delete;
+    FontDC &operator=(const FontDC &) = delete;
 };
 }
 
@@ -490,23 +662,76 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
 
 /* ================================================================== family and font metrics */
 namespace {
+struct DmKey {
+    WCHAR fam[32];
+    INT style;
+    bool operator==(const DmKey &o) const { return style == o.style && memcmp(fam, o.fam, sizeof fam) == 0; }
+};
+struct DmKeyHash {
+    size_t operator()(const DmKey &k) const {
+        size_t h = 2166136261u ^ ((size_t)(unsigned)k.style * 2654435761u);
+        for (int i = 0; i < 32 && k.fam[i]; i++) { h ^= (size_t)k.fam[i]; h *= 16777619u; }
+        return h;
+    }
+};
+struct DmVal { UINT m[4]; };
+pthread_rwlock_t g_dm_rw = PTHREAD_RWLOCK_INITIALIZER;
+unsigned g_dm_gen = 0;
+std::unordered_map<DmKey, DmVal, DmKeyHash> g_dm_cache;
 }
 namespace gp {
-/* the design metrics: em square, ascent, descent, line spacing in font units */
+/* the design metrics: em square, ascent, descent, line spacing in font units (cached per font generation) */
 bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
 {
-    FontDC probe(fam->name, 16, style);
-    if (!probe.ok()) return false;
-    BYTE buf[1024];
-    UINT sz = gdi().GetOutlineTextMetricsW(probe.dc, sizeof buf, buf);
-    UINT em = 2048;
-    if (sz >= 100) memcpy(&em, buf + 96, 4);   /* OUTLINETEXTMETRICW.otmEMSquare (the same offset in both ABIs) */
-    if (!em || em > 16384) em = 2048;
-    FontDC f(fam->name, (REAL)em, style);
-    TEXTMETRICW_ tm = {};
-    if (!f.ok() || !gdi().GetTextMetricsW(f.dc, &tm)) return false;
-    m[0] = em; m[1] = (UINT)tm.tmAscent; m[2] = (UINT)tm.tmDescent; m[3] = (UINT)(tm.tmHeight + tm.tmExternalLeading);
-    return true;
+    unsigned gen = tt_gdi_font_generation();
+    DmKey key{};
+    key.style = style & 15;
+    for (int i = 0; i < 31 && fam->name[i]; i++) {
+        WCHAR c = fam->name[i];
+        key.fam[i] = (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c;
+    }
+    {
+        tt::ScopedRdLock rl(g_dm_rw);
+        if (g_dm_gen == gen) {
+            auto it = g_dm_cache.find(key);
+            if (it != g_dm_cache.end()) {
+                memcpy(m, it->second.m, sizeof(UINT) * 4);
+                return true;
+            }
+        }
+    }
+    bool ok = false;
+    DmVal val{};
+    {
+        FontDC probe(fam->name, 16, style);
+        if (probe.ok()) {
+            BYTE buf[1024];
+            UINT sz = gdi().GetOutlineTextMetricsW(probe.dc, sizeof buf, buf);
+            UINT em = 2048;
+            if (sz >= 100) memcpy(&em, buf + 96, 4);   /* OUTLINETEXTMETRICW.otmEMSquare (the same offset in both ABIs) */
+            if (!em || em > 16384) em = 2048;
+            TEXTMETRICW_ tm = {};
+            if (scratch_dc_select(static_cast<ScratchFontDC *>(probe.tok), fam->name, (REAL)em, style, 0) &&
+                gdi().GetTextMetricsW(probe.dc, &tm)) {
+                ok = true;
+                val.m[0] = em;
+                val.m[1] = (UINT)tm.tmAscent;
+                val.m[2] = (UINT)tm.tmDescent;
+                val.m[3] = (UINT)(tm.tmHeight + tm.tmExternalLeading);
+            }
+        }
+    }
+    if (ok) {
+        {
+            tt::ScopedWrLock wl(g_dm_rw);
+            unsigned cur = tt_gdi_font_generation();
+            if (g_dm_gen != cur) { g_dm_cache.clear(); g_dm_gen = cur; }
+            if (cur == gen && tt::try_hash_insert_probe(g_dm_cache))
+                g_dm_cache[key] = val;
+        }
+        memcpy(m, val.m, sizeof(UINT) * 4);
+    }
+    return ok;
 }
 }
 namespace {
@@ -818,12 +1043,30 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
             REAL adv_scale = em_world / ref_em;
             REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
             REAL x = pos[0].X, y = pos[0].Y;
-            for (INT i = 0; i < n; i++) {
+            bool cmap = (flags & DriverStringOptionsCmapLookup) != 0;
+            bool has_surr = false;
+            if (cmap) {
+                for (INT i = 0; i < n; i++) if (text[i] >= 0xD800 && text[i] <= 0xDFFF) { has_surr = true; break; }
+            }
+            GuestStage<int, 256> dx;
+            bool batched = false;
+            if (!has_surr && dx.alloc((size_t)n)) {
                 SIZE_ sz{};
-                int fit = 0, a = 0;
-                if (flags & DriverStringOptionsCmapLookup) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
-                else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
-                REAL adv = (REAL)sz.cx * adv_scale;
+                batched = cmap ? (gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text, n, 0, nullptr, dx.p, &sz) != FALSE)
+                               : (gdi().GetTextExtentExPointI(fd.dc, text, n, 0, nullptr, dx.p, &sz) != FALSE);
+            }
+            for (INT i = 0; i < n; i++) {
+                int adv_px = 0;
+                if (batched) {
+                    adv_px = dx.p[i] - (i ? dx.p[i - 1] : 0);
+                } else {
+                    SIZE_ sz{};
+                    int fit = 0, a = 0;
+                    if (cmap) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
+                    else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
+                    adv_px = (int)sz.cx;
+                }
+                REAL adv = (REAL)adv_px * adv_scale;
                 if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X; y = pos[i].Y; }
                 if (vert) {
                     minx = std::min(minx, x - ascent); maxx = std::max(maxx, x + descent);

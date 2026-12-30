@@ -730,6 +730,8 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     /* FLock levels the lock's owner holds, and the font faces of emptied glyph atlases (application objects): those are
      * released once the outermost FLock has unlocked */
     uint32_t flock_depth = 0;
+    Factory *prev_flock = nullptr;
+    std::vector<std::pair<uint32_t, Factory *>> nested_prev;
     std::vector<tt::IUnknown *> dropped_faces;
     explicit Factory(bool multi) : mt(multi)
     {
@@ -794,16 +796,25 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src);
-/* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 so single-threaded WINAPI callers suffer 0 XMM spills.
+/* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 and returns `at` by value in EAX so callers never take
+ * a local stack address (&at), avoiding -fstack-protector-strong __stack_chk_fail@PLT and 10 BB0 XMM6-15 spills.
  * Lock acquisition/release and tt_unwind_locks push/pop run atomically under tt::NoStop (no mutex leak on TerminateThread). */
-static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f, uintptr_t fp, unsigned *at_out)
+static unsigned WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f, uintptr_t fp)
 {
-    Factory *prev = t_flock_factory;
+    unsigned at_out = 0xFFFFFFFFu;
     auto publish = [&]() {
+        Factory *prev = t_flock_factory;
+        if (f->flock_depth == 0) {
+            f->prev_flock = prev;
+            if (!f->nested_prev.empty()) f->nested_prev.clear();
+        } else if (__builtin_expect(prev != f, 0)) {
+            if (tt::try_vec_grow(f->nested_prev, f->nested_prev.size() + 1))
+                f->nested_prev.push_back({ f->flock_depth, prev });
+        }
         f->flock_depth++;
         t_flock_factory = f;
         unsigned n = tt_unwind_locks.n;
-        *at_out = n;
+        at_out = n;
         if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
             tt_unwind_locks.e[n] = { fp, f,
                 [](void *p) {
@@ -811,8 +822,13 @@ static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f
                         Factory *ff = (Factory *)p;
                         std::vector<tt::IUnknown *> v;
                         if (!--ff->flock_depth) {
-                            if (t_flock_factory == ff) t_flock_factory = nullptr;
+                            if (t_flock_factory == ff) t_flock_factory = ff->prev_flock;
+                            ff->prev_flock = nullptr;
+                            if (!tt_unwind_ending && !ff->nested_prev.empty()) ff->nested_prev.clear();
                             if (!tt_unwind_ending && !ff->dropped_faces.empty()) v.swap(ff->dropped_faces);
+                        } else if (!tt_unwind_ending && !ff->nested_prev.empty() && ff->nested_prev.back().first == ff->flock_depth) {
+                            t_flock_factory = ff->nested_prev.back().second;
+                            ff->nested_prev.pop_back();
                         }
                         pthread_mutex_unlock(&ff->lock);
                         if (!v.empty()) release_dropped_faces(v);
@@ -824,13 +840,13 @@ static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f
     };
     {
         tt::NoStop ns;
-        if (!pthread_mutex_trylock(&f->lock)) { publish(); return prev; }
+        if (!pthread_mutex_trylock(&f->lock)) { publish(); return at_out; }
     }
     tt::may_end();
     tt::NoStop ns;
     tt_mutex_lock_blocked(&f->lock);
     publish();
-    return prev;
+    return at_out;
 }
 /* Release drained guest font-face refs under UnwindUndo so an SEH unwind neither leaks the vector nor drops remaining refs. */
 struct FaceDrain {
@@ -861,13 +877,20 @@ static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt
     d->v.swap(src);
     face_drain_run(d);
 }
-static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Factory *prev, unsigned at)
+static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, unsigned at)
 {
     std::vector<tt::IUnknown *> v;
     {
         tt::NoStop ns;
-        t_flock_factory = prev;
-        if (!--f->flock_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
+        if (!--f->flock_depth) {
+            t_flock_factory = f->prev_flock;
+            f->prev_flock = nullptr;
+            if (!f->nested_prev.empty()) f->nested_prev.clear();
+            if (!f->dropped_faces.empty()) v.swap(f->dropped_faces);
+        } else if (__builtin_expect(!f->nested_prev.empty() && f->nested_prev.back().first == f->flock_depth, 0)) {
+            t_flock_factory = f->nested_prev.back().second;
+            f->nested_prev.pop_back();
+        }
         pthread_mutex_unlock(&f->lock);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
@@ -877,16 +900,15 @@ static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Fa
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
 struct FLock {
     Factory *f;
-    Factory *prev_f = nullptr;
     unsigned at = 0xFFFFFFFFu;
     __attribute__((always_inline)) explicit FLock(Factory *f_)
         : f(__builtin_expect(f_ && f_->mt, 0) ? f_ : nullptr)
     {
-        if (__builtin_expect(f != nullptr, 0)) prev_f = flock_enter_ms(f, (uintptr_t)__builtin_frame_address(0), &at);
+        if (__builtin_expect(f != nullptr, 0)) at = flock_enter_ms(f, (uintptr_t)__builtin_frame_address(0));
     }
     __attribute__((always_inline)) ~FLock()
     {
-        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f, prev_f, at);
+        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f, at);
     }
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
@@ -896,6 +918,8 @@ struct FLock {
 struct FUnlock {
     Factory *f;
     Factory *prev_f = nullptr;
+    Factory *saved_prev_flock = nullptr;
+    std::vector<std::pair<uint32_t, Factory *>> saved_nested;
     uint32_t saved_depth = 0;
     uint32_t mask = 0;
     explicit FUnlock(Factory *f_) : f(f_ && f_->mt && t_flock_factory == f_ ? f_ : nullptr)
@@ -910,6 +934,9 @@ struct FUnlock {
                 if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             prev_f = t_flock_factory;
+            saved_prev_flock = f->prev_flock;
+            f->prev_flock = nullptr;
+            saved_nested.swap(f->nested_prev);
             saved_depth = f->flock_depth;
             f->flock_depth = 0;
             t_flock_factory = nullptr;
@@ -924,6 +951,8 @@ struct FUnlock {
         auto finish = [&]() {
             for (uint32_t k = 1; k < saved_depth; k++) pthread_mutex_lock(&f->lock);
             f->flock_depth = saved_depth;
+            f->prev_flock = saved_prev_flock;
+            f->nested_prev.swap(saved_nested);
             t_flock_factory = prev_f;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;

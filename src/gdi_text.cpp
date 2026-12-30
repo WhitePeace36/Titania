@@ -512,7 +512,7 @@ typedef struct {
     BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
-struct font_cache { double sy, sx; bool mono; gdi_face *face; bool have_tm = false; TEXTMETRICW_ tm = {}; int raster_cell = -1; };
+struct font_cache { double sy, sx; bool mono; gdi_face *face; bool have_tm = false; TEXTMETRICW_ tm = {}; char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF }; int raster_cell = -1; };
 std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
 std::map<face_key, gdi_face *> faces;
 
@@ -1939,40 +1939,48 @@ constexpr int max_shared_text = 256;   /* characters: longer runs go to the excl
 static int logical_y_dir(const gdi_dc *dc) { return (dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0) ? -1 : 1; }
 struct tm_raw { uint32_t w[15]; };
 static_assert(sizeof(tm_raw) == sizeof(TEXTMETRICW_), "tm_raw covers all 60 bytes including tail padding");
-static WINAPI __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir)
+static WINAPI __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir, bool *is_raster_out = nullptr, char_range *cr_out = nullptr)
 {
     TEXTMETRICW_ got;
     {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f, false)) return FALSE;
         fill_metrics(dc, font, f, &got);
-        if (font_cache *c = realized_at(font, dc)) { *(tm_raw *)&c->tm = *(const tm_raw *)&got; c->have_tm = true; }
+        char_range cr = font_char_range(f->main.file);
+        if (font_cache *c = realized_at(font, dc)) { *(tm_raw *)&c->tm = *(const tm_raw *)&got; c->cr = cr; c->have_tm = true; }
         if (y_dir) *y_dir = logical_y_dir(dc);
+        if (is_raster_out) *is_raster_out = raster_font(font);
+        if (cr_out) *cr_out = cr;
     }
     if (!tt_mem_writable(tm, sizeof *tm)) { tt_raise_av(true, tm); return FALSE; }
     *(tm_raw *)tm = *(const tm_raw *)&got;
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm, int *y_dir = nullptr)
+static WINAPI TT_NOSP BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm, int *y_dir = nullptr, bool *is_raster_out = nullptr, char_range *cr_out = nullptr)
 {
     if (__builtin_expect(!tm, 0)) return FALSE;
     tm_raw got; bool have = false;
     {
         text_shared t(h);
-        if (__builtin_expect(t.dc && t.fc->have_tm, 1)) { got = *(const tm_raw *)&t.fc->tm; have = true; if (y_dir) *y_dir = logical_y_dir(t.dc); }
+        if (__builtin_expect(t.dc && t.fc->have_tm, 1)) {
+            got = *(const tm_raw *)&t.fc->tm;
+            have = true;
+            if (y_dir) *y_dir = logical_y_dir(t.dc);
+            if (is_raster_out) *is_raster_out = false;
+            if (cr_out) *cr_out = t.fc->cr;
+        }
     }
-    if (__builtin_expect(!have || ((uintptr_t)tm & 4095u) > 4096u - sizeof(TEXTMETRICW_), 0)) return get_text_metrics_w_slow(h, tm, y_dir);
+    if (__builtin_expect(!have || ((uintptr_t)tm & 4095u) > 4096u - sizeof(TEXTMETRICW_), 0)) return get_text_metrics_w_slow(h, tm, y_dir, is_raster_out, cr_out);
     *(tm_raw *)tm = got;   /* copy all 60 bytes incl. tail padding; a bad pointer is the program's AV (sweep112) */
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm) { return get_text_metrics_w(h, tm); }
 static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
 {
-    TEXTMETRICW_ w;
-    if (!get_text_metrics_w(h, &w)) return FALSE;
+    alignas(64) TEXTMETRICW_ w;
     char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
     bool is_raster = false;
-    { gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f; if (dc_font(h, &dc, &font, &f)) { is_raster = raster_font(font); cr = font_char_range(f->main.file); } }
+    if (!get_text_metrics_w(h, &w, nullptr, &is_raster, &cr)) return FALSE;
     if (!out || !tt_mem_writable(out, 53)) { tt_raise_av(true, out); return FALSE; }
     uint8_t *o = (uint8_t *)out;
     memcpy(o, &w, 44);
@@ -2033,6 +2041,14 @@ static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
 }
 static bool gdi_has_dc(HDC h, bool set_inv_handle)
 {
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect((bool)sg, 1)) {
+            if (gdi_get_shared(h, G_DC)) return true;
+            if (set_inv_handle) tt_set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+    }
     gdi_guard g;
     if (gdi_get_dc(h)) return true;
     if (set_inv_handle) tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2354,6 +2370,22 @@ static UINT font_cp_from_charset(BYTE cs)
 }
 static UINT font_cp_of(HDC h)
 {
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect((bool)sg, 1)) {
+            gdi_dc *dc = static_cast<gdi_dc *>(gdi_get_shared(h, G_DC));
+            if (!dc) return tt_acp;
+            if (gdi_obj_fast_trylock(dc)) {
+                UINT cp = tt_acp;
+                if (gdi_get_shared(h, G_DC) == dc) {
+                    gdi_font *font = static_cast<gdi_font *>(gdi_get_shared(dc->s.font, G_FONT));
+                    if (font) cp = font_cp_from_charset(font->lf.lfCharSet);
+                }
+                gdi_obj_fast_unlock(dc);
+                return cp;
+            }
+        }
+    }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return tt_acp;
     return font_cp_from_charset(font->lf.lfCharSet);
@@ -2377,6 +2409,63 @@ static UINT cp_char_to_u16(UINT cp, UINT c)
     if (m2w && m2w(cp, 0, b, n, w, 2) == 1) return w[0];
     return tt_acp_to_utf16(b, n, w, 2) == 1 ? w[0] : (c & 0xFF);
 }
+/* Batch-convert an a_range_ok() range [first, first + n - 1] (n <= 256) to UTF-16 outside the GDI lock. */
+static void cp_range_to_u16(UINT cp, UINT first, size_t n, WCHAR *out)
+{
+    if (!cp_is_dbcs(cp) && first + n - 1 <= 0xFFu) {
+        size_t hi_off = n;
+        for (size_t i = 0; i < n; i++) {
+            UINT c = first + (UINT)i;
+            if (c < 0x80u) out[i] = (WCHAR)c;
+            else { hi_off = i; break; }
+        }
+        if (hi_off < n) {
+            size_t cnt = n - hi_off;
+            char buf[256];
+            for (size_t j = 0; j < cnt; j++) buf[j] = (char)(first + hi_off + j);
+            typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+            static void *m2w_slot;
+            auto m2w = (m2w_t)tt_cached_builtin(&m2w_slot, "kernel32", "MultiByteToWideChar");
+            if (!m2w || m2w(cp, 0, buf, (int)cnt, out + hi_off, (int)cnt) != (int)cnt) {
+                for (size_t j = 0; j < cnt; j++) out[hi_off + j] = (WCHAR)cp_char_to_u16(cp, first + (UINT)(hi_off + j));
+            }
+        }
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        UINT c = first + (UINT)i;
+        out[i] = c < 0x80u ? (WCHAR)c : (WCHAR)cp_char_to_u16(cp, c);
+    }
+}
+static BOOL get_char_widths_u16_host(HDC h, const WCHAR *u16, size_t n, int *out, bool *is_raster_out = nullptr)
+{
+    {
+        text_shared t(h);
+        if (t.dc) {
+            gdi_face *f = t.fc->face;
+            double sx = gdi_scale_x(t.dc);
+            bool ok = true;
+            for (size_t i = 0; i < n; i++) {
+                const char_hit *hit = f->chars.peek(u16[i]);
+                if (!hit) { ok = false; break; }
+                const glyph *gl = hit->who->glyphs.peek(hit->gi);
+                if (!gl) { ok = false; break; }
+                out[i] = (int)lround(sx ? gl->adv / sx : gl->adv);
+            }
+            if (ok) {
+                if (is_raster_out) *is_raster_out = false;
+                return TRUE;
+            }
+        }
+    }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (is_raster_out) *is_raster_out = raster_font(font);
+    double sx = gdi_scale_x(dc);
+    face_pin pin(f);
+    for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, u16[i], &gi, true); int adv = render(*fi, gi, f).adv; out[i] = (int)lround(sx ? adv / sx : adv); }
+    return TRUE;
+}
 /* the code range of GetCharWidth(32)A, GetCharABCWidthsA and their Float forms: single bytes in a
  * single-byte (or UTF-8) code page; in a double-byte one codes up to 0xFFFF that share the lead byte
  * (lead << 8 | trail). Windows fails any other range (bug: they were all taken, 0..0xFFFFFFFF
@@ -2393,14 +2482,14 @@ static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
     if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (tt_cp_is_utf8(cp)) return get_char_width32_w(h, first, last, out);
     const size_t n = (size_t)(last - first) + 1;
-    tt::guest_array<int, 64> w(n);
-    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    for (size_t i = 0; i < n; i++) { UINT u = cp_char_to_u16(cp, first + (UINT)i); if (!get_char_width32_w_host(h, u, u, &w.p[i])) return FALSE; }
-    if (tt_mem_writable(out, n * sizeof *out) && w.write(out, n)) return TRUE;
+    WCHAR u16[256];
+    int w[256];
+    cp_range_to_u16(cp, first, n, u16);
+    bool is_raster = false;
+    if (!get_char_widths_u16_host(h, u16, n, w, &is_raster)) return FALSE;
+    if (tt_mem_writable(out, n * sizeof *out) && tt_poke_copy(out, w, n * sizeof *out)) return TRUE;
 #ifndef __i386__
-    bool raster;
-    { gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f; raster = !dc_font(h, &dc, &font, &f) || raster_font(font); }
-    if (!raster) tt_raise_av(true, out);
+    if (!is_raster) tt_raise_av(true, out);
 #endif
     return FALSE;
 }
@@ -2532,16 +2621,45 @@ static BOOL get_char_abc_widths_w(HDC h, UINT first, UINT last, ABC_ *out)
     return tt_mem_writable(out, n * sizeof *out) && w.write(out, n);   /* Win11: the last error stays (sweep112) */
 }
 static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out) { return get_char_abc_widths_w(h, first, last, out); }
+static BOOL get_char_abc_widths_u16_host(HDC h, const WCHAR *u16, size_t n, ABC_ *out)
+{
+    {
+        text_shared t(h);
+        if (t.dc && !t.fc->face->main.vertical) {
+            gdi_face *f = t.fc->face;
+            double sx = gdi_scale_x(t.dc);
+            bool ok = true;
+            for (size_t i = 0; i < n; i++) {
+                const char_hit *hit = f->chars.peek(u16[i]);
+                if (!hit || hit->who->vertical) { ok = false; break; }
+                const glyph *gl = hit->who->glyphs.peek(hit->gi);
+                if (!gl) { ok = false; break; }
+                int a = gl->w ? gl->left : 0, b = gl->w ? gl->w : 1, c = gl->adv - a - b;
+                out[i].abcA = (int)lround(sx ? a / sx : a);
+                out[i].abcB = (UINT)(int)lround(sx ? b / sx : b);
+                out[i].abcC = (int)lround(sx ? c / sx : c);
+            }
+            if (ok) return TRUE;
+        }
+    }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    double sx = gdi_scale_x(dc);
+    face_pin pin(f);
+    for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, u16[i], &gi, true); abc_of(sx, f, *fi, gi, &out[i]); }
+    return TRUE;
+}
 static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 {
     UINT cp = font_cp_of(h);
     if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (tt_cp_is_utf8(cp)) return get_char_abc_widths_w(h, first, last, out);
     const size_t n = (size_t)(last - first) + 1;
-    tt::guest_array<ABC_, 32> w(n);
-    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    for (size_t i = 0; i < n; i++) { UINT u = cp_char_to_u16(cp, first + (UINT)i); if (!get_char_abc_widths_w_host(h, u, u, &w.p[i])) return FALSE; }
-    return tt_mem_writable(out, n * sizeof *out) && w.write(out, n);
+    WCHAR u16[256];
+    ABC_ w[256];
+    cp_range_to_u16(cp, first, n, u16);
+    if (!get_char_abc_widths_u16_host(h, u16, n, w)) return FALSE;
+    return tt_mem_writable(out, n * sizeof *out) && tt_poke_copy(out, w, n * sizeof *out);
 }
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
 {
@@ -4996,7 +5114,7 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, bool
     *resource = next_resource++;
     for (const face_record &r : records) face_records[r.id] = r;
     for (private_font &p : fonts) { p.resource = *resource; if (mem) mem->refs++; private_fonts.push_back(std::move(p)); }
-    font_generation++;
+    __atomic_add_fetch(&font_generation, 1u, __ATOMIC_RELEASE);
     return (int)fonts.size();
 }
 static int remove_resource(uintptr_t resource)
@@ -5012,9 +5130,10 @@ static int remove_resource(uintptr_t resource)
         w++;
     }
     int n = (int)(private_fonts.size() - w);
-    if (n) { private_fonts.resize(w); font_generation++; }
+    if (n) { private_fonts.resize(w); __atomic_add_fetch(&font_generation, 1u, __ATOMIC_RELEASE); }
     return n;
 }
+extern "C" unsigned tt_gdi_font_generation(void) { return __atomic_load_n(&font_generation, __ATOMIC_ACQUIRE); }
 /* a font file name: Win11 bare filename order is Fonts -> cwd -> system32 */
 static char *font_unix_path(LPCWSTR name, size_t len)
 {
@@ -5726,26 +5845,26 @@ static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *ou
     UINT cp = font_cp_of(h);
     if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const size_t n = (size_t)(last - first) + 1;
-    tt::guest_array<float, 64> f(n);
-    if (!f.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    for (size_t i = 0; i < n; i++) {
-        UINT c = first + (UINT)i, u = c < 0x80 ? c : cp_char_to_u16(cp, c);
-        if (!get_char_width_float_w_host(h, u, u, &f.p[i])) return FALSE;
-    }
-    return tt_mem_writable(out, n * sizeof *out) && f.write(out, n);
+    WCHAR u16[256];
+    int iw[256];
+    float f[256];
+    cp_range_to_u16(cp, first, n, u16);
+    if (!get_char_widths_u16_host(h, u16, n, iw)) return FALSE;
+    for (size_t i = 0; i < n; i++) f[i] = (float)iw[i] / 16.0f;
+    return tt_mem_writable(out, n * sizeof *out) && tt_poke_copy(out, f, n * sizeof *out);
 }
 static WINAPI BOOL tt_GetCharABCWidthsFloatA(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
     UINT cp = font_cp_of(h);
     if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const size_t n = (size_t)(last - first) + 1;
-    tt::guest_array<ABCFLOAT_, 32> f(n);
-    if (!f.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    for (size_t i = 0; i < n; i++) {
-        UINT c = first + (UINT)i, u = c < 0x80 ? c : cp_char_to_u16(cp, c);
-        if (!get_char_abc_widths_float_w_host(h, u, u, &f.p[i])) return FALSE;
-    }
-    return tt_mem_writable(out, n * sizeof *out) && f.write(out, n);
+    WCHAR u16[256];
+    ABC_ a[256];
+    ABCFLOAT_ f[256];
+    cp_range_to_u16(cp, first, n, u16);
+    if (!get_char_abc_widths_u16_host(h, u16, n, a)) return FALSE;
+    for (size_t i = 0; i < n; i++) f[i] = { (float)a[i].abcA, (float)a[i].abcB, (float)a[i].abcC };
+    return tt_mem_writable(out, n * sizeof *out) && tt_poke_copy(out, f, n * sizeof *out);
 }
 typedef struct { int x, y; UINT n; LPCSTR lpstr; UINT uiFlags; RECT rcl; int *pdx; } POLYTEXTA_;
 static WINAPI BOOL tt_PolyTextOutA(HDC h, const POLYTEXTA_ *t, int n)
