@@ -8047,19 +8047,27 @@ bool apply_resolved_disk_entry_locked(ResolvedDiskEntry &&r)
         it->second = std::move(e);
         return true;
     }
-    size_t url_extra = 0, ent_need = 0, total_extra = 0;
+    size_t url_extra = 0, ent_need = 0, total_need = 0;
     if (!tt::checked_add(e.url.size(), (size_t)32u, &url_extra) ||
         !tt::checked_add(sizeof(std::decay_t<decltype(*g_cache_entries)>::value_type) + 64u, url_extra, &ent_need))
         return false;
     if (new_saved) {
-        if (!tt::checked_add(url_extra, ent_need, &total_extra) ||
-            !tt::try_hash_insert_probe(*g_cache_saved, total_extra))
+        size_t saved_need = 0;
+        if (!tt::hash_insert_probe_bytes(*g_cache_saved, &saved_need, url_extra) ||
+            !tt::checked_add(saved_need, ent_need, &total_need) ||
+            !tt::try_alloc_probe(total_need))
             return false;
-    } else if (!tt::try_alloc_probe(ent_need)) {
-        return false;
+        (*g_cache_saved)[e.url] = h;
+        if (!tt::try_alloc_probe(ent_need)) {
+            g_cache_saved->erase(e.url);
+            return false;
+        }
+    } else {
+        if (!tt::try_alloc_probe(ent_need)) return false;
+        auto sit = g_cache_saved->find(e.url);
+        if (sit != g_cache_saved->end()) sit->second = h;
     }
     e.id = g_cache_entry_seq++;
-    (*g_cache_saved)[e.url] = h;
     (*g_cache_entries)[e.url] = std::move(e);
     return true;
 }

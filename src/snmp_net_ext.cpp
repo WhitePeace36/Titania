@@ -11304,8 +11304,10 @@ static WINAPI LONG tt_ComDBResizeDatabase(HANDLE hComDB, DWORD NewSize)
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     if (NewSize < st.db_size || NewSize > COMDB_MAX_PORTS_ || (NewSize % 256u) != 0)
         return (LONG)ERROR_INVALID_PARAMETER;
+    if (!tt::try_vec_grow(st.bits, (size_t)(NewSize / 8u)))
+        return (LONG)ERROR_NOT_ENOUGH_MEMORY;
     st.db_size = NewSize;
-    st.bits.resize(NewSize / 8u, 0u);
+    st.bits.resize((size_t)(NewSize / 8u), 0u);
     return ERROR_SUCCESS;
 }
 

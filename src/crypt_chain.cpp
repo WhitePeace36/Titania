@@ -439,7 +439,7 @@ struct FailedCache {
             return;
         }
         if (hot.size() >= HALF_CAP) { warm.clear(); hot.swap(warm); }
-        if (tt::try_alloc_probe(k.size() + 64u)) hot.insert(k);
+        if (tt::try_hash_insert_probe(hot, k.size() + 32u)) hot.insert(k);
     }
 };
 FailedCache *auto_failed;                  /* thumbprints/AIA URLs whose retrieval failed (bounded 2-gen negative cache) */
@@ -447,11 +447,14 @@ void auto_failed_add_locked(const std::string &k)
 {
     if (k.empty()) return;
     if (!auto_failed) {
-        if (!tt::try_alloc_probe(sizeof(FailedCache) + FailedCache::HALF_CAP * 4u * sizeof(void *))) return;
-        auto_failed = new (std::nothrow) FailedCache();
-        if (!auto_failed) return;
-        auto_failed->hot.reserve(FailedCache::HALF_CAP);
-        auto_failed->warm.reserve(FailedCache::HALF_CAP);
+        auto *fc = new (std::nothrow) FailedCache();
+        if (!fc) return;
+        constexpr size_t bucket_probe = FailedCache::HALF_CAP * 3u * sizeof(void *);
+        if (!tt::try_alloc_probe(bucket_probe)) { delete fc; return; }
+        fc->hot.reserve(FailedCache::HALF_CAP);
+        if (!tt::try_alloc_probe(bucket_probe)) { delete fc; return; }
+        fc->warm.reserve(FailedCache::HALF_CAP);
+        auto_failed = fc;
     }
     auto_failed->add(k);
 }

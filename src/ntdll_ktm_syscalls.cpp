@@ -449,6 +449,18 @@ void (*expected_destroy(int want_kind))(void *)
 
 tt_object *lookup_named_object(const std::u16string &canon_name, int want_kind, NTSTATUS *err_out);
 
+DWORD ktm_valid_create_access(int want_kind)
+{
+    switch (want_kind) {
+    case tt_ktm::KIND_TM:
+    case tt_ktm::KIND_TX:
+    case tt_ktm::KIND_REGTX: return 0xF31F003Fu;
+    case tt_ktm::KIND_RM:    return 0xF31F007Fu;
+    case tt_ktm::KIND_EN:    return 0xF31F001Fu;
+    default:                 return 0xF31FFFFFu;
+    }
+}
+
 /* Publish a named/unnamed object handle with the access asked for, its descriptor (sd; empty: the default one) and OBJ_INHERIT.
  * Registers into reg.* via reg_fn only after SD attachment and handle pre-counting (o->handles == 1). */
 template <typename RegFn>
@@ -459,6 +471,10 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
     if ((oa_attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */)) {
         tt_object_release(o);
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    }
+    if (access & ~ktm_valid_create_access(want_kind)) {
+        tt_object_release(o);
+        return ST_ACCESS_DENIED;
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         if (!canon_name.empty() && (oa_attrs & OBJ_OPENIF_)) {

@@ -821,7 +821,16 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     c->th_started = c->wake >= 0 && pthread_create(&c->th, &a, engine, c) == 0;
     pthread_attr_destroy(&a);
     if (!c->th_started) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    { tt::ScopedLock lk(g_comm_list_lock); g_comm_list.push_back(c); __atomic_add_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE); }
+    bool listed = false;
+    {
+        tt::ScopedLock lk(g_comm_list_lock);
+        if (tt::try_vec_grow(g_comm_list, g_comm_list.size() + 1u)) {
+            g_comm_list.push_back(c);
+            __atomic_add_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE);
+            listed = true;
+        }
+    }
+    if (!listed) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
     if (!h) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);

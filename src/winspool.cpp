@@ -1052,7 +1052,15 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
             h->def_dm = raw_dm;
         }
     }
-    { tt::ScopedLock g(handles_mu); handles.insert(h); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock g(handles_mu);
+        if (tt::try_alloc_probe(sizeof(prn_handle *) + 64u)) {
+            handles.insert(h);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete h; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *out = (HANDLE)h;
     return TRUE;
 }
@@ -1876,7 +1884,15 @@ bool tt_ws_open_printer_handle(const tt_printer_desc &desc, const tt_devmodew *d
     h->server = false;
     h->p = desc;
     if (dm) h->dm = *dm; else default_devmode(desc, &h->dm);
-    { tt::ScopedLock g(handles_mu); handles.insert(h); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock g(handles_mu);
+        if (tt::try_alloc_probe(sizeof(prn_handle *) + 64u)) {
+            handles.insert(h);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete h; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     *out = (HANDLE)h;
     return true;
 }

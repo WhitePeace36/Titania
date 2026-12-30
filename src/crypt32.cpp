@@ -148,14 +148,26 @@ struct store {
     uint64_t tried_gen = 0, tried_ms = 0;  /* the last try: the registry's generation before it, when */
     std::string sys_name; DWORD sys_loc = 0;   /* a system store: what its collection was opened as */
     std::vector<prop> props;               /* CertSetStoreProperty */
-    store()
+    store() = default;
+};
+
+store *store_new()
+{
+    store *s = new (std::nothrow) store{};
+    if (!s) return nullptr;
+    bool ok = false;
     {
         tt::ScopedWrLock l(store_table_lock);
         alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
         if (!live_stores) live_stores = new (buf) std::unordered_set<void *>();
-        live_stores->insert(this);
+        if (tt::try_hash_insert_probe(*live_stores)) {
+            live_stores->insert(s);
+            ok = true;
+        }
     }
-};
+    if (!ok) { delete s; return nullptr; }
+    return s;
+}
 
 void store_addref(store *s) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL); }
 DWORD store_free(store *s);
@@ -275,7 +287,7 @@ store *world()
     static store *w;
     store *s = __atomic_load_n(&w, __ATOMIC_ACQUIRE);
     if (s) return s;
-    store *n = new (std::nothrow) store();
+    store *n = store_new();
     if (!n) return nullptr;
     n->permanent = true;
     if (__atomic_compare_exchange_n(&w, &s, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return n;
@@ -537,17 +549,33 @@ void cert_idx_insert_locked(store *s, context *c)
 {
     if (c->d->type != CT_CERT) return;
     ctx_hash_20(c, c->idx_hash.b, false);
-    auto &vec = s->cert_idx[c->idx_hash];
+    auto it = s->cert_idx.find(c->idx_hash);
+    if (it == s->cert_idx.end()) {
+        if (!tt::try_hash_insert_probe(s->cert_idx)) return;
+        it = s->cert_idx.emplace(c->idx_hash, std::vector<context *>{}).first;
+    }
+    auto &vec = it->second;
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+        if (vec.empty()) s->cert_idx.erase(it);
+        return;
+    }
+    if (!c->indexed) {
+        if (c->p) {
+            tt::ScopedLock pl(c->p->lock);
+            if (!tt::try_vec_grow(c->p->idx_owners, c->p->idx_owners.size() + 1u)) {
+                if (vec.empty()) s->cert_idx.erase(it);
+                return;
+            }
+            c->p->idx_owners.push_back(c);
+        }
+        c->indexed = true;
+    }
     if (vec.empty() || vec.back()->seq < c->seq) {
         vec.push_back(c);
     } else {
-        auto it = std::lower_bound(vec.begin(), vec.end(), c->seq,
-                                   [](const context *x, uint64_t v) { return x->seq < v; });
-        vec.insert(it, c);
-    }
-    if (!c->indexed) {
-        c->indexed = true;
-        if (c->p) { tt::ScopedLock pl(c->p->lock); c->p->idx_owners.push_back(c); }
+        auto vit = std::lower_bound(vec.begin(), vec.end(), c->seq,
+                                    [](const context *x, uint64_t v) { return x->seq < v; });
+        vec.insert(vit, c);
     }
 }
 void cert_idx_erase_locked(store *s, context *c)
@@ -645,7 +673,11 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
         return nullptr;
     }
     std::vector<store *> subs;
-    { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
+    {
+        tt::ScopedLock l(s->lock);
+        if (tt::try_vec_grow(subs, s->sibs.size()))
+            for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); }
+    }
     context *found = nullptr;
     for (store *sub : subs) {
         if (!found) {
@@ -1135,7 +1167,7 @@ bool take_props(cprops *p, const std::vector<prop> &saved)
  * it, change it and enumerate from it. After a read error none goes: it may be a distrusted certificate */
 DWORD reg_refresh(store *s)
 {
-    store *now = new (std::nothrow) store();
+    store *now = store_new();
     if (!now) return ERROR_NOT_ENOUGH_MEMORY;
     now->kind = SK_REG; now->hkey = s->hkey; now->cert_dir = s->cert_dir;
     std::vector<context *> to_free, reindex;
@@ -1190,7 +1222,7 @@ DWORD reg_refresh(store *s)
 }
 store *reg_store(HANDLE key, DWORD flags, DWORD *err, const std::string &cert_dir = std::string())
 {
-    store *s = new (std::nothrow) store();
+    store *s = store_new();
     if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     s->kind = SK_REG; s->flags = flags; s->readonly = flags & OPEN_READONLY; s->cert_dir = cert_dir;
     /* our own handle: the caller may close theirs */
@@ -1660,7 +1692,7 @@ store *host_root_store()
     if (store *s = __atomic_load_n(&host_roots, __ATOMIC_ACQUIRE)) { store_addref(s); return s; }
     tt::ScopedLock l(host_lock);
     if (host_roots) { store_addref(host_roots); return host_roots; }
-    store *s = new (std::nothrow) store();
+    store *s = store_new();
     if (!s) return nullptr;
     s->readonly = true; s->refs = 2;   /* one reference stays here */
     const char *paths[] = { getenv("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ca-certificates/extracted/tls-ca-bundle.pem" };
@@ -1729,7 +1761,7 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     }
     return s;
 }
-store *collection_new() { store *s = new (std::nothrow) store(); if (s) s->kind = SK_COLLECTION; return s; }
+store *collection_new() { store *s = store_new(); if (s) s->kind = SK_COLLECTION; return s; }
 /* the physical stores behind system stores are shared by every open in the process, so a
  * certificate one handle adds (or deletes) is seen through all others, chain engines included;
  * read-only opens get no add-enabled sibling instead of a read-only copy */
@@ -1878,7 +1910,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     DWORD loc = (flags >> 16) & 0xFF;
     switch (id) {
-    case 2: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = new (std::nothrow) store(); if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; } s->flags = flags; s->readonly = false; return s; }
+    case 2: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = store_new(); if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; } s->flags = flags; s->readonly = false; return s; }
     case 11: { if (flags & OPEN_DELETE) { *err = ERROR_CALL_NOT_IMPLEMENTED; return nullptr; } store *s = collection_new(); if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; } s->flags = flags; return s; }
     case 4: {   /* CERT_STORE_PROV_REG: an HKEY */
         if (!para) { *err = ERROR_INVALID_HANDLE; return nullptr; }
@@ -1954,7 +1986,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(rp.hKeyBase, w.data(), 0, 0x20019, &k);
             if (r) {
                 if (!is_sys_reg && r == ERROR_FILE_NOT_FOUND && (sflags & OPEN_READONLY) && !(sflags & OPEN_EXISTING)) {
-                    store *s = new (std::nothrow) store();
+                    store *s = store_new();
                     if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
                     s->flags = sflags;
                     s->readonly = true;
@@ -2026,7 +2058,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         BLOB b{};
         if (!para || !tt_peek_copy(&b, para, sizeof b) ||
             (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) { *err = E_INVALIDARG_; return nullptr; }
-        store *s = new (std::nothrow) store();
+        store *s = store_new();
         if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
         s->flags = flags;
         bool ok = id == 5 ? load_pkcs7(s, b.pbData, b.cbData, err) : load_serialized(s, b.pbData, b.cbData, err);
@@ -2037,7 +2069,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 1: {   /* CERT_STORE_PROV_MSG: the certificates and CRLs of a message */
         if (!para) { *err = E_INVALIDARG_; return nullptr; }
         typedef BOOL (WINAPI *param_t)(void *, DWORD, DWORD, void *, DWORD *);
-        store *s = new (std::nothrow) store();
+        store *s = store_new();
         if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
         s->flags = flags;
         DWORD n = 0, sz = 4;
@@ -2065,7 +2097,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 3: case 7: case 8: {   /* File (HANDLE), FILENAME_A, FILENAME_W */
         if (!para) { *err = id == 3 ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; return nullptr; }
         if (id == 3 && (flags & OPEN_DELETE)) { *err = E_INVALIDARG_; return nullptr; }
-        store *s = new (std::nothrow) store();
+        store *s = store_new();
         if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
         s->kind = SK_FILE; s->flags = flags;
         s->readonly = (id != 3) && (flags & OPEN_READONLY); s->commit = flags & OPEN_FILE_COMMIT;
@@ -2254,7 +2286,13 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     if (s->kind == SK_COLLECTION && (ctrl == 1 || ctrl == 3)) {   /* every system store is one */
         std::vector<store *> subs;
         if (ctrl == 1) cr::store_load_error(s.get());   /* what could not be opened may be there now */
-        { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
+        bool oom = false;
+        {
+            tt::ScopedLock l(s->lock);
+            if (!tt::try_vec_grow(subs, s->sibs.size())) oom = true;
+            else for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); }
+        }
+        if (oom) return fail(ERROR_NOT_ENOUGH_MEMORY);
         BOOL ok = TRUE; DWORD err = 0;
         for (store *sub : subs) {
             if (!tt_CertControlStore(sub, flags, ctrl, para)) {
@@ -3232,7 +3270,7 @@ namespace cr {
 const CERT_CONTEXT *cert_create(const BYTE *der, size_t n) { return tt_CertCreateCertificateContext(1, der, (DWORD)n); }
 X509 *cert_x509(const CERT_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->x : nullptr; }
 X509_CRL *crl_x509(const CRL_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->crl : nullptr; }
-void *store_new_memory() { return store_grant_handle(new (std::nothrow) store()); }
+void *store_new_memory() { return store_grant_handle(store_new()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
 std::string system_store_key(DWORD loc, const std::string &name)
 {
@@ -3275,7 +3313,13 @@ DWORD store_load_error(void *h, bool decides)
         }
     }
     std::vector<store *> subs;
-    { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
+    bool oom = false;
+    {
+        tt::ScopedLock l(s->lock);
+        if (!tt::try_vec_grow(subs, s->sibs.size())) oom = true;
+        else for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); }
+    }
+    if (oom) return err ? err : ERROR_NOT_ENOUGH_MEMORY;
     for (store *sub : subs) {
         DWORD e = store_load_error(sub, decides);
         if (!err) err = e;

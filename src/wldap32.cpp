@@ -1654,17 +1654,20 @@ static int ldap_tls_client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey)
     if (!ibox) return 0;
     tt::UnwindUndo ibox_undo(ibox, [](void *p) { delete (IssuerListBox *)p; });
     if (nca > 0) {
-        ibox->ders.reserve((size_t)nca);
-        ibox->blobs.reserve((size_t)nca);
-        for (int i = 0; i < nca; i++) {
-            X509_NAME *nm = sk_X509_NAME_value(ca_list, i);
-            int dlen = nm ? i2d_X509_NAME(nm, nullptr) : 0;
-            if (dlen > 0) {
-                std::vector<BYTE> d((size_t)dlen);
-                unsigned char *p = d.data();
-                if (i2d_X509_NAME(nm, &p) == dlen) {
-                    ibox->ders.push_back(std::move(d));
-                    ibox->blobs.push_back({ (DWORD)ibox->ders.back().size(), ibox->ders.back().data() });
+        if (tt::try_vec_grow(ibox->ders, (size_t)nca) &&
+            tt::try_vec_grow(ibox->blobs, (size_t)nca)) {
+            for (int i = 0; i < nca; i++) {
+                X509_NAME *nm = sk_X509_NAME_value(ca_list, i);
+                int dlen = nm ? i2d_X509_NAME(nm, nullptr) : 0;
+                if (dlen > 0) {
+                    std::vector<BYTE> d;
+                    if (!tt::try_vec_grow(d, (size_t)dlen)) break;
+                    d.resize((size_t)dlen);
+                    unsigned char *p = d.data();
+                    if (i2d_X509_NAME(nm, &p) == dlen) {
+                        ibox->ders.push_back(std::move(d));
+                        ibox->blobs.push_back({ (DWORD)ibox->ders.back().size(), ibox->ders.back().data() });
+                    }
                 }
             }
         }
@@ -6950,10 +6953,25 @@ static CDECL void *tt_ldap_search_init_pageA(LDAP_ *ld, char *base, ULONG scope,
     st->attrs = std::move(a);
     st->attrs_only = attrsonly;
     st->server_ctrls = std::move(sc);
-    if (sortkeys) st->server_ctrls.push_back({ OID_SORT_REQ, false, std::move(sk) });
+    if (sortkeys) {
+        if (!tt::try_vec_grow(st->server_ctrls, st->server_ctrls.size() + 1u)) {
+            delete st;
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return nullptr;
+        }
+        st->server_ctrls.push_back({ OID_SORT_REQ, false, std::move(sk) });
+    }
     st->time_limit = timelimit;
     st->size_limit = sizelimit;
-    { tt::ScopedLock l(g_searches_lock); g_searches.insert(st); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock l(g_searches_lock);
+        if (tt::try_hash_insert_probe(g_searches)) {
+            g_searches.insert(st);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete st; set_ldap_err(&s->pub, LDAP_NO_MEMORY); return nullptr; }
     return st;
 }
 
@@ -6982,10 +7000,25 @@ static CDECL void *tt_ldap_search_init_pageW(LDAP_ *ld, WCHAR *base, ULONG scope
     st->attrs = std::move(a);
     st->attrs_only = attrsonly;
     st->server_ctrls = std::move(sc);
-    if (sortkeys) st->server_ctrls.push_back({ OID_SORT_REQ, false, std::move(sk) });
+    if (sortkeys) {
+        if (!tt::try_vec_grow(st->server_ctrls, st->server_ctrls.size() + 1u)) {
+            delete st;
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return nullptr;
+        }
+        st->server_ctrls.push_back({ OID_SORT_REQ, false, std::move(sk) });
+    }
     st->time_limit = timelimit;
     st->size_limit = sizelimit;
-    { tt::ScopedLock l(g_searches_lock); g_searches.insert(st); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock l(g_searches_lock);
+        if (tt::try_hash_insert_probe(g_searches)) {
+            g_searches.insert(st);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete st; set_ldap_err(&s->pub, LDAP_NO_MEMORY); return nullptr; }
     return st;
 }
 

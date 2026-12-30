@@ -640,7 +640,12 @@ struct WshSite : WshActiveScriptSite {
             tt::CallRefs refs;
             WshActiveScriptError *se = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = punk->QueryInterface(IID_IActiveScriptErr_, (void **)&se); }
+            {
+                GUID iid_err = IID_IActiveScriptErr_;
+                asm volatile("" : "+m"(iid_err));
+                tt::AppCall app;
+                qhr = punk->QueryInterface(iid_err, (void **)&se);
+            }
             if (qhr >= 0 && se) {
                 refs.hold(se, [](void *p) { tt::com_release_safe(static_cast<WshActiveScriptError *>(p)); });
                 if (tt_probe_com_iface(se, 6, true)) {
@@ -891,7 +896,11 @@ static int wsh_main(bool is_cscript)
     HRESULT hr = CoCreateInstance_() ? CoCreateInstance_()(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IActiveScript_, (void **)&as) : E_FAIL;
     if (hr >= 0 && as) {
         WshActiveScriptParse *asp = nullptr;
-        hr = as->QueryInterface(IID_IActiveScriptParse_, (void **)&asp);
+        {
+            GUID iid_parse = IID_IActiveScriptParse_;
+            asm volatile("" : "+m"(iid_parse));
+            hr = as->QueryInterface(iid_parse, (void **)&asp);
+        }
         if (hr >= 0 && asp) {
             auto *host = new (std::nothrow) WshHostObj(is_cscript, interactive, timeout_sec,
                                                        full_name, host_path, script_name, script_full,

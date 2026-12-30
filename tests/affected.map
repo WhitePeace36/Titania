@@ -24703,3 +24703,22 @@ src/p2_launcher_ui_classes.cpp        ^test_h52_p0_com3_b_1440\b
 src/mshtml_location.cpp               ^test_h52_p0_com3_b_1440\b
 src/mshtml_style.cpp                  ^test_h52_p0_com3_b_1440\b
 tests/test_h52_p0_com3_b_1440.c       ^test_h52_p0_com3_b_1440\b
+
+# test_h52_p1_av6_abi5_1440: Bug Hunt 52 P1 H52-AV-05/06/09, H52-COM-06/09, H52-ABI-03/05
+src/vulkan.cpp                        ^test_h52_p1_av6_abi5_1440\b
+src/comm.cpp                          ^test_h52_p1_av6_abi5_1440\b
+src/cfgmgr32_ext.cpp                  ^test_h52_p1_av6_abi5_1440\b
+src/crypt32.cpp                       ^test_h52_p1_av6_abi5_1440\b
+src/msgbox.cpp                        ^test_h52_p1_av6_abi5_1440\b
+src/wldap32.cpp                       ^test_h52_p1_av6_abi5_1440\b
+src/winspool.cpp                      ^test_h52_p1_av6_abi5_1440\b
+src/snmp_net_ext.cpp                  ^test_h52_p1_av6_abi5_1440\b
+src/p4_tail_w4.cpp                    ^test_h52_p1_av6_abi5_1440\b
+src/wininet.cpp                       ^test_h52_p1_av6_abi5_1440\b
+src/wmi.cpp                           ^test_h52_p1_av6_abi5_1440\b
+src/winrt.cpp                         ^test_h52_p1_av6_abi5_1440\b
+src/crypt_chain.cpp                   ^test_h52_p1_av6_abi5_1440\b
+src/ntdll_workerfactory.cpp           ^test_h52_p1_av6_abi5_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h52_p1_av6_abi5_1440\b
+src/cli_wscript_exe.cpp               ^test_h52_p1_av6_abi5_1440\b
+tests/test_h52_p1_av6_abi5_1440.c     ^test_h52_p1_av6_abi5_1440\b

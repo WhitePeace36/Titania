@@ -499,7 +499,15 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout, bool ansi = false)
         for (HWND h : m->disabled) EnableWindow_(h, FALSE);
     }
     UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
-    { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.insert(m); }
+    bool reg_ok = false;
+    {
+        tt::ScopedLock l(g_pending_boxes_lock);
+        if (tt::try_hash_insert_probe(g_pending_boxes)) {
+            g_pending_boxes.insert(m);
+            reg_ok = true;
+        }
+    }
+    if (!reg_ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.data(), p->hwndOwner, (void *)box_proc, (LPARAM)m);
     return r < 0 ? 0 : (int)r;   /* not created (a CBT hook refused it): 0 */
 }

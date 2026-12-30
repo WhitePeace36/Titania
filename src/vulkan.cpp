@@ -9321,7 +9321,22 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     if (ok) { vk_nosuspend ns; ok = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE)(dev, &sc, NULL, &r->shadow) == VK_SUCCESS; }
     if (!ok) { bool gone = r->lost; rswap_free(r, dev); return gone ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_OUT_OF_DEVICE_MEMORY; }   /* the owner went away meanwhile, or no images */
     VkSwapchainKHR shadow = r->shadow;
-    { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+    bool pushed = false;
+    {
+        tt::ScopedLock l(vk_lock);
+        if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+            rswaps.push_back(r);
+            __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        if (shadow && (!r->d || !r->d->destroyed.load(std::memory_order_acquire))) {
+            if (auto fn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(dev, shadow, NULL); }
+        }
+        rswap_free(r, dev);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     if (!tt_poke_copy(out, &shadow, sizeof shadow)) {
         rswap_rollback_poke_fail(r, dev, shadow);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -10982,8 +10997,18 @@ int tt_xp_test(HWND hwnd, int what)
         s->sock = sv[0]; s->w = 1; s->h = 1;
         VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)s;
         s->shadow = sc;
+        if (!tt::try_vec_grow(s->images, s->images.size() + 1u)) { delete s; close(sv[0]); close(sv[1]); return -1; }
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
-        { tt::ScopedLock l(vk_lock); rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+        bool pushed = false;
+        {
+            tt::ScopedLock l(vk_lock);
+            if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                rswaps.push_back(s);
+                __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                pushed = true;
+            }
+        }
+        if (!pushed) { delete s; close(sv[0]); close(sv[1]); return -1; }
 
         /* bit 0 (0x001): presentId == 0 succeeds immediately */
         if (tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 0, 0) == VK_SUCCESS) r |= 0x001;
@@ -11212,8 +11237,18 @@ int tt_xp_test(HWND hwnd, int what)
             s->sock = sv[0]; s->w = 1; s->h = 1;
             VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)s;
             s->shadow = sc;
+            if (!tt::try_vec_grow(s->images, s->images.size() + 1u)) { delete s; close(sv[0]); close(sv[1]); return 0; }
             s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
-            { tt::ScopedLock l(vk_lock); rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+            bool pushed = false;
+            {
+                tt::ScopedLock l(vk_lock);
+                if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                    rswaps.push_back(s);
+                    __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                    pushed = true;
+                }
+            }
+            if (!pushed) { delete s; close(sv[0]); close(sv[1]); return 0; }
             wctx w1 = { sc, false, VK_TIMEOUT }, w2 = { sc, true, VK_TIMEOUT };
             pthread_t tw1, tw2, td2;
             pthread_create(&tw1, NULL, wfn, &w1);
@@ -11249,9 +11284,17 @@ int tt_xp_test(HWND hwnd, int what)
             if (!s || !dr) { delete s; delete dr; s = nullptr; close(sv[0]); close(sv[1]); return -1; }
             s->shadow = (VkSwapchainKHR)(uintptr_t)s; s->sock = sv[0]; owner = sv[1];
             s->d = dev_ref(dr);
+            if (!tt::try_vec_grow(s->images, s->images.size() + 1u)) { delete s; s = nullptr; close(sv[0]); close(sv[1]); return -1; }
             s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
-            tt::ScopedLock l(vk_lock);
-            rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+            {
+                tt::ScopedLock l(vk_lock);
+                if (!tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                    l.unlock();
+                    delete s; s = nullptr; close(sv[0]); close(sv[1]);
+                    return -1;
+                }
+                rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+            }
             return 0;
         }
         case 1: { uint32_t idx = 9; VkResult res = tt_vk_special_vkAcquireNextImageKHR(VK_NULL_HANDLE, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx); return res ? (int)res : (int)idx; }
@@ -11284,17 +11327,23 @@ int tt_xp_test(HWND hwnd, int what)
         uint8_t prev_state = DEV_INIT;
         rswap *rs = new (std::nothrow) rswap();
         if (!rs) return -1;
+        bool pushed = false;
         {
             tt::ScopedLock l(vk_lock);
-            prev_real = __atomic_load_n(tt_vk_funcs[df_idx].real, __ATOMIC_ACQUIRE);
-            prev_state = dev_state[df_idx];
-            dev_fns()->push_back({ &dummy_key, df_idx, (void *)(PFN_vkDestroyFence)sentinel_fn });
-            dev_state[df_idx] = DEV_MULTI_DISP;
-            vk_store_real_locked(df_idx, disp_of(df_idx));
-            rs->dev = dev; rs->fence = f;
-            rswaps.push_back(rs);
-            __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+            auto *v = dev_fns();
+            if (tt::try_vec_grow(*v, v->size() + 1u) && tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                prev_real = __atomic_load_n(tt_vk_funcs[df_idx].real, __ATOMIC_ACQUIRE);
+                prev_state = dev_state[df_idx];
+                v->push_back({ &dummy_key, df_idx, (void *)(PFN_vkDestroyFence)sentinel_fn });
+                dev_state[df_idx] = DEV_MULTI_DISP;
+                vk_store_real_locked(df_idx, disp_of(df_idx));
+                rs->dev = dev; rs->fence = f;
+                rswaps.push_back(rs);
+                __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                pushed = true;
+            }
         }
+        if (!pushed) { delete rs; return -1; }
         tt_vk_special_vkDestroyDevice(dev, NULL);
         {
             tt::ScopedLock l(vk_lock);
@@ -11318,9 +11367,19 @@ int tt_xp_test(HWND hwnd, int what)
         VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)s;
         s->shadow = sc; s->sock = sv[0]; s->w = 1; s->h = 1;
         s->d = dev_ref(dr);
+        if (!tt::try_vec_grow(s->images, s->images.size() + 2u)) { delete s; close(sv[0]); close(sv[1]); return -1; }
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
-        { tt::ScopedLock l(vk_lock); rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+        bool pushed = false;
+        {
+            tt::ScopedLock l(vk_lock);
+            if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                rswaps.push_back(s);
+                __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                pushed = true;
+            }
+        }
+        if (!pushed) { delete s; close(sv[0]); close(sv[1]); return -1; }
 
         int res = 0;
         if (tt_vk_special_vkGetSwapchainImagesKHR(VK_NULL_HANDLE, sc, (uint32_t *)bad, NULL) == VK_ERROR_OUT_OF_HOST_MEMORY) res |= 0x001;
@@ -11543,13 +11602,25 @@ int tt_xp_test(HWND hwnd, int what)
                 VkSwapchainKHR sh2 = (VkSwapchainKHR)(uintptr_t)0x14A222;
                 r1->dev = fake_dev; r1->shadow = sh1; r1->sock = -1;
                 r2->dev = fake_dev; r2->shadow = sh2; r2->sock = -1;
-                { tt::ScopedLock l(vk_lock); rswaps.push_back(r1); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
-                rswap_rollback_poke_fail(r1, fake_dev, sh1);   /* in rswaps: must destroy sh1 and free r1 */
-                bool ok1 = (mock_dsc_calls == 1 && mock_dsc_sc == sh1);
-                rswap_rollback_poke_fail(r2, fake_dev, sh2);   /* not in rswaps: must NOT destroy sh2 or free r2 */
-                bool ok2 = (mock_dsc_calls == 1);
-                delete r2;
-                if (ok1 && ok2) bits |= 0x40;
+                bool pushed = false;
+                {
+                    tt::ScopedLock l(vk_lock);
+                    if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                        rswaps.push_back(r1);
+                        __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                        pushed = true;
+                    }
+                }
+                if (pushed) {
+                    rswap_rollback_poke_fail(r1, fake_dev, sh1);   /* in rswaps: must destroy sh1 and free r1 */
+                    bool ok1 = (mock_dsc_calls == 1 && mock_dsc_sc == sh1);
+                    rswap_rollback_poke_fail(r2, fake_dev, sh2);   /* not in rswaps: must NOT destroy sh2 or free r2 */
+                    bool ok2 = (mock_dsc_calls == 1);
+                    delete r2;
+                    if (ok1 && ok2) bits |= 0x40;
+                } else {
+                    delete r1; delete r2;
+                }
             } else {
                 delete r1; delete r2;
             }
@@ -11955,25 +12026,36 @@ int tt_xp_test(HWND hwnd, int what)
                 VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)rs;
                 dr->dev = fdev; dr->import_semaphore_fd = m_prot_sem;
                 rs->dev = fdev; rs->shadow = sc; rs->sock = sp[0]; rs->d = dev_ref(dr);
-                rs->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
-                { tt::ScopedLock l(vk_lock); rswaps.push_back(rs); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+                bool pushed = false;
+                if (tt::try_vec_grow(rs->images, rs->images.size() + 1u)) {
+                    rs->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
+                    tt::ScopedLock l(vk_lock);
+                    if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
+                        rswaps.push_back(rs);
+                        __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                        pushed = true;
+                    }
+                }
+                if (pushed) {
+                    uint32_t *bad_idx = (uint32_t *)h25_prot_page;
+                    VkResult a1 = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, bad_idx);
+                    uint32_t ok_idx = 99;
+                    VkResult a1_retry = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &ok_idx);
+                    if (a1 == VK_ERROR_OUT_OF_HOST_MEMORY && a1_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x02;
 
-                uint32_t *bad_idx = (uint32_t *)h25_prot_page;
-                VkResult a1 = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, bad_idx);
-                uint32_t ok_idx = 99;
-                VkResult a1_retry = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &ok_idx);
-                if (a1 == VK_ERROR_OUT_OF_HOST_MEMORY && a1_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x02;
+                    { tt::ScopedLock l(rs->mu); rs->images[0].free_ = true; }
+                    mprotect(h25_prot_page, 4096, PROT_READ | PROT_WRITE);
+                    VkAcquireNextImageInfoKHR ai = { VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR, NULL, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, 1 };
+                    VkResult a2 = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, bad_idx);
+                    ai.semaphore = VK_NULL_HANDLE;
+                    ok_idx = 99;
+                    VkResult a2_retry = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, &ok_idx);
+                    if (a2 == VK_ERROR_OUT_OF_HOST_MEMORY && a2_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x04;
 
-                { tt::ScopedLock l(rs->mu); rs->images[0].free_ = true; }
-                mprotect(h25_prot_page, 4096, PROT_READ | PROT_WRITE);
-                VkAcquireNextImageInfoKHR ai = { VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR, NULL, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, 1 };
-                VkResult a2 = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, bad_idx);
-                ai.semaphore = VK_NULL_HANDLE;
-                ok_idx = 99;
-                VkResult a2_retry = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, &ok_idx);
-                if (a2 == VK_ERROR_OUT_OF_HOST_MEMORY && a2_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x04;
-
-                tt_vk_special_vkDestroySwapchainKHR(fdev, sc, NULL);
+                    tt_vk_special_vkDestroySwapchainKHR(fdev, sc, NULL);
+                } else {
+                    delete rs; close(sp[0]);
+                }
             } else {
                 delete rs; dev_unref(dr); close(sp[0]);
             }

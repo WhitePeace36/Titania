@@ -11,6 +11,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -700,8 +701,7 @@ struct RestrictedError final : IErrorInfo_ {
         }
         if (g == IID_IRestrictedErrorInfo_) {
             if (app) {
-                tt::UnwindUndo self_undo(static_cast<IErrorInfo_ *>(this), [](void *p) { static_cast<IErrorInfo_ *>(p)->Release(); });
-                AddRef();
+                tt::SelfPin<RestrictedError> self_pin(this);
                 IRestrictedErrorInfo_ *a = app;
                 HRESULT hr = E_NOINTERFACE;
                 if (tt_probe_com_iface(a, 3, true)) {
@@ -709,8 +709,6 @@ struct RestrictedError final : IErrorInfo_ {
                     if (tt_com_qi_publish(out, static_cast<void *>(a))) hr = S_OK;
                     else { tt_com_safe_release(a); hr = E_POINTER; }
                 }
-                self_undo.end();
-                Release();
                 return hr;
             }
             AddRef();
@@ -735,8 +733,7 @@ struct RestrictedError final : IErrorInfo_ {
     {
         if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
         if (app) {   /* the program's restricted error: its own description */
-            tt::UnwindUndo self_undo(static_cast<IErrorInfo_ *>(this), [](void *p) { static_cast<IErrorInfo_ *>(p)->Release(); });
-            AddRef();
+            tt::SelfPin<RestrictedError> self_pin(this);
             IRestrictedErrorInfo_ *a = app;
             HRESULT ret = E_FAIL;
             if (!tt_probe_com_iface(a, 5, true)) {
@@ -757,8 +754,6 @@ struct RestrictedError final : IErrorInfo_ {
                     else { tt_SysFreeString(res); ret = E_POINTER; }
                 }
             }
-            self_undo.end();
-            Release();
             return ret;
         }
         *d = bstr(restricted.empty() ? desc : restricted);
@@ -1318,11 +1313,12 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     if (!n || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
     memset(iid, 0, sizeof *iid);   /* bad arguments leave both outputs alone */
     if (extra) *extra = nullptr;
-    size_t el_bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(const WCHAR *), &el_bytes) || !tt::try_alloc_probe(el_bytes))
-        return E_OUTOFMEMORY;
     auto *top = new (std::nothrow) RoTopState();
     if (!top) return E_OUTOFMEMORY;
+    if (!tt::try_vec_grow(top->el, (size_t)n)) {
+        delete top;
+        return E_OUTOFMEMORY;
+    }
     top->el.resize(n);
     memcpy(top->el.data(), el, (size_t)n * sizeof(const WCHAR *));
     HRESULT hr;

@@ -979,6 +979,11 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
 
     ResDesObj *rd = new (std::nothrow) ResDesObj;
     if (!rd) return CR_OUT_OF_MEMORY;
+    if (!tt::try_vec_grow(lc->res_list, lc->res_list.size() + 1u) ||
+        (prdResDes && !tt::try_hash_insert_probe(g_rd_handles))) {
+        delete rd;
+        return CR_OUT_OF_MEMORY;
+    }
     rd->parent = lc;
     rd->res_id = ResourceID;
     rd->data = std::move(data);

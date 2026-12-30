@@ -3226,6 +3226,7 @@ class Context final : public tt::Com<Context, IWbemContext> {
         std::u16string name;
         std::shared_ptr<const VarBox> val;
     };
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<entry> entries_;
     size_t iter_ = 0;
@@ -3234,6 +3235,29 @@ public:
     Context() = default;
     explicit Context(std::vector<entry> e) : entries_(std::move(e)) {}
     ~Context() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Context *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->entries_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->entries_.empty()) {
+                std::shared_ptr<const VarBox> v = std::move(self->entries_.back().val);
+                self->entries_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                v.reset();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3756,8 +3780,8 @@ public:
                     }
                     size_t need_bytes = 0;
                     if (!tt::checked_mul(p.name.size() + 1u, sizeof(char16_t), &need_bytes) ||
-                        !tt::try_alloc_probe(need_bytes) ||
-                        !tt::try_vec_grow(out, out.size() + 1))
+                        !tt::try_vec_grow(out, out.size() + 1u) ||
+                        !tt::try_alloc_probe(need_bytes))
                         return WBEM_E_OUT_OF_MEMORY;
                     out.push_back(u16(p.name));
                 }
@@ -4934,8 +4958,8 @@ HRESULT WINAPI QualifierSet::GetNames(LONG flags, SAFEARRAY **names)
                 if (!matches_flags(q, flags)) continue;
                 size_t need_bytes = 0;
                 if (!tt::checked_mul(q.name.size() + 1u, sizeof(char16_t), &need_bytes) ||
-                    !tt::try_alloc_probe(need_bytes) ||
-                    !tt::try_vec_grow(out, out.size() + 1))
+                    !tt::try_vec_grow(out, out.size() + 1u) ||
+                    !tt::try_alloc_probe(need_bytes))
                     return WBEM_E_OUT_OF_MEMORY;
                 out.push_back(u16(q.name));
             }

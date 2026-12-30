@@ -6180,7 +6180,15 @@ static WINAPI HRESULT tt_MimeOleSMimeCapInit(const BYTE *pbSymCaps, DWORD cbSymC
         ctx->algs.push_back({ { kOidAes256, kOidAes256 + sizeof(kOidAes256) }, "2.16.840.1.101.3.4.1.42", 256, false });
         ctx->algs.push_back({ { kOidSha256, kOidSha256 + sizeof(kOidSha256) }, "2.16.840.1.101.3.4.2.1", 256, true });
     }
-    { tt::ScopedLock lk(g_ic_mu); g_smime_caps.insert(ctx); }
+    bool cap_ok = false;
+    {
+        tt::ScopedLock lk(g_ic_mu);
+        if (tt::try_hash_insert_probe(g_smime_caps)) {
+            g_smime_caps.insert(ctx);
+            cap_ok = true;
+        }
+    }
+    if (!cap_ok) { delete ctx; return E_OUTOFMEMORY; }
     void *out_ctx = ctx;
     if (!tt_probe_poke_copy(ppvSmimeCap, &out_ctx, sizeof(out_ctx))) {
         { tt::ScopedLock lk(g_ic_mu); g_smime_caps.erase(ctx); }
@@ -6536,7 +6544,15 @@ static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HAN
         }
     }
     if (ad->name.empty()) ad->name = u"attachment.dat";
-    { tt::ScopedLock lk(g_ic_mu); g_attach_data.insert(ad); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock lk(g_ic_mu);
+        if (tt::try_hash_insert_probe(g_attach_data)) {
+            g_attach_data.insert(ad);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) return E_OUTOFMEMORY;
     void *out_ad = ad;
     if (!tt_poke_copy(ppAttach, &out_ad, sizeof(out_ad))) {
         tt::ScopedLock lk(g_ic_mu);
@@ -6560,7 +6576,7 @@ static WINAPI HRESULT tt_HrAttachDataFromFile(void *pMsg, LPCWSTR pszFileName, v
     ad->name = (sl == std::u16string::npos) ? wp : wp.substr(sl + 1u);
     if (sl != std::u16string::npos) {
         tt::ScopedLock lk(g_ic_mu);
-        g_last_open_dir = wp.substr(0, sl);
+        if (tt::try_str_reserve(g_last_open_dir, sl)) g_last_open_dir.assign(wp, 0, sl);
     }
     typedef BOOL (WINAPI *gfa_t)(LPCWSTR, int, void *);
     auto gfa = w4_api<gfa_t>("kernel32", "GetFileAttributesExW");
@@ -6569,7 +6585,15 @@ static WINAPI HRESULT tt_HrAttachDataFromFile(void *pMsg, LPCWSTR pszFileName, v
         if (gfa((LPCWSTR)wp.c_str(), 0, &fi))
             ad->size = ((uint64_t)fi.hi << 32) | (uint64_t)fi.lo;
     }
-    { tt::ScopedLock lk(g_ic_mu); g_attach_data.insert(ad); }
+    bool ins_ok = false;
+    {
+        tt::ScopedLock lk(g_ic_mu);
+        if (tt::try_hash_insert_probe(g_attach_data)) {
+            g_attach_data.insert(ad);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { delete ad; return E_OUTOFMEMORY; }
     void *out_ad = ad;
     if (!tt_probe_poke_copy(ppAttach, &out_ad, sizeof(out_ad))) {
         { tt::ScopedLock lk(g_ic_mu); g_attach_data.erase(ad); }

@@ -278,6 +278,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_create_wf_ms(HANDLE *out_han
     if (oa) if (NTSTATUS st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, WF_OBJ_KIND, &sd)) return st;
     if (oa && (oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    if (desired_access & ~0xF31F00FFu)
+        return ST_ACCESS_DENIED;
     if ((desired_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 
