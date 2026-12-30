@@ -373,6 +373,13 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
         it->second->last_use.store(now, std::memory_order_relaxed);
         return it->second;
     }
+    auto e = try_shared<IniEntry>();
+    if (!e) return nullptr;
+    std::string key_copy;
+    if (!tt::try_str_reserve(key_copy, key.size())) return nullptr;
+    key_copy.assign(key);
+    e->last_use.store(now, std::memory_order_relaxed);
+    decltype(ini_cache)::node_type nh;
     while (ini_cache.size() >= INI_CACHE_MAX) {
         auto victim = ini_cache.end();
         uint64_t oldest = UINT64_MAX;
@@ -382,12 +389,24 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
             if (victim == ini_cache.end() || u < oldest) { oldest = u; victim = i; }
         }
         if (victim == ini_cache.end()) break;
-        ini_cache.erase(victim);
+        if (!nh) nh = ini_cache.extract(victim);
+        else ini_cache.erase(victim);
     }
-    auto e = try_shared<IniEntry>();
-    if (!e) return nullptr;
-    e->last_use.store(now, std::memory_order_relaxed);
-    ini_cache.emplace(key, e);
+    if (nh) {
+        nh.key() = std::move(key_copy);
+        nh.mapped() = e;
+        auto ins = ini_cache.insert(std::move(nh));
+        if (!ins.inserted) ins.position->second = e;
+        return e;
+    }
+    size_t bc = ini_cache.bucket_count();
+    size_t next_b = (ini_cache.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    size_t rehash_b = 0, need = 0;
+    if (!tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) ||
+        !tt::checked_add(rehash_b, sizeof(decltype(ini_cache)::value_type) + 64u, &need) ||
+        !tt::try_alloc_probe(need))
+        return nullptr;
+    ini_cache.emplace(std::move(key_copy), e);
     return e;
 }
 static void flush_ini_cache(const ws *file)

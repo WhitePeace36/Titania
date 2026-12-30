@@ -11,7 +11,10 @@
 #define U_SHOW_CPLUSPLUS_API 0
 #include <unicode/ucurr.h>
 #include <unicode/uloc.h>
+#include <atomic>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -76,32 +79,71 @@ bool read_geo_name(const WCHAR *in, char out[8])
 }
 void widen(const char *s, WCHAR *w, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) w[i] = (WCHAR)(unsigned char)s[i]; w[i] = 0; }
 
-/* the ICU locale of the display language: names are in it, as Windows' are in its UI language */
-void ui_icu(char *icu, size_t n)
+/* the ICU locale of the display language: immutable for the process lifetime, cached once */
+pthread_once_t g_ui_icu_once = PTHREAD_ONCE_INIT;
+char g_ui_icu[100] = "en";
+bool g_ui_is_en = true;
+
+void init_ui_icu(void)
 {
     char tag[90];
     tt_utf16_to_utf8(tt_nls_name(tt_nls_ui()), -1, tag, sizeof tag);
     UErrorCode e = U_ZERO_ERROR; int32_t parsed = 0;
-    uloc_forLanguageTag(tag, icu, (int32_t)n, &parsed, &e);
-    if (U_FAILURE(e) || !icu[0]) snprintf(icu, n, "en");
+    uloc_forLanguageTag(tag, g_ui_icu, (int32_t)sizeof g_ui_icu, &parsed, &e);
+    if (U_FAILURE(e) || !g_ui_icu[0]) snprintf(g_ui_icu, sizeof g_ui_icu, "en");
+    g_ui_is_en = !strncmp(g_ui_icu, "en", 2);
 }
+
+constexpr size_t NUM_GEOS = sizeof(geos) / sizeof(geos[0]);
+std::atomic<WCHAR *> g_friendly_cache[NUM_GEOS];
+std::atomic<WCHAR *> g_currsym_cache[NUM_GEOS];
+
+const WCHAR *publish_geo_cache(std::atomic<WCHAR *> &slot, const WCHAR *tmp)
+{
+    size_t len = tt_wcslen(tmp) + 1;
+    WCHAR *copy = (WCHAR *)malloc(len * sizeof(WCHAR));
+    if (!copy) return nullptr;
+    memcpy(copy, tmp, len * sizeof(WCHAR));
+    WCHAR *expected = nullptr;
+    if (!slot.compare_exchange_strong(expected, copy, std::memory_order_release, std::memory_order_acquire)) {
+        free(copy);
+        return expected;
+    }
+    return copy;
+}
+
 /* the friendly name: ICU's in the display language; the table's English one for English and for the places
  * ICU has no name for (Johnston Atoll, ...) */
-void friendly(const geo &g, WCHAR *out, size_t n)
+const WCHAR *friendly(const geo &g, WCHAR *out, size_t n)
 {
-    char ui[100]; ui_icu(ui, sizeof ui);
-    if (strncmp(ui, "en", 2) && strcmp(g.name, "XX")) {
+    size_t idx = (size_t)(&g - geos);
+    bool in_table = (&g >= geos && idx < NUM_GEOS);
+    if (in_table) {
+        if (WCHAR *c = g_friendly_cache[idx].load(std::memory_order_acquire)) return c;
+    }
+    pthread_once(&g_ui_icu_once, init_ui_icu);
+    bool filled = false;
+    if (!g_ui_is_en && strcmp(g.name, "XX")) {
         char id[16]; snprintf(id, sizeof id, "und_%s", g.name);
         UErrorCode e = U_ZERO_ERROR;
-        int32_t l = uloc_getDisplayCountry(id, ui, (UChar *)out, (int32_t)n, &e);
-        if (U_SUCCESS(e) && l > 0 && l < (int32_t)n) { out[l] = 0; return; }
+        int32_t l = uloc_getDisplayCountry(id, g_ui_icu, (UChar *)out, (int32_t)n, &e);
+        if (U_SUCCESS(e) && l > 0 && l < (int32_t)n) { out[l] = 0; filled = true; }
     }
-    tt_utf8_to_utf16(g.english, -1, out, (int)n);
+    if (!filled) tt_utf8_to_utf16(g.english, -1, out, (int)n);
+    if (in_table) {
+        if (const WCHAR *c = publish_geo_cache(g_friendly_cache[idx], out)) return c;
+    }
+    return out;
 }
 /* the currency symbol as the place's own main locale writes it ("₽" for RU); ¤ for a region (XDR) */
-void currency_symbol(const geo &g, WCHAR *out, size_t n)
+const WCHAR *currency_symbol(const geo &g, WCHAR *out, size_t n)
 {
-    if (!strcmp(g.curr, "XDR")) { out[0] = 0x00A4; out[1] = 0; return; }
+    if (!strcmp(g.curr, "XDR")) { static const WCHAR xdr[2] = { 0x00A4, 0 }; return xdr; }
+    size_t idx = (size_t)(&g - geos);
+    bool in_table = (&g >= geos && idx < NUM_GEOS);
+    if (in_table) {
+        if (WCHAR *c = g_currsym_cache[idx].load(std::memory_order_acquire)) return c;
+    }
     char und[16], loc[100]; snprintf(und, sizeof und, "und_%s", g.name);
     UErrorCode e = U_ZERO_ERROR;
     uloc_addLikelySubtags(und, loc, sizeof loc, &e);
@@ -109,8 +151,15 @@ void currency_symbol(const geo &g, WCHAR *out, size_t n)
     UChar code[4]; for (int i = 0; i < 4; i++) code[i] = (UChar)g.curr[i];
     UBool choice; int32_t l = 0; e = U_ZERO_ERROR;
     const UChar *s = ucurr_getName(code, loc, UCURR_SYMBOL_NAME, &choice, &l, &e);
-    if (U_FAILURE(e) || !s || l <= 0 || (size_t)l >= n) { widen(g.curr, out, n); return; }
-    memcpy(out, s, (size_t)l * sizeof(WCHAR)); out[l] = 0;
+    if (U_FAILURE(e) || !s || l <= 0 || (size_t)l >= n) {
+        widen(g.curr, out, n);
+    } else {
+        memcpy(out, s, (size_t)l * sizeof(WCHAR)); out[l] = 0;
+    }
+    if (in_table) {
+        if (const WCHAR *c = publish_geo_cache(g_currsym_cache[idx], out)) return c;
+    }
+    return out;
 }
 
 void fmt_coord(int32_t e3, char *a, size_t n)
@@ -141,16 +190,16 @@ int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang, bool gues
         for (char *p = a; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
         break;
     }
-    case GEO_FRIENDLYNAME: friendly(g, w, 128); return put(w, buf, len, guest);
+    case GEO_FRIENDLYNAME: return put(friendly(g, w, 128), buf, len, guest);
     case GEO_OFFICIALNAME:
         if (g.official) { tt_utf8_to_utf16(g.official, -1, w, 128); return put(w, buf, len, guest); }
-        friendly(g, w, 128); return put(w, buf, len, guest);
+        return put(friendly(g, w, 128), buf, len, guest);
     case GEO_TIMEZONES: case GEO_OFFICIALLANGUAGES: return 0;                     /* not supported on Windows, no error */
     case GEO_ISO_UN_NUMBER: snprintf(a, sizeof a, "%03u", g.un); break;
     case GEO_PARENT: snprintf(a, sizeof a, "%ld", (long)g.parent); break;
     case GEO_DIALINGCODE: snprintf(a, sizeof a, "%u", g.dial); break;
     case GEO_CURRENCYCODE: snprintf(a, sizeof a, "%s", g.curr); break;
-    case GEO_CURRENCYSYMBOL: currency_symbol(g, w, 128); return put(w, buf, len, guest);
+    case GEO_CURRENCYSYMBOL: return put(currency_symbol(g, w, 128), buf, len, guest);
     case GEO_NAME:
         if (g.cls == GEOCLASS_NATION) snprintf(a, sizeof a, "%s", g.name);
         else snprintf(a, sizeof a, "%03u", g.un);

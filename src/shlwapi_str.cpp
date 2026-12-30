@@ -25,18 +25,30 @@ int WINAPI compare_w(DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb
 {
     return SHL_API("kernel32", CompareStringW, int, DWORD, DWORD, const WCHAR *, int, const WCHAR *, int)(LOCALE_USER_DEFAULT_, flags, a, la, b, lb);
 }
+int WINAPI compare_a(DWORD flags, const char *a, int la, const char *b, int lb)
+{
+    return SHL_API("kernel32", CompareStringA, int, DWORD, DWORD, const char *, int, const char *, int)(LOCALE_USER_DEFAULT_, flags, a, la, b, lb);
+}
 /* CompareString on at most n characters of each NUL-terminated string (n < 0: all) */
 template <class C> int WINAPI locale_cmp(const C *a, const C *b, int n, bool ci)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
-    size_t max = n < 0 ? SIZE_MAX : (size_t)n, la = 0, lb = 0;   /* nothing behind the n characters is read */
-    while (la < max && a[la]) la++;
-    while (lb < max && b[lb]) lb++;
+    int la, lb;
+    if (n < 0) {
+        la = -1;
+        lb = -1;
+    } else {
+        size_t max = (size_t)n, na = 0, nb = 0;   /* nothing behind the n characters is read */
+        while (na < max && a[na]) na++;
+        while (nb < max && b[nb]) nb++;
+        la = (int)na;
+        lb = (int)nb;
+    }
     int r;
-    if constexpr (sizeof(C) == 1) {
-        wstr x = to_w(std::string(a, la).c_str()), y = to_w(std::string(b, lb).c_str());
-        r = compare_w(ci ? NORM_IGNORECASE_ : 0, x.c_str(), (int)x.size(), y.c_str(), (int)y.size());
-    } else r = compare_w(ci ? NORM_IGNORECASE_ : 0, a, (int)la, b, (int)lb);
+    if constexpr (sizeof(C) == 1)
+        r = compare_a(ci ? NORM_IGNORECASE_ : 0, a, la, b, lb);
+    else
+        r = compare_w(ci ? NORM_IGNORECASE_ : 0, a, la, b, lb);
     return r ? r - 2 : 0;
 }
 /* StrCmpN*: a missing string is an invalid parameter (CompareString's 0, less 2) */
@@ -365,18 +377,8 @@ static WINAPI int tt_StrCmpNA(const char *a, const char *b, int n)
     size_t lb = 0;
     while (lb < len - 1 && b[lb]) lb++;
     len = lb + 1;
-    /* preserve embedded NULs inside the len-byte slice so CompareStringW sees exact byte count */
-    wstr wx, wy;
-    auto to_w_n = [](const char *s, size_t cnt, wstr &out) {
-        if (!cnt) return;
-        int need = SHL_API("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int)(0, 0, s, (int)cnt, nullptr, 0);
-        if (need <= 0) return;
-        out.resize((size_t)need);
-        SHL_API("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int)(0, 0, s, (int)cnt, out.data(), need);
-    };
-    to_w_n(a, len, wx);
-    to_w_n(b, len, wy);
-    int r = compare_w(0, wx.c_str(), (int)wx.size(), wy.c_str(), (int)wy.size());
+    /* preserve embedded NULs inside the len-byte slice so CompareStringA sees exact byte count */
+    int r = compare_a(0, a, (int)len, b, (int)len);
     return r ? r - 2 : 0;
 }
 static WINAPI int tt_StrCmpNW(const WCHAR *a, const WCHAR *b, int n) { return bounded_cmp(a, b, n, false); }
@@ -394,9 +396,12 @@ static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int
 static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return intl_equal(cs, a, b, n); }
 /* ChrCmpI: 0 when the characters match, else their order (-1, 1), CompareString's as StrCmpI's */
 static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) {
-    auto str = [](unsigned c) { char s[3] = { (char)c, (char)(c >> 8), 0 }; return to_w(s); };   /* see ansi_char */
-    wstr x = str(ansi_char(a)), y = str(ansi_char(b));
-    return locale_cmp(x.c_str(), y.c_str(), -1, true);
+    unsigned ca = ansi_char(a), cb = ansi_char(b);
+    if (ca == cb) return 0;
+    char sa[3] = { (char)ca, (char)(ca >> 8), 0 };
+    char sb[3] = { (char)cb, (char)(cb >> 8), 0 };
+    int r = compare_a(NORM_IGNORECASE_, sa, -1, sb, -1);
+    return r ? r - 2 : 0;
 }
 static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { return compare_w(NORM_IGNORECASE_, &a, 1, &b, 1) - 2; }
 

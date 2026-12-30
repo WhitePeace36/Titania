@@ -109,26 +109,28 @@ WINAPI TT_NOSP WCHAR thou_sep(LCID l) { return locale_char(l, 0x0F /* LOCALE_STH
 bool space(WCHAR c) { return c == ' ' || c == '\t' || c == 0xA0 || c == 0x202F || c == 0x3000; }
 
 /* digits (no leading zeros) times 10^exp10 -> dec, rounding half to even to fit 96 bits / scale 28 */
-HRESULT from_digits(std::string digits, int exp10, bool neg, dec *out)
+HRESULT from_digits(const char *digits, size_t len, int exp10, bool neg, dec *out)
 {
-    size_t z = 0; while (z < digits.size() && digits[z] == '0') z++;
-    digits.erase(0, z);
+    while (len && *digits == '0') { digits++; len--; }
     out->neg = neg; out->m = u128(); out->scale = 0;
-    if (digits.empty()) { out->neg = false; return S_OK; }
+    if (!len) { out->neg = false; return S_OK; }
+    int pad = 0;
     if (exp10 > 0) {
-        if (digits.size() + (size_t)exp10 > 29) return DISP_E_OVERFLOW;
-        digits.append((size_t)exp10, '0'); exp10 = 0;
+        if (len + (size_t)exp10 > 29) return DISP_E_OVERFLOW;
+        pad = exp10; exp10 = 0;
     }
     int scale = -exp10;
     /* drop digits from the right while too precise for the type */
-    size_t keep = digits.size();
+    size_t keep = len;
     while (keep > 0 && scale > 0 && (keep > 29 || scale > 28)) { keep--; scale--; }
     if (keep == 0) { out->neg = false; return S_OK; }      /* far below the smallest step: rounds to zero */
     u128 m;
     for (size_t i = 0; i < keep; i++) m = m * 10 + (uint64_t)(digits[i] - '0');
-    if (keep < digits.size()) {
+    for (int i = 0; i < pad; i++) m *= 10;
+    if (keep < len) {
         int first = digits[keep] - '0';
-        bool rest = digits.find_first_not_of('0', keep + 1) != std::string::npos;
+        bool rest = false;
+        for (size_t i = keep + 1; i < len; i++) if (digits[i] != '0') { rest = true; break; }
         if (first > 5 || (first == 5 && (rest || m.odd()))) m++;
     }
     while (m > MAX96) {
@@ -142,19 +144,30 @@ HRESULT from_digits(std::string digits, int exp10, bool neg, dec *out)
 }
 /* Automation number text: [ws][+|-]digits with thousands separators[.digits][e[+|-]n][ws], or
  * the sign in parentheses */
-HRESULT parse_number(const WCHAR *s, LCID lcid, dec *out)
+HRESULT parse_number(const WCHAR *s, LCID lcid, dec *out, bool c_locale = false)
 {
     if (!s) return E_INVALIDARG;
-    WCHAR ds = dec_sep(lcid), ts = thou_sep(lcid);
+    WCHAR ds = c_locale ? (WCHAR)'.' : dec_sep(lcid);
+    WCHAR ts = c_locale ? (WCHAR)0 : thou_sep(lcid);
     while (space(*s)) s++;
     bool neg = false, paren = false;
     if (*s == '-' || *s == '+') neg = *s++ == '-';
     else if (*s == '(') { paren = neg = true; s++; }
-    std::string digits; int exp10 = 0; bool any = false, point = false;
+    char dbuf[64]; size_t nd = 0;
+    std::string heap_d;
+    int exp10 = 0; bool any = false, point = false;
     for (;; s++) {
-        if (*s >= '0' && *s <= '9') { digits += (char)*s; any = true; if (point) exp10--; }
+        if (*s >= '0' && *s <= '9') {
+            char ch = (char)*s;
+            if (heap_d.empty() && nd < sizeof dbuf) dbuf[nd++] = ch;
+            else {
+                if (heap_d.empty()) heap_d.assign(dbuf, nd);
+                heap_d += ch;
+            }
+            any = true; if (point) exp10--;
+        }
         else if (*s == ds && !point) point = true;
-        else if (*s == ts && !point && any) continue;
+        else if (ts && *s == ts && !point && any) continue;
         else break;
     }
     if (!any) return DISP_E_TYPEMISMATCH;
@@ -171,7 +184,8 @@ HRESULT parse_number(const WCHAR *s, LCID lcid, dec *out)
     while (space(*s)) s++;
     if (*s) return DISP_E_TYPEMISMATCH;
     if (exp10 < -1000) { out->m = u128(); out->scale = 0; out->neg = false; return S_OK; }
-    return from_digits(digits, exp10, neg, out);
+    return heap_d.empty() ? from_digits(dbuf, nd, exp10, neg, out)
+                          : from_digits(heap_d.data(), heap_d.size(), exp10, neg, out);
 }
 WINAPI TT_NOSP BSTR dec_to_bstr(const dec &d, LCID lcid)
 {
@@ -218,13 +232,13 @@ dec from_double(double v)
     char b[64]; oa_num_c_snprintf(b, sizeof b, "%.14E", v);      /* 15 significant digits, as Windows converts */
     bool neg = b[0] == '-';
     const char *p = b + (neg ? 1 : 0);
-    std::string digits; int exp10 = 0;
-    for (; *p && *p != 'E'; p++) if (*p >= '0' && *p <= '9') digits += *p;
+    char digits[32]; size_t nd = 0; int exp10 = 0;
+    for (; *p && *p != 'E'; p++) if (*p >= '0' && *p <= '9' && nd < sizeof digits) digits[nd++] = *p;
     if (*p == 'E') exp10 = atoi(p + 1);
-    exp10 -= (int)digits.size() - 1;
-    while (digits.size() > 1 && digits.back() == '0') { digits.pop_back(); exp10++; }   /* 0.1 -> 1e-1, not 1000...e-15 */
+    exp10 -= (int)nd - 1;
+    while (nd > 1 && digits[nd - 1] == '0') { nd--; exp10++; }   /* 0.1 -> 1e-1, not 1000...e-15 */
     dec d;
-    if (from_digits(digits, exp10, neg, &d) < 0) d.m = u128::make(~0ULL, ~0ULL);   /* overflow marker: to_decimal fails */
+    if (from_digits(digits, nd, exp10, neg, &d) < 0) d.m = u128::make(~0ULL, ~0ULL);   /* overflow marker: to_decimal fails */
     return d;
 }
 __attribute__((noinline)) HRESULT from_double_slow(double v, DECIMAL_ *out)
@@ -235,7 +249,7 @@ __attribute__((noinline)) HRESULT from_float_slow(float v, DECIMAL_ *out)
 {
     char b[32]; oa_num_c_snprintf(b, sizeof b, "%.7G", (double)v);
     WCHAR w[32]; for (int i = 0; ; i++) { w[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
-    dec d; HRESULT hr = parse_number(w, 0x409, &d);
+    dec d; HRESULT hr = parse_number(w, 0x409, &d, true);
     return hr < 0 ? hr : to_decimal(d, out);
 }
 double to_double(const dec &d)
@@ -269,16 +283,8 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
     if (!out) return E_INVALIDARG;
     static void *s_gli, *s_glt;
     auto gli = oa_num_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
-    WCHAR names[24][64], am[16], pm[16], order[4];
-    am[0] = 0; pm[0] = 0; order[0] = 0;
-    for (int i = 0; i < 12; i++) {
-        names[i][0] = 0; names[12 + i][0] = 0;
-        if (gli) { gli(lcid, 0x38 + i, names[i], 64); gli(lcid, 0x44 + i, names[12 + i], 64); }
-    }
-    if (gli) {
-        gli(lcid, 0x28 /* LOCALE_S1159 */, am, 16); gli(lcid, 0x29 /* LOCALE_S2359 */, pm, 16);
-        gli(lcid, 0x21 /* LOCALE_IDATE: 0 MDY, 1 DMY, 2 YMD */, order, 4);
-    }
+    WCHAR names[24][64], am[16], pm[16];
+    bool words_loaded = false;
     WCHAR date_sep = locale_char(lcid, 0x1D /* LOCALE_SDATE */, '/');
     WCHAR time_sep = locale_char(lcid, 0x1E /* LOCALE_STIME */, ':');
     bool dot_is_date = (date_sep == '.');
@@ -308,6 +314,18 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
         if (!n) return DISP_E_TYPEMISMATCH;
         if (*p == '.') p++;                                   /* "Jan." */
         else if (*p == '/' || *p == '-') p++;                 /* "Jan-35", "Jan/35" */
+        if (!words_loaded) {
+            words_loaded = true;
+            am[0] = 0; pm[0] = 0;
+            for (int i = 0; i < 12; i++) {
+                names[i][0] = 0; names[12 + i][0] = 0;
+                if (gli) { gli(lcid, 0x38 + i, names[i], 64); gli(lcid, 0x44 + i, names[12 + i], 64); }
+            }
+            if (gli) {
+                gli(lcid, 0x28 /* LOCALE_S1159 */, am, 16);
+                gli(lcid, 0x29 /* LOCALE_S2359 */, pm, 16);
+            }
+        }
         int k = -1;
         for (int i = 0; i < 24 && k < 0; i++) if (ieq_prefix(w, n, names[i])) k = i % 12;
         if (k >= 0) { t[nt++] = { 1, k + 1, 0, 0 }; continue; }
@@ -371,9 +389,16 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
     auto valid_ymd = [](int64_t yy, int64_t mm, int64_t dd_) {
         return yy >= 100 && yy <= 9999 && mm >= 1 && mm <= 12 && dd_ >= 1 && dd_ <= (int64_t)month_days((long)yy, (unsigned)mm);
     };
-    int ord = order[0] == '1' ? 1 : order[0] == '2' ? 2 : 0;
+    int ord = 0;
+    if (!month_name && (ndate == 3 || ndate == 2)) {
+        WCHAR order[4]; order[0] = 0;
+        if (gli) gli(lcid, 0x21 /* LOCALE_IDATE: 0 MDY, 1 DMY, 2 YMD */, order, 4);
+        ord = order[0] == '1' ? 1 : order[0] == '2' ? 2 : 0;
+    }
     SYSTEMTIME_ now_st = {};
-    if (auto glt = oa_num_cached<void (WINAPI *)(SYSTEMTIME_ *)>(&s_glt, "kernel32", "GetLocalTime")) glt(&now_st);
+    if ((month_name && ndate == 1) || (!month_name && ndate == 2)) {
+        if (auto glt = oa_num_cached<void (WINAPI *)(SYSTEMTIME_ *)>(&s_glt, "kernel32", "GetLocalTime")) glt(&now_st);
+    }
     if (month_name) {
         have_date = true; m = month_name;
         if (ndate == 2) {               /* "January 5, 2024", "5 January 2024", "2024 January 5" */

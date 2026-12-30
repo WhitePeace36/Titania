@@ -3,6 +3,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -467,26 +468,55 @@ static WINAPI void tt_CachedGetUserFromSid(const void *pSid, WCHAR *pUserName, U
         {
             tt::ScopedLock lk(g_util_lock);
             auto it = g_sid_user_cache.find(key);
-            if (it != g_sid_user_cache.end()) {
-                user = it->second.first;
+            if (it != g_sid_user_cache.end() && tt::try_str_reserve(user, it->second.first.size())) {
+                user.assign(it->second.first);
                 g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
                 found = true;
             }
         }
         if (!found) {
             if (lookup_user_from_sid_uncached(pSid, &user)) {
-                tt::ScopedLock lk(g_util_lock);
-                auto it = g_sid_user_cache.find(key);
-                if (it != g_sid_user_cache.end()) {
-                    it->second.first = user;
-                    g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
-                } else {
-                    if (g_sid_user_cache.size() >= 512 && !g_sid_user_lru.empty()) {
-                        g_sid_user_cache.erase(g_sid_user_lru.front());
-                        g_sid_user_lru.pop_front();
+                std::string map_key, lru_key;
+                std::u16string map_user;
+                if (tt::try_str_reserve(map_key, key.size()) &&
+                    tt::try_str_reserve(lru_key, key.size()) &&
+                    tt::try_str_reserve(map_user, user.size())) {
+                    map_key.assign(key);
+                    lru_key.assign(key);
+                    map_user.assign(user);
+                    tt::ScopedLock lk(g_util_lock);
+                    auto it = g_sid_user_cache.find(key);
+                    if (it != g_sid_user_cache.end()) {
+                        it->second.first = std::move(map_user);
+                        g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
+                    } else if (g_sid_user_cache.size() >= 512 && !g_sid_user_lru.empty()) {
+                        auto lit = g_sid_user_lru.begin();
+                        auto vit = g_sid_user_cache.find(*lit);
+                        if (vit != g_sid_user_cache.end()) {
+                            auto nh = g_sid_user_cache.extract(vit);
+                            *lit = std::move(lru_key);
+                            g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, lit);
+                            nh.key() = std::move(map_key);
+                            nh.mapped().first = std::move(map_user);
+                            nh.mapped().second = lit;
+                            auto ins = g_sid_user_cache.insert(std::move(nh));
+                            if (!ins.inserted) {
+                                ins.position->second.first = std::move(ins.node.mapped().first);
+                                g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, ins.position->second.second);
+                                g_sid_user_lru.erase(lit);
+                            }
+                        }
+                    } else {
+                        size_t bc = g_sid_user_cache.bucket_count();
+                        size_t next_b = (g_sid_user_cache.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+                        size_t rehash_b = 0, need = 0;
+                        if (tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) &&
+                            tt::checked_add(rehash_b, sizeof(decltype(g_sid_user_cache)::value_type) + sizeof(std::string) + 128u, &need) &&
+                            tt::try_alloc_probe(need)) {
+                            g_sid_user_lru.push_back(std::move(lru_key));
+                            g_sid_user_cache.emplace(std::move(map_key), std::make_pair(std::move(map_user), std::prev(g_sid_user_lru.end())));
+                        }
                     }
-                    g_sid_user_lru.push_back(key);
-                    g_sid_user_cache.emplace(key, std::make_pair(user, std::prev(g_sid_user_lru.end())));
                 }
             } else {
                 user = u"(unknown)";

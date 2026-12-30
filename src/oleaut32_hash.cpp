@@ -232,67 +232,88 @@ int table_of(LCID lcid)
     }
     return 0;
 }
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 LCID real_lcid(LCID lcid)
 {
-    auto conv = api<LCID (WINAPI *)(LCID)>("kernel32", "ConvertDefaultLocale");
+    auto conv = TT_BUILTIN_FN("kernel32", ConvertDefaultLocale, LCID, LCID);
     return conv ? conv(lcid) : lcid;
 }
-}
-
-extern "C" WINAPI ULONG tt_LHashValOfNameSysA(int syskind, LCID lcid, const char *s)
+ULONG hash_a_resolved(int syskind, LCID lcid, const char *s)
 {
-    if (!s) return 0;
-    const uint8_t *set = sets[table_of(real_lcid(lcid))];
+    const uint8_t *set = sets[table_of(lcid)];
     bool mac = syskind == 2 /* SYS_MAC */;
     const uint8_t *hi = high[set[mac ? 2 : 1]];
+    unsigned off = set[0];
     uint32_t h = 0x0deadbee;
     for (const uint8_t *p = (const uint8_t *)s; *p; p++) {
         uint8_t c = *p, f;
         if (c >= 0x80) {
             f = hi[c - 0x80];
             /* a lead byte: the pair folds as two Western letters, half a pair ends the name (80, A0, FD.. are none in Japanese) */
-            if (!f && set[0] >= 64 && set[0] <= 112 && (set[0] != 64 || (c != 0x80 && c != 0xA0 && c < 0xFD))) {
+            if (!f && off >= 64 && off <= 112 && (off != 64 || (c != 0x80 && c != 0xA0 && c < 0xFD))) {
                 if (!p[1]) break;
                 h = 37 * h + high[0][c - 0x80];
                 c = *++p;
                 f = c >= 0x80 ? high[0][c - 0x80] : c >= 'a' && c <= 'z' ? (uint8_t)(c - 0x20) : c;
             }
         } else {   /* the 7-bit half: case folded, with the table's quirks */
-            unsigned off = set[0];
             f = c >= 'a' && c <= 'z' ? (uint8_t)(c - 0x20) : c;
             if ((off == 16 || off == 64 || off == 80 || off == 96 || off == 112) && (f == 'W' || f == 'Y')) f = f == 'W' ? 'V' : 'U';
             if ((off <= 112 && c == '/') || (off >= 128 && off <= 176 && c == 0x7F)) f = 0;
         }
         h = 37 * h + f;
     }
-    return (ULONG)((set[0] | (mac ? 1u : 0u)) << 16) | ((h % 65599) & 0xFFFF);
+    return (ULONG)((off | (mac ? 1u : 0u)) << 16) | ((h % 65599) & 0xFFFF);
+}
+}
+
+extern "C" WINAPI ULONG tt_LHashValOfNameSysA(int syskind, LCID lcid, const char *s)
+{
+    if (!s) return 0;
+    return hash_a_resolved(syskind, real_lcid(lcid), s);
 }
 /* the wide form: the name in the system's ANSI code page (for SYS_MAC in the LCID's Mac code page where it converts) */
 extern "C" WINAPI ULONG tt_LHashValOfNameSys(int syskind, LCID lcid, const WCHAR *s)
 {
     if (!s) return 0;
     lcid = real_lcid(lcid);
-    auto gli = api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
-    auto w2a = api<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
-    auto cp_of = [&](DWORD type) -> UINT {
+    const uint8_t *set = sets[table_of(lcid)];
+    bool mac = syskind == 2 /* SYS_MAC */;
+    unsigned off = set[0];
+    uint32_t h = 0x0deadbee;
+    bool ascii = true;
+    for (const WCHAR *p = s; *p; p++) {
+        WCHAR wc = *p;
+        if (wc >= 0x80) { ascii = false; break; }
+        uint8_t c = (uint8_t)wc;
+        uint8_t f = c >= 'a' && c <= 'z' ? (uint8_t)(c - 0x20) : c;
+        if ((off == 16 || off == 64 || off == 80 || off == 96 || off == 112) && (f == 'W' || f == 'Y')) f = f == 'W' ? 'V' : 'U';
+        if ((off <= 112 && c == '/') || (off >= 128 && off <= 176 && c == 0x7F)) f = 0;
+        h = 37 * h + f;
+    }
+    if (ascii)
+        return (ULONG)((off | (mac ? 1u : 0u)) << 16) | ((h % 65599) & 0xFFFF);
+    auto w2a = TT_BUILTIN_FN("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    UINT cp = 0;
+    if (mac) {
+        auto gli = TT_BUILTIN_FN("kernel32", GetLocaleInfoW, int, LCID, DWORD, WCHAR *, int);
         WCHAR b[8] = {};
-        if (!gli || gli(lcid, type, b, 8) <= 0) return 0;
-        UINT v = 0;
-        for (WCHAR *p = b; *p >= '0' && *p <= '9'; p++) v = v * 10 + (UINT)(*p - '0');
-        return v;
-    };
-    UINT cp = syskind == 2 ? cp_of(0x1011 /* LOCALE_IDEFAULTMACCODEPAGE */) : 0 /* CP_ACP */;
+        if (gli && gli(lcid, 0x1011 /* LOCALE_IDEFAULTMACCODEPAGE */, b, 8) > 0) {
+            for (WCHAR *p = b; *p >= '0' && *p <= '9'; p++) cp = cp * 10 + (UINT)(*p - '0');
+        }
+    }
     char small[256];
     std::string big;
     char *a = small;
-    for (UINT c : { cp, 0u }) {
-        int n = w2a(c, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    UINT cps[2] = { cp, 0u };
+    int ncps = cp ? 2 : 1;
+    for (int i = 0; i < ncps; i++) {
+        UINT c = cps[i];
+        int n = w2a ? w2a(c, 0, s, -1, nullptr, 0, nullptr, nullptr) : 0;
         if (n <= 0) continue;
         if (n > (int)sizeof small) { big.assign((size_t)n, '\0'); a = &big[0]; } else a = small;
-        if (w2a(c, 0, s, -1, a, n, nullptr, nullptr) > 0) return tt_LHashValOfNameSysA(syskind, lcid, a);
+        if (w2a(c, 0, s, -1, a, n, nullptr, nullptr) > 0) return hash_a_resolved(syskind, lcid, a);
     }
-    return tt_LHashValOfNameSysA(syskind, lcid, "");
+    return hash_a_resolved(syskind, lcid, "");
 }
 
 TT_EXPORTS("oleaut32", oleaut32_hash, TT_X(LHashValOfNameSys), TT_X(LHashValOfNameSysA))

@@ -2946,6 +2946,7 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
 static pthread_mutex_t g_locale_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::u16string> g_locale_overrides;
 static int g_locale_ov_state;   /* 0 = registry not loaded yet, 1 = loaded (no overrides), 2 = has overrides */
+static uint64_t g_override_lctype_mask;   /* bit i set iff kIntlRegMap[i].lctype has an override */
 static std::unordered_map<uint64_t, std::u16string> g_calendar_overrides;
 
 struct IntlRegEntry { DWORD lctype; const char16_t *name; };
@@ -2964,10 +2965,20 @@ static const IntlRegEntry kIntlRegMap[] = {
     { 0x1010u, u"iNegNumber" },       { 0x1014u, u"NumShape" },
 };
 
+static_assert(sizeof(kIntlRegMap) / sizeof(kIntlRegMap[0]) <= 64, "kIntlRegMap must fit in 64-bit mask");
+
+static int intl_reg_index(DWORD lctype)
+{
+    if (!((lctype >= 0x000Cu && lctype <= 0x0079u) || (lctype >= 0x1003u && lctype <= 0x1014u))) return -1;
+    for (int i = 0; i < (int)(sizeof(kIntlRegMap) / sizeof(kIntlRegMap[0])); i++)
+        if (kIntlRegMap[i].lctype == lctype) return i;
+    return -1;
+}
+
 static const char16_t *intl_reg_name(DWORD lctype)
 {
-    for (const auto &e : kIntlRegMap) if (e.lctype == lctype) return e.name;
-    return nullptr;
+    int idx = intl_reg_index(lctype);
+    return idx >= 0 ? kIntlRegMap[idx].name : nullptr;
 }
 
 static void load_intl_reg_overrides_once(void)
@@ -3006,10 +3017,14 @@ static void load_intl_reg_overrides_once(void)
     }
     {
         tt::ScopedLock lk(g_locale_ov_lock);
+        uint64_t mask = 0;
         for (auto &kv : found) {
             uint64_t key = ((uint64_t)0x0400u << 32) | (uint64_t)(kv.first & 0xFFFFu);
             g_locale_overrides.try_emplace(key, std::move(kv.second));
+            int idx = intl_reg_index(kv.first & 0xFFFFu);
+            if (idx >= 0) mask |= (1ULL << idx);
         }
+        if (mask) __atomic_fetch_or(&g_override_lctype_mask, mask, __ATOMIC_RELEASE);
         int next = g_locale_overrides.empty() ? 1 : 2;
         __atomic_store_n(&g_locale_ov_state, next, __ATOMIC_RELEASE);
     }
@@ -3019,12 +3034,15 @@ static void load_intl_reg_overrides_once(void)
 
 extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lctype, WCHAR *buf, int cap)
 {
+    int idx = intl_reg_index(lctype & 0xFFFFu);
+    if (idx < 0) return -1;
     int st = __atomic_load_n(&g_locale_ov_state, __ATOMIC_ACQUIRE);
     if (__builtin_expect(st == 0, 0)) {
         load_intl_reg_overrides_once();
         st = __atomic_load_n(&g_locale_ov_state, __ATOMIC_ACQUIRE);
     }
     if (st < 2) return -1;
+    if (!(__atomic_load_n(&g_override_lctype_mask, __ATOMIC_ACQUIRE) & (1ULL << idx))) return -1;
     tt::ScopedLock lk(g_locale_ov_lock);
     auto it = g_locale_overrides.find(((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu));
     if (it == g_locale_overrides.end() && lcid == user_lcid)
@@ -3037,11 +3055,6 @@ extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lct
         buf[copy] = 0;
     }
     return n;
-}
-
-static bool is_mutable_lctype(DWORD lctype)
-{
-    return intl_reg_name(lctype) != nullptr;
 }
 
 static void write_intl_reg_override(DWORD lctype, const std::u16string &val)
@@ -3076,7 +3089,8 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!is_mutable_lctype(lctype)) {
+    int idx = intl_reg_index(lctype);
+    if (idx < 0) {
         tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
     }
@@ -3093,6 +3107,7 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
             g_locale_overrides[((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu)] = wdata;
         if (is_user && lcid != ulcid)
             g_locale_overrides[((uint64_t)ulcid << 32) | (uint64_t)(lctype & 0xFFFFu)] = wdata;
+        __atomic_fetch_or(&g_override_lctype_mask, 1ULL << idx, __ATOMIC_RELEASE);
         __atomic_store_n(&g_locale_ov_state, 2, __ATOMIC_RELEASE);
     }
     if (is_user) write_intl_reg_override(lctype, wdata);

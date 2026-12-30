@@ -374,23 +374,60 @@ static void sess_cache_put(SecHandle cred_h, const std::string &key, SSL_SESSION
         sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
         return;
     }
-    size_t need = 0;
-    if (!tt::checked_mul(key.size(), (size_t)2u, &need) ||
-        !tt::checked_add(need, sizeof(SessEntry) + 128u, &need) ||
-        !sch_map_insert_ok(sess_map, need)) {
+    std::string map_key, lru_key;
+    if (!tt::try_str_reserve(map_key, key.size()) || !tt::try_str_reserve(lru_key, key.size())) {
         SSL_SESSION_free(sess);
         free_chain(chain);
         return;
     }
-    while (sess_lru.size() >= MAX_SESS_CACHE) {
-        auto &back = sess_lru.back();
-        SSL_SESSION_free(back.sess);
-        free_chain(back.chain);
-        sess_map.erase(back.key);
+    map_key.assign(key);
+    lru_key.assign(key);
+    if (sess_lru.size() >= MAX_SESS_CACHE) {
+        while (sess_lru.size() > MAX_SESS_CACHE) {
+            auto &back = sess_lru.back();
+            SSL_SESSION_free(back.sess);
+            free_chain(back.chain);
+            sess_map.erase(back.key);
+            sess_lru.pop_back();
+        }
+        auto lit = std::prev(sess_lru.end());
+        auto vit = sess_map.find(lit->key);
+        SSL_SESSION_free(lit->sess);
+        free_chain(lit->chain);
+        if (vit != sess_map.end()) {
+            auto nh = sess_map.extract(vit);
+            lit->key = std::move(lru_key);
+            lit->cred_h = cred_h;
+            lit->sess = sess;
+            lit->chain = chain;
+            lit->trust_gen = trust_gen;
+            lit->expire_mono_ms = expire_ms;
+            sess_lru.splice(sess_lru.begin(), sess_lru, lit);
+            nh.key() = std::move(map_key);
+            nh.mapped() = lit;
+            auto ins = sess_map.insert(std::move(nh));
+            if (!ins.inserted) {
+                SSL_SESSION_free(ins.position->second->sess);
+                free_chain(ins.position->second->chain);
+                ins.position->second->cred_h = cred_h;
+                ins.position->second->sess = sess;
+                ins.position->second->chain = chain;
+                ins.position->second->trust_gen = trust_gen;
+                ins.position->second->expire_mono_ms = expire_ms;
+                sess_lru.splice(sess_lru.begin(), sess_lru, ins.position->second);
+                sess_lru.erase(lit);
+            }
+            return;
+        }
         sess_lru.pop_back();
     }
-    sess_lru.push_front({ key, cred_h, sess, chain, trust_gen, expire_ms });
-    sess_map[key] = sess_lru.begin();
+    if (!sch_map_insert_ok(sess_map, sizeof(SessEntry) + sizeof(decltype(sess_map)::value_type) + 128u)) {
+        SSL_SESSION_free(sess);
+        free_chain(chain);
+        return;
+    }
+    sess_lru.push_front({ std::move(lru_key), cred_h, sess, chain, trust_gen, expire_ms });
+    sess_map.emplace(std::move(map_key), sess_lru.begin());
 }
 
 /* the server's chain for a session of this connection: the handshake's own, or (resumed) the cached one */

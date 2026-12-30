@@ -655,9 +655,10 @@ static HANDLE alloc_device_handle_locked()
 
 static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
 {
+    decltype(touch_handles)::node_type nh;
     if (touch_handles.size() >= MAX_TOUCH_HANDLES) {   /* the oldest goes: the first one from the next number on, round the end */
         auto old = touch_handles.lower_bound((HANDLE)(uintptr_t)(0x54490000u + (next_touch_seq & 0xFFFFFu)));
-        touch_handles.erase(old != touch_handles.end() ? old : touch_handles.begin());
+        nh = touch_handles.extract(old != touch_handles.end() ? old : touch_handles.begin());
     }
     HANDLE h = nullptr;
     for (;;) {
@@ -666,6 +667,15 @@ static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
         h = (HANDLE)(uintptr_t)(0x54490000u + seq);
         if (!touch_handles.count(h)) break;
     }
+    if (nh) {
+        nh.key() = h;
+        nh.mapped() = std::move(inputs);
+        auto ins = touch_handles.insert(std::move(nh));
+        if (!ins.inserted) ins.position->second = std::move(ins.node.mapped());
+        return h;
+    }
+    if (!tt::try_alloc_probe(sizeof(decltype(touch_handles)::value_type) + 64u))
+        return nullptr;
     touch_handles.emplace(h, std::move(inputs));
     return h;
 }
@@ -859,7 +869,7 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
             if (!tis.empty()) {
                 UINT nti = (UINT)tis.size();
                 HANDLE ht = alloc_touch_handle_locked(std::move(tis));
-                touch_msgs.push_back({ h, nti, ht });
+                if (ht) touch_msgs.push_back({ h, nti, ht });
             }
         }
     }
@@ -1429,7 +1439,8 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
         }
         if (!tis.empty()) {
             UINT nti = (UINT)tis.size();
-            touch_msgs.push_back({ h, nti, alloc_touch_handle_locked(std::move(tis)) });
+            HANDLE ht = alloc_touch_handle_locked(std::move(tis));
+            if (ht) touch_msgs.push_back({ h, nti, ht });
         }
     }
     pthread_mutex_unlock(&pointer_lock);

@@ -476,20 +476,49 @@ bool neg_cache_hit(const std::string &key, DWORD *err_out)
 void neg_cache_put(const std::string &key, DWORD err)
 {
     const uint64_t now = mono_ms();
+    const NegEntry val = { now + NEG_CACHE_TTL_MS, err ? err : ERROR_INTERNET_TIMEOUT_ };
     tt::ScopedLock lk(g_neg_cache_mu);
-    if (g_neg_cache.size() >= NEG_CACHE_MAX && g_neg_cache.find(key) == g_neg_cache.end()) {
+    auto existing = g_neg_cache.find(key);
+    if (existing != g_neg_cache.end()) {
+        existing->second = val;
+        return;
+    }
+    std::string key_copy;
+    if (!tt::try_str_reserve(key_copy, key.size())) return;
+    key_copy.assign(key);
+    decltype(g_neg_cache)::node_type nh;
+    if (g_neg_cache.size() >= NEG_CACHE_MAX) {
         for (auto it = g_neg_cache.begin(); it != g_neg_cache.end();) {
-            if (now >= it->second.until_ms) it = g_neg_cache.erase(it);
-            else ++it;
+            if (now >= it->second.until_ms) {
+                auto cur = it++;
+                if (!nh) nh = g_neg_cache.extract(cur);
+                else g_neg_cache.erase(cur);
+            } else {
+                ++it;
+            }
         }
-        if (g_neg_cache.size() >= NEG_CACHE_MAX) {
+        if (!nh && g_neg_cache.size() >= NEG_CACHE_MAX) {
             auto oldest = g_neg_cache.begin();
             for (auto it = g_neg_cache.begin(); it != g_neg_cache.end(); ++it)
                 if (it->second.until_ms < oldest->second.until_ms) oldest = it;
-            g_neg_cache.erase(oldest);
+            nh = g_neg_cache.extract(oldest);
         }
     }
-    g_neg_cache[key] = { now + NEG_CACHE_TTL_MS, err ? err : ERROR_INTERNET_TIMEOUT_ };
+    if (nh) {
+        nh.key() = std::move(key_copy);
+        nh.mapped() = val;
+        auto ins = g_neg_cache.insert(std::move(nh));
+        if (!ins.inserted) ins.position->second = val;
+        return;
+    }
+    size_t bc = g_neg_cache.bucket_count();
+    size_t next_b = (g_neg_cache.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    size_t rehash_b = 0, need = 0;
+    if (!tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) ||
+        !tt::checked_add(rehash_b, sizeof(decltype(g_neg_cache)::value_type) + 64u, &need) ||
+        !tt::try_alloc_probe(need))
+        return;
+    g_neg_cache.emplace(std::move(key_copy), val);
 }
 
 void neg_cache_erase(const std::string &key)

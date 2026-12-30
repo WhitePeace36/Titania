@@ -22904,3 +22904,17 @@ src/user32_misc.cpp                   ^test_h47_p1_sib02_dw_av2_1440\b
 src/orpc.cpp                          ^test_h47_p1_sib02_dw_av2_1440\b
 src/nls.cpp                           ^test_h47_p1_sib02_dw_av2_1440\b
 tests/test_h47_p1_sib02_dw_av2_1440.c ^test_h47_p1_sib02_dw_av2_1440\b
+
+# test_h46_p2_nls11_12_lru_1440: Hunt 46 P2 H46-NLS-11/12 + H46-OOM-07
+src/shlwapi_str.cpp                   ^test_h46_p2_nls11_12_lru_1440\b
+src/oleaut32_hash.cpp                 ^test_h46_p2_nls11_12_lru_1440\b
+src/oleaut32_num.cpp                  ^test_h46_p2_nls11_12_lru_1440\b
+src/kernelbase_p3_ext.cpp             ^test_h46_p2_nls11_12_lru_1440\b
+src/nls_geo.cpp                       ^test_h46_p2_nls11_12_lru_1440\b
+src/profile.cpp                       ^test_h46_p2_nls11_12_lru_1440\b
+src/utildll.cpp                       ^test_h46_p2_nls11_12_lru_1440\b
+src/cryptnet.cpp                      ^test_h46_p2_nls11_12_lru_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h46_p2_nls11_12_lru_1440\b
+src/user32_pointer.cpp                ^test_h46_p2_nls11_12_lru_1440\b
+src/schannel.cpp                      ^test_h46_p2_nls11_12_lru_1440\b
+tests/test_h46_p2_nls11_12_lru_1440.c ^test_h46_p2_nls11_12_lru_1440\b
