@@ -541,31 +541,6 @@ public:
     }
 };
 
-template <class C>
-static bool dxcore_hash_probe_bytes(const C &c, size_t extra, size_t *out) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (extra && !tt::checked_add(need, extra, &need)) return false;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = c.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t base = bc >= 16u ? bc : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
-
-template <class C>
-static bool dxcore_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
-{
-    size_t need = 0;
-    return dxcore_hash_probe_bytes(c, extra, &need) && tt::try_alloc_probe(need);
-}
-
 static inline uint64_t dxcore_luid_key(DWORD lo, LONG hi) noexcept
 {
     return (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32) | static_cast<uint64_t>(lo);
@@ -612,8 +587,8 @@ class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFacto
         DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
         if (!obj) return nullptr;
         size_t b1 = 0, b2 = 0, total = 0;
-        if (!dxcore_hash_probe_bytes(live_adapters_by_luid_, 0, &b1) ||
-            !dxcore_hash_probe_bytes(live_adapter_objs_, 0, &b2) ||
+        if (!tt::hash_insert_probe_bytes(live_adapters_by_luid_, &b1) ||
+            !tt::hash_insert_probe_bytes(live_adapter_objs_, &b2) ||
             !tt::checked_add(b1, b2, &total) ||
             !tt::try_alloc_probe(total)) {
             delete obj;
@@ -777,7 +752,7 @@ public:
         bool list_inserted = false;
         {
             tt::ScopedLock cl(cache_lock_);
-            if (dxcore_hash_insert_oom_ok(live_lists_)) {
+            if (tt::try_hash_insert_probe(live_lists_)) {
                 live_lists_.insert(static_cast<tt::IUnknown *>(list));
                 list_inserted = true;
             }
@@ -874,8 +849,8 @@ public:
                 std::vector<uint32_t> nv;
                 size_t b1 = 0, b2 = 0, total = 0;
                 if (!tt::try_vec_grow(nv, 1) ||
-                    !dxcore_hash_probe_bytes(notifs_by_cookie_, 0, &b1) ||
-                    !dxcore_hash_probe_bytes(notifs_by_obj_, 0, &b2) ||
+                    !tt::hash_insert_probe_bytes(notifs_by_cookie_, &b1) ||
+                    !tt::hash_insert_probe_bytes(notifs_by_obj_, &b2) ||
                     !tt::checked_add(b1, b2, &total) ||
                     !tt::try_alloc_probe(total))
                     return E_OUTOFMEMORY;
@@ -885,7 +860,7 @@ public:
                 size_t next_v = 0;
                 if (!tt::checked_add(oit->second.size(), (size_t)1u, &next_v) ||
                     !tt::try_vec_grow(oit->second, next_v) ||
-                    !dxcore_hash_insert_oom_ok(notifs_by_cookie_))
+                    !tt::try_hash_insert_probe(notifs_by_cookie_))
                     return E_OUTOFMEMORY;
                 oidx = oit->second.size();
                 oit->second.push_back(cookie);

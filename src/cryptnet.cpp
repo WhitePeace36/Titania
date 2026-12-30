@@ -511,13 +511,7 @@ void neg_cache_put(const std::string &key, DWORD err)
         if (!ins.inserted) ins.position->second = val;
         return;
     }
-    size_t bc = g_neg_cache.bucket_count();
-    size_t next_b = (g_neg_cache.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-    size_t rehash_b = 0, need = 0;
-    if (!tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) ||
-        !tt::checked_add(rehash_b, sizeof(decltype(g_neg_cache)::value_type) + 64u, &need) ||
-        !tt::try_alloc_probe(need))
-        return;
+    if (!tt::try_hash_insert_probe(g_neg_cache)) return;
     g_neg_cache.emplace(std::move(key_copy), val);
 }
 

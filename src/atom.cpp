@@ -176,19 +176,6 @@ struct table_ref {
 };
 pthread_rwlock_t g_atom_tables_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<local_table *> g_atom_tables;
-template <class C>
-bool atom_hash_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t bc = c.bucket_count() >= (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash = 0;
-        if (!tt::checked_mul(bc, (size_t)3u * sizeof(void *), &rehash) || !tt::checked_add(need, rehash, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 bool try_u16_copy(std::u16string &dst, const char16_t *s, size_t n) noexcept
 {
     if (!tt::try_str_reserve(dst, n)) return false;
@@ -237,14 +224,14 @@ static WINAPI NTST local_add_ref(local_table *t, const WCHAR *name, size_t len, 
         } else {
             size_t i = t->slots.size();
             if (!t->free_slots.empty()) {
-                if (!atom_hash_oom_ok(t->by_name)) return ST_NO_MEMORY;
+                if (!tt::try_hash_insert_probe(t->by_name)) return ST_NO_MEMORY;
                 i = t->free_slots.back();
                 t->free_slots.pop_back();
             } else {
                 if (i >= MAX_ATOMS) return ST_NO_MEMORY;
                 if (!tt::try_vec_grow(t->slots, i + 1) ||
                     !tt::try_vec_grow(t->free_slots, i + 1) ||
-                    !atom_hash_oom_ok(t->by_name))
+                    !tt::try_hash_insert_probe(t->by_name))
                     return ST_NO_MEMORY;
                 t->slots.emplace_back();
             }
@@ -373,7 +360,7 @@ static WINAPI __attribute__((noinline, cold)) local_table *get_local_table_slow(
     tt::ScopedWrLock l(g_atom_tables_lock);
     local_table *t = __atomic_load_n(&local_atoms, __ATOMIC_RELAXED);
     if (t) { delete n; return t; }
-    if (!atom_hash_oom_ok(g_atom_tables)) { delete n; return nullptr; }
+    if (!tt::try_hash_insert_probe(g_atom_tables)) { delete n; return nullptr; }
     g_atom_tables.insert(n);
     __atomic_store_n(&local_atoms, n, __ATOMIC_RELEASE);
     return n;
@@ -948,7 +935,7 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
     if (!t) return ST_NO_MEMORY;
     {
         tt::ScopedWrLock l(g_atom_tables_lock);
-        if (!atom_hash_oom_ok(g_atom_tables)) { delete t; return ST_NO_MEMORY; }
+        if (!tt::try_hash_insert_probe(g_atom_tables)) { delete t; return ST_NO_MEMORY; }
         g_atom_tables.insert(t);
     }
     if (!tt_poke(ret, t)) {

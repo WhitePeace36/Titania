@@ -2416,23 +2416,11 @@ public:
                 if (it != vb_list.end()) {
                     existing = it->second;
                     existing->AddRef();
+                } else if (tt::try_hash_insert_probe(vb_list)) {
+                    vb_list.emplace(id, vb);
+                    vb->AddRef();
                 } else {
-                    size_t need = sizeof(std::pair<const GUID, tt::IUnknown *>) + 2u * sizeof(void *) + 64u;
-                    size_t sz = vb_list.size(), bc = vb_list.bucket_count(), next_sz = 0;
-                    if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) {
-                        oom = true;
-                    } else if (next_sz >= bc) {
-                        size_t base_bc = bc > 16u ? bc : 16u, next_bc = 0, bkt_bytes = 0;
-                        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
-                            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
-                            __builtin_add_overflow(need, bkt_bytes, &need))
-                            oom = true;
-                    }
-                    if (!oom && !tt::try_alloc_probe(need)) oom = true;
-                    if (!oom) {
-                        vb_list.emplace(id, vb);
-                        vb->AddRef();
-                    }
+                    oom = true;
                 }
             }
             if (oom) {

@@ -484,23 +484,6 @@ std::unordered_map<ULONG_PTR, std::shared_ptr<DssKey>>  g_keys;
 std::unordered_map<ULONG_PTR, std::shared_ptr<DssHash>> g_hashes;
 std::unordered_map<std::string, PersistedContainer>     g_containers;
 
-template <class M>
-static bool dss_map_insert_oom_ok(const M &m, size_t extra = 0) noexcept
-{
-    size_t node = sizeof(typename M::value_type) + 64u, need = 0, next_sz = 0;
-    if (!tt::checked_add(node, extra, &need) || !tt::checked_add(m.size(), (size_t)1u, &next_sz))
-        return false;
-    size_t bc = m.bucket_count();
-    if (next_sz >= bc) {
-        size_t base = bc > (size_t)16u ? bc : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 ULONG_PTR alloc_handle_locked(uint32_t tag)
 {
     for (uint32_t tries = 0; tries < 0x100000u; tries++) {
@@ -1029,15 +1012,13 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
     {
         tt::ScopedWrLock lk(g_dss_lock);
         h = alloc_handle_locked(0x50u);
-        if (!h || !dss_map_insert_oom_ok(g_provs))
-            return fail(NTE_NO_MEMORY_);
+        if (!h) return fail(NTE_NO_MEMORY_);
+        bool add_container = false;
         if (!verify_ctx) {
             auto cit = g_containers.find(store_key);
             if (new_keyset) {
                 if (cit != g_containers.end()) return fail(NTE_EXISTS_);
-                if (!dss_map_insert_oom_ok(g_containers, store_key.size() + 1))
-                    return fail(NTE_NO_MEMORY_);
-                g_containers.emplace(store_key, PersistedContainer{});
+                add_container = true;
             } else if (cit != g_containers.end()) {
                 /* Reload persisted keys with their original exportability flags */
                 if (!cit->second.sign_blob.empty())
@@ -1045,6 +1026,18 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
             } else {
                 return fail(NTE_BAD_KEYSET_);
             }
+        }
+        if (add_container) {
+            size_t b1 = 0, b2 = 0, total = 0;
+            if (!tt::hash_insert_probe_bytes(g_provs, &b1) ||
+                !tt::hash_insert_probe_bytes(g_containers, &b2, store_key.size() + 1) ||
+                !tt::checked_add(b1, b2, &total) ||
+                !tt::try_alloc_probe(total))
+                return fail(NTE_NO_MEMORY_);
+            g_containers.emplace(store_key, PersistedContainer{});
+        } else {
+            if (!tt::try_hash_insert_probe(g_provs))
+                return fail(NTE_NO_MEMORY_);
         }
         prov->id = g_dss_next_id++;
         if (prov->id == 0) prov->id = g_dss_next_id++;
@@ -1250,31 +1243,48 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
-        if (!hk || !dss_map_insert_oom_ok(g_keys)) return fail(NTE_NO_MEMORY_);
+        if (!hk) return fail(NTE_NO_MEMORY_);
+        std::shared_ptr<DssKey> dup;
+        std::string sk;
+        std::vector<BYTE> blob;
+        bool save_container = false;
         if (alg == CALG_DSS_SIGN_) {
-            auto dup = duplicate_key_obj(*k);
+            dup = duplicate_key_obj(*k);
             if (!dup) return fail(NTE_NO_MEMORY_);
             if (!p->container_name.empty()) {
-                std::string sk = ((p->flags & CRYPT_MACHINE_KEYSET_) ? "M:" : "U:") + p->container_name;
-                std::vector<BYTE> blob;
-                if (export_dsa_blob(*k, PRIVATEKEYBLOB_, blob)) {
-                    auto cit = g_containers.find(sk);
-                    if (cit == g_containers.end()) {
-                        if (!dss_map_insert_oom_ok(g_containers, sk.size() + 1)) return fail(NTE_NO_MEMORY_);
-                        cit = g_containers.emplace(std::move(sk), PersistedContainer{}).first;
-                    }
-                    auto &cont = cit->second;
-                    if (!cont.sign_blob.empty()) explicit_bzero(cont.sign_blob.data(), cont.sign_blob.size());
-                    cont.sign_blob = std::move(blob);
-                    cont.sign_flags = k->flags;
-                }
+                sk = ((p->flags & CRYPT_MACHINE_KEYSET_) ? "M:" : "U:") + p->container_name;
+                save_container = export_dsa_blob(*k, PRIVATEKEYBLOB_, blob);
             }
-            p->sign_key = std::move(dup);
         } else if (alg == CALG_DH_SF_) {
-            auto dup = duplicate_key_obj(*k);
+            dup = duplicate_key_obj(*k);
             if (!dup) return fail(NTE_NO_MEMORY_);
-            p->exch_key = std::move(dup);
         }
+        auto cit = save_container ? g_containers.find(sk) : g_containers.end();
+        bool add_container = save_container && cit == g_containers.end();
+        if (add_container) {
+            size_t b1 = 0, b2 = 0, total = 0;
+            if (!tt::hash_insert_probe_bytes(g_keys, &b1) ||
+                !tt::hash_insert_probe_bytes(g_containers, &b2, sk.size() + 1) ||
+                !tt::checked_add(b1, b2, &total) ||
+                !tt::try_alloc_probe(total)) {
+                if (!blob.empty()) explicit_bzero(blob.data(), blob.size());
+                return fail(NTE_NO_MEMORY_);
+            }
+            cit = g_containers.emplace(std::move(sk), PersistedContainer{}).first;
+        } else {
+            if (!tt::try_hash_insert_probe(g_keys)) {
+                if (!blob.empty()) explicit_bzero(blob.data(), blob.size());
+                return fail(NTE_NO_MEMORY_);
+            }
+        }
+        if (save_container) {
+            auto &cont = cit->second;
+            if (!cont.sign_blob.empty()) explicit_bzero(cont.sign_blob.data(), cont.sign_blob.size());
+            cont.sign_blob = std::move(blob);
+            cont.sign_flags = k->flags;
+        }
+        if (alg == CALG_DSS_SIGN_) p->sign_key = std::move(dup);
+        else if (alg == CALG_DH_SF_) p->exch_key = std::move(dup);
         g_keys.emplace(hk, k);
     }
 
@@ -1360,7 +1370,7 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
-        if (!hk || !dss_map_insert_oom_ok(g_keys)) return fail(NTE_NO_MEMORY_);
+        if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, k);
     }
 
@@ -1401,7 +1411,7 @@ static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdw
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
-        if (!hk || !dss_map_insert_oom_ok(g_keys)) return fail(NTE_NO_MEMORY_);
+        if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, dst);
     }
     if (!tt_probe_poke_copy(phKey, &hk, sizeof(hk))) {
@@ -1430,7 +1440,7 @@ static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
-        if (!hk || !dss_map_insert_oom_ok(g_keys)) return fail(NTE_NO_MEMORY_);
+        if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, dst);
     }
     if (!tt_probe_poke_copy(phUserKey, &hk, sizeof(hk))) {
@@ -1768,7 +1778,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
-        if (!hk || !dss_map_insert_oom_ok(g_keys)) return fail(NTE_NO_MEMORY_);
+        if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, k);
     }
     if (!tt_probe_poke_copy(phKey, &hk, sizeof(hk))) {
@@ -2109,7 +2119,7 @@ static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey,
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hh = alloc_handle_locked(0x48u);
-        if (!hh || !dss_map_insert_oom_ok(g_hashes)) return fail(NTE_NO_MEMORY_);
+        if (!hh || !tt::try_hash_insert_probe(g_hashes)) return fail(NTE_NO_MEMORY_);
         g_hashes.emplace(hh, h);
     }
     if (!tt_probe_poke_copy(phHash, &hh, sizeof(hh))) {
@@ -2166,7 +2176,7 @@ static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *p
     {
         tt::ScopedWrLock lk(g_dss_lock);
         hh = alloc_handle_locked(0x48u);
-        if (!hh || !dss_map_insert_oom_ok(g_hashes)) return fail(NTE_NO_MEMORY_);
+        if (!hh || !tt::try_hash_insert_probe(g_hashes)) return fail(NTE_NO_MEMORY_);
         g_hashes.emplace(hh, dst);
     }
     if (!tt_probe_poke_copy(phHash, &hh, sizeof(hh))) {

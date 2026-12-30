@@ -1036,33 +1036,12 @@ static std::unordered_set<const void *> &live_clips()
     static auto *s = new std::unordered_set<const void *>();
     return *s;
 }
-template <class C>
-static bool live_insert_bytes(const C &c, size_t add, size_t *out)
-{
-    size_t need = 0, next_sz = 0;
-    if (!tt::checked_mul(add, (size_t)64u, &need) || !tt::checked_add(c.size(), add, &next_sz))
-        return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t nb = std::max<size_t>(std::max<size_t>(c.bucket_count(), (size_t)16u), next_sz);
-        size_t rb = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
-template <class C>
-static bool live_can_insert(const C &c, size_t add = 1)
-{
-    size_t need = 0;
-    return live_insert_bytes(c, add, &need) && tt::try_alloc_probe(need);
-}
 template <class M, class K, class V>
 static bool map_try_set(M &m, const K &k, V &&v)
 {
     auto it = m.find(k);
     if (it != m.end()) { it->second = std::forward<V>(v); return true; }
-    if (!live_can_insert(m, 1)) return false;
+    if (!tt::try_hash_insert_probe(m)) return false;
     m.emplace(k, std::forward<V>(v));
     return true;
 }
@@ -1117,16 +1096,27 @@ static bool surface_reg(Surface *s)
     tt::ScopedWrLock l(g_dd_live_lock);
     auto &sm = live_surfs();
     auto &tm = live_texs();
-    size_t sn = 0, tn = 0, total = 0;
-    if (!live_insert_bytes(sm, 7, &sn) || !live_insert_bytes(tm, 2, &tn) ||
-        !tt::checked_add(sn, tn, &total) || !tt::try_alloc_probe(total))
-        return false;
-    for (int i = 0; i < 5; i++) sm[static_cast<const ISurf *>(&s->ifs[i])] = s;
-    sm[static_cast<const ISurf *>(&s->ex_inner_ifs[0])] = s;
-    sm[static_cast<const ISurf *>(&s->ex_inner_ifs[1])] = s;
-    tm[static_cast<const ITex1 *>(&s->tex1)] = s;
-    tm[static_cast<const ITex2 *>(&s->tex2)] = s;
+    const void *skeys[7] = {
+        static_cast<const ISurf *>(&s->ifs[0]), static_cast<const ISurf *>(&s->ifs[1]),
+        static_cast<const ISurf *>(&s->ifs[2]), static_cast<const ISurf *>(&s->ifs[3]),
+        static_cast<const ISurf *>(&s->ifs[4]),
+        static_cast<const ISurf *>(&s->ex_inner_ifs[0]), static_cast<const ISurf *>(&s->ex_inner_ifs[1]),
+    };
+    const void *tkeys[2] = { static_cast<const ITex1 *>(&s->tex1), static_cast<const ITex2 *>(&s->tex2) };
+    size_t si = 0, ti = 0;
+    for (; si < 7; si++) {
+        if (!tt::try_hash_insert_probe(sm)) goto fail;
+        sm.emplace(skeys[si], s);
+    }
+    for (; ti < 2; ti++) {
+        if (!tt::try_hash_insert_probe(tm)) goto fail;
+        tm.emplace(tkeys[ti], s);
+    }
     return true;
+fail:
+    for (size_t i = 0; i < si; i++) sm.erase(skeys[i]);
+    for (size_t i = 0; i < ti; i++) tm.erase(tkeys[i]);
+    return false;
 }
 static void surface_unreg(Surface *s)
 {
@@ -1179,7 +1169,7 @@ struct Palette final : public IPal {
     {
         tt::ScopedWrLock l(g_dd_live_lock);
         auto &s = live_pals();
-        if (!live_can_insert(s)) return false;
+        if (!tt::try_hash_insert_probe(s)) return false;
         s.insert(static_cast<const IPal *>(this));
         return true;
     }
@@ -1238,7 +1228,7 @@ struct Clipper final : public IClip {
     {
         tt::ScopedWrLock l(g_dd_live_lock);
         auto &s = live_clips();
-        if (!live_can_insert(s)) return false;
+        if (!tt::try_hash_insert_probe(s)) return false;
         s.insert(static_cast<const IClip *>(this));
         return true;
     }
@@ -5262,7 +5252,7 @@ public:
         if (recording_ && rec_sb_) return map_try_set(rec_sb_->lights, idx, lt) ? DD_OK : DDERR_OUTOFMEMORY;
         auto it = lights_.find(idx);
         if (it != lights_.end()) { it->second.light = lt; return DD_OK; }
-        if (!live_can_insert(lights_, 1)) return DDERR_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(lights_)) return DDERR_OUTOFMEMORY;
         lights_.emplace(idx, LightEntry{ lt, false });
         return DD_OK;
     }
@@ -5284,7 +5274,7 @@ public:
         if (recording_ && rec_sb_) return map_try_set(rec_sb_->light_enables, idx, enable != 0) ? DD_OK : DDERR_OUTOFMEMORY;
         auto it = lights_.find(idx);
         if (it == lights_.end()) {
-            if (!live_can_insert(lights_, 1)) return DDERR_OUTOFMEMORY;
+            if (!tt::try_hash_insert_probe(lights_)) return DDERR_OUTOFMEMORY;
             LightEntry entry{};
             entry.light = default_light();
             entry.enabled = (enable != 0);
@@ -5344,7 +5334,7 @@ public:
         {
             DdLockGuard l(&dev_mtx_);
             if (!recording_ || !rec_sb_) return D3DERR_NOTINBEGINSTATEBLOCK;
-            if (!live_can_insert(state_blocks_, 1)) return DDERR_OUTOFMEMORY;
+            if (!tt::try_hash_insert_probe(state_blocks_)) return DDERR_OUTOFMEMORY;
             h = next_sb_handle_++;
             if (h == 0) h = next_sb_handle_++;
             state_blocks_.emplace(h, std::move(rec_sb_));
@@ -5431,7 +5421,7 @@ public:
                     sb->clip_mask = (1u << kMaxClipPlanes) - 1u;
                     memcpy(sb->clip_planes, clip_planes_, sizeof(clip_planes_));
                 }
-                if (!live_can_insert(state_blocks_, 1)) { hr = DDERR_OUTOFMEMORY; break; }
+                if (!tt::try_hash_insert_probe(state_blocks_)) { hr = DDERR_OUTOFMEMORY; break; }
                 h = next_sb_handle_++;
                 if (h == 0) h = next_sb_handle_++;
                 state_blocks_.emplace(h, std::move(sb));
@@ -5485,13 +5475,13 @@ public:
             for (const auto &kv : sb.lights) {
                 auto lit = lights_.find(kv.first);
                 if (lit != lights_.end()) lit->second.light = kv.second;
-                else if (live_can_insert(lights_, 1)) lights_.emplace(kv.first, LightEntry{ kv.second, false });
+                else if (tt::try_hash_insert_probe(lights_)) lights_.emplace(kv.first, LightEntry{ kv.second, false });
                 else { hr = DDERR_OUTOFMEMORY; goto apply_unlock; }
             }
             for (const auto &kv : sb.light_enables) {
                 auto lit = lights_.find(kv.first);
                 if (lit == lights_.end()) {
-                    if (!live_can_insert(lights_, 1)) { hr = DDERR_OUTOFMEMORY; goto apply_unlock; }
+                    if (!tt::try_hash_insert_probe(lights_)) { hr = DDERR_OUTOFMEMORY; goto apply_unlock; }
                     lights_.emplace(kv.first, LightEntry{ default_light(), kv.second });
                 } else {
                     lit->second.enabled = kv.second;

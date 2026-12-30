@@ -202,21 +202,6 @@ static bool is_wide_cjk_char(WCHAR ch)
  * Group 1: Console Internals (24 exports)
  * ============================================================================ */
 
-template <class Map>
-static bool map_insert_oom_ok(const Map &m, size_t extra_bytes = 0)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(m.size(), (size_t)1u, &next_sz))
-        return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t base = m.bucket_count() > (size_t)16u ? m.bucket_count() : (size_t)16u;
-        size_t bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 struct ConsoleExtState {
     DWORD menu_cmd_low  = 0;
     DWORD menu_cmd_high = 0;
@@ -557,7 +542,7 @@ static WINAPI BOOL tt_SetConsoleLocalEUDC(HANDLE hConsoleHandle, WORD wCodePoint
     if (it != g_con_state.eudc_glyphs.end()) {
         it->second = std::move(glyph);
     } else {
-        if (!map_insert_oom_ok(g_con_state.eudc_glyphs)) {
+        if (!tt::try_hash_insert_probe(g_con_state.eudc_glyphs)) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
             return FALSE;
         }
@@ -599,7 +584,7 @@ static BOOL set_console_num_commands_impl(DWORD dwNumber, const std::u16string &
     if (it != g_con_state.exe_num_commands.end()) {
         it->second = dwNumber;
     } else {
-        if (!map_insert_oom_ok(g_con_state.exe_num_commands)) {
+        if (!tt::try_hash_insert_probe(g_con_state.exe_num_commands)) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
             return FALSE;
         }
@@ -1091,7 +1076,7 @@ static WINAPI void *tt_AllocLSCallback(void *target, void *tmpl)
     bool ok = false;
     {
         tt::ScopedLock lk(g_ls_cb_lock);
-        if (map_insert_oom_ok(g_ls_callbacks)) {
+        if (tt::try_hash_insert_probe(g_ls_callbacks)) {
             g_ls_callbacks.emplace(desc, LsCallbackRecord{ target, tmpl });
             ok = true;
         }
@@ -1447,7 +1432,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
     bool inserted = false;
     {
         tt::ScopedLock lk(g_actctx_blk_lock);
-        if (map_insert_oom_ok(g_actctx_blocks)) {
+        if (tt::try_hash_insert_probe(g_actctx_blocks)) {
             g_actctx_blocks.emplace(blk, h_cur);
             inserted = true;
         }
@@ -1882,7 +1867,7 @@ static WINAPI HRESULT tt_WerpNotifyLoadStringResourceEx(HMODULE hModule,
     if (it != g_wer_strings.end()) {
         it->second = { hModule, std::move(str) };
     } else {
-        if (!map_insert_oom_ok(g_wer_strings))
+        if (!tt::try_hash_insert_probe(g_wer_strings))
             return hr_from_win32_k32(ERR_NOT_ENOUGH_MEM_K32);
         g_wer_strings.emplace(lpszString, WerStringEntry{ hModule, std::move(str) });
     }

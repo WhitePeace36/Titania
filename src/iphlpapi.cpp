@@ -633,16 +633,7 @@ static bool mib_track(void *p)
 {
     if (!p) return false;
     tt::ScopedLock l(g_mib_lock);
-    size_t next_sz = 0, need = sizeof(void *) + 64u;
-    if (!tt::checked_add(g_mib_tables.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = g_mib_tables.bucket_count();
-    if (next_sz >= bc) {
-        size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(bc, (size_t)16u), (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    if (!tt::try_alloc_probe(need)) return false;
+    if (!tt::try_hash_insert_probe(g_mib_tables)) return false;
     g_mib_tables.insert(p);
     return true;
 }
@@ -3893,15 +3884,7 @@ static HANDLE icmp_create(int fam)
     bool inserted = false;
     {
         tt::ScopedLock gl(g_icmp_lock);
-        size_t next_sz = 0, need = sizeof(icmp_h *) + 64u;
-        bool ok = tt::checked_add(g_icmp_handles.size(), (size_t)1u, &next_sz);
-        size_t bc = g_icmp_handles.bucket_count();
-        if (ok && (bc == 0 || next_sz >= bc)) {
-            size_t rb = 0;
-            ok = tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) &&
-                 tt::checked_add(need, rb, &need);
-        }
-        if (ok && tt::try_alloc_probe(need)) {
+        if (tt::try_hash_insert_probe(g_icmp_handles)) {
             g_icmp_handles.insert(h);
             inserted = true;
         }

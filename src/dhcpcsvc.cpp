@@ -2914,17 +2914,7 @@ static WINAPI DWORD tt_Dhcpv6SetUserClass(WCHAR *AdapterName, DWORD ClassLen, BY
         if (it != g_v6_user_classes.end()) {
             it->second = std::move(data);
         } else {
-            size_t need = sizeof(decltype(g_v6_user_classes)::value_type) + 64u;
-            size_t bc = g_v6_user_classes.bucket_count(), next = 0;
-            if (!tt::checked_add(g_v6_user_classes.size(), (size_t)1u, &next)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
-            if (next >= bc) {
-                size_t base = bc < 16u ? 16u : bc, buckets = 0, bbytes = 0;
-                if (!tt::checked_mul(base, (size_t)3u, &buckets) ||
-                    !tt::checked_mul(buckets, sizeof(void *), &bbytes) ||
-                    !tt::checked_add(need, bbytes, &need))
-                    return DHCP_ERR_NOT_ENOUGH_MEMORY;
-            }
-            if (!tt::try_alloc_probe(need)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+            if (!tt::try_hash_insert_probe(g_v6_user_classes)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
             g_v6_user_classes.emplace(std::move(akey), std::move(data));
         }
     } else {

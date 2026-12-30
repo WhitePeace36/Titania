@@ -1684,17 +1684,7 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot
             hold = existing->second;
             return hold.get();
         }
-        size_t next_sz = 0, rehash_bytes = 0;
-        size_t bc = pss_imp_map->bucket_count();
-        bool oom_ok = tt::checked_add(pss_imp_map->size(), (size_t)1, &next_sz) &&
-                      tt::try_alloc_probe(sizeof(pss_imp_key) + sizeof(std::shared_ptr<pss_snapshot>) + 32u);
-        if (oom_ok && (bc == 0 || (float)next_sz >= (float)bc * pss_imp_map->max_load_factor())) {
-            size_t probe_bc = bc ? bc : 16u;
-            if (!tt::checked_mul(probe_bc, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-                !tt::try_alloc_probe(rehash_bytes))
-                oom_ok = false;
-        }
-        if (oom_ok) {
+        if (tt::try_hash_insert_probe(*pss_imp_map)) {
             auto [it, ins] = pss_imp_map->emplace(key, sp);
             if (!ins) { s->va_clone = NULL; s->va_clone_obj = tt::Ref(); }
             hold = it->second;

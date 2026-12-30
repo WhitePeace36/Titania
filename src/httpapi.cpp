@@ -3483,20 +3483,12 @@ bool finish_response_locked(HttpConn *conn, AsyncDoneList &done)
         }
         if (conn->fd >= 0) {
             { tt::KeepErrno ke; shutdown(conn->fd, SHUT_WR); }
-            if (!conn->peer_eof && g_io_running && !g_io_stopping && g_draining_fds.size() < 256) {
-                size_t map_probe = 128;
-                bool probe_ok = true;
-                if (g_draining_fds.size() + 1 >= g_draining_fds.bucket_count()) {
-                    size_t nb = g_draining_fds.bucket_count() ? g_draining_fds.bucket_count() * 2 + 16 : 32;
-                    size_t bbytes = 0;
-                    probe_ok = tt::checked_mul(nb, sizeof(void *), &bbytes) && tt::checked_add(map_probe, bbytes, &map_probe);
-                }
-                if (probe_ok && tt::try_alloc_probe(map_probe)) {
-                    /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
-                    g_draining_fds[conn->fd] = { mono_ms() + 2000, 0 };
-                    conn->fd = -1;
-                    wake_io_locked();
-                }
+            if (!conn->peer_eof && g_io_running && !g_io_stopping && g_draining_fds.size() < 256 &&
+                tt::try_hash_insert_probe(g_draining_fds)) {
+                /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
+                g_draining_fds[conn->fd] = { mono_ms() + 2000, 0 };
+                conn->fd = -1;
+                wake_io_locked();
             }
         }
         destroy_conn_locked(conn, done);
@@ -3691,18 +3683,7 @@ void accept_on_listener_locked(HttpListener *l)
             conn->tls_hs_want_read = true;
             conn->tls_hs_want_write = false;
         }
-        size_t map_probe = 128;
-        if (g_conns.size() + 1 >= g_conns.bucket_count()) {
-            size_t nb = g_conns.bucket_count() ? g_conns.bucket_count() * 2 + 16 : 32;
-            size_t bbytes = 0;
-            if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(map_probe, bbytes, &map_probe)) {
-                if (conn->ssl) SSL_free(conn->ssl);
-                delete conn;
-                close(cfd);
-                continue;
-            }
-        }
-        if (!tt::try_alloc_probe(map_probe)) {
+        if (!tt::try_hash_insert_probe(g_conns)) {
             if (conn->ssl) SSL_free(conn->ssl);
             delete conn;
             close(cfd);
@@ -6678,13 +6659,7 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
         if (!q || q->closed) return ERR_INVALID_HANDLE;
         auto existing = q->fragment_cache.find(key);
         if (existing == q->fragment_cache.end()) {
-            size_t map_probe = 128;
-            size_t nb = q->fragment_cache.bucket_count() ? q->fragment_cache.bucket_count() * 2 + 16 : 32;
-            size_t bbytes = 0;
-            if (!tt::checked_add(map_probe, key.size() + 1, &map_probe) ||
-                !tt::checked_mul(nb, sizeof(void *), &bbytes) ||
-                !tt::checked_add(map_probe, bbytes, &map_probe) ||
-                !tt::try_alloc_probe(map_probe))
+            if (!tt::try_hash_insert_probe(q->fragment_cache))
                 return ERR_OUTOFMEMORY;
             q->fragment_cache_bytes += body.size();
             q->fragment_cache.emplace(std::move(key), std::move(body));

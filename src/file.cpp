@@ -83,21 +83,6 @@ static std::unordered_map<tt_object *, FileTimeFreeze> *time_freeze_map;
 static uint32_t time_freeze_count = 0;
 static bool regular_fd(int fd);
 
-template <class C>
-static bool file_hash_insert_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static bool file_needs_dyn_wt(tt_object *o)
 {
     if (!o || o->u.file.fd <= 2 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock ||
@@ -115,7 +100,7 @@ static void file_set_mode_extra(tt_object *o, DWORD extra)
     auto it = mode_extra_map->find(o);
     if (it != mode_extra_map->end()) {
         it->second |= extra;
-    } else if (file_hash_insert_oom_ok(*mode_extra_map)) {
+    } else if (tt::try_hash_insert_probe(*mode_extra_map)) {
         mode_extra_map->emplace(o, extra);
         __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
     }
@@ -136,7 +121,7 @@ extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
     if ((extra & 0x02u /* FILE_WRITE_THROUGH */) && file_needs_dyn_wt(o)) {
         tt::ScopedLock l(mode_extra_lock);
         if (!dyn_wt_set) dyn_wt_set = new (std::nothrow) std::unordered_set<tt_object *>();
-        if (dyn_wt_set && !dyn_wt_set->count(o) && file_hash_insert_oom_ok(*dyn_wt_set) && dyn_wt_set->insert(o).second)
+        if (dyn_wt_set && !dyn_wt_set->count(o) && tt::try_hash_insert_probe(*dyn_wt_set) && dyn_wt_set->insert(o).second)
             __atomic_add_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
     }
 }
@@ -153,21 +138,21 @@ void tt_file_update_mode_flags(tt_object *o, DWORD mode)
             DWORD nv = keep | want;
             if (nv) {
                 if (it != mode_extra_map->end()) it->second = nv;
-                else if (file_hash_insert_oom_ok(*mode_extra_map)) { mode_extra_map->emplace(o, nv); __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE); }
+                else if (tt::try_hash_insert_probe(*mode_extra_map)) { mode_extra_map->emplace(o, nv); __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE); }
             } else if (it != mode_extra_map->end()) {
                 mode_extra_map->erase(it);
                 __atomic_sub_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
             }
         } else if (want) {
             mode_extra_map = new (std::nothrow) std::unordered_map<tt_object *, DWORD>();
-            if (mode_extra_map && file_hash_insert_oom_ok(*mode_extra_map)) {
+            if (mode_extra_map && tt::try_hash_insert_probe(*mode_extra_map)) {
                 mode_extra_map->emplace(o, want);
                 __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
             }
         }
         if (need_dyn) {
             if (!dyn_wt_set) dyn_wt_set = new (std::nothrow) std::unordered_set<tt_object *>();
-            if (dyn_wt_set && !dyn_wt_set->count(o) && file_hash_insert_oom_ok(*dyn_wt_set) && dyn_wt_set->insert(o).second)
+            if (dyn_wt_set && !dyn_wt_set->count(o) && tt::try_hash_insert_probe(*dyn_wt_set) && dyn_wt_set->insert(o).second)
                 __atomic_add_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
         } else if (dyn_wt_set && dyn_wt_set->erase(o)) {
             __atomic_sub_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
@@ -222,7 +207,7 @@ void tt_file_update_time_freeze(tt_object *o, int64_t a, int64_t w)
         FileTimeFreeze f = {};
         if (a == -1) { f.mask |= 1u; f.atime = tt_atime(st, birth); }
         if (w == -1) { f.mask |= 2u; f.mtime = tt_mtime(st, birth); }
-        if (f.mask && file_hash_insert_oom_ok(*time_freeze_map)) {
+        if (f.mask && tt::try_hash_insert_probe(*time_freeze_map)) {
             time_freeze_map->emplace(o, f);
             __atomic_add_fetch(&time_freeze_count, 1, __ATOMIC_RELEASE);
         }
@@ -335,7 +320,7 @@ static void pipe_noslash_add(const tt_object *o)
     if (!o) return;
     tt::ScopedLock l(pipe_noslash_lock);
     if (!pipe_noslash_set) pipe_noslash_set = new (std::nothrow) std::unordered_set<const tt_object *>();
-    if (!pipe_noslash_set || pipe_noslash_set->count(o) || !file_hash_insert_oom_ok(*pipe_noslash_set)) return;
+    if (!pipe_noslash_set || pipe_noslash_set->count(o) || !tt::try_hash_insert_probe(*pipe_noslash_set)) return;
     if (pipe_noslash_set->insert(o).second) pipe_noslash_cnt.fetch_add(1, std::memory_order_release);
 }
 static void pipe_noslash_del(const tt_object *o)
@@ -4491,7 +4476,7 @@ static void mark_parent_net_dir(const char *path)
         if (!g_dosattrs_marked_dirs) g_dosattrs_marked_dirs = new (std::nothrow) std::unordered_set<uint64_t>();
         if (g_dosattrs_marked_dirs) {
             if (g_dosattrs_marked_dirs->size() >= 4096) g_dosattrs_marked_dirs->clear();
-            if (!g_dosattrs_marked_dirs->count(h) && file_hash_insert_oom_ok(*g_dosattrs_marked_dirs))
+            if (!g_dosattrs_marked_dirs->count(h) && tt::try_hash_insert_probe(*g_dosattrs_marked_dirs))
                 g_dosattrs_marked_dirs->insert(h);
         }
     }

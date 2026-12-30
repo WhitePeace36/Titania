@@ -5,6 +5,7 @@
 #include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <float.h>
@@ -981,19 +982,6 @@ struct RT {
                 return false;
             }
         }
-        const size_t add = took_ref ? 2u : 1u;
-        size_t need = add * (sizeof(GlyphKey) + sizeof(GlyphSlot) + 4u * sizeof(void *));
-        const size_t bc = dev->glyph_slots.bucket_count();
-        if (dev->glyph_slots.size() >= bc || bc - dev->glyph_slots.size() <= add) {
-            size_t rehash_b = 0;
-            if (!tt::checked_mul(std::max<size_t>(16u, bc), 3u * sizeof(void *), &rehash_b) ||
-                need > SIZE_MAX - rehash_b) {
-                drop_ref();
-                set_error(E_OUTOFMEMORY);
-                return false;
-            }
-            need += rehash_b;
-        }
         /* Reserve all vectors (faces, cmds, data) BEFORE probing glyph_slots so zero allocations occur between probe and emplace. */
         if (took_ref && !tt::try_vec_grow(dev->faces, dev->faces.size() + 1)) {
             drop_ref();
@@ -1011,19 +999,31 @@ struct RT {
                 return false;
             }
         }
-        if (!tt::try_alloc_probe(need)) {
-            drop_ref();
+        bool added_face = false;
+        if (took_ref) {
+            if (!tt::try_hash_insert_probe(dev->glyph_slots)) {
+                drop_ref();
+                set_error(E_OUTOFMEMORY);
+                return false;
+            }
+            dev->faces.push_back(face);
+            dev->glyph_slots.emplace(fk, GlyphSlot{});
+            took_ref = false;
+            added_face = true;
+        }
+        if (!tt::try_hash_insert_probe(dev->glyph_slots)) {
+            if (added_face) {
+                dev->glyph_slots.erase(fk);
+                dev->faces.pop_back();
+                took_ref = true;
+                drop_ref();
+            }
             set_error(E_OUTOFMEMORY);
             return false;
         }
         GlyphSlot sl = {};
         if (have_mask)
             sl = { (int16_t)mk.x0, (int16_t)mk.y0, (uint16_t)mk.w, (uint16_t)mk.h, (uint16_t)nx, (uint16_t)ny };
-        if (took_ref) {
-            dev->faces.push_back(face);
-            dev->glyph_slots.emplace(fk, GlyphSlot{});
-            took_ref = false;
-        }
         dev->glyph_slots.emplace(k, sl);
         if (have_mask) {
             dev->shelf_x = nx + mk.w + 1;

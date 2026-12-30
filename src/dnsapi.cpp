@@ -22,7 +22,6 @@
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
-#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
@@ -3607,25 +3606,6 @@ WINAPI DWORD browse_worker_thread(void *p)
     }
 }
 
-template <typename M>
-static bool try_umap_probe(const M &m, size_t extra = 0)
-{
-    size_t next_sz = 0, total = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz) ||
-        !tt::checked_add(sizeof(typename M::value_type), (size_t)64u, &total) ||
-        !tt::checked_add(total, extra, &total))
-        return false;
-    const size_t cur_bc = m.bucket_count();
-    if (m.empty() || next_sz >= cur_bc) {
-        const size_t bc = cur_bc < 16u ? 16u : cur_bc;
-        size_t bbytes = 0;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(total, bbytes, &total))
-            return false;
-    }
-    return tt::try_alloc_probe(total);
-}
-
 void enqueue_browse_locked(browse_op *op, DWORD status, DNS_RECORD_ *recs, std::vector<browse_op *> &to_spawn, std::vector<DNS_RECORD_ *> &trash)
 {
     if (!tt::try_deque_push_ok(op->queue)) {
@@ -4710,7 +4690,7 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
             for (const reg_service &svc : sd_reg_services) {
                 if (!if_matches(op->if_index, svc.if_index)) continue;
                 if (canon == "_services._dns-sd._udp.local") {
-                    if (!try_umap_probe(meta_seen, svc.canon_type.size()) || !meta_seen.insert(svc.canon_type).second) continue;
+                    if (!tt::try_hash_insert_probe(meta_seen, svc.canon_type.size()) || !meta_seen.insert(svc.canon_type).second) continue;
                 }
                 if (tt::try_vec_grow(matches, matches.size() + 1)) matches.push_back(svc);
             }
@@ -6462,7 +6442,7 @@ static WINAPI DNS_SEARCH_INFORMATION_ *tt_DnsGetSearchInformation(void)
     }
     {
         tt::ScopedLock l(dns_alloc_lock);
-        if (!try_umap_probe(dns_search_infos)) {
+        if (!tt::try_hash_insert_probe(dns_search_infos)) {
             l.unlock();
             for (void *c : children) dns_heap_free(c);
             dns_heap_free(si);
@@ -6542,7 +6522,7 @@ static WINAPI DNS_NETWORK_INFORMATION_ *tt_DnsGetNetworkInformation(void)
     }
     {
         tt::ScopedLock l(dns_alloc_lock);
-        if (!try_umap_probe(dns_net_infos)) {
+        if (!tt::try_hash_insert_probe(dns_net_infos)) {
             l.unlock();
             for (DNS_ADAPTER_INFORMATION_ *x : adapters) tt_DnsFreeAdapterInformation(x);
             tt_DnsFreeSearchInformation(si);
@@ -7585,7 +7565,7 @@ void raw_deliver(dns_raw_job *j, LONG status, const std::vector<BYTE> &reply, UL
                 res->queryRecords = recs;
         }
         tt::ScopedLock lk(g_raw_mu);
-        if (try_umap_probe(g_raw_results)) g_raw_results.insert(res);
+        if (tt::try_hash_insert_probe(g_raw_results)) g_raw_results.insert(res);
     }
     if (j->cb && tt_code_callable((const void *)j->cb)) {
         tt::AppCall app;
@@ -8043,7 +8023,7 @@ static WINAPI DWORD tt_DnsSetConfigDword(DWORD flag, const WCHAR *adapter, DWORD
     (void)adapter;
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_cfg_dwords) g_dns_cfg_dwords = new (std::nothrow) std::unordered_map<DWORD, DWORD>;
-    if (!g_dns_cfg_dwords || !try_umap_probe(*g_dns_cfg_dwords)) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_dns_cfg_dwords || !tt::try_hash_insert_probe(*g_dns_cfg_dwords)) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     (*g_dns_cfg_dwords)[flag] = val;
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
@@ -8062,7 +8042,7 @@ static WINAPI DWORD tt_DnsSetConfigValue(DWORD flag, const WCHAR *adapter, const
     }
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_cfg_vals) g_dns_cfg_vals = new (std::nothrow) std::unordered_map<std::string, tt::TryBuf>;
-    if (!g_dns_cfg_vals || (len && !try_umap_probe(*g_dns_cfg_vals, key.size()))) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_dns_cfg_vals || (len && !tt::try_hash_insert_probe(*g_dns_cfg_vals, key.size()))) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     if (len) (*g_dns_cfg_vals)[key] = std::move(copy);
     else g_dns_cfg_vals->erase(key);
     pthread_mutex_unlock(&g_dns26_mu);
@@ -8215,7 +8195,7 @@ static WINAPI DWORD tt_DnsSetWellKnownServerProperty(const WCHAR *srv, DWORD pro
     }
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_wk_props) g_dns_wk_props = new (std::nothrow) std::unordered_map<std::string, tt::TryBuf>;
-    if (!g_dns_wk_props || !try_umap_probe(*g_dns_wk_props, k.size())) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_dns_wk_props || !tt::try_hash_insert_probe(*g_dns_wk_props, k.size())) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     (*g_dns_wk_props)[k] = std::move(copy);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
@@ -8344,7 +8324,7 @@ static WINAPI DWORD tt_DnsConnectionSetProxyInfo(const WCHAR *conn, DWORD type, 
     std::string ck = dns26_u16_to_u8(c);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_conn_proxy) g_dns_conn_proxy = new (std::nothrow) std::unordered_map<std::string, DnsConnProxyStore>;
-    if (!g_dns_conn_proxy || !try_umap_probe(*g_dns_conn_proxy, ck.size() + sizeof(DnsConnProxyStore))) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_dns_conn_proxy || !tt::try_hash_insert_probe(*g_dns_conn_proxy, ck.size() + sizeof(DnsConnProxyStore))) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     (*g_dns_conn_proxy)[ck] = std::move(st);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
@@ -8500,7 +8480,7 @@ static WINAPI DWORD tt_DnsConnectionSetPolicyEntries(DWORD tag, const void *list
     std::string tk = std::to_string(tag);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_conn_policy) g_dns_conn_policy = new (std::nothrow) std::unordered_map<std::string, std::vector<BYTE>>;
-    if (!g_dns_conn_policy || !try_umap_probe(*g_dns_conn_policy, tk.size())) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_dns_conn_policy || !tt::try_hash_insert_probe(*g_dns_conn_policy, tk.size())) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     (*g_dns_conn_policy)[tk] = {};
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
@@ -8547,7 +8527,7 @@ static WINAPI DWORD tt_DnsSetNrptRule(const void *rule, const WCHAR *name, BOOL 
     vraw.assign(raw, raw + 16);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_nrpt_rules) g_dns_nrpt_rules = new (std::nothrow) std::unordered_map<std::u16string, std::vector<BYTE>>;
-    if (!g_dns_nrpt_rules || !try_umap_probe(*g_dns_nrpt_rules, nm.size() * 2)) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!g_dns_nrpt_rules || !tt::try_hash_insert_probe(*g_dns_nrpt_rules, nm.size() * 2)) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
     (*g_dns_nrpt_rules)[nm] = std::move(vraw);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;

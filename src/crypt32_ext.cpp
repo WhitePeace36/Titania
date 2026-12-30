@@ -75,22 +75,6 @@ static HANDLE sys_store_root(DWORD flags)
     return (HANDLE)(LONG_PTR)(int)0x80000001; /* HKCU */
 }
 
-template <typename M>
-static bool try_umap_insert_probe(const M &m) noexcept
-{
-    size_t need = sizeof(typename M::value_type) + 32u;
-    if (need < 64u) need = 64u;
-    size_t next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
-        size_t rb = 0;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static bool peek_wstr_local(const WCHAR *p, std::u16string &out, bool *oom = nullptr)
 {
     return tt_peek_guest_wstr(p, out, false, oom);
@@ -1296,7 +1280,7 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     bool inserted = false;
     {
         tt::ScopedLock lk(lru_table_lock);
-        if (try_umap_insert_probe(g_lru_caches)) {
+        if (tt::try_hash_insert_probe(g_lru_caches)) {
             g_lru_caches.insert(c);
             inserted = true;
         }
@@ -1332,7 +1316,7 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
         retired = lru_take_retired_locked();
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.count(c)) {
-            if (!try_umap_insert_probe(g_lru_entries)) {
+            if (!tt::try_hash_insert_probe(g_lru_entries)) {
                 oom = true;
             } else {
                 e->cache = c;
@@ -2668,7 +2652,7 @@ static WINAPI BOOL tt_CryptObjectLocatorInitialize(const void *params, void *cb_
     bool inserted = false;
     {
         tt::ScopedLock lk(g_cr26_mu);
-        if (try_umap_insert_probe(g_locators)) {
+        if (tt::try_hash_insert_probe(g_locators)) {
             id = g_cr26_next++;
             g_locators.emplace(id, obj);
             inserted = true;
@@ -2842,7 +2826,7 @@ static WINAPI void *tt_CertOpenServerOcspResponse(const void *chain_ctx, DWORD f
     bool inserted = false;
     {
         tt::ScopedLock lk(g_cr26_mu);
-        if (try_umap_insert_probe(g_ocsp_objs)) {
+        if (tt::try_hash_insert_probe(g_ocsp_objs)) {
             id = g_cr26_next++;
             g_ocsp_objs.emplace(id, obj);
             inserted = true;
@@ -3015,7 +2999,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
             ret = it2->second->cached;
             ret->refs.fetch_add(1, std::memory_order_relaxed);
             discard_new = true;
-        } else if (!try_umap_insert_probe(g_ocsp_ctxs)) {
+        } else if (!tt::try_hash_insert_probe(g_ocsp_ctxs)) {
             oom = true;
         } else {
             g_ocsp_ctxs.emplace((uintptr_t)ctx->pub, ctx);
@@ -3607,7 +3591,7 @@ static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, con
     bool inserted = false;
     {
         tt::ScopedLock lk(g_cr26_mu);
-        if (try_umap_insert_probe(g_def_ctxs)) {
+        if (tt::try_hash_insert_probe(g_def_ctxs)) {
             id = g_cr26_next++;
             g_def_ctxs.emplace(id, obj);
             inserted = true;
@@ -4252,7 +4236,7 @@ static WINAPI BOOL tt_I_CryptRegisterSmartCardStore(void *store, void *a2, void 
     if (!store) return fail(ERROR_INVALID_PARAMETER);
     tt::ScopedLock lk(g_cr26_mu);
     if (g_scard_stores.find((uintptr_t)store) == g_scard_stores.end()) {
-        if (!try_umap_insert_probe(g_scard_stores)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt::try_hash_insert_probe(g_scard_stores)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         g_scard_stores.emplace((uintptr_t)store, std::vector<const CERT_CONTEXT *>{});
     }
     return TRUE;

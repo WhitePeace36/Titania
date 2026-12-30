@@ -1313,18 +1313,7 @@ uintptr_t g_next_handle = 0x43580004u;
 
 HCRYPTXML_ alloc_handle_locked(const HandleEntry &entry)
 {
-    size_t need = sizeof(std::unordered_map<uintptr_t, HandleEntry>::value_type) + 64u;
-    size_t next_sz = 0;
-    if (!tt::checked_add(g_handles.size(), (size_t)1u, &next_sz)) return nullptr;
-    size_t bc = g_handles.bucket_count();
-    if (next_sz >= bc) {
-        size_t base = std::max<size_t>(bc, (size_t)16u);
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return nullptr;
-    }
-    if (!tt::try_alloc_probe(need)) return nullptr;
+    if (!tt::try_hash_insert_probe(g_handles)) return nullptr;
 
     uintptr_t id = 0;
     const size_t max_tries = g_handles.size() + 2u;

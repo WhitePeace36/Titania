@@ -902,25 +902,6 @@ static WINAPI HRESULT dc_SetOutputLinePrefixWide(void *s, const WCHAR *p)
     o->output_prefix = std::move(s8);
     return S_OK;
 }
-static bool dbg_servers_can_insert_locked(const std::unordered_map<std::string, DbgServerEntry> &m, size_t key_len)
-{
-    size_t need = sizeof(std::pair<const std::string, DbgServerEntry>) + 2u * sizeof(void *) + 64u;
-    size_t key_bytes = 0;
-    if (__builtin_add_overflow(key_len, (size_t)1u, &key_bytes) ||
-        __builtin_add_overflow(need, key_bytes, &need))
-        return false;
-    size_t sz = m.size(), bc = m.bucket_count(), next_sz = 0;
-    if (__builtin_add_overflow(sz, (size_t)1u, &next_sz)) return false;
-    if (next_sz >= bc) {
-        size_t base_bc = bc > 16u ? bc : 16u, next_bc = 0, bkt_bytes = 0;
-        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
-            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
-            __builtin_add_overflow(need, bkt_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static HRESULT dc_start_server_impl(void *s, const std::string &raw)
 {
     if (raw.empty()) return E_INVALIDARG;
@@ -935,7 +916,7 @@ static HRESULT dc_start_server_impl(void *s, const std::string &raw)
         tt::ScopedLock sl(g_srv_lock);
         auto &m = dbg_servers();
         auto it = m.find(key);
-        if (it == m.end() && !dbg_servers_can_insert_locked(m, key_copy.size()))
+        if (it == m.end() && !tt::try_hash_insert_probe(m))
             return E_OUTOFMEMORY;
         if (!o->server_key.empty() && o->server_key != key)
             m.erase(o->server_key);

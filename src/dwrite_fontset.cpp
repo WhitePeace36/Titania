@@ -104,18 +104,6 @@ template <class T> bool vec_ready(std::vector<T> &v, size_t add = 1)
     return tt::checked_add(v.size(), add, &need) && tt::try_vec_grow(v, need);
 }
 
-template <class S> bool set_ready(const S &s, size_t node_bytes)
-{
-    size_t probe = node_bytes;
-    if (s.bucket_count() == 0 || s.size() >= s.bucket_count() - 1u) {
-        size_t rehash = 0;
-        if (!tt::checked_mul(std::max<size_t>(s.bucket_count(), (size_t)16u), 3u * sizeof(void *), &rehash) ||
-            !tt::checked_add(probe, rehash, &probe))
-            return false;
-    }
-    return tt::try_alloc_probe(probe);
-}
-
 /* the program's properties, each read once (its threads, and its objects that the callers ask, may change them): false for
  * one that is not valid */
 bool read_props(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, std::vector<FontProp> &own)
@@ -1045,7 +1033,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unordered_set<ws> seen;
         for (const auto &e : entries) {
             for (const auto &kv : e->props[(size_t)id]) {
-                if (!set_ready(seen, sizeof(ws) + 32u) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
+                if (!tt::try_hash_insert_probe(seen) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
                 ws key = lower_ascii(kv.first) + ws(1, u'\0') + lower_ascii(kv.second);
                 if (seen.insert(std::move(key)).second) sl->items.push_back(kv);
             }
@@ -1069,7 +1057,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             const auto &v = e->props[(size_t)id];
             if (v.empty()) continue;
             const auto &chosen = pick_preferred_value(v, prefs);
-            if (!set_ready(seen, sizeof(ws) + 32u) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
+            if (!tt::try_hash_insert_probe(seen) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
             if (seen.insert(lower_ascii(chosen.second)).second) sl->items.push_back(chosen);
         }
         *values = sl;
@@ -1237,7 +1225,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         for (const auto &e : entries) {
             if (!e->unix_path.empty()) {
-                if (!set_ready(st->seen_paths, sizeof(PathKey) + 32u)) return E_OUTOFMEMORY;
+                if (!tt::try_hash_insert_probe(st->seen_paths)) return E_OUTOFMEMORY;
                 if (!st->seen_paths.insert(PathKey{ &e->unix_path, e->index }).second) continue;
                 if (!vec_ready(st->picked)) return E_OUTOFMEMORY;
                 st->picked.push_back(e);
@@ -1265,7 +1253,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                             }
                             if (key_ok) {
                                 handled = true;
-                                if (!set_ready(st->mem_seen_set, sizeof(MemKey) + 32u)) return E_OUTOFMEMORY;
+                                if (!tt::try_hash_insert_probe(st->mem_seen_set)) return E_OUTOFMEMORY;
                                 MemKey mk{ (void *)ldr, e->index, std::move(key_str) };
                                 if (st->mem_seen_set.insert(std::move(mk)).second) {
                                     if (!vec_ready(st->picked)) return E_OUTOFMEMORY;
