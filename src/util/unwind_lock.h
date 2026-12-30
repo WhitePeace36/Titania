@@ -66,6 +66,7 @@ __attribute__((always_inline)) inline void may_end() { if (__builtin_expect(tt_s
  * object perhaps half changed: a thread that waits for the lock ends at once. drop gets NULL until held(). */
 struct CallEntry : tt_unwind_entry {
     __attribute__((always_inline)) explicit CallEntry(void (*drop)(void *)) : tt_unwind_entry(nullptr, drop) {}
+    __attribute__((always_inline)) ~CallEntry() = default;
     __attribute__((always_inline)) void held(void *obj) { if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = obj; }
     __attribute__((always_inline)) void mark() { if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].frame |= 1; }
     __attribute__((always_inline)) void pop() { if (at < tt_unwind_locks.n) tt_unwind_locks.n = at; }
@@ -109,6 +110,9 @@ class CallOut {
         __attribute__((always_inline)) ~Out() { if (f) { __atomic_signal_fence(__ATOMIC_SEQ_CST); *f &= ~(uintptr_t)2; } }
     } out;
     AppCall app;
+public:
+    __attribute__((always_inline)) CallOut() = default;
+    __attribute__((always_inline)) ~CallOut() = default;
 };
 /* in a drop: the entry was marked */
 inline bool entry_marked() { return tt_unwind_locks.e[tt_unwind_locks.n].frame & 1; }

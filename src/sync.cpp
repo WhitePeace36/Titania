@@ -2346,6 +2346,33 @@ WINAPI TT_NOSP void tt_obj_lock(tt_object *o) { olock(o); }
 WINAPI TT_NOSP void tt_obj_unlock(tt_object *o) { ounlock(o); }
 WINAPI void tt_mutex_lock_ms(pthread_mutex_t *m) { tt_mutex_lock_ns(m); }
 WINAPI void tt_mutex_unlock_ms(pthread_mutex_t *m) { tt_mutex_unlock_ns(m); }
+WINAPI void tt_rwlock_rdlock_ns_ms(pthread_rwlock_t *l)
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_tryrdlock(l) != 0, 0)) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_rdlock(l);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+}
+WINAPI void tt_rwlock_wrlock_ns_ms(pthread_rwlock_t *l)
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_trywrlock(l) != 0, 0)) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_wrlock(l);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+}
+WINAPI void tt_rwlock_unlock_ns_ms(pthread_rwlock_t *l)
+{
+    pthread_rwlock_unlock(l);
+    tt_nosuspend_leave();
+}
 
 /* shared pages (shobj.cpp is SysV code) */
 static WINAPI __attribute__((noinline)) void ms_page_lock(tt_object *o) { tt_shobj_lock(o); }

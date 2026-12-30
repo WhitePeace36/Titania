@@ -297,6 +297,7 @@ struct gdi_guard {
     gdi_lock_hold lock;
     tt_unwind_entry on_unwind;
     __attribute__((always_inline)) gdi_guard() : on_unwind(nullptr, gdi_unlock_unwind) {}   /* (it takes the caller's frame) */
+    __attribute__((always_inline)) ~gdi_guard() = default;
 };
 
 /* ---- 32 bpp drawing views */
