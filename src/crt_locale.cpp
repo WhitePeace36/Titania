@@ -39,6 +39,8 @@ static unsigned int crt_setlc_active[2];
 static unsigned int crt_unguarded_readlc_active[2];
 #else
 extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+extern "C" WORD **tt_crt_low_pctype_slot(void);
+extern "C" int *tt_crt_low_mb_cur_max_slot(void);
 struct CrtLocaleLowData {
     unsigned int lc_codepage;
     int lc_collate_cp;
@@ -320,7 +322,11 @@ void free_uninterned_locinfo(crt_locinfo *li)
     }
     if (li->pclmap && li->pclmap != crt_lower_ascii) free((void *)(li->pclmap - 128));
     if (li->pcumap && li->pcumap != crt_upper_ascii) free((void *)(li->pcumap - 128));
+#ifdef __x86_64__
     free(li->ctype1);
+#else
+    tt_heap_free(li->ctype1);
+#endif
     crt_lconv &c = li->lc;
     drop_s(c.decimal_point); drop_w(c.W_decimal_point);
     drop_s(c.thousands_sep); drop_w(c.W_thousands_sep);
@@ -371,7 +377,9 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     UINT ccp = li->cp[CRT_LC_CTYPE];
     bool dbcs = (ccp == 932 || ccp == 936 || ccp == 949 || ccp == 950 || ccp == 1361);
     bool utf8 = ct && ccp == 65001;   /* a UTF-8 locale: 0xC2..0xF4 start a sequence and are nothing else, the other high bytes nothing at all */
-    li->pctype = tt_crt_pctype();
+    const WORD *base_pctype = tt_crt_pctype();
+    if (!base_pctype) { free_uninterned_locinfo(li); return nullptr; }
+    li->pctype = base_pctype;
     if (ct && !utf8) {
         li->pclmap = case_map(ccp, false);
         li->pcumap = case_map(ccp, true);
@@ -382,11 +390,16 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     if (ct) {
         typedef BOOL (WINAPI *gst_t)(DWORD, const WCHAR *, int, WORD *);
         static const gst_t gst = (gst_t)tt_builtin_lookup("kernel32", "GetStringTypeW");
+#ifdef __x86_64__
         unsigned short *tab = (unsigned short *)malloc((128 + 256) * sizeof(unsigned short));
+#else
+        unsigned short *tab = (unsigned short *)tt_heap_alloc((128 + 256) * sizeof(unsigned short), false);
+        if (!tab) { free_uninterned_locinfo(li); return nullptr; }
+#endif
         if (tab) {
             li->ctype1 = tab;
             li->pctype = tab += 128;
-            memcpy(tab - 128, tt_crt_pctype() - 128, (128 + 256) * sizeof(unsigned short));
+            memcpy(tab - 128, base_pctype - 128, (128 + 256) * sizeof(unsigned short));
             for (int c = 0x80; c < 256; c++) {
                 char ch = (char)c; WCHAR w; WORD c1 = 0;
                 if (utf8) tab[c] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0;
@@ -525,6 +538,12 @@ void sync_legacy_globals(const crt_locinfo *li)
 #endif
     __atomic_store_n(&tt_crt::ctype_ptr, (WORD *)li->pctype, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_crt::mb_cur_max_var, li->mb_cur_max, __ATOMIC_RELEASE);
+#ifndef __x86_64__
+    if (WORD **pct = tt_crt_low_pctype_slot())
+        __atomic_store_n(pct, (WORD *)li->pctype, __ATOMIC_RELEASE);
+    if (int *mb = tt_crt_low_mb_cur_max_slot())
+        __atomic_store_n(mb, li->mb_cur_max, __ATOMIC_RELEASE);
+#endif
 }
 void set_current(bool ucrt, crt_locinfo *li)
 {

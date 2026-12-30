@@ -5889,12 +5889,32 @@ static HRESULT WINAPI dpws_Send(void *)           { return DP_OK_; }
 static HRESULT WINAPI dpws_Open(void *)           { return DP_OK_; }
 static HRESULT WINAPI dpws_Close(void)            { return DP_OK_; }
 static HRESULT WINAPI dpws_CloseEx(void *)        { return DP_OK_; }
+#ifdef __x86_64__
 static DWORD gdwDPlaySPRefCount = 0;
+static inline DWORD *dplay_sp_ref_ptr(void) { return &gdwDPlaySPRefCount; }
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static DWORD *g_dplay_sp_ref_low = nullptr;
+static DWORD *dplay_sp_ref_ptr(void)
+{
+    DWORD *cur = __atomic_load_n(&g_dplay_sp_ref_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<DWORD *>(tt_low_data_alloc(sizeof(DWORD), alignof(DWORD)));
+    if (!p) return nullptr;
+    *p = 0;
+    DWORD *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_dplay_sp_ref_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 static void dplay_sp_ref_dec(void)
 {
-    DWORD cur = __atomic_load_n(&gdwDPlaySPRefCount, __ATOMIC_RELAXED);
-    while (cur > 0 && !__atomic_compare_exchange_n(&gdwDPlaySPRefCount, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+    DWORD *ref = dplay_sp_ref_ptr();
+    if (!ref) return;
+    DWORD cur = __atomic_load_n(ref, __ATOMIC_RELAXED);
+    while (cur > 0 && !__atomic_compare_exchange_n(ref, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
 }
 
 static HRESULT WINAPI dpws_Shutdown(void)         { dplay_sp_ref_dec(); return DP_OK_; }
@@ -5969,7 +5989,7 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
 
     tt_poke(&lpspData->dwSPHeaderSize, (DWORD)20); /* sizeof(DPSP_MSG_HEADER) */
     tt_poke(&lpspData->dwSPVersion, (DWORD)0x00060000u);
-    __atomic_add_fetch(&gdwDPlaySPRefCount, 1, __ATOMIC_ACQ_REL);
+    if (DWORD *ref = dplay_sp_ref_ptr()) __atomic_add_fetch(ref, 1, __ATOMIC_ACQ_REL);
     return DP_OK_;
 }
 
@@ -6109,20 +6129,37 @@ TT_EXPORTS("dplayx", dplayx,
     { "DirectPlayEnumerateW",   (void *)tt_DirectPlayEnumerateW },
     { "DirectPlayLobbyCreateA", (void *)tt_DirectPlayLobbyCreateA },
     { "DirectPlayLobbyCreateW", (void *)tt_DirectPlayLobbyCreateW },
+#ifdef __x86_64__
     { "gdwDPlaySPRefCount",     (void *)&gdwDPlaySPRefCount },
+#endif
     { "DirectPlayEnumerate",    (void *)tt_DirectPlayEnumerateA },
     { "#1",                     (void *)tt_DirectPlayCreate },
     { "#2",                     (void *)tt_DirectPlayEnumerateA },
     { "#3",                     (void *)tt_DirectPlayEnumerateW },
     { "#4",                     (void *)tt_DirectPlayLobbyCreateA },
     { "#5",                     (void *)tt_DirectPlayLobbyCreateW },
+#ifdef __x86_64__
     { "#6",                     (void *)&gdwDPlaySPRefCount },
+#endif
     { "#9",                     (void *)tt_DirectPlayEnumerateA },
     { "DllCanUnloadNow",        (void *)tt_dp_DllCanUnloadNow },
     { "DllGetClassObject",      (void *)tt_dplayx_DllGetClassObject },
     { "DllRegisterServer",      (void *)tt_dp_DllRegisterServer },
     { "DllUnregisterServer",    (void *)tt_dp_DllUnregisterServer }
 )
+
+#ifndef __x86_64__
+static tt_export dplayx_data_exp[2];
+static tt_export_table dplayx_data_tab = { "dplayx", dplayx_data_exp, 2, NULL };
+__attribute__((constructor)) static void dplayx_data_init(void)
+{
+    DWORD *ref = dplay_sp_ref_ptr();
+    if (!ref) return;
+    dplayx_data_exp[0] = { "gdwDPlaySPRefCount", (void *)ref };
+    dplayx_data_exp[1] = { "#6",                 (void *)ref };
+    tt_register_exports(&dplayx_data_tab);
+}
+#endif
 
 TT_EXPORTS("dpnet", dpnet,
     { "DirectPlay8Create",   (void *)tt_DirectPlay8Create },

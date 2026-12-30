@@ -24729,3 +24729,25 @@ src/misc.cpp                           ^(test_bdo_steam_perf_1440|steambridge pe
 src/spawn.cpp                          ^(test_bdo_steam_perf_1440|steambridge perf)\b
 tests/test_bdo_steam_perf_1440.c       ^(test_bdo_steam_perf_1440|steambridge perf)\b
 tests/steambridge.sh                   ^steambridge\b
+src/msvcrt.cpp                         ^test_h52_p1_abi2_crt_1440\b
+src/crt_locale.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/msvcrt_io.cpp                      ^test_h52_p1_abi2_crt_1440\b
+src/msvcrt_mbcs.cpp                    ^test_h52_p1_abi2_crt_1440\b
+src/msvcrt_str.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/msvcrt_extra.cpp                   ^test_h52_p1_abi2_crt_1440\b
+src/msvcrt_cxx.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/vcruntime.cpp                      ^test_h52_p1_abi2_crt_1440\b
+src/dplay.cpp                          ^test_h52_p1_abi2_crt_1440\b
+src/p4_satellites.cpp                  ^test_h52_p1_abi2_crt_1440\b
+src/kernelbase_state_ext.cpp           ^test_h52_p1_abi2_crt_1440\b
+src/ntdll_csr.cpp                      ^test_h52_p1_abi2_crt_1440\b
+src/ntdll_proc_rtl.cpp                 ^test_h52_p1_abi2_crt_1440\b
+src/rpcrt4_ext.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/win32u_ext.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/gdi_font_emf_ext.cpp               ^test_h52_p1_abi2_crt_1440\b
+src/winsqlite3.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/p4_tail_w1.cpp                     ^test_h52_p1_abi2_crt_1440\b
+src/wpcap.cpp                          ^test_h52_p1_abi2_crt_1440\b
+src/odbc32.cpp                         ^test_h52_p1_abi2_crt_1440\b
+src/p3_nobuiltin_a.cpp                 ^test_h52_p1_abi2_crt_1440\b
+tests/test_h52_p1_abi2_crt_1440.c      ^test_h52_p1_abi2_crt_1440\b

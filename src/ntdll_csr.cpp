@@ -702,7 +702,11 @@ struct INVERTED_FUNCTION_TABLE_DATA_ {
     BYTE Pad[3];
     BYTE Entries[64];
 };
+#ifdef __x86_64__
 static INVERTED_FUNCTION_TABLE_DATA_ g_KiUserInvertedFunctionTable = { 0, 512, 0, FALSE, {}, {} };
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+#endif
 
 } // namespace
 
@@ -790,8 +794,25 @@ TT_EXPORTS("ntdll", ntdll_csr,
     TT_X(ApiSetGetImplementationHost),
     TT_X(ApiSetQuerySchema),
     TT_X(SbExecuteProcedure),
-    TT_X(SbSelectProcedure),
-    { "KiUserInvertedFunctionTable", (void *)&g_KiUserInvertedFunctionTable })
+    TT_X(SbSelectProcedure)
+#ifdef __x86_64__
+    , { "KiUserInvertedFunctionTable", (void *)&g_KiUserInvertedFunctionTable }
+#endif
+)
+#ifndef __x86_64__
+static tt_export ntdll_csr_data_exp[1];
+static tt_export_table ntdll_csr_data_tab = { "ntdll", ntdll_csr_data_exp, 1, NULL };
+__attribute__((constructor)) static void ntdll_csr_data_init(void)
+{
+    auto *d = static_cast<INVERTED_FUNCTION_TABLE_DATA_ *>(
+        tt_low_data_alloc(sizeof(INVERTED_FUNCTION_TABLE_DATA_), alignof(INVERTED_FUNCTION_TABLE_DATA_)));
+    if (!d) return;
+    memset(d, 0, sizeof(*d));
+    d->MaximumSize = 512;
+    ntdll_csr_data_exp[0] = { "KiUserInvertedFunctionTable", (void *)d };
+    tt_register_exports(&ntdll_csr_data_tab);
+}
+#endif
 #if !TT_64
 /* a 32-bit ntdll's Csr functions are these system calls */
 TT_EXPORTS("ntdll", ntdll_wow64_csr,

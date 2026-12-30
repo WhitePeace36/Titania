@@ -979,7 +979,17 @@ static PcapHandle *open_offline_from_fp(FILE *fp, uint32_t precision, HANDLE own
     p->fp = fp;
     p->owned_osfd = owned_osfd;
     p->owned_osfd_obj = std::move(owned_osfd_obj);
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_handles)) {
+            l.unlock();
+            fclose(fp);
+            delete p;
+            set_err(errbuf, "out of memory");
+            return nullptr;
+        }
+        g_pcap_handles.insert(p);
+    }
     return p;
 }
 
@@ -1163,7 +1173,20 @@ static CDECL int tt_pcap_findalldevs(win_pcap_if **alldevsp, char *errbuf)
                 set_err(errbuf, "out of memory");
                 return PCAP_ERROR;
             }
-            { tt::ScopedLock l(g_pcap_lock); g_pcap_if_nodes.insert(dev); }
+            {
+                tt::ScopedLock l(g_pcap_lock);
+                if (!tt::try_hash_insert_probe(g_pcap_if_nodes)) {
+                    l.unlock();
+                    tt_heap_free(dev->name);
+                    tt_heap_free(dev->description);
+                    tt_heap_free(dev);
+                    freeifaddrs(ifap);
+                    free_win_if_list(head);
+                    set_err(errbuf, "out of memory");
+                    return PCAP_ERROR;
+                }
+                g_pcap_if_nodes.insert(dev);
+            }
             if (ifa->ifa_flags & IFF_LOOPBACK) dev->flags |= PCAP_IF_LOOPBACK;
             if (ifa->ifa_flags & IFF_UP)       dev->flags |= PCAP_IF_UP;
             if (ifa->ifa_flags & IFF_RUNNING)  dev->flags |= PCAP_IF_RUNNING;
@@ -1256,7 +1279,15 @@ static CDECL PcapHandle *tt_pcap_open_dead(int linktype, int snaplen)
     p->activated = true;
     p->linktype = linktype;
     p->snaplen = snaplen > 0 ? snaplen : 65535;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_handles)) {
+            l.unlock();
+            delete p;
+            return nullptr;
+        }
+        g_pcap_handles.insert(p);
+    }
     return p;
 }
 
@@ -1350,7 +1381,17 @@ static CDECL PcapHandle *tt_pcap_create(const char *source, char *errbuf)
             return nullptr;
         }
     }
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_handles)) {
+            l.unlock();
+            if (p->host && h.close_fn) h.close_fn(p->host);
+            delete p;
+            set_err(errbuf, "out of memory");
+            return nullptr;
+        }
+        g_pcap_handles.insert(p);
+    }
     return p;
 }
 
@@ -1379,7 +1420,17 @@ static CDECL PcapHandle *tt_pcap_open_live(const char *source, int snaplen, int 
         p->timeout_ms = to_ms;
         p->device = src;
         if (h.datalink) p->linktype = h.datalink(hp);
-        { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
+        {
+            tt::ScopedLock l(g_pcap_lock);
+            if (!tt::try_hash_insert_probe(g_pcap_handles)) {
+                l.unlock();
+                if (h.close_fn) h.close_fn(hp);
+                delete p;
+                set_err(errbuf, "out of memory");
+                return nullptr;
+            }
+            g_pcap_handles.insert(p);
+        }
         return p;
     }
     set_err(errbuf, "live capture requires libpcap and CAP_NET_RAW");
@@ -1628,14 +1679,30 @@ static CDECL int tt_pcap_list_datalinks(PcapHandle *p, int **dlt_buf)
         if (!copy) { h.free_datalinks(hbuf); return PCAP_ERROR; }
         if (n > 0 && hbuf) memcpy(copy, hbuf, (size_t)n * sizeof(int));
         h.free_datalinks(hbuf);
-        { tt::ScopedLock l(g_pcap_lock); g_pcap_datalinks.insert(copy); }
+        {
+            tt::ScopedLock l(g_pcap_lock);
+            if (!tt::try_hash_insert_probe(g_pcap_datalinks)) {
+                l.unlock();
+                tt_heap_free(copy);
+                return PCAP_ERROR;
+            }
+            g_pcap_datalinks.insert(copy);
+        }
         *dlt_buf = copy;
         return n;
     }
     int *copy = (int *)tt_heap_alloc(sizeof(int), false);
     if (!copy) return PCAP_ERROR;
     copy[0] = p->linktype;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_datalinks.insert(copy); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_datalinks)) {
+            l.unlock();
+            tt_heap_free(copy);
+            return PCAP_ERROR;
+        }
+        g_pcap_datalinks.insert(copy);
+    }
     *dlt_buf = copy;
     return 1;
 }
@@ -1659,14 +1726,30 @@ static CDECL int tt_pcap_list_tstamp_types(PcapHandle *p, int **tstamp_typesp)
         if (!copy) { h.free_tstamp_types(hbuf); return PCAP_ERROR; }
         if (n > 0 && hbuf) memcpy(copy, hbuf, (size_t)n * sizeof(int));
         h.free_tstamp_types(hbuf);
-        { tt::ScopedLock l(g_pcap_lock); g_pcap_tstamptypes.insert(copy); }
+        {
+            tt::ScopedLock l(g_pcap_lock);
+            if (!tt::try_hash_insert_probe(g_pcap_tstamptypes)) {
+                l.unlock();
+                tt_heap_free(copy);
+                return PCAP_ERROR;
+            }
+            g_pcap_tstamptypes.insert(copy);
+        }
         *tstamp_typesp = copy;
         return n;
     }
     int *copy = (int *)tt_heap_alloc(sizeof(int), false);
     if (!copy) return PCAP_ERROR;
     copy[0] = PCAP_TSTAMP_HOST;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_tstamptypes.insert(copy); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_tstamptypes)) {
+            l.unlock();
+            tt_heap_free(copy);
+            return PCAP_ERROR;
+        }
+        g_pcap_tstamptypes.insert(copy);
+    }
     *tstamp_typesp = copy;
     return 1;
 }
@@ -1861,7 +1944,16 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
                 win_bpf_insn *copy = (win_bpf_insn *)tt_heap_alloc((tmp.bf_len ? (size_t)tmp.bf_len : 1u) * sizeof(win_bpf_insn), false);
                 if (copy) {
                     if (tmp.bf_len && tmp.bf_insns) memcpy(copy, tmp.bf_insns, (size_t)tmp.bf_len * sizeof(win_bpf_insn));
-                    { tt::ScopedLock l(g_pcap_lock); g_pcap_bpf_insns.insert(copy); }
+                    {
+                        tt::ScopedLock l(g_pcap_lock);
+                        if (!tt::try_hash_insert_probe(g_pcap_bpf_insns)) {
+                            l.unlock();
+                            tt_heap_free(copy);
+                            h.freecode(&tmp);
+                            return PCAP_ERROR;
+                        }
+                        g_pcap_bpf_insns.insert(copy);
+                    }
                     fp->bf_len = tmp.bf_len;
                     fp->bf_insns = copy;
                     h.freecode(&tmp);
@@ -1880,7 +1972,15 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
     win_bpf_insn *copy = (win_bpf_insn *)tt_heap_alloc((insns.empty() ? 1u : insns.size()) * sizeof(win_bpf_insn), false);
     if (!copy) return PCAP_ERROR;
     if (!insns.empty()) memcpy(copy, insns.data(), insns.size() * sizeof(win_bpf_insn));
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_bpf_insns.insert(copy); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_bpf_insns)) {
+            l.unlock();
+            tt_heap_free(copy);
+            return PCAP_ERROR;
+        }
+        g_pcap_bpf_insns.insert(copy);
+    }
     fp->bf_len = (uint32_t)insns.size();
     fp->bf_insns = copy;
     return 0;
@@ -2149,7 +2249,16 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     PcapDumper *d = new (std::nothrow) PcapDumper();
     if (!d) { if (fp != stdout) fclose(fp); return nullptr; }
     d->fp = fp;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_dumpers)) {
+            l.unlock();
+            if (fp != stdout) fclose(fp);
+            delete d;
+            return nullptr;
+        }
+        g_pcap_dumpers.insert(d);
+    }
     return d;
 }
 
@@ -2621,7 +2730,16 @@ static CDECL PcapDumper *tt_pcap_dump_hopen(PcapHandle *p, intptr_t osfd)
     d->fp = fp;
     d->owned_osfd = h;
     d->owned_osfd_obj = std::move(obj);
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_dumpers)) {
+            l.unlock();
+            fclose(fp);
+            delete d;
+            return nullptr;
+        }
+        g_pcap_dumpers.insert(d);
+    }
     return d;
 }
 
@@ -2679,7 +2797,16 @@ static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fna
     PcapDumper *d = new (std::nothrow) PcapDumper();
     if (!d) { fclose(fp); return nullptr; }
     d->fp = fp;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_dumpers)) {
+            l.unlock();
+            fclose(fp);
+            delete d;
+            return nullptr;
+        }
+        g_pcap_dumpers.insert(d);
+    }
     return d;
 }
 
@@ -3013,7 +3140,16 @@ static CDECL win_pcap_send_queue *tt_pcap_sendqueue_alloc(uint32_t memsize)
     q->buffer = buf;
     q->maxlen = memsize;
     q->len = 0;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_sendqueues[q] = { buf, memsize }; }
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        if (!tt::try_hash_insert_probe(g_pcap_sendqueues)) {
+            l.unlock();
+            tt_heap_free(buf);
+            tt_heap_free(q);
+            return nullptr;
+        }
+        g_pcap_sendqueues[q] = { buf, memsize };
+    }
     return q;
 }
 
@@ -3175,7 +3311,9 @@ static CDECL win_pcap_stat *tt_pcap_stats_ex(PcapHandle *p, int *pcap_stat_size)
 
 TT_EXPORTS("wpcap", wpcap,
     TT_X(bpf_dump), TT_X(bpf_filter), TT_X(bpf_image), TT_X(bpf_validate),
+#ifdef __x86_64__
     { "eproto_db", (void *)tt_eproto_db },
+#endif
     TT_X(pcap_activate), TT_X(pcap_breakloop), TT_X(pcap_bufsize), TT_X(pcap_can_set_rfmon),
     TT_X(pcap_close), TT_X(pcap_compile), TT_X(pcap_compile_nopcap), TT_X(pcap_create),
     TT_X(pcap_createsrcstr), TT_X(pcap_datalink), TT_X(pcap_datalink_ext),
@@ -3206,5 +3344,41 @@ TT_EXPORTS("wpcap", wpcap,
     TT_X(pcap_setuserbuffer), TT_X(pcap_snapshot), TT_X(pcap_stats), TT_X(pcap_stats_ex),
     TT_X(pcap_statustostr), TT_X(pcap_strerror), TT_X(pcap_tstamp_type_name_to_val),
     TT_X(pcap_tstamp_type_val_to_description), TT_X(pcap_tstamp_type_val_to_name),
+#ifdef __x86_64__
     { "pcap_version", (void *)tt_pcap_version },
+#endif
     TT_X(pcap_wsockinit))
+
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static tt_export wpcap_data_exp[2];
+static tt_export_table wpcap_data_tab = { "wpcap", wpcap_data_exp, 2, NULL };
+__attribute__((constructor)) static void wpcap_data_init(void)
+{
+    constexpr size_t N = sizeof(tt_eproto_db) / sizeof(tt_eproto_db[0]);
+    size_t str_bytes = sizeof(tt_pcap_version);
+    for (size_t i = 0; i < N; i++)
+        if (tt_eproto_db[i].s) str_bytes += strlen(tt_eproto_db[i].s) + 1;
+    auto *db = static_cast<win_eproto *>(tt_low_data_alloc(N * sizeof(win_eproto), alignof(win_eproto)));
+    char *sb = db ? static_cast<char *>(tt_low_data_alloc(str_bytes, 1)) : nullptr;
+    if (!db || !sb) return;
+    char *cur = sb;
+    char *ver = cur;
+    memcpy(cur, tt_pcap_version, sizeof(tt_pcap_version));
+    cur += sizeof(tt_pcap_version);
+    for (size_t i = 0; i < N; i++) {
+        if (tt_eproto_db[i].s) {
+            size_t len = strlen(tt_eproto_db[i].s) + 1;
+            memcpy(cur, tt_eproto_db[i].s, len);
+            db[i].s = cur;
+            cur += len;
+        } else {
+            db[i].s = nullptr;
+        }
+        db[i].p = tt_eproto_db[i].p;
+    }
+    wpcap_data_exp[0] = { "eproto_db",    (void *)db };
+    wpcap_data_exp[1] = { "pcap_version", (void *)ver };
+    tt_register_exports(&wpcap_data_tab);
+}
+#endif

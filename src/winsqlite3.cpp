@@ -158,10 +158,34 @@ struct HostSqlite3Module {
 };
 
 /* ---- Exported data variables ---- */
+#ifdef __x86_64__
 char g_sqlite3_version[64] = "3.45.0";
 char *g_sqlite3_data_directory = nullptr;
 char *g_sqlite3_temp_directory = nullptr;
 int g_sqlite3_fts3_may_be_corrupt = 0;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct Sqlite3LowData {
+    char version[64];
+    char *data_directory;
+    char *temp_directory;
+    int fts3_may_be_corrupt;
+};
+static Sqlite3LowData *g_sqlite3_low = nullptr;
+static Sqlite3LowData *sqlite3_low_data(void)
+{
+    Sqlite3LowData *cur = __atomic_load_n(&g_sqlite3_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<Sqlite3LowData *>(tt_low_data_alloc(sizeof(Sqlite3LowData), alignof(Sqlite3LowData)));
+    if (!p) return nullptr;
+    memset(p, 0, sizeof(*p));
+    memcpy(p->version, "3.45.0", 7);
+    Sqlite3LowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_sqlite3_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 /* ---- Host libsqlite3.so.0 dynamic function table ---- */
 struct HostSqlite {
@@ -600,7 +624,14 @@ static void init_host_sqlite_once(void)
 
     if (g_sq.libversion) {
         const char *ver = g_sq.libversion();
+#ifdef __x86_64__
         if (ver) snprintf(g_sqlite3_version, sizeof(g_sqlite3_version), "%s", ver);
+#else
+        if (ver) {
+            if (Sqlite3LowData *d = sqlite3_low_data())
+                snprintf(d->version, sizeof(d->version), "%s", ver);
+        }
+#endif
     }
 }
 
@@ -3376,7 +3407,18 @@ static WINAPI int tt_sqlite3_keyword_name(int i, const char **pzName, int *pnNam
     return r;
 }
 static WINAPI sqlite3_int64 tt_sqlite3_last_insert_rowid(sqlite3 *db) { auto *h = sq(); return (h->last_insert_rowid && sq_valid(db, SQ_KIND_DB)) ? h->last_insert_rowid(db) : 0; }
+#ifdef __x86_64__
 static WINAPI const char *tt_sqlite3_libversion(void) { auto *h = sq(); return sq_guest_cstr(h->libversion ? h->libversion() : g_sqlite3_version); }
+#else
+static WINAPI const char *tt_sqlite3_libversion(void)
+{
+    auto *h = sq();
+    const char *v = h->libversion ? h->libversion() : nullptr;
+    if (v) return sq_guest_cstr(v);
+    Sqlite3LowData *d = sqlite3_low_data();
+    return d ? d->version : nullptr;
+}
+#endif
 static WINAPI int tt_sqlite3_libversion_number(void) { auto *h = sq(); return h->libversion_number ? h->libversion_number() : 3045000; }
 static WINAPI int tt_sqlite3_limit(sqlite3 *db, int id, int newVal) { auto *h = sq(); return (h->limit && sq_valid(db, SQ_KIND_DB)) ? h->limit(db, id, newVal) : -1; }
 static WINAPI int tt_sqlite3_load_extension(sqlite3 *db, const char *zFile, const char *zProc, char **pzErr)
@@ -4497,7 +4539,13 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
     if (type != 1 && type != 2) return SQLITE_ERROR_;
     if (zValue && !probe_cstr_opt(zValue)) return SQLITE_ERROR_;
 
+#ifdef __x86_64__
     char **target = (type == 1) ? &g_sqlite3_data_directory : &g_sqlite3_temp_directory;
+#else
+    Sqlite3LowData *low = sqlite3_low_data();
+    if (!low) return SQLITE_NOMEM_;
+    char **target = (type == 1) ? &low->data_directory : &low->temp_directory;
+#endif
     char **host_target = (type == 1) ? h->host_data_directory : h->host_temp_directory;
 
     char *new_win = nullptr;
@@ -4703,7 +4751,9 @@ TT_EXPORTS("winsqlite3", winsqlite3,
     TT_X(sqlite3_create_module_v2),
     TT_X(sqlite3_create_window_function),
     TT_X(sqlite3_data_count),
+#ifdef __x86_64__
     { "sqlite3_data_directory", (void *)&g_sqlite3_data_directory },
+#endif
     TT_X(sqlite3_database_file_object),
     TT_X(sqlite3_db_cacheflush),
     TT_X(sqlite3_db_config),
@@ -4738,7 +4788,9 @@ TT_EXPORTS("winsqlite3", winsqlite3,
     TT_X(sqlite3_free),
     TT_X(sqlite3_free_filename),
     TT_X(sqlite3_free_table),
+#ifdef __x86_64__
     { "sqlite3_fts3_may_be_corrupt", (void *)&g_sqlite3_fts3_may_be_corrupt },
+#endif
     TT_X(sqlite3_get_autocommit),
     TT_X(sqlite3_get_auxdata),
     TT_X(sqlite3_get_clientdata),
@@ -4853,7 +4905,9 @@ TT_EXPORTS("winsqlite3", winsqlite3,
     TT_X(sqlite3_strnicmp),
     TT_X(sqlite3_system_errno),
     TT_X(sqlite3_table_column_metadata),
+#ifdef __x86_64__
     { "sqlite3_temp_directory", (void *)&g_sqlite3_temp_directory },
+#endif
     TT_X(sqlite3_test_control),
     TT_X(sqlite3_thread_cleanup),
     TT_X(sqlite3_threadsafe),
@@ -4888,7 +4942,9 @@ TT_EXPORTS("winsqlite3", winsqlite3,
     TT_X(sqlite3_value_text16be),
     TT_X(sqlite3_value_text16le),
     TT_X(sqlite3_value_type),
+#ifdef __x86_64__
     { "sqlite3_version", (void *)g_sqlite3_version },
+#endif
     TT_X(sqlite3_vfs_find),
     TT_X(sqlite3_vfs_register),
     TT_X(sqlite3_vfs_unregister),
@@ -4918,3 +4974,18 @@ TT_EXPORTS("winsqlite3", winsqlite3,
     TT_X(sqlite3_win32_utf8_to_mbcs_v2),
     TT_X(sqlite3_win32_utf8_to_unicode),
     TT_X(sqlite3_win32_write_debug))
+
+#ifndef __x86_64__
+static tt_export winsqlite3_data_exp[4];
+static tt_export_table winsqlite3_data_tab = { "winsqlite3", winsqlite3_data_exp, 4, NULL };
+__attribute__((constructor)) static void winsqlite3_data_init(void)
+{
+    Sqlite3LowData *d = sqlite3_low_data();
+    if (!d) return;
+    winsqlite3_data_exp[0] = { "sqlite3_data_directory",      (void *)&d->data_directory };
+    winsqlite3_data_exp[1] = { "sqlite3_fts3_may_be_corrupt", (void *)&d->fts3_may_be_corrupt };
+    winsqlite3_data_exp[2] = { "sqlite3_temp_directory",      (void *)&d->temp_directory };
+    winsqlite3_data_exp[3] = { "sqlite3_version",             (void *)d->version };
+    tt_register_exports(&winsqlite3_data_tab);
+}
+#endif

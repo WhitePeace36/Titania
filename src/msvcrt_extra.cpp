@@ -672,10 +672,12 @@ template <crt_dll D> static CDECL int tt__wstrtime_s(WCHAR *b, size_t n) { if (!
  * go on through the character set); below 2, where msvcrt.dll divides by zero or never ends, "".
  * (bugs: _ultoa and _i64toa printed decimal for every radix but 16, and _itoa_s checked neither the
  * buffer nor the radix) */
-template <crt_dll D, class C> static int int_to_str(uint64_t v, bool neg, C *buf, size_t n, int radix, bool checked = true)
+template <crt_dll D> static WINAPI __attribute__((noinline, cold)) int int_to_str_refuse_ms(int e) { return crt_refuse<D>(e); }
+static WINAPI __attribute__((noinline, cold)) void int_to_str_invalid_ms(void) { invalid(EINVAL_); }
+template <crt_dll D, class C> static WINAPI int int_to_str(uint64_t v, bool neg, C *buf, size_t n, int radix, bool checked = true)
 {
     int e = 0;
-    if (!buf && !n) return crt_refuse<CRT_SHARED>(EINVAL_);  /* both at once: no recording */
+    if (!buf && !n) return int_to_str_refuse_ms<CRT_SHARED>(EINVAL_);  /* both at once: no recording */
     if (!buf || !n) e = EINVAL_;
     else if (!checked && radix < 2) { buf[0] = 0; return 0; }
     else if (checked && (radix < 2 || radix > 36)) { buf[0] = 0; e = EINVAL_; }
@@ -696,16 +698,16 @@ template <crt_dll D, class C> static int int_to_str(uint64_t v, bool neg, C *buf
             for (size_t l = first, r = i - 1; l < r; l++, r--) { C t = buf[l]; buf[l] = buf[r]; buf[r] = t; }
         }
     }
-    if (e) crt_refuse<D>(e);
+    if (e) int_to_str_refuse_ms<D>(e);
     return e;
 }
-template <crt_dll D, class C> static int sig_to_str(int64_t v, C *buf, size_t n, int radix, uint64_t mask, bool checked = true)
+template <crt_dll D, class C> static WINAPI int sig_to_str(int64_t v, C *buf, size_t n, int radix, uint64_t mask, bool checked = true)
 {
     bool neg = radix == 10 && v < 0;
     return int_to_str<D>(neg ? (uint64_t)0 - (uint64_t)v : (uint64_t)v & mask, neg, buf, n, radix, checked);
 }
 #define INT_TO_STR(C, sfx, name, T, sig, mask)                                                                             \
-    static CDECL C *tt_##name(T v, C *b, int radix) { if (!b) { invalid(EINVAL_); return nullptr; }                             \
+    static CDECL C *tt_##name(T v, C *b, int radix) { if (!b) { int_to_str_invalid_ms(); return nullptr; }                             \
         if (sig) sig_to_str<CRT_SHARED>((int64_t)v, b, 66, radix, mask, false); else int_to_str<CRT_SHARED>((uint64_t)v, false, b, 66, radix, false); return b; } \
     template <crt_dll D> static CDECL int tt_##name##_s(T v, C *b, size_t n, int radix)                                                           \
     { return sig ? sig_to_str<D>((int64_t)v, b, n, radix, mask) : int_to_str<D>((uint64_t)v, false, b, n, radix); }
@@ -731,7 +733,8 @@ static WCHAR *wcserror_(int e, bool ucrt)
 {
     extra_crt_tls *t = extra_crt_get();
     if (!t) return nullptr;
-    tt_utf8_to_utf16(crt_strerror(e, ucrt), -1, t->werr, 128);
+    const char *m = crt_strerror(e, ucrt);
+    tt_utf8_to_utf16(m ? m : "Unknown error", -1, t->werr, 128);
     t->werr[127] = 0;
     return t->werr;
 }
@@ -1010,8 +1013,10 @@ static WINAPI void tt__freefls(void *p)
 namespace {
 thread_local uintptr_t tls_eh_image_base = 0;
 thread_local uintptr_t tls_eh_throw_image_base = 0;
+#ifdef __x86_64__
 char *ucrt_init_narrow_env_null = nullptr;
 char **ucrt_init_narrow_env = &ucrt_init_narrow_env_null;
+#endif
 } // namespace
 
 static CDECL uintptr_t tt__GetImageBase(void) { return tls_eh_image_base; }
@@ -1101,7 +1106,16 @@ static CDECL int tt__XcptFilter(DWORD code, void *ptrs)
 #else
 #define THISCALL __attribute__((thiscall))
 #endif
+#ifdef __x86_64__
 static int adjust_fdiv;                                                 /* no Pentium FDIV bug */
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct MsvcrtExtraLowData {
+    int adjust_fdiv;
+    char *init_narrow_env_null;
+    char **init_narrow_env;
+};
+#endif
 
 TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
@@ -1128,9 +1142,11 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(__wcserror), TT_X(_swab), { "wcrtomb_s", (void *)wcrtomb_s_<false> }, TT_MSVCRT(mbstowcs_s), { "_mbstowcs_s_l", (void *)mbstowcs_s_l_<false> }, { "_mbstrlen", (void *)mbstrlen_<false> }, { "_mbstrlen_l", (void *)mbstrlen_l_<false> },
     { "_lfind", (void *)lfind_<CRT_MSVCRT> }, TT_X(_lsearch), TT_X(_lsearch_s), TT_X(_XcptFilter),
     TT_X(__wcsncnt), TT_MSVCRT(_strerror_s), TT_MSVCRT(_strset_s), TT_X(_freea), TT_X(_freea_s), TT_X(_freefls),
-    TT_X(__TypeMatch), TT_X(__BuildCatchObjectHelper), TT_X(__BuildCatchObject),
-   
-    { "_adjust_fdiv", (void *)&adjust_fdiv })
+    TT_X(__TypeMatch), TT_X(__BuildCatchObjectHelper), TT_X(__BuildCatchObject)
+#ifdef __x86_64__
+    , { "_adjust_fdiv", (void *)&adjust_fdiv }
+#endif
+)
 /* ends a program without a handler where Windows was recorded doing so */
 TT_EXPORTS("ucrtbase", ucrt_extra_end,
     TT_UCRT(_wsplitpath_s), TT_UCRT(_splitpath_s), TT_UCRT(_splitpath), TT_UCRT(_localtime64_s), { "_lfind", (void *)lfind_<CRT_UCRT> },
@@ -1158,8 +1174,29 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     TT_X(_GetImageBase), TT_X(_SetImageBase), TT_X(_GetThrowImageBase), TT_X(_SetThrowImageBase),
     TT_X(__report_gsfailure), TT_X(_query_app_type),
     TT_X(__dcrt_get_wide_environment_from_os),
+#ifdef __x86_64__
     { "__dcrt_initial_narrow_environment", (void *)&ucrt_init_narrow_env },
+#endif
     { "_o__lsearch_s", (void *)tt__lsearch_s }, { "_o__strerror_s", (void *)tt__strerror_s<CRT_SHARED> }, { "_o__strset_s", (void *)tt__strset_s<CRT_SHARED> },
     { "wcrtomb_s", (void *)wcrtomb_s_<true> }, { "_mbstowcs_s_l", (void *)mbstowcs_s_l_<true> }, { "_mbstrlen", (void *)mbstrlen_<true> }, { "_mbstrlen_l", (void *)mbstrlen_l_<true> },
     { "_tolower_l", (void *)tolower_l_<true> }, { "_toupper_l", (void *)toupper_l_<true> },
     { "_o__wstat64", (void *)o__wstat64 }, { "_o_mbstowcs_s", (void *)o_mbstowcs_s }, { "_o__mktemp", (void *)ucrt__mktemp<CRT_SHARED> }, { "_o__wmktemp", (void *)ucrt_mktemp<CRT_SHARED, WCHAR> })
+
+#ifndef __x86_64__
+static tt_export msvcrt_extra_data_exp[1];
+static tt_export_table msvcrt_extra_data_tab = { "msvcrt", msvcrt_extra_data_exp, 1, NULL };
+static tt_export ucrt_extra_data_exp[1];
+static tt_export_table ucrt_extra_data_tab = { "ucrtbase", ucrt_extra_data_exp, 1, NULL };
+__attribute__((constructor)) static void msvcrt_extra_data_init(void)
+{
+    auto *d = static_cast<MsvcrtExtraLowData *>(tt_low_data_alloc(sizeof(MsvcrtExtraLowData), alignof(MsvcrtExtraLowData)));
+    if (!d) return;
+    d->adjust_fdiv = 0;
+    d->init_narrow_env_null = nullptr;
+    d->init_narrow_env = &d->init_narrow_env_null;
+    msvcrt_extra_data_exp[0] = { "_adjust_fdiv", (void *)&d->adjust_fdiv };
+    tt_register_exports(&msvcrt_extra_data_tab);
+    ucrt_extra_data_exp[0] = { "__dcrt_initial_narrow_environment", (void *)&d->init_narrow_env };
+    tt_register_exports(&ucrt_extra_data_tab);
+}
+#endif

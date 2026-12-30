@@ -1867,7 +1867,25 @@ static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flag
     return self;
 }
 /* [0]: the locator (type_info is polymorphic itself; filled by src/msvcrt_cxx.cpp), [1]: the vftable proper; src/msvcrt_cxx.cpp's type descriptors point at it */
+#ifdef __x86_64__
 extern "C" { const void *tt_type_info_vtable[2] = { nullptr, (const void *)type_info_deleting_dtor }; }
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static const void **g_type_info_vtable_low;
+extern "C" const void **tt_type_info_vtable_low(void)
+{
+    const void **cur = __atomic_load_n(&g_type_info_vtable_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<const void **>(tt_low_data_alloc(2 * sizeof(const void *), alignof(const void *)));
+    if (!p) return nullptr;
+    p[0] = nullptr;
+    p[1] = (const void *)type_info_deleting_dtor;
+    const void **expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_type_info_vtable_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 /* msvcrt's type_info members: names compare without their leading '.', as Windows' */
 static TI_THISCALL const char *ti_raw_name(const type_info_ *ti) { return ti->data.decorated; }
@@ -1886,8 +1904,8 @@ TT_EXPORTS("msvcrt", vcruntime,
     { "?set_unexpected@@YAP6AXXZP6AXXZ@Z", (void *)tt_set_unexpected }, { "?unexpected@@YAXXZ", (void *)tt_unexpected },
     TT_X(_SetWinRTOutOfMemoryExceptionCallback), TT_X(__telemetry_main_invoke_trigger), TT_X(__telemetry_main_return_trigger),
     TT_X(__vcrt_GetModuleFileNameW), TT_X(__vcrt_GetModuleHandleW), TT_X(__vcrt_LoadLibraryExW), TT_X(__vcrt_InitializeCriticalSectionEx),
-    { "??_7type_info@@6B@", (void *)&tt_type_info_vtable[1] },
 #ifdef __x86_64__
+    { "??_7type_info@@6B@", (void *)&tt_type_info_vtable[1] },
     { "??1type_info@@UEAA@XZ", (void *)type_info_dtor },
     { "?raw_name@type_info@@QEBAPEBDXZ", (void *)ti_raw_name },
     { "?name@type_info@@QEBAPEBDXZ", (void *)ti_name },
@@ -1905,3 +1923,15 @@ TT_EXPORTS("msvcrt", vcruntime,
     { "?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z", (void *)ti_name_internal }
 #endif
 )
+
+#ifndef __x86_64__
+static tt_export vcruntime_data_exp[1];
+static tt_export_table vcruntime_data_tab = { "msvcrt", vcruntime_data_exp, 1, NULL };
+__attribute__((constructor)) static void vcruntime_data_init(void)
+{
+    const void **vt = tt_type_info_vtable_low();
+    if (!vt) return;
+    vcruntime_data_exp[0] = { "??_7type_info@@6B@", (void *)&vt[1] };
+    tt_register_exports(&vcruntime_data_tab);
+}
+#endif

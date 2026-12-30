@@ -4144,16 +4144,47 @@ static WINAPI HRESULT_W705 tt_WerSetMaxProcessHoldMilliseconds(DWORD ms)
     return 0;
 }
 
+#ifdef __x86_64__
 static int g_kb_argc = 0;
 static WCHAR **g_kb_wargv = nullptr;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct KbArgvLowData {
+    int argc;
+    WCHAR **wargv;
+};
+static KbArgvLowData *g_kb_argv_low = nullptr;
+static KbArgvLowData *kb_argv_low(void)
+{
+    KbArgvLowData *cur = __atomic_load_n(&g_kb_argv_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<KbArgvLowData *>(tt_low_data_alloc(sizeof(KbArgvLowData), alignof(KbArgvLowData)));
+    if (!p) return nullptr;
+    p->argc = 0;
+    p->wargv = nullptr;
+    KbArgvLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_kb_argv_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 static WINAPI BOOL tt_KernelbasePostInit(void)
 {
     static void *s_a, *s_w;
     auto pa = (int *(CDECL *)(void))tt_cached_builtin(&s_a, "msvcrt", "__p___argc");
+    if (!pa) pa = (int *(CDECL *)(void))tt_cached_builtin(&s_a, "ucrtbase", "__p___argc");
     auto pw = (WCHAR ***(CDECL *)(void))tt_cached_builtin(&s_w, "msvcrt", "__p___wargv");
+    if (!pw) pw = (WCHAR ***(CDECL *)(void))tt_cached_builtin(&s_w, "ucrtbase", "__p___wargv");
+#ifdef __x86_64__
     if (pa) { int *p = pa(); if (p) g_kb_argc = *p; }
     if (pw) { WCHAR ***p = pw(); if (p) g_kb_wargv = *p; }
+#else
+    if (KbArgvLowData *d = kb_argv_low()) {
+        if (pa) { int *p = pa(); if (p) d->argc = *p; }
+        if (pw) { WCHAR ***p = pw(); if (p) d->wargv = *p; }
+    }
+#endif
     return TRUE;
 }
 
@@ -4204,10 +4235,25 @@ TT_EXPORTS("kernelbase", kernelbase_win26100_state_wil_fc,
     TT_X(__FC_Query_System),
     TT_X(__FC_Report),
     TT_X(__FC_Subscribe),
-    TT_X(__FC_Unsubscribe),
-    { "__argc", (void *)&g_kb_argc },
+    TT_X(__FC_Unsubscribe)
+#ifdef __x86_64__
+    , { "__argc", (void *)&g_kb_argc },
     { "__wargv", (void *)&g_kb_wargv }
+#endif
 )
+
+#ifndef __x86_64__
+static tt_export kb_argv_data_exp[2];
+static tt_export_table kb_argv_data_tab = { "kernelbase", kb_argv_data_exp, 2, NULL };
+__attribute__((constructor)) static void kb_argv_data_init(void)
+{
+    KbArgvLowData *d = kb_argv_low();
+    if (!d) return;
+    kb_argv_data_exp[0] = { "__argc",  (void *)&d->argc };
+    kb_argv_data_exp[1] = { "__wargv", (void *)&d->wargv };
+    tt_register_exports(&kb_argv_data_tab);
+}
+#endif
 
 void tt_state_drain_retired(void)
 {

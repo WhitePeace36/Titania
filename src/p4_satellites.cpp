@@ -8181,8 +8181,25 @@ TT_EXPORTS("appwiz.cpl", appwiz_cpl,
     { "CPlApplet", (void *)tt_appwiz_CPlApplet })
 
 TT_EXPORTS("aclui", aclui,
-    TT_X(CreateSecurityPage), TT_X(EditSecurity),
-    { "IID_ISecurityInformation", (void *)&tt_IID_ISecurityInformation })
+    TT_X(CreateSecurityPage), TT_X(EditSecurity)
+#ifdef __x86_64__
+    , { "IID_ISecurityInformation", (void *)&tt_IID_ISecurityInformation }
+#endif
+)
+
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static tt_export aclui_data_exp[1];
+static tt_export_table aclui_data_tab = { "aclui", aclui_data_exp, 1, NULL };
+__attribute__((constructor)) static void aclui_data_init(void)
+{
+    auto *g = static_cast<GUID *>(tt_low_data_alloc(sizeof(GUID), alignof(GUID)));
+    if (!g) return;
+    *g = tt_IID_ISecurityInformation;
+    aclui_data_exp[0] = { "IID_ISecurityInformation", (void *)g };
+    tt_register_exports(&aclui_data_tab);
+}
+#endif
 
 TT_EXPORTS("acledit", acledit,
     TT_X(FMExtensionProcW))

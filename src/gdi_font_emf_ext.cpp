@@ -3092,8 +3092,13 @@ template <class F> inline F gdi_fn(void **slot, const char *dll, const char *nam
 { return (F)tt_cached_builtin(slot, dll, name); }
 pthread_mutex_t g_lpk_ec_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr size_t LPK_EC_TABLE_BYTES = 16u * sizeof(void *);
+#ifdef __x86_64__
 void *g_lpk_edit_control_export[16] = {};
 void *g_lpk_edit_control_table = nullptr;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+void *g_lpk_edit_control_table = nullptr;
+#endif
 DWORD g_lpk_edit_control_size = (DWORD)LPK_EC_TABLE_BYTES;
 DWORD g_lpk_init_flags = 0;
 
@@ -3104,9 +3109,15 @@ static void *lpk_edit_control_table_get(void)
     tt::ScopedLock l(g_lpk_ec_lock);
     cur = g_lpk_edit_control_table;
     if (cur) return cur;
+#ifdef __x86_64__
     void *buf = tt_heap_alloc(LPK_EC_TABLE_BYTES, true);
     if (!buf) return nullptr;
     memcpy(buf, g_lpk_edit_control_export, LPK_EC_TABLE_BYTES);
+#else
+    void *buf = tt_low_data_alloc(LPK_EC_TABLE_BYTES, alignof(void *));
+    if (!buf) return nullptr;
+    memset(buf, 0, LPK_EC_TABLE_BYTES);
+#endif
     __atomic_store_n(&g_lpk_edit_control_table, buf, __ATOMIC_RELEASE);
     return buf;
 }
@@ -3215,7 +3226,9 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
         return FALSE;
     }
     tt::ScopedLock l(g_lpk_ec_lock);
+#ifdef __x86_64__
     memcpy(g_lpk_edit_control_export, tmp, n);
+#endif
     memcpy(tbl, tmp, n);
     g_lpk_edit_control_size = (DWORD)n;
     return TRUE;
@@ -3339,8 +3352,22 @@ TT_EXPORTS("gdi32", gdi32_font_emf_ext,
     TT_X(LpkGetEditControl),
     TT_X(LpkpInitializeEditControl),
     TT_X(ftsWordBreak),
+#ifdef __x86_64__
     { "LpkEditControl", (void *)g_lpk_edit_control_export },
+#endif
     TT_X(LpkpEditControlSize),
     TT_X(cGetTTFFromFOT),
     TT_X(bInitSystemAndFontsDirectoriesW),
     TT_X(GdiWaitForTextReady))
+
+#ifndef __x86_64__
+static tt_export gdi_lpk_data_exp[1];
+static tt_export_table gdi_lpk_data_tab = { "gdi32", gdi_lpk_data_exp, 1, NULL };
+__attribute__((constructor)) static void gdi_lpk_data_init(void)
+{
+    void *tbl = lpk_edit_control_table_get();
+    if (!tbl) return;
+    gdi_lpk_data_exp[0] = { "LpkEditControl", tbl };
+    tt_register_exports(&gdi_lpk_data_tab);
+}
+#endif

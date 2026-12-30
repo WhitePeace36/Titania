@@ -48,8 +48,30 @@
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 
 /* Exported globals for wdscore.dll (non-code data exports in synthetic PE EAT). */
+#ifdef __x86_64__
 static HMODULE g_wdscore_Kernel32 = nullptr;
 static BOOL g_wdscore_bEnableDiagnosticMode = TRUE;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct WdscoreLowData {
+    HMODULE kernel32;
+    BOOL enable_diag;
+};
+static WdscoreLowData *g_wdscore_low = nullptr;
+static WdscoreLowData *wdscore_low_data(void)
+{
+    WdscoreLowData *cur = __atomic_load_n(&g_wdscore_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<WdscoreLowData *>(tt_low_data_alloc(sizeof(WdscoreLowData), alignof(WdscoreLowData)));
+    if (!p) return nullptr;
+    p->kernel32 = nullptr;
+    p->enable_diag = TRUE;
+    WdscoreLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_wdscore_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 namespace {
 
@@ -122,11 +144,20 @@ static bool write_wstr_checked(const std::u16string &s, WCHAR *dst, size_t cap)
 
 static void refresh_kernel32_handle()
 {
+#ifdef __x86_64__
     if (g_wdscore_Kernel32) return;
     typedef HMODULE (WINAPI *gmha_t)(const char *);
     static void *s_;
     auto fn = (gmha_t)tt_cached_builtin(&s_, "kernel32", "GetModuleHandleA");
     if (fn) g_wdscore_Kernel32 = fn("kernel32.dll");
+#else
+    WdscoreLowData *d = wdscore_low_data();
+    if (!d || d->kernel32) return;
+    typedef HMODULE (WINAPI *gmha_t)(const char *);
+    static void *s_;
+    auto fn = (gmha_t)tt_cached_builtin(&s_, "kernel32", "GetModuleHandleA");
+    if (fn) d->kernel32 = fn("kernel32.dll");
+#endif
 }
 
 static DWORD check_win_path_exists(const std::u16string &wpath, std::string *unix_out)
@@ -570,14 +601,23 @@ static WINAPI const char *tt_GetMinorTaskA(void)
 static WINAPI BOOL tt_WdsEnableDiagnosticMode(BOOL bEnable)
 {
     tt::ScopedLock lk(g_wds_lock);
+#ifdef __x86_64__
     g_wdscore_bEnableDiagnosticMode = bEnable ? TRUE : FALSE;
+#else
+    if (WdscoreLowData *d = wdscore_low_data()) d->enable_diag = bEnable ? TRUE : FALSE;
+#endif
     return TRUE;
 }
 
 static WINAPI BOOL tt_WdsIsDiagnosticModeEnabled(void)
 {
     tt::ScopedLock lk(g_wds_lock);
+#ifdef __x86_64__
     return g_wdscore_bEnableDiagnosticMode;
+#else
+    WdscoreLowData *d = wdscore_low_data();
+    return d ? d->enable_diag : FALSE;
+#endif
 }
 
 static WINAPI DWORD tt_WdsSetAssertFlags(DWORD dwFlags)
@@ -771,8 +811,16 @@ static WINAPI void *tt_WdsAllocCollection(void)
 {
     auto *c = new (std::nothrow) WdsCollection();
     if (!c) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
-    tt::ScopedLock lk(g_wds_lock);
-    g_wds_collections.insert(c);
+    {
+        tt::ScopedLock lk(g_wds_lock);
+        if (!tt::try_hash_insert_probe(g_wds_collections)) {
+            lk.unlock();
+            delete c;
+            tt_set_last_error(kErrNotEnoughMemory);
+            return nullptr;
+        }
+        g_wds_collections.insert(c);
+    }
     return c;
 }
 
@@ -985,6 +1033,12 @@ static WINAPI void *tt_WdsUnpackCollection(const void *pData)
     }
     {
         tt::ScopedLock lk(g_wds_lock);
+        if (!tt::try_hash_insert_probe(g_wds_collections)) {
+            lk.unlock();
+            delete c;
+            tt_set_last_error(kErrNotEnoughMemory);
+            return nullptr;
+        }
         g_wds_collections.insert(c);
     }
     return c;
@@ -1660,7 +1714,11 @@ static WINAPI void *tt_WdsGetPointer(DWORD dwIndex)
         switch (dwIndex) {
         case 0: return g_wds_setup_log;
         case 1: return g_wds_default_bb;
+#ifdef __x86_64__
         case 2: return (void *)g_wdscore_Kernel32;
+#else
+        case 2: { WdscoreLowData *d = wdscore_low_data(); return d ? (void *)d->kernel32 : nullptr; }
+#endif
         default: break;
         }
     }
@@ -5446,9 +5504,25 @@ TT_EXPORTS("wdscore", wdscore,
     TT_X(WdsSubscribeEx), TT_X(WdsTempDir), TT_X(WdsTerminate),
     TT_X(WdsUnlockExecutionGroup), TT_X(WdsUnpackCollection),
     TT_X(WdsUnsubscribe), TT_X(WdsUnsubscribeEx),
-    TT_X(WdsValidBlackboard),
-    { "g_Kernel32", (void *)&g_wdscore_Kernel32 },
-    { "g_bEnableDiagnosticMode", (void *)&g_wdscore_bEnableDiagnosticMode })
+    TT_X(WdsValidBlackboard)
+#ifdef __x86_64__
+    , { "g_Kernel32", (void *)&g_wdscore_Kernel32 },
+    { "g_bEnableDiagnosticMode", (void *)&g_wdscore_bEnableDiagnosticMode }
+#endif
+)
+
+#ifndef __x86_64__
+static tt_export wdscore_data_exp[2];
+static tt_export_table wdscore_data_tab = { "wdscore", wdscore_data_exp, 2, NULL };
+__attribute__((constructor)) static void wdscore_data_init(void)
+{
+    WdscoreLowData *d = wdscore_low_data();
+    if (!d) return;
+    wdscore_data_exp[0] = { "g_Kernel32",              (void *)&d->kernel32 };
+    wdscore_data_exp[1] = { "g_bEnableDiagnosticMode", (void *)&d->enable_diag };
+    tt_register_exports(&wdscore_data_tab);
+}
+#endif
 
 TT_EXPORTS("regapi", regapi,
     TT_X(RegBuildNumberQuery),

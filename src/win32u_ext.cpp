@@ -4902,7 +4902,11 @@ namespace {
 pthread_mutex_t g_w32_ext26_lock = PTHREAD_MUTEX_INITIALIZER;
 void **g_abi_client_worker = nullptr;
 WCHAR *g_abi_tooltip_strings = nullptr;
+#ifdef __x86_64__
 uint32_t g_w32_dispatch_table_values[256] = {};
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+#endif
 std::unordered_map<const void *, DWORD> g_w32_job_ui_limits;
 std::unordered_map<const void *, DWORD> g_w32_job_ui_exceptions;
 std::unordered_map<DWORD, HWND> g_w32_shell_special_hwnds;
@@ -5735,9 +5739,24 @@ TT_EXPORTS("win32u", win32u_ext,
     TT_X(NtUserSetJobUILimits),
     TT_X(NtUserSetMaxTouchpadSensitivity),
     TT_X(NtUserSetProcessWin32Capabilities),
-    TT_X(NtUserSetShellSpecialWindow),
-    { "gDispatchTableValues", (void *)g_w32_dispatch_table_values },
+    TT_X(NtUserSetShellSpecialWindow)
+#ifdef __x86_64__
+    , { "gDispatchTableValues", (void *)g_w32_dispatch_table_values }
+#endif
 )
+
+#ifndef __x86_64__
+static tt_export win32u_ext_data_exp[1];
+static tt_export_table win32u_ext_data_tab = { "win32u", win32u_ext_data_exp, 1, NULL };
+__attribute__((constructor)) static void win32u_ext_data_init(void)
+{
+    auto *d = static_cast<uint32_t *>(tt_low_data_alloc(256 * sizeof(uint32_t), alignof(uint32_t)));
+    if (!d) return;
+    memset(d, 0, 256 * sizeof(uint32_t));
+    win32u_ext_data_exp[0] = { "gDispatchTableValues", (void *)d };
+    tt_register_exports(&win32u_ext_data_tab);
+}
+#endif
 
 const tt_export *tt_win32u_ext_table(size_t *count)
 {

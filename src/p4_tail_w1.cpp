@@ -567,10 +567,12 @@ public:
 /* ==========================================================================
  * 5. Shared data globals for odbc32 & winsqlite3
  * ========================================================================== */
+#ifdef __x86_64__
 static DWORD g_odbc_shared_perf_mon   = 0;
 static DWORD g_odbc_shared_trace_flag = 0;
 static DWORD g_odbc_shared_vs_flag    = 0;
 static int   g_sqlite3_unsupported_selecttrace = 0;
+#endif
 
 } // namespace tt_p4_tail_w1
 
@@ -1744,17 +1746,49 @@ TT_EXPORTS("pidgen", pidgen_tail_w1,
     TT_X(VerifyPIDSequenceW))
 
 TT_EXPORTS("odbc32", odbc32_tail_w1,
-    TT_X(ODBSetTryWaitValue),
-    { "ODBCSharedPerfMon",   (void *)&g_odbc_shared_perf_mon },
+    TT_X(ODBSetTryWaitValue)
+#ifdef __x86_64__
+    , { "ODBCSharedPerfMon",   (void *)&g_odbc_shared_perf_mon },
     { "ODBCSharedTraceFlag", (void *)&g_odbc_shared_trace_flag },
-    { "ODBCSharedVSFlag",    (void *)&g_odbc_shared_vs_flag })
+    { "ODBCSharedVSFlag",    (void *)&g_odbc_shared_vs_flag }
+#endif
+)
 
 TT_EXPORTS("odbccu32", odbccu32_tail_w1,
     TT_X(ReleaseCLStmtResources))
 
 TT_EXPORTS("winsqlite3", winsqlite3_tail_w1,
-    TT_X(sqlite3_win32_is_nt),
-    { "sqlite3_unsupported_selecttrace", (void *)&g_sqlite3_unsupported_selecttrace })
+    TT_X(sqlite3_win32_is_nt)
+#ifdef __x86_64__
+    , { "sqlite3_unsupported_selecttrace", (void *)&g_sqlite3_unsupported_selecttrace }
+#endif
+)
+
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct TailW1LowData {
+    DWORD odbc_perf_mon;
+    DWORD odbc_trace_flag;
+    DWORD odbc_vs_flag;
+    int sqlite3_selecttrace;
+};
+static tt_export odbc32_tail_data_exp[3];
+static tt_export_table odbc32_tail_data_tab = { "odbc32", odbc32_tail_data_exp, 3, NULL };
+static tt_export winsqlite3_tail_data_exp[1];
+static tt_export_table winsqlite3_tail_data_tab = { "winsqlite3", winsqlite3_tail_data_exp, 1, NULL };
+__attribute__((constructor)) static void tail_w1_data_init(void)
+{
+    auto *d = static_cast<TailW1LowData *>(tt_low_data_alloc(sizeof(TailW1LowData), alignof(TailW1LowData)));
+    if (!d) return;
+    memset(d, 0, sizeof(*d));
+    odbc32_tail_data_exp[0] = { "ODBCSharedPerfMon",   (void *)&d->odbc_perf_mon };
+    odbc32_tail_data_exp[1] = { "ODBCSharedTraceFlag", (void *)&d->odbc_trace_flag };
+    odbc32_tail_data_exp[2] = { "ODBCSharedVSFlag",    (void *)&d->odbc_vs_flag };
+    tt_register_exports(&odbc32_tail_data_tab);
+    winsqlite3_tail_data_exp[0] = { "sqlite3_unsupported_selecttrace", (void *)&d->sqlite3_selecttrace };
+    tt_register_exports(&winsqlite3_tail_data_tab);
+}
+#endif
 
 TT_EXPORTS("mmcndmgr", mmcndmgr_tail_w1,
     TT_X(CreateExecutivePlatform),

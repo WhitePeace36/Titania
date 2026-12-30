@@ -35,6 +35,27 @@ const dbcs_t dbcs_pages[] = {
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 /* the table and the page; index 0 of _mbctype is for EOF */
 extern "C" { unsigned char tt_crt_mbctype[257]; unsigned char tt_crt_mbcasemap[256]; }
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct CrtMbcsLowData {
+    unsigned char mbctype[257];
+    unsigned char mbcasemap[256];
+};
+static CrtMbcsLowData *g_mbcs_low;
+static CrtMbcsLowData *mbcs_low_data(void)
+{
+    CrtMbcsLowData *cur = __atomic_load_n(&g_mbcs_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    auto *p = static_cast<CrtMbcsLowData *>(tt_low_data_alloc(sizeof(CrtMbcsLowData), alignof(CrtMbcsLowData)));
+    if (!p) return nullptr;
+    memcpy(p->mbctype, tt_crt_mbctype, sizeof p->mbctype);
+    memcpy(p->mbcasemap, tt_crt_mbcasemap, sizeof p->mbcasemap);
+    CrtMbcsLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_mbcs_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 namespace {
 /* Immutable per-codepage snapshot published via atomic release/acquire so lockless readers
  * never observe torn tables or mismatched cp/dbcs flags against concurrent _setmbcp(). */
@@ -72,6 +93,12 @@ bool build_table(int cp)
         if (mb_state != s) {
             memcpy(tt_crt_mbctype, s->mbctype, sizeof tt_crt_mbctype);
             memcpy(tt_crt_mbcasemap, s->mbcasemap, sizeof tt_crt_mbcasemap);
+#ifndef __x86_64__
+            if (CrtMbcsLowData *d = mbcs_low_data()) {
+                memcpy(d->mbctype, s->mbctype, sizeof d->mbctype);
+                memcpy(d->mbcasemap, s->mbcasemap, sizeof d->mbcasemap);
+            }
+#endif
             __atomic_store_n(&mb_state, s, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&mb_lock);
@@ -120,6 +147,12 @@ bool build_table(int cp)
     if (mb_state != s) {
         memcpy(tt_crt_mbctype, s->mbctype, sizeof tt_crt_mbctype);
         memcpy(tt_crt_mbcasemap, s->mbcasemap, sizeof tt_crt_mbcasemap);
+#ifndef __x86_64__
+        if (CrtMbcsLowData *d = mbcs_low_data()) {
+            memcpy(d->mbctype, s->mbctype, sizeof d->mbctype);
+            memcpy(d->mbcasemap, s->mbcasemap, sizeof d->mbcasemap);
+        }
+#endif
         __atomic_store_n(&mb_state, s, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&mb_lock);
@@ -166,8 +199,13 @@ static CDECL int tt__setmbcp(int cp)
     return 0;
 }
 static CDECL int tt__getmbcp(void) { return mb_cur()->cp; }
+#ifdef __x86_64__
 static CDECL unsigned char *tt___p__mbctype(void) { return tt_crt_mbctype; }
 static CDECL unsigned char *tt___p__mbcasemap(void) { return tt_crt_mbcasemap; }
+#else
+static CDECL unsigned char *tt___p__mbctype(void) { CrtMbcsLowData *d = mbcs_low_data(); return d ? d->mbctype : nullptr; }
+static CDECL unsigned char *tt___p__mbcasemap(void) { CrtMbcsLowData *d = mbcs_low_data(); return d ? d->mbcasemap : nullptr; }
+#endif
 
 /* ---- byte classes */
 static CDECL int tt__ismbblead(unsigned c) { return mb_cur()->lead(c) ? 1 : 0; }
@@ -984,7 +1022,10 @@ static CDECL unsigned tt__mbbtombc_l(unsigned c, void *) { return tt__mbbtombc(c
 static CDECL unsigned tt__mbctombb_l(unsigned c, void *) { return tt__mbctombb(c); }
 
 TT_EXPORTS("msvcrt", crt_mbcs,
-    { "_mbctype", (void *)tt_crt_mbctype }, { "_mbcasemap", (void *)tt_crt_mbcasemap }, TT_X(__p__mbctype), TT_X(__p__mbcasemap),
+#ifdef __x86_64__
+    { "_mbctype", (void *)tt_crt_mbctype }, { "_mbcasemap", (void *)tt_crt_mbcasemap },
+#endif
+    TT_X(__p__mbctype), TT_X(__p__mbcasemap),
     TT_X(_setmbcp), TT_X(_getmbcp), TT_X(_ismbblead), TT_X(_ismbbtrail), TT_X(_ismbblead_l), TT_X(_ismbbtrail_l), TT_X(_ismbbkana),
     TT_X(_ismbbkana_l), { "isleadbyte", (void *)tt_isleadbyte<false> }, { "_isleadbyte_l", (void *)tt__isleadbyte_l<false> }, TT_X(_ismbslead), TT_X(_ismbstrail), TT_X(_ismbslead_l), TT_X(_ismbstrail_l),
     TT_X(_mbbtype), TT_X(_mbbtype_l), TT_X(_mbsbtype), TT_X(_mbsbtype_l), TT_X(_mbctolower), TT_X(_mbctoupper), TT_X(_mbctolower_l),
@@ -1017,3 +1058,16 @@ TT_EXPORTS("ucrtbase", ucrt_mbcs_end, { "isleadbyte", (void *)tt_isleadbyte<true
     TT_O(_mbslwr_s), TT_O(_mbsupr_s))
 TT_EXPORTS("ucrtbase", ucrt_mbcs_o,
     { "_o_mbsnbcmp_l", (void *)tt__mbsnbcmp_l })
+
+#ifndef __x86_64__
+static tt_export crt_mbcs_data_exp[2];
+static tt_export_table crt_mbcs_data_tab = { "msvcrt", crt_mbcs_data_exp, 2, NULL };
+__attribute__((constructor)) static void crt_mbcs_data_init(void)
+{
+    CrtMbcsLowData *d = mbcs_low_data();
+    if (!d) return;
+    crt_mbcs_data_exp[0] = { "_mbctype",   (void *)d->mbctype };
+    crt_mbcs_data_exp[1] = { "_mbcasemap", (void *)d->mbcasemap };
+    tt_register_exports(&crt_mbcs_data_tab);
+}
+#endif

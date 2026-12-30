@@ -1926,7 +1926,24 @@ struct NdrSimpleTablesInit {
         memset(free_fns, 0, sizeof(free_fns));
     }
 };
+#ifdef __x86_64__
 static NdrSimpleTablesInit g_ndr_tables;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+static NdrSimpleTablesInit *g_ndr_tables_low = nullptr;
+static NdrSimpleTablesInit *ndr_tables_low(void)
+{
+    NdrSimpleTablesInit *cur = __atomic_load_n(&g_ndr_tables_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    void *mem = tt_low_data_alloc(sizeof(NdrSimpleTablesInit), alignof(NdrSimpleTablesInit));
+    if (!mem) return nullptr;
+    auto *p = new (mem) NdrSimpleTablesInit();
+    NdrSimpleTablesInit *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_ndr_tables_low, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return p;
+}
+#endif
 
 static void ndr_align_msg(RPC_MESSAGE_ *msg, size_t align)
 {
@@ -1964,10 +1981,17 @@ static WINAPI void *tt_NDRcopy(void *dst, const void *src, unsigned int cb)
 }
 
 /* ---- NDR Simple Type Accessors ---- */
+#ifdef __x86_64__
 static WINAPI unsigned char tt_NdrGetSimpleTypeBufferAlignment(unsigned char fc) { return g_ndr_tables.align[fc]; }
 static WINAPI unsigned char tt_NdrGetSimpleTypeBufferSize(unsigned char fc) { return g_ndr_tables.bsz[fc]; }
 static WINAPI unsigned char tt_NdrGetSimpleTypeMemorySize(unsigned char fc) { return g_ndr_tables.msz[fc]; }
 static WINAPI ULONG tt_NdrGetTypeFlags(unsigned char fc) { return g_ndr_tables.flags[fc]; }
+#else
+static WINAPI unsigned char tt_NdrGetSimpleTypeBufferAlignment(unsigned char fc) { auto *t = ndr_tables_low(); return t ? t->align[fc] : 0; }
+static WINAPI unsigned char tt_NdrGetSimpleTypeBufferSize(unsigned char fc) { auto *t = ndr_tables_low(); return t ? t->bsz[fc] : 0; }
+static WINAPI unsigned char tt_NdrGetSimpleTypeMemorySize(unsigned char fc) { auto *t = ndr_tables_low(); return t ? t->msz[fc] : 0; }
+static WINAPI ULONG tt_NdrGetTypeFlags(unsigned char fc) { auto *t = ndr_tables_low(); return t ? t->flags[fc] : 0; }
+#endif
 
 /* ---- DCE 1.0 *_from_ndr / *_array_from_ndr / data_*_ndr / tree_*_ndr ---- */
 static inline unsigned char *ndr_align_ptr(void *buf, size_t align)
@@ -4708,7 +4732,9 @@ TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(NdrRpcSsDefaultAllocate), TT_X(NdrRpcSsDefaultFree), TT_X(NdrRpcSsDisableAllocate), TT_X(NdrRpcSsEnableAllocate),
     TT_X(NdrServerInitialize), TT_X(NdrServerInitializePartial),
     TT_X(NdrServerInitializeUnmarshall),
+#ifdef __x86_64__
     { "NdrTypeFlags", (void *)g_ndr_tables.flags },
+#endif
     TT_X(NdrpCreateProxy), { "NdrpCreateStub", (void *)tt_rpc_ndr_create_sbuf }, TT_X(NdrpGetProcFormatString), TT_X(NdrpGetTypeFormatString),
     TT_X(NdrpGetTypeGenCookie), TT_X(NdrpReleaseTypeFormatString),
     TT_X(NdrpReleaseTypeGenCookie), TT_X(NdrpSetRpcSsDefaults), TT_X(NdrpVarVtOfTypeDesc),
@@ -4737,18 +4763,22 @@ TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(RpcSsGetContextBinding), TT_X(RpcSsGetThreadHandle),
     TT_X(RpcSsSetClientAllocFree), TT_X(RpcSsSetThreadHandle), TT_X(RpcSsSwapClientAllocFree),
     TT_X(RpcTestCancel), TT_X(RpcUserFree),
+#ifdef __x86_64__
     { "SimpleTypeAlignment", (void *)g_ndr_tables.align },
     { "SimpleTypeBufferSize", (void *)g_ndr_tables.bsz },
     { "SimpleTypeMemorySize", (void *)g_ndr_tables.msz },
+#endif
     TT_X(char_array_from_ndr), TT_X(char_from_ndr),
     TT_X(data_from_ndr), TT_X(data_into_ndr), TT_X(data_size_ndr),
     TT_X(double_array_from_ndr), TT_X(double_from_ndr), TT_X(enum_from_ndr),
     TT_X(float_array_from_ndr), TT_X(float_from_ndr),
     TT_X(long_array_from_ndr), TT_X(long_from_ndr), TT_X(long_from_ndr_temp),
+#ifdef __x86_64__
     { "pfnFreeRoutines", (void *)g_ndr_tables.free_fns },
     { "pfnMarshallRoutines", (void *)g_ndr_tables.marshall },
     { "pfnSizeRoutines", (void *)g_ndr_tables.size },
     { "pfnUnmarshallRoutines", (void *)g_ndr_tables.unmarshall },
+#endif
     TT_X(short_array_from_ndr), TT_X(short_from_ndr), TT_X(short_from_ndr_temp),
     TT_X(tree_into_ndr), TT_X(tree_peek_ndr), TT_X(tree_size_ndr),
     /* Win26100 RPCRT4 Extensions (89) */
@@ -4798,3 +4828,22 @@ TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(I_RpcSessionStrictContextHandle), TT_X(I_RpcSetDCOMAppId),
     TT_X(I_RpcSetSystemHandle), TT_X(I_RpcSystemHandleTypeSpecificWork),
     TT_X(I_RpcTransGetThreadEventThreadOptional), TT_X(I_RpcVerifierCorruptionExpected))
+
+#ifndef __x86_64__
+static tt_export rpcrt4_ndr_data_exp[8];
+static tt_export_table rpcrt4_ndr_data_tab = { "rpcrt4", rpcrt4_ndr_data_exp, 8, NULL };
+__attribute__((constructor)) static void rpcrt4_ndr_data_init(void)
+{
+    NdrSimpleTablesInit *t = ndr_tables_low();
+    if (!t) return;
+    rpcrt4_ndr_data_exp[0] = { "NdrTypeFlags",         (void *)t->flags };
+    rpcrt4_ndr_data_exp[1] = { "SimpleTypeAlignment",  (void *)t->align };
+    rpcrt4_ndr_data_exp[2] = { "SimpleTypeBufferSize", (void *)t->bsz };
+    rpcrt4_ndr_data_exp[3] = { "SimpleTypeMemorySize", (void *)t->msz };
+    rpcrt4_ndr_data_exp[4] = { "pfnFreeRoutines",      (void *)t->free_fns };
+    rpcrt4_ndr_data_exp[5] = { "pfnMarshallRoutines",  (void *)t->marshall };
+    rpcrt4_ndr_data_exp[6] = { "pfnSizeRoutines",      (void *)t->size };
+    rpcrt4_ndr_data_exp[7] = { "pfnUnmarshallRoutines",(void *)t->unmarshall };
+    tt_register_exports(&rpcrt4_ndr_data_tab);
+}
+#endif

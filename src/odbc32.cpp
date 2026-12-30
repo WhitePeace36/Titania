@@ -707,45 +707,41 @@ struct OdbcDriver {
     SQLRETURN (WINAPI *pSQLTablePrivilegesW)(SQLHSTMT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT, SQLWCHAR *, SQLSMALLINT) = nullptr;
     SQLRETURN (WINAPI *pSQLTablePrivileges)(SQLHSTMT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT) = nullptr;
 
-    ~OdbcDriver()
+    ~OdbcDriver() = default;
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        HMODULE m = mod;
-        mod = nullptr;
-        SQLHANDLE env = drv_env;
-        drv_env = nullptr;
-        SQLHANDLE dbc = drv_dbc;
-        drv_dbc = nullptr;
-        auto free_fn = pSQLFreeHandle;
-        tt::CallRefs refs;
-        if (m) {
-            refs.hold(m, [](void *p) {
-                auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
-                if (pFree) pFree(static_cast<HMODULE>(p));
-            });
-        }
-        bool env_armed = false;
-        if (env && free_fn) {
-            struct EnvDrop { SQLRETURN (WINAPI *fn)(SQLSMALLINT, SQLHANDLE); SQLHANDLE h; };
-            if (auto *ed = new (std::nothrow) EnvDrop{ free_fn, env }) {
-                refs.hold(ed, [](void *p) {
-                    auto *e = static_cast<EnvDrop *>(p);
-                    auto fn = e->fn;
-                    SQLHANDLE h = e->h;
-                    delete e;
-                    odbc_call_drv(fn, SQL_HANDLE_ENV_, h);
-                });
-                env_armed = true;
+        auto *d = static_cast<OdbcDriver *>(p);
+        if (!d) return;
+        if (!tt_unwind_ending && (d->drv_dbc || d->drv_env || d->mod)) {
+            tt::UnwindUndo retry(d, destroy);
+            auto free_fn = d->pSQLFreeHandle;
+            if (SQLHANDLE dbc = d->drv_dbc) {
+                d->drv_dbc = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (free_fn) odbc_call_drv(free_fn, SQL_HANDLE_DBC_, dbc);
             }
+            if (SQLHANDLE env = d->drv_env) {
+                d->drv_env = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (free_fn) odbc_call_drv(free_fn, SQL_HANDLE_ENV_, env);
+            }
+            if (HMODULE m = d->mod) {
+                d->mod = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                auto pFree = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(tt_builtin_lookup("kernel32", "FreeLibrary"));
+                if (pFree) pFree(m);
+            }
+            retry.end();
         }
-        if (dbc && free_fn) odbc_call_drv(free_fn, SQL_HANDLE_DBC_, dbc);
-        if (env && free_fn && !env_armed) odbc_call_drv(free_fn, SQL_HANDLE_ENV_, env);
+        delete d;
     }
 };
 
 static void odbc_drv_release_raw(void *p)
 {
     auto *d = static_cast<OdbcDriver *>(p);
-    if (d && d->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete d;
+    if (d && d->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) OdbcDriver::destroy(d);
 }
 
 static char *odbc_dup_cstr(const std::string &s)
@@ -791,7 +787,7 @@ public:
     void reset(OdbcDriver *p = nullptr) noexcept {
         OdbcDriver *old = p_;
         p_ = p;
-        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete old;
+        if (old && old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) OdbcDriver::destroy(old);
     }
     OdbcDriver *get() const noexcept { return p_; }
     OdbcDriver *detach() noexcept { OdbcDriver *old = p_; p_ = nullptr; return old; }
@@ -6312,7 +6308,11 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
  * Win11 / Server 2025 odbc32.dll additional exports (24 new + 34 *A aliases)
  * ========================================================================== */
 
+#ifdef __x86_64__
 static HANDLE g_odbc_heap_malloc = nullptr;
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+#endif
 static DWORD g_odbc_try_wait_val = 60;
 static BYTE *g_odbc_shared_data = nullptr;
 
@@ -6503,7 +6503,9 @@ static WINAPI LONG tt_DllBidEntryPoint(void *a1, ULONG a2, const char *a3, ULONG
  * ========================================================================== */
 
 TT_EXPORTS("odbc32", odbc32,
+#ifdef __x86_64__
     { "g_hHeapMalloc", (void *)&g_odbc_heap_malloc },
+#endif
     TT_X(CloseODBCPerfData), TT_X(CollectODBCPerfData), TT_X(OpenODBCPerfData),
     TT_X(CursorLibLockDbc), TT_X(CursorLibLockDesc), TT_X(CursorLibLockStmt), TT_X(CursorLibTransact),
     TT_X(DllBidEntryPoint), TT_X(GetODBCSharedData), TT_X(LockHandle),
@@ -6835,3 +6837,16 @@ TT_EXPORTS("odbccu32", odbccu32,
     TT_X(SQLSetStmtAttr),
     TT_X(SQLSetStmtOption),
     TT_X(SQLTransact))
+
+#ifndef __x86_64__
+static tt_export odbc32_data_exp[1];
+static tt_export_table odbc32_data_tab = { "odbc32", odbc32_data_exp, 1, NULL };
+__attribute__((constructor)) static void odbc32_data_init(void)
+{
+    auto *h = static_cast<HANDLE *>(tt_low_data_alloc(sizeof(HANDLE), alignof(HANDLE)));
+    if (!h) return;
+    *h = nullptr;
+    odbc32_data_exp[0] = { "g_hHeapMalloc", (void *)h };
+    tt_register_exports(&odbc32_data_tab);
+}
+#endif

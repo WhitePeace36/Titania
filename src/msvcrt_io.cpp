@@ -3011,6 +3011,7 @@ static void perror_(const char *s, bool ucrt)
 {
     int e = errno;
     const char *msg = tt_crt::crt_strerror(e, ucrt);
+    if (!msg) msg = "Unknown error";
     void *errfp = std_fp(2);
     FLock l(errfp);
     tt__fflush_nolock(errfp);

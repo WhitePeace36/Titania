@@ -906,6 +906,7 @@ constexpr NTSTATUS ST_NOT_SUPPORTED_P    = (NTSTATUS)0xC00000BB;
 #define PAPI(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 
 /* ---- Data exports: RtlNtdllName & RtlpScpCfgNtdllExports ---- */
+#ifdef __x86_64__
 static WCHAR g_ntdll_name_buf[] = { 'n','t','d','l','l','.','d','l','l',0 };
 static UNICODE_STRING g_RtlNtdllName = []() {
     UNICODE_STRING u{};
@@ -915,6 +916,14 @@ static UNICODE_STRING g_RtlNtdllName = []() {
     return u;
 }();
 static ULONG_PTR g_RtlpScpCfgNtdllExports[16] = {};
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct NtdllProcRtlLowData {
+    UNICODE_STRING ntdll_name;
+    WCHAR ntdll_name_buf[10];
+    ULONG_PTR scp_cfg_exports[16];
+};
+#endif
 
 /* ---- KAFFINITY_EX ---- */
 struct KAFFINITY_EX_ {
@@ -3212,9 +3221,11 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlEnableEarlyCriticalSectionEventCreation), TT_X(RtlpNotOwnerCriticalSection),
     TT_X(RtlCancelTimer), TT_X(RtlSetTimer), TT_X(RtlDeleteTimerQueue),
     TT_X(RtlRegisterSecureMemoryCacheCallback), TT_X(RtlFlushSecureMemoryCache),
+#ifdef __x86_64__
     /* Data exports (2) */
     { "RtlNtdllName", (void *)&g_RtlNtdllName },
     { "RtlpScpCfgNtdllExports", (void *)g_RtlpScpCfgNtdllExports },
+#endif
     /* KAFFINITY_EX (19) */
     TT_X(RtlSizeOfAffinityEx), TT_X(RtlInitializeAffinityEx), TT_X(RtlAddGroupAffinityEx),
     TT_X(RtlRemoveGroupAffinityEx), TT_X(RtlUpdateGroupAffinityEx), TT_X(RtlQueryGroupAffinityEx),
@@ -3317,3 +3328,23 @@ static CDECL TT_NOSP int *ntdll_errno(void)
     return (int *)&((void **)(tt_teb() + TEB_TlsSlots))[16];
 }
 TT_EXPORTS("ntdll", ntdll_proc_rtl_errno, { "_errno", (void *)ntdll_errno })
+
+#ifndef __x86_64__
+static tt_export ntdll_proc_rtl_data_exp[2];
+static tt_export_table ntdll_proc_rtl_data_tab = { "ntdll", ntdll_proc_rtl_data_exp, 2, NULL };
+__attribute__((constructor)) static void ntdll_proc_rtl_data_init(void)
+{
+    auto *d = static_cast<NtdllProcRtlLowData *>(
+        tt_low_data_alloc(sizeof(NtdllProcRtlLowData), alignof(NtdllProcRtlLowData)));
+    if (!d) return;
+    memset(d, 0, sizeof(*d));
+    static const WCHAR nm[10] = { 'n','t','d','l','l','.','d','l','l',0 };
+    memcpy(d->ntdll_name_buf, nm, sizeof(nm));
+    d->ntdll_name.Length = 18;
+    d->ntdll_name.MaximumLength = 20;
+    d->ntdll_name.Buffer = d->ntdll_name_buf;
+    ntdll_proc_rtl_data_exp[0] = { "RtlNtdllName",           (void *)&d->ntdll_name };
+    ntdll_proc_rtl_data_exp[1] = { "RtlpScpCfgNtdllExports", (void *)d->scp_cfg_exports };
+    tt_register_exports(&ntdll_proc_rtl_data_tab);
+}
+#endif

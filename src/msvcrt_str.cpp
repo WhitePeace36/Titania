@@ -273,7 +273,8 @@ static CDECL char *tt_strerror(int e) { return (char *)crt_strerror(e); }
 template <crt_dll D> static int strerror_s_(char *b, size_t n, int e, bool ucrt)
 {
     if (!b || !n) { crt_invalid<D>(); errno = 22 /* EINVAL */; return 22; }
-    snprintf(b, n, "%s", crt_strerror(e, ucrt));            /* truncates */
+    const char *m = crt_strerror(e, ucrt);
+    snprintf(b, n, "%s", m ? m : "Unknown error");            /* truncates */
     return 0;
 }
 template <crt_dll D> static CDECL int tt_strerror_s(char *b, size_t n, int e) { return strerror_s_<D>(b, n, e, false); }
@@ -282,17 +283,19 @@ static CDECL char *ucrt_strerror(int e) { return (char *)crt_strerror(e, true); 
 template <crt_dll D> static CDECL int ucrt_strerror_s(char *b, size_t n, int e) { return strerror_s_<D>(b, n, e, true); }
 static pthread_key_t strerror_key;
 static pthread_once_t strerror_key_once = PTHREAD_ONCE_INIT;
-static void strerror_key_init(void) { pthread_key_create(&strerror_key, free); }
+static void strerror_key_dtor(void *p) { if (p) tt_heap_free(p); }
+static void strerror_key_init(void) { pthread_key_create(&strerror_key, strerror_key_dtor); }
 static char *crt__strerror_impl(const char *prefix, bool ucrt)
 {
     pthread_once(&strerror_key_once, strerror_key_init);
     char *buf = (char *)pthread_getspecific(strerror_key);
     if (!buf) {
-        buf = (char *)calloc(1, 256);
+        buf = (char *)tt_heap_alloc(256, true);
         if (!buf) return nullptr;
-        if (pthread_setspecific(strerror_key, buf) != 0) { free(buf); return nullptr; }
+        if (pthread_setspecific(strerror_key, buf) != 0) { tt_heap_free(buf); return nullptr; }
     }
     const char *m = crt_strerror(errno, ucrt);
+    if (!m) return nullptr;
     if (prefix && *prefix) snprintf(buf, 256, "%s: %s\n", prefix, m);
     else snprintf(buf, 256, "%s\n", m);
     return buf;
@@ -446,10 +449,65 @@ __attribute__((constructor)) static void wctype_init(void)
     }
 }
 WORD *tt_crt::pwctype_ptr = wctype_tab + 1;
+#ifdef __x86_64__
 static CDECL TT_NOSP WORD **tt___p__pctype(void) { TT_LEAF(); return &ctype_ptr; }
 static CDECL TT_NOSP WORD **tt___p__pwctype(void) { TT_LEAF(); return &pwctype_ptr; }
 static CDECL TT_NOSP const WORD *tt___pwctype_func(void) { TT_LEAF(); return pwctype_ptr; }
 const WORD *tt_crt_pctype(void) { return ctype_tab + 1; }
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+struct CrtStrLowData {
+    WORD ctype_all[128 + 256];
+    WORD wctype_tab[257];
+    WORD *ctype_ptr;
+    WORD *pwctype_ptr;
+    char **crt_environ;
+    char **crt_initenv;
+    WCHAR **crt_wenviron;
+    WCHAR **crt_winitenv;
+};
+static CrtStrLowData *g_crt_str_low;
+static CrtStrLowData *crt_str_low_init(void)
+{
+    auto *d = static_cast<CrtStrLowData *>(tt_low_data_alloc(sizeof(CrtStrLowData), alignof(CrtStrLowData)));
+    if (!d) return nullptr;
+    WORD *ct = d->ctype_all + 127;
+    for (int c = 0; c < 256; c++) ct[c + 1] = (WORD)ctype_c(c, 0x1FF);
+    for (int c = 0; c < 256; c++) {
+        WORD v;
+        if (c < 0x80) v = ct[c + 1];
+        else if (c < 0xA0) v = 0x20;
+        else if (c == 0xA0) v = 0x08;
+        else if (c < 0xC0 || c == 0xD7 || c == 0xF7) v = 0x10;
+        else if (c < 0xDF) v = 0x101;
+        else v = 0x102;
+        d->wctype_tab[c + 1] = v;
+    }
+    d->ctype_ptr = ct + 1;
+    d->pwctype_ptr = d->wctype_tab + 1;
+    CrtStrLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_crt_str_low, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    __atomic_store_n(&tt_crt::ctype_ptr, d->ctype_ptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_crt::pwctype_ptr, d->pwctype_ptr, __ATOMIC_RELEASE);
+    return d;
+}
+static inline CrtStrLowData *crt_str_low(void)
+{
+    CrtStrLowData *d = __atomic_load_n(&g_crt_str_low, __ATOMIC_ACQUIRE);
+    return __builtin_expect(d != nullptr, 1) ? d : crt_str_low_init();
+}
+static CDECL TT_NOSP WORD **tt___p__pctype(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->ctype_ptr : nullptr; }
+static CDECL TT_NOSP WORD **tt___p__pwctype(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->pwctype_ptr : nullptr; }
+static CDECL TT_NOSP const WORD *tt___pwctype_func(void) { CrtStrLowData *d = crt_str_low(); return d ? d->pwctype_ptr : nullptr; }
+const WORD *tt_crt_pctype(void) { CrtStrLowData *d = crt_str_low(); return d ? d->ctype_all + 128 : nullptr; }
+extern "C" WORD **tt_crt_low_pctype_slot(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->ctype_ptr : nullptr; }
+extern "C" WORD **tt_crt_low_pwctype_slot(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->pwctype_ptr : nullptr; }
+extern "C" char ***tt_crt_low_environ_slot(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_environ : nullptr; }
+extern "C" char ***tt_crt_low_initenv_slot(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_initenv : nullptr; }
+extern "C" WCHAR ***tt_crt_low_wenviron_slot(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_wenviron : nullptr; }
+extern "C" WCHAR ***tt_crt_low_winitenv_slot(void) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_winitenv : nullptr; }
+#endif
 
 /* numbers: LLP64 semantics (long = 32-bit); the parsers are below (wparse_int) */
 template <class T> static inline __attribute__((always_inline)) T ato_wrap(const char *s);
@@ -498,12 +556,21 @@ static CrtEnv<WCHAR> env_w;
 static pthread_rwlock_t crt_env_lock = PTHREAD_RWLOCK_INITIALIZER;   /* order: crt_env_lock, then tt_env_lock */
 char **tt_crt::crt_environ, **tt_crt::crt_initenv;
 WCHAR **tt_crt::crt_wenviron, **tt_crt::crt_winitenv;
-static char **&env_table(CrtEnv<char> &) { return tt_crt::crt_environ; }
-static WCHAR **&env_table(CrtEnv<WCHAR> &) { return tt_crt::crt_wenviron; }
-static bool env_other(CrtEnv<char> &) { return tt_crt::crt_wenviron; }   /* the table of the other kind is there */
-static bool env_other(CrtEnv<WCHAR> &) { return tt_crt::crt_environ; }
-static char **&env_first(CrtEnv<char> &) { return tt_crt::crt_initenv; }
-static WCHAR **&env_first(CrtEnv<WCHAR> &) { return tt_crt::crt_winitenv; }
+#ifdef __x86_64__
+static char ***env_table_ptr(CrtEnv<char> &) { return &tt_crt::crt_environ; }
+static WCHAR ***env_table_ptr(CrtEnv<WCHAR> &) { return &tt_crt::crt_wenviron; }
+static bool env_other(CrtEnv<char> &) { return tt_crt::crt_wenviron != nullptr; }   /* the table of the other kind is there */
+static bool env_other(CrtEnv<WCHAR> &) { return tt_crt::crt_environ != nullptr; }
+static char ***env_first_ptr(CrtEnv<char> &) { return &tt_crt::crt_initenv; }
+static WCHAR ***env_first_ptr(CrtEnv<WCHAR> &) { return &tt_crt::crt_winitenv; }
+#else
+static char ***env_table_ptr(CrtEnv<char> &) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_environ : nullptr; }
+static WCHAR ***env_table_ptr(CrtEnv<WCHAR> &) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_wenviron : nullptr; }
+static bool env_other(CrtEnv<char> &) { CrtStrLowData *d = crt_str_low(); return d && d->crt_wenviron != nullptr; }
+static bool env_other(CrtEnv<WCHAR> &) { CrtStrLowData *d = crt_str_low(); return d && d->crt_environ != nullptr; }
+static char ***env_first_ptr(CrtEnv<char> &) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_initenv : nullptr; }
+static WCHAR ***env_first_ptr(CrtEnv<WCHAR> &) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_winitenv : nullptr; }
+#endif
 
 static size_t env_len(const char *s) { return strlen(s); }
 static size_t env_len(const WCHAR *s) { return wcslen16(s); }
@@ -602,16 +669,21 @@ template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
         if (all) { len = env_len(e) + 1; v[i] = (C *)memcpy(all, e, len * sizeof(C)); all += len; }
         free(e);
     }
-    if (!t.made) env_first(t) = v;
+    C ***tp = env_table_ptr(t);
+    C ***fp = env_first_ptr(t);
+    if (!tp || !fp) { tt_heap_free(v); return; }
+    if (!t.made) *fp = v;
     t.made = true;
-    __atomic_store_n(&env_table(t), v, __ATOMIC_RELEASE);
+    __atomic_store_n(tp, v, __ATOMIC_RELEASE);
 }
 /* caller holds crt_env_lock: make the table if it does not exist (also again, after the program set it to NULL, unless
    the other one is NULL too: then it stays so, Win11 26100, sweep380), from the process environment as it is now
    (as UCRT's common_initialize_environment: a wide table made late still has what the ANSI code page cannot hold) */
 template <class C> static bool env_ensure(CrtEnv<C> &t)
 {
-    if (env_table(t) || (t.made && !env_other(t))) return true;
+    C ***tp = env_table_ptr(t);
+    if (!tp) return false;
+    if (*tp || (t.made && !env_other(t))) return true;
     /* the live PEB block (GetEnvironmentStringsW: what a program wrote into it too), tt_env if it cannot be read */
     typedef WCHAR *(WINAPI *ges_t)(void); typedef BOOL (WINAPI *fes_t)(WCHAR *);
     static const ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
@@ -648,7 +720,9 @@ template <class C> static void env_retire(CrtEnv<C> &t, C *s)
    ucrtbase.dll, which reports success all the same (Win11 26100, sweep380) */
 template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l, bool ucrt, bool &bad)
 {
-    C **v = env_table(t);
+    C ***tp = env_table_ptr(t);
+    if (!tp) { free(e); return false; }
+    C **v = *tp;
     if (!v && (ucrt || !t.made)) { free(e); return true; }
     if (!(e = env_keep(e))) return false;
     size_t n = 0;
@@ -668,7 +742,7 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l, bool ucrt
             if (!(c[i] = env_keep(d))) { while (i) tt_heap_free(c[--i]); tt_heap_free(c); tt_heap_free(e); return false; }
         }
         t.own = v = c;
-        __atomic_store_n(&env_table(t), c, __ATOMIC_RELEASE);
+        __atomic_store_n(tp, c, __ATOMIC_RELEASE);
     }
     C *old = env_find<C>(v, e, l);
     if (old == ENV_BAD<C>) { bad = true; tt_heap_free(e); return false; }
@@ -684,7 +758,7 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l, bool ucrt
     if (!g) { tt_heap_free(e); return false; }
     g[n++] = e; g[n] = nullptr;
     t.own = g;
-    __atomic_store_n(&env_table(t), g, __ATOMIC_RELEASE);
+    __atomic_store_n(tp, g, __ATOMIC_RELEASE);
     return true;
 }
 /* _putenv/_wputenv on a UTF-8 "name=value": both tables that exist, then the process environment.
@@ -704,7 +778,9 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
             ok = wide ? env_ensure(env_w) : env_ensure(env_a);
             if (env_a.made) env_ensure(env_a);
             if (env_w.made) env_ensure(env_w);
-            const bool has_a = env_a.made || crt_environ, has_w = env_w.made || crt_wenviron;
+            char ***pa = env_table_ptr(env_a);
+            WCHAR ***pw = env_table_ptr(env_w);
+            const bool has_a = env_a.made || (pa && *pa), has_w = env_w.made || (pw && *pw);
             char *a = has_a ? (raw_narrow ? strdup(s) : tt_u2a(s, -1, tt_acp)) : nullptr;
             WCHAR *w = has_w ? (raw_narrow ? tt_a2w(s, -1, tt_acp) : tt_u2w(s, -1)) : nullptr;
             if ((has_a && !a) || (has_w && !w)) ok = false;   /* a table that exists must get the entry */
@@ -724,15 +800,17 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
 template <bool dup, bool raise = true, class C> [[gnu::always_inline]] static inline C *env_value(CrtEnv<C> &t, const C *name)   /* (each DLL has a getenv: a call costs it 8 instructions) */
 {
     size_t l = env_len(name);
+    C ***tp = env_table_ptr(t);
+    if (!tp) return nullptr;
     for (;;) {
-        if (__builtin_expect(!__atomic_load_n(&env_table(t), __ATOMIC_ACQUIRE), 0)) {
+        if (__builtin_expect(!__atomic_load_n(tp, __ATOMIC_ACQUIRE), 0)) {
             tt::ScopedWrLock wl(crt_env_lock);
             if (!env_ensure(t)) return nullptr;
         }
         C *r = nullptr;
         {
             tt::ScopedRdLock lk(crt_env_lock);
-            C **v = __atomic_load_n(&env_table(t), __ATOMIC_ACQUIRE);   /* once: the program writes it without our lock */
+            C **v = __atomic_load_n(tp, __ATOMIC_ACQUIRE);   /* once: the program writes it without our lock */
             if (__builtin_expect(v != nullptr, 1)) r = env_find<C>(v, name, l);
             if ((uintptr_t)r + 1 > 1) {   /* neither NULL nor ENV_BAD */
                 if (!dup) return r + l + 1;
@@ -2055,7 +2133,10 @@ template <bool U> static CDECL TT_NOSP int wcsrtombs_s_(size_t *ret, char *dst, 
 }
 
 TT_EXPORTS("msvcrt", crt_str, TT_MSVCRT(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwctype), TT_X(__pwctype_func),
-    { "_ctype", (void *)ctype_tab }, { "_wctype", (void *)wctype_tab }, TT_MSVCRT(memcpy_s), TT_MSVCRT(memmove_s), TT_X(strlen), TT_X(strnlen),
+#ifdef __x86_64__
+    { "_ctype", (void *)ctype_tab }, { "_wctype", (void *)wctype_tab },
+#endif
+    TT_MSVCRT(memcpy_s), TT_MSVCRT(memmove_s), TT_X(strlen), TT_X(strnlen),
     TT_X(strcmp), TT_X(strncmp), TT_MSVCRT(_stricmp), TT_MSVCRT(_strnicmp), { "_stricmp_l", (void *)tt__stricmp_l<CRT_SHARED> }, { "_strnicmp_l", (void *)tt__strnicmp_l<CRT_SHARED> }, { "_strcmpi", (void *)tt__stricmp<CRT_SHARED> },
     { "stricmp", (void *)tt__stricmp<CRT_SHARED> }, { "strcasecmp", (void *)tt__stricmp<CRT_SHARED> }, { "strncasecmp", (void *)tt__strnicmp<CRT_SHARED> }, TT_X(strcpy), TT_X(strncpy),
     TT_X(strcat), TT_X(strncat), TT_MSVCRT(strcpy_s), TT_MSVCRT(strcat_s), TT_MSVCRT(strncpy_s), TT_MSVCRT(strncat_s), TT_X(strchr), TT_X(strrchr), TT_X(strstr),
@@ -2129,3 +2210,16 @@ TT_EXPORTS("ntdll", ntdll_str_conv,
     { "wcstol", (void *)ntdll_wcstol }, { "wcstoul", (void *)ntdll_wcstoul },
     { "_wcstoi64", (void *)ntdll__wcstoi64 }, { "_wcstoui64", (void *)ntdll__wcstoui64 },
     { "_wtoi", (void *)ntdll__wtoi }, { "_wtol", (void *)ntdll__wtol }, { "_wtoi64", (void *)ntdll__wtoi64 })
+
+#ifndef __x86_64__
+static tt_export crt_str_data_exp[2];
+static tt_export_table crt_str_data_tab = { "msvcrt", crt_str_data_exp, 2, NULL };
+__attribute__((constructor)) static void crt_str_data_init(void)
+{
+    CrtStrLowData *d = crt_str_low();
+    if (!d) return;
+    crt_str_data_exp[0] = { "_ctype",  (void *)(d->ctype_all + 127) };
+    crt_str_data_exp[1] = { "_wctype", (void *)d->wctype_tab };
+    tt_register_exports(&crt_str_data_tab);
+}
+#endif

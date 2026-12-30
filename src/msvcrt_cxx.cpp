@@ -61,8 +61,30 @@ MEMBER void *exc_sdtor(exc_obj *e, unsigned flags)    /* the scalar deleting des
 #endif
 MEMBER const char *exc_what(const exc_obj *e) { return e->name ? e->name : "Unknown exception"; }
 
+#ifdef __x86_64__
 const void *vtables[K_COUNT][3];                   /* { locator, deleting destructor, what } */
 const void *vptr(int k) { return &vtables[k][1]; }
+#else
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+extern "C" const void **tt_type_info_vtable_low(void);   /* src/vcruntime.cpp */
+struct td32 { const void *vtable; char *undecorated; char mangled[32]; };
+struct offs32 { int this_offset, vbase_descr, vbase_offset; };
+struct cti32 { UINT flags; const td32 *ti; offs32 off; UINT size; const void *copy_ctor; };
+struct hier32;
+struct bcd32 { const td32 *td; UINT contained; offs32 where; UINT attributes; const hier32 *hier; };
+struct hier32 { UINT signature, attributes, count; const bcd32 *const *bases; };
+struct col32 { UINT signature; int offset; UINT cd_offset; const td32 *td; const hier32 *hier; };
+struct cta32 { UINT count; const cti32 *info[4]; };
+struct throw32 { UINT flags; const void *dtor; const void *custom; const cta32 *cta; };
+struct cls32 { td32 td; cti32 cti; bcd32 bd; hier32 hier; const bcd32 *bases[4]; col32 col; cta32 cta; throw32 ti; };
+struct CxxLowData {
+    const void *vtables[K_COUNT][3];
+    cls32 cls[K_COUNT];
+    struct { td32 td; bcd32 bd; hier32 hier; const bcd32 *bases[1]; col32 col; } type_info_rtti;
+};
+CxxLowData *g_cxx_low = nullptr;
+const void *vptr(int k) { return g_cxx_low ? &g_cxx_low->vtables[k][1] : nullptr; }
+#endif
 
 void init_obj(exc_obj *e, int k, const char *name, bool copy)
 {
@@ -109,45 +131,43 @@ __attribute__((constructor)) void register_classes()
 }
 inline void ensure_rtti() { cxxthrow::init(); }
 #else
-/* i386: descriptors with absolute pointers, filled at startup */
-struct td32 { const void *vtable; char *undecorated; char mangled[32]; };
-struct offs32 { int this_offset, vbase_descr, vbase_offset; };
-struct cti32 { UINT flags; const td32 *ti; offs32 off; UINT size; const void *copy_ctor; };
-struct hier32;
-struct bcd32 { const td32 *td; UINT contained; offs32 where; UINT attributes; const hier32 *hier; };
-struct hier32 { UINT signature, attributes, count; const bcd32 *const *bases; };
-struct col32 { UINT signature; int offset; UINT cd_offset; const td32 *td; const hier32 *hier; };
-struct cta32 { UINT count; const cti32 *info[4]; };
-struct throw32 { UINT flags; const void *dtor; const void *custom; const cta32 *cta; };
-struct cls32 { td32 td; cti32 cti; bcd32 bd; hier32 hier; const bcd32 *bases[4]; col32 col; cta32 cta; throw32 ti; };
-cls32 cls[K_COUNT];
-extern "C" const void *tt_type_info_vtable[2];    /* src/vcruntime.cpp */
-struct { td32 td; bcd32 bd; hier32 hier; const bcd32 *bases[1]; col32 col; } type_info_rtti;
+/* i386: descriptors + vftables in < 2 GiB tt_low_data_alloc storage, filled at startup */
+tt_export msvcrt_cxx_data_exp[4];
+tt_export_table msvcrt_cxx_data_tab = { "msvcrt", msvcrt_cxx_data_exp, 4, NULL };
 __attribute__((constructor)) void register_classes()
 {
-    auto &ti = type_info_rtti;   /* type_info's own RTTI */
-    ti.td = { &tt_type_info_vtable[1], nullptr, ".?AVtype_info@@" };
+    const void **ti_vt = tt_type_info_vtable_low();
+    auto *low = static_cast<CxxLowData *>(tt_low_data_alloc(sizeof(CxxLowData), alignof(CxxLowData)));
+    if (!ti_vt || !low) return;
+    auto &ti = low->type_info_rtti;   /* type_info's own RTTI */
+    ti.td = { &ti_vt[1], nullptr, ".?AVtype_info@@" };
     ti.bases[0] = &ti.bd;
     ti.bd = { &ti.td, 0, { 0, -1, 0 }, 0x40 /* BCD_HASPCHD */, &ti.hier };
     ti.hier = { 0, 0, 1, ti.bases };
     ti.col = { 0, 0, 0, &ti.td, &ti.hier };
-    tt_type_info_vtable[0] = &ti.col;
+    ti_vt[0] = &ti.col;
     for (int k = 0; k < K_COUNT; k++) {
-        cls32 &c = cls[k];
-        c.td = { &tt_type_info_vtable[1], nullptr, {} };
+        cls32 &c = low->cls[k];
+        c.td = { &ti_vt[1], nullptr, {} };
         snprintf(c.td.mangled, sizeof c.td.mangled, "%s", mangled_names[k]);
         c.cti = { 0, &c.td, { 0, -1, 0 }, sizeof(exc_obj), nullptr };
         UINT n = 0;
-        for (int b = k; b >= 0 && n < 4; b = base_class[b]) { c.bases[n] = &cls[b].bd; c.cta.info[n] = &cls[b].cti; n++; }
+        for (int b = k; b >= 0 && n < 4; b = base_class[b]) { c.bases[n] = &low->cls[b].bd; c.cta.info[n] = &low->cls[b].cti; n++; }
         c.bd = { &c.td, n - 1, { 0, -1, 0 }, 0x40 /* BCD_HASPCHD */, &c.hier };
         c.hier = { 0, 0, n, c.bases };
         c.cta.count = n;
         c.col = { 0, 0, 0, &c.td, &c.hier };
         c.ti = { 0, (const void *)exc_dtor, nullptr, &c.cta };
-        vtables[k][0] = &c.col; vtables[k][1] = (const void *)exc_vdtor; vtables[k][2] = (const void *)exc_what;
+        low->vtables[k][0] = &c.col; low->vtables[k][1] = (const void *)exc_vdtor; low->vtables[k][2] = (const void *)exc_what;
     }
-    cls[K_EXC].cti.copy_ctor = (const void *)copy_ctor<K_EXC>; cls[K_CAST].cti.copy_ctor = (const void *)copy_ctor<K_CAST>;
-    cls[K_TYPEID].cti.copy_ctor = (const void *)copy_ctor<K_TYPEID>; cls[K_NONRTTI].cti.copy_ctor = (const void *)copy_ctor<K_NONRTTI>;
+    low->cls[K_EXC].cti.copy_ctor = (const void *)copy_ctor<K_EXC>; low->cls[K_CAST].cti.copy_ctor = (const void *)copy_ctor<K_CAST>;
+    low->cls[K_TYPEID].cti.copy_ctor = (const void *)copy_ctor<K_TYPEID>; low->cls[K_NONRTTI].cti.copy_ctor = (const void *)copy_ctor<K_NONRTTI>;
+    __atomic_store_n(&g_cxx_low, low, __ATOMIC_RELEASE);
+    msvcrt_cxx_data_exp[0] = { "??_7exception@@6B@",         (void *)&low->vtables[K_EXC][1] };
+    msvcrt_cxx_data_exp[1] = { "??_7bad_cast@@6B@",          (void *)&low->vtables[K_CAST][1] };
+    msvcrt_cxx_data_exp[2] = { "??_7bad_typeid@@6B@",        (void *)&low->vtables[K_TYPEID][1] };
+    msvcrt_cxx_data_exp[3] = { "??_7__non_rtti_object@@6B@", (void *)&low->vtables[K_NONRTTI][1] };
+    tt_register_exports(&msvcrt_cxx_data_tab);
 }
 inline void ensure_rtti() {}
 #endif
@@ -198,7 +218,7 @@ void __attribute__((noreturn)) tt_rt_throw(int what, const char *msg)
     int k = rt_class(what);
     exc_obj obj;
     init_obj(&obj, k, msg, true);
-    tt_cxx_throw32(&obj, &cls[k].ti);
+    if (g_cxx_low) tt_cxx_throw32(&obj, &g_cxx_low->cls[k].ti);
     abort();
 }
 #endif
@@ -242,7 +262,6 @@ TT_EXPORTS("msvcrt", msvcrt_cxx,
     { "??1exception@@UAE@XZ", (void *)exc_dtor },
     { "??4exception@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
     { "?what@exception@@UBEPBDXZ", (void *)exc_what },
-    { "??_7exception@@6B@", (void *)&vtables[K_EXC][1] },
     { "??0bad_cast@@AAE@PBQBD@Z", (void *)ctor_pp<K_CAST> },
     { "??0bad_cast@@QAE@ABQBD@Z", (void *)ctor_pp<K_CAST> },
     { "??0bad_cast@@QAE@ABV0@@Z", (void *)copy_export<K_CAST> },
@@ -250,18 +269,15 @@ TT_EXPORTS("msvcrt", msvcrt_cxx,
     { "??1bad_cast@@UAE@XZ", (void *)exc_dtor },
     { "??4bad_cast@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
     { "??_Fbad_cast@@QAEXXZ", (void *)ctor_closure<K_CAST> },
-    { "??_7bad_cast@@6B@", (void *)&vtables[K_CAST][1] },
     { "??0bad_typeid@@QAE@ABV0@@Z", (void *)copy_export<K_TYPEID> },
     { "??0bad_typeid@@QAE@PBD@Z", (void *)ctor_p<K_TYPEID> },
     { "??1bad_typeid@@UAE@XZ", (void *)exc_dtor },
     { "??4bad_typeid@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
     { "??_Fbad_typeid@@QAEXXZ", (void *)ctor_closure<K_TYPEID> },
-    { "??_7bad_typeid@@6B@", (void *)&vtables[K_TYPEID][1] },
     { "??0__non_rtti_object@@QAE@ABV0@@Z", (void *)copy_export<K_NONRTTI> },
     { "??0__non_rtti_object@@QAE@PBD@Z", (void *)ctor_p<K_NONRTTI> },
     { "??1__non_rtti_object@@UAE@XZ", (void *)exc_dtor },
     { "??4__non_rtti_object@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
-    { "??_7__non_rtti_object@@6B@", (void *)&vtables[K_NONRTTI][1] },
     { "??_Eexception@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gexception@@UAEPAXI@Z", (void *)exc_sdtor },
     { "??_Ebad_cast@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_cast@@UAEPAXI@Z", (void *)exc_sdtor },
     { "??_Ebad_typeid@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_typeid@@UAEPAXI@Z", (void *)exc_sdtor },

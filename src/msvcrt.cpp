@@ -75,10 +75,37 @@ static CDECL __attribute__((no_stack_protector)) int tt__set_errno(int e)
     *p = e;
     return 0;
 }
-static __thread ULONG crt_doserrno;
-extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
+struct CrtTlsLow {
+    ULONG doserrno;
+    char asc_buf[26];
+    WCHAR wasc_buf[26];
+};
+static pthread_key_t g_crt_tls_low_key;
+static pthread_once_t g_crt_tls_low_once = PTHREAD_ONCE_INIT;
+static bool g_crt_tls_low_ready = false;
+static __thread CrtTlsLow *tls_crt_low;
+static void crt_tls_low_dtor(void *p) { tls_crt_low = NULL; tt_heap_free(p); }
+static void crt_tls_low_key_init(void) { g_crt_tls_low_ready = (pthread_key_create(&g_crt_tls_low_key, crt_tls_low_dtor) == 0); }
+static CDECL __attribute__((noinline, cold)) CrtTlsLow *crt_tls_low_alloc_cold(void)
+{
+    pthread_once(&g_crt_tls_low_once, crt_tls_low_key_init);
+    if (!g_crt_tls_low_ready) { errno = ENOMEM; return NULL; }
+    auto *p = static_cast<CrtTlsLow *>(tt_heap_alloc(sizeof(CrtTlsLow), true));
+    if (!p) { errno = ENOMEM; return NULL; }
+    if (pthread_setspecific(g_crt_tls_low_key, p) != 0) { tt_heap_free(p); errno = ENOMEM; return NULL; }
+    tls_crt_low = p;
+    return p;
+}
+static inline CrtTlsLow *crt_tls_low_get(void)
+{
+    CrtTlsLow *p = tls_crt_low;
+    return __builtin_expect(p != NULL, 1) ? p : crt_tls_low_alloc_cold();
+}
 /* kernel32's export as msvcrt's imports reach it: a program's inline hooks there (and on kernelbase) run */
 extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);   /* loader.cpp */
+#ifdef __x86_64__
+static __thread ULONG crt_doserrno;
+extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
 static CDECL ULONG *tt___doserrno(void) { TT_LEAF(); return &crt_doserrno; }
 template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__get_doserrno(ULONG *e)
 {
@@ -88,6 +115,26 @@ template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__ge
     return 0;
 }
 static CDECL int tt__set_doserrno(ULONG e) { TT_LEAF(); crt_doserrno = e; return 0; }
+#else
+static __thread ULONG crt_doserrno_oom_sink;
+extern "C" ULONG *tt_crt_doserrno(void) { CrtTlsLow *t = crt_tls_low_get(); return t ? &t->doserrno : &crt_doserrno_oom_sink; }
+static CDECL ULONG *tt___doserrno(void) { CrtTlsLow *t = crt_tls_low_get(); return t ? &t->doserrno : NULL; }
+template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt__get_doserrno(ULONG *e)
+{
+    if (__builtin_expect(!e, 0)) return crt_invalid_param_einval_ms<D>();   /* errno is kept */
+    CrtTlsLow *t = crt_tls_low_get();
+    if (!t) { *e = 0; return ENOMEM; }
+    *e = t->doserrno;
+    return 0;
+}
+static CDECL int tt__set_doserrno(ULONG e)
+{
+    CrtTlsLow *t = crt_tls_low_get();
+    if (!t) return ENOMEM;
+    t->doserrno = e;
+    return 0;
+}
+#endif
 /* a host (Linux) errno as the Windows CRT's: 1-34 are the same numbers except the two Linux-only ones; above that the
  * numbering differs (Linux's ENOTEMPTY 39 is Windows' ENOLCK, Windows' ENOTEMPTY is 41) and the POSIX supplement
  * lives at 100-140. Host codes Windows has no name for become EIO (the call failed in the
@@ -205,6 +252,51 @@ extern "C" bool tt_crt_trylock(int n, pid_t *owner)
     return false;
 }
 
+static const int CRT_NERR = 43;
+static CDECL void __attribute__((noreturn)) tt__exit(int c);
+#ifndef __x86_64__
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
+extern "C" WORD **tt_crt_low_pctype_slot(void);
+extern "C" WORD **tt_crt_low_pwctype_slot(void);
+extern "C" char ***tt_crt_low_environ_slot(void);
+extern "C" char ***tt_crt_low_initenv_slot(void);
+extern "C" WCHAR ***tt_crt_low_wenviron_slot(void);
+extern "C" WCHAR ***tt_crt_low_winitenv_slot(void);
+struct MsvcrtLowData {
+    int mb_cur_max;
+    void (CDECL *aexit_rtn)(int);
+    unsigned winver;
+    unsigned winmajor;
+    unsigned winminor;
+    unsigned osver;
+    unsigned osplatform;
+    char *pgmptr;
+    WCHAR *wpgmptr;
+    double huge;
+    int argc;
+    char **argv;
+    WCHAR **wargv;
+    char *acmdln;
+    WCHAR *wcmdln;
+    int ucrt_argc;
+    char **ucrt_argv;
+    WCHAR **ucrt_wargv;
+    int dummy_data;
+    int sys_nerr;
+    char *sys_errlist[CRT_NERR + 1];
+    const char *posix_errlist[41];
+    const char *unknown_err;
+};
+static MsvcrtLowData *g_msvcrt_low;
+static MsvcrtLowData *msvcrt_low_init(void);
+static inline MsvcrtLowData *msvcrt_low(void)
+{
+    MsvcrtLowData *d = __atomic_load_n(&g_msvcrt_low, __ATOMIC_ACQUIRE);
+    return __builtin_expect(d != nullptr, 1) ? d : msvcrt_low_init();
+}
+extern "C" int *tt_crt_low_mb_cur_max_slot(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->mb_cur_max : nullptr; }
+static void *crt_argv_heap_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
+#endif
 static int crt_argc; static char **crt_argv; static WCHAR **crt_wargv;
 static char *crt_acmdln; static WCHAR *crt_wcmdln;
 static unsigned crt_app_type;
@@ -224,12 +316,17 @@ static void parse_args(bool ucrt, bool expand)
 {
     int n = 0;
     bool *quoted = (bool *)calloc(tt_wcslen(tt_cmdline_w) / 2 + 3, sizeof(bool));
+#ifdef __x86_64__
     WCHAR **w = quoted ? tt_cmdline_to_argv(tt_cmdline_w, ucrt, &n, malloc, quoted) : NULL;
+#else
+    WCHAR **w = quoted ? tt_cmdline_to_argv(tt_cmdline_w, ucrt, &n, crt_argv_heap_alloc, quoted) : NULL;
+#endif
     if (!w) { free(quoted); return; }
     std::vector<WCHAR *> v;
     /* msvcrt.dll leaves a quoted argument as it is ("*.txt"); the UCRT expands it too */
     for (int i = 0; i < n; i++) { if (expand && i && (ucrt || !quoted[i])) expand_wildcards(v, w[i]); else v.push_back(w[i]); }
     free(quoted);
+#ifdef __x86_64__
     WCHAR **wa = (WCHAR **)calloc(v.size() + 1, sizeof(WCHAR *));
     char **na = (char **)calloc(v.size() + 1, sizeof(char *));
     if (!wa || !na) { free(wa); free(na); return; }
@@ -237,17 +334,63 @@ static void parse_args(bool ucrt, bool expand)
     /* earlier arrays stay: a program may still hold them (the strings live in their parse's block) */
     if (ucrt) { ucrt_argc = (int)v.size(); ucrt_argv = na; ucrt_wargv = wa; }
     else { crt_argc = (int)v.size(); crt_argv = na; crt_wargv = wa; }
+#else
+    WCHAR **wa = (WCHAR **)tt_heap_alloc((v.size() + 1) * sizeof(WCHAR *), true);
+    char **na = (char **)tt_heap_alloc((v.size() + 1) * sizeof(char *), true);
+    if (!wa || !na) { tt_heap_free(wa); tt_heap_free(na); return; }
+    for (size_t i = 0; i < v.size(); i++) {
+        wa[i] = v[i];
+        char *tmp = tt_w2acp(v[i], -1);
+        if (tmp) {
+            size_t len = strlen(tmp) + 1;
+            char *lows = (char *)tt_heap_alloc(len, false);
+            if (lows) memcpy(lows, tmp, len);
+            free(tmp);
+            na[i] = lows;
+        }
+    }
+    if (MsvcrtLowData *d = msvcrt_low()) {
+        if (ucrt) { d->ucrt_argc = (int)v.size(); d->ucrt_argv = na; d->ucrt_wargv = wa; }
+        else { d->argc = (int)v.size(); d->argv = na; d->wargv = wa; }
+    }
+    if (ucrt) { ucrt_argc = (int)v.size(); ucrt_argv = na; ucrt_wargv = wa; }
+    else { crt_argc = (int)v.size(); crt_argv = na; crt_wargv = wa; }
+#endif
 }
 static void build_args(void)
 {
     tt_crt_io_init();
     build_pgmptr();
     pthread_mutex_lock(&args_lock);
+#ifdef __x86_64__
     if (!crt_argv) {
         parse_args(false, false);
         extern char *tt_cmdline_acp(void);
         crt_acmdln = tt_cmdline_acp(); crt_wcmdln = tt_cmdline_w;
     }
+#else
+    MsvcrtLowData *d = msvcrt_low();
+    if (!crt_argv) {
+        parse_args(false, false);
+        extern char *tt_cmdline_acp(void);
+        char *ac = tt_cmdline_acp();
+        if (ac && (uintptr_t)ac >= 0x80000000u) {
+            size_t len = strlen(ac) + 1;
+            char *lowc = (char *)tt_heap_alloc(len, false);
+            if (lowc) memcpy(lowc, ac, len);
+            ac = lowc;
+        }
+        WCHAR *wc = tt_cmdline_w;
+        if (wc && (uintptr_t)wc >= 0x80000000u) {
+            size_t len = tt_wcslen(wc) + 1;
+            WCHAR *loww = (WCHAR *)tt_heap_alloc(len * sizeof(WCHAR), false);
+            if (loww) memcpy(loww, wc, len * sizeof(WCHAR));
+            wc = loww;
+        }
+        crt_acmdln = ac; crt_wcmdln = wc;
+        if (d) { d->acmdln = ac; d->wcmdln = wc; }
+    }
+#endif
     pthread_mutex_unlock(&args_lock);
 }
 static void build_ucrt_args(int mode)
@@ -263,13 +406,25 @@ static CDECL int tt___getmainargs(int *argc, char ***argv, char ***env, int glob
 {
     (void)si; build_args(); env_init(false);
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
+#ifdef __x86_64__
     *argc = crt_argc; *argv = crt_argv; *env = crt_environ; return 0;
+#else
+    MsvcrtLowData *d = msvcrt_low();
+    char ***ep = tt_crt_low_environ_slot();
+    *argc = d ? d->argc : 0; *argv = d ? d->argv : NULL; *env = ep ? *ep : NULL; return 0;
+#endif
 }
 static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int glob, void *si)
 {
     (void)si; build_args(); env_init(false); env_init(true);   /* msvcrt.dll has _environ in a wmain program too */
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
+#ifdef __x86_64__
     *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0;
+#else
+    MsvcrtLowData *d = msvcrt_low();
+    WCHAR ***ep = tt_crt_low_wenviron_slot();
+    *argc = d ? d->argc : 0; *argv = d ? d->wargv : NULL; *env = ep ? *ep : NULL; return 0;
+#endif
 }
 static CDECL void tt___set_app_type(int t) { TT_LEAF(); __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
 static CDECL void tt__set_app_type(int t) { TT_LEAF(); __atomic_store_n(&crt_app_type, (unsigned)t, __ATOMIC_RELEASE); }
@@ -308,18 +463,23 @@ typedef void (CDECL *vfn)(void);
 typedef int (CDECL *ifn)(void);
 static CDECL void tt__initterm(vfn *b, vfn *e) { for (; b < e; b++) if (*b) (*b)(); }
 static CDECL int tt__initterm_e(ifn *b, ifn *e) { for (; b < e; b++) if (*b) { int r = (*b)(); if (r) return r; } return 0; }
-static CDECL void __attribute__((noreturn)) tt__exit(int c);
 static void (CDECL *crt_aexit_rtn)(int) = tt__exit;
 static CDECL void tt__amsg_exit(int n)
 {
     tt_log("CRT runtime error R60%02d\n", n);
+#ifdef __x86_64__
     void (CDECL *fn)(int) = __atomic_load_n(&crt_aexit_rtn, __ATOMIC_ACQUIRE);
+#else
+    MsvcrtLowData *d = msvcrt_low();
+    void (CDECL *fn)(int) = d ? __atomic_load_n(&d->aexit_rtn, __ATOMIC_ACQUIRE) : tt__exit;
+#endif
     if (fn && tt_code_callable((const void *)fn)) {
         if (tt_code_is_titania((const void *)fn)) fn(255);
         else { tt::AppCall app; fn(255); }
     }
     tt_exit_process(255);
 }
+#ifdef __x86_64__
 static CDECL char ***tt___p__environ(void) { if (!crt_environ) env_init(false); return &crt_environ; }   /* UCRT programs come here for every use of environ */
 static CDECL WCHAR ***tt___p__wenviron(void) { TT_LEAF(); return &crt_wenviron; }
 static CDECL int *tt___p___argc(void) { build_args(); return &crt_argc; }
@@ -327,6 +487,15 @@ static CDECL char ***tt___p___argv(void) { build_args(); return &crt_argv; }
 static CDECL WCHAR ***tt___p___wargv(void) { build_args(); return &crt_wargv; }
 static CDECL char **tt___p__acmdln(void) { build_args(); return &crt_acmdln; }
 static CDECL WCHAR **tt___p__wcmdln(void) { build_args(); return &crt_wcmdln; }
+#else
+static CDECL char ***tt___p__environ(void) { char ***ep = tt_crt_low_environ_slot(); if (!ep) return NULL; if (!*ep) env_init(false); return ep; }
+static CDECL WCHAR ***tt___p__wenviron(void) { return tt_crt_low_wenviron_slot(); }
+static CDECL int *tt___p___argc(void) { build_args(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->argc : NULL; }
+static CDECL char ***tt___p___argv(void) { build_args(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->argv : NULL; }
+static CDECL WCHAR ***tt___p___wargv(void) { build_args(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->wargv : NULL; }
+static CDECL char **tt___p__acmdln(void) { build_args(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->acmdln : NULL; }
+static CDECL WCHAR **tt___p__wcmdln(void) { build_args(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->wcmdln : NULL; }
+#endif
 /* _crt_argv_mode: 0 no arguments, 1 unexpanded, 2 expanded (setargv.obj); others: the invalid-parameter handler
  * and EINVAL (bug: every mode was taken) */
 static CDECL int tt__configure_narrow_argv(int m)
@@ -336,6 +505,7 @@ static CDECL int tt__configure_narrow_argv(int m)
     return 0;
 }
 static CDECL int tt__configure_wide_argv(int m) { return tt__configure_narrow_argv(m); }
+#ifdef __x86_64__
 static CDECL int *tt_ucrt___p___argc(void) { build_ucrt_args(0); return &ucrt_argc; }
 static CDECL char ***tt_ucrt___p___argv(void) { build_ucrt_args(0); return &ucrt_argv; }
 static CDECL WCHAR ***tt_ucrt___p___wargv(void) { build_ucrt_args(0); return &ucrt_wargv; }
@@ -343,6 +513,15 @@ static CDECL int tt__initialize_narrow_environment(void) { env_init(false); retu
 static CDECL int tt__initialize_wide_environment(void) { env_init(true); return 0; }
 static CDECL char **tt__get_initial_narrow_environment(void) { env_init(false); return crt_initenv; }
 static CDECL WCHAR **tt__get_initial_wide_environment(void) { env_init(true); return crt_winitenv; }
+#else
+static CDECL int *tt_ucrt___p___argc(void) { build_ucrt_args(0); MsvcrtLowData *d = msvcrt_low(); return d ? &d->ucrt_argc : NULL; }
+static CDECL char ***tt_ucrt___p___argv(void) { build_ucrt_args(0); MsvcrtLowData *d = msvcrt_low(); return d ? &d->ucrt_argv : NULL; }
+static CDECL WCHAR ***tt_ucrt___p___wargv(void) { build_ucrt_args(0); MsvcrtLowData *d = msvcrt_low(); return d ? &d->ucrt_wargv : NULL; }
+static CDECL int tt__initialize_narrow_environment(void) { env_init(false); return 0; }
+static CDECL int tt__initialize_wide_environment(void) { env_init(true); return 0; }
+static CDECL char **tt__get_initial_narrow_environment(void) { env_init(false); char ***ep = tt_crt_low_initenv_slot(); return ep ? *ep : NULL; }
+static CDECL WCHAR **tt__get_initial_wide_environment(void) { env_init(true); WCHAR ***ep = tt_crt_low_winitenv_slot(); return ep ? *ep : NULL; }
+#endif
 int tt_crt::mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
 /* the program's path (GetModuleFileName of the exe) and the Windows version the program is told
  * (as kernel32's GetVersionEx: tt_crt_told_version): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
@@ -355,6 +534,11 @@ void tt_crt_told_version(unsigned major, unsigned minor, unsigned build)   /* as
     extern unsigned crtdll_basemajor, crtdll_baseminor;   /* crt_legacy.cpp: crtdll's halves of _osver */
     crt_winmajor = major; crt_winminor = minor; crt_winver = major << 8 | minor; crt_osver = build;
     crtdll_basemajor = build >> 8; crtdll_baseminor = build & 0xFF;
+#ifndef __x86_64__
+    if (MsvcrtLowData *d = msvcrt_low()) {
+        d->winmajor = major; d->winminor = minor; d->winver = major << 8 | minor; d->osver = build;
+    }
+#endif
 }
 static int pgmptr_ready;
 static pthread_mutex_t pgmptr_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -366,9 +550,31 @@ static void build_pgmptr(void)
     if (!w) return;
     static void *s_gmfn;
     DWORD n = ((gmfn_t)tt_builtin_export_hookable(&s_gmfn, "kernel32", "GetModuleFileNameW"))(NULL, w, 32768);
-    w[n < 32768 ? n : 32767] = 0;
+    if (n >= 32768) n = 32767;
+    w[n] = 0;
     char *a = tt_w2acp(w, -1);   /* _pgmptr: the ANSI code page */
     if (!a) { free(w); return; }
+#ifndef __x86_64__
+    WCHAR *lw = (WCHAR *)tt_heap_alloc(((size_t)n + 1) * sizeof(WCHAR), false);
+    size_t alen = strlen(a) + 1;
+    char *la = (char *)tt_heap_alloc(alen, false);
+    if (lw) memcpy(lw, w, ((size_t)n + 1) * sizeof(WCHAR));
+    if (la) memcpy(la, a, alen);
+    free(w); free(a);
+    if (!lw || !la) { tt_heap_free(lw); tt_heap_free(la); return; }
+    {
+        tt::ScopedLock lk(pgmptr_lock);
+        if (!__atomic_load_n(&pgmptr_ready, __ATOMIC_RELAXED)) {
+            crt_wpgmptr = lw;
+            crt_pgmptr = la;
+            if (MsvcrtLowData *d = msvcrt_low()) { d->wpgmptr = lw; d->pgmptr = la; }
+            __atomic_store_n(&pgmptr_ready, 1, __ATOMIC_RELEASE);
+            lw = nullptr; la = nullptr;
+        }
+    }
+    tt_heap_free(lw);
+    tt_heap_free(la);
+#else
     {
         tt::ScopedLock lk(pgmptr_lock);
         if (!__atomic_load_n(&pgmptr_ready, __ATOMIC_RELAXED)) {
@@ -381,7 +587,9 @@ static void build_pgmptr(void)
     }
     free(w);
     free(a);
+#endif
 }
+#ifdef __x86_64__
 static CDECL char **tt___p__pgmptr(void) { build_pgmptr(); return &crt_pgmptr; }
 static CDECL WCHAR **tt___p__wpgmptr(void) { build_pgmptr(); return &crt_wpgmptr; }
 static CDECL int tt__get_pgmptr(char **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); *p = crt_pgmptr; return 0; }
@@ -400,6 +608,26 @@ static CDECL int *tt___p___mb_cur_max(void) { TT_LEAF(); return &mb_cur_max_var;
 /* _get_environ/_get_wenviron: the current environment block pointer */
 static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } if (!crt_environ) env_init(false); *p = crt_environ; return 0; }
 static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } *p = crt_wenviron; return 0; }
+#else
+static CDECL char **tt___p__pgmptr(void) { build_pgmptr(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->pgmptr : NULL; }
+static CDECL WCHAR **tt___p__wpgmptr(void) { build_pgmptr(); MsvcrtLowData *d = msvcrt_low(); return d ? &d->wpgmptr : NULL; }
+static CDECL int tt__get_pgmptr(char **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); MsvcrtLowData *d = msvcrt_low(); if (!d) { errno = ENOMEM; return ENOMEM; } *p = d->pgmptr; return 0; }
+static CDECL int tt__get_wpgmptr(WCHAR **p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_pgmptr(); MsvcrtLowData *d = msvcrt_low(); if (!d) { errno = ENOMEM; return ENOMEM; } *p = d->wpgmptr; return 0; }
+static CDECL unsigned *tt___p__winver(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->winver : NULL; }
+static CDECL unsigned *tt___p__winmajor(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->winmajor : NULL; }
+static CDECL unsigned *tt___p__winminor(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->winminor : NULL; }
+static CDECL unsigned *tt___p__osver(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->osver : NULL; }
+#define CRT_GETTER(name, field) static CDECL int tt_##name(unsigned *v) { if (!v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } MsvcrtLowData *d = msvcrt_low(); if (!d) { errno = ENOMEM; return ENOMEM; } *v = d->field; return 0; }
+CRT_GETTER(_get_winver, winver) CRT_GETTER(_get_winmajor, winmajor) CRT_GETTER(_get_winminor, winminor)
+CRT_GETTER(_get_osver, osver) CRT_GETTER(_get_osplatform, osplatform)
+#undef CRT_GETTER
+static CDECL char ***tt___p___initenv(void) { env_init(false); return tt_crt_low_initenv_slot(); }
+static CDECL WCHAR ***tt___p___winitenv(void) { return tt_crt_low_winitenv_slot(); }
+static CDECL int *tt___p___mb_cur_max(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->mb_cur_max : NULL; }
+/* _get_environ/_get_wenviron: the current environment block pointer */
+static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } char ***ep = tt_crt_low_environ_slot(); if (!ep) { errno = ENOMEM; return ENOMEM; } if (!*ep) env_init(false); *p = *ep; return 0; }
+static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } WCHAR ***ep = tt_crt_low_wenviron_slot(); if (!ep) { errno = ENOMEM; return ENOMEM; } *p = *ep; return 0; }
+#endif
 static int crt_error_mode; /* _OUT_TO_DEFAULT = 0 */
 template <crt_dll D> static CDECL int tt__set_error_mode(int m)
 {
@@ -1288,23 +1516,41 @@ static bool asc_format(const ms_tm *t, char *b, bool space_day = false, int max_
     b[24] = '\n'; b[25] = 0;
     return true;
 }
-static __thread char asc_buf[26];
-static __thread WCHAR wasc_buf[26];
-static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf, false)) { crt_refuse<CRT_MSVCRT>(); return NULL; } return asc_buf; }
-template <crt_dll D> static CDECL char *ucrt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf, true, D == CRT_UCRT ? 60 : 59)) { crt_refuse<D>(); return NULL; } return asc_buf; }   /* 60: sweep368 *.asctime(tm_sec=60) */
+static CDECL char *tt_asctime(const ms_tm *t)
+{
+    char b[26];
+    if (!asc_format(t, b, false)) { crt_refuse<CRT_MSVCRT>(); return NULL; }
+    CrtTlsLow *tls = crt_tls_low_get();
+    if (!tls) return NULL;
+    memcpy(tls->asc_buf, b, 26);
+    return tls->asc_buf;
+}
+template <crt_dll D> static CDECL char *ucrt_asctime(const ms_tm *t)
+{
+    char b[26];
+    if (!asc_format(t, b, true, D == CRT_UCRT ? 60 : 59)) { crt_refuse<D>(); return NULL; }   /* 60: sweep368 *.asctime(tm_sec=60) */
+    CrtTlsLow *tls = crt_tls_low_get();
+    if (!tls) return NULL;
+    memcpy(tls->asc_buf, b, 26);
+    return tls->asc_buf;
+}
 static CDECL WCHAR *tt__wasctime(const ms_tm *t)
 {
     char b[26];
     if (!asc_format(t, b, false)) { crt_invalid(t ? CRT_SHARED : CRT_MSVCRT); errno = EINVAL; return NULL; }   /* a field: no recording */
-    for (int i = 0; i < 26; i++) wasc_buf[i] = (unsigned char)b[i];
-    return wasc_buf;
+    CrtTlsLow *tls = crt_tls_low_get();
+    if (!tls) return NULL;
+    for (int i = 0; i < 26; i++) tls->wasc_buf[i] = (unsigned char)b[i];
+    return tls->wasc_buf;
 }
 template <crt_dll D> static CDECL WCHAR *ucrt__wasctime(const ms_tm *t)
 {
     char b[26];
     if (!asc_format(t, b, true)) { crt_invalid(t ? CRT_SHARED : D); errno = EINVAL; return NULL; }
-    for (int i = 0; i < 26; i++) wasc_buf[i] = (unsigned char)b[i];
-    return wasc_buf;
+    CrtTlsLow *tls = crt_tls_low_get();
+    if (!tls) return NULL;
+    for (int i = 0; i < 26; i++) tls->wasc_buf[i] = (unsigned char)b[i];
+    return tls->wasc_buf;
 }
 template <crt_dll D, class C> static int asctime_s_impl(C *buf, size_t n, const ms_tm *t, bool space_day = false)
 {
@@ -1849,8 +2095,12 @@ static CDECL __attribute__((no_stack_protector)) void *tt__Znwm(size_t n) { retu
 static CDECL __attribute__((no_stack_protector)) void tt__ZdlPv(void *p) { tt_heap_free_ms(p); }
 
 /* data exports */
+#ifdef __x86_64__
 static int crt_argc_data;
 static CDECL int *tt___p__dummy(void) { TT_LEAF(); return &crt_argc_data; }
+#else
+static CDECL int *tt___p__dummy(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->dummy_data : NULL; }
+#endif
 
 TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
 #ifdef __x86_64__
@@ -1880,17 +2130,27 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(__crtCreateSymbolicLinkW), TT_X(__crtGetLocaleInfoEx), TT_X(__crtIsPackagedApp), { "_realloc_crt", (void *)tt_realloc },
     TT_X(__crtCaptureCurrentContext), { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook),
     TT_X(__strncnt), TT_MSVCRT(wmemmove_s), TT_MSVCRT(_wgetdcwd), TT_MSVCRT(wcstombs_s), { "_wcstombs_s_l", (void *)wcstombs_s_l_<false> },
-    { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_errno), TT_MSVCRT(_get_errno), TT_X(_set_errno), TT_X(__doserrno),
+#ifdef __x86_64__
+    { "__mb_cur_max", (void *)&mb_cur_max_var },
+#endif
+    TT_X(_errno), TT_MSVCRT(_get_errno), TT_X(_set_errno), TT_X(__doserrno),
     TT_MSVCRT(_get_doserrno), TT_X(_set_doserrno), TT_X(_lock), TT_X(_unlock),
     TT_X(__getmainargs), TT_X(__wgetmainargs), TT_X(__set_app_type), TT_X(_set_app_type), TT_X(__get_app_type), TT_X(__setusermatherr), TT_X(_setusermatherr),
-    TT_X(_initterm), TT_X(_initterm_e), TT_X(_amsg_exit), { "_aexit_rtn", (void *)&crt_aexit_rtn },
+    TT_X(_initterm), TT_X(_initterm_e), TT_X(_amsg_exit),
+#ifdef __x86_64__
+    { "_aexit_rtn", (void *)&crt_aexit_rtn },
+#endif
     TT_X(__p__environ), TT_X(__p__wenviron), TT_X(__p___argc), TT_X(__p___argv),
     TT_X(__p___wargv), TT_X(__p__acmdln), TT_X(__p__wcmdln), TT_X(__p__pgmptr), TT_X(__p__wpgmptr), TT_X(_get_pgmptr), TT_X(_get_wpgmptr),
     TT_X(__p__winver), TT_X(__p__winmajor), TT_X(__p__winminor), TT_X(__p__osver), TT_X(_get_winver), TT_X(_get_winmajor), TT_X(_get_winminor),
     TT_X(_get_osver), TT_X(_get_osplatform), TT_X(__p___initenv), TT_X(__p___winitenv), TT_X(__p___mb_cur_max), TT_X(_get_environ),
-    TT_X(_get_wenviron), { "_pwctype", (void *)&pwctype_ptr }, { "_winver", (void *)&crt_winver }, { "_winmajor", (void *)&crt_winmajor },
+    TT_X(_get_wenviron),
+#ifdef __x86_64__
+    { "_pwctype", (void *)&pwctype_ptr }, { "_winver", (void *)&crt_winver }, { "_winmajor", (void *)&crt_winmajor },
     { "_winminor", (void *)&crt_winminor }, { "_osver", (void *)&crt_osver }, { "_osplatform", (void *)&crt_osplatform },
-    { "_pgmptr", (void *)&crt_pgmptr }, { "_wpgmptr", (void *)&crt_wpgmptr }, TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv),
+    { "_pgmptr", (void *)&crt_pgmptr }, { "_wpgmptr", (void *)&crt_wpgmptr },
+#endif
+    TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv),
     TT_X(_initialize_narrow_environment), TT_X(_initialize_wide_environment), TT_X(_get_initial_narrow_environment),
     TT_X(_get_initial_wide_environment), TT_X(_set_new_mode), TT_MSVCRT(_set_error_mode), TT_X(_seterrormode), TT_X(_beep),
     TT_X(_assert), TT_X(_wassert),
@@ -1910,7 +2170,10 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     { "free", (void *)tt_heap_free_cdecl }, TT_MSVCRT(_msize), TT_X(_recalloc), TT_MSVCRT(_expand),
     TT_X(_malloc_base), { "_free_base", (void *)tt_heap_free_cdecl }, TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode),
     TT_X(_heapchk), TT_X(_resetstkoflw), TT_X(memcpy), TT_X(memmove), TT_X(memset), TT_X(memcmp), TT_X(memchr), { "_memicmp", (void *)memicmp_<false> },
-    { "_pctype", (void *)&ctype_ptr }, TT_X(asctime), TT_MSVCRT(asctime_s), TT_X(_wasctime), TT_MSVCRT(_wasctime_s), TT_MSVCRT(_ctime64), TT_MSVCRT(_ctime32),
+#ifdef __x86_64__
+    { "_pctype", (void *)&ctype_ptr },
+#endif
+    TT_X(asctime), TT_MSVCRT(asctime_s), TT_X(_wasctime), TT_MSVCRT(_wasctime_s), TT_MSVCRT(_ctime64), TT_MSVCRT(_ctime32),
     { "ctime", TT_64 ? (void *)tt__ctime64<CRT_MSVCRT> : (void *)tt__ctime32<CRT_MSVCRT> }, TT_MSVCRT(_wctime64), TT_MSVCRT(_wctime32),
     { "_wctime", TT_64 ? (void *)tt__wctime64<CRT_MSVCRT> : (void *)tt__wctime32<CRT_MSVCRT> }, TT_MSVCRT(_ctime64_s), TT_MSVCRT(_ctime32_s), TT_MSVCRT(_wctime64_s), TT_X(_wctime32_s),
     { "ctime_s", TT_64 ? (void *)tt__ctime64_s<CRT_SHARED> : (void *)tt__ctime32_s<CRT_SHARED> }, TT_X(_timespec64_get),
@@ -1926,7 +2189,10 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     { "powf", (void *)tt_m_powf }, { "atan2f", (void *)tt_m_atan2f }, { "fmodf", (void *)tt_m_fmodf },
     TT_X(ldexp), TT_X(frexp), TT_X(modf), TT_X(modff), TT_X(ldexpf), TT_X(frexpf),
     TT_X(_copysign), TT_X(_chgsign), TT_X(_hypot), TT_X(_hypotf), TT_X(_logb), TT_X(_nextafter),
-    { "_HUGE", (void *)&crt_huge }, TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_rotr64), TT_X(_lrotl),
+#ifdef __x86_64__
+    { "_HUGE", (void *)&crt_huge },
+#endif
+    TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_rotr64), TT_X(_lrotl),
     TT_X(_lrotr), { "_isalnum_l", (void *)isalnum_l_<false> }, { "_isalpha_l", (void *)isalpha_l_<false> }, { "_iscntrl_l", (void *)iscntrl_l_<false> },
     { "_isdigit_l", (void *)isdigit_l_<false> }, { "_isgraph_l", (void *)isgraph_l_<false> }, { "_islower_l", (void *)islower_l_<false> }, { "_isprint_l", (void *)isprint_l_<false> },
     { "_isspace_l", (void *)isspace_l_<false> }, { "_isupper_l", (void *)isupper_l_<false> }, { "_isxdigit_l", (void *)isxdigit_l_<false> },
@@ -1935,10 +2201,14 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(_wcsnset), TT_MSVCRT(_strnset_s), TT_MSVCRT(_wcsnset_s), TT_MSVCRT(_wcsset_s), TT_X(_cabs), TT_X(_j0), TT_X(_j1), TT_X(_jn), TT_X(_y0), TT_X(_y1),
     TT_X(_yn), TT_X(bsearch_s), TT_X(_lfind_s), TT_X(_byteswap_ushort), TT_X(_byteswap_ulong), TT_X(_byteswap_uint64), TT_X(_getpid), TT_X(_getdrive),
     TT_X(_getdrives), TT_X(__threadhandle), TT_X(__threadid),
-    TT_X(_sleep), TT_MSVCRT(_fullpath), TT_X(_Znwm), TT_X(_ZdlPv), { "__initenv", (void *)&crt_initenv },
+    TT_X(_sleep), TT_MSVCRT(_fullpath), TT_X(_Znwm), TT_X(_ZdlPv),
+#ifdef __x86_64__
+    { "__initenv", (void *)&crt_initenv },
     { "__winitenv", (void *)&crt_winitenv }, { "_environ", (void *)&crt_environ }, { "_wenviron", (void *)&crt_wenviron },
     { "__argc", (void *)&crt_argc }, { "__argv", (void *)&crt_argv }, { "__wargv", (void *)&crt_wargv }, { "_acmdln", (void *)&crt_acmdln },
-    { "_wcmdln", (void *)&crt_wcmdln }, { "_dummy_p", (void *)tt___p__dummy })
+    { "_wcmdln", (void *)&crt_wcmdln },
+#endif
+    { "_dummy_p", (void *)tt___p__dummy })
 /* C99 <math.h> and the _d* classification functions are the UCRT's: msvcrt.dll exports none of them (Win11 26100:
  * GetProcAddress(msvcrt, "nearbyint"/"rint"/"lrint"/"fma"/"remquo") is NULL; Wine's msvcrt.spec) */
 TT_EXPORTS("ucrtbase", ucrt_math,
@@ -2047,7 +2317,11 @@ static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg)
             const WCHAR *n = w.cFileName;
             if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
             size_t l = tt_wcslen(n);
+#ifdef __x86_64__
             WCHAR *e = (WCHAR *)malloc((pre + l + 1) * sizeof(WCHAR));
+#else
+            WCHAR *e = (WCHAR *)tt_heap_alloc((pre + l + 1) * sizeof(WCHAR), false);
+#endif
             if (!e) continue;
             memcpy(e, arg, pre * sizeof(WCHAR)); memcpy(e + pre, n, (l + 1) * sizeof(WCHAR));
             out.push_back(e); found++;
@@ -2210,21 +2484,22 @@ static CDECL void tt__lock_locales(void) { TT_LEAF(); }
 static CDECL void tt__unlock_locales(void) { TT_LEAF(); }
 /* sys_errlist: the CRT's messages, which follow the C library errno values. _sys_nerr is 43: the trailing "Unknown
  * error" slot is not counted (review 221 nit: 44) */
-static const int CRT_NERR = 43;
+static const char *const crt_errlist_msgs[CRT_NERR + 1] = { "No error", "Operation not permitted", "No such file or directory", "No such process",
+    "Interrupted function call", "Input/output error", "No such device or address", "Arg list too long", "Exec format error",
+    "Bad file descriptor", "No child processes", "Resource temporarily unavailable", "Not enough space", "Permission denied",
+    "Bad address", "Unknown error", "Resource device", "File exists", "Improper link", "No such device", "Not a directory",
+    "Is a directory", "Invalid argument", "Too many open files in system", "Too many open files", "Inappropriate I/O control operation",
+    "Unknown error", "File too large", "No space left on device", "Invalid seek", "Read-only file system", "Too many links",
+    "Broken pipe", "Domain error", "Result too large", "Unknown error", "Resource deadlock avoided", "Unknown error",
+    "Filename too long", "No locks available", "Function not implemented", "Directory not empty", "Illegal byte sequence", "Unknown error" };
+#ifdef __x86_64__
 static int crt_sys_nerr = CRT_NERR;
 static char *crt_sys_errlist[CRT_NERR + 1];
 __attribute__((constructor)) static void crt_errlist_init(void)
 {
-    static const char *const msgs[CRT_NERR + 1] = { "No error", "Operation not permitted", "No such file or directory", "No such process",
-        "Interrupted function call", "Input/output error", "No such device or address", "Arg list too long", "Exec format error",
-        "Bad file descriptor", "No child processes", "Resource temporarily unavailable", "Not enough space", "Permission denied",
-        "Bad address", "Unknown error", "Resource device", "File exists", "Improper link", "No such device", "Not a directory",
-        "Is a directory", "Invalid argument", "Too many open files in system", "Too many open files", "Inappropriate I/O control operation",
-        "Unknown error", "File too large", "No space left on device", "Invalid seek", "Read-only file system", "Too many links",
-        "Broken pipe", "Domain error", "Result too large", "Unknown error", "Resource deadlock avoided", "Unknown error",
-        "Filename too long", "No locks available", "Function not implemented", "Directory not empty", "Illegal byte sequence", "Unknown error" };
-    for (int i = 0; i <= CRT_NERR; i++) crt_sys_errlist[i] = (char *)msgs[i];
+    for (int i = 0; i <= CRT_NERR; i++) crt_sys_errlist[i] = (char *)crt_errlist_msgs[i];
 }
+#endif
 /* the UCRT's texts for the POSIX supplement 100-140 (_sys_posix_errlist; msvcrt.dll has none: "Unknown error") */
 static const char *const crt_posix_errlist[41] = { "address in use", "address not available", "address family not supported",
     "connection already in progress", "bad message", "operation canceled", "connection aborted", "connection refused",
@@ -2234,19 +2509,79 @@ static const char *const crt_posix_errlist[41] = { "address in use", "address no
     "no stream resources", "not a stream", "not connected", "state not recoverable", "not a socket", "not supported",
     "operation not supported", "Unknown error", "value too large", "owner dead", "protocol error", "protocol not supported",
     "wrong protocol type", "stream timeout", "timed out", "text file busy", "operation would block" };
+#ifndef __x86_64__
+static MsvcrtLowData *msvcrt_low_init(void)
+{
+    size_t str_bytes = strlen("Unknown error") + 1;
+    for (int i = 0; i <= CRT_NERR; i++) str_bytes += strlen(crt_errlist_msgs[i]) + 1;
+    for (int i = 0; i < 41; i++) str_bytes += strlen(crt_posix_errlist[i]) + 1;
+    auto *d = static_cast<MsvcrtLowData *>(tt_low_data_alloc(sizeof(MsvcrtLowData), alignof(MsvcrtLowData)));
+    char *sb = d ? static_cast<char *>(tt_low_data_alloc(str_bytes, 1)) : nullptr;
+    if (!d || !sb) return nullptr;
+    d->mb_cur_max = __atomic_load_n(&mb_cur_max_var, __ATOMIC_ACQUIRE);
+    d->aexit_rtn = __atomic_load_n(&crt_aexit_rtn, __ATOMIC_ACQUIRE);
+    d->winver = crt_winver;
+    d->winmajor = crt_winmajor;
+    d->winminor = crt_winminor;
+    d->osver = crt_osver;
+    d->osplatform = crt_osplatform;
+    d->pgmptr = crt_pgmptr;
+    d->wpgmptr = crt_wpgmptr;
+    d->huge = crt_huge;
+    d->argc = crt_argc;
+    d->argv = crt_argv;
+    d->wargv = crt_wargv;
+    d->acmdln = crt_acmdln;
+    d->wcmdln = crt_wcmdln;
+    d->ucrt_argc = ucrt_argc;
+    d->ucrt_argv = ucrt_argv;
+    d->ucrt_wargv = ucrt_wargv;
+    d->dummy_data = 0;
+    d->sys_nerr = CRT_NERR;
+    char *cur = sb;
+    auto dup_low = [&](const char *s) -> char * {
+        size_t n = strlen(s) + 1;
+        memcpy(cur, s, n);
+        char *r = cur;
+        cur += n;
+        return r;
+    };
+    d->unknown_err = dup_low("Unknown error");
+    for (int i = 0; i <= CRT_NERR; i++) d->sys_errlist[i] = dup_low(crt_errlist_msgs[i]);
+    for (int i = 0; i < 41; i++) d->posix_errlist[i] = dup_low(crt_posix_errlist[i]);
+    MsvcrtLowData *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_msvcrt_low, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected;
+    return d;
+}
+#endif
 /* strerror's text: the CRT's table, "Unknown error" outside it (bug: the host's strerror, "Success", "Cannot
  * allocate memory", and for Windows' own numbers Linux's text of a different error: 41 "Unknown error 41", 42 "No
  * message of desired type"); ucrt: ucrtbase's, which also names 100-140 (review 221 L5) */
 const char *tt_crt::crt_strerror(int e, bool ucrt)
 {
+#ifdef __x86_64__
     static const char unknown[] = "Unknown error";
     if (ucrt && e >= 100 && e <= 140) return crt_posix_errlist[e - 100];
     if (e < 0 || e >= CRT_NERR) return unknown;
     const char *m = crt_sys_errlist[e];
     return m ? m : unknown;
+#else
+    MsvcrtLowData *d = msvcrt_low();
+    if (!d) return nullptr;
+    if (ucrt && e >= 100 && e <= 140) return d->posix_errlist[e - 100];
+    if (e < 0 || e >= CRT_NERR) return d->unknown_err;
+    const char *m = d->sys_errlist[e];
+    return m ? m : d->unknown_err;
+#endif
 }
+#ifdef __x86_64__
 static CDECL int *tt___sys_nerr(void) { TT_LEAF(); return &crt_sys_nerr; }
 static CDECL char **tt___sys_errlist(void) { TT_LEAF(); return crt_sys_errlist; }
+#else
+static CDECL int *tt___sys_nerr(void) { MsvcrtLowData *d = msvcrt_low(); return d ? &d->sys_nerr : NULL; }
+static CDECL char **tt___sys_errlist(void) { MsvcrtLowData *d = msvcrt_low(); return d ? d->sys_errlist : NULL; }
+#endif
 /* lpCmdLine as WinMain receives it: the command line after the program name */
 template <class C> static C *after_program(C *s)
 {
@@ -2315,9 +2650,53 @@ TT_EXPORTS("msvcrt", crt_find,
     { "_findfirsti64", TT_64 ? (void *)tt__findfirst64<CRT_MSVCRT> : (void *)tt__findfirst32i64<CRT_MSVCRT> }, { "_findnexti64", TT_64 ? (void *)tt__findnext64<CRT_MSVCRT> : (void *)tt__findnext32i64<CRT_MSVCRT> },
     { "_wfindfirsti64", TT_64 ? (void *)tt__wfindfirst64<CRT_MSVCRT> : (void *)tt__wfindfirst32i64<CRT_MSVCRT> }, { "_wfindnexti64", TT_64 ? (void *)tt__wfindnext64<CRT_MSVCRT> : (void *)tt__wfindnext32i64<CRT_MSVCRT> },
     TT_X(__dllonexit), TT_MSVCRT(_wfullpath), TT_X(__lconv_init), TT_X(__initialize_lconv_for_unsigned_char), TT_X(_lock_locales), TT_X(_unlock_locales),
-    TT_X(__sys_nerr), TT_X(__sys_errlist), { "_sys_nerr", (void *)&crt_sys_nerr },
-    { "_sys_errlist", (void *)crt_sys_errlist }, TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),
+    TT_X(__sys_nerr), TT_X(__sys_errlist),
+#ifdef __x86_64__
+    { "_sys_nerr", (void *)&crt_sys_nerr },
+    { "_sys_errlist", (void *)crt_sys_errlist },
+#endif
+    TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),
     TT_X(__fpe_flt_rounds))
+
+#ifndef __x86_64__
+static tt_export msvcrt_data_exp[23];
+static tt_export_table msvcrt_data_tab = { "msvcrt", msvcrt_data_exp, 23, NULL };
+__attribute__((constructor)) static void msvcrt_data_init(void)
+{
+    MsvcrtLowData *d = msvcrt_low();
+    WORD **pct = tt_crt_low_pctype_slot();
+    WORD **pwct = tt_crt_low_pwctype_slot();
+    char ***envp = tt_crt_low_environ_slot();
+    char ***ienvp = tt_crt_low_initenv_slot();
+    WCHAR ***wenvp = tt_crt_low_wenviron_slot();
+    WCHAR ***wienvp = tt_crt_low_winitenv_slot();
+    if (!d || !pct || !pwct || !envp || !ienvp || !wenvp || !wienvp) return;
+    msvcrt_data_exp[0]  = { "__mb_cur_max", (void *)&d->mb_cur_max };
+    msvcrt_data_exp[1]  = { "_aexit_rtn",   (void *)&d->aexit_rtn };
+    msvcrt_data_exp[2]  = { "_pwctype",     (void *)pwct };
+    msvcrt_data_exp[3]  = { "_winver",      (void *)&d->winver };
+    msvcrt_data_exp[4]  = { "_winmajor",    (void *)&d->winmajor };
+    msvcrt_data_exp[5]  = { "_winminor",    (void *)&d->winminor };
+    msvcrt_data_exp[6]  = { "_osver",       (void *)&d->osver };
+    msvcrt_data_exp[7]  = { "_osplatform",  (void *)&d->osplatform };
+    msvcrt_data_exp[8]  = { "_pgmptr",      (void *)&d->pgmptr };
+    msvcrt_data_exp[9]  = { "_wpgmptr",     (void *)&d->wpgmptr };
+    msvcrt_data_exp[10] = { "_pctype",      (void *)pct };
+    msvcrt_data_exp[11] = { "_HUGE",        (void *)&d->huge };
+    msvcrt_data_exp[12] = { "__initenv",    (void *)ienvp };
+    msvcrt_data_exp[13] = { "__winitenv",   (void *)wienvp };
+    msvcrt_data_exp[14] = { "_environ",     (void *)envp };
+    msvcrt_data_exp[15] = { "_wenviron",    (void *)wenvp };
+    msvcrt_data_exp[16] = { "__argc",       (void *)&d->argc };
+    msvcrt_data_exp[17] = { "__argv",       (void *)&d->argv };
+    msvcrt_data_exp[18] = { "__wargv",      (void *)&d->wargv };
+    msvcrt_data_exp[19] = { "_acmdln",      (void *)&d->acmdln };
+    msvcrt_data_exp[20] = { "_wcmdln",      (void *)&d->wcmdln };
+    msvcrt_data_exp[21] = { "_sys_nerr",    (void *)&d->sys_nerr };
+    msvcrt_data_exp[22] = { "_sys_errlist", (void *)d->sys_errlist };
+    tt_register_exports(&msvcrt_data_tab);
+}
+#endif
 
 #ifdef __x86_64__
 /* ---- UCRT accessors for the timezone globals (i386 exports live in msvcrt_time.cpp on < 2 GiB CrtTzCells) ---- */
