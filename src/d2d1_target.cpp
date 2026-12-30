@@ -5169,10 +5169,8 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
     tt::UnwindUndo tile_end_undo((void *)nullptr, [](void *p) {
         RT *st = (RT *)p;
         if (!st) return;
-        if (tt_unwind_ending) {
-            __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
-        }
+        __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
     }, /*at_end=*/true);
     {

@@ -275,41 +275,37 @@ void ar_pool_free(AsyncResult *self)
 }
 
 static int32_t g_rtwq_retired_mta_drops = 0;
+static void rtwq_drain_retired_mta(void);
+TT_RETIRE_DRAIN_HOOK(g_rtwq_mta_drain_hook, rtwq_drain_retired_mta)
 static void rtwq_drain_retired_mta(void)
 {
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
     int32_t cur = __atomic_load_n(&g_rtwq_retired_mta_drops, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur <= 0, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_rtwq_mta_drain_hook);
+        return;
+    }
     while (cur > 0) {
         if (__atomic_compare_exchange_n(&g_rtwq_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur > 1) tt_retire_drain_mark(&g_rtwq_mta_drain_hook);
             tt_com_mta_usage(-1);
             cur = __atomic_load_n(&g_rtwq_retired_mta_drops, __ATOMIC_ACQUIRE);
         }
     }
 }
-TT_RETIRE_DRAIN_HOOK(g_rtwq_mta_drain_hook, rtwq_drain_retired_mta)
 static void rtwq_mta_defer_drop(void *p)
 {
     if (!p) return;
     __atomic_add_fetch(&g_rtwq_retired_mta_drops, 1, __ATOMIC_RELEASE);
     tt_retire_drain_mark(&g_rtwq_mta_drain_hook);
 }
-static void rtwq_mta_end_drop(void *p)
-{
-    if (!p || !tt_unwind_ending) return;
-    __atomic_add_fetch(&g_rtwq_retired_mta_drops, 1, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_rtwq_mta_drain_hook);
-}
 
-/* 0: failed, 1: S_FALSE (already in MTA), 2: S_OK (first MTA enter on this thread, bumped mta_users) */
-int rtwq_com_mta_enter(void)
+bool rtwq_com_mta_enter(void)
 {
-    if (!tt_thread_has_teb()) return 0;
+    if (!tt_thread_has_teb()) return false;
     typedef HRESULT (WINAPI *coinit_t)(void *, DWORD);
     static const coinit_t fn = (coinit_t)tt_builtin_lookup("ole32", "CoInitializeEx");
-    if (!fn) return 0;
-    HRESULT hr = fn(nullptr, 0 /* COINIT_MULTITHREADED */);
-    if (hr < 0) return 0;
-    return hr == S_OK ? 2 : 1;
+    return fn && fn(nullptr, 0 /* COINIT_MULTITHREADED */) >= 0;
 }
 void rtwq_com_mta_leave(void *p)
 {
@@ -326,11 +322,10 @@ WINAPI DWORD work_thunk(void *p)
     void (*fn)(void *) = w->fn;
     void *ctx = w->ctx;
     delete w;
-    int com_st = rtwq_com_mta_enter();
-    tt::UnwindUndo com_undo(com_st ? (void *)1 : nullptr, rtwq_com_mta_leave);
-    tt::UnwindUndo com_end_undo(com_st == 2 ? (void *)1 : nullptr, rtwq_mta_end_drop, /*at_end=*/true);
+    bool com_ok = rtwq_com_mta_enter();
+    tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
     fn(ctx);
-    if (com_st) { com_end_undo.end(); com_undo.end(); rtwq_com_mta_leave((void *)1); }
+    if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     return 0;
 }
 
@@ -1044,9 +1039,8 @@ void window_queue(void *p)
             unref_queue_host_only(uq);
     }, true);
     const Win32 &w = w32();
-    int com_st = rtwq_com_mta_enter();
-    tt::UnwindUndo com_undo(com_st ? (void *)1 : nullptr, rtwq_com_mta_leave);
-    tt::UnwindUndo com_end_undo(com_st == 2 ? (void *)1 : nullptr, rtwq_mta_end_drop, /*at_end=*/true);
+    bool com_ok = rtwq_com_mta_enter();
+    tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
     struct MsgBuf { alignas(8) unsigned char b[64]; };   /* MSG */
     {
         tt::GuestScratch<MsgBuf> msg;
@@ -1064,7 +1058,7 @@ void window_queue(void *p)
             }
         }
     }
-    if (com_st) { com_end_undo.end(); com_undo.end(); rtwq_com_mta_leave((void *)1); }
+    if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     host_ended.end();
     guest_ended.end();
     unref_queue(q);
@@ -1616,9 +1610,8 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
     tp().disassociate(inst);
     PeriodicFrame frame{ it, nullptr };
     {
-        int com_st = rtwq_com_mta_enter();
-        tt::UnwindUndo com_undo(com_st ? (void *)1 : nullptr, rtwq_com_mta_leave);
-        tt::UnwindUndo com_end_undo(com_st == 2 ? (void *)1 : nullptr, rtwq_mta_end_drop, /*at_end=*/true);
+        bool com_ok = rtwq_com_mta_enter();
+        tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
         tt::UnwindUndo pf_undo([&] { return (void *)(frame.prev = periodic_frames); },
                                [](void *p) { periodic_frames = (PeriodicFrame *)p; });
         periodic_frames = &frame;
@@ -1648,7 +1641,7 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
         }
         pf_undo.back();
         periodic_frames = frame.prev;
-        if (com_st) { com_end_undo.end(); com_undo.end(); rtwq_com_mta_leave((void *)1); }
+        if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     }
     {
         tt::NoSuspend ns;

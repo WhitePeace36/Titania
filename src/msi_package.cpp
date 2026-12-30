@@ -3965,18 +3965,24 @@ static WORD pe_machine(const ustr &path)
 }
 
 static int32_t g_msi_retired_mta_drops = 0;
+static void msi_drain_retired_mta(void);
+TT_RETIRE_DRAIN_HOOK(g_msi_mta_drain_hook, msi_drain_retired_mta)
 static void msi_drain_retired_mta(void)
 {
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
     int32_t cur = __atomic_load_n(&g_msi_retired_mta_drops, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur <= 0, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_msi_mta_drain_hook);
+        return;
+    }
     while (cur > 0) {
         if (__atomic_compare_exchange_n(&g_msi_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur > 1) tt_retire_drain_mark(&g_msi_mta_drain_hook);
             tt_com_mta_usage(-1);
             cur = __atomic_load_n(&g_msi_retired_mta_drops, __ATOMIC_ACQUIRE);
         }
     }
 }
-TT_RETIRE_DRAIN_HOOK(g_msi_mta_drain_hook, msi_drain_retired_mta)
 static void msi_mta_defer_drop(void *p)
 {
     if (!p) return;

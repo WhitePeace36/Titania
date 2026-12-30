@@ -844,6 +844,25 @@ struct DsMtaCookieNode {
     DsMtaCookieNode *next;
 };
 inline DsMtaCookieNode *g_ds_retired_mta_cookies = nullptr;
+inline void ds_drain_retired_mta_cookies(void);
+inline tt_retire_drain_hook g_ds_mta_drain_hook = { ds_drain_retired_mta_cookies, nullptr, 0u, 0u };
+inline void ds_retire_mta_cookie_list(DsMtaCookieNode *list)
+{
+    if (!list) return;
+    DsMtaCookieNode *tail = list;
+    while (tail->next) tail = tail->next;
+    DsMtaCookieNode *h = __atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_ds_retired_mta_cookies, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ds_mta_drain_hook);
+}
+inline void ds_retire_mta_cookie_push(DsMtaCookieNode *node)
+{
+    DsMtaCookieNode *h = __atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_RELAXED);
+    do { node->next = h; }
+    while (!__atomic_compare_exchange_n(&g_ds_retired_mta_cookies, &h, node, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ds_mta_drain_hook);
+}
 inline void ds_drain_retired_mta_list(void *p)
 {
     auto *list = static_cast<DsMtaCookieNode *>(p);
@@ -853,10 +872,11 @@ inline void ds_drain_retired_mta_list(void *p)
     while (list) {
         DsMtaCookieNode *cur = list;
         list = cur->next;
+        cur->next = nullptr;
         void *c = cur->cookie;
         delete cur;
         if (dec && c) {
-            tt::UnwindUndo rest(list, ds_drain_retired_mta_list);
+            tt::UnwindUndo rest(list, [](void *q) { ds_retire_mta_cookie_list(static_cast<DsMtaCookieNode *>(q)); }, /*at_end=*/true);
             dec(c);
             rest.end();
         }
@@ -865,17 +885,12 @@ inline void ds_drain_retired_mta_list(void *p)
 inline void ds_drain_retired_mta_cookies(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ds_mta_drain_hook);
+        return;
+    }
     DsMtaCookieNode *list = __atomic_exchange_n(&g_ds_retired_mta_cookies, (DsMtaCookieNode *)nullptr, __ATOMIC_ACQ_REL);
     ds_drain_retired_mta_list(list);
-}
-inline tt_retire_drain_hook g_ds_mta_drain_hook = { ds_drain_retired_mta_cookies, nullptr, 0u, 0u };
-inline void ds_retire_mta_cookie_push(DsMtaCookieNode *node)
-{
-    DsMtaCookieNode *h = __atomic_load_n(&g_ds_retired_mta_cookies, __ATOMIC_RELAXED);
-    do { node->next = h; }
-    while (!__atomic_compare_exchange_n(&g_ds_retired_mta_cookies, &h, node, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ds_mta_drain_hook);
 }
 inline void ds_retire_mta_cookie_cb(void *p)
 {

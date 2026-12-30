@@ -433,15 +433,39 @@ std::vector<sheet *> g_pending_sheets;
 pthread_mutex_t g_sheet_busy_lock = PTHREAD_MUTEX_INITIALIZER;
 sheet *g_retired_sheets = nullptr;
 void cleanup_dead_sheet(sheet *s);
+void drain_retired_sheets();
+TT_RETIRE_DRAIN_HOOK(g_sheet_drain_hook, drain_retired_sheets)
+void retire_sheet(sheet *s)
+{
+    sheet *h = __atomic_load_n(&g_retired_sheets, __ATOMIC_RELAXED);
+    do { s->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sheets, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sheet_drain_hook);
+}
+void retire_sheet_list(sheet *list)
+{
+    if (!list) return;
+    sheet *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    sheet *h = __atomic_load_n(&g_retired_sheets, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sheets, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sheet_drain_hook);
+}
 void drain_retired_sheets_list(void *p)
 {
     sheet *list = static_cast<sheet *>(p);
+    bool has_teb = tt_thread_has_teb();
     while (list) {
         sheet *cur = list;
         list = cur->next_retired;
         cur->next_retired = nullptr;
-        if (cur->retire_full_cleanup && tt_thread_has_teb()) {
-            tt::UnwindUndo rest(list, drain_retired_sheets_list);
+        if (cur->retire_full_cleanup) {
+            if (!has_teb) {
+                retire_sheet(cur);
+                continue;
+            }
+            tt::UnwindUndo rest(list, [](void *q) { retire_sheet_list(static_cast<sheet *>(q)); }, /*at_end=*/true);
             cleanup_dead_sheet(cur);
             rest.end();
         } else {
@@ -452,17 +476,12 @@ void drain_retired_sheets_list(void *p)
 void drain_retired_sheets()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sheets, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_sheet_drain_hook);
+        return;
+    }
     sheet *list = __atomic_exchange_n(&g_retired_sheets, (sheet *)nullptr, __ATOMIC_ACQ_REL);
     drain_retired_sheets_list(list);
-}
-TT_RETIRE_DRAIN_HOOK(g_sheet_drain_hook, drain_retired_sheets)
-void retire_sheet(sheet *s)
-{
-    sheet *h = __atomic_load_n(&g_retired_sheets, __ATOMIC_RELAXED);
-    do { s->next_retired = h; }
-    while (!__atomic_compare_exchange_n(&g_retired_sheets, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_sheet_drain_hook);
 }
 
 void unpending_sheet_plain(sheet *s)

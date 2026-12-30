@@ -6878,10 +6878,15 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     static inline int32_t proto_retired_mta_drops_ = 0;
     static void proto_drain_retired_mta(void)
     {
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
         int32_t cur = __atomic_load_n(&proto_retired_mta_drops_, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(cur <= 0, 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+            tt_retire_drain_mark(&proto_mta_drain_hook_);
+            return;
+        }
         while (cur > 0) {
             if (__atomic_compare_exchange_n(&proto_retired_mta_drops_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (cur > 1) tt_retire_drain_mark(&proto_mta_drain_hook_);
                 tt_com_mta_usage(-1);
                 cur = __atomic_load_n(&proto_retired_mta_drops_, __ATOMIC_ACQUIRE);
             }
