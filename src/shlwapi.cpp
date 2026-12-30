@@ -55,24 +55,43 @@ static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
     static void *slot; cmp_t const cmp = (cmp_t)tt_cached_builtin(&slot, "kernel32", "CompareStringEx");
     const DWORD flags = 0x8 | 0x1;   /* SORT_DIGITSASNUMBERS, NORM_IGNORECASE */
     if (!a || !b) return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;   /* its error 0 (Windows) */
-    ws cut[2];
-    bool zeros = false;
+    auto is_surr = [](WCHAR c) { return c >= 0xD800u && c <= 0xDFFFu; };
+    bool zeros = false, has_long = false, has_surr = false;
     for (int i = 0; i < 2; i++) {
-        const WCHAR *&s = i ? b : a;
-        bool longer = false;
-        for (size_t at = 0, from, to; next_digits(s, at, &from, &to); at = to) {
-            if (s[from] == '0' && to - from > 1) zeros = true;
-            if (to - from > 19) longer = true;
+        const WCHAR *s = i ? b : a;
+        for (size_t k = 0; s[k]; ) {
+            WCHAR c = s[k];
+            if (is_surr(c)) { has_surr = true; k++; continue; }
+            if (digit(c)) {
+                size_t start = k++;
+                while (digit(s[k])) k++;
+                size_t rlen = k - start;
+                if (c == '0' && rlen > 1) zeros = true;
+                if (rlen > 19) has_long = true;
+            } else {
+                k++;
+            }
         }
-        if (!longer) continue;
-        size_t at = 0, from, to;
-        for (; next_digits(s, at, &from, &to); at = to) {
-            cut[i].append((const char16_t *)s + at, from - at);
-            for (; to - from > 19; from += 19) { cut[i].append((const char16_t *)s + from, 19); cut[i] += u' '; }
-            cut[i].append((const char16_t *)s + from, to - from);
+    }
+    if (__builtin_expect(!has_long && !zeros && !has_surr, 1))
+        return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;
+    ws cut[2];
+    if (has_long) {
+        for (int i = 0; i < 2; i++) {
+            const WCHAR *&s = i ? b : a;
+            bool longer = false;
+            for (size_t at = 0, from, to; next_digits(s, at, &from, &to); at = to)
+                if (to - from > 19) { longer = true; break; }
+            if (!longer) continue;
+            size_t at = 0, from, to;
+            for (; next_digits(s, at, &from, &to); at = to) {
+                cut[i].append((const char16_t *)s + at, from - at);
+                for (; to - from > 19; from += 19) { cut[i].append((const char16_t *)s + from, 19); cut[i] += u' '; }
+                cut[i].append((const char16_t *)s + from, to - from);
+            }
+            cut[i] += (const char16_t *)s + at;
+            s = (const WCHAR *)cut[i].c_str();
         }
-        cut[i] += (const char16_t *)s + at;
-        s = (const WCHAR *)cut[i].c_str();
     }
     for (size_t i = 0, j = 0, fa, ta, fb, tb; zeros && next_digits(a, i, &fa, &ta) && next_digits(b, j, &fb, &tb); i = ta, j = tb) {
         size_t za = 0, zb = 0;
@@ -85,12 +104,13 @@ static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
         return za > zb ? -1 : 1;
     }
     /* Windows collation sorts UTF-16 surrogates (e.g. supplementary emoji) after BMP digits/letters */
-    auto is_surr = [](WCHAR c) { return c >= 0xD800u && c <= 0xDFFFu; };
-    for (size_t k = 0; a[k] || b[k]; k++) {
-        if (a[k] == b[k]) continue;
-        bool sa = is_surr(a[k]), sb = is_surr(b[k]);
-        if (sa != sb && a[k] && b[k]) return sa ? 1 : -1;
-        break;
+    if (has_surr) {
+        for (size_t k = 0; a[k] || b[k]; k++) {
+            if (a[k] == b[k]) continue;
+            bool sa = is_surr(a[k]), sb = is_surr(b[k]);
+            if (sa != sb && a[k] && b[k]) return sa ? 1 : -1;
+            break;
+        }
     }
     return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;
 }

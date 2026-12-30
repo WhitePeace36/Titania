@@ -22660,3 +22660,9 @@ src/debugapi.cpp                      ^test_h47_p0_av_dlk_reg_1440\b
 src/httpapi.cpp                       ^test_h47_p0_av_dlk_reg_1440\b
 src/schannel.cpp                      ^test_h47_p0_av_dlk_reg_1440\b
 tests/test_h47_p0_av_dlk_reg_1440.c   ^test_h47_p0_av_dlk_reg_1440\b
+# test_h46_p1_nls_fastpath_1440: Hunt 46 P1 H46-NLS-01..06 (nls, shlwapi, user32_misc, kernel32_ext)
+src/nls.cpp                           ^test_h46_p1_nls_fastpath_1440\b
+src/shlwapi.cpp                       ^test_h46_p1_nls_fastpath_1440\b
+src/user32_misc.cpp                   ^test_h46_p1_nls_fastpath_1440\b
+src/kernel32_ext.cpp                  ^test_h46_p1_nls_fastpath_1440\b
+tests/test_h46_p1_nls_fastpath_1440.c ^test_h46_p1_nls_fastpath_1440\b

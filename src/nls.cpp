@@ -75,13 +75,16 @@ inline int info_slot(DWORD t) { return t < 0x80 ? (int)t : t >= 0x1000 && t < 0x
 
 struct tt_nls_locale {
     DWORD lcid;                     /* 0x1000 (LOCALE_CUSTOM_UNSPECIFIED) when the name has none */
-    bool neutral, invariant, transient;
+    bool neutral, invariant, transient, ascii_std_order;
     char icu[100];                  /* the ICU id the data comes from */
     std::atomic<char *> likely;
     const char *full() const;       /* with likely script and region, for region data: worked out when asked for (ICU reads a table of 30 million instructions for it) */
     WCHAR name[86];
     std::atomic<WCHAR *> info[INFO_SLOTS];
     std::atomic<WCHAR *> genitive[13];
+    std::atomic<const tt_nls_locale *> specific_loc;
+    std::atomic<uint32_t> ansi_cp;  /* 0 = uncached, 1 = tt_acp, >1 = CP */
+    std::atomic<WCHAR *> cal_name, era_str, era_abbrev;
     std::atomic<int> ncoll;
     struct { DWORD key; UCollator *c; } coll[64];
 };
@@ -210,6 +213,23 @@ tt_nls_locale *lookup_lcid(DWORD lcid)
     }
     return nullptr;
 }
+/* Languages verified against ICU windows_collator to have identical ASCII order (0x09..0x0D, 0x20..0x7E),
+ * rules <= 8192, no ASCII contractions, and lowercase-first (tr is excluded dynamically with NORM_LINGUISTIC_CASING). */
+bool compute_ascii_std_order(const char *icu, bool invariant)
+{
+    if (invariant) return true;
+    if (!icu || !icu[0] || !icu[1] || (icu[2] && icu[2] != '_' && icu[2] != '-') || strchr(icu, '@')) return false;
+    static const char std_langs[][3] = {
+        "en", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "uk", "ro", "bg",
+        "el", "sv", "fi", "ja", "id", "vi", "tr", "ar", "he", "ms", "af", "ca",
+        "eu", "gl", "sl", "is",
+    };
+    char c0 = (icu[0] >= 'A' && icu[0] <= 'Z') ? (char)(icu[0] + 32) : icu[0];
+    char c1 = (icu[1] >= 'A' && icu[1] <= 'Z') ? (char)(icu[1] + 32) : icu[1];
+    for (const auto &l : std_langs)
+        if (l[0] == c0 && l[1] == c1) return true;
+    return false;
+}
 tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool neutral, bool invariant, bool transient = false)
 {
     tt::ScopedLock l(reg_lock);
@@ -224,6 +244,7 @@ tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool n
     tt_nls_locale *L = new (std::nothrow) tt_nls_locale();
     if (!L) { delete next_chunk; return nullptr; }
     L->lcid = lcid; L->neutral = neutral; L->invariant = invariant; L->transient = transient;
+    L->ascii_std_order = compute_ascii_std_order(icu, invariant);
     snprintf(L->icu, sizeof L->icu, "%s", icu);
     /* up to the terminator: the caller's name may be shorter than the field (bug: the whole field was copied, a
      * read past the invariant locale's 1-character name on the stack; make asan) */
@@ -377,7 +398,7 @@ const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
         l = add_locale("en_US", us, 0x409, false, false);
     }
     if (!l) {
-        static tt_nls_locale fallback_us = { 0x409, false, false, false, "en_US", { nullptr }, { 'e', 'n', '-', 'U', 'S', 0 }, {}, {}, { 0 }, {} };
+        static tt_nls_locale fallback_us = { 0x409, false, false, false, true, "en_US", { nullptr }, { 'e', 'n', '-', 'U', 'S', 0 }, {}, {}, { nullptr }, { 0 }, { nullptr }, { nullptr }, { nullptr }, { 0 }, {} };
         l = &fallback_us;
     }
     return l;
@@ -447,12 +468,15 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
 {
     if (!name) return tt_nls_user();
     if (!name[0]) return tt_nls_invariant();
-    static const WCHAR iv_mathan[] = { 'x', '-', 'i', 'v', '_', 'm', 'a', 't', 'h', 'a', 'n', 0 };
-    static const WCHAR iv_mathan_h[] = { 'x', '-', 'i', 'v', '-', 'm', 'a', 't', 'h', 'a', 'n', 0 };
-    if (ieq(name, iv_mathan)) { const tt_nls_locale *m = tt_nls_invariant_mathan(); fast_loc_remember(iv_mathan, m); return m; }
-    if (ieq(name, iv_mathan_h)) { const tt_nls_locale *m = tt_nls_invariant_mathan(); fast_loc_remember(iv_mathan_h, m); return m; }
-    static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
-    if (ieq(name, sysdef)) { const tt_nls_locale *u = tt_nls_user(); fast_loc_remember(sysdef, u); return u; }
+    if (fast_loc_name && !fast_loc_ptr->transient && ieq(fast_loc_name, name)) return fast_loc_ptr;
+    if (name[0] == 'x' || name[0] == 'X' || name[0] == '!') {
+        static const WCHAR iv_mathan[] = { 'x', '-', 'i', 'v', '_', 'm', 'a', 't', 'h', 'a', 'n', 0 };
+        static const WCHAR iv_mathan_h[] = { 'x', '-', 'i', 'v', '-', 'm', 'a', 't', 'h', 'a', 'n', 0 };
+        if (ieq(name, iv_mathan)) { const tt_nls_locale *m = tt_nls_invariant_mathan(); fast_loc_remember(iv_mathan, m); return m; }
+        if (ieq(name, iv_mathan_h)) { const tt_nls_locale *m = tt_nls_invariant_mathan(); fast_loc_remember(iv_mathan_h, m); return m; }
+        static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
+        if (ieq(name, sysdef)) { const tt_nls_locale *u = tt_nls_user(); fast_loc_remember(sysdef, u); return u; }
+    }
     if (tt_nls_locale *l = lookup_name(name)) { fast_loc_remember(l->name, l); return l; }
     if (const NameAlias *a = lookup_name_alias(name)) { fast_loc_remember(a->key, a->loc); return a->loc; }
     char tag[100]; WCHAR orig[86]; size_t n = 0;
@@ -743,7 +767,7 @@ const char16_t *invariant_value(DWORD t)
     return nullptr;
 }
 
-bool is_numeric_type(DWORD t)
+inline __attribute__((always_inline)) bool is_numeric_type(DWORD t)
 {
     switch (t) {
     case 0x01: case 0x05: case 0x09: case 0x0A: case 0x0B: case 0x0D: case 0x11: case 0x12: case 0x19: case 0x1A: case 0x1B: case 0x1C:
@@ -982,6 +1006,32 @@ const WCHAR *tt_nls_str(const tt_nls_locale *l, DWORD type)
 const WCHAR *tt_nls_day(const tt_nls_locale *l, int day, bool abbrev) { return tt_nls_str(l, (abbrev ? 0x31 : 0x2A) + (day + 6) % 7); }
 const WCHAR *tt_nls_month(const tt_nls_locale *l, int month, bool abbrev) { return tt_nls_str(l, (abbrev ? 0x44 : 0x38) + month); }
 
+/* Exact set of LCTYPEs in kernelbase_p3_ext.cpp kIntlRegMap that SetLocaleInfo/registry can override. */
+static inline bool is_overridable_lctype(DWORD t)
+{
+    return (t >= 0x0Cu && t <= 0x19u) || (t >= 0x1Bu && t <= 0x20u) ||
+           t == 0x23u || t == 0x28u || t == 0x29u || t == 0x50u || t == 0x51u || t == 0x79u ||
+           t == 0x1003u || t == 0x1006u || t == 0x1009u || t == 0x100Au ||
+           t == 0x100Cu || t == 0x100Du || t == 0x1010u || t == 0x1014u;
+}
+static inline DWORD parse_w_uint(const WCHAR *v, bool hex)
+{
+    while (*v == ' ' || *v == '\t') v++;
+    bool neg = false;
+    if (*v == '-') { neg = true; v++; }
+    else if (*v == '+') v++;
+    DWORD val = 0;
+    for (; *v; v++) {
+        WCHAR c = *v;
+        DWORD d;
+        if (c >= '0' && c <= '9') d = (DWORD)(c - '0');
+        else if (hex && c >= 'a' && c <= 'f') d = (DWORD)(c - 'a' + 10);
+        else if (hex && c >= 'A' && c <= 'F') d = (DWORD)(c - 'A' + 10);
+        else break;
+        val = val * (hex ? 16u : 10u) + d;
+    }
+    return neg ? (DWORD)(0u - val) : val;
+}
 extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lctype, WCHAR *buf, int cap);
 int tt_nls_info(const tt_nls_locale *l, DWORD type, WCHAR *buf, int len)
 {
@@ -990,7 +1040,7 @@ int tt_nls_info(const tt_nls_locale *l, DWORD type, WCHAR *buf, int len)
     if ((type & RETURN_NUMBER) && !is_numeric_type(t)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     WCHAR ov[256];
     const WCHAR *v = nullptr;
-    if (!(type & 0x80000000u /* LOCALE_NOUSEROVERRIDE */) && l &&
+    if (!(type & 0x80000000u /* LOCALE_NOUSEROVERRIDE */) && l && is_overridable_lctype(t) &&
         tt_nls_get_locale_override(l->lcid, tt_nls_user()->lcid, t, ov, 256) >= 0) {
         v = ov;
     } else {
@@ -1001,21 +1051,20 @@ int tt_nls_info(const tt_nls_locale *l, DWORD type, WCHAR *buf, int len)
         int need = (int)(sizeof(DWORD) / sizeof(WCHAR));
         if (!len) return need;
         if (len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        char a[32]; tt_utf16_to_utf8(v, -1, a, sizeof a);
-        DWORD n = (DWORD)strtoul(a, nullptr, (t == 0x01 || t == 0x09) ? 16 : 10);
-        memcpy(buf, &n, sizeof n);
+        DWORD n = parse_w_uint(v, t == 0x01 || t == 0x09);
+        if (!tt_poke_copy(buf, &n, sizeof n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         return need;
     }
     if (t == 0x58) {   /* LOCALE_FONTSIGNATURE: 16-WCHAR binary LOCALESIGNATURE (no NUL terminator) */
         if (!len) return 16;
         if (len < 16) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        memcpy(buf, v, 16 * sizeof(WCHAR));
+        if (!tt_poke_copy(buf, v, 16 * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         return 16;
     }
     size_t n = tt_wcslen(v);
     if (!len) return (int)n + 1;
     if ((size_t)len < n + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, v, n * sizeof(WCHAR)); buf[n] = 0;
+    if (!tt_poke_copy(buf, v, (n + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return (int)n + 1;
 }
 
@@ -1593,12 +1642,164 @@ int validate_compare(DWORD flags)
     if (flags & ~COMPARE_FLAGS) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     return 1;
 }
+/* Windows collation primary weights for ASCII matching windows_collator (0 = control/ignorable,
+ * 1..5 = \t..\r, 6 = ', 7 = -, 8 = space, 9..34 = punct, 35..38 = +<=>, 39..48 = 0..9, 49..74 = a..z/A..Z). */
+static const uint8_t win_ascii_weight[128] = {
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  1,  2,  3,  4,  5,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     8,  9, 10, 11, 12, 13, 14,  6, 15, 16, 17, 35, 18,  7, 19, 20,
+    39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 21, 22, 36, 37, 38, 23,
+    24, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 25, 26, 27, 28, 29,
+    30, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 31, 32, 33, 34,  0,
+};
+static inline __attribute__((always_inline)) bool nls_is_ascii_alnum(uint32_t c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+static inline __attribute__((always_inline)) bool nls_ascii_weight_ok(uint8_t w, bool word, bool ign_sym)
+{
+    if (!w) return false;
+    if (ign_sym) return w >= 39u;
+    if (word && (w == 6u || w == 7u)) return false;
+    return true;
+}
+static inline __attribute__((always_inline)) bool nls_peek_w_page(const WCHAR *s, int idx, uintptr_t &page, WCHAR &out)
+{
+    uintptr_t addr = (uintptr_t)(s + idx);
+    if (__builtin_expect(addr < (uintptr_t)s || addr > UINTPTR_MAX - 1u, 0)) return false;
+    if ((addr >> 12) != page || ((addr + 1u) >> 12) != page) {
+        if (__builtin_expect(!tt_peek_u16((const void *)addr, &out), 0)) return false;
+        page = (addr + 1u) >> 12;
+    } else {
+        out = s[idx];
+    }
+    return true;
+}
+static inline __attribute__((always_inline)) bool nls_peek_a_page(const char *s, int idx, uintptr_t &page, uint8_t &out)
+{
+    uintptr_t addr = (uintptr_t)(s + idx);
+    if (__builtin_expect(addr < (uintptr_t)s, 0)) return false;
+    if ((addr >> 12) != page) {
+        if (__builtin_expect(!tt_peek_u8((const void *)addr, &out), 0)) return false;
+        page = addr >> 12;
+    } else {
+        out = (uint8_t)s[idx];
+    }
+    return true;
+}
+/* Zero-spill page-safe UTF-16 compare fast path: returns 1/2/3 on hit, 0 to fall back to ICU/slow path. */
+static inline __attribute__((always_inline)) int nls_compare_w_fast(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
+{
+    if (__builtin_expect((flags & ~COMPARE_FLAGS) != 0, 0)) return 0;
+    if (la == 0 && lb == 0) return 2;
+    if (la < -1) la = -1;
+    if (lb < -1) lb = -1;
+    bool std_ord = l->ascii_std_order && !((flags & NORM_LINGUISTIC_CASING) && turkic(l));
+    bool digits_num = (flags & SORT_DIGITSASNUMBERS) != 0;
+    bool ign_sym = (flags & NORM_IGNORESYMBOLS) != 0;
+    bool word = !(flags & (SORT_STRINGSORT | NORM_IGNORESYMBOLS));
+    bool nocase = (flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) != 0;
+    uintptr_t pa = ~(uintptr_t)0, pb = ~(uintptr_t)0;
+    int ia = 0, ib = 0, prim_diff = 0, len_diff = 0, case_diff = 0, num_len_diff = 0;
+    bool all_eq = true, all_fast = std_ord;
+    for (;;) {
+        bool ha = (la < 0) ? true : (ia < la);
+        bool hb = (lb < 0) ? true : (ib < lb);
+        WCHAR ca = 0, cb = 0;
+        if (ha) {
+            if (__builtin_expect(!nls_peek_w_page(a, ia, pa, ca), 0)) return 0;
+            if (la < 0 && ca == 0) ha = false;
+        }
+        if (hb) {
+            if (__builtin_expect(!nls_peek_w_page(b, ib, pb, cb), 0)) return 0;
+            if (lb < 0 && cb == 0) hb = false;
+        }
+        if (!ha && !hb) break;
+        if (ha != hb) {
+            all_eq = false;
+            if (!all_fast) return 0;
+            WCHAR c = ha ? ca : cb;
+            if (c >= 0x80u || !nls_ascii_weight_ok(win_ascii_weight[c], word, ign_sym)) return 0;
+            if (!len_diff) len_diff = ha ? 1 : -1;
+            if (ha) ia++; else ib++;
+            continue;
+        }
+        if (ca != cb) all_eq = false;
+        if (all_fast) {
+            if (ca >= 0x80u || cb >= 0x80u) {
+                all_fast = false;
+                if (!all_eq) return 0;
+            } else {
+                uint8_t wa = win_ascii_weight[ca], wb = win_ascii_weight[cb];
+                if (!nls_ascii_weight_ok(wa, word, ign_sym) || !nls_ascii_weight_ok(wb, word, ign_sym)) {
+                    all_fast = false;
+                    if (!all_eq) return 0;
+                } else if (digits_num && !prim_diff && ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9') {
+                    /* Inline SORT_DIGITSASNUMBERS comparison of two ASCII digit runs (arbitrary length, zero overflow). */
+                    int sa = ia, sb = ib;
+                    int ea = ia + 1, eb = ib + 1;
+                    while (la < 0 || ea < la) {
+                        WCHAR d = 0;
+                        if (__builtin_expect(!nls_peek_w_page(a, ea, pa, d), 0)) return 0;
+                        if (d < '0' || d > '9') break;
+                        ea++;
+                    }
+                    while (lb < 0 || eb < lb) {
+                        WCHAR d = 0;
+                        if (__builtin_expect(!nls_peek_w_page(b, eb, pb, d), 0)) return 0;
+                        if (d < '0' || d > '9') break;
+                        eb++;
+                    }
+                    int za = sa, zb = sb;
+                    while (za < ea && a[za] == '0') za++;
+                    while (zb < eb && b[zb] == '0') zb++;
+                    int na = ea - za, nb = eb - zb;
+                    if (na != nb) {
+                        all_eq = false;
+                        prim_diff = (na < nb) ? -1 : 1;
+                    } else {
+                        for (int k = 0; k < na; k++) {
+                            if (a[za + k] != b[zb + k]) {
+                                all_eq = false;
+                                prim_diff = (a[za + k] < b[zb + k]) ? -1 : 1;
+                                break;
+                            }
+                        }
+                        if (!prim_diff && (ea - sa) != (eb - sb)) {
+                            all_eq = false;
+                            if (!num_len_diff) num_len_diff = ((ea - sa) > (eb - sb)) ? -1 : 1;
+                        }
+                    }
+                    ia = ea;
+                    ib = eb;
+                    continue;
+                } else {
+                    if (!prim_diff && wa != wb) prim_diff = (wa < wb) ? -1 : 1;
+                    if (!case_diff && ca != cb) case_diff = (ca > cb) ? -1 : 1;
+                }
+            }
+        } else if (!all_eq) {
+            return 0;
+        }
+        ia++; ib++;
+    }
+    if (all_eq) return 2;
+    if (!all_fast) return 0;
+    if (prim_diff) return prim_diff < 0 ? 1 : 3;
+    if (len_diff) return len_diff < 0 ? 1 : 3;
+    if (!nocase && case_diff) return case_diff < 0 ? 1 : 3;
+    if (num_len_diff) return num_len_diff < 0 ? 1 : 3;
+    return 2;
+}
 } // namespace
 
 int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
 {
     if (!validate_compare(flags)) return 0;
     if (!l || !a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (int fast = nls_compare_w_fast(l, flags, a, la, b, lb)) return fast;
     if (la < -1) la = -1;
     if (lb < -1) lb = -1;
     bool ta = false, tb = false;
@@ -1685,30 +1886,52 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     len = rs;
     /* Win11 omits default lowercase case weights so LCMAP_SORTKEY|NORM_IGNORECASE on uppercase
      * equals LCMAP_SORTKEY on lowercase. Lowercase into the tertiary collator when ignoring case only. */
+    WCHAR lc_stack[256];
     std::vector<WCHAR> lc_buf;
     DWORD eff_flags = flags;
     if ((flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) && !(flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC))) {
-        if (!tt::try_vec_grow(lc_buf, (size_t)len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        WCHAR *dst = lc_stack;
+        if (len > 256) {
+            if (!tt::try_vec_grow(lc_buf, (size_t)len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            lc_buf.resize((size_t)len);
+            dst = lc_buf.data();
+        }
         const bool tr = l && turkic(l) && (flags & NORM_LINGUISTIC_CASING);
+        int o = 0;
         for (int i = 0; i < len; ) {
+            WCHAR c0 = s[i];
+            if (__builtin_expect(c0 < 0x80u, 1)) {
+                if (c0 >= 'A' && c0 <= 'Z') dst[o++] = (tr && c0 == 'I') ? 0x131 : (WCHAR)(c0 + 32);
+                else dst[o++] = c0;
+                i++;
+                continue;
+            }
+            if (!U16_IS_SURROGATE(c0)) {
+                if (tr && c0 == 0x130) { dst[o++] = 'i'; i++; continue; }
+                WCHAR lo = tt_downcase16_hot(c0);
+                if (lo != c0) { dst[o++] = lo; i++; continue; }
+                UChar32 ul = u_tolower((UChar32)c0);
+                if (ul != (UChar32)c0 && (u_toupper(ul) == (UChar32)c0 || u_totitle(ul) == (UChar32)c0) && ul <= 0xFFFF)
+                    dst[o++] = (WCHAR)ul;
+                else
+                    dst[o++] = c0;
+                i++;
+                continue;
+            }
             UChar32 cp;
             U16_NEXT(s, i, len, cp);
-            if (tr && cp == 'I') cp = 0x131;
-            else if (tr && cp == 0x130) cp = 'i';
-            else {
-                UChar32 lo = u_tolower(cp);
-                if (lo != cp && (u_toupper(lo) == cp || u_totitle(lo) == cp)) cp = lo;
-            }
+            UChar32 lo = u_tolower(cp);
+            if (lo != cp && (u_toupper(lo) == cp || u_totitle(lo) == cp)) cp = lo;
             if (cp <= 0xFFFF) {
-                lc_buf.push_back((WCHAR)cp);
+                dst[o++] = (WCHAR)cp;
             } else {
                 UChar pair[2]; int32_t pn = 0; UBool err = false;
                 U16_APPEND(pair, pn, 2, cp, err);
-                if (!err) for (int32_t j = 0; j < pn; j++) lc_buf.push_back((WCHAR)pair[j]);
+                if (!err) for (int32_t j = 0; j < pn && o < len; j++) dst[o++] = (WCHAR)pair[j];
             }
         }
-        s = lc_buf.data();
-        len = (int)lc_buf.size();
+        s = dst;
+        len = o;
         eff_flags &= ~(NORM_IGNORECASE | LINGUISTIC_IGNORECASE);
     }
     bool native;
@@ -1717,7 +1940,7 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     prepared p;
     if (!prepare(eff_flags, native, s, len, p)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     specials sm, ka, w, sp;
-    collect_specials(eff_flags, s, len, sm, ka, w, sp);
+    if (!plain(s, len)) collect_specials(eff_flags, s, len, sm, ka, w, sp);
     uint8_t kbuf[512];
     int32_t kn = ucol_getSortKey(c, U(p.s), p.n, kbuf, sizeof kbuf);
     if (kn <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1800,12 +2023,29 @@ inline WCHAR case_unit(bool upper, WCHAR c)
     if (__builtin_expect(!__atomic_load_n(&case_filled[upper][c >> 8], __ATOMIC_ACQUIRE), 0)) fill_case_tab(upper, c >> 8);
     return case_tab[upper][c];
 }
+/* Non-Turkic LCMAP_LINGUISTIC_CASING BMP table (skips round-trip filter, matching map_case for non-Turkic l). */
+WCHAR ling_case_tab[2][0x10000];
+uint8_t ling_case_filled[2][256];
+WINAPI __attribute__((noinline, cold)) void fill_ling_case_tab(bool upper, unsigned page)
+{
+    for (unsigned c = page << 8; c < (page + 1) << 8; c++) {
+        UChar32 m = upper ? u_toupper((UChar32)c) : u_tolower((UChar32)c);
+        __atomic_store_n(&ling_case_tab[upper][c], (WCHAR)(m <= 0xFFFF ? m : c), __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&ling_case_filled[upper][page], 1, __ATOMIC_RELEASE);
+}
+inline WCHAR ling_case_unit(bool upper, WCHAR c)
+{
+    if (__builtin_expect(!__atomic_load_n(&ling_case_filled[upper][c >> 8], __ATOMIC_ACQUIRE), 0)) fill_ling_case_tab(upper, c >> 8);
+    return ling_case_tab[upper][c];
+}
 /* per-character case mapping: lengths never change, as on Windows */
 void case_map(const tt_nls_locale *l, bool upper, WCHAR *s, int n)
 {
+    const bool is_tr = l && turkic(l);
     for (int i = 0; i < n; i++) {
         WCHAR c = s[i];
-        if (c < 0x80) { if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) { if (!(l && turkic(l) && (c == 'i' || c == 'I'))) { s[i] = (WCHAR)(c ^ 0x20); continue; } } else continue; }
+        if (c < 0x80) { if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) { if (!(is_tr && (c == 'i' || c == 'I'))) { s[i] = (WCHAR)(c ^ 0x20); continue; } } else continue; }
         if (U16_IS_LEAD(c) && i + 1 < n && U16_IS_TRAIL(s[i + 1])) {
             UChar32 cp = U16_GET_SUPPLEMENTARY(c, s[i + 1]), m = map_case(l, upper, cp);
             if (m > 0xFFFF) { s[i] = U16_LEAD(m); s[i + 1] = U16_TRAIL(m); }
@@ -1813,24 +2053,108 @@ void case_map(const tt_nls_locale *l, bool upper, WCHAR *s, int n)
             continue;
         }
         if (!l) { s[i] = case_unit(upper, c); continue; }
+        if (!is_tr) { s[i] = ling_case_unit(upper, c); continue; }
         UChar32 m = map_case(l, upper, c);
         if (m <= 0xFFFF) s[i] = (WCHAR)m;
     }
+}
+/* Per-thread reusable ICU handles (cleaned up automatically at thread exit via pthread_key destructor). */
+struct NlsThreadIcuCache {
+    UCollator *search_coll = nullptr;
+    UStringSearch *search = nullptr;
+    char title_icu[100] = {};
+    UBreakIterator *title_bi = nullptr;
+    UCaseMap *title_csm = nullptr;
+    UTransliterator *trans[4] = {};
+    ~NlsThreadIcuCache() {
+        if (search) usearch_close(search);
+        if (title_bi) ubrk_close(title_bi);
+        if (title_csm) ucasemap_close(title_csm);
+        for (auto *t : trans) if (t) utrans_close(t);
+    }
+};
+pthread_once_t nls_tls_key_once = PTHREAD_ONCE_INIT;
+pthread_key_t nls_tls_key;
+bool nls_tls_key_ok;
+void nls_tls_dtor(void *p) { delete (NlsThreadIcuCache *)p; }
+void nls_tls_init(void) { nls_tls_key_ok = (pthread_key_create(&nls_tls_key, nls_tls_dtor) == 0); }
+NlsThreadIcuCache *nls_thread_icu_cache(void)
+{
+    pthread_once(&nls_tls_key_once, nls_tls_init);
+    if (!nls_tls_key_ok) return nullptr;
+    auto *c = (NlsThreadIcuCache *)pthread_getspecific(nls_tls_key);
+    if (!c) {
+        c = new (std::nothrow) NlsThreadIcuCache();
+        if (c && pthread_setspecific(nls_tls_key, c) != 0) { delete c; return nullptr; }
+    }
+    return c;
+}
+std::atomic<const UNormalizer2 *> g_nfd_norm{nullptr}, g_nfc_norm{nullptr}, g_nfkc_norm{nullptr};
+const UNormalizer2 *get_nfd_norm()
+{
+    if (const UNormalizer2 *p = g_nfd_norm.load(std::memory_order_acquire)) return p;
+    UErrorCode e = U_ZERO_ERROR;
+    const UNormalizer2 *p = unorm2_getNFDInstance(&e);
+    if (U_SUCCESS(e) && p) g_nfd_norm.store(p, std::memory_order_release);
+    return U_SUCCESS(e) ? p : nullptr;
+}
+const UNormalizer2 *get_nfc_norm()
+{
+    if (const UNormalizer2 *p = g_nfc_norm.load(std::memory_order_acquire)) return p;
+    UErrorCode e = U_ZERO_ERROR;
+    const UNormalizer2 *p = unorm2_getNFCInstance(&e);
+    if (U_SUCCESS(e) && p) g_nfc_norm.store(p, std::memory_order_release);
+    return U_SUCCESS(e) ? p : nullptr;
+}
+const UNormalizer2 *get_nfkc_norm()
+{
+    if (const UNormalizer2 *p = g_nfkc_norm.load(std::memory_order_acquire)) return p;
+    UErrorCode e = U_ZERO_ERROR;
+    const UNormalizer2 *p = unorm2_getNFKCInstance(&e);
+    if (U_SUCCESS(e) && p) g_nfkc_norm.store(p, std::memory_order_release);
+    return U_SUCCESS(e) ? p : nullptr;
 }
 pthread_mutex_t trans_lock = PTHREAD_MUTEX_INITIALIZER;
 UTransliterator *trans[4];
 bool transliterate(int which, ustr &s)
 {
+    if (which != 1) {
+        bool ascii = true;
+        for (char16_t c : s) if (c >= 0x80) { ascii = false; break; }
+        if (ascii) return true;
+    }
     /* Windows' width maps leave the arrows and shapes alone that ICU pairs with U+FFE9..FFEE (bug: U+2190 became U+FFE9) */
     static const char16_t *const ids[4] = { u"[^\\u2190-\\u2193\\u25A0\\u25CB];Fullwidth-Halfwidth",
                                             u"[^\\uFFE9-\\uFFEE];Halfwidth-Fullwidth", u"Hant-Hans", u"Hans-Hant" };
-    tt::ScopedLock l(trans_lock);
-    UErrorCode e = U_ZERO_ERROR;
-    if (!trans[which]) { trans[which] = utrans_openU((const UChar *)ids[which], -1, UTRANS_FORWARD, nullptr, 0, nullptr, &e); if (U_FAILURE(e)) { trans[which] = nullptr; return false; } }
+    NlsThreadIcuCache *tc = nls_thread_icu_cache();
+    UTransliterator *t = tc ? tc->trans[which] : nullptr;
+    if (!t) {
+        tt::ScopedLock l(trans_lock);
+        UErrorCode e = U_ZERO_ERROR;
+        if (!trans[which]) {
+            trans[which] = utrans_openU((const UChar *)ids[which], -1, UTRANS_FORWARD, nullptr, 0, nullptr, &e);
+            if (U_FAILURE(e)) { trans[which] = nullptr; return false; }
+        }
+        if (tc) {
+            e = U_ZERO_ERROR;
+            t = utrans_clone(trans[which], &e);
+            if (U_SUCCESS(e) && t) tc->trans[which] = t;
+            else t = nullptr;
+        }
+        if (!t) {
+            int32_t len = (int32_t)s.size(), limit = len, cap = len * 2 + 16;
+            s.resize((size_t)cap);
+            e = U_ZERO_ERROR;
+            utrans_transUChars(trans[which], (UChar *)s.data(), &len, cap, 0, &limit, &e);
+            if (U_FAILURE(e)) return false;
+            s.resize((size_t)len);
+            return true;
+        }
+    }
     int32_t len = (int32_t)s.size(), limit = len, cap = len * 2 + 16;
     s.resize((size_t)cap);
-    e = U_ZERO_ERROR;
-    utrans_transUChars(trans[which], (UChar *)s.data(), &len, cap, 0, &limit, &e);
+    UErrorCode e = U_ZERO_ERROR;
+    utrans_transUChars(t, (UChar *)s.data(), &len, cap, 0, &limit, &e);
     if (U_FAILURE(e)) return false;
     s.resize((size_t)len);
     return true;
@@ -1933,15 +2257,14 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
             for (size_t i = 0; i + 1 < r.size(); i++)
                 if (r[i] == 0xD835 || r[i] == 0xD83B) { has_math = true; break; }
             if (has_math) {
-                UErrorCode e = U_ZERO_ERROR;
-                const UNormalizer2 *nfkc = unorm2_getNFKCInstance(&e);
-                if (U_SUCCESS(e) && nfkc) {
+                const UNormalizer2 *nfkc = get_nfkc_norm();
+                if (nfkc) {
                     ustr out;
                     out.reserve(r.size());
                     for (size_t i = 0; i < r.size(); ) {
                         if (i + 1 < r.size() && (r[i] == 0xD835 || r[i] == 0xD83B) && r[i + 1] >= 0xDC00 && r[i + 1] <= 0xDFFF) {
                             UChar tmp[8];
-                            e = U_ZERO_ERROR;
+                            UErrorCode e = U_ZERO_ERROR;
                             int32_t dn = unorm2_normalize(nfkc, (const UChar *)&r[i], 2, tmp, 8, &e);
                             if (U_SUCCESS(e) && dn > 0) out.append((const char16_t *)tmp, (size_t)dn);
                             else out.append(&r[i], 2);
@@ -1965,8 +2288,8 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     case NORM_IGNORENONSPACE: case NORM_IGNORESYMBOLS: case NORM_IGNORENONSPACE | NORM_IGNORESYMBOLS: {
         if (casef) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
         ustr o;
+        const UNormalizer2 *nfd = get_nfd_norm(), *nfc = get_nfc_norm();
         UErrorCode e = U_ZERO_ERROR;
-        const UNormalizer2 *nfd = unorm2_getNFDInstance(&e), *nfc = unorm2_getNFCInstance(&e);
         if (base & NORM_IGNORENONSPACE) {
             size_t tcap = 0;
             if (r.size() > (size_t)INT32_MAX || !tt::checked_mul((size_t)sl, (size_t)4, &tcap) ||
@@ -2008,16 +2331,47 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     }
     if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE (Win11 26100: preserve all-uppercase acronyms like "WORLD", title-case mixed/lower words like "hELLO"->"Hello") */
         if (r.size() > (size_t)INT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        NlsThreadIcuCache *tc = nls_thread_icu_cache();
+        UBreakIterator *bi = nullptr;
+        UCaseMap *csm = nullptr;
+        bool owned = false;
         UErrorCode e = U_ZERO_ERROR;
-        UBreakIterator *bi = ubrk_open(UBRK_WORD, L->icu, (const UChar *)r.data(), (int32_t)r.size(), &e);
-        UErrorCode ce = U_ZERO_ERROR;
-        UCaseMap *csm = ucasemap_open(L->icu, U_TITLECASE_WHOLE_STRING, &ce);
-        if (U_SUCCESS(e) && bi && U_SUCCESS(ce) && csm) {
+        if (tc) {
+            if (!tc->title_bi || !tc->title_csm || strcmp(tc->title_icu, L->icu) != 0) {
+                if (tc->title_bi) { ubrk_close(tc->title_bi); tc->title_bi = nullptr; }
+                if (tc->title_csm) { ucasemap_close(tc->title_csm); tc->title_csm = nullptr; }
+                UErrorCode be = U_ZERO_ERROR, ce = U_ZERO_ERROR;
+                UBreakIterator *nbi = ubrk_open(UBRK_WORD, L->icu, nullptr, 0, &be);
+                UCaseMap *ncsm = ucasemap_open(L->icu, U_TITLECASE_WHOLE_STRING, &ce);
+                if (U_SUCCESS(be) && nbi && U_SUCCESS(ce) && ncsm) {
+                    tc->title_bi = nbi;
+                    tc->title_csm = ncsm;
+                    snprintf(tc->title_icu, sizeof tc->title_icu, "%s", L->icu);
+                } else {
+                    if (nbi) ubrk_close(nbi);
+                    if (ncsm) ucasemap_close(ncsm);
+                }
+            }
+            bi = tc->title_bi;
+            csm = tc->title_csm;
+            if (bi) ubrk_setText(bi, (const UChar *)r.data(), (int32_t)r.size(), &e);
+        } else {
+            UErrorCode ce = U_ZERO_ERROR;
+            bi = ubrk_open(UBRK_WORD, L->icu, (const UChar *)r.data(), (int32_t)r.size(), &e);
+            csm = ucasemap_open(L->icu, U_TITLECASE_WHOLE_STRING, &ce);
+            if (U_FAILURE(ce)) { if (csm) ucasemap_close(csm); csm = nullptr; }
+            owned = true;
+        }
+        auto cleanup_tc = [&] {
+            if (owned) { if (bi) ubrk_close(bi); if (csm) ucasemap_close(csm); }
+        };
+        if (U_SUCCESS(e) && bi && csm) {
             std::u16string out_tc;
             if (!tt::try_str_reserve(out_tc, r.size())) {
-                ubrk_close(bi); ucasemap_close(csm);
+                cleanup_tc();
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
             }
+            UChar stmp[256];
             std::unique_ptr<UChar[]> tmp;
             size_t tmp_cap = 0;
             int32_t pos = ubrk_first(bi);
@@ -2026,6 +2380,8 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
                 if (next == UBRK_DONE) break;
                 bool has_lower = false;
                 for (int32_t k = pos; k < next; ) {
+                    WCHAR c0 = (WCHAR)r[(size_t)k];
+                    if (c0 < 0x80u) { if (c0 >= 'a' && c0 <= 'z') { has_lower = true; break; } k++; continue; }
                     UChar32 cp;
                     U16_NEXT(r.data(), k, next, cp);
                     if (u_isULowercase(cp)) { has_lower = true; break; }
@@ -2035,44 +2391,52 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
                     /* All-uppercase acronym ("WORLD") or non-cased segment: keep verbatim */
                     size_t need = 0;
                     if (!tt::checked_add(out_tc.size(), seg_len, &need) || !tt::try_str_reserve(out_tc, need)) {
-                        ubrk_close(bi); ucasemap_close(csm);
+                        cleanup_tc();
                         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
                     }
                     out_tc.append(r.data() + pos, seg_len);
                 } else {
                     size_t want = (seg_len <= (size_t)INT32_MAX - 8u) ? (seg_len + 8u) : (size_t)INT32_MAX;
-                    if (want > tmp_cap) {
-                        tmp.reset(new (std::nothrow) UChar[want]);
-                        if (!tmp) {
-                            ubrk_close(bi); ucasemap_close(csm);
-                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                    UChar *tbuf = stmp;
+                    size_t tcap = 256;
+                    if (want > 256) {
+                        if (want > tmp_cap) {
+                            tmp.reset(new (std::nothrow) UChar[want]);
+                            if (!tmp) {
+                                cleanup_tc();
+                                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
+                            }
+                            tmp_cap = want;
                         }
-                        tmp_cap = want;
+                        tbuf = tmp.get();
+                        tcap = tmp_cap;
                     }
                     UErrorCode te = U_ZERO_ERROR;
-                    int32_t n = ucasemap_toTitle(csm, tmp.get(), (int32_t)tmp_cap,
+                    int32_t n = ucasemap_toTitle(csm, tbuf, (int32_t)tcap,
                                                  (const UChar *)(r.data() + pos), (int32_t)seg_len, &te);
                     if (te == U_BUFFER_OVERFLOW_ERROR && n > 0) {
                         if (n >= INT32_MAX) {
-                            ubrk_close(bi); ucasemap_close(csm);
+                            cleanup_tc();
                             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
                         }
                         size_t grow = (size_t)n + 1u;
                         tmp.reset(new (std::nothrow) UChar[grow]);
                         if (!tmp) {
-                            ubrk_close(bi); ucasemap_close(csm);
+                            cleanup_tc();
                             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
                         }
                         tmp_cap = grow;
+                        tbuf = tmp.get();
+                        tcap = tmp_cap;
                         te = U_ZERO_ERROR;
-                        n = ucasemap_toTitle(csm, tmp.get(), (int32_t)tmp_cap,
+                        n = ucasemap_toTitle(csm, tbuf, (int32_t)tcap,
                                              (const UChar *)(r.data() + pos), (int32_t)seg_len, &te);
                     }
-                    const char16_t *src_p = (U_SUCCESS(te) && n >= 0) ? (const char16_t *)tmp.get() : (r.data() + pos);
+                    const char16_t *src_p = (U_SUCCESS(te) && n >= 0) ? (const char16_t *)tbuf : (r.data() + pos);
                     size_t src_n = (U_SUCCESS(te) && n >= 0) ? (size_t)n : seg_len;
                     size_t need = 0;
                     if (!tt::checked_add(out_tc.size(), src_n, &need) || !tt::try_str_reserve(out_tc, need)) {
-                        ubrk_close(bi); ucasemap_close(csm);
+                        cleanup_tc();
                         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0;
                     }
                     out_tc.append(src_p, src_n);
@@ -2081,8 +2445,7 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
             }
             r = std::move(out_tc);
         }
-        if (bi) ubrk_close(bi);
-        if (csm) ucasemap_close(csm);
+        cleanup_tc();
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
     int ret = put_out(r, d, dl);
@@ -2228,10 +2591,12 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
 static unsigned locale_acp(const tt_nls_locale *L, DWORD flags)
 {
     if ((flags & USE_CP_ACP) || L->lcid == tt_nls_user()->lcid) return tt_acp;
+    uint32_t cached = L->ansi_cp.load(std::memory_order_acquire);
+    if (__builtin_expect(cached != 0, 1)) return cached == 1u ? tt_acp : cached;
     char n[90];
     tt_utf16_to_utf8(L->name, -1, n, sizeof n);
-    if (tt_locale_oem_cp(n) == 65001) return tt_acp;
-    unsigned cp = tt_locale_ansi_cp(n);
+    unsigned cp = (tt_locale_oem_cp(n) == 65001) ? 0u : tt_locale_ansi_cp(n);
+    const_cast<tt_nls_locale *>(L)->ansi_cp.store(cp ? cp : 1u, std::memory_order_release);
     return cp ? cp : tt_acp;
 }
 extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
@@ -2265,195 +2630,17 @@ static WINAPI TT_NOSP int give_name(const tt_nls_locale *l, WCHAR *b, int n)
     if (n < 0 || (n && !b)) return nls_err_zero(ERROR_INVALID_PARAMETER);
     if (!n) return (int)len + 1;
     if ((size_t)n < len + 1) {
+        if (__builtin_expect(!tt_touch_write_byte(b) || !tt_touch_write_byte((char *)(b + n - 1) + 1), 0))
+            return nls_err_zero(ERROR_INVALID_PARAMETER);
         for (int i = 0; i < n - 1; i++) b[i] = l->name[i];
         b[n - 1] = 0;
         return nls_err_zero(ERROR_INSUFFICIENT_BUFFER);
     }
+    if (__builtin_expect(!tt_touch_write_byte(b) || !tt_touch_write_byte((char *)(b + len) + 1), 0))
+        return nls_err_zero(ERROR_INVALID_PARAMETER);
     for (size_t i = 0; i <= len; i++) b[i] = l->name[i];
     return (int)len + 1;
 }
-static WINAPI TT_NOSP int tt_GetUserDefaultLocaleName(WCHAR *b, int n) { return give_name(nls_user_fast(), b, n); }
-static WINAPI TT_NOSP int tt_GetSystemDefaultLocaleName(WCHAR *b, int n) { return give_name(nls_user_fast(), b, n); }
-/* LCID_INSTALLED (1) and LCID_SUPPORTED (2): every locale ICU has */
-static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
-{
-    if (flags & ~3u) return FALSE;
-    if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return FALSE;
-    return tt_nls_from_lcid(lcid) != nullptr;
-}
-static bool normalize_locale_us(const WCHAR *name, WCHAR (&norm)[100])
-{
-    size_t i = 0; bool had_us = false;
-    for (; name[i] && i + 1 < 100; i++) {
-        WCHAR c = name[i];
-        if (c == '_') { c = '-'; had_us = true; }
-        norm[i] = c;
-    }
-    if (!had_us || name[i]) return false;
-    norm[i] = 0;
-    return true;
-}
-/* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE).
- * IsValidLocaleName normalizes '_' separators to '-' (e.g. "DE_de_PHONEB", "DE_de-phoneb"). */
-static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name)
-{
-    if (!name || ieq(name, (const WCHAR *)u"!x-sys-default-locale")) return FALSE;
-    if (tt_nls_from_name(name) || valid_tag(name)) return TRUE;
-    WCHAR norm[100];
-    return normalize_locale_us(name, norm) && tt_nls_from_name(norm) != nullptr;
-}
-
-static const tt_nls_locale *specific(const tt_nls_locale *l);
-/* GetLocaleInfoA/W take LOCALE_CUSTOM_UNSPECIFIED as the user's locale (Win10+) */
-static const tt_nls_locale *info_lcid_or_fail(DWORD lcid) { return lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid); }
-static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
-{
-    const tt_nls_locale *l = info_lcid_or_fail(lcid);
-    if (l && l->neutral) l = specific(l);
-    return l ? tt_nls_info(l, type, b, n) : 0;
-}
-static WINAPI int tt_GetLocaleInfoEx(const WCHAR *name, DWORD type, WCHAR *b, int n)
-{
-    const tt_nls_locale *l = name_or_transient(name);
-    if (l && l->neutral && (type & 0xFFFF) == 0x0001 /* LOCALE_ILANGUAGE */) l = specific(l);
-    return l ? tt_nls_info(l, type, b, n) : 0;
-}
-static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
-{
-    const tt_nls_locale *l = info_lcid_or_fail(lcid);
-    if (!l) return 0;
-    if (l->neutral) l = specific(l);
-    if (n < 0 || (n && !b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    /* the A form has no LOCALE_SSHORTTIME and no genitive names (Windows: ERROR_INVALID_FLAGS, buffer untouched) */
-    if ((type & 0xFFFF) == 0x79 || (type & RETURN_GENITIVE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    if (type & RETURN_NUMBER) {
-        DWORD v; if (!tt_nls_info(l, type, (WCHAR *)&v, 2)) return 0;
-        if (!n) return 4;
-        if (n < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        memcpy(b, &v, 4); return 4;
-    }
-    int wn = tt_nls_info(l, type, nullptr, 0);
-    if (!wn) return 0;
-    std::vector<WCHAR> w((size_t)wn);
-    tt_nls_info(l, type, w.data(), wn);
-    std::vector<char> tmp;
-    int an;
-    if ((type & 0xFFFF) == 0x58) {   /* LOCALE_FONTSIGNATURE: the binary LOCALESIGNATURE as it is (32 bytes), no conversion */
-        an = wn * (int)sizeof(WCHAR);
-        tmp.assign((const char *)w.data(), (const char *)w.data() + an);
-    } else {
-        unsigned cp = locale_acp(l, type);
-        if (tt_cp_resolve(cp) != 65001)
-            for (WCHAR &c : w) if (c == 0x202F) c = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
-        an = tt_utf16_to_mb(cp, w.data(), wn, nullptr, 0);
-        if (an <= 0) return 0;
-        tmp.resize((size_t)an);
-        an = tt_utf16_to_mb(cp, w.data(), wn, tmp.data(), an);
-    }
-    if (an <= 0) return 0;
-    if (!n) return an;
-    if (n < an) {
-        if (b && n > 0 && tt_mem_writable(b, (size_t)n)) memcpy(b, tmp.data(), (size_t)n);
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    memcpy(b, tmp.data(), (size_t)an);
-    return an;
-}
-/* neutral names map to their specific locale unless LOCALE_ALLOW_NEUTRAL_NAMES */
-/* a neutral locale's specific one: ICU's likely region, except where Windows picks another (Win11: LANG_ARABIC is
- * ar-SA, "sr" sr-Latn-RS, "zh-Hant"/0x7C04 zh-HK; bug: ar-EG, sr-Cyrl-RS, zh-TW) */
-static const tt_nls_locale *specific(const tt_nls_locale *l)
-{
-    if (!l->neutral) return l;
-    static const struct { const char16_t *neutral, *specific; } win_default[] = {
-        { u"ar", u"ar-SA" }, { u"sr", u"sr-Latn-RS" }, { u"zh-Hant", u"zh-HK" }, { u"iu", u"iu-Latn-CA" },
-        { u"tzm", u"tzm-Latn-DZ" }, { u"ti", u"ti-ER" }, { u"ia", u"ia-001" } };
-    for (const auto &d : win_default)
-        if (ieq(l->name, (const WCHAR *)d.neutral))
-            if (const tt_nls_locale *s = tt_nls_from_name((const WCHAR *)d.specific)) return s;
-    WCHAR n[86];
-    if (!windows_name(l->full(), n, 86)) return l;
-    const tt_nls_locale *s = tt_nls_from_name(n);
-    return s ? s : l;
-}
-static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
-{
-    if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    const tt_nls_locale *l = tt_nls_from_name_any(name);
-    if (!l && name) {
-        WCHAR norm[100];
-        if (normalize_locale_us(name, norm)) l = tt_nls_from_name(norm);
-    }
-    if (!l && valid_tag(name)) return 0x1000;   /* "xx-XX": LOCALE_CUSTOM_UNSPECIFIED (Win11 26100), also past the cap */
-    if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
-    return l->lcid;
-}
-static WINAPI int tt_LCIDToLocaleName(DWORD lcid, WCHAR *b, int n, DWORD flags)
-{
-    if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    const tt_nls_locale *l = lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid);
-    if (!l) return 0;
-    if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
-    return give_name(l, b, n);
-}
-static WINAPI int tt_ResolveLocaleName(const WCHAR *name, WCHAR *b, int n)
-{
-    if (name && name[0]) {
-        static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
-        if (!ieq(name, sysdef)) {
-            for (const WCHAR *p = name; *p; p++) {
-                WCHAR c = *p;
-                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-                if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-            }
-        }
-    }
-    const tt_nls_locale *l = tt_nls_from_name(name);
-    if (!l && name && name[0]) {
-        /* Try stripping trailing subtags separated by '_' or '-' (e.g. "fr-CH_XX" -> "fr-CH", "en-RR" -> "en") */
-        WCHAR tmp[100]; size_t tlen = 0;
-        for (; name[tlen] && tlen + 1 < 100; tlen++) tmp[tlen] = name[tlen];
-        tmp[tlen] = 0;
-        while (tlen > 0 && !l) {
-            size_t cut = tlen;
-            while (cut > 0 && tmp[cut - 1] != '-' && tmp[cut - 1] != '_') cut--;
-            if (cut == 0) break;
-            tmp[cut - 1] = 0;
-            tlen = cut - 1;
-            l = tt_nls_from_name(tmp);
-        }
-    }
-    if (l && l->name[0]) {
-        /* ResolveLocaleName strips alternate-sort suffixes ("de-DE_phoneb" -> "de-DE") */
-        const WCHAR *us = nullptr;
-        for (const WCHAR *p = l->name; *p; p++) if (*p == '_') { us = p; break; }
-        if (us) {
-            WCHAR base[100]; size_t bl = (size_t)(us - l->name);
-            if (bl < 100) {
-                memcpy(base, l->name, bl * sizeof(WCHAR));
-                base[bl] = 0;
-                if (const tt_nls_locale *bl_loc = tt_nls_from_name(base)) l = bl_loc;
-            }
-        }
-    }
-    if (!l) { WCHAR e[1] = { 0 }; if (n < 1 && b) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; } if (b && n) b[0] = e[0]; return 1; }
-    return give_name(specific(l), b, b ? n : 0);
-}
-static WINAPI __attribute__((noinline, cold)) DWORD convert_default_locale_slow(DWORD lcid)
-{
-    const tt_nls_locale *l = tt_nls_from_lcid(lcid);
-    if (l && l->neutral) l = specific(l);
-    return l ? l->lcid : lcid;
-}
-static WINAPI TT_NOSP DWORD tt_ConvertDefaultLocale(DWORD lcid)
-{
-    if (lcid == 0x400 || lcid == 0x800 || lcid == 0 || lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED, Win10+ */) return nls_user_fast()->lcid;
-    if (lcid == 0x005Du) return 0x085Du;   /* LANG_INUKTITUT neutral -> iu-Latn-CA (Win11 26100) */
-    return convert_default_locale_slow(lcid);
-}
-
 static inline __attribute__((always_inline)) const tt_nls_locale *nls_lcid_fast(DWORD lcid)
 {
     if (lcid == 0 || lcid == 0x400 || lcid == 0x800 || lcid == 0xC00 || lcid == 0x1400)
@@ -2494,145 +2681,411 @@ static inline __attribute__((always_inline)) const tt_nls_locale *nls_loc_fast(c
         y = cname[i];
     }
 }
-static inline __attribute__((always_inline)) bool nls_is_ascii_alnum(uint32_t c)
+static inline __attribute__((always_inline)) const tt_nls_locale *nls_specific_fast(const tt_nls_locale *l)
 {
-    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return !l->neutral ? l : l->specific_loc.load(std::memory_order_acquire);
 }
-/* Zero-spill page-safe UTF-16 compare fast path: returns 1/2/3 on hit, 0 to fall back to ICU/slow path. */
-static inline __attribute__((always_inline)) int nls_compare_w_fast(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
+static inline __attribute__((always_inline)) int nls_info_fast(const tt_nls_locale *l, DWORD type, WCHAR *buf, int len)
 {
-    if (__builtin_expect((flags & ~COMPARE_FLAGS) != 0, 0)) return 0;
-    if (la == 0 && lb == 0) return 2;
-    if (la < -1) la = -1;
-    if (lb < -1) lb = -1;
-    bool en_or_inv = l->invariant || (l->lcid & 0x3FFu) == 0x09u;
-    bool allow_alnum = en_or_inv && !(flags & SORT_DIGITSASNUMBERS);
-    bool nocase = (flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) != 0;
-    uintptr_t pa = ~(uintptr_t)0, pb = ~(uintptr_t)0;
-    int ia = 0, ib = 0, prim_diff = 0, case_diff = 0;
-    bool all_eq = true, all_alnum = allow_alnum;
-    for (;;) {
-        bool ha = (la < 0) ? true : (ia < la);
-        bool hb = (lb < 0) ? true : (ib < lb);
-        WCHAR ca = 0, cb = 0;
-        if (ha) {
-            uintptr_t addr = (uintptr_t)(a + ia);
-            if (__builtin_expect(addr < (uintptr_t)a || addr > UINTPTR_MAX - 1u, 0)) return 0;
-            if ((addr >> 12) != pa || ((addr + 1u) >> 12) != pa) {
-                if (__builtin_expect(!tt_peek_u16((const void *)addr, &ca), 0)) return 0;
-                pa = (addr + 1u) >> 12;
-            } else {
-                ca = a[ia];
-            }
-            if (la < 0 && ca == 0) ha = false;
-        }
-        if (hb) {
-            uintptr_t addr = (uintptr_t)(b + ib);
-            if (__builtin_expect(addr < (uintptr_t)b || addr > UINTPTR_MAX - 1u, 0)) return 0;
-            if ((addr >> 12) != pb || ((addr + 1u) >> 12) != pb) {
-                if (__builtin_expect(!tt_peek_u16((const void *)addr, &cb), 0)) return 0;
-                pb = (addr + 1u) >> 12;
-            } else {
-                cb = b[ib];
-            }
-            if (lb < 0 && cb == 0) hb = false;
-        }
-        if (!ha && !hb) break;
-        if (ha != hb) {
-            all_eq = false;
-            if (!all_alnum) return 0;
-            WCHAR c = ha ? ca : cb;
-            if (!nls_is_ascii_alnum(c)) return 0;
-            if (ha) ia++; else ib++;
-            continue;
-        }
-        if (ca != cb) all_eq = false;
-        if (all_alnum) {
-            if (!nls_is_ascii_alnum(ca) || !nls_is_ascii_alnum(cb)) {
-                all_alnum = false;
-                if (!all_eq) return 0;
-            } else {
-                if (!prim_diff) {
-                    uint32_t ka = (ca >= 'A' && ca <= 'Z') ? (uint32_t)(ca | 0x20u) : (uint32_t)ca;
-                    uint32_t kb = (cb >= 'A' && cb <= 'Z') ? (uint32_t)(cb | 0x20u) : (uint32_t)cb;
-                    if (ka != kb) prim_diff = (ka < kb) ? -1 : 1;
-                }
-                if (!case_diff && ca != cb) case_diff = (ca > cb) ? -1 : 1;
-            }
-        } else if (!all_eq) {
-            return 0;
-        }
-        ia++; ib++;
+    if (__builtin_expect(len < 0 || (len && !buf), 0)) return nls_err_zero(ERROR_INVALID_PARAMETER);
+    DWORD t = type & 0xFFFFu;
+    if ((type & RETURN_GENITIVE) || (!(type & NOUSEROVERRIDE) && is_overridable_lctype(t)) || t == 0x58u) return -1;
+    int s = info_slot(t);
+    if (__builtin_expect(s < 0, 0)) return -1;
+    const WCHAR *v = l->info[s].load(std::memory_order_acquire);
+    if (__builtin_expect(!v, 0)) return -1;
+    if (type & RETURN_NUMBER) {
+        if (__builtin_expect(!is_numeric_type(t), 0)) return nls_err_zero(ERROR_INVALID_FLAGS);
+        if (!len) return 2;
+        if (__builtin_expect(len < 2, 0)) return nls_err_zero(ERROR_INSUFFICIENT_BUFFER);
+        DWORD num = parse_w_uint(v, t == 0x01u || t == 0x09u);
+        if (__builtin_expect(!tt_poke<false>((uint32_t *)buf, num), 0)) return nls_err_zero(ERROR_INVALID_PARAMETER);
+        return 2;
     }
-    if (all_eq) return 2;
-    if (!all_alnum) return 0;
-    if (prim_diff) return prim_diff < 0 ? 1 : 3;
-    if (ia != ib) return ia < ib ? 1 : 3;
-    if (!nocase && case_diff) return case_diff < 0 ? 1 : 3;
-    return 2;
+    size_t n = 0;
+    while (v[n]) n++;
+    if (__builtin_expect(n >= 2048u, 0)) return -1;
+    if (!len) return (int)n + 1;
+    if (__builtin_expect((size_t)len < n + 1, 0)) return nls_err_zero(ERROR_INSUFFICIENT_BUFFER);
+    if (__builtin_expect(!tt_touch_write_byte(buf) || !tt_touch_write_byte((char *)(buf + n) + 1), 0))
+        return nls_err_zero(ERROR_INVALID_PARAMETER);
+    for (size_t i = 0; i <= n; i++) buf[i] = v[i];
+    return (int)n + 1;
 }
+static WINAPI TT_NOSP int tt_GetUserDefaultLocaleName(WCHAR *b, int n) { return give_name(nls_user_fast(), b, n); }
+static WINAPI TT_NOSP int tt_GetSystemDefaultLocaleName(WCHAR *b, int n) { return give_name(nls_user_fast(), b, n); }
+/* LCID_INSTALLED (1) and LCID_SUPPORTED (2): every locale ICU has */
+static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
+{
+    if (flags & ~3u) return FALSE;
+    if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return FALSE;
+    return tt_nls_from_lcid(lcid) != nullptr;
+}
+static bool normalize_locale_us(const WCHAR *name, WCHAR (&norm)[100])
+{
+    size_t i = 0; bool had_us = false;
+    for (; name[i] && i + 1 < 100; i++) {
+        WCHAR c = name[i];
+        if (c == '_') { c = '-'; had_us = true; }
+        norm[i] = c;
+    }
+    if (!had_us || name[i]) return false;
+    norm[i] = 0;
+    return true;
+}
+/* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE).
+ * IsValidLocaleName normalizes '_' separators to '-' (e.g. "DE_de_PHONEB", "DE_de-phoneb"). */
+static WINAPI __attribute__((noinline, cold)) BOOL is_valid_locale_name_slow(const WCHAR *name)
+{
+    if (nls_probe_w(name, -1, nullptr) < 0) return FALSE;
+    if (ieq(name, (const WCHAR *)u"!x-sys-default-locale")) return FALSE;
+    if (tt_nls_from_name_any(name) || valid_tag(name)) return TRUE;
+    WCHAR norm[100];
+    return normalize_locale_us(name, norm) && tt_nls_from_name(norm) != nullptr;
+}
+static WINAPI TT_NOSP BOOL tt_IsValidLocaleName(const WCHAR *name)
+{
+    if (__builtin_expect(!name, 0)) return FALSE;
+    uint16_t c0 = 0;
+    if (__builtin_expect(!tt_peek_u16(name, &c0), 0)) return FALSE;
+    if (!c0) return TRUE;
+    if (__builtin_expect(c0 != '!', 1)) {
+        if (__builtin_expect(nls_loc_fast(name) != nullptr, 1)) return TRUE;
+    }
+    return is_valid_locale_name_slow(name);
+}
+
+static const tt_nls_locale *specific(const tt_nls_locale *l);
+/* GetLocaleInfoA/W take LOCALE_CUSTOM_UNSPECIFIED as the user's locale (Win10+) */
+static const tt_nls_locale *info_lcid_or_fail(DWORD lcid) { return lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid); }
+static WINAPI __attribute__((noinline, cold)) int get_locale_info_w_slow(DWORD lcid, DWORD type, WCHAR *b, int n)
+{
+    const tt_nls_locale *l = info_lcid_or_fail(lcid);
+    if (l && l->neutral) l = specific(l);
+    return l ? tt_nls_info(l, type, b, n) : 0;
+}
+static WINAPI TT_NOSP int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
+{
+    const tt_nls_locale *l = nls_lcid_fast(lcid == 0x1000 ? 0x400 : lcid);
+    if (__builtin_expect(l != nullptr, 1)) {
+        l = nls_specific_fast(l);
+        if (__builtin_expect(l != nullptr, 1)) {
+            int res = nls_info_fast(l, type, b, n);
+            if (__builtin_expect(res >= 0, 1)) return res;
+        }
+    }
+    return get_locale_info_w_slow(lcid, type, b, n);
+}
+static WINAPI __attribute__((noinline, cold)) int get_locale_info_ex_slow(const WCHAR *name, DWORD type, WCHAR *b, int n)
+{
+    if (name && nls_probe_w(name, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    const tt_nls_locale *l = name_or_transient(name);
+    if (l && l->neutral && (type & 0xFFFF) == 0x0001 /* LOCALE_ILANGUAGE */) l = specific(l);
+    return l ? tt_nls_info(l, type, b, n) : 0;
+}
+static WINAPI TT_NOSP int tt_GetLocaleInfoEx(const WCHAR *name, DWORD type, WCHAR *b, int n)
+{
+    const tt_nls_locale *l = nls_loc_fast(name);
+    if (__builtin_expect(l != nullptr, 1)) {
+        if (l->neutral && (type & 0xFFFF) == 0x0001u) l = nls_specific_fast(l);
+        if (__builtin_expect(l != nullptr, 1)) {
+            int res = nls_info_fast(l, type, b, n);
+            if (__builtin_expect(res >= 0, 1)) return res;
+        }
+    }
+    return get_locale_info_ex_slow(name, type, b, n);
+}
+static WINAPI __attribute__((noinline, cold)) int get_locale_info_a_slow(DWORD lcid, DWORD type, char *b, int n)
+{
+    const tt_nls_locale *l = info_lcid_or_fail(lcid);
+    if (!l) return 0;
+    if (l->neutral) l = specific(l);
+    if (n < 0 || (n && !b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* the A form has no LOCALE_SSHORTTIME and no genitive names (Windows: ERROR_INVALID_FLAGS, buffer untouched) */
+    if ((type & 0xFFFF) == 0x79 || (type & RETURN_GENITIVE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (type & RETURN_NUMBER) {
+        DWORD v; if (!tt_nls_info(l, type, (WCHAR *)&v, 2)) return 0;
+        if (!n) return 4;
+        if (n < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (!tt_poke_copy(b, &v, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        return 4;
+    }
+    WCHAR wstack[256];
+    std::vector<WCHAR> wheap;
+    WCHAR *wp = wstack;
+    int wn = tt_nls_info(l, type, wstack, 256);
+    if (!wn) {
+        if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;
+        wn = tt_nls_info(l, type, nullptr, 0);
+        if (!wn) return 0;
+        if (!tt::try_vec_grow(wheap, (size_t)wn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        wheap.resize((size_t)wn);
+        wp = wheap.data();
+        wn = tt_nls_info(l, type, wp, wn);
+        if (!wn) return 0;
+    }
+    char astack[512];
+    std::vector<char> aheap;
+    const char *ap = astack;
+    int an = 0;
+    if ((type & 0xFFFF) == 0x58) {   /* LOCALE_FONTSIGNATURE: the binary LOCALESIGNATURE as it is (32 bytes), no conversion */
+        an = wn * (int)sizeof(WCHAR);
+        ap = (const char *)wp;
+    } else {
+        bool ascii = true;
+        for (int i = 0; i < wn; i++) if (wp[i] >= 0x80u) { ascii = false; break; }
+        if (ascii && wn <= (int)sizeof astack) {
+            for (int i = 0; i < wn; i++) astack[i] = (char)wp[i];
+            an = wn;
+        } else {
+            unsigned cp = locale_acp(l, type);
+            if (tt_cp_resolve(cp) != 65001)
+                for (int i = 0; i < wn; i++) if (wp[i] == 0x202F) wp[i] = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
+            an = tt_utf16_to_mb(cp, wp, wn, astack, (int)sizeof astack);
+            if (an <= 0) {
+                an = tt_utf16_to_mb(cp, wp, wn, nullptr, 0);
+                if (an <= 0) return 0;
+                if (!tt::try_vec_grow(aheap, (size_t)an)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+                aheap.resize((size_t)an);
+                an = tt_utf16_to_mb(cp, wp, wn, aheap.data(), an);
+                ap = aheap.data();
+            }
+        }
+    }
+    if (an <= 0) return 0;
+    if (!n) return an;
+    if (n < an) {
+        if (b && n > 0 && tt_mem_writable(b, (size_t)n)) memcpy(b, ap, (size_t)n);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if (!tt_poke_copy(b, ap, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return an;
+}
+static WINAPI TT_NOSP int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
+{
+    if (__builtin_expect(n < 0 || (n && !b), 0)) return nls_err_zero(ERROR_INVALID_PARAMETER);
+    DWORD t = type & 0xFFFFu;
+    const tt_nls_locale *l = nls_lcid_fast(lcid == 0x1000 ? 0x400 : lcid);
+    if (__builtin_expect(l != nullptr, 1)) {
+        if (__builtin_expect(t == 0x79u || (type & RETURN_GENITIVE), 0)) return nls_err_zero(ERROR_INVALID_FLAGS);
+        l = nls_specific_fast(l);
+        if (__builtin_expect(l != nullptr && ((type & NOUSEROVERRIDE) || !is_overridable_lctype(t)) && t != 0x58u, 1)) {
+            int s = info_slot(t);
+            const WCHAR *v = (s >= 0) ? l->info[s].load(std::memory_order_acquire) : nullptr;
+            if (__builtin_expect(v != nullptr, 1)) {
+                if (type & RETURN_NUMBER) {
+                    if (__builtin_expect(!is_numeric_type(t), 0)) return nls_err_zero(ERROR_INVALID_FLAGS);
+                    if (!n) return 4;
+                    if (__builtin_expect(n < 4, 0)) return nls_err_zero(ERROR_INSUFFICIENT_BUFFER);
+                    DWORD num = parse_w_uint(v, t == 0x01u || t == 0x09u);
+                    if (__builtin_expect(!tt_poke<false>((uint32_t *)b, num), 0)) return nls_err_zero(ERROR_INVALID_PARAMETER);
+                    return 4;
+                }
+                size_t len = 0;
+                bool ascii = true;
+                for (; v[len]; len++) if (v[len] >= 0x80u || len >= 2047u) { ascii = false; break; }
+                if (__builtin_expect(ascii, 1)) {
+                    if (!n) return (int)len + 1;
+                    if (__builtin_expect((size_t)n < len + 1, 0)) {
+                        if (tt_touch_write_byte(b) && tt_touch_write_byte(b + n - 1))
+                            for (int i = 0; i < n; i++) b[i] = (char)v[i];
+                        return nls_err_zero(ERROR_INSUFFICIENT_BUFFER);
+                    }
+                    if (__builtin_expect(!tt_touch_write_byte(b) || !tt_touch_write_byte(b + len), 0))
+                        return nls_err_zero(ERROR_INVALID_PARAMETER);
+                    for (size_t i = 0; i <= len; i++) b[i] = (char)v[i];
+                    return (int)len + 1;
+                }
+            }
+        }
+    }
+    return get_locale_info_a_slow(lcid, type, b, n);
+}
+/* neutral names map to their specific locale unless LOCALE_ALLOW_NEUTRAL_NAMES */
+/* a neutral locale's specific one: ICU's likely region, except where Windows picks another (Win11: LANG_ARABIC is
+ * ar-SA, "sr" sr-Latn-RS, "zh-Hant"/0x7C04 zh-HK; bug: ar-EG, sr-Cyrl-RS, zh-TW) */
+static const tt_nls_locale *specific(const tt_nls_locale *l)
+{
+    if (!l->neutral) return l;
+    if (const tt_nls_locale *cached = l->specific_loc.load(std::memory_order_acquire)) return cached;
+    const tt_nls_locale *res = nullptr;
+    static const struct { const char16_t *neutral, *specific; } win_default[] = {
+        { u"ar", u"ar-SA" }, { u"sr", u"sr-Latn-RS" }, { u"zh-Hant", u"zh-HK" }, { u"iu", u"iu-Latn-CA" },
+        { u"tzm", u"tzm-Latn-DZ" }, { u"ti", u"ti-ER" }, { u"ia", u"ia-001" } };
+    for (const auto &d : win_default)
+        if (ieq(l->name, (const WCHAR *)d.neutral)) { res = tt_nls_from_name((const WCHAR *)d.specific); break; }
+    if (!res) {
+        WCHAR n[86];
+        if (windows_name(l->full(), n, 86)) res = tt_nls_from_name(n);
+    }
+    if (!res) res = l;
+    const_cast<tt_nls_locale *>(l)->specific_loc.store(res, std::memory_order_release);
+    return res;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD locale_name_to_lcid_slow(const WCHAR *name, DWORD flags)
+{
+    if (name && nls_probe_w(name, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    const tt_nls_locale *l = tt_nls_from_name_any(name);
+    if (!l && name) {
+        WCHAR norm[100];
+        if (normalize_locale_us(name, norm)) l = tt_nls_from_name(norm);
+    }
+    if (!l && valid_tag(name)) return 0x1000;   /* "xx-XX": LOCALE_CUSTOM_UNSPECIFIED (Win11 26100), also past the cap */
+    if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
+    return l->lcid;
+}
+static WINAPI TT_NOSP DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
+{
+    if (__builtin_expect(flags & ~ALLOW_NEUTRAL, 0)) return (DWORD)nls_err_zero(ERROR_INVALID_PARAMETER);
+    const tt_nls_locale *l = nls_loc_fast(name);
+    if (__builtin_expect(l != nullptr, 1)) {
+        if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = nls_specific_fast(l);
+        if (__builtin_expect(l != nullptr, 1)) return l->lcid;
+    }
+    return locale_name_to_lcid_slow(name, flags);
+}
+static WINAPI __attribute__((noinline, cold)) int lcid_to_locale_name_slow(DWORD lcid, WCHAR *b, int n, DWORD flags)
+{
+    const tt_nls_locale *l = lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid);
+    if (!l) return 0;
+    if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
+    return give_name(l, b, n);
+}
+static WINAPI TT_NOSP int tt_LCIDToLocaleName(DWORD lcid, WCHAR *b, int n, DWORD flags)
+{
+    if (__builtin_expect(flags & ~ALLOW_NEUTRAL, 0)) return nls_err_zero(ERROR_INVALID_PARAMETER);
+    const tt_nls_locale *l = nls_lcid_fast(lcid == 0x1000 ? 0x400 : lcid);
+    if (__builtin_expect(l != nullptr, 1)) {
+        if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = nls_specific_fast(l);
+        if (__builtin_expect(l != nullptr, 1)) return give_name(l, b, n);
+    }
+    return lcid_to_locale_name_slow(lcid, b, n, flags);
+}
+static WINAPI __attribute__((noinline, cold)) int resolve_locale_name_slow(const WCHAR *name, WCHAR *b, int n)
+{
+    if (name && nls_probe_w(name, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (name && name[0]) {
+        static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
+        if (!ieq(name, sysdef)) {
+            for (const WCHAR *p = name; *p; p++) {
+                WCHAR c = *p;
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            }
+        }
+    }
+    const tt_nls_locale *l = tt_nls_from_name(name);
+    if (!l && name && name[0]) {
+        /* Try stripping trailing subtags separated by '_' or '-' (e.g. "fr-CH_XX" -> "fr-CH", "en-RR" -> "en") */
+        WCHAR tmp[100]; size_t tlen = 0;
+        for (; name[tlen] && tlen + 1 < 100; tlen++) tmp[tlen] = name[tlen];
+        tmp[tlen] = 0;
+        while (tlen > 0 && !l) {
+            size_t cut = tlen;
+            while (cut > 0 && tmp[cut - 1] != '-' && tmp[cut - 1] != '_') cut--;
+            if (cut == 0) break;
+            tmp[cut - 1] = 0;
+            tlen = cut - 1;
+            l = tt_nls_from_name(tmp);
+        }
+    }
+    if (l && l->name[0]) {
+        /* ResolveLocaleName strips alternate-sort suffixes ("de-DE_phoneb" -> "de-DE") */
+        const WCHAR *us = nullptr;
+        for (const WCHAR *p = l->name; *p; p++) if (*p == '_') { us = p; break; }
+        if (us) {
+            WCHAR base[100]; size_t bl = (size_t)(us - l->name);
+            if (bl < 100) {
+                memcpy(base, l->name, bl * sizeof(WCHAR));
+                base[bl] = 0;
+                if (const tt_nls_locale *bl_loc = tt_nls_from_name(base)) l = bl_loc;
+            }
+        }
+    }
+    if (!l) {
+        if (b && n < 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (b && n) {
+            WCHAR z = 0;
+            if (!tt_poke_copy(b, &z, sizeof z)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        }
+        return 1;
+    }
+    return give_name(specific(l), b, b ? n : 0);
+}
+static WINAPI TT_NOSP int tt_ResolveLocaleName(const WCHAR *name, WCHAR *b, int n)
+{
+    const tt_nls_locale *l = nls_loc_fast(name);
+    if (__builtin_expect(l != nullptr && !l->transient, 1)) {
+        bool has_us = false;
+        for (size_t i = 0; l->name[i]; i++) if (l->name[i] == '_') { has_us = true; break; }
+        if (__builtin_expect(!has_us, 1)) {
+            l = nls_specific_fast(l);
+            if (__builtin_expect(l != nullptr, 1)) return give_name(l, b, b ? n : 0);
+        }
+    }
+    return resolve_locale_name_slow(name, b, n);
+}
+static WINAPI __attribute__((noinline, cold)) DWORD convert_default_locale_slow(DWORD lcid)
+{
+    const tt_nls_locale *l = tt_nls_from_lcid(lcid);
+    if (l && l->neutral) l = specific(l);
+    return l ? l->lcid : lcid;
+}
+static WINAPI TT_NOSP DWORD tt_ConvertDefaultLocale(DWORD lcid)
+{
+    if (lcid == 0x400 || lcid == 0x800 || lcid == 0 || lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED, Win10+ */) return nls_user_fast()->lcid;
+    if (lcid == 0x005Du) return 0x085Du;   /* LANG_INUKTITUT neutral -> iu-Latn-CA (Win11 26100) */
+    return convert_default_locale_slow(lcid);
+}
+
 static inline __attribute__((always_inline)) int nls_compare_a_fast(const tt_nls_locale *l, DWORD flags, const char *a, int la, const char *b, int lb)
 {
     if (__builtin_expect((flags & SORT_DIGITSASNUMBERS) || (flags & ~COMPARE_FLAGS), 0)) return 0;
-    const tt_nls_locale *ul = user_loc.load(std::memory_order_acquire);
-    if (!(l->invariant || (flags & USE_CP_ACP) || (ul && l->lcid == ul->lcid))) return 0;
     unsigned cp = tt_acp;
-    if (!((cp >= 1250 && cp <= 1258) || cp == 65001 || cp == 437 || cp == 850)) return 0;
+    if (!((cp >= 1250 && cp <= 1258) || cp == 65001 || cp == 874 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 437 || cp == 850)) return 0;
     if (la == 0 && lb == 0) return 2;
     if (la < -1) la = -1;
     if (lb < -1) lb = -1;
-    bool en_or_inv = l->invariant || (l->lcid & 0x3FFu) == 0x09u;
+    bool std_ord = l->ascii_std_order && !((flags & NORM_LINGUISTIC_CASING) && turkic(l));
+    bool ign_sym = (flags & NORM_IGNORESYMBOLS) != 0;
+    bool word = !(flags & (SORT_STRINGSORT | NORM_IGNORESYMBOLS));
     bool nocase = (flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) != 0;
     uintptr_t pa = ~(uintptr_t)0, pb = ~(uintptr_t)0;
-    int ia = 0, ib = 0, prim_diff = 0, case_diff = 0;
-    bool all_eq = true, all_alnum = en_or_inv;
+    int ia = 0, ib = 0, prim_diff = 0, len_diff = 0, case_diff = 0;
+    bool all_eq = true, all_fast = std_ord;
     for (;;) {
         bool ha = (la < 0) ? true : (ia < la);
         bool hb = (lb < 0) ? true : (ib < lb);
         uint8_t ca = 0, cb = 0;
         if (ha) {
-            uintptr_t addr = (uintptr_t)(a + ia);
-            if (__builtin_expect(addr < (uintptr_t)a, 0)) return 0;
-            if ((addr >> 12) != pa) {
-                if (__builtin_expect(!tt_peek_u8((const void *)addr, &ca), 0)) return 0;
-                pa = addr >> 12;
-            } else {
-                ca = (uint8_t)a[ia];
-            }
+            if (__builtin_expect(!nls_peek_a_page(a, ia, pa, ca), 0)) return 0;
             if (la < 0 && ca == 0) ha = false;
         }
         if (hb) {
-            uintptr_t addr = (uintptr_t)(b + ib);
-            if (__builtin_expect(addr < (uintptr_t)b, 0)) return 0;
-            if ((addr >> 12) != pb) {
-                if (__builtin_expect(!tt_peek_u8((const void *)addr, &cb), 0)) return 0;
-                pb = addr >> 12;
-            } else {
-                cb = (uint8_t)b[ib];
-            }
+            if (__builtin_expect(!nls_peek_a_page(b, ib, pb, cb), 0)) return 0;
             if (lb < 0 && cb == 0) hb = false;
         }
         if (!ha && !hb) break;
         if ((ca | cb) >= 0x80u) return 0;
         if (ha != hb) {
             all_eq = false;
-            if (!all_alnum) return 0;
+            if (!all_fast) return 0;
             uint8_t c = ha ? ca : cb;
-            if (!nls_is_ascii_alnum(c)) return 0;
+            if (!nls_ascii_weight_ok(win_ascii_weight[c], word, ign_sym)) return 0;
+            if (!len_diff) len_diff = ha ? 1 : -1;
             if (ha) ia++; else ib++;
             continue;
         }
         if (ca != cb) all_eq = false;
-        if (all_alnum) {
-            if (!nls_is_ascii_alnum(ca) || !nls_is_ascii_alnum(cb)) {
-                all_alnum = false;
+        if (all_fast) {
+            uint8_t wa = win_ascii_weight[ca], wb = win_ascii_weight[cb];
+            if (!nls_ascii_weight_ok(wa, word, ign_sym) || !nls_ascii_weight_ok(wb, word, ign_sym)) {
+                all_fast = false;
                 if (!all_eq) return 0;
             } else {
-                if (!prim_diff) {
-                    uint32_t ka = (ca >= 'A' && ca <= 'Z') ? (uint32_t)(ca | 0x20u) : (uint32_t)ca;
-                    uint32_t kb = (cb >= 'A' && cb <= 'Z') ? (uint32_t)(cb | 0x20u) : (uint32_t)cb;
-                    if (ka != kb) prim_diff = (ka < kb) ? -1 : 1;
-                }
+                if (!prim_diff && wa != wb) prim_diff = (wa < wb) ? -1 : 1;
                 if (!case_diff && ca != cb) case_diff = (ca > cb) ? -1 : 1;
             }
         } else if (!all_eq) {
@@ -2641,9 +3094,9 @@ static inline __attribute__((always_inline)) int nls_compare_a_fast(const tt_nls
         ia++; ib++;
     }
     if (all_eq) return 2;
-    if (!all_alnum) return 0;
+    if (!all_fast) return 0;
     if (prim_diff) return prim_diff < 0 ? 1 : 3;
-    if (ia != ib) return ia < ib ? 1 : 3;
+    if (len_diff) return len_diff < 0 ? 1 : 3;
     if (!nocase && case_diff) return case_diff < 0 ? 1 : 3;
     return 2;
 }
@@ -2656,46 +3109,29 @@ static inline __attribute__((always_inline)) int nls_lcmap_w_fast(const tt_nls_l
     DWORD base = f & ~(LCMAP_BYTEREV | LCMAP_LOWERCASE | LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING);
     if (__builtin_expect(base != 0 || casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE) || (!casef && !(f & LCMAP_BYTEREV)), 0))
         return -1;
-    bool ling_turk = (f & LCMAP_LINGUISTIC_CASING) && turkic(l);
-    if (__builtin_expect(ling_turk, 0)) return -1;
+    bool ling = (f & LCMAP_LINGUISTIC_CASING) != 0;
+    if (__builtin_expect(ling && turkic(l), 0)) return -1;
     uintptr_t ps = ~(uintptr_t)0;
     int n = 0;
-    bool has_surr = false, has_ling_nonascii = false;
-    bool ling = (f & LCMAP_LINGUISTIC_CASING) != 0;
+    bool has_surr = false;
     if (sl < 0) {
         for (;;) {
             if (__builtin_expect(n >= 0x3fffffff, 0)) return -1;
-            uintptr_t addr = (uintptr_t)(s + n);
-            if (__builtin_expect(addr < (uintptr_t)s || addr > UINTPTR_MAX - 1u, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-            WCHAR c;
-            if ((addr >> 12) != ps || ((addr + 1u) >> 12) != ps) {
-                if (__builtin_expect(!tt_peek_u16((const void *)addr, &c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-                ps = (addr + 1u) >> 12;
-            } else {
-                c = s[n];
-            }
+            WCHAR c = 0;
+            if (__builtin_expect(!nls_peek_w_page(s, n, ps, c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
             if (c >= 0xD800 && c <= 0xDBFF) has_surr = true;
-            if (ling && c >= 0x80) has_ling_nonascii = true;
             n++;
             if (c == 0) break;
         }
     } else {
         for (; n < sl; n++) {
-            uintptr_t addr = (uintptr_t)(s + n);
-            if (__builtin_expect(addr < (uintptr_t)s || addr > UINTPTR_MAX - 1u, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-            WCHAR c;
-            if ((addr >> 12) != ps || ((addr + 1u) >> 12) != ps) {
-                if (__builtin_expect(!tt_peek_u16((const void *)addr, &c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-                ps = (addr + 1u) >> 12;
-            } else {
-                c = s[n];
-            }
+            WCHAR c = 0;
+            if (__builtin_expect(!nls_peek_w_page(s, n, ps, c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
             if (c >= 0xD800 && c <= 0xDBFF) has_surr = true;
-            if (ling && c >= 0x80) has_ling_nonascii = true;
         }
     }
     if (__builtin_expect(s == d && (f & LCMAP_BYTEREV), 0)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    if (__builtin_expect((has_surr || has_ling_nonascii) && casef, 0)) return -1;
+    if (__builtin_expect(has_surr && casef, 0)) return -1;
     if (!dl) return n;
     if (__builtin_expect(dl < n, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (__builtin_expect(s != d && (uintptr_t)d > (uintptr_t)s && (uintptr_t)d < (uintptr_t)(s + n), 0)) return -1;
@@ -2707,7 +3143,7 @@ static inline __attribute__((always_inline)) int nls_lcmap_w_fast(const tt_nls_l
             if (c < 0x80) {
                 if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) c = (WCHAR)(c ^ 0x20u);
             } else {
-                c = case_unit(upper, c);
+                c = ling ? ling_case_unit(upper, c) : case_unit(upper, c);
             }
         }
         if (byterev) c = (WCHAR)((c >> 8) | (c << 8));
@@ -2722,39 +3158,23 @@ static inline __attribute__((always_inline)) int nls_lcmap_a_fast(const tt_nls_l
     DWORD base = f & ~(LCMAP_LOWERCASE | LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING);
     if (__builtin_expect(base != 0 || casef == 0 || casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE), 0)) return -1;
     if (__builtin_expect((f & LCMAP_LINGUISTIC_CASING) && turkic(l), 0)) return -1;
-    const tt_nls_locale *ul = user_loc.load(std::memory_order_acquire);
-    if (!(l->invariant || (flags & USE_CP_ACP) || (ul && l->lcid == ul->lcid))) return -1;
     unsigned cp = tt_acp;
-    if (!((cp >= 1250 && cp <= 1258) || cp == 65001 || cp == 437 || cp == 850)) return -1;
+    if (!((cp >= 1250 && cp <= 1258) || cp == 65001 || cp == 874 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 437 || cp == 850)) return -1;
     uintptr_t ps = ~(uintptr_t)0;
     int n = 0;
     if (sl < 0) {
         for (;;) {
             if (__builtin_expect(n >= 0x3fffffff, 0)) return -1;
-            uintptr_t addr = (uintptr_t)(s + n);
-            if (__builtin_expect(addr < (uintptr_t)s, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-            uint8_t c;
-            if ((addr >> 12) != ps) {
-                if (__builtin_expect(!tt_peek_u8((const void *)addr, &c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-                ps = addr >> 12;
-            } else {
-                c = (uint8_t)s[n];
-            }
+            uint8_t c = 0;
+            if (__builtin_expect(!nls_peek_a_page(s, n, ps, c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
             if (c >= 0x80u) return -1;
             n++;
             if (c == 0) break;
         }
     } else {
         for (; n < sl; n++) {
-            uintptr_t addr = (uintptr_t)(s + n);
-            if (__builtin_expect(addr < (uintptr_t)s, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-            uint8_t c;
-            if ((addr >> 12) != ps) {
-                if (__builtin_expect(!tt_peek_u8((const void *)addr, &c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-                ps = addr >> 12;
-            } else {
-                c = (uint8_t)s[n];
-            }
+            uint8_t c = 0;
+            if (__builtin_expect(!nls_peek_a_page(s, n, ps, c), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
             if (c >= 0x80u) return -1;
         }
     }
@@ -2938,16 +3358,32 @@ static WINAPI __attribute__((noinline, cold)) int lcmap_a_slow(DWORD lcid, DWORD
     unsigned cp = locale_acp(l, flags);
     if (!w.set(s, sl, cp, true)) { tt_set_last_error(w.oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0; }
     if (flags & LCMAP_SORTKEY) return lcmap(l, flags, w.p, w.n, (WCHAR *)d, dl);
-    int n = lcmap(l, flags, w.p, w.n, nullptr, 0);
-    if (!n) return 0;
-    std::vector<WCHAR> o;
-    if (!tt::try_vec_grow(o, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    o.resize((size_t)n);
-    lcmap(l, flags, w.p, w.n, o.data(), n);
-    int an = tt_utf16_to_mb(cp, o.data(), n, nullptr, 0);
+    WCHAR ostack[256];
+    std::vector<WCHAR> oheap;
+    WCHAR *op = ostack;
+    int n = lcmap(l, flags, w.p, w.n, ostack, 256);
+    if (!n) {
+        if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;
+        n = lcmap(l, flags, w.p, w.n, nullptr, 0);
+        if (!n) return 0;
+        if (!tt::try_vec_grow(oheap, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        oheap.resize((size_t)n);
+        op = oheap.data();
+        if (!lcmap(l, flags, w.p, w.n, op, n)) return 0;
+    }
+    char astack[512];
+    int an = tt_utf16_to_mb(cp, op, n, astack, (int)sizeof astack);
+    if (an > 0) {
+        if (!dl) return an;
+        if (dl < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (!tt_poke_copy(d, astack, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        return an;
+    }
+    an = tt_utf16_to_mb(cp, op, n, nullptr, 0);
     if (!dl) return an;
     if (dl < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    return tt_utf16_to_mb(cp, o.data(), n, d, dl);
+    if (!tt_mem_writable(d, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return tt_utf16_to_mb(cp, op, n, d, dl);
 }
 static WINAPI TT_NOSP int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl, char *d, int dl)
 {
@@ -3010,31 +3446,146 @@ static WINAPI TT_NOSP int tt_lstrcmpiW(const WCHAR *a, const WCHAR *b) { return 
 static WINAPI TT_NOSP int tt_lstrcmpA(const char *a, const char *b) { return lstrcmp_a(a, b, 0); }
 static WINAPI TT_NOSP int tt_lstrcmpiA(const char *a, const char *b) { return lstrcmp_a(a, b, NORM_IGNORECASE); }
 
-/* FindNLSString: linguistic substring search (ICU string search on the same collator) */
+/* FindNLSString: linguistic substring search (ASCII fast path + cached per-thread ICU UStringSearch) */
+static WINAPI __attribute__((noinline, cold)) int nls_find_err(DWORD err)
+{
+    tt_set_last_error(err);
+    return -1;
+}
+/* Zero-spill page-safe printable-ASCII FindNLSString fast path: returns >= -1 on completion/error, -2 to fall back to ICU. */
+static inline __attribute__((always_inline)) int nls_find_w_fast(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found)
+{
+    constexpr DWORD STARTS = 0x100000, ENDS = 0x200000, FROMSTART = 0x400000, FROMEND = 0x800000;
+    DWORD mode = flags & (STARTS | ENDS | FROMSTART | FROMEND);
+    if (__builtin_expect(!src || !val || !sl || sl < -1 || vl < -1, 0)) return nls_find_err(ERROR_INVALID_PARAMETER);
+    if (__builtin_expect((mode & (mode - 1)) || (flags & ~(COMPARE_FLAGS | STARTS | ENDS | FROMSTART | FROMEND)), 0))
+        return nls_find_err(ERROR_INVALID_FLAGS);
+    DWORD cflags = flags & ~(STARTS | ENDS | FROMSTART | FROMEND);
+    if (cflags & ~(NORM_IGNORECASE | LINGUISTIC_IGNORECASE | SORT_STRINGSORT | NORM_LINGUISTIC_CASING | USE_CP_ACP)) return -2;
+    if (!l->ascii_std_order || ((cflags & NORM_LINGUISTIC_CASING) && turkic(l))) return -2;
+    uintptr_t ps = ~(uintptr_t)0, pv = ~(uintptr_t)0;
+    int s_len = 0, v_len = 0;
+    if (sl < 0) {
+        for (;;) {
+            if (__builtin_expect(s_len >= 0x3fffffff, 0)) return -2;
+            WCHAR c = 0;
+            if (__builtin_expect(!nls_peek_w_page(src, s_len, ps, c), 0)) return nls_find_err(ERROR_INVALID_PARAMETER);
+            if (!c) break;
+            if (c < 0x20u || c > 0x7Eu) return -2;
+            s_len++;
+        }
+    } else {
+        for (; s_len < sl; s_len++) {
+            WCHAR c = 0;
+            if (__builtin_expect(!nls_peek_w_page(src, s_len, ps, c), 0)) return nls_find_err(ERROR_INVALID_PARAMETER);
+            if (c < 0x20u || c > 0x7Eu) return -2;
+        }
+    }
+    if (vl < 0) {
+        for (;;) {
+            if (__builtin_expect(v_len >= 0x3fffffff, 0)) return -2;
+            WCHAR c = 0;
+            if (__builtin_expect(!nls_peek_w_page(val, v_len, pv, c), 0)) return nls_find_err(ERROR_INVALID_PARAMETER);
+            if (!c) break;
+            if (c < 0x20u || c > 0x7Eu) return -2;
+            v_len++;
+        }
+    } else {
+        for (; v_len < vl; v_len++) {
+            WCHAR c = 0;
+            if (__builtin_expect(!nls_peek_w_page(val, v_len, pv, c), 0)) return nls_find_err(ERROR_INVALID_PARAMETER);
+            if (c < 0x20u || c > 0x7Eu) return -2;
+        }
+    }
+    if (v_len == 0) {
+        if (found && !tt_poke<false>((uint32_t *)found, 0u)) return nls_find_err(ERROR_INVALID_PARAMETER);
+        return (mode == ENDS || mode == FROMEND) ? s_len : 0;
+    }
+    if (s_len == 0 || v_len > s_len) return nls_find_err(0);
+    bool nocase = (cflags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) != 0;
+    int start_i = 0, end_i = s_len - v_len, step = 1;
+    if (mode == STARTS) { end_i = 0; }
+    else if (mode == ENDS) { start_i = s_len - v_len; }
+    else if (mode == FROMEND) { start_i = s_len - v_len; end_i = 0; step = -1; }
+    WCHAR v0 = val[0];
+    WCHAR v0_lo = (nocase && v0 >= 'A' && v0 <= 'Z') ? (WCHAR)(v0 | 0x20u) : v0;
+    for (int i = start_i; ; i += step) {
+        WCHAR sc = src[i];
+        WCHAR sc_lo = (nocase && sc >= 'A' && sc <= 'Z') ? (WCHAR)(sc | 0x20u) : sc;
+        if (sc_lo == v0_lo) {
+            int j = 1;
+            for (; j < v_len; j++) {
+                WCHAR a = src[i + j], b = val[j];
+                if (a != b) {
+                    if (!nocase) break;
+                    if (a >= 'A' && a <= 'Z') a = (WCHAR)(a | 0x20u);
+                    if (b >= 'A' && b <= 'Z') b = (WCHAR)(b | 0x20u);
+                    if (a != b) break;
+                }
+            }
+            if (j == v_len) {
+                if (found && !tt_poke<false>((uint32_t *)found, (uint32_t)v_len)) return nls_find_err(ERROR_INVALID_PARAMETER);
+                return i;
+            }
+        }
+        if (i == end_i) break;
+    }
+    return nls_find_err(0);
+}
 static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found)
 {
     constexpr DWORD STARTS = 0x100000, ENDS = 0x200000, FROMSTART = 0x400000, FROMEND = 0x800000;
     DWORD mode = flags & (STARTS | ENDS | FROMSTART | FROMEND);
     if (!src || !val || !sl || sl < -1 || vl < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if ((mode & (mode - 1)) || (flags & ~(COMPARE_FLAGS | STARTS | ENDS | FROMSTART | FROMEND))) { tt_set_last_error(ERROR_INVALID_FLAGS); return -1; }
-    if (sl < 0) sl = (int)tt_wcslen(src);
-    if (vl < 0) vl = (int)tt_wcslen(val);
+    bool ts = false, tv = false;
+    int rsl = nls_probe_w(src, sl < 0 ? -1 : sl, &ts);
+    int rvl = nls_probe_w(val, vl < 0 ? -1 : vl, &tv);
+    if (rsl < 0 || ts || rvl < 0 || tv) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    sl = rsl;
+    vl = rvl;
     bool native;
     /* Windows FindNLSString(Ex) treats hyphens/apostrophes as significant (string sort) unless NORM_IGNORESYMBOLS */
     DWORD cflags = flags | ((flags & NORM_IGNORESYMBOLS) ? 0u : SORT_STRINGSORT);
     UCollator *c = collator(l, cflags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     /* an empty or all-ignorable search value matches the empty prefix/suffix without touching LastError */
-    if (vl == 0 || ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
-        if (found) *found = 0;
+    bool has_alnum = false;
+    for (int i = 0; i < vl; i++) if (nls_is_ascii_alnum(val[i])) { has_alnum = true; break; }
+    if (vl == 0 || (!has_alnum && ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL)) {
+        if (found && !tt_poke<false>((uint32_t *)found, 0u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
         return (mode == ENDS || mode == FROMEND) ? sl : 0;
     }
-    if (sl == 0 || vl == 0) { tt_set_last_error(0); return -1; }   /* (-1 lengths of empty strings) ICU searches no empty text */
+    if (sl == 0) { tt_set_last_error(0); return -1; }   /* (-1 lengths of empty strings) ICU searches no empty text */
+    NlsThreadIcuCache *tc = nls_thread_icu_cache();
+    UErrorCode e = U_ZERO_ERROR;
+    UStringSearch *ss = nullptr;
+    bool owned = false;
+    if (tc && tc->search && tc->search_coll == c) {
+        ss = tc->search;
+        usearch_setPattern(ss, U(val), vl, &e);
+        if (U_SUCCESS(e)) usearch_setText(ss, U(src), sl, &e);
+        if (U_FAILURE(e)) {
+            usearch_close(tc->search);
+            tc->search = nullptr;
+            tc->search_coll = nullptr;
+            ss = nullptr;
+            e = U_ZERO_ERROR;
+        }
+    }
+    if (!ss) {
+        ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
+        if (U_FAILURE(e) || !ss) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+        if (tc) {
+            if (tc->search) usearch_close(tc->search);
+            tc->search = ss;
+            tc->search_coll = c;
+        } else {
+            owned = true;
+        }
+    }
+    int32_t res = -1, mlen = 0;
     if (mode == STARTS || mode == ENDS) {
-        UErrorCode e = U_ZERO_ERROR;
-        UStringSearch *ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
-        if (U_FAILURE(e)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-        int32_t res = -1, mlen = 0;
         if (mode == STARTS) {
             int32_t at = usearch_first(ss, &e);
             if (U_SUCCESS(e) && at == 0) {
@@ -3057,42 +3608,65 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
                 }
             }
         }
-        usearch_close(ss);
-        if (res < 0) { tt_set_last_error(0); return -1; }
-        if (found) *found = mlen;
-        return res;
+    } else {
+        int32_t at = mode == FROMEND ? usearch_last(ss, &e) : usearch_first(ss, &e);
+        if (U_SUCCESS(e) && at >= 0) {
+            res = at;
+            mlen = usearch_getMatchedLength(ss);
+        }
     }
-    UErrorCode e = U_ZERO_ERROR;
-    UStringSearch *ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
-    if (U_FAILURE(e)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    int32_t at = mode == FROMEND ? usearch_last(ss, &e) : usearch_first(ss, &e);
-    int32_t len = at >= 0 ? usearch_getMatchedLength(ss) : 0;
-    usearch_close(ss);
-    if (at < 0 || U_FAILURE(e)) { tt_set_last_error(0); return -1; }
-    if (found) *found = len;
-    return at;
+    if (owned) usearch_close(ss);
+    if (res < 0 || U_FAILURE(e)) { tt_set_last_error(0); return -1; }
+    if (found && !tt_poke<false>((uint32_t *)found, (uint32_t)mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    return res;
 }
-static WINAPI int tt_FindNLSStringEx(const WCHAR *loc, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found, void *v, void *r, LPARAM p)
+static WINAPI __attribute__((noinline, cold)) int find_nls_ex_slow(const WCHAR *loc, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found, void *v, void *r, LPARAM p)
 {
     (void)r;
     if (p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if (v) {
-        if (!tt_mem_readable(v, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-        DWORD sz = *(const DWORD *)v;
+        uint32_t sz = 0;
+        if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
         if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return -1; }
     }
-    if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    if (!src || !val || !tt_mem_readable(src, sizeof(WCHAR)) || (vl != 0 && !tt_mem_readable(val, sizeof(WCHAR)))) {
+    if (loc && nls_probe_w(loc, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    uint16_t u0;
+    if (!src || !val || !tt_peek_u16(src, &u0) || (vl != 0 && !tt_peek_u16(val, &u0))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
     const tt_nls_locale *l = name_or_transient(loc);
     return l ? find_nls(l, flags, src, sl, val, vl, found) : -1;
 }
-static WINAPI int tt_FindNLSString(DWORD lcid, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found)
+static WINAPI TT_NOSP int tt_FindNLSStringEx(const WCHAR *loc, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found, void *v, void *r, LPARAM p)
+{
+    (void)r;
+    if (__builtin_expect(p != 0, 0)) return nls_find_err(ERROR_INVALID_PARAMETER);
+    if (__builtin_expect(v != nullptr, 0)) {
+        uint32_t sz = 0;
+        if (!tt_peek_u32(v, &sz)) return nls_find_err(ERROR_INVALID_PARAMETER);
+        if (sz != 12 && sz != 32) return nls_find_err(ERROR_INSUFFICIENT_BUFFER);
+    }
+    const tt_nls_locale *l = nls_loc_fast(loc);
+    if (__builtin_expect(l != nullptr, 1)) {
+        int res = nls_find_w_fast(l, flags, src, sl, val, vl, found);
+        if (__builtin_expect(res != -2, 1)) return res;
+    }
+    return find_nls_ex_slow(loc, flags, src, sl, val, vl, found, v, r, p);
+}
+static WINAPI __attribute__((noinline, cold)) int find_nls_slow(DWORD lcid, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found)
 {
     const tt_nls_locale *l = lcid_or_fail(lcid);
     return l ? find_nls(l, flags, src, sl, val, vl, found) : -1;
+}
+static WINAPI TT_NOSP int tt_FindNLSString(DWORD lcid, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found)
+{
+    const tt_nls_locale *l = nls_lcid_fast(lcid);
+    if (__builtin_expect(l != nullptr, 1)) {
+        int res = nls_find_w_fast(l, flags, src, sl, val, vl, found);
+        if (__builtin_expect(res != -2, 1)) return res;
+    }
+    return find_nls_slow(lcid, flags, src, sl, val, vl, found);
 }
 
 /* NLS versions: the ICU collation version of the locale */
@@ -3429,8 +4003,8 @@ static WORD ctype3(UChar32 c, WCHAR unit)
     if (u_hasBinaryProperty(c, UCHAR_DIACRITIC)) t |= 0x0002;
     if (cat == U_COMBINING_SPACING_MARK) t |= 0x0004;
     if (!(t & 0x0003) && c >= 0xC0 && !(c >= 0xAC00 && c <= 0xD7A3)) {
+        const UNormalizer2 *nfd = get_nfd_norm();
         UErrorCode ne = U_ZERO_ERROR;
-        const UNormalizer2 *nfd = unorm2_getNFDInstance(&ne);
         UChar dec[8];
         int32_t dn = nfd ? unorm2_getDecomposition(nfd, c, dec, 8, &ne) : -1;
         if (U_SUCCESS(ne) && dn > 1) {
@@ -3467,6 +4041,48 @@ static const WORD ascii_ctype1[128] = {
     0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x210, 0x210, 0x210, 0x210, 0x210,
     0x210, 0x382, 0x382, 0x382, 0x382, 0x382, 0x382, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302,
     0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x210, 0x210, 0x210, 0x210, 0x220 };
+static const WORD ascii_ctype2[128] = {
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  9,  8,  9, 10,  8,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  8,  8,  8,  9,
+    10, 11, 11,  5,  5,  5, 11, 11, 11, 11, 11,  4,  7,  4,  7,  7,
+     3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  7, 11, 11, 11, 11, 11,
+    11,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+     1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1, 11, 11, 11, 11, 11,
+    11,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+     1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1, 11, 11, 11, 11,  0 };
+static const WORD ascii_ctype3[128] = {
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048,
+    0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048,
+    0x0040, 0x0040, 0x0040, 0x0040, 0x0040, 0x0040, 0x0040, 0x0040,
+    0x0040, 0x0040, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048, 0x0048,
+    0x0048, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040,
+    0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040,
+    0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040,
+    0x8040, 0x8040, 0x8040, 0x0048, 0x0048, 0x0048, 0x004a, 0x0048,
+    0x004a, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040,
+    0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040,
+    0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040, 0x8040,
+    0x8040, 0x8040, 0x8040, 0x0048, 0x0048, 0x0048, 0x0048, 0x0000 };
+static WORD ctype1_tab[0x10000];
+static uint8_t ctype1_filled[256];
+static WINAPI __attribute__((noinline, cold)) void fill_ctype1_tab(unsigned page)
+{
+    for (unsigned c = page << 8; c < (page + 1) << 8; c++) {
+        WORD v = (c < 0x80u) ? ascii_ctype1[c] : U16_IS_SURROGATE(c) ? 0 : ctype1((UChar32)c);
+        __atomic_store_n(&ctype1_tab[c], v, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&ctype1_filled[page], 1, __ATOMIC_RELEASE);
+}
+static inline WORD ctype1_unit(WCHAR c)
+{
+    if (__builtin_expect(!__atomic_load_n(&ctype1_filled[c >> 8], __ATOMIC_ACQUIRE), 0))
+        fill_ctype1_tab(c >> 8);
+    return ctype1_tab[c];
+}
 static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_w_err(DWORD err)
 {
     tt_set_last_error(err);
@@ -3477,14 +4093,18 @@ static WINAPI __attribute__((noinline)) BOOL get_string_type_w_slow(DWORD type, 
     if (n < 0) n = (int)tt_wcslen(s) + 1;
     for (int i = start; i < n; i++) {
         WCHAR u = s[i];
-        if (type == 1 && u < 0x80) {
-            out[i] = ascii_ctype1[u];
+        if (type == 1) {
+            out[i] = u < 0x80u ? ascii_ctype1[u] : ctype1_unit(u);
+            continue;
+        }
+        if (u < 0x80u) {
+            out[i] = type == 2 ? ascii_ctype2[u] : ascii_ctype3[u];
             continue;
         }
         UChar32 c = u;
         if (U16_IS_LEAD(u) && i + 1 < n && U16_IS_TRAIL(s[i + 1])) c = U16_GET_SUPPLEMENTARY(u, s[i + 1]);
         else if (U16_IS_TRAIL(u) && i > 0 && U16_IS_LEAD(s[i - 1])) c = U16_GET_SUPPLEMENTARY(s[i - 1], u);
-        out[i] = type == 1 ? (U16_IS_SURROGATE(u) ? 0 : ctype1(c)) : type == 2 ? ctype2(c) : ctype3(c, u);
+        out[i] = type == 2 ? ctype2(c) : ctype3(c, u);
     }
     return TRUE;
 }
@@ -3494,16 +4114,17 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeW(DWORD t
     if (__builtin_expect(!s || !out || !n || (const void *)s == (const void *)out ||
                          !tt_peek_u16(s, &u0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1), 0))
         return get_string_type_w_err(ERROR_INVALID_PARAMETER);
-    if (__builtin_expect(type != 1, 0)) {
-        if (type != 2 && type != 4) return get_string_type_w_err(ERROR_INVALID_FLAGS);
-        return get_string_type_w_slow(type, s, n, 0, out);
-    }
+    const WORD *tab;
+    if (__builtin_expect(type == 1, 1)) tab = ascii_ctype1;
+    else if (type == 2) tab = ascii_ctype2;
+    else if (type == 4) tab = ascii_ctype3;
+    else return get_string_type_w_err(ERROR_INVALID_FLAGS);
     if (n < 0) {
         for (int i = 0;; i++) {
             WCHAR u = s[i];
             if (__builtin_expect(u >= 0x80, 0))
                 return get_string_type_w_slow(type, s, n, i, out);
-            out[i] = ascii_ctype1[u];
+            out[i] = tab[u];
             if (!u) return TRUE;
         }
     }
@@ -3511,11 +4132,12 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeW(DWORD t
         WCHAR u = s[i];
         if (__builtin_expect(u >= 0x80, 0))
             return get_string_type_w_slow(type, s, n, i, out);
-        out[i] = ascii_ctype1[u];
+        out[i] = tab[u];
     }
     return TRUE;
 }
-WORD tt_ctype1(WCHAR c) { return c < 0x80 ? ascii_ctype1[c] : U16_IS_SURROGATE(c) ? 0 : ctype1(c); }
+WORD tt_ctype1(WCHAR c) { return c < 0x80u ? ascii_ctype1[c] : ctype1_unit(c); }
+WINAPI WORD tt_ctype1_ms(WCHAR c) { return c < 0x80u ? ascii_ctype1[c] : ctype1_unit(c); }
 static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_ex_w_lcid_ms(DWORD lcid)
 {
     return lcid_or_fail(lcid) != nullptr;
@@ -3529,22 +4151,16 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeExW(DWORD
     return tt_GetStringTypeW(type, s, n, out);
 }
 
-/* GetStringTypeA / GetStringTypeExA: convert from lcid's ANSI code page to UTF-16 and delegate to GetStringTypeW
- * (1 WORD per UTF-16 code unit / character, never per input byte) */
+/* GetStringTypeA / GetStringTypeExA: ASCII zero-spill fast path; non-ASCII converts from lcid's ANSI code page to UTF-16
+ * and delegates to GetStringTypeW (1 WORD per UTF-16 code unit / character, never per input byte) */
 static unsigned lcid_ansi_cp(DWORD lcid, bool *ok)
 {
     const tt_nls_locale *L = lcid_or_fail(lcid);
     *ok = L != nullptr;
     return L ? locale_acp(L, 0) : 0;
 }
-static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
+static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_ex_a_slow(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
 {
-    uint8_t b0;
-    if (!s || !out || !n || (const void *)s == (const void *)out || !tt_peek_u8(s, &b0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (type != 1 && type != 2 && type != 4) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     bool ok = false;
     unsigned cp = lcid_ansi_cp(lcid, &ok);
     if (!ok) return FALSE;
@@ -3552,6 +4168,9 @@ static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, in
         size_t sl = 0;
         if (!tt_safe_cstrnlen(s, 0x1000000, &sl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         n = (int)sl + 1;
+    } else if (nls_probe_a(s, n) < 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     int wn = tt_mb_to_utf16(cp, s, n, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3567,7 +4186,52 @@ static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, in
     if (got <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return tt_GetStringTypeW(type, wbuf, got, out);
 }
-static WINAPI BOOL tt_GetStringTypeA(DWORD lcid, DWORD type, const char *s, int n, WORD *out) { return tt_GetStringTypeExA(lcid, type, s, n, out); }
+static WINAPI TT_NOSP BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
+{
+    uint8_t b0;
+    if (__builtin_expect(!s || !out || !n || (const void *)s == (const void *)out ||
+                         !tt_peek_u8(s, &b0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1), 0))
+        return get_string_type_w_err(ERROR_INVALID_PARAMETER);
+    const WORD *tab;
+    if (__builtin_expect(type == 1, 1)) tab = ascii_ctype1;
+    else if (type == 2) tab = ascii_ctype2;
+    else if (type == 4) tab = ascii_ctype3;
+    else return get_string_type_w_err(ERROR_INVALID_FLAGS);
+    if (__builtin_expect(nls_lcid_fast(lcid) != nullptr && b0 < 0x80u, 1)) {
+        uintptr_t ps = (uintptr_t)s >> 12;
+        uintptr_t po = ((uintptr_t)out + 1u) >> 12;
+        if (n < 0) {
+            for (int i = 0; ; i++) {
+                uint8_t c = 0;
+                if (__builtin_expect(!nls_peek_a_page(s, i, ps, c), 0)) return get_string_type_w_err(ERROR_INVALID_PARAMETER);
+                if (__builtin_expect(c >= 0x80u, 0)) return get_string_type_ex_a_slow(lcid, type, s, n, out);
+                uintptr_t oa = (uintptr_t)(out + i);
+                if (__builtin_expect((oa >> 12) != po || ((oa + 1u) >> 12) != po, 0)) {
+                    if (!tt_touch_write_byte((void *)oa) || !tt_touch_write_byte((void *)(oa + 1u)))
+                        return get_string_type_w_err(ERROR_INVALID_PARAMETER);
+                    po = (oa + 1u) >> 12;
+                }
+                out[i] = tab[c];
+                if (!c) return TRUE;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            uint8_t c = 0;
+            if (__builtin_expect(!nls_peek_a_page(s, i, ps, c), 0)) return get_string_type_w_err(ERROR_INVALID_PARAMETER);
+            if (__builtin_expect(c >= 0x80u, 0)) return get_string_type_ex_a_slow(lcid, type, s, n, out);
+            uintptr_t oa = (uintptr_t)(out + i);
+            if (__builtin_expect((oa >> 12) != po || ((oa + 1u) >> 12) != po, 0)) {
+                if (!tt_touch_write_byte((void *)oa) || !tt_touch_write_byte((void *)(oa + 1u)))
+                    return get_string_type_w_err(ERROR_INVALID_PARAMETER);
+                po = (oa + 1u) >> 12;
+            }
+            out[i] = tab[c];
+        }
+        return TRUE;
+    }
+    return get_string_type_ex_a_slow(lcid, type, s, n, out);
+}
+static WINAPI TT_NOSP BOOL tt_GetStringTypeA(DWORD lcid, DWORD type, const char *s, int n, WORD *out) { return tt_GetStringTypeExA(lcid, type, s, n, out); }
 
 TT_EXPORTS("kernel32", nls,
     TT_X(GetUserDefaultLCID), TT_X(GetSystemDefaultLCID), TT_X(GetThreadLocale), TT_X(SetThreadLocale), TT_X(GetUserDefaultLangID),
@@ -3586,45 +4250,80 @@ TT_EXPORTS("kernel32", nls,
 namespace {
 constexpr DWORD CAL_GREGORIAN = 1, CAL_GREGORIAN_US = 2, ENUM_ALL_CALENDARS = 0xFFFFFFFF;
 
-ustr era_string(const tt_nls_locale *L, bool abbrev)
+const WCHAR *era_string_cached(const tt_nls_locale *Lc, bool abbrev)
 {
+    tt_nls_locale *L = const_cast<tt_nls_locale *>(Lc);
+    std::atomic<WCHAR *> &slot = abbrev ? L->era_abbrev : L->era_str;
+    if (const WCHAR *p = slot.load(std::memory_order_acquire)) return p;
+    static const WCHAR en_full[] = { 'A', '.', 'D', '.', 0 };
+    static const WCHAR en_abbr[] = { 'A', 'D', 0 };
     char lang[16]; UErrorCode e = U_ZERO_ERROR;
     uloc_getLanguage(L->icu, lang, sizeof lang, &e);
-    if (L->invariant || !strcmp(lang, "en")) return abbrev ? u"AD" : u"A.D.";     /* Windows' English era names */
+    ustr v;
+    if (L->invariant || !strcmp(lang, "en")) {
+        const WCHAR *lit = abbrev ? en_abbr : en_full;
+        WCHAR *exp = nullptr;
+        slot.compare_exchange_strong(exp, const_cast<WCHAR *>(lit), std::memory_order_acq_rel);
+        return lit;
+    }
     e = U_ZERO_ERROR;
     UDateFormat *f = udat_open(UDAT_DEFAULT, UDAT_DEFAULT, L->icu, nullptr, 0, nullptr, 0, &e);
-    if (U_FAILURE(e)) return u"AD";
-    UChar b[64]; int32_t n = udat_getSymbols(f, UDAT_ERAS, 1, b, 64, &e);
-    udat_close(f);
-    return U_FAILURE(e) || n <= 0 ? ustr(u"AD") : ustr((const char16_t *)b, (size_t)std::min(n, 63));
+    if (U_FAILURE(e)) {
+        v = u"AD";
+    } else {
+        UChar b[64]; int32_t n = udat_getSymbols(f, UDAT_ERAS, 1, b, 64, &e);
+        udat_close(f);
+        v = (U_FAILURE(e) || n <= 0) ? ustr(u"AD") : ustr((const char16_t *)b, (size_t)std::min(n, 63));
+    }
+    WCHAR *w = dup16(v), *exp = nullptr;
+    if (!w) return en_abbr;
+    if (!slot.compare_exchange_strong(exp, w, std::memory_order_acq_rel)) { free(w); return exp; }
+    return w;
 }
-ustr calendar_name(const tt_nls_locale *L)
+const WCHAR *calendar_name_cached(const tt_nls_locale *Lc)
 {
+    tt_nls_locale *L = const_cast<tt_nls_locale *>(Lc);
+    if (const WCHAR *p = L->cal_name.load(std::memory_order_acquire)) return p;
+    static const WCHAR def_cal[] = { 'G','r','e','g','o','r','i','a','n',' ','C','a','l','e','n','d','a','r', 0 };
     UChar b[128]; UErrorCode e = U_ZERO_ERROR;
     int32_t n = uloc_getDisplayKeywordValue("und@calendar=gregorian", "calendar", L->invariant ? "en" : L->icu, b, 128, &e);
-    if (U_FAILURE(e) || n <= 0) return u"Gregorian Calendar";
-    return ustr((const char16_t *)b, (size_t)std::min(n, 127));
+    ustr v = (U_FAILURE(e) || n <= 0) ? ustr(u"Gregorian Calendar") : ustr((const char16_t *)b, (size_t)std::min(n, 127));
+    WCHAR *w = dup16(v), *exp = nullptr;
+    if (!w) return def_cal;
+    if (!L->cal_name.compare_exchange_strong(exp, w, std::memory_order_acq_rel)) { free(w); return exp; }
+    return w;
 }
-/* the value of a CALTYPE (without flags); *num set for the numeric ones. false: unknown type */
-bool cal_value(const tt_nls_locale *L, DWORD calid, DWORD t, bool genitive, ustr *out, DWORD *num, bool *numeric)
+std::atomic<const tt_nls_locale *> cal_en_us_loc{nullptr};
+const tt_nls_locale *cal_en_us(void)
 {
-    if (calid == CAL_GREGORIAN_US) L = tt_nls_from_name((const WCHAR *)u"en-US");
+    if (const tt_nls_locale *p = cal_en_us_loc.load(std::memory_order_acquire)) return p;
+    const tt_nls_locale *p = tt_nls_from_name((const WCHAR *)u"en-US");
+    if (p) cal_en_us_loc.store(p, std::memory_order_release);
+    return p;
+}
+/* the value of a CALTYPE (without flags) as an immortal const WCHAR*; *num set for numeric ones. false: unknown type */
+bool cal_value_ptr(const tt_nls_locale *L, DWORD calid, DWORD t, bool genitive, const WCHAR **out, DWORD *num, bool *numeric)
+{
+    if (calid == CAL_GREGORIAN_US) { L = cal_en_us(); if (!L) return false; }
     *numeric = false;
-    auto info = [&](DWORD lt) { const WCHAR *v = info_value(L, lt, genitive); *out = v ? ustr((const char16_t *)v) : ustr(); return v != nullptr; };
+    static const WCHAR s_1[] = { '1', 0 }, s_2[] = { '2', 0 }, s_0[] = { '0', 0 }, s_2049[] = { '2','0','4','9', 0 };
+    static const WCHAR s_greg[] = { 'G','r','e','g','o','r','i','a','n',' ','C','a','l','e','n','d','a','r', 0 };
+    static const WCHAR s_ad_dot[] = { 'A','.','D','.', 0 }, s_ad[] = { 'A','D', 0 };
+    auto info = [&](DWORD lt) { const WCHAR *v = info_value(L, lt, genitive); *out = v; return v != nullptr; };
     switch (t) {
-    case 0x01: *numeric = true; *num = calid; *out = calid == 1 ? u"1" : u"2"; return true;     /* CAL_ICALINTVALUE */
-    case 0x02: *out = calid == CAL_GREGORIAN_US ? ustr(u"Gregorian Calendar") : calendar_name(L); return true;  /* CAL_SCALNAME */
-    case 0x03: *numeric = true; *num = 0; *out = u"0"; return true;                             /* CAL_IYEAROFFSETRANGE */
-    case 0x04: *out = era_string(L, false); return true;                                         /* CAL_SERASTRING */
+    case 0x01: *numeric = true; *num = calid; *out = calid == 1 ? s_1 : s_2; return true;       /* CAL_ICALINTVALUE */
+    case 0x02: *out = calid == CAL_GREGORIAN_US ? s_greg : calendar_name_cached(L); return true; /* CAL_SCALNAME */
+    case 0x03: *numeric = true; *num = 0; *out = s_0; return true;                               /* CAL_IYEAROFFSETRANGE */
+    case 0x04: *out = era_string_cached(L, false); return true;                                  /* CAL_SERASTRING */
     case 0x05: return info(0x1F);                                                                /* CAL_SSHORTDATE */
     case 0x06: return info(0x20);                                                                /* CAL_SLONGDATE */
     case 0x2F: return info(0x1006);                                                              /* CAL_SYEARMONTH */
-    case 0x30: *numeric = true; *num = 2049; *out = u"2049"; return true;                       /* CAL_ITWODIGITYEARMAX */
+    case 0x30: *numeric = true; *num = 2049; *out = s_2049; return true;                         /* CAL_ITWODIGITYEARMAX */
     case 0x38: return info(0x78);                                                                /* CAL_SMONTHDAY */
-    case 0x39: *out = era_string(L, true); return true;                                          /* CAL_SABBREVERASTRING */
+    case 0x39: *out = era_string_cached(L, true); return true;                                   /* CAL_SABBREVERASTRING */
     case 0x3A: return info(0x78);                                                                /* CAL_SRELATIVELONGDATE (Win10/11) */
-    case 0x3B: *out = u"A.D."; return true;                                                      /* CAL_SENGLISHERANAME */
-    case 0x3C: *out = u"AD"; return true;                                                        /* CAL_SENGLISHABBREVERANAME */
+    case 0x3B: *out = s_ad_dot; return true;                                                     /* CAL_SENGLISHERANAME */
+    case 0x3C: *out = s_ad; return true;                                                         /* CAL_SENGLISHABBREVERANAME */
     }
     if (t >= 0x07 && t <= 0x0D) return info(0x2A + (t - 0x07));            /* CAL_SDAYNAME1..7 */
     if (t >= 0x0E && t <= 0x14) return info(0x31 + (t - 0x0E));            /* CAL_SABBREVDAYNAME1..7 */
@@ -3635,6 +4334,13 @@ bool cal_value(const tt_nls_locale *L, DWORD calid, DWORD t, bool genitive, ustr
     if (t >= 0x31 && t <= 0x37) return info(0x60 + (t - 0x31));            /* CAL_SSHORTESTDAYNAME1..7 */
     return false;
 }
+bool cal_value(const tt_nls_locale *L, DWORD calid, DWORD t, bool genitive, ustr *out, DWORD *num, bool *numeric)
+{
+    const WCHAR *p = nullptr;
+    if (!cal_value_ptr(L, calid, t, genitive, &p, num, numeric)) return false;
+    *out = p ? ustr((const char16_t *)p) : ustr();
+    return true;
+}
 bool valid_calid(DWORD c) { return c == CAL_GREGORIAN || c == CAL_GREGORIAN_US; }
 
 /* GetCalendarInfo core: the string in buf (len WCHARs) or, with CAL_RETURN_NUMBER, the number in *value */
@@ -3643,33 +4349,49 @@ int calendar_info(const tt_nls_locale *L, DWORD calid, DWORD type, WCHAR *buf, i
     if (!L) return 0;
     bool two_digit_any = calid >= 1 && calid <= 23 && (type & 0xFFFF) == 0x30 /* CAL_ITWODIGITYEARMAX */;
     if ((!valid_calid(calid) && !two_digit_any) || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    ustr v; DWORD num = 0; bool numeric;
-    if (!cal_value(L, calid, type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    const WCHAR *v = nullptr; DWORD num = 0; bool numeric;
+    if (!cal_value_ptr(L, calid, type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     if (type & RETURN_NUMBER) {
         if (!numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
         if (buf || len || !value) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        *value = num;
+        if (!tt_poke<false>((uint32_t *)value, num)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         return (int)(sizeof(DWORD) / sizeof(WCHAR));
     }
-    if (!len) return (int)v.size() + 1;
-    if ((size_t)len < v.size() + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, v.data(), v.size() * sizeof(WCHAR)); buf[v.size()] = 0;
-    return (int)v.size() + 1;
+    size_t vlen = tt_wcslen(v);
+    if (!len) return (int)vlen + 1;
+    if ((size_t)len < vlen + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!tt_poke_copy(buf, v, (vlen + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return (int)vlen + 1;
 }
 int calendar_info_a(const tt_nls_locale *L, DWORD calid, DWORD type, char *buf, int len, DWORD *value)
 {
     if (!L) return 0;
     if (type & RETURN_NUMBER) return calendar_info(L, calid, type, (WCHAR *)buf, len, value) ? (int)sizeof(DWORD) : 0;
-    if (len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    WCHAR w[256];
-    int wn = calendar_info(L, calid, type, w, 256, nullptr);
-    if (!wn) return 0;
+    bool two_digit_any = calid >= 1 && calid <= 23 && (type & 0xFFFF) == 0x30;
+    if ((!valid_calid(calid) && !two_digit_any) || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    const WCHAR *v = nullptr; DWORD num = 0; bool numeric;
+    if (!cal_value_ptr(L, calid, type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    size_t vlen = 0;
+    bool ascii = true;
+    for (; v[vlen]; vlen++) if (v[vlen] >= 0x80u) { ascii = false; break; }
+    if (ascii) {
+        int an = (int)vlen + 1;
+        if (!len) return an;
+        if (len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        char tmp[512];
+        if (vlen < sizeof tmp) {
+            for (size_t i = 0; i <= vlen; i++) tmp[i] = (char)v[i];
+            if (!tt_poke_copy(buf, tmp, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            return an;
+        }
+    }
+    int wn = (int)tt_wcslen(v) + 1;
     char tmp[1024];
-    int an = tt_utf16_to_mb(locale_acp(L, type), w, wn, tmp, sizeof tmp);
+    int an = tt_utf16_to_mb(locale_acp(L, type), v, wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!len) return an;
     if (len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, tmp, (size_t)an);
+    if (!tt_poke_copy(buf, tmp, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return an;
 }
 /* the calendars a locale offers (LOCALE_IOPTIONALCALENDAR): Gregorian; en-US also Gregorian US English */
@@ -3808,7 +4530,11 @@ typedef BOOL (WINAPI *CALINFO_ENUMPROCEXEX_)(WCHAR *, DWORD, WCHAR *, LPARAM);
 static WINAPI int tt_GetCalendarInfoW(DWORD lcid, DWORD calid, DWORD type, WCHAR *buf, int len, DWORD *value)
 { return calendar_info(lcid_or_fail(lcid), calid, type, buf, len, value); }
 static WINAPI int tt_GetCalendarInfoEx(const WCHAR *loc, DWORD calid, const WCHAR *reserved, DWORD type, WCHAR *buf, int len, DWORD *value)
-{ (void)reserved; return calendar_info(name_or_transient(loc), calid, type, buf, len, value); }
+{
+    (void)reserved;
+    if (loc && nls_probe_w(loc, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return calendar_info(name_or_transient(loc), calid, type, buf, len, value);
+}
 static WINAPI int tt_GetCalendarInfoA(DWORD lcid, DWORD calid, DWORD type, char *buf, int len, DWORD *value)
 { return calendar_info_a(lcid_or_fail(lcid), calid, type, buf, len, value); }
 static WINAPI BOOL tt_EnumCalendarInfoW(CALINFO_ENUMPROCW_ p, DWORD lcid, DWORD calid, DWORD type)

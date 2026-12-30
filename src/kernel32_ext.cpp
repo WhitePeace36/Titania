@@ -5106,7 +5106,12 @@ static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYS
         else if (!date && (c == 'h' || c == 'H')) { int h = c == 'h' ? (st.wHour % 12 ? st.wHour % 12 : 12) : st.wHour; out.num(h, run >= 2 ? 2 : 1); }
         else if (!date && c == 'm') out.num(st.wMinute, run >= 2 ? 2 : 1);
         else if (!date && c == 's') out.num(st.wSecond, run >= 2 ? 2 : 1);
-        else if (!date && c == 't') { WCHAR ampm[64]; const WCHAR *m = tt_nls_info(loc, (st.wHour < 12 ? 0x28u : 0x29u) | no_ov, ampm, 64) > 0 ? ampm : tt_nls_str(loc, st.wHour < 12 ? 0x28 : 0x29); out.adds(m, run == 1 ? 1 : 512); }
+        else if (!date && c == 't') {
+            WCHAR ampm[64];
+            DWORD lt = st.wHour < 12 ? 0x28u : 0x29u;
+            const WCHAR *m = no_ov ? tt_nls_str(loc, lt) : (tt_nls_info(loc, lt, ampm, 64) > 0 ? ampm : tt_nls_str(loc, lt));
+            out.adds(m, run == 1 ? 1 : 512);
+        }
         else for (int i = 0; i < run; i++) out.addw(c);
         p += run;
     }
@@ -5119,19 +5124,23 @@ static bool date_flags_bad(DWORD flags, bool fmt)
     DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
     return (flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1)) || ((fmt || (df & 0x80)) && (flags & 0x80000000u));
 }
-static bool date_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, wbuf &out)
+static bool date_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, wbuf &out, bool prechecked = false)
 {
-    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (date_flags_bad(flags, fmt)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }
-    if (date && !tt_mem_readable(date, sizeof *date)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!prechecked) {
+        if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if (date_flags_bad(flags, fmt)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }
+    }
     SYSTEMTIME_ st;
-    if (date) { st = *date; if (!valid_date(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; } }
-    else now_local(&st);
+    if (date) {
+        if (!tt_peek_copy(&st, date, sizeof st) || !valid_date(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    } else now_local(&st);
     WCHAR ov_fmt[256];
-    if (!fmt) {
+    if (fmt) {
+        uint16_t f0 = 0;
+        if (!tt_peek_u16(fmt, &f0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    } else {
         DWORD lt = (flags & 0x2) ? 0x20u : (flags & 0x8) ? 0x1006u : (flags & 0x80) ? 0x78u : 0x1Fu;   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
-        fmt = tt_nls_info(loc, lt | (flags & 0x80000000u), ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, lt);
+        fmt = (flags & 0x80000000u) ? tt_nls_str(loc, lt) : (tt_nls_info(loc, lt, ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, lt));
     }
     format_picture(loc, fmt, st, true, out, flags & 0x80000000u);
     if (out.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
@@ -5141,28 +5150,34 @@ static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
 {
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (date_flags_bad(flags, fmt)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
-    if (date && !tt_mem_readable(date, sizeof *date)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     wbuf out;
-    if (!date_format_buf(loc, flags, date, fmt, out)) return 0;
+    if (!date_format_buf(loc, flags, date, fmt, out, true)) return 0;
     return put_wide(out.data(), out.n, buf, len);
 }
 static bool time_flags_bad(DWORD flags, bool fmt)
 {
     return (flags & ~0x8000000Fu) || (fmt && (flags & 0x80000000u));
 }
-static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, wbuf &out)
+static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, wbuf &out, bool prechecked = false)
 {
-    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (time_flags_bad(flags, fmt != nullptr)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }
-    if (time && !tt_mem_readable(time, sizeof *time)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!prechecked) {
+        if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if (time_flags_bad(flags, fmt != nullptr)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }
+    }
     SYSTEMTIME_ st;
-    if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; } }
-    else now_local(&st);
+    if (time) {
+        if (!tt_peek_copy(&st, time, sizeof st) || st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return false;
+        }
+    } else now_local(&st);
     WCHAR ov_fmt[256];
-    if (!fmt) fmt = tt_nls_info(loc, 0x1003u | (flags & 0x80000000u), ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
+    if (fmt) {
+        uint16_t f0 = 0;
+        if (!tt_peek_u16(fmt, &f0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    } else {
+        fmt = (flags & 0x80000000u) ? tt_nls_str(loc, 0x1003) : (tt_nls_info(loc, 0x1003u, ov_fmt, 256) > 0 ? ov_fmt : tt_nls_str(loc, 0x1003));    /* LOCALE_STIMEFORMAT */
+    }
     WCHAR trimmed[256];
     if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
         auto is_tspec = [](WCHAR c) { return c == 'h' || c == 'H' || c == 'm' || c == 's' || c == 't'; };
@@ -5213,7 +5228,7 @@ static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
     if (time_flags_bad(flags, fmt != nullptr)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     wbuf out;
-    if (!time_format_buf(loc, flags, time, fmt, out)) return 0;
+    if (!time_format_buf(loc, flags, time, fmt, out, true)) return 0;
     return put_wide(out.data(), out.n, buf, len);
 }
 static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
@@ -5223,26 +5238,87 @@ static WINAPI int tt_GetTimeFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 static WINAPI int tt_GetDateFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *d, const WCHAR *fmt, WCHAR *buf, int len, const WCHAR *cal)
 {
     if (cal) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (loc && !tt_safe_cwcsnlen(loc, 100, nullptr)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     return date_format(tt_nls_from_name_any(loc), flags, d, fmt, buf, len);
 }
 static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *t, const WCHAR *fmt, WCHAR *buf, int len)
 {
-    if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (loc && !tt_safe_cwcsnlen(loc, 100, nullptr)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     return time_format(tt_nls_from_name_any(loc), flags, t, fmt, buf, len);
 }
 static int fmt_wide_to_cp(unsigned cp, const WCHAR *w, int wn, char *buf, int len)
 {
-    int an = tt_utf16_to_mb(cp, w, wn, nullptr, 0);
+    bool ascii = true;
+    for (int i = 0; i < wn; i++) if (w[i] >= 0x80u) { ascii = false; break; }
+    if (ascii) {
+        if (!len) return wn;
+        if (!buf || len < wn) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if ((size_t)wn > 4096u - ((uintptr_t)buf & 4095u) && !tt_mem_writable(buf, (size_t)wn)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+        }
+        char chunk[512];
+        for (int off = 0; off < wn; ) {
+            int take = wn - off < (int)sizeof chunk ? wn - off : (int)sizeof chunk;
+            for (int j = 0; j < take; j++) chunk[j] = (char)w[off + j];
+            if (!tt_poke_copy(buf + off, chunk, (size_t)take)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+            }
+            off += take;
+        }
+        return wn;
+    }
+    char tmp[512];
+    int an = tt_utf16_to_mb(cp, w, wn, tmp, (int)sizeof tmp);
+    if (an > 0) {
+        if (!len) return an;
+        if (!buf || len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (!tt_poke_copy(buf, tmp, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        return an;
+    }
+    an = tt_utf16_to_mb(cp, w, wn, nullptr, 0);
     if (an <= 0) return 0;
     if (!len) return an;
     if (!buf || len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!tt_mem_writable(buf, (size_t)an)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return tt_utf16_to_mb(cp, w, wn, buf, len);
+}
+static bool fmt_a_to_wide(unsigned cp, const char *fmt, WCHAR (&wf)[512], std::vector<WCHAR> &wf_dyn, const WCHAR *&fp)
+{
+    uintptr_t ppage = ~(uintptr_t)0;
+    int i = 0;
+    bool ascii = true;
+    for (; i < 512; i++) {
+        uintptr_t addr = (uintptr_t)(fmt + i);
+        uint8_t c = 0;
+        if ((addr >> 12) != ppage) {
+            if (!tt_peek_u8((const void *)addr, &c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+            ppage = addr >> 12;
+        } else {
+            c = (uint8_t)fmt[i];
+        }
+        if (c >= 0x80u) { ascii = false; break; }
+        wf[i] = (WCHAR)c;
+        if (!c) { fp = wf; return true; }
+    }
+    (void)ascii;
+    int need = tt_mb_to_utf16(cp, fmt, -1, nullptr, 0);
+    if (need <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (need <= 512) {
+        if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        fp = wf;
+    } else {
+        if (!tt::try_vec_grow(wf_dyn, (size_t)need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        wf_dyn.resize((size_t)need);
+        if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        fp = wf_dyn.data();
+    }
+    return true;
 }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    uint8_t f0 = 0;
+    if (fmt && !tt_peek_u8(fmt, &f0)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
@@ -5250,19 +5326,7 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     WCHAR wf[512];
     std::vector<WCHAR> wf_dyn;
     const WCHAR *fp = nullptr;
-    if (fmt) {
-        int need = tt_mb_to_utf16(cp, fmt, -1, nullptr, 0);
-        if (need <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-        if (need <= 512) {
-            if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-            fp = wf;
-        } else {
-            if (!tt::try_vec_grow(wf_dyn, (size_t)need)) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
-            wf_dyn.resize((size_t)need);
-            if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-            fp = wf_dyn.data();
-        }
-    }
+    if (fmt && !fmt_a_to_wide(cp, fmt, wf, wf_dyn, fp)) return 0;
     wbuf out;
     if (!date_format_buf(loc, flags, d, fp, out)) return 0;
     out.finish();
@@ -5272,7 +5336,8 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    uint8_t f0 = 0;
+    if (fmt && !tt_peek_u8(fmt, &f0)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
@@ -5280,19 +5345,7 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     WCHAR wf[512];
     std::vector<WCHAR> wf_dyn;
     const WCHAR *fp = nullptr;
-    if (fmt) {
-        int need = tt_mb_to_utf16(cp, fmt, -1, nullptr, 0);
-        if (need <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-        if (need <= 512) {
-            if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-            fp = wf;
-        } else {
-            if (!tt::try_vec_grow(wf_dyn, (size_t)need)) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
-            wf_dyn.resize((size_t)need);
-            if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-            fp = wf_dyn.data();
-        }
-    }
+    if (fmt && !fmt_a_to_wide(cp, fmt, wf, wf_dyn, fp)) return 0;
     wbuf out;
     if (!time_format_buf(loc, flags & ~0x40000000u, t, fp, out)) return 0;
     out.finish();
