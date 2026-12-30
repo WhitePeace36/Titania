@@ -594,6 +594,21 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
 extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);   /* unixlib.cpp */
 #ifdef __x86_64__
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
+extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
+extern int (*tt_unixlib_ntdll_sigprocmask(void))(int, const sigset_t *, sigset_t *, void *); /* unixlib.cpp */
+static void eos_sigprocmask(int how, const sigset_t *set, sigset_t *old)
+{
+    if (auto nt_sm = tt_unixlib_ntdll_sigprocmask()) {
+        static void *real_sigpm;
+        void *fn = __atomic_load_n(&real_sigpm, __ATOMIC_ACQUIRE);
+        if (!fn) {
+            fn = dlsym(RTLD_NEXT, "sigprocmask");
+            if (fn) __atomic_store_n(&real_sigpm, fn, __ATOMIC_RELEASE);
+        }
+        if (fn) { nt_sm(how, set, old, fn); return; }
+    }
+    pthread_sigmask(how, set, old);
+}
 extern long (*tt_unixlib_ntdll_arch_prctl(void))(int, unsigned long);                    /* unixlib.cpp */
 /* Replay full Proton-style main EXE mapping via ntdll.so on TID==PID before PRCTL #3 while GameThread is
  * parked on game_named: RW|ANON|FIXED_NOREPLACE SizeOfImage reserve -> RW|FIXED header + page-aligned
@@ -659,7 +674,7 @@ static void replay_main_exe_via_ntdll(void)
      * differ from disk (relocs/IAT/TLS/header) instead of copying a large game EXE into RAM. */
     uint8_t *file_ro = (uint8_t *)syscall(SYS_mmap, (void *)nullptr, fsize, PROT_READ, MAP_PRIVATE, exe_fd, (off_t)0);
     if (file_ro == MAP_FAILED) { close(exe_fd); return; }
-    struct RoGuard { uint8_t *p; size_t n; int fd; ~RoGuard() { munmap(p, n); close(fd); } } guard{ file_ro, fsize, exe_fd };
+    struct RoGuard { uint8_t *p; size_t n; int fd; ~RoGuard() { syscall(SYS_munmap, p, n); close(fd); } } guard{ file_ro, fsize, exe_fd };
 
     std::vector<uint8_t> pp, owner;
     std::vector<int64_t> page_foff;
@@ -728,6 +743,8 @@ static void replay_main_exe_via_ntdll(void)
         if (mask & 0x01u) return PROT_READ;
         return PROT_NONE;
     };
+    auto nt_mprotect = tt_unixlib_ntdll_mprotect();
+    auto prot_fn = nt_mprotect ? nt_mprotect : mprotect;
     auto apply_prots = [&]() {
         for (size_t p = 0; p < npages; ) {
             int prot = page_prot(pp[p]);
@@ -736,7 +753,7 @@ static void replay_main_exe_via_ntdll(void)
             uint8_t *start = main_base + (p << 12);
             size_t len = (q - p) << 12;
             if (prot & PROT_EXEC) __builtin___clear_cache((char *)start, (char *)start + len);
-            mprotect(start, len, prot);
+            prot_fn(start, len, prot);
             p = q;
         }
     };
@@ -747,7 +764,7 @@ static void replay_main_exe_via_ntdll(void)
         if (page_prot(pp[p]) != PROT_NONE) { p++; continue; }
         size_t q = p + 1;
         while (q < npages && page_prot(pp[q]) == PROT_NONE) q++;
-        if (mprotect(main_base + (p << 12), (q - p) << 12, PROT_READ) != 0) {
+        if (syscall(SYS_mprotect, main_base + (p << 12), (q - p) << 12, PROT_READ) != 0) {
             if (unlocked_none) apply_prots();
             return;
         }
@@ -816,11 +833,11 @@ static void replay_main_exe_via_ntdll(void)
                         MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
     if (res != main_base) {
         int e = (res == MAP_FAILED) ? errno : EEXIST;
-        if (res != MAP_FAILED) munmap(res, img_size);
+        if (res != MAP_FAILED) syscall(SYS_munmap, res, img_size);
         if (unmapped && e == EEXIST) {
             res = nt_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-            if (res != main_base && res != MAP_FAILED) munmap(res, img_size);
+            if (res != main_base && res != MAP_FAILED) syscall(SYS_munmap, res, img_size);
         }
         if (res != main_base) {
             if ((void *)syscall(SYS_mmap, main_base, img_size, PROT_READ | PROT_WRITE,
@@ -846,13 +863,13 @@ static void replay_main_exe_via_ntdll(void)
     };
     void *hp = nt_mmap(main_base, hdr_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
     if (hp != main_base) {
-        if (hp != MAP_FAILED) munmap(hp, hdr_map_len);
+        if (hp != MAP_FAILED) syscall(SYS_munmap, hp, hdr_map_len);
         if (!restore_anon_from_file(0, hdr_map_len, 0)) mark_hole(0, hdr_map_len);
     }
     for (const map_sec &ms : mapped_secs) {
         void *sp = nt_mmap(main_base + ms.va, ms.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, ms.off);
         if (sp != main_base + ms.va) {
-            if (sp != MAP_FAILED) munmap(sp, ms.len);
+            if (sp != MAP_FAILED) syscall(SYS_munmap, sp, ms.len);
             if (!restore_anon_from_file(ms.va, ms.len, (size_t)ms.off)) mark_hole(ms.va, ms.len);
         }
     }
@@ -910,11 +927,11 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             udir = is_dir(rtd + "/lib/wine/x86_64-unix") ? (rtd + "/lib/wine/x86_64-unix")
                  : is_dir(rtd + "/wine/x86_64-unix")     ? (rtd + "/wine/x86_64-unix")
                                                          : (rtd + "/x86_64-unix");
-            /* Block Proton's exact async mask (0x10012a07) until right after PRCTL #4. */
+            /* Block Proton's exact async mask (0x10012a07) until right after PRCTL #4 (routed via ntdll.so). */
             sigset_t async;
             sigemptyset(&async);
             for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&async, s);
-            pthread_sigmask(SIG_BLOCK, &async, &mask);
+            eos_sigprocmask(SIG_BLOCK, &async, &mask);
             auto nt_arch = tt_unixlib_ntdll_arch_prctl();
             if ((nt_arch ? nt_arch(ARCH_SET_GS, (unsigned long)game_main_teb)
                          : syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb)) == 0) {
@@ -932,7 +949,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 tt_ldr_eos_begin();
                 replay_main_exe_via_ntdll();
             } else {
-                pthread_sigmask(SIG_SETMASK, &mask, NULL);
+                eos_sigprocmask(SIG_SETMASK, &mask, NULL);
             }
         }
 #endif
@@ -969,7 +986,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 sigset_t unb;
                 sigemptyset(&unb);
                 for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&unb, s);
-                pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
+                eos_sigprocmask(SIG_UNBLOCK, &unb, NULL);
                 if (c && c->sigs_unblocked) *c->sigs_unblocked = true;
                 return;
             }
@@ -987,7 +1004,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
             /* Keep GS = game_main_teb on parked host-only TID==PID (Proton never zeroes GS on orig thread;
              * bound_thread == NULL and tt_sud_sp == NULL keep TID==PID host-only). */
-            if (!sigs_unblocked) pthread_sigmask(SIG_SETMASK, &mask, NULL);
+            if (!sigs_unblocked) eos_sigprocmask(SIG_SETMASK, &mask, NULL);
         }
         extern void tt_builtin_log_core_file_back_paths(void);   /* loader.cpp */
         tt_builtin_log_core_file_back_paths();

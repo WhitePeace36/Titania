@@ -5856,6 +5856,7 @@ void tt_builtin_log_core_file_back_paths(void)
         if (r.path[0]) tt_log("file-back: %s.dll -> %s\n", r.name, r.path);
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
+extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
 /* When ntdll.so is preloaded (EOS EAC), reserve [0, SizeOfImage) with PROT_READ|PROT_WRITE + MAP_FIXED_NOREPLACE
  * (matching Proton 11.0 virtual_map_image/map_view/anon_mmap_tryfixed, preserving live .data); map header and each
  * declared PE section (.text, .rdata, .pdata, .rsrc, .reloc, .data) individually from fd with RW|MAP_FIXED, restore
@@ -5917,9 +5918,11 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
         if (err_out) *err_out = EINVAL;
         return false;
     }
-    /* Route through ntdll.so's __tt_ntdll_mmap when preloaded so libc!mmap return address stays inside ntdll.so (EOS EAC). */
+    /* Route through ntdll.so's __tt_ntdll_mmap/__tt_ntdll_mprotect when preloaded so return addresses stay inside ntdll.so (EOS EAC). */
     auto nt_mmap = tt_unixlib_ntdll_mmap();
     auto map_fn = nt_mmap ? nt_mmap : mmap;
+    auto nt_mprotect = tt_unixlib_ntdll_mprotect();
+    auto prot_fn = nt_mprotect ? nt_mprotect : mprotect;
     const bool do_reserve = (nt_mmap != nullptr);
 
     /* Snapshot live .data so both do_reserve and per-section .data file-backing preserve thunk tables & body pointers. */
@@ -5961,18 +5964,18 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     if (do_reserve) {
         /* Match Proton 11.0 map_view/anon_mmap_tryfixed RW|MAP_FIXED_NOREPLACE reservation before map_pe_header(). */
         size_t res_len = saved_data ? L.size : map_len;
-        bool unmapped = (munmap(base, res_len) == 0);
+        bool unmapped = (syscall(SYS_munmap, base, res_len) == 0);
         void *res_p = map_fn(base, res_len, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
         if (res_p != base) {
             int e = (res_p == MAP_FAILED) ? errno : EEXIST;
-            if (res_p != MAP_FAILED) munmap(res_p, res_len);
+            if (res_p != MAP_FAILED) syscall(SYS_munmap, res_p, res_len);
             if (unmapped && e == EEXIST) {
                 res_p = map_fn(base, res_len, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
                 if (res_p != base) {
                     e = (res_p == MAP_FAILED) ? errno : EEXIST;
-                    if (res_p != MAP_FAILED) munmap(res_p, res_len);
+                    if (res_p != MAP_FAILED) syscall(SYS_munmap, res_p, res_len);
                 }
             }
             if (res_p != base) {
@@ -6000,16 +6003,16 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
         void *p = map_fn(dst, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, off);
         if (p == dst) return true;
         int e = errno;
-        if (p != MAP_FAILED) munmap(p, len);
+        if (p != MAP_FAILED) syscall(SYS_munmap, p, len);
         errno = e;
         return false;
     };
     auto tighten_or_rollback_txt = [&](bool set_err) -> bool {
-        if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) == 0) return true;
+        if (prot_fn(p_txt, txt_len, PROT_READ | PROT_EXEC) == 0) return true;
         if (set_err && err_out) *err_out = errno;
         if (restore_anon(LAZY_TEXT_AT, txt_len, /*force_anon=*/true)) {
             if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
-            mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+            prot_fn(p_txt, txt_len, PROT_READ | PROT_EXEC);
         }
         return false;
     };
@@ -6076,11 +6079,14 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     restore_eat();
     if (memcmp(p_hdr, hdr, 0x1000u) != 0) memcpy(p_hdr, hdr, 0x1000u);
     if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
-    mprotect(p_hdr, 0x1000u, PROT_READ);
+    /* Match Proton's exact section mprotect order: PE header (R) -> .text (RX) -> .data (RW) -> remaining RO sections (R). */
+    prot_fn(p_hdr, 0x1000u, PROT_READ);
+    bool txt_ok = tighten_or_rollback_txt(/*set_err=*/true);
+    if (data_len) prot_fn(base + map_len, data_len, PROT_READ | PROT_WRITE);
     for (int i = 0; i < nsecs; i++) {
-        if (secs[i].prot == PROT_READ) mprotect(base + secs[i].rva, secs[i].len, PROT_READ);
+        if (secs[i].prot == PROT_READ) prot_fn(base + secs[i].rva, secs[i].len, PROT_READ);
     }
-    return tighten_or_rollback_txt(/*set_err=*/true);
+    return txt_ok;
 }
 static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size, bool published)
 {
@@ -6181,7 +6187,9 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             std::vector<saved_text_page> saved_text;
             bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
             if (!read_ok) log_file_back_skip(n, path, "failed to read disk image");
-            bool ok = read_ok && mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
+            bool ok = read_ok && (tt_anticheat_eos_game()
+                                      ? syscall(SYS_mprotect, d.table, L.table_span, PROT_READ | PROT_WRITE) == 0
+                                      : mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0);
             if (ok) {
                 const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
                 for (uint32_t k = 0; k < pre->n_tbl; k++) {

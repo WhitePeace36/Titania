@@ -238,6 +238,8 @@ static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEM
 #endif
 namespace {
 using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
+using ntdll_mprotect_fn = int (*)(void *, size_t, int);
+using ntdll_sigprocmask_fn = int (*)(int, const sigset_t *, sigset_t *, void *);
 using ntdll_prctl_fn = int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 using ntdll_arch_prctl_fn = long (*)(int, unsigned long);
 using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigaction *, void *);
@@ -246,6 +248,8 @@ using ntdll_set_sig_fn = void (*)(int, void *);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
+ntdll_mprotect_fn shim_mprotect_fn;  /* __tt_ntdll_mprotect resolved from shim_handle */
+ntdll_sigprocmask_fn shim_sigprocmask_fn; /* __tt_ntdll_sigprocmask resolved from shim_handle */
 ntdll_prctl_fn shim_prctl_fn;        /* __tt_ntdll_prctl resolved from shim_handle */
 ntdll_arch_prctl_fn shim_arch_prctl_fn; /* __tt_ntdll_arch_prctl resolved from shim_handle */
 ntdll_sigaction_fn shim_sigaction_fn;   /* __tt_ntdll_sigaction resolved from shim_handle */
@@ -258,6 +262,8 @@ void record_shim(void *h)
     shim_handle = h;
     auto fn = (ntdll_mmap_fn)dlsym(h, "__tt_ntdll_mmap");
     __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_mprotect_fn, (ntdll_mprotect_fn)dlsym(h, "__tt_ntdll_mprotect"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigprocmask_fn, (ntdll_sigprocmask_fn)dlsym(h, "__tt_ntdll_sigprocmask"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
 #ifdef __x86_64__
@@ -314,6 +320,14 @@ void tt_unixlib_preload_shim()
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
 {
     return __atomic_load_n(&shim_mmap_fn, __ATOMIC_ACQUIRE);
+}
+int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int)
+{
+    return __atomic_load_n(&shim_mprotect_fn, __ATOMIC_ACQUIRE);
+}
+int (*tt_unixlib_ntdll_sigprocmask(void))(int, const sigset_t *, sigset_t *, void *)
+{
+    return __atomic_load_n(&shim_sigprocmask_fn, __ATOMIC_ACQUIRE);
 }
 int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long)
 {

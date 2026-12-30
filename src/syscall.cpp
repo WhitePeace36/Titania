@@ -738,7 +738,7 @@ void tt_syscall_replay_eos_dispatcher_page(void)
     void *p = nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (p != (void *)TABLE_PAGE) {
-        if (p != MAP_FAILED) munmap(p, 0x1000);
+        if (p != MAP_FAILED) syscall(SYS_munmap, p, (size_t)0x1000);
         p = (void *)syscall(SYS_mmap, (void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0);
     }
@@ -1878,7 +1878,7 @@ static int seg_cb(struct dl_phdr_info *info, size_t, void *arg)
                 const ElfW(Phdr) *p2 = &info->dlpi_phdr[j];
                 if (p2->p_type != PT_LOAD) continue;
                 uintptr_t p_lo = (info->dlpi_addr + p2->p_vaddr) & ~(uintptr_t)0xFFFu;
-                uintptr_t p_hi = (info->dlpi_addr + p2->p_vaddr + p2->p_memsz + 0xFFFu) & ~(uintptr_t)0xFFFu;
+                uintptr_t p_hi = info->dlpi_addr + p2->p_vaddr + p2->p_memsz;
                 if (p_lo < min_lo) min_lo = p_lo;
                 if (p_hi > max_hi) max_hi = p_hi;
             }
@@ -2073,9 +2073,9 @@ void tt_syscall_eos_register_sigsys(void)
     auto nt_sigact = tt_unixlib_ntdll_sigaction();
     auto set_sig = tt_unixlib_set_sig_handler();
     void *real_sa = real_ctx_fn(&real_sigact, "sigaction");
-    auto do_sa = [&](int sig, const struct sigaction *act) {
-        if (nt_sigact) nt_sigact(sig, act, nullptr, real_sa);
-        else real_sigaction(sig, act, nullptr);
+    auto do_sa = [&](int sig, const struct sigaction *act, struct sigaction *old = nullptr) {
+        if (nt_sigact) nt_sigact(sig, act, old, real_sa);
+        else real_sigaction(sig, act, old);
     };
     void *fault_fn = nullptr, *trap_fn = nullptr;
     tt_seh_eos_set_proton_sigs(&fault_fn, &trap_fn);
@@ -2117,6 +2117,8 @@ void tt_syscall_eos_register_sigsys(void)
     __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
     sa.sa_sigaction = (sa_fn)tramps[0];
     do_sa(SIGSYS, &sa);
+    struct sigaction oact = {};
+    do_sa(SIGSYS, nullptr, &oact);
 }
 bool tt_syscall_is_eos_orig_teb(const void *teb)
 {

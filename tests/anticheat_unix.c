@@ -25,6 +25,7 @@
 int fake_eac_client(void) { return 77; }
 #elif ROLE == 4 || ROLE == 5
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -262,11 +263,15 @@ void *dlopen(const char *path, int flags)
 #endif
 static void *(*v_real_dlopen)(const char *, int);
 static int (*v_real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+static int (*v_real_munmap)(void *, size_t);
+static int (*v_real_mprotect)(void *, size_t, int);
+static int (*v_real_sigprocmask)(int, const sigset_t *, sigset_t *);
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
 static uintptr_t v19_res_addr;
 static size_t v19_res_len;
 static int v19_res_orig, v19_res_p3, v19_res_noreplace;
+static char v19_last_dll[32];
 static __thread int v19_in_hook;
 
 __attribute__((constructor)) static void v19_init(void)
@@ -274,6 +279,9 @@ __attribute__((constructor)) static void v19_init(void)
     v_real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
     v_real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
     v_real_prctl = (int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long))dlsym(RTLD_NEXT, "prctl");
+    v_real_munmap = (int (*)(void *, size_t))dlsym(RTLD_NEXT, "munmap");
+    v_real_mprotect = (int (*)(void *, size_t, int))dlsym(RTLD_NEXT, "mprotect");
+    v_real_sigprocmask = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "sigprocmask");
 }
 static void v19_log_line(const char *logp, const char *line)
 {
@@ -611,6 +619,9 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx res=%d caller_ntso=%d libwine=%d prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
                          dll, (unsigned long)off, (unsigned long)len, res_ok, caller_ntso, libwine, prot, fixed, orig, p3, pidfile, gs_ok);
                 v19_log_line(logp, line);
+                if (off == 0 && orig && p3 && res_addr == (uintptr_t)ret) {
+                    snprintf(v19_last_dll, sizeof v19_last_dll, "%s", dll);
+                }
                 if (off == 0 && orig && p3 && gs_ok && getenv("TT_V19_LOG_LDR"))
                     v19_log_ldr_state(logp, dll, gs);
                 int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
@@ -763,6 +774,12 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 snprintf(line, sizeof line, "V19_PRE_P3_POLLUTION path=%s off=0x%lx len=0x%lx orig=%d caller_ntso=%d prot=%d fixed=%d\n",
                          linkbuf, (unsigned long)off, (unsigned long)len, orig, caller_ntso, prot, fixed);
                 v19_log_line(logp, line);
+            } else if (!p3 && armed && orig && ret == (void *)0x7FFE0000ULL && len == 0x1000 &&
+                       prot == PROT_READ && (flags & (MAP_SHARED | MAP_FIXED)) == (MAP_SHARED | MAP_FIXED)) {
+                char line[640];
+                snprintf(line, sizeof line, "V19_KUSER_MMAP path=%s caller_ntso=%d prot=%d shared_fixed=1 orig=1 p3=0\n",
+                         linkbuf, caller_ntso, prot);
+                v19_log_line(logp, line);
             } else if (!p3 && armed && getenv("TT_V19_STRICT_P12")) {
                 char line[640];
                 snprintf(line, sizeof line, "V19_PRE_P3_FD_MMAP path=%s off=0x%lx len=0x%lx orig=%d caller_ntso=%d prot=%d fixed=%d\n",
@@ -773,6 +790,83 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     }
     v19_in_hook = 0;
     return ret;
+}
+int munmap(void *addr, size_t len)
+{
+    if (!v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) && syscall(SYS_gettid) == getpid()) {
+        const char *logp = getenv("TT_V19_LOG");
+        if (logp && len >= 0x1000) {
+            v19_in_hook = 1;
+            uintptr_t u0 = (uintptr_t)addr, u1 = u0 + len;
+            FILE *mf = fopen("/proc/self/maps", "r");
+            if (mf) {
+                char ml[512];
+                while (fgets(ml, sizeof ml, mf)) {
+                    unsigned long m0 = 0, m1 = 0;
+                    if (sscanf(ml, "%lx-%lx", &m0, &m1) == 2 && m0 < u1 && m1 > u0) {
+                        size_t ll = strlen(ml);
+                        while (ll && (ml[ll - 1] == '\n' || ml[ll - 1] == '\r')) ml[--ll] = 0;
+                        if (ll >= 4 && (strncasecmp(ml + ll - 4, ".exe", 4) == 0 || strncasecmp(ml + ll - 4, ".dll", 4) == 0)) {
+                            char line[256];
+                            snprintf(line, sizeof line, "V19_MUNMAP_IMG addr=0x%lx len=0x%lx\n", (unsigned long)u0, (unsigned long)len);
+                            v19_log_line(logp, line);
+                            break;
+                        }
+                    }
+                }
+                fclose(mf);
+            }
+            v19_in_hook = 0;
+        }
+    }
+    return v_real_munmap ? v_real_munmap(addr, len) : (int)syscall(SYS_munmap, addr, len);
+}
+int mprotect(void *addr, size_t len, int prot)
+{
+    uintptr_t retaddr = (uintptr_t)__builtin_return_address(0);
+    int r = v_real_mprotect ? v_real_mprotect(addr, len, prot) : (int)syscall(SYS_mprotect, addr, len, prot);
+    if (r == 0 && !v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE) && syscall(SYS_gettid) == getpid()) {
+        const char *logp = getenv("TT_V19_LOG");
+        uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
+        size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
+        if (logp && res_addr && v19_last_dll[0] && (uintptr_t)addr >= res_addr &&
+            (uintptr_t)addr < res_addr + res_len) {
+            v19_in_hook = 1;
+            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+            int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+            char line[192];
+            snprintf(line, sizeof line, "V19_MPROTECT %s off=0x%lx len=0x%lx prot=%d caller_ntso=%d\n",
+                     v19_last_dll, (unsigned long)((uintptr_t)addr - res_addr), (unsigned long)len, prot, caller_ntso);
+            v19_log_line(logp, line);
+            v19_in_hook = 0;
+        }
+    }
+    return r;
+}
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
+{
+    uintptr_t retaddr = (uintptr_t)__builtin_return_address(0);
+    int r = v_real_sigprocmask ? v_real_sigprocmask(how, set, oldset) : (int)syscall(SYS_rt_sigprocmask, how, set, oldset, (size_t)8);
+    if (r == 0 && set && !v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE) && syscall(SYS_gettid) == getpid()) {
+        const char *logp = getenv("TT_V19_LOG");
+        uint64_t mval = 0;
+        memcpy(&mval, set, sizeof mval);
+        if (logp && how == SIG_UNBLOCK && mval == 0x10012a07ULL) {
+            v19_in_hook = 1;
+            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+            int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+            char line[128];
+            snprintf(line, sizeof line, "V19_SIGPROCMASK how=%d mask=0x%lx caller_ntso=%d\n",
+                     how, (unsigned long)mval, caller_ntso);
+            v19_log_line(logp, line);
+            v19_in_hook = 0;
+        }
+    }
+    return r;
 }
 #endif
 #endif

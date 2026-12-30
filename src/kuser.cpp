@@ -747,6 +747,9 @@ extern "C" WINAPI __attribute__((no_stack_protector)) uint32_t tt_system_cookie_
     return __builtin_expect(c != 0, 1) ? c : system_cookie_init_ms();
 }
 extern "C" uint32_t tt_system_cookie(void) { return tt_system_cookie_ms(); }
+#ifdef __x86_64__
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
+#endif
 void tt_kuser_init(void)
 {
     suspend_test_init();
@@ -760,20 +763,35 @@ void tt_kuser_init(void)
     if (reserved) tt_vm_hide_range((void *)(KUSER + 4096), 0xF000);   /* hide the 60 KiB PROT_NONE tail [0x7FFE1000, 0x7FFF0000) */
     int fd = memfd_create("titania-kuser", MFD_CLOEXEC);
     if (fd < 0 || !tt_fd_fill(fd, 4096)) { if (fd >= 0) close(fd); if (reserved) tt_vm_hide_range((void *)KUSER, 4096); return; }
-    auto kmap = [](void *a, size_t n, int p, int f, int mfd, off_t o) -> void * {
 #ifdef __x86_64__
-        extern bool tt_anticheat_eos_game(void);
-        if (tt_anticheat_eos_game()) return (void *)syscall(SYS_mmap, a, n, p, f, mfd, o);
+    extern bool tt_anticheat_eos_game(void);
+    const bool eos = tt_anticheat_eos_game();
+    auto nt_mmap = eos ? tt_unixlib_ntdll_mmap() : nullptr;
+    const int ro_flags = MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE);
+    /* Route 0x7FFE0000 through ntdll.so's __tt_ntdll_mmap on EOS (after PRCTL #2 -> SIGPIPE -> sigaltstack, matching Proton);
+     * keep the separate internal RW writer mapping on raw SYS_mmap so EAC sees only the guest RO view. */
+    void *ro = nt_mmap ? nt_mmap((void *)KUSER, 4096, PROT_READ, ro_flags, fd, 0)
+             : eos     ? (void *)syscall(SYS_mmap, (void *)KUSER, 4096, PROT_READ, ro_flags, fd, (off_t)0)
+                       : mmap((void *)KUSER, 4096, PROT_READ, ro_flags, fd, 0);
+    rw = (uint8_t *)(eos ? (void *)syscall(SYS_mmap, (void *)NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0)
+                         : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+#else
+    void *ro = mmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
+    rw = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 #endif
-        return mmap(a, n, p, f, mfd, o);
-    };
-    void *ro = kmap((void *)KUSER, 4096, PROT_READ, MAP_SHARED | (reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), fd, 0);
-    rw = (uint8_t *)kmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (ro != (void *)KUSER || rw == MAP_FAILED) {
         TT_TRACE("KUSER_SHARED_DATA: 0x7FFE0000 not available\n");
-        if (ro != MAP_FAILED) munmap(ro, 4096);
-        if (rw != MAP_FAILED) munmap(rw, 4096);
+#ifdef __x86_64__
+        if (eos) {
+            if (ro != MAP_FAILED) syscall(SYS_munmap, ro, (size_t)4096);
+            if (rw != MAP_FAILED) syscall(SYS_munmap, rw, (size_t)4096);
+        } else
+#endif
+        {
+            if (ro != MAP_FAILED) munmap(ro, 4096);
+            if (rw != MAP_FAILED) munmap(rw, 4096);
+        }
         if (reserved) tt_vm_hide_range((void *)KUSER, 4096);
         rw = nullptr;
         return;

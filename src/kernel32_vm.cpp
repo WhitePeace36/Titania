@@ -10075,7 +10075,7 @@ void tt_vm_release_eos_windows(void)
     mem_lock_leave(false);
     if (n) {
         tt::KeepErrno keep_errno;
-        for (int i = 0; i < n; i++) munmap((void *)todo[i].lo, todo[i].sz);
+        for (int i = 0; i < n; i++) syscall(SYS_munmap, (void *)todo[i].lo, todo[i].sz);
     }
 }
 #else

@@ -38,6 +38,23 @@ void *__tt_ntdll_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
 }
 
 __attribute__((noinline, optimize("no-optimize-sibling-calls")))
+int __tt_ntdll_mprotect(void *a, size_t n, int p)
+{
+    int r = mprotect(a, n, p);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+int __tt_ntdll_sigprocmask(int how, const sigset_t *set, sigset_t *old, void *real_fn)
+{
+    typedef int (*sigprocmask_fn)(int, const sigset_t *, sigset_t *);
+    int r = real_fn ? ((sigprocmask_fn)real_fn)(how, set, old) : sigprocmask(how, set, old);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
 int __tt_ntdll_prctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
 {
     int r = prctl(op, a2, a3, a4, a5);

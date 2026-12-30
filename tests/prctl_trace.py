@@ -25,12 +25,33 @@ buf = ctypes.create_string_buffer(88)
 prctls, names, sig, log, logged, maps1, maps2, cmd1, execs = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None, None, 0
 last_gs, nt_rx, ptracer_info, sud4_info, post_p3_sigs, post_p4_unb = 0, None, None, None, [], None
 pipe_seen, altstack_seen, disp_munmap, disp_mmap_fixed, saw_p2, saw_p3, saw_p4 = None, False, 0, 0, False, False, False
+kuser_mmap, ntdll_dll_range, ntdll_mprots, sigsys_oact = None, None, [], 0
 def read_mem(addr, n):
     with open("/proc/%d/mem" % pid, "rb") as m:
         m.seek(addr)
         return m.read(n)
 def parse_maps():
     return open("/proc/%d/maps" % pid, errors="replace").read().splitlines()
+def elf64_pt_load_span(path):
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 64 or hdr[:4] != b"\x7fELF" or hdr[4] != 2: return None
+            e_phoff, = struct.unpack_from("<Q", hdr, 32)
+            e_phentsize, e_phnum = struct.unpack_from("<HH", hdr, 54)
+            f.seek(e_phoff)
+            phdrs = f.read(e_phentsize * e_phnum)
+            min_lo, max_hi = None, 0
+            for i in range(e_phnum):
+                p_type, _, _, p_vaddr, _, _, p_memsz = struct.unpack_from("<IIQQQQQ", phdrs, i * e_phentsize)
+                if p_type != 1: continue
+                lo = p_vaddr & ~0xfff
+                hi = p_vaddr + p_memsz
+                if min_lo is None or lo < min_lo: min_lo = lo
+                if hi > max_hi: max_hi = hi
+            return (max_hi - min_lo) if (min_lo is not None and max_hi > min_lo) else None
+    except OSError:
+        return None
 while True:
     libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
     _, st = os.waitpid(pid, 0)
@@ -56,13 +77,28 @@ while True:
                                     nt_rx = (lo, hi); break
                         in_nt = bool(nt_rx and nt_rx[0] <= kh < nt_rx[1])
                         post_p3_sigs.append((int(a0), kf, km, in_nt))
+                elif nr == 13 and a0 == 31 and a1 == 0 and a2 != 0 and saw_p3 and not saw_p4:   # rt_sigaction(SIGSYS, NULL, &oact)
+                    if any(x[0] == 31 for x in post_p3_sigs): sigsys_oact += 1
                 elif nr == 131 and saw_p2 and not altstack_seen:   # sigaltstack
                     altstack_seen = (pipe_seen is not None)
+                elif nr == 10 and saw_p3 and not saw_p4:   # mprotect
+                    if ntdll_dll_range is None:
+                        lo_min, hi_max = None, 0
+                        for l in parse_maps():
+                            if l.rstrip().lower().endswith("/ntdll.dll"):
+                                lo, hi = (int(x, 16) for x in l.split()[0].split("-"))
+                                if lo_min is None or lo < lo_min: lo_min = lo
+                                if hi > hi_max: hi_max = hi
+                        if lo_min is not None and hi_max > lo_min: ntdll_dll_range = (lo_min, hi_max)
+                    if ntdll_dll_range and ntdll_dll_range[0] <= a0 < ntdll_dll_range[1]:
+                        ntdll_mprots.append(int(a2))
                 elif nr == 14 and saw_p4 and post_p4_unb is None and a1 != 0:   # rt_sigprocmask
                     (mval,) = struct.unpack("<Q", read_mem(a1, 8))
                     post_p4_unb = (int(a0), mval)
                 elif nr == 11 and saw_p3 and a0 == 0x7ffe1000:   # munmap(0x7FFE1000)
                     disp_munmap += 1
+                elif nr == 9 and a0 == 0x7ffe0000 and a1 == 0x1000 and a2 == 1 and int(ctypes.c_int32(a4).value) >= 0 and kuser_mmap is None:
+                    kuser_mmap = (int(bool(altstack_seen)), int(not saw_p3), int((a3 & 0x11) == 0x11))
                 elif nr == 9 and saw_p3 and a0 == 0x7ffe1000 and a1 == 0x1000:   # mmap(0x7FFE1000)
                     if (a2 == 3) and (a3 & 0x32) == 0x32: disp_mmap_fixed += 1
             if op == ENTRY and nr == (157 if arch == X86_64 else 172):
@@ -92,17 +128,21 @@ while True:
                     maps2 = "ntso=%d ntso_x=%d pe=%d" % (has_ntso, has_ntso_x, has_pe)
                 elif arch == X86_64 and prctls[-1] == 59:   # PR_SET_SYSCALL_USER_DISPATCH (PRCTL #4)
                     saw_p4 = True
-                    libc_lo, libc_hi, libc_rx_len = None, 0, 0
+                    libc_lo, libc_hi, libc_rx_len, libc_path = None, 0, 0, None
                     for l in parse_maps():
                         if "/libc.so" in l or "/libc-" in l:
-                            lo, hi = (int(x, 16) for x in l.split()[0].split("-"))
+                            parts = l.split()
+                            lo, hi = (int(x, 16) for x in parts[0].split("-"))
                             if libc_lo is None or lo < libc_lo: libc_lo = lo
                             if hi > libc_hi: libc_hi = hi
-                            if len(l.split()) > 1 and l.split()[1].startswith("r-x"): libc_rx_len = hi - lo
+                            if len(parts) > 1 and parts[1].startswith("r-x"): libc_rx_len = hi - lo
+                            if libc_path is None and len(parts) >= 6: libc_path = parts[5]
+                    exact_span = elf64_pt_load_span(libc_path) if libc_path else None
                     gs_off = (a4 - last_gs) if (last_gs and a4 >= last_gs) else -1
                     base_ok = int(libc_lo is not None and a2 == libc_lo)
-                    full_ok = int(libc_lo is not None and a2 + a3 >= libc_hi and a3 > libc_rx_len)
-                    sud4_info = "gs_off=%#x libc_base_ok=%d libc_full_ok=%d" % (gs_off, base_ok, full_ok)
+                    full_ok = int(libc_lo is not None and a2 + ((a3 + 0xfff) & ~0xfff) >= libc_hi and a3 > libc_rx_len)
+                    exact_ok = int(exact_span is not None and a3 == exact_span)
+                    sud4_info = "gs_off=%#x libc_base_ok=%d libc_full_ok=%d libc_exact_ok=%d" % (gs_off, base_ok, full_ok, exact_ok)
     elif s != signal.SIGTRAP: sig = s   # a signal for the program: delivered (SIGTRAP alone: an event stop)
 print("PRCTLS " + " ".join(str(p) for p in prctls))
 print("NAMES " + " ".join(names))
@@ -112,10 +152,16 @@ if maps2 is not None: print("MAPS@PTRACER " + maps2)
 if ptracer_info is not None and pipe_seen is not None:
     print("PTRACER_ORDER pid_ok=%d pipe_after=%d pipe_flags=%#x pipe_mask=%#x alt_after=%d" % (
         int(ptracer_info[0] == ptracer_info[1]), int(pipe_seen[0]), pipe_seen[1], pipe_seen[2], int(bool(altstack_seen))))
+if kuser_mmap is not None:
+    print("KUSER_MMAP after_alt=%d before_p3=%d shared_fixed=%d" % kuser_mmap)
+if ntdll_mprots:
+    mprot_ok = int(len(ntdll_mprots) >= 4 and ntdll_mprots[0] == 1 and ntdll_mprots[1] == 5 and ntdll_mprots[2] == 3 and all(p == 1 for p in ntdll_mprots[3:]))
+    print("NTDLL_MPROT %s order_ok=%d" % (",".join(str(p) for p in ntdll_mprots), mprot_ok))
 if post_p3_sigs:
     sigs_s = ",".join(str(x[0]) for x in post_p3_sigs)
     all_ok = int(all(x[1] == 0x1c000004 and x[2] == 0x10012a07 and x[3] for x in post_p3_sigs))
     print("POST_P3_SIGS %s ok=%d" % (sigs_s, all_ok))
+if saw_p3: print("SIGSYS_OACT %d" % sigsys_oact)
 if sud4_info is not None: print("SUD4 " + sud4_info)
 if post_p4_unb is not None: print("POST_P4_UNBLOCK how=%d mask=%#x" % post_p4_unb)
 if saw_p3: print("DISP_PAGE munmap=%d mmap_fixed=%d" % (disp_munmap, disp_mmap_fixed))
