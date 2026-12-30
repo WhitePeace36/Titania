@@ -9139,9 +9139,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
         coll->adopt(std::move(devs));
         auto *a = new (std::nothrow) CompletedAsyncOp<IVectorView_<tt::IInspectable *> *>(IID_IAsyncOp_DeviceInfoColl, coll, S_OK, true);
         coll->Release();
-        if (!a) return E_OUTOFMEMORY;
-        *op = a;
-        return S_OK;
+        return wr_publish(op, a);
     }
     static WINAPI HRESULT create_watcher_impl(HSTRING filter, tt::IInspectable *props, int32_t kind, IDeviceWatcher_ **w)
     {

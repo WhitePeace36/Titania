@@ -7820,7 +7820,7 @@ static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, S
     TT_TRACE("NtProtectVirtualMemory(ntdll: base=%p size=%#zx prot=%#x -> %#x) nearest=%s+%#x%s from %s\n",
              base, (size_t)size, (unsigned)prot, (unsigned)st, best_name, (unsigned)best_off, hook_info, c);
 }
-static TT_COLD_FN WINAPI NTSTATUS_ traced_protect_vm(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, const void *ra)
+static TT_COLD_FN NTSTATUS_ traced_protect_vm(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, const void *ra)
 {
     void *tr_base = nullptr;
     SIZE_T tr_size = 0;

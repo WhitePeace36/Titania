@@ -639,8 +639,7 @@ bool have_links;   /* some key is a link: lookups have to watch for them */
  * when hive gen[] is current and upgrade to wrlock only on writes or cross-process log catch-up. */
 static inline void reg_wrlock() { reg.lock.wrlock(); }
 static inline void reg_unlock() { reg.lock.wrunlock(); }
-WINAPI void drain_app_unloads(bool try_only);
-WINAPI __attribute__((noinline, cold)) void drain_app_unloads_ms(bool try_only) { drain_app_unloads(try_only); }
+WINAPI __attribute__((noinline, cold)) void drain_app_unloads(bool try_only);
 WINAPI void drain_deferred_free();
 uint32_t pending_app_n = 0;
 uint32_t reg_lock_drops = 0;             /* LEAK-6: threads currently holding a transient Key* across a reg.lock drop */
@@ -7775,7 +7774,7 @@ void drain_app_unloads_locked()
         key_unref_deferred(r);
     }
 }
-WINAPI void drain_app_unloads(bool try_only)
+WINAPI __attribute__((noinline, cold)) void drain_app_unloads(bool try_only)
 {
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
     if (!try_only) reg.lock.wrlock();
@@ -9584,7 +9583,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) bool reg_query_value_fast(bool a
     auto unlock_and_pop = [&]() __attribute__((always_inline)) {
         reg.lock.rdunlock(stripe);
         if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0))
-            drain_app_unloads_ms(true);
+            drain_app_unloads(true);
         tt_reg_depth = prev_depth;
     };
     if (__builtin_expect(reg_needs_write_refresh(), 0)) { unlock_and_pop(); return false; }
