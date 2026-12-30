@@ -4136,7 +4136,7 @@ __attribute__((noinline)) static WINAPI heap_kind glibc_chunk(const void *p, siz
     }
     /* A thread's own stack is never a glibc malloc chunk (prevents stack-adjacent values like MEM_PRIVATE
      * 0x20000 from false-matching an adjacent mapping 128 KiB past the stack top). Read live guest TEB first. */
-    if (tt_thread *t = tt_current(); t) {
+    if (tt_thread *t = tt_thread_has_teb() ? tt_current() : nullptr; t) {
         uintptr_t lo = 0, hi = 0;
         uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
         if (teb) {

@@ -29,6 +29,8 @@
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
 #include "util/keep_last_error.h"
+#include "util/retire_drain.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "nt_internal.h"
@@ -873,9 +875,13 @@ static WINAPI NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, c
         tt_wow64_out(st, out, oa);
         if (__builtin_expect(tt_debug, 0)) {
             tt_trace_obj_nt(trace_fn, safe_oa, access, out, st, true, ra);
-            if (st < 0 && !strcmp(trace_fn, "NtCreateSection") && (!safe_oa || !safe_oa->ObjectName))
-                TT_TRACE("NtCreateSection(access %#x, max %#llx, prot %#x, attrs %#x, file %p) = %#x\n",
-                         (unsigned)access, max ? (unsigned long long)max_val : 0ull, (unsigned)prot, (unsigned)attrs, file, (unsigned)st);
+            if (st < 0 && !strcmp(trace_fn, "NtCreateSection") && (!safe_oa || !safe_oa->ObjectName)) {
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                static unsigned sec_fail_n[64];
+                if (tt_trace_budget(&sec_fail_n[(unsigned)st % 64u], "NtCreateSection failures"))
+                    TT_TRACE("NtCreateSection(access %#x, max %#llx, prot %#x, attrs %#x, file %p) = %#x\n",
+                             (unsigned)access, max ? (unsigned long long)max_val : 0ull, (unsigned)prot, (unsigned)attrs, file, (unsigned)st);
+            }
         }
         return st;
     };
@@ -1224,9 +1230,13 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
             st = ST_ACCESS_VIOLATION;
         }
     }
-    if (__builtin_expect(tt_debug, 0) && st < 0)
-        TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
-                 sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+    if (__builtin_expect(tt_debug, 0) && st < 0) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned map_fail_n[64];
+        if (tt_trace_budget(&map_fail_n[(unsigned)st % 64u], "NtMapViewOfSection failures"))
+            TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
+                     sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+    }
     return st;
 }
 /* the COFF machine of a SEC_IMAGE section's file (0: not an image section, or unreadable) */
@@ -1263,9 +1273,13 @@ static WINAPI NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process
         extern int tt_process_is_32bit(HANDLE h);
         if (img_machine == 0x14c && (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) && tt_process_is_32bit(process) == 0)
             st = (NTSTATUS)0x4000000E;
-        if (__builtin_expect(tt_debug, 0) && st < 0)
-            TT_TRACE("NtMapViewOfSectionEx(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
-                     sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+        if (__builtin_expect(tt_debug, 0) && st < 0) {
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            static unsigned mapex_fail_n[64];
+            if (tt_trace_budget(&mapex_fail_n[(unsigned)st % 64u], "NtMapViewOfSectionEx failures"))
+                TT_TRACE("NtMapViewOfSectionEx(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
+                         sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+        }
         return st;
     };
     ADDR_REQ req;
@@ -2397,7 +2411,8 @@ void awe_wait_unwind(void *p)   /* at_end=true: PlainLock-only, zero heap/contai
 struct AweWaitGuard {
     tt::UnwindUndo undo;
     tt::ScopedLock lk;
-    AweWaitGuard() : undo(nullptr, awe_wait_unwind, /*at_end=*/true), lk(g_awe_lock) {}
+    __attribute__((always_inline)) AweWaitGuard() : undo(nullptr, awe_wait_unwind, /*at_end=*/true), lk(g_awe_lock) {}
+    __attribute__((always_inline)) ~AweWaitGuard() {}
     void wait()
     {
         g_awe_waiters++;
@@ -2431,10 +2446,82 @@ int awe_ensure_fd_only_locked()
     return g_awe_fd;
 }
 
+struct AweGrowTok {
+    uint64_t *taken = nullptr;
+    size_t have = 0;
+    uint64_t grow_from = 0;
+    uint64_t grow_to = 0;
+    int fd = -1;
+    AweGrowTok *next_retired = nullptr;
+};
+AweGrowTok *g_awe_retired_grows = nullptr;
+void awe_drain_retired_grows();
+TT_RETIRE_DRAIN_HOOK(g_awe_grow_drain_hook, awe_drain_retired_grows)
+void awe_grow_push_retired_list(AweGrowTok *list)
+{
+    if (!list) return;
+    AweGrowTok *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    AweGrowTok *h = __atomic_load_n(&g_awe_retired_grows, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_awe_retired_grows, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_awe_grow_drain_hook);
+}
+void awe_grow_retire_at_end(void *p)
+{
+    auto *tok = static_cast<AweGrowTok *>(p);
+    if (!tok) return;
+    tok->next_retired = nullptr;
+    awe_grow_push_retired_list(tok);
+}
+void awe_drain_retired_grows()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_awe_retired_grows, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_awe_grow_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rest_u(nullptr, [](void *p) { awe_grow_push_retired_list(static_cast<AweGrowTok *>(p)); }, /*at_end=*/true);
+    AweGrowTok *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_awe_retired_grows, (AweGrowTok *)nullptr, __ATOMIC_ACQ_REL);
+        rest_u.held(list);
+    }
+    while (list) {
+        AweGrowTok *tok = list;
+        {
+            tt::NoStop ns;
+            list = tok->next_retired;
+            tok->next_retired = nullptr;
+            rest_u.held(list);
+        }
+        if (tok->fd >= 0 && tok->grow_to > tok->grow_from) {
+            uint64_t old_bytes = tok->grow_from * 4096ull;
+            uint64_t new_bytes = tok->grow_to * 4096ull;
+            int r;
+            do { r = fallocate(tok->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                               (off_t)old_bytes, (off_t)(new_bytes - old_bytes)); }
+            while (r < 0 && errno == EINTR);
+        }
+        {
+            tt::ScopedLock lk(g_awe_lock);
+            auto &slots = awe_free_slots();
+            if (tok->have && tt::try_vec_grow(slots, slots.size() + tok->have))
+                slots.insert(slots.end(), tok->taken, tok->taken + tok->have);
+            if (g_awe_reserved_pages == tok->grow_to) g_awe_reserved_pages = tok->grow_from;
+        }
+        free(tok->taken);
+        delete tok;
+    }
+    rest_u.end();
+}
+
 NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, ULONG_PTR *pfn_array)
 {
     if (NTSTATUS st = process_status(process)) return st;
     if (want == 0) return ST_SUCCESS;
+    awe_drain_retired_grows();
 
     ULONG_PTR stack_pfns[64];
     awe_buf<ULONG_PTR> heap_pfns;
@@ -2450,15 +2537,10 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
 
     ULONG_PTR allocated = 0;
     bool no_mem = false;
-    int awe_fd = -1;
-    uint64_t grow_from = 0, grow_to = 0, deficit = 0;
-    size_t have = 0;
-    uint64_t stack_taken[64];
-    awe_buf<uint64_t> heap_taken;
-    uint64_t *taken = stack_taken;
+    bool need_grow = false;
     {
         tt::ScopedLock lk(g_awe_lock);
-        awe_fd = awe_ensure_fd_only_locked();
+        int awe_fd = awe_ensure_fd_only_locked();
         auto &p2s = awe_pfn_to_slot();
         auto &slots = awe_free_slots();
         if (awe_fd < 0) {
@@ -2473,66 +2555,119 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 staged[allocated++] = pfn;
             }
         } else {
-            have = slots.size();
-            deficit = (uint64_t)want - (uint64_t)have;
-            uint64_t new_cap = 0;
-            if (!tt::checked_add(g_awe_reserved_pages, deficit, &new_cap)) {
+            need_grow = true;
+        }
+    }
+    if (need_grow) {
+        AweGrowTok *tok = new (std::nothrow) AweGrowTok();
+        if (!tok) {
+            no_mem = true;
+        } else {
+            size_t taken_bytes = 0;
+            if (!tt::checked_mul((size_t)want, sizeof(uint64_t), &taken_bytes) ||
+                !(tok->taken = (uint64_t *)malloc(taken_bytes))) {
+                delete tok;
+                tok = nullptr;
                 no_mem = true;
-            } else {
-                if (g_awe_reserved_pages < 1024ull && new_cap < 1024ull) {
-                    uint64_t d = g_awe_reserved_pages ? g_awe_reserved_pages * 2ull : 64ull;
-                    if (d > new_cap) new_cap = d;
+            }
+        }
+        uint64_t deficit = 0;
+        tt::UnwindUndo grow_undo(nullptr, awe_grow_retire_at_end, /*at_end=*/true);
+        if (tok) {
+            tt::ScopedLock lk(g_awe_lock);
+            int awe_fd = awe_ensure_fd_only_locked();
+            auto &p2s = awe_pfn_to_slot();
+            auto &slots = awe_free_slots();
+            if (awe_fd < 0) {
+                no_mem = true;
+            } else if (slots.size() >= (size_t)want) {
+                for (ULONG_PTR i = 0; i < want; i++) {
+                    uint64_t slot = slots.back();
+                    slots.pop_back();
+                    ULONG_PTR pfn = g_awe_next_pfn++;
+                    while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
+                    p2s[pfn] = { slot, 0u };
+                    staged[allocated++] = pfn;
                 }
-                uint64_t old_bytes = 0, new_bytes = 0;
-                if (!tt::checked_mul(g_awe_reserved_pages, 4096ull, &old_bytes) ||
-                    !tt::checked_mul(new_cap, 4096ull, &new_bytes) ||
-                    new_bytes > (uint64_t)INT64_MAX ||
-                    (new_cap - g_awe_reserved_pages) > SIZE_MAX / sizeof(uint64_t) ||
-                    (have > 64 && !heap_taken.alloc(have))) {
+            } else {
+                size_t have = slots.size();
+                deficit = (uint64_t)want - (uint64_t)have;
+                uint64_t new_cap = 0;
+                if (!tt::checked_add(g_awe_reserved_pages, deficit, &new_cap)) {
                     no_mem = true;
                 } else {
-                    if (have > 64) taken = heap_taken.p;
-                    for (size_t i = 0; i < have; i++) {
-                        taken[i] = slots.back();
-                        slots.pop_back();
+                    if (g_awe_reserved_pages < 1024ull && new_cap < 1024ull) {
+                        uint64_t d = g_awe_reserved_pages ? g_awe_reserved_pages * 2ull : 64ull;
+                        if (d > new_cap) new_cap = d;
                     }
-                    grow_from = g_awe_reserved_pages;
-                    grow_to = new_cap;
-                    g_awe_reserved_pages = grow_to;
-                    tt_nosuspend_enter();   /* protect detached `taken` slots & reserved range across unlocked grow */
+                    uint64_t old_bytes = 0, new_bytes = 0;
+                    if (!tt::checked_mul(g_awe_reserved_pages, 4096ull, &old_bytes) ||
+                        !tt::checked_mul(new_cap, 4096ull, &new_bytes) ||
+                        new_bytes > (uint64_t)INT64_MAX ||
+                        (new_cap - g_awe_reserved_pages) > SIZE_MAX / sizeof(uint64_t)) {
+                        no_mem = true;
+                    } else {
+                        for (size_t i = 0; i < have; i++) {
+                            tok->taken[i] = slots.back();
+                            slots.pop_back();
+                        }
+                        tok->have = have;
+                        tok->grow_from = g_awe_reserved_pages;
+                        tok->grow_to = new_cap;
+                        tok->fd = awe_fd;
+                        g_awe_reserved_pages = new_cap;
+                        grow_undo.held(tok);
+                    }
                 }
             }
         }
-    }
-    if (!no_mem && deficit > 0) {
-        /* Grow/commit tmpfs backing pages off g_awe_lock so concurrent AWE map/free/alloc never stall. */
-        uint64_t old_bytes = grow_from * 4096ull;
-        uint64_t new_bytes = grow_to * 4096ull;
-        if (tt_file_grow(awe_fd, old_bytes, new_bytes)) {
-            int r;
-            do { r = fallocate(awe_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                               (off_t)old_bytes, (off_t)(new_bytes - old_bytes)); }
-            while (r < 0 && errno == EINTR);
-            tt::ScopedLock lk(g_awe_lock);
-            auto &slots = awe_free_slots();
-            slots.insert(slots.end(), taken, taken + have);
-            if (g_awe_reserved_pages == grow_to) g_awe_reserved_pages = grow_from;
-            tt_nosuspend_leave();
-            no_mem = true;
-        } else {
-            tt::ScopedLock lk(g_awe_lock);
-            auto &p2s = awe_pfn_to_slot();
-            auto &slots = awe_free_slots();
-            auto assign_slot = [&](uint64_t slot) {
-                ULONG_PTR pfn = g_awe_next_pfn++;
-                while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
-                p2s[pfn] = { slot, 0u };
-                staged[allocated++] = pfn;
-            };
-            for (size_t i = 0; i < have; i++) assign_slot(taken[i]);
-            for (uint64_t s = grow_from; s < grow_from + deficit; s++) assign_slot(s);
-            for (uint64_t s = grow_from + deficit; s < grow_to; s++) slots.push_back(s);
-            tt_nosuspend_leave();
+        if (tok && !no_mem && deficit > 0) {
+            /* Grow/commit tmpfs backing pages off g_awe_lock & off tt_nosuspend so concurrent AWE ops and SuspendThread never stall. */
+            uint64_t old_bytes = tok->grow_from * 4096ull;
+            uint64_t new_bytes = tok->grow_to * 4096ull;
+            if (tt_file_grow(tok->fd, old_bytes, new_bytes)) {
+                int r;
+                do { r = fallocate(tok->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                   (off_t)old_bytes, (off_t)(new_bytes - old_bytes)); }
+                while (r < 0 && errno == EINTR);
+                {
+                    tt::ScopedLock lk(g_awe_lock);
+                    auto &slots = awe_free_slots();
+                    if (tok->have && tt::try_vec_grow(slots, slots.size() + tok->have))
+                        slots.insert(slots.end(), tok->taken, tok->taken + tok->have);
+                    if (g_awe_reserved_pages == tok->grow_to) g_awe_reserved_pages = tok->grow_from;
+                    grow_undo.end();
+                }
+                no_mem = true;
+            } else {
+                tt::ScopedLock lk(g_awe_lock);
+                auto &p2s = awe_pfn_to_slot();
+                auto &slots = awe_free_slots();
+                size_t extra_free = (size_t)(tok->grow_to - (tok->grow_from + deficit));
+                if (extra_free && !tt::try_vec_grow(slots, slots.size() + extra_free)) {
+                    if (tok->have && tt::try_vec_grow(slots, slots.size() + tok->have))
+                        slots.insert(slots.end(), tok->taken, tok->taken + tok->have);
+                    if (g_awe_reserved_pages == tok->grow_to) g_awe_reserved_pages = tok->grow_from;
+                    grow_undo.end();
+                    no_mem = true;
+                } else {
+                    auto assign_slot = [&](uint64_t slot) {
+                        ULONG_PTR pfn = g_awe_next_pfn++;
+                        while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
+                        p2s[pfn] = { slot, 0u };
+                        staged[allocated++] = pfn;
+                    };
+                    for (size_t i = 0; i < tok->have; i++) assign_slot(tok->taken[i]);
+                    for (uint64_t s = tok->grow_from; s < tok->grow_from + deficit; s++) assign_slot(s);
+                    for (uint64_t s = tok->grow_from + deficit; s < tok->grow_to; s++) slots.push_back(s);
+                    grow_undo.end();
+                }
+            }
+        }
+        grow_undo.end();
+        if (tok) {
+            free(tok->taken);
+            delete tok;
         }
     }
     if (no_mem) {

@@ -25699,3 +25699,14 @@ src/shell32_fs.cpp                     ^test_h56_p1_com1b_av6_1440\b
 src/netsh.cpp                          ^test_h56_p1_com1b_av6_1440\b
 src/services.cpp                       ^test_h56_p1_com1b_av6_1440\b
 tests/test_h56_p1_com1b_av6_1440.c     ^test_h56_p1_com1b_av6_1440\b
+src/winrt_classes_ext.cpp             ^test_h56_p0_winrt_drain_1440\b
+src/ntdll_vm.cpp                      ^test_h56_p0_winrt_drain_1440\b
+src/file.cpp                          ^test_h56_p0_winrt_drain_1440\b
+src/imm.cpp                           ^test_h56_p0_winrt_drain_1440\b
+src/winmm_wave.cpp                    ^test_h56_p0_winrt_drain_1440\b
+src/dstorage.cpp                      ^test_h56_p0_winrt_drain_1440\b
+src/webservices_channel.cpp           ^test_h56_p0_winrt_drain_1440\b
+src/kernel32_heap.cpp                 ^test_h56_p0_winrt_drain_1440\b
+src/http.cpp                          ^test_h56_p0_winrt_drain_1440\b
+src/misc.cpp                          ^test_h56_p0_winrt_drain_1440\b
+tests/test_h56_p0_winrt_drain_1440.c  ^test_h56_p0_winrt_drain_1440\b

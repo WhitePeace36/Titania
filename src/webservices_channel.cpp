@@ -2567,6 +2567,10 @@ struct WS_CHANNEL {
     ULONG customParamsSize = 0;
     void *customInstance = nullptr;
 
+    static void close_handle_host(HANDLE h) {
+        if (!h) return;
+        if (tt::Ref o = tt::handle(h, 0)) tt_handle_close_if(h, o.get());
+    }
     ~WS_CHANNEL() {
         delete tls;
         delete sspi;
@@ -2576,13 +2580,10 @@ struct WS_CHANNEL {
         for (X509 *ix : clientCertChain) X509_free(ix);
         if (sockFd >= 0) close(sockFd);
         if (wakeFd >= 0) close(wakeFd);
-        const auto &k = ws_k32();
-        if (k.CloseHandle) {
-            if (pipeHandle) k.CloseHandle(pipeHandle);
-            if (pipeReadEv) k.CloseHandle(pipeReadEv);
-            if (pipeWriteEv) k.CloseHandle(pipeWriteEv);
-            if (pipeWakeEvent) k.CloseHandle(pipeWakeEvent);
-        }
+        close_handle_host(pipeHandle);
+        close_handle_host(pipeReadEv);
+        close_handle_host(pipeWriteEv);
+        close_handle_host(pipeWakeEvent);
         pthread_cond_destroy(&cond);
         pthread_mutex_destroy(&lock);
     }
@@ -3041,12 +3042,38 @@ struct ChannelCall {
     }
 };
 static ChannelCall *g_retired_ws_calls = nullptr;
+TT_RETIRE_DRAIN_HOOK(g_ws_channel_drain_hook, ChannelCall::drain_retired_calls)
+static void ws_repush_retired_calls(void *p) {
+    auto *rem = static_cast<ChannelCall *>(p);
+    if (!rem) return;
+    ChannelCall *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    ChannelCall *head = __atomic_load_n(&g_retired_ws_calls, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_ws_calls, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_channel_drain_hook);
+}
 void ChannelCall::drain_retired_calls(void) {
     if (__builtin_expect(!__atomic_load_n(&g_retired_ws_calls, __ATOMIC_ACQUIRE), 1)) return;
-    ChannelCall *list = __atomic_exchange_n(&g_retired_ws_calls, (ChannelCall *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ws_channel_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rest_u(nullptr, ws_repush_retired_calls, /*at_end=*/true);
+    ChannelCall *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_ws_calls, (ChannelCall *)nullptr, __ATOMIC_ACQ_REL);
+        rest_u.held(list);
+    }
     while (list) {
         ChannelCall *c = list;
-        list = c->next_retired;
+        {
+            tt::NoStop ns;
+            list = c->next_retired;
+            c->next_retired = nullptr;
+            rest_u.held(list);
+        }
         if (c->retired_gone) {
             {
                 tt::ScopedLock links(g_links);
@@ -3061,7 +3088,9 @@ void ChannelCall::drain_retired_calls(void) {
             {
                 tt::ScopedLock l(ch->lock);
                 if (ch->aborted || ch->closeWhenIdle) {
-                    if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
+                    if (ch->pipeWakeEvent) {
+                        if (tt::Ref ev = tt::handle(ch->pipeWakeEvent, TT_OBJ_EVENT)) tt_event_set(ev.get());
+                    }
                     if (ch->io.idle()) channel_close_socket_locked(ch);
                 }
                 last = !--ch->calls && ch->objGone;
@@ -3069,8 +3098,8 @@ void ChannelCall::drain_retired_calls(void) {
             if (last) channel_delete(ch, /*skip_guest_cb=*/true);
         }
     }
+    rest_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_ws_channel_drain_hook, ChannelCall::drain_retired_calls)
 void ChannelCall::retire_call(ChannelCall *c) {
     if (!c) return;
     ChannelCall *head = __atomic_load_n(&g_retired_ws_calls, __ATOMIC_RELAXED);

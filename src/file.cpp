@@ -460,35 +460,63 @@ void tt_retire_drain_mark(tt_retire_drain_hook *h)
     __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
 }
 
+static void retire_drain_rearm_global(void *p)
+{
+    if (p) __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
+}
+static void retire_drain_rearm_hook(void *p)
+{
+    if (p) tt_retire_drain_mark((tt_retire_drain_hook *)p);
+}
+
 static __attribute__((noinline, cold)) void retire_drain_hooks_slow(void)
 {
+    tt::UnwindUndo global_rearm(nullptr, retire_drain_rearm_global, /*at_end=*/true);
+    tt::UnwindUndo hook_rearm(nullptr, retire_drain_rearm_hook, /*at_end=*/true);
     for (;;) {
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0))
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0))
             return;
-        if (!__atomic_exchange_n(&g_retire_drain_pending, 0u, __ATOMIC_SEQ_CST))
-            return;
-        if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+        {
+            tt::NoStop ns;
+            if (!__atomic_exchange_n(&g_retire_drain_pending, 0u, __ATOMIC_SEQ_CST))
+                return;
+            global_rearm.held((void *)1);
+        }
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
             __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
+            global_rearm.held(nullptr);
+            if (tt_nosuspend == 0 && !tt_unwind_ending && __atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
             return;
         }
         bool retry = false;
         for (tt_retire_drain_hook *h = __atomic_load_n(&g_retire_drain_head, __ATOMIC_SEQ_CST); h; h = h->next) {
-            if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
                 __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
-                if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) { retry = true; break; }
+                global_rearm.held(nullptr);
+                if (tt_nosuspend == 0 && !tt_unwind_ending && __atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) { retry = true; break; }
                 return;
             }
-            if (!__atomic_exchange_n(&h->pending, 0u, __ATOMIC_SEQ_CST))
-                continue;
-            if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
-                __atomic_store_n(&h->pending, 1u, __ATOMIC_SEQ_CST);
-                __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
-                if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) { retry = true; break; }
+            {
+                tt::NoStop ns;
+                if (!__atomic_exchange_n(&h->pending, 0u, __ATOMIC_SEQ_CST))
+                    continue;
+                hook_rearm.held(h);
+            }
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+                {
+                    tt::NoStop ns;
+                    hook_rearm.held(nullptr);
+                    __atomic_store_n(&h->pending, 1u, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&g_retire_drain_pending, 1u, __ATOMIC_SEQ_CST);
+                    global_rearm.held(nullptr);
+                }
+                if (tt_nosuspend == 0 && !tt_unwind_ending && __atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) { retry = true; break; }
                 return;
             }
             h->fn();
+            hook_rearm.held(nullptr);
         }
+        global_rearm.held(nullptr);
         if (!retry) return;
     }
 }
@@ -3429,10 +3457,15 @@ static inline bool file_pseudo_handle(HANDLE h)
 }
 struct file_nt_req_retire { tt_nt_req *q; file_nt_req_retire *next; };
 static file_nt_req_retire *g_file_nt_req_retired = nullptr;
+static void file_nt_req_drain(void);
+TT_RETIRE_DRAIN_HOOK(g_file_nt_req_drain_hook, file_nt_req_drain)
 static void file_nt_req_drain(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_file_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_file_nt_req_drain_hook);
+        return;
+    }
     file_nt_req_retire *list = __atomic_exchange_n(&g_file_nt_req_retired, (file_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         file_nt_req_retire *nx = list->next;
@@ -3441,7 +3474,6 @@ static void file_nt_req_drain(void)
         list = nx;
     }
 }
-TT_RETIRE_DRAIN_HOOK(g_file_nt_req_drain_hook, file_nt_req_drain)
 static void file_nt_req_at_end(void *p)
 {
     auto *n = (file_nt_req_retire *)p;

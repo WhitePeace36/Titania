@@ -1719,6 +1719,7 @@ class DsQueue final : public IDStorageQueue2 {
     tt_object *err_ev_obj_ = nullptr;
 
     HANDLE worker_thread_ = nullptr;
+    tt_object *worker_thread_obj_ = nullptr;
     DsD3D12Uploader uploader_;
 
     static void release_cmd_refs(Cmd &c)
@@ -2265,8 +2266,10 @@ public:
             __atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
             return false;
         }
+        tt_object *th_obj = tt_handle_get(th, TT_OBJ_THREAD);
         tt::ScopedLock l(lock_);
         worker_thread_ = th;
+        worker_thread_obj_ = th_obj;
         worker_started_ = true;
         return true;
     }
@@ -2274,9 +2277,10 @@ public:
     ~DsQueue()
     {
         if (!closed_) close_impl(false);
-        if (worker_thread_ && k32().CloseHandle) { k32().CloseHandle(worker_thread_); worker_thread_ = nullptr; }
+        if (worker_thread_) { tt_handle_close_if(worker_thread_, worker_thread_obj_); worker_thread_ = nullptr; }
+        if (worker_thread_obj_) { tt_object_release(worker_thread_obj_); worker_thread_obj_ = nullptr; }
+        if (err_ev_handle_) { tt_handle_close_if(err_ev_handle_, err_ev_obj_); err_ev_handle_ = nullptr; }
         if (err_ev_obj_) { tt_object_release(err_ev_obj_); err_ev_obj_ = nullptr; }
-        if (err_ev_handle_ && k32().CloseHandle) { k32().CloseHandle(err_ev_handle_); err_ev_handle_ = nullptr; }
         if (factory_ref_) { factory_ref_->Release(); factory_ref_ = nullptr; }
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&lock_);
@@ -2502,19 +2506,23 @@ public:
             if (k32().WaitForSingleObject && !tt_process_is_shutting_down())
                 joined = (k32().WaitForSingleObject(th, INFINITE) == 0);
             HANDLE close_th = nullptr;
+            tt_object *close_th_obj = nullptr;
             {
                 tt::ScopedLock l(lock_);
                 if (closer_tid_ == me) {
                     if (joined || worker_done_) {
                         close_th = worker_thread_;
+                        close_th_obj = worker_thread_obj_;
                         worker_thread_ = nullptr;
+                        worker_thread_obj_ = nullptr;
                         worker_done_ = true;
                     }
                     closer_tid_ = 0;
                     pthread_cond_broadcast(&cv_);
                 }
             }
-            if (close_th && k32().CloseHandle) k32().CloseHandle(close_th);
+            if (close_th) tt_handle_close_if(close_th, close_th_obj);
+            if (close_th_obj) tt_object_release(close_th_obj);
         }
     }
 
@@ -2673,17 +2681,37 @@ void DsQueue::retire_queue_host(DsQueue *q)
 void DsQueue::drain_retired_queues()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_queues_, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_ds_queue_drain_hook);
         return;
     }
-    DsQueue *list = __atomic_exchange_n(&g_retired_queues_, (DsQueue *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        DsQueue *nx = list->next_retired_;
-        list->next_retired_ = nullptr;
-        delete list;
-        list = nx;
+    tt::UnwindUndo rest_u(nullptr, [](void *p) {
+        auto *rem = static_cast<DsQueue *>(p);
+        if (!rem) return;
+        DsQueue *tail = rem;
+        while (tail->next_retired_) tail = tail->next_retired_;
+        DsQueue *h = __atomic_load_n(&g_retired_queues_, __ATOMIC_RELAXED);
+        do { tail->next_retired_ = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_queues_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ds_queue_drain_hook);
+    }, /*at_end=*/true);
+    DsQueue *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_queues_, (DsQueue *)nullptr, __ATOMIC_ACQ_REL);
+        rest_u.held(list);
     }
+    while (list) {
+        DsQueue *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired_;
+            cur->next_retired_ = nullptr;
+            rest_u.held(list);
+        }
+        delete cur;
+    }
+    rest_u.end();
 }
 
 static void ds_drain_retired_queues_cb() { DsQueue::drain_retired_queues(); }

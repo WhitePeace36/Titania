@@ -1015,7 +1015,7 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
         }
     }
     if (exiting) return MMSYSERR_NOERROR;
-    bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
+    bool self = tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
@@ -1684,7 +1684,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         }
     }
     if (exiting) return MMSYSERR_NOERROR;
-    bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
+    bool self = tt_thread_has_teb() && api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
@@ -2000,22 +2000,48 @@ void player_finish_cleanup(player *p, bool from_play)
     }
     if (del) delete p;
 }
+void drain_ps_orphans();
+TT_RETIRE_DRAIN_HOOK(g_winmm_ps_drain_hook, drain_ps_orphans)
+static void ps_repush_orphans(void *arg)
+{
+    auto *list = static_cast<player *>(arg);
+    if (!list) return;
+    player *tail = list;
+    while (tail->next_orphan) tail = tail->next_orphan;
+    {
+        tt::PlainLock l(ps_lock);
+        tail->next_orphan = ps_orphans;
+        __atomic_store_n(&ps_orphans, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_winmm_ps_drain_hook);
+}
 void drain_ps_orphans()
 {
+    if (__builtin_expect(!__atomic_load_n(&ps_orphans, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_winmm_ps_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rest_u(nullptr, ps_repush_orphans, /*at_end=*/true);
     player *list = nullptr;
     {
         tt::ScopedLock l(ps_lock);
         list = ps_orphans;
-        ps_orphans = nullptr;
+        __atomic_store_n(&ps_orphans, (player *)nullptr, __ATOMIC_RELAXED);
+        rest_u.held(list);
     }
     while (list) {
         player *q = list;
-        list = q->next_orphan;
-        q->next_orphan = nullptr;
+        {
+            tt::NoStop ns;
+            list = q->next_orphan;
+            q->next_orphan = nullptr;
+            rest_u.held(list);
+        }
         player_finish_cleanup(q, false);
     }
+    rest_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_winmm_ps_drain_hook, drain_ps_orphans)
 
 /* finds 'fmt ' and 'data' in a RIFF WAVE image */
 bool parse_wave(player *p)
@@ -2380,13 +2406,13 @@ void ps_play_unwind(void *arg)
             ps_current = nullptr;
             q->refs--;   /* drop play()'s ref; transfer ps_current's 1 ref to ps_orphans */
             q->next_orphan = ps_orphans;
-            ps_orphans = q;
+            __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
             retired = true;
         } else {
             q->refs--;   /* tt_PlaySoundW already owns ps_current's ref */
             if (q->refs <= 0) {
                 q->next_orphan = ps_orphans;
-                ps_orphans = q;
+                __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
                 retired = true;
             }
         }
@@ -2406,13 +2432,13 @@ void ps_spawn_unwind(void *arg)
                 ps_current = nullptr;
                 q->refs--;
                 q->next_orphan = ps_orphans;
-                ps_orphans = q;
+                __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
                 retired = true;
             } else {
                 q->refs--;
                 if (q->refs <= 0) {
                     q->next_orphan = ps_orphans;
-                    ps_orphans = q;
+                    __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
                     retired = true;
                 }
             }
@@ -2428,7 +2454,7 @@ void ps_spawn_unwind(void *arg)
             }
             if (q->refs <= 0) {
                 q->next_orphan = ps_orphans;
-                ps_orphans = q;
+                __atomic_store_n(&ps_orphans, q, __ATOMIC_RELEASE);
                 retired = true;
             }
         }

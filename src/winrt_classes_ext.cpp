@@ -807,6 +807,7 @@ class BufferFactory final : public tt::IActivationFactory {
         HRESULT WINAPI Create(uint32_t capacity, IBuffer_ **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
+            if (capacity > 0x7FFFFFFFu) return E_INVALIDARG;
             auto *b = BufferImpl::make(capacity);
             if (!b) return E_OUTOFMEMORY;
             if (!wr_poke(value, static_cast<IBuffer_ *>(b))) { b->Release(); return E_POINTER; }
@@ -1093,11 +1094,24 @@ class CompletedAsyncOp final : public IAsyncOperation_<T> {
         }
     };
     AsyncInfoTearOff info_;
-    ~CompletedAsyncOp()
+    ~CompletedAsyncOp() = default;
+    static void destroy(void *p)
     {
-        if constexpr (std::is_pointer_v<T>) {
-            if (is_com_ptr_ && result_) reinterpret_cast<tt::IUnknown *>(result_)->Release();
+        auto *self = static_cast<CompletedAsyncOp *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if constexpr (std::is_pointer_v<T>) {
+                if (self->is_com_ptr_ && self->result_) {
+                    auto *r = reinterpret_cast<tt::IUnknown *>(self->result_);
+                    self->result_ = nullptr;
+                    tt::com_release_safe(r);
+                }
+            }
+            self->handler_.drain_for_destroy();
+            rearm.end();
         }
+        delete self;
     }
 public:
     CompletedAsyncOp(const GUID &iid, T val, HRESULT hr = S_OK, bool is_com_ptr = false,
@@ -1124,7 +1138,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_, &IID_IAsyncInfo_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(rt_name_, n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -1436,6 +1450,7 @@ public:
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         if (index > items_.size()) return E_BOUNDS;
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
         items_.insert(items_.begin() + (ptrdiff_t)index, std::move(s));
         return S_OK;
     }
@@ -1451,6 +1466,7 @@ public:
         std::u16string s;
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
         items_.push_back(std::move(s));
         return S_OK;
     }
@@ -4781,10 +4797,13 @@ public:
         SelfPin self_pin(static_cast<ICoreInputSourceBase_ *>(this));
         int64_t tok = next_event_token();
         { tt::AppCall app; handler->AddRef(); }
+        bool oom = false;
         {
             tt::ScopedLock lk(mu_);
-            handlers_.push_back({ tok, handler });
+            if (!tt::try_vec_grow(handlers_, handlers_.size() + 1u)) oom = true;
+            else handlers_.push_back({ tok, handler });
         }
+        if (oom) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         EventRegistrationToken out_tok = { tok };
         if (!tt_probe_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
             tt::IUnknown *drop = nullptr;
@@ -5725,6 +5744,9 @@ public:
         tt::Box<std::u16string> k;
         if (!k) return E_OUTOFMEMORY;
         if (!read_hstring_u16(name, *k)) return E_INVALIDARG;
+        std::u16string k_copy;
+        if (!tt::try_str_reserve(k_copy, k->size())) return E_OUTOFMEMORY;
+        k_copy.assign(*k);
         if (v) { tt::AppCall app; v->AddRef(); }
         IJsonValue_ *to_rel = nullptr;
         HRESULT hr = S_OK;
@@ -5747,12 +5769,12 @@ public:
                 }
             } else {
                 size_t idx = entries_.size();
-                if (!tt::try_vec_grow(entries_, idx + 1u)) {
+                if (!tt::try_vec_grow(entries_, idx + 1u) || !tt::try_hash_insert_probe(index_)) {
                     to_rel = v;
                     hr = E_OUTOFMEMORY;
                 } else {
-                    entries_.push_back({ *k, v });
                     index_.emplace(std::move(*k), idx);
+                    entries_.push_back({ std::move(k_copy), v });
                 }
             }
         }
@@ -5763,7 +5785,14 @@ public:
     HRESULT set_u16_entry_steal(std::u16string k, IJsonValue_ *v)
     {
         if (!v) return E_INVALIDARG;
+        std::u16string k_copy;
+        if (!tt::try_str_reserve(k_copy, k.size())) {
+            v->Release();
+            return E_OUTOFMEMORY;
+        }
+        k_copy.assign(k);
         IJsonValue_ *to_rel = nullptr;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(mu_);
             auto it = index_.find(k);
@@ -5772,12 +5801,17 @@ public:
                 entries_[it->second].second = v;
             } else {
                 size_t idx = entries_.size();
-                entries_.push_back({ k, v });
-                index_.emplace(std::move(k), idx);
+                if (!tt::try_vec_grow(entries_, idx + 1u) || !tt::try_hash_insert_probe(index_)) {
+                    to_rel = v;
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    index_.emplace(std::move(k), idx);
+                    entries_.push_back({ std::move(k_copy), v });
+                }
             }
         }
         if (to_rel) to_rel->Release();
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI GetNamedObject(HSTRING name, IJsonObject_ **v) override
     {
@@ -8476,6 +8510,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
         HANDLE worker_thread = nullptr;
+        tt_object *worker_thread_obj = nullptr;
         DWORD worker_tid = 0;
         bool worker_ready = false;
         int32_t worker_cb_active = 0;
@@ -8491,20 +8526,84 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         std::vector<HandlerEntry> added, updated, removed, enum_done, stopped;
         Core *next_retired = nullptr;
         static inline Core *retired_cores = nullptr;
+        static void push_retired_list(Core *list)
+        {
+            if (!list) return;
+            Core *tail = list;
+            while (tail->next_retired) tail = tail->next_retired;
+            Core *h = __atomic_load_n(&retired_cores, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_cores, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&start_drain_hook_);
+        }
+        static void destroy(void *p)
+        {
+            auto *self = static_cast<Core *>(p);
+            if (!self || tt_unwind_ending) return;
+            {
+                tt::UnwindUndo rearm(self, destroy);
+                if (HANDLE wh = self->worker_thread) {
+                    tt_object *wo = self->worker_thread_obj;
+                    self->worker_thread = nullptr;
+                    self->worker_thread_obj = nullptr;
+                    if (wo) {
+                        tt_handle_close_if(wh, wo);
+                        tt_object_release(wo);
+                    } else if (tt::Ref o = tt::handle(wh, 0)) {
+                        tt_handle_close_if(wh, o.get());
+                    }
+                } else if (tt_object *wo = self->worker_thread_obj) {
+                    self->worker_thread_obj = nullptr;
+                    tt_object_release(wo);
+                }
+                for (auto *v : { &self->added, &self->updated, &self->removed, &self->enum_done, &self->stopped }) {
+                    while (!v->empty()) {
+                        HandlerBox *b = v->back().box;
+                        v->pop_back();
+                        if (b) b->drop();
+                    }
+                }
+                if (WeakRefControl *w = self->weak) {
+                    self->weak = nullptr;
+                    w->Release();
+                }
+                rearm.end();
+            }
+            delete self;
+        }
         static void drain_retired_cores()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_cores, __ATOMIC_ACQUIRE), 1)) return;
-            Core *list = __atomic_exchange_n(&retired_cores, (Core *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { Core *n = list->next_retired; delete list; list = n; }
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+                tt_retire_drain_mark(&start_drain_hook_);
+                return;
+            }
+            tt::UnwindUndo rest_u(nullptr, [](void *p) { push_retired_list(static_cast<Core *>(p)); }, /*at_end=*/true);
+            Core *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_cores, (Core *)nullptr, __ATOMIC_ACQ_REL);
+                rest_u.held(list);
+            }
+            while (list) {
+                Core *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    rest_u.held(list);
+                }
+                destroy(cur);
+            }
+            rest_u.end();
         }
         void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_DELETE_THIS(); }
+        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) destroy(this); }
         void release_deferred()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                Core *h = __atomic_load_n(&retired_cores, __ATOMIC_RELAXED);
-                do { next_retired = h; }
-                while (!__atomic_compare_exchange_n(&retired_cores, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                next_retired = nullptr;
+                push_retired_list(this);
             }
         }
         Core()
@@ -8517,14 +8616,6 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         ~Core()
         {
-            if (worker_thread) {
-                typedef BOOL (WINAPI *ch_fn)(HANDLE);
-                if (auto pCH = (ch_fn)tt_builtin_lookup("kernel32", "CloseHandle")) pCH(worker_thread);
-                worker_thread = nullptr;
-            }
-            for (auto *v : { &added, &updated, &removed, &enum_done, &stopped })
-                for (auto &e : *v) if (e.box) e.box->drop();
-            if (weak) weak->Release();
             pthread_cond_destroy(&cv);
             pthread_mutex_destroy(&mu);
         }
@@ -8542,13 +8633,19 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         auto pWFSO = (wfso_fn)tt_builtin_lookup("kernel32", "WaitForSingleObject");
         if (!tt_process_only_exiter() && pWFSO && (!pGTID || pGTID() != tid)) pWFSO(h, 0xFFFFFFFFu /* INFINITE */);
     }
-    static void join_worker_handle(HANDLE h, DWORD tid)
+    static void join_worker_handle(HANDLE h, tt_object *h_obj, DWORD tid)
     {
-        if (!h) return;
-        typedef BOOL (WINAPI *ch_fn)(HANDLE);
-        auto pCH = (ch_fn)tt_builtin_lookup("kernel32", "CloseHandle");
+        if (!h) {
+            if (h_obj) tt_object_release(h_obj);
+            return;
+        }
         wait_worker_handle_only(h, tid);
-        if (pCH) pCH(h);
+        if (h_obj) {
+            tt_handle_close_if(h, h_obj);
+            tt_object_release(h_obj);
+        } else if (tt::Ref o = tt::handle(h, 0)) {
+            tt_handle_close_if(h, o.get());
+        }
     }
 
     static WINAPI HRESULT add_handler(Core *c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
@@ -8637,17 +8734,43 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         tt_object *h_obj = nullptr;
         StartToken *next_retired = nullptr;
         static inline StartToken *retired_head = nullptr;
+        static void push_retired_list(StartToken *list)
+        {
+            if (!list) return;
+            StartToken *tail = list;
+            while (tail->next_retired) tail = tail->next_retired;
+            StartToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&start_drain_hook_);
+        }
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            StartToken *list = __atomic_exchange_n(&retired_head, (StartToken *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) {
-                StartToken *n = list->next_retired;
-                if (list->h) tt_handle_close_if(list->h, list->h_obj);
-                if (list->h_obj) tt_object_release(list->h_obj);
-                delete list;
-                list = n;
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&start_drain_hook_);
+                return;
             }
+            tt::UnwindUndo rest_u(nullptr, [](void *p) { push_retired_list(static_cast<StartToken *>(p)); }, /*at_end=*/true);
+            StartToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (StartToken *)nullptr, __ATOMIC_ACQ_REL);
+                rest_u.held(list);
+            }
+            while (list) {
+                StartToken *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    rest_u.held(list);
+                }
+                if (cur->h) tt_handle_close_if(cur->h, cur->h_obj);
+                if (cur->h_obj) tt_object_release(cur->h_obj);
+                delete cur;
+            }
+            rest_u.end();
         }
         static void retire(StartToken *tok)
         {
@@ -8661,8 +8784,32 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     {
         StartToken::drain_retired();
         Core::drain_retired_cores();
-        int32_t n = __atomic_exchange_n(&retired_mta_drops_, 0, __ATOMIC_ACQ_REL);
-        while (n-- > 0) tt_com_mta_usage(-1);
+        if (__atomic_load_n(&retired_mta_drops_, __ATOMIC_ACQUIRE) > 0) {
+            if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+                tt_retire_drain_mark(&start_drain_hook_);
+                return;
+            }
+            int32_t rem = 0;
+            tt::UnwindUndo mta_u(nullptr, [](void *p) {
+                int32_t left = (int32_t)(intptr_t)p;
+                if (left > 0) __atomic_add_fetch(&retired_mta_drops_, left, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&start_drain_hook_);
+            }, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                rem = __atomic_exchange_n(&retired_mta_drops_, 0, __ATOMIC_ACQ_REL);
+                if (rem > 0) mta_u.held((void *)(intptr_t)rem);
+            }
+            while (rem > 0) {
+                {
+                    tt::NoStop ns;
+                    rem--;
+                    mta_u.held((void *)(intptr_t)rem);
+                }
+                tt_com_mta_usage(-1);
+            }
+            mta_u.end();
+        }
     }
     static inline tt_retire_drain_hook start_drain_hook_ = {
         drain_retired_all, nullptr, 0u, 0u
@@ -8835,18 +8982,21 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     {
         if (core_) {
             HANDLE h = nullptr;
+            tt_object *h_obj = nullptr;
             DWORD tid = 0;
             {
                 tt::ScopedLock l(core_->mu);
                 core_->destroyed = true;
                 core_->stop_req = true;
                 h = core_->worker_thread;
+                h_obj = core_->worker_thread_obj;
                 tid = core_->worker_tid;
                 core_->worker_thread = nullptr;
+                core_->worker_thread_obj = nullptr;
                 core_->worker_tid = 0;
                 pthread_cond_broadcast(&core_->cv);
             }
-            join_worker_handle(h, tid);
+            join_worker_handle(h, h_obj, tid);
             std::vector<HandlerBox *> to_drop;
             {
                 tt::ScopedLock l(core_->mu);
@@ -9002,15 +9152,19 @@ public:
                 }
             }
             bool claimed = false;
+            tt_object *prev_obj_drop = nullptr;
             {
                 tt::ScopedLock l(core_->mu);
                 if (core_->worker_thread == prev_h) {
                     core_->worker_thread = nullptr;
+                    prev_obj_drop = core_->worker_thread_obj;
+                    core_->worker_thread_obj = nullptr;
                     core_->worker_tid = 0;
                     if (prev_node) prev_node->h = prev_h;
                     claimed = true;
                 }
             }
+            if (prev_obj_drop) tt_object_release(prev_obj_drop);
             if (!claimed) {
                 if (prev_node) {
                     {
@@ -9079,8 +9233,10 @@ public:
                 stale_tid = tid;
             } else {
                 core_->worker_thread = th;
+                core_->worker_thread_obj = tok->h_obj;
                 core_->worker_tid = tid;
                 tok->h = nullptr;
+                tok->h_obj = nullptr;
                 start_undo.end();
                 StartToken::retire(tok);
                 tt_retire_drain_mark(&start_drain_hook_);
@@ -10781,42 +10937,75 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     Direct3D11CaptureFramePoolImpl *next_retired_ = nullptr;
     static inline Direct3D11CaptureFramePoolImpl *retired_pools_ = nullptr;
     static inline std::atomic<int> retired_mta_releases_{ 0 };
-    static void drain_retired_list(void *p)
+    static void push_retired_pools_list(Direct3D11CaptureFramePoolImpl *list)
     {
-        if (tt_unwind_ending) return;
-        auto *list = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
-        while (list) {
-            Direct3D11CaptureFramePoolImpl *cur = list;
-            list = cur->next_retired_;
-            cur->next_retired_ = nullptr;
-            tt::UnwindUndo rest(list, drain_retired_list);
-            destroy(cur);
-            rest.end();
-        }
+        if (!list) return;
+        Direct3D11CaptureFramePoolImpl *tail = list;
+        while (tail->next_retired_) tail = tail->next_retired_;
+        Direct3D11CaptureFramePoolImpl *h = __atomic_load_n(&retired_pools_, __ATOMIC_RELAXED);
+        do { tail->next_retired_ = h; }
+        while (!__atomic_compare_exchange_n(&retired_pools_, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&dispatch_start_drain_hook_);
     }
     static void drain_retired_mta()
     {
-        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) return;
-        int cur = retired_mta_releases_.load(std::memory_order_acquire);
-        while (cur > 0) {
-            if (retired_mta_releases_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                tt_com_mta_usage(-1);
-                cur = retired_mta_releases_.load(std::memory_order_acquire);
-            }
+        if (retired_mta_releases_.load(std::memory_order_acquire) <= 0) return;
+        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) {
+            tt_retire_drain_mark(&dispatch_start_drain_hook_);
+            return;
         }
+        int rem = 0;
+        tt::UnwindUndo mta_u(nullptr, [](void *p) {
+            int left = (int)(intptr_t)p;
+            if (left > 0) retired_mta_releases_.fetch_add(left, std::memory_order_acq_rel);
+            tt_retire_drain_mark(&dispatch_start_drain_hook_);
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            rem = retired_mta_releases_.exchange(0, std::memory_order_acq_rel);
+            if (rem > 0) mta_u.held((void *)(intptr_t)rem);
+        }
+        while (rem > 0) {
+            {
+                tt::NoStop ns;
+                rem--;
+                mta_u.held((void *)(intptr_t)rem);
+            }
+            tt_com_mta_usage(-1);
+        }
+        mta_u.end();
     }
     static void drain_retired_pools()
     {
-        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) return;
-        tt::UnwindUndo mta_drain_u((void *)1, [](void *) {
-            if (retired_mta_releases_.load(std::memory_order_acquire) > 0)
-                drain_retired_mta();
-        });
-        if (__atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE)) {
-            Direct3D11CaptureFramePoolImpl *list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
-            drain_retired_list(list);
+        bool has_pools = __atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE) != nullptr;
+        bool has_mta = retired_mta_releases_.load(std::memory_order_acquire) > 0;
+        if (!has_pools && !has_mta) return;
+        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) {
+            tt_retire_drain_mark(&dispatch_start_drain_hook_);
+            return;
         }
-        mta_drain_u.end();
+        if (has_pools) {
+            tt::UnwindUndo rest_u(nullptr, [](void *p) {
+                push_retired_pools_list(static_cast<Direct3D11CaptureFramePoolImpl *>(p));
+            }, /*at_end=*/true);
+            Direct3D11CaptureFramePoolImpl *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
+                rest_u.held(list);
+            }
+            while (list) {
+                Direct3D11CaptureFramePoolImpl *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired_;
+                    cur->next_retired_ = nullptr;
+                    rest_u.held(list);
+                }
+                destroy(cur);
+            }
+            rest_u.end();
+        }
         if (__builtin_expect(retired_mta_releases_.load(std::memory_order_acquire) > 0, 0))
             drain_retired_mta();
     }
@@ -10829,9 +11018,8 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     void drop_life_refs_deferred(uint32_t n)
     {
         if (n > 0 && life_refs_.fetch_sub(n, std::memory_order_acq_rel) == n) {
-            Direct3D11CaptureFramePoolImpl *h = __atomic_load_n(&retired_pools_, __ATOMIC_RELAXED);
-            do { next_retired_ = h; }
-            while (!__atomic_compare_exchange_n(&retired_pools_, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            next_retired_ = nullptr;
+            push_retired_pools_list(this);
         }
     }
     struct DispatchStartToken {
@@ -10845,6 +11033,10 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&dispatch_start_drain_hook_);
+                return;
+            }
             DispatchStartToken *list = __atomic_exchange_n(&retired_head, (DispatchStartToken *)nullptr, __ATOMIC_ACQ_REL);
             while (list) {
                 DispatchStartToken *n = list->next_retired;
@@ -10861,8 +11053,13 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             while (!__atomic_compare_exchange_n(&retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
     };
+    static void drain_all_retired()
+    {
+        DispatchStartToken::drain_retired();
+        drain_retired_pools();
+    }
     static inline tt_retire_drain_hook dispatch_start_drain_hook_ = {
-        [] { DispatchStartToken::drain_retired(); }, nullptr, 0u, 0u
+        drain_all_retired, nullptr, 0u, 0u
     };
 
     static DWORD WINAPI dispatch_worker_proc(void *arg)
@@ -10871,16 +11068,12 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         tt::UnwindUndo life_undo(self, [](void *p) {
             auto *s = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
             if (!s) return;
-            if (tt_unwind_ending) s->drop_life_refs_deferred(1);
-            else s->drop_life_ref();
+            s->drop_life_refs_deferred(1);
         }, /*at_end=*/true);
         tt::UnwindUndo mta_undo(nullptr, [](void *p) {
             if (!p) return;
-            if (tt_unwind_ending) {
-                retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
-            } else {
-                tt_com_mta_usage(-1);
-            }
+            retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
+            tt_retire_drain_mark(&dispatch_start_drain_hook_);
         }, /*at_end=*/true);
         {
             tt::NoStop ns;
@@ -10891,8 +11084,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             tt::UnwindUndo ref_undo(nullptr, [](void *p) {
                 auto *s = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
                 if (!s) return;
-                if (tt_unwind_ending) s->release_deferred();
-                else s->Release();
+                s->release_deferred();
             }, /*at_end=*/true);
             {
                 tt::ScopedLock l(self->mu_);
@@ -11018,23 +11210,25 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         drain_resources_cb(this);
     }
 
-    static void shutdown_and_drop_cb(void *p)
+    static void shutdown_and_drop_end_cb(void *p)
     {
         auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
         if (!self) return;
-        if (tt_unwind_ending) {
-            {
-                tt::PlainLock l(self->mu_);
-                self->closed_ = true;
-                self->dispatch_stop_ = true;
-                pthread_cond_broadcast(&self->dispatch_cv_);
-            }
-            self->drop_life_refs_deferred(1);
-            return;
+        {
+            tt::PlainLock l(self->mu_);
+            self->closed_ = true;
+            self->dispatch_stop_ = true;
+            pthread_cond_broadcast(&self->dispatch_cv_);
         }
-        tt::UnwindUndo rearm(self, shutdown_and_drop_cb, /*at_end=*/true);
+        self->drop_life_refs_deferred(1);
+    }
+
+    static void shutdown_and_drop(Direct3D11CaptureFramePoolImpl *self)
+    {
+        if (!self) return;
+        tt::UnwindUndo end_u(self, shutdown_and_drop_end_cb, /*at_end=*/true);
         self->shutdown_resources();
-        rearm.end();
+        end_u.end();
         self->drop_life_ref();
     }
 
@@ -11122,9 +11316,6 @@ public:
     {
         DispatchStartToken::drain_retired();
         drain_retired_pools();
-        tt::UnwindUndo spawner_ref_u(nullptr, [](void *p) {
-            if (p) static_cast<Direct3D11CaptureFramePoolImpl *>(p)->drop_life_ref();
-        }, /*at_end=*/false);
         tt::UnwindUndo start_undo(nullptr, [](void *p) {
             auto *tok = static_cast<DispatchStartToken *>(p);
             if (!tok) return;
@@ -11134,7 +11325,7 @@ public:
                 self->dispatch_starting_ = false;
                 pthread_cond_broadcast(&self->dispatch_cv_);
             }
-            if (tt_unwind_ending && tok->pending_refs > 0) {
+            if (tok->pending_refs > 0) {
                 uint32_t n = (uint32_t)tok->pending_refs;
                 tok->pending_refs = 0;
                 self->drop_life_refs_deferred(n);
@@ -11146,12 +11337,11 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
-            tok = new (std::nothrow) DispatchStartToken{ this, 1, true, nullptr, nullptr, nullptr };
+            tok = new (std::nothrow) DispatchStartToken{ this, 2, true, nullptr, nullptr, nullptr };
             if (!tok) return;
             dispatch_starting_ = true;
-            add_life_ref(); /* owned by dispatch_worker_proc (dropped below if !th) */
-            add_life_ref(); /* owned by this ensure_win_dispatcher() call (tok->pending_refs == 1) */
-            spawner_ref_u.held(this);
+            add_life_ref(); /* owned by dispatch_worker_proc (handed off once th != nullptr) */
+            add_life_ref(); /* owned by this ensure_win_dispatcher() call */
             start_undo.held(tok);
         }
         DWORD err = 0;
@@ -11162,6 +11352,7 @@ public:
                 tt::NoStop ns;
                 tok->th = th;
                 tok->th_obj = th_obj;
+                tok->pending_refs = 1; /* worker now owns its life_ref */
             }
         }
         auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
@@ -11206,10 +11397,9 @@ public:
         }
         {
             tt::NoStop ns;
-            uint32_t n = (uint32_t)tok->pending_refs + (th ? 0u : 1u);
+            uint32_t n = (uint32_t)tok->pending_refs;
             tok->pending_refs = 0;
             start_undo.end();
-            spawner_ref_u.end();
             DispatchStartToken::retire(tok);
             tt_retire_drain_mark(&dispatch_start_drain_hook_);
             if (n > 0) drop_life_refs_deferred(n);
@@ -11301,7 +11491,7 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Direct3D11CaptureFramePoolImpl *p)
     {
-        shutdown_and_drop_cb(p);
+        shutdown_and_drop(p);
     }
     ULONG WINAPI Release() override
     {

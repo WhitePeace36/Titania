@@ -3879,6 +3879,31 @@ struct CbWorkerState {
     bool in_wait = false;
 };
 
+static void cb_repush_rescued(void *arg)
+{
+    auto *list = static_cast<CbRescueNode *>(arg);
+    if (!list) return;
+    CbRescueNode *tail = list;
+    while (tail->next) tail = tail->next;
+    CbPool &p = cb_pool();
+    {
+        tt::PlainLock lk(p.mu);
+        tail->next = p.rescue_head;
+        __atomic_store_n(&p.rescue_head, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_cb_rescue_hook);
+}
+static void cb_rearm_respawn(void *arg)
+{
+    if (!arg) return;
+    CbPool &p = cb_pool();
+    {
+        tt::PlainLock lk(p.mu);
+        __atomic_store_n(&p.need_respawn, true, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_cb_rescue_hook);
+}
+
 static void cb_drain_rescued(void)
 {
     CbPool &p = cb_pool();
@@ -3890,6 +3915,8 @@ static void cb_drain_rescued(void)
         tt_retire_drain_mark(&g_cb_rescue_hook);
         return;
     }
+    tt::UnwindUndo rescued_u(nullptr, cb_repush_rescued, /*at_end=*/true);
+    tt::UnwindUndo respawn_u(nullptr, cb_rearm_respawn, /*at_end=*/true);
     CbRescueNode *rescued = nullptr, *retired = nullptr;
     CbWorkerState *retired_st = nullptr;
     bool respawn = false;
@@ -3903,6 +3930,8 @@ static void cb_drain_rescued(void)
         __atomic_store_n(&p.retired_states, (CbWorkerState *)nullptr, __ATOMIC_RELAXED);
         respawn = p.need_respawn;
         __atomic_store_n(&p.need_respawn, false, __ATOMIC_RELAXED);
+        rescued_u.held(rescued);
+        if (respawn) respawn_u.held((void *)1);
     }
     while (retired) {
         CbRescueNode *nx = retired->next;
@@ -3916,28 +3945,41 @@ static void cb_drain_rescued(void)
     }
     if (tt_process_is_terminating()) {
         while (rescued) {
-            CbRescueNode *nx = rescued->next;
-            tt_http_worker *w = rescued->w;
-            delete rescued;
+            CbRescueNode *cur = rescued;
+            {
+                tt::NoStop ns;
+                rescued = cur->next;
+                cur->next = nullptr;
+                rescued_u.held(rescued);
+            }
+            tt_http_worker *w = cur->w;
+            delete cur;
             cb_clear_stranded_worker(w);
-            rescued = nx;
         }
         if (respawn) {
             std::deque<tt_http_worker *> stranded;
             {
                 tt::ScopedLock lk(p.mu);
                 if (p.total == 0) stranded.swap(p.q);
+                respawn_u.held(nullptr);
             }
             for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
         }
+        rescued_u.end();
+        respawn_u.end();
         return;
     }
     while (rescued) {
-        CbRescueNode *nx = rescued->next;
-        tt_http_worker *w = rescued->w;
-        delete rescued;
+        CbRescueNode *cur = rescued;
+        {
+            tt::NoStop ns;
+            rescued = cur->next;
+            cur->next = nullptr;
+            rescued_u.held(rescued);
+        }
+        tt_http_worker *w = cur->w;
+        delete cur;
         if (w && !schedule_worker(w)) cb_clear_stranded_worker(w);
-        rescued = nx;
     }
     if (respawn) {
         bool do_spawn = false;
@@ -3946,18 +3988,28 @@ static void cb_drain_rescued(void)
             if (p.total == 0 && !p.q.empty()) {
                 p.total++;
                 do_spawn = true;
+            } else {
+                respawn_u.held(nullptr);
             }
         }
-        if (do_spawn && !cb_spawn_pool_thread()) {
-            std::deque<tt_http_worker *> stranded;
-            {
-                tt::ScopedLock lk(p.mu);
-                p.total--;
-                if (p.total == 0) stranded.swap(p.q);
+        if (do_spawn) {
+            bool ok = cb_spawn_pool_thread();
+            if (!ok) {
+                std::deque<tt_http_worker *> stranded;
+                {
+                    tt::ScopedLock lk(p.mu);
+                    p.total--;
+                    if (p.total == 0) stranded.swap(p.q);
+                    respawn_u.held(nullptr);
+                }
+                for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
+            } else {
+                respawn_u.held(nullptr);
             }
-            for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
         }
     }
+    rescued_u.end();
+    respawn_u.end();
 }
 
 static void cb_worker_job_undo(void *arg)

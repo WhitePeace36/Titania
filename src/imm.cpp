@@ -2576,7 +2576,11 @@ namespace {
 void drain_retired_imm_host(void)
 {
     if (__builtin_expect(!has_retired_imm_host.load(std::memory_order_acquire), 1)) return;
-    bool has_teb = tt_current() != nullptr;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&imm_retire_hook);
+        return;
+    }
+    bool has_teb = tt_thread_has_teb();
     DWORD saved_err = has_teb ? tt_get_last_error() : 0;
     for (;;) {
         ImcSnap *snap = nullptr;
