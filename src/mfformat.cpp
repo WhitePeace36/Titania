@@ -2329,6 +2329,7 @@ class MixerAttrs final : public Attributes<MixerAttrs, IMFAttributes_> {
     EvrVideoMixer *m_;
 public:
     explicit MixerAttrs(EvrVideoMixer *m) : m_(m) { SetUINT32(MF_SA_D3D_AWARE, 1); }
+    void drain_for_destroy() { drain_attributes(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -2374,6 +2375,7 @@ public:
         if (auto *oa = self->out_attrs_) { self->out_attrs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(oa); }
         if (auto *a = self->attrs_) { self->attrs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(a); }
         if (auto *dm = self->d3d_manager_) { self->d3d_manager_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); dm->unpin(); }
+        self->qi_attrs_.drain_for_destroy();
         retry.end();
         delete self;
     }

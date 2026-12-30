@@ -304,10 +304,11 @@ void unpin_class_unwind(void *p)
     auto *c = static_cast<reg_class *>(p);
     if (!c) return;
     if (tt_unwind_ending) {
-        /* Mark retired-drain pending BEFORE releasing our in_use pin so c cannot be
-         * erased before we finish touching it, and off-TERM_STK callers reap it safely. */
-        __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_SEQ_CST);
+        /* Decrement c->in_use first (never touching c afterward) then flag global
+         * classes_retired_pending so any concurrent revoke seeing in_use > 0 runs
+         * strictly before our flag update and off-TERM_STK callers reap it safely. */
         __atomic_sub_fetch(&c->in_use, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_SEQ_CST);
         return;
     }
     unpin_class(c->cookie);

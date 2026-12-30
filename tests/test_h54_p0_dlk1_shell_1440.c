@@ -627,12 +627,70 @@ static ULONG WINAPI ou_ar(IUnknown *i) { return (ULONG)InterlockedIncrement(&((O
 static ULONG WINAPI ou_rl(IUnknown *i) { return (ULONG)InterlockedDecrement(&((OuterUnk *)i)->refs); }
 static const IUnknownVtbl g_ou_vtbl = { ou_qi, ou_ar, ou_rl };
 
+static const GUID kIID_IMFAttributes =
+    { 0x2cd2d921, 0xc447, 0x44a7, { 0xa1, 0x3c, 0x4a, 0xda, 0xbf, 0xc2, 0x47, 0xe3 } };
+static const GUID kAttrKeySeh1 =
+    { 0x91a54011, 0x1440, 0x4540, { 0x91, 0x11, 0x54, 0x00, 0x00, 0x00, 0x00, 0x11 } };
+static const GUID kAttrKeySeh2 =
+    { 0x91a54012, 0x1440, 0x4540, { 0x91, 0x11, 0x54, 0x00, 0x00, 0x00, 0x00, 0x12 } };
+
+typedef struct SehUnkObj {
+    const IUnknownVtbl *lpVtbl;
+    volatile LONG refs;
+    volatile LONG throw_on_release;
+    volatile LONG release_calls;
+} SehUnkObj;
+static HRESULT WINAPI su_qi(IUnknown *i, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown)) { InterlockedIncrement(&((SehUnkObj *)i)->refs); *o = i; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI su_ar(IUnknown *i) { return (ULONG)InterlockedIncrement(&((SehUnkObj *)i)->refs); }
+static ULONG WINAPI su_rl(IUnknown *i)
+{
+    SehUnkObj *s = (SehUnkObj *)i;
+    InterlockedIncrement(&s->release_calls);
+    LONG r = InterlockedDecrement(&s->refs);
+    if (s->throw_on_release) RaiseException(kSehCode, 0, 0, NULL);
+    return (ULONG)r;
+}
+static const IUnknownVtbl g_su_vtbl = { su_qi, su_ar, su_rl };
+
+typedef struct IMFAttributes_full_v {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    void *pad[24]; /* slots 3..26 */
+    HRESULT (WINAPI *SetUnknown)(void *, REFGUID, IUnknown *); /* slot 27 */
+} IMFAttributes_full_v;
+
 static void test_h54_com02_evr_mixer(void)
 {
     IUnknown *m = NULL;
     HRESULT hr = CoCreateInstance(&kCLSID_MFVideoMixer9, NULL, CLSCTX_INPROC_SERVER, &kIID_IMFTransform, (void **)&m);
     CHK(hr == S_OK && m != NULL, "CoCreateInstance EvrVideoMixer standalone hr=%#lx", (unsigned long)hr);
-    if (m) IUnknown_Release(m);
+    if (m) {
+        /* Store 2 guest IUnknowns in embedded MixerAttrs qi_attrs_ and raise SEH on Release */
+        void *qa = NULL;
+        hr = IUnknown_QueryInterface(m, &kIID_IMFAttributes, &qa);
+        CHK(hr == S_OK && qa != NULL, "EvrVideoMixer QI IMFAttributes hr=%#lx", (unsigned long)hr);
+        if (qa) {
+            SehUnkObj u1 = { &g_su_vtbl, 1, 0, 0 };
+            SehUnkObj u2 = { &g_su_vtbl, 1, 0, 0 };
+            const IMFAttributes_full_v *av = *(const IMFAttributes_full_v **)qa;
+            CHK(av->SetUnknown(qa, &kAttrKeySeh1, (IUnknown *)&u1) == S_OK, "qi_attrs SetUnknown 1");
+            CHK(av->SetUnknown(qa, &kAttrKeySeh2, (IUnknown *)&u2) == S_OK, "qi_attrs SetUnknown 2");
+            av->Release(qa);
+            u1.throw_on_release = 1;
+            int caught = call_release_catching_seh(m);
+            CHK(caught == 1 && u1.release_calls == 1 && u2.release_calls == 1 && u1.refs == 1 && u2.refs == 1,
+                "EvrVideoMixer qi_attrs_ chained-SEH drain caught=%d u1=(%ld,%ld) u2=(%ld,%ld)",
+                caught, (long)u1.release_calls, (long)u1.refs, (long)u2.release_calls, (long)u2.refs);
+        } else {
+            IUnknown_Release(m);
+        }
+    }
 
     OuterUnk outer = { &g_ou_vtbl, 1 };
     IUnknown *inner = NULL;
