@@ -748,6 +748,7 @@ static int32_t g_com_retired_mta_drops = 0;
 static void com_drain_retired_mta(void);
 TT_RETIRE_DRAIN_HOOK(g_com_mta_drain_hook, com_drain_retired_mta)
 void tt_com_mta_usage(int d);
+void tt_com_revoke_apartment(long apt);
 bool tt_com_has_any_apartment(void);
 static void com_drain_retired_mta(void)
 {
@@ -768,19 +769,23 @@ static void com_drain_retired_mta(void)
         if (rem > 0) rearm.held((void *)(intptr_t)rem);
     }
     while (rem > 0) {
+        bool revoke_mta = false;
         {
             tt::NoStop ns;
             rem--;
             rearm.held((void *)(intptr_t)rem);
+            revoke_mta = (__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL) == 0);
         }
-        tt_com_mta_usage(-1);
+        if (revoke_mta) {
+            tt_com_revoke_apartment(0);
+            if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
+        }
     }
     rearm.end();
 }
-/* Runs in tt_undo_thread_ended(t) / free_at_thread_end() on TerminateThread: host-only, zero TLS/locks. */
-static void com_thread_at_end(void *p)
+/* Runs from tt_com_thread_terminated(t) (on TerminateThread/THREAD_PARKS) and tt_com_thread_exit(): host-only, zero locks. */
+static void com_thread_at_end(ComThreadHolds *h)
 {
-    auto *h = static_cast<ComThreadHolds *>(p);
     if (!h) return;
     int32_t apt = __atomic_exchange_n(&h->apt_refs, 0, __ATOMIC_ACQ_REL);
     int32_t mta = __atomic_exchange_n(&h->mta_refs, 0, __ATOMIC_ACQ_REL);
@@ -794,37 +799,15 @@ static void com_thread_at_end(void *p)
         __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
     }
 }
-static void com_ensure_end_undo(void)
+void tt_com_thread_terminated(tt_thread *t)
 {
-    if (tt_undos.top != tt_undos.e && tt_undos.e[0].self == (uintptr_t)&com_holds && tt_undos.e[0].undo == com_thread_at_end)
-        return;
-    tt_undo_list::entry *t = tt_undos.top;
-    if (__builtin_expect(t >= tt_undos.limit, 0))
-        t = tt_undo_grow(UINTPTR_MAX - 1, (uintptr_t)&com_holds);
     if (!t) return;
+    const bool self = pthread_equal(t->pthread, pthread_self());
+    if (!self && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1) return;
+    const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();
+    auto *h = (ComThreadHolds *)((intptr_t)&com_holds + there);
     tt::NoStop ns;
-    if (tt_undos.top != tt_undos.e && tt_undos.e[0].self == (uintptr_t)&com_holds && tt_undos.e[0].undo == com_thread_at_end)
-        return;
-    size_t n = (size_t)(tt_undos.top - tt_undos.e);
-    if (n) memmove(tt_undos.e + 1, tt_undos.e, n * sizeof(*tt_undos.e));
-    tt_undos.e[0] = { UINTPTR_MAX - 1, &com_holds, com_thread_at_end, (uintptr_t)&com_holds, 0, true, false
-#if !TT_64
-                      , 0, true
-#endif
-    };
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    tt_undos.top = tt_undos.e + n + 1;
-}
-static void com_disarm_end_undo_locked(void)
-{
-    for (auto *p = tt_undos.top; p != tt_undos.e; ) {
-        --p;
-        if (p->self == (uintptr_t)&com_holds && p->undo == com_thread_at_end) {
-            memmove(p, p + 1, (size_t)(tt_undos.top - (p + 1)) * sizeof(*p));
-            tt_undos.top--;
-            break;
-        }
-    }
+    com_thread_at_end(h);
 }
 void tt_com_mark_security_initialized(void)
 {
@@ -875,7 +858,6 @@ static LONG enter_apartment(int want, DWORD m)
         if (OleTls *o = ole_tls(false)) o->com_inits++;
         return S_FALSE;
     }
-    com_ensure_end_undo();
     {
         tt::NoStop ns;
         com_init = 1;
@@ -1042,7 +1024,6 @@ extern "C" bool tt_com_ro_ensure_mta(void)
     if (tt_com_apartment() < 0) return false;
     if (com_init > 0) {
         if (com_apt != APT_MTA && !ro_mta_ref) {
-            com_ensure_end_undo();
             tt::NoStop ns;
             ro_mta_ref = true;
             __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
@@ -1095,9 +1076,6 @@ static void leave_apartment(void)
             __atomic_store_n(&com_holds.main_sta, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
         }
-        if (__atomic_load_n(&com_holds.apt_refs, __ATOMIC_ACQUIRE) == 0 &&
-            __atomic_load_n(&com_holds.mta_refs, __ATOMIC_ACQUIRE) == 0)
-            com_disarm_end_undo_locked();
     }
     if (revoke_mta) {
         tt_com_revoke_apartment(0);
@@ -1148,15 +1126,14 @@ void tt_com_thread_exit(void)
             ro_mta_ref = false;
             __atomic_sub_fetch(&com_holds.mta_refs, 1, __ATOMIC_RELEASE);
             revoke_mta = (__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL) == 0);
-            if (__atomic_load_n(&com_holds.apt_refs, __ATOMIC_ACQUIRE) == 0 &&
-                __atomic_load_n(&com_holds.mta_refs, __ATOMIC_ACQUIRE) == 0)
-                com_disarm_end_undo_locked();
         }
         if (revoke_mta) {
             tt_com_revoke_apartment(0);
             if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
         }
     }
+    com_thread_at_end(&com_holds);
+    com_drain_retired_mta();
 #if !TT_64
     if (CONTEXT *sc = i386_self_ctx_buf) { i386_self_ctx_buf = nullptr; tt_heap_free(sc); }
 #endif
@@ -1759,9 +1736,6 @@ HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *p
                         __atomic_sub_fetch(&com_holds.apt_refs, 1, __ATOMIC_RELEASE);
                         __atomic_sub_fetch(&com_holds.mta_refs, 1, __ATOMIC_RELEASE);
                         revoke_mta = (__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL) == 0);
-                        if (__atomic_load_n(&com_holds.apt_refs, __ATOMIC_ACQUIRE) == 0 &&
-                            __atomic_load_n(&com_holds.mta_refs, __ATOMIC_ACQUIRE) == 0)
-                            com_disarm_end_undo_locked();
                     }
                 }
                 if (f->has_tls) {
@@ -1783,7 +1757,6 @@ HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *p
         mf->has_tls = (o != nullptr);
         if (o) { mf->tls_flags = o->flags; mf->tls_inits = o->com_inits; }
         mf->active = true;
-        com_ensure_end_undo();
         tt::UnwindUndo undo(mf, [](void *p) {
             MtaFrame::restore(p);
             delete (MtaFrame *)p;

@@ -101,6 +101,41 @@ static DWORD WINAPI mta_worker_proc(void *arg)
     return 0;
 }
 
+typedef struct {
+    HANDLE ready;
+    HANDLE block;
+    void *main_fiber;
+    void *aux_fiber;
+    int terminate_on_aux;
+} FiberComCtx;
+
+static void CALLBACK fiber_com_aux(void *arg)
+{
+    FiberComCtx *c = (FiberComCtx *)arg;
+    if (c->terminate_on_aux) {
+        SetEvent(c->ready);
+        WaitForSingleObject(c->block, INFINITE);
+    } else {
+        pCoUninitialize();
+        SwitchToFiber(c->main_fiber);
+    }
+}
+
+static DWORD WINAPI fiber_com_worker(void *arg)
+{
+    FiberComCtx *c = (FiberComCtx *)arg;
+    c->main_fiber = ConvertThreadToFiber(NULL);
+    if (!c->main_fiber) return 1;
+    c->aux_fiber = CreateFiber(0, fiber_com_aux, c);
+    if (!c->aux_fiber) return 2;
+    HRESULT hr = pCoInitializeEx(NULL, 0);
+    if (hr != S_OK) return (DWORD)hr;
+    SwitchToFiber(c->aux_fiber);
+    DeleteFiber(c->aux_fiber);
+    ConvertFiberToThread();
+    return 0;
+}
+
 static void test_com_mta_terminate(void)
 {
     int type = -99, qual = -99;
@@ -155,6 +190,18 @@ static void test_com_mta_terminate(void)
     hr = pCoGetApartmentType(&type, &qual);
     CHECK(hr == S_OK && type == 1 && qual == 1, "2c cookie still holds MTA after CoUninit+TerminateThread (hr=0x%08lx)", (unsigned long)hr);
 
+    /* 2e-1: Cross-fiber CoInitializeEx(MTA) on Fiber A + CoUninitialize on Fiber B + exit must NOT double-decrement */
+    {
+        FiberComCtx fc = { ready, block, NULL, NULL, 0 };
+        HANDLE t = CreateThread(NULL, 0, fiber_com_worker, &fc, 0, NULL);
+        CHECK(t != NULL, "2e-1 CreateThread");
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "2e-1 wait");
+        CloseHandle(t);
+        type = -99; qual = -99;
+        hr = pCoGetApartmentType(&type, &qual);
+        CHECK(hr == S_OK && type == 1 && qual == 1, "2e-1 cookie still holds MTA after cross-fiber CoUninit (hr=0x%08lx)", (unsigned long)hr);
+    }
+
     hr = pCoDecrementMTAUsage(cookie);
     CHECK(hr == S_OK, "2c CoDecrementMTAUsage");
     type = -99; qual = -99;
@@ -175,6 +222,23 @@ static void test_com_mta_terminate(void)
     type = -99; qual = -99;
     hr = pCoGetApartmentType(&type, &qual);
     CHECK(hr == (HRESULT)0x800401F0, "2d after TerminateThread -> CO_E_NOTINITIALIZED, got 0x%08lx", (unsigned long)hr);
+
+    /* 2e-2: CoInitializeEx(MTA) on Fiber A -> SwitchToFiber(Fiber B) -> TerminateThread cleanly drops MTA */
+    {
+        FiberComCtx fc = { ready, block, NULL, NULL, 1 };
+        HANDLE t = CreateThread(NULL, 0, fiber_com_worker, &fc, 0, NULL);
+        CHECK(t != NULL, "2e-2 CreateThread");
+        CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0, "2e-2 ready");
+        type = -99; qual = -99;
+        hr = pCoGetApartmentType(&type, &qual);
+        CHECK(hr == S_OK && type == 1 && qual == 1, "2e-2 fiber MTA active");
+        CHECK(TerminateThread(t, 0), "2e-2 TerminateThread");
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "2e-2 wait");
+        CloseHandle(t);
+        type = -99; qual = -99;
+        hr = pCoGetApartmentType(&type, &qual);
+        CHECK(hr == (HRESULT)0x800401F0, "2e-2 after cross-fiber TerminateThread -> CO_E_NOTINITIALIZED, got 0x%08lx", (unsigned long)hr);
+    }
 
     CloseHandle(ready);
     CloseHandle(block);

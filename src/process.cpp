@@ -2060,6 +2060,7 @@ extern void tt_stack_guard_disarm(tt_thread *t);
 extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
 extern void tt_io_thread_exit(tt_thread *), tt_undo_thread_ended(tt_thread *), tt_port_thread_exit(tt_thread *);
+extern void tt_com_thread_terminated(tt_thread *t);
 extern void tt_gl_thread_exit(void), tt_gdi_thread_exit(void), tt_devenum_thread_exit(DWORD);
 extern void tt_fls_thread_gone(tt_thread *), tt_reg_thread_exit(tt_thread *), tt_afd_thread_exit(uint64_t);
 extern WINAPI void tt_retire_obj_drain(void);
@@ -2085,6 +2086,7 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
         defer_undo = new (defer_buf) tt::UnwindUndo((void *)1, park_retire_defer_undo, /*at_end=*/true, /*record=*/false);
         tt_nosuspend_leave();
     }
+    if (how == THREAD_PARKS) tt_com_thread_terminated(t);
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     tt_io_thread_exit(t);   /* IoCancelThreadIo (iocp/uring/sock/pipe/dirwatch/comm/flocks/http/hid/xusb) */
     if (how != THREAD_STOPPED) {

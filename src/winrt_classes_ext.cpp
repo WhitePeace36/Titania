@@ -8729,7 +8729,6 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     }
     struct StartToken {
         Core *core = nullptr;
-        bool core_ref = false;
         HANDLE h = nullptr;
         tt_object *h_obj = nullptr;
         StartToken *next_retired = nullptr;
@@ -8825,10 +8824,6 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             c->worker_ready = true;
             if (c->status == 1) c->status = 4; /* Stopped */
             pthread_cond_broadcast(&c->cv);
-        }
-        if (tt_unwind_ending && tok->core_ref) {
-            tok->core_ref = false;
-            c->release_deferred();
         }
         StartToken::retire(tok);
         tt_retire_drain_mark(&start_drain_hook_);
@@ -9131,7 +9126,7 @@ public:
             if (core_->status == 1 || core_->status == 2 || core_->status == 3)
                 return E_ILLEGAL_METHOD_CALL_;
             if (core_->ws_only) return E_INVALIDARG;
-            tok = new (std::nothrow) StartToken{ core_, false, nullptr, nullptr, nullptr };
+            tok = new (std::nothrow) StartToken{ core_, nullptr, nullptr, nullptr };
             if (!tok) return E_OUTOFMEMORY;
             prev_h = core_->worker_thread;
             prev_tid = core_->worker_tid;
@@ -11127,6 +11122,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             tt::NoStop ns;
             mta_undo.end();
             retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
+            tt_retire_drain_mark(&dispatch_start_drain_hook_);
         }
         {
             tt::NoStop ns;
@@ -11228,8 +11224,12 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         if (!self) return;
         tt::UnwindUndo end_u(self, shutdown_and_drop_end_cb, /*at_end=*/true);
         self->shutdown_resources();
-        end_u.end();
-        self->drop_life_ref();
+        {
+            tt::NoStop ns;
+            end_u.end();
+            self->drop_life_refs_deferred(1);
+        }
+        drain_retired_pools();
     }
 
     struct CloseIface final : IClosable_ {
@@ -11337,13 +11337,13 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
-            tok = new (std::nothrow) DispatchStartToken{ this, 2, true, nullptr, nullptr, nullptr };
+            tok = new (std::nothrow) DispatchStartToken{ this, 1, true, nullptr, nullptr, nullptr };
             if (!tok) return;
             dispatch_starting_ = true;
-            add_life_ref(); /* owned by dispatch_worker_proc (handed off once th != nullptr) */
-            add_life_ref(); /* owned by this ensure_win_dispatcher() call */
+            add_life_ref(); /* owned by this ensure_win_dispatcher() call (tok->pending_refs == 1) */
             start_undo.held(tok);
         }
+        add_life_ref(); /* owned by dispatch_worker_proc (dropped below on !th) */
         DWORD err = 0;
         HANDLE th = tt_thread_create_native((void *)dispatch_worker_proc, this, &err);
         if (th) {
@@ -11352,7 +11352,6 @@ public:
                 tt::NoStop ns;
                 tok->th = th;
                 tok->th_obj = th_obj;
-                tok->pending_refs = 1; /* worker now owns its life_ref */
             }
         }
         auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
@@ -11397,7 +11396,7 @@ public:
         }
         {
             tt::NoStop ns;
-            uint32_t n = (uint32_t)tok->pending_refs;
+            uint32_t n = (uint32_t)tok->pending_refs + (th ? 0u : 1u);
             tok->pending_refs = 0;
             start_undo.end();
             DispatchStartToken::retire(tok);

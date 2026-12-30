@@ -1987,6 +1987,7 @@ static void rundown_owned(tt_thread *t)
     tt_token_thread_exit(t);
 }
 extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
+extern void tt_com_thread_terminated(tt_thread *t);   /* misc.cpp */
 extern void tt_heap_thread_gone(uint64_t serial);   /* kernel32_heap.cpp: what it kept of the heaps */
 extern void tt_retire_obj_defer_enter(void), tt_retire_obj_defer_leave(void);   /* file.cpp */
 extern WINAPI void tt_retire_obj_drain(void);   /* file.cpp */
@@ -2001,6 +2002,7 @@ static void retire_obj_defer_undo(void *p)
 static void rundown_terminated_body(tt_thread *t)
 {
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
+    ::tt_com_thread_terminated(t);   /* COM apartment/MTA holds of a thread that bypassed tt_com_thread_exit */
     ::tt_user_thread_terminated(t);   /* the senders of its messages */
     thread_let_go(t, THREAD_STOPPED);
     susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */

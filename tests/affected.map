@@ -25709,4 +25709,6 @@ src/webservices_channel.cpp           ^test_h56_p0_winrt_drain_1440\b
 src/kernel32_heap.cpp                 ^test_h56_p0_winrt_drain_1440\b
 src/http.cpp                          ^test_h56_p0_winrt_drain_1440\b
 src/misc.cpp                          ^test_h56_p0_winrt_drain_1440\b
+src/process.cpp                       ^test_h56_p0_winrt_drain_1440\b
+src/process_thread.cpp                ^test_h56_p0_winrt_drain_1440\b
 tests/test_h56_p0_winrt_drain_1440.c  ^test_h56_p0_winrt_drain_1440\b

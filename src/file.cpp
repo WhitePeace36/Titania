@@ -471,6 +471,8 @@ static void retire_drain_rearm_hook(void *p)
 
 static __attribute__((noinline, cold)) void retire_drain_hooks_slow(void)
 {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0))
+        return;
     tt::UnwindUndo global_rearm(nullptr, retire_drain_rearm_global, /*at_end=*/true);
     tt::UnwindUndo hook_rearm(nullptr, retire_drain_rearm_hook, /*at_end=*/true);
     for (;;) {

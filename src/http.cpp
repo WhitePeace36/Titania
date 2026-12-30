@@ -3899,6 +3899,7 @@ static void cb_rearm_respawn(void *arg)
     CbPool &p = cb_pool();
     {
         tt::PlainLock lk(p.mu);
+        if (arg == (void *)2 && p.total > 0) p.total--;
         __atomic_store_n(&p.need_respawn, true, __ATOMIC_RELEASE);
     }
     tt_retire_drain_mark(&g_cb_rescue_hook);
@@ -3987,14 +3988,22 @@ static void cb_drain_rescued(void)
             tt::ScopedLock lk(p.mu);
             if (p.total == 0 && !p.q.empty()) {
                 p.total++;
+                respawn_u.held((void *)2);
                 do_spawn = true;
             } else {
                 respawn_u.held(nullptr);
             }
         }
         if (do_spawn) {
-            bool ok = cb_spawn_pool_thread();
-            if (!ok) {
+            DWORD err = 0;
+            HANDLE t = tt_thread_create_internal(0, cb_worker_main, nullptr, 0, nullptr, &err);
+            if (t) {
+                {
+                    tt::NoStop ns;
+                    respawn_u.held(nullptr);
+                }
+                if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
+            } else {
                 std::deque<tt_http_worker *> stranded;
                 {
                     tt::ScopedLock lk(p.mu);
@@ -4003,8 +4012,6 @@ static void cb_drain_rescued(void)
                     respawn_u.held(nullptr);
                 }
                 for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
-            } else {
-                respawn_u.held(nullptr);
             }
         }
     }
