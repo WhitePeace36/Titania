@@ -1368,6 +1368,7 @@ void ctrl_close(int sig, siginfo_t *si, void *)
     }
     errno = e;
 }
+static bool ctrl_sigint_ignored, ctrl_sigquit_ignored;
 __attribute__((constructor)) void ctrl_signals_init(void)
 {
     struct sigaction sa = {};
@@ -1376,10 +1377,20 @@ __attribute__((constructor)) void ctrl_signals_init(void)
     ctrl_block(&sa.sa_mask);
     struct sigaction old;
     /* a signal the parent ignored (nohup, background jobs) stays ignored */
-    if (!tt_eos_raw_sigaction(SIGINT, nullptr, &old) && old.sa_handler != SIG_IGN) tt_eos_raw_sigaction(SIGINT, &sa, nullptr);
-    if (!tt_eos_raw_sigaction(SIGQUIT, nullptr, &old) && old.sa_handler != SIG_IGN) tt_eos_raw_sigaction(SIGQUIT, &sa, nullptr);
+    if (!tt_eos_raw_sigaction(SIGINT, nullptr, &old)) {
+        if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_IGN) ctrl_sigint_ignored = true;
+        else tt_eos_raw_sigaction(SIGINT, &sa, nullptr);
+    }
+    if (!tt_eos_raw_sigaction(SIGQUIT, nullptr, &old)) {
+        if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_IGN) ctrl_sigquit_ignored = true;
+        else tt_eos_raw_sigaction(SIGQUIT, &sa, nullptr);
+    }
 }
 extern "C" void *tt_ctrl_signal_entry(void) { return (void *)tt_sig_entry<ctrl_signal>; }
+extern "C" bool tt_ctrl_signal_ignored(int sig)
+{
+    return sig == SIGINT ? ctrl_sigint_ignored : (sig == SIGQUIT ? ctrl_sigquit_ignored : false);
+}
 /* one event: the handlers in turn until one returns TRUE, else the default handler */
 WINAPI DWORD ctrl_event_thread(void *arg)
 {

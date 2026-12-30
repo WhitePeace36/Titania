@@ -268,6 +268,7 @@ static int (*v_real_mprotect)(void *, size_t, int);
 static int (*v_real_sigprocmask)(int, const sigset_t *, sigset_t *);
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
+static void *v19_ntso_ucall, *v19_ntso_scall;
 static uintptr_t v19_res_addr;
 static size_t v19_res_len;
 static int v19_res_orig, v19_res_p3, v19_res_noreplace;
@@ -436,6 +437,8 @@ void *dlopen(const char *path, int flags)
             int wine_main = dlsym(h, "__wine_main") != NULL;
             int has_ntmmap = dlsym(h, "__tt_ntdll_mmap") != NULL;
             int has_wsc = dlsym(h, "wine_server_call") != NULL;
+            void *uc_sym = dlsym(h, "__wine_unix_call_dispatcher");
+            void *sc_sym = dlsym(h, "__wine_syscall_dispatcher");
             struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
             dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
             if (getenv("TT_V19_LOG_LDR")) {
@@ -452,9 +455,11 @@ void *dlopen(const char *path, int flags)
             if (pr.found && pr.has_pfx && wine_main && pr.has_libc && !pr.has_stdcxx && pr.has_textrel == 0 && pre_pe == 0 && ok_p5) {
                 __atomic_store_n(&v19_ntso_rx_lo, pr.rx_lo, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_ntso_ucall, uc_sym, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_ntso_scall, sc_sym, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_armed, 1, __ATOMIC_RELEASE);
-                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=%d ntmmap=%d wsc=%d rx_lo=0x%lx\n",
-                         pr.is_libwine, has_ntmmap, has_wsc, (unsigned long)pr.rx_lo);
+                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=%d ntmmap=%d wsc=%d rx_lo=0x%lx ucall=%d\n",
+                         pr.is_libwine, has_ntmmap, has_wsc, (unsigned long)pr.rx_lo, uc_sym != NULL);
             } else {
                 snprintf(line, sizeof line, "V19_REJECT ntdll.so found=%d pfx=%d wine_main=%d libc=%d stdcxx=%d textrel=%d pre_pe=%d libwine=%d ntmmap=%d wsc=%d\n",
                          pr.found, pr.has_pfx, wine_main, pr.has_libc, pr.has_stdcxx, pr.has_textrel, pre_pe, pr.is_libwine, has_ntmmap, has_wsc);
@@ -622,6 +627,29 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 if (off == 0 && orig && p3 && res_addr == (uintptr_t)ret) {
                     snprintf(v19_last_dll, sizeof v19_last_dll, "%s", dll);
                 }
+                if (off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
+                    uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
+                    uint8_t *uc_slot = nt ? find_export_named(nt, "__wine_unix_call_dispatcher") : NULL;
+                    uint8_t *sc_slot = nt ? find_export_named(nt, "__wine_syscall_dispatcher") : NULL;
+                    uint8_t *ucall_fn = nt ? find_export_named(nt, "__wine_unix_call") : NULL;
+                    void *uc_fn = uc_slot ? *(void **)uc_slot : NULL;
+                    void *sc_fn = sc_slot ? *(void **)sc_slot : NULL;
+                    void *uc_sym = __atomic_load_n(&v19_ntso_ucall, __ATOMIC_ACQUIRE);
+                    void *sc_sym = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+                    int uc_in = (uc_fn && rx_lo && (uintptr_t)uc_fn >= rx_lo && (uintptr_t)uc_fn < rx_hi) ? 1 : 0;
+                    int sc_in = (sc_fn && rx_lo && (uintptr_t)sc_fn >= rx_lo && (uintptr_t)sc_fn < rx_hi) ? 1 : 0;
+                    int uc_eq = (uc_fn && uc_sym && uc_fn == uc_sym) ? 1 : 0;
+                    int sc_eq = (sc_fn && sc_sym && sc_fn == sc_sym) ? 1 : 0;
+                    int uc_jmp = 0;
+                    if (ucall_fn && uc_slot && ucall_fn[0] == 0x48 && ucall_fn[1] == 0xFF && ucall_fn[2] == 0x25) {
+                        int32_t disp = 0;
+                        memcpy(&disp, ucall_fn + 3, 4);
+                        uc_jmp = (ucall_fn + 7 + disp == uc_slot) ? 1 : 0;
+                    }
+                    snprintf(line, sizeof line, "V19_NTDLL_DISPATCHERS ucall_in_ntso=%d ucall_eq_sym=%d scall_in_ntso=%d scall_eq_sym=%d ucall_jmp=%d\n",
+                             uc_in, uc_eq, sc_in, sc_eq, uc_jmp);
+                    v19_log_line(logp, line);
+                }
                 if (off == 0 && orig && p3 && gs_ok && getenv("TT_V19_LOG_LDR"))
                     v19_log_ldr_state(logp, dll, gs);
                 int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
@@ -776,9 +804,12 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 v19_log_line(logp, line);
             } else if (!p3 && armed && orig && ret == (void *)0x7FFE0000ULL && len == 0x1000 &&
                        prot == PROT_READ && (flags & (MAP_SHARED | MAP_FIXED)) == (MAP_SHARED | MAP_FIXED)) {
+                char pidf[64];
+                snprintf(pidf, sizeof pidf, "/tmp/eac_wine_pid_%X", (unsigned)getpid());
+                int pidfile = access(pidf, F_OK) == 0;
                 char line[640];
-                snprintf(line, sizeof line, "V19_KUSER_MMAP path=%s caller_ntso=%d prot=%d shared_fixed=1 orig=1 p3=0\n",
-                         linkbuf, caller_ntso, prot);
+                snprintf(line, sizeof line, "V19_KUSER_MMAP path=%s caller_ntso=%d prot=%d shared_fixed=1 orig=1 p3=0 pidfile=%d\n",
+                         linkbuf, caller_ntso, prot, pidfile);
                 v19_log_line(logp, line);
             } else if (!p3 && armed && getenv("TT_V19_STRICT_P12")) {
                 char line[640];
@@ -825,22 +856,32 @@ int mprotect(void *addr, size_t len, int prot)
 {
     uintptr_t retaddr = (uintptr_t)__builtin_return_address(0);
     int r = v_real_mprotect ? v_real_mprotect(addr, len, prot) : (int)syscall(SYS_mprotect, addr, len, prot);
-    if (r == 0 && !v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE) && syscall(SYS_gettid) == getpid()) {
+    if (r == 0 && !v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
         const char *logp = getenv("TT_V19_LOG");
-        uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
-        size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
-        if (logp && res_addr && v19_last_dll[0] && (uintptr_t)addr >= res_addr &&
-            (uintptr_t)addr < res_addr + res_len) {
+        int p3 = __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE);
+        int orig = syscall(SYS_gettid) == getpid();
+        uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+        uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+        int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+        if (logp && !p3 && !caller_ntso) {
             v19_in_hook = 1;
-            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
-            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
-            int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
             char line[192];
-            snprintf(line, sizeof line, "V19_MPROTECT %s off=0x%lx len=0x%lx prot=%d caller_ntso=%d\n",
-                     v19_last_dll, (unsigned long)((uintptr_t)addr - res_addr), (unsigned long)len, prot, caller_ntso);
+            snprintf(line, sizeof line, "V19_PRE_P3_MPROTECT orig=%d addr=0x%lx len=0x%lx prot=%d\n",
+                     orig, (unsigned long)(uintptr_t)addr, (unsigned long)len, prot);
             v19_log_line(logp, line);
             v19_in_hook = 0;
+        } else if (logp && p3 && orig) {
+            uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
+            size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
+            if (res_addr && v19_last_dll[0] && (uintptr_t)addr >= res_addr &&
+                (uintptr_t)addr < res_addr + res_len) {
+                v19_in_hook = 1;
+                char line[192];
+                snprintf(line, sizeof line, "V19_MPROTECT %s off=0x%lx len=0x%lx prot=%d caller_ntso=%d\n",
+                         v19_last_dll, (unsigned long)((uintptr_t)addr - res_addr), (unsigned long)len, prot, caller_ntso);
+                v19_log_line(logp, line);
+                v19_in_hook = 0;
+            }
         }
     }
     return r;

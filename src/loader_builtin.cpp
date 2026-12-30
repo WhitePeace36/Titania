@@ -7,6 +7,7 @@
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
+#include "util/eos_mprotect.h"
 #include "util/keep_errno.h"
 #include "util/str_is.h"
 #include "util/try_alloc.h"
@@ -698,7 +699,7 @@ void tt_apiset_map_init(void)
         return a.Hash < b.Hash || (a.Hash == b.Hash && a.Index < b.Index);
     });
 
-    mprotect(base, aligned_sz, PROT_READ);
+    tt_eos_mprotect(base, aligned_sz, PROT_READ);
     tt_memory_register(base, aligned_sz, 0x02 /* PAGE_READONLY */, 0x40000 /* MEM_MAPPED */, base);
     *(void **)(tt_peb + PEB_ApiSetMap) = base;
 #if !TT_64
@@ -2095,7 +2096,7 @@ static void *stub_build_locked(const char *dll, const char *func, void *target)
     void *m = tt_vm_mmap_user(page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) { tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func); free(si); return NULL; }
     memcpy(m, code, code_len);
-    if (mprotect(m, page, PROT_READ | PROT_EXEC)) { munmap(m, page); free(si); return NULL; }
+    if (tt_eos_mprotect(m, page, PROT_READ | PROT_EXEC)) { munmap(m, page); free(si); return NULL; }
     tt_vm_hide_range(m, page);
     return m;
 }

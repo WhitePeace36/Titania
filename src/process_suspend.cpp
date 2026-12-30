@@ -8,6 +8,7 @@
 #include "module_lookup.h"
 #include "util/call_site.h"
 #include "util/count_lock.h"
+#include "util/eos_mprotect.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -2970,7 +2971,7 @@ static void susp_alloc(tt_thread *t)
         void *n = mmap(NULL, PE_ALL * sizeof(pe_rec), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* (only what is used costs memory) */
         if (n != MAP_FAILED) {
             tt_vm_hide_range(n, PE_ALL * sizeof(pe_rec));
-            if (mprotect(n, PE_ALL * sizeof(pe_rec), PROT_READ | PROT_WRITE) == 0)
+            if (tt_eos_mprotect(n, PE_ALL * sizeof(pe_rec), PROT_READ | PROT_WRITE) == 0)
                 __atomic_store_n(&pe_recs, (pe_rec *)n, __ATOMIC_RELEASE);
             else {
                 tt_vm_unhide_range(n, PE_ALL * sizeof(pe_rec));

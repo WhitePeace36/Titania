@@ -819,7 +819,7 @@ static void replay_main_exe_via_ntdll(void)
 
     auto restore_anon_from_file = [&](size_t dst_rva, size_t len, size_t src_off) -> bool {
         uint8_t *dst = main_base + dst_rva;
-        bool rw_ok = mprotect(dst, len, PROT_READ | PROT_WRITE) == 0 ||
+        bool rw_ok = syscall(SYS_mprotect, dst, len, PROT_READ | PROT_WRITE) == 0 ||
                      (void *)syscall(SYS_mmap, dst, len, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)dst;
         if (!rw_ok) return false;

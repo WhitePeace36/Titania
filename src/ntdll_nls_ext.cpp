@@ -10,6 +10,7 @@
 #include "util/clock_sync.h"
 #include "util/dos_wild.h"
 #include "util/guest_copy.h"
+#include "util/eos_mprotect.h"
 #include "util/peek_len.h"
 #include "util/sd_probe.h"
 #include "util/sid.h"
@@ -633,10 +634,10 @@ void tt_nls_codepage_sync(void)
             }
         }
         if (g_peb_nls_base) {
-            mprotect(g_peb_nls_base, NLS_CASE_OFF, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(g_peb_nls_base, NLS_CASE_OFF, PROT_READ | PROT_WRITE);
             fill_nls_cp_table((USHORT *)(g_peb_nls_base + 0), tt_acp);
             fill_nls_cp_table((USHORT *)(g_peb_nls_base + NLS_CP_SLOT_BYTES), tt_oemcp);
-            mprotect(g_peb_nls_base, NLS_TOTAL_BYTES, PROT_READ);
+            tt_eos_mprotect(g_peb_nls_base, NLS_TOTAL_BYTES, PROT_READ);
             *(void **)(tt_peb + PEB_AnsiCodePageData) = g_peb_nls_base;
             *(void **)(tt_peb + PEB_OemCodePageData) = g_peb_nls_base + NLS_CP_SLOT_BYTES;
             *(void **)(tt_peb + PEB_UnicodeCaseTableData) = g_peb_nls_base + NLS_CASE_OFF;

@@ -2064,6 +2064,7 @@ static void eos_usr1_handler(int sig, siginfo_t *si, void *ucv)
     (void)tt_signal_host_chain(sig, si, ucv);
 }
 extern "C" void *tt_ctrl_signal_entry(void);                               /* kernel32_more.cpp */
+extern "C" bool tt_ctrl_signal_ignored(int sig);                           /* kernel32_more.cpp */
 void tt_syscall_eos_register_sigsys(void)
 {
     extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *);
@@ -2098,10 +2099,6 @@ void tt_syscall_eos_register_sigsys(void)
     sa.sa_flags = SA_RESTART | SA_ONSTACK | SA_SIGINFO;   /* Proton 0x1c000004 (with SA_RESTORER), no SA_NODEFER */
     sigemptyset(&sa.sa_mask);
     for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&sa.sa_mask, s);   /* 0x10012a07 */
-    auto is_ignored = [](int sig) -> bool {
-        struct sigaction cur = {};
-        return tt_eos_raw_sigaction(sig, nullptr, &cur) == 0 && !(cur.sa_flags & SA_SIGINFO) && cur.sa_handler == SIG_IGN;
-    };
     const struct { int sig; int slot; bool keep_ign; } table[] = {
         { SIGINT, 3, true }, { SIGFPE, 1, false }, { SIGABRT, 1, false },
         { SIGQUIT, 3, true }, { SIGUSR1, 4, false }, { SIGTRAP, 2, false },
@@ -2109,7 +2106,7 @@ void tt_syscall_eos_register_sigsys(void)
     };
     __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
     for (const auto &e : table) {
-        if (e.keep_ign && is_ignored(e.sig)) continue;
+        if (e.keep_ign && tt_ctrl_signal_ignored(e.sig)) continue;
         if (!tramps[e.slot]) continue;
         sa.sa_sigaction = (sa_fn)tramps[e.slot];
         do_sa(e.sig, &sa);

@@ -13,6 +13,7 @@
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
 #include "util/runtime_exe.h"
+#include "util/eos_mprotect.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
@@ -693,7 +694,7 @@ static void peb_init(void)
 #else
     extern bool tt_eos_teb_arena_reserved;
     if (tt_eos_teb_arena_reserved &&
-        mprotect((void *)(uintptr_t)0x7FFDF000u, PEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
+        tt_eos_mprotect((void *)(uintptr_t)0x7FFDF000u, PEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
         tt_peb = (uint8_t *)(uintptr_t)0x7FFDF000u;
     } else {
         tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -735,7 +736,7 @@ static void peb_init(void)
         actx[12] = 0x14u;      /* Roster.HeaderSize (5 ULONGs) */
         /* actx[13]=HashAlgorithm, actx[14]=EntryCount stay 0 */
         actx[15] = 0x44u;      /* Roster.FirstEntryOffset */
-        mprotect(ro_base, 0x2000, PROT_READ);
+        tt_eos_mprotect(ro_base, 0x2000, PROT_READ);
         *(void **)(tt_peb + PEB_ReadOnlySharedMemoryBase) = ro_base;
         *(void **)(tt_peb + PEB_ReadOnlyStaticServerData) = ro_base + 0x100;
         *(ULONGLONG *)(tt_peb + PEB_CsrServerReadOnlySharedMemoryBase) = (ULONGLONG)(uintptr_t)ro_base;
@@ -1493,7 +1494,7 @@ static uint8_t *eos_teb_slot_alloc(void)
     tt_nosuspend_leave();
     if (si >= 0) {
         uint8_t *teb = (uint8_t *)(EOS_TEB_SLOTS_HI - (uintptr_t)(si + 1) * TEB_SIZE);
-        if (mprotect(teb, TEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
+        if (tt_eos_mprotect(teb, TEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
             if (__builtin_expect(need_zero, 0)) memset(teb, 0, TEB_SIZE);
             extern void tt_vm_gen_bump(void);
             tt_vm_gen_bump();
@@ -1523,7 +1524,7 @@ static void eos_teb_slot_free(uint8_t *teb)
         unsigned si = (unsigned)((EOS_TEB_SLOTS_HI - a) / TEB_SIZE) - 1u;
         if (si < EOS_TEB_SLOTS) {
             bool cleared = (madvise(teb, TEB_SIZE, MADV_DONTNEED) == 0);
-            if (mprotect(teb, TEB_SIZE, PROT_NONE) != 0) cleared = false;
+            if (tt_eos_mprotect(teb, TEB_SIZE, PROT_NONE) != 0) cleared = false;
             tt_vm_gen_bump();
             tt_nosuspend_enter();
             pthread_mutex_lock(&eos_teb_lock);
@@ -1707,7 +1708,7 @@ static uint8_t *thread_block_alloc(void)
     }
     blk = (uint8_t *)tt_vm_mmap_user(thread_block_size(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (blk == MAP_FAILED) return NULL;
-    mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
+    tt_eos_mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
     tt_vm_hide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
     return blk;
 }
@@ -5172,6 +5173,8 @@ int main(int argc, char **argv, char **envp)
             __atomic_store_n(&ac_process_started, 1, __ATOMIC_RELEASE);
         }
     }
+    /* Map KUSER_SHARED_DATA at 0x7FFE0000 after /tmp/eac_wine_pid_* creation (matches Proton L68492 -> L68499). */
+    { extern void tt_kuser_init(void); tt_kuser_init(); }
     /* a redistributable's installer (src/redist.cpp sets this for the installers it runs; their children inherit it):
      * the command line the program parses and its temp directories, into the install's log (its stderr) */
     if (const char *rl = getenv("TITANIA_REDIST_CMDLINE_LOG"); rl && !strcmp(rl, "1")) {

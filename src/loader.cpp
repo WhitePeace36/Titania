@@ -12,6 +12,7 @@
 #include "util/ascii.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
+#include "util/eos_mprotect.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "builtin_image.h"
@@ -2173,7 +2174,7 @@ static uint8_t *scratch_map(size_t n)
 static void scratch_unmap(void *p, size_t n)
 {
     if (!p) return;
-    (void)mprotect(p, n, PROT_NONE);
+    (void)tt_eos_mprotect(p, n, PROT_NONE);
     tt_vm_unhide_range(p, n);
     munmap(p, n);
 }
@@ -2181,10 +2182,10 @@ static void scratch_unmap(void *p, size_t n)
  * another thread sees the reservation or all of it */
 static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
 {
-    (void)mprotect(p, span, PROT_NONE);
+    (void)tt_eos_mprotect(p, span, PROT_NONE);
     tt_vm_unhide_range(p, span);
     if (mremap(p, span, span, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED) {
-        mprotect(at, span, prot);
+        tt_eos_mprotect(at, span, prot);
         return true;
     }
     munmap(p, span);
@@ -2220,6 +2221,7 @@ enum : uint32_t {
     NT_BODY_WOW64_TRANS_OFF   = 0x280, /* i386 in-image Wow64Transition stub (jmp [ptrs+0x10]) */
     NT_BODY_WOW64_SYSCALL_OFF = 0x2A0, /* i386 in-image Wow64SystemServiceCall (jmp [ntdll!Wow64Transition]) */
     NT_BODY_DLLMAIN_OFF       = 0x2C0, /* 16-byte aligned minimal ntdll DllMain returning TRUE (Proton/EOS AddressOfEntryPoint) */
+    NT_BODY_UNIXCALL_OFF      = 0x2D0, /* 16-byte aligned x64 __wine_unix_call: rex.W jmp *[rip + NT_DATA_UNIXCALL_OFF] (Proton 11) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 40,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
@@ -2506,7 +2508,7 @@ extern "C" uintptr_t tt_ntb_stack_ensure(void)
     constexpr size_t GUARD = 0x1000, SIZE = 0x40000, TOTAL = GUARD + SIZE;
     uint8_t *base = (uint8_t *)mmap(NULL, TOTAL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return 0;
-    mprotect(base, GUARD, PROT_NONE);
+    tt_eos_mprotect(base, GUARD, PROT_NONE);
     tt_vm_hide_range(base, TOTAL);
     t->ntb_stack = base;
     t->ntb_stack_size = TOTAL;
@@ -3981,6 +3983,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #ifdef __x86_64__
                     else if (tt_str_is(en, "KiUserApcDispatcher")) { f = ntb_rva + NT_BODY_KUAD_OFF; has_special = true; }
                     else if (tt_str_is(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
+                    else if (tt_str_is(en, "__wine_unix_call") && !relay_enabled()) { f = ntb_rva + NT_BODY_UNIXCALL_OFF; has_special = true; }
 #else
                     else if (tt_str_is(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
 #endif
@@ -4276,6 +4279,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
             pdata_add(L.nt_body_rva + NT_BODY_CALL5_OFF,   L.nt_body_rva + NT_BODY_CALL5_OFF + 59u, L.unwind_rva + 168u);
             pdata_add(L.nt_body_rva + NT_BODY_DLLMAIN_OFF, L.nt_body_rva + NT_BODY_DLLMAIN_OFF + 6u);
+            pdata_add(L.nt_body_rva + NT_BODY_UNIXCALL_OFF, L.nt_body_rva + NT_BODY_UNIXCALL_OFF + 7u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -4433,16 +4437,16 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
      * size it got at load is lazy_dir_fill's measurement of this very build (layout and export plan only; neither relay
      * nor the stubs change it). A failed build (no memory) leaves that size over tables of zeros. */
     if (!ok && dir) memset(dir, 0, span);   /* an empty directory */
-    if (!dir || !lazy_place(d.base + L.dir_rva, dir, span, PROT_READ)) mprotect(d.base + L.dir_rva, span, PROT_READ);
+    if (!dir || !lazy_place(d.base + L.dir_rva, dir, span, PROT_READ)) tt_eos_mprotect(d.base + L.dir_rva, span, PROT_READ);
     if (thunks) scratch_unmap(thunks, tspan);
     if (pdata) scratch_unmap(pdata, L.pdata_span);
     if (table) scratch_unmap(table, L.table_span);
     if (reloc) scratch_unmap(reloc, L.reloc_span);
     if (!ok) {
-        mprotect(d.base + L.thunk_rva, tspan, PROT_READ);
-        mprotect(d.table, L.table_span, table_prot);
-        if (L.pdata_span != 0) mprotect(d.base + L.pdata_rva, L.pdata_span, PROT_READ);
-        if (L.reloc_span != 0) mprotect(d.base + L.reloc_rva, L.reloc_span, PROT_READ);
+        tt_eos_mprotect(d.base + L.thunk_rva, tspan, PROT_READ);
+        tt_eos_mprotect(d.table, L.table_span, table_prot);
+        if (L.pdata_span != 0) tt_eos_mprotect(d.base + L.pdata_rva, L.pdata_span, PROT_READ);
+        if (L.reloc_span != 0) tt_eos_mprotect(d.base + L.reloc_rva, L.reloc_span, PROT_READ);
     }
 }
 static void chain_table(lazy_dir &d, bool relay, uint32_t active);
@@ -5242,13 +5246,18 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     static_assert(NT_BODY_TLS_OFF + sizeof tls_wrap <= NT_BODY_SVC_OFF, "tls_wrap fits slot");
     static_assert(NT_BODY_VEH_OFF + sizeof veh_wrap <= NT_BODY_CALL5_OFF, "veh_wrap fits slot");
     static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap <= NT_BODY_DLLMAIN_OFF, "call5_wrap fits before dllmain");
-    static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm <= 0x1000, "ntdll_dm fits page");
+    static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm <= NT_BODY_UNIXCALL_OFF, "ntdll_dm fits before unixcall");
+    static_assert((NT_BODY_UNIXCALL_OFF & 15u) == 0 && NT_BODY_UNIXCALL_OFF + 7u <= 0x1000, "unixcall_jmp fits page");
     memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
     memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
     at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
     memcpy(at + NT_BODY_VEH_OFF, veh_wrap, sizeof veh_wrap);
     memcpy(at + NT_BODY_CALL5_OFF, call5_wrap, sizeof call5_wrap);
     memcpy(at + NT_BODY_DLLMAIN_OFF, ntdll_dm, sizeof ntdll_dm);
+    uint8_t ucall_jmp[7] = { 0x48, 0xFF, 0x25, 0, 0, 0, 0 };   /* rex.W jmp *[rip + NT_DATA_UNIXCALL_OFF] */
+    int32_t ucall_disp = (int32_t)((ptr_rva - NT_DATA_PTRS_OFF + NT_DATA_UNIXCALL_OFF) - (code_rva + NT_BODY_UNIXCALL_OFF + 7u));
+    memcpy(ucall_jmp + 3, &ucall_disp, 4);
+    memcpy(at + NT_BODY_UNIXCALL_OFF, ucall_jmp, sizeof ucall_jmp);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -5824,10 +5833,10 @@ static void restore_saved_text_pages(uint8_t *base, const std::vector<saved_text
 {
     for (const saved_text_page &p : saved) {
         uint8_t *at = base + p.rva;
-        if (mprotect(at, sizeof p.bytes, PROT_READ | PROT_WRITE) == 0) {
+        if (tt_eos_mprotect(at, sizeof p.bytes, PROT_READ | PROT_WRITE) == 0) {
             memcpy(at, p.bytes, sizeof p.bytes);
             __builtin___clear_cache((char *)at, (char *)at + sizeof p.bytes);
-            mprotect(at, sizeof p.bytes, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(at, sizeof p.bytes, PROT_READ | PROT_EXEC);
         }
     }
 }
@@ -5937,7 +5946,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     auto restore_anon = [&](size_t rva, size_t len, bool force_anon) -> bool {
         if (!len) return false;
         uint8_t *dst = base + rva;
-        bool rw_ok = !force_anon && mprotect(dst, len, PROT_READ | PROT_WRITE) == 0;
+        bool rw_ok = !force_anon && tt_eos_mprotect(dst, len, PROT_READ | PROT_WRITE) == 0;
         if (!rw_ok)
             rw_ok = (void *)syscall(SYS_mmap, dst, len, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)dst;
@@ -5984,13 +5993,13 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)base) {
                     if (saved_data) memcpy(base + map_len, saved_data.get(), data_len);
                     memcpy(p_hdr, hdr, 0x1000u);
-                    mprotect(p_hdr, 0x1000u, PROT_READ);
+                    tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ);
                     if (restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
                         if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
                         restore_eat();
                         if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
-                        mprotect(p_ro, ro_len, PROT_READ);
-                        mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+                        tt_eos_mprotect(p_ro, ro_len, PROT_READ);
+                        tt_eos_mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
                     }
                 }
                 return false;
@@ -6019,19 +6028,19 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
 
     if (!map_sec(p_hdr, 0x1000u, 0)) {
         if (err_out) *err_out = errno;
-        bool hdr_ok = (do_reserve && mprotect(p_hdr, 0x1000u, PROT_READ | PROT_WRITE) == 0) ||
+        bool hdr_ok = (do_reserve && tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ | PROT_WRITE) == 0) ||
                       (void *)syscall(SYS_mmap, p_hdr, 0x1000u, PROT_READ | PROT_WRITE,
                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)p_hdr;
         if (hdr_ok) {
             memcpy(p_hdr, hdr, 0x1000u);
-            mprotect(p_hdr, 0x1000u, PROT_READ);
+            tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ);
         }
         if (do_reserve && restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
             if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
             restore_eat();
             if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
-            mprotect(p_ro, ro_len, PROT_READ);
-            mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(p_ro, ro_len, PROT_READ);
+            tt_eos_mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
         }
         return false;
     }
@@ -6048,13 +6057,13 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                 restore_eat();
                 memcpy(p_hdr, hdr, 0x1000u);
                 if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
-                mprotect(p_hdr, 0x1000u, PROT_READ);
-                mprotect(p_ro, ro_len, PROT_READ);
+                tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ);
+                tt_eos_mprotect(p_ro, ro_len, PROT_READ);
                 (void)tighten_or_rollback_txt(/*set_err=*/false);
                 return false;
             }
             memcpy(p_hdr, hdr, 0x1000u);
-            mprotect(p_hdr, 0x1000u, PROT_READ);
+            tt_eos_mprotect(p_hdr, 0x1000u, PROT_READ);
             bool cur_ok = restore_anon(s.rva, s.len, /*force_anon=*/true);
             size_t tail_rva = (size_t)s.rva + s.len;
             bool has_tail = do_reserve && tail_rva < map_len;
@@ -6063,9 +6072,9 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
             if (rdata_rw && iat_lo && iat_vals)
                 memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
             if (rdata_rw) restore_eat();
-            for (int j = 1; j < i; j++) mprotect(base + secs[j].rva, secs[j].len, PROT_READ);
-            if (i >= 1 && cur_ok) mprotect(base + s.rva, s.len, PROT_READ);
-            if (tail_ok) mprotect(base + tail_rva, map_len - tail_rva, PROT_READ);
+            for (int j = 1; j < i; j++) tt_eos_mprotect(base + secs[j].rva, secs[j].len, PROT_READ);
+            if (i >= 1 && cur_ok) tt_eos_mprotect(base + s.rva, s.len, PROT_READ);
+            if (tail_ok) tt_eos_mprotect(base + tail_rva, map_len - tail_rva, PROT_READ);
             if (i > 0 || cur_ok) {
                 if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
                 (void)tighten_or_rollback_txt(/*set_err=*/false);
@@ -6171,7 +6180,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     if (!strcmp(n, "kernel32")) restore_eat_name = tt_anticheat_eos_game() ? "kernel32.dll" : "KERNEL32.dll";
     else if (!strcmp(n, "kernelbase")) restore_eat_name = tt_anticheat_eos_game() ? "kernelbase.dll" : "KERNELBASE.dll";
     extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
-    const int proof = fd >= 0 ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
+    const int proof = (fd >= 0 && !relay_enabled()) ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
     /* Fast path: verified system32 image on disk + unbuilt lazy dir + pre-built table -> fill ONLY .data table
      * and mmap [0, map_len) directly from fd (skips building & discarding ~2 MiB of .text/.rdata/.pdata). */
     const base_eat_dll *pre = (proof == 1 && !relay_enabled() && (!dir_race[0] || strcmp(dir_race, n)))
@@ -6187,9 +6196,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             std::vector<saved_text_page> saved_text;
             bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
             if (!read_ok) log_file_back_skip(n, path, "failed to read disk image");
-            bool ok = read_ok && (tt_anticheat_eos_game()
-                                      ? syscall(SYS_mprotect, d.table, L.table_span, PROT_READ | PROT_WRITE) == 0
-                                      : mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0);
+            bool ok = read_ok && tt_eos_mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
             if (ok) {
                 const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
                 for (uint32_t k = 0; k < pre->n_tbl; k++) {
@@ -6537,7 +6544,7 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
               lazy_dir_fill(lname, L, false, dir, thunks, nullptr, nullptr, table) ? 1 : -1;
     const IMAGE_EXPORT_DIRECTORY *fed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)dir;
     uint8_t *view_table = base + table_rva;
-    if (ret > 0 && !manual) mprotect(view_table, (table_size + 0xFFF) & ~(size_t)0xFFF, PROT_READ | PROT_WRITE);
+    if (ret > 0 && !manual) tt_eos_mprotect(view_table, (table_size + 0xFFF) & ~(size_t)0xFFF, PROT_READ | PROT_WRITE);
     constexpr size_t PTR = sizeof(void *);
 #ifdef __x86_64__
     manual_table_unlock unlock(manual ? view_table : nullptr, manual ? table_size : 0);
@@ -7001,7 +7008,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         }
     }
 #endif
-    if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
+    if (dir) tt_eos_mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     extern bool tt_anticheat_eos_game(void);
     const bool wine_sig = tt_anticheat_eos_game() && is_core_wine_dll(lname_noext);
     /* Wine leaves OptionalHeader.ImageBase == 0x180000000 untouched from disk for core DLLs (matching virtual.c). */
@@ -7020,10 +7027,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     uint32_t disk_sum = 0;
     if (L.rsrc_span) {
         uint8_t *rs = m->base + L.rsrc_rva;
-        mprotect(rs, L.rsrc_span, PROT_READ | PROT_WRITE);
+        tt_eos_mprotect(rs, L.rsrc_span, PROT_READ | PROT_WRITE);
         memcpy(rs, rsrc.data(), rsrc.size());
         pe_sum_at(disk_sum, L.rsrc_rva, rsrc.data(), rsrc.size());
-        mprotect(rs, L.rsrc_span, PROT_READ);
+        tt_eos_mprotect(rs, L.rsrc_span, PROT_READ);
     }
     if (dir) {   /* .text [0x1000, L.text_end) is executable; .data [L.data_rva, end) is read/write on both x64 and i386 */
         tt_memory_register_flags(m->base + LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
@@ -7038,10 +7045,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             int set = stub_set(lname_noext);
             size_t span = L.stubs_span;
             uint8_t *at = m->base + L.stubs_rva;
-            mprotect(at, span, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(at, span, PROT_READ | PROT_WRITE);
             tt_syscall_write_stubs(set, at);
             pe_sum_at(disk_sum, L.stubs_rva, at, span);
-            mprotect(at, span, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(at, span, PROT_READ | PROT_EXEC);
             if (set == TT_STUBS_WIN32U) __atomic_store_n(&tt_instr_w32_stub_base, at, __ATOMIC_RELEASE);
             __atomic_store_n(set == TT_STUBS_NTDLL ? &ntdll_stubs : &win32u_stubs, at, __ATOMIC_RELEASE);
             /* the APC and thread start dispatchers' NtContinue: through its stub from now on (instrcb.cpp) */
@@ -7059,7 +7066,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
              * return address and its ebp pushed by an ebp frame as Windows': ebp stack walks see the caller (bug:
              * they skipped it). */
             uint8_t *at = m->base + L.raise_rva;
-            mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
 #ifdef __x86_64__
             /* Resolve kernelbase's ntdll.dll IAT targets now (locks allowed; ntdll is loaded first) so
              * lazy_dir_build can snap the read-only .rdata IAT lock-free even inside a page-fault handler. */
@@ -7070,7 +7077,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                 }
             }
             uint8_t *data_pg = m->base + L.data_rva;
-            mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
             raise_page_code(at, L.raise_rva, L.kb_imp_rva + KB_IMP_IAT_OFF, L.data_rva + KB_DATA_PTRS_OFF);
             pe_sum_at(disk_sum, L.data_rva + KB_DATA_PTRS_OFF, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             void *fn_kbret = (void *)tt_kb_ntcall_ret;
@@ -7079,7 +7086,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             raise_page_code(at, L.raise_rva, 0u, 0u);
 #endif
             pe_sum_at(disk_sum, L.raise_rva, at, 0x1000);
-            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
 #ifdef __x86_64__
             __atomic_store_n(&tt_raise_return_pc, (uintptr_t)at, __ATOMIC_RELEASE);
 #else
@@ -7100,8 +7107,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             void *fn_uts = (void *)(at + NT_BODY_ENTRY_OFF), *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
             void *fn_rtldisp = (void *)tt_RtlDispatchException, *fn_kuad = (void *)tt_KiUserApcDispatcher, *fn_ldr = (void *)tt_LdrInitializeThunk;
             void *fn_gret = (void *)tt_guest_thread_return, *fn_btit = tt_k32_btit_thunk();
-            mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
-            mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
             nt_body_code(at, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF);
             pe_sum_at(disk_sum, L.nt_body_rva, at, 0x1000);
             for (uint32_t off = 0; off <= 0x30; off += 8) pe_sum_at(disk_sum, L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
@@ -7127,7 +7134,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
             memcpy(data_pg + NT_DATA_UNIXHANDLE_OFF, &uh, sizeof uh);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
-            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             /* x86-64 .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000040 & PAGE_READWRITE */
             __atomic_store_n(&tt_ntdll_fault_pc, (uintptr_t)(at + NT_BODY_RET_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_ntdll_userbp_pc, (uintptr_t)(at + NT_BODY_USERBP_OFF), __ATOMIC_RELEASE);
@@ -7185,14 +7192,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         }
         if (L.u32_data) {   /* user32's in-image .data exports (gSharedInfo, gapfnScSendMessage) & PEB->KernelCallbackTable */
             uint8_t *kcb_code = m->base + L.u32_kcb_rva;
-            mprotect(kcb_code, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(kcb_code, 0x1000, PROT_READ | PROT_WRITE);
             u32_kcb_code(kcb_code);
             pe_sum_at(disk_sum, L.u32_kcb_rva, kcb_code, 0x1000);
-            mprotect(kcb_code, 0x1000, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(kcb_code, 0x1000, PROT_READ | PROT_EXEC);
             uint8_t *data_pg = m->base + L.data_rva;
             TT_USER32_SHAREDINFO si;
             fill_u32_sharedinfo(m->base, L.data_rva, &si);
-            mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
 #ifdef __x86_64__
             ULONG he_sz = 24u;
             pe_sum_at(disk_sum, L.data_rva + U32_DATA_SHAREDINFO_OFF + offsetof(TT_USER32_SHAREDINFO, HeEntrySize), &he_sz, sizeof he_sz);
@@ -7222,15 +7229,15 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             uint8_t *ptrs = data_pg + K32_DATA_PTRS_OFF;
             void *fn = relay_wrap(tt_builtin_lookup("kernel32", "GetProcAddress"), "kernel32.dll", "GetProcAddress", 0);
             if (!fn) fn = (void *)k32_body_missing;
-            mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
-            mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
+            tt_eos_mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
             k32_body_code(at, L.body_rva, L.data_rva + K32_DATA_PTRS_OFF);
             pe_sum_at(disk_sum, L.body_rva, at, 0x1000);
             for (uint32_t off = 0; off <= 8; off += 8) pe_sum_at(disk_sum, L.data_rva + K32_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             void *fn_gret = (void *)tt_guest_thread_return;
             memcpy(ptrs, &fn, sizeof fn);
             memcpy(ptrs + 8, &fn_gret, sizeof fn_gret);
-            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             /* x86-64 .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000040 & PAGE_READWRITE */
             k32_body_base = m->base;
             __atomic_store_n(&k32_body_ptrs, ptrs, __ATOMIC_RELAXED);
@@ -7341,7 +7348,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         }
         builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, L.size);
     }
-    mprotect(m->base, 0x1000, PROT_READ);
+    tt_eos_mprotect(m->base, 0x1000, PROT_READ);
 #ifdef __x86_64__
     /* File-back core base DLLs before module_link() publishes them in PEB->Ldr so early-injected native threads
      * see file-backed images immediately and later file-backing never clobbers early inline hooks.
@@ -9381,7 +9388,7 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
 static bool relay_commit_slot(const relay_slot &s)
 {
     if (s.is_memfd) { munmap(s.wmap, s.wlen); return true; }
-    if (mprotect(s.wmap, s.wlen, PROT_READ | PROT_EXEC) != 0) { munmap(s.wmap, s.wlen); return false; }
+    if (tt_eos_mprotect(s.wmap, s.wlen, PROT_READ | PROT_EXEC) != 0) { munmap(s.wmap, s.wlen); return false; }
     relay_pool_note(s.wmap, s.wlen);
     return true;
 }
@@ -10822,6 +10829,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 #ifdef __x86_64__
             if (!strcmp(lookup, "KiUserApcDispatcher")) return nb + NT_BODY_KUAD_OFF;
             if (!strcmp(lookup, "LdrInitializeThunk")) return nb + NT_BODY_LDR_OFF;
+            if (!strcmp(lookup, "__wine_unix_call") && !relay_enabled()) return nb + NT_BODY_UNIXCALL_OFF;
 #else
             if (!strcmp(lookup, "KiFastSystemCallRet")) return nb + NT_BODY_KFSCRET_OFF;
 #endif

@@ -26,6 +26,7 @@ prctls, names, sig, log, logged, maps1, maps2, cmd1, execs = [], [], 0, os.envir
 last_gs, nt_rx, ptracer_info, sud4_info, post_p3_sigs, post_p4_unb = 0, None, None, None, [], None
 pipe_seen, altstack_seen, disp_munmap, disp_mmap_fixed, saw_p2, saw_p3, saw_p4 = None, False, 0, 0, False, False, False
 kuser_mmap, ntdll_dll_range, ntdll_mprots, sigsys_oact = None, None, [], 0
+pre_p3_libc_mprot, pre_sigsys_oact = 0, 0
 def read_mem(addr, n):
     with open("/proc/%d/mem" % pid, "rb") as m:
         m.seek(addr)
@@ -61,7 +62,7 @@ while True:
         execs += 1
     elif s == signal.SIGTRAP | 0x80:
         if libc.ptrace(PTRACE_GET_SYSCALL_INFO, pid, ctypes.c_void_p(88), buf) > 0:
-            op, arch, _, _, nr, a0, a1, a2, a3, a4, a5 = struct.unpack_from("<B3xIQQQQQQQQQ", buf.raw)
+            op, arch, rip, rsp, nr, a0, a1, a2, a3, a4, a5 = struct.unpack_from("<B3xIQQQQQQQQQ", buf.raw)
             if op == ENTRY and arch == X86_64:
                 if nr == 158 and a0 == 0x1001:   # arch_prctl(ARCH_SET_GS)
                     last_gs = a1
@@ -77,10 +78,21 @@ while True:
                                     nt_rx = (lo, hi); break
                         in_nt = bool(nt_rx and nt_rx[0] <= kh < nt_rx[1])
                         post_p3_sigs.append((int(a0), kf, km, in_nt))
-                elif nr == 13 and a0 == 31 and a1 == 0 and a2 != 0 and saw_p3 and not saw_p4:   # rt_sigaction(SIGSYS, NULL, &oact)
-                    if any(x[0] == 31 for x in post_p3_sigs): sigsys_oact += 1
+                elif nr == 13 and a1 == 0 and a2 != 0 and saw_p3 and not saw_p4:   # rt_sigaction(sig, NULL, &oact)
+                    if a0 == 31 and any(x[0] == 31 for x in post_p3_sigs): sigsys_oact += 1
+                    else: pre_sigsys_oact += 1
                 elif nr == 131 and saw_p2 and not altstack_seen:   # sigaltstack
                     altstack_seen = (pipe_seen is not None)
+                elif nr == 10 and saw_p2 and not saw_p3:   # mprotect before PRCTL #3
+                    if nt_rx is None:
+                        for l in parse_maps():
+                            if "/ntdll.so" in l and len(l.split()) > 1 and l.split()[1].startswith("r-x"):
+                                lo, hi = (int(x, 16) for x in l.split()[0].split("-"))
+                                nt_rx = (lo, hi); break
+                    if rip >= 7 and read_mem(rip - 7, 7) == b"\xb8\x0a\x00\x00\x00\x0f\x05":
+                        (retaddr,) = struct.unpack("<Q", read_mem(rsp, 8))
+                        if not (nt_rx and nt_rx[0] <= retaddr < nt_rx[1]):
+                            pre_p3_libc_mprot += 1
                 elif nr == 10 and saw_p3 and not saw_p4:   # mprotect
                     if ntdll_dll_range is None:
                         lo_min, hi_max = None, 0
@@ -98,7 +110,7 @@ while True:
                 elif nr == 11 and saw_p3 and a0 == 0x7ffe1000:   # munmap(0x7FFE1000)
                     disp_munmap += 1
                 elif nr == 9 and a0 == 0x7ffe0000 and a1 == 0x1000 and a2 == 1 and int(ctypes.c_int32(a4).value) >= 0 and kuser_mmap is None:
-                    kuser_mmap = (int(bool(altstack_seen)), int(not saw_p3), int((a3 & 0x11) == 0x11))
+                    kuser_mmap = (int(bool(altstack_seen)), int(not saw_p3), int((a3 & 0x11) == 0x11), int(os.path.exists("/tmp/eac_wine_pid_%X" % pid)))
                 elif nr == 9 and saw_p3 and a0 == 0x7ffe1000 and a1 == 0x1000:   # mmap(0x7FFE1000)
                     if (a2 == 3) and (a3 & 0x32) == 0x32: disp_mmap_fixed += 1
             if op == ENTRY and nr == (157 if arch == X86_64 else 172):
@@ -153,7 +165,8 @@ if ptracer_info is not None and pipe_seen is not None:
     print("PTRACER_ORDER pid_ok=%d pipe_after=%d pipe_flags=%#x pipe_mask=%#x alt_after=%d" % (
         int(ptracer_info[0] == ptracer_info[1]), int(pipe_seen[0]), pipe_seen[1], pipe_seen[2], int(bool(altstack_seen))))
 if kuser_mmap is not None:
-    print("KUSER_MMAP after_alt=%d before_p3=%d shared_fixed=%d" % kuser_mmap)
+    print("KUSER_MMAP after_alt=%d before_p3=%d shared_fixed=%d pidfile=%d" % kuser_mmap)
+if saw_p3: print("PRE_P3_LIBC_MPROTECT %d" % pre_p3_libc_mprot)
 if ntdll_mprots:
     mprot_ok = int(len(ntdll_mprots) >= 4 and ntdll_mprots[0] == 1 and ntdll_mprots[1] == 5 and ntdll_mprots[2] == 3 and all(p == 1 for p in ntdll_mprots[3:]))
     print("NTDLL_MPROT %s order_ok=%d" % (",".join(str(p) for p in ntdll_mprots), mprot_ok))
@@ -161,6 +174,7 @@ if post_p3_sigs:
     sigs_s = ",".join(str(x[0]) for x in post_p3_sigs)
     all_ok = int(all(x[1] == 0x1c000004 and x[2] == 0x10012a07 and x[3] for x in post_p3_sigs))
     print("POST_P3_SIGS %s ok=%d" % (sigs_s, all_ok))
+if saw_p3: print("PRE_SIGSYS_OACT %d" % pre_sigsys_oact)
 if saw_p3: print("SIGSYS_OACT %d" % sigsys_oact)
 if sud4_info is not None: print("SUD4 " + sud4_info)
 if post_p4_unb is not None: print("POST_P4_UNBLOCK how=%d mask=%#x" % post_p4_unb)

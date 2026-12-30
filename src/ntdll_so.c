@@ -147,6 +147,22 @@ __asm__(
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
     ".popsection\n"
 );
+__attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
+void __tt_set_unix_call_dispatcher(void *fn)
+{
+    if (fn) __atomic_store_n(&__tt_unix_call_dispatch_target, fn, __ATOMIC_RELEASE);
+}
+__asm__(
+    ".pushsection .text\n"
+    ".globl __wine_unix_call_dispatcher\n"
+    ".type __wine_unix_call_dispatcher,@function\n"
+    "__wine_unix_call_dispatcher:\n"
+    "    .cfi_startproc\n"
+    "    jmpq *__tt_unix_call_dispatch_target(%rip)\n"
+    "    .cfi_endproc\n"
+    ".size __wine_unix_call_dispatcher, . - __wine_unix_call_dispatcher\n"
+    ".popsection\n"
+);
 static void uninit_sig_handler(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; (void)ucv; }
 __attribute__((used, visibility("hidden"))) void *__tt_sig_targets[5] = {
     (void *)uninit_sig_handler, (void *)uninit_sig_handler, (void *)uninit_sig_handler,
@@ -198,6 +214,7 @@ __asm__(
 );
 #else
 void __wine_syscall_dispatcher(void) {}
+void __wine_unix_call_dispatcher(void) {}
 #endif
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {

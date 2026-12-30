@@ -232,6 +232,8 @@ extern "C" char tt_syscall_fast_dispatch[];
 extern void tt_syscall_update_dispatcher(void *fn);
 #endif
 #ifdef __x86_64__
+static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args);
+static void *dispatcher_ptr = (void *)unix_call_dispatcher;                   /* ntdll!__wine_unix_call_dispatcher */
 static void *syscall_dispatcher_ptr = (void *)tt_syscall_fast_dispatch;       /* ntdll!__wine_syscall_dispatcher */
 #else
 static NTSTATUS WINAPI wine_syscall_dispatcher_stub(void) { return ST_NOT_IMPLEMENTED; }
@@ -257,6 +259,7 @@ ntdll_set_sigsys_fn shim_set_sigsys_fn; /* __tt_set_sigsys_handler resolved from
 ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_handle */
 void *shim_sig_trampolines[5];       /* 0:sys 1:fault 2:trap 3:ctrl 4:usr1 inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
+void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
 void record_shim(void *h)
 {
     shim_handle = h;
@@ -283,6 +286,13 @@ void record_shim(void *h)
             __atomic_store_n(&shim_syscall_dispatcher, disp, __ATOMIC_RELEASE);
             __atomic_store_n(&syscall_dispatcher_ptr, disp, __ATOMIC_RELEASE);
             tt_syscall_update_dispatcher(disp);
+        }
+    }
+    if (auto set_udisp = (void (*)(void *))dlsym(h, "__tt_set_unix_call_dispatcher")) {
+        set_udisp((void *)unix_call_dispatcher);
+        if (void *udisp = dlsym(h, "__wine_unix_call_dispatcher")) {
+            __atomic_store_n(&shim_unix_call_dispatcher, udisp, __ATOMIC_RELEASE);
+            __atomic_store_n(&dispatcher_ptr, udisp, __ATOMIC_RELEASE);
         }
     }
 #endif
@@ -613,10 +623,15 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     return st;
 }
 #ifdef __x86_64__
-static void *dispatcher_ptr = (void *)unix_call_dispatcher;   /* ntdll!__wine_unix_call_dispatcher */
 static UINT64 unixlib_handle_val = (UINT64)(uintptr_t)&ntdll_unixlib_sentinel;   /* ntdll!__wine_unixlib_handle */
 #endif
-void *tt_unix_call_dispatcher_fn(void) { return (void *)unix_call_dispatcher; }
+void *tt_unix_call_dispatcher_fn(void)
+{
+#ifdef __x86_64__
+    if (void *fn = __atomic_load_n(&shim_unix_call_dispatcher, __ATOMIC_ACQUIRE)) return fn;
+#endif
+    return (void *)unix_call_dispatcher;
+}
 void *tt_wine_syscall_dispatcher_fn(void)
 {
 #ifdef __x86_64__

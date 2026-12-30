@@ -7,6 +7,7 @@
 #include "util/fnv1a.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
+#include "util/eos_mprotect.h"
 #include "util/try_alloc.h"
 #include "util/keep_errno.h"
 #include <memory>
@@ -983,7 +984,7 @@ void tt_loader::protect_sections(tt_module *m)
         uint8_t *start = m->base + (p << 12);
         size_t len = (q - p) << 12;
         if (!(mask & 0x08u)) {
-            mprotect(start, len, PROT_READ);
+            tt_eos_pre_p3_mprotect(start, len, PROT_READ);
         } else {
             int lp = 0;
             DWORD wp = 0x01; /* PAGE_NOACCESS */
@@ -997,7 +998,7 @@ void tt_loader::protect_sections(tt_module *m)
                 lp = PROT_READ;
                 wp = 0x02;
             }
-            mprotect(start, len, lp ? lp : PROT_NONE);
+            tt_eos_pre_p3_mprotect(start, len, lp ? lp : PROT_NONE);
             tt_memory_register_flags(start, len, wp, 0x1000000, m->base, mask & 0x10u ? 64 /* written */ : 0);
         }
         p = q;
