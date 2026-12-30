@@ -684,9 +684,9 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     if (dname && dn) snprintf(dname, dn, "%s", entry.dev);
 }
 
-uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
+uint64_t tt_display_vram_used_sysfs(const char *sysfs_dev, uint64_t vram_total)
 {
-    if (!a.pci || !a.sysfs_dev[0]) return 0;
+    if (!sysfs_dev || !sysfs_dev[0]) return 0;
     const bool use_cache = !drm_root_override();   /* synthetic sysfs tests expect immediate live updates */
     struct vram_entry { char dev[256]; uint64_t ts_100ns; uint64_t used; };
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -702,7 +702,7 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
             bool found = false;
             uint64_t ts = 0, u = 0;
             for (int i = 0; i < cnt; i++) {
-                if (!strcmp(cache[i].dev, a.sysfs_dev)) {
+                if (!strcmp(cache[i].dev, sysfs_dev)) {
                     ts = __atomic_load_n(&cache[i].ts_100ns, __ATOMIC_RELAXED);
                     u = __atomic_load_n(&cache[i].used, __ATOMIC_RELAXED);
                     found = true;
@@ -712,26 +712,26 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&cache_seq, __ATOMIC_RELAXED) == s) {
                 if (found && now >= ts && now - ts < 500000ULL /* 50 ms */)
-                    return u <= a.vram_total ? u : a.vram_total;
+                    return u <= vram_total ? u : vram_total;
                 break;
             }
         }
     }
-    char path[sizeof(a.sysfs_dev) + 32];
-    int n = snprintf(path, sizeof path, "%s/mem_info_vram_used", a.sysfs_dev);
+    char path[256 + 32];
+    int n = snprintf(path, sizeof path, "%s/mem_info_vram_used", sysfs_dev);
     if (n <= 0 || (size_t)n >= sizeof path) return 0;
     uint64_t used = read_u64_path(path, 0);
     if (use_cache) {
         tt::ScopedLock l(mu);
         int slot = -1;
-        for (int i = 0; i < cache_count; i++) if (!strcmp(cache[i].dev, a.sysfs_dev)) { slot = i; break; }
+        for (int i = 0; i < cache_count; i++) if (!strcmp(cache[i].dev, sysfs_dev)) { slot = i; break; }
         if (slot >= 0 || cache_count < 8) {
             unsigned s = __atomic_load_n(&cache_seq, __ATOMIC_RELAXED);
             __atomic_store_n(&cache_seq, s + 1u, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_RELEASE);
             if (slot < 0) {
                 slot = cache_count;
-                snprintf(cache[slot].dev, sizeof cache[slot].dev, "%s", a.sysfs_dev);
+                snprintf(cache[slot].dev, sizeof cache[slot].dev, "%s", sysfs_dev);
                 __atomic_store_n(&cache_count, cache_count + 1, __ATOMIC_RELEASE);
             }
             __atomic_store_n(&cache[slot].ts_100ns, now, __ATOMIC_RELAXED);
@@ -739,7 +739,13 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
             __atomic_store_n(&cache_seq, s + 2u, __ATOMIC_RELEASE);
         }
     }
-    return used <= a.vram_total ? used : a.vram_total;
+    return used <= vram_total ? used : vram_total;
+}
+
+uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
+{
+    if (!a.pci || !a.sysfs_dev[0]) return 0;
+    return tt_display_vram_used_sysfs(a.sysfs_dev, a.vram_total);
 }
 
 /* A card none of whose device nodes this process can open (a sandbox without /dev/dri, such as bwrap
@@ -1237,29 +1243,68 @@ void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dnam
     if (dname && dn && is_gpu_vendor(ven))
         vk_gpu_name_lookup(true, false, 0, 0, 0, 0, ven, dev, dname, dn);
 }
+namespace {
+/* Immutable adapter snapshot published on topology change so per-frame lookups read lock-free. */
+struct AdapterSnap {
+    uint32_t topo = 0;
+    std::vector<tt_display_adapter> adapters;
+    AdapterSnap *prev = nullptr;
+};
+pthread_mutex_t g_adapter_snap_mu = PTHREAD_MUTEX_INITIALIZER;
+AdapterSnap *g_adapter_snap = nullptr;
+
+const AdapterSnap *get_adapter_snap(uint32_t topo, std::vector<tt_display_adapter> *fresh_out = nullptr)
+{
+    AdapterSnap *s = __atomic_load_n(&g_adapter_snap, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s && s->topo == topo, 1)) return s;
+    std::vector<tt_display_adapter> scanned;
+    scan_adapters(scanned);
+    tt::ScopedLock l(g_adapter_snap_mu);
+    s = __atomic_load_n(&g_adapter_snap, __ATOMIC_ACQUIRE);
+    if (s && s->topo == topo) return s;
+    AdapterSnap *ns = new (std::nothrow) AdapterSnap();
+    if (!ns) {
+        if (fresh_out) *fresh_out = std::move(scanned);
+        return nullptr;
+    }
+    ns->topo = topo;
+    ns->adapters = std::move(scanned);
+    ns->prev = s;
+    __atomic_store_n(&g_adapter_snap, ns, __ATOMIC_RELEASE);
+    return ns;
+}
+} // namespace
+
 void tt_display_adapters(std::vector<tt_display_adapter> &out)
 {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static std::vector<tt_display_adapter> *cache;
-    static uint32_t cache_topo;
     uint32_t topo = tt_user_monitor_topology();
-    bool hit;
-    {
-        tt::ScopedLock l(mu);
-        hit = cache && cache_topo == topo;
-        if (hit) out = *cache;
-    }
-    if (hit) {
+    AdapterSnap *cur = __atomic_load_n(&g_adapter_snap, __ATOMIC_ACQUIRE);
+    if (cur && cur->topo == topo) {
+        out = cur->adapters;
         for (auto &a : out) if (a.pci && a.sysfs_dev[0]) a.vram_used = tt_display_adapter_vram_used(a);
         return;
     }
-    scan_adapters(out);
-    tt::ScopedLock l(mu);
-    if (!cache) cache = new (std::nothrow) std::vector<tt_display_adapter>();
-    if (cache) {
-        *cache = out;
-        cache_topo = topo;
+    const AdapterSnap *s = get_adapter_snap(topo, &out);
+    if (s) out = s->adapters;
+}
+
+int tt_display_adapter_by_luid(DWORD luid_low, LONG luid_high, tt_display_adapter *out, bool with_vram)
+{
+    uint32_t topo = tt_user_monitor_topology();
+    std::vector<tt_display_adapter> fallback;
+    const AdapterSnap *s = get_adapter_snap(topo, &fallback);
+    const std::vector<tt_display_adapter> &list = s ? s->adapters : fallback;
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i].luid_low == luid_low && list[i].luid_high == luid_high) {
+            if (out) {
+                *out = list[i];
+                if (with_vram && out->pci && out->sysfs_dev[0])
+                    out->vram_used = tt_display_vram_used_sysfs(out->sysfs_dev, out->vram_total);
+            }
+            return (int)i;
+        }
     }
+    return -1;
 }
 static void scan_adapters(std::vector<tt_display_adapter> &out)
 {

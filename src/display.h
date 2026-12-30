@@ -77,6 +77,8 @@ void tt_display_monitor_hdr(int i, tt_display_hdr_info *out);
 void tt_display_set_hdr_override(int i, int mode);
 void tt_display_adapter_info(tt_display_adapter *out);
 void tt_display_adapters(std::vector<tt_display_adapter> &out);
+int tt_display_adapter_by_luid(DWORD luid_low, LONG luid_high, tt_display_adapter *out, bool with_vram = false);
+uint64_t tt_display_vram_used_sysfs(const char *sysfs_dev, uint64_t vram_total);
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a);
 
 /* Hybrid GPU preference parsed from TITANIA_GPU_PREFERENCE > MESA_VK_DEVICE_SELECT > DRI_PRIME. */

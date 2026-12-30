@@ -273,9 +273,101 @@ struct gdi_shared_hold_ms {
 struct gdi_shared_guard_ms : gdi_shared_hold_ms {
     tt_unwind_entry on_unwind;
     __attribute__((always_inline)) gdi_shared_guard_ms() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
+    __attribute__((always_inline)) ~gdi_shared_guard_ms() {}
     explicit operator bool() const { return stripe >= 0; }
     gdi_shared_guard_ms(const gdi_shared_guard_ms &) = delete;
     gdi_shared_guard_ms &operator=(const gdi_shared_guard_ms &) = delete;
+};
+static inline uint32_t gdi_rop2(int r, uint32_t p, uint32_t d)
+{
+    switch (r) {
+    case 13: return p;
+    case 1: return 0;
+    case 16: return 0xFFFFFFFF;
+    case 11: return d;
+    case 7: return p ^ d;
+    case 6: return ~d;
+    }
+    unsigned t = (unsigned)(r - 1);
+    uint32_t o = 0;
+    if (t & 1) o |= ~p & ~d;
+    if (t & 2) o |= ~p & d;
+    if (t & 4) o |= p & ~d;
+    if (t & 8) o |= p & d;
+    return o;   /* all 32 bits, alpha too, as Windows' DIB engine */
+}
+static inline __attribute__((always_inline)) bool gdi_brush_shared_safe(HGDIOBJ hb)
+{
+    gdi_brush *b = static_cast<gdi_brush *>(gdi_get_shared(hb, G_BRUSH));
+    return !b || b->style != 5;
+}
+/* Shared-lock guard for private G_MEMDC draw/blit operations: acquires gdi_shared_guard_ms
+ * + per-DC fast_mu via trylock (so contention or two-DC ordering falls back cleanly to exclusive gdi_lock). */
+struct memdc_shared_lock {
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = nullptr;
+    __attribute__((always_inline)) explicit memdc_shared_lock(HDC h)
+    {
+        if (__builtin_expect(!sg, 0)) return;
+        gdi_obj *o = gdi_get_shared(h, G_MEMDC);
+        if (!o || !gdi_obj_fast_trylock(o)) return;
+        gdi_dc *d = static_cast<gdi_dc *>(o);
+        if (__builtin_expect(gdi_get_shared(h, G_MEMDC) == o && d->kind == 0 && d->type == G_MEMDC &&
+                             !d->mf && !d->print &&
+                             (!d->surface || (d->surface != default_bitmap && !d->surface->window_surface && !d->surface->kmt)), 1)) {
+            dc = d;
+            return;
+        }
+        gdi_obj_fast_unlock(o);
+    }
+    __attribute__((always_inline)) ~memdc_shared_lock()
+    {
+        if (dc) gdi_obj_fast_unlock(dc);
+    }
+    memdc_shared_lock(const memdc_shared_lock &) = delete;
+    memdc_shared_lock &operator=(const memdc_shared_lock &) = delete;
+};
+struct memdc_shared_pair {
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = nullptr, *sdc = nullptr;
+    __attribute__((always_inline)) memdc_shared_pair(HDC hd, HDC hs)
+    {
+        if (__builtin_expect(!sg, 0)) return;
+        gdi_obj *od = gdi_get_shared(hd, G_MEMDC);
+        if (!od || !gdi_obj_fast_trylock(od)) return;
+        gdi_dc *d = static_cast<gdi_dc *>(od);
+        if (__builtin_expect(gdi_get_shared(hd, G_MEMDC) != od || d->kind != 0 || d->type != G_MEMDC ||
+                             d->mf || d->print ||
+                             (d->surface && (d->surface == default_bitmap || d->surface->window_surface || d->surface->kmt)), 0)) {
+            gdi_obj_fast_unlock(od);
+            return;
+        }
+        if ((uint32_t)(uintptr_t)hd == (uint32_t)(uintptr_t)hs) {
+            dc = d; sdc = d;
+            return;
+        }
+        gdi_obj *os = gdi_get_shared(hs, G_MEMDC);
+        if (!os || os == od || !gdi_obj_fast_trylock(os)) {
+            gdi_obj_fast_unlock(od);
+            return;
+        }
+        gdi_dc *s = static_cast<gdi_dc *>(os);
+        if (__builtin_expect(gdi_get_shared(hs, G_MEMDC) != os || s->kind != 0 || s->type != G_MEMDC ||
+                             s->mf || s->print ||
+                             (s->surface && (s->surface == default_bitmap || s->surface->window_surface || s->surface->kmt)), 0)) {
+            gdi_obj_fast_unlock(os);
+            gdi_obj_fast_unlock(od);
+            return;
+        }
+        dc = d; sdc = s;
+    }
+    __attribute__((always_inline)) ~memdc_shared_pair()
+    {
+        if (sdc && sdc != dc) gdi_obj_fast_unlock(sdc);
+        if (dc) gdi_obj_fast_unlock(dc);
+    }
+    memdc_shared_pair(const memdc_shared_pair &) = delete;
+    memdc_shared_pair &operator=(const memdc_shared_pair &) = delete;
 };
 static constexpr uint32_t SURFACE_DRAW_WAITED = 1u << 31;
 WINAPI __attribute__((noinline, cold)) void gdi_surface_draw_wait(gdi_bitmap *b);

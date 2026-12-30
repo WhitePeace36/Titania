@@ -127,6 +127,33 @@ static inline LONG wrap_sub(LONG a, LONG b) { return (LONG)((ULONG)a - (ULONG)b)
 WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
 {
     const RECT rc = rect_arg(r);
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            bool syscol = (uintptr_t)hb <= 31 && hb != nullptr;
+            gdi_obj *cur = syscol ? nullptr : gdi_get_shared(dc->s.brush);
+            gdi_obj *nb = (!syscol && hb) ? gdi_get_shared(hb, G_BRUSH) : nullptr;
+            if (!(cur && cur->doomed && nb && nb != cur) &&
+                (syscol || gdi_brush_shared_safe(hb ? hb : dc->s.brush))) {
+                gdi_paint p;
+                bool ok = false;
+                if (syscol) {
+                    typedef DWORD (WINAPI *gsc_t)(int);
+                    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+                    p = gdi_paint(); p.color = gdi_pixel(gsc ? gsc((int)(uintptr_t)hb - 1) : 0xFFFFFF); p.rop2 = 13;
+                    ok = true;
+                } else {
+                    HGDIOBJ old = dc->s.brush; int rop = dc->s.rop2;
+                    if (hb) dc->s.brush = hb;
+                    dc->s.rop2 = 13;
+                    ok = gdi_brush_paint(dc, &p);
+                    dc->s.brush = old; dc->s.rop2 = rop;
+                }
+                if (ok) fill_rect_with(dc, &rc, &p, false);
+                return 1;
+            }
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return 0;
     if (dc->mf) {
@@ -902,40 +929,32 @@ src_info tt_gdi::dib_source(gdi_dc *dc, const gdi_bitmap *view)
 }
 static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
 {
+    if (!rop_uses_src(rop)) {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (!rop_uses_pat(rop) || gdi_brush_shared_safe(dc->s.brush))
+                return blit(dc, x, y, w, hh, nullptr, 0, 0, 0, 0, rop, 0);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
     if (rop_uses_src(rop)) return FALSE;   /* Win11 26100 (S120-GSA-15): preserves LastError */
     if (dc->mf) { tt_mf_patblt(dc, x, y, w, hh, rop); return TRUE; }
     return blit(dc, x, y, w, hh, nullptr, 0, 0, 0, 0, rop, 0);
 }
-static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
+static BOOL stretchblt_nosrc(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
 {
-    gdi_held_present present(hd);
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (dc->mf) {
-        gdi_dc *sdc = gdi_get_dc(hs);
-        if (dc->type == G_METADC) {
-            if (hs && (!sdc || sdc->mf)) return FALSE;
-            tt_mf_blt(dc, x, y, w, h, hs, sx, sy, sw, sh, rop, true);
-            return TRUE;
-        }
-        if (rop_uses_src(rop) && (!sdc || sdc->mf)) return FALSE;
-        tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
-        return TRUE;
-    }
     auto huge_dim = [](double d) { return fabs(d) >= (double)0x7FFFFFF; };
-    if (!rop_uses_src(rop)) {
-        if (w < 0 && x < INT_MAX) x++;
-        if (h < 0 && y < INT_MAX) y++;
-        double dx0, dy0, dx1, dy1;
-        gdi_lp_to_dp(dc, x, y, &dx0, &dy0); gdi_lp_to_dp(dc, (double)x + w, (double)y + h, &dx1, &dy1);
-        if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0)) return FALSE;   /* Win11 26100: sweep298 huge.StretchBlt.* */
-        BOOL r = blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
-        if (r) present.arm(gdi_get_dc_locked(hd));
-        return r;
-    }
-    gdi_dc *sdc = gdi_get_dc(hs);
+    if (w < 0 && x < INT_MAX) x++;
+    if (h < 0 && y < INT_MAX) y++;
+    double dx0, dy0, dx1, dy1;
+    gdi_lp_to_dp(dc, x, y, &dx0, &dy0); gdi_lp_to_dp(dc, (double)x + w, (double)y + h, &dx1, &dy1);
+    if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0)) return FALSE;   /* Win11 26100: sweep298 huge.StretchBlt.* */
+    return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+}
+static BOOL stretchblt_src(gdi_dc *dc, int x, int y, int w, int h, gdi_dc *sdc, int sx, int sy, int sw, int sh, DWORD rop)
+{
+    auto huge_dim = [](double d) { return fabs(d) >= (double)0x7FFFFFF; };
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
     /* Win32 StretchBlt: negative width/height includes origin pixel only when flipping (signs differ);
@@ -955,7 +974,42 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     /* Win11 26100 (own test gdi.c:452, sweep298 huge.StretchBlt.*): sizes >= 0x7FFFFFF fail with LastError untouched */
     if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0) || huge_dim(bx - ax) || huge_dim(by - ay)) return FALSE;
     if (sdc->s.layout & 1 /* LAYOUT_RTL */) { ax += 1.0; bx += 1.0; }
-    BOOL r = blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
+    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
+}
+static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
+{
+    if (!rop_uses_src(rop)) {
+        memdc_shared_lock ml(hd);
+        if (gdi_dc *dc = ml.dc) {
+            if (!rop_uses_pat(rop) || gdi_brush_shared_safe(dc->s.brush))
+                return stretchblt_nosrc(dc, x, y, w, h, rop);
+        }
+    } else {
+        memdc_shared_pair mp(hd, hs);
+        if (mp.dc && mp.sdc && (!rop_uses_pat(rop) || gdi_brush_shared_safe(mp.dc->s.brush)))
+            return stretchblt_src(mp.dc, x, y, w, h, mp.sdc, sx, sy, sw, sh, rop);
+    }
+    gdi_held_present present(hd);
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->mf) {
+        gdi_dc *sdc = gdi_get_dc(hs);
+        if (dc->type == G_METADC) {
+            if (hs && (!sdc || sdc->mf)) return FALSE;
+            tt_mf_blt(dc, x, y, w, h, hs, sx, sy, sw, sh, rop, true);
+            return TRUE;
+        }
+        if (rop_uses_src(rop) && (!sdc || sdc->mf)) return FALSE;
+        tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
+        return TRUE;
+    }
+    if (!rop_uses_src(rop)) {
+        BOOL r = stretchblt_nosrc(dc, x, y, w, h, rop);
+        if (r) present.arm(gdi_get_dc_locked(hd));
+        return r;
+    }
+    gdi_dc *sdc = gdi_get_dc(hs);
+    BOOL r = stretchblt_src(dc, x, y, w, h, sdc, sx, sy, sw, sh, rop);
     if (r) present.arm(gdi_get_dc_locked(hd));
     return r;
 }
@@ -1369,16 +1423,8 @@ static inline __attribute__((always_inline)) uint32_t swar_div255_pair(uint32_t 
     pair += 0x00800080u;
     return ((pair + ((pair >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
 }
-static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
+static BOOL alphablend_core(gdi_dc *dc, gdi_dc *sdc, HDC hs, int x, int y, int w, int h, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
 {
-    gdi_held_present present(hd);
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
-    if (!dc) {
-        if (w != 0 && h != 0 && sw != 0 && sh != 0) tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if (!sdc) return FALSE;
     src_info si;
     if (sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0 ||
         bf.BlendOp != 0 /* AC_SRC_OVER */ || (bf.AlphaFormat & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1501,17 +1547,29 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     pixman_region32_fini(&clip);
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);
     else gdi_end(dc, &area);
-    present.arm(gdi_get_dc_locked(hd));
     return TRUE;
 }
-static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
+static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
 {
+    {
+        memdc_shared_pair mp(hd, hs);
+        if (mp.dc && mp.sdc) return alphablend_core(mp.dc, mp.sdc, hs, x, y, w, h, sx, sy, sw, sh, bf);
+    }
     gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
-    src_info si;
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc) {
+        if (w != 0 && h != 0 && sw != 0 && sh != 0) tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (!sdc) return FALSE;
+    BOOL r = alphablend_core(dc, sdc, hs, x, y, w, h, sx, sy, sw, sh, bf);
+    if (r) present.arm(gdi_get_dc_locked(hd));
+    return r;
+}
+static BOOL transparentblt_core(gdi_dc *dc, gdi_dc *sdc, HDC hs, int x, int y, int w, int h, int sx, int sy, int sw, int sh, UINT key)
+{
+    src_info si;
     if (dc->mf && dc->type == G_ENHMETADC) {
         if (sdc->mf || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
         tt_mf_transparentblt(dc, x, y, w, h, hs, sx, sy, sw, sh, key);
@@ -1569,8 +1627,22 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     pixman_region32_fini(&clip);
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);
     else gdi_end(dc, &area);
-    present.arm(gdi_get_dc_locked(hd));
     return TRUE;
+}
+static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
+{
+    {
+        memdc_shared_pair mp(hd, hs);
+        if (mp.dc && mp.sdc) return transparentblt_core(mp.dc, mp.sdc, hs, x, y, w, h, sx, sy, sw, sh, key);
+    }
+    gdi_held_present present(hd);
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!sdc) return FALSE;
+    BOOL r = transparentblt_core(dc, sdc, hs, x, y, w, h, sx, sy, sw, sh, key);
+    if (r) present.arm(gdi_get_dc_locked(hd));
+    return r;
 }
 
 /* ---- GradientFill: Windows' interpolation (16-bit colours, truncated), rectangles and triangles in device space */

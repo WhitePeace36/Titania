@@ -323,6 +323,7 @@ struct gl_share_group {
     std::unordered_map<uintptr_t, GLsync> syncs;
     std::unordered_set<GLuint> gen_rbos;
     std::unordered_map<GLuint, GLuint> ext_rbo_map;
+    bool has_ext_rbos = false;
     std::unordered_set<GLuint> sw_sems_gen;
     std::unordered_set<GLuint> sw_sems_live;
     std::unordered_map<GLuint, std::shared_ptr<kmt_sync_obj>> sw_sem_syncs;
@@ -435,10 +436,11 @@ static void gl_record_fbos(GLsizei n, const GLuint *ids);
 static bool gl_erase_fbos(GLsizei n, const GLuint *ids);
 static bool gl_has_fbo(GLuint id);
 static GLuint gl_ext_fbo_real(GLuint id, bool create);
+static GLuint gl_bind_fbo_ext(GLuint fb);
 static void gl_record_rbos(GLsizei n, const GLuint *ids);
 static bool gl_erase_rbos(GLsizei n, const GLuint *ids);
-static bool gl_has_rbo(GLuint id);
-static GLuint gl_ext_rbo_real(GLuint id, bool create);
+static bool gl_bind_rbo(GLuint rb, GLuint *out_real);
+static GLuint gl_bind_rbo_ext(GLuint rb);
 static GLuint gl_alloc_core_legacy_id(GLuint count);
 static void gl_bmp_mark_dirty();
 static void gl_bmp_on_flush();
@@ -926,11 +928,7 @@ static void wrap_glBindFramebuffer(GLenum target, GLuint fb)
 }
 static void wrap_glBindFramebufferEXT(GLenum target, GLuint fb)
 {
-    GLuint real_fb = fb;
-    if (fb && cur_ctx) {
-        if (gl_ctx_is_core()) real_fb = gl_ext_fbo_real(fb, !gl_has_fbo(fb));
-        gl_record_fbos(1, &fb);
-    }
+    GLuint real_fb = (fb && cur_ctx) ? gl_bind_fbo_ext(fb) : fb;
     __atomic_load_n(&real_glBindFramebufferEXT, __ATOMIC_ACQUIRE)(target, real_fb);
 }
 static void wrap_glGenRenderbuffers(GLsizei n, GLuint *ids) { if (!gl_check_gen_ids(n, ids)) return; __atomic_load_n(&real_glGenRenderbuffers, __ATOMIC_ACQUIRE)(n, ids); gl_record_rbos(n, ids); }
@@ -952,17 +950,16 @@ static void wrap_glDeleteRenderbuffersEXT(GLsizei n, const GLuint *ids)
 }
 static void wrap_glBindRenderbuffer(GLenum target, GLuint rb)
 {
-    if (rb && cur_ctx && !gl_has_rbo(rb)) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
-    if (rb) gl_mark_shared_obj();
-    __atomic_load_n(&real_glBindRenderbuffer, __ATOMIC_ACQUIRE)(target, gl_ext_rbo_real(rb, false));
+    GLuint real_rb = rb;
+    if (rb && cur_ctx) {
+        if (!gl_bind_rbo(rb, &real_rb)) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
+        gl_mark_shared_obj();
+    }
+    __atomic_load_n(&real_glBindRenderbuffer, __ATOMIC_ACQUIRE)(target, real_rb);
 }
 static void wrap_glBindRenderbufferEXT(GLenum target, GLuint rb)
 {
-    GLuint real_rb = rb;
-    if (rb && cur_ctx) {
-        if (gl_ctx_is_core()) real_rb = gl_ext_rbo_real(rb, !gl_has_rbo(rb));
-        gl_record_rbos(1, &rb);
-    }
+    GLuint real_rb = (rb && cur_ctx) ? gl_bind_rbo_ext(rb) : rb;
     __atomic_load_n(&real_glBindRenderbufferEXT, __ATOMIC_ACQUIRE)(target, real_rb);
 }
 static void wrap_glGenBuffers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenBuffers, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
@@ -1799,9 +1796,14 @@ static bool gl_override_state_int(GLenum pname, GLint *out)
     }
     return false;
 }
+static inline void gl_mark_group_obj(gl_share_group *g)
+{
+    if (g && !__atomic_load_n(&g->has_objects, __ATOMIC_RELAXED))
+        __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
+}
 static void gl_mark_shared_obj()
 {
-    if (cur_ctx && cur_ctx->group) __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
+    if (cur_ctx) gl_mark_group_obj(cur_ctx->group.get());
 }
 static void gl_record_fbos(GLsizei n, const GLuint *ids)
 {
@@ -1810,8 +1812,7 @@ static void gl_record_fbos(GLsizei n, const GLuint *ids)
     if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) return;
     tt::guest_array<GLuint, 16> copy((size_t)n);
     if (!copy.p || !copy.read(ids, (size_t)n)) return;
-    if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API && cur_ctx->group)
-        __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
+    if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API) gl_mark_group_obj(cur_ctx->group.get());
     for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) cur_ctx->gen_fbos.insert(id);
 }
 static bool gl_erase_fbos(GLsizei n, const GLuint *ids)
@@ -1833,8 +1834,10 @@ static bool gl_has_fbo(GLuint id)
 static GLuint gl_ext_fbo_real(GLuint id, bool create)
 {
     if (!id || !cur_ctx) return id;
-    auto it = cur_ctx->ext_fbo_map.find(id);
-    if (it != cur_ctx->ext_fbo_map.end()) return it->second;
+    if (!cur_ctx->ext_fbo_map.empty()) {
+        auto it = cur_ctx->ext_fbo_map.find(id);
+        if (it != cur_ctx->ext_fbo_map.end()) return it->second;
+    }
     if (!create) return id;
     auto gen = __atomic_load_n(&real_glGenFramebuffers, __ATOMIC_ACQUIRE);
     if (!gen) gen = __atomic_load_n(&real_glGenFramebuffersEXT, __ATOMIC_ACQUIRE);
@@ -1844,6 +1847,14 @@ static GLuint gl_ext_fbo_real(GLuint id, bool create)
     if (!rid) return id;
     cur_ctx->ext_fbo_map[id] = rid;
     return rid;
+}
+static GLuint gl_bind_fbo_ext(GLuint fb)
+{
+    bool known = cur_ctx->gen_fbos.count(fb) != 0;
+    GLuint real_fb = cur_ctx->is_core ? gl_ext_fbo_real(fb, !known) : fb;
+    if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API) gl_mark_group_obj(cur_ctx->group.get());
+    if (!known) cur_ctx->gen_fbos.insert(fb);
+    return real_fb;
 }
 static bool gl_ext_fbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)(GLsizei, const GLuint *))
 {
@@ -1877,7 +1888,7 @@ static void gl_record_rbos(GLsizei n, const GLuint *ids)
     if (!copy.p || !copy.read(ids, (size_t)n)) return;
     gl_share_group *g = cur_ctx->group.get();
     tt::ScopedLock l(g->lock);
-    __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
+    gl_mark_group_obj(g);
     for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) g->gen_rbos.insert(id);
 }
 static bool gl_erase_rbos(GLsizei n, const GLuint *ids)
@@ -1893,38 +1904,59 @@ static bool gl_erase_rbos(GLsizei n, const GLuint *ids)
     for (GLsizei i = 0; i < n; i++) g->gen_rbos.erase(copy.p[i]);
     return true;
 }
-static bool gl_has_rbo(GLuint id)
+static bool gl_bind_rbo(GLuint id, GLuint *out_real)
 {
+    *out_real = id;
     if (!cur_ctx || !cur_ctx->group) return false;
     gl_share_group *g = cur_ctx->group.get();
     tt::ScopedLock l(g->lock);
-    return g->gen_rbos.count(id) != 0;
+    if (!g->gen_rbos.count(id)) return false;
+    if (!g->ext_rbo_map.empty()) {
+        auto it = g->ext_rbo_map.find(id);
+        if (it != g->ext_rbo_map.end()) *out_real = it->second;
+    }
+    return true;
 }
-static GLuint gl_ext_rbo_real(GLuint id, bool create)
+static GLuint gl_bind_rbo_ext(GLuint id)
 {
     if (!id || !cur_ctx || !cur_ctx->group) return id;
     gl_share_group *g = cur_ctx->group.get();
+    bool core = cur_ctx->is_core;
     {
         tt::ScopedLock l(g->lock);
-        auto it = g->ext_rbo_map.find(id);
-        if (it != g->ext_rbo_map.end()) return it->second;
+        bool known = g->gen_rbos.count(id) != 0;
+        if (core && !g->ext_rbo_map.empty()) {
+            auto it = g->ext_rbo_map.find(id);
+            if (it != g->ext_rbo_map.end()) {
+                if (!known) g->gen_rbos.insert(id);
+                gl_mark_group_obj(g);
+                return it->second;
+            }
+        }
+        if (!core || known) {
+            if (!known) g->gen_rbos.insert(id);
+            gl_mark_group_obj(g);
+            return id;
+        }
     }
-    if (!create) return id;
     auto gen = __atomic_load_n(&real_glGenRenderbuffers, __ATOMIC_ACQUIRE);
     if (!gen) gen = __atomic_load_n(&real_glGenRenderbuffersEXT, __ATOMIC_ACQUIRE);
-    if (!gen) return id;
     GLuint rid = 0;
-    gen(1, &rid);
-    if (!rid) return id;
-    GLuint res = rid;
-    bool inserted = false;
+    if (gen) gen(1, &rid);
+    GLuint res = id;
+    bool delete_dup = false;
     {
         tt::ScopedLock l(g->lock);
-        auto [it, ins] = g->ext_rbo_map.emplace(id, rid);
-        res = it->second;
-        inserted = ins;
+        if (rid) {
+            auto [it, ins] = g->ext_rbo_map.emplace(id, rid);
+            res = it->second;
+            delete_dup = !ins;
+            __atomic_store_n(&g->has_ext_rbos, true, __ATOMIC_RELEASE);
+        }
+        g->gen_rbos.insert(id);
+        gl_mark_group_obj(g);
     }
-    if (!inserted) {
+    if (delete_dup) {
         auto del = __atomic_load_n(&real_glDeleteRenderbuffers, __ATOMIC_ACQUIRE);
         if (!del) del = __atomic_load_n(&real_glDeleteRenderbuffersEXT, __ATOMIC_ACQUIRE);
         if (del) del(1, &rid);
@@ -1935,9 +1967,13 @@ static bool gl_ext_rbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)
 {
     if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return false;
     gl_share_group *g = cur_ctx->group.get();
+    if (!__atomic_load_n(&g->has_ext_rbos, __ATOMIC_ACQUIRE)) return false;
     {
         tt::ScopedLock l(g->lock);
-        if (g->ext_rbo_map.empty()) return false;
+        if (g->ext_rbo_map.empty()) {
+            __atomic_store_n(&g->has_ext_rbos, false, __ATOMIC_RELEASE);
+            return false;
+        }
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) {
@@ -1958,6 +1994,7 @@ static bool gl_ext_rbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)
                 g->ext_rbo_map.erase(it);
             }
         }
+        if (g->ext_rbo_map.empty()) __atomic_store_n(&g->has_ext_rbos, false, __ATOMIC_RELEASE);
     }
     fn(n, copy.p);
     return true;

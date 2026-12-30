@@ -362,6 +362,7 @@ struct dobj {
     LONG lmin = 0, lmax = 65535; DWORD dead = 0, sat = 10000; UINT_PTR appdata = ~(UINT_PTR)0;
     int raw_min = 0, raw_max = 0;
     int ofs = -1;                             /* offset in the current data format */
+    int8_t rel_slot = -1;                     /* index in Device::rel_axes[] when relative fast path active */
     bool ov_moved = false;                    /* axis/POV moved while the Steam overlay held its events back */
 };
 DWORD instance_of(DWORD type) { return (type >> 8) & 0xFFFF; }
@@ -375,6 +376,7 @@ struct Device;
  *  - di_lock may never be acquired while dv->lock is held (strictly di_lock -> dv->lock). */
 pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Device *> acquired;               /* devices receiving input; di_lock */
+uint32_t g_di_kbd_count = 0;                  /* atomic count of acquired KBD devices (lock-free fast exit) */
 uint32_t g_di_mouse_count = 0;                /* atomic count of acquired MOUSE devices (lock-free fast exit) */
 uint32_t g_di_joy_count = 0;                  /* atomic count of acquired JOY devices (lock-free fast exit) */
 BYTE g_keys[256];                             /* current DIK states */
@@ -612,9 +614,16 @@ struct Device {
     /* format and state (per-device lock; lock order: xi.lock -> di_lock -> lock) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static constexpr DWORD SNAP_MAX = 512;    /* covers DIKEYBOARD (256B), DIMOUSESTATE2 (20B), DIJOYSTATE2 (272B) */
-    uint32_t snap_seq = 0;                    /* seqlock over snap_* (odd while publishing under lock) */
+    static constexpr uint32_t MAX_REL_AXES = 8;
+    struct RelAxisSlot {
+        DWORD ofs;
+        int32_t delta;                        /* atomic accumulated relative motion since last GetDeviceState */
+    };
+    uint32_t snap_seq = 0;                    /* seqlock over snap_* and rel_axes[].ofs (odd while publishing under lock) */
     bool snap_valid = false;
     DWORD snap_size = 0;
+    uint32_t rel_axis_count = 0;              /* number of active atomic relative axis slots (0 if !relative) */
+    RelAxisSlot rel_axes[MAX_REL_AXES] = {};
     BYTE snap_data[SNAP_MAX] = {};
     bool have_format = false;
     DWORD data_size = 0;
@@ -817,11 +826,48 @@ void Device::publish_snap_locked()
     uint32_t q = __atomic_load_n(&snap_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&snap_seq, q + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    bool ok = is_acquired && !lost && !relative && data_size > 0 && data_size <= SNAP_MAX;
+    bool can_snap = is_acquired && !lost && data_size > 0 && data_size <= SNAP_MAX;
+    uint32_t nrel = 0;
+    bool rel_ok = true;
+    if (can_snap && relative) {
+        uint32_t cnt = 0;
+        for (const dobj &o : objs)
+            if ((o.type & DIDFT_AXIS) && o.ofs >= 0 && (size_t)o.ofs + 4 <= data_size) cnt++;
+        if (cnt <= MAX_REL_AXES) {
+            for (dobj &o : objs) {
+                if ((o.type & DIDFT_AXIS) && o.ofs >= 0 && (size_t)o.ofs + 4 <= data_size) {
+                    int8_t prev = o.rel_slot;
+                    o.rel_slot = (int8_t)nrel;
+                    __atomic_store_n(&rel_axes[nrel].ofs, (DWORD)o.ofs, __ATOMIC_RELAXED);
+                    if (prev < 0) {
+                        int32_t init = 0;
+                        memcpy(&init, &state[(size_t)o.ofs], 4);
+                        __atomic_store_n(&rel_axes[nrel].delta, init, __ATOMIC_RELAXED);
+                        uint32_t z = 0;
+                        memcpy(&state[(size_t)o.ofs], &z, 4);
+                    }
+                    nrel++;
+                } else {
+                    o.rel_slot = -1;
+                }
+            }
+        } else {
+            rel_ok = false;
+            for (dobj &o : objs) o.rel_slot = -1;
+        }
+    } else {
+        for (dobj &o : objs) o.rel_slot = -1;
+    }
+    bool ok = can_snap && rel_ok;
     __atomic_store_n(&snap_valid, ok, __ATOMIC_RELAXED);
     __atomic_store_n(&snap_size, ok ? data_size : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&rel_axis_count, ok ? nrel : 0u, __ATOMIC_RELAXED);
     if (ok) {
         memcpy(snap_data, state.get(), data_size);
+        for (uint32_t i = 0; i < nrel; i++) {
+            uint32_t z = 0;
+            memcpy(snap_data + rel_axes[i].ofs, &z, 4);
+        }
         for (size_t i = 0; i < unmatched_pov_count; i++) {
             DWORD ofs = unmatched_povs[i];
             if ((size_t)ofs + 4 <= data_size) { uint32_t c = 0xFFFFFFFFu; memcpy(snap_data + ofs, &c, 4); }
@@ -865,10 +911,24 @@ void Device::put(int obj, DWORD value, bool rel_delta)
     if (overlay && button && ((value & 0x80) || !state[(size_t)o.ofs])) return;
     DWORD stored = value;
     bool changed = true;
+    bool need_snap = true;
     if (o.type & DIDFT_AXIS) {
-        LONG *slot = (LONG *)&state[(size_t)o.ofs];
-        if (rel_delta) { if (!overlay) { *slot += (LONG)value; if (!relative) stored = (DWORD)*slot; } }
-        else { changed = *slot != (LONG)value; *slot = (LONG)value; }
+        if (relative && o.rel_slot >= 0) {
+            if (rel_delta) {
+                if (!overlay) __atomic_fetch_add(&rel_axes[(size_t)o.rel_slot].delta, (int32_t)value, __ATOMIC_ACQ_REL);
+            } else {
+                LONG *slot = (LONG *)&state[(size_t)o.ofs];
+                changed = *slot != (LONG)value;
+                *slot = (LONG)value;
+                __atomic_store_n(&rel_axes[(size_t)o.rel_slot].delta, (int32_t)value, __ATOMIC_RELEASE);
+            }
+            need_snap = false;
+        } else {
+            LONG *slot = (LONG *)&state[(size_t)o.ofs];
+            if (rel_delta) { if (!overlay) { *slot += (LONG)value; if (!relative) stored = (DWORD)*slot; } }
+            else { changed = *slot != (LONG)value; *slot = (LONG)value; }
+            if (relative) need_snap = false;
+        }
     } else if (o.type & DIDFT_POV) {
         DWORD *slot = (DWORD *)&state[(size_t)o.ofs];
         changed = *slot != value;
@@ -877,7 +937,7 @@ void Device::put(int obj, DWORD value, bool rel_delta)
         changed = state[(size_t)o.ofs] != (BYTE)value;
         state[(size_t)o.ofs] = (BYTE)value;
     }
-    if (!relative) publish_snap_locked();
+    if (need_snap) publish_snap_locked();
     if (d.kind == JOY && !changed) return;
     if (overlay && !button) { if (!rel_delta) o.ov_moved = true; return; }   /* queued when the overlay closes */
     if (buffer_size) queue_put(o, stored);
@@ -911,12 +971,13 @@ void Device::fill_neutral_state(void *data, DWORD size) const
 void Device::sync_state_locked()
 {
     if (state_size) memset(state.get(), 0, state_size);
+    for (uint32_t i = 0; i < MAX_REL_AXES; i++) __atomic_store_n(&rel_axes[i].delta, 0, __ATOMIC_RELAXED);
     for (size_t i = 0; i < objs.size(); i++) {
         dobj &o = objs[i];
         if (o.ofs < 0) continue;
         if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = 0xFFFFFFFF;
-        else if (d.kind == KBD) state[(size_t)o.ofs] = g_enter_keys[o.src & 0xFF];
-        else if (d.kind == MOUSE && i >= 3 && i < 8) state[(size_t)o.ofs] = g_buttons[i - 3];
+        else if (d.kind == KBD) state[(size_t)o.ofs] = __atomic_load_n(&g_enter_keys[o.src & 0xFF], __ATOMIC_ACQUIRE);
+        else if (d.kind == MOUSE && i >= 3 && i < 8) state[(size_t)o.ofs] = __atomic_load_n(&g_buttons[i - 3], __ATOMIC_ACQUIRE);
     }
 }
 ff_stops Device::stop_effects_locked()
@@ -979,10 +1040,12 @@ ff_stops Device::unacquire_locked()
     __atomic_store_n(&is_acquired, false, __ATOMIC_RELEASE);
     if (version >= 0x800 && !queue.empty()) __atomic_store_n(&overflow, true, __ATOMIC_RELEASE);
     if (state_size) memset(state.get(), 0, state_size);
+    for (uint32_t i = 0; i < MAX_REL_AXES; i++) __atomic_store_n(&rel_axes[i].delta, 0, __ATOMIC_RELAXED);
     publish_snap_locked();
     for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
         acquired.erase(acquired.begin() + (long)i);
-        if (d.kind == MOUSE) __atomic_sub_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
+        if (d.kind == KBD) __atomic_sub_fetch(&g_di_kbd_count, 1, __ATOMIC_RELEASE);
+        else if (d.kind == MOUSE) __atomic_sub_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
         else if (d.kind == JOY) __atomic_sub_fetch(&g_di_joy_count, 1, __ATOMIC_RELEASE);
         break;
     }
@@ -1158,31 +1221,37 @@ void ensure_joy_listener()
 void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
 {
     if (raw_dik >= 256) return;
+    BYTE val = down ? 0x80 : 0;
+    if (raw_dik > 0) {
+        __atomic_store_n(&g_keys[raw_dik], val, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_enter_keys[raw_dik], (BYTE)0, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_keys[0], val, __ATOMIC_RELEASE);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_di_kbd_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&di_lock);
     if (raw_dik > 0) {
-        g_keys[raw_dik] = down ? 0x80 : 0;
-        g_enter_keys[raw_dik] = 0;
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD || dv->kbd_index[raw_dik] < 0) continue;
             pthread_mutex_lock(&dv->lock);
             int obj = dv->kbd_index[raw_dik];
-            if (dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
+            if (dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, val, false);
             pthread_mutex_unlock(&dv->lock);
         }
     } else {
         /* Scancode 0 (e.g. keybd_event(vk, 0, ...)): DI<8 falls back to VK's DIK; DI8 ignores VK,
          * updates scancode 0 in immediate state if formatted, buffers nothing, and still signals notify. */
-        g_keys[0] = down ? 0x80 : 0;
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD) continue;
             pthread_mutex_lock(&dv->lock);
             if (dv->version < 0x800) {
                 int obj = vk_dik > 0 && vk_dik < 256 ? dv->kbd_index[vk_dik] : -1;
-                if (obj >= 0 && dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
+                if (obj >= 0 && dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, val, false);
             } else if (dv->takes(dv->kbd0_ofs, down)) {
                 if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state_size) {
-                    dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
-                    if (!dv->relative) dv->publish_snap_locked();
+                    dv->state[(size_t)dv->kbd0_ofs] = val;
+                    dv->publish_snap_locked();
                 }
                 dv->signal_locked();
             }
@@ -1199,14 +1268,17 @@ void tt_dinput_keyboard(unsigned dik, bool down) { tt_dinput_keyboard_ex(dik, di
 void tt_dinput_sync_key(unsigned dik, bool down)
 {
     if (dik >= 256) return;
+    BYTE val = down ? 0x80 : 0;
+    __atomic_store_n(&g_keys[dik], val, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_enter_keys[dik], val, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_di_kbd_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&di_lock);
-    g_keys[dik] = down ? 0x80 : 0;
-    g_enter_keys[dik] = down ? 0x80 : 0;
     for (Device *dv : acquired) {
         if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
         pthread_mutex_lock(&dv->lock);
         int obj = dv->kbd_index[dik], ofs = dv->objs[(size_t)obj].ofs;
-        if (ofs >= 0 && dv->state[(size_t)ofs] != (down ? 0x80 : 0)) dv->put(obj, down ? 0x80 : 0, false);
+        if (ofs >= 0 && dv->state[(size_t)ofs] != val) dv->put(obj, val, false);
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
@@ -1216,12 +1288,14 @@ void tt_dinput_sync_key(unsigned dik, bool down)
 static void release_held(bool keys)
 {
     pthread_mutex_lock(&di_lock);
-    if (keys) memset(g_enter_keys, 0, sizeof g_enter_keys);
+    if (keys) {
+        for (size_t k = 0; k < sizeof g_enter_keys; k++) __atomic_store_n(&g_enter_keys[k], (BYTE)0, __ATOMIC_RELEASE);
+    }
     BYTE *held = keys ? g_keys : g_buttons;
     size_t n = keys ? sizeof g_keys : sizeof g_buttons;
     for (size_t k = 0; k < n; k++) {
-        if (!held[k]) continue;
-        held[k] = 0;
+        if (!__atomic_load_n(&held[k], __ATOMIC_ACQUIRE)) continue;
+        __atomic_store_n(&held[k], (BYTE)0, __ATOMIC_RELEASE);
         for (Device *dv : acquired) {
             if (dv->d.kind != (keys ? KBD : MOUSE)) continue;
             int obj = keys ? dv->kbd_index[k] : (k < 5 ? 3 + (int)k : -1);
@@ -1291,12 +1365,15 @@ void tt_dinput_mouse_move(double dx, double dy)
 void tt_dinput_mouse_button(int b, bool down)
 {
     if (b < 0 || b >= 5) return;
+    BYTE val = down ? 0x80 : 0;
+    __atomic_store_n(&g_buttons[b], val, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&di_lock);
-    g_buttons[b] = down ? 0x80 : 0;
     for (Device *dv : acquired) {
         if (dv->d.kind != MOUSE) continue;
         pthread_mutex_lock(&dv->lock);
-        if (dv->takes(dv->objs[(size_t)(3 + b)].ofs, down)) dv->put(3 + b, down ? 0x80 : 0, false);
+        if (dv->takes(dv->objs[(size_t)(3 + b)].ofs, down)) dv->put(3 + b, val, false);
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
@@ -1788,6 +1865,10 @@ public:
                 for (Device *o : acquired)
                     if (o != dv && (__atomic_load_n(&o->coop, __ATOMIC_ACQUIRE) & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
             if (!hr) {
+                /* Publish acquired count before sync_state_locked (Dekker-ordered with lock-free g_keys/g_buttons fast exit). */
+                if (dv->d.kind == KBD) __atomic_add_fetch(&g_di_kbd_count, 1, __ATOMIC_SEQ_CST);
+                else if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_SEQ_CST);
+                else if (dv->d.kind == JOY) __atomic_add_fetch(&g_di_joy_count, 1, __ATOMIC_SEQ_CST);
                 /* Windows resets the device and sends the object's gain (recorded: dinput:force_feedback, expect_acquire) */
                 if ((reset = dv->d.ff && (dv->coop & DISCL_EXCLUSIVE))) { dv->paused = false; dv->actuators = true; }
                 dv->sync_state_locked();
@@ -1796,8 +1877,6 @@ public:
                 __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
                 dv->publish_snap_locked();
                 acquired.push_back(dv);
-                if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
-                else if (dv->d.kind == JOY) __atomic_add_fetch(&g_di_joy_count, 1, __ATOMIC_RELEASE);
             }
         }
         bool joy = !hr && dv->d.kind == JOY;
@@ -1912,8 +1991,19 @@ public:
                     DWORD ofs = dv->unmatched_povs[i];
                     if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(tmp + ofs, &c, 4); }
                 }
-                if (dv->relative)                                 /* relative axes report the motion since the last call */
-                    for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
+                if (dv->relative) {                               /* relative axes report the motion since the last call */
+                    uint32_t nrel = __atomic_load_n(&dv->rel_axis_count, __ATOMIC_RELAXED);
+                    if (nrel > 0) {
+                        for (uint32_t i = 0; i < nrel; i++) {
+                            int32_t d = __atomic_load_n(&dv->rel_axes[i].delta, __ATOMIC_RELAXED);
+                            if (d != 0) d = __atomic_exchange_n(&dv->rel_axes[i].delta, 0, __ATOMIC_ACQ_REL);
+                            DWORD ofs = dv->rel_axes[i].ofs;
+                            if ((size_t)ofs + 4 <= size) memcpy(tmp + ofs, &d, 4);
+                        }
+                    } else {
+                        for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
+                    }
+                }
             }
         }
         pthread_mutex_unlock(&dv->lock);
@@ -1924,7 +2014,7 @@ public:
     HRESULT WINAPI GetDeviceState(DWORD size, void *data) override
     {
         Device *dv = v_;
-        /* lock-free seqlock fast path for non-relative acquired devices (keyboard, joystick, absolute mouse) */
+        /* lock-free seqlock fast path for acquired devices (buttons/POVs via seqlock, relative axes via atomic exchange) */
         if (__builtin_expect(size <= Device::SNAP_MAX && data != nullptr &&
                              __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED) &&
                              !__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
@@ -1932,17 +2022,31 @@ public:
                              dv->foreground_ok_atomic() &&
                              __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED), 1)) {
             uint64_t tmp[(Device::SNAP_MAX + 7) / 8];
+            DWORD rofs[Device::MAX_REL_AXES];
             for (int tries = 0; tries < 4; tries++) {
                 uint32_t s0 = __atomic_load_n(&dv->snap_seq, __ATOMIC_ACQUIRE);
                 if (s0 & 1) continue;
                 bool ok = __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED);
                 DWORD sz = __atomic_load_n(&dv->snap_size, __ATOMIC_RELAXED);
-                if (!ok || sz == 0 || sz > Device::SNAP_MAX || sz != size) break;
+                uint32_t nrel = __atomic_load_n(&dv->rel_axis_count, __ATOMIC_RELAXED);
+                if (!ok || sz == 0 || sz > Device::SNAP_MAX || sz != size || nrel > Device::MAX_REL_AXES) break;
+                for (uint32_t i = 0; i < nrel; i++)
+                    rofs[i] = __atomic_load_n(&dv->rel_axes[i].ofs, __ATOMIC_RELAXED);
                 copy_small_0xmm(tmp, dv->snap_data, sz);
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
                     NTSTATUS pst = 0;
                     if (!tt_probe_write_range(data, sz, &pst)) return E_POINTER_;
+                    if (nrel > 0) {
+                        uint8_t *tb = (uint8_t *)tmp;
+                        for (uint32_t i = 0; i < nrel; i++) {
+                            int32_t d = __atomic_load_n(&dv->rel_axes[i].delta, __ATOMIC_RELAXED);
+                            if (d != 0) {
+                                d = __atomic_exchange_n(&dv->rel_axes[i].delta, 0, __ATOMIC_ACQ_REL);
+                                memcpy(tb + rofs[i], &d, 4);
+                            }
+                        }
+                    }
                     copy_small_0xmm(data, tmp, sz);
                     return DI_OK;
                 }
@@ -2126,7 +2230,9 @@ public:
                 new_state.reset(new (std::nothrow) BYTE[df.dwDataSize]());
                 if (!new_state) { pthread_mutex_unlock(&dv->lock); return DIERR_OUTOFMEMORY; }
             }
-            for (size_t i = 0; i < dv->objs.size(); i++) { dv->objs[i].ofs = map[i]; dv->objs[i].appdata = ~(UINT_PTR)0; }
+            for (size_t i = 0; i < dv->objs.size(); i++) { dv->objs[i].ofs = map[i]; dv->objs[i].rel_slot = -1; dv->objs[i].appdata = ~(UINT_PTR)0; }
+            for (uint32_t i = 0; i < Device::MAX_REL_AXES; i++) __atomic_store_n(&dv->rel_axes[i].delta, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&dv->rel_axis_count, 0u, __ATOMIC_RELAXED);
             dv->kbd0_ofs = new_kbd0_ofs;
             dv->data_size = df.dwDataSize;
             dv->state = std::move(new_state);

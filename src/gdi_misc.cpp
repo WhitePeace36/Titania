@@ -220,9 +220,8 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     view.top = nullptr;
     return (int)lines;
 }
-static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
+static COLORREF get_pixel_core(gdi_dc *dc, int x, int y)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !dc->surface || dc->surface == default_bitmap || dc->print) return 0xFFFFFFFF;
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx), py = (int)rnd(dy);
@@ -236,6 +235,38 @@ static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
         (dc->s.meta && !pixman_region32_contains_point(&dc->s.meta->r, cx, cy, nullptr))) return 0xFFFFFFFF;
     uint32_t v = 0;
     return bitmap_to32(dc->surface, px, py, 1, 1, &v, 1) ? gdi_colorref(v) : 0xFFFFFFFF;
+}
+static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
+{
+    {
+        gdi_shared_guard_ms sg;
+        if (__builtin_expect(static_cast<bool>(sg), 1)) {
+            uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+            if (!i) return 0xFFFFFFFF;
+            const gdi_slot &sl = gdi_slots[i];
+            uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+            if ((meta >> 16) != (v >> 16) || !gdi_type_matches(G_DC, (int)(meta & 0xFFu))) return 0xFFFFFFFF;
+            gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+            if (!o) return 0xFFFFFFFF;
+            int ty = (int)(meta & 0xFFu);
+            if (ty == G_MEMDC) {
+                if (gdi_obj_fast_trylock(o)) {
+                    bool valid = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) == meta &&
+                                 __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) == o;
+                    COLORREF res = valid ? get_pixel_core(static_cast<gdi_dc *>(o), x, y) : 0xFFFFFFFF;
+                    gdi_obj_fast_unlock(o);
+                    return res;
+                }
+            } else {
+                gdi_dc *dc = static_cast<gdi_dc *>(o);
+                if (!(dc->kind == 1 && dc->surface &&
+                      __atomic_load_n(&dc->surface->draw_inflight, __ATOMIC_ACQUIRE) != 0u))
+                    return get_pixel_core(dc, x, y);
+            }
+        }
+    }
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    return get_pixel_core(dc, x, y);
 }
 /* Round-trip a 32-bit pixel through a surface's pixel format (masks/bit-depth/palette) */
 static uint32_t surface_quantize_color(const gdi_bitmap *b, uint32_t px)
@@ -257,6 +288,38 @@ static uint32_t surface_quantize_color(const gdi_bitmap *b, uint32_t px)
 }
 static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
 {
+    /* Fast path for unclipped/single-rect ARGB G_MEMDC under shared GDI lock + per-DC fast_mu
+     * (skips exclusive 64-stripe gdi_lock and per-pixel pixman_region32 init/fini). */
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            gdi_bitmap *b = dc->surface;
+            if (!b || b == default_bitmap) return 0xFFFFFFFF;
+            if (__builtin_expect(!dc->track_bounds && !dc->visrgn && !dc->s.meta &&
+                                 (!dc->s.clip || !dc->s.clip->r.data) &&
+                                 b->top && b->w > 0 && b->h > 0 && b->argb(), 1)) {
+                double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
+                int64_t px = (int64_t)rnd(dx) + dc->origin.x, py = (int64_t)rnd(dy) + dc->origin.y;
+                int64_t x0 = std::max<int64_t>(0, (int64_t)dc->origin.x + dc->vis.left);
+                int64_t y0 = std::max<int64_t>(0, (int64_t)dc->origin.y + dc->vis.top);
+                int64_t x1 = std::min<int64_t>(b->w, (int64_t)dc->origin.x + dc->vis.right);
+                int64_t y1 = std::min<int64_t>(b->h, (int64_t)dc->origin.y + dc->vis.bottom);
+                if (dc->s.clip) {
+                    if (!pixman_region32_not_empty(&dc->s.clip->r)) return 0xFFFFFFFF;
+                    const pixman_box32_t &ce = dc->s.clip->r.extents;
+                    x0 = std::max<int64_t>(x0, (int64_t)dc->origin.x + ce.x1);
+                    y0 = std::max<int64_t>(y0, (int64_t)dc->origin.y + ce.y1);
+                    x1 = std::min<int64_t>(x1, (int64_t)dc->origin.x + ce.x2);
+                    y1 = std::min<int64_t>(y1, (int64_t)dc->origin.y + ce.y2);
+                }
+                if (px < x0 || py < y0 || px >= x1 || py >= y1) return 0xFFFFFFFF;
+                uint32_t col = gdi_dc_pixel(dc, c, false);
+                uint32_t *dst = (uint32_t *)(b->top + (ptrdiff_t)py * b->pitch) + px;
+                *dst = dc->s.rop2 == 13 ? col : gdi_rop2(dc->s.rop2, col, *dst);
+                return gdi_colorref(col);
+            }
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFF; }
     if (dc->mf) {

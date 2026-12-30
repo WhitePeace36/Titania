@@ -2145,28 +2145,11 @@ void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out, bool clip_to_surface)
         pixman_region32_translate(out, dc->origin.x, dc->origin.y);
     }
 }
-static inline uint32_t rop2(int r, uint32_t p, uint32_t d)
-{
-    switch (r) {
-    case 13: return p;
-    case 1: return 0;
-    case 16: return 0xFFFFFFFF;
-    case 11: return d;
-    case 7: return p ^ d;
-    case 6: return ~d;
-    }
-    unsigned t = (unsigned)(r - 1);
-    uint32_t o = 0;
-    if (t & 1) o |= ~p & ~d;
-    if (t & 2) o |= ~p & d;
-    if (t & 4) o |= p & ~d;
-    if (t & 8) o |= p & d;
-    return o;   /* all 32 bits, alpha too, as Windows' DIB engine */
-}
+static inline uint32_t rop2(int r, uint32_t p, uint32_t d) { return gdi_rop2(r, p, d); }
 extern "C" void tt_gdi_brush_resolve_pal(gdi_dc *dc, gdi_brush *b);
 bool gdi_brush_paint(gdi_dc *dc, gdi_paint *p)
 {
-    gdi_brush *b = static_cast<gdi_brush *>(gdi_get(dc->s.brush, G_BRUSH));
+    gdi_brush *b = static_cast<gdi_brush *>(gdi_get_shared(dc->s.brush, G_BRUSH));
     if (!b || b->style == 1) return false;
     *p = gdi_paint();
     p->rop2 = dc->s.rop2;
@@ -2184,7 +2167,7 @@ bool gdi_brush_paint(gdi_dc *dc, gdi_paint *p)
 }
 bool gdi_pen_paint(gdi_dc *dc, gdi_paint *p)
 {
-    gdi_pen *pen = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
+    gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
     if (!pen || (pen->style & 0xF) == 5) return false;
     *p = gdi_paint();
     p->rop2 = dc->s.rop2;

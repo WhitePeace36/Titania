@@ -126,23 +126,37 @@ IMMDevice_ *get_dev(int flow, UINT id)
 /* the device ID of the default endpoint (what WAVE_MAPPER stands for) */
 UINT default_id(int flow)
 {
-    IMMDevice_ *def = get_dev(flow, WAVE_MAPPER);
+    IMMDeviceEnumerator_ *en = enumerator();
+    if (!en) return 0;
+    IMMDevice_ *def = nullptr;
     UINT r = 0;
-    if (!def) return 0;
-    WCHAR *want = nullptr;
-    def->GetId(&want);
-    for (UINT i = 0, n = num_devs(flow); i < n && want; i++) {
-        IMMDevice_ *d = get_dev(flow, i);
-        WCHAR *id = nullptr;
-        if (d && d->GetId(&id) == S_OK && id) {
-            bool same = tt_wcslen(id) == tt_wcslen(want) && !memcmp(id, want, tt_wcslen(id) * sizeof(WCHAR));
-            tt_CoTaskMemFree(id);
-            if (same) { r = i; d->Release(); break; }
+    if (en->GetDefaultAudioEndpoint(flow, 0 /* eConsole */, &def) == S_OK && def) {
+        WCHAR *want = nullptr;
+        if (def->GetId(&want) == S_OK && want) {
+            size_t want_len = tt_wcslen(want);
+            IMMDeviceCollection_ *col = nullptr;
+            if (en->EnumAudioEndpoints(flow, 1 /* DEVICE_STATE_ACTIVE */, &col) == S_OK && col) {
+                UINT n = 0;
+                col->GetCount(&n);
+                for (UINT i = 0; i < n; i++) {
+                    IMMDevice_ *d = nullptr;
+                    if (col->Item(i, &d) == S_OK && d) {
+                        WCHAR *id = nullptr;
+                        if (d->GetId(&id) == S_OK && id) {
+                            bool same = tt_wcslen(id) == want_len && !memcmp(id, want, want_len * sizeof(WCHAR));
+                            tt_CoTaskMemFree(id);
+                            if (same) { r = i; d->Release(); break; }
+                        }
+                        d->Release();
+                    }
+                }
+                col->Release();
+            }
+            tt_CoTaskMemFree(want);
         }
-        if (d) d->Release();
+        def->Release();
     }
-    tt_CoTaskMemFree(want);
-    def->Release();
+    en->Release();
     return r;
 }
 /* the endpoint's friendly name, cut to the 31 characters a caps structure holds */
@@ -1123,7 +1137,7 @@ ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr
 /* the device number that waveOutGetVolume and waveOutSetVolume were given instead of a handle; -1: a handle, or nothing */
 int volume_device(HANDLE h)
 {
-    if ((ULONG_PTR)h == WAVE_MAPPER) h = (HANDLE)(ULONG_PTR)default_id(eRender_);
+    if ((ULONG_PTR)h == WAVE_MAPPER) return (int)default_id(eRender_);
     return !h || (ULONG_PTR)h < num_devs(eRender_) ? (int)(ULONG_PTR)h : -1;
 }
 MMRESULT session_get_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, DWORD *vol)

@@ -585,7 +585,7 @@ uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg)
     gdi_bitmap *b = dc->surface;
     uint32_t rgb;
     if ((c >> 24) == 0x01) {
-        gdi_palette *p = static_cast<gdi_palette *>(gdi_get(dc->s.palette, G_PAL));
+        gdi_palette *p = static_cast<gdi_palette *>(gdi_get_shared(dc->s.palette, G_PAL));
         uint32_t e = 0, i = c & 0xFFFF;
         if (p && !p->entries.empty()) e = p->entries[i < p->entries.size() ? i : 0];
         rgb = (e & 0xFF) << 16 | (e & 0xFF00) | ((e >> 16) & 0xFF);

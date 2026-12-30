@@ -500,6 +500,7 @@ bool sync_gl_children(struct tt_wl_window *ww, bool commit_parent);
 void detach_gl_children(struct tt_wl_window *ww);
 void warp_dispatch(void);
 void warp_forget(struct tt_wl_window *ww);
+void ptr_focus_sync_locked(void);
 extern const struct xdg_wm_base_listener wm_base_listener;
 extern const struct xdg_surface_listener xdg_surface_listener;
 extern struct tt_wl_ks_t ks;

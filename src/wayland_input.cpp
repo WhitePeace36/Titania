@@ -893,16 +893,132 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
     if (win) tt_user_on_pointer_enter(win, false);
     if (!grabbing && (win || had_buttons)) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
 }
+/* Lock-free seqlock snapshot of pointer_focus window & coordinate mapping (synced on tt_wl_unlock
+ * only when changed) so 1000-8000 Hz ptr_motion/ptr_axis/ptr_axis_value120 skip tt_wl_lock(). */
+struct alignas(64) PtrFocusSnap {
+    uint32_t seq;
+    struct tt_wl_window *ww;
+    tt_window *win;
+    struct wl_surface *vk_surface;
+    int app_w, app_h, surf_w, surf_h, vk_x, vk_y, vk_w, vk_h;
+};
+static PtrFocusSnap g_ptr_focus;
+
+void tt_wl::ptr_focus_sync_locked(void)
+{
+    struct tt_wl_window *ww = wl.pointer_focus;
+    tt_window *win = ww ? ww->win : NULL;
+    if (!ww || !win) {
+        if (!g_ptr_focus.ww && !g_ptr_focus.win) return;
+        uint32_t q = __atomic_load_n(&g_ptr_focus.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ptr_focus.seq, q + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&g_ptr_focus.ww, (struct tt_wl_window *)NULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ptr_focus.win, (tt_window *)NULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ptr_focus.vk_surface, (struct wl_surface *)NULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ptr_focus.seq, q + 2u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (g_ptr_focus.ww == ww && g_ptr_focus.win == win && g_ptr_focus.vk_surface == ww->vk_surface &&
+        g_ptr_focus.app_w == ww->app_w && g_ptr_focus.app_h == ww->app_h &&
+        g_ptr_focus.surf_w == ww->surf_w && g_ptr_focus.surf_h == ww->surf_h &&
+        g_ptr_focus.vk_x == ww->vk_x && g_ptr_focus.vk_y == ww->vk_y &&
+        g_ptr_focus.vk_w == ww->vk_w && g_ptr_focus.vk_h == ww->vk_h)
+        return;
+    uint32_t q = __atomic_load_n(&g_ptr_focus.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.seq, q + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_ptr_focus.ww, ww, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.win, win, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.vk_surface, ww->vk_surface, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.app_w, ww->app_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.app_h, ww->app_h, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.surf_w, ww->surf_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.surf_h, ww->surf_h, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.vk_x, ww->vk_x, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.vk_y, ww->vk_y, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.vk_w, ww->vk_w, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.vk_h, ww->vk_h, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ptr_focus.seq, q + 2u, __ATOMIC_RELEASE);
+}
+
+static inline bool ptr_focus_read_fast(PtrFocusSnap *out)
+{
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t q1 = __atomic_load_n(&g_ptr_focus.seq, __ATOMIC_ACQUIRE);
+        if (q1 & 1u) continue;
+        __asm__ __volatile__("" ::: "memory");
+        out->ww = __atomic_load_n(&g_ptr_focus.ww, __ATOMIC_RELAXED);
+        out->win = __atomic_load_n(&g_ptr_focus.win, __ATOMIC_RELAXED);
+        out->vk_surface = __atomic_load_n(&g_ptr_focus.vk_surface, __ATOMIC_RELAXED);
+        out->app_w = __atomic_load_n(&g_ptr_focus.app_w, __ATOMIC_RELAXED);
+        out->app_h = __atomic_load_n(&g_ptr_focus.app_h, __ATOMIC_RELAXED);
+        out->surf_w = __atomic_load_n(&g_ptr_focus.surf_w, __ATOMIC_RELAXED);
+        out->surf_h = __atomic_load_n(&g_ptr_focus.surf_h, __ATOMIC_RELAXED);
+        out->vk_x = __atomic_load_n(&g_ptr_focus.vk_x, __ATOMIC_RELAXED);
+        out->vk_y = __atomic_load_n(&g_ptr_focus.vk_y, __ATOMIC_RELAXED);
+        out->vk_w = __atomic_load_n(&g_ptr_focus.vk_w, __ATOMIC_RELAXED);
+        out->vk_h = __atomic_load_n(&g_ptr_focus.vk_h, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        __asm__ __volatile__("" ::: "memory");
+        if (__atomic_load_n(&g_ptr_focus.seq, __ATOMIC_RELAXED) == q1) return true;
+    }
+    return false;
+}
+
+static inline tt_window *ptr_focus_win_fast(void)
+{
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t q1 = __atomic_load_n(&g_ptr_focus.seq, __ATOMIC_ACQUIRE);
+        if (q1 & 1u) continue;
+        __asm__ __volatile__("" ::: "memory");
+        tt_window *win = __atomic_load_n(&g_ptr_focus.win, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        __asm__ __volatile__("" ::: "memory");
+        if (__atomic_load_n(&g_ptr_focus.seq, __ATOMIC_RELAXED) == q1) return win;
+    }
+    tt_wl_lock();
+    struct tt_wl_window *ww = wl.pointer_focus;
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
+    return win;
+}
+
+static inline void map_pointer_snap(const PtrFocusSnap &s, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
+{
+    double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
+    bool vk = pointer_surface && pointer_surface == s.vk_surface;
+    if (s.app_w == s.surf_w && s.app_h == s.surf_h) {
+        if (vk) { x += s.vk_x; y += s.vk_y; }
+        *ax = x; *ay = y;
+        return;
+    }
+    if (!vk) { x -= s.vk_x; y -= s.vk_y; }
+    int w = s.vk_w > 0 ? s.vk_w : s.surf_w, h = s.vk_h > 0 ? s.vk_h : s.surf_h;
+    *ax = x * s.app_w / (w ? w : 1); *ay = y * s.app_h / (h ? h : 1);
+}
+
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
     (void)d; (void)t;
     if (__atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE)) return;
-    tt_wl_lock();
-    struct tt_wl_window *ww = wl.pointer_focus;
-    tt_window *win = ww ? ww->win : NULL;
-    if (!ww || !win || wl.locked || warp_swallow(ww, x, y)) { tt_wl_unlock(); return; }
-    double ax, ay; map_pointer(ww, x, y, &ax, &ay);
-    tt_wl_unlock();
+    tt_window *win = NULL;
+    double ax = 0, ay = 0;
+    bool warp_active = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) && !__atomic_load_n(&pw.seen, __ATOMIC_ACQUIRE);
+    PtrFocusSnap snap;
+    if (__builtin_expect(!warp_active && ptr_focus_read_fast(&snap), 1)) {
+        if (__atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE)) return;
+        if (!snap.ww || !snap.win) return;
+        win = snap.win;
+        map_pointer_snap(snap, x, y, &ax, &ay);
+    } else {
+        tt_wl_lock();
+        struct tt_wl_window *ww = wl.pointer_focus;
+        win = ww ? ww->win : NULL;
+        if (!ww || !win || wl.locked || warp_swallow(ww, x, y)) { tt_wl_unlock(); return; }
+        map_pointer(ww, x, y, &ax, &ay);
+        tt_wl_unlock();
+    }
     pframe.has_motion = true;
     pframe.motion_win = win;
     pframe.ax = ax;
@@ -934,10 +1050,7 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
     (void)d; (void)t;
     if (axis > 1) return;
     /* fallback for compositors without value120: 10 units ~= one notch */
-    tt_wl_lock();
-    struct tt_wl_window *ww = wl.pointer_focus;
-    tt_window *win = ww ? ww->win : NULL;
-    tt_wl_unlock();
+    tt_window *win = ptr_focus_win_fast();
     if (!win) return;
     pframe.axis_legacy[axis] += wl_fixed_to_double(value);
     pframe.has_axis_legacy[axis] = true;
@@ -954,10 +1067,7 @@ static void ptr_axis_value120(void *d, struct wl_pointer *p, uint32_t axis, int3
     /* value120 maps 1:1 to WHEEL_DELTA (120 per notch); Wayland down = positive, Win32 down = negative */
     pframe.axis_have120 = true;
     if (axis > 1) return;
-    tt_wl_lock();
-    struct tt_wl_window *ww = wl.pointer_focus;
-    tt_window *win = ww ? ww->win : NULL;
-    tt_wl_unlock();
+    tt_window *win = ptr_focus_win_fast();
     if (!win) return;
     pframe.axis_v120[axis] += v120;
     pframe.has_axis120[axis] = true;

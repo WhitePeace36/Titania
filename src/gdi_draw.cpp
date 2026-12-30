@@ -66,7 +66,7 @@ struct pen_info { bool null = true, cosmetic = true; double width = 1; int style
 pen_info pen_of(gdi_dc *dc)
 {
     pen_info pi;
-    gdi_pen *p = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
+    gdi_pen *p = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
     if (!p) return pi;
     int st = p->style & 0xF;
     if (st == 5) return pi;
@@ -307,7 +307,7 @@ void draw_figures(gdi_dc *dc, const figures *fill_figs, bool winding, bool latti
         } else if (!pi.null && gdi_pen_paint(dc, &pen)) {
             do_stroke = true;
             if (dc->track_bounds) {
-                gdi_pen *gp_obj = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
+                gdi_pen *gp_obj = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
                 if (gp_obj && (!pi.cosmetic || (gp_obj->ext && (gp_obj->style & 0x10000 /* PS_GEOMETRIC */)))) {
                     bool any = false;
                     int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
@@ -639,20 +639,20 @@ static WINAPI TT_NOSP BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
     if (__builtin_expect(old && (((uintptr_t)old & 0xFFFu) > 0xFF8u), 0))
         return move_to_ex_slow(h, x, y, old);
     {
-        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-        if (!dc) return FALSE;
-        if (__builtin_expect(dc->mf != nullptr, 0)) goto slow;
-        if (old) {
-            double cx = dc->s.cur_x, cy = dc->s.cur_y;
-            LONG ix = (LONG)cx, iy = (LONG)cy;
-            if (__builtin_expect((double)ix != cx || (double)iy != cy, 0)) goto slow;
-            if (__builtin_expect(!tt_poke(&old->x, ix) || !tt_poke(&old->y, iy), 0)) return FALSE;
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (old) {
+                double cx = dc->s.cur_x, cy = dc->s.cur_y;
+                LONG ix = (LONG)cx, iy = (LONG)cy;
+                if (__builtin_expect((double)ix != cx || (double)iy != cy, 0)) goto slow;
+                if (__builtin_expect(!tt_poke(&old->x, ix) || !tt_poke(&old->y, iy), 0)) return FALSE;
+            }
+            dc->s.cur_x = x; dc->s.cur_y = y;
+            if (__builtin_expect(recording(dc), 0)) {
+                dc->path.new_fig = true; dc->path.use_fig_start = false;
+            }
+            return TRUE;
         }
-        dc->s.cur_x = x; dc->s.cur_y = y;
-        if (__builtin_expect(recording(dc), 0)) {
-            dc->path.new_fig = true; dc->path.use_fig_start = false;
-        }
-        return TRUE;
     }
 slow:
     return move_to_ex_slow(h, x, y, old);
@@ -725,59 +725,60 @@ static inline __attribute__((always_inline)) void fast_cosmetic_seg(
 static WINAPI TT_NOSP BOOL tt_LineTo(HDC h, int x, int y)
 {
     {
-        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-        if (__builtin_expect(!dc, 0)) return FALSE;
-        const gdi_bitmap *b = dc->surface;
-        if (__builtin_expect(dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !recording(dc) &&
-                             !dc->track_bounds && !dc->visrgn && !dc->s.meta &&
-                             (!dc->s.clip || !dc->s.clip->r.data) &&
-                             dc->origin.x == 0 && dc->origin.y == 0 &&
-                             !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
-                             dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
-                             dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
-                             dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
-                             dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
-                             dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
-                             dc->s.rop2 == 13 &&
-                             b && b->top && !b->window_surface && !b->view && b->argb(), 1)) {
-            double cx = dc->s.cur_x, cy = dc->s.cur_y;
-            int ix0 = (int)cx, iy0 = (int)cy;
-            if (__builtin_expect((double)ix0 == cx && (double)iy0 == cy, 1)) {
-                gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_locked_raw(dc->s.pen, G_PEN));
-                if (__builtin_expect(pen && !pen->ext && pen->style == 0 /* PS_SOLID */ && pen->width <= 1, 1)) {
-                    COLORREF col = (pen->handle == stock[19]) ? dc->s.dc_pen : pen->color;
-                    if (__builtin_expect((col >> 24) == 0u || (col >> 24) == 2u, 1)) {
-                        int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
-                        int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
-                        int64_t ax = (int64_t)ix0 + ox, ay = (int64_t)iy0 + oy;
-                        int64_t bx = (int64_t)x + ox, by = (int64_t)y + oy;
-                        if (__builtin_expect((ax >= 0x7FFFFFF || ax <= -0x7FFFFFF ||
-                                              ay >= 0x7FFFFFF || ay <= -0x7FFFFFF ||
-                                              bx >= 0x7FFFFFF || bx <= -0x7FFFFFF ||
-                                              by >= 0x7FFFFFF || by <= -0x7FFFFFF), 0)) {
-                            if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER);
-                            return FALSE;
-                        }
-                        int64_t dx = bx - ax, dy = by - ay;
-                        int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
-                        if (__builtin_expect(adx <= 4096 && ady <= 4096, 1)) {
-                            dc->s.cur_x = x; dc->s.cur_y = y;
-                            if (adx == 0 && ady == 0) return TRUE;
-                            int cx0 = dc->vis.left > 0 ? dc->vis.left : 0;
-                            int cy0 = dc->vis.top > 0 ? dc->vis.top : 0;
-                            int cx1 = dc->vis.right < b->w ? dc->vis.right : b->w;
-                            int cy1 = dc->vis.bottom < b->h ? dc->vis.bottom : b->h;
-                            if (dc->s.clip) {
-                                const pixman_box32_t &ce = dc->s.clip->r.extents;
-                                if (ce.x1 > cx0) cx0 = ce.x1;
-                                if (ce.y1 > cy0) cy0 = ce.y1;
-                                if (ce.x2 < cx1) cx1 = ce.x2;
-                                if (ce.y2 < cy1) cy1 = ce.y2;
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            const gdi_bitmap *b = dc->surface;
+            if (__builtin_expect(!recording(dc) &&
+                                 !dc->track_bounds && !dc->visrgn && !dc->s.meta &&
+                                 (!dc->s.clip || !dc->s.clip->r.data) &&
+                                 dc->origin.x == 0 && dc->origin.y == 0 &&
+                                 !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
+                                 dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
+                                 dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
+                                 dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
+                                 dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
+                                 dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
+                                 dc->s.rop2 == 13 &&
+                                 b && b->top && !b->view && b->argb(), 1)) {
+                double cx = dc->s.cur_x, cy = dc->s.cur_y;
+                int ix0 = (int)cx, iy0 = (int)cy;
+                if (__builtin_expect((double)ix0 == cx && (double)iy0 == cy, 1)) {
+                    gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
+                    if (__builtin_expect(pen && !pen->ext && pen->style == 0 /* PS_SOLID */ && pen->width <= 1, 1)) {
+                        COLORREF col = (pen->handle == stock[19]) ? dc->s.dc_pen : pen->color;
+                        if (__builtin_expect((col >> 24) == 0u || (col >> 24) == 2u, 1)) {
+                            int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                            int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                            int64_t ax = (int64_t)ix0 + ox, ay = (int64_t)iy0 + oy;
+                            int64_t bx = (int64_t)x + ox, by = (int64_t)y + oy;
+                            if (__builtin_expect((ax >= 0x7FFFFFF || ax <= -0x7FFFFFF ||
+                                                  ay >= 0x7FFFFFF || ay <= -0x7FFFFFF ||
+                                                  bx >= 0x7FFFFFF || bx <= -0x7FFFFFF ||
+                                                  by >= 0x7FFFFFF || by <= -0x7FFFFFF), 0)) {
+                                if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER);
+                                return FALSE;
                             }
-                            if (cx0 >= cx1 || cy0 >= cy1) return TRUE;
-                            uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
-                            fast_cosmetic_seg(b->top, b->pitch, cx0, cy0, cx1, cy1, px, ax, ay, bx, by);
-                            return TRUE;
+                            int64_t dx = bx - ax, dy = by - ay;
+                            int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+                            if (__builtin_expect(adx <= 4096 && ady <= 4096, 1)) {
+                                dc->s.cur_x = x; dc->s.cur_y = y;
+                                if (adx == 0 && ady == 0) return TRUE;
+                                int cx0 = dc->vis.left > 0 ? dc->vis.left : 0;
+                                int cy0 = dc->vis.top > 0 ? dc->vis.top : 0;
+                                int cx1 = dc->vis.right < b->w ? dc->vis.right : b->w;
+                                int cy1 = dc->vis.bottom < b->h ? dc->vis.bottom : b->h;
+                                if (dc->s.clip) {
+                                    const pixman_box32_t &ce = dc->s.clip->r.extents;
+                                    if (ce.x1 > cx0) cx0 = ce.x1;
+                                    if (ce.y1 > cy0) cy0 = ce.y1;
+                                    if (ce.x2 < cx1) cx1 = ce.x2;
+                                    if (ce.y2 < cy1) cy1 = ce.y2;
+                                }
+                                if (cx0 >= cx1 || cy0 >= cy1) return TRUE;
+                                uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
+                                fast_cosmetic_seg(b->top, b->pitch, cx0, cy0, cx1, cy1, px, ax, ay, bx, by);
+                                return TRUE;
+                            }
                         }
                     }
                 }
@@ -840,63 +841,64 @@ static WINAPI TT_NOSP BOOL tt_Polyline(HDC h, const POINT *pts, int n)
 {
     if (__builtin_expect(!pts, 0)) return FALSE;
     {
-        gdi_guard_ms_in g; gdi_dc *dc = dc_locked(h);
-        if (__builtin_expect(!dc, 0)) return FALSE;
-        if (__builtin_expect(n < 2, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* Win11 */
-        const gdi_bitmap *b = dc->surface;
-        if (__builtin_expect(n <= 64 && dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !recording(dc) &&
-                             !dc->track_bounds && !dc->visrgn && !dc->s.meta &&
-                             (!dc->s.clip || !dc->s.clip->r.data) &&
-                             dc->origin.x == 0 && dc->origin.y == 0 &&
-                             !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
-                             dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
-                             dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
-                             dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
-                             dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
-                             dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
-                             dc->s.rop2 == 13 &&
-                             b && b->top && !b->window_surface && !b->view && b->argb(), 1)) {
-            gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_locked_raw(dc->s.pen, G_PEN));
-            if (__builtin_expect(pen && !pen->ext && pen->style == 0 /* PS_SOLID */ && pen->width <= 1, 1)) {
-                COLORREF col = (pen->handle == stock[19]) ? dc->s.dc_pen : pen->color;
-                if (__builtin_expect((col >> 24) == 0u || (col >> 24) == 2u, 1)) {
-                    int64_t lx[64], ly[64];
-                    int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
-                    int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
-                    bool in_range = true;
-                    for (int i = 0; i < n; i++) {
-                        uint32_t ux = 0, uy = 0;
-                        if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0))
-                            return FALSE;
-                        int64_t ax = (int64_t)(int32_t)ux + ox;
-                        int64_t ay = (int64_t)(int32_t)uy + oy;
-                        lx[i] = ax; ly[i] = ay;
-                        if (ax < -(int64_t)0x40000000 || ax > (int64_t)0x40000000 ||
-                            ay < -(int64_t)0x40000000 || ay > (int64_t)0x40000000) in_range = false;
-                        if (i > 0) {
-                            int64_t dx = ax - lx[i - 1], dy = ay - ly[i - 1];
-                            if ((dx < 0 ? -dx : dx) > 4096 || (dy < 0 ? -dy : dy) > 4096) in_range = false;
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (__builtin_expect(n < 2, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* Win11 */
+            const gdi_bitmap *b = dc->surface;
+            if (__builtin_expect(n <= 64 && !recording(dc) &&
+                                 !dc->track_bounds && !dc->visrgn && !dc->s.meta &&
+                                 (!dc->s.clip || !dc->s.clip->r.data) &&
+                                 dc->origin.x == 0 && dc->origin.y == 0 &&
+                                 !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
+                                 dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
+                                 dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
+                                 dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
+                                 dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
+                                 dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
+                                 dc->s.rop2 == 13 &&
+                                 b && b->top && !b->view && b->argb(), 1)) {
+                gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_shared(dc->s.pen, G_PEN));
+                if (__builtin_expect(pen && !pen->ext && pen->style == 0 /* PS_SOLID */ && pen->width <= 1, 1)) {
+                    COLORREF col = (pen->handle == stock[19]) ? dc->s.dc_pen : pen->color;
+                    if (__builtin_expect((col >> 24) == 0u || (col >> 24) == 2u, 1)) {
+                        int64_t lx[64], ly[64];
+                        int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                        int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                        bool in_range = true;
+                        for (int i = 0; i < n; i++) {
+                            uint32_t ux = 0, uy = 0;
+                            if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0))
+                                return FALSE;
+                            int64_t ax = (int64_t)(int32_t)ux + ox;
+                            int64_t ay = (int64_t)(int32_t)uy + oy;
+                            lx[i] = ax; ly[i] = ay;
+                            if (ax < -(int64_t)0x40000000 || ax > (int64_t)0x40000000 ||
+                                ay < -(int64_t)0x40000000 || ay > (int64_t)0x40000000) in_range = false;
+                            if (i > 0) {
+                                int64_t dx = ax - lx[i - 1], dy = ay - ly[i - 1];
+                                if ((dx < 0 ? -dx : dx) > 4096 || (dy < 0 ? -dy : dy) > 4096) in_range = false;
+                            }
                         }
-                    }
-                    if (__builtin_expect(in_range, 1)) {
-                        int cx0 = dc->vis.left > 0 ? dc->vis.left : 0;
-                        int cy0 = dc->vis.top > 0 ? dc->vis.top : 0;
-                        int cx1 = dc->vis.right < b->w ? dc->vis.right : b->w;
-                        int cy1 = dc->vis.bottom < b->h ? dc->vis.bottom : b->h;
-                        if (dc->s.clip) {
-                            const pixman_box32_t &ce = dc->s.clip->r.extents;
-                            if (ce.x1 > cx0) cx0 = ce.x1;
-                            if (ce.y1 > cy0) cy0 = ce.y1;
-                            if (ce.x2 < cx1) cx1 = ce.x2;
-                            if (ce.y2 < cy1) cy1 = ce.y2;
+                        if (__builtin_expect(in_range, 1)) {
+                            int cx0 = dc->vis.left > 0 ? dc->vis.left : 0;
+                            int cy0 = dc->vis.top > 0 ? dc->vis.top : 0;
+                            int cx1 = dc->vis.right < b->w ? dc->vis.right : b->w;
+                            int cy1 = dc->vis.bottom < b->h ? dc->vis.bottom : b->h;
+                            if (dc->s.clip) {
+                                const pixman_box32_t &ce = dc->s.clip->r.extents;
+                                if (ce.x1 > cx0) cx0 = ce.x1;
+                                if (ce.y1 > cy0) cy0 = ce.y1;
+                                if (ce.x2 < cx1) cx1 = ce.x2;
+                                if (ce.y2 < cy1) cy1 = ce.y2;
+                            }
+                            if (cx0 < cx1 && cy0 < cy1) {
+                                uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
+                                for (int i = 0; i + 1 < n; i++)
+                                    fast_cosmetic_seg(b->top, b->pitch, cx0, cy0, cx1, cy1, px,
+                                                      lx[i], ly[i], lx[i + 1], ly[i + 1]);
+                            }
+                            return TRUE;
                         }
-                        if (cx0 < cx1 && cy0 < cy1) {
-                            uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
-                            for (int i = 0; i + 1 < n; i++)
-                                fast_cosmetic_seg(b->top, b->pitch, cx0, cy0, cx1, cy1, px,
-                                                  lx[i], ly[i], lx[i + 1], ly[i + 1]);
-                        }
-                        return TRUE;
                     }
                 }
             }
@@ -969,6 +971,20 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
 }
 static WINAPI __attribute__((noinline)) BOOL polygon_impl(HDC h, const POINT *pts, int n)
 {
+    if (!pts) return FALSE;
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (n < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (gdi_brush_shared_safe(dc->s.brush)) {
+                const POINT *src = pts;
+                guest_points copy;
+                if (!copy.take(&src, (size_t)n)) return FALSE;
+                figure f = points_figure(dc, src, (size_t)n); f.closed = true;
+                return emit(dc, { f }, true, dc->s.polyfill == 2, true);
+            }
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
     if (n < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* Win11 */
@@ -1153,10 +1169,8 @@ static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n
 
 /* ------------------------------------------------------------------ shapes */
 
-static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
+static BOOL rectangle_core(gdi_dc *dc, int l, int t, int r, int b)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
     if (dc->mf) {
         tt_mf_rect(dc, MF_RECTANGLE, l, t, r, b);
         if (dc->track_bounds) {
@@ -1229,10 +1243,20 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
     draw_figures(dc, fill_f.empty() ? nullptr : &fill_f, false, false, &stroke_f, need);
     return TRUE;
 }
-static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
+static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
 {
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (gdi_brush_shared_safe(dc->s.brush)) return rectangle_core(dc, l, t, r, b);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc) return FALSE;
+    return rectangle_core(dc, l, t, r, b);
+}
+static BOOL ellipse_core(gdi_dc *dc, int l, int t, int r, int b)
+{
     if (dc->mf) { tt_mf_rect(dc, MF_ELLIPSE, l, t, r, b); if (!recording(dc)) return TRUE; }
     if (recording(dc)) {
         double dl, dt, dr, db;
@@ -1253,10 +1277,20 @@ static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
     f.x.pop_back(); f.y.pop_back();
     return emit(dc, { f }, true);
 }
-static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
+static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
 {
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (gdi_brush_shared_safe(dc->s.brush)) return ellipse_core(dc, l, t, r, b);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return ellipse_core(dc, l, t, r, b);
+}
+static BOOL roundrect_core(gdi_dc *dc, int l, int t, int r, int b, int ew, int eh)
+{
     if (dc->mf) { tt_mf_roundrect(dc, l, t, r, b, ew, eh); if (!recording(dc)) return TRUE; }
     if (recording(dc)) {
         double dl, dt, dr, db;
@@ -1323,6 +1357,18 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
     ellipse_points(dc, dl, db - 2 * ry, dl + 2 * rx, db, M_PI, M_PI / 2, f.x, f.y, dev_coords);
     ellipse_points(dc, dr - 2 * rx, db - 2 * ry, dr, db, 3 * M_PI / 2, M_PI / 2, f.x, f.y, dev_coords);
     return emit(dc, { f }, true);
+}
+static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
+{
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (gdi_brush_shared_safe(dc->s.brush)) return roundrect_core(dc, l, t, r, b, ew, eh);
+        }
+    }
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return roundrect_core(dc, l, t, r, b, ew, eh);
 }
 /* kind: 0 Arc, 1 Chord, 2 Pie, 3 ArcTo */
 static WINAPI __attribute__((noinline)) BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
