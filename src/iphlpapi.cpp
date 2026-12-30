@@ -3463,7 +3463,8 @@ static WINAPI DWORD tt_CreateSortedAddressPairs(const void *srcs, ULONG nsrc, co
     free(order);
     if (!mib_track(mem)) { tt_heap_free(mem); return ERR_NOT_ENOUGH_MEMORY; }
     if (!tt_mem_writable(pairs, sizeof *pairs) || !tt_mem_writable(count, sizeof *count) ||
-        !tt_poke(pairs, p) || !tt_poke(count, ndst)) {
+        !tt_poke(count, ndst) || !tt_poke(pairs, p)) {
+        (void)tt_poke(count, (ULONG)0);
         tt_FreeMibTable(mem);
         return ERR_INVALID_PARAMETER;
     }

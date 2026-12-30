@@ -22738,3 +22738,13 @@ src/hlink.cpp                         ^test_h47_p1_com01_05_aba_1440\b
 src/combase_internal_ext.cpp          ^test_h47_p1_com01_05_aba_1440\b
 src/oleaut32_record.cpp               ^test_h47_p1_com01_05_aba_1440\b
 tests/test_h47_p1_com01_05_aba_1440.c ^test_h47_p1_com01_05_aba_1440\b
+
+# test_h46_p1_pko03_av5_6_1440: Bug Hunt 46 P1 H46-PKO-03, H46-PKO-09, H46-AV-05, H46-AV-06
+src/iphlpapi.cpp                      ^test_h46_p1_pko03_av5_6_1440\b
+src/credman.cpp                       ^test_h46_p1_pko03_av5_6_1440\b
+src/com_runtime.cpp                   ^test_h46_p1_pko03_av5_6_1440\b
+src/ntdll_rtl_str_ext.cpp             ^test_h46_p1_pko03_av5_6_1440\b
+src/ntdll_propset.cpp                 ^test_h46_p1_pko03_av5_6_1440\b
+src/crypt32_ext.cpp                   ^test_h46_p1_pko03_av5_6_1440\b
+src/winspool_ext.cpp                  ^test_h46_p1_pko03_av5_6_1440\b
+tests/test_h46_p1_pko03_av5_6_1440.c  ^test_h46_p1_pko03_av5_6_1440\b

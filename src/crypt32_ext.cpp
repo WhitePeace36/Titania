@@ -2705,8 +2705,8 @@ static WINAPI BOOL tt_CryptObjectLocatorInitialize(const void *params, void *cb_
     }
     if (!tt_mem_writable(out_h, sizeof *out_h) ||
         (out_ctx && !tt_mem_writable(out_ctx, sizeof *out_ctx)) ||
-        !tt_poke(out_h, (void *)id) ||
-        (out_ctx && !tt_poke(out_ctx, (void *)nullptr))) {
+        (out_ctx && !tt_poke(out_ctx, (void *)nullptr)) ||
+        !tt_poke(out_h, (void *)id)) {
         (void)tt_poke(out_h, (void *)nullptr);
         {
             tt::ScopedLock lk(g_cr26_mu);

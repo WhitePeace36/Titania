@@ -1000,9 +1000,9 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
     }
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     DWORD n = (DWORD)v.size();
-    if (!tt_poke(out, arr) || !tt_poke(count, n)) {
-        tt_poke(out, (CREDENTIAL_<C> **)nullptr);
-        tt_poke(count, (DWORD)0);
+    if (!tt_poke(count, n) || !tt_poke(out, arr)) {
+        (void)tt_poke(count, (DWORD)0);
+        (void)tt_poke(out, (CREDENTIAL_<C> **)nullptr);
         OPENSSL_cleanse(b, total);
         tt_heap_free(b);
         tt_set_last_error(998 /* ERROR_NOACCESS */);
@@ -1483,9 +1483,9 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     }
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     DWORD n = (DWORD)v.size();
-    if (!tt_poke(out, arr) || !tt_poke(count, n)) {
-        tt_poke(out, (CREDENTIAL_<C> **)nullptr);
-        tt_poke(count, (DWORD)0);
+    if (!tt_poke(count, n) || !tt_poke(out, arr)) {
+        (void)tt_poke(count, (DWORD)0);
+        (void)tt_poke(out, (CREDENTIAL_<C> **)nullptr);
         OPENSSL_cleanse(b, total);
         tt_heap_free(b);
         tt_set_last_error(998 /* ERROR_NOACCESS */);

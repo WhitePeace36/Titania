@@ -322,11 +322,22 @@ static WINAPI NTSTATUS tt_RtlpEnsureBufferSize(ULONG flags, RTL_BUFFER_ *buf, SI
             if (!(flags & 1u) && b.Buffer && b.Size) {
                 if (!tt_probe_read_range(b.Buffer, b.Size, &st)) return st;
                 BYTE chunk[4096];
-                for (SIZE_T off = 0; off < b.Size; ) {
-                    SIZE_T n = (b.Size - off) < sizeof(chunk) ? (b.Size - off) : sizeof(chunk);
-                    if (!tt_peek_copy(chunk, b.Buffer + off, n) || !tt_poke_copy(b.StaticBuffer + off, chunk, n))
-                        return ST_ACCESS_VIOLATION;
-                    off += n;
+                uintptr_t d_addr = (uintptr_t)b.StaticBuffer, s_addr = (uintptr_t)b.Buffer;
+                if (d_addr > s_addr && d_addr - s_addr < b.Size) {
+                    SIZE_T rem = b.Size;
+                    while (rem > 0) {
+                        SIZE_T n = rem < sizeof(chunk) ? rem : sizeof(chunk);
+                        rem -= n;
+                        if (!tt_peek_copy(chunk, b.Buffer + rem, n) || !tt_poke_copy(b.StaticBuffer + rem, chunk, n))
+                            return ST_ACCESS_VIOLATION;
+                    }
+                } else {
+                    for (SIZE_T off = 0; off < b.Size; ) {
+                        SIZE_T n = (b.Size - off) < sizeof(chunk) ? (b.Size - off) : sizeof(chunk);
+                        if (!tt_peek_copy(chunk, b.Buffer + off, n) || !tt_poke_copy(b.StaticBuffer + off, chunk, n))
+                            return ST_ACCESS_VIOLATION;
+                        off += n;
+                    }
                 }
             }
             old_buf = b.Buffer;

@@ -93,6 +93,20 @@ constexpr DWORD ERR_SPL_NO_STARTDOC_ = 3003;
 constexpr DWORD ERR_MONITOR_EXISTS_ = 3006;
 constexpr DWORD ERR_PROC_EXISTS_ = 3007;
 
+static size_t wstr_alloc_bytes(const tt_wstr &s) noexcept
+{
+    size_t b = 0;
+    return tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &b) ? b : (size_t)PTRDIFF_MAX;
+}
+template <typename C>
+static bool try_tree_insert_probe(const C &, size_t extra = 0) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u;
+    if (need < 64u) need = 64u;
+    if (extra && !tt::checked_add(need, extra, &need)) return false;
+    return tt::try_alloc_probe(need);
+}
+
 static tt_wstr w_of(const char16_t *s) { return tt_wstr((const WCHAR *)s); }
 static tt_wstr lower_w(const tt_wstr &s)
 {
@@ -411,6 +425,97 @@ spooler_state &S()
     return *st;
 }
 
+static bool reg_set_locked(spooler_state &s, const tt_wstr &root, const tt_wstr &sub,
+                           const tt_wstr &orig_sub, const tt_wstr &lval,
+                           tt_wstr &&vname, reg_value &&rv)
+{
+    auto rit = s.reg.find(root);
+    size_t need = 0;
+    auto add_need = [&](size_t x) noexcept -> bool { return tt::checked_add(need, x, &need); };
+    if (rit == s.reg.end() && !add_need(sizeof(decltype(s.reg)::value_type) + 64u + wstr_alloc_bytes(root)))
+        return false;
+    bool need_sub = (rit == s.reg.end());
+    decltype(rit->second.end()) kit{};
+    if (!need_sub) {
+        kit = rit->second.find(sub);
+        need_sub = (kit == rit->second.end());
+    }
+    if (need_sub && !add_need(sizeof(decltype(rit->second)::value_type) + 64u + wstr_alloc_bytes(sub)))
+        return false;
+    if ((need_sub || kit->second.orig_subkey.empty()) && !orig_sub.empty() && !add_need(wstr_alloc_bytes(orig_sub)))
+        return false;
+    bool need_val = need_sub || kit->second.values.find(lval) == kit->second.values.end();
+    if (need_val && !add_need(sizeof(decltype(kit->second.values)::value_type) + 64u + wstr_alloc_bytes(lval)))
+        return false;
+    if (need && !tt::try_alloc_probe(need)) return false;
+    auto &bag = s.reg[root][sub];
+    if (bag.orig_subkey.empty() && !orig_sub.empty()) bag.orig_subkey = orig_sub;
+    bag.values[lval] = { std::move(vname), std::move(rv) };
+    return true;
+}
+static bool add_str_bytes(size_t &sum, const tt_wstr &s) noexcept
+{
+    return tt::checked_add(sum, wstr_alloc_bytes(s), &sum);
+}
+static bool add_str_bytes(size_t &sum, const std::string &s) noexcept
+{
+    size_t b = 0;
+    return tt::checked_add(s.size(), (size_t)1u, &b) && tt::checked_add(sum, b, &sum);
+}
+static bool add_elem_str_bytes(size_t &sum, const tt_printer_desc &d) noexcept
+{
+    return add_str_bytes(sum, d.name) && add_str_bytes(sum, d.port) &&
+           add_str_bytes(sum, d.driver) && add_str_bytes(sum, d.comment) &&
+           add_str_bytes(sum, d.location);
+}
+static bool add_elem_str_bytes(size_t &sum, const tt_custom_form &f) noexcept
+{
+    return add_str_bytes(sum, f.name);
+}
+static bool add_elem_str_bytes(size_t &sum, const monitor_entry &m) noexcept
+{
+    return add_str_bytes(sum, m.name) && add_str_bytes(sum, m.env) && add_str_bytes(sum, m.dll);
+}
+static bool add_elem_str_bytes(size_t &sum, const port_entry &p) noexcept
+{
+    return add_str_bytes(sum, p.name) && add_str_bytes(sum, p.monitor) && add_str_bytes(sum, p.desc);
+}
+static bool add_elem_str_bytes(size_t &sum, const proc_entry &p) noexcept
+{
+    return add_str_bytes(sum, p.name) && add_str_bytes(sum, p.env) && add_str_bytes(sum, p.dll);
+}
+static bool add_elem_str_bytes(size_t &sum, const driver_entry &d) noexcept
+{
+    return add_str_bytes(sum, d.name) && add_str_bytes(sum, d.env) &&
+           add_str_bytes(sum, d.driver_path) && add_str_bytes(sum, d.data_file) &&
+           add_str_bytes(sum, d.config_file) && add_str_bytes(sum, d.help_file) &&
+           add_str_bytes(sum, d.monitor_name) && add_str_bytes(sum, d.default_datatype) &&
+           add_str_bytes(sum, d.mfg) && add_str_bytes(sum, d.provider) &&
+           add_str_bytes(sum, d.print_processor);
+}
+static bool add_elem_str_bytes(size_t &sum, const tt_job_record &j) noexcept
+{
+    return add_str_bytes(sum, j.printer) && add_str_bytes(sum, j.machine) &&
+           add_str_bytes(sum, j.user) && add_str_bytes(sum, j.document) &&
+           add_str_bytes(sum, j.datatype) && add_str_bytes(sum, j.print_processor) &&
+           add_str_bytes(sum, j.parameters) && add_str_bytes(sum, j.driver) &&
+           add_str_bytes(sum, j.status_str) && add_str_bytes(sum, j.spool_path);
+}
+static bool add_elem_str_bytes(size_t &sum, const std::pair<tt_wstr, reg_value> &kv) noexcept
+{
+    return add_str_bytes(sum, kv.first);
+}
+template <typename T>
+static bool try_copy_vec_locked(std::vector<T> &out, const std::vector<T> &src)
+{
+    if (src.empty()) return true;
+    size_t sb = 0;
+    for (const auto &e : src) if (!add_elem_str_bytes(sb, e)) return false;
+    if ((sb && !tt::try_alloc_probe(sb)) || !tt::try_vec_grow(out, src.size())) return false;
+    for (const auto &e : src) out.push_back(e);
+    return true;
+}
+
 /* ---- ABI structs (verified on both x64 and i386) */
 struct form_info_1_ { DWORD Flags; void *pName; SIZE Size; RECT ImageableArea; };
 struct monitor_info_1_ { void *pName; };
@@ -553,22 +658,30 @@ size_t job_info_sz(DWORD lv)
 
 std::vector<tt_printer_desc> tt_ext_dynamic_printers(void)
 {
+    std::vector<tt_printer_desc> out;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
-    return s.dynamic_printers;
+    (void)try_copy_vec_locked(out, s.dynamic_printers);
+    return out;
 }
 void tt_ext_apply_printer_overrides(tt_printer_desc &d)
 {
+    tt_wstr key = lower_w(d.name);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    auto it = s.printer_overrides.find(lower_w(d.name));
+    auto it = s.printer_overrides.find(key);
     if (it != s.printer_overrides.end()) {
         const tt_printer_desc &o = it->second;
-        if (!o.port.empty()) d.port = o.port;
-        if (!o.driver.empty()) d.driver = o.driver;
-        d.comment = o.comment;
-        d.location = o.location;
+        if ((!o.port.empty() && !tt::try_str_reserve(d.port, o.port.size())) ||
+            (!o.driver.empty() && !tt::try_str_reserve(d.driver, o.driver.size())) ||
+            !tt::try_str_reserve(d.comment, o.comment.size()) ||
+            !tt::try_str_reserve(d.location, o.location.size()))
+            return;
+        if (!o.port.empty()) d.port.assign(o.port);
+        if (!o.driver.empty()) d.driver.assign(o.driver);
+        d.comment.assign(o.comment);
+        d.location.assign(o.location);
         d.status = o.status;
         if (o.attributes) d.attributes = o.attributes;
     }
@@ -576,31 +689,41 @@ void tt_ext_apply_printer_overrides(tt_printer_desc &d)
 /* the printer's default DEVMODE as SetPrinter (levels 2, 8, 9: one user here) or PrinterProperties left it */
 bool tt_ext_default_devmode(const tt_wstr &name, tt_devmodew *out)
 {
+    tt_wstr key = lower_w(name);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    auto it = s.default_devmodes.find(lower_w(name));
+    auto it = s.default_devmodes.find(key);
     if (it == s.default_devmodes.end()) return false;
     *out = it->second;
     return true;
 }
 static void set_default_devmode(const tt_wstr &name, const tt_devmodew &dm)
 {
+    tt_wstr key = lower_w(name);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    s.default_devmodes[lower_w(name)] = dm;
+    auto it = s.default_devmodes.find(key);
+    if (it != s.default_devmodes.end()) {
+        it->second = dm;
+    } else if (try_tree_insert_probe(s.default_devmodes, wstr_alloc_bytes(key))) {
+        s.default_devmodes.emplace(std::move(key), dm);
+    }
 }
 bool tt_ext_is_printer_deleted(const WCHAR *name)
 {
     if (!name) return false;
+    tt_wstr key = lower_w(name);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    return s.deleted_printers.count(lower_w(name)) != 0;
+    return s.deleted_printers.count(key) != 0;
 }
 std::vector<tt_custom_form> tt_ext_custom_forms(void)
 {
+    std::vector<tt_custom_form> out;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    return s.custom_forms;
+    (void)try_copy_vec_locked(out, s.custom_forms);
+    return out;
 }
 bool tt_ext_find_custom_form(const WCHAR *name, tt_custom_form *out)
 {
@@ -608,17 +731,28 @@ bool tt_ext_find_custom_form(const WCHAR *name, tt_custom_form *out)
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     for (const auto &f : s.custom_forms) {
-        if (tt_ws_same_name(f.name, name)) { if (out) *out = f; return true; }
+        if (tt_ws_same_name(f.name, name)) {
+            if (out) {
+                if (!tt::try_str_reserve(out->name, f.name.size())) return false;
+                out->name.assign(f.name);
+                out->flags = f.flags;
+                out->w = f.w;
+                out->h = f.h;
+                out->area = f.area;
+            }
+            return true;
+        }
     }
     return false;
 }
 void tt_ext_job_register(const tt_job_record &rec)
 {
+    tt_job_record r = rec;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    tt_job_record r = rec;
+    if (!tt::try_vec_grow(s.jobs, s.jobs.size() + 1)) return;
     r.position = (DWORD)s.jobs.size() + 1;
-    s.jobs.push_back(r);
+    s.jobs.push_back(std::move(r));
 }
 void tt_ext_job_update_size(DWORD job_id, DWORD add_bytes)
 {
@@ -669,17 +803,20 @@ static BOOL add_form_impl(HANDLE hp, DWORD level, const void *pForm, bool wide)
     if (name.empty()) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
     if (f.Size.cx <= 0 || f.Size.cy <= 0) { tt_set_last_error(ERR_INVALID_FORM_SIZE_); return FALSE; }
     if (tt_ws_is_builtin_form(name.c_str())) { tt_set_last_error(ERR_FILE_EXISTS_); return FALSE; }
+    tt_custom_form cf;
+    cf.name = name;
+    cf.flags = f.Flags & ~1u; /* never FORM_BUILTIN */
+    cf.w = f.Size.cx; cf.h = f.Size.cy;
+    cf.area = f.ImageableArea;
     spooler_state &s = S();
     {
         tt::ScopedLock g(s.mu);
-        for (const auto &cf : s.custom_forms)
-            if (tt_ws_same_name(cf.name, name.c_str())) { tt_set_last_error(ERR_FILE_EXISTS_); return FALSE; }
-        tt_custom_form cf;
-        cf.name = name;
-        cf.flags = f.Flags & ~1u; /* never FORM_BUILTIN */
-        cf.w = f.Size.cx; cf.h = f.Size.cy;
-        cf.area = f.ImageableArea;
-        s.custom_forms.push_back(cf);
+        for (const auto &ef : s.custom_forms)
+            if (tt_ws_same_name(ef.name, name.c_str())) { tt_set_last_error(ERR_FILE_EXISTS_); return FALSE; }
+        if (!tt::try_vec_grow(s.custom_forms, s.custom_forms.size() + 1)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE;
+        }
+        s.custom_forms.push_back(std::move(cf));
     }
     tt_ext_notify_printer_change(nullptr, 0x10000 /* PRINTER_CHANGE_ADD_FORM */);
     return TRUE;
@@ -774,7 +911,7 @@ static BOOL enum_monitors_impl(const WCHAR *server, DWORD level, void *buf, DWOR
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
-        list = s.monitors;
+        if (!try_copy_vec_locked(list, s.monitors)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     }
     size_t sz = level == 1 ? sizeof(monitor_info_1_) : sizeof(monitor_info_2_);
     ext_packer pk(buf, cb, sz * list.size(), wide);
@@ -850,12 +987,14 @@ static BOOL add_monitor_impl(const WCHAR *server, DWORD level, const void *pMon,
         FreeLibrary_(hm);
         if (!fn) { tt_set_last_error(127 /* ERROR_PROC_NOT_FOUND */); return FALSE; }
     }
+    monitor_entry me{ name, w_of(valid_env), dll, false };
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &m : s.monitors)
         if (tt_ws_same_name(m.name, name.c_str())) { tt_set_last_error(ERR_MONITOR_EXISTS_); return FALSE; }
-    s.monitors.push_back({ name, w_of(valid_env), dll, false });
+    if (!tt::try_vec_grow(s.monitors, s.monitors.size() + 1)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    s.monitors.push_back(std::move(me));
     tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
@@ -910,7 +1049,7 @@ static BOOL enum_ports_impl(const WCHAR *server, DWORD level, void *buf, DWORD c
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
-        list = s.ports;
+        if (!try_copy_vec_locked(list, s.ports)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     }
     /* Include any dynamic/CUPS printer ports not already in the list */
     for (const auto &p : tt_printers()) {
@@ -968,6 +1107,7 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     if (!read_wstr_nonempty(monitor, wmon)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_wstr pname = read_str_arg(pi.pName, wide);
     if (pname.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    port_entry pe{ pname, wmon, wmon, 1, false };
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
@@ -976,7 +1116,8 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     if (!mon_ok) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     for (const auto &p : s.ports)
         if (tt_ws_same_name(p.name, pname.c_str())) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    s.ports.push_back({ pname, wmon, wmon, 1, false });
+    if (!tt::try_vec_grow(s.ports, s.ports.size() + 1)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    s.ports.push_back(std::move(pe));
     return TRUE;
 }
 static WINAPI BOOL tt_AddPortExW(LPWSTR srv, DWORD lv, BYTE *buf, LPWSTR mon) { return add_port_ex_impl(srv, lv, buf, mon, true); }
@@ -1078,7 +1219,7 @@ static BOOL enum_print_processors_impl(const WCHAR *server, const WCHAR *env, DW
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
-        list = s.procs;
+        if (!try_copy_vec_locked(list, s.procs)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     }
     ext_packer pk(buf, cb, sizeof(proc_info_1_) * list.size(), wide);
     for (size_t i = 0; i < list.size(); i++) {
@@ -1113,12 +1254,14 @@ static BOOL add_print_processor_impl(const WCHAR *server, const WCHAR *env, cons
     if (!read_wstr_nonempty(path, wpath) || !read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env, false);
     if (!valid_env) return FALSE;
+    proc_entry pe{ wname, w_of(valid_env), wpath, false };
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.procs)
         if (tt_ws_same_name(p.name, wname.c_str())) { tt_set_last_error(ERR_PROC_EXISTS_); return FALSE; }
-    s.procs.push_back({ wname, w_of(valid_env), wpath, false });
+    if (!tt::try_vec_grow(s.procs, s.procs.size() + 1)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    s.procs.push_back(std::move(pe));
     return TRUE;
 }
 static WINAPI BOOL tt_AddPrintProcessorW(LPWSTR srv, LPWSTR env, LPWSTR path, LPWSTR name) { return add_print_processor_impl(srv, env, path, name); }
@@ -1287,12 +1430,14 @@ static BOOL add_print_providor_impl(const WCHAR *server, DWORD level, const void
     if (name.empty() || dll.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env.empty() ? nullptr : env.c_str(), false);
     if (!valid_env) return FALSE;
+    prov_entry pe{ name, w_of(valid_env), dll, false };
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.provs)
         if (tt_ws_same_name(p.name, name.c_str())) { tt_set_last_error(ERR_ALREADY_EXISTS_); return FALSE; }
-    s.provs.push_back({ name, w_of(valid_env), dll, false });
+    if (!tt::try_vec_grow(s.provs, s.provs.size() + 1)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    s.provs.push_back(std::move(pe));
     return TRUE;
 }
 static WINAPI BOOL tt_AddPrintProvidorW(LPWSTR srv, DWORD lv, BYTE *p) { return add_print_providor_impl(srv, lv, p, true); }
@@ -1351,7 +1496,15 @@ static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWO
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
         for (const auto &d : s.drivers) {
-            if (all_envs || tt_ws_same_name(d.env, (const WCHAR *)valid_env)) list.push_back(d);
+            if (all_envs || tt_ws_same_name(d.env, (const WCHAR *)valid_env)) {
+                size_t sb = 0;
+                if (!add_elem_str_bytes(sb, d) || (sb && !tt::try_alloc_probe(sb)) ||
+                    !tt::try_vec_grow(list, list.size() + 1)) {
+                    tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+                    return FALSE;
+                }
+                list.push_back(d);
+            }
         }
     }
     size_t hdr_bytes = sz * list.size();
@@ -1436,10 +1589,13 @@ static BOOL add_printer_driver_ex_impl(const WCHAR *server, DWORD level, const v
         bool updated = false;
         for (auto &d : s.drivers) {
             if (tt_ws_same_name(d.name, name.c_str()) && tt_ws_same_name(d.env, (const WCHAR *)valid_env)) {
-                d = de; updated = true; break;
+                d = std::move(de); updated = true; break;
             }
         }
-        if (!updated) s.drivers.push_back(de);
+        if (!updated) {
+            if (!tt::try_vec_grow(s.drivers, s.drivers.size() + 1)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+            s.drivers.push_back(std::move(de));
+        }
     }
     tt_ext_notify_printer_change(nullptr, 0x10000000 /* PRINTER_CHANGE_ADD_PRINTER_DRIVER */);
     return TRUE;
@@ -1624,6 +1780,8 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
     tt_devmodew dm = {}, parsed = {};
     tt_ws_default_devmode(d, &dm);
     bool have_dm = p2.pDevMode && read_devmode_safe(p2.pDevMode, wide, &parsed);
+    tt_wstr lpn = lower_w(pname);
+    tt_printer_desc d_copy = d;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
@@ -1634,9 +1792,13 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
                 return nullptr;
             }
         }
-        s.deleted_printers.erase(lower_w(pname));
-        s.dynamic_printers.push_back(d);
-        s.default_devmodes.erase(lower_w(pname));   /* a re-added name starts from the driver's default */
+        if (!tt::try_vec_grow(s.dynamic_printers, s.dynamic_printers.size() + 1)) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+            return nullptr;
+        }
+        s.deleted_printers.erase(lpn);
+        s.dynamic_printers.push_back(std::move(d_copy));
+        s.default_devmodes.erase(lpn);   /* a re-added name starts from the driver's default */
     }
     if (have_dm && tt_printer_merge_devmode(pname.c_str(), &parsed, &dm)) set_default_devmode(pname, dm);
     HANDLE h = nullptr;
@@ -1657,6 +1819,7 @@ static WINAPI BOOL tt_DeletePrinter(HANDLE hp)
     tt_printer_desc d;
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return FALSE;
     if (is_srv) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    tt_wstr ldn = lower_w(d.name);
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
@@ -1668,9 +1831,14 @@ static WINAPI BOOL tt_DeletePrinter(HANDLE hp)
                 break;
             }
         }
-        s.printer_overrides.erase(lower_w(d.name));
-        s.default_devmodes.erase(lower_w(d.name));
-        if (!was_dyn) s.deleted_printers.insert(lower_w(d.name));
+        if (!was_dyn && !s.deleted_printers.count(ldn) &&
+            !try_tree_insert_probe(s.deleted_printers, wstr_alloc_bytes(ldn))) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+            return FALSE;
+        }
+        s.printer_overrides.erase(ldn);
+        s.default_devmodes.erase(ldn);
+        if (!was_dyn) s.deleted_printers.insert(std::move(ldn));
     }
     tt_ext_notify_printer_change(d.name.c_str(), 0x4 /* PRINTER_CHANGE_DELETE_PRINTER */);
     return TRUE;
@@ -1743,12 +1911,36 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         break;
     default: tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
+    tt_wstr ldn = lower_w(d.name);
+    tt_printer_desc d_ovr = d, d_dyn = d;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        s.printer_overrides[lower_w(d.name)] = d;
-        if (new_dm) s.default_devmodes[lower_w(d.name)] = dm;
-        for (auto &dp : s.dynamic_printers) if (tt_ws_same_name(dp.name, d.name.c_str())) dp = d;
+        size_t need = 0;
+        auto add_need = [&](size_t x) noexcept -> bool { return tt::checked_add(need, x, &need); };
+        auto oit = s.printer_overrides.find(ldn);
+        if (oit == s.printer_overrides.end() &&
+            (!add_need(sizeof(decltype(s.printer_overrides)::value_type) + 64u) || !add_need(wstr_alloc_bytes(ldn)))) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE;
+        }
+        auto dit = new_dm ? s.default_devmodes.find(ldn) : s.default_devmodes.end();
+        if (new_dm && dit == s.default_devmodes.end() &&
+            (!add_need(sizeof(decltype(s.default_devmodes)::value_type) + 64u) || !add_need(wstr_alloc_bytes(ldn)))) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE;
+        }
+        if (need && !tt::try_alloc_probe(need)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+        if (oit != s.printer_overrides.end()) oit->second = std::move(d_ovr);
+        else s.printer_overrides.emplace(ldn, std::move(d_ovr));
+        if (new_dm) {
+            if (dit != s.default_devmodes.end()) dit->second = dm;
+            else s.default_devmodes.emplace(std::move(ldn), dm);
+        }
+        for (auto &dp : s.dynamic_printers) {
+            if (tt_ws_same_name(dp.name, d.name.c_str())) {
+                dp = std::move(d_dyn);
+                break;
+            }
+        }
     }
     tt_ws_update_handle_desc(hp, d, &dm);
     tt_ext_notify_printer_change(d.name.c_str(), 0x2 /* PRINTER_CHANGE_SET_PRINTER */);
@@ -1790,9 +1982,15 @@ static WINAPI BOOL tt_AddPrinterConnectionW(LPWSTR name)
         for (const WCHAR *p = wname.c_str(); *p; p++) if (*p == '\\') slash = p;
         if (!slash || !tt_printer_find(slash + 1, &d)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     }
+    tt_wstr key = lower_w(wname);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    s.connected_printers.insert(lower_w(wname));
+    if (!s.connected_printers.count(key)) {
+        if (!try_tree_insert_probe(s.connected_printers, wstr_alloc_bytes(key))) {
+            tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE;
+        }
+        s.connected_printers.insert(std::move(key));
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_AddPrinterConnectionA(LPSTR name)
@@ -1804,9 +2002,10 @@ static WINAPI BOOL tt_DeletePrinterConnectionW(LPWSTR name)
 {
     tt_wstr wname;
     if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    tt_wstr key = lower_w(wname);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    if (!s.connected_printers.erase(lower_w(wname))) {
+    if (!s.connected_printers.erase(key)) {
         tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE;
     }
     return TRUE;
@@ -1838,9 +2037,20 @@ static BOOL enum_jobs_impl(HANDLE hp, DWORD first, DWORD count, DWORD level, voi
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        std::vector<tt_job_record> matching;
-        for (const auto &j : s.jobs) if (tt_ws_same_name(j.printer, d.name.c_str())) matching.push_back(j);
-        for (DWORD i = first; i < matching.size() && list.size() < count; i++) list.push_back(matching[i]);
+        DWORD seen = 0;
+        for (const auto &j : s.jobs) {
+            if (!tt_ws_same_name(j.printer, d.name.c_str())) continue;
+            if (seen >= first && list.size() < count) {
+                size_t sb = 0;
+                if (!add_elem_str_bytes(sb, j) || (sb && !tt::try_alloc_probe(sb)) ||
+                    !tt::try_vec_grow(list, list.size() + 1)) {
+                    tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+                    return FALSE;
+                }
+                list.push_back(j);
+            }
+            seen++;
+        }
     }
     ext_packer pk(buf, cb, sz * list.size(), wide);
     for (size_t i = 0; i < list.size(); i++) pack_job(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i]);
@@ -1880,7 +2090,16 @@ static BOOL get_job_impl(HANDLE hp, DWORD job_id, DWORD level, void *buf, DWORD 
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         for (const auto &j : s.jobs) {
-            if (j.id == job_id && tt_ws_same_name(j.printer, d.name.c_str())) { rec = j; found = true; break; }
+            if (j.id == job_id && tt_ws_same_name(j.printer, d.name.c_str())) {
+                size_t sb = 0;
+                if (!add_elem_str_bytes(sb, j) || (sb && !tt::try_alloc_probe(sb))) {
+                    tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+                    return FALSE;
+                }
+                rec = j;
+                found = true;
+                break;
+            }
         }
     }
     if (!found) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
@@ -2164,13 +2383,14 @@ static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
             rv.data = staged;
         }
     }
+    tt_wstr lvname = lower_w(vname);
+    tt_wstr orig_sub = (!sub.empty() && !kname.empty()) ? kname : tt_wstr();
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
-        auto &bag = s.reg[root][sub];
-        if (bag.orig_subkey.empty() && !sub.empty() && !kname.empty()) bag.orig_subkey = kname;
-        bag.values[lower_w(vname)] = { vname, std::move(rv) };
+        if (!reg_set_locked(s, root, sub, orig_sub, lvname, std::move(vname), std::move(rv)))
+            return ERR_NOT_ENOUGH_MEM_;
     }
     return ERR_SUCCESS_;
 }
@@ -2206,6 +2426,7 @@ static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
     if (ptype && !tt_probe_write_range(ptype, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
     if (cb && (!data || !tt_probe_write_range(data, cb, &st))) return ERR_INVALID_USER_BUF_;
     tt_wstr sub = normalize_reg_subkey(root, key ? kname.c_str() : nullptr);
+    tt_wstr lvname = lower_w(vname);
     reg_value rv;
     bool found = false;
     {
@@ -2216,7 +2437,7 @@ static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
         if (rit != s.reg.end()) {
             auto kit = rit->second.find(sub);
             if (kit != rit->second.end()) {
-                auto vit = kit->second.values.find(lower_w(vname));
+                auto vit = kit->second.values.find(lvname);
                 if (vit != kit->second.values.end()) { rv = vit->second.second; found = true; }
             }
         }
@@ -2279,13 +2500,14 @@ static DWORD delete_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHA
     tt_wstr kname, vname;
     if (!probe_reg_wstr(val, true, &vname) || !probe_reg_wstr(key, false, &kname)) return ERR_INVALID_PARAM_;
     tt_wstr sub = normalize_reg_subkey(root, key ? kname.c_str() : nullptr);
+    tt_wstr lvname = lower_w(vname);
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     auto rit = s.reg.find(root);
     if (rit == s.reg.end()) return ERR_FILE_NOT_FOUND_;
     auto kit = rit->second.find(sub);
     if (kit == rit->second.end()) return ERR_FILE_NOT_FOUND_;
-    if (!kit->second.values.erase(lower_w(vname))) return ERR_FILE_NOT_FOUND_;
+    if (!kit->second.values.erase(lvname)) return ERR_FILE_NOT_FOUND_;
     return ERR_SUCCESS_;
 }
 static WINAPI DWORD tt_DeletePrinterDataExW(HANDLE h, LPCWSTR key, LPCWSTR val) { return delete_printer_data_ex_impl(h, key, val); }
@@ -2307,15 +2529,20 @@ static DWORD enum_printer_data_impl(HANDLE hp, DWORD idx, void *vname, DWORD cb_
     if (cb_vname && (!vname || !tt_probe_write_range(vname, cb_vname, &st))) return ERR_INVALID_USER_BUF_;
     if (cb_data && (!data || !tt_probe_write_range(data, cb_data, &st))) return ERR_INVALID_USER_BUF_;
     std::vector<std::pair<tt_wstr, reg_value>> items;
+    tt_wstr sub = normalize_reg_subkey(root, (const WCHAR *)u"PrinterDriverData");
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
-        tt_wstr sub = normalize_reg_subkey(root, (const WCHAR *)u"PrinterDriverData");
         auto rit = s.reg.find(root);
         if (rit != s.reg.end()) {
             auto kit = rit->second.find(sub);
             if (kit != rit->second.end()) {
+                size_t sb = 0;
+                for (const auto &kv : kit->second.values)
+                    if (!add_elem_str_bytes(sb, kv.second)) return ERR_NOT_ENOUGH_MEM_;
+                if ((sb && !tt::try_alloc_probe(sb)) || !tt::try_vec_grow(items, kit->second.values.size()))
+                    return ERR_NOT_ENOUGH_MEM_;
                 for (const auto &kv : kit->second.values) items.push_back(kv.second);
             }
         }
@@ -2397,6 +2624,11 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
                     auto kit = rit->second.find(sub);
                     if (kit != rit->second.end()) {
                         key_found = true;
+                        size_t sb = 0;
+                        for (const auto &kv : kit->second.values)
+                            if (!add_elem_str_bytes(sb, kv.second)) return ERR_NOT_ENOUGH_MEM_;
+                        if ((sb && !tt::try_alloc_probe(sb)) || !tt::try_vec_grow(items, kit->second.values.size()))
+                            return ERR_NOT_ENOUGH_MEM_;
                         for (const auto &kv : kit->second.values) items.push_back(kv.second);
                     }
                 }
@@ -2479,12 +2711,27 @@ static DWORD enum_printer_key_impl(HANDLE hp, const WCHAR *key, void *subkey, DW
                 if (k.empty()) continue;
                 if (prefix.empty()) {
                     size_t sl = k.find('\\');
-                    tt_wstr orig = kv.second.orig_subkey.empty() ? k : kv.second.orig_subkey;
-                    found_names.insert(sl == tt_wstr::npos ? orig : orig.substr(0, sl));
+                    const tt_wstr &src = kv.second.orig_subkey.empty() ? k : kv.second.orig_subkey;
+                    size_t len = (sl == tt_wstr::npos || sl > src.size()) ? src.size() : sl;
+                    tt_wstr part;
+                    if (!tt::try_str_reserve(part, len)) return ERR_NOT_ENOUGH_MEM_;
+                    part.assign(src, 0, len);
+                    if (!found_names.count(part)) {
+                        if (!try_tree_insert_probe(found_names, wstr_alloc_bytes(part))) return ERR_NOT_ENOUGH_MEM_;
+                        found_names.insert(std::move(part));
+                    }
                 } else if (k.size() > prefix.size() && k.compare(0, prefix.size(), prefix) == 0) {
-                    tt_wstr rest = (kv.second.orig_subkey.size() > prefix.size() ? kv.second.orig_subkey : k).substr(prefix.size());
-                    size_t sl = rest.find('\\');
-                    found_names.insert(sl == tt_wstr::npos ? rest : rest.substr(0, sl));
+                    const tt_wstr &src = (kv.second.orig_subkey.size() > prefix.size()) ? kv.second.orig_subkey : k;
+                    size_t rem = src.size() - prefix.size();
+                    size_t sl = src.find('\\', prefix.size());
+                    size_t len = (sl == tt_wstr::npos) ? rem : (sl - prefix.size());
+                    tt_wstr part;
+                    if (!tt::try_str_reserve(part, len)) return ERR_NOT_ENOUGH_MEM_;
+                    part.assign(src, prefix.size(), len);
+                    if (!found_names.count(part)) {
+                        if (!try_tree_insert_probe(found_names, wstr_alloc_bytes(part))) return ERR_NOT_ENOUGH_MEM_;
+                        found_names.insert(std::move(part));
+                    }
                 }
             }
         }
@@ -2534,9 +2781,22 @@ static WINAPI HANDLE tt_FindFirstPrinterChangeNotification(HANDLE hp, DWORD fdwF
     HANDLE ev = CreateEventW_(nullptr, TRUE, FALSE, nullptr);
     if (!ev) return INVALID_HANDLE_VALUE;
     tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
-    spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
-    s.notifies.push_back(notify_entry{ ev, std::move(ev_obj), d.name, is_srv, fdwFlags ? fdwFlags : 0xFFFFFFFFu, 0 });
+    notify_entry ne{ ev, std::move(ev_obj), d.name, is_srv, fdwFlags ? fdwFlags : 0xFFFFFFFFu, 0 };
+    bool pushed = false;
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        if (tt::try_vec_grow(s.notifies, s.notifies.size() + 1)) {
+            s.notifies.push_back(std::move(ne));
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+        if (CloseHandle_) CloseHandle_(ev);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+        return INVALID_HANDLE_VALUE;
+    }
     return ev;
 }
 
@@ -2559,12 +2819,17 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
     }
     UI("kernel32", ResetEvent, BOOL (WINAPI *)(HANDLE));
     DWORD changes = 0;
-    bool found = false;
+    bool found = false, oom = false;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         for (auto &n : s.notifies) {
             if (n.event == hChange && n.ev_obj.get() == cur.get()) {
+                if (info && s.notify_info_caps.find(info) == s.notify_info_caps.end() &&
+                    !try_tree_insert_probe(s.notify_info_caps)) {
+                    oom = true;
+                    break;
+                }
                 changes = n.pending_changes;
                 n.pending_changes = 0;
                 if (ResetEvent_) ResetEvent_(hChange);
@@ -2573,6 +2838,11 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
                 break;
             }
         }
+    }
+    if (oom) {
+        if (info) tt_heap_free(info);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+        return FALSE;
     }
     if (!found) {
         if (info) tt_heap_free(info);
@@ -2841,6 +3111,7 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
             return TRUE;
         }
         DWORD st_out = ERR_SUCCESS_;
+        port_entry pe{ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false };
         {
             spooler_state &s = S();
             tt::ScopedLock g(s.mu);
@@ -2848,7 +3119,8 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
             bool exists = false;
             for (const auto &p : s.ports) if (tt_ws_same_name(p.name, pname.c_str())) { exists = true; break; }
             if (exists) st_out = ERR_ALREADY_EXISTS_;
-            else s.ports.push_back({ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false });
+            else if (!tt::try_vec_grow(s.ports, s.ports.size() + 1)) st_out = ERR_NOT_ENOUGH_MEM_;
+            else s.ports.push_back(std::move(pe));
         }
         if (!set_status(st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return TRUE;
@@ -2992,7 +3264,8 @@ static WINAPI BOOL tt_BuildOtherNamesFromMachineName(WCHAR ***pNames, DWORD *pnN
     arr[0] = str0;
     arr[1] = str1;
     arr[2] = str2;
-    if (!tt_poke(pNames, arr) || !tt_poke(pnNames, (DWORD)3)) {
+    if (!tt_poke(pnNames, (DWORD)3) || !tt_poke(pNames, arr)) {
+        (void)tt_poke(pnNames, (DWORD)0);
         (void)tt_poke(pNames, (WCHAR **)nullptr);
         tt_heap_free(block);
         tt_set_last_error(ERR_INVALID_PARAM_);
@@ -3158,7 +3431,20 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     h->name = std::move(pname);
     h->is_file_port = tt_ws_same_name(h->name, (const WCHAR *)u"FILE:");
-    { tt::ScopedLock g(lmon_mu); h->gen = lmon_next_gen++; lmon_handles.insert(h); }
+    bool inserted = false;
+    {
+        tt::ScopedLock g(lmon_mu);
+        if (try_tree_insert_probe(lmon_handles)) {
+            h->gen = lmon_next_gen++;
+            lmon_handles.insert(h);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete h;
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+        return FALSE;
+    }
     if (!tt_poke(ph, (HANDLE)h)) {
         { tt::ScopedLock g(lmon_mu); lmon_handles.erase(h); }
         delete h;
@@ -3459,7 +3745,19 @@ static WINAPI HANDLE tt_OpenPrintProcessor(LPWSTR port, void *open_data)
     h->doc_name = read_str_arg(od.pDocumentName, true);
     h->output = read_str_arg(od.pOutputFile, true);
     h->job_id = od.JobId;
-    { tt::ScopedLock g(wp_mu); wp_handles.insert(h); }
+    bool inserted = false;
+    {
+        tt::ScopedLock g(wp_mu);
+        if (try_tree_insert_probe(wp_handles)) {
+            wp_handles.insert(h);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete h;
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+        return nullptr;
+    }
     return (HANDLE)h;
 }
 
@@ -3785,6 +4083,8 @@ static WINAPI DWORD spl_DeletePrinterKeyW(HANDLE h, LPCWSTR key_name)
         sub = lower_w(wk);
         while (!sub.empty() && sub.back() == '\\') sub.pop_back();
     }
+    tt_wstr pfx;
+    if (!sub.empty()) { pfx = sub; pfx.push_back('\\'); }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     auto rit = s.reg.find(root);
@@ -3792,8 +4092,6 @@ static WINAPI DWORD spl_DeletePrinterKeyW(HANDLE h, LPCWSTR key_name)
     if (sub.empty()) {
         rit->second.clear();
     } else {
-        tt_wstr pfx = sub;
-        pfx.push_back('\\');
         for (auto it = rit->second.begin(); it != rit->second.end(); ) {
             if (it->first == sub || (it->first.size() > pfx.size() && it->first.compare(0, pfx.size(), pfx) == 0))
                 it = rit->second.erase(it);
@@ -4061,10 +4359,20 @@ static WINAPI void *spl_RouterAllocPrinterNotifyInfo(DWORD count)
         return nullptr;
     }
     info->Version = 2; info->Flags = 0; info->Count = 0;
+    bool inserted = false;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        s.notify_info_caps[info] = count;
+        if (s.notify_info_caps.find(info) != s.notify_info_caps.end() ||
+            try_tree_insert_probe(s.notify_info_caps)) {
+            s.notify_info_caps[info] = count;
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        tt_heap_free(info);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+        return nullptr;
     }
     return info;
 }
@@ -4129,7 +4437,13 @@ static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file)
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        s.unloaded_drivers.insert(key);
+        if (!s.unloaded_drivers.count(key)) {
+            if (!try_tree_insert_probe(s.unloaded_drivers, wstr_alloc_bytes(key))) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+                return FALSE;
+            }
+            s.unloaded_drivers.insert(std::move(key));
+        }
     }
     tt_ext_notify_printer_change(nullptr, 0x04000000u /* PRINTER_CHANGE_DELETE_PRINTER_DRIVER */);
     tt_set_last_error(ERR_SUCCESS_);
@@ -4263,7 +4577,8 @@ static WINAPI BOOL spl_CallDrvDevModeConversion(LPCWSTR driver, LPCWSTR printer,
     void *mem = tt_DllAllocSplMem(sizeof(tt_devmodew));
     if (!mem) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     memcpy(mem, &dm, sizeof(tt_devmodew));
-    if (!tt_poke(out_dm, mem) || !tt_poke(out_sz, (DWORD)sizeof(tt_devmodew))) {
+    if (!tt_poke(out_sz, (DWORD)sizeof(tt_devmodew)) || !tt_poke(out_dm, mem)) {
+        (void)tt_poke(out_sz, (DWORD)0);
         (void)tt_poke(out_dm, (void *)nullptr);
         tt_DllFreeSplMem(mem);
         tt_set_last_error(ERR_INVALID_PARAM_);
@@ -4294,17 +4609,17 @@ static WINAPI DWORD spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, D
             return ERR_INVALID_PARAM_;
         }
     }
-    tt::Ref ev_obj = tt::handle(notify, TT_OBJ_EVENT);
+    DWORD mask = flags ? flags : 0xFFFFFFFFu;
+    notify_entry ne{ notify, tt::handle(notify, TT_OBJ_EVENT), d.name, is_srv, mask, 0 };
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        DWORD mask = flags ? flags : 0xFFFFFFFFu;
         bool found = false;
         for (auto &n : s.notifies) {
             if (n.event == notify) {
-                if (ev_obj) {
-                    n.ev_obj = std::move(ev_obj);
-                    n.printer = d.name;
+                if (ne.ev_obj) {
+                    n.ev_obj = std::move(ne.ev_obj);
+                    n.printer = std::move(ne.printer);
                     n.is_server = is_srv;
                     n.watch_flags = mask;
                     n.pending_changes = 0;
@@ -4315,8 +4630,13 @@ static WINAPI DWORD spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, D
                 break;
             }
         }
-        if (!found && ev_obj)
-            s.notifies.push_back(notify_entry{ notify, std::move(ev_obj), d.name, is_srv, mask, 0 });
+        if (!found && ne.ev_obj) {
+            if (!tt::try_vec_grow(s.notifies, s.notifies.size() + 1)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+                return ERR_NOT_ENOUGH_MEM_;
+            }
+            s.notifies.push_back(std::move(ne));
+        }
     }
     tt_set_last_error(ERR_SUCCESS_);
     return ERR_SUCCESS_;
@@ -4577,12 +4897,12 @@ static WINAPI DWORD spl_UpdatePrinterRegUser(HKEY root, LPCWSTR subkey, LPCWSTR 
     reg_value rv;
     rv.type = 4 /* REG_DWORD */;
     if (!rv.set_bytes(&flags, sizeof(DWORD))) return ERR_NOT_ENOUGH_MEM_;
+    tt_wstr lp = lower_w(pname), lsk = lower_w(sk), lvn = lower_w(vn);
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        auto &bag = s.reg[lower_w(pname)][lower_w(sk)];
-        if (bag.orig_subkey.empty()) bag.orig_subkey = sk;
-        bag.values[lower_w(vn)] = { vn, std::move(rv) };
+        if (!reg_set_locked(s, lp, lsk, sk, lvn, std::move(vn), std::move(rv)))
+            return ERR_NOT_ENOUGH_MEM_;
     }
     tt_ext_notify_printer_change(pname.c_str(), 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */);
     return ERR_SUCCESS_;
@@ -4641,7 +4961,16 @@ static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
         }
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        s.user_devmodes[key] = parsed;
+        auto it = s.user_devmodes.find(key);
+        if (it != s.user_devmodes.end()) {
+            it->second = parsed;
+        } else {
+            if (!try_tree_insert_probe(s.user_devmodes, wstr_alloc_bytes(key))) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
+                return FALSE;
+            }
+            s.user_devmodes.emplace(std::move(key), parsed);
+        }
     }
     tt_ext_notify_printer_change(pname.c_str(), 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */);
     tt_set_last_error(ERR_SUCCESS_);
@@ -5483,9 +5812,10 @@ static WINAPI DWORD tt_DeleteJobNamedProperty(HANDLE hp, DWORD job_id, LPCWSTR n
     if (is_srv) return ERR_INVALID_PARAM_;
     if (!non_empty_wstr(name)) return ERR_INVALID_PARAM_;
     tt_wstr pname = lower_w(read_str_arg(name, true));
+    std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    auto it = s.job_props.find({ lower_w(d.name), job_id });
+    auto it = s.job_props.find(jkey);
     if (it == s.job_props.end()) return ERR_FILE_NOT_FOUND_;
     auto pit = it->second.find(pname);
     if (pit == it->second.end()) return ERR_FILE_NOT_FOUND_;
@@ -5571,12 +5901,13 @@ static WINAPI DWORD tt_EnumJobNamedProperties(HANDLE hp, DWORD job_id, DWORD *cn
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
     if (is_srv) return ERR_INVALID_PARAM_;
     std::vector<std::shared_ptr<stored_job_prop>> snap;
+    std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        auto it = s.job_props.find({ lower_w(d.name), job_id });
+        auto it = s.job_props.find(jkey);
         if (it != s.job_props.end()) {
-            snap.reserve(it->second.size());
+            if (!tt::try_vec_grow(snap, it->second.size())) return ERR_NOT_ENOUGH_MEM_;
             for (const auto &kv : it->second) snap.push_back(kv.second);
         }
     }
@@ -5671,11 +6002,12 @@ static WINAPI DWORD tt_GetJobNamedPropertyValue(HANDLE hp, DWORD job_id, LPCWSTR
     if (!non_empty_wstr(name) || !val || !tt_probe_write_range(val, sizeof(PrintPropertyValue_), &st))
         return ERR_INVALID_PARAM_;
     tt_wstr pname = lower_w(read_str_arg(name, true));
+    std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     std::shared_ptr<stored_job_prop> found;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        auto it = s.job_props.find({ lower_w(d.name), job_id });
+        auto it = s.job_props.find(jkey);
         if (it != s.job_props.end()) {
             auto pit = it->second.find(pname);
             if (pit != it->second.end()) found = pit->second;
@@ -5889,9 +6221,21 @@ static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *
         return ERR_INVALID_PARAM_;
     }
     tt_wstr key_name = lower_w(sp->orig_name);
+    std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    s.job_props[{ lower_w(d.name), job_id }][std::move(key_name)] = std::move(sp);
+    auto oit = s.job_props.find(jkey);
+    size_t need = 0;
+    auto add_need = [&](size_t x) noexcept -> bool { return tt::checked_add(need, x, &need); };
+    if (oit == s.job_props.end() &&
+        (!add_need(sizeof(decltype(s.job_props)::value_type) + 64u) || !add_need(wstr_alloc_bytes(jkey.first))))
+        return ERR_NOT_ENOUGH_MEM_;
+    bool need_inner = (oit == s.job_props.end() || oit->second.find(key_name) == oit->second.end());
+    if (need_inner &&
+        (!add_need(sizeof(decltype(oit->second)::value_type) + 64u) || !add_need(wstr_alloc_bytes(key_name))))
+        return ERR_NOT_ENOUGH_MEM_;
+    if (need && !tt::try_alloc_probe(need)) return ERR_NOT_ENOUGH_MEM_;
+    s.job_props[std::move(jkey)][std::move(key_name)] = std::move(sp);
     return ERR_SUCCESS_;
 }
 

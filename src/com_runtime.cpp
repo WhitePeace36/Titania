@@ -2063,10 +2063,17 @@ public:
                 { tt::AppCall app; m->AddRef(); }
                 refs.hold(m, safe_rel_unk);
             }
-            if (!tt_poke(&out[k], m)) { pos_ = saved_pos; return E_POINTER; }
             got[k++] = m;
         }
         if (fetched && !tt_poke(fetched, k)) { pos_ = saved_pos; return E_POINTER; }
+        for (ULONG j = 0; j < k; j++) {
+            if (!tt_poke(&out[j], got[j])) {
+                for (ULONG z = 0; z < j; z++) (void)tt_poke(&out[z], (IMoniker *)nullptr);
+                if (fetched) (void)tt_poke(fetched, (ULONG)0);
+                pos_ = saved_pos;
+                return E_POINTER;
+            }
+        }
         for (ULONG j = 0; j < k; j++) refs.give(got[j]);
         return (k == n) ? S_OK : S_FALSE;
     }
@@ -2076,8 +2083,10 @@ public:
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = MonikerEnum::create(items_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        MonikerEnum *c = MonikerEnum::create(items_, pos_);
+        if (!c) return E_OUTOFMEMORY;
+        if (!tt_poke(out, (IEnumMoniker *)c)) { c->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 

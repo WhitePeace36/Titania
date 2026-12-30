@@ -9760,6 +9760,7 @@ print("TEST_P0_BODYCAM_EAC_P9_1440 OK")
 '
 run "test_h46_p1_oom03_06_dd_1440 (Hunt 46 P1 H46-PKO-10 ddraw copy_rect overlap, H46-OOM-06 extract re-key, H46-OOM-03 hash probes, H46-AV-03 tt_peek_copy)" "TEST_H46_P1_OOM03_06_DD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h46_p1_oom03_06_dd_1440.exe
 run "test_h47_p1_com01_05_aba_1440 (Hunt 47 P1 H47-COM-01/04/05/09/10 + H46-PKO-03/09: ABA-safe handle rollbacks, MFTEnum poke order, RecordInfo overlap copy, chained-SEH COM drainers)" "TEST_H47_P1_COM01_05_ABA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h47_p1_com01_05_aba_1440.exe
+run "test_h46_p1_pko03_av5_6_1440 (Bug Hunt 46 P1 H46-PKO-03/PKO-09/AV-05/AV-06: secondary poke-order leaks, overlapping dst>src chunked copies, winspool_ext under-lock OOM guards)" "TEST_H46_P1_PKO03_AV5_6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_PRINT_CUPS=0 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h46_p1_pko03_av5_6_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
