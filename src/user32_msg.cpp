@@ -9,6 +9,7 @@
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include <list>
 #include <new>
@@ -248,8 +249,8 @@ static bool wait_window_gone(HWND h, pid_t pid, uint64_t deadline)
     if (tt_monotonic_100ns() >= deadline) return false;
     tt_thread *me = tt_ensure_thread();
     uint64_t wait_100ns = 10000;   /* 1 ms -> 10 ms backoff for window destruction; sent messages wake immediately */
-    tt::UnwindUndo on_unwind(&me->msg_waiting, [](void *n) { __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); });
-    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    tt::UnwindUndo on_unwind((void *)nullptr, [](void *n) { if (n) __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); }, /*at_end=*/true);
+    { tt::NoStop ns; __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST); on_unwind.held(&me->msg_waiting); }
     bool gone = false;
     for (;;) {
         if (pid ? tt_xwin_owner(h, NULL) != pid : !tt_window_get(h)) { gone = true; break; }
@@ -267,7 +268,7 @@ static bool wait_window_gone(HWND h, pid_t pid, uint64_t deadline)
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         if (wait_100ns < 100000) wait_100ns = wait_100ns * 2 > 100000 ? 100000 : wait_100ns * 2;
     }
-    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    { tt::NoStop ns; on_unwind.end(); __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE); }
     return gone;
 }
 /* EndTask: WM_CLOSE, and with `force` a window that is still there afterwards goes anyway: the caller's own is destroyed,
@@ -1580,17 +1581,18 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
     }
     return peek_message_w_slow(m, h, a, b, flags, false);
 }
-static void msg_wait_left(void *msg_waiting) { __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); }
+static void msg_wait_left(void *msg_waiting) { if (msg_waiting) __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); }
 static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
     if (!m) { tt_set_last_error(998 /* ERROR_NOACCESS */); return -1; }
     if (!msg_hwnd_valid(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
     if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
-    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-    tt::UnwindUndo on_unwind(&me->msg_waiting, msg_wait_left);   /* a longjmp out of a sent message's procedure */
+    tt::UnwindUndo on_unwind((void *)nullptr, msg_wait_left, true);   /* at_end=true: longjmp/TerminateThread decrements msg_waiting */
     tt::UnwindUndo on_idle((void *)nullptr, idle_leave, true);   /* at_end=true: TerminateThread decrements s->waiters */
     tt_nosuspend_enter();
+    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    on_unwind.held(&me->msg_waiting);
     void *idle_s = idle_enter();
     on_idle.held(idle_s);
     tt_nosuspend_leave();
@@ -1598,8 +1600,9 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
         tt_nosuspend_enter();
         on_idle.end();
         idle_leave(idle_s);
-        tt_nosuspend_leave();
+        on_unwind.end();
         __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+        tt_nosuspend_leave();
     };
     static __thread unsigned getmsg_spin_misses, getmsg_spin_skips;
     bool spun = false;

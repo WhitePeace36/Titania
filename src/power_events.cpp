@@ -12,6 +12,7 @@
 #include <vector>
 
 WINAPI struct tt_window *tt_window_get(HWND h);
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 struct Listener { uint32_t id; bool suspend; uint8_t guid[16]; HWND hwnd; tt_power_setting *slot; tt_power_subscribe sub; };
@@ -220,16 +221,13 @@ void tt_power_unlisten(uint32_t id)
 {
     if (!id) return;
     for (const uint64_t end = tt_monotonic_100ns() + 20000000;; tt::answer_sent_messages()) {
-        tt::NoSuspend region;   /* (over before the messages are answered) */
         tt::ScopedLock l(lock);
         std::erase_if(listeners, [&](const Listener &e) { return e.id == id; });
-        if (running != id || teller == tt_current() || tt_monotonic_100ns() >= end) return;
+        if (running != id || teller == tt_current() || tt_monotonic_100ns() >= end || tt_process_only_exiter()) return;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        if ((ts.tv_nsec += 10000000) >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, &ts);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + 10000000LL;
+        tt_cond_wait_look(&changed, &lock, deadline_ns);
     }
 }
 
@@ -239,16 +237,10 @@ void tt_power_wait_told(uint32_t number, int ms)
     if (ms < 0) ms = 0;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    int64_t ns = (int64_t)ts.tv_nsec + (int64_t)(ms % 1000) * 1000000LL;
-    ts.tv_sec += ms / 1000 + (time_t)(ns / 1000000000LL);
-    ts.tv_nsec = (long)(ns % 1000000000LL);
-    tt::NoSuspend region;
+    int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)ms * 1000000LL;
     tt::ScopedLock l(lock);
-    while ((int32_t)(told - number) < 0 && teller_state != 0) {
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        int r = pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, &ts);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        if (r) break;
+    while ((int32_t)(told - number) < 0 && teller_state != 0 && !tt_process_only_exiter()) {
+        if (!tt_cond_wait_look(&changed, &lock, deadline_ns)) break;
     }
 }
 bool tt_power_supply_wanted()

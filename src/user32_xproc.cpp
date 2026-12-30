@@ -197,10 +197,10 @@ static __attribute__((noinline)) bool xm_wait_reply(int fd, UINT flags, UINT tim
         }
     }
     if (!mq) return xm_wait_reply_poll(fd, NULL, timeout, rep, out);
-    tt::UnwindUndo on_xwait(&mq->xwaiting, [](void *p) { __atomic_sub_fetch((int *)p, 1, __ATOMIC_SEQ_CST); });
-    __atomic_add_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST);
+    tt::UnwindUndo on_xwait((void *)nullptr, [](void *p) { if (p) __atomic_sub_fetch((int *)p, 1, __ATOMIC_SEQ_CST); }, /*at_end=*/true);
+    { tt::NoStop ns; __atomic_add_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST); on_xwait.held(&mq->xwaiting); }
     bool ok = xm_wait_reply_poll(fd, mq, timeout, rep, out);
-    __atomic_sub_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST);
+    { tt::NoStop ns; on_xwait.end(); __atomic_sub_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST); }
     return ok;
 }
 static bool trybuf_to_vec(const tt::TryBuf &tb, std::vector<uint8_t> *out)

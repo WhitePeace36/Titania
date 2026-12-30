@@ -251,10 +251,12 @@ struct DP8AddressObj {
 static pthread_mutex_t g_dp8addr_live_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const void *> g_dp8addr_live;
 
-static void dp8addr_publish(DP8AddressObj *o)
+static bool dp8addr_publish(DP8AddressObj *o)
 {
     tt::ScopedLock l(g_dp8addr_live_mtx);
+    if (!tt::try_hash_insert_probe(g_dp8addr_live)) return false;
     g_dp8addr_live.insert(static_cast<const void *>(o));
+    return true;
 }
 
 static void dp8addr_unpublish(DP8AddressObj *o)
@@ -903,7 +905,7 @@ static DP8AddressObj *dp8addr_create_obj()
     if (!o) return nullptr;
     o->vtbl = k_dp8addr_vtbl;
     o->iface_ip = { k_dp8addrip_vtbl, o };
-    dp8addr_publish(o);
+    if (!dp8addr_publish(o)) { delete o; return nullptr; }
     return o;
 }
 
@@ -1552,6 +1554,7 @@ static HRESULT dp8net_connect_common(DP8NetObj *s, bool is_peer, const void *pAp
     DP8NetObj *pinned_owner = nullptr;
     auto *existing = new (std::nothrow) std::vector<std::pair<DWORD, DP8NetObj *>>();
     if (!existing) return E_OUTOFMEMORY;
+    bool oom = false;
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) { delete existing; return DPNERR_UNINITIALIZED_; }
@@ -1566,6 +1569,10 @@ static HRESULT dp8net_connect_common(DP8NetObj *s, bool is_peer, const void *pAp
             if (have_app && !tt_guid_eq(e.app_guid, want_app)) continue;
             if (!dp8net_try_addref(e.owner)) continue;
             pinned_owner = e.owner;
+            if (!tt::try_vec_grow(*existing, e.peers.size()) || !tt::try_alloc_probe(sizeof(void *) * 8)) {
+                oom = true;
+                break;
+            }
             assigned_id = e.owner->next_dpnid.fetch_add(1, std::memory_order_relaxed);
             for (const auto &kv : e.peers) {
                 if (kv.second && dp8net_try_addref(kv.second)) {
@@ -1578,12 +1585,13 @@ static HRESULT dp8net_connect_common(DP8NetObj *s, bool is_peer, const void *pAp
             s->connected = true;
             break;
         }
-        if (!s->connected) {
+        if (!oom && !s->connected) {
             s->local_dpnid = assigned_id;
             s->connected = true;
         }
     }
     if (pinned_owner) dp8net_Release(pinned_owner);
+    if (oom) { delete existing; return E_OUTOFMEMORY; }
     if (!sync && phAsyncHandle) (void)tt_poke(phAsyncHandle, op);
 
     tt::UnwindUndo ex_undo(existing, [](void *p) {
@@ -1827,27 +1835,29 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
         host_port = dp8addr_extract_port(dev0);
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
+    DP8HostEntry he;
+    he.owner = s;
+    he.app_guid = deep.valid ? deep.desc.guidApplication : GUID{};
+    he.port = host_port;
+    he.app_desc = std::move(deep);
+    if (!tt::try_alloc_probe(sizeof(void *) * 8)) return E_OUTOFMEMORY;
+    he.peers[1] = s;
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPNERR_UNINITIALIZED_;
+        {
+            tt::ScopedLock hl(g_dp8_hosts_mtx);
+            if (!tt::try_vec_grow(g_dp8_hosts, g_dp8_hosts.size() + 1u)) return E_OUTOFMEMORY;
+            dp8_host_unregister_locked(s);
+            s->session_host = s;
+            g_dp8_hosts.push_back(std::move(he));
+        }
         if (!raw_copy.empty()) s->app_desc = std::move(raw_copy);
         s->hosting = true;
         s->local_dpnid = 1;
         s->next_dpnid.store(2, std::memory_order_relaxed);
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
-        {
-            tt::ScopedLock hl(g_dp8_hosts_mtx);
-            dp8_host_unregister_locked(s);
-            DP8HostEntry he;
-            he.owner = s;
-            he.app_guid = deep.valid ? deep.desc.guidApplication : GUID{};
-            he.port = host_port;
-            he.app_desc = std::move(deep);
-            he.peers[1] = s;
-            s->session_host = s;
-            g_dp8_hosts.push_back(std::move(he));
-        }
     }
     if (handler && tt_code_callable((const void *)handler)) {
         tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });

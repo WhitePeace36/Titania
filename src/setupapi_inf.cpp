@@ -896,10 +896,15 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search
         }
     }
     SetupRefPtr<Inf> sp(f);
+    bool ok = false;
     {
         tt::ScopedLock l(infs_lock);
-        infs.emplace(f, sp);
+        if (tt::try_hash_insert_probe(infs)) {
+            infs.emplace(f, sp);
+            ok = true;
+        }
     }
+    if (!ok) { set_error(ERROR_NOT_ENOUGH_MEMORY); return (void *)-1; }
     set_error(0);
     return f;
 }
@@ -1709,7 +1714,7 @@ struct Queue {
     {
         for (const auto &m : media) if (ieq(m->root, root) && ieq(m->desc, desc) && ieq(m->tag, tag)) return m;
         MediaPtr<Media> m(new (std::nothrow) Media{ root, desc, tag, ustr(), false, false });
-        if (!m) return {};
+        if (!m || !tt::try_vec_grow(media, media.size() + 1u)) return {};
         media.push_back(m);
         return m;
     }
@@ -1728,8 +1733,15 @@ WINAPI void *tt_SetupOpenFileQueue(void)
     SetupRefPtr<Queue> q(new (std::nothrow) Queue);
     if (!q) { set_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     void *h = q.get();
-    tt::ScopedLock l(queues_lock);
-    queues.emplace(h, std::move(q));
+    bool ok = false;
+    {
+        tt::ScopedLock l(queues_lock);
+        if (tt::try_hash_insert_probe(queues)) {
+            queues.emplace(h, std::move(q));
+            ok = true;
+        }
+    }
+    if (!ok) { set_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return h;
 }
 WINAPI BOOL tt_SetupCloseFileQueue(void *h)
@@ -1761,11 +1773,12 @@ BOOL queue_copy(void *h, const ustr &root, const ustr &path, const ustr &file, c
     /* Deduplicate identical destination paths in the copy subqueue (Windows replaces earlier entry) */
     for (Op &prev : q->copies) {
         if (ieq(join(prev.dst_path, prev.dst_file), target)) {
-            prev = op;
+            prev = std::move(op);
             return TRUE;
         }
     }
-    q->copies.push_back(op);
+    if (!tt::try_vec_grow(q->copies, q->copies.size() + 1u)) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    q->copies.push_back(std::move(op));
     return TRUE;
 }
 WINAPI BOOL tt_SetupQueueCopyW(void *q, const WCHAR *root, const WCHAR *path, const WCHAR *file, const WCHAR *desc, const WCHAR *tag,
@@ -1860,7 +1873,8 @@ BOOL queue_delete(void *h, const ustr &dir, const ustr &file)
     if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     Op op; op.dst_path = dir; op.dst_file = file;
     tt::ScopedLock ql(q->mu);
-    q->deletes.push_back(op);
+    if (!tt::try_vec_grow(q->deletes, q->deletes.size() + 1u)) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    q->deletes.push_back(std::move(op));
     return TRUE;
 }
 WINAPI BOOL tt_SetupQueueDeleteW(void *q, const WCHAR *p1, const WCHAR *p2)
@@ -1881,7 +1895,8 @@ BOOL queue_rename(void *h, const ustr &sp, const ustr &sf, const ustr &tp, const
     if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     Op op; op.src_path = sp; op.src_file = sf; op.dst_path = tp.empty() ? sp : tp; op.dst_file = tf;
     tt::ScopedLock ql(q->mu);
-    q->renames.push_back(op);
+    if (!tt::try_vec_grow(q->renames, q->renames.size() + 1u)) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    q->renames.push_back(std::move(op));
     return TRUE;
 }
 WINAPI BOOL tt_SetupQueueRenameW(void *q, const WCHAR *sp, const WCHAR *sf, const WCHAR *tp, const WCHAR *tf)

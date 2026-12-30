@@ -25657,3 +25657,16 @@ src/p123_com_classes.cpp               ^test_h56_p1_d3d10_com1_1440\b
 src/p4_com_classes.cpp                 ^test_h56_p1_d3d10_com1_1440\b
 src/quartz.cpp                         ^test_h56_p1_d3d10_com1_1440\b
 tests/test_h56_p1_d3d10_com1_1440.c    ^test_h56_p1_d3d10_com1_1440\b
+src/user32_msg.cpp                     ^test_h56_p1_dlk67_av5_1440\b
+src/user32_xproc.cpp                   ^test_h56_p1_dlk67_av5_1440\b
+src/user32_events.cpp                  ^test_h56_p1_dlk67_av5_1440\b
+src/user32_hooks.cpp                   ^test_h56_p1_dlk67_av5_1440\b
+src/pipe.cpp                           ^test_h56_p1_dlk67_av5_1440\b
+src/power_events.cpp                   ^test_h56_p1_dlk67_av5_1440\b
+src/menu.cpp                           ^test_h56_p1_dlk67_av5_1440\b
+src/dplay.cpp                          ^test_h56_p1_dlk67_av5_1440\b
+src/msls31.cpp                         ^test_h56_p1_dlk67_av5_1440\b
+src/setupapi_inf.cpp                   ^test_h56_p1_dlk67_av5_1440\b
+src/winmm_midi.cpp                     ^test_h56_p1_dlk67_av5_1440\b
+src/process_env.cpp                    ^test_h56_p1_dlk67_av5_1440\b
+tests/test_h56_p1_dlk67_av5_1440.c     ^test_h56_p1_dlk67_av5_1440\b

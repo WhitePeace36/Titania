@@ -365,8 +365,8 @@ static LRESULT ll_run(tt_sent *s)
  * until the time limit (bug: it looked every 5 ms) */
 static int ll_wait_answering(tt_thread *me, tt_sent *s, uint64_t end)
 {
-    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-    tt::UnwindUndo on_unwind(&me->msg_waiting, [](void *n) { __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); });
+    tt::UnwindUndo on_unwind((void *)nullptr, [](void *n) { if (n) __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); }, /*at_end=*/true);
+    { tt::NoStop ns; __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST); on_unwind.held(&me->msg_waiting); }
     int d;
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
@@ -383,7 +383,7 @@ static int ll_wait_answering(tt_thread *me, tt_sent *s, uint64_t end)
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
     on_unwind.back();
-    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    { tt::NoStop ns; on_unwind.end(); __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE); }
     return d;
 }
 static void ll_sent_at_end(void *p)

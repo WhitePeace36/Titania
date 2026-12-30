@@ -58,6 +58,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <new>
 #include <poll.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <fcntl.h>
 #include <time.h>
@@ -910,9 +911,9 @@ void callback(MidiOut *o, UINT msg, DWORD_PTR p1)
 
 /* Forward declarations for virtual MIDI loopback & midiConnect */
 void alsa_send_bytes(MidiOut *o, const uint8_t *buf, size_t len);
-void deliver_virtual_short(DWORD msg, int depth = 0);
+void deliver_virtual_short(DWORD msg);
 void deliver_virtual_long(const uint8_t *data, DWORD len);
-WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth = 0);
+WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg);
 struct MidiIn;
 
 /* a short message with running status resolved; system common/realtime messages do nothing on a synth. Called with g.lock held. */
@@ -1296,6 +1297,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
 /* Active midiConnect handle pairs (lock order: MidiOutUse ref held before g_midi_conn_lock; never take g.lock under g_midi_conn_lock) */
 static pthread_mutex_t g_midi_conn_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<HANDLE, HANDLE>> g_midi_conns;
+static std::atomic<size_t> g_midi_conn_count{ 0 };
 
 WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream = false)
 {
@@ -1354,6 +1356,7 @@ WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream 
         g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
                                           [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
                            g_midi_conns.end());
+        g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     }
     {
         tt::ScopedLock l(g.lock);
@@ -1518,27 +1521,132 @@ struct MidiInUse {
     MidiIn *get() const { return m; }
 };
 
-constexpr int MAX_MIDI_CONN_DEPTH = 4;
-
-void deliver_in_short_cb(HANDLE h, const CbInfo &cb, DWORD ts, DWORD msg, int depth)
+MMRESULT midi_out_short_single(HANDLE h, DWORD msg, DWORD *out_resolved, bool *out_is_virtual)
 {
-    fire_cb(cb, MIM_DATA, (DWORD_PTR)msg, (DWORD_PTR)ts);
-    if (depth >= MAX_MIDI_CONN_DEPTH) return;
-    /* Forward to any midiConnect-ed HMIDIOUT handles (bounded depth prevents virtual loopback recursion) */
-    auto *targets = new (std::nothrow) std::vector<HANDLE>();
-    if (!targets) return;
-    tt::UnwindUndo targets_undo(targets, [](void *p) { delete static_cast<std::vector<HANDLE> *>(p); });
+    DWORD resolved = msg;
     {
-        tt::ScopedLock lk(g_midi_conn_lock);
-        for (const auto &p : g_midi_conns)
-            if (p.first == h) targets->push_back(p.second);
+        tt::ScopedLock l(g.lock);
+        MidiOut *o = find_locked(h);
+        if (!o) return MMSYSERR_INVALHANDLE;
+        if (o->kind == PORT_SYNTH) {
+            BYTE st = (BYTE)(msg & 0xFF);
+            if (st < 0x80 && o->running) resolved = (msg << 8) | o->running;
+            MMRESULT r = send_short(o, &o->running, msg);
+            if (out_resolved) *out_resolved = resolved;
+            if (out_is_virtual) *out_is_virtual = false;
+            return r;
+        }
     }
-    for (HANDLE out : *targets) midi_out_short_impl(out, msg, depth + 1);
-    targets_undo.end();
-    delete targets;
+    MidiOutUse u(h);
+    MidiOut *o = u.get();
+    if (!o) return MMSYSERR_INVALHANDLE;
+    if (o->kind == PORT_SYNTH) {
+        tt::ScopedLock l(g.lock);
+        BYTE st = (BYTE)(msg & 0xFF);
+        if (st < 0x80 && o->running) resolved = (msg << 8) | o->running;
+        MMRESULT r = send_short(o, &o->running, msg);
+        if (out_resolved) *out_resolved = resolved;
+        if (out_is_virtual) *out_is_virtual = false;
+        return r;
+    }
+    {
+        tt::ScopedLock l(g.lock);
+        BYTE st = (BYTE)(msg & 0xFF);
+        if (st < 0x80) {
+            if (!o->running) {
+                if (out_resolved) *out_resolved = 0;
+                if (out_is_virtual) *out_is_virtual = false;
+                return MMSYSERR_NOERROR;
+            }
+            resolved = (msg << 8) | o->running;
+        } else if (st < 0xF0) {
+            o->running = st;
+        } else if (st < 0xF8) {
+            o->running = 0;
+        }
+    }
+    if (o->kind == PORT_VIRTUAL) {
+        if (out_resolved) *out_resolved = resolved;
+        if (out_is_virtual) *out_is_virtual = true;
+        return MMSYSERR_NOERROR;
+    }
+    /* PORT_ALSA_SEQ */
+    uint8_t b[3] = { (uint8_t)(resolved & 0xFF), (uint8_t)((resolved >> 8) & 0x7F), (uint8_t)((resolved >> 16) & 0x7F) };
+    BYTE hi = b[0] & 0xF0;
+    size_t n = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
+    alsa_send_bytes(o, b, n);
+    if (out_resolved) *out_resolved = resolved;
+    if (out_is_virtual) *out_is_virtual = false;
+    return MMSYSERR_NOERROR;
 }
 
-void deliver_in_short_unlocked(MidiIn *m, DWORD msg, int depth = 0)
+/* Iterative midiConnect & virtual-loopback propagation with visited HMIDIOUT cycle prevention (no depth cap) */
+void midi_propagate_short(HANDLE start_in, HANDLE start_out, DWORD msg, bool start_virtual)
+{
+    struct VirtTarget { HANDLE h; CbInfo cb; DWORD ts; };
+    struct FwdState {
+        std::unordered_set<HANDLE> visited_outs;
+        std::vector<std::pair<HANDLE, DWORD>> pending_outs;
+        std::vector<VirtTarget> dsts;
+    };
+    auto *st = new (std::nothrow) FwdState();
+    if (!st) return;
+    tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<FwdState *>(p); });
+
+    auto enqueue_conns = [&](HANDLE src, DWORD m) {
+        if (!src || g_midi_conn_count.load(std::memory_order_acquire) == 0) return;
+        tt::ScopedLock lk(g_midi_conn_lock);
+        for (const auto &p : g_midi_conns) {
+            if (p.first == src && !st->visited_outs.count(p.second)) {
+                if (!tt::try_vec_grow(st->pending_outs, st->pending_outs.size() + 1u)) break;
+                if (!tt::try_hash_insert_probe(st->visited_outs)) break;
+                st->visited_outs.insert(p.second);
+                st->pending_outs.push_back({ p.second, m });
+            }
+        }
+    };
+    auto deliver_virt = [&](DWORD m) {
+        st->dsts.clear();
+        {
+            tt::ScopedLock l(in_lock);
+            uint64_t now = tt_monotonic_100ns();
+            for (MidiIn *mi : in_handles) {
+                if (!mi->closing && mi->running && mi->kind == PORT_VIRTUAL) {
+                    if (!tt::try_vec_grow(st->dsts, st->dsts.size() + 1u)) break;
+                    DWORD ts = now >= mi->start_time ? (DWORD)((now - mi->start_time) / 10000ULL) : 0;
+                    st->dsts.push_back({ (HANDLE)mi, { (HANDLE)mi, mi->cb_type, mi->cb, mi->inst }, ts });
+                }
+            }
+        }
+        /* Deliver with in_lock released and m->users == 0 so re-entrant midiInClose() inside MIM_DATA never deadlocks */
+        for (const VirtTarget &t : st->dsts) {
+            fire_cb(t.cb, MIM_DATA, (DWORD_PTR)m, (DWORD_PTR)t.ts);
+            enqueue_conns(t.h, m);
+        }
+    };
+
+    if (start_out && tt::try_hash_insert_probe(st->visited_outs))
+        st->visited_outs.insert(start_out);
+    if (start_in) enqueue_conns(start_in, msg);
+    if (start_out) enqueue_conns(start_out, msg);
+    if (start_virtual) deliver_virt(msg);
+
+    for (size_t idx = 0; idx < st->pending_outs.size(); idx++) {
+        HANDLE out = st->pending_outs[idx].first;
+        DWORD omsg = st->pending_outs[idx].second;
+        DWORD ores = omsg;
+        bool ovirt = false;
+        if (midi_out_short_single(out, omsg, &ores, &ovirt) == MMSYSERR_NOERROR) {
+            DWORD clean = ores & 0xFFFFFFu;
+            enqueue_conns(out, clean);
+            if (ovirt) deliver_virt(clean);
+        }
+    }
+    st_undo.end();
+    delete st;
+}
+
+void deliver_in_short_unlocked(MidiIn *m, DWORD msg)
 {
     CbInfo cb = {};
     DWORD ts = 0;
@@ -1549,7 +1657,9 @@ void deliver_in_short_unlocked(MidiIn *m, DWORD msg, int depth = 0)
         uint64_t now = tt_monotonic_100ns();
         ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
     }
-    deliver_in_short_cb((HANDLE)m, cb, ts, msg, depth);
+    fire_cb(cb, MIM_DATA, (DWORD_PTR)msg, (DWORD_PTR)ts);
+    if (g_midi_conn_count.load(std::memory_order_acquire) != 0)
+        midi_propagate_short((HANDLE)m, nullptr, msg, false);
 }
 
 /* in_lock held: m's next header leaves the queue with the data in it. In one step, as midiInReset gives back what is queued and the
@@ -1582,27 +1692,9 @@ void deliver_in_long_unlocked(MidiIn *m, const uint8_t *data, DWORD len)
     if (hdr) fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
 }
 
-void deliver_virtual_short(DWORD msg, int depth)
+void deliver_virtual_short(DWORD msg)
 {
-    struct Target { HANDLE h; CbInfo cb; DWORD ts; };
-    auto *dsts = new (std::nothrow) std::vector<Target>();
-    if (!dsts) return;
-    tt::UnwindUndo dsts_undo(dsts, [](void *p) { delete static_cast<std::vector<Target> *>(p); });
-    {
-        tt::ScopedLock l(in_lock);
-        uint64_t now = tt_monotonic_100ns();
-        for (MidiIn *m : in_handles) {
-            if (!m->closing && m->running && m->kind == PORT_VIRTUAL) {
-                DWORD ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
-                dsts->push_back({ (HANDLE)m, { (HANDLE)m, m->cb_type, m->cb, m->inst }, ts });
-            }
-        }
-    }
-    /* Deliver with in_lock released and m->users == 0 so re-entrant midiInClose() inside MIM_DATA never deadlocks */
-    for (const Target &t : *dsts)
-        deliver_in_short_cb(t.h, t.cb, t.ts, msg, depth);
-    dsts_undo.end();
-    delete dsts;
+    midi_propagate_short(nullptr, nullptr, msg, true);
 }
 
 void deliver_virtual_long(const uint8_t *data, DWORD len)
@@ -1617,6 +1709,7 @@ void deliver_virtual_long(const uint8_t *data, DWORD len)
         uint64_t now = tt_monotonic_100ns();
         for (MidiIn *m : in_handles) {
             if (!m->closing && m->running && m->kind == PORT_VIRTUAL && !m->queued.empty()) {
+                if (!tt::try_vec_grow(*dsts, dsts->size() + 1u)) break;
                 MIDIHDR_ *hdr = take_long(m, data, len);
                 DWORD ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
                 dsts->push_back({ { (HANDLE)m, m->cb_type, m->cb, m->inst }, hdr, ts });
@@ -1677,7 +1770,7 @@ DWORD WINAPI alsa_in_thread(void *arg)
             /* more than one message (bug: dropped): a 14 bit controller or an (N)RPN is up to four controller messages */
             for (long i = 0; i < n; i += 3) {
                 DWORD msg = dec[i] | (n > i + 1 ? ((DWORD)dec[i + 1] << 8) : 0) | (n > i + 2 ? ((DWORD)dec[i + 2] << 16) : 0);
-                deliver_in_short_unlocked(m, msg, 0);
+                deliver_in_short_unlocked(m, msg);
             }
         }
     }
@@ -1729,49 +1822,14 @@ WINAPI __attribute__((noinline)) bool midi_out_handle_valid(HANDLE h)
     return find_locked(h) != nullptr;
 }
 
-WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth)
+WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg)
 {
     DWORD resolved = msg;
     bool is_virtual = false;
-    {
-        tt::ScopedLock l(g.lock);
-        MidiOut *o = find_locked(h);
-        if (!o) return MMSYSERR_INVALHANDLE;
-        if (o->kind == PORT_SYNTH)
-            return send_short(o, &o->running, msg);
-    }
-    {
-        MidiOutUse u(h);
-        MidiOut *o = u.get();
-        if (!o) return MMSYSERR_INVALHANDLE;
-        if (o->kind == PORT_SYNTH) {
-            tt::ScopedLock l(g.lock);
-            return send_short(o, &o->running, msg);
-        }
-        {
-            tt::ScopedLock l(g.lock);
-            BYTE st = (BYTE)(msg & 0xFF);
-            if (st < 0x80) {
-                if (!o->running) return MMSYSERR_NOERROR;
-                resolved = (msg << 8) | o->running;
-            } else if (st < 0xF0) {
-                o->running = st;
-            } else if (st < 0xF8) {
-                o->running = 0;
-            }
-        }
-        if (o->kind == PORT_VIRTUAL) {
-            is_virtual = true;
-        } else {
-            /* PORT_ALSA_SEQ */
-            uint8_t b[3] = { (uint8_t)(resolved & 0xFF), (uint8_t)((resolved >> 8) & 0x7F), (uint8_t)((resolved >> 16) & 0x7F) };
-            BYTE hi = b[0] & 0xF0;
-            size_t n = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
-            alsa_send_bytes(o, b, n);
-            return MMSYSERR_NOERROR;
-        }
-    }
-    if (is_virtual) deliver_virtual_short(resolved & 0xFFFFFFu, depth);
+    MMRESULT r = midi_out_short_single(h, msg, &resolved, &is_virtual);
+    if (r != MMSYSERR_NOERROR) return r;
+    if (is_virtual || g_midi_conn_count.load(std::memory_order_acquire) != 0)
+        midi_propagate_short(nullptr, h, resolved & 0xFFFFFFu, is_virtual);
     return MMSYSERR_NOERROR;
 }
 
@@ -2002,7 +2060,9 @@ static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
     for (const auto &p : g_midi_conns) {
         if (p.first == in && p.second == out) return MMSYSERR_NOERROR;
     }
+    if (!tt::try_vec_grow(g_midi_conns, g_midi_conns.size() + 1u)) return MMSYSERR_NOMEM;
     g_midi_conns.push_back({ in, out });
+    g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
@@ -2018,6 +2078,7 @@ static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
     auto it = std::find(g_midi_conns.begin(), g_midi_conns.end(), std::make_pair(in, out));
     if (it == g_midi_conns.end()) return MMSYSERR_INVALHANDLE;
     g_midi_conns.erase(it);
+    g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     return MMSYSERR_NOERROR;
 }
 
@@ -2096,12 +2157,16 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
             return MMSYSERR_NOMEM;
         }
     }
+    bool reg_ok = false;
     {
         tt::ScopedLock l(in_lock);
-        in_handles.push_back(m);
+        if (tt::try_vec_grow(in_handles, in_handles.size() + 1u)) {
+            in_handles.push_back(m);
+            reg_ok = true;
+        }
     }
-    if (!tt_poke(out, (HANDLE)m)) {
-        {
+    if (!reg_ok || !tt_poke(out, (HANDLE)m)) {
+        if (reg_ok) {
             tt::ScopedLock l(in_lock);
             m->closing = true;
             auto it = std::find(in_handles.begin(), in_handles.end(), m);
@@ -2129,7 +2194,7 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
             tt::kill_magic(m->magic);
             delete m;
         }
-        return MMSYSERR_INVALPARAM;
+        return reg_ok ? MMSYSERR_INVALPARAM : MMSYSERR_NOMEM;
     }
     fire_cb({ (HANDLE)m, m->cb_type, m->cb, m->inst }, MIM_OPEN, 0, 0);
     return MMSYSERR_NOERROR;
@@ -2170,6 +2235,7 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
                                           [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
                            g_midi_conns.end());
+        g_midi_conn_count.store(g_midi_conns.size(), std::memory_order_release);
     }
     if (m->thread) {
         bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == m->tid;

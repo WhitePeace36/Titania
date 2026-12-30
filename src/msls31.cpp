@@ -320,16 +320,30 @@ static void recalc_subline_locked(LsSubline *s)
 
 /* ================================================================== Built-in installed object callbacks */
 
+static bool attach_dnode_locked(LsSubline *sub, LsDnode *dn)
+{
+    if (!tt::try_vec_grow(sub->dnodes, sub->dnodes.size() + 1u)) return false;
+    if (!tt::try_hash_insert_probe(g_dnodes)) return false;
+    g_dnodes.insert(dn);
+    sub->dnodes.push_back(dn);
+    return true;
+}
+
 static WINAPI LSERR msls_obj_create_ils(void *pols, void *plsc, const void *plscbk, DWORD idObj, void **ppilsobj)
 {
     (void)pols; (void)plsc; (void)plscbk;
     if (!ppilsobj || !tt_mem_writable(ppilsobj, sizeof(*ppilsobj))) return lserrNullOutputParameter;
     auto *o = new (std::nothrow) BuiltinIlsObj{ 0x494C534Fu, idObj };
     if (!o) return lserrOutOfMemory;
+    bool ok = false;
     {
         tt::ScopedLock lk(g_msls_lock);
-        g_ils_objs.insert(o);
+        if (tt::try_hash_insert_probe(g_ils_objs)) {
+            g_ils_objs.insert(o);
+            ok = true;
+        }
     }
+    if (!ok) { delete o; return lserrOutOfMemory; }
     if (!tt_poke(ppilsobj, (void *)o)) {
         bool erased = false;
         {
@@ -365,14 +379,18 @@ static WINAPI LSERR msls_obj_create_ln(void *pilsobj, void **pplnobj)
     if (!pplnobj || !tt_mem_writable(pplnobj, sizeof(*pplnobj))) return lserrNullOutputParameter;
     auto *ln = new (std::nothrow) BuiltinLnObj{ 0x4C4E4F42u, o };
     if (!ln) return lserrOutOfMemory;
+    LSERR ins_err = lserrNone;
     {
         tt::ScopedLock lk(g_msls_lock);
         if (!o || !g_ils_objs.count(o) || o->magic != 0x494C534Fu) {
-            delete ln;
-            return lserrInvalidParameter;
+            ins_err = lserrInvalidParameter;
+        } else if (!tt::try_hash_insert_probe(g_ln_objs)) {
+            ins_err = lserrOutOfMemory;
+        } else {
+            g_ln_objs.insert(ln);
         }
-        g_ln_objs.insert(ln);
     }
+    if (ins_err != lserrNone) { delete ln; return ins_err; }
     if (!tt_poke(pplnobj, (void *)ln)) {
         bool erased = false;
         {
@@ -601,10 +619,15 @@ static WINAPI LSERR tt_LsCreateContext(const void *plsci, void **pplsc)
     if (!plsci || !tt_mem_readable(plsci, sizeof(DWORD))) return lserrInvalidParameter;
     auto *ctx = new (std::nothrow) LsContext();
     if (!ctx) return lserrOutOfMemory;
+    bool ok = false;
     {
         tt::ScopedLock lk(g_msls_lock);
-        g_contexts.insert(ctx);
+        if (tt::try_hash_insert_probe(g_contexts)) {
+            g_contexts.insert(ctx);
+            ok = true;
+        }
     }
+    if (!ok) { delete ctx; return lserrOutOfMemory; }
     if (!tt_poke(pplsc, (void *)ctx)) {
         bool erased = false;
         {
@@ -725,29 +748,37 @@ static WINAPI LSERR tt_LsCreateLine(void *plsc, LSCP cpFirst, LONG duaColumn,
     auto *line = new (std::nothrow) LsLine();
     if (!sub || !line) { delete sub; delete line; return lserrOutOfMemory; }
 
+    LSERR ins_err = lserrNone;
     {
         tt::ScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) {
-            delete sub;
-            delete line;
-            return lserrInvalidContext;
+            ins_err = lserrInvalidContext;
+        } else if (!tt::try_hash_insert_probe(g_sublines)) {
+            ins_err = lserrOutOfMemory;
+        } else {
+            g_sublines.insert(sub);
+            if (!tt::try_hash_insert_probe(g_lines)) {
+                g_sublines.erase(sub);
+                ins_err = lserrOutOfMemory;
+            } else {
+                sub->ctx = ctx;
+                sub->cp_first = cpFirst;
+                sub->cp_lim = cpFirst;
+                sub->ur_col_max = duaColumn;
+                sub->finished = true;
+                sub->is_line_main = true;
+                sub->done_pres = true;
+                line->ctx = ctx;
+                line->main_subline = sub;
+                line->cp_first = cpFirst;
+                line->cp_lim = cpFirst;
+                ctx->active_lines++;
+                g_lines.insert(line);
+            }
         }
-        sub->ctx = ctx;
-        sub->cp_first = cpFirst;
-        sub->cp_lim = cpFirst;
-        sub->ur_col_max = duaColumn;
-        sub->finished = true;
-        sub->is_line_main = true;
-        sub->done_pres = true;
-        line->ctx = ctx;
-        line->main_subline = sub;
-        line->cp_first = cpFirst;
-        line->cp_lim = cpFirst;
-        ctx->active_lines++;
-        g_sublines.insert(sub);
-        g_lines.insert(line);
     }
+    if (ins_err != lserrNone) { delete sub; delete line; return ins_err; }
 
     LSLINFO_ info = {};
     info.cb = sizeof(LSLINFO_);
@@ -1077,17 +1108,27 @@ static WINAPI LSERR tt_LsCreateSubline(void *plsc, LSCP cpFirst, LONG urColumnMa
     if (urColumnMax < 0 || lstflow > 7u) return lserrInvalidParameter;
     auto *sub = new (std::nothrow) LsSubline();
     if (!sub) return lserrOutOfMemory;
-    tt::ScopedLock lk(g_msls_lock);
-    LsContext *ctx = valid_ctx_locked(plsc);
-    if (!ctx) { delete sub; return lserrInvalidContext; }
-    sub->ctx = ctx;
-    sub->cp_first = cpFirst;
-    sub->cp_lim = cpFirst;
-    sub->ur_col_max = urColumnMax;
-    sub->lstflow = lstflow;
-    g_sublines.insert(sub);
-    ctx->active_sublines++;
-    ctx->subline_stack.push_back(sub);
+    LSERR ins_err = lserrNone;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        LsContext *ctx = valid_ctx_locked(plsc);
+        if (!ctx) {
+            ins_err = lserrInvalidContext;
+        } else if (!tt::try_vec_grow(ctx->subline_stack, ctx->subline_stack.size() + 1u) ||
+                   !tt::try_hash_insert_probe(g_sublines)) {
+            ins_err = lserrOutOfMemory;
+        } else {
+            sub->ctx = ctx;
+            sub->cp_first = cpFirst;
+            sub->cp_lim = cpFirst;
+            sub->ur_col_max = urColumnMax;
+            sub->lstflow = lstflow;
+            g_sublines.insert(sub);
+            ctx->active_sublines++;
+            ctx->subline_stack.push_back(sub);
+        }
+    }
+    if (ins_err != lserrNone) { delete sub; return ins_err; }
     return lserrNone;
 }
 
@@ -1110,8 +1151,10 @@ static WINAPI LSERR tt_LsFinishCurrentSubline(void *plsc, void **pplssubl)
         tt::ScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (ctx && valid_subline_locked(finished) && finished->ctx == ctx) {
-            finished->finished = false;
-            ctx->subline_stack.push_back(finished);
+            if (tt::try_vec_grow(ctx->subline_stack, ctx->subline_stack.size() + 1u)) {
+                finished->finished = false;
+                ctx->subline_stack.push_back(finished);
+            }
         }
         return lserrNullOutputParameter;
     }
@@ -1147,21 +1190,26 @@ static WINAPI LSERR tt_LsFetchAppendToCurrentSubline(void *plsc, DWORD lsdcp, co
     auto *dn = new (std::nothrow) LsDnode();
     if (!dn) return lserrOutOfMemory;
     OBJDIM_ dim = {};
+    LSERR ins_err = lserrNone;
     {
         tt::ScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
-        if (!ctx) { delete dn; return lserrInvalidContext; }
-        if (ctx->subline_stack.empty()) { delete dn; return lserrWrongSublineState; }
-        LsSubline *sub = ctx->subline_stack.back();
-        dn->ctx = ctx;
-        dn->subline = sub;
-        dn->cp = sub->cp_lim;
-        dn->dcp = lsdcp;
-        g_dnodes.insert(dn);
-        sub->dnodes.push_back(dn);
-        recalc_subline_locked(sub);
-        dim = sub->objdim;
+        if (!ctx) ins_err = lserrInvalidContext;
+        else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
+        else {
+            LsSubline *sub = ctx->subline_stack.back();
+            dn->ctx = ctx;
+            dn->subline = sub;
+            dn->cp = sub->cp_lim;
+            dn->dcp = lsdcp;
+            if (!attach_dnode_locked(sub, dn)) ins_err = lserrOutOfMemory;
+            else {
+                recalc_subline_locked(sub);
+                dim = sub->objdim;
+            }
+        }
     }
+    if (ins_err != lserrNone) { delete dn; return ins_err; }
     LSERR poke_err = lserrNone;
     if (!tt_poke(pfmtr, (DWORD)0) || !tt_poke_copy(pobjdim, &dim, sizeof dim))
         poke_err = lserrNullOutputParameter;
@@ -1215,21 +1263,24 @@ static WINAPI LSERR tt_LsAppendRunToCurrentSubline(void *plsc, void *plsrun, con
 
     auto *dn = new (std::nothrow) LsDnode();
     if (!dn) return lserrOutOfMemory;
+    LSERR ins_err = lserrNone;
     {
         tt::ScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
-        if (!ctx) { delete dn; return lserrInvalidContext; }
-        if (ctx->subline_stack.empty()) { delete dn; return lserrWrongSublineState; }
-        LsSubline *sub = ctx->subline_stack.back();
-        dn->ctx = ctx;
-        dn->subline = sub;
-        dn->cp = sub->cp_lim;
-        dn->dcp = cchRun;
-        dn->plsrun = plsrun;
-        g_dnodes.insert(dn);
-        sub->dnodes.push_back(dn);
-        recalc_subline_locked(sub);
+        if (!ctx) ins_err = lserrInvalidContext;
+        else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
+        else {
+            LsSubline *sub = ctx->subline_stack.back();
+            dn->ctx = ctx;
+            dn->subline = sub;
+            dn->cp = sub->cp_lim;
+            dn->dcp = cchRun;
+            dn->plsrun = plsrun;
+            if (!attach_dnode_locked(sub, dn)) ins_err = lserrOutOfMemory;
+            else recalc_subline_locked(sub);
+        }
     }
+    if (ins_err != lserrNone) { delete dn; return ins_err; }
     if (!tt_poke(pfmtr, (DWORD)0)) {
         bool erased = false;
         {
@@ -1448,22 +1499,27 @@ static WINAPI LSERR tt_LsdnFinishRegular(void *plsc, DWORD lsdcp, void *plsrun, 
     OBJDIM_ dim = *pobjdim;
     auto *dn = new (std::nothrow) LsDnode();
     if (!dn) return lserrOutOfMemory;
-    tt::ScopedLock lk(g_msls_lock);
-    LsContext *ctx = valid_ctx_locked(plsc);
-    if (!ctx) { delete dn; return lserrInvalidContext; }
-    if (ctx->subline_stack.empty()) { delete dn; return lserrWrongSublineState; }
-    LsSubline *sub = ctx->subline_stack.back();
-    dn->ctx = ctx;
-    dn->subline = sub;
-    dn->cp = sub->cp_lim;
-    dn->dcp = lsdcp;
-    dn->plsrun = plsrun;
-    dn->pdobj = pdobj;
-    dn->objdim = dim;
-    dn->dup = dim.dur;
-    g_dnodes.insert(dn);
-    sub->dnodes.push_back(dn);
-    recalc_subline_locked(sub);
+    LSERR ins_err = lserrNone;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        LsContext *ctx = valid_ctx_locked(plsc);
+        if (!ctx) ins_err = lserrInvalidContext;
+        else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
+        else {
+            LsSubline *sub = ctx->subline_stack.back();
+            dn->ctx = ctx;
+            dn->subline = sub;
+            dn->cp = sub->cp_lim;
+            dn->dcp = lsdcp;
+            dn->plsrun = plsrun;
+            dn->pdobj = pdobj;
+            dn->objdim = dim;
+            dn->dup = dim.dur;
+            if (!attach_dnode_locked(sub, dn)) ins_err = lserrOutOfMemory;
+            else recalc_subline_locked(sub);
+        }
+    }
+    if (ins_err != lserrNone) { delete dn; return ins_err; }
     return lserrNone;
 }
 
@@ -1474,21 +1530,26 @@ static WINAPI LSERR tt_LsdnFinishRegularAddAdvancePen(void *plsc, DWORD lsdcp, v
     if (r != lserrNone) return r;
     auto *pen = new (std::nothrow) LsDnode();
     if (!pen) return lserrOutOfMemory;
-    tt::ScopedLock lk(g_msls_lock);
-    LsContext *ctx = valid_ctx_locked(plsc);
-    if (!ctx || ctx->subline_stack.empty()) { delete pen; return lserrInvalidContext; }
-    LsSubline *sub = ctx->subline_stack.back();
-    pen->ctx = ctx;
-    pen->subline = sub;
-    pen->cp = sub->cp_lim;
-    pen->is_pen = true;
-    pen->dur_pen = durPen;
-    pen->dvr_pen = dvrPen;
-    pen->dvp_pen = dvpPen;
-    pen->dup = durPen;
-    g_dnodes.insert(pen);
-    sub->dnodes.push_back(pen);
-    recalc_subline_locked(sub);
+    LSERR ins_err = lserrNone;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        LsContext *ctx = valid_ctx_locked(plsc);
+        if (!ctx || ctx->subline_stack.empty()) ins_err = lserrInvalidContext;
+        else {
+            LsSubline *sub = ctx->subline_stack.back();
+            pen->ctx = ctx;
+            pen->subline = sub;
+            pen->cp = sub->cp_lim;
+            pen->is_pen = true;
+            pen->dur_pen = durPen;
+            pen->dvr_pen = dvrPen;
+            pen->dvp_pen = dvpPen;
+            pen->dup = durPen;
+            if (!attach_dnode_locked(sub, pen)) ins_err = lserrOutOfMemory;
+            else recalc_subline_locked(sub);
+        }
+    }
+    if (ins_err != lserrNone) { delete pen; return ins_err; }
     return lserrNone;
 }
 
@@ -1496,25 +1557,30 @@ static WINAPI LSERR tt_LsdnFinishByPen(void *plsc, DWORD lsdcp, void *plsrun, vo
 {
     auto *pen = new (std::nothrow) LsDnode();
     if (!pen) return lserrOutOfMemory;
-    tt::ScopedLock lk(g_msls_lock);
-    LsContext *ctx = valid_ctx_locked(plsc);
-    if (!ctx) { delete pen; return lserrInvalidContext; }
-    if (ctx->subline_stack.empty()) { delete pen; return lserrWrongSublineState; }
-    LsSubline *sub = ctx->subline_stack.back();
-    pen->ctx = ctx;
-    pen->subline = sub;
-    pen->cp = sub->cp_lim;
-    pen->dcp = lsdcp;
-    pen->plsrun = plsrun;
-    pen->pdobj = pdobj;
-    pen->is_pen = true;
-    pen->dur_pen = dur;
-    pen->dvr_pen = dvr;
-    pen->dvp_pen = dvp;
-    pen->dup = dur;
-    g_dnodes.insert(pen);
-    sub->dnodes.push_back(pen);
-    recalc_subline_locked(sub);
+    LSERR ins_err = lserrNone;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        LsContext *ctx = valid_ctx_locked(plsc);
+        if (!ctx) ins_err = lserrInvalidContext;
+        else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
+        else {
+            LsSubline *sub = ctx->subline_stack.back();
+            pen->ctx = ctx;
+            pen->subline = sub;
+            pen->cp = sub->cp_lim;
+            pen->dcp = lsdcp;
+            pen->plsrun = plsrun;
+            pen->pdobj = pdobj;
+            pen->is_pen = true;
+            pen->dur_pen = dur;
+            pen->dvr_pen = dvr;
+            pen->dvp_pen = dvp;
+            pen->dup = dur;
+            if (!attach_dnode_locked(sub, pen)) ins_err = lserrOutOfMemory;
+            else recalc_subline_locked(sub);
+        }
+    }
+    if (ins_err != lserrNone) { delete pen; return ins_err; }
     return lserrNone;
 }
 
@@ -1524,26 +1590,34 @@ static WINAPI LSERR tt_LsdnFinishBySubline(void *plsc, DWORD lsdcp, void *plsrun
     OBJDIM_ dim = *pobjdim;
     auto *dn = new (std::nothrow) LsDnode();
     if (!dn) return lserrOutOfMemory;
-    tt::ScopedLock lk(g_msls_lock);
-    LsContext *ctx = valid_ctx_locked(plsc);
-    if (!ctx) { delete dn; return lserrInvalidContext; }
-    LsSubline *child = valid_subline_locked(plssubl);
-    if (!child) { delete dn; return lserrInvalidSubline; }
-    if (child->ctx != ctx) { delete dn; return lserrInvalidSublineContext; }
-    if (ctx->subline_stack.empty()) { delete dn; return lserrWrongSublineState; }
-    LsSubline *sub = ctx->subline_stack.back();
-    dn->ctx = ctx;
-    dn->subline = sub;
-    dn->cp = sub->cp_lim;
-    dn->dcp = lsdcp;
-    dn->plsrun = plsrun;
-    dn->pdobj = pdobj;
-    dn->objdim = dim;
-    dn->dup = dim.dur;
-    dn->child_sublines.push_back(child);
-    g_dnodes.insert(dn);
-    sub->dnodes.push_back(dn);
-    recalc_subline_locked(sub);
+    if (!tt::try_vec_grow(dn->child_sublines, 1u)) { delete dn; return lserrOutOfMemory; }
+    LSERR ins_err = lserrNone;
+    {
+        tt::ScopedLock lk(g_msls_lock);
+        LsContext *ctx = valid_ctx_locked(plsc);
+        LsSubline *child = ctx ? valid_subline_locked(plssubl) : nullptr;
+        if (!ctx) ins_err = lserrInvalidContext;
+        else if (!child) ins_err = lserrInvalidSubline;
+        else if (child->ctx != ctx) ins_err = lserrInvalidSublineContext;
+        else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
+        else {
+            LsSubline *sub = ctx->subline_stack.back();
+            dn->ctx = ctx;
+            dn->subline = sub;
+            dn->cp = sub->cp_lim;
+            dn->dcp = lsdcp;
+            dn->plsrun = plsrun;
+            dn->pdobj = pdobj;
+            dn->objdim = dim;
+            dn->dup = dim.dur;
+            if (!attach_dnode_locked(sub, dn)) ins_err = lserrOutOfMemory;
+            else {
+                dn->child_sublines.push_back(child);
+                recalc_subline_locked(sub);
+            }
+        }
+    }
+    if (ins_err != lserrNone) { delete dn; return ins_err; }
     return lserrNone;
 }
 
@@ -1951,7 +2025,7 @@ static WINAPI LSERR tt_LssbGetPlsrunsFromSubline(void *plssubl, DWORD cDnodes, v
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         if (cDnodes < sub->dnodes.size()) return lserrInvalidParameter;
-        runs.reserve(sub->dnodes.size());
+        if (!tt::try_vec_grow(runs, sub->dnodes.size())) return lserrOutOfMemory;
         for (const LsDnode *d : sub->dnodes) runs.push_back(d->plsrun);
     }
     if (!runs.empty()) memcpy(rgplsrun, runs.data(), runs.size() * sizeof(void *));

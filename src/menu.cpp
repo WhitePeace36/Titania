@@ -85,6 +85,7 @@ struct menu {
     int pin_refs = 0;                  /* persistent pins held by parent items or windows (under menu_lock) */
     bool destroyed = false;            /* DestroyMenu called (removed from menu_slots; freed when lock_refs == 0) */
     menu *next_retired = nullptr;      /* intrusive retired list for at_end unwinds (under menu_lock, zero alloc) */
+    menu *next_grave = nullptr;        /* intrusive graveyard list while menu_trackers > 0 (under menu_lock, zero alloc) */
 };
 struct tracker;
 std::vector<std::pair<HWND, menu *>> win_menus; /* under menu_lock: menus locked by SetMenu */
@@ -93,8 +94,8 @@ constexpr size_t MAX_MENU_HANDLES = 65536;
 struct menu_slot { menu *m = nullptr; uint8_t gen = 0; };
 pthread_mutex_t menu_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void menu_lock_region(void) { tt_mutex_region(&menu_lock); }
-int menu_trackers;                   /* open menu loops and other menu_holds; destroyed menus wait in menu_graveyard until none is left */
-std::vector<menu *> menu_graveyard;
+int menu_trackers;                   /* open menu loops and other menu_holds; destroyed menus wait in menu_graveyard_head until none is left */
+menu *menu_graveyard_head = nullptr;
 menu *menu_retired_head = nullptr;       /* menus deferred from at_end unwinds (under menu_lock) */
 tracker *tracker_retired_head = nullptr; /* trackers deferred from TerminateThread unwinds (under menu_lock) */
 bool menu_has_retired = false;           /* atomic fast-path flag for menu_reap_retired() */
@@ -235,30 +236,39 @@ static bool menu_alive(menu *m)
 static MenuRef new_menu(bool popup)
 {
     menu_reap_retired();
-    tt::ScopedLock l(menu_lock);
-    size_t idx;
-    bool reused = !menu_free_slots.empty();
-    if (reused) {
-        idx = menu_free_slots.back();
-        menu_free_slots.pop_back();
-    } else {
-        idx = menu_slots.size();
-        if (idx >= MAX_MENU_HANDLES) return {};
-        menu_slots.push_back({});
-    }
-    uint8_t gen = (uint8_t)((menu_slots[idx].gen + 1u) & 0x7Fu);
-    if (!gen) gen = 1;
     menu *m = new (std::nothrow) menu();
-    if (!m) {
-        if (reused) menu_free_slots.push_back(idx);
-        else menu_slots.pop_back();
+    if (!m) return {};
+    bool ok = false;
+    {
+        tt::ScopedLock l(menu_lock);
+        size_t idx;
+        if (!menu_free_slots.empty()) {
+            idx = menu_free_slots.back();
+            menu_free_slots.pop_back();
+            ok = true;
+        } else {
+            idx = menu_slots.size();
+            if (idx < MAX_MENU_HANDLES &&
+                tt::try_vec_grow(menu_slots, idx + 1u) &&
+                tt::try_vec_grow(menu_free_slots, idx + 1u)) {
+                menu_slots.push_back({});
+                ok = true;
+            }
+        }
+        if (ok) {
+            uint8_t gen = (uint8_t)((menu_slots[idx].gen + 1u) & 0x7Fu);
+            if (!gen) gen = 1;
+            m->popup = popup;
+            m->lock_refs = 1;
+            m->handle = (HMENU)(uintptr_t)(MENU_HANDLE_TAG | ((uint32_t)gen << 24) | ((uint32_t)idx << 2));
+            menu_slots[idx].m = m;
+            menu_slots[idx].gen = gen;
+        }
+    }
+    if (!ok) {
+        delete m;
         return {};
     }
-    m->popup = popup;
-    m->lock_refs = 1;
-    m->handle = (HMENU)(uintptr_t)(MENU_HANDLE_TAG | ((uint32_t)gen << 24) | ((uint32_t)idx << 2));
-    menu_slots[idx].m = m;
-    menu_slots[idx].gen = gen;
     return MenuRef(m);
 }
 static menu *claim_menu(HMENU h)
@@ -273,7 +283,8 @@ static menu *claim_menu(HMENU h)
     menu *m = menu_slots[idx].m;
     if (!m || m->handle != h) return nullptr;
     menu_slots[idx].m = nullptr;
-    menu_free_slots.push_back((uint32_t)idx);
+    if (tt::try_vec_grow(menu_free_slots, menu_free_slots.size() + 1u))
+        menu_free_slots.push_back((uint32_t)idx);
     return m;
 }
 /* the submenu an item opens; stays locked by the parent item even after DestroyMenu(sub) (caller holds menu_lock) */
@@ -311,24 +322,25 @@ static void free_menu_claimed(menu *m)
     tt::kill_magic(m->magic);
     {   /* an open menu loop may still draw it */
         tt::ScopedLock l(menu_lock);
-        if (menu_trackers) { menu_graveyard.push_back(m); return; }
+        if (menu_trackers) { m->next_grave = menu_graveyard_head; menu_graveyard_head = m; return; }
     }
     delete m;
 }
-static void win_menu_set(HWND h, menu *m)
+static bool win_menu_set(HWND h, menu *m)
 {
-    if (!m && !menu_hwnd_bloom_may_match(__atomic_load_n(&win_menus_bloom, __ATOMIC_SEQ_CST), h)) return;
+    if (!m && !menu_hwnd_bloom_may_match(__atomic_load_n(&win_menus_bloom, __ATOMIC_SEQ_CST), h)) return true;
     menu *old = nullptr;
     menu *rollback = nullptr;
+    bool ok = true;
     {
         tt::ScopedLock l(menu_lock);
-        if (m) { m->pin_refs++; m->lock_refs++; }
         bool found = false;
         for (size_t k = 0; k < win_menus.size(); k++) {
             if (win_menus[k].first == h) {
                 found = true;
                 old = win_menus[k].second;
                 if (m) {
+                    m->pin_refs++; m->lock_refs++;
                     win_menus[k].second = m;
                     win_menus_bloom_add_locked(h);
                 } else {
@@ -339,10 +351,15 @@ static void win_menu_set(HWND h, menu *m)
             }
         }
         if (!found && m) {
-            win_menus.push_back({ h, m });
-            win_menus_bloom_add_locked(h);
+            if (!tt::try_vec_grow(win_menus, win_menus.size() + 1u)) {
+                ok = false;
+            } else {
+                m->pin_refs++; m->lock_refs++;
+                win_menus.push_back({ h, m });
+                win_menus_bloom_add_locked(h);
+            }
         }
-        if (m) {
+        if (ok && m) {
             /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
             tt_window *tw = tt_window_get(h);
             if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
@@ -359,6 +376,7 @@ static void win_menu_set(HWND h, menu *m)
     }
     if (old) menu_release_pin(old);
     if (rollback) menu_release_pin(rollback);
+    return ok;
 }
 static MenuRef win_menu_get(HWND h, HMENU hm)
 {
@@ -766,7 +784,17 @@ static bool set_info_host(menu *owner, item *i, const MII *mi)
     }
     return set_info_prep(owner, i, p);
 }
-static void insert_item(menu *m, size_t at, const item &it) { m->items.insert(m->items.begin() + (long)insert_at(m, at), it); m->laid_out = false; }
+static bool insert_item(menu *m, size_t at, item &&it)
+{
+    if (!tt::try_vec_grow(m->items, m->items.size() + 1u)) {
+        if (it.sub_ref) { menu *sr = it.sub_ref; it.sub_ref = nullptr; menu_release_pin(sr); }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    m->items.insert(m->items.begin() + (long)insert_at(m, at), std::move(it));
+    m->laid_out = false;
+    return true;
+}
 /* the old flags of AppendMenu, InsertMenu and ModifyMenu as item information (Wine's MENU_mnu2mnuii): a text clears
  * the bitmap and the other way round, a string item without text is a separator, a separator is grayed and
  * disabled, the ID of an item that opens a submenu is its handle */
@@ -805,8 +833,7 @@ static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR
     if (!flags_info(flags, id, text, &mi)) return false;
     item it;
     if (!set_info_host(o, &it, &mi)) return false;
-    insert_item(o, at, it);
-    return true;
+    return insert_item(o, at, std::move(it));
 }
 static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
 {
@@ -964,8 +991,7 @@ static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
     item it;
     if (!set_info_prep(o, &it, p)) return FALSE;
     if ((it.type & 0x2000 /* MFT_RIGHTORDER */) && it.has_text) it.type |= 0x4000 /* MFT_RIGHTJUSTIFY */;   /* only here, not in SetMenuItemInfo (Win11 26100) */
-    insert_item(o, at, it);
-    return TRUE;
+    return insert_item(o, at, std::move(it)) ? TRUE : FALSE;
 }
 static BOOL mii_set(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
 {
@@ -1028,8 +1054,12 @@ static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
         if (info.fMask & 0x02) m->back = info.hbrBack;
         if (info.fMask & 0x04) m->help = info.dwContextHelpID;
         if (info.fMask & 0x08) m->mdata = info.dwMenuData;
-        if ((info.fMask & 0x80000000) && (info.fMask & 0x10))   /* MIM_APPLYTOSUBMENUS */
-            for (const item &i : m->items) if (i.sub) subs.push_back(i.sub);
+        if ((info.fMask & 0x80000000) && (info.fMask & 0x10)) { /* MIM_APPLYTOSUBMENUS */
+            size_t sub_n = 0;
+            for (const item &i : m->items) if (i.sub) sub_n++;
+            if (sub_n && tt::try_vec_grow(subs, sub_n))
+                for (const item &i : m->items) if (i.sub) subs.push_back(i.sub);
+        }
     }
     for (HMENU s : subs) tt_SetMenuInfo(s, &info);
     return TRUE;
@@ -1054,8 +1084,13 @@ static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
     /* a child has no menu bar: its menu slot is its control ID, which SetMenu must not overwrite (Windows: WS_POPUP
      * makes it a popup again; Wine user32:win test_SetMenu) */
     if (tt_is_child_style(w->style)) { tt_set_last_error(1436 /* ERROR_CHILD_WINDOW_MENU */); return FALSE; }
+    HMENU prev = w->menu;
     w->menu = m;
-    win_menu_set(h, mm.get());
+    if (!win_menu_set(h, mm.get())) {
+        w->menu = prev;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     tt_window_frame_changed(h);   /* the menu bar takes (or leaves) its place above the client area */
     return TRUE;
 }
@@ -1151,16 +1186,20 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
             }
         }
         if (!noclose) tt_SetMenuDefaultItem(m, 0xF060, FALSE);
-        sys.push_back({ h, m });
-        sys_bloom_add_locked(h);
-        /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
-        tt_window *tw = tt_window_get(h);
-        if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
-            sys.pop_back();
-            sys_bloom_sync_locked();
+        if (!tt::try_vec_grow(sys, sys.size() + 1u)) {
             rollback_m = m;
         } else {
-            return m;
+            sys.push_back({ h, m });
+            sys_bloom_add_locked(h);
+            /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
+            tt_window *tw = tt_window_get(h);
+            if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
+                sys.pop_back();
+                sys_bloom_sync_locked();
+                rollback_m = m;
+            } else {
+                return m;
+            }
         }
     }
     if (rollback_m) tt_DestroyMenu(rollback_m);
@@ -1230,7 +1269,10 @@ static const BYTE *load_items_ex(menu *m, const BYTE *p, const BYTE *end, int de
         {
             tt::ScopedLock l(menu_lock);
             item it;
-            if (set_info_host(m, &it, &mi)) m->items.push_back(it);
+            if (set_info_host(m, &it, &mi)) {
+                if (tt::try_vec_grow(m->items, m->items.size() + 1u)) m->items.push_back(std::move(it));
+                else if (it.sub_ref) { menu *sr = it.sub_ref; it.sub_ref = nullptr; menu_release_pin(sr); }
+            }
         }
         if (res & 0x80) return p;
     }
@@ -1718,7 +1760,7 @@ static void menu_hold_release(void *p)
     if (!p) return;
     tt::PlainLock l(menu_lock);
     if (menu_trackers > 0) menu_trackers--;
-    if (!menu_graveyard.empty() || menu_retired_head || tracker_retired_head) {
+    if (menu_graveyard_head || menu_retired_head || tracker_retired_head) {
         __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
         tt_retire_drain_mark(&g_menu_retire_drain_hook);
     }
@@ -1733,13 +1775,13 @@ struct menu_hold {   /* menus destroyed while one exists stay allocated until it
     }
     __attribute__((always_inline)) ~menu_hold()
     {
-        std::vector<menu *> dead;
+        menu *dead = nullptr;
         {
             tt::ScopedLock l(menu_lock);
-            if (menu_trackers > 0 && !--menu_trackers) dead.swap(menu_graveyard);
+            if (menu_trackers > 0 && !--menu_trackers) { dead = menu_graveyard_head; menu_graveyard_head = nullptr; }
             undo.end();
         }
-        for (menu *m : dead) delete m;
+        while (dead) { menu *next = dead->next_grave; dead->next_grave = nullptr; delete dead; dead = next; }
         menu_reap_retired();
     }
     menu_hold(const menu_hold &) = delete;
@@ -1775,16 +1817,16 @@ void menu_reap_retired()
     for (;;) {
         tracker *tr = nullptr;
         menu *mr = nullptr;
-        std::vector<menu *> dead;
+        menu *dead = nullptr;
         {
             tt::ScopedLock l(menu_lock);
             tr = tracker_retired_head;
             tracker_retired_head = nullptr;
             mr = menu_retired_head;
             menu_retired_head = nullptr;
-            if (!menu_trackers && !menu_graveyard.empty()) dead.swap(menu_graveyard);
-            if (!tr && !mr && dead.empty()) {
-                if (menu_graveyard.empty())
+            if (!menu_trackers && menu_graveyard_head) { dead = menu_graveyard_head; menu_graveyard_head = nullptr; }
+            if (!tr && !mr && !dead) {
+                if (!menu_graveyard_head)
                     __atomic_store_n(&menu_has_retired, false, __ATOMIC_RELEASE);
                 return;
             }
@@ -1801,7 +1843,12 @@ void menu_reap_retired()
             free_menu_claimed(mr);
             mr = next;
         }
-        for (menu *m : dead) delete m;
+        while (dead) {
+            menu *next = dead->next_grave;
+            dead->next_grave = nullptr;
+            delete dead;
+            dead = next;
+        }
     }
 }
 struct tracker_ref {               /* pins a MenuRef on heap tracker under tt::NoSuspend (zero stack MenuRef across callbacks) */

@@ -54,6 +54,7 @@
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_stop_due(void);               /* process_suspend.cpp */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "nt_io.h"
 #include "nt_due.h"
 #include "async_behind.h"
@@ -1324,6 +1325,7 @@ static inline void ds_vlock(dir_stream *ds)
     uint32_t z = 0;
     if (__builtin_expect(__atomic_compare_exchange_n(&ds->void_lock, &z, my_tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
         return;
+    const bool outer_ns = tt_nosuspend > 1;
     uint32_t last_otid = 0;
     uint64_t dead_since = 0;
     uint32_t want = my_tid;
@@ -1355,9 +1357,24 @@ static inline void ds_vlock(dir_stream *ds)
         }
         want = my_tid | WR_LOCK_CONT;
         struct timespec ts = { 0, 10000000L }; /* 10 ms bounded wait for dead-owner recheck */
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        uintptr_t prev_futex = tt_blocked_futex;
+        tt_blocked_futex = (uintptr_t)&ds->void_lock | 1u; /* pshared */
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (!outer_ns && __builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_leave();
+            tt_nosuspend_enter();
+            continue;
+        }
         syscall(SYS_futex, &ds->void_lock, FUTEX_WAIT, cur, &ts, nullptr, 0);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
 }
 static inline void ds_vunlock(dir_stream *ds)

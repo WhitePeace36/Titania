@@ -2164,49 +2164,105 @@ static DIR *dup_opendir(int fd)
     if (!r) close(d);
     return r;
 }
-static int migrate_dir(int from, int to, const std::string &rel, int depth)
+static int open_dir_rel(int root_fd, const std::string &rel)
+{
+    int cur = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
+    if (cur < 0 || rel.empty()) return cur;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        size_t slash = rel.find('/', pos);
+        std::string comp = (slash == std::string::npos) ? rel.substr(pos) : rel.substr(pos, slash - pos);
+        int next;
+        do { next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+        close(cur);
+        if (next < 0) return -1;
+        cur = next;
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    return cur;
+}
+struct MigrateDevIno {
+    dev_t dev;
+    ino_t ino;
+    bool operator==(const MigrateDevIno &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct MigrateDevInoHash {
+    size_t operator()(const MigrateDevIno &k) const {
+        return std::hash<uint64_t>{}((uint64_t)k.dev) ^ (std::hash<uint64_t>{}((uint64_t)k.ino) * 0x9e3779b97f4a7c15ull);
+    }
+};
+static int migrate_dir(int from_root, int to_root)
 {
     static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool", "tasks" };
-    /* what the target has, case-folded (a counterpart under another case counts: resolve_ci finds it) */
-    std::vector<std::pair<std::string, std::string>> have;   /* folded, as it is */
-    if (DIR *td = dup_opendir(to)) {
-        while (struct dirent *te = readdir(td)) { std::string x = te->d_name; for (char &c : x) c = (char)tolower((unsigned char)c); have.push_back({ x, te->d_name }); }
-        closedir(td);
-    }
-    std::sort(have.begin(), have.end());
-    auto find = [&](const char *n) -> const std::string * {
-        std::string low = n;
-        for (char &c : low) c = (char)tolower((unsigned char)c);
-        auto it = std::lower_bound(have.begin(), have.end(), std::make_pair(low, std::string()));
-        return it != have.end() && it->first == low ? &it->second : nullptr;
-    };
-    DIR *d = dup_opendir(from);
-    if (!d) return 0;
+    struct DirWork { std::string from_rel, to_rel; };
+    std::unordered_set<MigrateDevIno, MigrateDevInoHash> seen;
+    struct stat root_st;
+    if (!fstat(from_root, &root_st) && tt::try_hash_insert_probe(seen))
+        seen.insert({ root_st.st_dev, root_st.st_ino });
+    std::vector<DirWork> work;
+    if (!tt::try_vec_grow(work, 1u)) return 0;
+    work.push_back({ "", "" });
     int copied = 0;
-    while (struct dirent *de = readdir(d)) {
-        const char *n = de->d_name;
-        if (!strcmp(n, ".") || !strcmp(n, "..") || !strncmp(n, ".tt-wow64-", 10)) continue;
-        struct stat st;
-        if (fstatat(from, n, &st, AT_SYMLINK_NOFOLLOW)) continue;
-        std::string r = rel.empty() ? std::string(n) : rel + "/" + n;
-        if (S_ISDIR(st.st_mode)) {
-            bool ex = false;
-            for (const char *e : exempt) ex |= !strcasecmp(r.c_str(), e);
-            if (ex || depth >= 16) continue;
-            const std::string *tn = find(n);
-            if (!tn && mkdirat(to, n, 0755)) continue;
-            int f2, t2;
-            do { f2 = openat(from, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (f2 < 0 && errno == EINTR);
-            do { t2 = openat(to, tn ? tn->c_str() : n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (t2 < 0 && errno == EINTR);   /* a file or link there: no */
-            if (f2 >= 0 && t2 >= 0) copied += migrate_dir(f2, t2, r, depth + 1);
-            if (f2 >= 0) close(f2);
-            if (t2 >= 0) close(t2);
-        } else if (S_ISREG(st.st_mode)) {
-            if (find(n) || is_64bit_image(from, n)) continue;
-            if (migrate_copy(from, n, to, st.st_mode)) copied++;
+    while (!work.empty()) {
+        DirWork item = std::move(work.back());
+        work.pop_back();
+        int from = open_dir_rel(from_root, item.from_rel);
+        int to = (from >= 0) ? open_dir_rel(to_root, item.to_rel) : -1;
+        if (from < 0 || to < 0) {
+            if (from >= 0) close(from);
+            if (to >= 0) close(to);
+            continue;
         }
+        /* what the target has, case-folded (a counterpart under another case counts: resolve_ci finds it) */
+        std::vector<std::pair<std::string, std::string>> have;   /* folded, as it is */
+        if (DIR *td = dup_opendir(to)) {
+            while (struct dirent *te = readdir(td)) {
+                std::string x = te->d_name;
+                for (char &c : x) c = (char)tolower((unsigned char)c);
+                if (!tt::try_vec_grow(have, have.size() + 1u)) break;
+                have.push_back({ std::move(x), te->d_name });
+            }
+            closedir(td);
+        }
+        std::sort(have.begin(), have.end());
+        auto find = [&](const char *n) -> const std::string * {
+            std::string low = n;
+            for (char &c : low) c = (char)tolower((unsigned char)c);
+            auto it = std::lower_bound(have.begin(), have.end(), std::make_pair(low, std::string()));
+            return it != have.end() && it->first == low ? &it->second : nullptr;
+        };
+        if (DIR *d = dup_opendir(from)) {
+            while (struct dirent *de = readdir(d)) {
+                const char *n = de->d_name;
+                if (!strcmp(n, ".") || !strcmp(n, "..") || !strncmp(n, ".tt-wow64-", 10)) continue;
+                struct stat st;
+                if (fstatat(from, n, &st, AT_SYMLINK_NOFOLLOW)) continue;
+                std::string r = item.from_rel.empty() ? std::string(n) : item.from_rel + "/" + n;
+                if (S_ISDIR(st.st_mode)) {
+                    bool ex = false;
+                    for (const char *e : exempt) ex |= !strcasecmp(r.c_str(), e);
+                    if (ex) continue;
+                    MigrateDevIno di = { st.st_dev, st.st_ino };
+                    if (seen.count(di)) continue;
+                    if (!tt::try_hash_insert_probe(seen)) continue;
+                    seen.insert(di);
+                    const std::string *tn = find(n);
+                    if (!tn && mkdirat(to, n, 0755)) continue;
+                    const char *tcomp = tn ? tn->c_str() : n;
+                    std::string tr = item.to_rel.empty() ? std::string(tcomp) : item.to_rel + "/" + tcomp;
+                    if (tt::try_vec_grow(work, work.size() + 1u))
+                        work.push_back({ std::move(r), std::move(tr) });
+                } else if (S_ISREG(st.st_mode)) {
+                    if (find(n) || is_64bit_image(from, n)) continue;
+                    if (migrate_copy(from, n, to, st.st_mode)) copied++;
+                }
+            }
+            closedir(d);
+        }
+        close(from);
+        close(to);
     }
-    closedir(d);
     return copied;
 }
 static void wow64_migrate(const char *prefix, bool fresh)
@@ -2226,7 +2282,7 @@ static void wow64_migrate(const char *prefix, bool fresh)
         do { to = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (to < 0 && errno == EINTR);
         tt_prefix_path(buf, sizeof buf, prefix, "drive_c/windows/system32");
         do { from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (from < 0 && errno == EINTR);
-        if (from >= 0 && to >= 0) copied = migrate_dir(from, to, "", 0);
+        if (from >= 0 && to >= 0) copied = migrate_dir(from, to);
         if (from >= 0) close(from);
         if (to >= 0) close(to);
     }
