@@ -1699,9 +1699,12 @@ static bool pipe_wait_ov(HANDLE hPipe, WsOverlapped *ov, HANDLE opEv, HANDLE wak
     DWORD waitMs = (left < 0) ? 0xFFFFFFFFu : (DWORD)left;
     DWORD wr = k.WaitForMultipleObjects(n, hs, FALSE, waitMs);
     if (wr == 0 /* WAIT_OBJECT_0 */) {
-        return k.GetOverlappedResult(hPipe, ov, xfer, FALSE) != FALSE;
+        if (k.GetOverlappedResult(hPipe, ov, xfer, FALSE) != FALSE) return true;
+        DWORD gerr = k.GetLastError ? k.GetLastError() : 0;
+        if (gerr != 996u /* ERROR_IO_INCOMPLETE */) return false;
+    } else if (wr == 258u /* WAIT_TIMEOUT */ && timedOut) {
+        *timedOut = true;
     }
-    if (wr == 258u /* WAIT_TIMEOUT */ && timedOut) *timedOut = true;
     if (k.CancelIoEx) k.CancelIoEx(hPipe, ov);
     k.GetOverlappedResult(hPipe, ov, xfer, TRUE);
     return false;

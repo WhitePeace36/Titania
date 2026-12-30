@@ -795,7 +795,7 @@ struct AllocBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             IWMReaderAllocatorEx_ *raw = p;
             delete this;
-            if (raw) { tt::AppCall app; raw->Release(); }
+            if (raw) tt::com_release_safe(raw);
         }
     }
 };
@@ -874,8 +874,23 @@ class StreamBytes final : public tt::Com<StreamBytes, IMFByteStream_> {
         explicit IoDone(ULONG b) : bytes(b) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IoDone }); }
     };
+    LONG own_refs_ = 1;
     IStream_ *s_;
     QWORD pos_ = 0;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *b = static_cast<StreamBytes *>(p);
+        if (!b) return;
+        if (!tt_unwind_ending && b->s_) {
+            tt::UnwindUndo retry(b, destroy);
+            IStream_ *s = b->s_;
+            b->s_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+            retry.end();
+        }
+        delete b;
+    }
 public:
     std::vector<BYTE> head;
     explicit StreamBytes(IStream_ *s) : s_(s) {}
@@ -883,9 +898,17 @@ public:
     {
         IStream_ *s = s_;
         s_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (s) tt::com_release_safe(s);
     }
-    ~StreamBytes() { detach(); }
+    ~StreamBytes() = default;
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) { destroy(this); return 0; }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 1 | 2 | 4; return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
@@ -1090,7 +1113,43 @@ public:
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
 
-    ~WmCore() { close(); pthread_mutex_destroy(&lock); }
+    ~WmCore() { if (!tt_unwind_ending) close(); pthread_mutex_destroy(&lock); }
+    bool has_com_refs() const
+    {
+        if (mf) return true;
+        for (const auto &s : streams)
+            if (s.peek_smp || s.alloc_stream || s.alloc_output) return true;
+        return false;
+    }
+    void drain_com_refs()
+    {
+        for (auto &s : streams) {
+            if (s.peek_smp) {
+                IMFSample_ *p = s.peek_smp;
+                s.peek_smp = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(p);
+            }
+            if (s.alloc_stream) {
+                AllocBox *a = s.alloc_stream;
+                s.alloc_stream = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                a->release();
+            }
+            if (s.alloc_output) {
+                AllocBox *a = s.alloc_output;
+                s.alloc_output = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                a->release();
+            }
+        }
+        if (mf) {
+            IMFSourceReader_ *m = mf;
+            mf = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(m);
+        }
+    }
     bool is_open() const { return mf != nullptr || editor_open; }
     WmStream *by_number(WORD n) { for (auto &s : streams) if (s.number == n) return &s; return nullptr; }
     WmStream *by_output(DWORD o) { return o < outputs.size() ? &streams[outputs[o]] : nullptr; }
@@ -3792,9 +3851,10 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     {
         auto *r = static_cast<SyncReader *>(p);
         if (!r) return;
-        if (!tt_unwind_ending && r->profile_.has_com_refs()) {
+        if (!tt_unwind_ending && (r->profile_.has_com_refs() || r->core_.has_com_refs())) {
             tt::UnwindUndo retry(r, destroy);
             r->profile_.drain_com_refs();
+            r->core_.drain_com_refs();
             retry.end();
         }
         delete r;
@@ -4268,9 +4328,10 @@ struct AsyncState {
     {
         auto *s = static_cast<AsyncState *>(p);
         if (!s) return;
+        if (tt_unwind_ending) return;
         s->stop_out_workers();
         s->io_worker.stop();
-        if (!tt_unwind_ending && (s->pending.smp || s->cb || s->cba)) {
+        if (s->pending.smp || s->cb || s->cba || s->core.has_com_refs()) {
             tt::UnwindUndo retry(s, destroy);
             if (s->pending.smp) {
                 auto *smp = s->pending.smp;
@@ -4290,6 +4351,7 @@ struct AsyncState {
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt::com_release_safe(ca);
             }
+            s->core.drain_com_refs();
             retry.end();
         }
         delete s;
@@ -5118,20 +5180,14 @@ public:
             r->profile_.drain_com_refs();
             retry.end();
         }
-        if (r->st_) {
-            if (!tt_unwind_ending) {
-                tt::UnwindUndo retry(r, destroy);
-                r->close();
-                AsyncState *st = r->st_;
-                r->st_ = nullptr;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                st->unref();
-                retry.end();
-            } else {
-                AsyncState *st = r->st_;
-                r->st_ = nullptr;
-                st->unref();
-            }
+        if (!tt_unwind_ending && r->st_) {
+            tt::UnwindUndo retry(r, destroy);
+            r->close();
+            AsyncState *st = r->st_;
+            r->st_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            st->unref();
+            retry.end();
         }
         delete r;
     }

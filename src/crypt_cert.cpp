@@ -1291,7 +1291,7 @@ static WINAPI const CERT_CONTEXT *tt_CertGetSubjectCertificateFromStore(void *s,
 }
 static bool verify_signed_guest_blob(const BYTE *pb, DWORD cb, const SPKI *spki, DWORD *err)
 {
-    if (!pb || !cb) return false;
+    if (!pb || !cb || !tt_mem_readable(pb, cb)) return false;
     std::vector<BYTE> enc;
     if (!tt::try_vec_grow(enc, cb)) return false;
     enc.resize(cb);

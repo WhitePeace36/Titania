@@ -2047,7 +2047,7 @@ struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
         } else if (inside || twin) hr = tt_copy_in_stream<IStream_>(this, pstm, cb, &total_rd, &total_wr);
         while (!inside && !twin && total_rd < cb) {
             ULONG want = (ULONG)std::min<uint64_t>(cb - total_rd, sizeof(tmp));
-            ULONG got = 0, wr = 0;
+            ULONG got = 0;
             hr = Read(tmp, want, &got);
             if (hr < 0 || got == 0) break;
             total_rd += got;
