@@ -778,23 +778,6 @@ class MediaItem;
 static pthread_rwlock_t media_item_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const void *> live_media_items;
 
-template <class C>
-static bool mfplay_hash_insert_ok(const C &c, size_t extra = 0) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (extra && !tt::checked_add(need, extra, &need)) return false;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = c.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t base = bc >= 16u ? bc : (size_t)16u;
-        size_t bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bytes) ||
-            !tt::checked_add(need, bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 class MediaItem final : public tt::Com<MediaItem, IMFPMediaItem_> {
     LONG own_refs_ = 1;
 public:
@@ -1750,10 +1733,9 @@ public:
             pd = item->pd_;
             if (src && pd && !item->stream_sinks_.empty()) {
                 size_t n_sinks = item->stream_sinks_.size();
-                size_t bc = item->stream_sinks_.bucket_count() > 16 ? item->stream_sinks_.bucket_count() : 16;
                 size_t b_bytes = 0, n_bytes = 0, probe_bytes = 0;
-                if (!tt::checked_mul(bc, (size_t)3 * sizeof(void *), &b_bytes) ||
-                    !tt::checked_mul(n_sinks, (size_t)64, &n_bytes) ||
+                if (!tt::checked_mul(n_sinks > 16u ? n_sinks : (size_t)16u, (size_t)3u * sizeof(void *), &b_bytes) ||
+                    !tt::checked_mul(n_sinks, sizeof(SinkMap::value_type) + (size_t)64u, &n_bytes) ||
                     !tt::checked_add(b_bytes, n_bytes, &probe_bytes) ||
                     !tt::try_alloc_probe(probe_bytes)) {
                     sink_oom = true;
@@ -3333,7 +3315,7 @@ bool MediaItem::init(tt::IUnknown *orig_obj, IMFMediaSource_ *src, IMFPresentati
         }
     }
     tt::ScopedWrLock l(media_item_live_lock);
-    if (!mfplay_hash_insert_ok(live_media_items)) return false;
+    if (!tt::try_hash_insert_probe(live_media_items)) return false;
     live_media_items.insert(static_cast<IMFPMediaItem_ *>(this));
     return true;
 }
@@ -3696,7 +3678,7 @@ HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMedi
             if (it != stream_sinks_.end()) {
                 old.swap(it->second);
                 it->second.swap(next);
-            } else if (!mfplay_hash_insert_ok(stream_sinks_)) {
+            } else if (!tt::try_hash_insert_probe(stream_sinks_)) {
                 hr = E_OUTOFMEMORY;
             } else {
                 stream_sinks_[dwStreamIndex].swap(next);

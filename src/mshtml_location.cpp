@@ -1689,17 +1689,7 @@ public:
             if (it != store_.end()) {
                 it->second = std::move(*val_box.s);
             } else {
-                size_t need = sizeof(std::pair<const std::u16string, std::u16string>) + 64u, next_sz = 0;
-                if (!tt::checked_add(store_.size(), (size_t)1u, &next_sz))
-                    return E_OUTOFMEMORY;
-                size_t bc = store_.bucket_count();
-                if (bc == 0 || next_sz >= bc) {
-                    size_t rb = 0;
-                    if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
-                        !tt::checked_add(need, rb, &need))
-                        return E_OUTOFMEMORY;
-                }
-                if (!tt::try_alloc_probe(need))
+                if (!tt::try_hash_insert_probe(store_))
                     return E_OUTOFMEMORY;
                 store_.emplace(std::move(key), std::move(*val_box.s));
             }
@@ -2670,31 +2660,6 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
     static constexpr DISPID kWinNamedBase   = 0x30000000;
     static constexpr DISPID kWinNamedMax    = 0x3FFFFFFF;
 
-    template <class C>
-    static bool win_hash_probe_bytes(const C &c, size_t extra, size_t *out) noexcept
-    {
-        size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-        if (extra && !tt::checked_add(need, extra, &need)) return false;
-        if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-        size_t bc = c.bucket_count();
-        if (bc == 0 || next_sz >= bc) {
-            size_t base = bc >= 16u ? bc : (size_t)16u;
-            size_t rehash_bytes = 0;
-            if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-                !tt::checked_add(need, rehash_bytes, &need))
-                return false;
-        }
-        *out = need;
-        return true;
-    }
-
-    template <class C>
-    static bool win_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
-    {
-        size_t need = 0;
-        return win_hash_probe_bytes(c, extra, &need) && tt::try_alloc_probe(need);
-    }
-
     static bool win_u16_key_bytes(const std::u16string &s, size_t *out) noexcept
     {
         size_t chars = 0;
@@ -2832,8 +2797,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         bool need_ci = (expando_ci_idx_.find(lower) == expando_ci_idx_.end());
         size_t b1 = 0, b2 = 0, str_b = 0, total = 0;
         if (!tt::try_vec_grow(expandos_, expandos_.size() + 1) ||
-            !win_hash_probe_bytes(expando_idx_, kb, &b1) ||
-            (need_ci && !win_hash_probe_bytes(expando_ci_idx_, kb, &b2)) ||
+            !tt::hash_insert_probe_bytes(expando_idx_, &b1, kb) ||
+            (need_ci && !tt::hash_insert_probe_bytes(expando_ci_idx_, &b2, kb)) ||
             !tt::checked_mul(kb, (size_t)2u, &str_b) ||
             !tt::checked_add(b1, b2, &total) ||
             !tt::checked_add(total, str_b, &total) ||
@@ -2980,7 +2945,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                             nid = kWinNamedBase + (DISPID)nit->second;
                         } else if (named_elems_.size() <= (size_t)(kWinNamedMax - kWinNamedBase) &&
                                    tt::try_vec_grow(named_elems_, named_elems_.size() + 1) &&
-                                   win_hash_insert_oom_ok(named_elem_idx_, kb)) {
+                                   tt::try_hash_insert_probe(named_elem_idx_, kb)) {
                             size_t nidx = named_elems_.size();
                             named_elems_.push_back(nm);
                             named_elem_idx_.emplace(lower, nidx);

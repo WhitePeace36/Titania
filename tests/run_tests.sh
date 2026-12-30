@@ -9974,6 +9974,7 @@ finally:
 print("TEST_P0_BODYCAM_EAC_P11_1440 OK")
 '
 run "test_h50_p1_dshow_com6_1440 (Bug Hunt 50 P0/P1 tail: H50-COM-06/07 dshow_classes FindPin/OpenMoniker/DDAllocatorSample, H50-ABI-01 opcservices/urlmon/p123/p4 host_io, H50-UNI-09 p2_launcher_ui cap, H50-UNI-08 8 hash probe modules)" "TEST_H50_P1_DSHOW_COM6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_dshow_com6_1440.exe
+run "test_h50_p1_uni8_hash_c_1440 (Bug Hunt 50 H50-UNI-08 batch C hash probe unification onto tt::try_hash_insert_probe across 20 subsystems)" "TEST_H50_P1_UNI8_HASH_C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_uni8_hash_c_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

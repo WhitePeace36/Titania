@@ -248,15 +248,7 @@ static bool xhr_post_state(HWND wnd, WPARAM wp, HttpRequest *x)
         tt::ScopedLock l(xhr_msg_mu);
         if (!xhr_msgs) xhr_msgs = new (std::nothrow) std::unordered_map<LPARAM, HttpRequest *>();
         if (!xhr_msgs) return false;
-        size_t need = sizeof(std::pair<const LPARAM, HttpRequest *>) + 2u * sizeof(void *) + 64u, next_sz = 0;
-        if (__builtin_add_overflow(xhr_msgs->size(), (size_t)1u, &next_sz)) return false;
-        if (next_sz >= xhr_msgs->bucket_count()) {
-            size_t base = xhr_msgs->bucket_count() > 16u ? xhr_msgs->bucket_count() : 16u, rb = 0;
-            if (__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &rb) ||
-                __builtin_add_overflow(need, rb, &need))
-                return false;
-        }
-        if (!tt::try_alloc_probe(need)) return false;
+        if (!tt::try_hash_insert_probe(*xhr_msgs)) return false;
         do {
             tok = (LPARAM)(xhr_next_tok++);
             if (!tok) tok = (LPARAM)(xhr_next_tok++);

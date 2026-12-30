@@ -2421,20 +2421,6 @@ static inline uint8_t *stm_chunk_data(STM_CHUNK_KB3 *c)
     return (uint8_t *)(c + 1);
 }
 
-static bool stm_seen_can_insert(const std::unordered_set<const void *> &seen) noexcept
-{
-    size_t need = sizeof(const void *) + 64u, next_sz = 0;
-    if (!tt::checked_add(seen.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= seen.bucket_count()) {
-        size_t base = std::max<size_t>(seen.bucket_count(), (size_t)16u);
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static bool stm_copy_guest_to_guest(uint8_t *dst, const void *src, ULONG n)
 {
     if (!n) return true;
@@ -2498,7 +2484,7 @@ static void stm_free_chunks(STM_CHUNK_KB3 *head)
     STM_CHUNK_KB3 *cur = head;
     while (cur) {
         if (seen.count(cur)) break;
-        if (!stm_seen_can_insert(seen)) break;
+        if (!tt::try_hash_insert_probe(seen)) break;
         seen.insert(cur);
         STM_CHUNK_KB3 hdr = {};
         if (!tt_probe_read(cur, sizeof(hdr)) || !tt_peek_copy(&hdr, cur, sizeof(hdr))) break;
@@ -2525,7 +2511,7 @@ static bool stm_copy_out(const STM_STREAM_KB3 &snap, uint8_t *dst, ULONG dst_cap
     STM_CHUNK_KB3 *cur = snap.Head;
     while (cur && copied < total) {
         if (seen.count(cur)) return false;
-        if (!stm_seen_can_insert(seen)) {
+        if (!tt::try_hash_insert_probe(seen)) {
             if (st_out) *st_out = ST_INSUFFICIENT_RES_KB3;
             return false;
         }
@@ -2904,7 +2890,7 @@ static WINAPI NTSTATUS tt_StmReduceSize(STM_STREAM_KB3 *stream, ULONG new_size)
     std::unordered_set<const void *> seen;
     while (cur) {
         if (seen.count(cur)) return ST_INVALID_PARAM_KB3;
-        if (!stm_seen_can_insert(seen)) return ST_INSUFFICIENT_RES_KB3;
+        if (!tt::try_hash_insert_probe(seen)) return ST_INSUFFICIENT_RES_KB3;
         seen.insert(cur);
         STM_CHUNK_KB3 hdr = {};
         if (!tt_probe_read(cur, sizeof(hdr)) || !tt_peek_copy(&hdr, cur, sizeof(hdr))) return ST_ACCESS_VIOLATION_KB3;

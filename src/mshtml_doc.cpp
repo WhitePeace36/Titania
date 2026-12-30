@@ -686,31 +686,6 @@ static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnkno
 
 /* ================================================================== DocExtensionsImpl */
 
-template <class C>
-static bool doc_hash_probe_bytes(const C &c, size_t extra, size_t *out) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (extra && !tt::checked_add(need, extra, &need)) return false;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = c.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t base = bc >= 16u ? bc : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
-
-template <class C>
-static bool doc_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
-{
-    size_t need = 0;
-    return doc_hash_probe_bytes(c, extra, &need) && tt::try_alloc_probe(need);
-}
-
 static inline bool doc_u16_key_bytes(const std::u16string &s, size_t *out) noexcept
 {
     size_t chars = 0;
@@ -866,8 +841,8 @@ public:
         bool need_ci = (doc_expando_ci_idx_.find(lower) == doc_expando_ci_idx_.end());
         size_t b1 = 0, b2 = 0, str_b = 0, total = 0;
         if (!tt::try_vec_grow(doc_expandos_, doc_expandos_.size() + 1) ||
-            !doc_hash_probe_bytes(doc_expando_idx_, kb, &b1) ||
-            (need_ci && !doc_hash_probe_bytes(doc_expando_ci_idx_, kb, &b2)) ||
+            !tt::hash_insert_probe_bytes(doc_expando_idx_, &b1, kb) ||
+            (need_ci && !tt::hash_insert_probe_bytes(doc_expando_ci_idx_, &b2, kb)) ||
             !tt::checked_mul(kb, (size_t)2u, &str_b) ||
             !tt::checked_add(b1, b2, &total) ||
             !tt::checked_add(total, str_b, &total) ||
@@ -1360,7 +1335,7 @@ public:
                 did = (DISPID)(0x10000 + nit->second);
             } else if (e_->named_dispids_.size() < (size_t)(kDocExpandoBase - 0x10000) &&
                        tt::try_vec_grow(e_->named_dispids_, e_->named_dispids_.size() + 1) &&
-                       doc_hash_insert_oom_ok(e_->named_dispid_idx_, kb)) {
+                       tt::try_hash_insert_probe(e_->named_dispid_idx_, kb)) {
                 size_t idx = e_->named_dispids_.size();
                 e_->named_dispids_.push_back(s);
                 e_->named_dispid_idx_.emplace(s, idx);

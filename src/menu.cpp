@@ -2001,28 +2001,16 @@ void repaint_under(HWND owner)
     tt::BoxVec<HWND> todo;
     if (!todo.v || !tt::try_vec_grow(*todo.v, 1)) return;
     todo.v->push_back(w->hwnd);
-    auto seen_insert_oom_ok = [](const std::unordered_set<HWND> &s) noexcept -> bool {
-        size_t need = sizeof(HWND) + 64u, next_sz = 0;
-        if (!tt::checked_add(s.size(), (size_t)1u, &next_sz)) return false;
-        if (next_sz >= s.bucket_count()) {
-            size_t base = std::max<size_t>(s.bucket_count(), (size_t)16u);
-            size_t rehash_bytes = 0;
-            if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-                !tt::checked_add(need, rehash_bytes, &need))
-                return false;
-        }
-        return tt::try_alloc_probe(need);
-    };
     auto *seen = new (std::nothrow) std::unordered_set<HWND>();
     tt::UnwindUndo seen_u(seen, [](void *p) { delete static_cast<std::unordered_set<HWND> *>(p); });
-    if (seen && seen_insert_oom_ok(*seen)) seen->insert(w->hwnd);
+    if (seen && tt::try_hash_insert_probe(*seen)) seen->insert(w->hwnd);
     for (size_t k = 0; !menu_aborted && k < todo.v->size(); k++) {
         HWND cur = (*todo.v)[k];
         guarded_redraw_frame(cur);
         for (HWND c = GetWindow_(cur, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
             if (seen) {
                 if (seen->count(c)) break;
-                if (!seen_insert_oom_ok(*seen)) break;
+                if (!tt::try_hash_insert_probe(*seen)) break;
                 seen->insert(c);
             }
             if (!tt::try_vec_grow(*todo.v, todo.v->size() + 1)) break;

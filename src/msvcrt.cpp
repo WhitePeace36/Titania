@@ -657,19 +657,10 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
         vfn *old = tab.first;
         vfn *b = (vfn *)malloc(ncap * sizeof(vfn));
         if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
-        if (!old) {
-            size_t need = sizeof(decltype(onexit_table_bufs)::value_type) + 64u;
-            size_t bc = onexit_table_bufs.bucket_count(), next = 0;
-            if (!tt::checked_add(onexit_table_bufs.size(), (size_t)1u, &next)) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
-            if (next >= bc) {
-                size_t base = bc < 16u ? 16u : bc, buckets = 0, bbytes = 0;
-                if (!tt::checked_mul(base, (size_t)3u, &buckets) ||
-                    !tt::checked_mul(buckets, sizeof(void *), &bbytes) ||
-                    !tt::checked_add(need, bbytes, &need)) {
-                    free(b); pthread_mutex_unlock(&onexit_table_lock); return -1;
-                }
-            }
-            if (!tt::try_alloc_probe(need)) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        if (!old && !tt::try_hash_insert_probe(onexit_table_bufs)) {
+            free(b);
+            pthread_mutex_unlock(&onexit_table_lock);
+            return -1;
         }
         if (used && !tt_peek_copy(b, old, used * sizeof(vfn))) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
         b[used] = f;

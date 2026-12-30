@@ -353,30 +353,6 @@ DWORD current_selected_cmm()
     return g_selected_cmm;
 }
 
-template <class Map>
-bool cms_map_probe_bytes(const Map &m, size_t extra_bytes, size_t *out)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(m.size(), (size_t)1u, &next_sz))
-        return false;
-    size_t bc = m.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t base = bc >= 16u ? bc : (size_t)16u;
-        size_t bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
-
-template <class Map>
-bool cms_map_insert_oom_ok(const Map &m, size_t extra_bytes = 0)
-{
-    size_t need = 0;
-    return cms_map_probe_bytes(m, extra_bytes, &need) && tt::try_alloc_probe(need);
-}
-
 bool cms_copy_u16_vec(const std::vector<std::u16string> &src, std::vector<std::u16string> &dst)
 {
     dst.clear();
@@ -394,7 +370,7 @@ HANDLE register_profile(CmsRef<ProfileObj> p)
 {
     HANDLE h = (HANDLE)p.get();
     tt::ScopedLock lk(g_cms_lock);
-    if (!cms_map_insert_oom_ok(g_live_profiles)) {
+    if (!tt::try_hash_insert_probe(g_live_profiles)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -406,7 +382,7 @@ HANDLE register_transform(CmsRef<TransformObj> t)
 {
     HANDLE h = (HANDLE)t.get();
     tt::ScopedLock lk(g_cms_lock);
-    if (!cms_map_insert_oom_ok(g_live_transforms)) {
+    if (!tt::try_hash_insert_probe(g_live_transforms)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2511,7 +2487,7 @@ static WINAPI BOOL tt_WcsSetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL u
     if (it != g_wcs_per_user.end()) {
         it->second = use ? TRUE : FALSE;
     } else {
-        if (!cms_map_insert_oom_ok(g_wcs_per_user, k.size() + 1u)) {
+        if (!tt::try_hash_insert_probe(g_wcs_per_user, k.size() + 1u)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -2629,7 +2605,7 @@ static WINAPI BOOL tt_WcsSetDefaultColorProfile(int scope, LPCWSTR device, int t
         if (it != g_wcs_default_profiles.end()) {
             it->second = std::move(p);
         } else {
-            if (!cms_map_insert_oom_ok(g_wcs_default_profiles, k.size() + 1u)) {
+            if (!tt::try_hash_insert_probe(g_wcs_default_profiles, k.size() + 1u)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
@@ -3624,7 +3600,7 @@ static WINAPI HANDLE tt_OpenDisplay(LPCWSTR machine, LPCWSTR name, DWORD access,
     }
     std::string u = tt_u16_to_utf8(nm);
     tt::ScopedLock lk(g_cms_lock);
-    if (!cms_map_insert_oom_ok(g_displays)) {
+    if (!tt::try_hash_insert_probe(g_displays)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -3732,7 +3708,7 @@ static WINAPI BOOL tt_InternalSetDeviceConfig(LPCWSTR machine, LPCWSTR device, D
         if (it != g_device_configs.end()) {
             it->second = std::move(snap);
         } else {
-            if (!cms_map_insert_oom_ok(g_device_configs, k.size() + 1u)) {
+            if (!tt::try_hash_insert_probe(g_device_configs, k.size() + 1u)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
@@ -3793,7 +3769,7 @@ static WINAPI BOOL tt_InternalRefreshCalibration(LPCWSTR device, DWORD flags)
     if (it != g_cal_refresh_count.end()) {
         it->second++;
     } else {
-        if (!cms_map_insert_oom_ok(g_cal_refresh_count, key.size() + 1u)) {
+        if (!tt::try_hash_insert_probe(g_cal_refresh_count, key.size() + 1u)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -3895,7 +3871,7 @@ static WINAPI HRESULT tt_ColorCplResetSystemWideAssociationListChangedWarning(LP
     if (it != g_colorcpl_sys_changed.end()) {
         it->second = false;
     } else {
-        if (!cms_map_insert_oom_ok(g_colorcpl_sys_changed, k.size() + 1u)) return E_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(g_colorcpl_sys_changed, k.size() + 1u)) return E_OUTOFMEMORY;
         g_colorcpl_sys_changed.emplace(std::move(k), false);
     }
     return S_OK;
@@ -3916,7 +3892,7 @@ static WINAPI HRESULT tt_ColorCplLoadAssociationList(DWORD scope, LPCWSTR device
         auto it = g_colorcpl_saved_lists.find(sk);
         if (it != g_colorcpl_saved_lists.end() && !cms_copy_u16_vec(it->second, copy))
             return E_OUTOFMEMORY;
-        if (!cms_map_insert_oom_ok(g_dccw_lists))
+        if (!tt::try_hash_insert_probe(g_dccw_lists))
             return E_OUTOFMEMORY;
         h = g_next_dccw_list++;
         if (!h) { h = 0x44430001u; g_next_dccw_list = 0x44430002u; }
@@ -3950,13 +3926,13 @@ static WINAPI HRESULT tt_ColorCplSaveAssociationList(DWORD scope, LPCWSTR device
     size_t probe_total = 0;
     if (sit == g_colorcpl_saved_lists.end()) {
         size_t b = 0;
-        if (!cms_map_probe_bytes(g_colorcpl_saved_lists, sk.size() + 1u, &b) ||
+        if (!tt::hash_insert_probe_bytes(g_colorcpl_saved_lists, &b, sk.size() + 1u) ||
             !tt::checked_add(probe_total, b, &probe_total))
             return E_OUTOFMEMORY;
     }
     if (scope == 0 && cit == g_colorcpl_sys_changed.end()) {
         size_t b = 0;
-        if (!cms_map_probe_bytes(g_colorcpl_sys_changed, base.size() + 1u, &b) ||
+        if (!tt::hash_insert_probe_bytes(g_colorcpl_sys_changed, &b, base.size() + 1u) ||
             !tt::checked_add(probe_total, b, &probe_total))
             return E_OUTOFMEMORY;
     }
@@ -4017,13 +3993,13 @@ static WINAPI HRESULT tt_ColorCplOverwritePerUserAssociationList(LPCWSTR device,
     size_t probe_total = 0;
     if (it != g_colorcpl_saved_lists.end() && uit == g_colorcpl_saved_lists.end()) {
         size_t b = 0;
-        if (!cms_map_probe_bytes(g_colorcpl_saved_lists, usr_k.size() + 1u, &b) ||
+        if (!tt::hash_insert_probe_bytes(g_colorcpl_saved_lists, &b, usr_k.size() + 1u) ||
             !tt::checked_add(probe_total, b, &probe_total))
             return E_OUTOFMEMORY;
     }
     if (cit == g_colorcpl_sys_changed.end()) {
         size_t b = 0;
-        if (!cms_map_probe_bytes(g_colorcpl_sys_changed, base.size() + 1u, &b) ||
+        if (!tt::hash_insert_probe_bytes(g_colorcpl_sys_changed, &b, base.size() + 1u) ||
             !tt::checked_add(probe_total, b, &probe_total))
             return E_OUTOFMEMORY;
     }
@@ -4051,7 +4027,7 @@ static WINAPI HRESULT tt_DccwCreateDisplayProfileAssociationList(void **list)
     uintptr_t h = 0;
     {
         tt::ScopedLock lk(g_cms_lock);
-        if (!cms_map_insert_oom_ok(g_dccw_lists))
+        if (!tt::try_hash_insert_probe(g_dccw_lists))
             return E_OUTOFMEMORY;
         h = g_next_dccw_list++;
         if (!h) { h = 0x44430001u; g_next_dccw_list = 0x44430002u; }
@@ -4118,7 +4094,7 @@ static WINAPI HRESULT tt_DccwSetDisplayProfileAssociationList(LPCWSTR device, vo
     if (dit != g_dccw_device_lists.end()) {
         dit->second = std::move(copy);
     } else {
-        if (!cms_map_insert_oom_ok(g_dccw_device_lists, dk.size() + 1u)) return E_OUTOFMEMORY;
+        if (!tt::try_hash_insert_probe(g_dccw_device_lists, dk.size() + 1u)) return E_OUTOFMEMORY;
         g_dccw_device_lists.emplace(std::move(dk), std::move(copy));
     }
     return S_OK;

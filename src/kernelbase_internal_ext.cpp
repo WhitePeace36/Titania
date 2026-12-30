@@ -225,22 +225,6 @@ static std::u16string to_upper_u16(const std::u16string &s)
     return r;
 }
 
-template <class C>
-static bool kb_hash_insert_oom_ok(const C &c, size_t extra_bytes = 0) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(c.size(), (size_t)1u, &next_sz))
-        return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = std::max<size_t>(c.bucket_count(), (size_t)16u);
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 /* ============================================================================
  * 1. Documented & Ds NGC (4 exports — kernelbase-only)
  * ============================================================================ */
@@ -616,7 +600,7 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
         }
         size_t key_bytes = 0;
         if (!tt::checked_mul(key.size(), sizeof(WCHAR), &key_bytes) ||
-            !kb_hash_insert_oom_ok(g_pcw_regs_by_name, key_bytes)) {
+            !tt::try_hash_insert_probe(g_pcw_regs_by_name, key_bytes)) {
             delete reg;
             return ST_INSUFFICIENT_RESOURCES_;
         }
@@ -1014,7 +998,7 @@ static WINAPI NTSTATUS tt_PcwReadNotificationData(HANDLE h_notifier, void *buffe
             need = sizeof(ULONG) + front.payload.size();
             if (buffer_size < need || !buffer) {
                 res = ST_BUFFER_TOO_SMALL_;
-            } else if (!n->in_flight.count(front.id) && !kb_hash_insert_oom_ok(n->in_flight)) {
+            } else if (!n->in_flight.count(front.id) && !tt::try_hash_insert_probe(n->in_flight)) {
                 res = ST_INSUFFICIENT_RESOURCES_;
             } else {
                 pkt = std::move(n->pending.front());
@@ -1595,7 +1579,7 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
     if (it != g_ac_cache.end()) {
         it->second = 1u;
     } else {
-        if (!kb_hash_insert_oom_ok(g_ac_cache)) {
+        if (!tt::try_hash_insert_probe(g_ac_cache)) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
             return FALSE;
         }
@@ -1679,7 +1663,7 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
     buf[up.size()] = 0;
     {
         tt::ScopedLock lk(g_res_path_mu);
-        if (!g_res_id_allocs.count(buf) && !kb_hash_insert_oom_ok(g_res_id_allocs)) {
+        if (!g_res_id_allocs.count(buf) && !tt::try_hash_insert_probe(g_res_id_allocs)) {
             lk.unlock();
             tt_heap_free(buf);
             tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
@@ -1714,7 +1698,7 @@ static WCHAR *alloc_tracked_guest_wstr(const std::u16string &s)
     buf[s.size()] = 0;
     {
         tt::ScopedLock lk(g_res_path_mu);
-        if (!g_path_allocs.count(buf) && !kb_hash_insert_oom_ok(g_path_allocs)) {
+        if (!g_path_allocs.count(buf) && !tt::try_hash_insert_probe(g_path_allocs)) {
             lk.unlock();
             tt_heap_free(buf);
             tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);

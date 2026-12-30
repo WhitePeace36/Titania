@@ -6818,15 +6818,7 @@ static WINAPI void *tt_I_ScRegisterDeviceNotification(HANDLE recipient, DEV_BROA
     bool inserted = false;
     {
         tt::ScopedLock lk(g_sc_devnotify_lock);
-        size_t next_sz = 0, need = sizeof(ScDevNotify *) + 64u;
-        bool ok = tt::checked_add(g_sc_devnotifies.size(), (size_t)1u, &next_sz);
-        size_t bc = g_sc_devnotifies.bucket_count();
-        if (ok && (bc == 0 || next_sz >= bc)) {
-            size_t rb = 0;
-            ok = tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) &&
-                 tt::checked_add(need, rb, &need);
-        }
-        if (ok && tt::try_alloc_probe(need)) {
+        if (tt::try_hash_insert_probe(g_sc_devnotifies)) {
             g_sc_devnotifies.insert(n);
             inserted = true;
         }

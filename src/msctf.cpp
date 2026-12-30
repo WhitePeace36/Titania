@@ -981,23 +981,6 @@ static inline bool ctf_deque_can_push(const D &d, size_t add = 1u) noexcept
 }
 
 template <class M>
-static inline bool ctf_hash_can_insert(const M &m, size_t extra = 0u) noexcept
-{
-    size_t need = sizeof(typename M::value_type) + 64u;
-    if (__builtin_add_overflow(need, extra, &need)) return false;
-    size_t next_sz = 0;
-    if (__builtin_add_overflow(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t bc = m.bucket_count() < 16u ? (size_t)16u : m.bucket_count();
-        size_t bbytes = 0;
-        if (__builtin_mul_overflow(bc, (size_t)(3u * sizeof(void *)), &bbytes) ||
-            __builtin_add_overflow(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
-template <class M>
 static inline bool ctf_map_can_insert(const M &) noexcept
 {
     return tt::try_alloc_probe(sizeof(typename M::value_type) + 64u);
@@ -1817,7 +1800,7 @@ static TfGuidAtom tf_register_guid_atom(const GUID &g)
     if (it != g_guid_to_atom.end()) {
         a = it->second;
     } else {
-        if (!ctf_hash_can_insert(g_atom_to_guid, sizeof(decltype(g_guid_to_atom)::value_type) + 64u)) {
+        if (!tt::try_hash_insert_probe(g_atom_to_guid, sizeof(decltype(g_guid_to_atom)::value_type) + 64u)) {
             pthread_mutex_unlock(&g_cat_lock);
             return 0; /* TF_INVALID_GUIDATOM */
         }
@@ -4344,7 +4327,7 @@ public:
             if (pdimNew) it->second = { pdimNew, new_is_own ? ComBox<ITfDocumentMgr_>{} : std::move(new_box) };
             else hwnd_focus_.erase(it);
         } else if (pdimNew) {
-            if (!ctf_hash_can_insert(hwnd_focus_)) {
+            if (!tt::try_hash_insert_probe(hwnd_focus_)) {
                 pthread_mutex_unlock(&g_dm_ctx_lock);
                 new_box.reset();
                 return E_OUTOFMEMORY;
@@ -4564,7 +4547,7 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
     if (it != g_thread_mgrs.end() && it->second->try_addref()) {
         tm = it->second;
     } else if (create) {
-        if (!ctf_hash_can_insert(g_thread_mgrs)) {
+        if (!tt::try_hash_insert_probe(g_thread_mgrs)) {
             pthread_mutex_unlock(&g_tm_lock);
             return E_OUTOFMEMORY;
         }
@@ -9731,7 +9714,7 @@ static HRESULT WINAPI tt_SetInputScope(HWND hwnd, DWORD inputscope)
     auto d = tt::try_make_shared<InputScopeData>();
     if (!d || !d->scopes.append(&inputscope, sizeof inputscope)) return E_OUTOFMEMORY;
     pthread_mutex_lock(&g_scope_lock);
-    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !ctf_hash_can_insert(g_hwnd_scopes)) {
+    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !tt::try_hash_insert_probe(g_hwnd_scopes)) {
         pthread_mutex_unlock(&g_scope_lock);
         return E_OUTOFMEMORY;
     }
@@ -9793,7 +9776,7 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
     }
 
     pthread_mutex_lock(&g_scope_lock);
-    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !ctf_hash_can_insert(g_hwnd_scopes)) {
+    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !tt::try_hash_insert_probe(g_hwnd_scopes)) {
         pthread_mutex_unlock(&g_scope_lock);
         return E_OUTOFMEMORY;
     }
@@ -9817,7 +9800,7 @@ static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
         d->has_xml = true;
     }
     pthread_mutex_lock(&g_scope_lock);
-    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !ctf_hash_can_insert(g_hwnd_scopes)) {
+    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !tt::try_hash_insert_probe(g_hwnd_scopes)) {
         pthread_mutex_unlock(&g_scope_lock);
         return E_OUTOFMEMORY;
     }

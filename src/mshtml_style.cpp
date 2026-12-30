@@ -833,22 +833,6 @@ static bool resolve_prop_via_raw(const std::u16string &css_name, bool ie9,
     return get_raw(css_name, out);
 }
 
-template <typename C>
-static bool style_hash_insert_oom_ok(const C &c, size_t extra_bytes = 0) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(c.size(), (size_t)1u, &next_sz))
-        return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > 16u ? c.bucket_count() : 16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 /* ---- CssStyleStore ---- */
 struct CssDecl {
     std::u16string prop; /* lowercase canonical CSS name */
@@ -887,7 +871,7 @@ struct CssStyleStore {
         size_t vb = (val.size() + 1u) * sizeof(char16_t);
         size_t extra = 0;
         if (!tt::checked_add(pb, vb, &extra) || !tt::checked_add(extra, pb, &extra)) return;
-        if (!style_hash_insert_oom_ok(prop_index_, extra) ||
+        if (!tt::try_hash_insert_probe(prop_index_, extra) ||
             decls_.size() == SIZE_MAX || !tt::try_vec_grow(decls_, decls_.size() + 1u)) return;
         size_t idx = decls_.size();
         decls_.push_back(CssDecl{ prop, val, imp });
@@ -897,7 +881,7 @@ struct CssStyleStore {
     bool remove_raw_locked(const std::u16string &prop)
     {
         if (removed_tracker_ && removed_tracker_->find(prop) == removed_tracker_->end() &&
-            style_hash_insert_oom_ok(*removed_tracker_, (prop.size() + 1u) * sizeof(char16_t)))
+            tt::try_hash_insert_probe(*removed_tracker_, (prop.size() + 1u) * sizeof(char16_t)))
             removed_tracker_->insert(prop);
         auto it = prop_index_.find(prop);
         if (it == prop_index_.end()) return false;
@@ -1682,7 +1666,7 @@ static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &b
                     old[m].swap(cur[m]);
                     cur_bytes[m] = 0;
                 }
-                if (style_hash_insert_oom_ok(cur[m], key_bytes)) {
+                if (tt::try_hash_insert_probe(cur[m], key_bytes)) {
                     auto ins = cur[m].emplace(body, hit);
                     if (ins.second) cur_bytes[m] += entry_bytes;
                 }
@@ -1699,7 +1683,7 @@ static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &b
     tmp.parse_css_text_locked(body, ie9, false);
     size_t est = sizeof(ParsedRule);
     for (auto &d : tmp.decls_) {
-        if (!style_hash_insert_oom_ok(pr->props)) return nullptr;
+        if (!tt::try_hash_insert_probe(pr->props)) return nullptr;
         est += (d.prop.size() + d.val.size() + 2u) * sizeof(char16_t) + 64u;
         pr->props.emplace(std::move(d.prop), std::move(d.val));
     }
@@ -1721,7 +1705,7 @@ static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &b
         auto existing = cur[m].find(body);
         if (existing != cur[m].end()) {
             res = existing->second;
-        } else if (style_hash_insert_oom_ok(cur[m], key_bytes)) {
+        } else if (tt::try_hash_insert_probe(cur[m], key_bytes)) {
             auto ins = cur[m].emplace(body, pr);
             if (ins.second) cur_bytes[m] += entry_bytes;
             res = ins.first->second;
@@ -1860,7 +1844,7 @@ static bool resolve_cascaded_prop(IStyleNodeBridge *bridge, const std::u16string
             if (seen_n < 32) {
                 seen_buf[seen_n++] = cur;
             } else {
-                if (!style_hash_insert_oom_ok(seen_ovf)) { cur->style_release(); break; }
+                if (!tt::try_hash_insert_probe(seen_ovf)) { cur->style_release(); break; }
                 seen_ovf.insert(cur);
             }
             std::u16string inh;
@@ -2277,7 +2261,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             return id;
         }
         size_t nm_bytes = (nm.size() + 1u) * sizeof(char16_t);
-        if (!style_hash_insert_oom_ok(disp_map_, nm_bytes) ||
+        if (!tt::try_hash_insert_probe(disp_map_, nm_bytes) ||
             disp_names_.size() == SIZE_MAX || !tt::try_vec_grow(disp_names_, disp_names_.size() + 1u)) {
             pthread_mutex_unlock(&disp_mu_);
             return -1;

@@ -1081,21 +1081,6 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
 {
     return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
-template <class M> static bool ldr_set_insert_oom_ok(const M &m)
-{
-    size_t next_sz = 0, need = 0;
-    if (__builtin_add_overflow(m.size(), (size_t)1u, &next_sz) ||
-        __builtin_add_overflow(sizeof(typename M::value_type), (size_t)64u, &need))
-        return false;
-    const size_t cur_bc = m.bucket_count();
-    if (m.empty() || next_sz >= cur_bc) {
-        const size_t bc = cur_bc < 16u ? 16u : cur_bc;
-        size_t bkt = 0;
-        if (__builtin_mul_overflow(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 static uint32_t collecting_state;   /* 0=idle, 1=collecting, 2=collecting with futex waiters (tt_module_hold) */
 static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
 {
@@ -1106,7 +1091,7 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
     set.push_back(m);
     inner.push_back(0);
     std::unordered_map<tt_module *, size_t> idx;
-    bool use_idx = ldr_set_insert_oom_ok(idx);
+    bool use_idx = tt::try_hash_insert_probe(idx);
     if (use_idx) idx.emplace(m, 0u);
     std::vector<std::vector<int>> edges;   /* edges[i]: indexes in set of the references set[i] holds */
     for (size_t i = 0; i < set.size(); i++) {
@@ -1121,7 +1106,7 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
                 auto it = idx.find(d);
                 if (it != idx.end()) {
                     j = it->second;
-                } else if (ldr_set_insert_oom_ok(idx)) {
+                } else if (tt::try_hash_insert_probe(idx)) {
                     idx.emplace(d, set.size());
                 } else {
                     use_idx = false;
@@ -1312,7 +1297,7 @@ void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
     if (!tt::try_vec_grow(seen, 1)) { mark_cycles(); return; }
     seen.push_back(t);
     std::unordered_set<tt_module *> seen_set;
-    bool use_set = ldr_set_insert_oom_ok(seen_set);
+    bool use_set = tt::try_hash_insert_probe(seen_set);
     if (use_set) seen_set.insert(t);
     for (size_t i = 0; i < seen.size(); i++) {
         if (seen[i] == owner) { mark_cycles(); return; }
@@ -1323,7 +1308,7 @@ void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
             bool is_new = false;
             if (use_set) {
                 if (seen_set.find(d) != seen_set.end()) return;
-                if (ldr_set_insert_oom_ok(seen_set)) { seen_set.insert(d); is_new = true; }
+                if (tt::try_hash_insert_probe(seen_set)) { seen_set.insert(d); is_new = true; }
                 else { use_set = false; seen_set.clear(); }
             }
             if (!use_set) is_new = (std::find(seen.begin(), seen.end(), d) == seen.end());

@@ -394,24 +394,6 @@ static pthread_mutex_t g_ev_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const void *> g_html_ev_objs;
 static std::unordered_set<const void *> g_dom_ev_objs;
 
-template <class C>
-static inline bool try_hash_grow_ev(const C &c, size_t add = 1u)
-{
-    size_t need = 0, next_sz = 0;
-    if (!tt::checked_mul(add, sizeof(typename C::value_type) + 64u, &need) ||
-        !tt::checked_add(c.size(), add, &next_sz))
-        return false;
-    size_t bc = c.bucket_count();
-    if (next_sz >= bc) {
-        size_t base = bc > (size_t)16u ? bc : (size_t)16u;
-        size_t rb = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 template <class V>
 static inline void drain_vec_ev(V &v)
 {
@@ -421,9 +403,9 @@ static inline void drain_vec_ev(V &v)
     }
 }
 
-static void reg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (try_hash_grow_ev(g_html_ev_objs)) g_html_ev_objs.insert(p); }
+static void reg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_html_ev_objs)) g_html_ev_objs.insert(p); }
 static void unreg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_html_ev_objs.erase(p); }
-static void reg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (try_hash_grow_ev(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
+static void reg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
 static void unreg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_dom_ev_objs.erase(p); }
 
 static pthread_once_t g_ev_depth_once = PTHREAD_ONCE_INIT;
@@ -578,7 +560,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
                     old = std::move(it->second);
                     it->second = std::move(box);
                 } else {
-                    if (!try_hash_grow_ev(o_->d_->expandos)) return E_OUTOFMEMORY;
+                    if (!tt::try_hash_insert_probe(o_->d_->expandos)) return E_OUTOFMEMORY;
                     o_->d_->expandos.emplace(std::move(*key), std::move(box));
                 }
             }
@@ -1500,7 +1482,7 @@ void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &
     }
 
     auto note_script = [&](IDispatch *d) {
-        if (d && !script_ptrs->count(d) && ::tt_is_script_dispatch(d) && try_hash_grow_ev(*script_ptrs))
+        if (d && !script_ptrs->count(d) && ::tt_is_script_dispatch(d) && tt::try_hash_insert_probe(*script_ptrs))
             script_ptrs->insert(d);
     };
     for (const auto &b : *snap_on.v) note_script(b->v.pdispVal);
@@ -1627,7 +1609,7 @@ HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const s
             old = std::move(it->second);
             it->second = std::move(box);
         } else {
-            if (!try_hash_grow_ev(stp->on_handlers_)) return E_OUTOFMEMORY;
+            if (!tt::try_hash_insert_probe(stp->on_handlers_)) return E_OUTOFMEMORY;
             stp->on_handlers_.emplace(std::move(pin->key), std::move(box));
         }
     }

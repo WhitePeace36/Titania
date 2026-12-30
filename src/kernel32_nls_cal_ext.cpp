@@ -880,20 +880,6 @@ static bool uaw_read_str(const void *p, size_t max_chars, std::u16string &out)
  * Group 2C: Sort Handle Table, Console NLS Mode, Daylight Flag
  * ================================================================== */
 
-template <class Map>
-static bool map_insert_oom_ok(const Map &m)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t base = std::max<size_t>(m.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 constexpr uintptr_t SORT_HANDLE_TAG_K2 = 0x53540000u; /* 'ST' */
 
 struct SortHandleSlot {
@@ -1725,7 +1711,7 @@ static WINAPI BOOL tt_SetConsoleNlsMode(HANDLE hConsole, DWORD fdwNlsMode)
         if (it != g_console_nls_modes.end()) {
             it->second = fdwNlsMode;
         } else {
-            if (!map_insert_oom_ok(g_console_nls_modes)) {
+            if (!tt::try_hash_insert_probe(g_console_nls_modes)) {
                 tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_K2);
                 return FALSE;
             }
@@ -1955,7 +1941,7 @@ static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, 
     }
 
     tt::ScopedLock l(g_sort_lock);
-    if (!map_insert_oom_ok(g_sort_slots)) {
+    if (!tt::try_hash_insert_probe(g_sort_slots)) {
         tt_set_last_error(ERR_OUTOFMEMORY_K2);
         return nullptr;
     }
@@ -2432,7 +2418,7 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     {
         tt::ScopedLock l(g_heap_k2_lock);
         auto it = g_heap_tags_k2.find(hHeap);
-        if (it != g_heap_tags_k2.end() || map_insert_oom_ok(g_heap_tags_k2)) {
+        if (it != g_heap_tags_k2.end() || tt::try_hash_insert_probe(g_heap_tags_k2)) {
             HeapTagState &st = (it != g_heap_tags_k2.end()) ? it->second : g_heap_tags_k2[hHeap];
             if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX &&
                 st.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size()) {
@@ -2539,7 +2525,7 @@ static WINAPI BOOL tt_HeapSetFlags(HANDLE hHeap, DWORD dwFlags)
         it->second = dwFlags;
         return TRUE;
     }
-    if (!map_insert_oom_ok(g_heap_flags_k2)) {
+    if (!tt::try_hash_insert_probe(g_heap_flags_k2)) {
         tt_set_last_error(ERR_OUTOFMEMORY_K2);
         return FALSE;
     }

@@ -452,19 +452,14 @@ template <class S>
 static bool try_probe_uset_insert(const S &set, size_t add_count) noexcept
 {
     if (!add_count) return true;
-    size_t next_sz = 0, node_bytes = 0;
+    if (add_count == 1u) return tt::try_hash_insert_probe(set);
+    size_t next_sz = 0, extra = 0, rehash = 0;
     if (!tt::checked_add(set.size(), add_count, &next_sz) ||
-        !tt::checked_mul(add_count, sizeof(typename S::value_type) + (size_t)64u, &node_bytes))
+        !tt::checked_mul(add_count - 1u, sizeof(typename S::value_type) + (size_t)64u, &extra) ||
+        !tt::checked_mul(std::max<size_t>(next_sz, (size_t)16u), (size_t)3u * sizeof(void *), &rehash) ||
+        !tt::checked_add(extra, rehash, &extra))
         return false;
-    size_t probe = node_bytes;
-    size_t bc = set.bucket_count();
-    if (next_sz >= bc) {
-        size_t base = std::max<size_t>(std::max<size_t>(bc, next_sz), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(probe, bbytes, &probe))
-            return false;
-    }
-    return tt::try_alloc_probe(probe);
+    return tt::try_hash_insert_probe(set, extra);
 }
 
 static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USHORT NumberOfTargets,
@@ -1202,20 +1197,6 @@ static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
     return true;
 }
 
-template <class Map>
-static bool map_insert_oom_ok(const Map &m)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t base = std::max<size_t>(m.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR PolicyValue, ULONG_PTR *OldPolicyValue)
 {
     GuidKey_ key{};
@@ -1236,7 +1217,7 @@ static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR Polic
             old_val = it->second;
             it->second = PolicyValue;
         } else {
-            if (!map_insert_oom_ok(g_protected_policies)) {
+            if (!tt::try_hash_insert_probe(g_protected_policies)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }
@@ -1311,7 +1292,7 @@ static WINAPI void *tt_RegisterBadMemoryNotification(void *Callback)
         return nullptr;
     }
     tt::ScopedLock lk(g_badmem_mu);
-    if (!map_insert_oom_ok(g_badmem_regs)) {
+    if (!tt::try_hash_insert_probe(g_badmem_regs)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2066,7 +2047,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
     uintptr_t h = 0;
     {
         tt::ScopedLock lk(g_edp_mu);
-        if (!map_insert_oom_ok(g_edp_subs)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt::try_hash_insert_probe(g_edp_subs)) return ERROR_NOT_ENOUGH_MEMORY;
         uintptr_t start = g_edp_next_id;
         do {
             uintptr_t cand = g_edp_next_id++;

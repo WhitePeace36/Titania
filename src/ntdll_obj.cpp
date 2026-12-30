@@ -941,29 +941,18 @@ static std::unordered_map<static_link_key, tt_object *, static_link_key_hash> &s
     static std::unordered_map<static_link_key, tt_object *, static_link_key_hash> m;
     return m;
 }
-template <class C>
-static bool umap_insert_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 static bool obj_alive(tt_object *o) { return o && __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0; }
 static bool dyn_ns_insert_locked(dyn_ns_node &&n)
 {
     auto &by_id = dyn_ns_by_id();
     auto &bp = dyn_ns_by_parent();
-    if (!umap_insert_oom_ok(by_id)) return false;
     auto pit = bp.find(n.parent_dir);
+    size_t b1 = 0, b2 = 0, need = 0;
+    if (!tt::hash_insert_probe_bytes(by_id, &b1) ||
+        (pit == bp.end() && !tt::hash_insert_probe_bytes(bp, &b2, sizeof(int))) ||
+        !tt::checked_add(b1, b2, &need) || !tt::try_alloc_probe(need))
+        return false;
     if (pit == bp.end()) {
-        if (!umap_insert_oom_ok(bp) || !tt::try_alloc_probe(sizeof(int))) return false;
         auto [ins, ok] = bp.emplace(n.parent_dir, std::vector<int>{});
         (void)ok;
         pit = ins;
@@ -1218,7 +1207,7 @@ static tt_object *static_dir_get_or_create(int dir_id)
                 it->second = fresh;
                 return fresh;
             }
-        } else if (umap_insert_oom_ok(m)) {
+        } else if (tt::try_hash_insert_probe(m)) {
             m.emplace(dir_id, fresh);
             return fresh;
         }
@@ -1287,7 +1276,7 @@ static tt_object *static_symlink_get_or_create(int parent_dir, const std::u16str
                 it->second = fresh;
                 return fresh;
             }
-        } else if (umap_insert_oom_ok(m)) {
+        } else if (tt::try_hash_insert_probe(m)) {
             m.emplace(std::move(key), fresh);
             return fresh;
         }
