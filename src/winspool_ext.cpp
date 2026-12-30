@@ -3635,13 +3635,24 @@ static monitor_ex_t g_local_mon = {
         (void *)lmon_xcv_close,
     }
 };
+static monitor_ex_t *g_local_mon_guest = nullptr;
 } /* anonymous namespace */
 
 static WINAPI void *tt_InitializePrintMonitor(LPWSTR regroot)
 {
     (void)regroot;
     ensure_spooler_defaults();
-    return &g_local_mon;
+    monitor_ex_t *m = __atomic_load_n(&g_local_mon_guest, __ATOMIC_ACQUIRE);
+    if (m) return m;
+    auto *p = static_cast<monitor_ex_t *>(tt_heap_alloc(sizeof(monitor_ex_t), false));
+    if (!p) return nullptr;
+    *p = g_local_mon;
+    monitor_ex_t *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_local_mon_guest, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
 }
 
 static WINAPI BOOL tt_InitializePrintProvidor(void *pProv, DWORD cbProv, LPWSTR regpath)
@@ -3836,11 +3847,22 @@ static monitor_ui_t g_local_ui = {
     (void *)localui_configure_port,
     (void *)localui_delete_port,
 };
+static monitor_ui_t *g_local_ui_guest = nullptr;
 } /* anonymous namespace */
 
 static WINAPI void *tt_InitializePrintMonitorUI(void)
 {
-    return &g_local_ui;
+    monitor_ui_t *u = __atomic_load_n(&g_local_ui_guest, __ATOMIC_ACQUIRE);
+    if (u) return u;
+    auto *p = static_cast<monitor_ui_t *>(tt_heap_alloc(sizeof(monitor_ui_t), false));
+    if (!p) return nullptr;
+    *p = g_local_ui;
+    monitor_ui_t *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_local_ui_guest, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
 }
 
 /* ================================================================== printui (1 export) */

@@ -2186,9 +2186,8 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
         return D3DRM_OK_;
     }
     if (mode == D3DRMLOAD_FROMRESOURCE_) {
-        if (!source || !tt_mem_readable(source, sizeof(D3DRMLOADRESOURCE_))) return E_INVALIDARG;
         D3DRMLOADRESOURCE_ r{};
-        memcpy(&r, source, sizeof(r));
+        if (!source || !tt_mem_readable(source, sizeof(r)) || !tt_peek_copy(&r, source, sizeof(r))) return E_INVALIDARG;
         using find_t = HANDLE (WINAPI *)(HANDLE, const char *, const char *);
         using load_t = HANDLE (WINAPI *)(HANDLE, HANDLE);
         using lock_t = void *(WINAPI *)(HANDLE);
@@ -2210,7 +2209,11 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
         if (!ptr || !tt_mem_readable(ptr, sz)) return D3DRMERR_BADFILE_;
         out.data = (char *)malloc(alloc_sz);
         if (!out.data) return E_OUTOFMEMORY;
-        memcpy(out.data, ptr, sz);
+        if (!tt_peek_copy(out.data, ptr, sz)) {
+            free(out.data);
+            out.data = nullptr;
+            return D3DRMERR_BADFILE_;
+        }
         out.data[sz] = 0;
         out.len = sz;
         return D3DRM_OK_;
@@ -5847,18 +5850,12 @@ class D3DRM_D3DDevice1 final {
         if (!hw && !hel) return E_INVALIDARG;
         auto fill_one = [](void *dst) -> HRESULT {
             if (!dst) return S_OK;
-            if (!tt_mem_writable(dst, sizeof(DWORD))) return E_INVALIDARG;
             DWORD sz = 0;
-            memcpy(&sz, dst, sizeof(sz));
+            if (!tt_mem_writable(dst, sizeof(DWORD)) || !tt_peek_copy(&sz, dst, sizeof(sz))) return E_INVALIDARG;
             if (sz < 16 || !tt_mem_writable(dst, sz)) return E_INVALIDARG;
-            memset(dst, 0, sz);
-            memcpy(dst, &sz, sizeof(sz));
-            DWORD flags = 0x3FFu;
-            if (sz >= 8) memcpy((BYTE *)dst + 4, &flags, sizeof(flags));
-            DWORD colormodel = 2u; /* D3DCOLOR_RGB */
-            if (sz >= 12) memcpy((BYTE *)dst + 8, &colormodel, sizeof(colormodel));
-            DWORD devcaps = 0x1Fu;
-            if (sz >= 16) memcpy((BYTE *)dst + 12, &devcaps, sizeof(devcaps));
+            if (!tt_poke_zero(dst, sz)) return E_INVALIDARG;
+            DWORD hdr[4] = { sz, 0x3FFu, 2u /* D3DCOLOR_RGB */, 0x1Fu };
+            if (!tt_poke_copy(dst, hdr, sizeof(hdr))) return E_INVALIDARG;
             return S_OK;
         };
         HRESULT hr = fill_one(hw);
@@ -5868,12 +5865,10 @@ class D3DRM_D3DDevice1 final {
 
     static HRESULT fill_stats(void *stats)
     {
-        if (!stats || !tt_mem_writable(stats, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
-        memcpy(&sz, stats, sizeof(sz));
+        if (!stats || !tt_mem_writable(stats, sizeof(DWORD)) || !tt_peek_copy(&sz, stats, sizeof(sz))) return E_INVALIDARG;
         if (sz < 32 || !tt_mem_writable(stats, sz)) return E_INVALIDARG;
-        memset(stats, 0, sz);
-        memcpy(stats, &sz, sizeof(sz));
+        if (!tt_poke_zero(stats, sz) || !tt_poke_copy(stats, &sz, sizeof(sz))) return E_INVALIDARG;
         return S_OK;
     }
 
@@ -8877,8 +8872,8 @@ public:
     }
     HRESULT get_search_path(DWORD *sz, char *out)
     {
-        if (!sz || !tt_mem_writable(sz, 4)) return E_INVALIDARG;
-        DWORD cap = *sz;
+        DWORD cap = 0;
+        if (!sz || !tt_mem_writable(sz, sizeof(DWORD)) || !tt_peek_copy(&cap, sz, sizeof(cap))) return E_INVALIDARG;
         std::string snap;
         {
             tt::ScopedLock l(mu_);
@@ -8887,10 +8882,9 @@ public:
         }
         DWORD req = (DWORD)(snap.size() + 1);
         if (out) {
-            if (cap < req || !tt_mem_writable(out, req)) return E_INVALIDARG;
-            memcpy(out, snap.c_str(), req);
+            if (cap < req || !tt_mem_writable(out, req) || !tt_poke_copy(out, snap.c_str(), req)) return E_INVALIDARG;
         }
-        *sz = req;
+        if (!tt_poke_copy(sz, &req, sizeof(req))) return E_INVALIDARG;
         return D3DRM_OK_;
     }
     HRESULT get_devices(ID3DRMArray **out)

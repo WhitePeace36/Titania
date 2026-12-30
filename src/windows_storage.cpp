@@ -3569,60 +3569,89 @@ static std::atomic<DWORD> g_next_change_cookie{1};
 static std::atomic<uint64_t> g_library_cache_gen{1};
 static std::atomic<uint64_t> g_verbs_cache_gen{1};
 
-/* Backing globals for Global_WindowsStorage_* accessors */
-static int g_ws_MaxIcons = 500;
-static void *g_ws_FileClassSRWLock = nullptr;
-alignas(8) static BYTE g_ws_MountPoint[64] = {};
-static void *g_ws_pFileClassCacheTable = nullptr;
-static void *g_ws_pFileHanderMap = nullptr;
-static void *g_ws_rgshil[6] = {};
-static BOOL g_ws_afNotRedirected[8] = {};
-static int g_ws_ccIcon = 0;
-alignas(8) static BYTE g_ws_csIconCache[64] = {};
-alignas(8) static BYTE g_ws_csSCN[64] = {};
+/* Backing globals for Global_WindowsStorage_* accessors (<2 GiB guest heap for non-LAA i386). */
+struct WsGlobals {
+    alignas(8) BYTE MountPoint[64];
+    alignas(8) BYTE csIconCache[64];
+    alignas(8) BYTE csSCN[64];
+    void *FileClassSRWLock;
+    void *pFileClassCacheTable;
+    void *pFileHanderMap;
+    void *rgshil[6];
+    HWND hwndSCN;
+    BOOL afNotRedirected[8];
+    int MaxIcons;
+    int ccIcon;
+    DWORD dwThreadBindCtx;
+    DWORD dwThreadInitializing;
+    int esServerMode;
+    BOOL fEndInitialized;
+    BOOL fIconCacheHasBeenSuccessfullyCreated;
+    BOOL fIconCacheIsValid;
+    BOOL fNeedsInitBroadcast;
+    int iLastSysIcon;
+    int iLastSystemColorDepth;
+    int iUseLinkPrefix;
+    LONG lProcessClassCount;
+    UINT lrFlags;
+    int nImageManagerVersion;
+    DWORD tlsChangeClientProxy;
+    DWORD tlsIconCache;
+    DWORD tlsThreadFlags;
+    ULONG ulNextID;
+};
+static WsGlobals *g_ws_globals = nullptr;
 static std::atomic<int> g_ws_cs_init{0};
-static DWORD g_ws_dwThreadBindCtx = 0xFFFFFFFFu;
-static DWORD g_ws_dwThreadInitializing = 0;
-static int g_ws_esServerMode = 0;
-static BOOL g_ws_fEndInitialized = FALSE;
-static BOOL g_ws_fIconCacheHasBeenSuccessfullyCreated = TRUE;
-static BOOL g_ws_fIconCacheIsValid = TRUE;
-static BOOL g_ws_fNeedsInitBroadcast = FALSE;
-static HWND g_ws_hwndSCN = nullptr;
-static int g_ws_iLastSysIcon = 0;
-static int g_ws_iLastSystemColorDepth = 32;
-static int g_ws_iUseLinkPrefix = -1;
-static LONG g_ws_lProcessClassCount = 0;
-static UINT g_ws_lrFlags = 0;
-static int g_ws_nImageManagerVersion = 1;
-static DWORD g_ws_tlsChangeClientProxy = 0xFFFFFFFFu;
-static DWORD g_ws_tlsIconCache = 0xFFFFFFFFu;
-static DWORD g_ws_tlsThreadFlags = 0xFFFFFFFFu;
-static ULONG g_ws_ulNextID = 1;
 
-static void ensure_ws_critical_sections()
+static WsGlobals *ws_globals()
 {
-    if (g_ws_cs_init.load(std::memory_order_acquire) == 2) return;
+    WsGlobals *g = __atomic_load_n(&g_ws_globals, __ATOMIC_ACQUIRE);
+    if (g) return g;
+    auto *p = static_cast<WsGlobals *>(tt_heap_alloc(sizeof(WsGlobals), true));
+    if (!p) return nullptr;
+    p->MaxIcons = 500;
+    p->dwThreadBindCtx = 0xFFFFFFFFu;
+    p->fIconCacheHasBeenSuccessfullyCreated = TRUE;
+    p->fIconCacheIsValid = TRUE;
+    p->iLastSystemColorDepth = 32;
+    p->iUseLinkPrefix = -1;
+    p->nImageManagerVersion = 1;
+    p->tlsChangeClientProxy = 0xFFFFFFFFu;
+    p->tlsIconCache = 0xFFFFFFFFu;
+    p->tlsThreadFlags = 0xFFFFFFFFu;
+    p->ulNextID = 1;
+    WsGlobals *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_ws_globals, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
+}
+
+static void ensure_ws_critical_sections(WsGlobals *g)
+{
+    if (!g || g_ws_cs_init.load(std::memory_order_acquire) == 2) return;
     tt::ScopedLock lk(g_ws_state_mu);
     if (g_ws_cs_init.load(std::memory_order_relaxed) == 2) return;
     auto init_cs = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "InitializeCriticalSection");
     if (init_cs) {
-        init_cs(g_ws_csIconCache);
-        init_cs(g_ws_csSCN);
+        init_cs(g->csIconCache);
+        init_cs(g->csSCN);
     }
     g_ws_cs_init.store(2, std::memory_order_release);
 }
 
-static DWORD *ensure_ws_tls_slot(DWORD &slot)
+static DWORD *ensure_ws_tls_slot(DWORD *slot)
 {
-    if (__atomic_load_n(&slot, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
+    if (!slot) return nullptr;
+    if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
         tt::ScopedLock lk(g_ws_state_mu);
-        if (__atomic_load_n(&slot, __ATOMIC_RELAXED) == 0xFFFFFFFFu) {
+        if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0xFFFFFFFFu) {
             auto tls_alloc = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "TlsAlloc");
-            if (tls_alloc) __atomic_store_n(&slot, tls_alloc(), __ATOMIC_RELEASE);
+            if (tls_alloc) __atomic_store_n(slot, tls_alloc(), __ATOMIC_RELEASE);
         }
     }
-    return &slot;
+    return slot;
 }
 
 static HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, const GUID *riid, void **ppv)
@@ -4681,34 +4710,34 @@ static WINAPI int tt_ws_SHFileOperationWithAdditionalFlags(void *lpFileOp, DWORD
 
 /* ------------------------------------------------------------------ Group B: Global_WindowsStorage_* accessors (28) */
 
-static WINAPI int *tt_ws_Global_WindowsStorage_MaxIcons(void) { return &tt_windows_storage::g_ws_MaxIcons; }
-static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_FileClassSRWLock(void) { return &tt_windows_storage::g_ws_FileClassSRWLock; }
-static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_MountPoint(void) { return tt_windows_storage::g_ws_MountPoint; }
-static WINAPI void **tt_ws_Global_WindowsStorage_Untyped_pFileClassCacheTable(void) { return &tt_windows_storage::g_ws_pFileClassCacheTable; }
-static WINAPI void **tt_ws_Global_WindowsStorage_Untyped_pFileHanderMap(void) { return &tt_windows_storage::g_ws_pFileHanderMap; }
-static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_rgshil(void) { return tt_windows_storage::g_ws_rgshil; }
-static WINAPI BOOL *tt_ws_Global_WindowsStorage_afNotRedirected(void) { return tt_windows_storage::g_ws_afNotRedirected; }
-static WINAPI int *tt_ws_Global_WindowsStorage_ccIcon(void) { return &tt_windows_storage::g_ws_ccIcon; }
-static WINAPI void *tt_ws_Global_WindowsStorage_csIconCache(void) { tt_windows_storage::ensure_ws_critical_sections(); return tt_windows_storage::g_ws_csIconCache; }
-static WINAPI void *tt_ws_Global_WindowsStorage_csSCN(void) { tt_windows_storage::ensure_ws_critical_sections(); return tt_windows_storage::g_ws_csSCN; }
-static WINAPI DWORD *tt_ws_Global_WindowsStorage_dwThreadBindCtx(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_dwThreadBindCtx); }
-static WINAPI DWORD *tt_ws_Global_WindowsStorage_dwThreadInitializing(void) { return &tt_windows_storage::g_ws_dwThreadInitializing; }
-static WINAPI int *tt_ws_Global_WindowsStorage_esServerMode(void) { return &tt_windows_storage::g_ws_esServerMode; }
-static WINAPI BOOL *tt_ws_Global_WindowsStorage_fEndInitialized(void) { return &tt_windows_storage::g_ws_fEndInitialized; }
-static WINAPI BOOL *tt_ws_Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated(void) { return &tt_windows_storage::g_ws_fIconCacheHasBeenSuccessfullyCreated; }
-static WINAPI BOOL *tt_ws_Global_WindowsStorage_fIconCacheIsValid(void) { return &tt_windows_storage::g_ws_fIconCacheIsValid; }
-static WINAPI BOOL *tt_ws_Global_WindowsStorage_fNeedsInitBroadcast(void) { return &tt_windows_storage::g_ws_fNeedsInitBroadcast; }
-static WINAPI HWND *tt_ws_Global_WindowsStorage_hwndSCN(void) { return &tt_windows_storage::g_ws_hwndSCN; }
-static WINAPI int *tt_ws_Global_WindowsStorage_iLastSysIcon(void) { return &tt_windows_storage::g_ws_iLastSysIcon; }
-static WINAPI int *tt_ws_Global_WindowsStorage_iLastSystemColorDepth(void) { return &tt_windows_storage::g_ws_iLastSystemColorDepth; }
-static WINAPI int *tt_ws_Global_WindowsStorage_iUseLinkPrefix(void) { return &tt_windows_storage::g_ws_iUseLinkPrefix; }
-static WINAPI LONG *tt_ws_Global_WindowsStorage_lProcessClassCount(void) { return &tt_windows_storage::g_ws_lProcessClassCount; }
-static WINAPI UINT *tt_ws_Global_WindowsStorage_lrFlags(void) { return &tt_windows_storage::g_ws_lrFlags; }
-static WINAPI int *tt_ws_Global_WindowsStorage_nImageManagerVersion(void) { return &tt_windows_storage::g_ws_nImageManagerVersion; }
-static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsChangeClientProxy(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_tlsChangeClientProxy); }
-static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsIconCache(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_tlsIconCache); }
-static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsThreadFlags(void) { return tt_windows_storage::ensure_ws_tls_slot(tt_windows_storage::g_ws_tlsThreadFlags); }
-static WINAPI ULONG *tt_ws_Global_WindowsStorage_ulNextID(void) { return &tt_windows_storage::g_ws_ulNextID; }
+static WINAPI int *tt_ws_Global_WindowsStorage_MaxIcons(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->MaxIcons : nullptr; }
+static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_FileClassSRWLock(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->FileClassSRWLock : nullptr; }
+static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_MountPoint(void) { auto *g = tt_windows_storage::ws_globals(); return g ? g->MountPoint : nullptr; }
+static WINAPI void **tt_ws_Global_WindowsStorage_Untyped_pFileClassCacheTable(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->pFileClassCacheTable : nullptr; }
+static WINAPI void **tt_ws_Global_WindowsStorage_Untyped_pFileHanderMap(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->pFileHanderMap : nullptr; }
+static WINAPI void *tt_ws_Global_WindowsStorage_Untyped_rgshil(void) { auto *g = tt_windows_storage::ws_globals(); return g ? g->rgshil : nullptr; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_afNotRedirected(void) { auto *g = tt_windows_storage::ws_globals(); return g ? g->afNotRedirected : nullptr; }
+static WINAPI int *tt_ws_Global_WindowsStorage_ccIcon(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->ccIcon : nullptr; }
+static WINAPI void *tt_ws_Global_WindowsStorage_csIconCache(void) { auto *g = tt_windows_storage::ws_globals(); if (!g) return nullptr; tt_windows_storage::ensure_ws_critical_sections(g); return g->csIconCache; }
+static WINAPI void *tt_ws_Global_WindowsStorage_csSCN(void) { auto *g = tt_windows_storage::ws_globals(); if (!g) return nullptr; tt_windows_storage::ensure_ws_critical_sections(g); return g->csSCN; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_dwThreadBindCtx(void) { auto *g = tt_windows_storage::ws_globals(); return g ? tt_windows_storage::ensure_ws_tls_slot(&g->dwThreadBindCtx) : nullptr; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_dwThreadInitializing(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->dwThreadInitializing : nullptr; }
+static WINAPI int *tt_ws_Global_WindowsStorage_esServerMode(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->esServerMode : nullptr; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fEndInitialized(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->fEndInitialized : nullptr; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->fIconCacheHasBeenSuccessfullyCreated : nullptr; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fIconCacheIsValid(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->fIconCacheIsValid : nullptr; }
+static WINAPI BOOL *tt_ws_Global_WindowsStorage_fNeedsInitBroadcast(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->fNeedsInitBroadcast : nullptr; }
+static WINAPI HWND *tt_ws_Global_WindowsStorage_hwndSCN(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->hwndSCN : nullptr; }
+static WINAPI int *tt_ws_Global_WindowsStorage_iLastSysIcon(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->iLastSysIcon : nullptr; }
+static WINAPI int *tt_ws_Global_WindowsStorage_iLastSystemColorDepth(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->iLastSystemColorDepth : nullptr; }
+static WINAPI int *tt_ws_Global_WindowsStorage_iUseLinkPrefix(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->iUseLinkPrefix : nullptr; }
+static WINAPI LONG *tt_ws_Global_WindowsStorage_lProcessClassCount(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->lProcessClassCount : nullptr; }
+static WINAPI UINT *tt_ws_Global_WindowsStorage_lrFlags(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->lrFlags : nullptr; }
+static WINAPI int *tt_ws_Global_WindowsStorage_nImageManagerVersion(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->nImageManagerVersion : nullptr; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsChangeClientProxy(void) { auto *g = tt_windows_storage::ws_globals(); return g ? tt_windows_storage::ensure_ws_tls_slot(&g->tlsChangeClientProxy) : nullptr; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsIconCache(void) { auto *g = tt_windows_storage::ws_globals(); return g ? tt_windows_storage::ensure_ws_tls_slot(&g->tlsIconCache) : nullptr; }
+static WINAPI DWORD *tt_ws_Global_WindowsStorage_tlsThreadFlags(void) { auto *g = tt_windows_storage::ws_globals(); return g ? tt_windows_storage::ensure_ws_tls_slot(&g->tlsThreadFlags) : nullptr; }
+static WINAPI ULONG *tt_ws_Global_WindowsStorage_ulNextID(void) { auto *g = tt_windows_storage::ws_globals(); return g ? &g->ulNextID : nullptr; }
 
 /* ------------------------------------------------------------------ Group C: COM Class / Folder / ItemArray / Collection creation (21) */
 

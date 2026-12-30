@@ -5133,12 +5133,13 @@ static HRESULT WINAPI dpl_RunApplication(DPLobbyObj *, DWORD dwFlags, DWORD *lpd
     static_assert(sizeof(DPLCONNECTION_) == (TT_64 ? 56 : 40), "DPLCONNECTION ABI");
     if (!tt_mem_readable(lpConn, sizeof(DPLCONNECTION_))) return DPERR_INVALIDPARAMS_;
     DPLCONNECTION_ c = {};
-    memcpy(&c, lpConn, sizeof(c));
+    if (!tt_peek_copy(&c, lpConn, sizeof(c))) return DPERR_INVALIDPARAMS_;
     if (c.dwSize != sizeof(DPLCONNECTION_)) return E_FAIL;
     if (!c.lpSessionDesc || !tt_mem_readable(c.lpSessionDesc, 40))
         return DPERR_INVALIDPARAMS_;
     GUID app_guid = {};
-    memcpy(&app_guid, (const BYTE *)c.lpSessionDesc + 24, sizeof(GUID));
+    if (!tt_peek_copy(&app_guid, (const BYTE *)c.lpSessionDesc + 24, sizeof(GUID)))
+        return DPERR_INVALIDPARAMS_;
     DP8ProgReg found;
     bool ok = false;
     {
@@ -5151,7 +5152,8 @@ static HRESULT WINAPI dpl_RunApplication(DPLobbyObj *, DWORD dwFlags, DWORD *lpd
     DWORD pid = 0;
     if (!found.exe.empty() && !dp_launch_exe(found.exe, found.cmdline, found.curdir, &pid))
         return E_FAIL;
-    *lpdwAppID = pid ? pid : g_dp8_lob_conn.fetch_add(1, std::memory_order_relaxed);
+    DWORD app_id = pid ? pid : g_dp8_lob_conn.fetch_add(1, std::memory_order_relaxed);
+    if (!tt_poke_copy(lpdwAppID, &app_id, sizeof(app_id))) return DPERR_INVALIDPARAMS_;
     return DP_OK_;
 }
 static HRESULT WINAPI dpl_SendLobbyMsg(DPLobbyObj *, DWORD, DWORD, void *, DWORD) { return DPERR_NOTLOBBIED_; }
@@ -5159,7 +5161,8 @@ static HRESULT WINAPI dpl_SetConnSettings(DPLobbyObj *, DWORD, DWORD, void *) { 
 static HRESULT WINAPI dpl_SetLobbyMsgEvent(DPLobbyObj *, DWORD, DWORD, HANDLE) { return DPERR_NOTLOBBIED_; }
 static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *elems_raw, DWORD count, void *addr, DWORD *psz)
 {
-    if (!psz || !tt_mem_writable(psz, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD have = 0;
+    if (!psz || !tt_mem_writable(psz, sizeof(DWORD)) || !tt_peek_copy(&have, psz, sizeof(have))) return E_INVALIDARG;
     if (!elems_raw || count == 0) return E_INVALIDARG;
     struct DPCOMPOUNDADDRESSELEMENT_ { GUID guidDataType; DWORD dwDataSize; void *lpData; };
     size_t elem_bytes = 0;
@@ -5169,7 +5172,7 @@ static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *elems_raw
     std::vector<DPCOMPOUNDADDRESSELEMENT_> elems;
     if (!tt::try_vec_grow(elems, count)) return E_OUTOFMEMORY;
     elems.resize(count);
-    memcpy(elems.data(), elems_raw, elem_bytes);
+    if (!tt_peek_copy(elems.data(), elems_raw, elem_bytes)) return E_INVALIDARG;
     uint64_t need = 24ull; /* DPAID_TotalSize chunk (16 + 4 + 4) */
     for (DWORD i = 0; i < count; ++i) {
         if (elems[i].dwDataSize > 0 && (!elems[i].lpData || !tt_mem_readable(elems[i].lpData, elems[i].dwDataSize)))
@@ -5179,21 +5182,32 @@ static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *elems_raw
             return E_OUTOFMEMORY;
         need += add;
     }
-    DWORD have = *psz;
-    *psz = (DWORD)need;
-    if (!addr || have < (DWORD)need) return DPERR_BUFFERTOOSMALL_;
+    DWORD total = (DWORD)need;
+    if (!tt_poke_copy(psz, &total, sizeof(total))) return E_INVALIDARG;
+    if (!addr || have < total) return DPERR_BUFFERTOOSMALL_;
     if (!tt_mem_writable(addr, (size_t)need)) return E_INVALIDARG;
     BYTE *p = (BYTE *)addr;
-    DWORD sz4 = 4, total = (DWORD)need;
-    memcpy(p, &DPAID_TotalSize_, 16); p += 16;
-    memcpy(p, &sz4, 4);               p += 4;
-    memcpy(p, &total, 4);             p += 4;
+    BYTE hdr[24];
+    DWORD sz4 = 4;
+    memcpy(hdr, &DPAID_TotalSize_, 16);
+    memcpy(hdr + 16, &sz4, 4);
+    memcpy(hdr + 20, &total, 4);
+    if (!tt_poke_copy(p, hdr, sizeof(hdr))) return E_INVALIDARG;
+    p += sizeof(hdr);
+    BYTE chunk[2048];
     for (DWORD i = 0; i < count; ++i) {
-        memcpy(p, &elems[i].guidDataType, 16); p += 16;
-        memcpy(p, &elems[i].dwDataSize, 4);    p += 4;
-        if (elems[i].dwDataSize > 0) {
-            memcpy(p, elems[i].lpData, elems[i].dwDataSize);
-            p += elems[i].dwDataSize;
+        BYTE ehdr[20];
+        memcpy(ehdr, &elems[i].guidDataType, 16);
+        memcpy(ehdr + 16, &elems[i].dwDataSize, 4);
+        if (!tt_poke_copy(p, ehdr, sizeof(ehdr))) return E_INVALIDARG;
+        p += sizeof(ehdr);
+        for (DWORD off = 0; off < elems[i].dwDataSize; ) {
+            size_t take = std::min<size_t>(sizeof(chunk), (size_t)(elems[i].dwDataSize - off));
+            if (!tt_peek_copy(chunk, (const BYTE *)elems[i].lpData + off, take) ||
+                !tt_poke_copy(p, chunk, take))
+                return E_INVALIDARG;
+            p += take;
+            off += (DWORD)take;
         }
     }
     return DP_OK_;

@@ -1256,111 +1256,164 @@ TAGID pdb_search_index_locked(const PdbEntry &e, TAGID ti_bits, ULONGLONG key, D
 
 /* ---- Tag Name Table ---- */
 
+struct SdbTagNameEntry {
+    TAG tag;
+    const char16_t *name;
+};
+
+static constexpr SdbTagNameEntry k_sdb_tag_names[] = {
+    { TAG_INCLUDE_,                u"INCLUDE" },
+    { TAG_GENERAL_,                u"GENERAL" },
+    { TAG_MATCH_LOGIC_NOT_,        u"MATCH_LOGIC_NOT" },
+    { TAG_APPLY_ALL_SHIMS_,        u"APPLY_ALL_SHIMS" },
+    { TAG_USE_SERVICE_PACK_FILES_, u"USE_SERVICE_PACK_FILES" },
+    { TAG_MITIGATION_OS_,          u"MITIGATION_OS" },
+    { TAG_BLOCK_UPGRADE_,          u"BLOCK_UPGRADE" },
+    { TAG_MATCH_MODE_,             u"MATCH_MODE" },
+    { TAG_INDEX_TAG_,              u"INDEX_TAG" },
+    { TAG_INDEX_KEY_,              u"INDEX_KEY" },
+    { TAG_SIZE_,                   u"SIZE" },
+    { TAG_OFFSET_,                 u"OFFSET" },
+    { TAG_CHECKSUM_,               u"CHECKSUM" },
+    { TAG_SHIM_TAGID_,             u"SHIM_TAGID" },
+    { TAG_PATCH_TAGID_,            u"PATCH_TAGID" },
+    { TAG_MODULE_TYPE_,            u"MODULE_TYPE" },
+    { TAG_VERDATEHI_,              u"VERDATEHI" },
+    { TAG_VERDATELO_,              u"VERDATELO" },
+    { TAG_VERFILEOS_,              u"VERFILEOS" },
+    { TAG_VERFILETYPE_,            u"VERFILETYPE" },
+    { TAG_PE_CHECKSUM_,            u"PE_CHECKSUM" },
+    { TAG_PROBLEMSEVERITY_,        u"PROBLEMSEVERITY" },
+    { TAG_HTMLHELPID_,             u"HTMLHELPID" },
+    { TAG_INDEX_FLAGS_,            u"INDEX_FLAGS" },
+    { TAG_DATA_VALUETYPE_,         u"DATA_VALUETYPE" },
+    { TAG_DATA_DWORD_,             u"DATA_DWORD" },
+    { TAG_OS_PLATFORM_,            u"GUEST_TARGET_PLATFORM" }, /* Win10/11 renamed 0x4023 */
+    { TAG_LINKER_VERSION_,         u"LINKER_VERSION" },
+    { TAG_LINK_DATE_,              u"LINK_DATE" },
+    { TAG_TIME_,                   u"TIME" },
+    { TAG_BIN_FILE_VERSION_,       u"BIN_FILE_VERSION" },
+    { TAG_BIN_PRODUCT_VERSION_,    u"BIN_PRODUCT_VERSION" },
+    { TAG_MODTIME_,                u"MODTIME" },
+    { TAG_FLAG_MASK_KERNEL_,       u"FLAG_MASK_KERNEL" },
+    { TAG_DATA_QWORD_,             u"DATA_QWORD" },
+    { TAG_FLAG_MASK_USER_,         u"FLAG_MASK_USER" },
+    { TAG_FLAG_MASK_SHELL_,        u"FLAG_MASK_SHELL" },
+    { TAG_FLAG_MASK_FUSION_,       u"FLAG_MASK_FUSION" },
+    { TAG_NAME_,                   u"NAME" },
+    { TAG_DESCRIPTION_,            u"DESCRIPTION" },
+    { TAG_MODULE_,                 u"MODULE" },
+    { TAG_API_,                    u"API" },
+    { TAG_VENDOR_,                 u"VENDOR" },
+    { TAG_APP_NAME_,               u"APP_NAME" },
+    { TAG_COMMAND_LINE_,           u"COMMAND_LINE" },
+    { TAG_COMPANY_NAME_,           u"COMPANY_NAME" },
+    { TAG_DLLFILE_,                u"DLLFILE" },
+    { TAG_WILDCARD_NAME_,          u"WILDCARD_NAME" },
+    { TAG_PRODUCT_NAME_,           u"PRODUCT_NAME" },
+    { TAG_PRODUCT_VERSION_,        u"PRODUCT_VERSION" },
+    { TAG_FILE_DESCRIPTION_,       u"FILE_DESCRIPTION" },
+    { TAG_FILE_VERSION_,           u"FILE_VERSION" },
+    { TAG_ORIGINAL_FILENAME_,      u"ORIGINAL_FILENAME" },
+    { TAG_INTERNAL_NAME_,          u"INTERNAL_NAME" },
+    { TAG_LEGAL_COPYRIGHT_,        u"LEGAL_COPYRIGHT" },
+    { TAG_APPHELP_DETAILS_,        u"APPHELP_DETAILS" },
+    { TAG_LINK_URL_,               u"LINK_URL" },
+    { TAG_LINK_TEXT_,              u"LINK_TEXT" },
+    { TAG_APPHELP_TITLE_,          u"APPHELP_TITLE" },
+    { TAG_APPHELP_CONTACT_,        u"APPHELP_CONTACT" },
+    { TAG_SXS_MANIFEST_,           u"SXS_MANIFEST" },
+    { TAG_DATA_STRING_,            u"DATA_STRING" },
+    { TAG_MSI_TRANSFORM_FILE_,     u"MSI_TRANSFORM_FILE" },
+    { TAG_LAYER_DISPLAYNAME_,      u"LAYER_DISPLAYNAME" },
+    { TAG_COMPILER_VERSION_,       u"COMPILER_VERSION" },
+    { TAG_DATABASE_,               u"DATABASE" },
+    { TAG_LIBRARY_,                u"LIBRARY" },
+    { TAG_INEXCLUDE_,              u"INEXCLUDE" },
+    { TAG_SHIM_,                   u"SHIM" },
+    { TAG_PATCH_,                  u"PATCH" },
+    { TAG_APP_,                    u"APP" },
+    { TAG_EXE_,                    u"EXE" },
+    { TAG_MATCHING_FILE_,          u"MATCHING_FILE" },
+    { TAG_SHIM_REF_,               u"SHIM_REF" },
+    { TAG_PATCH_REF_,              u"PATCH_REF" },
+    { TAG_LAYER_,                  u"LAYER" },
+    { TAG_FILE_,                   u"FILE" },
+    { TAG_APPHELP_,                u"APPHELP" },
+    { TAG_LINK_,                   u"LINK" },
+    { TAG_DATA_,                   u"DATA" },
+    { TAG_MSI_TRANSFORM_,          u"MSI_TRANSFORM" },
+    { TAG_MSI_TRANSFORM_REF_,      u"MSI_TRANSFORM_REF" },
+    { TAG_MSI_PACKAGE_,            u"MSI_PACKAGE" },
+    { TAG_FLAG_,                   u"FLAG" },
+    { TAG_MSI_CUSTOM_ACTION_,      u"MSI_CUSTOM_ACTION" },
+    { TAG_FLAG_REF_,               u"FLAG_REF" },
+    { TAG_ACTION_,                 u"ACTION" },
+    { TAG_STRINGTABLE_,            u"STRINGTABLE" },
+    { TAG_INDEXES_,                u"INDEXES" },
+    { TAG_INDEX_,                  u"INDEX" },
+    { TAG_STRINGTABLE_ITEM_,       u"STRINGTABLE_ITEM" },
+    { TAG_PATCH_BITS_,             u"PATCH_BITS" },
+    { TAG_FILE_BITS_,              u"FILE_BITS" },
+    { TAG_EXE_ID_,                 u"EXE_ID" },
+    { TAG_DATA_BITS_,              u"DATA_BITS" },
+    { TAG_MSI_PACKAGE_ID_,         u"MSI_PACKAGE_ID" },
+    { TAG_DATABASE_ID_,            u"DATABASE_ID" },
+    { TAG_FIX_ID_,                 u"FIX_ID" },
+    { TAG_APP_ID_,                 u"APP_ID" },
+    { TAG_INDEX_BITS_,             u"INDEX_BITS" },
+};
+static constexpr size_t k_sdb_tag_count = sizeof(k_sdb_tag_names) / sizeof(k_sdb_tag_names[0]);
+static constexpr char16_t k_sdb_invalid_tag[] = u"InvalidTag";
+
+static size_t sdb_tag_index(TAG tag)
+{
+    for (size_t i = 0; i < k_sdb_tag_count; i++)
+        if (k_sdb_tag_names[i].tag == tag) return i;
+    return k_sdb_tag_count;
+}
+
 const WCHAR *sdb_tag_to_wstr(TAG tag)
 {
-    switch (tag) {
-    case TAG_INCLUDE_:                return (const WCHAR *)u"INCLUDE";
-    case TAG_GENERAL_:                return (const WCHAR *)u"GENERAL";
-    case TAG_MATCH_LOGIC_NOT_:        return (const WCHAR *)u"MATCH_LOGIC_NOT";
-    case TAG_APPLY_ALL_SHIMS_:        return (const WCHAR *)u"APPLY_ALL_SHIMS";
-    case TAG_USE_SERVICE_PACK_FILES_: return (const WCHAR *)u"USE_SERVICE_PACK_FILES";
-    case TAG_MITIGATION_OS_:          return (const WCHAR *)u"MITIGATION_OS";
-    case TAG_BLOCK_UPGRADE_:          return (const WCHAR *)u"BLOCK_UPGRADE";
-    case TAG_MATCH_MODE_:             return (const WCHAR *)u"MATCH_MODE";
-    case TAG_INDEX_TAG_:              return (const WCHAR *)u"INDEX_TAG";
-    case TAG_INDEX_KEY_:              return (const WCHAR *)u"INDEX_KEY";
-    case TAG_SIZE_:                   return (const WCHAR *)u"SIZE";
-    case TAG_OFFSET_:                 return (const WCHAR *)u"OFFSET";
-    case TAG_CHECKSUM_:               return (const WCHAR *)u"CHECKSUM";
-    case TAG_SHIM_TAGID_:             return (const WCHAR *)u"SHIM_TAGID";
-    case TAG_PATCH_TAGID_:            return (const WCHAR *)u"PATCH_TAGID";
-    case TAG_MODULE_TYPE_:            return (const WCHAR *)u"MODULE_TYPE";
-    case TAG_VERDATEHI_:              return (const WCHAR *)u"VERDATEHI";
-    case TAG_VERDATELO_:              return (const WCHAR *)u"VERDATELO";
-    case TAG_VERFILEOS_:              return (const WCHAR *)u"VERFILEOS";
-    case TAG_VERFILETYPE_:            return (const WCHAR *)u"VERFILETYPE";
-    case TAG_PE_CHECKSUM_:            return (const WCHAR *)u"PE_CHECKSUM";
-    case TAG_PROBLEMSEVERITY_:        return (const WCHAR *)u"PROBLEMSEVERITY";
-    case TAG_HTMLHELPID_:             return (const WCHAR *)u"HTMLHELPID";
-    case TAG_INDEX_FLAGS_:            return (const WCHAR *)u"INDEX_FLAGS";
-    case TAG_DATA_VALUETYPE_:         return (const WCHAR *)u"DATA_VALUETYPE";
-    case TAG_DATA_DWORD_:             return (const WCHAR *)u"DATA_DWORD";
-    case TAG_OS_PLATFORM_:            return (const WCHAR *)u"GUEST_TARGET_PLATFORM"; /* Win10/11 renamed 0x4023 */
-    case TAG_LINKER_VERSION_:         return (const WCHAR *)u"LINKER_VERSION";
-    case TAG_LINK_DATE_:              return (const WCHAR *)u"LINK_DATE";
-    case TAG_TIME_:                   return (const WCHAR *)u"TIME";
-    case TAG_BIN_FILE_VERSION_:       return (const WCHAR *)u"BIN_FILE_VERSION";
-    case TAG_BIN_PRODUCT_VERSION_:    return (const WCHAR *)u"BIN_PRODUCT_VERSION";
-    case TAG_MODTIME_:                return (const WCHAR *)u"MODTIME";
-    case TAG_FLAG_MASK_KERNEL_:       return (const WCHAR *)u"FLAG_MASK_KERNEL";
-    case TAG_DATA_QWORD_:             return (const WCHAR *)u"DATA_QWORD";
-    case TAG_FLAG_MASK_USER_:         return (const WCHAR *)u"FLAG_MASK_USER";
-    case TAG_FLAG_MASK_SHELL_:        return (const WCHAR *)u"FLAG_MASK_SHELL";
-    case TAG_FLAG_MASK_FUSION_:       return (const WCHAR *)u"FLAG_MASK_FUSION";
-    case TAG_NAME_:                   return (const WCHAR *)u"NAME";
-    case TAG_DESCRIPTION_:            return (const WCHAR *)u"DESCRIPTION";
-    case TAG_MODULE_:                 return (const WCHAR *)u"MODULE";
-    case TAG_API_:                    return (const WCHAR *)u"API";
-    case TAG_VENDOR_:                 return (const WCHAR *)u"VENDOR";
-    case TAG_APP_NAME_:               return (const WCHAR *)u"APP_NAME";
-    case TAG_COMMAND_LINE_:           return (const WCHAR *)u"COMMAND_LINE";
-    case TAG_COMPANY_NAME_:           return (const WCHAR *)u"COMPANY_NAME";
-    case TAG_DLLFILE_:                return (const WCHAR *)u"DLLFILE";
-    case TAG_WILDCARD_NAME_:          return (const WCHAR *)u"WILDCARD_NAME";
-    case TAG_PRODUCT_NAME_:           return (const WCHAR *)u"PRODUCT_NAME";
-    case TAG_PRODUCT_VERSION_:        return (const WCHAR *)u"PRODUCT_VERSION";
-    case TAG_FILE_DESCRIPTION_:       return (const WCHAR *)u"FILE_DESCRIPTION";
-    case TAG_FILE_VERSION_:           return (const WCHAR *)u"FILE_VERSION";
-    case TAG_ORIGINAL_FILENAME_:      return (const WCHAR *)u"ORIGINAL_FILENAME";
-    case TAG_INTERNAL_NAME_:          return (const WCHAR *)u"INTERNAL_NAME";
-    case TAG_LEGAL_COPYRIGHT_:        return (const WCHAR *)u"LEGAL_COPYRIGHT";
-    case TAG_APPHELP_DETAILS_:        return (const WCHAR *)u"APPHELP_DETAILS";
-    case TAG_LINK_URL_:               return (const WCHAR *)u"LINK_URL";
-    case TAG_LINK_TEXT_:              return (const WCHAR *)u"LINK_TEXT";
-    case TAG_APPHELP_TITLE_:          return (const WCHAR *)u"APPHELP_TITLE";
-    case TAG_APPHELP_CONTACT_:        return (const WCHAR *)u"APPHELP_CONTACT";
-    case TAG_SXS_MANIFEST_:           return (const WCHAR *)u"SXS_MANIFEST";
-    case TAG_DATA_STRING_:            return (const WCHAR *)u"DATA_STRING";
-    case TAG_MSI_TRANSFORM_FILE_:     return (const WCHAR *)u"MSI_TRANSFORM_FILE";
-    case TAG_LAYER_DISPLAYNAME_:      return (const WCHAR *)u"LAYER_DISPLAYNAME";
-    case TAG_COMPILER_VERSION_:       return (const WCHAR *)u"COMPILER_VERSION";
-    case TAG_DATABASE_:               return (const WCHAR *)u"DATABASE";
-    case TAG_LIBRARY_:                return (const WCHAR *)u"LIBRARY";
-    case TAG_INEXCLUDE_:              return (const WCHAR *)u"INEXCLUDE";
-    case TAG_SHIM_:                   return (const WCHAR *)u"SHIM";
-    case TAG_PATCH_:                  return (const WCHAR *)u"PATCH";
-    case TAG_APP_:                    return (const WCHAR *)u"APP";
-    case TAG_EXE_:                    return (const WCHAR *)u"EXE";
-    case TAG_MATCHING_FILE_:          return (const WCHAR *)u"MATCHING_FILE";
-    case TAG_SHIM_REF_:               return (const WCHAR *)u"SHIM_REF";
-    case TAG_PATCH_REF_:              return (const WCHAR *)u"PATCH_REF";
-    case TAG_LAYER_:                  return (const WCHAR *)u"LAYER";
-    case TAG_FILE_:                   return (const WCHAR *)u"FILE";
-    case TAG_APPHELP_:                return (const WCHAR *)u"APPHELP";
-    case TAG_LINK_:                   return (const WCHAR *)u"LINK";
-    case TAG_DATA_:                   return (const WCHAR *)u"DATA";
-    case TAG_MSI_TRANSFORM_:          return (const WCHAR *)u"MSI_TRANSFORM";
-    case TAG_MSI_TRANSFORM_REF_:      return (const WCHAR *)u"MSI_TRANSFORM_REF";
-    case TAG_MSI_PACKAGE_:            return (const WCHAR *)u"MSI_PACKAGE";
-    case TAG_FLAG_:                   return (const WCHAR *)u"FLAG";
-    case TAG_MSI_CUSTOM_ACTION_:      return (const WCHAR *)u"MSI_CUSTOM_ACTION";
-    case TAG_FLAG_REF_:               return (const WCHAR *)u"FLAG_REF";
-    case TAG_ACTION_:                 return (const WCHAR *)u"ACTION";
-    case TAG_STRINGTABLE_:            return (const WCHAR *)u"STRINGTABLE";
-    case TAG_INDEXES_:                return (const WCHAR *)u"INDEXES";
-    case TAG_INDEX_:                  return (const WCHAR *)u"INDEX";
-    case TAG_STRINGTABLE_ITEM_:       return (const WCHAR *)u"STRINGTABLE_ITEM";
-    case TAG_PATCH_BITS_:             return (const WCHAR *)u"PATCH_BITS";
-    case TAG_FILE_BITS_:              return (const WCHAR *)u"FILE_BITS";
-    case TAG_EXE_ID_:                 return (const WCHAR *)u"EXE_ID";
-    case TAG_DATA_BITS_:              return (const WCHAR *)u"DATA_BITS";
-    case TAG_MSI_PACKAGE_ID_:         return (const WCHAR *)u"MSI_PACKAGE_ID";
-    case TAG_DATABASE_ID_:            return (const WCHAR *)u"DATABASE_ID";
-    case TAG_FIX_ID_:                 return (const WCHAR *)u"FIX_ID";
-    case TAG_APP_ID_:                 return (const WCHAR *)u"APP_ID";
-    case TAG_INDEX_BITS_:             return (const WCHAR *)u"INDEX_BITS";
-    default:                          return (const WCHAR *)u"InvalidTag";
+    size_t idx = sdb_tag_index(tag);
+    return (const WCHAR *)(idx < k_sdb_tag_count ? k_sdb_tag_names[idx].name : k_sdb_invalid_tag);
+}
+
+/* Lazy <2 GiB mirror of all SDB tag names for non-LAA i386 SdbTagToString callers. */
+struct SdbTagGuestSlab {
+    uint32_t off[k_sdb_tag_count + 1];
+    WCHAR chars[1];
+};
+static SdbTagGuestSlab *g_sdb_tag_slab = nullptr;
+
+static const WCHAR *sdb_tag_to_guest_wstr(TAG tag)
+{
+    SdbTagGuestSlab *slab = __atomic_load_n(&g_sdb_tag_slab, __ATOMIC_ACQUIRE);
+    if (!slab) {
+        size_t total_w = 0;
+        for (size_t i = 0; i < k_sdb_tag_count; i++)
+            total_w += std::char_traits<char16_t>::length(k_sdb_tag_names[i].name) + 1u;
+        total_w += (sizeof(k_sdb_invalid_tag) / sizeof(char16_t));
+        size_t bytes = offsetof(SdbTagGuestSlab, chars) + total_w * sizeof(WCHAR);
+        auto *p = static_cast<SdbTagGuestSlab *>(tt_heap_alloc(bytes, false));
+        if (!p) return nullptr;
+        size_t cur = 0;
+        for (size_t i = 0; i <= k_sdb_tag_count; i++) {
+            const char16_t *s = i < k_sdb_tag_count ? k_sdb_tag_names[i].name : k_sdb_invalid_tag;
+            size_t len = std::char_traits<char16_t>::length(s) + 1u;
+            p->off[i] = (uint32_t)cur;
+            memcpy(p->chars + cur, s, len * sizeof(WCHAR));
+            cur += len;
+        }
+        SdbTagGuestSlab *exp = nullptr;
+        if (!__atomic_compare_exchange_n(&g_sdb_tag_slab, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_heap_free(p);
+            slab = exp;
+        } else {
+            slab = p;
+        }
     }
+    return slab->chars + slab->off[sdb_tag_index(tag)];
 }
 
 /* ---- File Attribute Extraction (real file + PE header inspection) ---- */
@@ -2564,7 +2617,7 @@ static WINAPI BOOL tt_SdbReadBinaryTagRef(HSDB hsdb, TAGREF tr, BYTE *buf, DWORD
 
 static WINAPI LPCWSTR tt_SdbTagToString(TAG tag)
 {
-    return sdb_tag_to_wstr(tag);
+    return sdb_tag_to_guest_wstr(tag);
 }
 
 static WINAPI BOOL tt_SdbGUIDToString(const GUID *pguid, LPWSTR szGuid, DWORD cchSize)

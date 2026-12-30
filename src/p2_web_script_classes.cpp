@@ -7210,59 +7210,140 @@ public:
         }
     }
 
+    static HRESULT wsh_read_env_bstr(const WCHAR *name, BSTR *out_bstr, bool *found)
+    {
+        *found = false;
+        *out_bstr = nullptr;
+        auto gev = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
+        if (!gev) return S_OK;
+        WCHAR sbuf[256];
+        DWORD n = gev(name, sbuf, 256);
+        if (n == 0) return S_OK;
+        if (n < 256) {
+            BSTR b = tt_SysAllocStringLen(sbuf, (UINT)n);
+            if (!b) return E_OUTOFMEMORY;
+            *out_bstr = b;
+            *found = true;
+            return S_OK;
+        }
+        /* Retry dynamically in <2 GiB guest heap so arbitrarily long env vars work on i386 too. */
+        DWORD cap = n;
+        for (int tries = 0; tries < 8; tries++) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+            auto *hbuf = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+            if (!hbuf) return E_OUTOFMEMORY;
+            DWORD r = gev(name, hbuf, cap);
+            if (r == 0) { tt_heap_free(hbuf); return S_OK; }
+            if (r < cap) {
+                BSTR b = tt_SysAllocStringLen(hbuf, (UINT)r);
+                tt_heap_free(hbuf);
+                if (!b) return E_OUTOFMEMORY;
+                *out_bstr = b;
+                *found = true;
+                return S_OK;
+            }
+            tt_heap_free(hbuf);
+            cap = r;
+        }
+        return E_OUTOFMEMORY;
+    }
+
     HRESULT WINAPI get_UserDomain(BSTR *out_UserDomain) override
     {
         if (!out_UserDomain || !tt_mem_writable(out_UserDomain, sizeof(BSTR))) return E_POINTER;
-        *out_UserDomain = nullptr;
-        auto gev = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
-        WCHAR buf[256] = {};
+        BSTR nil = nullptr;
+        if (!tt_poke_copy(out_UserDomain, &nil, sizeof(BSTR))) return E_POINTER;
         static const WCHAR kDom[] = { 'U','S','E','R','D','O','M','A','I','N',0 };
-        DWORD n = gev ? gev(kDom, buf, 256) : 0;
-        if (n > 0 && n < 256) {
-            *out_UserDomain = tt_SysAllocStringLen(buf, (UINT)n);
-            return *out_UserDomain ? S_OK : E_OUTOFMEMORY;
+        BSTR b = nullptr;
+        bool found = false;
+        HRESULT hr = wsh_read_env_bstr(kDom, &b, &found);
+        if (hr < 0) return hr;
+        if (found) {
+            if (!tt_poke_copy(out_UserDomain, &b, sizeof(BSTR))) { tt_SysFreeString(b); return E_POINTER; }
+            return S_OK;
         }
         return get_ComputerName(out_UserDomain);
     }
     HRESULT WINAPI get_UserName(BSTR *out_UserName) override
     {
         if (!out_UserName || !tt_mem_writable(out_UserName, sizeof(BSTR))) return E_POINTER;
-        *out_UserName = nullptr;
+        BSTR nil = nullptr;
+        if (!tt_poke_copy(out_UserName, &nil, sizeof(BSTR))) return E_POINTER;
         auto gun = lookup_fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("advapi32", "GetUserNameW");
-        WCHAR buf[256] = {};
-        DWORD sz = 256;
-        if (gun && gun(buf, &sz) && sz > 0) {
-            *out_UserName = tt_SysAllocString(buf);
-            return *out_UserName ? S_OK : E_OUTOFMEMORY;
+        BSTR b = nullptr;
+        if (gun) {
+            WCHAR sbuf[256] = {};
+            DWORD sz = 256;
+            if (gun(sbuf, &sz) && sz > 0) {
+                b = tt_SysAllocString(sbuf);
+                if (!b) return E_OUTOFMEMORY;
+            } else if (sz > 256) {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)sz, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+                auto *hbuf = static_cast<WCHAR *>(tt_heap_alloc(bytes, true));
+                if (!hbuf) return E_OUTOFMEMORY;
+                DWORD sz2 = sz;
+                BOOL ok = gun(hbuf, &sz2);
+                if (ok && sz2 > 0) b = tt_SysAllocString(hbuf);
+                tt_heap_free(hbuf);
+                if (ok && sz2 > 0 && !b) return E_OUTOFMEMORY;
+            }
         }
-        *out_UserName = alloc_bstr(u"User");
-        return *out_UserName ? S_OK : E_OUTOFMEMORY;
+        if (!b) b = alloc_bstr(u"User");
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out_UserName, &b, sizeof(BSTR))) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_UserProfile(BSTR *out_UserProfile) override
     {
         if (!out_UserProfile || !tt_mem_writable(out_UserProfile, sizeof(BSTR))) return E_POINTER;
-        *out_UserProfile = nullptr;
-        auto gev = lookup_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
-        WCHAR buf[512] = {};
+        BSTR nil = nullptr;
+        if (!tt_poke_copy(out_UserProfile, &nil, sizeof(BSTR))) return E_POINTER;
         static const WCHAR kProf[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
-        DWORD n = gev ? gev(kProf, buf, 512) : 0;
-        *out_UserProfile = tt_SysAllocStringLen(buf, (UINT)(n < 512 ? n : 0));
-        return *out_UserProfile ? S_OK : E_OUTOFMEMORY;
+        BSTR b = nullptr;
+        bool found = false;
+        HRESULT hr = wsh_read_env_bstr(kProf, &b, &found);
+        if (hr < 0) return hr;
+        if (!found) {
+            b = tt_SysAllocStringLen(nullptr, 0);
+            if (!b) return E_OUTOFMEMORY;
+        }
+        if (!tt_poke_copy(out_UserProfile, &b, sizeof(BSTR))) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_ComputerName(BSTR *out_ComputerName) override
     {
         if (!out_ComputerName || !tt_mem_writable(out_ComputerName, sizeof(BSTR))) return E_POINTER;
-        *out_ComputerName = nullptr;
+        BSTR nil = nullptr;
+        if (!tt_poke_copy(out_ComputerName, &nil, sizeof(BSTR))) return E_POINTER;
         auto gcn = lookup_fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
-        WCHAR buf[256] = {};
-        DWORD sz = 256;
-        if (gcn && gcn(buf, &sz) && sz > 0) {
-            *out_ComputerName = tt_SysAllocStringLen(buf, (UINT)sz);
-            return *out_ComputerName ? S_OK : E_OUTOFMEMORY;
+        BSTR b = nullptr;
+        if (gcn) {
+            WCHAR sbuf[256] = {};
+            DWORD sz = 256;
+            if (gcn(sbuf, &sz) && sz > 0) {
+                b = tt_SysAllocStringLen(sbuf, (UINT)sz);
+                if (!b) return E_OUTOFMEMORY;
+            } else if (sz > 256) {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)sz, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+                auto *hbuf = static_cast<WCHAR *>(tt_heap_alloc(bytes, true));
+                if (!hbuf) return E_OUTOFMEMORY;
+                DWORD sz2 = sz;
+                BOOL ok = gcn(hbuf, &sz2);
+                if (ok && sz2 > 0) b = tt_SysAllocStringLen(hbuf, (UINT)sz2);
+                tt_heap_free(hbuf);
+                if (ok && sz2 > 0 && !b) return E_OUTOFMEMORY;
+            }
         }
-        std::string cn = tt_fp::computer_name();
-        *out_ComputerName = !cn.empty() ? alloc_bstr_utf8(cn) : alloc_bstr(u"DESKTOP-PC");
-        return *out_ComputerName ? S_OK : E_OUTOFMEMORY;
+        if (!b) {
+            std::string cn = tt_fp::computer_name();
+            b = !cn.empty() ? alloc_bstr_utf8(cn) : alloc_bstr(u"DESKTOP-PC");
+        }
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out_ComputerName, &b, sizeof(BSTR))) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_Organization(BSTR *out_Organization) override
     {
@@ -9580,7 +9661,9 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
                                   const std::u16string &desc, bool has_desc,
                                   const std::u16string &help_file = {}, DWORD help_ctx = 0,
                                   WORD wreserved = 0);
-constexpr size_t SCRIPT_STR_MAX = (size_t)1 << (sizeof(void *) == 8 ? 28 : 26);   /* characters of a text: more is "Out of memory" */
+/* Windows BSTR ABI ceiling (32-bit byte-length prefix, bounded by address space) — fallible alloc gates actual size. */
+constexpr size_t SCRIPT_STR_MAX = ((SIZE_MAX - 18u) / sizeof(WCHAR) < (size_t)0x7FFFFFFFu)
+                                  ? ((SIZE_MAX - 18u) / sizeof(WCHAR)) : (size_t)0x7FFFFFFFu;
 constexpr size_t SCRIPT_ELEMS_MAX = 0x7FFFFFFF / sizeof(VARIANT);   /* elements of a VBScript array: more is "Out of memory" */
 constexpr size_t SCRIPT_DIMS_MAX = 60;             /* dimensions of a VBScript array, as documented */
 /* Outlined out of recursive vbs_eval_lines to keep SAFEARRAYBOUND[60] off its stack frame */
@@ -13341,7 +13424,9 @@ static bool script_bstr_view(const VARIANT &v, std::u16string_view *out)
 {
     if (v.vt != VT_BSTR || !v.bstrVal || !tt_mem_readable(reinterpret_cast<const uint8_t *>(v.bstrVal) - 4, 4)) return false;
     const UINT blen = tt_SysStringLen(v.bstrVal);
-    if (blen > SCRIPT_STR_MAX || (blen && !tt_mem_readable(v.bstrVal, (size_t)blen * sizeof(WCHAR)))) return false;
+    size_t bytes = 0;
+    if (blen > SCRIPT_STR_MAX || !tt::checked_mul((size_t)blen, sizeof(WCHAR), &bytes) ||
+        (bytes && !tt_mem_readable(v.bstrVal, bytes))) return false;
     *out = std::u16string_view(reinterpret_cast<const char16_t *>(v.bstrVal), blen);
     return true;
 }
@@ -14053,8 +14138,8 @@ static std::u16string_view script_text_of(const VARIANT &v, bool vbs, std::u16st
 /* *out = a followed by b, or Out of memory */
 static HRESULT script_give_text(const std::shared_ptr<ScriptRuntimeState> &st, std::u16string_view a, std::u16string_view b, VARIANT *out)
 {
-    const size_t n = a.size() + b.size();
-    BSTR s = n <= SCRIPT_STR_MAX ? tt_SysAllocStringLen(nullptr, (UINT)n) : nullptr;
+    size_t n = 0;
+    BSTR s = (tt::checked_add(a.size(), b.size(), &n) && n <= SCRIPT_STR_MAX) ? tt_SysAllocStringLen(nullptr, (UINT)n) : nullptr;
     if (!s) return script_out_of_memory(st);
     a.copy(reinterpret_cast<char16_t *>(s), a.size());
     b.copy(reinterpret_cast<char16_t *>(s) + a.size(), b.size());
@@ -16934,7 +17019,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             return true;
         };
         ser = [&](ScriptDispatchObj *holder, const std::u16string &key, const VARIANT &in_v, const std::u16string &indent, std::u16string &res) -> bool {
-            made += 2 + key.size();
+            size_t add_k = 0;
+            if (!tt::checked_add(key.size(), (size_t)2u, &add_k) || !tt::checked_add(made, add_k, &made)) made = SCRIPT_STR_MAX + 1u;
             if (tt_stack_ends(SCRIPT_STACK_KEEP)) ser_hr = script_out_of_stack(st);
             else if (made > SCRIPT_STR_MAX) ser_hr = script_out_of_memory(st);
             if (FAILED(ser_hr)) return false;

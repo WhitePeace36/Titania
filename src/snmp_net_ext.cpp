@@ -16,6 +16,7 @@
 #include "nt_io.h"
 #include "util/ascii.h"
 #include "util/guid.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
@@ -3368,8 +3369,29 @@ struct SnmpApiState {
 };
 SnmpApiState &snmp_state() { static SnmpApiState s; return s; }
 
-static UINT g_ms_enterprise_ids[] = { 1, 3, 6, 1, 4, 1, 311, 1, 1, 3, 1, 1 };
-static AsnObjectIdentifier_ g_ms_enterprise_oid = { 12, g_ms_enterprise_ids };
+static const UINT g_ms_enterprise_ids[12] = { 1, 3, 6, 1, 4, 1, 311, 1, 1, 3, 1, 1 };
+struct EnterpriseOidSlab {
+    AsnObjectIdentifier_ oid;
+    UINT ids[12];
+};
+static EnterpriseOidSlab *g_ms_enterprise_slab = nullptr;
+
+static AsnObjectIdentifier_ *snmp_ms_enterprise_oid(void)
+{
+    EnterpriseOidSlab *s = __atomic_load_n(&g_ms_enterprise_slab, __ATOMIC_ACQUIRE);
+    if (s) return &s->oid;
+    auto *p = static_cast<EnterpriseOidSlab *>(tt_heap_alloc(sizeof(EnterpriseOidSlab), false));
+    if (!p) return nullptr;
+    memcpy(p->ids, g_ms_enterprise_ids, sizeof(g_ms_enterprise_ids));
+    p->oid.idLength = 12;
+    p->oid.ids = p->ids;
+    EnterpriseOidSlab *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_ms_enterprise_slab, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return &exp->oid;
+    }
+    return &p->oid;
+}
 
 static WINAPI void *tt_SnmpUtilMemAlloc(UINT nBytes)
 {
@@ -3539,34 +3561,79 @@ static WINAPI void tt_SnmpUtilOidFree(AsnObjectIdentifier_ *pOid)
     pOid->idLength = 0;
 }
 
-static thread_local std::string g_tls_oid_str;
+struct SnmpOidTls {
+    char *buf = nullptr;
+    size_t cap = 0;
+    bool armed = false;
+};
+static pthread_key_t g_snmp_oid_tls_key;
+static pthread_once_t g_snmp_oid_tls_once = PTHREAD_ONCE_INIT;
+static bool g_snmp_oid_tls_key_ok = false;
+static thread_local SnmpOidTls g_snmp_oid_tls;
+
+static void snmp_oid_tls_dtor(void *p)
+{
+    auto *t = static_cast<SnmpOidTls *>(p);
+    if (!t) return;
+    if (t->buf) { tt_heap_free(t->buf); t->buf = nullptr; }
+    t->cap = 0;
+    t->armed = false;
+}
+static void snmp_oid_tls_key_init(void)
+{
+    g_snmp_oid_tls_key_ok = (pthread_key_create(&g_snmp_oid_tls_key, snmp_oid_tls_dtor) == 0);
+}
+static char *snmp_oid_tls_copy(const char *src, size_t len)
+{
+    if (!g_snmp_oid_tls.armed) {
+        pthread_once(&g_snmp_oid_tls_once, snmp_oid_tls_key_init);
+        if (!g_snmp_oid_tls_key_ok || pthread_setspecific(g_snmp_oid_tls_key, &g_snmp_oid_tls) != 0)
+            return nullptr;
+        g_snmp_oid_tls.armed = true;
+    }
+    size_t need = len + 1u;
+    if (!g_snmp_oid_tls.buf || g_snmp_oid_tls.cap < need) {
+        size_t alloc_sz = std::max<size_t>(need, 64u);
+        char *p = static_cast<char *>(tt_heap_alloc(alloc_sz, false));
+        if (!p) return nullptr;
+        if (g_snmp_oid_tls.buf) tt_heap_free(g_snmp_oid_tls.buf);
+        g_snmp_oid_tls.buf = p;
+        g_snmp_oid_tls.cap = alloc_sz;
+    }
+    memcpy(g_snmp_oid_tls.buf, src, len);
+    g_snmp_oid_tls.buf[len] = '\0';
+    return g_snmp_oid_tls.buf;
+}
 
 static WINAPI char *tt_SnmpUtilIdsToA(const UINT *ids, UINT idLength)
 {
-    g_tls_oid_str.clear();
-    if (!ids || idLength == 0) {
-        g_tls_oid_str = "<null oid>";
-        return &g_tls_oid_str[0];
-    }
+    static constexpr char kNullOid[] = "<null oid>";
+    if (!ids || idLength == 0)
+        return snmp_oid_tls_copy(kNullOid, sizeof(kNullOid) - 1u);
     if (idLength > 257) idLength = 257;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)idLength, sizeof(UINT), &bytes) || !tt_mem_readable(ids, bytes)) {
-        g_tls_oid_str = "<null oid>";
-        return &g_tls_oid_str[0];
-    }
+    UINT snap[257];
+    size_t bytes = (size_t)idLength * sizeof(UINT);
+    if (!tt_mem_readable(ids, bytes) || !tt_peek_copy(snap, ids, bytes))
+        return snmp_oid_tls_copy(kNullOid, sizeof(kNullOid) - 1u);
+    std::string out;
+    if (!tt::try_str_reserve(out, (size_t)idLength * 4u))
+        return nullptr;
     char num[24];
     for (UINT i = 0; i < idLength; i++) {
-        if (i) g_tls_oid_str.push_back('.');
-        snprintf(num, sizeof(num), "%d", (INT)ids[i]);
-        g_tls_oid_str += num;
+        int n = snprintf(num, sizeof(num), i ? ".%d" : "%d", (INT)snap[i]);
+        if (n <= 0) continue;
+        if (!tt::try_str_reserve(out, out.size() + (size_t)n)) return nullptr;
+        out.append(num, (size_t)n);
     }
-    return &g_tls_oid_str[0];
+    return snmp_oid_tls_copy(out.data(), out.size());
 }
 
 static WINAPI char *tt_SnmpUtilOidToA(const AsnObjectIdentifier_ *pOid)
 {
-    if (!pOid || !tt_mem_readable(pOid, sizeof(*pOid))) return tt_SnmpUtilIdsToA(nullptr, 0);
-    return tt_SnmpUtilIdsToA(pOid->ids, pOid->idLength);
+    AsnObjectIdentifier_ oid{};
+    if (!pOid || !tt_mem_readable(pOid, sizeof(*pOid)) || !tt_peek_copy(&oid, pOid, sizeof(oid)))
+        return tt_SnmpUtilIdsToA(nullptr, 0);
+    return tt_SnmpUtilIdsToA(oid.ids, oid.idLength);
 }
 
 static WINAPI INT tt_SnmpUtilOctetsNCmp(const AsnOctetString_ *p1, const AsnOctetString_ *p2, UINT nChars)
@@ -4032,7 +4099,7 @@ static WINAPI void tt_SnmpSvcInitUptime(void)
     auto &st = snmp_state();
     st.start_ms.store(monotonic_ms(), std::memory_order_relaxed);
 }
-static WINAPI AsnObjectIdentifier_ *tt_SnmpSvcGetEnterpriseOID(void) { return &g_ms_enterprise_oid; }
+static WINAPI AsnObjectIdentifier_ *tt_SnmpSvcGetEnterpriseOID(void) { return snmp_ms_enterprise_oid(); }
 static WINAPI void tt_SnmpSvcSetLogLevel(INT level)
 { auto &st = snmp_state(); tt::ScopedLock lk(st.mu); st.log_level = (DWORD)level; }
 static WINAPI void tt_SnmpSvcSetLogType(INT type)

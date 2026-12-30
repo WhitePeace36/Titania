@@ -1072,11 +1072,21 @@ struct KERNELBASE_GLOBAL_DATA_ {
     DWORD flags;
     void *reserved[14];
 };
-static KERNELBASE_GLOBAL_DATA_ g_kernelbase_global = { 1, 0, {} };
+static KERNELBASE_GLOBAL_DATA_ *g_kernelbase_global = nullptr;
 
 static WINAPI void *tt_KernelBaseGetGlobalData(void)
 {
-    return &g_kernelbase_global;
+    KERNELBASE_GLOBAL_DATA_ *g = __atomic_load_n(&g_kernelbase_global, __ATOMIC_ACQUIRE);
+    if (g) return g;
+    auto *p = static_cast<KERNELBASE_GLOBAL_DATA_ *>(tt_heap_alloc(sizeof(KERNELBASE_GLOBAL_DATA_), true));
+    if (!p) return nullptr;
+    p->version = 1;
+    KERNELBASE_GLOBAL_DATA_ *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_kernelbase_global, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
 }
 
 static WINAPI BOOL tt_QuirkIsEnabled3(void *unk1, void *unk2)

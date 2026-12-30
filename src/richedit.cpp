@@ -300,6 +300,7 @@ struct re {
     DWORD wl_props = 0;            /* TXTBIT_* for windowless ITextServices */
     /* OLE / TOM state */
     std::vector<re_ole_entry *> ole_objs; /* 1-to-1 with 0xFFFC chars in d.text (nullptr = empty slot) */
+    std::vector<int> ole_pos;             /* sorted character positions of 0xFFFC chars, 1-to-1 with ole_objs */
     tt::IUnknown *ole_cb = nullptr;      /* EM_SETOLECALLBACK */
     tt::IUnknown *msg_filter = nullptr;  /* ITextDocument2Old::AttachMsgFilter */
     void *ole_host = nullptr;            /* windowed EM_GETOLEINTERFACE owner */
@@ -1290,13 +1291,23 @@ void set_sel(re *e, int a, int c, bool scroll = true)
     if (oa == e->anchor && oc == e->caret) e->ins_cf = keep;   /* Windows: setting the same selection again keeps the insertion format */
     if (oa != e->anchor || oc != e->caret || scroll) sel_changed(e, scroll);
 }
+static void ole_pos_rebuild(re *e)
+{
+    e->ole_pos.clear();
+    if (e->ole_objs.empty()) return;
+    (void)tt::try_vec_grow(e->ole_pos, e->ole_objs.size());
+    for (size_t i = 0; i < e->d.text.size(); i++)
+        if (e->d.text[i] == 0xFFFC) e->ole_pos.push_back((int)i);
+}
+static size_t ole_lower_bound(const re *e, int cp)
+{
+    return (size_t)(std::lower_bound(e->ole_pos.begin(), e->ole_pos.end(), cp) - e->ole_pos.begin());
+}
 static void ole_slice_copy(const re *e, int lo, int hi, std::vector<re_ole_entry *> &out)
 {
     if (e->ole_objs.empty() || lo >= hi) return;
-    size_t before = 0, cnt = 0;
-    for (int i = 0; i < lo; i++) if (e->d.text[(size_t)i] == 0xFFFC) before++;
-    for (int i = lo; i < hi; i++) if (e->d.text[(size_t)i] == 0xFFFC) cnt++;
-    size_t end = std::min(before + cnt, e->ole_objs.size());
+    size_t before = ole_lower_bound(e, lo);
+    size_t end = std::min(ole_lower_bound(e, hi), e->ole_objs.size());
     for (size_t i = before; i < end; i++) {
         re_ole_entry *en = e->ole_objs[i];
         re_ole_entry_addref(en);
@@ -1370,6 +1381,7 @@ void push_undo_full_move(re *e, std::vector<re_ole_item> *dead_out)
     if (e->undo_suspended) {
         /* set_document replaces d.cfs/d.pfs: drop prior UNDO_RANGE records whose format indices would dangle */
         re_ole_detach_vec(e->ole_objs, *dead_out);
+        e->ole_pos.clear();
         re_ole_detach_snaps(e->undo, *dead_out);
         re_ole_detach_snaps(e->redo, *dead_out);
         return;
@@ -1377,6 +1389,7 @@ void push_undo_full_move(re *e, std::vector<re_ole_item> *dead_out)
     e->typing = false;
     if (e->undo_disabled || !e->undo_limit) {
         re_ole_detach_vec(e->ole_objs, *dead_out);
+        e->ole_pos.clear();
         re_ole_detach_snaps(e->undo, *dead_out);
         re_ole_detach_snaps(e->redo, *dead_out);
         return;
@@ -1387,6 +1400,7 @@ void push_undo_full_move(re *e, std::vector<re_ole_item> *dead_out)
     rec.anchor = e->anchor;
     rec.caret = e->caret;
     rec.ole_objs = std::move(e->ole_objs);
+    e->ole_pos.clear();
     e->undo.push_back(std::move(rec));
     while ((int)e->undo.size() > e->undo_limit) {
         re_ole_detach_vec(e->undo.front().ole_objs, *dead_out);
@@ -1414,30 +1428,45 @@ void replace_range(re *e, int lo, int hi, const doc &ins, std::vector<re_ole_ite
     if (lo > hi) lo = hi;
     std::vector<re_ole_item> local_dead;
     auto &dead = dead_out ? *dead_out : local_dead;
-    /* keep ole_objs aligned 1-to-1 with 0xFFFC characters in d.text */
-    size_t obj_before = 0, obj_del = 0, obj_ins = 0;
-    for (char16_t ch : ins.text) if (ch == 0xFFFC) obj_ins++;
-    if (!e->ole_objs.empty()) {
-        for (int i = 0; i < lo; i++) if (d.text[(size_t)i] == 0xFFFC) obj_before++;
-        for (int i = lo; i < hi; i++) if (d.text[(size_t)i] == 0xFFFC) obj_del++;
-    }
-    if (obj_del && obj_before < e->ole_objs.size()) {
-        size_t end_del = std::min(obj_before + obj_del, e->ole_objs.size());
-        for (size_t i = obj_before; i < end_del; i++) re_ole_entry_drop(e->ole_objs[i], dead);
-        e->ole_objs.erase(e->ole_objs.begin() + (ptrdiff_t)obj_before, e->ole_objs.begin() + (ptrdiff_t)end_del);
-    }
-    if (obj_ins) {
-        size_t pos = std::min(obj_before, e->ole_objs.size());
-        e->ole_objs.insert(e->ole_objs.begin() + (ptrdiff_t)pos, obj_ins, nullptr);
+    /* keep ole_objs and sorted ole_pos aligned 1-to-1 with 0xFFFC characters in d.text (O(log K)) */
+    std::vector<int> ins_obj_pos;
+    for (size_t i = 0; i < ins.text.size(); i++)
+        if (ins.text[i] == 0xFFFC) ins_obj_pos.push_back(lo + (int)i);
+    if (!e->ole_objs.empty() || !ins_obj_pos.empty()) {
+        size_t obj_before = ole_lower_bound(e, lo);
+        size_t end_del = std::min(ole_lower_bound(e, hi), e->ole_objs.size());
+        if (obj_before < end_del) {
+            for (size_t i = obj_before; i < end_del; i++) re_ole_entry_drop(e->ole_objs[i], dead);
+            e->ole_objs.erase(e->ole_objs.begin() + (ptrdiff_t)obj_before, e->ole_objs.begin() + (ptrdiff_t)end_del);
+            e->ole_pos.erase(e->ole_pos.begin() + (ptrdiff_t)obj_before, e->ole_pos.begin() + (ptrdiff_t)end_del);
+        }
+        int delta = (int)ins.text.size() - (hi - lo);
+        if (delta != 0) {
+            for (size_t i = obj_before; i < e->ole_pos.size(); i++) e->ole_pos[i] += delta;
+        }
+        if (!ins_obj_pos.empty()) {
+            size_t pos = std::min(obj_before, e->ole_objs.size());
+            e->ole_objs.insert(e->ole_objs.begin() + (ptrdiff_t)pos, ins_obj_pos.size(), nullptr);
+            e->ole_pos.insert(e->ole_pos.begin() + (ptrdiff_t)pos, ins_obj_pos.begin(), ins_obj_pos.end());
+        }
     }
     std::vector<uint16_t> cmap(ins.cfs.size()), pmap(ins.pfs.size());
     for (size_t i = 0; i < ins.cfs.size(); i++) cmap[i] = d.cf_index(ins.cfs[i]);
     for (size_t i = 0; i < ins.pfs.size(); i++) pmap[i] = d.pf_index(ins.pfs[i]);
-    d.text.replace((size_t)lo, (size_t)(hi - lo), ins.text);
-    std::vector<uint16_t> c2, p2;
-    for (size_t i = 0; i < ins.text.size(); i++) { c2.push_back(cmap[ins.cf[i]]); p2.push_back(pmap[ins.pf[i]]); }
-    d.cf.erase(d.cf.begin() + lo, d.cf.begin() + hi); d.cf.insert(d.cf.begin() + lo, c2.begin(), c2.end());
-    d.pf.erase(d.pf.begin() + lo, d.pf.begin() + hi); d.pf.insert(d.pf.begin() + lo, p2.begin(), p2.end());
+    size_t del_n = (size_t)(hi - lo), ins_n = ins.text.size();
+    d.text.replace((size_t)lo, del_n, ins.text);
+    auto replace_fmt = [&](std::vector<uint16_t> &dst, const std::vector<uint16_t> &src, const std::vector<uint16_t> &map) {
+        if (ins_n > del_n) {
+            size_t grow = ins_n - del_n;
+            (void)tt::try_vec_grow(dst, dst.size() + grow);
+            dst.insert(dst.begin() + hi, grow, 0);
+        } else if (del_n > ins_n) {
+            dst.erase(dst.begin() + lo + (ptrdiff_t)ins_n, dst.begin() + hi);
+        }
+        for (size_t i = 0; i < ins_n; i++) dst[(size_t)lo + i] = map[src[i]];
+    };
+    replace_fmt(d.cf, ins.cf, cmap);
+    replace_fmt(d.pf, ins.pf, pmap);
     tom_on_replace(e, lo, hi, (int)ins.text.size());
     e->dirty = true;
     e->layout_gen++;
@@ -1601,9 +1630,15 @@ void set_document(re *e, doc nd, bool keep_undo)
         re_ole_detach_snaps(e->undo, dead.vec());
         re_ole_detach_snaps(e->redo, dead.vec());
         re_ole_detach_vec(e->ole_objs, dead.vec());
+        e->ole_pos.clear();
     }
     e->typing = false;
-    for (char16_t ch : nd.text) if (ch == 0xFFFC) e->ole_objs.push_back(nullptr);
+    for (size_t i = 0; i < nd.text.size(); i++) {
+        if (nd.text[i] == 0xFFFC) {
+            e->ole_objs.push_back(nullptr);
+            e->ole_pos.push_back((int)i);
+        }
+    }
     e->d = std::move(nd);
     e->layout_gen++;
     free_fonts(e);
@@ -2360,6 +2395,7 @@ bool do_undo(re *e, bool redo)
         to.push_back(std::move(inv));
         e->d = std::move(s.full_doc);
         e->ole_objs = std::move(s.ole_objs);
+        ole_pos_rebuild(e);
         free_fonts(e);
     } else {
         doc &d = e->d;
@@ -2379,17 +2415,27 @@ bool do_undo(re *e, bool redo)
         inv.anchor = e->anchor;
         inv.caret = e->caret;
         if (!e->ole_objs.empty() || !s.ole_objs.empty()) {
-            size_t obj_before = 0, obj_cur = 0;
-            for (int i = 0; i < pos; i++) if (d.text[(size_t)i] == 0xFFFC) obj_before++;
-            for (int i = pos; i < pos + cur_len; i++) if (d.text[(size_t)i] == 0xFFFC) obj_cur++;
-            size_t end_cur = std::min(obj_before + obj_cur, e->ole_objs.size());
+            size_t obj_before = ole_lower_bound(e, pos);
+            size_t end_cur = std::min(ole_lower_bound(e, pos + cur_len), e->ole_objs.size());
             if (obj_before < end_cur) {
                 inv.ole_objs.assign(e->ole_objs.begin() + (ptrdiff_t)obj_before, e->ole_objs.begin() + (ptrdiff_t)end_cur);
                 e->ole_objs.erase(e->ole_objs.begin() + (ptrdiff_t)obj_before, e->ole_objs.begin() + (ptrdiff_t)end_cur);
+                e->ole_pos.erase(e->ole_pos.begin() + (ptrdiff_t)obj_before, e->ole_pos.begin() + (ptrdiff_t)end_cur);
+            }
+            int delta = old_len - cur_len;
+            if (delta != 0) {
+                for (size_t i = obj_before; i < e->ole_pos.size(); i++) e->ole_pos[i] += delta;
             }
             if (!s.ole_objs.empty()) {
                 size_t ins_at = std::min(obj_before, e->ole_objs.size());
                 e->ole_objs.insert(e->ole_objs.begin() + (ptrdiff_t)ins_at, s.ole_objs.begin(), s.ole_objs.end());
+                std::vector<int> old_pos;
+                for (size_t i = 0; i < s.old_text.size(); i++)
+                    if (s.old_text[i] == 0xFFFC) old_pos.push_back(pos + (int)i);
+                if (old_pos.size() == s.ole_objs.size())
+                    e->ole_pos.insert(e->ole_pos.begin() + (ptrdiff_t)ins_at, old_pos.begin(), old_pos.end());
+                else
+                    e->ole_pos.clear();
             }
         }
         uint16_t max_cf = d.cfs.empty() ? 0 : (uint16_t)(d.cfs.size() - 1);
@@ -2397,10 +2443,20 @@ bool do_undo(re *e, bool redo)
         for (uint16_t &c : s.old_cf) if (c > max_cf) c = 0;
         for (uint16_t &p : s.old_pf) if (p > max_pf) p = 0;
         d.text.replace((size_t)pos, (size_t)cur_len, s.old_text);
-        d.cf.erase(d.cf.begin() + pos, d.cf.begin() + pos + cur_len);
-        d.cf.insert(d.cf.begin() + pos, s.old_cf.begin(), s.old_cf.end());
-        d.pf.erase(d.pf.begin() + pos, d.pf.begin() + pos + cur_len);
-        d.pf.insert(d.pf.begin() + pos, s.old_pf.begin(), s.old_pf.end());
+        if (e->ole_pos.size() != e->ole_objs.size()) ole_pos_rebuild(e);
+        auto replace_vec = [&](std::vector<uint16_t> &dst, const std::vector<uint16_t> &src) {
+            size_t dn = (size_t)cur_len, in = src.size();
+            if (in > dn) {
+                size_t grow = in - dn;
+                (void)tt::try_vec_grow(dst, dst.size() + grow);
+                dst.insert(dst.begin() + pos + cur_len, grow, 0);
+            } else if (dn > in) {
+                dst.erase(dst.begin() + pos + (ptrdiff_t)in, dst.begin() + pos + cur_len);
+            }
+            if (in) memcpy(dst.data() + pos, src.data(), in * sizeof(uint16_t));
+        };
+        replace_vec(d.cf, s.old_cf);
+        replace_vec(d.pf, s.old_pf);
         d.end_cf = s.old_end_cf <= max_cf ? s.old_end_cf : 0;
         d.end_pf = s.old_end_pf <= max_pf ? s.old_end_pf : 0;
         tom_on_replace(e, pos, pos + cur_len, old_len);
@@ -7664,9 +7720,8 @@ void re_ole_unwind_release(void *p)
 void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
 {
     if (!e || !dc || e->ole_objs.empty()) return;
-    size_t obj_idx = 0;
-    for (int i = 0; i < char_idx && i < len(e); i++) if (e->d.text[(size_t)i] == 0xFFFC) obj_idx++;
-    if (obj_idx >= e->ole_objs.size() || !e->ole_objs[obj_idx]) return;
+    size_t obj_idx = ole_lower_bound(e, char_idx);
+    if (obj_idx >= e->ole_objs.size() || e->ole_pos[obj_idx] != char_idx || !e->ole_objs[obj_idx]) return;
     re_ole_item it = e->ole_objs[obj_idx]->item;
     if (!it.poleobj || !tt_probe_com_iface(it.poleobj, 3, true)) return;
     tt_tom::IViewObject_ *vo = nullptr;
@@ -8285,31 +8340,15 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
     if (!e || e->dead) return E_CO_RELEASED;
     LONG idx = -1, cp = 0;
     if (iob == -2 /* REO_IOB_USE_CP */) {
-        LONG cur = 0;
-        for (int i = 0; i < len(e); i++) {
-            if (e->d.text[(size_t)i] == 0xFFFC) {
-                if (i == in_reo.cp) { idx = cur; cp = i; break; }
-                cur++;
-            }
-        }
+        size_t k = ole_lower_bound(e, in_reo.cp);
+        if (k < e->ole_pos.size() && e->ole_pos[k] == in_reo.cp) { idx = (LONG)k; cp = in_reo.cp; }
     } else if (iob == -1 /* REO_IOB_SELECTION */) {
         int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
-        LONG cur = 0;
-        for (int i = 0; i < len(e); i++) {
-            if (e->d.text[(size_t)i] == 0xFFFC) {
-                if (i >= lo && i < hi) { idx = cur; cp = i; break; }
-                cur++;
-            }
-        }
+        size_t k = ole_lower_bound(e, lo);
+        if (k < e->ole_pos.size() && e->ole_pos[k] < hi) { idx = (LONG)k; cp = e->ole_pos[k]; }
     } else if (iob >= 0 && (size_t)iob < e->ole_objs.size()) {
         idx = iob;
-        LONG cur = 0;
-        for (int i = 0; i < len(e); i++) {
-            if (e->d.text[(size_t)i] == 0xFFFC) {
-                if (cur == idx) { cp = i; break; }
-                cur++;
-            }
-        }
+        cp = (size_t)idx < e->ole_pos.size() ? e->ole_pos[(size_t)idx] : 0;
     }
     if (idx < 0 || (size_t)idx >= e->ole_objs.size()) return E_INVALIDARG;
     re_ole_entry *en = e->ole_objs[(size_t)idx];
@@ -8455,9 +8494,7 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
     }
     auto *entry = new (std::nothrow) re_ole_entry{ 1, item };
     if (!entry) { re_ole_release_item(item); return E_OUTOFMEMORY; }
-    size_t obj_idx = 0;
-    if (!e->ole_objs.empty())
-        for (int i = 0; i < lo; i++) if (e->d.text[(size_t)i] == 0xFFFC) obj_idx++;
+    size_t obj_idx = ole_lower_bound(e, lo);
     DeadOleGuard dead;
     push_undo_range(e, lo, hi, 1, false, &dead.vec());
     CF cf = lo < n ? e->d.cfs[e->d.cf[(size_t)lo]] : e->ins_cf;
@@ -8482,13 +8519,8 @@ HRESULT WINAPI ole_ConvertObject(re_IRichEditOle *iface, LONG iob, const GUID *c
     LONG idx = -1;
     if (iob == -1 /* REO_IOB_SELECTION */) {
         int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
-        LONG cur = 0;
-        for (int i = 0; i < len(e); i++) {
-            if (e->d.text[(size_t)i] == 0xFFFC) {
-                if (i >= lo && i < hi) { idx = cur; break; }
-                cur++;
-            }
-        }
+        size_t k = ole_lower_bound(e, lo);
+        if (k < e->ole_pos.size() && e->ole_pos[k] < hi) idx = (LONG)k;
     } else if (iob >= 0 && (size_t)iob < e->ole_objs.size()) {
         idx = iob;
     }
@@ -8971,6 +9003,7 @@ void re_ole_cleanup(re *e)
     tt::UnwindUndo cb_undo(cb, rel_unk);
     DeadOleGuard dead;
     re_ole_detach_vec(e->ole_objs, dead.vec());
+    e->ole_pos.clear();
     re_ole_detach_snaps(e->undo, dead.vec());
     re_ole_detach_snaps(e->redo, dead.vec());
     if (sel) sel->Release();

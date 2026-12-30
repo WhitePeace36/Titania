@@ -52,7 +52,59 @@ std::unordered_map<std::string, std::pair<std::u16string, std::list<std::string>
 constexpr uintptr_t kAnonListBase = 0x55540001u;
 uintptr_t g_anon_next_id = kAnonListBase;
 
-static const WCHAR kUnknown[] = { 'U','n','k','n','o','w','n',0 };
+enum UtilStrId : uint8_t {
+    USTR_UNKNOWN = 0,
+    USTR_ACTIVE, USTR_CONNECTED, USTR_CONN, USTR_CONNECTQUERY, USTR_CONNQ, USTR_SHADOW,
+    USTR_DISCONNECTED, USTR_DISC, USTR_IDLE, USTR_LISTEN, USTR_RESET, USTR_DOWN, USTR_INIT,
+    USTR_DIALING, USTR_DIAL,
+    USTR_INITIALIZED, USTR_READY, USTR_RUNNING, USTR_STANDBY, USTR_TERMINATED, USTR_WAIT, USTR_TRANSITION,
+    USTR_ASYNC, USTR_NETWORK, USTR_CONSOLE,
+    USTR_EXECUTIVE, USTR_FREEPAGE, USTR_PAGEIN, USTR_POOLALLOCATION, USTR_DELAYEXECUTION,
+    USTR_SUSPENDED, USTR_USERREQUEST, USTR_LPCREQUEST, USTR_LPCREPLY, USTR_VIRTUALMEMORY, USTR_PAGEOUT,
+    USTR_COUNT
+};
+static const char *const k_util_strs[USTR_COUNT] = {
+    "Unknown",
+    "Active", "Connected", "Conn", "ConnectQuery", "ConnQ", "Shadow",
+    "Disconnected", "Disc", "Idle", "Listen", "Reset", "Down", "Init",
+    "Dialing", "Dial",
+    "Initialized", "Ready", "Running", "Standby", "Terminated", "Wait", "Transition",
+    "Async", "Network", "Console",
+    "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution",
+    "Suspended", "UserRequest", "LpcRequest", "LpcReply", "VirtualMemory", "PageOut",
+};
+struct UtilStrSlab {
+    uint16_t off[USTR_COUNT];
+    WCHAR chars[1];
+};
+static UtilStrSlab *g_util_str_slab = nullptr;
+
+static const WCHAR *util_guest_wstr(UtilStrId id)
+{
+    UtilStrSlab *slab = __atomic_load_n(&g_util_str_slab, __ATOMIC_ACQUIRE);
+    if (!slab) {
+        size_t total_w = 0;
+        for (size_t i = 0; i < USTR_COUNT; i++) total_w += strlen(k_util_strs[i]) + 1u;
+        size_t bytes = offsetof(UtilStrSlab, chars) + total_w * sizeof(WCHAR);
+        auto *p = static_cast<UtilStrSlab *>(tt_heap_alloc(bytes, false));
+        if (!p) return nullptr;
+        size_t cur = 0;
+        for (size_t i = 0; i < USTR_COUNT; i++) {
+            p->off[i] = (uint16_t)cur;
+            const char *s = k_util_strs[i];
+            while (*s) p->chars[cur++] = (WCHAR)(unsigned char)*s++;
+            p->chars[cur++] = 0;
+        }
+        UtilStrSlab *exp = nullptr;
+        if (!__atomic_compare_exchange_n(&g_util_str_slab, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_heap_free(p);
+            slab = exp;
+        } else {
+            slab = p;
+        }
+    }
+    return slab->chars + slab->off[id < USTR_COUNT ? id : USTR_UNKNOWN];
+}
 
 static size_t copy_ascii_to_wbuf(const char *src, WCHAR *dst, size_t cchDst)
 {
@@ -260,121 +312,89 @@ static WINAPI USHORT tt_CurrentDateTimeString(WCHAR *pBuffer, USHORT cchBuffer)
 
 static WINAPI const WCHAR *tt_GetUnknownString(void)
 {
-    return kUnknown;
+    return util_guest_wstr(USTR_UNKNOWN);
 }
 
 static WINAPI const WCHAR *tt_StrConnectState(ULONG ConnectState, BOOL bShort)
 {
-    static const WCHAR s_active[] = { 'A','c','t','i','v','e',0 };
-    static const WCHAR s_conn[]   = { 'C','o','n','n','e','c','t','e','d',0 };
-    static const WCHAR s_conns[]  = { 'C','o','n','n',0 };
-    static const WCHAR s_connq[]  = { 'C','o','n','n','e','c','t','Q','u','e','r','y',0 };
-    static const WCHAR s_connqs[] = { 'C','o','n','n','Q',0 };
-    static const WCHAR s_shadow[] = { 'S','h','a','d','o','w',0 };
-    static const WCHAR s_disc[]   = { 'D','i','s','c','o','n','n','e','c','t','e','d',0 };
-    static const WCHAR s_discs[]  = { 'D','i','s','c',0 };
-    static const WCHAR s_idle[]   = { 'I','d','l','e',0 };
-    static const WCHAR s_listen[] = { 'L','i','s','t','e','n',0 };
-    static const WCHAR s_reset[]  = { 'R','e','s','e','t',0 };
-    static const WCHAR s_down[]   = { 'D','o','w','n',0 };
-    static const WCHAR s_init[]   = { 'I','n','i','t',0 };
+    UtilStrId id = USTR_UNKNOWN;
     switch (ConnectState) {
-    case 0: return s_active;
-    case 1: return bShort ? s_conns : s_conn;
-    case 2: return bShort ? s_connqs : s_connq;
-    case 3: return s_shadow;
-    case 4: return bShort ? s_discs : s_disc;
-    case 5: return s_idle;
-    case 6: return s_listen;
-    case 7: return s_reset;
-    case 8: return s_down;
-    case 9: return s_init;
-    default: return kUnknown;
+    case 0: id = USTR_ACTIVE; break;
+    case 1: id = bShort ? USTR_CONN : USTR_CONNECTED; break;
+    case 2: id = bShort ? USTR_CONNQ : USTR_CONNECTQUERY; break;
+    case 3: id = USTR_SHADOW; break;
+    case 4: id = bShort ? USTR_DISC : USTR_DISCONNECTED; break;
+    case 5: id = USTR_IDLE; break;
+    case 6: id = USTR_LISTEN; break;
+    case 7: id = USTR_RESET; break;
+    case 8: id = USTR_DOWN; break;
+    case 9: id = USTR_INIT; break;
+    default: id = USTR_UNKNOWN; break;
     }
+    return util_guest_wstr(id);
 }
 
 static WINAPI const WCHAR *tt_StrAsyncConnectState(ULONG State, BOOL bShort)
 {
-    static const WCHAR s_idle[]    = { 'I','d','l','e',0 };
-    static const WCHAR s_conn[]    = { 'C','o','n','n','e','c','t','e','d',0 };
-    static const WCHAR s_conns[]   = { 'C','o','n','n',0 };
-    static const WCHAR s_dial[]    = { 'D','i','a','l','i','n','g',0 };
-    static const WCHAR s_dials[]   = { 'D','i','a','l',0 };
-    static const WCHAR s_listen[]  = { 'L','i','s','t','e','n',0 };
-    static const WCHAR s_reset[]   = { 'R','e','s','e','t',0 };
-    static const WCHAR s_down[]    = { 'D','o','w','n',0 };
+    UtilStrId id = USTR_UNKNOWN;
     switch (State) {
-    case 0: return s_idle;
-    case 1: return bShort ? s_conns : s_conn;
-    case 2: return bShort ? s_dials : s_dial;
-    case 3: return s_listen;
-    case 4: return s_reset;
-    case 5: return s_down;
-    default: return kUnknown;
+    case 0: id = USTR_IDLE; break;
+    case 1: id = bShort ? USTR_CONN : USTR_CONNECTED; break;
+    case 2: id = bShort ? USTR_DIAL : USTR_DIALING; break;
+    case 3: id = USTR_LISTEN; break;
+    case 4: id = USTR_RESET; break;
+    case 5: id = USTR_DOWN; break;
+    default: id = USTR_UNKNOWN; break;
     }
+    return util_guest_wstr(id);
 }
 
 static WINAPI const WCHAR *tt_StrProcessState(ULONG State)
 {
-    static const WCHAR s_init[]  = { 'I','n','i','t','i','a','l','i','z','e','d',0 };
-    static const WCHAR s_ready[] = { 'R','e','a','d','y',0 };
-    static const WCHAR s_run[]   = { 'R','u','n','n','i','n','g',0 };
-    static const WCHAR s_stby[]  = { 'S','t','a','n','d','b','y',0 };
-    static const WCHAR s_term[]  = { 'T','e','r','m','i','n','a','t','e','d',0 };
-    static const WCHAR s_wait[]  = { 'W','a','i','t',0 };
-    static const WCHAR s_tran[]  = { 'T','r','a','n','s','i','t','i','o','n',0 };
+    UtilStrId id = USTR_UNKNOWN;
     switch (State) {
-    case 0: return s_init;
-    case 1: return s_ready;
-    case 2: return s_run;
-    case 3: return s_stby;
-    case 4: return s_term;
-    case 5: return s_wait;
-    case 6: return s_tran;
-    default: return kUnknown;
+    case 0: id = USTR_INITIALIZED; break;
+    case 1: id = USTR_READY; break;
+    case 2: id = USTR_RUNNING; break;
+    case 3: id = USTR_STANDBY; break;
+    case 4: id = USTR_TERMINATED; break;
+    case 5: id = USTR_WAIT; break;
+    case 6: id = USTR_TRANSITION; break;
+    default: id = USTR_UNKNOWN; break;
     }
+    return util_guest_wstr(id);
 }
 
 static WINAPI const WCHAR *tt_StrSdClass(ULONG SdClass)
 {
-    static const WCHAR s_async[]   = { 'A','s','y','n','c',0 };
-    static const WCHAR s_network[] = { 'N','e','t','w','o','r','k',0 };
-    static const WCHAR s_console[] = { 'C','o','n','s','o','l','e',0 };
+    UtilStrId id = USTR_UNKNOWN;
     switch (SdClass) {
-    case 0: return s_async;
-    case 1: return s_network;
-    case 2: return s_console;
-    default: return kUnknown;
+    case 0: id = USTR_ASYNC; break;
+    case 1: id = USTR_NETWORK; break;
+    case 2: id = USTR_CONSOLE; break;
+    default: id = USTR_UNKNOWN; break;
     }
+    return util_guest_wstr(id);
 }
 
 static WINAPI const WCHAR *tt_StrSystemWaitReason(ULONG Reason)
 {
-    static const WCHAR s_exec[]    = { 'E','x','e','c','u','t','i','v','e',0 };
-    static const WCHAR s_fpage[]   = { 'F','r','e','e','P','a','g','e',0 };
-    static const WCHAR s_pagein[]  = { 'P','a','g','e','I','n',0 };
-    static const WCHAR s_pool[]    = { 'P','o','o','l','A','l','l','o','c','a','t','i','o','n',0 };
-    static const WCHAR s_delay[]   = { 'D','e','l','a','y','E','x','e','c','u','t','i','o','n',0 };
-    static const WCHAR s_susp[]    = { 'S','u','s','p','e','n','d','e','d',0 };
-    static const WCHAR s_user[]    = { 'U','s','e','r','R','e','q','u','e','s','t',0 };
-    static const WCHAR s_lpc[]     = { 'L','p','c','R','e','q','u','e','s','t',0 };
-    static const WCHAR s_lpcrep[]  = { 'L','p','c','R','e','p','l','y',0 };
-    static const WCHAR s_vm[]      = { 'V','i','r','t','u','a','l','M','e','m','o','r','y',0 };
-    static const WCHAR s_pageout[] = { 'P','a','g','e','O','u','t',0 };
+    UtilStrId id = USTR_UNKNOWN;
     switch (Reason) {
-    case 0: return s_exec;
-    case 1: return s_fpage;
-    case 2: return s_pagein;
-    case 3: return s_pool;
-    case 4: return s_delay;
-    case 5: return s_susp;
-    case 6: return s_user;
-    case 16: return s_lpc;
-    case 17: return s_lpcrep;
-    case 18: return s_vm;
-    case 19: return s_pageout;
-    default: return kUnknown;
+    case 0: id = USTR_EXECUTIVE; break;
+    case 1: id = USTR_FREEPAGE; break;
+    case 2: id = USTR_PAGEIN; break;
+    case 3: id = USTR_POOLALLOCATION; break;
+    case 4: id = USTR_DELAYEXECUTION; break;
+    case 5: id = USTR_SUSPENDED; break;
+    case 6: id = USTR_USERREQUEST; break;
+    case 16: id = USTR_LPCREQUEST; break;
+    case 17: id = USTR_LPCREPLY; break;
+    case 18: id = USTR_VIRTUALMEMORY; break;
+    case 19: id = USTR_PAGEOUT; break;
+    default: id = USTR_UNKNOWN; break;
     }
+    return util_guest_wstr(id);
 }
 
 static WINAPI BOOL tt_GetSystemMessageW(DWORD dwMessageId, WCHAR *pBuffer, DWORD cchBuffer)

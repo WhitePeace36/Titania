@@ -1646,16 +1646,34 @@ static WINAPI BOOL tt_WdsAddModule(const WCHAR *pwszModule, DWORD dwFlags, const
     return TRUE;
 }
 
+static DWORD *g_wds_ptr_stub_guest = nullptr;
+
+static DWORD *wds_ptr_stub_cell(void)
+{
+    DWORD *c = __atomic_load_n(&g_wds_ptr_stub_guest, __ATOMIC_ACQUIRE);
+    if (c) return c;
+    auto *p = static_cast<DWORD *>(tt_heap_alloc(sizeof(DWORD), true));
+    if (!p) return nullptr;
+    DWORD *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_wds_ptr_stub_guest, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
+}
+
 static WINAPI void *tt_WdsGetPointer(DWORD dwIndex)
 {
-    static DWORD g_wds_ptr_stub = 0;
-    tt::ScopedLock lk(g_wds_lock);
-    switch (dwIndex) {
-    case 0: return g_wds_setup_log;
-    case 1: return g_wds_default_bb;
-    case 2: return (void *)g_wdscore_Kernel32;
-    default: return &g_wds_ptr_stub;
+    {
+        tt::ScopedLock lk(g_wds_lock);
+        switch (dwIndex) {
+        case 0: return g_wds_setup_log;
+        case 1: return g_wds_default_bb;
+        case 2: return (void *)g_wdscore_Kernel32;
+        default: break;
+        }
     }
+    return wds_ptr_stub_cell();
 }
 
 static WINAPI BOOL tt_WdsEnableExitEx(BOOL bEnable, DWORD dwFlags)

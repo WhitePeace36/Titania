@@ -3688,9 +3688,19 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
         if (idx != cur) {
             CabIterPending *pd = nullptr;
             for (auto &x : st->pending) if (x.idx == idx) pd = &x;
-            if (!pd) { st->pending.push_back(CabIterPending{ idx, {}, false, false }); pd = &st->pending.back(); }
+            if (!pd) {
+                if (!tt::try_deque_push_ok(st->pending)) {
+                    aborted = true; abort_err = ERR_NOT_ENOUGH_MEMORY;
+                    return false;
+                }
+                st->pending.push_back(CabIterPending{ idx, {}, false, false });
+                pd = &st->pending.back();
+            }
             if (n && !pd->reread) {
-                if (n > PENDING_MAX - pending_bytes) {
+                size_t need = 0;
+                if (n > PENDING_MAX - pending_bytes ||
+                    !tt::checked_add(pd->data.size(), n, &need) ||
+                    !tt::try_vec_grow(pd->data, need)) {
                     pending_bytes -= pd->data.size();
                     std::vector<uint8_t>().swap(pd->data);
                     pd->reread = true;
@@ -6762,7 +6772,7 @@ WINAPI WCHAR *tt_DuplicateString(const WCHAR *src)
     size_t len = 0;
     if (!src || !tt_peek_len(src, &len)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     size_t bytes = 0;
-    if (!tt::checked_add(len, (size_t)1, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes) || bytes > 0x7fffffffU) {
+    if (!tt::checked_add(len, (size_t)1, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX) {
         set_error(ERR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -6786,7 +6796,7 @@ WINAPI WCHAR *tt_MultiByteToUnicode(const char *src, UINT cp)
     int need = mb2wc(cp, 0, src, (int)alen + 1, nullptr, 0);
     if (need <= 0) return nullptr;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || bytes > 0x7fffffffU) {
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX) {
         set_error(ERR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -7275,13 +7285,14 @@ WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, c
         return existing;
     }
 
+    constexpr size_t kStMaxBytes = 0xfffffff0u; /* max 16-byte-aligned uint32_t offset (< 0xffffffffu sentinel) */
     size_t rec_len = 0, str_bytes = 0, needed = 0;
     if (!tt::checked_add(slen, (size_t)1, &str_bytes) ||
         !tt::checked_mul(str_bytes, sizeof(WCHAR), &str_bytes) ||
         !tt::checked_add((size_t)sizeof(uint32_t), str_bytes, &rec_len) ||
         !tt::checked_add(rec_len, (size_t)t->max_extra_size, &rec_len) ||
         !tt::checked_add((size_t)t->nextoffset, rec_len, &needed) ||
-        needed > 0x7fffffffU) {
+        needed > kStMaxBytes) {
         set_error(ERR_NOT_ENOUGH_MEMORY);
         return (DWORD)-1;
     }
@@ -7289,12 +7300,12 @@ WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, c
     if (needed > t->allocated) {
         size_t new_alloc = t->allocated;
         while (new_alloc < needed) {
-            if (!tt::checked_mul(new_alloc, (size_t)2, &new_alloc) || new_alloc > 0x7fffffffU) {
+            if (!tt::checked_mul(new_alloc, (size_t)2, &new_alloc) || new_alloc > kStMaxBytes) {
                 new_alloc = st_align16((uint32_t)needed);
                 break;
             }
         }
-        if (new_alloc < needed || new_alloc > 0x7fffffffU) { set_error(ERR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
+        if (new_alloc < needed || new_alloc > kStMaxBytes) { set_error(ERR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
         char *grown = (char *)tt_MyRealloc(t->data, (DWORD)new_alloc);
         if (!grown) { set_error(ERR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
         memset(grown + t->allocated, 0, new_alloc - t->allocated);
@@ -7399,15 +7410,32 @@ WINAPI BOOL tt_StringTableSetExtraData(void *h, DWORD id, const void *extra, DWO
     return TRUE;
 }
 
+static WCHAR *g_st_empty_wstr = nullptr;
+static WCHAR *st_empty_wstr()
+{
+    WCHAR *p = __atomic_load_n(&g_st_empty_wstr, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    p = (WCHAR *)tt_heap_alloc(sizeof(WCHAR), true);
+    if (!p) return nullptr;
+    WCHAR *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_st_empty_wstr, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
+}
+
 WINAPI WCHAR *tt_StringTableStringFromId(void *h, DWORD id)
 {
-    static WCHAR empty_str[1] = { 0 };
     if (!h) return nullptr;
-    tt::ScopedLock l(g_st_lock);
-    SetupStringTable *t = (SetupStringTable *)h;
-    if (!g_st_tables.count(t)) return nullptr;
-    if (!st_valid_id(t, id)) return empty_str;
-    return (WCHAR *)(t->data + id + sizeof(uint32_t));
+    {
+        tt::ScopedLock l(g_st_lock);
+        SetupStringTable *t = (SetupStringTable *)h;
+        if (!g_st_tables.count(t)) return nullptr;
+        if (st_valid_id(t, id))
+            return (WCHAR *)(t->data + id + sizeof(uint32_t));
+    }
+    return st_empty_wstr();
 }
 
 WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *buflen)

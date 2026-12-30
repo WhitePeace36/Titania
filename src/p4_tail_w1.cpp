@@ -507,20 +507,39 @@ struct MmcAllocCounters_ {
     uint32_t live_objects;
 };
 
-static MmcAllocCounters_ g_mmc_alloc_counters = { sizeof(MmcAllocCounters_), 0, 0, 0 };
+static MmcAllocCounters_ *g_mmc_alloc_counters = nullptr;
+
+static MmcAllocCounters_ *mmc_alloc_counters()
+{
+    MmcAllocCounters_ *c = __atomic_load_n(&g_mmc_alloc_counters, __ATOMIC_ACQUIRE);
+    if (c) return c;
+    auto *p = static_cast<MmcAllocCounters_ *>(tt_heap_alloc(sizeof(MmcAllocCounters_), true));
+    if (!p) return nullptr;
+    p->struct_size = sizeof(MmcAllocCounters_);
+    MmcAllocCounters_ *exp = nullptr;
+    if (!__atomic_compare_exchange_n(&g_mmc_alloc_counters, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return exp;
+    }
+    return p;
+}
 
 class MmcExecutivePlatform final : public tt::IUnknown {
     std::atomic<ULONG> ref_{1};
 public:
     MmcExecutivePlatform()
     {
-        __atomic_fetch_add(&g_mmc_alloc_counters.alloc_count, 1u, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_mmc_alloc_counters.live_objects, 1u, __ATOMIC_RELAXED);
+        if (MmcAllocCounters_ *c = mmc_alloc_counters()) {
+            __atomic_fetch_add(&c->alloc_count, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&c->live_objects, 1u, __ATOMIC_RELAXED);
+        }
     }
     ~MmcExecutivePlatform()
     {
-        __atomic_fetch_add(&g_mmc_alloc_counters.free_count, 1u, __ATOMIC_RELAXED);
-        __atomic_fetch_sub(&g_mmc_alloc_counters.live_objects, 1u, __ATOMIC_RELAXED);
+        if (MmcAllocCounters_ *c = mmc_alloc_counters()) {
+            __atomic_fetch_add(&c->free_count, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&c->live_objects, 1u, __ATOMIC_RELAXED);
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -1635,7 +1654,7 @@ static WINAPI HRESULT tt_CreateExecutivePlatform(void **ppOut)
 
 static WINAPI void *tt_GetAllocCounters(void)
 {
-    return &g_mmc_alloc_counters;
+    return mmc_alloc_counters();
 }
 
 /* ---- gameux (1 export) ---- */

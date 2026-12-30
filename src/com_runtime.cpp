@@ -44,6 +44,7 @@
 #include "util/memory_fault.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/guid_hash.h"
@@ -1633,6 +1634,21 @@ static void com_unload_all_servers(void)
     auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
     for (HMODULE m : unload) fl(m);
 }
+struct ComProbeCand {
+    std::vector<HMODULE> mods;
+    std::unordered_set<HMODULE> mod_set;
+    ComProbeCand *next_retired = nullptr;
+};
+static ComProbeCand *retired_probe_cands = nullptr;
+static void drain_retired_probe_cands(void)
+{
+    if (!__builtin_expect(__atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED) != nullptr, 0))
+        return;
+    ComProbeCand *list = __atomic_exchange_n(&retired_probe_cands, (ComProbeCand *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { ComProbeCand *n = list->next_retired; delete list; list = n; }
+}
+TT_RETIRE_DRAIN_HOOK(g_com_probe_drain_hook, drain_retired_probe_cands)
+
 static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 {
     (void)reserved;
@@ -1640,33 +1656,25 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     if (apt < 0) return;   /* Windows: no-op on threads where COM is not initialized */
     bool is_sta = apt > 0;
     typedef HRESULT (WINAPI *dcun_t)(void);
-    struct ProbeCand {
-        std::vector<HMODULE> mods;
-        std::unordered_set<HMODULE> mod_set;
-        ProbeCand *next_retired = nullptr;
-    };
-    static ProbeCand *retired_probe_cands = nullptr;
-    if (__builtin_expect(__atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED) != nullptr, 0)) {
-        ProbeCand *list = __atomic_exchange_n(&retired_probe_cands, (ProbeCand *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { ProbeCand *n = list->next_retired; delete list; list = n; }
-    }
-    auto *cand = new (std::nothrow) ProbeCand();
+    drain_retired_probe_cands();
+    auto *cand = new (std::nothrow) ComProbeCand();
     if (!cand) return;
     tt::Box<std::unordered_set<HMODULE>> ok_unload; /* lives across DllCanUnloadNow */
     if (!ok_unload) { delete cand; return; }
     tt::BoxVec<HMODULE> unload;      /* lives across FreeLibrary */
     if (!unload.v) { delete cand; return; }
     tt::UnwindUndo probe_u((void *)nullptr, [](void *p) {
-        auto *pc = static_cast<ProbeCand *>(p);
+        auto *pc = static_cast<ComProbeCand *>(p);
         if (!pc) return;
         {
             tt::PlainLock lk(servers_lock);
             for (server_dll &s : servers)
                 if (pc->mod_set.find(s.mod) != pc->mod_set.end()) s.probing = false;
         }
-        ProbeCand *h = __atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED);
+        ComProbeCand *h = __atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED);
         do { pc->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_probe_cands, &h, pc, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_com_probe_drain_hook);
     }, true);
     /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
      * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for

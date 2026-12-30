@@ -23980,3 +23980,19 @@ src/comctl32.cpp                      ^test_h50_p1_abi5_av3_caps_1440\b
 src/dnsapi.cpp                        ^test_h50_p1_abi5_av3_caps_1440\b
 src/cryptxml.cpp                      ^test_h50_p1_abi5_av3_caps_1440\b
 tests/test_h50_p1_abi5_av3_caps_1440.c ^test_h50_p1_abi5_av3_caps_1440\b
+# test_h50_p1_abi2_rem_1440: Bug Hunt 50 H50-ABI-02/AV-08/UNI-07/AV-10/DLK-07/PRF-10
+src/windows_storage.cpp               ^test_h50_p1_abi2_rem_1440\b
+src/apphelp.cpp                       ^test_h50_p1_abi2_rem_1440\b
+src/utildll.cpp                       ^test_h50_p1_abi2_rem_1440\b
+src/snmp_net_ext.cpp                  ^test_h50_p1_abi2_rem_1440\b
+src/setupapi_inf.cpp                  ^test_h50_p1_abi2_rem_1440\b
+src/kernelbase_p3_ext.cpp             ^test_h50_p1_abi2_rem_1440\b
+src/winspool_ext.cpp                  ^test_h50_p1_abi2_rem_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h50_p1_abi2_rem_1440\b
+src/p4_tail_w1.cpp                    ^test_h50_p1_abi2_rem_1440\b
+src/p2_web_script_classes.cpp         ^test_h50_p1_abi2_rem_1440\b
+src/d3drm.cpp                         ^test_h50_p1_abi2_rem_1440\b
+src/dplay.cpp                         ^test_h50_p1_abi2_rem_1440\b
+src/com_runtime.cpp                   ^test_h50_p1_abi2_rem_1440\b
+src/richedit.cpp                      ^test_h50_p1_abi2_rem_1440\b
+tests/test_h50_p1_abi2_rem_1440.c     ^test_h50_p1_abi2_rem_1440\b
