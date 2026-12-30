@@ -23035,3 +23035,20 @@ src/vulkan.cpp                        ^test_h46_p1_oom89_sec6_1440\b
 src/win32u_ext.cpp                    ^test_h46_p1_oom89_sec6_1440\b
 src/p2_web_mshtml_classes.cpp         ^test_h46_p1_oom89_sec6_1440\b
 tests/test_h46_p1_oom89_sec6_1440.c   ^test_h46_p1_oom89_sec6_1440\b
+
+# test_h47_p0_peek_str_p0_1440: H47-STR-01 + H47-STR-02
+src/safe_util.cpp                     ^test_h47_p0_peek_str_p0_1440\b
+src/util/guest_probe.h                ^test_h47_p0_peek_str_p0_1440\b
+src/shell_ext.cpp                     ^test_h47_p0_peek_str_p0_1440\b
+src/com_runtime.cpp                   ^test_h47_p0_peek_str_p0_1440\b
+src/rpcrt4_ext.cpp                    ^test_h47_p0_peek_str_p0_1440\b
+src/mapi32.cpp                        ^test_h47_p0_peek_str_p0_1440\b
+src/setupapi_inf.cpp                  ^test_h47_p0_peek_str_p0_1440\b
+src/opengl.cpp                        ^test_h47_p0_peek_str_p0_1440\b
+src/crypt_cert.cpp                    ^test_h47_p0_peek_str_p0_1440\b
+src/cxx_eh64.cpp                      ^test_h47_p0_peek_str_p0_1440\b
+src/rtl.cpp                           ^test_h47_p0_peek_str_p0_1440\b
+src/avicap32.cpp                      ^test_h47_p0_peek_str_p0_1440\b
+src/cabinet.cpp                       ^test_h47_p0_peek_str_p0_1440\b
+src/ntdll_ldr.cpp                     ^test_h47_p0_peek_str_p0_1440\b
+tests/test_h47_p0_peek_str_p0_1440.c  ^test_h47_p0_peek_str_p0_1440\b

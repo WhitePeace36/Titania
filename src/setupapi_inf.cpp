@@ -2763,23 +2763,23 @@ UINT default_cb(UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
     case SPFILENOTIFY_NEEDMEDIA:
         if (p1 && p2) {
             if (wide) {
-                const SOURCE_MEDIA_W *m = (const SOURCE_MEDIA_W *)p1;
-                if (tt_mem_readable(m, sizeof *m)) {
-                    if (m->SourcePath) {
-                        size_t len = 0;
-                        if (tt_safe_cwcsnlen(m->SourcePath, MAX_PATH_, &len) && len < MAX_PATH_ && tt_mem_writable((WCHAR *)p2, (len + 1) * 2))
-                            memcpy((WCHAR *)p2, m->SourcePath, (len + 1) * 2);
-                    } else if (tt_mem_writable((WCHAR *)p2, 2)) {
+                SOURCE_MEDIA_W ms{};
+                if (tt_peek_copy(&ms, (const void *)p1, sizeof ms)) {
+                    if (ms.SourcePath) {
+                        std::u16string snap;
+                        if (tt_read_guest_wstr(ms.SourcePath, snap, MAX_PATH_))
+                            (void)tt_poke_copy((void *)p2, snap.c_str(), (snap.size() + 1) * sizeof(WCHAR));
+                    } else {
                         WCHAR z = 0;
-                        memcpy((WCHAR *)p2, &z, 2);
+                        (void)tt_poke_copy((void *)p2, &z, sizeof z);
                     }
                 }
             } else {
-                const SOURCE_MEDIA_A *m = (const SOURCE_MEDIA_A *)p1;
-                if (tt_mem_readable(m, sizeof *m) && m->SourcePath) {
-                    size_t len = 0;
-                    if (tt_safe_cstrnlen(m->SourcePath, MAX_PATH_, &len) && len < MAX_PATH_ && tt_mem_writable((char *)p2, len + 1))
-                        memcpy((char *)p2, m->SourcePath, len + 1);
+                SOURCE_MEDIA_A ms{};
+                if (tt_peek_copy(&ms, (const void *)p1, sizeof ms) && ms.SourcePath) {
+                    std::string snap;
+                    if (tt_read_guest_astr(ms.SourcePath, snap, MAX_PATH_))
+                        (void)tt_poke_copy((void *)p2, snap.c_str(), snap.size() + 1);
                 }
             }
         }

@@ -788,10 +788,9 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
                                 uint32_t ilt_rva = 0, name_rva = 0, iat_rva = 0;
                                 memcpy(&ilt_rva, dp, 4); memcpy(&name_rva, dp + 12u, 4); memcpy(&iat_rva, dp + 16u, 4);
                                 if (!ilt_rva || !name_rva || !iat_rva) break;
-                                size_t nlen = 0;
-                                if (!tt_safe_cstrnlen((const char *)(base + name_rva), 64, &nlen)) continue;
-                                const char *dll = (const char *)(base + name_rva);
-                                if (strcasecmp(dll, "user32.dll") && strcasecmp(dll, "user32")) continue;
+                                std::string dll;
+                                if (!tt_read_guest_astr((const char *)(base + name_rva), dll, 64)) continue;
+                                if (strcasecmp(dll.c_str(), "user32.dll") && strcasecmp(dll.c_str(), "user32")) continue;
                                 constexpr uintptr_t ORD_BIT = (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1);
                                 for (uint32_t k = 0; k < 256u; ++k) {
                                     const uint8_t *ip = base + ilt_rva + k * sizeof(uintptr_t);
@@ -800,10 +799,9 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
                                     uintptr_t ilt = 0; memcpy(&ilt, ip, sizeof ilt);
                                     if (!ilt) break;
                                     if (ilt & ORD_BIT) continue;
-                                    size_t flen = 0;
-                                    const char *fn = (const char *)(base + ilt + 2u);
-                                    if (!tt_safe_cstrnlen(fn, 64, &flen)) continue;
-                                    if (!strcmp(fn, "WaitForInputIdle")) {
+                                    std::string fn;
+                                    if (!tt_read_guest_astr((const char *)(base + ilt + 2u), fn, 64)) continue;
+                                    if (fn == "WaitForInputIdle") {
                                         uintptr_t p = 0; memcpy(&p, ap, sizeof p);
                                         if (p && p != ilt && tt_code_callable((const void *)p)) return (wfii_t)p;
                                         break;
@@ -7348,12 +7346,12 @@ static RTL_USER_PROCESS_PARAMETERS *process_params(bool need_write = false)
 }
 static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id)
 {
-    if (!id) return E_INVALIDARG_;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(id, 129, &n) || n >= 128) return E_INVALIDARG_;
+    std::u16string tmp;
+    if (!id || !tt_read_guest_wstr(id, tmp, 128)) return E_INVALIDARG_;
+    size_t n = tmp.size();
     WCHAR *copy = (WCHAR *)tt_heap_alloc((n + 1) * sizeof(WCHAR), false);
     if (!copy) return (HRESULT)0x8007000E;   /* E_OUTOFMEMORY */
-    memcpy(copy, id, (n + 1) * sizeof(WCHAR));
+    memcpy(copy, tmp.c_str(), (n + 1) * sizeof(WCHAR));
     WCHAR *old = nullptr;
     {
         tt::ScopedLock lk(appid_lock);

@@ -5547,40 +5547,42 @@ static const char *required_gl_ext(const char *name)
 static WINAPI void *tt_wglGetProcAddress(const char *name)
 {
     if (!cur_ctx) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
-    if (is_gl11_export(name)) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
+    std::string snap;
+    if (!name || !tt_peek_guest_astr(name, snap) || snap.empty() || !gl_ready()) return nullptr;
+    const char *nm = snap.c_str();
+    if (is_gl11_export(nm)) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
     for (auto &e : wgl_ext) {
-        if (!strcmp(e.name, name)) {
-            if (cur_ctx->is_bitmap && (!strcmp(name, "wglGetExtensionsStringARB") || !strcmp(name, "wglGetExtensionsStringEXT"))) {
+        if (!strcmp(e.name, nm)) {
+            if (cur_ctx->is_bitmap && (!strcmp(nm, "wglGetExtensionsStringARB") || !strcmp(nm, "wglGetExtensionsStringEXT"))) {
                 tt_set_last_error(ERROR_PROC_NOT_FOUND);
                 return nullptr;
             }
             return e.fn;
         }
     }
-    if (!strcmp(name, "glBlendBarrier")) {
+    if (!strcmp(nm, "glBlendBarrier")) {
         if (p_glBlendBarrier && gl_ctx_has_ext("GL_ARB_ES3_2_compatibility")) return (void *)tt_glBlendBarrier;
         tt_set_last_error(ERROR_PROC_NOT_FOUND);
         return nullptr;
     }
-    const char *req = required_gl_ext(name);
-    const gl_func *f = req && !gl_ctx_has_ext(req) ? nullptr : gl_find(name);
+    const char *req = required_gl_ext(nm);
+    const gl_func *f = req && !gl_ctx_has_ext(req) ? nullptr : gl_find(nm);
     if (f && *f->host != (void *)gl_noop) return f->thunk;
     tt_set_last_error(ERROR_PROC_NOT_FOUND);
     return nullptr;
 }
 static WINAPI void *tt_wglGetDefaultProcAddress(const char *name)
 {
-    size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
-    for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
-    const gl_func *f = gl_find(name);
+    std::string snap;
+    if (!name || !tt_peek_guest_astr(name, snap) || snap.empty() || !gl_ready()) return nullptr;
+    const char *nm = snap.c_str();
+    for (auto &e : wgl_ext) if (!strcmp(e.name, nm)) return e.fn;
+    const gl_func *f = gl_find(nm);
     if (!f) return nullptr;
     void *cur = __atomic_load_n(f->host, __ATOMIC_ACQUIRE);
     if (cur == (void *)gl_noop && h_eglGetProcAddress) {
-        if (void *p = (void *)h_eglGetProcAddress(name)) {
-            p = wrap_gl_win32_get(name, p);
+        if (void *p = (void *)h_eglGetProcAddress(nm)) {
+            p = wrap_gl_win32_get(nm, p);
             __atomic_store_n(f->host, p, __ATOMIC_RELEASE);
             cur = p;
         }

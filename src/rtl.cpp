@@ -15,6 +15,7 @@ extern HMODULE tt_gmh_w_internal(LPCWSTR name);
 extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include "util/crc32.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/filetime.h"
@@ -859,11 +860,12 @@ static WINAPI __attribute__((noinline, no_stack_protector)) void *rtl_image_dir_
 /* a module's export by name, without load side effects or LastError clobber (NULL if absent or forwarded) */
 static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 {
-    size_t nlen = 0;
-    if (!m || !name || !tt_safe_cstrnlen(name, 4096, &nlen)) return nullptr;
+    void *caller = __builtin_return_address(0);
+    std::string name_s;
+    if (!m || !name || !tt_peek_guest_astr(name, name_s)) return nullptr;
     extern bool tt_is_wine_name(const char *n);
     extern bool tt_wine_name_allowed(const void *caller);
-    if (tt_is_wine_name(name) && !tt_wine_name_allowed(__builtin_return_address(0))) {
+    if (tt_is_wine_name(name_s.c_str()) && !tt_wine_name_allowed(caller)) {
         if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; }))
             return nullptr;
     }
@@ -890,14 +892,16 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
             DWORD lo = 0, hi = num_names;
             while (lo < hi) {
                 DWORD mid = lo + (hi - lo) / 2;
-                const char *en = (const char *)(base + names[mid]);
-                size_t elen = 0;
-                if (!tt_safe_cstrnlen(en, 4096, &elen)) break;
-                int cmp = strcmp(name, en);
+                DWORD name_rva = 0;
+                if (!tt_peek_u32(&names[mid], &name_rva)) break;
+                std::string en_s;
+                if (!tt_peek_guest_astr((const char *)(base + name_rva), en_s)) break;
+                int cmp = strcmp(name_s.c_str(), en_s.c_str());
                 if (cmp == 0) {
-                    WORD ord = ords[mid];
-                    if (ord >= num_funcs) return nullptr;
-                    DWORD fn_rva = funcs[ord];
+                    WORD ord = 0;
+                    if (!tt_peek_u16(&ords[mid], &ord) || ord >= num_funcs) return nullptr;
+                    DWORD fn_rva = 0;
+                    if (!tt_peek_u32(&funcs[ord], &fn_rva)) return nullptr;
                     if (fn_rva >= exp_rva && fn_rva < exp_rva + exp_size) return nullptr;
                     break;
                 }
@@ -906,7 +910,7 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
         }
     }
     DWORD saved = tt_get_last_error();
-    void *fn = (void *)tt_gpa_internal(m, name);
+    void *fn = (void *)tt_gpa_internal(m, name_s.c_str());
     tt_set_last_error(saved);
     return fn;
 }

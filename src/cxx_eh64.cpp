@@ -25,6 +25,7 @@
 #include "com.h"
 #include "module_lookup.h"
 #include "util/same_stack.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <sys/mman.h>
 
@@ -359,8 +360,8 @@ const cxx_type_info *find_caught_type(const cxx_exception_type *exc, ULONG64 exc
     UINT count = 0;
     if (!tt_peek_u32(&tbl->count, &count) || count > 4096) return nullptr;
     if (!rva_ok(exc_base, exc_sz, (uint64_t)exc_v.type_info_table + offsetof(cxx_type_info_table, info), (uint64_t)count * sizeof(UINT))) return nullptr;
-    size_t catch_len = 0;
-    if (catch_ti && !tt_safe_cstrnlen(catch_ti->mangled, 4096, &catch_len)) return nullptr;
+    std::string catch_mangled;
+    if (catch_ti && !tt_peek_guest_astr(catch_ti->mangled, catch_mangled)) return nullptr;
     for (UINT i = 0; i < count; i++) {
         UINT info_rva = 0;
         if (!tt_peek_u32(&tbl->info[i], &info_rva)) return nullptr;
@@ -371,9 +372,9 @@ const cxx_type_info *find_caught_type(const cxx_exception_type *exc, ULONG64 exc
         if (!catch_ti) return t;                                            /* catch (...) */
         if (!rva_ok(exc_base, exc_sz, tv.type_info, offsetof(type_info_, mangled) + 1)) continue;
         const type_info_ *ti = rva<type_info_>(exc_base, tv.type_info);
-        size_t ti_len = 0;
-        if (!tt_safe_cstrnlen(ti->mangled, 4096, &ti_len)) continue;
-        if (ti != catch_ti && strcmp(ti->mangled, catch_ti->mangled)) continue;
+        std::string ti_mangled;
+        if (!tt_peek_guest_astr(ti->mangled, ti_mangled)) continue;
+        if (ti != catch_ti && ti_mangled != catch_mangled) continue;
         if ((exc_v.flags & TYPE_FLAG_CONST) && !(catch_flags & TYPE_FLAG_CONST)) continue;     /* const object, non-const catch */
         if ((exc_v.flags & TYPE_FLAG_VOLATILE) && !(catch_flags & TYPE_FLAG_VOLATILE)) continue;
         return t;
@@ -1204,8 +1205,8 @@ static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
             break;
         if (!rva_ok(base, mod_sz, ci.type_info, offsetof(type_info_, mangled) + 1)) continue;
         const type_info_ *ti = rva<type_info_>(base, ci.type_info);
-        size_t mlen = 0;
-        if (tt_safe_cstrnlen(ti->mangled, 4096, &mlen) && !strcmp(ti->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
+        std::string mangled;
+        if (tt_peek_guest_astr(ti->mangled, mangled) && mangled == ".?AVbad_alloc@std@@") *bad_alloc = 1;
     }
     return nullptr;
 }

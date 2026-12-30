@@ -12,6 +12,7 @@
 #include "util/acp_cut.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -697,11 +698,10 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case WM_CAP_FILE_SET_CAPTURE_FILEA_: {
-        if (!lp) return FALSE;
-        size_t len = 0;
-        if (!tt_safe_cstrnlen((const char *)lp, 4096, &len)) return FALSE;
+        std::string as;
+        if (!lp || !tt_peek_guest_astr((const char *)lp, as)) return FALSE;
         std::u16string ws;
-        if (!tt_acp_to_u16((const char *)lp, len, ws)) return FALSE;
+        if (!tt_acp_to_u16(as.data(), as.size(), ws)) return FALSE;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) st->cap_file = std::move(ws);
@@ -709,10 +709,8 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return st ? TRUE : FALSE;
     }
     case WM_CAP_FILE_SET_CAPTURE_FILEW_: {
-        if (!lp) return FALSE;
-        size_t len = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)lp, 4096, &len)) return FALSE;
-        std::u16string ws((const char16_t *)lp, len);
+        std::u16string ws;
+        if (!lp || !tt_peek_guest_wstr((const WCHAR *)lp, ws)) return FALSE;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) st->cap_file = std::move(ws);

@@ -8,6 +8,7 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <limits.h>
@@ -234,9 +235,12 @@ const EXT *find_ext(const CERT_INFO *ci, const char *oid)
     if (!ci || !ci->cExtension || !ci->rgExtension) return nullptr;
     size_t eb = 0;
     if (!tt::checked_mul((size_t)ci->cExtension, sizeof(EXT), &eb) || !tt_mem_readable(ci->rgExtension, eb)) return nullptr;
-    for (DWORD i = 0; i < ci->cExtension; i++)
-        if (ci->rgExtension[i].pszObjId && tt_safe_cstrnlen(ci->rgExtension[i].pszObjId, 256, nullptr) &&
-            !strcmp(ci->rgExtension[i].pszObjId, oid)) return &ci->rgExtension[i];
+    for (DWORD i = 0; i < ci->cExtension; i++) {
+        EXT ext{};
+        std::string eoid;
+        if (!tt_peek_copy(&ext, &ci->rgExtension[i], sizeof ext)) return nullptr;
+        if (ext.pszObjId && tt_peek_guest_astr(ext.pszObjId, eoid) && eoid == oid) return &ci->rgExtension[i];
+    }
     return nullptr;
 }
 template <class T> T *decode_ext(const EXT *e, int type, DWORD *err) { return e ? (T *)decode_alloc(x509_type(type), e->Value.pbData, e->Value.cbData, err) : nullptr; }
@@ -329,8 +333,12 @@ static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
     if ((enc & 0xFFFF) != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
     SPKI ks{};
     if (!k || !tt_peek_copy(&ks, k, sizeof ks)) { tt_set_last_error(E_INVALIDARG_); return 0; }
+    std::string oid_s;
+    if (ks.Algorithm.pszObjId) {
+        if (!tt_peek_guest_astr(ks.Algorithm.pszObjId, oid_s)) { tt_set_last_error(E_INVALIDARG_); return 0; }
+        ks.Algorithm.pszObjId = const_cast<char *>(oid_s.c_str());
+    }
     const char *oid = ks.Algorithm.pszObjId;
-    if (oid && !tt_safe_cstrnlen(oid, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return 0; }
     if (!ks.PublicKey.cbData || !ks.PublicKey.pbData) { tt_set_last_error(E_ASN1_EOD); return 0; }
     if (!tt_mem_readable(ks.PublicKey.pbData, ks.PublicKey.cbData)) { tt_set_last_error(E_INVALIDARG_); return 0; }
     k = &ks;
@@ -823,7 +831,11 @@ EVP_PKEY *pkey_from_spki(const SPKI *spki)
 {
     SPKI s{};
     if (!spki || !tt_peek_copy(&s, spki, sizeof s)) return nullptr;
-    if (s.Algorithm.pszObjId && !tt_safe_cstrnlen(s.Algorithm.pszObjId, 256, nullptr)) return nullptr;
+    std::string oid_s;
+    if (s.Algorithm.pszObjId) {
+        if (!tt_peek_guest_astr(s.Algorithm.pszObjId, oid_s)) return nullptr;
+        s.Algorithm.pszObjId = const_cast<char *>(oid_s.c_str());
+    }
     if (s.Algorithm.Parameters.cbData && (!s.Algorithm.Parameters.pbData || !tt_mem_readable(s.Algorithm.Parameters.pbData, s.Algorithm.Parameters.cbData))) return nullptr;
     if (s.PublicKey.cbData && (!s.PublicKey.pbData || !tt_mem_readable(s.PublicKey.pbData, s.PublicKey.cbData))) return nullptr;
     std::vector<BYTE> der; DWORD err;
@@ -1023,7 +1035,8 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, cons
     SPKI s{};
     if (!spki || !key || !tt_peek_copy(&s, spki, sizeof s) || !tt_mem_writable(key, sizeof *key)) return fail(E_INVALIDARG_);
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
-    if (!s.Algorithm.pszObjId || !tt_safe_cstrnlen(s.Algorithm.pszObjId, 256, nullptr)) return fail(ERROR_FILE_NOT_FOUND);
+    std::string oid_s;
+    if (!s.Algorithm.pszObjId || !tt_peek_guest_astr(s.Algorithm.pszObjId, oid_s)) return fail(ERROR_FILE_NOT_FOUND);
     if (s.PublicKey.cbData && (!s.PublicKey.pbData || !tt_mem_readable(s.PublicKey.pbData, s.PublicKey.cbData)))
         return fail(E_INVALIDARG_);
     if (s.PublicKey.cbData && s.PublicKey.pbData && s.PublicKey.pbData[0] != 0x30)
@@ -1031,7 +1044,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, cons
     DWORD err, size = 0;
     BYTE *blob = (BYTE *)decode_alloc(x509_type(19), s.PublicKey.pbData, s.PublicKey.cbData, &err, &size);
     if (!blob) return fail(err);
-    if (strcmp(s.Algorithm.pszObjId, "1.2.840.113549.1.1.1") && strcmp(s.Algorithm.pszObjId, "1.2.840.113549.1.1.10")) {
+    if (oid_s != "1.2.840.113549.1.1.1" && oid_s != "1.2.840.113549.1.1.10") {
         tt_heap_free(blob);
         return fail(ERROR_FILE_NOT_FOUND);
     }
@@ -1137,12 +1150,22 @@ bool match_eku(const CERT_CONTEXT *c, DWORD flags, const USAGE *want)
     }
     if (all_usages && !u->cUsageIdentifier) return !(flags & 1) || true;   /* valid for every usage */
     auto has = [&](const char *oid) {
-        if (!oid || !tt_safe_cstrnlen(oid, 256, nullptr)) return false;
-        for (DWORD i = 0; i < u->cUsageIdentifier; i++) if (!strcmp(u->rgpszUsageIdentifier[i], oid)) return true;
+        std::string o;
+        if (!oid || !tt_peek_guest_astr(oid, o)) return false;
+        for (DWORD i = 0; i < u->cUsageIdentifier; i++) if (!strcmp(u->rgpszUsageIdentifier[i], o.c_str())) return true;
         return false;
     };
-    if (flags & 0x10 /* CERT_FIND_OR_ENHKEY_USAGE_FLAG */) { for (DWORD i = 0; i < ws.cUsageIdentifier; i++) if (has(ws.rgpszUsageIdentifier[i])) return true; return false; }
-    for (DWORD i = 0; i < ws.cUsageIdentifier; i++) if (!has(ws.rgpszUsageIdentifier[i])) return false;
+    if (flags & 0x10 /* CERT_FIND_OR_ENHKEY_USAGE_FLAG */) {
+        for (DWORD i = 0; i < ws.cUsageIdentifier; i++) {
+            void *op = nullptr;
+            if (tt_peek_ptr(&ws.rgpszUsageIdentifier[i], &op) && has((const char *)op)) return true;
+        }
+        return false;
+    }
+    for (DWORD i = 0; i < ws.cUsageIdentifier; i++) {
+        void *op = nullptr;
+        if (!tt_peek_ptr(&ws.rgpszUsageIdentifier[i], &op) || !has((const char *)op)) return false;
+    }
     return true;
 }
 bool hex_blob(const WCHAR *s, std::vector<BYTE> &out)
@@ -1460,13 +1483,20 @@ static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, con
     size_t eb = 0;
     if (crli.cExtension && (!crli.rgExtension || !tt::checked_mul((size_t)crli.cExtension, sizeof(EXT), &eb) || !tt_mem_readable(crli.rgExtension, eb)))
         return fail(E_INVALIDARG_);
-    const EXT *idp = nullptr;
-    for (DWORD i = 0; i < crli.cExtension; i++)
-        if (crli.rgExtension[i].pszObjId && tt_safe_cstrnlen(crli.rgExtension[i].pszObjId, 256, nullptr) &&
-            !strcmp(crli.rgExtension[i].pszObjId, "2.5.29.28")) idp = &crli.rgExtension[i];
-    if (!idp) return TRUE;
+    EXT idp{};
+    bool have_idp = false;
+    for (DWORD i = 0; i < crli.cExtension; i++) {
+        EXT ext{};
+        std::string eoid;
+        if (tt_peek_copy(&ext, &crli.rgExtension[i], sizeof ext) &&
+            ext.pszObjId && tt_peek_guest_astr(ext.pszObjId, eoid) && eoid == "2.5.29.28") {
+            idp = ext;
+            have_idp = true;
+        }
+    }
+    if (!have_idp) return TRUE;
     DWORD err;
-    ISSUING_DP *ip = (ISSUING_DP *)decode_alloc(x509_type(54), idp->Value.pbData, idp->Value.cbData, &err);
+    ISSUING_DP *ip = (ISSUING_DP *)decode_alloc(x509_type(54), idp.Value.pbData, idp.Value.cbData, &err);
     if (!ip) return fail(err);
     bool ok = true;
     const EXT *bc = find_ext(&cinfo, "2.5.29.19");
@@ -1546,10 +1576,12 @@ static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD
                 if (!p.SubjectUsage.rgpszUsageIdentifier || !tt::checked_mul((size_t)p.SubjectUsage.cUsageIdentifier, sizeof(char *), &ub) ||
                     !tt_mem_readable(p.SubjectUsage.rgpszUsageIdentifier, ub)) { m = false; break; }
                 for (DWORD i = 0; i < p.SubjectUsage.cUsageIdentifier && m; i++) {
-                    const char *oid = p.SubjectUsage.rgpszUsageIdentifier[i];
-                    if (!oid || !tt_safe_cstrnlen(oid, 256, nullptr)) { m = false; break; }
+                    void *op = nullptr;
+                    std::string o;
+                    if (!tt_peek_ptr(&p.SubjectUsage.rgpszUsageIdentifier[i], &op) ||
+                        !op || !tt_peek_guest_astr((const char *)op, o)) { m = false; break; }
                     bool f = false;
-                    for (DWORD k = 0; k < c->pCtlInfo->SubjectUsage.cUsageIdentifier; k++) if (!strcmp(oid, c->pCtlInfo->SubjectUsage.rgpszUsageIdentifier[k])) f = true;
+                    for (DWORD k = 0; k < c->pCtlInfo->SubjectUsage.cUsageIdentifier; k++) if (!strcmp(o.c_str(), c->pCtlInfo->SubjectUsage.rgpszUsageIdentifier[k])) f = true;
                     m = f;
                 }
             }

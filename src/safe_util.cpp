@@ -8,6 +8,8 @@
 #include "titania.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "nt_due.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -153,77 +155,155 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
 
 bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
 {
+    tt_peek_fault_vm = 0;
     if (!p || (unit != 1 && unit != 2)) return false;
     if (max == 0) {
         if (len) *len = 0;
         return true;
     }
+    alignas(2) uint16_t wbuf[128];
+    const uint8_t *cbuf = reinterpret_cast<const uint8_t *>(wbuf);
     uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    uintptr_t last_page = 0;
-    bool have_page = false;
     size_t n = 0;
     while (n < max) {
         if (a > UINTPTR_MAX - (unit - 1)) return false;
-        uintptr_t p0 = a & ~static_cast<uintptr_t>(4095);
-        uintptr_t p1 = (a + (unit - 1)) & ~static_cast<uintptr_t>(4095);
-        if (!have_page || p0 != last_page) {
-            if (!tt_mem_readable(reinterpret_cast<const void *>(a), 1)) return false;
-            last_page = p0;
-            have_page = true;
-        }
-        if (p1 != p0) {
-            if (!tt_mem_readable(reinterpret_cast<const void *>(p1), 1)) return false;
-            last_page = p1;
-        }
         size_t rem_units = max - n;
-        if (p1 == p0) {
+        size_t chunk = 1;
+        if (unit == 1 || (a & 4095u) <= 4094u) {
             size_t page_rem = 4096u - static_cast<size_t>(a & 4095u);
-            size_t chunk = page_rem / unit;
+            chunk = page_rem / unit;
+            size_t buf_units = sizeof(wbuf) / unit;
+            if (chunk > buf_units) chunk = buf_units;
             if (chunk > rem_units) chunk = rem_units;
-            const uint8_t *cur = reinterpret_cast<const uint8_t *>(a);
-            if (unit == 1) {
-                const void *z = memchr(cur, 0, chunk);
-                if (z) {
-                    if (len) *len = n + static_cast<size_t>(static_cast<const uint8_t *>(z) - cur);
+        }
+        if (!tt_peek_copy(wbuf, reinterpret_cast<const void *>(a), chunk * unit)) return false;
+        if (unit == 1) {
+            const void *z = memchr(cbuf, 0, chunk);
+            if (z) {
+                if (len) *len = n + static_cast<size_t>(static_cast<const uint8_t *>(z) - cbuf);
+                return true;
+            }
+        } else {
+            for (size_t i = 0; i < chunk; i++) {
+                if (wbuf[i] == 0) {
+                    if (len) *len = n + i;
                     return true;
                 }
-            } else {
-                for (size_t i = 0; i < chunk; i++) {
-                    uint16_t ch;
-                    memcpy(&ch, cur + i * 2, 2);
-                    if (ch == 0) {
-                        if (len) *len = n + i;
-                        return true;
-                    }
-                }
             }
-            n += chunk;
-            if (n == max) {
-                if (len) *len = n;
-                return true;
-            }
-            size_t adv = chunk * unit;
-            if (adv > UINTPTR_MAX - a) return false;
-            a += adv;
-        } else {
-            /* unit == 2 straddling a 4 KiB page boundary: both p0 and p1 are readable */
-            uint16_t ch;
-            memcpy(&ch, reinterpret_cast<const void *>(a), 2);
-            if (ch == 0) {
-                if (len) *len = n;
-                return true;
-            }
-            n++;
-            if (n == max) {
-                if (len) *len = n;
-                return true;
-            }
-            if (2u > UINTPTR_MAX - a) return false;
-            a += 2u;
         }
+        n += chunk;
+        if (n == max) {
+            if (len) *len = n;
+            return true;
+        }
+        size_t adv = chunk * unit;
+        if (adv > UINTPTR_MAX - a) return false;
+        a += adv;
     }
     if (len) *len = n;
     return true;
+}
+
+template <typename StrT>
+static inline __attribute__((always_inline)) tt_probe_str_status
+peek_cstr_impl(const void *p, StrT &out, size_t max_units, bool clamp_user)
+{
+    constexpr size_t unit = sizeof(typename StrT::value_type);
+    tt_peek_fault_vm = 0;
+    out.clear();
+    if (!p) return TT_PROBE_STR_NULL;
+    if (!max_units) return TT_PROBE_STR_TOO_LONG;
+    uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    size_t scan = max_units;
+    bool clamped = false;
+    if (clamp_user) {
+        uintptr_t umax = tt_probe_user_max();
+        if (a > umax) return TT_PROBE_STR_FAULT;
+        uintptr_t rem = umax - a;
+        size_t user_units = (rem < UINTPTR_MAX) ? static_cast<size_t>((rem + 1) / unit) : static_cast<size_t>(rem / unit);
+        if (!user_units) return TT_PROBE_STR_FAULT;
+        if (user_units < scan) {
+            scan = user_units;
+            clamped = true;
+        }
+    }
+    alignas(2) uint16_t wbuf[128];
+    const uint8_t *cbuf = reinterpret_cast<const uint8_t *>(wbuf);
+    size_t n = 0;
+    while (n < scan) {
+        if (a > UINTPTR_MAX - (unit - 1)) {
+            out.clear();
+            return TT_PROBE_STR_FAULT;
+        }
+        size_t rem_units = scan - n;
+        size_t chunk = 1;
+        if constexpr (unit == 1) {
+            size_t page_rem = 4096u - static_cast<size_t>(a & 4095u);
+            chunk = page_rem;
+            constexpr size_t buf_units = sizeof(wbuf);
+            if (chunk > buf_units) chunk = buf_units;
+            if (chunk > rem_units) chunk = rem_units;
+        } else if ((a & 4095u) <= 4094u) {
+            size_t page_rem = 4096u - static_cast<size_t>(a & 4095u);
+            chunk = page_rem / unit;
+            constexpr size_t buf_units = sizeof(wbuf) / unit;
+            if (chunk > buf_units) chunk = buf_units;
+            if (chunk > rem_units) chunk = rem_units;
+        }
+        if (!tt_peek_copy(wbuf, reinterpret_cast<const void *>(a), chunk * unit)) {
+            out.clear();
+            return TT_PROBE_STR_FAULT;
+        }
+        size_t take = chunk;
+        bool found_nul = false;
+        if constexpr (unit == 1) {
+            const void *z = memchr(cbuf, 0, chunk);
+            if (z) {
+                take = static_cast<size_t>(static_cast<const uint8_t *>(z) - cbuf);
+                found_nul = true;
+            }
+        } else {
+            for (size_t i = 0; i < chunk; i++) {
+                if (wbuf[i] == 0) {
+                    take = i;
+                    found_nul = true;
+                    break;
+                }
+            }
+        }
+        if (take) {
+            size_t need = 0;
+            if (__builtin_add_overflow(out.size(), take, &need) || !tt::try_str_reserve(out, need)) {
+                out.clear();
+                return TT_PROBE_STR_OOM;
+            }
+            out.append(reinterpret_cast<const typename StrT::value_type *>(wbuf), take);
+        }
+        if (found_nul) return TT_PROBE_STR_OK;
+        n += chunk;
+        if (n == scan) {
+            out.clear();
+            return clamped ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
+        }
+        size_t adv = chunk * unit;
+        if (adv > UINTPTR_MAX - a) {
+            out.clear();
+            return TT_PROBE_STR_FAULT;
+        }
+        a += adv;
+    }
+    out.clear();
+    return clamped ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
+}
+
+tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user)
+{
+    return peek_cstr_impl(p, out, max_units, clamp_user);
+}
+
+tt_probe_str_status tt_peek_cstr_u16(const WCHAR *p, std::u16string &out, size_t max_units, bool clamp_user)
+{
+    return peek_cstr_impl(p, out, max_units, clamp_user);
 }
 
 static uint64_t nt_timeout_rel_100ns(const int64_t *timeout)

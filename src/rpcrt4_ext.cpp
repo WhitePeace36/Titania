@@ -15,6 +15,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/nosuspend.h"
@@ -1846,10 +1847,11 @@ static WINAPI SIZE_T tt_MIDL_wchar_strlen(const WCHAR *s)
 }
 static WINAPI void tt_MIDL_wchar_strcpy(WCHAR *dst, const WCHAR *src)
 {
-    size_t len = 0;
-    if (!dst || !src || !tt_safe_cwcsnlen(src, 1024 * 1024, &len)) return;
-    if (!tt_mem_writable(dst, (len + 1) * sizeof(WCHAR))) return;
-    memcpy(dst, src, (len + 1) * sizeof(WCHAR));
+    std::u16string snap;
+    size_t bytes = 0;
+    if (!dst || !src || !tt_peek_guest_wstr(src, snap) ||
+        !tt::checked_mul(snap.size() + 1, sizeof(WCHAR), &bytes)) return;
+    (void)tt_poke_copy(dst, snap.c_str(), bytes);
 }
 static WINAPI void *tt_NDRcopy(void *dst, const void *src, unsigned int cb)
 {

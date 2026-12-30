@@ -1618,14 +1618,15 @@ static FILELIST_ *flist_find(FILELIST_ *head, const char *name)
     size_t name_len = strlen(name);
     int guard = 0;
     for (FILELIST_ *cur = head; cur && guard < 65536; guard++) {
-        if (!tt_mem_readable(cur, sizeof(FILELIST_))) break;
-        if (cur->FileName) {
-            size_t len = 0;
-            if (tt_safe_strnlen(cur->FileName, 1, 1024, &len) &&
-                len < 1024 && len == name_len && strncasecmp(cur->FileName, name, len) == 0)
+        FILELIST_ node{};
+        if (!tt_peek_copy(&node, cur, sizeof node)) break;
+        if (node.FileName) {
+            std::string fn;
+            if (tt_peek_guest_astr(node.FileName, fn) &&
+                fn.size() == name_len && strncasecmp(fn.c_str(), name, name_len) == 0)
                 return cur;
         }
-        cur = cur->next;
+        cur = node.next;
     }
     return nullptr;
 }

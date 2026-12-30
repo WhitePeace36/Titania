@@ -65,6 +65,7 @@ enum tt_probe_str_status {
     TT_PROBE_STR_NULL,
     TT_PROBE_STR_FAULT,
     TT_PROBE_STR_TOO_LONG,
+    TT_PROBE_STR_OOM,
 };
 
 static inline tt_probe_str_status tt_probe_user_strnlen(const void *p, size_t unit, size_t max_units, size_t *len_out)
@@ -95,48 +96,32 @@ extern WINAPI bool tt_probe_out_ptr_ms(void **ppv);
 extern WINAPI bool tt_probe_read_guid_ms(const void *p, void *out);
 extern WINAPI bool tt_probe_com_iface_ms(const void *obj, size_t min_slots, bool check_slots_nonnull);
 
+/* Single-pass chunked fault-safe NUL-terminated string readers (defined in src/safe_util.cpp,
+ * non-COMDAT .text): zero second-pass TOCTOU, zero embedded NULs, OOM-safe growth. */
+extern tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user);
+extern tt_probe_str_status tt_peek_cstr_u16(const WCHAR *p, std::u16string &out, size_t max_units, bool clamp_user);
+
 template <typename S>
 static inline bool tt_probe_try_resize_str(S &out, size_t n)
 {
     return tt::try_str_reset_resize(out, n);
 }
 
-static inline bool tt_probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_units = 32768)
+static inline bool tt_probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_units = SIZE_MAX)
 {
-    out.clear();
-    size_t len = 0;
-    if (tt_probe_user_strnlen(p, sizeof(WCHAR), max_units, &len) != TT_PROBE_STR_OK) return false;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (len && !tt_probe_peek_copy(&out[0], p, len * sizeof(WCHAR))) { out.clear(); return false; }
-    return true;
+    return tt_peek_cstr_u16(p, out, max_units, true) == TT_PROBE_STR_OK;
 }
 
-static inline bool tt_probe_copy_astr(const char *p, std::string &out, size_t max_units = 32768)
+static inline bool tt_probe_copy_astr(const char *p, std::string &out, size_t max_units = SIZE_MAX)
 {
-    out.clear();
-    size_t len = 0;
-    if (tt_probe_user_strnlen(p, 1, max_units, &len) != TT_PROBE_STR_OK) return false;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (len && !tt_probe_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    return tt_peek_cstr_u8(p, out, max_units, true) == TT_PROBE_STR_OK;
 }
 
 static inline bool tt_probe_copy_wstr_err(const WCHAR *p, std::u16string &out, size_t max_units,
                                           DWORD *err, DWORD too_long_err = 87u /* ERROR_INVALID_PARAMETER */)
 {
-    out.clear();
-    size_t len = 0;
-    switch (tt_probe_user_strnlen(p, sizeof(WCHAR), max_units, &len)) {
+    switch (tt_peek_cstr_u16(p, out, max_units, true)) {
     case TT_PROBE_STR_OK:
-        if (!tt_probe_try_resize_str(out, len)) {
-            if (err) *err = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
-            return false;
-        }
-        if (len && !tt_probe_peek_copy(&out[0], p, len * sizeof(WCHAR))) {
-            out.clear();
-            if (err) *err = 998u; /* ERROR_NOACCESS */
-            return false;
-        }
         return true;
     case TT_PROBE_STR_NULL:
         if (err) *err = 87u; /* ERROR_INVALID_PARAMETER */
@@ -146,6 +131,9 @@ static inline bool tt_probe_copy_wstr_err(const WCHAR *p, std::u16string &out, s
         return false;
     case TT_PROBE_STR_TOO_LONG:
         if (err) *err = too_long_err;
+        return false;
+    case TT_PROBE_STR_OOM:
+        if (err) *err = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
         return false;
     }
     return false;
@@ -154,19 +142,8 @@ static inline bool tt_probe_copy_wstr_err(const WCHAR *p, std::u16string &out, s
 static inline bool tt_probe_copy_astr_err(const char *p, std::string &out, size_t max_units,
                                           DWORD *err, DWORD too_long_err = 87u /* ERROR_INVALID_PARAMETER */)
 {
-    out.clear();
-    size_t len = 0;
-    switch (tt_probe_user_strnlen(p, 1, max_units, &len)) {
+    switch (tt_peek_cstr_u8(p, out, max_units, true)) {
     case TT_PROBE_STR_OK:
-        if (!tt_probe_try_resize_str(out, len)) {
-            if (err) *err = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
-            return false;
-        }
-        if (len && !tt_probe_peek_copy(&out[0], p, len)) {
-            out.clear();
-            if (err) *err = 998u; /* ERROR_NOACCESS */
-            return false;
-        }
         return true;
     case TT_PROBE_STR_NULL:
         if (err) *err = 87u; /* ERROR_INVALID_PARAMETER */
@@ -177,35 +154,28 @@ static inline bool tt_probe_copy_astr_err(const char *p, std::string &out, size_
     case TT_PROBE_STR_TOO_LONG:
         if (err) *err = too_long_err;
         return false;
+    case TT_PROBE_STR_OOM:
+        if (err) *err = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
+        return false;
     }
     return false;
 }
 
 /* ---- general guest/host-safe string & memory probes (non-clamped, i386 host-stack safe) ---- */
 
-static inline bool tt_read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_units = 32768, bool allow_null = false)
+static inline bool tt_read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_units = SIZE_MAX, bool allow_null = false)
 {
-    out.clear();
-    if (!p) return allow_null;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_units, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (len && !tt_probe_peek_copy(&out[0], p, len * sizeof(WCHAR))) { out.clear(); return false; }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u16(p, out, max_units, false);
+    return st == TT_PROBE_STR_OK || (st == TT_PROBE_STR_NULL && allow_null);
 }
 
-static inline bool tt_read_guest_astr(const char *p, std::string &out, size_t max_units = 32768, bool allow_null = false)
+static inline bool tt_read_guest_astr(const char *p, std::string &out, size_t max_units = SIZE_MAX, bool allow_null = false)
 {
-    out.clear();
-    if (!p) return allow_null;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(p, max_units, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (len && !tt_probe_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u8(p, out, max_units, false);
+    return st == TT_PROBE_STR_OK || (st == TT_PROBE_STR_NULL && allow_null);
 }
 
-static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, size_t max_chars = 32768)
+static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, size_t max_chars = SIZE_MAX)
 {
     out.clear();
     if (n > max_chars) return false;
@@ -217,38 +187,25 @@ static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string
     return true;
 }
 
-/* Unbounded fault-safe guest string readers (non-COMDAT length + copy + OOM-safe resize). */
+/* Unbounded fault-safe guest string readers (non-COMDAT single-pass copy + OOM-safe reserve). */
 static inline bool tt_peek_guest_wstr(const WCHAR *p, std::u16string &out, bool allow_null = false, bool *oom = nullptr)
 {
     if (oom) *oom = false;
-    out.clear();
-    if (!p) return allow_null;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_probe_try_resize_str(out, len)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u16(p, out, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OK) return true;
+    if (st == TT_PROBE_STR_NULL) return allow_null;
+    if (st == TT_PROBE_STR_OOM && oom) *oom = true;
+    return false;
 }
 
 static inline bool tt_peek_guest_astr(const char *p, std::string &out, bool allow_null = false, bool *oom = nullptr)
 {
     if (oom) *oom = false;
-    out.clear();
-    if (!p) return allow_null;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(p, SIZE_MAX, &len)) return false;
-    if (!len) return true;
-    if (!tt_probe_try_resize_str(out, len)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (!tt_probe_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u8(p, out, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OK) return true;
+    if (st == TT_PROBE_STR_NULL) return allow_null;
+    if (st == TT_PROBE_STR_OOM && oom) *oom = true;
+    return false;
 }
 
 static inline bool tt_peek_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, bool *oom = nullptr)

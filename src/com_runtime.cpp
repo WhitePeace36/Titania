@@ -2180,11 +2180,17 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     { tt::AppCall app; chr = use_mk->GetClassID(&clsid); }
     refs.undo(bc);
     if (chr < 0) return chr;
-    size_t dlen = 0;
-    if (!tt_safe_cwcsnlen(disp, 32768, &dlen)) return E_POINTER;
-    comp_out->resize(sizeof(GUID) + (dlen + 1) * sizeof(WCHAR));
+    std::u16string snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(disp, snap, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    size_t str_bytes = 0, total = 0;
+    if (!tt::checked_mul(snap.size() + 1, sizeof(WCHAR), &str_bytes) ||
+        __builtin_add_overflow(sizeof(GUID), str_bytes, &total) ||
+        !tt::try_vec_grow(*comp_out, total))
+        return E_OUTOFMEMORY;
+    comp_out->resize(total);
     memcpy(comp_out->data(), &clsid, sizeof(GUID));
-    memcpy(comp_out->data() + sizeof(GUID), disp, (dlen + 1) * sizeof(WCHAR));
+    memcpy(comp_out->data() + sizeof(GUID), snap.c_str(), str_bytes);
     if (reduced_out) { refs.give(use_mk); *reduced_out = use_mk; }
     return S_OK;
 }

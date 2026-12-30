@@ -22,6 +22,7 @@
 #include "util/fd_io.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/peek_len.h"
 #include "util/host_name.h"
@@ -2705,9 +2706,9 @@ static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const
 {
     KeepLastError keep;
     if (!parent_base || flags) return ST_INVALID_PARAMETER;
-    size_t slen = 0;
+    std::string target_s;
     if (target_dll) {
-        if (!tt_safe_cstrnlen(target_dll, 4096, &slen)) return ST_ACCESS_VIOLATION;
+        if (!tt_peek_guest_astr(target_dll, target_s)) return ST_ACCESS_VIOLATION;
     }
     SIZE_T sz = 0;
     if (!pe_get_image_info(parent_base, &sz, nullptr, nullptr)) return ST_INVALID_IMAGE_FORMAT;
@@ -2737,10 +2738,9 @@ static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const
         if (!d.dll_name || !d.iat || !d.int_) break;
         if (d.dll_name >= sz || d.iat >= sz || d.int_ >= sz) continue;
         const char *dname = (const char *)(base + d.dll_name);
-        size_t dmax = std::min<size_t>(4096, sz - d.dll_name);
-        size_t dlen = 0;
-        if (!tt_safe_cstrnlen(dname, dmax, &dlen)) continue;
-        if (target_dll && (dlen != slen || strncasecmp(dname, target_dll, dlen) != 0)) continue;
+        std::string dn_s;
+        if (!tt_read_guest_astr(dname, dn_s, sz - d.dll_name)) continue;
+        if (target_dll && (dn_s.size() != target_s.size() || strncasecmp(dn_s.c_str(), target_s.c_str(), dn_s.size()) != 0)) continue;
         for (size_t k = 0; ; k++) {
             size_t int_pos = (size_t)d.int_ + k * sizeof(ULONG_PTR);
             size_t iat_pos = (size_t)d.iat + k * sizeof(void *);

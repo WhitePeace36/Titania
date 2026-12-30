@@ -6170,21 +6170,19 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
 static WINAPI SCODE tt_ScUNCFromLocalPath(LPSTR szLocal, LPSTR szUNC, UINT cchUNC)
 {
     if (!szLocal || !szUNC || cchUNC == 0 || !tt_mem_writable(szUNC, cchUNC)) return MAPI_E_INVALID_PARAMETER;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(szLocal, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
-    if (len >= cchUNC) return MAPI_E_TOO_BIG;
-    memcpy(szUNC, szLocal, len + 1);
-    return S_OK;
+    std::string snap;
+    if (!tt_peek_guest_astr(szLocal, snap)) return MAPI_E_INVALID_PARAMETER;
+    if (snap.size() >= cchUNC) return MAPI_E_TOO_BIG;
+    return tt_poke_copy(szUNC, snap.c_str(), snap.size() + 1) ? S_OK : MAPI_E_INVALID_PARAMETER;
 }
 
 static WINAPI SCODE tt_ScLocalPathFromUNC(LPSTR szUNC, LPSTR szLocal, UINT cchLocal)
 {
     if (!szUNC || !szLocal || cchLocal == 0 || !tt_mem_writable(szLocal, cchLocal)) return MAPI_E_INVALID_PARAMETER;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(szUNC, SIZE_MAX, &len)) return MAPI_E_INVALID_PARAMETER;
-    if (len >= cchLocal) return MAPI_E_TOO_BIG;
-    memcpy(szLocal, szUNC, len + 1);
-    return S_OK;
+    std::string snap;
+    if (!tt_peek_guest_astr(szUNC, snap)) return MAPI_E_INVALID_PARAMETER;
+    if (snap.size() >= cchLocal) return MAPI_E_TOO_BIG;
+    return tt_poke_copy(szLocal, snap.c_str(), snap.size() + 1) ? S_OK : MAPI_E_INVALID_PARAMETER;
 }
 
 /* ---- 7. UNKOBJ_* Allocator Helpers ---- */
