@@ -25497,3 +25497,24 @@ src/mf_dxva_ifaces.cpp                ^test_h55_p1_com2_tail_1440\b
 src/msctf.cpp                         ^test_h55_p1_com2_tail_1440\b
 src/winrt_net.cpp                     ^test_h55_p1_com2_tail_1440\b
 tests/test_h55_p1_com2_tail_1440.c    ^test_h55_p1_com2_tail_1440\b
+
+# test_h55_p1_uni3_uni4_1440: Hunt 55 GuestScratchBuf consolidation + depth-cap removals
+src/util/guest_scratch.h               ^test_h55_p1_uni3_uni4_1440\b
+src/advapi32_sec_audit_ext.cpp         ^test_h55_p1_uni3_uni4_1440\b
+src/kernel32_console_vdm_ext.cpp       ^test_h55_p1_uni3_uni4_1440\b
+src/kernelbase_appmodel_ext.cpp        ^test_h55_p1_uni3_uni4_1440\b
+src/kernelbase_nls_ext.cpp             ^test_h55_p1_uni3_uni4_1440\b
+src/cfb.h                              ^test_h55_p1_uni3_uni4_1440\b
+src/ole32_storage.cpp                  ^test_h55_p1_uni3_uni4_1440\b
+src/d2d1_svg.cpp                       ^test_h55_p1_uni3_uni4_1440\b
+src/orpc_types.cpp                     ^test_h55_p1_uni3_uni4_1440\b
+include/orpc.h                         ^test_h55_p1_uni3_uni4_1440\b
+src/prefix_tools.cpp                   ^test_h55_p1_uni3_uni4_1440\b
+src/redist_dotnet.cpp                  ^test_h55_p1_uni3_uni4_1440\b
+src/user32_misc.cpp                    ^test_h55_p1_uni3_uni4_1440\b
+src/usrmarshal.cpp                     ^test_h55_p1_uni3_uni4_1440\b
+src/webservices_internal.h             ^test_h55_p1_uni3_uni4_1440\b
+src/webservices.cpp                    ^test_h55_p1_uni3_uni4_1440\b
+src/webservices_xml.cpp                ^test_h55_p1_uni3_uni4_1440\b
+src/winrt.cpp                          ^test_h55_p1_uni3_uni4_1440\b
+tests/test_h55_p1_uni3_uni4_1440.c     ^test_h55_p1_uni3_uni4_1440\b

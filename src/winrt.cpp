@@ -17,6 +17,7 @@
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include "util/reg_internal.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
@@ -1063,18 +1064,17 @@ struct SigCtx {
     const WCHAR *const *el_ptrs;
     const std::u16string *el_u16;
     UINT32 n, at;
-    int depth;
 };
 HRESULT type_sig(SigCtx &c, std::string &out);
-HRESULT elements_sig_ptrs(const RoLocator *loc, UINT32 n, const WCHAR *const *el, int depth, std::string &out)
+HRESULT elements_sig_ptrs(const RoLocator *loc, UINT32 n, const WCHAR *const *el, std::string &out)
 {
-    SigCtx c = { loc, el, nullptr, n, 0, depth };
+    SigCtx c = { loc, el, nullptr, n, 0 };
     HRESULT hr = type_sig(c, out);
     return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
 }
-HRESULT elements_sig_u16(const RoLocator *loc, UINT32 n, const std::u16string *el, int depth, std::string &out)
+HRESULT elements_sig_u16(const RoLocator *loc, UINT32 n, const std::u16string *el, std::string &out)
 {
-    SigCtx c = { loc, nullptr, el, n, 0, depth };
+    SigCtx c = { loc, nullptr, el, n, 0 };
     HRESULT hr = type_sig(c, out);
     return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
 }
@@ -1218,8 +1218,7 @@ struct RoTopState {
 
 HRESULT type_sig(SigCtx &c, std::string &out)
 {
-    if (c.at >= c.n || ++c.depth > 64) return E_INVALIDARG;
-    struct DepthGuard { int &d; ~DepthGuard() { d--; } } depth_guard{c.depth};
+    if (c.at >= c.n || tt_stack_ends(65536)) return E_INVALIDARG;
     decltype(c.loc->vt) vt = nullptr;
     decltype(vt->Locate) locate_fn = nullptr;
     RoGuestCallBuf *gbuf = nullptr;
@@ -1274,13 +1273,13 @@ HRESULT type_sig(SigCtx &c, std::string &out)
                 hr = E_UNEXPECTED;   /* the locator found nothing for it */
             } else if (fr->b.sig == "\x01") {   /* rc/ig with a parameterized default interface */
                 fr->sub.clear();
-                hr = elements_sig_u16(c.loc, (UINT32)fr->b.el.size(), fr->b.el.data(), c.depth, fr->sub);
+                hr = elements_sig_u16(c.loc, (UINT32)fr->b.el.size(), fr->b.el.data(), fr->sub);
                 if (SUCCEEDED_(hr)) out = fr->b.kind + "(" + fr->b.name + ";" + fr->sub + ")";
             } else if (!fr->b.sig.compare(0, 7, "struct(")) {
                 out = fr->b.sig;
                 for (size_t i = 0; i < fr->b.fields.size(); i++) {
                     fr->sub.clear();
-                    hr = elements_sig_u16(c.loc, 1, &fr->b.fields[i], c.depth, fr->sub);
+                    hr = elements_sig_u16(c.loc, 1, &fr->b.fields[i], fr->sub);
                     if (FAILED_(hr)) break;
                     out += ";" + fr->sub;
                 }
@@ -1324,7 +1323,7 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     HRESULT hr;
     {
         tt::UnwindUndo top_undo(top, [](void *p) { delete static_cast<RoTopState *>(p); });
-        hr = elements_sig_ptrs(loc, n, top->el.data(), 0, top->sig);
+        hr = elements_sig_ptrs(loc, n, top->el.data(), top->sig);
         top_undo.end();
     }
     if (FAILED_(hr)) { delete top; return hr; }

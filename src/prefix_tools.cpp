@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -72,8 +73,6 @@ extern bool tt_proc_ours(void);                                           /* src
 
 extern bool tt_prefix_live_try(int fd), tt_prefix_live_session0(int fd);   /* process_env.cpp */
 namespace {
-
-static constexpr int MAX_WALK_DEPTH = 128;
 
 uint64_t monotonic_ns(void)
 {
@@ -123,34 +122,71 @@ bool path_is_within(const std::string &child, const std::string &parent)
            (child.size() == parent.size() || child[parent.size()] == '/');
 }
 
-/* Safe recursive removal of directory contents (never follows symlinks, never mutates during readdir). */
-bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
+/* Safe iterative removal of directory contents (never follows symlinks, never mutates during readdir, guards bind cycles by (dev, ino)). */
+bool rm_contents_at(int root_dfd, const char *keep_entry_ci)
 {
-    if (depth > MAX_WALK_DEPTH) return false;
-    int dupfd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
-    if (dupfd < 0) return false;
-    DIR *d = fdopendir(dupfd);
-    if (!d) { close(dupfd); return false; }
-    rewinddir(d);
-    std::vector<std::string> names;
-    while (struct dirent *de = tt_readdir(d)) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (keep_entry_ci && !strcasecmp(de->d_name, keep_entry_ci)) continue;
-        names.emplace_back(de->d_name);
+    struct DirFrame {
+        int dfd;
+        bool own_fd;
+        std::string name_in_parent;
+        std::pair<dev_t, ino_t> id;
+        bool has_id;
+        std::vector<std::string> names;
+        size_t idx = 0;
+    };
+    auto read_entries = [](int dfd, const char *keep_ci, std::vector<std::string> &out) -> bool {
+        int dupfd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+        if (dupfd < 0) return false;
+        DIR *d = fdopendir(dupfd);
+        if (!d) { close(dupfd); return false; }
+        rewinddir(d);
+        while (struct dirent *de = tt_readdir(d)) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (keep_ci && !strcasecmp(de->d_name, keep_ci)) continue;
+            out.emplace_back(de->d_name);
+        }
+        closedir(d);
+        return true;
+    };
+    std::set<std::pair<dev_t, ino_t>> active;
+    std::vector<DirFrame> stack;
+    struct stat root_st;
+    DirFrame root_fr{ root_dfd, false, {}, { 0, 0 }, false, {}, 0 };
+    if (fstat(root_dfd, &root_st) == 0) {
+        root_fr.id = { root_st.st_dev, root_st.st_ino };
+        root_fr.has_id = true;
+        active.insert(root_fr.id);
     }
-    closedir(d);
+    if (!read_entries(root_dfd, keep_entry_ci, root_fr.names)) return false;
+    stack.push_back(std::move(root_fr));
     bool ok = true;
-    for (const std::string &name : names) {
+    while (!stack.empty()) {
+        DirFrame &fr = stack.back();
+        if (fr.idx >= fr.names.size()) {
+            int done_fd = fr.dfd;
+            bool own = fr.own_fd;
+            std::string done_name = std::move(fr.name_in_parent);
+            if (fr.has_id) active.erase(fr.id);
+            stack.pop_back();
+            if (own) close(done_fd);
+            if (!stack.empty() && !done_name.empty()) {
+                if (unlinkat(stack.back().dfd, done_name.c_str(), AT_REMOVEDIR) != 0 && errno != ENOENT) ok = false;
+            }
+            continue;
+        }
+        std::string name = std::move(fr.names[fr.idx++]);
         struct stat st;
-        if (fstatat(dfd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (fstatat(fr.dfd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno != ENOENT) ok = false;
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            int sub = tt_openat_eintr(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            std::pair<dev_t, ino_t> cid{ st.st_dev, st.st_ino };
+            if (active.count(cid)) { ok = false; continue; }
+            int sub = tt_openat_eintr(fr.dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (sub < 0 && errno == EACCES) {
                 /* Symlink-safe chmod via O_PATH + /proc/self/fd/<fd> for owner-unreadable directories. */
-                int pfd = tt_openat_eintr(dfd, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+                int pfd = tt_openat_eintr(fr.dfd, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
                 if (pfd >= 0) {
                     struct stat pst;
                     if (fstat(pfd, &pst) == 0 && S_ISDIR(pst.st_mode)) {
@@ -160,18 +196,28 @@ bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
                     }
                     close(pfd);
                 }
-                sub = tt_openat_eintr(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                sub = tt_openat_eintr(fr.dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             }
             if (sub >= 0) {
                 if ((st.st_mode & 0700) != 0700) (void)fchmod(sub, (st.st_mode & 07777) | 0700);
-                if (!rm_contents_at(sub, depth + 1, nullptr)) ok = false;
-                close(sub);
-            } else if (errno != ENOENT) {
-                ok = false;
+                struct stat sub_st;
+                if (fstat(sub, &sub_st) == 0) cid = { sub_st.st_dev, sub_st.st_ino };
+                if (active.count(cid)) { close(sub); ok = false; continue; }
+                DirFrame child{ sub, true, std::move(name), cid, true, {}, 0 };
+                if (!read_entries(sub, nullptr, child.names)) {
+                    close(sub);
+                    ok = false;
+                    if (unlinkat(fr.dfd, child.name_in_parent.c_str(), AT_REMOVEDIR) != 0 && errno != ENOENT) ok = false;
+                } else {
+                    active.insert(cid);
+                    stack.push_back(std::move(child));
+                }
+            } else {
+                if (errno != ENOENT) ok = false;
+                if (unlinkat(fr.dfd, name.c_str(), AT_REMOVEDIR) != 0 && errno != ENOENT) ok = false;
             }
-            if (unlinkat(dfd, name.c_str(), AT_REMOVEDIR) != 0 && errno != ENOENT) ok = false;
         } else {
-            if (unlinkat(dfd, name.c_str(), 0) != 0 && errno != ENOENT) ok = false;
+            if (unlinkat(fr.dfd, name.c_str(), 0) != 0 && errno != ENOENT) ok = false;
         }
     }
     return ok;
@@ -181,7 +227,7 @@ void rm_tree_path(const std::string &path)
 {
     int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
-        rm_contents_at(fd, 0, nullptr);
+        rm_contents_at(fd, nullptr);
         close(fd);
     }
     rmdir(path.c_str());
@@ -277,55 +323,113 @@ bool is_ephemeral_entry(const char *name, bool is_prefix_root, bool in_drive_c, 
     return false;
 }
 
-bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root, bool in_drive_c)
+bool clone_dir_fd(int root_src_dfd, int root_dst_dfd, bool root_is_prefix_root, bool root_in_drive_c)
 {
-    if (depth > MAX_WALK_DEPTH) {
-        fprintf(stderr, "titania: --clone-prefix: directory nesting too deep\n");
-        return false;
+    struct CloneFrame {
+        int sdfd, ddfd;
+        bool own_fds;
+        bool is_prefix_root, in_drive_c;
+        mode_t orig_mode;
+        struct timespec ts[2];
+        std::pair<dev_t, ino_t> id;
+        bool has_id;
+        std::vector<std::string> names;
+        size_t idx = 0;
+    };
+    auto read_entries = [](int sdfd, std::vector<std::string> &out) -> bool {
+        int dupfd = fcntl(sdfd, F_DUPFD_CLOEXEC, 0);
+        if (dupfd < 0) return false;
+        DIR *d = fdopendir(dupfd);
+        if (!d) { close(dupfd); return false; }
+        rewinddir(d);
+        bool ok = true;
+        for (;;) {
+            errno = 0;
+            struct dirent *de = tt_readdir(d);
+            if (!de) { if (errno) ok = false; break; }
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            out.emplace_back(de->d_name);
+        }
+        closedir(d);
+        return ok;
+    };
+    std::set<std::pair<dev_t, ino_t>> active;
+    std::vector<CloneFrame> stack;
+    struct stat root_st;
+    CloneFrame root_fr{ root_src_dfd, root_dst_dfd, false, root_is_prefix_root, root_in_drive_c, 0, {}, { 0, 0 }, false, {}, 0 };
+    if (fstat(root_src_dfd, &root_st) == 0) {
+        root_fr.id = { root_st.st_dev, root_st.st_ino };
+        root_fr.has_id = true;
+        active.insert(root_fr.id);
     }
-    int dupfd = fcntl(src_dfd, F_DUPFD_CLOEXEC, 0);
-    if (dupfd < 0) return false;
-    DIR *d = fdopendir(dupfd);
-    if (!d) { close(dupfd); return false; }
-    rewinddir(d);
+    if (!read_entries(root_src_dfd, root_fr.names)) return false;
+    stack.push_back(std::move(root_fr));
     bool ok = true;
-    while (ok) {
-        struct dirent *de = tt_readdir(d);
-        if (!de) { if (errno) ok = false; break; }
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    while (!stack.empty()) {
+        CloneFrame &fr = stack.back();
+        if (!ok || fr.idx >= fr.names.size()) {
+            if (fr.own_fds) {
+                if (ok) {
+                    if (!tt_copy_xattrs(fr.sdfd, fr.ddfd) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
+                    (void)fchmod(fr.ddfd, fr.orig_mode);
+                    (void)futimens(fr.ddfd, fr.ts);
+                }
+                close(fr.ddfd);
+                close(fr.sdfd);
+            }
+            if (fr.has_id) active.erase(fr.id);
+            stack.pop_back();
+            continue;
+        }
+        std::string name = std::move(fr.names[fr.idx++]);
         struct stat st;
-        if (fstatat(src_dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (fstatat(fr.sdfd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) continue;
             ok = false;
-            break;
+            continue;
         }
-        if (is_ephemeral_entry(de->d_name, is_prefix_root, in_drive_c, st.st_mode)) continue;
+        if (is_ephemeral_entry(name.c_str(), fr.is_prefix_root, fr.in_drive_c, st.st_mode)) continue;
         if (S_ISLNK(st.st_mode)) {
             std::string lbuf;
-            if (!tt_readlinkat_str(src_dfd, de->d_name, lbuf)) { ok = false; break; }
-            if (symlinkat(lbuf.c_str(), dst_dfd, de->d_name) != 0) { ok = false; break; }
+            if (!tt_readlinkat_str(fr.sdfd, name.c_str(), lbuf) ||
+                symlinkat(lbuf.c_str(), fr.ddfd, name.c_str()) != 0)
+                ok = false;
         } else if (S_ISDIR(st.st_mode)) {
-            mode_t orig_mode = st.st_mode & 07777;
-            if (mkdirat(dst_dfd, de->d_name, orig_mode | 0700) != 0) { ok = false; break; }
-            int ssub = tt_openat_eintr(src_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (ssub < 0) { ok = false; break; }
-            int dsub = tt_openat_eintr(dst_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (dsub < 0) { close(ssub); ok = false; break; }
-            bool child_in_drive_c = in_drive_c || (is_prefix_root && !strcasecmp(de->d_name, "drive_c"));
-            ok = clone_dir_fd(ssub, dsub, depth + 1, false, child_in_drive_c);
-            if (ok) {
-                if (!tt_copy_xattrs(ssub, dsub) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
-                (void)fchmod(dsub, orig_mode);
-                struct timespec ts[2] = { st.st_atim, st.st_mtim };
-                (void)futimens(dsub, ts);
+            std::pair<dev_t, ino_t> cid{ st.st_dev, st.st_ino };
+            if (active.count(cid)) {
+                fprintf(stderr, "titania: --clone-prefix: directory cycle detected\n");
+                ok = false;
+                continue;
             }
-            close(dsub);
-            close(ssub);
+            mode_t orig_mode = st.st_mode & 07777;
+            if (mkdirat(fr.ddfd, name.c_str(), orig_mode | 0700) != 0) { ok = false; continue; }
+            int ssub = tt_openat_eintr(fr.sdfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (ssub < 0) { ok = false; continue; }
+            int dsub = tt_openat_eintr(fr.ddfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dsub < 0) { close(ssub); ok = false; continue; }
+            struct stat sub_st;
+            if (fstat(ssub, &sub_st) == 0) cid = { sub_st.st_dev, sub_st.st_ino };
+            if (active.count(cid)) {
+                close(dsub);
+                close(ssub);
+                fprintf(stderr, "titania: --clone-prefix: directory cycle detected\n");
+                ok = false;
+                continue;
+            }
+            bool child_in_drive_c = fr.in_drive_c || (fr.is_prefix_root && !strcasecmp(name.c_str(), "drive_c"));
+            CloneFrame child{ ssub, dsub, true, false, child_in_drive_c, orig_mode, { st.st_atim, st.st_mtim }, cid, true, {}, 0 };
+            if (!read_entries(ssub, child.names)) {
+                close(dsub);
+                close(ssub);
+                ok = false;
+                continue;
+            }
+            active.insert(cid);
+            stack.push_back(std::move(child));
         } else if (S_ISREG(st.st_mode)) {
-            if (!clone_regular_file(src_dfd, dst_dfd, de->d_name)) { ok = false; break; }
+            if (!clone_regular_file(fr.sdfd, fr.ddfd, name.c_str())) ok = false;
         }
     }
-    closedir(d);
     return ok;
 }
 
@@ -388,7 +492,7 @@ int cmd_clone_prefix(const char *src_arg, const char *dst_arg)
         fprintf(stderr, "titania: --clone-prefix: cannot open %s: %s\n", canon_dst.c_str(), strerror(err));
         return 1;
     }
-    bool ok = clone_dir_fd(src_fd, dst_fd, 0, true, false);
+    bool ok = clone_dir_fd(src_fd, dst_fd, true, false);
     if (ok) {
         if (!tt_copy_xattrs(src_fd, dst_fd) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
         (void)fchmod(dst_fd, root_mode);
@@ -777,16 +881,16 @@ int cmd_reset_prefix(int argc, char **argv, int ai)
     }
     bool ok = true;
     if (keep_users) {
-        ok = rm_contents_at(pfd, 0, "drive_c");
+        ok = rm_contents_at(pfd, "drive_c");
         int dcfd = tt_openat_eintr(pfd, "drive_c", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dcfd >= 0) {
-            if (!rm_contents_at(dcfd, 1, "users")) ok = false;
+            if (!rm_contents_at(dcfd, "users")) ok = false;
             close(dcfd);
         } else {
             ok = false;
         }
     } else {
-        ok = rm_contents_at(pfd, 0, nullptr);
+        ok = rm_contents_at(pfd, nullptr);
     }
     close(pfd);
     if (!ok) {

@@ -56,9 +56,32 @@ struct Json {
     std::string str;   /* STR; NUM and BOOL: their text */
     std::vector<JsonMember> obj;
     std::vector<Json> arr;
+    Json() = default;
+    Json(Json &&) noexcept = default;
+    Json &operator=(Json &&) noexcept = default;
+    Json(const Json &) = delete;
+    Json &operator=(const Json &) = delete;
+    ~Json();
     const Json *get(const char *k) const;
 };
 struct JsonMember { std::string first; Json second; };
+Json::~Json()
+{
+    if (obj.empty() && arr.empty()) return;
+    std::vector<Json> work;
+    auto drain = [&](Json &j) {
+        for (auto &m : j.obj) work.push_back(std::move(m.second));
+        j.obj.clear();
+        for (auto &a : j.arr) work.push_back(std::move(a));
+        j.arr.clear();
+    };
+    drain(*this);
+    while (!work.empty()) {
+        Json cur = std::move(work.back());
+        work.pop_back();
+        drain(cur);
+    }
+}
 const Json *Json::get(const char *k) const
 {
     if (kind != OBJ) return nullptr;
@@ -68,7 +91,6 @@ const Json *Json::get(const char *k) const
 
 struct Parser {
     const char *p, *end;
-    int depth = 0;
     void ws()
     {
         for (;;) {   /* whitespace and comments (runtimeconfig.json files are written by hand too) */
@@ -109,52 +131,101 @@ struct Parser {
         p++;
         return true;
     }
-    bool value(Json &v)
+    bool value(Json &root)
     {
-        ws();
-        if (p >= end || ++depth > 64) return false;
-        bool ok = true;
-        if (*p == '{') {
-            v.kind = Json::OBJ;
-            p++; ws();
-            while (ok && p < end && *p != '}') {
-                std::string k;
-                Json m;
-                ok = string(k);
-                ws();
-                ok = ok && p < end && *p++ == ':' && value(m);
-                if (ok) v.obj.push_back({ k, std::move(m) });
-                ws();
-                if (ok && p < end && *p == ',') { p++; ws(); }   /* a trailing comma is accepted */
-                else if (ok && (p >= end || *p != '}')) ok = false;
+        struct Frame {
+            Json val;
+            std::string key;
+        };
+        std::vector<Frame> stack;
+        for (;;) {
+            ws();
+            if (p >= end) return false;
+            Json done;
+            if (*p == '{') {
+                Frame f;
+                f.val.kind = Json::OBJ;
+                p++; ws();
+                if (p < end && *p == '}') {
+                    p++;
+                    done = std::move(f.val);
+                } else {
+                    stack.push_back(std::move(f));
+                    if (!string(stack.back().key)) return false;
+                    ws();
+                    if (p >= end || *p++ != ':') return false;
+                    continue;
+                }
+            } else if (*p == '[') {
+                Frame f;
+                f.val.kind = Json::ARR;
+                p++; ws();
+                if (p < end && *p == ']') {
+                    p++;
+                    done = std::move(f.val);
+                } else {
+                    stack.push_back(std::move(f));
+                    continue;
+                }
+            } else if (*p == '"') {
+                done.kind = Json::STR;
+                if (!string(done.str)) return false;
+            } else {
+                const char *s = p;
+                while (p < end && (isalnum((unsigned char)*p) || *p == '-' || *p == '+' || *p == '.')) p++;
+                done.str.assign(s, p);
+                if (done.str == "true" || done.str == "false") done.kind = Json::BOOL;
+                else if (done.str == "null") done.kind = Json::NUL;
+                else if (!done.str.empty() && (isdigit((unsigned char)done.str[0]) || done.str[0] == '-')) done.kind = Json::NUM;
+                else return false;
             }
-            ok = ok && p < end && *p++ == '}';
-        } else if (*p == '[') {
-            v.kind = Json::ARR;
-            p++; ws();
-            while (ok && p < end && *p != ']') {
-                Json m;
-                ok = value(m);
-                if (ok) v.arr.push_back(std::move(m));
-                ws();
-                if (ok && p < end && *p == ',') { p++; ws(); }
-                else if (ok && (p >= end || *p != ']')) ok = false;
+            for (;;) {
+                if (stack.empty()) {
+                    root = std::move(done);
+                    return true;
+                }
+                Frame &top = stack.back();
+                if (top.val.kind == Json::OBJ) {
+                    top.val.obj.push_back({ std::move(top.key), std::move(done) });
+                    ws();
+                    if (p < end && *p == ',') {
+                        p++; ws();
+                        if (p < end && *p == '}') {
+                            p++;
+                            done = std::move(top.val);
+                            stack.pop_back();
+                            continue;
+                        }
+                        top.key.clear();
+                        if (!string(top.key)) return false;
+                        ws();
+                        if (p >= end || *p++ != ':') return false;
+                        break;
+                    }
+                    if (p >= end || *p++ != '}') return false;
+                    done = std::move(top.val);
+                    stack.pop_back();
+                    continue;
+                } else {
+                    top.val.arr.push_back(std::move(done));
+                    ws();
+                    if (p < end && *p == ',') {
+                        p++; ws();
+                        if (p < end && *p == ']') {
+                            p++;
+                            done = std::move(top.val);
+                            stack.pop_back();
+                            continue;
+                        }
+                        break;
+                    }
+                    if (p >= end || *p++ != ']') return false;
+                    done = std::move(top.val);
+                    stack.pop_back();
+                    continue;
+                }
             }
-            ok = ok && p < end && *p++ == ']';
-        } else if (*p == '"') {
-            v.kind = Json::STR;
-            ok = string(v.str);
-        } else {
-            const char *s = p;
-            while (p < end && (isalnum((unsigned char)*p) || *p == '-' || *p == '+' || *p == '.')) p++;
-            v.str.assign(s, p);
-            if (v.str == "true" || v.str == "false") v.kind = Json::BOOL;
-            else if (v.str == "null") v.kind = Json::NUL;
-            else if (!v.str.empty() && (isdigit((unsigned char)v.str[0]) || v.str[0] == '-')) v.kind = Json::NUM;
-            else ok = false;
         }
-        depth--;
-        return ok;
     }
 };
 

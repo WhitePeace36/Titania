@@ -3785,8 +3785,33 @@ template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t i
     }
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
-    for (int depth = 0;; depth++) {
-        if (depth >= 64) { if (wheel) break; return false; }
+    struct HitSeen {
+        HWND fast[16];
+        int nfast = 0;
+        std::unordered_set<HWND> *ov = nullptr;
+        tt::UnwindUndo u;
+        static void drop(void *p) { delete static_cast<std::unordered_set<HWND> *>(p); }
+        [[gnu::always_inline]] HitSeen() : u(nullptr, drop) {}
+        [[gnu::always_inline]] ~HitSeen() { u.end(); delete ov; }
+        bool visit(HWND h) {
+            if (!ov) {
+                for (int i = 0; i < nfast; i++) if (fast[i] == h) return false;
+                if (nfast < 16) { fast[nfast++] = h; return true; }
+                ov = new (std::nothrow) std::unordered_set<HWND>();
+                if (!ov) return false;
+                u.held(ov);
+                for (int i = 0; i < nfast; i++) {
+                    if (!tt::try_hash_insert_probe(*ov)) return false;
+                    ov->insert(fast[i]);
+                }
+            }
+            if (ov->count(h) || !tt::try_hash_insert_probe(*ov)) return false;
+            ov->insert(h);
+            return true;
+        }
+    } hit_seen;
+    for (;;) {
+        if (!hit_seen.visit(w->hwnd)) { if (wheel) break; return false; }
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
         if (ht == -1 /* HTTRANSPARENT */) {
             if (tt_is_child(w)) {

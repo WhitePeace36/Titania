@@ -191,15 +191,20 @@ static void test_create(void)
         if (ds) REL(ds);
         REL(r); REL(d);
     }
-    /* far too deep: refused (no stack overflow) */
+    /* deep nesting: iterative build/serialize/release handles 1000 nested groups with no artificial depth cap or stack overflow */
     static char deep[20000];
     strcpy(deep, "<svg>");
     for (int i = 0; i < 1000; i++) strcat(deep, "<g>");
     for (int i = 0; i < 1000; i++) strcat(deep, "</g>");
     strcat(deep, "</svg>");
     d = make_doc(deep, 1, 1, &hr);
-    ok(FAILED(hr) && !d, "1000 nested groups: %#lx", hr);
-    if (d) REL(d);
+    ok(hr == S_OK && d, "1000 nested groups: %#lx", hr);
+    if (d) {
+        char *ser = serialize(d, NULL);
+        ok(ser && strlen(ser) > 7000, "1000 nested groups serialize");
+        free(ser);
+        REL(d);
+    }
     /* unknown elements and attributes and editor namespaces are left out */
     d = make_doc("<svg xmlns='http://www.w3.org/2000/svg' xmlns:ink='urn:ink' bogus='1' width='5'><ink:meta/><frob/><rect id='a'/></svg>", 1, 1, NULL);
     if (d) {

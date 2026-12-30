@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -138,9 +139,6 @@ struct SvgStream : tt::IUnknown {
     virtual HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) = 0;
     virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) = 0;
 };
-
-/* recursion guards: libxml2's own depth limit is 256 too */
-enum : size_t { MAX_DEPTH = 256, MAX_USE_DEPTH = 32 };
 
 /* ---- strings ---- */
 static bool from_w(const WCHAR *w, std::string &out)   /* false: NULL, unreadable or unterminated */
@@ -999,17 +997,30 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     {
         if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
         LONG r;
+        std::vector<Elem *> dead;
         {
             FLock l(life->f);
             r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
             if (!r) {
-                for (Attr &a : attrs) drop(a);
-                for (Elem *k : kids) { k->parent = nullptr; k->Release(); }
-                attrs.clear();
-                kids.clear();
+                dead.push_back(this);
+                for (size_t i = 0; i < dead.size(); i++) {
+                    Elem *cur = dead[i];
+                    for (Attr &a : cur->attrs) cur->drop(a);
+                    cur->attrs.clear();
+                    for (Elem *k : cur->kids) {
+                        k->parent = nullptr;
+                        if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) dead.push_back(k);
+                    }
+                    cur->kids.clear();
+                }
             }
         }
-        if (!r) { unpublish(); delete this; }
+        if (!r) {
+            for (Elem *cur : dead) {
+                cur->unpublish();
+                delete cur;
+            }
+        }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1311,7 +1322,6 @@ static Elem *elem_of_ref(ID2D1SvgElement *u)   /* Titania's element (AddRef'd), 
 {
     return live_pin_or_qi<Elem>(u, IID_ID2D1SvgElement, ObjKind::SvgElem).detach();
 }
-static size_t height_of(const Elem *e) { size_t h = 0; for (const Elem *k : e->kids) h = std::max(h, height_of(k)); return h + 1; }
 
 struct Doc final : ID2D1SvgDocument {
     LONG refs = 1;
@@ -1395,8 +1405,14 @@ struct Doc final : ID2D1SvgDocument {
     static Elem *find_id(Elem *e, const std::string &id)
     {
         if (!e) return nullptr;
-        if (const Attr *a = e->get("id"); a && a->val == id) return e;
-        for (Elem *k : e->kids) if (Elem *f = find_id(k, id)) return f;
+        std::vector<Elem *> stack;
+        stack.push_back(e);
+        while (!stack.empty()) {
+            Elem *cur = stack.back();
+            stack.pop_back();
+            if (const Attr *a = cur->get("id"); a && a->val == id) return cur;
+            for (size_t i = cur->kids.size(); i-- > 0;) stack.push_back(cur->kids[i]);
+        }
         return nullptr;
     }
     HRESULT WINAPI FindElementById(const WCHAR *id, ID2D1SvgElement **e) override
@@ -1479,9 +1495,8 @@ void WINAPI Elem::GetDocument(ID2D1SvgDocument **d)
 HRESULT Elem::can_adopt(Elem *c)
 {
     if (!c || c->life != life || (life->doc && life->doc->root == c)) return E_INVALIDARG;
-    size_t depth = 0;
-    for (const Elem *a = this; a; a = a->parent, depth++) if (a == c) return E_INVALIDARG;
-    return depth + height_of(c) > MAX_DEPTH ? E_INVALIDARG : S_OK;
+    for (const Elem *a = this; a; a = a->parent) if (a == c) return E_INVALIDARG;
+    return S_OK;
 }
 HRESULT WINAPI Elem::InsertChildBefore(ID2D1SvgElement *nc, ID2D1SvgElement *ref)
 {
@@ -1530,9 +1545,6 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
     Elem *e = nullptr;
     {
         FLock l(life->f);
-        size_t depth = 0;
-        for (const Elem *a = this; a; a = a->parent) depth++;
-        if (depth >= MAX_DEPTH) return E_INVALIDARG;
         e = new (std::nothrow) Elem(life, std::move(t));
         if (!e) return E_OUTOFMEMORY;
         kids.push_back(e);
@@ -1586,12 +1598,11 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
 }
 static const char SVG_NS[] = "http://www.w3.org/2000/svg", XLINK_NS[] = "http://www.w3.org/1999/xlink";
 struct Builder { DocLife *life; bool over = false; };
-static Elem *build(Builder &b, xmlNode *x, size_t depth)
+static Elem *build_elem_node(Builder &b, xmlNode *x)
 {
     if (x->ns && x->ns->href && strcmp((const char *)x->ns->href, SVG_NS)) return nullptr;   /* other vocabularies (editors' metadata) */
     std::string tag = (const char *)x->name;
     if (!known_tag(tag)) return nullptr;
-    if (depth > MAX_DEPTH) { b.over = true; return nullptr; }
     Elem *e = new (std::nothrow) Elem(b.life, std::move(tag));
     if (!e) { b.over = true; return nullptr; }
     for (xmlAttr *a = x->properties; a; a = a->next) {
@@ -1601,24 +1612,60 @@ static Elem *build(Builder &b, xmlNode *x, size_t depth)
         xmlChar *v = xmlNodeGetContent((xmlNode *)a);
         if (v) { e->set_string(name, (const char *)v, false); xmlFree(v); }   /* what Direct2D does not know or cannot read is left out */
     }
-    for (xmlNode *c = x->children; c && !b.over; c = c->next) {
-        if (text_tag(e->tag)) { if ((c->type == XML_TEXT_NODE || c->type == XML_CDATA_SECTION_NODE) && c->content) e->text += (const char *)c->content; continue; }
-        if (c->type != XML_ELEMENT_NODE) continue;
-        if (Elem *k = build(b, c, depth + 1)) { k->parent = e; e->kids.push_back(k); }
-    }
-    e->publish();
     return e;
+}
+static Elem *build(Builder &b, xmlNode *root_x)
+{
+    Elem *root = build_elem_node(b, root_x);
+    if (!root) return nullptr;
+    struct Frame { Elem *e; xmlNode *next_child; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) { root->Release(); b.over = true; return nullptr; }
+    stack.push_back({ root, root_x->children });
+    while (!stack.empty()) {
+        Frame &fr = stack.back();
+        if (b.over || !fr.next_child) {
+            fr.e->publish();
+            stack.pop_back();
+            continue;
+        }
+        xmlNode *c = fr.next_child;
+        fr.next_child = c->next;
+        Elem *cur_e = fr.e;
+        if (text_tag(cur_e->tag)) {
+            if ((c->type == XML_TEXT_NODE || c->type == XML_CDATA_SECTION_NODE) && c->content)
+                cur_e->text += (const char *)c->content;
+            continue;
+        }
+        if (c->type != XML_ELEMENT_NODE) continue;
+        if (Elem *k = build_elem_node(b, c)) {
+            if (!tt::try_vec_grow(cur_e->kids, cur_e->kids.size() + 1) || !tt::try_vec_grow(stack, stack.size() + 1)) {
+                k->Release();
+                b.over = true;
+                break;
+            }
+            k->parent = cur_e;
+            cur_e->kids.push_back(k);
+            stack.push_back({ k, c->children });
+        }
+    }
+    if (b.over) {
+        while (!stack.empty()) { stack.back().e->publish(); stack.pop_back(); }
+        root->Release();
+        return nullptr;
+    }
+    return root;
 }
 static HRESULT parse_xml(DocLife *life, const char *xml, size_t xml_len, Elem **out)
 {
     *out = nullptr;
     if (xml_len > (size_t)INT_MAX) return E_OUTOFMEMORY;
-    /* no XML_PARSE_NOENT / DTDLOAD: external entities and DTDs are never fetched; libxml2 limits entity amplification */
-    xmlDocPtr d = xmlReadMemory(xml ? xml : "", (int)xml_len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    /* no XML_PARSE_NOENT / DTDLOAD: external entities and DTDs are never fetched; XML_PARSE_HUGE removes libxml2's 256-depth cap */
+    xmlDocPtr d = xmlReadMemory(xml ? xml : "", (int)xml_len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
     if (!d) return E_INVALIDARG;
     Builder b{ life };
     xmlNode *r = xmlDocGetRootElement(d);
-    Elem *e = r ? build(b, r, 1) : nullptr;
+    Elem *e = r ? build(b, r) : nullptr;
     xmlFreeDoc(d);
     if (b.over) { if (e) e->Release(); return E_OUTOFMEMORY; }
     if (!e) return E_INVALIDARG;
@@ -1645,34 +1692,56 @@ static bool escape(std::string &o, const std::string &s, bool attr)
 }
 /* as Windows writes it: the attributes, then (top element) both namespaces; no empty-element tags, every child on its
  * own CRLF line indented by two spaces per level, no line end after the last tag. Text content stays on the tag's line. */
-static bool serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
+static bool serialize(const Elem *root, std::string &o, bool top)
 {
-    size_t pad = 0;
-    if (__builtin_mul_overflow(depth, (size_t)2u, &pad) || !append_spaces(o, pad) ||
-        !append_lit(o, "<", 1) || !append_lit(o, e->tag.data(), e->tag.size()))
-        return false;
-    for (const Attr &a : e->attrs) {
-        if (!append_lit(o, " ", 1) || !append_lit(o, a.name.data(), a.name.size()) ||
-            !append_lit(o, "=\"", 2) || !escape(o, e->value(a), true) || !append_lit(o, "\"", 1))
-            return false;
-    }
-    if (top) {
-        if (!append_lit(o, " xmlns=\"", 8) || !append_lit(o, SVG_NS, strlen(SVG_NS)) ||
-            !append_lit(o, "\" xmlns:xlink=\"", 15) || !append_lit(o, XLINK_NS, strlen(XLINK_NS)) ||
-            !append_lit(o, "\"", 1))
-            return false;
-    }
-    if (!append_lit(o, ">", 1)) return false;
-    if (text_tag(e->tag)) {
-        if (!escape(o, e->text, false)) return false;
-    } else {
-        if (!append_lit(o, "\r\n", 2)) return false;
-        for (const Elem *k : e->kids) {
-            if (!serialize(k, o, false, depth + 1) || !append_lit(o, "\r\n", 2)) return false;
+    struct Frame { const Elem *e; size_t depth, idx; bool top, entered; };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return false;
+    stack.push_back({ root, 0, 0, top, false });
+    while (!stack.empty()) {
+        Frame &fr = stack.back();
+        const Elem *e = fr.e;
+        size_t pad = 0;
+        if (__builtin_mul_overflow(fr.depth, (size_t)2u, &pad)) return false;
+        if (!fr.entered) {
+            if (!append_spaces(o, pad) || !append_lit(o, "<", 1) || !append_lit(o, e->tag.data(), e->tag.size()))
+                return false;
+            for (const Attr &a : e->attrs) {
+                if (!append_lit(o, " ", 1) || !append_lit(o, a.name.data(), a.name.size()) ||
+                    !append_lit(o, "=\"", 2) || !escape(o, e->value(a), true) || !append_lit(o, "\"", 1))
+                    return false;
+            }
+            if (fr.top) {
+                if (!append_lit(o, " xmlns=\"", 8) || !append_lit(o, SVG_NS, strlen(SVG_NS)) ||
+                    !append_lit(o, "\" xmlns:xlink=\"", 15) || !append_lit(o, XLINK_NS, strlen(XLINK_NS)) ||
+                    !append_lit(o, "\"", 1))
+                    return false;
+            }
+            if (!append_lit(o, ">", 1)) return false;
+            if (text_tag(e->tag)) {
+                if (!escape(o, e->text, false) ||
+                    !append_lit(o, "</", 2) || !append_lit(o, e->tag.data(), e->tag.size()) || !append_lit(o, ">", 1))
+                    return false;
+                stack.pop_back();
+                if (!stack.empty() && !append_lit(o, "\r\n", 2)) return false;
+                continue;
+            }
+            if (!append_lit(o, "\r\n", 2)) return false;
+            fr.entered = true;
         }
-        if (!append_spaces(o, pad)) return false;
+        if (fr.idx < e->kids.size()) {
+            const Elem *k = e->kids[fr.idx++];
+            size_t next_depth = fr.depth + 1;
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return false;
+            stack.push_back({ k, next_depth, 0, false, false });
+            continue;
+        }
+        if (!append_spaces(o, pad) || !append_lit(o, "</", 2) || !append_lit(o, e->tag.data(), e->tag.size()) || !append_lit(o, ">", 1))
+            return false;
+        stack.pop_back();
+        if (!stack.empty() && !append_lit(o, "\r\n", 2)) return false;
     }
-    return append_lit(o, "</", 2) && append_lit(o, e->tag.data(), e->tag.size()) && append_lit(o, ">", 1);
+    return true;
 }
 HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
 {
@@ -1768,14 +1837,20 @@ struct Draw {
     ID2D1SolidColorBrush *solid;
     D2D1_SIZE_F vp;                     /* the nearest viewport, for percentages */
     std::vector<const Elem *> uses;     /* the <use> targets being drawn: no cycles */
-    size_t depth = 0;                   /* nesting, <use> included: bounds the stack */
     size_t budget = 1u << 20;           /* <use> fan-out guard (10 uses of 10 uses ... is exponential) */
     std::unordered_map<std::string_view, const Elem *> ids;   /* the first element of each id in document order */
 };
-static void index_ids(Draw &d, const Elem *e)
+static void index_ids(Draw &d, const Elem *root)
 {
-    if (const Attr *a = e->get("id")) d.ids.emplace(a->val, e);   /* emplace keeps the first */
-    for (const Elem *k : e->kids) index_ids(d, k);
+    if (!root) return;
+    std::vector<const Elem *> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        const Elem *e = stack.back();
+        stack.pop_back();
+        if (const Attr *a = e->get("id")) d.ids.emplace(a->val, e);   /* emplace keeps the first */
+        for (size_t i = e->kids.size(); i-- > 0;) stack.push_back(e->kids[i]);
+    }
 }
 static const Elem *by_id(const Draw &d, std::string_view id)
 {
@@ -2197,10 +2272,8 @@ static void draw_elem(Draw &d, const Elem *e, Style s, Mat xf, bool referenced, 
     if ((kw(e, "display", K_DISPLAY, v) && v) || t == "defs" || t == "title" || t == "desc" || t == "stop" || t == "clipPath"
         || t == "linearGradient" || t == "radialGradient" || (t == "symbol" && !referenced))
         return;
-    if (d.depth >= 2 * MAX_DEPTH) return;
-    d.depth++;
+    if (tt_stack_ends(65536)) return;
     draw_body(d, e, s, xf, referenced, use_size);
-    d.depth--;
 }
 static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced, const D2D1_SIZE_F *use_size)
 {
@@ -2271,7 +2344,7 @@ static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced,
         const Elem *r = by_href(d, e);
         bool cycle = std::find(d.uses.begin(), d.uses.end(), r) != d.uses.end();
         for (const Elem *a = e; a && !cycle; a = a->parent) cycle = a == r;
-        if (r && !cycle && d.uses.size() < MAX_USE_DEPTH) {
+        if (r && !cycle && !tt_stack_ends(65536)) {
             bool has_w = e->get("width") != nullptr, has_h = e->get("height") != nullptr;
             D2D1_SIZE_F usz = { has_w ? num(d, e, "width", d.vp.width) : NAN, has_h ? num(d, e, "height", d.vp.height) : NAN };
             d.uses.push_back(r);

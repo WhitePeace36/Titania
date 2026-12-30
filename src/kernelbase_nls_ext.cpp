@@ -26,6 +26,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_scratch.h"
 #include "util/handle_rights.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -154,17 +155,7 @@ static_assert(sizeof(EVENT_DATA_DESCRIPTOR_KB4) == 16, "EVENT_DATA_DESCRIPTOR AB
  * ============================================================================ */
 
 using SaveLastError = tt::KeepLastError;
-
-struct GuestScratch {
-    BYTE *ptr = nullptr;
-    size_t cap = 0;
-    GuestScratch() = default;
-    explicit GuestScratch(size_t n) : ptr(n ? (BYTE *)tt_heap_alloc(n, true) : nullptr), cap(ptr ? n : 0) {}
-    ~GuestScratch() { if (ptr) tt_heap_free(ptr); }
-    GuestScratch(const GuestScratch &) = delete;
-    GuestScratch &operator=(const GuestScratch &) = delete;
-    explicit operator bool() const { return ptr != nullptr; }
-};
+using GuestScratch = tt::GuestScratchBuf;
 
 template <class Fn>
 static Fn builtin_fn(void **slot, const char *dll, const char *name)
@@ -2439,19 +2430,16 @@ static WINAPI BOOL tt_NlsDispatchAnsiEnumProc(DWORD lcid, void *lpEnumProc, DWOR
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-        sc.ptr = (BYTE *)tt_heap_alloc(total, true);
-        if (!sc.ptr) {
+        if (!sc.alloc(total)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-        sc.cap = total;
         g1 = (char *)sc.ptr;
         g2 = (char *)(sc.ptr + n1);
         memcpy(g1, a1.c_str(), n1);
         if (lpString2) memcpy(g2, a2.c_str(), n2);
         else g2[0] = 0;
     }
-    tt::UnwindUndo sc_undo(sc.ptr, [](void *p) { tt_heap_free(p); });
 
     switch (dwCallbackType) {
     case 0: /* BOOL (WINAPI *)(LPSTR) */

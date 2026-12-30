@@ -39,6 +39,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <unordered_set>
 #include <unistd.h>
 #include <algorithm>
 #include <cstddef>
@@ -1355,48 +1356,218 @@ public:
         SelfHold &operator=(const SelfHold &) = delete;
     };
     enum class Over { no, replace, merge };   /* what a copy does to a storage of the same name; a stream is replaced by both */
-    HRESULT copy_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t from, uint32_t from_gen,
-                         IStorage *dst, bool no_stg, bool no_stm, const std::vector<ustr> &skip_names, int depth = 0)
+    HRESULT copy_stream_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t n, uint32_t n_gen,
+                                IStorage *dst, const WCHAR *gas, Over over)
     {
-        if (depth > cfb::MAX_DEPTH) return cfb::STG_E_INSUFFICIENTMEMORY;
-        struct ChildSnap { uint32_t node, gen; cfb::Info info; };
-        GUID c;
-        DWORD state = 0;
-        auto *children = new (std::nothrow) std::vector<ChildSnap>();
-        if (!children) return cfb::STG_E_INSUFFICIENTMEMORY;
-        tt::UnwindUndo ch_u(children, [](void *p) { delete static_cast<std::vector<ChildSnap> *>(p); });
-        {
-            Lock l(doc);
-            if (!valid() || !sc->ok() || !t->alive(from, from_gen)) { ch_u.end(); delete children; return cfb::STG_E_REVERTED; }
-            cfb::Info in;
-            HRESULT hr = t->info(from, in);
-            if (hr < 0) { ch_u.end(); delete children; return hr; }
-            memcpy(&c, in.clsid, 16);
-            state = in.state;
-            std::vector<uint32_t> k;
-            if ((hr = t->kids(from, k)) < 0) { ch_u.end(); delete children; return hr; }
-            for (uint32_t n : k) {
-                cfb::Info ci;
-                if ((hr = t->info(n, ci)) < 0) { ch_u.end(); delete children; return hr; }
-                if ((ci.type == cfb::T_STORAGE && no_stg) || (ci.type == cfb::T_STREAM && no_stm)) continue;
-                bool skip = false;
-                for (const ustr &sn : skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
-                if (skip) continue;
-                if (!tt::try_vec_grow(*children, children->size() + 1)) { ch_u.end(); delete children; return cfb::STG_E_INSUFFICIENTMEMORY; }
-                children->push_back({ n, t->gen(n), std::move(ci) });
-            }
-        }
         HRESULT hr;
-        { tt::AppCall app; hr = dst->SetClass(c); }
-        if (hr >= 0) {
-            { tt::AppCall app; dst->SetStateBits(state, ~0u); }
-            for (const ChildSnap &ch : *children) {
-                if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), Over::merge, depth, no_stg, no_stm)) < 0)
-                    break;
-            }
+        constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+        IStream *s = nullptr;
+        { tt::AppCall app; hr = dst->CreateStream(gas, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s); }
+        if (hr < 0) return hr;
+        if (!s) return cfb::STG_E_INVALIDPOINTER;
+        tt::CallRefs refs;
+        refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream *>(p)); });
+        if (!tt_probe_com_iface(s, 5, true)) {
+            refs.undo(s);
+            { tt::AppCall app; dst->DestroyElement(gas); }
+            return cfb::STG_E_INVALIDPOINTER;
         }
-        ch_u.end();
-        delete children;
+        uint8_t *buf = (uint8_t *)tt_heap_alloc(65536, false);
+        if (!buf) {
+            refs.undo(s);
+            { tt::AppCall app; dst->DestroyElement(gas); }
+            return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        refs.hold(buf, tt_heap_free);
+        for (uint64_t off = 0;;) {
+            size_t got = 0;
+            {
+                Lock l(doc);
+                if (!valid() || !sc->ok() || !t->alive(n, n_gen)) { hr = cfb::STG_E_REVERTED; break; }
+                hr = t->read(n, off, buf, 65536, &got);
+            }
+            if (hr < 0 || !got) break;
+            hr = tt_istream_write_exact(s, buf, got, nullptr, cfb::STG_E_WRITEFAULT);
+            if (hr < 0) break;   /* a move destroys the source after S_OK */
+            off += got;
+        }
+        refs.undo(buf);
+        refs.undo(s);
+        if (hr < 0) { tt::AppCall app; dst->DestroyElement(gas); }   /* a cut element does not stay (Win11 26100) */
+        return hr < 0 ? hr : S_OK;
+    }
+    static WCHAR *dup_guest_wstr(const WCHAR *as)
+    {
+        size_t alen = 0;
+        while (as[alen]) alen++;
+        WCHAR *gas = (WCHAR *)tt_heap_alloc((alen + 1) * sizeof(WCHAR), false);
+        if (!gas) return nullptr;
+        memcpy(gas, as, (alen + 1) * sizeof(WCHAR));
+        return gas;
+    }
+    HRESULT copy_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t root_from, uint32_t root_gen,
+                         IStorage *root_dst, bool no_stg, bool no_stm, const std::vector<ustr> &skip_names)
+    {
+        struct ChildSnap { uint32_t node, gen; cfb::Info info; };
+        struct Frame {
+            uint32_t from, from_gen;
+            IStorage *dst;
+            bool owned_dst;
+            IStorage *parent_dst;
+            WCHAR *gas;
+            bool made;
+            bool entered = false;
+            std::vector<ChildSnap> children;
+            size_t next_child = 0;
+        };
+        struct CopyState {
+            std::vector<Frame> frames;
+            std::unordered_set<uint32_t> active;
+            static void unwind(void *p) {
+                auto *st = static_cast<CopyState *>(p);
+                if (!st) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(st, unwind, false, true);
+                    while (!st->frames.empty()) {
+                        Frame f = std::move(st->frames.back());
+                        st->frames.pop_back();
+                        if (f.gas) tt_heap_free(f.gas);
+                        if (f.owned_dst && f.dst) tt::com_release_safe(f.dst);
+                    }
+                    retry.end();
+                } else {
+                    for (Frame &f : st->frames) {
+                        if (f.gas) { tt_heap_free(f.gas); f.gas = nullptr; }
+                    }
+                }
+                delete st;
+            }
+        };
+        auto *st = new (std::nothrow) CopyState();
+        if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
+        if (!tt::try_vec_grow(st->frames, 1) || !tt::try_hash_insert_probe(st->active)) {
+            delete st;
+            return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        st->frames.push_back(Frame{ root_from, root_gen, root_dst, false, nullptr, nullptr, false, false, {}, 0 });
+        st->active.insert(root_from);
+        tt::UnwindUndo st_u(st, CopyState::unwind);
+
+        constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+        HRESULT hr = S_OK;
+        auto pop_frame = [&](bool failed) {
+            Frame f = std::move(st->frames.back());
+            st->frames.pop_back();
+            st->active.erase(f.from);
+            if (f.owned_dst && f.dst) tt::com_release_safe(f.dst);
+            if (failed && f.made && f.parent_dst && f.gas) {
+                tt::AppCall app;
+                f.parent_dst->DestroyElement(f.gas);
+            }
+            if (f.gas) tt_heap_free(f.gas);
+        };
+
+        while (!st->frames.empty()) {
+            if (hr < 0) {
+                pop_frame(true);
+                continue;
+            }
+            Frame &fr = st->frames.back();
+            if (!fr.entered) {
+                GUID c;
+                DWORD state = 0;
+                const bool is_root = st->frames.size() == 1;
+                {
+                    Lock l(doc);
+                    if (!valid() || !sc->ok() || !t->alive(fr.from, fr.from_gen)) {
+                        hr = cfb::STG_E_REVERTED;
+                    } else {
+                        cfb::Info in;
+                        hr = t->info(fr.from, in);
+                        if (hr >= 0) {
+                            memcpy(&c, in.clsid, 16);
+                            state = in.state;
+                            std::vector<uint32_t> k;
+                            hr = t->kids(fr.from, k);
+                            if (hr >= 0) {
+                                for (uint32_t n : k) {
+                                    cfb::Info ci;
+                                    if ((hr = t->info(n, ci)) < 0) break;
+                                    if ((ci.type == cfb::T_STORAGE && no_stg) || (ci.type == cfb::T_STREAM && no_stm)) continue;
+                                    if (is_root) {
+                                        bool skip = false;
+                                        for (const ustr &sn : skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
+                                        if (skip) continue;
+                                    }
+                                    if (!tt::try_vec_grow(fr.children, fr.children.size() + 1)) {
+                                        hr = cfb::STG_E_INSUFFICIENTMEMORY;
+                                        break;
+                                    }
+                                    fr.children.push_back({ n, t->gen(n), std::move(ci) });
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hr < 0) continue;
+                { tt::AppCall app; hr = fr.dst->SetClass(c); }
+                if (hr < 0) continue;
+                { tt::AppCall app; fr.dst->SetStateBits(state, ~0u); }
+                fr.entered = true;
+            }
+            if (fr.next_child >= fr.children.size()) {
+                pop_frame(false);
+                continue;
+            }
+            const ChildSnap ch = fr.children[fr.next_child++];
+            WCHAR *gas = dup_guest_wstr((const WCHAR *)ch.info.name.c_str());
+            if (!gas) { hr = cfb::STG_E_INSUFFICIENTMEMORY; continue; }
+            if (ch.info.type == cfb::T_STREAM) {
+                tt::CallRefs name_refs;
+                name_refs.hold(gas, tt_heap_free);
+                hr = copy_stream_foreign(sc, t, ch.node, ch.gen, fr.dst, gas, Over::merge);
+                continue;
+            }
+            if (st->active.count(ch.node)) {
+                tt_heap_free(gas);
+                hr = cfb::STG_E_ACCESSDENIED;
+                continue;
+            }
+            IStorage *sub = nullptr;
+            bool made = true;
+            IStorage *cur_dst = fr.dst;
+            {
+                tt::CallRefs tmp_refs;
+                tmp_refs.hold(gas, tt_heap_free);
+                { tt::AppCall app; hr = cur_dst->CreateStorage(gas, RW_EX, 0, 0, &sub); }
+                if (hr == cfb::STG_E_FILEALREADYEXISTS) {
+                    { tt::AppCall app; hr = cur_dst->OpenStorage(gas, nullptr, RW_EX, nullptr, 0, &sub); }
+                    made = hr == cfb::STG_E_FILENOTFOUND;
+                    if (made) { tt::AppCall app; hr = cur_dst->CreateStorage(gas, STGM_CREATE | RW_EX, 0, 0, &sub); }
+                }
+                if (hr < 0) continue;
+                if (!sub) { hr = cfb::STG_E_INVALIDPOINTER; continue; }
+                tmp_refs.hold(sub, [](void *p) { tt::com_release_safe(static_cast<IStorage *>(p)); });
+                if (!tt_probe_com_iface(sub, 17, true)) {
+                    tmp_refs.undo(sub);
+                    if (made) { tt::AppCall app; cur_dst->DestroyElement(gas); }
+                    hr = cfb::STG_E_INVALIDPOINTER;
+                    continue;
+                }
+                if (!tt::try_vec_grow(st->frames, st->frames.size() + 1) || !tt::try_hash_insert_probe(st->active)) {
+                    tmp_refs.undo(sub);
+                    if (made) { tt::AppCall app; cur_dst->DestroyElement(gas); }
+                    hr = cfb::STG_E_INSUFFICIENTMEMORY;
+                    continue;
+                }
+                tmp_refs.give(sub);
+                tmp_refs.give(gas);
+            }
+            st->active.insert(ch.node);
+            st->frames.push_back(Frame{ ch.node, ch.gen, sub, true, cur_dst, gas, made, false, {}, 0 });
+        }
+        st_u.end();
+        delete st;
         return hr < 0 ? hr : S_OK;
     }
     /* a copy of this storage into d (both locked). What would write into the source, or put a stream in the place of a storage
@@ -1571,53 +1742,16 @@ public:
     }
     HRESULT copy_one_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t n, uint32_t n_gen,
                              const cfb::Info &in, IStorage *dst, const WCHAR *as, Over over,
-                             int depth = 0, bool no_stg = false, bool no_stm = false)
+                             bool no_stg = false, bool no_stm = false)
     {
         HRESULT hr;
         constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
-        size_t alen = 0;
-        while (as[alen]) alen++;
-        WCHAR *gas = (WCHAR *)tt_heap_alloc((alen + 1) * sizeof(WCHAR), false);
+        WCHAR *gas = dup_guest_wstr(as);
         if (!gas) return cfb::STG_E_INSUFFICIENTMEMORY;
-        memcpy(gas, as, (alen + 1) * sizeof(WCHAR));
         tt::CallRefs name_refs;
         name_refs.hold(gas, tt_heap_free);
-        if (in.type == cfb::T_STREAM) {
-            IStream *s = nullptr;
-            { tt::AppCall app; hr = dst->CreateStream(gas, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s); }
-            if (hr < 0) return hr;
-            if (!s) return cfb::STG_E_INVALIDPOINTER;
-            tt::CallRefs refs;
-            refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IStream *>(p)); });
-            if (!tt_probe_com_iface(s, 5, true)) {
-                refs.undo(s);
-                { tt::AppCall app; dst->DestroyElement(gas); }
-                return cfb::STG_E_INVALIDPOINTER;
-            }
-            uint8_t *buf = (uint8_t *)tt_heap_alloc(65536, false);
-            if (!buf) {
-                refs.undo(s);
-                { tt::AppCall app; dst->DestroyElement(gas); }
-                return cfb::STG_E_INSUFFICIENTMEMORY;
-            }
-            refs.hold(buf, tt_heap_free);
-            for (uint64_t off = 0;;) {
-                size_t got = 0;
-                {
-                    Lock l(doc);
-                    if (!valid() || !sc->ok() || !t->alive(n, n_gen)) { hr = cfb::STG_E_REVERTED; break; }
-                    hr = t->read(n, off, buf, 65536, &got);
-                }
-                if (hr < 0 || !got) break;
-                hr = tt_istream_write_exact(s, buf, got, nullptr, cfb::STG_E_WRITEFAULT);
-                if (hr < 0) break;   /* a move destroys the source after S_OK */
-                off += got;
-            }
-            refs.undo(buf);
-            refs.undo(s);
-            if (hr < 0) { tt::AppCall app; dst->DestroyElement(gas); }   /* a cut element does not stay (Win11 26100) */
-            return hr < 0 ? hr : S_OK;
-        }
+        if (in.type == cfb::T_STREAM)
+            return copy_stream_foreign(sc, t, n, n_gen, dst, gas, over);
         IStorage *sub = nullptr;
         bool made = true;
         { tt::AppCall app; hr = dst->CreateStorage(gas, (over == Over::replace ? STGM_CREATE : 0u) | RW_EX, 0, 0, &sub); }
@@ -1637,7 +1771,7 @@ public:
             return cfb::STG_E_INVALIDPOINTER;
         }
         static const std::vector<ustr> no_skip;
-        hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip, depth + 1);
+        hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip);
         refs.undo(sub);
         if (hr < 0 && made) { tt::AppCall app; dst->DestroyElement(gas); }
         return hr;

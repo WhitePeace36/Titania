@@ -42,6 +42,7 @@
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_scratch.h"
 #include "util/code_ptr.h"
 #include "util/try_alloc.h"
 #include "codepage.h"
@@ -126,16 +127,7 @@ static_assert(sizeof(CONSOLE_HISTORY_INFO_K32) == 16, "CONSOLE_HISTORY_INFO ABI 
  * ============================================================================ */
 
 using SaveLastError = tt::KeepLastError;
-
-struct GuestScratch {
-    BYTE *ptr;
-    size_t cap;
-    explicit GuestScratch(size_t n) : ptr((BYTE *)tt_heap_alloc(n, true)), cap(ptr ? n : 0) {}
-    ~GuestScratch() { if (ptr) tt_heap_free(ptr); }
-    GuestScratch(const GuestScratch &) = delete;
-    GuestScratch &operator=(const GuestScratch &) = delete;
-    explicit operator bool() const { return ptr != nullptr; }
-};
+using GuestScratch = tt::GuestScratchBuf;
 
 template <class Fn>
 static Fn builtin_fn(void **slot, const char *dll, const char *name)

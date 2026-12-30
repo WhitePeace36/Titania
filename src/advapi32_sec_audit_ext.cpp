@@ -41,6 +41,7 @@
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_scratch.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -135,14 +136,7 @@ static bool safe_read_astr(const char *s, size_t, std::string &out) { return tt_
 static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out) { return tt_peek_guest_wstr(s, out); }
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
-
-struct GuestScratch {
-    void *p;
-    explicit GuestScratch(size_t n) : p(tt_heap_alloc(n, true)) {}
-    ~GuestScratch() { if (p) tt_heap_free(p); }
-    GuestScratch(const GuestScratch &) = delete;
-    GuestScratch &operator=(const GuestScratch &) = delete;
-};
+using GuestScratch = tt::GuestScratchBuf;
 
 static WCHAR *local_dup_wstr(const std::u16string &s)
 {
@@ -487,11 +481,11 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
     }
     /* Allocate priv_buf + priv_len on guest heap so tt_probe_write_range (<= tt_probe_user_max()) succeeds on non-LAA i386. */
     GuestScratch scratch(512 + sizeof(DWORD));
-    if (!scratch.p) {
+    if (!scratch.ptr) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
         return FALSE;
     }
-    BYTE *priv_buf = reinterpret_cast<BYTE *>(scratch.p);
+    BYTE *priv_buf = scratch.ptr;
     DWORD *priv_len = reinterpret_cast<DWORD *>(priv_buf + 512);
     *priv_len = 512;
     BOOL ok = acbt(const_cast<SD_ *>(sd), self_sid, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */,
@@ -550,11 +544,11 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
         return FALSE;
     }
     GuestScratch scratch(scratch_sz);
-    if (!scratch.p) {
+    if (!scratch.ptr) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
         return FALSE;
     }
-    BYTE *priv_buf = reinterpret_cast<BYTE *>(scratch.p);
+    BYTE *priv_buf = scratch.ptr;
     ULONG *priv_len = reinterpret_cast<ULONG *>(priv_buf + 512);
     *priv_len = 512;
     NTSTATUS_S *nt_st = reinterpret_cast<NTSTATUS_S *>(priv_buf + 512 + sizeof(ULONG));

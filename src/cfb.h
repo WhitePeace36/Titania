@@ -298,8 +298,6 @@ private:
  * elements of the same name are replaced). `skip` names top-level elements to leave out. */
 HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams);
 
-/* storages nested deeper than this are not copied into a program's own IStorage (recursion bound; real files nest a few levels) */
-constexpr int MAX_DEPTH = 200;
 /* false when n bytes cannot be allocated (checked before vectors sized from file contents) */
 bool can_alloc(uint64_t n);
 

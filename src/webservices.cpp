@@ -635,23 +635,29 @@ static HRESULT try_copy_ws_chars(const WS_STRING &s, std::u16string &dst) {
     return S_OK;
 }
 
-static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst, int depth = 0) {
-    if (!src) { *dst = nullptr; return S_OK; }
-    if (depth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
-    WS_FAULT_CODE snap{};
-    if (!ws_take(src, &snap)) return E_INVALIDARG;
-    WS_XML_STRING localName{}, ns{};
-    if (!snap_xml_string(&snap.value.localName, localName) || !snap_xml_string(&snap.value.ns, ns))
-        return E_INVALIDARG;
-    WS_FAULT_CODE *c = (WS_FAULT_CODE *)heap_alloc_zero(heap, sizeof(WS_FAULT_CODE));
-    if (!c) return WS_E_QUOTA_EXCEEDED;
-    HRESULT hr = heap_dup_xml_string(heap, localName, &c->value.localName);
-    if (FAILED(hr)) return hr;
-    hr = heap_dup_xml_string(heap, ns, &c->value.ns);
-    if (FAILED(hr)) return hr;
-    hr = deep_copy_fault_code(heap, snap.subCode, &c->subCode, depth + 1);
-    if (FAILED(hr)) return hr;
-    *dst = c;
+static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst) {
+    *dst = nullptr;
+    WS_FAULT_CODE **outSlot = dst;
+    std::unordered_set<const WS_FAULT_CODE *> seen;
+    for (const WS_FAULT_CODE *cur = src; cur;) {
+        if (seen.count(cur)) return WS_E_QUOTA_EXCEEDED;
+        if (!tt::try_hash_insert_probe(seen)) return E_OUTOFMEMORY;
+        seen.insert(cur);
+        WS_FAULT_CODE snap{};
+        if (!ws_take(cur, &snap)) return E_INVALIDARG;
+        WS_XML_STRING localName{}, ns{};
+        if (!snap_xml_string(&snap.value.localName, localName) || !snap_xml_string(&snap.value.ns, ns))
+            return E_INVALIDARG;
+        WS_FAULT_CODE *c = (WS_FAULT_CODE *)heap_alloc_zero(heap, sizeof(WS_FAULT_CODE));
+        if (!c) return WS_E_QUOTA_EXCEEDED;
+        HRESULT hr = heap_dup_xml_string(heap, localName, &c->value.localName);
+        if (FAILED(hr)) return hr;
+        hr = heap_dup_xml_string(heap, ns, &c->value.ns);
+        if (FAILED(hr)) return hr;
+        *outSlot = c;
+        outSlot = &c->subCode;
+        cur = snap.subCode;
+    }
     return S_OK;
 }
 

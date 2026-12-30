@@ -28,6 +28,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/stack_room.h"
 #include "util/oleaut_decl.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
@@ -36,6 +37,7 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace orpc;
@@ -183,10 +185,9 @@ static const Type *vt_type(USHORT vt)
     return nullptr;
 }
 
-/* nesting of variants and arrays in one value: a deeper one (or a cycle of by-reference variants)
- * fails the call instead of overflowing the stack */
-struct DepthW { Wr &w; bool ok; DepthW(Wr &x) : w(x), ok(++x.depth <= MAX_DEPTH) { if (!ok && w.err >= 0) w.err = BAD_STUB_DATA; } ~DepthW() { w.depth--; } };
-struct DepthR { Rd &r; bool ok; DepthR(Rd &x) : r(x), ok(++x.depth <= MAX_DEPTH) { if (!ok) r.err = BAD_STUB_DATA; } ~DepthR() { r.depth--; } };
+/* nesting of variants and arrays in one value: bound by real stack room rather than an artificial depth cap */
+struct DepthW { Wr &w; bool ok; DepthW(Wr &x) : w(x), ok(!tt_stack_ends(65536)) { if (!ok && w.err >= 0) w.err = BAD_STUB_DATA; } };
+struct DepthR { Rd &r; bool ok; DepthR(Rd &x) : r(x), ok(!tt_stack_ends(65536)) { if (!ok) r.err = BAD_STUB_DATA; } };
 
 static void put_sa(Wr &w, SA *sa, const Ctx &c)
 {
@@ -1053,14 +1054,13 @@ int tlb_find(const Tlb &t, const GUID &g)
     }
     return -1;
 }
-bool tlb_iface(Tlb &t, int idx, Iface *f, int depth);
-const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param = false);
+bool tlb_iface(Tlb &t, int idx, Iface *f);
+const Type *tlb_type(Tlb &t, int32_t td, bool byptr, bool is_param = false);
 bool tlb_load(const WCHAR *spec, Tlb &t);
 bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes);
 bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out);
 void guid_str(const GUID &g, char *b);
 const Type T_BUSY = mk(K_SKIP, 0);   /* a record being described: met again, it is a cycle */
-constexpr int TLB_DEPTH = 16;        /* aliases, imports and nested records */
 
 /* the library an imported hreftype comes from (ImpInfo -> ImpFile: the LIBID and version, found in the
  * registry as LoadRegTypeLib does) and the index of the type in it; false: not available */
@@ -1101,9 +1101,9 @@ int tlb_import_kind(const Tlb &t, int32_t href)
 
 /* a user-defined type (hreftype): interface, record, enum or alias; byptr: it is the target of a VT_PTR
  * (an interface is only ever passed by pointer) */
-const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param = false)
+const Type *tlb_href(Tlb &t, int32_t href, bool byptr, bool is_param = false)
 {
-    if (depth > TLB_DEPTH) return nullptr;
+    if (tt_stack_ends(65536)) return nullptr;
     if (href & 1) {   /* imported */
         int kind = tlb_import_kind(t, href);
         if (kind < 0) return nullptr;
@@ -1127,7 +1127,7 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
          * interface pointer, and the proxy called through an integer: resolve it in its own library */
         Tlb lib; int idx = -1;
         if (!tlb_import(t, href, lib, &idx)) return nullptr;
-        return tlb_href(lib, idx * 0x64, byptr, depth + 1, is_param);
+        return tlb_href(lib, idx * 0x64, byptr, is_param);
     }
     int idx = href / 0x64;
     if (href % 0x64 || idx < 0 || idx >= t.ntypes) return nullptr;
@@ -1161,10 +1161,10 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
             r = t.i32(at + 12);
         }
         int32_t target = def_href != -1 ? def_href : first_href;
-        return target != -1 ? tlb_href(t, target, true, depth + 1, false) : iface(&IID_IUnknown);
+        return target != -1 ? tlb_href(t, target, true, false) : iface(&IID_IUnknown);
     }
     case 0: return &T_I4;                                              /* TKIND_ENUM */
-    case 6: return tlb_type(t, t.i32(ti + 0x54), byptr, depth + 1, is_param);    /* TKIND_ALIAS: datatype1 */
+    case 6: return tlb_type(t, t.i32(ti + 0x54), byptr, is_param);    /* TKIND_ALIAS: datatype1 */
     case 1: {                                                          /* TKIND_RECORD: its fields */
         auto it = t.memo.find(href | 0x40000000);
         if (it != t.memo.end()) return it->second == &T_BUSY ? nullptr : it->second;   /* a cycle: not marshallable */
@@ -1185,7 +1185,7 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
         for (int i = 0; i < nvars && good; i++) {
             int32_t len = t.i32(rec) & 0xFFFF;
             if (len < 20 || !t.ok(rec, (size_t)len)) { good = false; break; }
-            const Type *ft = tlb_type(t, t.i32(rec + 4), false, depth + 1);
+            const Type *ft = tlb_type(t, t.i32(rec + 4), false);
             uint32_t off = (uint32_t)t.i32(rec + 16);   /* OffsValue (+12 is VarKind and the record size: every record failed) */
             if (!ft || off > size || ft->mem > size - off) { good = false; break; }   /* the field must lie inside the record */
             if (t.i32(rec + 12) & 0xFFFF) { good = false; break; }   /* VarKind: only VAR_PERINSTANCE is a field */
@@ -1223,9 +1223,9 @@ uint16_t tlb_vt(const Tlb &t, int32_t td)
     if (t.td_off < 0 || td >= t.td_len) return 0;
     return (uint16_t)(t.u16((size_t)t.td_off + td) & VT_TYPEMASK);
 }
-const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
+const Type *tlb_type(Tlb &t, int32_t td, bool byptr, bool is_param)
 {
-    if (depth > TLB_DEPTH) return nullptr;
+    if (tt_stack_ends(65536)) return nullptr;
     uint16_t vt;
     int32_t ref = 0;
     if (td < 0) vt = (uint16_t)(td & VT_TYPEMASK);
@@ -1268,7 +1268,7 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
             uint32_t ce = (uint32_t)t.i32(a + 8 + (size_t)k * 8);
             if (!ce || !tt::checked_mul(total, (uint64_t)ce, &total) || total > UINT32_MAX) return nullptr;
         }
-        const Type *el = tlb_type(t, t.i32(a), false, depth + 1, false);
+        const Type *el = tlb_type(t, t.i32(a), false, false);
         uint64_t bytes = 0;
         if (!el || !el->mem || !tt::checked_mul(total, (uint64_t)el->mem, &bytes) || bytes > UINT32_MAX) return nullptr;
         bool plain = (el->kind >= K_I1 && el->kind <= K_R8) || el->kind == K_FLAT;
@@ -1295,11 +1295,11 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
         if (!arr) return nullptr;
         return is_param ? ptr_to(arr) : arr;
     }
-    case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref, byptr, depth + 1, is_param);
+    case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref, byptr, is_param);
     case VT_PTR: {
         if (td < 0) return nullptr;
         int32_t inner = tlb_inner(ref);
-        const Type *sub = tlb_type(t, inner, true, depth + 1, false);
+        const Type *sub = tlb_type(t, inner, true, false);
         if (!sub) return nullptr;
         /* IFoo* (VT_PTR to a user-defined interface) is the interface pointer itself */
         if (inner >= 0 && tlb_vt(t, inner) == VT_USERDEFINED && sub->kind == K_IFACE) return sub;
@@ -1309,9 +1309,9 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
     return nullptr;
 }
 /* the size of a by-value argument of typedesc td (i386 stack bytes before rounding); 0: unknown */
-uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
+uint32_t tlb_arg_size(Tlb &t, int32_t td)
 {
-    if (depth > TLB_DEPTH) return 0;
+    if (tt_stack_ends(65536)) return 0;
     uint16_t vt = tlb_vt(t, td);
     switch (vt) {
     case VT_I1: case VT_UI1: return 1;
@@ -1333,7 +1333,7 @@ uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
             if (!tlb_import(t, href, lib, &idx)) return 0;
             size_t ti = lib.ti_off + (size_t)idx * 0x64;
             int k = lib.i32(ti) & 0xF;
-            if (k == 6) return tlb_arg_size(lib, lib.i32(ti + 0x54), depth + 1);
+            if (k == 6) return tlb_arg_size(lib, lib.i32(ti + 0x54));
             if (k == 3 || k == 4 || k == 5) return PTR;
             return k == 0 ? 4 : (k == 1 || k == 7) ? (uint32_t)lib.i32(ti + 0x50) : 0;
         }
@@ -1341,85 +1341,105 @@ uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
         if (href % 0x64 || idx < 0 || idx >= t.ntypes) return 0;
         size_t ti = t.ti_off + (size_t)idx * 0x64;
         int k = t.i32(ti) & 0xF;
-        if (k == 6) return tlb_arg_size(t, t.i32(ti + 0x54), depth + 1);   /* alias */
-        if (k == 0) return 4;                                               /* enum */
-        if (k == 3 || k == 4 || k == 5) return PTR;                         /* interface, dispatch, coclass */
+        if (k == 6) return tlb_arg_size(t, t.i32(ti + 0x54));   /* alias */
+        if (k == 0) return 4;                                    /* enum */
+        if (k == 3 || k == 4 || k == 5) return PTR;              /* interface, dispatch, coclass */
         if (k == 1 || k == 7) { uint32_t n = (uint32_t)t.i32(ti + 0x50); return n <= 0xFFFF ? n : 0; }   /* record, union */
         return 0;
     }
     }
     return 0;
 }
-/* the functions of TKIND_INTERFACE / dual TKIND_DISPATCH idx and its bases into f */
-bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
+/* the functions of TKIND_INTERFACE / dual TKIND_DISPATCH idx and its bases into f (iterative, cycle-checked) */
+bool tlb_iface(Tlb &t, int start_idx, Iface *f)
 {
-    if (depth > 16) return false;
-    size_t ti = t.ti_off + (size_t)idx * 0x64;
-    int kind = t.i32(ti) & 0xF;
-    int32_t flags = t.i32(ti + 0x30);
-    if (kind == 4 && !(flags & 0x40 /* TYPEFLAG_FDUAL */)) { dispatch_methods(f); return true; }   /* pure dispinterface */
-    int32_t base = t.i32(ti + 0x54);   /* datatype1: the inherited interface */
-    if (base != -1) {
+    std::vector<int> chain;
+    std::unordered_set<int> seen;
+    int cur = start_idx;
+    while (cur >= 0) {
+        if (cur >= t.ntypes || seen.count(cur)) return false;
+        if (!tt::try_hash_insert_probe(seen) || !tt::try_vec_grow(chain, chain.size() + 1)) return false;
+        seen.insert(cur);
+        chain.push_back(cur);
+        size_t ti = t.ti_off + (size_t)cur * 0x64;
+        int kind = t.i32(ti) & 0xF;
+        int32_t flags = t.i32(ti + 0x30);
+        if (kind == 4 && !(flags & 0x40 /* TYPEFLAG_FDUAL */)) break;
+        int32_t base = t.i32(ti + 0x54);
+        if (base == -1 || (base & 1)) break;
         if (base < 0) return false;
-        if (base & 1) {
-            if (t.imp_off < 0) return false;
-            size_t io = 0;
-            if (!tt::checked_add((size_t)t.imp_off, (size_t)(base & ~3), &io)) return false;
-            GUID g; if (!t.guid(t.i32(io + 8), &g)) return false;
-            if (g == IID_IDispatch_) dispatch_methods(f);
-            else if (!(g == IID_IUnknown)) {
-                const Iface *b = lookup(g);
-                if (!b) return false;
-                for (uint32_t i = 3; i < b->nmethods && i < f->nmethods; i++) f->m[i] = b->m[i];
-            }
-        } else if (base % 0x64 == 0 && base / 0x64 < t.ntypes && !tlb_iface(t, base / 0x64, f, depth + 1)) return false;
-    } else if (kind == 4) dispatch_methods(f);
-    int nfuncs = t.i32(ti + 0x18) & 0xFFFF;
-    int32_t rec_off = t.i32(ti + 4);
-    if (nfuncs > 0 && rec_off < 0) return false;
-    size_t rec = (size_t)rec_off + 4;
-    uint32_t vsize = t.syskind == 3 ? 8 : 4;
-    for (int i = 0; i < nfuncs; i++) {
-        int32_t len = t.i32(rec) & 0xFFFF;
-        if (len < 24 || !t.ok(rec, (size_t)len)) return false;
-        uint32_t slot = t.u16(rec + 12) / vsize;
-        int nargs = t.u16(rec + 20);
-        int32_t fkccic = t.i32(rec + 16);
-        if ((fkccic & 7) == 4 /* FUNC_DISPATCH */) { rec += (size_t)len; continue; }
-        if ((size_t)nargs * 12 > (size_t)len - 24) return false;
-        size_t pi = rec + (size_t)len - (size_t)nargs * 12;
-        if (slot < f->nmethods && slot >= 3) {
-            Method m;
-            m.n = (uint16_t)nargs;
-            m.p = new (std::nothrow) Param[nargs ? nargs : 1];
-            if (!m.p) return false;
-            bool good = true;
-            uint32_t bytes = PTR;   /* this */
-            for (int a = 0; a < nargs; a++) {   /* the argument bytes first: they are needed even when a type is not marshallable */
-                uint32_t sz = tlb_arg_size(t, t.i32(pi + a * 12), 0);
-                if (!sz || !bytes) { bytes = 0; continue; }
-                bytes += (sz + 3) & ~3u;
-            }
-            for (int a = 0; a < nargs && good; a++) {
-                int32_t pflags = t.i32(pi + a * 12 + 8);
-                const Type *pt = tlb_type(t, t.i32(pi + a * 12), false, 0, true);
-                if (!pt) { good = false; break; }
-                bool out = pflags & 0x2, in = (pflags & 0x1) || !out;
-                if (out && pt->kind == K_PTR && pt->unique) {
-                    pt = ptr_to(pt->sub);   /* a top-level [out] pointer is a reference pointer */
-                    if (!pt) { good = false; break; }
+        if (base % 0x64 != 0 || base / 0x64 >= t.ntypes) break;
+        cur = base / 0x64;
+    }
+    for (size_t ci = chain.size(); ci-- > 0;) {
+        int idx = chain[ci];
+        size_t ti = t.ti_off + (size_t)idx * 0x64;
+        int kind = t.i32(ti) & 0xF;
+        int32_t flags = t.i32(ti + 0x30);
+        if (kind == 4 && !(flags & 0x40 /* TYPEFLAG_FDUAL */)) { dispatch_methods(f); continue; }   /* pure dispinterface */
+        int32_t base = t.i32(ti + 0x54);   /* datatype1: the inherited interface */
+        if (base != -1) {
+            if (base < 0) return false;
+            if (base & 1) {
+                if (t.imp_off < 0) return false;
+                size_t io = 0;
+                if (!tt::checked_add((size_t)t.imp_off, (size_t)(base & ~3), &io)) return false;
+                GUID g; if (!t.guid(t.i32(io + 8), &g)) return false;
+                if (g == IID_IDispatch_) dispatch_methods(f);
+                else if (!(g == IID_IUnknown)) {
+                    const Iface *b = lookup(g);
+                    if (!b) return false;
+                    for (uint32_t i = 3; i < b->nmethods && i < f->nmethods; i++) f->m[i] = b->m[i];
                 }
-                m.p[a] = Param{ pt, (uint8_t)in, (uint8_t)out, 0, 0, 0 };
             }
-            if (good) { layout(m); f->m[slot] = m; }
-            else {
-                TT_TRACE("orpc: type library function %d of {%08x-...}: types not supported\n", i, f->iid.d1);
-                delete[] m.p;
-                f->m[slot] = Method();
-                f->m[slot].stack = (uint16_t)(bytes <= 0xFFFF ? bytes : 0);
+        } else if (kind == 4) dispatch_methods(f);
+        int nfuncs = t.i32(ti + 0x18) & 0xFFFF;
+        int32_t rec_off = t.i32(ti + 4);
+        if (nfuncs > 0 && rec_off < 0) return false;
+        size_t rec = (size_t)rec_off + 4;
+        uint32_t vsize = t.syskind == 3 ? 8 : 4;
+        for (int i = 0; i < nfuncs; i++) {
+            int32_t len = t.i32(rec) & 0xFFFF;
+            if (len < 24 || !t.ok(rec, (size_t)len)) return false;
+            uint32_t slot = t.u16(rec + 12) / vsize;
+            int nargs = t.u16(rec + 20);
+            int32_t fkccic = t.i32(rec + 16);
+            if ((fkccic & 7) == 4 /* FUNC_DISPATCH */) { rec += (size_t)len; continue; }
+            if ((size_t)nargs * 12 > (size_t)len - 24) return false;
+            size_t pi = rec + (size_t)len - (size_t)nargs * 12;
+            if (slot < f->nmethods && slot >= 3) {
+                Method m;
+                m.n = (uint16_t)nargs;
+                m.p = new (std::nothrow) Param[nargs ? nargs : 1];
+                if (!m.p) return false;
+                bool good = true;
+                uint32_t bytes = PTR;   /* this */
+                for (int a = 0; a < nargs; a++) {   /* the argument bytes first: they are needed even when a type is not marshallable */
+                    uint32_t sz = tlb_arg_size(t, t.i32(pi + a * 12));
+                    if (!sz || !bytes) { bytes = 0; continue; }
+                    bytes += (sz + 3) & ~3u;
+                }
+                for (int a = 0; a < nargs && good; a++) {
+                    int32_t pflags = t.i32(pi + a * 12 + 8);
+                    const Type *pt = tlb_type(t, t.i32(pi + a * 12), false, true);
+                    if (!pt) { good = false; break; }
+                    bool out = pflags & 0x2, in = (pflags & 0x1) || !out;
+                    if (out && pt->kind == K_PTR && pt->unique) {
+                        pt = ptr_to(pt->sub);   /* a top-level [out] pointer is a reference pointer */
+                        if (!pt) { good = false; break; }
+                    }
+                    m.p[a] = Param{ pt, (uint8_t)in, (uint8_t)out, 0, 0, 0 };
+                }
+                if (good) { layout(m); f->m[slot] = m; }
+                else {
+                    TT_TRACE("orpc: type library function %d of {%08x-...}: types not supported\n", i, f->iid.d1);
+                    delete[] m.p;
+                    f->m[slot] = Method();
+                    f->m[slot].stack = (uint16_t)(bytes <= 0xFFFF ? bytes : 0);
+                }
             }
+            rec += (size_t)len;
         }
-        rec += (size_t)len;
     }
     return true;
 }
@@ -1569,7 +1589,7 @@ Iface *from_typelib(const GUID &iid)
     if (n < 3) n = 7;
     Iface *f = iface_new(iid, n);
     if (!f) return nullptr;
-    if (!tlb_iface(t, idx, f, 0)) {
+    if (!tlb_iface(t, idx, f)) {
         TT_TRACE("orpc: type library interface {%08x-...} not supported\n", iid.d1);
         delete[] f->m;
         delete f;

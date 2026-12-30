@@ -18,6 +18,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_scratch.h"
 #include "util/handle_rights.h"
 #include "util/reg_list.h"
 #include "util/reg_root.h"
@@ -173,16 +174,7 @@ struct ACE_HDR_KB2 {
  * ============================================================================ */
 
 using SaveLastError = tt::KeepLastError;
-
-struct GuestScratch {
-    BYTE *ptr;
-    size_t cap;
-    explicit GuestScratch(size_t n) : ptr((BYTE *)tt_heap_alloc(n, true)), cap(ptr ? n : 0) {}
-    ~GuestScratch() { if (ptr) tt_heap_free(ptr); }
-    GuestScratch(const GuestScratch &) = delete;
-    GuestScratch &operator=(const GuestScratch &) = delete;
-    explicit operator bool() const { return ptr != nullptr; }
-};
+using GuestScratch = tt::GuestScratchBuf;
 
 static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err)
 {

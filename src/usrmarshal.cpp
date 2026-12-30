@@ -22,6 +22,7 @@
 #include "util/oleaut_decl.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
+#include "util/stack_room.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/wire_buf.h"
@@ -35,7 +36,6 @@ constexpr DWORD MSHCTX_DIFFERENTMACHINE = 2, MSHCTX_INPROC = 3;
 constexpr DWORD RPC_S_INVALID_TAG = 1733, RPC_S_INVALID_BOUND = 1734, RPC_X_BAD_STUB_DATA = 1783, RPC_X_NO_MEMORY = 14u,
                 RPC_S_CANNOT_SUPPORT = 1764, RPC_X_NULL_REF_POINTER = 1780, STATUS_ACCESS_VIOLATION_ = 0xC0000005u;
 constexpr DWORD DV_E_CLIPFORMAT_ = 0x8004006A;
-constexpr int MAX_WIRE_DEPTH = 64;
 
 static __attribute__((noinline)) void raise(DWORD code)
 {
@@ -694,8 +694,9 @@ static bool record_extract_fields(IRecordInfo *ri, void *rec, RecFieldList &out)
 
 static ULONG record_payload_size(ULONG *flags, ULONG start, IRecordInfo *ri, void *rec, ULONG rec_size, int depth, DWORD *err)
 {
+    (void)depth;
     if (*err) return start;
-    if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
+    if (tt_stack_ends(65536)) { *err = RPC_X_BAD_STUB_DATA; return start; }
     ULONG size = add_len_checked(align_len_checked(start, 3, err), 4, err);   /* payload mode: 0=null, 1=fields, 2=raw */
     if (*err || !rec) return size;
     if (rec_size && !tt_mem_readable(rec, rec_size)) { *err = STATUS_ACCESS_VIOLATION_; return size; }
@@ -721,7 +722,7 @@ static ULONG record_payload_size(ULONG *flags, ULONG start, IRecordInfo *ri, voi
 static void record_payload_marshal(ULONG *flags, WireWrite &ww, IRecordInfo *ri, void *rec, ULONG rec_size)
 {
     if (ww.failed) return;
-    if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (tt_stack_ends(65536)) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!ww.align(3)) return;
     if (!rec) { ww.put<DWORD>(0u); return; }
     if (rec_size && !tt_mem_readable(rec, rec_size)) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
@@ -829,8 +830,9 @@ static void iface_unmarshal_w(ULONG *flags, Wire &w, const GUID &iid, tt::IUnkno
  * instead of the array's own (IUnknown, IDispatch or its FADF_HAVEIID one) */
 static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int depth, DWORD *err, const GUID *elem_iid = nullptr)
 {
+    (void)depth;
     if (*err) return start;
-    if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
+    if (tt_stack_ends(65536)) { *err = RPC_X_BAD_STUB_DATA; return start; }
     if (!psa) { *err = RPC_X_NULL_REF_POINTER; return start; }
     GUID eiid{};
     bool has_eiid = false;
@@ -936,7 +938,7 @@ extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEA
 static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, const GUID *elem_iid = nullptr)
 {
     if (ww.failed) return;
-    if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (tt_stack_ends(65536)) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!psa) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
     GUID eiid{};
     bool has_eiid = false;
@@ -1076,7 +1078,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         memcpy(&eiid, elem_iid, sizeof(eiid));
         has_eiid = true;
     }
-    if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (tt_stack_ends(65536)) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.align(3)) return;
     SAFEARRAY *old_sa = nullptr;
     if (!tt_peek_copy(&old_sa, psa, sizeof(old_sa))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
@@ -1419,8 +1421,9 @@ bool vt_supported(VARTYPE vt)
 
 static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth, DWORD *err)
 {
+    (void)depth;
     if (*err) return start;
-    if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
+    if (tt_stack_ends(65536)) { *err = RPC_X_BAD_STUB_DATA; return start; }
     if (!v) { *err = RPC_X_NULL_REF_POINTER; return start; }
     VARIANT sv{};
     if (!tt_peek_copy(&sv, v, sizeof(sv))) { *err = STATUS_ACCESS_VIOLATION_; return start; }
@@ -1481,7 +1484,7 @@ extern "C" WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *
 static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v)
 {
     if (ww.failed) return;
-    if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (tt_stack_ends(65536)) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!v) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
     VARIANT sv{};
     if (!tt_peek_copy(&sv, v, sizeof(sv))) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
@@ -1567,7 +1570,7 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
 {
     if (!v) { w.fail(RPC_X_NULL_REF_POINTER); return; }
     if (!tt_mem_writable(v, sizeof(VARIANT))) { w.fail(STATUS_ACCESS_VIOLATION_); return; }
-    if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (tt_stack_ends(65536)) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.align(7)) return;
     unsigned char *var_start = w.p;
     DWORD cl_size = 0, rpc_res = 0, arm = 0;
@@ -1865,33 +1868,50 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned
 }
 static void variant_free_d(ULONG *flags, VARIANT *v, int depth, bool *freed_byref_ri)
 {
+    (void)depth;
     if (freed_byref_ri) *freed_byref_ri = false;
-    if (!v || depth >= MAX_WIRE_DEPTH || !tt_mem_writable(v, sizeof(VARIANT))) return;
-    VARTYPE vt = v->vt;
-    void *ref = vt & VT_BYREF ? v->byref : nullptr;
-    IRecordInfo *byref_ri = (vt == (VT_RECORD | VT_BYREF)) ? static_cast<IRecordInfo *>(v->rec.pRecInfo) : nullptr;
-    tt_VariantClear(v);   /* clears values; by-reference contents are freed only if allocated by the unmarshaller */
-    if (!ref || !byref_take(ref)) return;
-    if (vt & VT_ARRAY) tt_LPSAFEARRAY_UserFree(flags, (SAFEARRAY **)ref);
-    else switch (vt) {
-    case VT_BSTR | VT_BYREF: tt_BSTR_UserFree(flags, (BSTR *)ref); break;
-    case VT_VARIANT | VT_BYREF: variant_free_d(flags, (VARIANT *)ref, depth + 1); break;
-    case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: {
-        tt::IUnknown *old = *(tt::IUnknown **)ref;
-        *(tt::IUnknown **)ref = nullptr;
-        tt_heap_free(ref);
-        tt::com_release_safe(old);
-        return;
+    void *owned_cur = nullptr;
+    while (v && !tt_stack_ends(65536) && tt_mem_writable(v, sizeof(VARIANT))) {
+        VARTYPE vt = v->vt;
+        void *ref = vt & VT_BYREF ? v->byref : nullptr;
+        IRecordInfo *byref_ri = (vt == (VT_RECORD | VT_BYREF)) ? static_cast<IRecordInfo *>(v->rec.pRecInfo) : nullptr;
+        tt_VariantClear(v);   /* clears values; by-reference contents are freed only if allocated by the unmarshaller */
+        if (owned_cur) { tt_heap_free(owned_cur); owned_cur = nullptr; }
+        if (!ref || !byref_take(ref)) return;
+        if (vt & VT_ARRAY) {
+            tt_LPSAFEARRAY_UserFree(flags, (SAFEARRAY **)ref);
+            tt_heap_free(ref);
+            return;
+        }
+        switch (vt) {
+        case VT_BSTR | VT_BYREF:
+            tt_BSTR_UserFree(flags, (BSTR *)ref);
+            tt_heap_free(ref);
+            return;
+        case VT_VARIANT | VT_BYREF:
+            owned_cur = ref;
+            v = (VARIANT *)ref;
+            continue;
+        case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: {
+            tt::IUnknown *old = *(tt::IUnknown **)ref;
+            *(tt::IUnknown **)ref = nullptr;
+            tt_heap_free(ref);
+            tt::com_release_safe(old);
+            return;
+        }
+        case VT_RECORD | VT_BYREF: {
+            if (byref_ri && tt_probe_com_slots(byref_ri, { 4 })) { tt::AppCall app; byref_ri->RecordClear(ref); }
+            tt_heap_free(ref);
+            tt::com_release_safe(byref_ri);
+            if (freed_byref_ri) *freed_byref_ri = true;
+            return;
+        }
+        default:
+            tt_heap_free(ref);
+            return;
+        }
     }
-    case VT_RECORD | VT_BYREF: {
-        if (byref_ri && tt_probe_com_slots(byref_ri, { 4 })) { tt::AppCall app; byref_ri->RecordClear(ref); }
-        tt_heap_free(ref);
-        tt::com_release_safe(byref_ri);
-        if (freed_byref_ri) *freed_byref_ri = true;
-        return;
-    }
-    }
-    tt_heap_free(ref);
+    if (owned_cur) tt_heap_free(owned_cur);
 }
 extern "C" WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v)
 {

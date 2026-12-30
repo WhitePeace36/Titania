@@ -2005,9 +2005,6 @@ struct WS_XML_BUFFER {
     std::unordered_map<WS_XML_NODE *, XmlNode *> endPosMap;
 };
 
-constexpr ULONG kHardMaxXmlDepth   = 512;
-constexpr int   kMaxStructRecDepth = 64;
-
 /* ---- Cross-file internal helpers ---- */
 /* Heap */
 void *heap_alloc(WS_HEAP *heap, SIZE_T size);
@@ -2067,7 +2064,7 @@ void xmlnode_insert_before(XmlNode *parent, XmlNode *ref, XmlNode *child);
 void xmlnode_unlink(XmlNode *n);
 void xmlnode_sync_pub(XmlNode *n);
 void xmlnode_add_attr(XmlNode *elem, XmlNode::OwnedAttr *attr);
-XmlNode *xmlnode_clone_subtree(const XmlNode *src, int depth = 0);
+XmlNode *xmlnode_clone_subtree(const XmlNode *src);
 
 /* Internal XML Reader/Writer helpers shared with channel/message */
 ULONG ws_type_size(WS_TYPE type, const void *typeDesc);

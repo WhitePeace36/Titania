@@ -588,8 +588,7 @@ void xmlnode_add_attr(XmlNode *elem, XmlNode::OwnedAttr *attr) {
     xmlnode_sync_pub(elem);
 }
 
-XmlNode *xmlnode_clone_subtree(const XmlNode *src, int depth) {
-    if (!src || depth >= (int)kHardMaxXmlDepth) return nullptr;
+static XmlNode *xmlnode_clone_shallow(const XmlNode *src) {
     XmlNode *dst = xmlnode_create(src->pub.base.nodeType);
     if (!dst) return nullptr;
     dst->prefixStr = src->prefixStr;
@@ -631,12 +630,37 @@ XmlNode *xmlnode_clone_subtree(const XmlNode *src, int depth) {
         }
     }
     xmlnode_sync_pub(dst);
-    for (const XmlNode *c = src->firstChild; c; c = c->nextSibling) {
-        XmlNode *cc = xmlnode_clone_subtree(c, depth + 1);
-        if (!cc) { xmlnode_free_subtree(dst); return nullptr; }
-        xmlnode_append_child(dst, cc);
-    }
     return dst;
+}
+
+XmlNode *xmlnode_clone_subtree(const XmlNode *src) {
+    if (!src) return nullptr;
+    XmlNode *root = xmlnode_clone_shallow(src);
+    if (!root) return nullptr;
+    struct CloneWork { const XmlNode *srcChild; XmlNode *dstParent; };
+    std::vector<CloneWork> stack;
+    if (src->firstChild) {
+        if (!tt::try_vec_grow(stack, 1)) { xmlnode_free_subtree(root); return nullptr; }
+        stack.push_back({ src->firstChild, root });
+    }
+    while (!stack.empty()) {
+        CloneWork &top = stack.back();
+        const XmlNode *sc = top.srcChild;
+        XmlNode *dp = top.dstParent;
+        if (!sc) {
+            stack.pop_back();
+            continue;
+        }
+        top.srcChild = sc->nextSibling;
+        XmlNode *dc = xmlnode_clone_shallow(sc);
+        if (!dc) { xmlnode_free_subtree(root); return nullptr; }
+        xmlnode_append_child(dp, dc);
+        if (sc->firstChild) {
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) { xmlnode_free_subtree(root); return nullptr; }
+            stack.push_back({ sc->firstChild, dc });
+        }
+    }
+    return root;
 }
 
 /* A text of the program with the strings in it (not the items of a list: xml_text_to_utf8 takes those one by one) */
@@ -2150,7 +2174,6 @@ static HRESULT apply_reader_properties(WS_XML_READER *r, const WS_XML_READER_PRO
             case WS_XML_READER_PROPERTY_MAX_DEPTH:
                 if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
                 memcpy(&r->maxDepth, p.value, sizeof(ULONG));
-                if (r->maxDepth > kHardMaxXmlDepth) r->maxDepth = kHardMaxXmlDepth;
                 break;
             case WS_XML_READER_PROPERTY_ALLOW_FRAGMENT:
                 if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
@@ -3774,7 +3797,6 @@ static HRESULT apply_writer_properties(WS_XML_WRITER *w, const WS_XML_WRITER_PRO
             case WS_XML_WRITER_PROPERTY_MAX_DEPTH:
                 if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
                 memcpy(&w->maxDepth, p.value, sizeof(ULONG));
-                if (w->maxDepth > kHardMaxXmlDepth) w->maxDepth = kHardMaxXmlDepth;
                 break;
             case WS_XML_WRITER_PROPERTY_ALLOW_FRAGMENT:
                 if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
@@ -3856,117 +3878,154 @@ static bool prefix_bound_to_ns(const XmlNode *elem, const std::string &pfx, cons
     return pfx.empty() && ns.empty();
 }
 
-static bool is_open_ancestor(const XmlNode *n, const XmlNode *openCur) {
-    for (const XmlNode *p = openCur; p; p = p->parent)
-        if (p == n) return true;
-    return false;
-}
-
-static HRESULT serialize_node_text(const XmlNode *n, std::string &out, ULONG indent, ULONG depth,
+static HRESULT serialize_node_text(const XmlNode *root, std::string &out, ULONG indent, ULONG startDepth,
                                    bool compressEmpty, size_t maxOut,
                                    const XmlNode *openCur = nullptr, bool startTagOpen = false) {
-    if (!n) return S_OK;
-    if (depth > kHardMaxXmlDepth) return WS_E_QUOTA_EXCEEDED;
+    if (!root) return S_OK;
     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
     if (indent > 64u) indent = 64u;
-    switch (n->pub.base.nodeType) {
-        case WS_XML_NODE_TYPE_BOF:
-            for (const XmlNode *c = n->firstChild; c; c = c->nextSibling) {
-                HRESULT hr = serialize_node_text(c, out, indent, 0, compressEmpty, maxOut, openCur, startTagOpen);
-                if (FAILED(hr)) return hr;
-            }
-            break;
-        case WS_XML_NODE_TYPE_ELEMENT: {
-            if (startTagOpen && n == openCur) return S_OK;
-            bool isOpen = openCur && is_open_ancestor(n, openCur);
-            if (indent && depth > 0 && !out.empty() && out.back() != '\n') out.push_back('\n');
-            if (indent) {
-                size_t pad = (size_t)indent * (size_t)depth;
-                if (pad > maxOut - std::min(out.size(), maxOut)) return WS_E_QUOTA_EXCEEDED;
-                out.append(pad, ' ');
-            }
-            out.push_back('<');
-            if (!n->prefixStr.empty()) { out += n->prefixStr; out.push_back(':'); }
-            out += n->localNameStr;
-            for (int pass = 0; pass < 3; ++pass) {
-                for (const auto *a : n->attrs) {
-                    int bucket = !a->pub.isXmlNs ? 0 : (!a->prefixStr.empty() ? 1 : 2);
-                    if (bucket != pass) continue;
-                    char q = a->pub.singleQuote ? '\'' : '"';
-                    out.push_back(' ');
-                    if (a->pub.isXmlNs) {
-                        out += "xmlns";
-                        if (!a->prefixStr.empty()) { out.push_back(':'); out += a->prefixStr; }
-                        out.push_back('='); out.push_back(q);
-                        if (!xml_escape_text_into(out, a->valStr, true, q)) return E_OUTOFMEMORY;
-                        out.push_back(q);
-                    } else {
-                        if (!a->prefixStr.empty()) { out += a->prefixStr; out.push_back(':'); }
-                        out += a->localNameStr;
-                        out.push_back('='); out.push_back(q);
-                        if (!xml_escape_text_into(out, xml_text_to_utf8(a->pub.value), true, q)) return E_OUTOFMEMORY;
-                        out.push_back(q);
+    std::unordered_set<const XmlNode *> openAnc;
+    for (const XmlNode *p = openCur; p; p = p->parent) {
+        if (!tt::try_hash_insert_probe(openAnc)) return E_OUTOFMEMORY;
+        openAnc.insert(p);
+    }
+    struct TextFrame {
+        const XmlNode *n;
+        const XmlNode *child;
+        ULONG depth;
+        bool isOpen;
+        bool hasChildElem;
+        bool inCData;
+        bool entered;
+    };
+    std::vector<TextFrame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return E_OUTOFMEMORY;
+    stack.push_back({ root, nullptr, startDepth, false, false, false, false });
+    while (!stack.empty()) {
+        TextFrame &fr = stack.back();
+        const XmlNode *n = fr.n;
+        if (!fr.entered) {
+            fr.entered = true;
+            switch (n->pub.base.nodeType) {
+                case WS_XML_NODE_TYPE_BOF:
+                    fr.child = n->firstChild;
+                    continue;
+                case WS_XML_NODE_TYPE_ELEMENT: {
+                    if (startTagOpen && n == openCur) { stack.pop_back(); continue; }
+                    fr.isOpen = openCur && openAnc.count(n) != 0;
+                    if (indent && fr.depth > 0 && !out.empty() && out.back() != '\n') out.push_back('\n');
+                    if (indent) {
+                        size_t pad = 0;
+                        if (__builtin_mul_overflow((size_t)indent, (size_t)fr.depth, &pad) ||
+                            pad > maxOut - std::min(out.size(), maxOut))
+                            return WS_E_QUOTA_EXCEEDED;
+                        out.append(pad, ' ');
                     }
+                    out.push_back('<');
+                    if (!n->prefixStr.empty()) { out += n->prefixStr; out.push_back(':'); }
+                    out += n->localNameStr;
+                    for (int pass = 0; pass < 3; ++pass) {
+                        for (const auto *a : n->attrs) {
+                            int bucket = !a->pub.isXmlNs ? 0 : (!a->prefixStr.empty() ? 1 : 2);
+                            if (bucket != pass) continue;
+                            char q = a->pub.singleQuote ? '\'' : '"';
+                            out.push_back(' ');
+                            if (a->pub.isXmlNs) {
+                                out += "xmlns";
+                                if (!a->prefixStr.empty()) { out.push_back(':'); out += a->prefixStr; }
+                                out.push_back('='); out.push_back(q);
+                                if (!xml_escape_text_into(out, a->valStr, true, q)) return E_OUTOFMEMORY;
+                                out.push_back(q);
+                            } else {
+                                if (!a->prefixStr.empty()) { out += a->prefixStr; out.push_back(':'); }
+                                out += a->localNameStr;
+                                out.push_back('='); out.push_back(q);
+                                if (!xml_escape_text_into(out, xml_text_to_utf8(a->pub.value), true, q)) return E_OUTOFMEMORY;
+                                out.push_back(q);
+                            }
+                            if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                        }
+                    }
+                    if (!fr.isOpen && !n->firstChild && !n->explicitEndStart && (compressEmpty || n->pub.elem.isEmpty)) {
+                        out += "/>";
+                        if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                        stack.pop_back();
+                        continue;
+                    }
+                    out.push_back('>');
                     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    fr.child = n->firstChild;
+                    continue;
                 }
+                case WS_XML_NODE_TYPE_TEXT:
+                    if (!xml_escape_text_into(out, xml_text_to_utf8(n->pub.text.text), false)) return E_OUTOFMEMORY;
+                    if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    stack.pop_back();
+                    continue;
+                case WS_XML_NODE_TYPE_COMMENT:
+                    out += "<!--"; out += n->textBytes; out += "-->";
+                    if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    stack.pop_back();
+                    continue;
+                case WS_XML_NODE_TYPE_CDATA:
+                    out += "<![CDATA[";
+                    if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    stack.pop_back();
+                    continue;
+                case WS_XML_NODE_TYPE_END_CDATA:
+                    out += "]]>";
+                    if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    stack.pop_back();
+                    continue;
+                default:
+                    stack.pop_back();
+                    continue;
             }
-            if (!isOpen && !n->firstChild && !n->explicitEndStart && (compressEmpty || n->pub.elem.isEmpty)) {
-                out += "/>";
-                return out.size() > maxOut ? WS_E_QUOTA_EXCEEDED : S_OK;
-            }
-            out.push_back('>');
-            if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
-            bool hasChildElem = false;
-            bool inCData = false;
-            for (const XmlNode *c = n->firstChild; c; c = c->nextSibling) {
-                if (c->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) hasChildElem = true;
+        }
+        if (fr.child) {
+            const XmlNode *c = fr.child;
+            fr.child = c->nextSibling;
+            if (n->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
+                if (c->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) fr.hasChildElem = true;
                 if (c->pub.base.nodeType == WS_XML_NODE_TYPE_CDATA) {
-                    inCData = true;
+                    fr.inCData = true;
                     out += "<![CDATA[";
                     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
                     continue;
                 }
                 if (c->pub.base.nodeType == WS_XML_NODE_TYPE_END_CDATA) {
-                    inCData = false;
+                    fr.inCData = false;
                     out += "]]>";
                     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
                     continue;
                 }
-                if (inCData && c->pub.base.nodeType == WS_XML_NODE_TYPE_TEXT) {
+                if (fr.inCData && c->pub.base.nodeType == WS_XML_NODE_TYPE_TEXT) {
                     out += xml_text_to_utf8(c->pub.text.text);
                     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
                     continue;
                 }
-                HRESULT hr = serialize_node_text(c, out, indent, depth + 1, compressEmpty, maxOut, openCur, startTagOpen);
-                if (FAILED(hr)) return hr;
             }
-            if (isOpen) break;
-            if (indent && hasChildElem) {
+            ULONG nextDepth = (n->pub.base.nodeType == WS_XML_NODE_TYPE_BOF) ? 0 : (fr.depth + 1);
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return E_OUTOFMEMORY;
+            stack.push_back({ c, nullptr, nextDepth, false, false, false, false });
+            continue;
+        }
+        if (n->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT && !fr.isOpen) {
+            if (indent && fr.hasChildElem) {
                 if (!out.empty() && out.back() != '\n') out.push_back('\n');
-                size_t pad = (size_t)indent * (size_t)depth;
-                if (pad > maxOut - std::min(out.size(), maxOut)) return WS_E_QUOTA_EXCEEDED;
+                size_t pad = 0;
+                if (__builtin_mul_overflow((size_t)indent, (size_t)fr.depth, &pad) ||
+                    pad > maxOut - std::min(out.size(), maxOut))
+                    return WS_E_QUOTA_EXCEEDED;
                 out.append(pad, ' ');
             }
             out += "</";
             if (!n->prefixStr.empty()) { out += n->prefixStr; out.push_back(':'); }
             out += n->localNameStr;
             out.push_back('>');
-            break;
+            if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
         }
-        case WS_XML_NODE_TYPE_TEXT:
-            if (!xml_escape_text_into(out, xml_text_to_utf8(n->pub.text.text), false)) return E_OUTOFMEMORY;
-            break;
-        case WS_XML_NODE_TYPE_COMMENT:
-            out += "<!--"; out += n->textBytes; out += "-->";
-            break;
-        case WS_XML_NODE_TYPE_CDATA:
-            out += "<![CDATA[";
-            break;
-        case WS_XML_NODE_TYPE_END_CDATA:
-            out += "]]>";
-            break;
-        default:
-            break;
+        stack.pop_back();
     }
     return out.size() > maxOut ? WS_E_QUOTA_EXCEEDED : S_OK;
 }
@@ -4143,85 +4202,105 @@ static void write_bin_text(const WS_XML_WRITER *w, const WS_XML_TEXT *t, bool wi
     }
 }
 
-static HRESULT serialize_node_binary(const WS_XML_WRITER *w, const XmlNode *n,
-                                     std::vector<uint8_t> &out, ULONG depth, size_t maxOut) {
-    if (!n) return S_OK;
-    if (depth > kHardMaxXmlDepth) return WS_E_QUOTA_EXCEEDED;
+static HRESULT serialize_node_binary(const WS_XML_WRITER *w, const XmlNode *root,
+                                     std::vector<uint8_t> &out, ULONG /*depth*/, size_t maxOut) {
+    if (!root) return S_OK;
     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
-    switch (n->pub.base.nodeType) {
-        case WS_XML_NODE_TYPE_BOF:
-            for (const XmlNode *c = n->firstChild; c; c = c->nextSibling) {
-                HRESULT hr = serialize_node_binary(w, c, out, 0, maxOut);
-                if (FAILED(hr)) return hr;
-            }
-            break;
-        case WS_XML_NODE_TYPE_COMMENT:
-            out.push_back(0x02);
-            write_bin_str(out, n->textBytes);
-            break;
-        case WS_XML_NODE_TYPE_ELEMENT: {
-            bool inDict = n->hasLocalDictRaw;
-            uint32_t dictId = n->localDictRaw;
-            if (n->prefixStr.empty()) {
-                if (inDict) { out.push_back(0x42); write_mbint31(out, dictId); }
-                else { out.push_back(0x40); write_bin_str(out, n->localNameStr); }
-            } else if (n->prefixStr.size() == 1 && n->prefixStr[0] >= 'a' && n->prefixStr[0] <= 'z') {
-                BYTE idx = (BYTE)(n->prefixStr[0] - 'a');
-                if (inDict) { out.push_back((BYTE)(0x44 + idx)); write_mbint31(out, dictId); }
-                else { out.push_back((BYTE)(0x5E + idx)); write_bin_str(out, n->localNameStr); }
-            } else {
-                if (inDict) { out.push_back(0x43); write_bin_str(out, n->prefixStr); write_mbint31(out, dictId); }
-                else { out.push_back(0x41); write_bin_str(out, n->prefixStr); write_bin_str(out, n->localNameStr); }
-            }
-
-            for (const auto *a : n->attrs) {
-                if (a->pub.isXmlNs) {
-                    bool nsDict = a->hasNsDictRaw;
-                    uint32_t nsId = a->nsDictRaw;
-                    if (a->prefixStr.empty()) {
-                        if (nsDict) { out.push_back(0x0A); write_mbint31(out, nsId); }
-                        else { out.push_back(0x08); write_bin_str(out, a->valStr); }
+    struct BinFrame { const XmlNode *n; const XmlNode *child; bool entered; };
+    std::vector<BinFrame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return E_OUTOFMEMORY;
+    stack.push_back({ root, nullptr, false });
+    while (!stack.empty()) {
+        BinFrame &fr = stack.back();
+        const XmlNode *n = fr.n;
+        if (!fr.entered) {
+            fr.entered = true;
+            switch (n->pub.base.nodeType) {
+                case WS_XML_NODE_TYPE_BOF:
+                    fr.child = n->firstChild;
+                    continue;
+                case WS_XML_NODE_TYPE_COMMENT:
+                    out.push_back(0x02);
+                    write_bin_str(out, n->textBytes);
+                    if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    stack.pop_back();
+                    continue;
+                case WS_XML_NODE_TYPE_ELEMENT: {
+                    bool inDict = n->hasLocalDictRaw;
+                    uint32_t dictId = n->localDictRaw;
+                    if (n->prefixStr.empty()) {
+                        if (inDict) { out.push_back(0x42); write_mbint31(out, dictId); }
+                        else { out.push_back(0x40); write_bin_str(out, n->localNameStr); }
+                    } else if (n->prefixStr.size() == 1 && n->prefixStr[0] >= 'a' && n->prefixStr[0] <= 'z') {
+                        BYTE idx = (BYTE)(n->prefixStr[0] - 'a');
+                        if (inDict) { out.push_back((BYTE)(0x44 + idx)); write_mbint31(out, dictId); }
+                        else { out.push_back((BYTE)(0x5E + idx)); write_bin_str(out, n->localNameStr); }
                     } else {
-                        if (nsDict) { out.push_back(0x0B); write_bin_str(out, a->prefixStr); write_mbint31(out, nsId); }
-                        else { out.push_back(0x09); write_bin_str(out, a->prefixStr); write_bin_str(out, a->valStr); }
+                        if (inDict) { out.push_back(0x43); write_bin_str(out, n->prefixStr); write_mbint31(out, dictId); }
+                        else { out.push_back(0x41); write_bin_str(out, n->prefixStr); write_bin_str(out, n->localNameStr); }
                     }
-                } else {
-                    bool aDict = a->hasLocalDictRaw;
-                    uint32_t aId = a->localDictRaw;
-                    if (a->prefixStr.empty()) {
-                        if (aDict) { out.push_back(0x06); write_mbint31(out, aId); }
-                        else { out.push_back(0x04); write_bin_str(out, a->localNameStr); }
-                    } else if (a->prefixStr.size() == 1 && a->prefixStr[0] >= 'a' && a->prefixStr[0] <= 'z') {
-                        BYTE idx = (BYTE)(a->prefixStr[0] - 'a');
-                        if (aDict) { out.push_back((BYTE)(0x0C + idx)); write_mbint31(out, aId); }
-                        else { out.push_back((BYTE)(0x26 + idx)); write_bin_str(out, a->localNameStr); }
-                    } else {
-                        if (aDict) { out.push_back(0x07); write_bin_str(out, a->prefixStr); write_mbint31(out, aId); }
-                        else { out.push_back(0x05); write_bin_str(out, a->prefixStr); write_bin_str(out, a->localNameStr); }
+                    for (const auto *a : n->attrs) {
+                        if (a->pub.isXmlNs) {
+                            bool nsDict = a->hasNsDictRaw;
+                            uint32_t nsId = a->nsDictRaw;
+                            if (a->prefixStr.empty()) {
+                                if (nsDict) { out.push_back(0x0A); write_mbint31(out, nsId); }
+                                else { out.push_back(0x08); write_bin_str(out, a->valStr); }
+                            } else {
+                                if (nsDict) { out.push_back(0x0B); write_bin_str(out, a->prefixStr); write_mbint31(out, nsId); }
+                                else { out.push_back(0x09); write_bin_str(out, a->prefixStr); write_bin_str(out, a->valStr); }
+                            }
+                        } else {
+                            bool aDict = a->hasLocalDictRaw;
+                            uint32_t aId = a->localDictRaw;
+                            if (a->prefixStr.empty()) {
+                                if (aDict) { out.push_back(0x06); write_mbint31(out, aId); }
+                                else { out.push_back(0x04); write_bin_str(out, a->localNameStr); }
+                            } else if (a->prefixStr.size() == 1 && a->prefixStr[0] >= 'a' && a->prefixStr[0] <= 'z') {
+                                BYTE idx = (BYTE)(a->prefixStr[0] - 'a');
+                                if (aDict) { out.push_back((BYTE)(0x0C + idx)); write_mbint31(out, aId); }
+                                else { out.push_back((BYTE)(0x26 + idx)); write_bin_str(out, a->localNameStr); }
+                            } else {
+                                if (aDict) { out.push_back(0x07); write_bin_str(out, a->prefixStr); write_mbint31(out, aId); }
+                                else { out.push_back(0x05); write_bin_str(out, a->prefixStr); write_bin_str(out, a->localNameStr); }
+                            }
+                            write_bin_text(w, a->pub.value, false, true, out);
+                        }
+                        if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
                     }
-                    write_bin_text(w, a->pub.value, false, true, out);
+                    /* Children: optimize single text child with WithEndElement */
+                    if (n->firstChild && n->firstChild == n->lastChild &&
+                        n->firstChild->pub.base.nodeType == WS_XML_NODE_TYPE_TEXT) {
+                        write_bin_text(w, n->firstChild->pub.text.text, true, false, out);
+                        if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                        stack.pop_back();
+                        continue;
+                    }
+                    fr.child = n->firstChild;
+                    continue;
                 }
-                if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                case WS_XML_NODE_TYPE_TEXT:
+                    write_bin_text(w, n->pub.text.text, false, false, out);
+                    if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+                    stack.pop_back();
+                    continue;
+                default:
+                    stack.pop_back();
+                    continue;
             }
-
-            /* Children: optimize single text child with WithEndElement */
-            if (n->firstChild && n->firstChild == n->lastChild &&
-                n->firstChild->pub.base.nodeType == WS_XML_NODE_TYPE_TEXT) {
-                write_bin_text(w, n->firstChild->pub.text.text, true, false, out);
-            } else {
-                for (const XmlNode *c = n->firstChild; c; c = c->nextSibling) {
-                    HRESULT hr = serialize_node_binary(w, c, out, depth + 1, maxOut);
-                    if (FAILED(hr)) return hr;
-                }
-                out.push_back(0x01); /* EndElement */
-            }
-            break;
         }
-        case WS_XML_NODE_TYPE_TEXT:
-            write_bin_text(w, n->pub.text.text, false, false, out);
-            break;
-        default:
-            break;
+        if (fr.child) {
+            const XmlNode *c = fr.child;
+            fr.child = c->nextSibling;
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return E_OUTOFMEMORY;
+            stack.push_back({ c, nullptr, false });
+            continue;
+        }
+        if (n->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
+            out.push_back(0x01); /* EndElement */
+            if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
+        }
+        stack.pop_back();
     }
     return out.size() > maxOut ? WS_E_QUOTA_EXCEEDED : S_OK;
 }
@@ -6256,7 +6335,8 @@ static bool field_in_bounds(ULONG structSize, ULONG offset, ULONG len) {
  * and may change the program's own descriptions. */
 static HRESULT read_union_content(WS_XML_READER *reader, const WS_UNION_DESCRIPTION *ud, bool optional,
                                   WS_HEAP *heap, void *dst, WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (!field_in_bounds(ud->size, ud->enumOffset, sizeof(int))) return E_INVALIDARG;
     if (ud->fieldCount > 0 && (!ud->fields || !probe_read_t(ud->fields, ud->fieldCount))) return E_INVALIDARG;
     if (!tt_poke_copy((BYTE *)dst + ud->enumOffset, &ud->noneEnumValue, sizeof(int))) return E_INVALIDARG;
@@ -6284,7 +6364,8 @@ static HRESULT read_union_content(WS_XML_READER *reader, const WS_UNION_DESCRIPT
 
 static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRIPTION *sd, const WS_STRUCT_DESCRIPTION *own,
                                    WS_HEAP *heap, void *dst, WS_ERROR *error, int recDepth, bool readStartElem = true) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount)) return E_INVALIDARG;
 
     /* Zero-init struct and apply defaults */
@@ -6660,7 +6741,8 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
 static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const void *typeDesc,
                                   WS_HEAP *heap, void *dst, ULONG dstSize, WS_ERROR *error,
                                   int recDepth, bool structStartElem) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     auto read_scalar = [&](WS_VALUE_TYPE vt) -> HRESULT {
         return WsReadValue(reader, vt, dst, dstSize, error);
     };
@@ -6854,7 +6936,8 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
 /* sd: a copy, as in read_struct_content */
 static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCRIPTION *sd,
                                     const void *src, WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount)) return E_INVALIDARG;
 
     /* 1. Write attributes first while start tag is open */
@@ -7097,7 +7180,8 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
 
 static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const void *typeDesc,
                                    const void *src, ULONG srcSize, WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     auto write_scalar = [&](WS_VALUE_TYPE vt) -> HRESULT {
         return WsWriteValue(writer, vt, src, srcSize, error);
     };
@@ -7239,7 +7323,8 @@ static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const vo
 static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPING mapping, WS_TYPE type,
                                             const void *typeDesc, WS_READ_OPTION readOpt, WS_HEAP *heap,
                                             void *value, ULONG valueSize, WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (!reader) return E_INVALIDARG;
     ReaderRef rref(reader);
     if (!rref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
@@ -7336,7 +7421,8 @@ HRESULT xml_read_type_internal(WS_XML_READER *reader, WS_TYPE_MAPPING mapping, W
 static HRESULT xml_write_type_internal_depth(WS_XML_WRITER *writer, WS_TYPE_MAPPING mapping, WS_TYPE type,
                                              const void *typeDesc, WS_WRITE_OPTION writeOpt, const void *value,
                                              ULONG valueSize, WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (!writer) return E_INVALIDARG;
     WriterRef wref(writer);
     if (!wref) return E_INVALIDARG;
@@ -7423,7 +7509,8 @@ HRESULT WINAPI WsWriteType(WS_XML_WRITER *writer, WS_TYPE_MAPPING typeMapping, W
 static HRESULT read_element_internal(WS_XML_READER *reader, const WS_ELEMENT_DESCRIPTION *elementDescription,
                                      WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                                      WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (!reader) return E_INVALIDARG;
     ReaderRef rref(reader);
     WS_ELEMENT_DESCRIPTION ed{};
@@ -7456,7 +7543,8 @@ HRESULT WINAPI WsReadElement(WS_XML_READER *reader, const WS_ELEMENT_DESCRIPTION
 static HRESULT write_element_internal(WS_XML_WRITER *writer, const WS_ELEMENT_DESCRIPTION *elementDescription,
                                       WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                                       WS_ERROR *error, int recDepth) {
-    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (tt_stack_ends(65536)) return WS_E_QUOTA_EXCEEDED;
+    (void)recDepth;
     if (!writer) return E_INVALIDARG;
     WriterRef wref(writer);
     WS_ELEMENT_DESCRIPTION ed{};

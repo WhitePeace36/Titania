@@ -74,7 +74,6 @@ struct ObjRef { DWORD pid; uint64_t oid; GUID iid; uint32_t flags; };
 static_assert(sizeof(ObjRef) == 32 && offsetof(ObjRef, oid) == 4 && offsetof(ObjRef, iid) == 12, "one layout for 32- and 64-bit processes (the wire and the ROT files)");
 
 /* ---- the wire ---- */
-constexpr unsigned MAX_DEPTH = 64;   /* nested VARIANTs / SAFEARRAYs in one value */
 struct Wr {
     tt::TryBuf b;
     DWORD peer = 0;            /* the process the stream goes to (object references count for it) */
