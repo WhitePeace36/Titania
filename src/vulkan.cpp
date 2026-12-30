@@ -28,6 +28,7 @@
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/open_eintr.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include <algorithm>
@@ -43,6 +44,7 @@
 #include <unordered_map>
 #include <vector>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern __thread bool tt_unwind_ending;
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
@@ -8634,6 +8636,8 @@ struct rswap {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0); cleared by at_end UnwindUndo on unwind */
+    uint32_t alive_refs = 1; /* 1 for rswap_free ownership, +1 while drain_nonblock's at_end UnwindUndo is armed */
+    rswap *next_retired = nullptr;
     tt_io_threads polling;  /* one thread at a time sleeps in poll(r->sock, timeout) */
     uint64_t completed_present_id = 0;
     uint32_t refresh_ns = 0;
@@ -8864,6 +8868,26 @@ bool sync_setup(rswap *r)
     return ok;
 }
 uint64_t clock_ns(clockid_t c) { timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static rswap *g_rswap_retired_head = nullptr;
+static void rswap_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_rswap_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    rswap *list = __atomic_exchange_n(&g_rswap_retired_head, (rswap *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        rswap *nx = list->next_retired;
+        delete list;
+        list = nx;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_rswap_drain_hook, rswap_drain_retired)
+static void rswap_retire_delete(rswap *r)
+{
+    rswap *head = __atomic_load_n(&g_rswap_retired_head, __ATOMIC_RELAXED);
+    do { r->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_rswap_retired_head, &head, r, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rswap_drain_hook);
+}
 void rswap_free(rswap *r, VkDevice dev)
 {
     if (r->st_n)
@@ -8872,7 +8896,7 @@ void rswap_free(rswap *r, VkDevice dev)
                r->sync ? "explicit" : "implicit", (unsigned long long)r->st_n, r->st_wall / 1e3 / r->st_n, r->st_wall_max / 1e3, r->st_cpu / 1e3 / r->st_n, r->st_cpu_max / 1e3,
                (unsigned long long)r->st_waits, (unsigned long long)r->st_pending);
     sync_teardown(r);
-    if (r->sock >= 0) close(r->sock);   /* the owner drops the buffers */
+    if (r->sock >= 0) { close(r->sock); r->sock = -1; }   /* the owner drops the buffers */
     if (!r->d || !r->d->destroyed.load(std::memory_order_acquire)) {
         vk_nosuspend ns;
         auto destroy_img = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE);
@@ -8880,7 +8904,11 @@ void rswap_free(rswap *r, VkDevice dev)
         for (rimage &i : r->images) { if (i.image) destroy_img(dev, i.image, NULL); if (i.mem) free_mem(dev, i.mem, NULL); }
         if (r->fence) __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, r->fence, NULL);
     }
-    delete r;
+    r->d = dev_ref{};
+    r->images.clear();
+    if (__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+        delete r;
+    rswap_drain_retired();
 }
 bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const std::vector<uint64_t> &mods, uint32_t drm, uint32_t count)
 {
@@ -8984,9 +9012,13 @@ static void rswap_reading_undo(void *p)
 {
     auto *r = static_cast<rswap *>(p);
     if (!r) return;
-    tt::PlainLock l(r->mu);
-    r->reading = false;
-    pthread_cond_broadcast(&r->cv);
+    {
+        tt::PlainLock l(r->mu);
+        r->reading = false;
+        pthread_cond_broadcast(&r->cv);
+    }
+    if (__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+        rswap_retire_delete(r);
 }
 /* Non-blocking drain of every datagram queued on r->sock. Serialised via r->reading so two
  * threads (acquire + vkWaitForPresentKHR) never race tt_xp_recv on the same socket. */
@@ -9000,6 +9032,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
             tt_cond_wait_look(&r->cv, &r->mu);
         if (r->lost || r->reading) return false;
         r->reading = true;
+        __atomic_add_fetch(&r->alive_refs, 1u, __ATOMIC_RELAXED);
         read_undo.held(r);
     }
     bool lost = false;
@@ -9074,12 +9107,19 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
             }
         }
     }
-    tt::ScopedLock l(r->mu);
-    if (lost) r->lost = true;
-    r->reading = false;
-    read_undo.end();
-    pthread_cond_broadcast(&r->cv);
-    return !r->lost;
+    bool retire_self = false;
+    bool ok;
+    {
+        tt::ScopedLock l(r->mu);
+        if (lost) r->lost = true;
+        r->reading = false;
+        read_undo.end();
+        pthread_cond_broadcast(&r->cv);
+        ok = !r->lost;
+        retire_self = (__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u);
+    }
+    if (retire_self) delete r;
+    return ok;
 }
 bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
 {
