@@ -482,7 +482,7 @@ inline uint64_t connected_elapsed_ms(const tt_sock *s)
     return now >= start ? (now - start) : 0;
 }
 sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex = false);
-bool not_started();
+WINAPI bool not_started();
 bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */
 void pins_drop_below(tt_thread *t, uintptr_t below, bool all);
 void pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and close as one step for a TerminateThread) */;
@@ -508,7 +508,7 @@ bool connectex_pending(tt_sock *s);
 void settle_connect(tt_sock *s, int fd);
 void complete_connecting(tt_sock *s);
 void set_state(tt_sock *s, int state);
-void set_wsa(int e);
+WINAPI void set_wsa(int e);
 void signal_event(tt_object *ev);
 tt_object *sock_create(int fd, int family, int type, int proto);
 SOCKET sock_publish(tt_object *o, bool inherit, tt::Ref *keep = nullptr);
@@ -535,7 +535,7 @@ bool udp_readable_pending(const tt_sock *s);
 void udp_recverr(int fd, int family, bool on);
 int update_interest(tt_sock *s);   /* 0, or the host error arming failed with (arm_failed_locked) */
 bool user_readable(const void *p, size_t n);
-bool user_writable(void *p, size_t n);
+WINAPI bool user_writable(void *p, size_t n);
 bool user_writable_noww(const void *p, size_t n);
 bool bufs_ok(const WSABUF *b, DWORD n, const tt_sock *s);
 bool send_connected(tt_sock *s, int fd, socklen_t tolen);

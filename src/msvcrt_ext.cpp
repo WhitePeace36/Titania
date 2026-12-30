@@ -234,7 +234,7 @@ static void gcvt_close_up(char *buf, int len, bool ucrt)
 }
 /* no_room: what a text too long for buf does beside ERANGE; ucrtbase.dll ends a program without a handler (Win11 26100, sweep241 gcvt.*,
  * sweep280 _gcvt_in_locale) */
-static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_room)(void), bool ucrt)
+static int gcvt_s(char *buf, size_t size, double number, int digits, void (WINAPI *no_room)(void), bool ucrt)
 {
     if (!buf || size == 0) {
         no_room();
@@ -260,7 +260,8 @@ static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_r
     memcpy(buf, text.c_str(), text.size() < size ? text.size() + 1 : size);   /* (Windows writes one byte behind that size 7) */
     return 0;
 }
-static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, crt_invalid<CRT_MSVCRT>, false); }
+static WINAPI void gcvt_noop(void) {}
+static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, gcvt_noop, false); }
 static CDECL int ucrt__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, tt_crt_invalid_or_end, true); }
 /* the "_o_" one: no recording of a missing buffer */
 static CDECL int o__gcvt_s(char *buf, size_t size, double number, int digits) { return gcvt_s(buf, size, number, digits, buf && size ? tt_crt_invalid_or_end : tt_crt_invalid_parameter, true); }

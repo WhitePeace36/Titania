@@ -116,7 +116,7 @@ __attribute__((visibility("hidden"))) void __cxa_guard_abort(int64_t *guard) { u
 
 static_assert(sizeof(pthread_once_t) == sizeof(uint32_t) && PTHREAD_ONCE_INIT == 0, "glibc pthread_once_t layout");
 
-int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void))
+WINAPI int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void))
 {
     for (;;) {
         int st = __atomic_load_n(o, __ATOMIC_ACQUIRE);

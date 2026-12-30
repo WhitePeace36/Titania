@@ -150,7 +150,7 @@ void crt_unlock_n(int n);
 }
 
 extern "C" ULONG *tt_crt_doserrno(void);   /* msvcrt.cpp */
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 extern "C" void tt_crt_lock(int n);
 extern "C" void tt_crt_unlock(int n);
 extern "C" bool tt_crt_trylock(int n, pid_t *owner);

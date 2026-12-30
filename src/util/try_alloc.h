@@ -7,31 +7,26 @@
 #include <string.h>
 #include <sys/sysinfo.h>
 
+#ifdef __x86_64__
+#define TT_TA_WINAPI __attribute__((ms_abi))
+#else
+#define TT_TA_WINAPI __attribute__((stdcall))
+#endif
+extern "C" TT_TA_WINAPI bool tt_can_alloc_hw_slow_ms(size_t bytes) noexcept;
+extern "C" TT_TA_WINAPI bool tt_try_alloc_probe_ms(size_t bytes) noexcept;
+extern "C" TT_TA_WINAPI bool tt_try_buf_reserve_ms(char **p, size_t *cap, size_t need) noexcept;
+
 namespace tt {
 /* Guard against Linux vm.overcommit_memory=1 lazily granting impossible multi-GiB requests. */
-static inline bool can_alloc_hw(size_t bytes) noexcept {
-    if (bytes > (size_t)PTRDIFF_MAX) return false;
-    if (bytes >= (16u << 20)) {
-        struct sysinfo si;
-        if (!sysinfo(&si) && si.mem_unit) {
-            uint64_t units = 0, total_mem = 0;
-            if (!__builtin_add_overflow((uint64_t)si.totalram, (uint64_t)si.totalswap, &units) &&
-                !__builtin_mul_overflow(units, (uint64_t)si.mem_unit, &total_mem) &&
-                total_mem && (uint64_t)bytes > total_mem)
-                return false;
-        }
-    }
+static inline __attribute__((always_inline)) bool can_alloc_hw(size_t bytes) noexcept {
+    if (__builtin_expect(bytes > (size_t)PTRDIFF_MAX, 0)) return false;
+    if (__builtin_expect(bytes >= (16u << 20), 0)) return tt_can_alloc_hw_slow_ms(bytes);
     return true;
 }
 
 /* Non-elidable OOM probe before throwing STL container allocations (-fno-exceptions). */
-static inline bool try_alloc_probe(size_t bytes) noexcept {
-    if (!can_alloc_hw(bytes)) return false;
-    void *p = malloc(bytes ? bytes : 1);
-    __asm__ volatile("" : "+r"(p) :: "memory");
-    if (!p) return false;
-    free(p);
-    return true;
+static inline __attribute__((always_inline)) bool try_alloc_probe(size_t bytes) noexcept {
+    return tt_try_alloc_probe_ms(bytes);
 }
 
 /* Reserve >= want chars on std::basic_string safely under -fno-exceptions:
@@ -139,20 +134,10 @@ public:
     void clear() noexcept { n_ = 0; }
     void reset() noexcept { free(p_); p_ = nullptr; n_ = 0; cap_ = 0; }
     /* false: nothing has changed */
-    [[gnu::noinline]] bool reserve(size_t need) noexcept
+    __attribute__((always_inline)) bool reserve(size_t need) noexcept
     {
-        if (need <= cap_) return true;
-        if (!can_alloc_hw(need)) return false;
-        size_t c = need;
-        if (cap_ && cap_ <= SIZE_MAX - cap_ / 2) {
-            size_t grown = cap_ + cap_ / 2;
-            if (grown > c && can_alloc_hw(grown)) c = grown;   /* (the first piece gets exactly its size) */
-        }
-        char *q = (char *)realloc(p_, c);
-        if (!q && c > need) q = (char *)realloc(p_, c = need);
-        if (!q) return false;
-        p_ = q; cap_ = c;
-        return true;
+        if (__builtin_expect(need <= cap_, 1)) return true;
+        return tt_try_buf_reserve_ms(&p_, &cap_, need);
     }
     /* false: nothing has changed */
     bool resize(size_t n) noexcept

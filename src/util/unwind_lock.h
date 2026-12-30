@@ -121,7 +121,7 @@ struct UnwindLock {
     pthread_mutex_t &m;
     CallEntry entry;
     __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &x) : m(x), entry(unlock_held) { entry.lock(&x, &x, false); }
-    ~UnwindLock() { entry.unlock(&m); }
+    __attribute__((always_inline)) ~UnwindLock() { entry.unlock(&m); }
     UnwindLock(const UnwindLock &) = delete;
     UnwindLock &operator=(const UnwindLock &) = delete;
 };
@@ -131,7 +131,7 @@ template <class M> struct CallLock {
     M *m;
     CallEntry entry;
     __attribute__((always_inline)) explicit CallLock(M *x) : m(x), entry([](void *v) { unlock_held((M *)v); }) { entry.lock(x, x); }
-    ~CallLock() { entry.unlock(m); }
+    __attribute__((always_inline)) ~CallLock() { entry.unlock(m); }
     CallLock(const CallLock &) = delete;
     CallLock &operator=(const CallLock &) = delete;
 };

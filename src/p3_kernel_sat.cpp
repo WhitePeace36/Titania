@@ -45,7 +45,7 @@
 #include <new>
 
 struct tt_window;
-tt_window *tt_window_get(HWND h);
+WINAPI tt_window *tt_window_get(HWND h);
 
 /* ================================================================== 1. winsta.dll */
 

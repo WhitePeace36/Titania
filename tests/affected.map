@@ -22981,3 +22981,29 @@ src/kernel32_heap.cpp                 ^test_h47_p1_av_rem_sec7_1440\b
 src/netprofm.cpp                      ^test_h47_p1_av_rem_sec7_1440\b
 src/dbgeng.cpp                        ^test_h47_p1_av_rem_sec7_1440\b
 tests/test_h47_p1_av_rem_sec7_1440.c  ^test_h47_p1_av_rem_sec7_1440\b
+
+# test_h44_p1_hdr_xmm_cl_1440: H44-PRF-01/02, H46-RMW-01/04/10, H46-SIB-22
+include/titania.h                     ^test_h44_p1_hdr_xmm_cl_1440\b
+include/crt_refuse.h                  ^test_h44_p1_hdr_xmm_cl_1440\b
+include/user.h                        ^test_h44_p1_hdr_xmm_cl_1440\b
+include/xwindow.h                     ^test_h44_p1_hdr_xmm_cl_1440\b
+src/user32_internal.h                 ^test_h44_p1_hdr_xmm_cl_1440\b
+src/util/unwind_undo.h                ^test_h44_p1_hdr_xmm_cl_1440\b
+src/util/guest_copy.h                 ^test_h44_p1_hdr_xmm_cl_1440\b
+src/util/unwind_lock.h                ^test_h44_p1_hdr_xmm_cl_1440\b
+src/util/com_box.h                    ^test_h44_p1_hdr_xmm_cl_1440\b
+src/util/try_alloc.h                  ^test_h44_p1_hdr_xmm_cl_1440\b
+src/util/io_threads.h                 ^test_h44_p1_hdr_xmm_cl_1440\b
+src/sync.cpp                          ^test_h44_p1_hdr_xmm_cl_1440\b
+src/iocp.cpp                          ^test_h44_p1_hdr_xmm_cl_1440\b
+src/ntdll_rtl_ext.cpp                 ^test_h44_p1_hdr_xmm_cl_1440\b
+src/process.cpp                       ^test_h44_p1_hdr_xmm_cl_1440\b
+src/process_suspend.cpp               ^test_h44_p1_hdr_xmm_cl_1440\b
+src/codepage.cpp                      ^test_h44_p1_hdr_xmm_cl_1440\b
+src/cxa_guard.cpp                     ^test_h44_p1_hdr_xmm_cl_1440\b
+src/user32.cpp                        ^test_h44_p1_hdr_xmm_cl_1440\b
+src/xwindow.cpp                       ^test_h44_p1_hdr_xmm_cl_1440\b
+src/ws2_32_internal.h                 ^test_h44_p1_hdr_xmm_cl_1440\b
+src/ws2_32.cpp                        ^test_h44_p1_hdr_xmm_cl_1440\b
+src/msvcrt.cpp                        ^test_h44_p1_hdr_xmm_cl_1440\b
+tests/test_h44_p1_hdr_xmm_cl_1440.c   ^test_h44_p1_hdr_xmm_cl_1440\b

@@ -510,7 +510,7 @@ void tt_layered_compose(tt_window *w);           /* user32_ext.cpp: layered stat
 void tt_layered_sync_input_region(tt_window *w); /* user32_ext.cpp: Wayland input region (empty when click-through, else wrgn/full) */
 void tt_layered_exstyle(tt_window *w, DWORD old_ex);   /* WS_EX_LAYERED/WS_EX_TRANSPARENT changed: reset attributes & sync input */
 
-tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
+WINAPI tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 
 /* Non-client area (user32.cpp, nonclient.cpp). A toplevel's Wayland surface shows its window minus
  * the frame the compositor draws (caption and borders); the menu bar, client edge and scroll bars

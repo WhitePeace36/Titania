@@ -34,7 +34,7 @@ struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, t
 #define CRT_EINVAL 22
 static const int64_t MAX_TIME64 = 32535215999LL;       /* _MAX__TIME64_T: 3000-12-31 23:59:59 UTC */
 static const int64_t MAX_TIME32 = 0x7fffffffLL;         /* Win11 26100 INT32_MAX: 2038-01-19 03:14:07 UTC */
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 extern unsigned crt_abort_flags;   /* _set_abort_behavior (msvcrt_file.cpp) */
 
 namespace tt_crt {

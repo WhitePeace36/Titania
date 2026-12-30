@@ -16,7 +16,7 @@
 
 extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 /* false: deadline_ns (CLOCK_MONOTONIC, negative: none) has passed. true: signalled, or a thread/exit state changed */
-extern bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns = -1);
+extern WINAPI bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns = -1) __attribute__((cold));
 
 struct tt_io_threads {
     std::vector<pid_t> tids;   /* (a thread may be in it more than once) */

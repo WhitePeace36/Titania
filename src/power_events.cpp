@@ -9,7 +9,7 @@
 #include <atomic>
 #include <vector>
 
-struct tt_window *tt_window_get(HWND h);
+WINAPI struct tt_window *tt_window_get(HWND h);
 
 namespace {
 struct Listener { uint32_t id; bool suspend; uint8_t guid[16]; HWND hwnd; tt_power_setting *slot; tt_power_subscribe sub; };

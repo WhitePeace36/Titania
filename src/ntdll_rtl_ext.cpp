@@ -36,11 +36,119 @@
 #include <algorithm>
 #include <cpuid.h>
 #include <new>
+#include <sys/sysinfo.h>
 
-/* Out-of-line WINAPI fault-safe probe entry points for src/util/guest_probe.h
+/* Out-of-line WINAPI fault-safe probe & copy entry points for src/util/guest_copy.h & guest_probe.h
  * (keeps tt_peek_table entries in non-COMDAT .text and avoids BB0 XMM6-15 spills & stack canaries in WINAPI callers). */
-WINAPI __attribute__((no_stack_protector)) bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
-WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+static inline __attribute__((always_inline)) bool poke_copy_raw_impl(void *dst, const void *src, size_t n, size_t *done)
+{
+    size_t rem = n;
+    int ok = 1;
+    if (n)
+        __asm__ volatile(
+            "cld\n\t"
+            "1: rep movsb\n\t"
+            "movl $1, %0\n\t"
+            "jmp 3f\n\t"
+            "2: xorl %0, %0\n\t"
+            "3:\n\t"
+            ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
+            : "=&r"(ok), "+S"(src), "+D"(dst), "+c"(rem)
+            :
+            : "memory", "cc");
+    if (done) *done = n - rem;
+    return ok != 0;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_poke_copy_raw_ms(void *dst, const void *src, size_t n, size_t *done)
+{
+    return poke_copy_raw_impl(dst, src, n, done);
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_poke_copy_ms(void *dst, const void *src, size_t n, size_t *done)
+{
+    if (!done && n > 4096u - ((uintptr_t)dst & 4095u) && !tt_mem_writable(dst, n)) return false;
+    return poke_copy_raw_impl(dst, src, n, done);
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_poke_zero_ms(void *dst, size_t n, size_t *done)
+{
+    if (!done && n && !tt_mem_writable(dst, n)) return false;
+    alignas(64) static const uint8_t zeros[4096] = {};
+    size_t at = 0, part = 0;
+    bool ok = true;
+    for (; ok && at < n; at += part) ok = poke_copy_raw_impl((uint8_t *)dst + at, zeros, n - at < sizeof zeros ? n - at : sizeof zeros, &part);
+    if (done) *done = at;
+    return ok;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_peek_copy_ms(void *dst, const void *src, size_t n, size_t *done)
+{
+    if (n) {
+        *(volatile uint8_t *)dst = 0;
+        *((volatile uint8_t *)dst + n - 1) = 0;
+    }
+    return poke_copy_raw_impl(dst, src, n, done);
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy_ms(dst, src, n, nullptr); }
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy_ms(dst, src, n, nullptr); }
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_com_release_safe_ms(void *p)
+{
+    if (!p || !tt_probe_com_iface(p, 3, false)) return;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, p, sizeof(void *));
+    const void *rel = nullptr;
+    memcpy(&rel, static_cast<const uint8_t *>(vtbl) + 2 * sizeof(void *), sizeof(void *));
+    if (!tt_code_callable(rel)) return;
+    tt::AppCall app;
+    reinterpret_cast<ULONG (WINAPI *)(void *)>(const_cast<void *>(rel))(p);
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_com_addref_safe_ms(void *p)
+{
+    if (!p || !tt_probe_com_iface(p, 3, false)) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, p, sizeof(void *));
+    const void *ar = nullptr;
+    memcpy(&ar, static_cast<const uint8_t *>(vtbl) + sizeof(void *), sizeof(void *));
+    if (!tt_code_callable(ar)) return false;
+    tt::AppCall app;
+    reinterpret_cast<ULONG (WINAPI *)(void *)>(const_cast<void *>(ar))(p);
+    return true;
+}
+extern "C" WINAPI bool tt_can_alloc_hw_slow_ms(size_t bytes) noexcept
+{
+    struct sysinfo si;
+    if (!sysinfo(&si) && si.mem_unit) {
+        uint64_t units = 0, total_mem = 0;
+        if (!__builtin_add_overflow((uint64_t)si.totalram, (uint64_t)si.totalswap, &units) &&
+            !__builtin_mul_overflow(units, (uint64_t)si.mem_unit, &total_mem) &&
+            total_mem && (uint64_t)bytes > total_mem)
+            return false;
+    }
+    return true;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_try_alloc_probe_ms(size_t bytes) noexcept
+{
+    if (bytes > (size_t)PTRDIFF_MAX) return false;
+    if (bytes >= (16u << 20) && !tt_can_alloc_hw_slow_ms(bytes)) return false;
+    void *p = malloc(bytes ? bytes : 1);
+    __asm__ volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_try_buf_reserve_ms(char **p, size_t *cap, size_t need) noexcept
+{
+    if (need <= *cap) return true;
+    if (need > (size_t)PTRDIFF_MAX || (need >= (16u << 20) && !tt_can_alloc_hw_slow_ms(need))) return false;
+    size_t c = need;
+    if (*cap && *cap <= SIZE_MAX - *cap / 2) {
+        size_t grown = *cap + *cap / 2;
+        if (grown > c && grown <= (size_t)PTRDIFF_MAX && (grown < (16u << 20) || tt_can_alloc_hw_slow_ms(grown))) c = grown;
+    }
+    char *q = (char *)realloc(*p, c);
+    if (!q && c > need) q = (char *)realloc(*p, c = need);
+    if (!q) return false;
+    *p = q;
+    *cap = c;
+    return true;
+}
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_out_ptr_ms(void **ppv)
 {
     uintptr_t a = (uintptr_t)ppv;

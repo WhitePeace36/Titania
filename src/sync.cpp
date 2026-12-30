@@ -353,10 +353,10 @@ tt_object *tt_object_new(int type)
         if (tls_free_objs_n) tls_free_objs_arm();
     }
     if (o) {
-        /* refs_handles stays 0 until the rest is clear: a racing tt_handle_get / tt_object_handle_pin never revives it early */
-        memset((char *)o + offsetof(tt_object, name), 0, sizeof *o - offsetof(tt_object, name));
+        /* refs_handles stays 0 until the rest is clear: a racing tt_handle_get / tt_object_handle_pin never revives it early;
+         * preserve life_seq (odd) across the clear before transitioning it odd -> even below. */
+        memset((char *)o + offsetof(tt_object, name_released), 0, sizeof *o - offsetof(tt_object, name_released));
         o->type = type;
-        o->name_released = false;
         __atomic_store_n(&o->life_seq, o->life_seq + 1u, __ATOMIC_RELEASE);   /* odd -> even: live with initialized type & u */
         __atomic_store_n(&o->refs_handles, 1ULL, __ATOMIC_RELEASE);
         return o;
@@ -2717,6 +2717,40 @@ WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out
         if (__builtin_expect(__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o, 0)) return href_rights_locked(h, type, o, access_out);
     }
     return o;
+}
+/* Zero-RMW empty-port check for timeout==0 IOCP dequeues and NtQueryIoCompletion (H46-RMW-04).
+ * Gated on even life_seq seqlock + handles[idx]/handle_access[idx]/refs re-check; reads only
+ * inline scalars in tt_object::u.iocp (never dereferences non-type-stable u.iocp.port). */
+WINAPI TT_NOSP bool tt_handle_iocp_empty_ms(HANDLE h, DWORD need_right, uint32_t slow_mask, uint64_t *id_out)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return false;
+    uint32_t idx = (uint32_t)(v / 4);
+    tt_object *o = __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!o, 0)) return false;
+    uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(seq0 & 1u, 0)) return false;
+    DWORD acc = __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE);
+    if (need_right && __builtin_expect(acc && !(acc & need_right), 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->type, __ATOMIC_ACQUIRE) != TT_OBJ_IOCP, 0)) return false;
+    /* slow_flags before queued: an announced post publishes queued before it drops its unit (message passing) */
+    if (__builtin_expect((__atomic_load_n(&o->u.iocp.slow_flags, __ATOMIC_ACQUIRE) & slow_mask) != 0, 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0, 0)) return false;
+    uint64_t pid = 0;
+    if (id_out) {
+        /* 32-bit loads avoid lock cmpxchg8b RMW on i386; guarded by life_seq seqlock below. */
+        uint32_t lo = __atomic_load_n(&o->u.iocp.port_id_lo, __ATOMIC_RELAXED);
+        uint32_t hi = __atomic_load_n(&o->u.iocp.port_id_hi, __ATOMIC_RELAXED);
+        pid = ((uint64_t)hi << 32) | lo;
+    }
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                         __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                         __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE) != acc ||
+                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0, 0))
+        return false;
+    if (id_out) *id_out = pid;
+    return true;
 }
 
 /* ---- state changes ---- */

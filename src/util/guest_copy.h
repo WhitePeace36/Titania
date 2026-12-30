@@ -25,53 +25,34 @@ template <bool release = false, typename T> static inline __attribute__((always_
 fault:
     return false;
 }
+/* Out-of-line WINAPI fault-safe copy entry points (ntdll_rtl_ext.cpp): keep tt_peek_table
+ * entries in non-COMDAT .text and avoid BB0 XMM6-15 spills & duplicate .constprop copies. */
+extern "C" WINAPI bool tt_poke_copy_raw_ms(void *dst, const void *src, size_t n, size_t *done);
+extern "C" WINAPI bool tt_poke_copy_ms(void *dst, const void *src, size_t n, size_t *done);
+extern "C" WINAPI bool tt_poke_zero_ms(void *dst, size_t n, size_t *done);
+extern "C" WINAPI bool tt_peek_copy_ms(void *dst, const void *src, size_t n, size_t *done);
+
 /* Raw fault-safe copy without pre-probing dst; used by tt_peek_copy and done-tracking/pre-checked callers. */
-static inline bool tt_poke_copy_raw(void *dst, const void *src, size_t n, size_t *done = nullptr)
+static inline __attribute__((always_inline)) bool tt_poke_copy_raw(void *dst, const void *src, size_t n, size_t *done = nullptr)
 {
-    size_t rem = n;
-    int ok = 1;
-    if (n)
-        __asm__ volatile(
-            "cld\n\t"
-            "1: rep movsb\n\t"
-            "movl $1, %0\n\t"
-            "jmp 3f\n\t"
-            "2: xorl %0, %0\n\t"
-            "3:\n\t"
-            ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
-            : "=&r"(ok), "+S"(src), "+D"(dst), "+c"(rem)
-            :
-            : "memory", "cc");
-    if (done) *done = n - rem;
-    return ok != 0;
+    return tt_poke_copy_raw_ms(dst, src, n, done);
 }
 /* a copy into the program's memory. Either side may fault (tt_peek_fault_addr/tt_peek_fault_vm say where); done: the bytes copied.
  * When !done, pre-check multi-page or wrapping dst ranges before writing so bad lengths cannot corrupt leading pages. */
-static inline bool tt_poke_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
+static inline __attribute__((always_inline)) bool tt_poke_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
 {
-    if (!done && n > 4096u - ((uintptr_t)dst & 4095u) && !tt_mem_writable(dst, n)) return false;
-    return tt_poke_copy_raw(dst, src, n, done);
+    return tt_poke_copy_ms(dst, src, n, done);
 }
 /* zeros into the program's memory, as tt_poke_copy */
-static inline bool tt_poke_zero(void *dst, size_t n, size_t *done = nullptr)
+static inline __attribute__((always_inline)) bool tt_poke_zero(void *dst, size_t n, size_t *done = nullptr)
 {
-    if (!done && n && !tt_mem_writable(dst, n)) return false;
-    alignas(64) static const uint8_t zeros[4096] = {};
-    size_t at = 0, part = 0;
-    bool ok = true;
-    for (; ok && at < n; at += part) ok = tt_poke_copy_raw((uint8_t *)dst + at, zeros, n - at < sizeof zeros ? n - at : sizeof zeros, &part);
-    if (done) *done = at;
-    return ok;
+    return tt_poke_zero_ms(dst, n, done);
 }
 /* a copy from the program's memory into ours. dst may be a fresh stack page: its guard page must grow the stack, not count as the
  * program's fault, so touch it first */
-static inline bool tt_peek_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
+static inline __attribute__((always_inline)) bool tt_peek_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
 {
-    if (n) {
-        *(volatile uint8_t *)dst = 0;
-        *((volatile uint8_t *)dst + n - 1) = 0;
-    }
-    return tt_poke_copy_raw(dst, src, n, done);
+    return tt_peek_copy_ms(dst, src, n, done);
 }
 
 #endif

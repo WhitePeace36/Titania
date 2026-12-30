@@ -268,7 +268,7 @@ static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b) { r
 static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return crt<long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoi64")(s, e, b); }
 static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return crt<unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoui64")(s, e, b); }
 template <crt_dll D> CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int wmemcpy_s_overflow_ms(WCHAR *d, size_t dn, int e)
 {
     if (d && dn && dn <= (size_t)-1 / sizeof(WCHAR)) memset(d, 0, dn * sizeof(WCHAR));

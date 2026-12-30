@@ -31,7 +31,7 @@ namespace {
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 #define CRT(name, T) using name##_t = T; static void *name##_slot_; name##_t const name##_ = ::tt::builtin_fn<name##_t>(name##_slot_, "msvcrt", #name)
 int *crt_errno() { auto f = TT_BUILTIN_CDECL("msvcrt", _errno, int *, void); return f(); }
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 int fail(int e) { *crt_errno() = e; return e; }
 /* a parameter the CRT validates: the handler, then errno */
 int invalid(int e) { tt_crt_invalid_parameter(); return fail(e); }

@@ -32,7 +32,7 @@ const dbcs_t dbcs_pages[] = {
 };
 }
 
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 /* the table and the page; index 0 of _mbctype is for EOF */
 extern "C" { unsigned char tt_crt_mbctype[257]; unsigned char tt_crt_mbcasemap[256]; }
 namespace {

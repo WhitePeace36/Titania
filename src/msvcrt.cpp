@@ -212,7 +212,7 @@ extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descripto
 static void build_pgmptr(void);
 extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, void *(*alloc)(size_t), bool *quoted);
 static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg);
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 /* the UCRT's own argv (ucrtbase parses by the VC++ 2008+ rules, msvcrt.dll by its older ones; misc.cpp) */
 static int ucrt_argc; static char **ucrt_argv; static WCHAR **ucrt_wargv;
 static pthread_mutex_t args_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -346,7 +346,7 @@ int tt_crt::mb_cur_max_var = 1;   /* __mb_cur_max: the data export older program
 /* the program's path (GetModuleFileName of the exe) and the Windows version the program is told
  * (as kernel32's GetVersionEx: tt_crt_told_version): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
  * _winminor, _osver, _osplatform and their i386 __p__ accessors */
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 static char *crt_pgmptr; static WCHAR *crt_wpgmptr;
 static unsigned crt_winmajor = TT_WIN_MAJOR, crt_winminor = TT_WIN_MINOR, crt_winver = TT_WIN_MAJOR << 8 | TT_WIN_MINOR, crt_osver = TT_WIN_BUILD, crt_osplatform = 2;
 void tt_crt_told_version(unsigned major, unsigned minor, unsigned build)   /* as GetVersionEx (recorded: crtext.c:1149) */
@@ -429,7 +429,7 @@ static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, co
     else TT_TRACE("CRT invalid parameter\n");
 }
 static CDECL void tt__invalid_parameter_noinfo(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
-extern "C" void tt_crt_invalid_parameter(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
+extern "C" WINAPI void tt_crt_invalid_parameter(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
 /* the handler runs, then the process ends as _invoke_watson ends it: __fastfail(FAST_FAIL_INVALID_ARG),
  * STATUS_STACK_BUFFER_OVERRUN (bug: no handler call, and STATUS_INVALID_PARAMETER) */
 static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC0000409); }
@@ -444,14 +444,14 @@ static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR 
 }
 /* ucrtbase.dll: the handler, and without one the end of the program. For the calls that Windows was recorded to end at
  * (win-26100-q1440, sweep241); the others still go on after tt_crt_invalid_parameter */
-extern "C" void tt_crt_invalid_or_end(void)
+extern "C" WINAPI void tt_crt_invalid_or_end(void)
 {
     if (tt_crt_in_o() || tt_crt_tl_ip_handler() || __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE)) tt_crt_invalid_parameter();
     else tt__invoke_watson(NULL, NULL, NULL, 0, 0);
 }
 static CDECL void ucrt__invalid_parameter_noinfo(void) { tt_crt_invalid_or_end(); }   /* (sweep406 set.raise.*) */
 TT_EXPORTS("ucrtbase", ucrt_noinfo, { "_invalid_parameter_noinfo", (void *)ucrt__invalid_parameter_noinfo })
-extern "C" void tt_crt_end(void) { tt__invoke_watson(NULL, NULL, NULL, 0, 0); __builtin_unreachable(); }
+extern "C" WINAPI void tt_crt_end(void) { tt__invoke_watson(NULL, NULL, NULL, 0, 0); __builtin_unreachable(); }
 static CDECL int tt__crt_debugger_hook(int x) { TT_LEAF(); return x; }
 static CDECL int tt__fpclass(double x) { TT_LEAF(); switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
 static CDECL int tt__isnan(double x) { TT_LEAF(); return isnan(x); }

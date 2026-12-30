@@ -5,9 +5,17 @@
 #pragma once
 #include <errno.h>
 
-extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp: the handler, if there is one */
-extern "C" void tt_crt_invalid_or_end(void);      /* msvcrt.cpp: the handler, or the end */
-extern "C" [[noreturn]] void tt_crt_end(void);    /* msvcrt.cpp: the end, whatever handler there is */
+#ifndef TT_CRT_WINAPI
+#ifdef __x86_64__
+#define TT_CRT_WINAPI __attribute__((ms_abi))
+#else
+#define TT_CRT_WINAPI __attribute__((stdcall))
+#endif
+#endif
+
+extern "C" TT_CRT_WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));   /* msvcrt.cpp: the handler, if there is one */
+extern "C" TT_CRT_WINAPI void tt_crt_invalid_or_end(void) __attribute__((cold));      /* msvcrt.cpp: the handler, or the end */
+extern "C" TT_CRT_WINAPI [[noreturn]] void tt_crt_end(void) __attribute__((cold));    /* msvcrt.cpp: the end, whatever handler there is */
 
 /* the DLL a body answers for. SHARED: one body for both, or a call without a recording: the handler, never the end */
 enum crt_dll { CRT_SHARED, CRT_MSVCRT, CRT_UCRT };

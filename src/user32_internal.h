@@ -805,8 +805,11 @@ static inline void cursor_pos_store(LONG x, LONG y)
 static inline __attribute__((always_inline)) void msgq_region_leave(void)
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-        msgq_nosuspend_leave_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0))
+            msgq_nosuspend_leave_slow();
+    }
 }
 /* A no-suspend region as long as it lives, except where its holder calls the program (calls_out): a thread ended in between left
  * its counts raised, and the queue, or those of all ended threads, was never freed */

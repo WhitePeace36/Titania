@@ -17,34 +17,21 @@
 #include <string.h>
 
 extern __thread bool tt_unwind_ending;
+extern "C" WINAPI void tt_com_release_safe_ms(void *p);
+extern "C" WINAPI bool tt_com_addref_safe_ms(void *p);
 
 namespace tt {
 
 template <typename T>
-inline void com_release_safe(T *p)
+__attribute__((always_inline)) inline void com_release_safe(T *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, false)) return;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, p, sizeof(void *));
-    const void *rel = nullptr;
-    memcpy(&rel, static_cast<const uint8_t *>(vtbl) + 2 * sizeof(void *), sizeof(void *));
-    if (!tt_code_callable(rel)) return;
-    tt::AppCall app;
-    p->Release();
+    if (p) tt_com_release_safe_ms(p);
 }
 
 template <typename T>
-inline bool com_addref_safe(T *p)
+__attribute__((always_inline)) inline bool com_addref_safe(T *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, false)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, p, sizeof(void *));
-    const void *ar = nullptr;
-    memcpy(&ar, static_cast<const uint8_t *>(vtbl) + sizeof(void *), sizeof(void *));
-    if (!tt_code_callable(ar)) return false;
-    tt::AppCall app;
-    p->AddRef();
-    return true;
+    return p && tt_com_addref_safe_ms(p);
 }
 
 template <typename T>
@@ -52,17 +39,20 @@ struct ComBoxNode {
     LONG refs = 1;
     T *ptr = nullptr;
     explicit ComBoxNode(T *p) : ptr(p) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void addref() { pin(); }
-    void release()
+    __attribute__((always_inline)) void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    __attribute__((always_inline)) void addref() { pin(); }
+    static WINAPI __attribute__((noinline, cold)) void destroy_cold(ComBoxNode *n)
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *p = ptr;
-            delete this;
-            com_release_safe(p);
-        }
+        T *p = n->ptr;
+        delete n;
+        if (p) tt_com_release_safe_ms(p);
     }
-    void unpin() { release(); }
+    __attribute__((always_inline)) void release()
+    {
+        if (__builtin_expect(__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+            destroy_cold(this);
+    }
+    __attribute__((always_inline)) void unpin() { release(); }
     static ComBoxNode *adopt(T *owned)
     {
         if (!owned) return nullptr;

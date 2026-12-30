@@ -155,13 +155,13 @@ public:
     /* For what another thread waits for: make the entry with nullptr, then count and call this under one lock, and give back and end()
      * under it too. A thread that is ended stops outside of the lock: it has both or neither (bug: a count given back while the entry
      * was still listed, or taken before it was, went back twice or never). */
-    void held(void *obj)
+    __attribute__((always_inline)) void held(void *obj)
     {
         for (auto *t = tt_undos.top; t-- != tt_undos.e;)
             if (t->self == (uintptr_t)this) { t->obj = obj; break; }
     }
     /* the entry is over: call it before a put-back that calls the program again (else an exception there runs it twice) */
-    void end()
+    __attribute__((always_inline)) void end()
     {
         for (auto *t = tt_undos.top; t-- != tt_undos.e;)
             if (t->self == (uintptr_t)this) { t->undo = nothing; break; }   /* (entries made after it stay) */
@@ -169,7 +169,7 @@ public:
     }
     /* The program returned: what jumps inside the callback left is put back now, not after the builtin's own put-back. Only
      * where the order matters: the destructor does it too, and then puts a value (made with a function) back once more. */
-    void back() { if (__builtin_expect(tt_undos.top[-1].self != (uintptr_t)this, 0)) tt_undo_back((uintptr_t)this, false); }
+    __attribute__((always_inline)) void back() { if (__builtin_expect(tt_undos.top[-1].self != (uintptr_t)this, 0)) tt_undo_back((uintptr_t)this, false); }
     __attribute__((always_inline)) ~UnwindUndo()
     {
         __atomic_signal_fence(__ATOMIC_SEQ_CST);

@@ -2455,7 +2455,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_in_fault_handler;
 __thread uint32_t *tt_count_lock_wait;
 __thread uint32_t *tt_cond_wait_word;
-void tt_nosuspend_leave_slow(void)
+WINAPI void tt_nosuspend_leave_slow(void)
 {
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     if (__builtin_expect(tt_in_fault_handler != 0, 0)) {
@@ -2469,7 +2469,7 @@ void tt_nosuspend_leave_slow(void)
     if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && !in_call_lock()) term_deferred_entry();   /* (in a call: the handler sees where) */
     if (t && !stop_signal(t, true)) tt_suspend_pending = 1;   /* the deferred suspension */
 }
-void tt_app_call_pending(bool region)
+WINAPI void tt_app_call_pending(bool region)
 {
     if (!tt_in_fault_handler && tt_thread_has_teb()) tt_term_fault();
     if (region) tt_nosuspend_leave_slow();
@@ -2501,7 +2501,7 @@ WINAPI bool tt_count_lock_stop(uint32_t *l)
 }
 /* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
  * redirected to the region wrapper. */
-int tt_mutex_lock_blocked(pthread_mutex_t *m)
+WINAPI int tt_mutex_lock_blocked(pthread_mutex_t *m)
 {
     const uintptr_t futex = (uintptr_t)&m->__data.__lock | ((m->__data.__kind & 128) ? 1u : 0u);
     const uintptr_t prev_futex = tt_blocked_futex;
@@ -2622,7 +2622,7 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     pthread_mutex_lock(m);
     return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
 }
-void tt_cond_wake(pthread_cond_t *c, bool all)
+WINAPI void tt_cond_wake(pthread_cond_t *c, bool all)
 {
     uint32_t *w = (uint32_t *)c;
     __atomic_add_fetch(&w[0], 1u, __ATOMIC_SEQ_CST);
@@ -2649,7 +2649,7 @@ void tt_look_wake(void)
     if (__atomic_load_n(&tt_look_waiters, __ATOMIC_SEQ_CST))
         syscall(SYS_futex, &look_epoch, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
 }
-bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns)
+WINAPI bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns)
 {
     const bool armed = tl_look_armed;
     uint32_t epoch = armed ? tl_look_epoch : __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE);
@@ -2750,7 +2750,7 @@ void tt_mutex_region(pthread_mutex_t *m)
     susp_fatal_log(msg, sizeof msg - 1);
     abort();
 }
-bool tt_mutex_region_named(const pthread_mutex_t *m)
+WINAPI bool tt_mutex_region_named(const pthread_mutex_t *m)
 {
     region_scans++;
     for (const pthread_mutex_t *r : named_regions) { if (r == m) return true; if (!r) break; }

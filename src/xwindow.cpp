@@ -390,7 +390,7 @@ void tt_xwin_free(HWND h)
         __atomic_store_n(&free_hint, i, __ATOMIC_RELAXED);
 }
 
-pid_t tt_xwin_owner(HWND h, uint32_t *tid)
+WINAPI pid_t tt_xwin_owner(HWND h, uint32_t *tid)
 {
     int i = tt_xwin_index(h);
     if (i <= 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;

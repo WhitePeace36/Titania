@@ -3594,7 +3594,7 @@ static void crt_module_attach(HANDLE h, void *m)
         stored = __atomic_compare_exchange_n(&o->u.thread.t->crt_module, &expect, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     if (!stored) crt_module_free(m);
 }
-extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp */
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));   /* msvcrt.cpp */
 /* errno (the CRT's is ours, msvcrt.cpp _errno): EINVAL for no routine (after the invalid-parameter handler), EAGAIN
  * when the thread cannot be made, as Microsoft's CRT.
  * Pass the guest start routine fn directly to CreateThread (never a host titania ELF wrapper) so

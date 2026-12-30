@@ -597,7 +597,7 @@ static_assert(PEB_ProcessHeapsArray >= PEB_TppWorkerpList + 2 * sizeof(void *), 
 
 /* ---- host thread state ---- */
 struct tt_object;
-typedef struct tt_thread {
+typedef struct alignas(64) tt_thread {
     uint8_t *teb;
     pthread_t pthread;
     pid_t tid;
@@ -621,9 +621,6 @@ typedef struct tt_thread {
     void *arg;
     volatile DWORD exit_code;
     volatile int finished;
-    uint32_t wake_seq;              /* futex word for kernel-object waits */
-    int msg_wake_fd1;               /* eventfd + 1 that tt_thread_wake also signals (an STA waiting for a COM reply, orpc.cpp), 0: none */
-    uint32_t msg_wake_busy;         /* wakers writing to it now (the owner closes it only at 0) */
     int suspended;                  /* created with CREATE_SUSPENDED */
     uint32_t resume_futex;
     int susp_count;                 /* SuspendThread count on a running thread (futex word), + dbg_frozen */
@@ -655,20 +652,33 @@ typedef struct tt_thread {
     void **tls_blocks;              /* PE static TLS blocks */
     int tls_count;
     void *exit_jmp;                 /* sigjmp_buf* for ExitThread */
-    struct tt_apc *apcs;            /* queued user APCs (apc_lock) */
-    struct tt_apc *special_apcs;    /* queued special user APCs (QueueUserAPC2 SPECIAL_USER_APC, apc_lock) */
-    uint32_t apc_lock;              /* tt_lock word: the APC queue (native threads queue APCs too) */
+    /* Dedicated wake/sleep futex cache line (H46-RMW-10): paired wake_seq/wake_sleeping/msg_waiting/alert_word. */
+    alignas(64) uint32_t wake_seq;  /* futex word for kernel-object waits */
     uint32_t wake_sleeping;         /* 1 while blocked on wake_seq in a wait: wakers skip the futex call otherwise */
     uint32_t msg_waiting;           /* > 0 while waiting on the message queue (GetMessage/MsgWait/move_size/send_message_ex) */
-    uint8_t apc_closed;             /* 1 once tt_apc_drain_free closed the APC queues (apc_lock); rejects late APCs */
-    struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
+    uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
+    int msg_wake_fd1;               /* eventfd + 1 that tt_thread_wake also signals (an STA waiting for a COM reply, orpc.cpp), 0: none */
+    uint32_t msg_wake_busy;         /* wakers writing to it now (the owner closes it only at 0) */
+    /* Dedicated APC/alert cache line (H46-RMW-10): polled together on every wait and NtTestAlert. */
+    alignas(64) struct tt_apc *apcs;        /* queued user APCs (apc_lock) */
+    struct tt_apc *special_apcs;            /* queued special user APCs (QueueUserAPC2 SPECIAL_USER_APC, apc_lock) */
+    uint32_t user_alerted;                  /* KTHREAD.Alerted[UserMode]: NtAlertResumeThread / NtTestAlert / alertable waits */
+    uint32_t apc_lock;                      /* tt_lock word: the APC queue (native threads queue APCs too) */
+    uint8_t apc_closed;                     /* 1 once tt_apc_drain_free closed the APC queues (apc_lock); rejects late APCs */
+    /* Dedicated cross-thread atomic counters (H46-RMW-10): isolated from owner-private hot fields. */
+    alignas(64) uint32_t async_io_inflight; /* atomic count of in-flight iocp/uring ops issued by this thread (iocp.cpp, uring.cpp) */
+    uint32_t refs;                          /* the host thread's own (until it is reaped) and one per thread object; recycled at 0 */
+    uint32_t pinned;                        /* named from something that may outlive it (a window, a SendMessage sender, an APC target):
+                                             * never recycled (tt_thread_pin) */
+    uint64_t serial;                        /* this use of the memory (process.cpp thread_pool): never the same for two threads */
+    /* Owner-private hot wait / Winsock / SyncIo / stack state. */
+    alignas(64) struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
     int in_alertable;
     uint32_t sock_wait;             /* 1 while in a blocking Winsock wait (ws2_32.cpp): an APC kicks it with a signal */
     void *sock_pins;                /* Winsock calls in flight on this thread (ws2_32.cpp pin_table) and its registered waits: */
     void *sock_waiters;             /* released when it is terminated or exits from inside one (tt_sock_thread_gone) */
     uint32_t sio;                   /* synchronous I/O (tt::SyncIo, iocp.cpp): generation << 2 | state (0 none, 1 blocked in one, 2 CancelSynchronousIo ended it) */
     uint32_t reg_watches;           /* 1: registry change notifications may be bound to this thread (registry.cpp add_watch) */
-    uint32_t async_io_inflight;     /* atomic count of in-flight iocp/uring ops issued by this thread (iocp.cpp, uring.cpp) */
     void *sio_iosb;                 /* the IO_STATUS_BLOCK of the NT call it is in (NtCancelSynchronousIoFile's filter), NULL: none */
     void *sio_frame;                /* the owning tt::SyncIo (its stack frame): one below a later wait's frame was unwound */
     void *sio_stack;                /* the stack_base sio_frame lives on (a fiber's stack: frames on others are not compared) */
@@ -684,18 +694,12 @@ typedef struct tt_thread {
     size_t ntb_stack_size;
 #endif
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
-    uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
-    uint32_t user_alerted;          /* KTHREAD.Alerted[UserMode]: NtAlertResumeThread / NtTestAlert / alertable waits */
     void *imp_token;                /* impersonation token (security.cpp: a token object with a reference), NULL: none */
     void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
     struct tt_thread *reap_next;    /* ended CreateThread threads whose TEB block is still to be freed (process.cpp) */
     void *stack_guard, *stack_zone; /* the zone at the end of the stack whose first touch is STATUS_STACK_OVERFLOW (kernel32.cpp): armed / where it is */
     void *stack_guard_end;          /* the armed part is [stack_guard, stack_guard_end): the runtime's own touches open it from the top */
     void **so_slot, *so_ret, *so_addr;   /* an overflow pending for the return to the program: the return address slot, its real value, the touch */
-    uint32_t refs;                  /* the host thread's own (until it is reaped) and one per thread object; recycled at 0 */
-    uint32_t pinned;                /* named from something that may outlive it (a window, a SendMessage sender, an APC target):
-                                     * never recycled (tt_thread_pin) */
-    uint64_t serial;                /* this use of the memory (process.cpp thread_pool): never the same for two threads */
     CONTEXT *dbg_ctx;               /* stopped at a debug event (debugapi.cpp): its context there, which Get/SetThreadContext use */
     bool dbg_hidden;                /* NtSetInformationThread(ThreadHideFromDebugger): no debug events for it */
     uint64_t dr[4];                 /* its debug registers (debugapi.cpp: Dr0-3 with Dr7 are perf_event breakpoints, dr_fd1: fd + 1) */
@@ -703,14 +707,25 @@ typedef struct tt_thread {
     int dr_fd1[4];
     struct tt_thread *next;
 } tt_thread;
+static_assert(alignof(tt_thread) >= 64 &&
+              offsetof(tt_thread, wake_seq) / 64 == offsetof(tt_thread, wake_sleeping) / 64 &&
+              offsetof(tt_thread, wake_seq) / 64 == offsetof(tt_thread, msg_waiting) / 64 &&
+              offsetof(tt_thread, wake_seq) / 64 == offsetof(tt_thread, alert_word) / 64 &&
+              offsetof(tt_thread, apcs) / 64 == offsetof(tt_thread, user_alerted) / 64 &&
+              offsetof(tt_thread, apcs) / 64 == offsetof(tt_thread, apc_lock) / 64 &&
+              offsetof(tt_thread, async_io_inflight) / 64 != offsetof(tt_thread, wake_sleeping) / 64 &&
+              offsetof(tt_thread, async_io_inflight) / 64 != offsetof(tt_thread, apcs) / 64 &&
+              offsetof(tt_thread, async_io_inflight) / 64 != offsetof(tt_thread, sock_pins) / 64 &&
+              offsetof(tt_thread, async_io_inflight) / 64 != offsetof(tt_thread, sio) / 64,
+              "tt_thread: cache-line isolation for wake, APC, cross-thread async I/O, and owner-private state");
 
 #ifdef __x86_64__
-static inline uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
+static inline __attribute__((always_inline)) uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
 #else
-static inline uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movl %%fs:0x18, %0" : "=r"(p)); return p; }
+static inline __attribute__((always_inline)) uint8_t *tt_teb(void) { uint8_t *p; __asm__ volatile("movl %%fs:0x18, %0" : "=r"(p)); return p; }
 #endif
 #define TEB_FIELD(type, off) (*(type *)(tt_teb() + (off)))
-static inline tt_thread *tt_current(void) { return *(tt_thread **)(tt_teb() + 0x1FF8); }
+static inline __attribute__((always_inline)) tt_thread *tt_current(void) { return *(tt_thread **)(tt_teb() + 0x1FF8); }
 /* tt_thread lifetime (process.cpp). A tt_thread is recycled for a new thread once its host thread has been reaped
  * and its thread object is gone, unless it is pinned; its memory is never freed (a late wake on wake_seq is
  * harmless). Code that uses a tt_thread pointer beyond a list lock or an object reference takes a reference
@@ -718,14 +733,14 @@ static inline tt_thread *tt_current(void) { return *(tt_thread **)(tt_teb() + 0x
  * keeps tt_issuer() (the serial), never the bare pointer. */
 void tt_thread_ref(tt_thread *t);
 void tt_thread_unref(tt_thread *t);
-void tt_thread_pin_slow(tt_thread *t);
-static inline void tt_thread_pin(tt_thread *t) { if (t && !__atomic_load_n(&t->pinned, __ATOMIC_RELAXED)) tt_thread_pin_slow(t); }
+WINAPI void tt_thread_pin_slow(tt_thread *t) __attribute__((noinline, cold));
+static inline __attribute__((always_inline)) void tt_thread_pin(tt_thread *t) { if (t && __builtin_expect(!__atomic_load_n(&t->pinned, __ATOMIC_RELAXED), 0)) tt_thread_pin_slow(t); }
 bool tt_thread_has_teb(void);   /* async-signal-safe */
 /* the calling thread, for "issued by this thread" comparisons (CancelIo); 0 on a host thread without a TEB */
 static inline uint64_t tt_issuer(void) { return tt_thread_has_teb() ? tt_current()->serial : 0; }
 
-static inline void tt_set_last_error(DWORD e) { TEB_FIELD(DWORD, TEB_LastErrorValue) = e; }
-static inline DWORD tt_get_last_error(void) { return TEB_FIELD(DWORD, TEB_LastErrorValue); }
+static inline __attribute__((always_inline)) void tt_set_last_error(DWORD e) { TEB_FIELD(DWORD, TEB_LastErrorValue) = e; }
+static inline __attribute__((always_inline)) DWORD tt_get_last_error(void) { return TEB_FIELD(DWORD, TEB_LastErrorValue); }
 
 /* ---- builtin DLL export registry ---- */
 typedef struct { const char *name; void *fn; } tt_export;
@@ -1185,10 +1200,17 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_nosuspend;
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_suspend_pending;
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_ns_blocked;
-void tt_nosuspend_leave_slow(void) __attribute__((noinline, cold));
-void tt_app_call_pending(bool region) __attribute__((noinline, cold));   /* tt::AppCall with a stop pending */
+WINAPI void tt_nosuspend_leave_slow(void) __attribute__((noinline, cold));
+WINAPI void tt_app_call_pending(bool region) __attribute__((noinline, cold));   /* tt::AppCall with a stop pending */
 static inline __attribute__((always_inline)) void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
-static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
+static inline __attribute__((always_inline)) void tt_nosuspend_leave(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_nosuspend_leave_slow();
+    }
+}
 static inline __attribute__((always_inline)) unsigned tt_modlist_stripe_idx(void)
 {
     unsigned s = tt_modlist_stripe_tls;
@@ -1384,20 +1406,29 @@ struct tt_sem_state { LONG count, max; };
 /* due: CLOCK_MONOTONIC ns (INT64_MAX: never); due_ft: an absolute timer's next expiry as a UTC FILETIME (0: a relative one),
  * due is re-converted from it when the wall clock is set (sync.cpp, tt_clock_watch) */
 struct tt_timer_state { bool manual, signaled, armed; uint8_t pad_; uint32_t gen; int64_t due; int32_t period; uint32_t fires; int64_t due_ft; };
-#define TT_IOCP_CLOSED_BIT 0x80000000u   /* in tt_object::u.iocp.queued: the port is closed and stays signaled (sync.cpp tests != 0, iocp.cpp masks it for the depth) */
-typedef struct alignas(8) tt_object {
+#define TT_IOCP_CLOSED_BIT          0x80000000u   /* in tt_object::u.iocp.queued: the port is closed and stays signaled (sync.cpp tests != 0, iocp.cpp masks it for the depth) */
+#define TT_IOCP_SLOW_SHARED         1u            /* mirrored in tt_object::u.iocp.slow_flags (H46-RMW-04) */
+#define TT_IOCP_SLOW_LIMITED        2u
+#define TT_IOCP_SLOW_PSN_DIRTY      4u
+#define TT_IOCP_SLOW_ANNOUNCED_UNIT 16u           /* bits 4..31: atomic count of announced packets (prevents concurrent clear races) */
+typedef struct alignas(64) tt_object {
+    /* CL 0: atomic refcount/handle-count pair, seqlock, and cold metadata (H46-RMW-01). */
     union {
         struct { int refs; int handles; };    /* handles: handle-table entries naming it (refs counts those too); 64-bit CAS pair for tt_object_handle_pin */
         uint64_t refs_handles;
     };
-    int type;
-    uint32_t life_seq;                        /* seqlock: odd during object_destroy/recycle, even while live (sync.cpp zero-RMW fast paths) */
-    bool name_released;                       /* the last handle closed: the name is gone though references remain (sync.cpp) */
+    uint32_t life_seq;                        /* seqlock: odd during object_destroy/recycle, even while live (sync.cpp zero-RMW fast paths); preserved across tt_object_new */
+    bool name_released;                       /* the last handle closed: the name is gone though references remain (sync.cpp); tt_object_new zeroes from here */
     char *name;
-    /* per-object lock: guards the waitable state and the waiter list (tt_obj_lock; sync.cpp) */
-    uint32_t lock;
+    void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */
+    struct tt_object *own_next, *own_prev;    /* mutexes: the owner thread's owned_mutexes list */
+    /* CL 1: contended per-object lock and waiter queue (isolated from refs_handles and read-mostly state). */
+    alignas(64) uint32_t lock;
     struct tt_wait_entry *wait_head, *wait_tail;   /* waiters, oldest first */
-    struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
+    /* CL 2: read-mostly / poll-hot type, shared/dirty flags, and inline payload u.* (sync/IOCP polls touch 1 line). */
+    alignas(64) int type;
+    uint32_t sock_ev_dirty;                   /* atomic count of WSAEventSelect sockets with deferred FD_READ/FD_OOB re-arm on this event */
+    struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; bool unbuffered /* FILE_FLAG_NO_BUFFERING: sector-aligned, never completes at once */; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm; struct tt_xusbh *xusb;
                  struct tt_share *share; DWORD access; bool posix_delete; bool nsi; uint16_t lk_hint; uint16_t disk;
@@ -1432,23 +1463,27 @@ typedef struct alignas(8) tt_object {
         struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user, watched; uint8_t notify; char *pend; } key;   /* pend: an inherited/duplicated key's path, found on first use (registry.cpp);
                  * watched: change notifications were asked for, notify: which (bit 4: the subtree's too) */
         struct { void *data; void (*destroy)(void *); void (*last_close)(void *); int kind; } custom;
-        struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) | TT_IOCP_CLOSED_BIT */
+        struct { void *port; uint32_t queued; uint32_t slow_flags; uint32_t port_id_lo, port_id_hi; } iocp;   /* iocp.cpp; queued: packets waiting | TT_IOCP_CLOSED_BIT; slow_flags/port_id: zero-RMW fast path */
     } u;
-    /* completion port association (CreateIoCompletionPort on a file or socket) */
-    struct tt_object *port;
+    /* Trailing CL: completion-port binding and async I/O counters (isolated from wait-polled CL 2). */
+    alignas(64) struct tt_object *port;
     ULONG_PTR port_key;
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2), ports retired by FileReplaceCompletionInformation (TT_PORT_RETIRED, iocp.cpp) */
 #define TT_PORT_RETIRED 4u
     uint32_t port_seq;                        /* seqlock (even=stable, odd=updating) for atomic (port, port_key) snapshots */
     uint32_t nt_busy;                         /* atomic count of pending event-less NT I/O requests on this file/socket (nt_io.cpp, sync.cpp) */
     uint32_t async_io_inflight;               /* atomic count of in-flight iocp/uring ops on this object (iocp.cpp, uring.cpp) */
-    uint32_t sock_ev_dirty;                   /* atomic count of WSAEventSelect sockets with deferred FD_READ/FD_OOB re-arm on this event */
-    struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
-    void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */
 } tt_object;
 static_assert(offsetof(tt_object, refs) == 0 && offsetof(tt_object, handles) == 4 &&
-              offsetof(tt_object, refs_handles) == 0 && sizeof(int) == 4 && alignof(tt_object) >= 8,
-              "tt_object: 8-byte-aligned (refs, handles) pair for 64-bit atomic CAS");
+              offsetof(tt_object, refs_handles) == 0 && sizeof(int) == 4 && alignof(tt_object) >= 64,
+              "tt_object: 64-byte-aligned with (refs, handles) pair at +0");
+static_assert(offsetof(tt_object, life_seq) < offsetof(tt_object, name_released) &&
+              offsetof(tt_object, name_released) < offsetof(tt_object, name) &&
+              offsetof(tt_object, lock) / 64 != offsetof(tt_object, refs_handles) / 64 &&
+              offsetof(tt_object, type) / 64 != offsetof(tt_object, lock) / 64 &&
+              offsetof(tt_object, u) / 64 == offsetof(tt_object, type) / 64 &&
+              offsetof(tt_object, port) / 64 != offsetof(tt_object, type) / 64,
+              "tt_object: cache-line isolation between refs/lock/state/async-io");
 
 /* ---- kernel objects shared between processes (shobj.cpp) ----
  * The state of a shared event/mutex/semaphore/timer lives in a page (a memfd for inherited objects, a
@@ -1585,17 +1620,17 @@ void tt_run_apcs(void);                                                         
  *
  * libc's own locks (malloc arenas, stdio, the dynamic linker) need no counting: the handler does not stop a
  * thread whose PC is inside libc unless it sleeps in a system call (process.cpp, suspend_handler). */
-int tt_mutex_lock_blocked(pthread_mutex_t *m);                     /* process.cpp: the contended path */
+WINAPI int tt_mutex_lock_blocked(pthread_mutex_t *m);              /* process.cpp: the contended path */
 int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs);   /* abs: CLOCK_REALTIME, NULL: no timeout */
 int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, const struct timespec *abs);   /* abs on clock (REALTIME or MONOTONIC; a condattr clock is ignored: CLOCK_MONOTONIC deadlines go here) */
-void tt_cond_wake(pthread_cond_t *c, bool all);
-bool tt_mutex_region_named(const pthread_mutex_t *m);              /* a recursive mutex given to tt_mutex_region */
+WINAPI void tt_cond_wake(pthread_cond_t *c, bool all);
+WINAPI bool tt_mutex_region_named(const pthread_mutex_t *m);       /* a recursive mutex given to tt_mutex_region */
 void tt_mutex_region(pthread_mutex_t *m);                          /* make a recursive mutex a region (before threads use it) */
 /* (A recursive mutex is looked up in the table only if its bit in this filter is set: each lock and unlock of
  * any recursive mutex, the window and media paths, used to make an out-of-line call that scanned the table.) */
 extern uint64_t tt_region_filter;
-static inline unsigned tt_region_bit(const pthread_mutex_t *m) { return (unsigned)(((uintptr_t)m >> 5) ^ ((uintptr_t)m >> 11)) & 63; }
-static inline bool tt_mutex_is_region(const pthread_mutex_t *m)
+static inline __attribute__((always_inline)) unsigned tt_region_bit(const pthread_mutex_t *m) { return (unsigned)(((uintptr_t)m >> 5) ^ ((uintptr_t)m >> 11)) & 63; }
+static inline __attribute__((always_inline)) bool tt_mutex_is_region(const pthread_mutex_t *m)
 {
     if (__builtin_expect((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP, 1)) return true;
     return (tt_region_filter >> tt_region_bit(m) & 1) && tt_mutex_region_named(m);
@@ -1603,7 +1638,7 @@ static inline bool tt_mutex_is_region(const pthread_mutex_t *m)
 /* (EOWNERDEAD, from a robust mutex whose owner died, means the lock is held: the region stays entered. Bug:
  * it was taken for "busy" and the mutex locked a second time, which waits for good: every later use of a
  * named object whose owner process was killed in the middle of a change hung.) */
-static inline int tt_mutex_lock_ns(pthread_mutex_t *m)
+static inline __attribute__((always_inline)) int tt_mutex_lock_ns(pthread_mutex_t *m)
 {
     if (!tt_mutex_is_region(m)) return pthread_mutex_lock(m);
     tt_nosuspend_enter();
@@ -1613,7 +1648,7 @@ static inline int tt_mutex_lock_ns(pthread_mutex_t *m)
     if (r && r != EOWNERDEAD) tt_nosuspend_leave();   /* not acquired (EDEADLK, EAGAIN, ENOTRECOVERABLE) */
     return r;
 }
-static inline int tt_mutex_trylock_ns(pthread_mutex_t *m)
+static inline __attribute__((always_inline)) int tt_mutex_trylock_ns(pthread_mutex_t *m)
 {
     if (!tt_mutex_is_region(m)) return pthread_mutex_trylock(m);
     tt_nosuspend_enter();
@@ -1621,7 +1656,7 @@ static inline int tt_mutex_trylock_ns(pthread_mutex_t *m)
     if (r && r != EOWNERDEAD) tt_nosuspend_leave();
     return r;
 }
-static inline int tt_mutex_unlock_ns(pthread_mutex_t *m)
+static inline __attribute__((always_inline)) int tt_mutex_unlock_ns(pthread_mutex_t *m)
 {
     bool region = tt_mutex_is_region(m);
     int r = pthread_mutex_unlock(m);
@@ -1633,7 +1668,7 @@ static inline int tt_mutex_lock_plain(pthread_mutex_t *m) { return pthread_mutex
 static inline int tt_mutex_trylock_plain(pthread_mutex_t *m) { return pthread_mutex_trylock(m); }
 static inline int tt_mutex_unlock_plain(pthread_mutex_t *m) { return pthread_mutex_unlock(m); }
 /* SEH-unwind drop callback: dispatch_exception zeroes tt_nosuspend before phase-2 unwind, so only leave if > 0. */
-static inline int tt_mutex_unlock_unwind(pthread_mutex_t *m)
+static inline __attribute__((always_inline)) int tt_mutex_unlock_unwind(pthread_mutex_t *m)
 {
     bool region = tt_mutex_is_region(m);
     int r = tt_mutex_unlock_plain(m);
@@ -1646,14 +1681,14 @@ static inline int tt_mutex_unlock_unwind(pthread_mutex_t *m)
 #define pthread_cond_wait(c, m) tt_cond_wait(c, m, NULL)
 #define pthread_cond_timedwait(c, m, t) tt_cond_wait(c, m, t)
 #define pthread_cond_clockwait(c, m, k, t) tt_cond_clockwait(c, m, k, t)
-static inline int tt_cond_signal_ns(pthread_cond_t *c) { tt_cond_wake(c, false); return 0; }
-static inline int tt_cond_broadcast_ns(pthread_cond_t *c) { tt_cond_wake(c, true); return 0; }
+static inline __attribute__((always_inline)) int tt_cond_signal_ns(pthread_cond_t *c) { tt_cond_wake(c, false); return 0; }
+static inline __attribute__((always_inline)) int tt_cond_broadcast_ns(pthread_cond_t *c) { tt_cond_wake(c, true); return 0; }
 #define pthread_cond_signal(c) tt_cond_signal_ns(c)
 #define pthread_cond_broadcast(c) tt_cond_broadcast_ns(c)
 /* Suspend-safe pthread_once (cxa_guard.cpp): fast-path acquire load (state 2 = done), slow-path runs fn under
  * tt_nosuspend and parks waiters in futex_wait with nested tt_nosuspend + tt_ns_blocked. */
-int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void)) __attribute__((noinline, cold));
-static inline int tt_pthread_once_ns(pthread_once_t *o, void (*fn)(void))
+WINAPI int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void)) __attribute__((noinline, cold));
+static inline __attribute__((always_inline)) int tt_pthread_once_ns(pthread_once_t *o, void (*fn)(void))
 {
     if (__builtin_expect(__atomic_load_n(o, __ATOMIC_ACQUIRE) == 2, 1)) return 0;
     return tt_pthread_once_slow(o, fn);
@@ -2171,10 +2206,10 @@ bool tt_comm_cancel_sync(uint64_t serial);
 void tt_seh_thread_exit(void);
 
 /* ---- unicode / paths ---- */
-char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */
-WCHAR *tt_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
+WINAPI char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */
+WINAPI WCHAR *tt_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
 size_t tt_wcslen(const WCHAR *w);
-int    tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
+WINAPI int    tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
 int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
 /* ---- the ANSI and OEM code pages (src/codepage.cpp). Text is UTF-8 inside Titania; "A" functions
  * take and return it in the ANSI code page (GetACP), the file functions in the OEM one after
@@ -2201,7 +2236,7 @@ static inline unsigned tt_cp_resolve(unsigned cp)
 static inline unsigned tt_file_cp(void) { return tt_file_apis_oem ? tt_oemcp : tt_acp; }
 static inline bool tt_cp_is_utf8(unsigned cp) { if (cp <= 3) cp = tt_cp_resolve(cp); return cp == 65001 || (cp == tt_acp && !tt_acp_table); }
 extern bool tt_acp_ascii;                          /* the ANSI code page maps 0x00-0x7F to themselves */
-bool tt_cp_ascii(unsigned cp);                     /* the same for any code page (UTF-8 too) */
+WINAPI bool tt_cp_ascii(unsigned cp);              /* the same for any code page (UTF-8 too) */
 bool tt_str_ascii(const char *s);                  /* no byte >= 0x80 before the NUL (16 bytes at a time) */
 /* AU/UA need no copy: the code page is UTF-8, or s is ASCII and the code page keeps ASCII */
 static inline bool tt_au_same(const char *s, unsigned cp)
@@ -2212,7 +2247,7 @@ static inline bool tt_au_same(const char *s, unsigned cp)
 /* as tt_utf8_to_utf16 / tt_utf16_to_utf8 (slen -1: with the NUL; -1 back: out too small) in code page cp */
 int    tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen);
 int    tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen);
-WCHAR *tt_a2w(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-16 (len -1: NUL-terminated) */
+WINAPI WCHAR *tt_a2w(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-16 (len -1: NUL-terminated) */
 char  *tt_w2a(const WCHAR *w, int len, unsigned cp);  /* UTF-16 -> malloc'd code page */
 char  *tt_a2u(const char *s, int len, unsigned cp);   /* code page -> malloc'd UTF-8 */
 char  *tt_u2a(const char *s, int len, unsigned cp);   /* UTF-8 -> malloc'd code page */
@@ -2539,7 +2574,7 @@ class AppCall {
     uintptr_t sys_prev_ = 0;
 #endif
 public:
-    AppCall() : saved_(tt_nosuspend) {
+    __attribute__((always_inline)) AppCall() : saved_(tt_nosuspend) {
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_app_call_pending(saved_ != 0);   /* (a thread that was ended does not come back) */
 #ifdef __x86_64__
@@ -2552,7 +2587,7 @@ public:
         }
 #endif
     }
-    ~AppCall() {
+    __attribute__((always_inline)) ~AppCall() {
 #ifdef __x86_64__
         if (__builtin_expect(sys_prev_ != 0, 0)) tt_sys_stack_cur = sys_prev_;
 #endif

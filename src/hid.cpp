@@ -596,7 +596,7 @@ inline __attribute__((always_inline)) NTSTATUS enum_caps(void *pd, int type, ULO
     return HIDP_SUCCESS;
 }
 
-WINAPI TT_NOSP uint32_t get_bits(const uint8_t *b, ULONG blen, uint32_t bit, uint32_t n)
+WINAPI TT_NOSP __attribute__((noinline)) uint32_t get_bits(const uint8_t *b, ULONG blen, uint32_t bit, uint32_t n)   /* (one spill-free copy: audit_guardrails hot symbol) */
 {
     uint32_t v = 0;
     uint64_t max_bit = (uint64_t)blen * 8;

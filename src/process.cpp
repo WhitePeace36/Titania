@@ -531,7 +531,7 @@ static __attribute__((noinline)) int u8_to_u16(const char *s, int slen, WCHAR *o
     return tt_u8_to_u16(s, n, out, outlen, wtf8);
 }
 
-int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
+WINAPI int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
 {
     return u8_to_u16(s, slen, out, outlen, false);
 }
@@ -555,7 +555,7 @@ int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
     return tt_u16_to_wtf8(w, n, out, outlen);
 }
 
-char *tt_w2u(const WCHAR *w, int len)
+WINAPI char *tt_w2u(const WCHAR *w, int len)
 {
     if (!w) return NULL;
     size_t raw_wl = len < 0 ? tt_wcslen(w) : (size_t)len;
@@ -581,7 +581,7 @@ char *tt_w2u(const WCHAR *w, int len)
 
 /* the way back from tt_w2u, for half a surrogate pair too (bug: a name or environment value with one came back with three U+FFFD).
  * Text from outside (a server's, a certificate's): tt_a2w(s, len, 65001) */
-WCHAR *tt_u2w(const char *s, int len)
+WINAPI WCHAR *tt_u2w(const char *s, int len)
 {
     if (!s) return NULL;
     size_t raw_sl = len < 0 ? strlen(s) : (size_t)len;
@@ -1348,7 +1348,7 @@ void tt_thread_unref(tt_thread *t)
     t->reap_next = thread_pool; thread_pool = t;
     pthread_mutex_unlock(&thread_pool_lock);
 }
-void tt_thread_pin_slow(tt_thread *t) { if (!__atomic_exchange_n(&t->pinned, 1, __ATOMIC_ACQ_REL)) tt_thread_ref(t); }
+WINAPI void tt_thread_pin_slow(tt_thread *t) { if (!__atomic_exchange_n(&t->pinned, 1, __ATOMIC_ACQ_REL)) tt_thread_ref(t); }
 /* the thread object is being destroyed (its last reference went): nothing names it through the thread any more */
 void tt_thread_object_destroy(tt_object *o)
 {

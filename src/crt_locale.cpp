@@ -1450,7 +1450,7 @@ template <bool U> static CDECL void *gettnames_(void) { return time_block(time_s
 /* ---- strftime engine ----
    Every field of the struct tm comes from the program: one outside its range is an invalid parameter (handler,
    EINVAL, empty result) as in Microsoft's CRT, never an index into the name tables. */
-extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp */
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));   /* msvcrt.cpp */
 namespace {
 struct TimeOut {
     std::string &o; bool c_form; crt_dll dll; bool bad = false, asked = false;   /* c_form: the "C" locale's own block (%c, %r) */

@@ -36,7 +36,7 @@
 
 extern "C" int tt_crt_write_file(void *f, const char *s, size_t n);            /* msvcrt_io.cpp */
 extern "C" int tt_crt_write_file_w(void *f, const WCHAR *s, size_t n);        /* as fputwc writes them */
-extern "C" void tt_crt_invalid_parameter(void);                                /* msvcrt.cpp: calls the handler */
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));                                /* msvcrt.cpp: calls the handler */
 
 namespace {
 constexpr int ENOMEM_ = 12, EINVAL_ = 22, ERANGE_ = 34;

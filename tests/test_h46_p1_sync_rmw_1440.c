@@ -51,7 +51,8 @@ static DWORD WINAPI hb_consumer_thread(LPVOID arg)
                 LONG tag = g_hb_tag;
                 LONG val = g_hb_payload;
                 if (tag >= iter) {
-                    if (val != tag * 7 + 3) {
+                    /* the producer may publish the next payload between the two loads: val belongs to tag or later */
+                    if (val < tag * 7 + 3 || (val - 3) % 7 != 0) {
                         fprintf(stderr, "FAIL hb visibility mode=%d tag=%ld val=%ld\n", mode, (long)tag, (long)val);
                         InterlockedIncrement((volatile LONG *)&g_fail);
                     }

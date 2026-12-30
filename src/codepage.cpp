@@ -301,7 +301,7 @@ WINAPI const cp_table *tt_cp_find(unsigned cp)
 unsigned tt_acp = 65001, tt_oemcp = 65001;
 const cp_table *tt_acp_table;
 bool tt_acp_ascii = true;
-bool tt_cp_ascii(unsigned cp)
+WINAPI bool tt_cp_ascii(unsigned cp)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp == tt_acp) return tt_acp_ascii;
@@ -1121,7 +1121,7 @@ int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
     int k = tt_cp_wcstombs(t, 0, w, n, out, out ? outlen : 0, nullptr, nullptr);
     return k < 0 ? -1 : k;
 }
-WCHAR *tt_a2w(const char *s, int len, unsigned cp)
+WINAPI WCHAR *tt_a2w(const char *s, int len, unsigned cp)
 {
     if (!s) return nullptr;
     int sl = len < 0 ? (int)strlen(s) : len;

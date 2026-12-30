@@ -21,7 +21,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 
-extern "C" void tt_crt_invalid_parameter(void);
+extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 
 namespace {
 constexpr unsigned EM_INEXACT = 0x1, EM_UNDERFLOW = 0x2, EM_OVERFLOW = 0x4, EM_ZERODIVIDE = 0x8, EM_INVALID = 0x10, EM_DENORMAL = 0x80000;

@@ -390,7 +390,7 @@ static WINAPI __attribute__((noinline, cold)) void wsa_trace_err(int e)
         tt_log("winsock: WSAGetLastError = %d\n", e);
 }
 
-void tt_ws2::set_wsa(int e)
+WINAPI void tt_ws2::set_wsa(int e)
 {
     wsa_error = e; tt_set_last_error((DWORD)e);
     /* TITANIA_DEBUG=2: the errors a program sees (3: also "would block", "pending", and "already", the normal non-blocking answers) */
@@ -476,7 +476,7 @@ static inline bool user_probe(const void *p, size_t n, bool write)
     }
 }
 bool tt_ws2::user_readable(const void *p, size_t n) { return user_probe(p, n, false); }
-bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
+WINAPI bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
 static inline bool is_loopback_bcast(const sockaddr *to, socklen_t tl);
 static __attribute__((noinline, cold)) ssize_t sendmsg_loopback_bcast(tt_sock *s, int fd, msghdr *m, int flags, bool locked);
 /* Coalesce > IOV_MAX datagram scatter/gather arrays into a single OOM-safe heap buffer so
@@ -959,7 +959,7 @@ static WINAPI int tt_WSACleanup(void)
 }
 /* Winsock calls before WSAStartup or after the last WSACleanup fail with WSANOTINITIALISED, as on
  * Windows (bug: they worked, hiding app bugs that fail on Windows) */
-bool tt_ws2::not_started() { if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0, 1)) return false; set_wsa(WSANOTINITIALISED); return true; }
+WINAPI bool tt_ws2::not_started() { if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0, 1)) return false; set_wsa(WSANOTINITIALISED); return true; }
 static WINAPI int tt_WSAGetLastError(void) { TT_LEAF(); return (int)tt_get_last_error(); }
 static WINAPI void tt_WSASetLastError(int e) { set_wsa(e); }
 
