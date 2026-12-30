@@ -23,6 +23,7 @@
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
@@ -467,12 +468,37 @@ public:
                 list = n;
             }
         }
-        void retire()
+        static void drain_retired_host_only()
         {
-            RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
-            do { next_retired = h; }
-            while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            RenderToken *list = __atomic_exchange_n(&retired_head, (RenderToken *)nullptr, __ATOMIC_ACQ_REL);
+            RenderToken *requeue = nullptr;
+            while (list) {
+                RenderToken *n = list->next_retired;
+                Sink *s = list->sink;
+                if (s) {
+                    LONG cur = __atomic_load_n(&s->int_refs_, __ATOMIC_ACQUIRE);
+                    while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                    if (cur == 1) {
+                        /* Defer final ~Sink() (may invoke guest COM Release) off TT_RETIRE_DRAIN_HOOK to normal MF entry. */
+                        list->next_retired = requeue;
+                        requeue = list;
+                        list = n;
+                        continue;
+                    }
+                }
+                delete list;
+                list = n;
+            }
+            while (requeue) {
+                RenderToken *t = requeue;
+                requeue = t->next_retired;
+                RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+                do { t->next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_head, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            }
         }
+        void retire();
     };
     std::vector<pthread_t> render_tids_;   /* threads currently inside r_->render() */
     void render_over_locked(pthread_t tid, bool plain = false)
@@ -519,7 +545,7 @@ public:
     }
     ULONG stream_addref()
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         return stream_addref_locked();
     }
     ULONG stream_release()
@@ -527,7 +553,7 @@ public:
         bool drop_app = false;
         ULONG r = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             r = --stream_refs_;
             if (r == 0 && stream_holds_app_) {
                 stream_holds_app_ = false;
@@ -559,7 +585,7 @@ public:
     }
     ~Sink()
     {
-        { tt::ScopedLock l(lock_); }   /* the presenter is out of its unlock */
+        { tt::UnwindLock l(lock_); }   /* the presenter is out of its unlock */
         std::deque<Item> dropped = std::move(items_);
         drop_items(dropped, S_OK);
         current_.reset();
@@ -634,13 +660,16 @@ public:
             if (items_.empty()) return;
             t = timer_;
             due_t = items_.front().due_time;
-            timer_active_ = true;
-            timer_scheduling_ = true;
-            gen = ++timer_gen_;
-            timer_sched_gen_ = gen;
-            grab_ref();
-            pin_undo.held(this);
-            timer_undo.held(this);
+            {
+                tt::NoStop ns;
+                timer_active_ = true;
+                timer_scheduling_ = true;
+                gen = ++timer_gen_;
+                timer_sched_gen_ = gen;
+                grab_ref();
+                pin_undo.held(this);
+                timer_undo.held(this);
+            }
         }
         {
             tt::CallRefs refs;
@@ -649,7 +678,8 @@ public:
             SinkTimerState *st = new (std::nothrow) SinkTimerState(gen);
             if (st && !st->reg()) { delete st; st = nullptr; }
             if (!st) {
-                tt::ScopedLock l(lock_);
+                tt::NoStop ns;
+                tt::UnwindLock l(lock_);
                 if (gen == timer_gen_) timer_active_ = false;
                 timer_scheduling_ = false;
                 timer_undo.end();
@@ -666,7 +696,8 @@ public:
                 }
                 bool need_cancel = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::NoStop ns;
+                    tt::UnwindLock l(lock_);
                     timer_scheduling_ = false;
                     timer_undo.end();
                     if (hr < 0) {
@@ -729,7 +760,7 @@ public:
     [[gnu::noinline]] bool presenter_loop(tt::UnwindUndo &pres_undo)
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             presenter_tid_ = pthread_self();
             has_presenter_tid_ = true;
         }
@@ -738,12 +769,13 @@ public:
             {
                 tt::ComBox<IMFPresentationClock_> clock;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::UnwindLock l(lock_);
                     while (!shutdown_ && !tt_process_only_exiter() && (items_.empty() || state_ != RUNNING || timer_))
                         cond_wait_until(-1);
                     if (shutdown_ || tt_process_only_exiter()) {
                         /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
                          * end of the sink and of what it holds of the program */
+                        tt::NoStop ns;
                         pres_undo.end();
                         bool last = !__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL);
                         thread_running_ = false;
@@ -851,7 +883,7 @@ public:
             *piid == tt_mf_ifaces::IID_IMFClockConsumer) {
             tt_mf_ifaces::SinkExtState *ext = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (!ext_) ext_ = tt_mf_ifaces::new_sink_ext_state(this);
                 ext = ext_;
             }
@@ -864,7 +896,7 @@ public:
         if (!caps) return E_POINTER;
         DWORD c = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             c = (DWORD)MEDIASINK_FIXED_STREAMS | (r_->rateless() ? (DWORD)MEDIASINK_RATELESS : 0u) |
                 (r_->time_source() ? (DWORD)MEDIASINK_CAN_PREROLL : 0u);
@@ -875,15 +907,15 @@ public:
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
     {
         if (out) *out = nullptr;
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
     }
-    HRESULT WINAPI RemoveStreamSink(DWORD) override { tt::ScopedLock l(lock_); return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED; }
+    HRESULT WINAPI RemoveStreamSink(DWORD) override { tt::UnwindLock l(lock_); return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED; }
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
         *n = 1;
@@ -894,7 +926,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (i) return MF_E_INVALIDINDEX;
             stream_addref_locked();
@@ -907,7 +939,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (id) return MF_E_INVALIDSTREAMNUMBER;
             stream_addref_locked();
@@ -921,7 +953,7 @@ public:
         AddRef();
         refs.hold(this);
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
         if (clock && !tt_probe_com_iface(clock, 13, true)) return E_INVALIDARG;
@@ -955,7 +987,7 @@ public:
         }
         tt::ComBox<tt::IUnknown> old_k;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             old.swap(clock_);
             clock_.swap(next);
@@ -983,7 +1015,7 @@ public:
         *clock = nullptr;
         tt::ComBox<IMFPresentationClock_> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             snap = clock_;
         }
@@ -1009,7 +1041,7 @@ public:
             std::deque<Item> dropped;
             bool drop_stream_app = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (shutdown_) return MF_E_SHUTDOWN;
                 shutdown_ = true;
                 drop_stream_app = stream_holds_app_;
@@ -1079,7 +1111,7 @@ HRESULT WINAPI TypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaTy
 {
     if (closest && !tt_mem_writable(closest, sizeof(*closest))) return E_POINTER;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
     }
     if (!type || !tt_probe_com_iface(type, 33, true)) return E_POINTER;
@@ -1095,7 +1127,7 @@ HRESULT WINAPI TypeHandler::GetMediaTypeCount(DWORD *n)
     if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     DWORD cnt = 0;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_ && !sink->r_->is_grabber()) return MF_E_SHUTDOWN;
         cnt = sink->r_->type_count();
     }
@@ -1108,7 +1140,7 @@ HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
     *type = nullptr;
     IMFMediaType_ *t = nullptr;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (i >= sink->r_->type_count()) return MF_E_NO_MORE_TYPES;
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         t = sink->r_->type_at_ref(i);
@@ -1132,7 +1164,7 @@ HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
     bool ok = type ? sink->r_->supports(type) : false;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) hr = sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
         else if (!type) hr = E_POINTER;
         else if (!ok) hr = MF_E_INVALIDMEDIATYPE;
@@ -1154,7 +1186,7 @@ HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
     *type = nullptr;
     tt::ComBox<IMFMediaType_> snap;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
         if (!sink->current_) return MF_E_NOT_INITIALIZED;
         snap = sink->current_;
@@ -1174,7 +1206,7 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
     HRESULT hr = S_OK;
     bool fixed = false;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
         if (sink->r_->fixed_major_type(&g)) {
             fixed = true;
@@ -1208,7 +1240,7 @@ HRESULT WINAPI SinkRateSupport::GetSlowestRate(int dir, BOOL, float *rate)
     if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
     float out_rate = 0.0f;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source()) {
             if (!sink->current_) return MF_E_NOT_INITIALIZED;
@@ -1223,7 +1255,7 @@ HRESULT WINAPI SinkRateSupport::GetFastestRate(int dir, BOOL, float *rate)
     if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
     float out_rate = dir ? -FLT_MAX : FLT_MAX;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source()) {
             if (!sink->current_) return MF_E_NOT_INITIALIZED;
@@ -1239,7 +1271,7 @@ HRESULT WINAPI SinkRateSupport::IsRateSupported(BOOL, float rate, float *nearest
     HRESULT hr = S_OK;
     float out_nearest = rate;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source()) {
             if (!sink->current_) return MF_E_NOT_INITIALIZED;
@@ -1319,23 +1351,23 @@ ULONG WINAPI StreamSink::Release() { return sink->stream_release(); }
 HRESULT WINAPI StreamSink::GetEvent(DWORD flags, IMFMediaEvent_ **ev)
 {
     if (ev && tt_mem_writable(ev, sizeof(*ev))) *ev = nullptr;
-    { tt::ScopedLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
+    { tt::UnwindLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
     return EventGen<StreamSink, IMFStreamSink_>::GetEvent(flags, ev);
 }
 HRESULT WINAPI StreamSink::BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
-    { tt::ScopedLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
+    { tt::UnwindLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
     return EventGen<StreamSink, IMFStreamSink_>::BeginGetEvent(cb, state);
 }
 HRESULT WINAPI StreamSink::EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev)
 {
     if (ev && tt_mem_writable(ev, sizeof(*ev))) *ev = nullptr;
-    { tt::ScopedLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
+    { tt::UnwindLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
     return EventGen<StreamSink, IMFStreamSink_>::EndGetEvent(res, ev);
 }
 HRESULT WINAPI StreamSink::QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *v)
 {
-    { tt::ScopedLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
+    { tt::UnwindLock l(sink->lock_); if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED; }
     return EventGen<StreamSink, IMFStreamSink_>::QueueEvent(type, ext, status, v);
 }
 HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
@@ -1343,7 +1375,7 @@ HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
     if (!out) return E_POINTER;
     *out = nullptr;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         sink->grab_ref();
     }
@@ -1354,7 +1386,7 @@ HRESULT WINAPI StreamSink::GetIdentifier(DWORD *id)
 {
     if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
     }
     *id = 0;
@@ -1365,7 +1397,7 @@ HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (!sink->r_->is_grabber()) *out = nullptr;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         sink->stream_addref_locked();
     }
@@ -1534,7 +1566,7 @@ HRESULT WINAPI StreamSink::Flush()
 {
     std::deque<Item> dropped;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         dropped = std::move(sink->items_);
         sink->wake();
@@ -1631,7 +1663,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
     tt::ComBox<tt::IUnknown> k;
     std::deque<Item> dropped;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source() && !sink->current_) return MF_E_NOT_INITIALIZED;
         if (sink->r_->time_source()) sink->r_->clock_stop();
@@ -1773,7 +1805,7 @@ HRESULT WINAPI StreamServices::GetService(const GUID &service, const GUID &iid, 
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         sink->grab_ref();
     }
@@ -1909,7 +1941,7 @@ HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void *
     memcpy(&svc_g, psvc, sizeof svc_g);
     memcpy(&iid_g, piid, sizeof iid_g);
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
     }
     if (svc_g == MF_RATE_CONTROL_SERVICE && sink->r_->rate_support()) {
@@ -1940,7 +1972,7 @@ public:
         *out = nullptr;
         tt::ComBox<IMFMediaSink_> s;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (is_grabber_ && shut_down_) return MF_E_SHUTDOWN;
             s = sink_;
         }
@@ -1953,7 +1985,7 @@ public:
             tt::ComBox<IMFMediaSink_> discard;
             bool shut = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (is_grabber_ && shut_down_) {
                     discard = std::move(nb);
                     shut = true;
@@ -1974,7 +2006,7 @@ public:
     {
         tt::ComBox<IMFMediaSink_> s;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (is_grabber_) {
                 shut_down_ = true;
                 s.swap(sink_);
@@ -1990,7 +2022,7 @@ public:
         if (is_grabber_) return E_NOTIMPL;
         tt::ComBox<IMFMediaSink_> detached;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             detached.swap(sink_);
         }
         return S_OK;
@@ -3814,11 +3846,32 @@ public:
     DWORD wav_data_size_off_ = 0;
     WORD wav_block_align_ = 0;
 #ifdef TT_HAVE_FFMPEG
+    struct ArchiveFfmpegRetire {
+        AVPacket *pkt = nullptr;
+        AVFormatContext *fmt = nullptr;
+        AVIOContext *io = nullptr;
+        ArchiveFfmpegRetire *next = nullptr;
+    };
+    static inline ArchiveFfmpegRetire *g_archive_ffmpeg_retired = nullptr;
+    static void drain_retired_archive_ffmpeg()
+    {
+        if (__builtin_expect(!__atomic_load_n(&g_archive_ffmpeg_retired, __ATOMIC_ACQUIRE), 1)) return;
+        ArchiveFfmpegRetire *list = __atomic_exchange_n(&g_archive_ffmpeg_retired, (ArchiveFfmpegRetire *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) {
+            ArchiveFfmpegRetire *nx = list->next;
+            if (list->pkt) av.av_packet_free(&list->pkt);
+            archive_free_ffmpeg(list->fmt, list->io);
+            delete list;
+            list = nx;
+        }
+    }
+    static void retire_archive_ffmpeg(ArchiveFfmpegRetire *n);
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     AVFormatContext *io_init_fmt_ = nullptr;
     AVIOContext *io_init_io_ = nullptr;
     AVPacket *io_pkt_ = nullptr;
+    ArchiveFfmpegRetire *io_retire_node_ = nullptr;
     bool header_written_ = false;
     bool trailer_written_ = false;
 #endif
@@ -4016,37 +4069,52 @@ public:
         return qs;
     }
 
-    /* the program's byte stream raised in the middle of a write: the I/O is over, or the next call waited for good */
-    static void io_unwound(void *p)
+    /* at_end=true safe: PlainLock only, zero pthread_self(), zero delete/free/FFmpeg teardown (H48-DLK-04). */
+    static void io_unwound_host(void *p)
+    {
+        if (!p || !tt_unwind_ending) return;   /* SEH/longjmp is already handled by inner io_unwound_guest */
+        ArchiveMediaSink *s = static_cast<ArchiveMediaSink *>(p);
+#ifdef TT_HAVE_FFMPEG
+        ArchiveFfmpegRetire *rnode = nullptr;
+#endif
+        {
+            tt::PlainLock l(s->lock_);
+            if (!s->io_busy_) return;   /* already released by normal exit or SEH guest unwind */
+            /* this thread runs none of the program's code any more: detach I/O state without calling guest Release()/free() */
+            new (&s->io_bs_) tt::ComBox<IMFByteStream_>;
+            new (&s->io_streams_) std::vector<ArchiveStreamSink *>;
+            new (&s->io_types_) std::vector<tt::ComBox<IMFMediaType_>>;
+            new (&s->io_data_) tt::TryBuf;
+#ifdef TT_HAVE_FFMPEG
+            rnode = s->io_retire_node_;
+            s->io_retire_node_ = nullptr;
+            if (rnode) {
+                rnode->pkt = s->io_pkt_;
+                rnode->fmt = s->io_init_fmt_;
+                rnode->io = s->io_init_io_;
+            }
+            s->io_pkt_ = nullptr;
+            if (s->io_init_fmt_ || s->io_init_io_) {
+                for (auto *x : s->streams_) x->av_st_ = nullptr;
+                for (auto *x : s->removed_streams_) x->av_st_ = nullptr;
+                s->io_init_fmt_ = nullptr;
+                s->io_init_io_ = nullptr;
+            }
+#endif
+            s->io_busy_ = false;
+            pthread_cond_broadcast(&s->io_cond_);
+        }
+#ifdef TT_HAVE_FFMPEG
+        if (rnode) retire_archive_ffmpeg(rnode);
+#endif
+    }
+    /* at_end=false (SEH/longjmp out of guest byte stream callback): release I/O and drop refs cleanly. */
+    static void io_unwound_guest(void *p)
     {
         if (!p) return;
-        ArchiveMediaSink *s = static_cast<ArchiveMediaSink *>(p);
-        {
-            tt::ScopedLock l(s->lock_);
-            if (!s->io_busy_ || !pthread_equal(s->io_tid_, pthread_self())) return;   /* already released */
-            if (tt_unwind_ending) {   /* this thread runs none of the program's code any more: what the I/O held stays, with its references */
-                new (&s->io_bs_) tt::ComBox<IMFByteStream_>;
-                new (&s->io_streams_) std::vector<ArchiveStreamSink *>;
-                new (&s->io_types_) std::vector<tt::ComBox<IMFMediaType_>>;
-                new (&s->io_data_) tt::TryBuf;
-#ifdef TT_HAVE_FFMPEG
-                if (s->io_pkt_) av.av_packet_free(&s->io_pkt_);
-                if (s->io_init_fmt_ || s->io_init_io_) {
-                    for (auto *x : s->streams_) x->av_st_ = nullptr;
-                    for (auto *x : s->removed_streams_) x->av_st_ = nullptr;
-                    archive_free_ffmpeg(s->io_init_fmt_, s->io_init_io_);
-                    s->io_init_fmt_ = nullptr;
-                    s->io_init_io_ = nullptr;
-                }
-#endif
-                s->io_busy_ = false;
-                pthread_cond_broadcast(&s->io_cond_);
-                return;
-            }
-        }
-        s->release_io_and_cleanup();
+        static_cast<ArchiveMediaSink *>(p)->release_io_and_cleanup();
     }
-    void release_io_and_cleanup(tt::CallEntry *u = nullptr)
+    void release_io_and_cleanup(tt::UnwindUndo *u_guest = nullptr, tt::UnwindUndo *u_host = nullptr)
     {
         tt::ComBox<IMFByteStream_> deferred_bs, bs;
         {
@@ -4057,16 +4125,19 @@ public:
             AVFormatContext *fmt = nullptr, *init_fmt = nullptr;
             AVIOContext *io = nullptr, *init_io = nullptr;
             AVPacket *pkt = nullptr;
+            ArchiveFfmpegRetire *rnode = nullptr;
 #endif
             {
                 tt::ScopedLock l(lock_);
                 io_busy_ = false;
-                if (u) u->pop();   /* disarm unwind entry under lock_ before Release() can destroy this */
+                if (u_guest) u_guest->end();
+                if (u_host) u_host->end();
                 bs.swap(io_bs_);
                 streams.swap(io_streams_);
                 types.swap(io_types_);
                 data.swap(io_data_);
 #ifdef TT_HAVE_FFMPEG
+                rnode = io_retire_node_; io_retire_node_ = nullptr;
                 pkt = io_pkt_; io_pkt_ = nullptr;
                 if (io_init_fmt_ || io_init_io_) {
                     init_fmt = io_init_fmt_; io_init_fmt_ = nullptr;
@@ -4088,6 +4159,7 @@ public:
                 pthread_cond_broadcast(&io_cond_);
             }
 #ifdef TT_HAVE_FFMPEG
+            delete rnode;
             if (pkt) av.av_packet_free(&pkt);
             archive_free_ffmpeg(init_fmt, init_io);
             archive_free_ffmpeg(fmt, io);
@@ -4237,30 +4309,50 @@ public:
 
     HRESULT write_sample(ArchiveStreamSink *s, ArchiveSampleData &data)
     {
-        tt::CallEntry u(io_unwound);
+#ifdef TT_HAVE_FFMPEG
+        drain_retired_archive_ffmpeg();
+        ArchiveFfmpegRetire *rnode = new (std::nothrow) ArchiveFfmpegRetire();
+        if (!rnode) return E_OUTOFMEMORY;
+#endif
+        tt::UnwindUndo u_host(nullptr, io_unwound_host, /*at_end=*/true);
+        tt::UnwindUndo u_guest(nullptr, io_unwound_guest, /*at_end=*/false);
         {
             tt::ScopedLock l(lock_);
             while (io_busy_ && !tt_process_only_exiter()) {
-                if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
+                if (pthread_equal(pthread_self(), io_tid_)) {
+#ifdef TT_HAVE_FFMPEG
+                    delete rnode;
+#endif
+                    return MF_E_INVALIDREQUEST;
+                }
                 tt_cond_wait_look(&io_cond_, &lock_);
             }
-            if (io_busy_) return MF_E_SHUTDOWN;
-            if (shutdown_) return MF_E_STREAMSINK_REMOVED;
-            if (finalized_ || state_ == STOPPED) return MF_E_INVALIDREQUEST;
-            if (!s->current_) return MF_E_INVALIDMEDIATYPE;
-            if (!bs_) return MF_E_STREAMSINK_REMOVED;
-            if (!tt::try_vec_grow(io_streams_, streams_.size()) ||
-                !tt::try_vec_grow(io_types_, streams_.size()))
-                return E_OUTOFMEMORY;
+            if (io_busy_ || shutdown_ || finalized_ || state_ == STOPPED || !s->current_ || !bs_ ||
+                !tt::try_vec_grow(io_streams_, streams_.size()) ||
+                !tt::try_vec_grow(io_types_, streams_.size())) {
+                HRESULT err = io_busy_ ? MF_E_SHUTDOWN :
+                              shutdown_ ? MF_E_STREAMSINK_REMOVED :
+                              (finalized_ || state_ == STOPPED) ? MF_E_INVALIDREQUEST :
+                              !s->current_ ? MF_E_INVALIDMEDIATYPE :
+                              !bs_ ? MF_E_STREAMSINK_REMOVED : E_OUTOFMEMORY;
+#ifdef TT_HAVE_FFMPEG
+                delete rnode;
+#endif
+                return err;
+            }
             io_busy_ = true;
             io_tid_ = pthread_self();
             io_bs_ = bs_;
             io_data_.swap(data.bytes);
+#ifdef TT_HAVE_FFMPEG
+            io_retire_node_ = rnode;
+#endif
             AddRef();
             io_streams_.assign(streams_.begin(), streams_.end());
             io_types_.clear();
             for (auto *st : streams_) io_types_.push_back(st->current_);
-            u.held(this);
+            u_host.held(this);
+            u_guest.held(this);
         }
 
         HRESULT hr = S_OK;
@@ -4335,7 +4427,7 @@ public:
             tt::ScopedLock l(lock_);
             mux_active_ = true;
         }
-        release_io_and_cleanup(&u);
+        release_io_and_cleanup(&u_guest, &u_host);
         return hr;
     }
 
@@ -4614,27 +4706,47 @@ public:
     HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_POINTER;
-        tt::CallEntry u(io_unwound);
+#ifdef TT_HAVE_FFMPEG
+        drain_retired_archive_ffmpeg();
+        ArchiveFfmpegRetire *rnode = new (std::nothrow) ArchiveFfmpegRetire();
+        if (!rnode) return E_OUTOFMEMORY;
+#endif
+        tt::UnwindUndo u_host(nullptr, io_unwound_host, /*at_end=*/true);
+        tt::UnwindUndo u_guest(nullptr, io_unwound_guest, /*at_end=*/false);
         {
             tt::ScopedLock l(lock_);
             while (io_busy_ && !tt_process_only_exiter()) {
-                if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
+                if (pthread_equal(pthread_self(), io_tid_)) {
+#ifdef TT_HAVE_FFMPEG
+                    delete rnode;
+#endif
+                    return MF_E_INVALIDREQUEST;
+                }
                 tt_cond_wait_look(&io_cond_, &lock_);
             }
-            if (io_busy_) return MF_E_SHUTDOWN;
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (finalized_) return MF_E_INVALIDREQUEST;
-            if (kind_ == ARCHIVE_WAVE && !tt::try_vec_grow(io_types_, streams_.size())) return E_OUTOFMEMORY;
+            if (io_busy_ || shutdown_ || finalized_ ||
+                (kind_ == ARCHIVE_WAVE && !tt::try_vec_grow(io_types_, streams_.size()))) {
+                HRESULT err = (io_busy_ || shutdown_) ? MF_E_SHUTDOWN :
+                              finalized_ ? MF_E_INVALIDREQUEST : E_OUTOFMEMORY;
+#ifdef TT_HAVE_FFMPEG
+                delete rnode;
+#endif
+                return err;
+            }
             finalized_ = true;
             io_busy_ = true;
             io_tid_ = pthread_self();
             io_bs_ = bs_;
+#ifdef TT_HAVE_FFMPEG
+            io_retire_node_ = rnode;
+#endif
             if (kind_ == ARCHIVE_WAVE) {
                 io_types_.clear();
                 for (auto *st : streams_) io_types_.push_back(st->current_);
             }
             AddRef();
-            u.held(this);
+            u_host.held(this);
+            u_guest.held(this);
         }
 
         HRESULT fin_hr = S_OK;
@@ -4649,7 +4761,7 @@ public:
 #endif
         }
         if (io_bs_) { tt::AppCall app; io_bs_.get()->Flush(); }
-        release_io_and_cleanup(&u);
+        release_io_and_cleanup(&u_guest, &u_host);
 
         IMFAsyncResult_ *res = nullptr;
         HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &res);
@@ -5127,6 +5239,32 @@ static WINAPI HRESULT tt_MFCreateWAVEMediaSink(IMFByteStream_ *bs, IMFMediaType_
 {
     return create_audio_archive_sink(ARCHIVE_WAVE, bs, audio, true, out);
 }
+
+static void mfsinks_drain_retired(void)
+{
+    tt_mfsinks::Sink::RenderToken::drain_retired_host_only();
+#ifdef TT_HAVE_FFMPEG
+    ArchiveMediaSink::drain_retired_archive_ffmpeg();
+#endif
+}
+TT_RETIRE_DRAIN_HOOK(g_mfsinks_drain_hook, mfsinks_drain_retired)
+void tt_mfsinks::Sink::RenderToken::retire()
+{
+    RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+    do { next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mfsinks_drain_hook);
+}
+#ifdef TT_HAVE_FFMPEG
+void ArchiveMediaSink::retire_archive_ffmpeg(ArchiveFfmpegRetire *n)
+{
+    if (!n) return;
+    ArchiveFfmpegRetire *h = __atomic_load_n(&g_archive_ffmpeg_retired, __ATOMIC_RELAXED);
+    do { n->next = h; }
+    while (!__atomic_compare_exchange_n(&g_archive_ffmpeg_retired, &h, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mfsinks_drain_hook);
+}
+#endif
 
 TT_EXPORTS("mf", mf_sinks,
     TT_X(MFCreateSampleGrabberSinkActivate), TT_X(MFCreateAudioRenderer), TT_X(MFCreateAudioRendererActivate),

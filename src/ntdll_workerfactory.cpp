@@ -14,6 +14,7 @@
 #include "util/sd_tail.h"
 #include "util/io_threads.h"
 #include "util/retire_drain.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nt_due.h"
@@ -568,14 +569,24 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
     if (deferred_work && !tt_probe_read_range(deferred_work, sizeof(WF_DEFERRED_WORK_), &pst))
         return pst;
 
-    tt::Ref ref;
-    worker_factory_obj *wf = nullptr;
-    if (NTSTATUS err = wf_ref(h, WF_WAIT, ref, &wf)) return err;
-
     tt_thread *me = tt_current();
-    auto *guard = new (std::nothrow) wf_wait_guard{ nullptr, wf, nullptr, me->tid, false, nullptr };
-    if (!guard) return ST_NO_MEMORY;
-    tt::UnwindUndo wait_undo(guard, wf_wait_undo, /*at_end=*/true);
+    tt::UnwindUndo wait_undo(nullptr, wf_wait_undo, /*at_end=*/true);
+    wf_wait_guard *guard = nullptr;
+    worker_factory_obj *wf = nullptr;
+    {
+        tt::NoSuspend ns;
+        guard = new (std::nothrow) wf_wait_guard{ nullptr, nullptr, nullptr, me->tid, false, nullptr };
+        if (!guard) return ST_NO_MEMORY;
+        wait_undo.held(guard);
+        tt::Ref ref;
+        if (NTSTATUS err = wf_ref(h, WF_WAIT, ref, &wf)) {
+            wait_undo.end();
+            delete guard;
+            return err;
+        }
+        guard->obj = ref.release();
+        guard->wf = wf;
+    }
 
     DWORD wait_ms = INFINITE;
     bool is_shutdown = false;
@@ -590,7 +601,6 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
                 wait_ms = tt_nt_timeout_val_ms(wf->timeout);
             tt_thread_ref(me);
             guard->th = me;
-            guard->obj = ref.release();
             wf->waiting.enter();
             guard->entered = true;
         }

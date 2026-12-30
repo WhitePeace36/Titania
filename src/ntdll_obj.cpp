@@ -3141,6 +3141,7 @@ static inline void keyed_bucket_unlock_plain(keyed_bucket *b)
         syscall(SYS_futex, &b->lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 static keyed_entry *keyed_retired_head = nullptr;
+static tt_object *keyed_retired_objs = nullptr;
 static WINAPI __attribute__((noinline, cold)) void keyed_drain_retired_slow(void)
 {
     keyed_entry *list = __atomic_exchange_n(&keyed_retired_head, (keyed_entry *)nullptr, __ATOMIC_ACQ_REL);
@@ -3151,14 +3152,44 @@ static WINAPI __attribute__((noinline, cold)) void keyed_drain_retired_slow(void
         if (o) keyed_oref_drop(o);
         list = next;
     }
+    tt_object *olist = __atomic_exchange_n(&keyed_retired_objs, (tt_object *)nullptr, __ATOMIC_ACQ_REL);
+    while (olist) {
+        tt_object *next = olist->own_next;
+        olist->own_next = nullptr;
+        keyed_oref_drop(olist);
+        olist = next;
+    }
 }
 static inline __attribute__((always_inline)) void keyed_drain_retired(void)
 {
-    if (__builtin_expect(__atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED) != nullptr, 0))
+    if (__builtin_expect(__atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED) != nullptr ||
+                         __atomic_load_n(&keyed_retired_objs, __ATOMIC_RELAXED) != nullptr, 0))
         keyed_drain_retired_slow();
 }
 static void keyed_drain_retired_hook(void) { keyed_drain_retired(); }
 TT_RETIRE_DRAIN_HOOK(g_keyed_drain_hook, keyed_drain_retired_hook)
+static void keyed_obj_undo(void *p)
+{
+    tt_object *o = (tt_object *)p;
+    if (!o) return;
+    int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+    while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    if (r == 1) {
+        tt_object *head = __atomic_load_n(&keyed_retired_objs, __ATOMIC_RELAXED);
+        do { o->own_next = head; }
+        while (!__atomic_compare_exchange_n(&keyed_retired_objs, &head, o, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_keyed_drain_hook);
+    }
+}
+static inline __attribute__((always_inline)) void keyed_oref_drop_unguard(tt_object *o, tt::UnwindUndo &undo)
+{
+    if (!o) return;
+    tt_nosuspend_enter();
+    undo.end();
+    bool last = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0;
+    keyed_nosuspend_leave();
+    if (__builtin_expect(last, 0)) tt_object_destroy_ms(o);
+}
 static inline __attribute__((always_inline)) void keyed_thread_unref_ms(tt_thread *t)
 {
     int r = __atomic_load_n(&t->refs, __ATOMIC_RELAXED);
@@ -3223,8 +3254,8 @@ static void keyed_undo(void *p)
     }
     if (t) __atomic_store_n(&t->wake_sleeping, 0, __ATOMIC_RELAXED);
     if (o) {
-        int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
-        while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+        int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         if (r != 1) me->o = nullptr;
     }
     keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
@@ -3232,26 +3263,26 @@ static void keyed_undo(void *p)
     while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_keyed_drain_hook);
 }
-/* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o if non-NULL). */
-static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, const void *key,
+/* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o guarded by o_undo if non-NULL). */
+static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, tt::UnwindUndo *o_undo, const void *key,
                                                                        BOOLEAN alertable, bool has_timeout, int64_t tv,
                                                                        bool release, tt_thread *me_t)
 {
     if (alertable && me_t) {
         if (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE)) {
             keyed_bucket_unlock(b);
-            if (o) keyed_oref_drop(o);
+            if (o) keyed_oref_drop_unguard(o, *o_undo);
             __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
             return ST_ALERTED;
         }
         if (tt_apc_due(me_t)) {
             keyed_bucket_unlock(b);
-            if (o) keyed_oref_drop(o);
+            if (o) keyed_oref_drop_unguard(o, *o_undo);
             tt_run_apcs();
             return ST_USER_APC;
         }
     }
-    /* Release b before heap allocation and UnwindUndo registration (avoids lock/re-entry issues). */
+    /* Release b before heap allocation and UnwindUndo registration (o stays guarded by *o_undo). */
     keyed_bucket_unlock(b);
     auto match_peer_locked = [&](tt::UnwindUndo *u, keyed_entry *me) -> bool {
         keyed_entry *prev = nullptr;
@@ -3279,7 +3310,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
                     wake_keyed_thread(peer);
                     keyed_nosuspend_leave();
                 }
-                if (o) keyed_oref_drop(o);
+                if (o) keyed_oref_drop_unguard(o, *o_undo);
                 return true;
             }
             prev = e;
@@ -3289,11 +3320,11 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     };
     obj_deadline deadline = has_timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     if (!me_t) {
-        keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, b, o, key, nullptr, release, 0, 0 };
-        if (!me) { if (o) keyed_oref_drop(o); return ST_NO_MEMORY; }
+        keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, b, nullptr, key, nullptr, release, 0, 0 };
+        if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
         keyed_bucket_lock(b);
         if (match_peer_locked(nullptr, me)) return ST_SUCCESS;
-        if (has_timeout && tv == 0) { keyed_bucket_unlock(b); delete me; if (o) keyed_oref_drop(o); return ST_TIMEOUT; }
+        if (has_timeout && tv == 0) { keyed_bucket_unlock(b); delete me; if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_TIMEOUT; }
         if (b->tail) b->tail->next = me; else __atomic_store_n(&b->head, me, __ATOMIC_RELEASE);
         b->tail = me;
         keyed_bucket_unlock(b);
@@ -3317,15 +3348,17 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         /* Synchronize with peer's keyed_wake_non_teb_slow(&me->done) under b before deleting me. */
         if (res == ST_SUCCESS) { keyed_bucket_lock(b); keyed_bucket_unlock(b); }
         delete me;
-        if (o) keyed_oref_drop(o);
+        if (o) keyed_oref_drop_unguard(o, *o_undo);
         return res;
     }
-    tt_undo_left();
+    tt_undo_left_below();
     tt::UnwindUndo undo(nullptr, keyed_undo, /*at_end=*/true);
-    keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, nullptr, o, key, me_t, release, 0, me_t->serial };
-    if (!me) { if (o) keyed_oref_drop(o); return ST_NO_MEMORY; }
+    tt_nosuspend_enter();
+    keyed_entry *me = new (std::nothrow) keyed_entry{ nullptr, nullptr, nullptr, key, me_t, release, 0, me_t->serial };
+    if (me) undo.held(me);
+    keyed_nosuspend_leave();
+    if (!me) { if (o) keyed_oref_drop_unguard(o, *o_undo); return ST_NO_MEMORY; }
     keyed_bucket_lock(b);
-    undo.held(me);
     if (alertable) {
         bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
         bool got_apc = !got_alert && tt_apc_due(me_t);
@@ -3333,7 +3366,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
             undo.end();
             delete me;
             keyed_bucket_unlock(b);
-            if (o) keyed_oref_drop(o);
+            if (o) keyed_oref_drop_unguard(o, *o_undo);
             if (got_alert) {
                 __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
                 return ST_ALERTED;
@@ -3347,7 +3380,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
         undo.end();
         delete me;
         keyed_bucket_unlock(b);
-        if (o) keyed_oref_drop(o);
+        if (o) keyed_oref_drop_unguard(o, *o_undo);
         return ST_TIMEOUT;
     }
     me->b = b;
@@ -3406,8 +3439,8 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_buc
     tt_nosuspend_enter();
     undo.end();
     delete me;
-    if (o) keyed_oref_drop(o);
-    tt_nosuspend_leave();
+    keyed_nosuspend_leave();
+    if (o) keyed_oref_drop_unguard(o, *o_undo);
     if (do_apc) tt_run_apcs();
     return res;
 }
@@ -3425,32 +3458,36 @@ static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alert
         NTSTATUS st = 0;
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) return st;
     }
+    tt_thread *me_t = __builtin_expect(tt_thread_has_teb_ms(), 1) ? tt_current() : nullptr;
+    if (__builtin_expect(me_t != nullptr, 1)) tt_undo_left();
+    tt::UnwindUndo o_undo(nullptr, keyed_obj_undo, /*at_end=*/true);
     tt_object *o = nullptr;
     keyed_event *k = &global_keyed;
     if (h) {
         if (__builtin_expect(tt_is_pseudo_handle(h), 0)) return keyed_pseudo_slow(h);
         DWORD rights = 0;
+        tt_nosuspend_enter();
         o = tt_handle_get_ms(h, 0, &rights);
+        if (o) o_undo.held(o);
+        keyed_nosuspend_leave();
         if (__builtin_expect(!o, 0)) return ST_INVALID_HANDLE;
         if (__builtin_expect(o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND, 0)) {
-            keyed_oref_drop(o);
+            keyed_oref_drop_unguard(o, o_undo);
             return ST_OBJECT_TYPE_MISMATCH;
         }
         if (__builtin_expect(rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT)), 0)) {
-            keyed_oref_drop(o);
+            keyed_oref_drop_unguard(o, o_undo);
             return ST_ACCESS_DENIED;
         }
         k = (keyed_event *)o->u.custom.data;
     }
     keyed_bucket *b = keyed_shard(k, key);
-    tt_thread *me_t = __builtin_expect(tt_thread_has_teb_ms(), 1) ? tt_current() : nullptr;
     if (__builtin_expect(timeout != nullptr && tv == 0, 0) &&
         __atomic_load_n(&b->head, __ATOMIC_ACQUIRE) == nullptr &&
         !(alertable && me_t && (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) || tt_apc_due(me_t)))) {
-        if (o) keyed_oref_drop(o);
+        if (o) keyed_oref_drop_unguard(o, o_undo);
         return ST_TIMEOUT;
     }
-    if (__builtin_expect(me_t != nullptr, 1)) tt_undo_left();
     keyed_bucket_lock(b);
     keyed_entry *prev = nullptr;
     for (keyed_entry **pp = &b->head; *pp; ) {
@@ -3477,7 +3514,7 @@ static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alert
                 wake_keyed_thread(peer);
                 keyed_nosuspend_leave();
             }
-            if (o) keyed_oref_drop(o);
+            if (o) keyed_oref_drop_unguard(o, o_undo);
             return ST_SUCCESS;
         }
         prev = e;
@@ -3485,18 +3522,18 @@ static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alert
     }
     if (timeout && tv == 0 && !(alertable && me_t)) {
         keyed_bucket_unlock(b);
-        if (o) keyed_oref_drop(o);
+        if (o) keyed_oref_drop_unguard(o, o_undo);
         return ST_TIMEOUT;
     }
     if (timeout && tv == 0) {
         /* alertable && me_t && timeout == 0: check alert/APC before returning timeout */
         if (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) || tt_apc_due(me_t))
-            return keyed_wait_slow(b, o, key, alertable, true, 0, release, me_t);
+            return keyed_wait_slow(b, o, &o_undo, key, alertable, true, 0, release, me_t);
         keyed_bucket_unlock(b);
-        if (o) keyed_oref_drop(o);
+        if (o) keyed_oref_drop_unguard(o, o_undo);
         return ST_TIMEOUT;
     }
-    return keyed_wait_slow(b, o, key, alertable, timeout != nullptr, tv, release, me_t);
+    return keyed_wait_slow(b, o, &o_undo, key, alertable, timeout != nullptr, tv, release, me_t);
 }
 } // namespace
 

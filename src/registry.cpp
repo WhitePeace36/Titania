@@ -27,6 +27,7 @@
 #include "util/handle_rights.h"
 #include "util/named_object.h"
 #include "util/retire_drain.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
@@ -10091,18 +10092,33 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
 {
     const NTSTATUS win32 = (NTSTATUS)0xC0070000;
     if (!async && (filter & 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) return win32 | ERROR_INVALID_PARAMETER;
-    HANDLE own = nullptr;
-    tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref(), sync_ev;
-    if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
+    if (async) {
+        tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref();
+        if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
+        /* thread agnostic (with an event only: ntdll.cpp): Windows never touches the IO_STATUS_BLOCK (q1440.notify.agnostic.event*; bug: a
+         * later change was written to the stack of a thread that had ended) */
+        if (filter & 0x10000000u) io = nullptr;
+        NotifyDone done{ apc, ctx, io, nullptr };
+        LONG e = add_watch(k, sub, subtree, filter, ev, done);
+        if (e) return win32 | (NTSTATUS)e;
+        return 0x103 /* STATUS_PENDING */;
+    }
+    /* Synchronous notify: wait on an internal event and signal the caller's event behind it.
+     * Keep wait_undo armed from resource acquisition through WaitForSingleObject with zero
+     * pre-arm/post-disarm tt_nosuspend == 0 gaps and no stack tt::Ref alive across the wait. */
+    tt::UnwindUndo wait_undo(nullptr, sync_notify_undo, /*at_end=*/true);
     SyncWatchState *sst = nullptr;
-    if (!async) {   /* waits for an event of its own; the program's is set behind it */
-        sync_ev = std::move(ev);
+    LONG add_err = ERROR_SUCCESS;
+    {
+        tt::NoSuspend ns;
+        tt::Ref sync_ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref();
+        if (event && !sync_ev) return win32 | ERROR_INVALID_HANDLE;
         if (sync_ev) tt_event_reset(sync_ev.get());
         typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, LPCWSTR);
-        own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
+        HANDLE own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
-        ev = tt::handle(own, TT_OBJ_EVENT);
-        if (!ev) return win32 | ERROR_NOT_ENOUGH_MEMORY;
+        tt::Ref ev = tt::handle(own, TT_OBJ_EVENT);
+        if (!ev) { tt_handle_close_if(own, nullptr); return win32 | ERROR_NOT_ENOUGH_MEMORY; }
         __atomic_add_fetch(&ev.get()->refs, 1, __ATOMIC_ACQ_REL);
         tt::Ref own_hold(ev.get());
         sst = new (std::nothrow) SyncWatchState();
@@ -10113,32 +10129,29 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         sst->own = own;
         sst->own_obj = own_hold.release();
         sst->sync_ev = sync_ev.release();
-    }
-    /* thread agnostic (with an event only: ntdll.cpp): Windows never touches the IO_STATUS_BLOCK (q1440.notify.agnostic.event*; bug: a
-     * later change was written to the stack of a thread that had ended) */
-    if (filter & 0x10000000u) io = nullptr;
-    NotifyDone done = async ? NotifyDone{ apc, ctx, io, nullptr } : NotifyDone{ nullptr, nullptr, nullptr, sst };
-    LONG e = add_watch(k, sub, subtree, filter, ev, done);
-    if (e) {
-        if (sst) {
+        wait_undo.held(sst);
+        NotifyDone done{ nullptr, nullptr, nullptr, sst };
+        add_err = add_watch(k, sub, subtree, filter, ev, done);
+        if (add_err) {
+            ev = tt::Ref();   /* sst->own_obj still holds a ref, so non-last drop */
+            wait_undo.end();
             sync_watch_release(sst);   /* watch was not registered: drop Watch's ref */
-            sync_watch_finish(sst);
+            sync_notify_undo(sst);     /* retire sst for off-NoSuspend close/release */
         }
-        return win32 | (NTSTATUS)e;
     }
-    if (!sst) return 0x103 /* STATUS_PENDING */;
+    if (add_err) {
+        drain_retired_sync_watches();
+        return win32 | (NTSTATUS)add_err;
+    }
     NTSTATUS sync_res = NOTIFY_ENUM_DIR;
-    {
-        tt::UnwindUndo wait_undo(sst, sync_notify_undo, /*at_end=*/true);
-        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-        ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(sst->own, 0xFFFFFFFF);
-        sync_res = __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE);
-        if (sst->sync_ev) tt_event_set(sst->sync_ev);
-        tt_nosuspend_enter();
-        wait_undo.end();
-        sync_notify_undo(sst);
-        tt_nosuspend_leave();
-    }
+    typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+    ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(sst->own, 0xFFFFFFFF);
+    sync_res = __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE);
+    if (sst->sync_ev) tt_event_set(sst->sync_ev);
+    tt_nosuspend_enter();
+    wait_undo.end();
+    sync_notify_undo(sst);
+    tt_nosuspend_leave();
     drain_retired_sync_watches();
     return sync_res;
 }

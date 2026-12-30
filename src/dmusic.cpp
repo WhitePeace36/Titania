@@ -40,6 +40,8 @@
 #include "util/try_shared.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
+#include "util/nosuspend.h"
+#include "util/retire_drain.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -5554,6 +5556,38 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     }
 
     struct PlayerStart { DirectMusicPerformanceObj *self; uint64_t gen; };
+public:
+    struct PlayerSpawnToken {
+        DirectMusicPerformanceObj *self = nullptr;
+        PlayerStart *ps = nullptr;
+        HANDLE stale = nullptr;
+        bool worker_ref = false;
+        bool spawner_ref = false;
+        bool spawning_flag = false;
+        PlayerSpawnToken *next_retired = nullptr;
+        static inline PlayerSpawnToken *retired_head = nullptr;
+        static void drain_retired()
+        {
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            PlayerSpawnToken *list = __atomic_exchange_n(&retired_head, (PlayerSpawnToken *)nullptr, __ATOMIC_ACQ_REL);
+            using CloseFn = BOOL (WINAPI *)(HANDLE);
+            auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle");
+            while (list) {
+                PlayerSpawnToken *nx = list->next_retired;
+                DirectMusicPerformanceObj *s = list->self;
+                PlayerStart *p = list->ps;
+                HANDLE st = list->stale;
+                bool wref = list->worker_ref, sref = list->spawner_ref;
+                delete list;
+                delete p;
+                if (st && ch) ch(st);
+                if (wref && s) s->drop_life_ref();
+                if (sref && s) s->drop_life_ref();
+                list = nx;
+            }
+        }
+    };
+private:
 
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
@@ -5561,26 +5595,18 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete this;
     }
-    /* Host-only drop for at_end=true undo: never runs ~DirectMusicPerformanceObj() on terminator thread. */
-    void drop_life_ref_if_not_last()
-    {
-        uint32_t cur = life_refs_.load(std::memory_order_acquire);
-        while (cur > 1u) {
-            if (life_refs_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire))
-                return;
-        }
-    }
+    static void retire_spawn_token(PlayerSpawnToken *tok);
     static void undo_player_spawn(void *p)
     {
-        if (!p) return;
-        auto *self = static_cast<DirectMusicPerformanceObj *>(p);
-        {
-            tt::PlainLock l(self->mtx_);
-            self->player_spawning_ = false;
-            self->player_gen_++;
-            pthread_cond_broadcast(&self->player_cv_);
+        auto *tok = static_cast<PlayerSpawnToken *>(p);
+        if (!tok) return;
+        if (tok->spawning_flag && tok->self) {
+            tt::PlainLock l(tok->self->mtx_);
+            tok->self->player_spawning_ = false;
+            tok->self->player_gen_++;
+            pthread_cond_broadcast(&tok->self->player_cv_);
         }
-        self->drop_life_ref_if_not_last();
+        retire_spawn_token(tok);
     }
 
     static bool is_parked_play(const ActivePlay &p)
@@ -5832,31 +5858,59 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             play.next_ev++;
         st->set_seek(sp);
 
+        PlayerSpawnToken::drain_retired();
         bool need_spawn = false;
         uint64_t spawn_gen = 0;
+        PlayerSpawnToken *tok = nullptr;
+        PlayerStart *ps = nullptr;
         tt::UnwindUndo spawn_undo(nullptr, undo_player_spawn, /*at_end=*/true);
         {
             tt::ScopedLock l(mtx_);
             if (!inited_ || st->is_finished() || !tt::try_vec_grow(active_plays_, active_plays_.size() + 1)) return;
             active_plays_.push_back(std::move(play));
             if (!player_thr_ && !player_spawning_ && !player_stop_) {
-                player_spawning_ = true;
-                spawn_gen = player_gen_;
-                add_life_ref(); /* owned by player_thread_entry */
-                add_life_ref(); /* owned by this spawner until post-spawn cleanup completes */
-                spawn_undo.held(this);
-                need_spawn = true;
+                tok = new (std::nothrow) PlayerSpawnToken();
+                ps = tok ? new (std::nothrow) PlayerStart{ this, player_gen_ } : nullptr;
+                if (tok && ps) {
+                    player_spawning_ = true;
+                    spawn_gen = player_gen_;
+                    tok->self = this;
+                    tok->ps = ps;
+                    tok->worker_ref = true;
+                    tok->spawner_ref = true;
+                    tok->spawning_flag = true;
+                    add_life_ref(); /* owned by player_thread_entry */
+                    add_life_ref(); /* owned by this spawner until post-spawn cleanup completes */
+                    spawn_undo.held(tok);
+                    need_spawn = true;
+                } else {
+                    delete ps;
+                    delete tok;
+                    tok = nullptr;
+                    ps = nullptr;
+                }
             }
             pthread_cond_broadcast(&player_cv_);
         }
         if (need_spawn) {
-            auto *ps = new (std::nothrow) PlayerStart{ this, spawn_gen };
             DWORD err = 0;
-            HANDLE h = ps ? tt_thread_create_native((void *)player_thread_entry, ps, &err) : nullptr;
-            if (!h) {
-                delete ps;
-                drop_life_ref(); /* drop worker's ref; spawner's ref keeps this alive */
+            HANDLE h = nullptr;
+            bool drop_worker_destroy = false;
+            {
+                tt::NoSuspend ns;
+                h = tt_thread_create_native((void *)player_thread_entry, ps, &err);
+                if (h) {
+                    tok->ps = nullptr;
+                    tok->worker_ref = false;
+                    tok->stale = h; /* owned by tok until published to player_thr_ or closed */
+                } else {
+                    tok->ps = nullptr;
+                    tok->worker_ref = false;
+                    delete ps;
+                    drop_worker_destroy = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
+                }
             }
+            if (drop_worker_destroy) delete this;
             HANDLE stale = nullptr;
             bool join_stale = false;
             {
@@ -5864,21 +5918,22 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 if (h) {
                     if (!player_stop_ && player_gen_ == spawn_gen) {
                         player_thr_ = h;
+                        tok->stale = nullptr;
                         player_spawning_ = false;
-                        spawn_undo.held(nullptr);
+                        tok->spawning_flag = false;
                         pthread_cond_broadcast(&player_cv_);
                     } else {
                         stale = h;
                         join_stale = !tt_process_in_exit_process();
                         if (!join_stale) {
                             player_spawning_ = false;
-                            spawn_undo.held(nullptr);
+                            tok->spawning_flag = false;
                             pthread_cond_broadcast(&player_cv_);
                         }
                     }
                 } else {
                     player_spawning_ = false;
-                    spawn_undo.held(nullptr);
+                    tok->spawning_flag = false;
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
@@ -5888,16 +5943,28 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                     if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
                         wf(stale, 0xFFFFFFFFu /* INFINITE */);
                 }
-                using CloseFn = BOOL (WINAPI *)(HANDLE);
-                if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
+                {
+                    tt::NoSuspend ns;
+                    tok->stale = nullptr;
+                    using CloseFn = BOOL (WINAPI *)(HANDLE);
+                    if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
+                }
                 if (join_stale) {
                     tt::ScopedLock l(mtx_);
                     player_spawning_ = false;
-                    spawn_undo.held(nullptr);
+                    tok->spawning_flag = false;
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
-            drop_life_ref(); /* drop spawner's ref */
+            bool destroy_self = false;
+            {
+                tt::NoSuspend ns;
+                spawn_undo.end();
+                tok->spawner_ref = false;
+                delete tok;
+                destroy_self = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
+            }
+            if (destroy_self) delete this;
         }
     }
 
@@ -9040,6 +9107,20 @@ template <const GUID *ClsidPtr>
 static HRESULT dm_factory_fn(const GUID &iid, void **out)
 {
     return dm_create_object(*ClsidPtr, iid, out);
+}
+
+static void dm_drain_retired_spawns(void)
+{
+    DirectMusicPerformanceObj::PlayerSpawnToken::drain_retired();
+}
+TT_RETIRE_DRAIN_HOOK(g_dmusic_spawn_drain_hook, dm_drain_retired_spawns)
+void DirectMusicPerformanceObj::retire_spawn_token(PlayerSpawnToken *tok)
+{
+    if (!tok) return;
+    PlayerSpawnToken *h = __atomic_load_n(&PlayerSpawnToken::retired_head, __ATOMIC_RELAXED);
+    do { tok->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&PlayerSpawnToken::retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dmusic_spawn_drain_hook);
 }
 
 } // namespace tt_dmusic

@@ -987,59 +987,66 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
             TT_TRACE("NtAlpcConnectPort('%s') failed st=0x%08x\n", nb, (unsigned)code);
         }
     };
-    std::shared_ptr<PortChannel> srv;
-    if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
-
-    auto client_ch = tt::try_make_shared<PortChannel>();
-    if (!client_ch) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-    client_ch->is_alpc = true;
-    client_ch->port_flags = pa.Flags;
-    client_ch->server = srv;
-    client_ch->max_msg_len = srv->max_msg_len;
-    client_ch->max_section_size = pa.MaxSectionSize;
-    client_ch->max_view_size = pa.MaxViewSize;
+    PortWaitGuard wg;
+    PortWaitState *ws = nullptr;
+    {
+        tt::NoSuspend ns;
+        std::shared_ptr<PortChannel> srv;
+        if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
+        auto client_ch = tt::try_make_shared<PortChannel>();
+        if (!client_ch) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        ws = new (std::nothrow) PortWaitState();
+        if (!ws) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        client_ch->is_alpc = true;
+        client_ch->port_flags = pa.Flags;
+        client_ch->server = srv;
+        client_ch->max_msg_len = srv->max_msg_len;
+        client_ch->max_section_size = pa.MaxSectionSize;
+        client_ch->max_view_size = pa.MaxViewSize;
+        ws->peer = std::move(srv);
+        ws->ch = std::move(client_ch);
+        wg.arm(ws);
+    }
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
 
     PortMsg req{};
     if (conn_msg) {
-        if ((st = copy_port_msg_in(conn_msg, srv->max_msg_len, req))) return st;
+        if ((st = copy_port_msg_in(conn_msg, ws->peer->max_msg_len, req))) return st;
     } else {
         req.hdr.u1.s1.TotalLength = sizeof(PORT_MESSAGE_);
     }
     req.hdr.u2.s2.Type = LPC_CONNECTION_REQUEST;
     req.hdr.ClientId = current_cid();
     req.hdr.MessageId = mid;
-    req.reply_chan = client_ch;
+    req.reply_chan = ws->ch;
 
-    void *ctok = port_capture_client_token(sqos_level, sqos_eff_only);
-    if (!ctok) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-    tt_sec_ref_pipe_token(ctok);
-    if (!port_set_client_sqos(client_ch.get(), sqos_level, sqos_dynamic, sqos_eff_only, ctok)) {
-        tt_sec_release_pipe_token(ctok);
-        trace_port_fail(ST_NO_MEMORY);
-        return ST_NO_MEMORY;
+    {
+        tt::NoSuspend ns;
+        void *ctok = port_capture_client_token(sqos_level, sqos_eff_only);
+        if (!ctok) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        tt_sec_ref_pipe_token(ctok);
+        if (!port_set_client_sqos(ws->ch.get(), sqos_level, sqos_dynamic, sqos_eff_only, ctok)) {
+            tt_sec_release_pipe_token(ctok);
+            trace_port_fail(ST_NO_MEMORY);
+            return ST_NO_MEMORY;
+        }
+        if (!port_record_msg_token(ws->peer.get(), mid, req.hdr.ClientId, ctok)) {
+            trace_port_fail(ST_NO_MEMORY);
+            return ST_NO_MEMORY;
+        }
+        ws->connect_mid = mid;
     }
-    if (!port_record_msg_token(srv.get(), mid, req.hdr.ClientId, ctok)) {
-        trace_port_fail(ST_NO_MEMORY);
-        return ST_NO_MEMORY;
-    }
-
-    auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) { port_erase_msg_token(srv.get(), mid); trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-    ws->peer = std::move(srv);
-    ws->ch = std::move(client_ch);
-    PortWaitGuard wg(ws);
 
     {
         tt::ScopedLock slk(ws->peer->mu);
         if (ws->peer->disconnected) {
+            ws->connect_mid = 0;
             slk.unlock();
             port_erase_msg_token(ws->peer.get(), mid);
             trace_port_fail(ST_PORT_DISCONNECTED);
             return ST_PORT_DISCONNECTED;
         }
         ws->peer->pending_connects[mid] = ws->ch;
-        ws->connect_mid = mid;
         ws->peer->queue(std::move(req));
     }
 
@@ -1190,17 +1197,26 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
             TT_TRACE("NtConnectPort('%s') failed st=0x%08x\n", nb, (unsigned)code);
         }
     };
-    std::shared_ptr<PortChannel> srv;
-    if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
-
-    auto client_ch = tt::try_make_shared<PortChannel>();
-    if (!client_ch) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-    client_ch->server = srv;
-    client_ch->max_msg_len = srv->max_msg_len;
+    PortWaitGuard wg;
+    PortWaitState *ws = nullptr;
+    {
+        tt::NoSuspend ns;
+        std::shared_ptr<PortChannel> srv;
+        if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
+        auto client_ch = tt::try_make_shared<PortChannel>();
+        if (!client_ch) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        ws = new (std::nothrow) PortWaitState();
+        if (!ws) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        client_ch->server = srv;
+        client_ch->max_msg_len = srv->max_msg_len;
+        ws->peer = std::move(srv);
+        ws->ch = std::move(client_ch);
+        wg.arm(ws);
+    }
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
 
     PortMsg req{};
-    SIZE_T max_ci = std::min<SIZE_T>(srv->max_conn_info, 0xFFFFu - sizeof(PORT_MESSAGE_));
+    SIZE_T max_ci = std::min<SIZE_T>(ws->peer->max_conn_info, 0xFFFFu - sizeof(PORT_MESSAGE_));
     req.hdr.u1.s1.DataLength = (USHORT)std::min<SIZE_T>(clen, max_ci);
     req.hdr.u1.s1.TotalLength = (USHORT)(sizeof(PORT_MESSAGE_) + req.hdr.u1.s1.DataLength);
     req.hdr.u2.s2.Type = LPC_CONNECTION_REQUEST;
@@ -1211,37 +1227,35 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
         req.payload.resize(req.hdr.u1.s1.DataLength);
         if (!tt_peek_copy(req.payload.data(), conn_info, req.hdr.u1.s1.DataLength)) return ST_ACCESS_VIOLATION;
     }
-    req.reply_chan = client_ch;
+    req.reply_chan = ws->ch;
 
-    void *ctok = tt_alpc::port_capture_client_token(sqos_level, sqos_eff_only);
-    if (!ctok) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-    tt_sec_ref_pipe_token(ctok);
-    if (!tt_alpc::port_set_client_sqos(client_ch.get(), sqos_level, sqos_dynamic, sqos_eff_only, ctok)) {
-        tt_sec_release_pipe_token(ctok);
-        trace_lpc_fail(ST_NO_MEMORY);
-        return ST_NO_MEMORY;
+    {
+        tt::NoSuspend ns;
+        void *ctok = tt_alpc::port_capture_client_token(sqos_level, sqos_eff_only);
+        if (!ctok) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        tt_sec_ref_pipe_token(ctok);
+        if (!tt_alpc::port_set_client_sqos(ws->ch.get(), sqos_level, sqos_dynamic, sqos_eff_only, ctok)) {
+            tt_sec_release_pipe_token(ctok);
+            trace_lpc_fail(ST_NO_MEMORY);
+            return ST_NO_MEMORY;
+        }
+        if (!tt_alpc::port_record_msg_token(ws->peer.get(), mid, req.hdr.ClientId, ctok)) {
+            trace_lpc_fail(ST_NO_MEMORY);
+            return ST_NO_MEMORY;
+        }
+        ws->connect_mid = mid;
     }
-    if (!tt_alpc::port_record_msg_token(srv.get(), mid, req.hdr.ClientId, ctok)) {
-        trace_lpc_fail(ST_NO_MEMORY);
-        return ST_NO_MEMORY;
-    }
-
-    auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) { tt_alpc::port_erase_msg_token(srv.get(), mid); trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
-    ws->peer = std::move(srv);
-    ws->ch = std::move(client_ch);
-    PortWaitGuard wg(ws);
 
     {
         tt::ScopedLock slk(ws->peer->mu);
         if (ws->peer->disconnected) {
+            ws->connect_mid = 0;
             slk.unlock();
             tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
             trace_lpc_fail(ST_PORT_DISCONNECTED);
             return ST_PORT_DISCONNECTED;
         }
         ws->peer->pending_connects[mid] = ws->ch;
-        ws->connect_mid = mid;
         ws->peer->queue(std::move(req));
     }
 
@@ -1310,12 +1324,17 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
     memcpy(&init_hdr, conn_req, sizeof init_hdr);
     bool want_msg64 = init_hdr.u1.s1.TotalLength >= sizeof(tt_alpc::PORT_MESSAGE64_);
 #endif
-    std::shared_ptr<PortChannel> srv;
-    if (NTSTATUS st = get_port_checked(port_h, true, false, PORT_CONNECT, srv)) return st;
-    auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) return ST_NO_MEMORY;
-    ws->ch = std::move(srv);
-    PortWaitGuard wg(ws);
+    PortWaitGuard wg;
+    PortWaitState *ws = nullptr;
+    {
+        tt::NoSuspend ns;
+        std::shared_ptr<PortChannel> srv;
+        if (NTSTATUS st = get_port_checked(port_h, true, false, PORT_CONNECT, srv)) return st;
+        ws = new (std::nothrow) PortWaitState();
+        if (!ws) return ST_NO_MEMORY;
+        ws->ch = std::move(srv);
+        wg.arm(ws);
+    }
     tt::ScopedLock slk(ws->ch->mu);
     for (;;) {
         for (auto it = ws->ch->inbox.begin(); it != ws->ch->inbox.end(); ++it) {
@@ -1439,41 +1458,40 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     NTSTATUS st = 0;
     if (!probe_rd(req_msg, sizeof *req_msg, &st)) return st;
     if (!probe_wr(reply_msg, sizeof *reply_msg, &st)) return st;
-    std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_checked(port_h, false, true, PORT_CONNECT, ch))) return st;
+    PortWaitGuard wg;
+    PortWaitState *ws = nullptr;
+    {
+        tt::NoSuspend ns;
+        std::shared_ptr<PortChannel> ch;
+        if ((st = get_port_checked(port_h, false, true, PORT_CONNECT, ch))) return st;
+        ws = new (std::nothrow) PortWaitState();
+        if (!ws) return ST_NO_MEMORY;
+        ws->ch = std::move(ch);
+        wg.arm(ws);
+    }
     PortMsg m;
-    if ((st = copy_port_msg_in(req_msg, ch->max_msg_len, m))) return st;
+    if ((st = copy_port_msg_in(req_msg, ws->ch->max_msg_len, m))) return st;
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
     m.hdr.u2.s2.Type = LPC_REQUEST;
     m.hdr.ClientId = current_cid();
     m.hdr.MessageId = mid;
-    m.reply_chan = ch;
+    m.reply_chan = ws->ch;
 
-    std::shared_ptr<PortChannel> target;
     {
+        tt::NoSuspend ns;
         std::shared_ptr<PortChannel> peer;
-        pthread_mutex_lock(&ch->mu);
-        peer = ch->peer.lock();
-        pthread_mutex_unlock(&ch->mu);
+        pthread_mutex_lock(&ws->ch->mu);
+        peer = ws->ch->peer.lock();
+        pthread_mutex_unlock(&ws->ch->mu);
         if (!peer) return ST_PORT_DISCONNECTED;
         pthread_mutex_lock(&peer->mu);
         m.port_context = peer->port_context;
         auto psrv = peer->server.lock();
         pthread_mutex_unlock(&peer->mu);
-        target = psrv ? psrv : peer;
-    }
-
-    void *mtok = tt_alpc::port_capture_for_channel(ch.get());
-    if (!mtok) return ST_NO_MEMORY;
-    if (!tt_alpc::port_record_msg_token(target.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
-
-    auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) { tt_alpc::port_erase_msg_token(target.get(), mid); return ST_NO_MEMORY; }
-    ws->ch = std::move(ch);
-    ws->peer = std::move(target);
-    PortWaitGuard wg(ws);
-
-    {
+        ws->peer = psrv ? std::move(psrv) : std::move(peer);
+        void *mtok = tt_alpc::port_capture_for_channel(ws->ch.get());
+        if (!mtok) return ST_NO_MEMORY;
+        if (!tt_alpc::port_record_msg_token(ws->peer.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
         tt::ScopedLock clk(ws->ch->mu);
         ws->ch->waiting_replies.insert(mid);   /* before the request goes: the reply may come at once */
         ws->reply_mid = mid;
@@ -1574,15 +1592,20 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
         if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
-    std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    PortWaitGuard wg;
+    PortWaitState *ws = nullptr;
+    {
+        tt::NoSuspend ns;
+        std::shared_ptr<PortChannel> ch;
+        if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+        ws = new (std::nothrow) PortWaitState();
+        if (!ws) return ST_NO_MEMORY;
+        ws->ch = std::move(ch);
+        wg.arm(ws);
+    }
     if (reply_msg) {
         if (NTSTATUS rst = tt_NtReplyPort(port_h, reply_msg)) return rst;
     }
-    auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) return ST_NO_MEMORY;
-    ws->ch = std::move(ch);
-    PortWaitGuard wg(ws);
     PortMsg m;
     {
         tt::ScopedLock clk(ws->ch->mu);
@@ -1879,14 +1902,17 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         return st;
     }
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     PortWaitState *ws = nullptr;
     PortWaitGuard wg;
     if (recv_msg) {
+        tt::NoSuspend ns;
+        if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
         ws = new (std::nothrow) PortWaitState();
         if (!ws) return ST_NO_MEMORY;
         ws->ch = std::move(ch);
         wg.arm(ws);
+    } else {
+        if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     }
     PortChannel *chp = ws ? ws->ch.get() : ch.get();
     bool sync_req = (flags & 0x20000 /* ALPC_MSGFLG_SYNC_REQUEST */) != 0;
@@ -1932,6 +1958,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 return ST_INVALID_MESSAGE;
             std::shared_ptr<PortChannel> req_target;
             {
+                tt::NoSuspend ns;
                 std::shared_ptr<PortChannel> peer;
                 pthread_mutex_lock(&chp->mu);
                 peer = chp->peer.lock();
@@ -1941,11 +1968,8 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 m.port_context = peer->port_context;
                 auto psrv = peer->server.lock();
                 pthread_mutex_unlock(&peer->mu);
-                req_target = psrv ? psrv : peer;
-            }
-            if (ws) {
-                tt::NoSuspend ns;
-                ws->peer = std::move(req_target);
+                if (ws) ws->peer = psrv ? std::move(psrv) : std::move(peer);
+                else req_target = psrv ? std::move(psrv) : std::move(peer);
             }
             PortChannel *tp = ws ? ws->peer.get() : req_target.get();
 
@@ -1954,14 +1978,17 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
             m.hdr.ClientId = current_cid();
             m.hdr.MessageId = sent_mid;
             m.reply_chan = ws ? ws->ch : ch;
-            void *mtok = tt_alpc::port_capture_for_channel(chp);
-            if (!mtok) return ST_NO_MEMORY;
-            if (!tt_alpc::port_record_msg_token(tp, sent_mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
             bool wait = sync_req && recv_msg;   /* (no receive buffer: nobody reads the reply) */
-            if (wait) {   /* before the request goes: the reply may come at once */
-                tt::ScopedLock clk(ws->ch->mu);
-                ws->ch->waiting_replies.insert(sent_mid);
-                ws->reply_mid = sent_mid;
+            {
+                tt::NoSuspend ns;
+                void *mtok = tt_alpc::port_capture_for_channel(chp);
+                if (!mtok) return ST_NO_MEMORY;
+                if (!tt_alpc::port_record_msg_token(tp, sent_mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
+                if (wait) {   /* before the request goes: the reply may come at once */
+                    tt::ScopedLock clk(ws->ch->mu);
+                    ws->ch->waiting_replies.insert(sent_mid);
+                    ws->reply_mid = sent_mid;
+                }
             }
             {
                 tt::ScopedLock tlk(tp->mu);

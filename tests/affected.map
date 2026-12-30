@@ -23348,3 +23348,16 @@ tests/test_h48_p1_uni02_05_av7_1440.c ^test_h48_p1_uni02_05_av7_1440\b
 # test_h48_p0_gcc_lra_flag_1440: H48-P0-GCC-LRA -maccumulate-outgoing-args + SetupDiGetSelectedDriverA/W
 src/devenum.cpp                       ^test_h48_p0_gcc_lra_flag_1440\b
 tests/test_h48_p0_gcc_lra_flag_1440.c ^test_h48_p0_gcc_lra_flag_1440\b
+
+# test_h48_p0_ter_core_w2_1440: Bug Hunt 48 P0 H48-TER-01/03/05/06/07, H48-VA-01, H48-AV-03/04, H48-DLK-04/08, H48-UNI-01
+src/sync.cpp                          ^test_h48_p0_ter_core_w2_1440\b
+src/ntdll_obj.cpp                     ^test_h48_p0_ter_core_w2_1440\b
+src/ntdll_workerfactory.cpp           ^test_h48_p0_ter_core_w2_1440\b
+src/iocp.cpp                          ^test_h48_p0_ter_core_w2_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h48_p0_ter_core_w2_1440\b
+src/registry.cpp                      ^test_h48_p0_ter_core_w2_1440\b
+src/p4_com_classes.cpp                ^test_h48_p0_ter_core_w2_1440\b
+src/dmusic.cpp                        ^test_h48_p0_ter_core_w2_1440\b
+src/wmvcore.cpp                       ^test_h48_p0_ter_core_w2_1440\b
+src/mfsinks.cpp                       ^test_h48_p0_ter_core_w2_1440\b
+tests/test_h48_p0_ter_core_w2_1440.c  ^test_h48_p0_ter_core_w2_1440\b

@@ -32,6 +32,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/io_threads.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
+#include "util/retire_drain.h"
 #include "util/keep_errno.h"
 #include <stddef.h>
 #include <sys/stat.h>
@@ -1297,7 +1298,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         }
         if (o->u.custom.kind == 0x4E544B45 /* KEYED_KIND */) {
             extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
-            return dup_checked(tt_keyed_rights, 0x001F0003u);
+            return dup_checked(tt_keyed_rights, 0x000F0003u, 0x00100000u);
         }
         if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x504E53 /* PNS_KIND */) {
             extern DWORD tt_dir_rights(DWORD access);     /* ntdll_obj.cpp */
@@ -1312,7 +1313,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             return dup_checked(tt_dbg_rights, 0x001F000Fu);
         }
         if (o->u.custom.kind == TT_WCP_KIND)
-            return dup_checked(tt_wcp_rights, 0x001F0003u);
+            return dup_checked(tt_wcp_rights, 0x000F0001u, 0x00100000u);
         if (o->u.custom.kind == 0x57464143 /* WF_OBJ_KIND */) {
             extern DWORD tt_wf_rights(DWORD access); /* ntdll_workerfactory.cpp */
             return dup_checked(tt_wf_rights, 0x001F00FFu);
@@ -2347,14 +2348,18 @@ static TT_AI void plock(tt_object *o) { if (o->sh) ms_page_lock(o); }
 static TT_AI void punlock(tt_object *o) { if (o->sh) ms_page_unlock(o); }
 
 struct tt_wait_q;
+struct sync_multi_refs;
 struct tt_wait_entry { tt_wait_entry *next, *prev; tt_wait_q *q; int index; bool linked; uint16_t pulses; /* ev_page: how many it is too late for (a shared event) */ };
 struct tt_wait_q {
     tt_thread *thread;
     pid_t tid;                /* mutex owner id */
     int signaled;             /* Q_PENDING until one outcome claims it (CAS) */
     uint8_t all;              /* 0: any, 1: all, 2: MWMO_WAITALL (all + extra) */
+    uint8_t owns_refs;        /* bit 0: cancel_wait/unwound owns objs[0], bit 1: owns sig, bit 2: owns mr */
     DWORD count;
     tt_object **objs;
+    tt_object *sig;
+    sync_multi_refs *mr;
     tt_wait_entry *ents;      /* its entries: ents[0 .. nlinked-1] were queued */
     DWORD nlinked;
     void *outer;              /* enclosing wait block (tt_wait_q* or tagged addr_waiter*) */
@@ -3383,13 +3388,146 @@ static WINAPI __attribute__((noinline, cold)) void sleep_stopped(uint32_t was)
     errno = e;
 }
 
+struct sync_multi_refs {
+    sync_multi_refs *next;
+    DWORD count;
+    tt_object *objs[64];
+};
+static tt_object *sync_retired_objs = nullptr;
+static sync_multi_refs *sync_retired_multi = nullptr;
+static pthread_mutex_t sync_multi_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static sync_multi_refs *sync_multi_pool_head = nullptr;
+static uint32_t sync_multi_pool_cnt = 0;
+
+static WINAPI __attribute__((noinline, cold)) sync_multi_refs *sync_multi_alloc_ms(void)
+{
+    sync_multi_refs *mr = nullptr;
+    {
+        tt::ScopedLock l(sync_multi_pool_lock);
+        if (!sync_multi_pool_head && __atomic_load_n(&sync_retired_multi, __ATOMIC_ACQUIRE)) {
+            sync_multi_refs *ml = __atomic_exchange_n(&sync_retired_multi, (sync_multi_refs *)nullptr, __ATOMIC_ACQ_REL);
+            while (ml) {
+                sync_multi_refs *next = ml->next;
+                ml->next = sync_multi_pool_head;
+                sync_multi_pool_head = ml;
+                sync_multi_pool_cnt++;
+                ml = next;
+            }
+        }
+        if (sync_multi_pool_head) {
+            mr = sync_multi_pool_head;
+            sync_multi_pool_head = mr->next;
+            sync_multi_pool_cnt--;
+        }
+    }
+    if (!mr) mr = (sync_multi_refs *)malloc(sizeof *mr);
+    if (mr) { mr->next = nullptr; mr->count = 0; }
+    return mr;
+}
+static WINAPI __attribute__((noinline, cold)) void sync_multi_free_ms(sync_multi_refs *mr)
+{
+    if (!mr) return;
+    {
+        tt::ScopedLock l(sync_multi_pool_lock);
+        if (sync_multi_pool_cnt < 32) {
+            mr->count = 0;
+            mr->next = sync_multi_pool_head;
+            sync_multi_pool_head = mr;
+            sync_multi_pool_cnt++;
+            return;
+        }
+    }
+    free(mr);
+}
+static void sync_drain_retired_objs(void)
+{
+    if (__builtin_expect(__atomic_load_n(&sync_retired_objs, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+        tt_object *list = __atomic_exchange_n(&sync_retired_objs, (tt_object *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) {
+            tt_object *next = list->own_next;
+            list->own_next = nullptr;
+            tt_object_release(list);
+            list = next;
+        }
+    }
+    if (__builtin_expect(__atomic_load_n(&sync_retired_multi, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+        sync_multi_refs *ml = __atomic_exchange_n(&sync_retired_multi, (sync_multi_refs *)nullptr, __ATOMIC_ACQ_REL);
+        while (ml) {
+            sync_multi_refs *next = ml->next;
+            ml->next = nullptr;
+            DWORD n = __atomic_load_n(&ml->count, __ATOMIC_ACQUIRE);
+            for (DWORD i = 0; i < n; i++)
+                if (ml->objs[i]) tt_object_release(ml->objs[i]);
+            sync_multi_free_ms(ml);
+            ml = next;
+        }
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_sync_obj_drain_hook, sync_drain_retired_objs)
+/* Safe inside at_end=true / tt_nosuspend: drops non-last ref atomically, or retires exclusive last ref via own_next. */
+static void sync_retire_obj_one(tt_object *o)
+{
+    if (!o) return;
+    int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+    while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    if (r == 1) {
+        tt_object *head = __atomic_load_n(&sync_retired_objs, __ATOMIC_RELAXED);
+        do { o->own_next = head; }
+        while (!__atomic_compare_exchange_n(&sync_retired_objs, &head, o, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_sync_obj_drain_hook);
+    }
+}
+static void sync_retire_obj_cb(void *p) { sync_retire_obj_one((tt_object *)p); }
+static void sync_retire_multi_cb(void *p)
+{
+    auto *mr = (sync_multi_refs *)p;
+    if (!mr) return;
+    DWORD n = __atomic_load_n(&mr->count, __ATOMIC_ACQUIRE);
+    for (DWORD i = 0; i < n; i++) {
+        tt_object *o = mr->objs[i];
+        mr->objs[i] = nullptr;
+        if (o) sync_retire_obj_one(o);
+    }
+    __atomic_store_n(&mr->count, 0, __ATOMIC_RELEASE);
+    sync_multi_refs *head = __atomic_load_n(&sync_retired_multi, __ATOMIC_RELAXED);
+    do { mr->next = head; }
+    while (!__atomic_compare_exchange_n(&sync_retired_multi, &head, mr, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sync_obj_drain_hook);
+}
+static TT_AI void sync_oref_drop_unguard(tt_object *o, tt::UnwindUndo &undo)
+{
+    tt_nosuspend_enter();
+    undo.end();
+    bool last = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0;
+    tt_nosuspend_leave();
+    if (__builtin_expect(last, 0)) ms_object_destroy(o);
+}
+static TT_AI void sync_multi_drop_unguard(sync_multi_refs *mr, tt::UnwindUndo &undo)
+{
+    tt_object *to_destroy[64];
+    DWORD nd = 0;
+    tt_nosuspend_enter();
+    undo.end();
+    DWORD n = mr->count;
+    for (DWORD i = 0; i < n; i++) {
+        if (__atomic_sub_fetch(&mr->objs[i]->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            to_destroy[nd++] = mr->objs[i];
+    }
+    mr->count = 0;
+    sync_multi_free_ms(mr);
+    tt_nosuspend_leave();
+    for (DWORD i = 0; i < nd; i++) ms_object_destroy(to_destroy[i]);
+}
+
 /* The wait itself. objs hold references (released by the caller); count may be 0 (a pure sleep
  * on the current-process pseudo handle). sig: SignalObjectAndWait's object, signaled after this
  * thread is on the wait list, so a PulseEvent provoked by the signal still reaches it.
  * timeout_rel: NULL = infinite, {0,0} = immediate, else relative nanosecond timeout.
  * Returns the WAIT_* code; WAIT_FAILED with *err. */
 static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs, DWORD count, bool all, const struct timespec *timeout_rel, bool alertable,
-                                                        bool (*extra)(void), tt_object *sig, DWORD *err, bool skip_try = false)
+                                                        bool (*extra)(void), tt_object *sig, DWORD *err, bool skip_try = false,
+                                                        tt::UnwindUndo *u_obj = nullptr, tt::UnwindUndo *u_sig = nullptr,
+                                                        sync_multi_refs *mr = nullptr)
 {
     if (timeout_rel && timeout_rel->tv_sec >= (time_t)(sizeof(time_t) == 4 ? 0x3FFFFFFF : 0x100000000LL))
         timeout_rel = NULL;
@@ -3397,7 +3535,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     bool immediate = has_timeout && !timeout_rel->tv_sec && !timeout_rel->tv_nsec;
     tt_thread *me = tt_current();
     tt_wait_q q;
-    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all ? (extra && count ? 2 : 1) : 0; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
+    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all ? (extra && count ? 2 : 1) : 0; q.owns_refs = 0; q.count = count; q.objs = objs; q.sig = sig; q.mr = NULL; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
     all_locks al;
     enum : uint32_t { POLL_MUTEX = 1, POLL_TIMER = 2 };
     uint32_t poll = 0;   /* a shared mutex: its owner may die in another process without telling us; a timer nobody else watches */
@@ -3442,17 +3580,23 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
          * so a thread terminated after it (any message-pump thread) kept its entries queued. */
         q.outer = me->wait_q;
         uint32_t stops = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE);   /* before it is on any list: a signal may pass over it from then on */
+        tt_nosuspend_enter();
+        if (u_obj && mr) { u_obj->held(nullptr); q.mr = mr; q.owns_refs |= 4u; }
+        else if (u_obj && count == 1) { u_obj->held(nullptr); q.owns_refs |= 1u; }
+        if (u_sig && sig) { u_sig->held(nullptr); q.owns_refs |= 2u; }
         __atomic_store_n(&me->wait_q, (void *)&q, __ATOMIC_RELEASE);
+        tt_nosuspend_leave();
         if (extra) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
         bool failed = false;
         if (sig) {
-            bool freed = false;
+            bool freed = false, freed_last = false;
             if (!count) {
                 /* waiting on the current-process pseudo handle (-1): signal sig, then wait/timeout */
                 olock(sig); plock(sig);
                 if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
                 else if (sig->wait_head) wake_locked(sig);
                 bool is_shared = sig->sh != nullptr;
+                if (freed) freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
                 punlock(sig);
                 ounlock(sig);
                 if (!failed && is_shared) ms_page_notify(sig);
@@ -3480,16 +3624,22 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     }
                 }
                 bool is_shared = sig->sh != nullptr;
+                if (freed) freed_last = (__atomic_sub_fetch(&sig->refs, 1, __ATOMIC_ACQ_REL) == 0);
                 if (pb) ms_page_unlock(pb);
                 if (pa) ms_page_unlock(pa);
                 if (b != a) ounlock(b);
                 ounlock(a);
                 if (!failed && is_shared) ms_page_notify(sig);
             }
-            if (freed) oref_drop(sig);
+            if (__builtin_expect(freed_last, 0)) ms_object_destroy(sig);
             if (failed) {
                 if (extra) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+                tt_nosuspend_enter();
                 __atomic_store_n(&me->wait_q, (void *)q.outer, __ATOMIC_RELEASE);
+                if (q.owns_refs & 4u) { u_obj->held(mr); q.owns_refs &= ~4u; }
+                if (q.owns_refs & 1u) { u_obj->held(objs[0]); q.owns_refs &= ~1u; }
+                if (q.owns_refs & 2u) { u_sig->held(sig); q.owns_refs &= ~2u; }
+                tt_nosuspend_leave();
                 return WAIT_FAILED;
             }
         } else {
@@ -3611,7 +3761,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             ounlock(objs[i]);
         }
         if (extra) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+        tt_nosuspend_enter();
         __atomic_store_n(&me->wait_q, (void *)q.outer, __ATOMIC_RELEASE);
+        if (q.owns_refs & 4u) { u_obj->held(mr); q.owns_refs &= ~4u; }
+        if (q.owns_refs & 1u) { u_obj->held(objs[0]); q.owns_refs &= ~1u; }
+        if (q.owns_refs & 2u) { u_sig->held(sig); q.owns_refs &= ~2u; }
+        tt_nosuspend_leave();
     }
 done:
     if (__builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
@@ -3693,7 +3848,7 @@ static TT_AI void wait_deadline(DWORD timeout, struct timespec *end)
 }
 
 /* Win32 WaitFor{Single,Multiple}Object(s)Ex retries on STATUS_ALERTED (0x101), which is NT-only. */
-static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object **objs, DWORD count, bool all, DWORD timeout, const struct timespec *end, bool alertable, bool (*extra)(void), DWORD *err)
+static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object **objs, DWORD count, bool all, DWORD timeout, const struct timespec *end, bool alertable, bool (*extra)(void), DWORD *err, tt::UnwindUndo *u_obj = nullptr, sync_multi_refs *mr = nullptr)
 {
     struct timespec rel = {};
     DWORD r;
@@ -3711,7 +3866,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object
             if (ds < 0) { rel = { 0, 0 }; } else { rel = { ds, dn }; }
             prel = &rel;
         }
-        r = wait_core(objs, count, all, prel, alertable, extra, NULL, err);
+        r = wait_core(objs, count, all, prel, alertable, extra, NULL, err, false, u_obj, nullptr, mr);
     } while (r == 0x101 /* STATUS_ALERTED */);
     return r;
 }
@@ -3914,31 +4069,47 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
             wait_multi_ro_fast(count, hs, true, all, timeout == 0, alertable, extra != NULL, &fast_r))
             return fast_r;
     }
-    tt_object *objs[64];
+    tt::UnwindUndo mr_undo((void *)nullptr, sync_retire_multi_cb, /*at_end=*/true);
+    sync_multi_refs *mr = nullptr;
+    if (count) {
+        tt_nosuspend_enter();
+        mr = sync_multi_alloc_ms();
+        if (mr) mr_undo.held(mr);
+        tt_nosuspend_leave();
+        if (!mr) return ms_wait_fail_nt((NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */);
+    }
+    tt_object **objs = mr ? mr->objs : NULL;
     for (DWORD i = 0; i < count; i++) {
         void *hv = NULL;
         if (__builtin_expect(!tt_peek_ptr(&hs[i], &hv), 0)) {
-            drop_all(objs, i);
+            sync_multi_drop_unguard(mr, mr_undo);
             return ms_wait_fail_nt((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
         }
         HANDLE h = (HANDLE)hv;
         if (BEHIND_ARRAYS(h)) {   /* (the values of the standard handles too) */
-            if (NTSTATUS st = wait_ref_behind(kernel32 ? std_translate(h) : h, &objs[i])) { drop_all(objs, i); return ms_wait_fail_nt(st); }
+            tt_nosuspend_enter();
+            NTSTATUS st = wait_ref_behind(kernel32 ? std_translate(h) : h, &objs[i]);
+            if (!st) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (st) { sync_multi_drop_unguard(mr, mr_undo); return ms_wait_fail_nt(st); }
         } else {
+            tt_nosuspend_enter();
             objs[i] = href(h, 0);
-            if (!objs[i]) { drop_all(objs, i); return ms_wait_fail_nt((NTSTATUS)0xC0000008); }
-            if (!wait_access_ok(h)) { drop_all(objs, i + 1); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
+            if (objs[i]) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (!objs[i]) { sync_multi_drop_unguard(mr, mr_undo); return ms_wait_fail_nt((NTSTATUS)0xC0000008); }
+            if (!wait_access_ok(h)) { sync_multi_drop_unguard(mr, mr_undo); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
         }
         if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
             NTSTATUS st = wait_refused(objs[i]);
-            drop_all(objs, i + 1);
+            sync_multi_drop_unguard(mr, mr_undo);
             return ms_wait_fail_nt(st);
         }
     }
     if (all)   /* the same object twice: STATUS_INVALID_PARAMETER_MIX */
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
-                if (objs[i] == objs[k]) { drop_all(objs, count); return ms_wait_fail_nt((NTSTATUS)0xC0000030); }
+                if (objs[i] == objs[k]) { sync_multi_drop_unguard(mr, mr_undo); return ms_wait_fail_nt((NTSTATUS)0xC0000030); }
     for (DWORD i = 0; i < count; i++) {
         if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(objs[i]);
         if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
@@ -3947,10 +4118,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
     DWORD err = 0;
     struct timespec ts, end = {};
     if (kernel32 && alertable && timeout != INFINITE && timeout != 0) wait_deadline(timeout, &end);
-    DWORD r = wait_core(objs, count, all, ms_to_rel(timeout, &ts), alertable, extra, NULL, &err);
+    DWORD r = wait_core(objs, count, all, ms_to_rel(timeout, &ts), alertable, extra, NULL, &err, false, mr ? &mr_undo : nullptr, nullptr, mr);
     if (__builtin_expect(kernel32 && alertable && r == 0x101, 0))
-        r = wait_retry_alerted(objs, count, all, timeout, &end, alertable, extra, &err);
-    drop_all(objs, count);
+        r = wait_retry_alerted(objs, count, all, timeout, &end, alertable, extra, &err, mr ? &mr_undo : nullptr, mr);
+    if (mr) sync_multi_drop_unguard(mr, mr_undo);
     if (r == WAIT_FAILED) return ms_wait_fail_err(err);
     return r;
 }
@@ -3960,9 +4131,22 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
 {
     DWORD fast_r;
     if (wait_single_ro_fast(h, timeout == 0, alertable, &fast_r)) return fast_r;
+    tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
+    tt_nosuspend_enter();
     tt_object *o = href(h, 0);
+    if (o) o_undo.held(o);
+    tt_nosuspend_leave();
     if (!o) {
-        if (kernel32) { HANDLE t = std_translate(h); if (t != h) { o = href(t, 0); h = t; } }
+        if (kernel32) {
+            HANDLE t = std_translate(h);
+            if (t != h) {
+                tt_nosuspend_enter();
+                o = href(t, 0);
+                if (o) o_undo.held(o);
+                tt_nosuspend_leave();
+                h = t;
+            }
+        }
         if (!o) {
             if (h == (HANDLE)(LONG_PTR)-1) {   /* the current process: never signaled while we run */
                 DWORD err;
@@ -3976,10 +4160,10 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
             return ms_wait_fail_nt((NTSTATUS)0xC0000008);
         }
     }
-    if (!wait_access_ok(h)) { oref_drop(o); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
+    if (!wait_access_ok(h)) { sync_oref_drop_unguard(o, o_undo); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
     if (__builtin_expect(!obj_waitable(o), 0)) {
         NTSTATUS st = wait_refused(o);
-        oref_drop(o);
+        sync_oref_drop_unguard(o, o_undo);
         return ms_wait_fail_nt(st);
     }
     if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
@@ -3997,23 +4181,23 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
                 bool ab = obj_abandoned(o);
                 satisfy(o, me->tid, me);
                 ounlock(o);
-                oref_drop(o);
+                sync_oref_drop_unguard(o, o_undo);
                 return ab ? WAIT_ABANDONED_0 : WAIT_OBJECT_0;
             }
             ounlock(o);
             if (shared) goto queue;
         }
-        if (timeout == 0 && !(alertable && (apc_pending(me) || alert_pending(me)))) { oref_drop(o); return WAIT_TIMEOUT; }
+        if (timeout == 0 && !(alertable && (apc_pending(me) || alert_pending(me)))) { sync_oref_drop_unguard(o, o_undo); return WAIT_TIMEOUT; }
         tried = timeout != 0 && !apc_first;   /* wait_core queues and checks under one lock */
     }
 queue:
     DWORD err = 0;
     struct timespec ts, end = {};
     if (kernel32 && alertable && timeout != INFINITE && timeout != 0) wait_deadline(timeout, &end);
-    DWORD r = wait_core(&o, 1, false, ms_to_rel(timeout, &ts), alertable, NULL, NULL, &err, tried);
+    DWORD r = wait_core(&o, 1, false, ms_to_rel(timeout, &ts), alertable, NULL, NULL, &err, tried, &o_undo, nullptr);
     if (__builtin_expect(kernel32 && alertable && r == 0x101, 0))
-        r = wait_retry_alerted(&o, 1, false, timeout, &end, alertable, NULL, &err);
-    oref_drop(o);
+        r = wait_retry_alerted(&o, 1, false, timeout, &end, alertable, NULL, &err, &o_undo);
+    sync_oref_drop_unguard(o, o_undo);
     if (r == WAIT_FAILED) return ms_wait_fail_err(err);
     return r;
 }
@@ -4036,12 +4220,16 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
     LONG_PTR hv = (LONG_PTR)h;
     if (__builtin_expect(hv == -4 || hv == -5 || hv == -6, 0))
         return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE (Win11 26100: token pseudo-handles not valid for wait) */
+    tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
+    tt_nosuspend_enter();
     tt_object *o = href(h, 0);
+    if (o) o_undo.held(o);
+    tt_nosuspend_leave();
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
-    if (o && !wait_access_ok(h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
+    if (o && !wait_access_ok(h)) { sync_oref_drop_unguard(o, o_undo); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
     if (__builtin_expect(o && !obj_waitable(o), 0)) {
         NTSTATUS st = wait_refused(o);
-        oref_drop(o);
+        sync_oref_drop_unguard(o, o_undo);
         return st;
     }
     if (!o) {   /* current process pseudo handle (-1): never signaled while we run */
@@ -4064,7 +4252,7 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
                 bool ab = obj_abandoned(o);
                 satisfy(o, me->tid, me);
                 ounlock(o);
-                oref_drop(o);
+                sync_oref_drop_unguard(o, o_undo);
                 return (NTSTATUS)(ab ? WAIT_ABANDONED_0 : WAIT_OBJECT_0);
             }
             ounlock(o);
@@ -4072,15 +4260,15 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
         }
         bool immediate = prel && !prel->tv_sec && !prel->tv_nsec;
         if (immediate && !(alertable && (apc_pending(me) || alert_pending(me)))) {
-            oref_drop(o);
+            sync_oref_drop_unguard(o, o_undo);
             return (NTSTATUS)WAIT_TIMEOUT;
         }
         tried = !immediate && !apc_first;
     }
 queue:
     DWORD err = 0;
-    DWORD r = wait_core(&o, 1, false, prel, alertable, NULL, NULL, &err, tried);
-    oref_drop(o);
+    DWORD r = wait_core(&o, 1, false, prel, alertable, NULL, NULL, &err, tried, &o_undo, nullptr);
+    sync_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
     return (NTSTATUS)r;
 }
@@ -4101,34 +4289,47 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     if (wait_multi_ro_fast(count, hs, false, all, timeout != NULL && v == 0, alertable, false, &fast_r))
         return (NTSTATUS)fast_r;
     if (timeout) prel = nt_timeout_val_to_rel(v, &ts);
-    tt_object *objs[64];
+    tt::UnwindUndo mr_undo((void *)nullptr, sync_retire_multi_cb, /*at_end=*/true);
+    tt_nosuspend_enter();
+    sync_multi_refs *mr = sync_multi_alloc_ms();
+    if (mr) mr_undo.held(mr);
+    tt_nosuspend_leave();
+    if (!mr) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    tt_object **objs = mr->objs;
     for (DWORD i = 0; i < count; i++) {
         HANDLE h = hs[i];
         if (BEHIND_ARRAYS(h)) {
-            if (NTSTATUS st = wait_ref_behind(h, &objs[i])) { drop_all(objs, i); return st; }
+            tt_nosuspend_enter();
+            NTSTATUS st = wait_ref_behind(h, &objs[i]);
+            if (!st) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (st) { sync_multi_drop_unguard(mr, mr_undo); return st; }
         } else {
+            tt_nosuspend_enter();
             objs[i] = href(h, 0);
-            if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
-            if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
+            if (objs[i]) __atomic_store_n(&mr->count, i + 1, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (!objs[i]) { sync_multi_drop_unguard(mr, mr_undo); return (NTSTATUS)0xC0000008; }
+            if (!wait_access_ok(h)) { sync_multi_drop_unguard(mr, mr_undo); return (NTSTATUS)0xC0000022; }
         }
         if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
             NTSTATUS st = wait_refused(objs[i]);
-            drop_all(objs, i + 1);
+            sync_multi_drop_unguard(mr, mr_undo);
             return st;
         }
     }
     if (all)
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
-                if (objs[i] == objs[k]) { drop_all(objs, count); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
+                if (objs[i] == objs[k]) { sync_multi_drop_unguard(mr, mr_undo); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
     for (DWORD i = 0; i < count; i++) {
         if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(objs[i]);
         if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
             ms_proc_sync(objs[i]);
     }
     DWORD err = 0;
-    DWORD r = wait_core(objs, count, all, prel, alertable, NULL, NULL, &err);
-    drop_all(objs, count);
+    DWORD r = wait_core(objs, count, all, prel, alertable, NULL, NULL, &err, false, &mr_undo, nullptr, mr);
+    sync_multi_drop_unguard(mr, mr_undo);
     if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
     return (NTSTATUS)r;
 }
@@ -4232,36 +4433,50 @@ static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertabl
         tt_set_last_error(ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
+    tt::UnwindUndo s_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
+    tt_nosuspend_enter();
     tt_object *s = href(sig, 0);
+    if (s) s_undo.held(s);
+    tt_nosuspend_leave();
     if (!s) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
     if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         tt_set_last_error(ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
     if ((s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) && !handle_has_right(sig, 0x2u /* *_MODIFY_STATE */)) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return WAIT_FAILED;
     }
     if (__builtin_expect(wv == -4 || wv == -5 || wv == -6, 0)) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         tt_set_last_error(ms_soaw_type_mismatch(caller));
         return WAIT_FAILED;
     }
+    tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
+    tt_nosuspend_enter();
     tt_object *o = href(w, 0);
+    if (o) o_undo.held(o);
+    tt_nosuspend_leave();
     if (!o && wv != -1) {
         HANDLE t = std_translate(w);
-        if (t != w && !ms_caller_is_titania(caller)) { o = href(t, 0); w = t; }
+        if (t != w && !ms_caller_is_titania(caller)) {
+            tt_nosuspend_enter();
+            o = href(t, 0);
+            if (o) o_undo.held(o);
+            tt_nosuspend_leave();
+            w = t;
+        }
     }
-    if (!o && wv != -1) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-    if (o && !wait_access_ok(w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (!o && wv != -1) { sync_oref_drop_unguard(s, s_undo); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    if (o && !wait_access_ok(w)) { sync_oref_drop_unguard(o, o_undo); sync_oref_drop_unguard(s, s_undo); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     if (__builtin_expect(o && !obj_waitable(o), 0)) {
         DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : ms_soaw_type_mismatch(caller);
-        oref_drop(o); oref_drop(s); tt_set_last_error(err); return WAIT_FAILED;
+        sync_oref_drop_unguard(o, o_undo); sync_oref_drop_unguard(s, s_undo); tt_set_last_error(err); return WAIT_FAILED;
     }
     if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
     if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
@@ -4269,11 +4484,11 @@ static TT_AI DWORD signal_and_wait(HANDLE sig, HANDLE w, DWORD ms, BOOL alertabl
     DWORD err = 0;
     struct timespec ts, end = {};
     if (__builtin_expect(alertable && ms != INFINITE && ms != 0, 0)) wait_deadline(ms, &end);
-    DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err);
+    DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err, false, o ? &o_undo : nullptr, &s_undo);
     if (__builtin_expect(alertable && r == 0x101 && !ms_caller_is_titania(caller), 0))
-        r = wait_retry_alerted(o ? &o : NULL, o ? 1 : 0, false, ms, &end, alertable, NULL, &err);
-    if (o) oref_drop(o);
-    oref_drop(s);
+        r = wait_retry_alerted(o ? &o : NULL, o ? 1 : 0, false, ms, &end, alertable, NULL, &err, o ? &o_undo : nullptr);
+    if (o) sync_oref_drop_unguard(o, o_undo);
+    sync_oref_drop_unguard(s, s_undo);
     if (r == WAIT_FAILED) tt_set_last_error(err);
     return r;
 }
@@ -4305,45 +4520,56 @@ WINAPI TT_NOSP NTSTATUS tt_signal_and_wait_nt(HANDLE sig, HANDLE w, bool alertab
     LONG_PTR sv = (LONG_PTR)sig, wv = (LONG_PTR)w;
     if (__builtin_expect(sv == -1 || sv == -2 || sv == -4 || sv == -5 || sv == -6, 0))
         return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    tt::UnwindUndo s_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
     DWORD srights = 0;
+    tt_nosuspend_enter();
     tt_object *s = tt_handle_get_ms(sig, 0, &srights);
+    if (s) s_undo.held(s);
+    tt_nosuspend_leave();
     if (!s) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         return (NTSTATUS)0xC0000024;
     }
     if ((s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) && srights && !(srights & 0x2u /* *_MODIFY_STATE */)) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
     }
     if (__builtin_expect(wv == -4 || wv == -5 || wv == -6, 0)) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         return (NTSTATUS)0xC0000024;
     }
+    tt::UnwindUndo o_undo((void *)nullptr, sync_retire_obj_cb, /*at_end=*/true);
     DWORD wrights = 0;
-    tt_object *o = (wv == -1) ? NULL : tt_handle_get_ms(w, 0, &wrights);
+    tt_object *o = NULL;
+    if (wv != -1) {
+        tt_nosuspend_enter();
+        o = tt_handle_get_ms(w, 0, &wrights);
+        if (o) o_undo.held(o);
+        tt_nosuspend_leave();
+    }
     if (!o && wv != -1) {
-        oref_drop(s);
+        sync_oref_drop_unguard(s, s_undo);
         return (NTSTATUS)0xC0000008;
     }
     if (o && wrights && !(wrights & 0x100000u /* SYNCHRONIZE */)) {
-        oref_drop(o);
-        oref_drop(s);
+        sync_oref_drop_unguard(o, o_undo);
+        sync_oref_drop_unguard(s, s_undo);
         return (NTSTATUS)0xC0000022;
     }
     if (__builtin_expect(o && !obj_waitable(o), 0)) {
         NTSTATUS st = o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
-        oref_drop(o);
-        oref_drop(s);
+        sync_oref_drop_unguard(o, o_undo);
+        sync_oref_drop_unguard(s, s_undo);
         return st;
     }
     if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
     if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
         ms_proc_sync(o);
     DWORD err = 0;
-    DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, prel, alertable, NULL, s, &err);
-    if (o) oref_drop(o);
-    oref_drop(s);
+    DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, prel, alertable, NULL, s, &err, false, o ? &o_undo : nullptr, &s_undo);
+    if (o) sync_oref_drop_unguard(o, o_undo);
+    sync_oref_drop_unguard(s, s_undo);
     if (r == WAIT_TIMEOUT && v > 0) tt_kuser_reach(v);
     if (r != WAIT_FAILED) return (NTSTATUS)r;   /* 0, 0x80 abandoned, 0xC0 user APC, 0x101 alerted, 0x102 timeout */
     switch (err) {
@@ -4633,6 +4859,11 @@ static void cancel_wait(tt_thread *t)
             if (q->ents[i].linked) entry_unlink(o, &q->ents[i]);
             ounlock(o);
         }
+        uint8_t own = q->owns_refs;
+        q->owns_refs = 0;
+        if ((own & 4u) && q->mr) sync_retire_multi_cb(q->mr);
+        if ((own & 1u) && q->count == 1) sync_retire_obj_one(q->objs[0]);
+        if ((own & 2u) && q->sig) sync_retire_obj_one(q->sig);
         p = q->outer;
     }
     __atomic_store_n(&t->wait_q, (void *)NULL, __ATOMIC_RELEASE);
@@ -4700,6 +4931,11 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
                 if (q->ents[i].linked) entry_unlink(o, &q->ents[i]);
                 ounlock(o);
             }
+            uint8_t own = q->owns_refs;
+            q->owns_refs = 0;
+            if ((own & 4u) && q->mr) sync_retire_multi_cb(q->mr);
+            if ((own & 1u) && q->count == 1) sync_retire_obj_one(q->objs[0]);
+            if ((own & 2u) && q->sig) sync_retire_obj_one(q->sig);
         }
         p = outer;
         __atomic_store_n(&t->wait_q, p, __ATOMIC_RELEASE);
@@ -5364,7 +5600,7 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
     if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
     LONG prev_val = 0;
     if (event_op_noop_fast(h, op, prev ? &prev_val : NULL)) {
-        if (prev) memcpy(prev, &prev_val, sizeof prev_val);
+        if (prev && __builtin_expect(!tt_poke(prev, prev_val), 0)) return (NTSTATUS)0xC0000005;
         return 0;
     }
     tt_object *o = href(h, 0);
@@ -5388,7 +5624,7 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
         ounlock(o);
     }
     oref_drop(o);
-    if (prev) { LONG w = was ? 1 : 0; memcpy(prev, &w, sizeof w); }
+    if (prev) { LONG w = was ? 1 : 0; if (__builtin_expect(!tt_poke(prev, w), 0)) return (NTSTATUS)0xC0000005; }
     return 0;
 }
 TT_BEHIND NTSTATUS tt_nt_event_op_behind(HANDLE h, int op, LONG *prev) { return tt_nt_event_op_any(h, op, prev); }
@@ -5419,13 +5655,15 @@ static TT_AI NTSTATUS tt_nt_release_mutant_any(HANDLE h, LONG *prev)
         }
     }
     bool is_shared = o->sh != nullptr;
+    bool freed_last = false;
+    if (freed) freed_last = (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0);
     punlock(o);
     ounlock(o);
     if (notify && is_shared) ms_page_notify(o);
-    if (freed) oref_drop(o);
+    if (__builtin_expect(freed_last, 0)) ms_object_destroy(o);
     oref_drop(o);
     if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000046; /* STATUS_MUTANT_NOT_OWNED */
-    if (prev) memcpy(prev, &prev_count, sizeof prev_count);
+    if (prev && __builtin_expect(!tt_poke(prev, prev_count), 0)) return (NTSTATUS)0xC0000005;
     return 0;
 }
 TT_BEHIND NTSTATUS tt_nt_release_mutant_behind(HANDLE h, LONG *prev) { return tt_nt_release_mutant_any(h, prev); }
@@ -5642,8 +5880,11 @@ static void timer_start_locked(void)
 static void timer_insert_locked(tt_object *o)
 {
     if (timer_heap_n == timer_heap_cap) {
+        if (timer_heap_cap > SIZE_MAX / 2) return;
         size_t ncap = timer_heap_cap ? timer_heap_cap * 2 : 64;
-        tt_object **nh = (tt_object **)realloc(timer_heap, ncap * sizeof *nh);
+        size_t bytes = 0;
+        if (!tt::checked_mul(ncap, sizeof *timer_heap, &bytes)) return;
+        tt_object **nh = (tt_object **)realloc(timer_heap, bytes);
         if (!nh) return;
         timer_heap = nh;
         timer_heap_cap = ncap;
@@ -6422,9 +6663,8 @@ static void wcp_destroy(void *p)
 
 DWORD tt_wcp_rights(DWORD access)
 {
-    /* SYNCHRONIZE can be had by asking for it (q1440.nowait.wait_completion_packet: 1 | SYNCHRONIZE); together with MAXIMUM_ALLOWED: not recorded */
-    DWORD sync = access & 0x02000000u ? 0 : access & 0x00100000u;
-    return map_sync_access(access, 0x00020001u, 0x00020001u, 0x00020000u, 0x000F0001u) | sync;
+    /* SYNCHRONIZE can be had by asking for it (q1440.nowait.wait_completion_packet: 1 | SYNCHRONIZE), including with MAXIMUM_ALLOWED */
+    return map_sync_access(access, 0x00020001u, 0x00020001u, 0x00020000u, 0x000F0001u) | (access & 0x00100000u);
 }
 tt_object *tt_wcp_object_new(void)
 {
@@ -8367,6 +8607,8 @@ static TT_AI TEB_FLS_DATA_ *fls_cur_get(void) { return TEB_FIELD(TEB_FLS_DATA_ *
 static inline void fls_cur_set(TEB_FLS_DATA_ *d) { TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off) = d; }
 static FLS_LIST_ENTRY_ *fls_retired_head = nullptr;   /* fls_list_lock */
 static uint32_t fls_retired_pending = 0;
+struct fls_free_ctx;
+static void fls_drain_retired_ctxs(void);
 static void fls_free_chunks_and_block(TEB_FLS_DATA_ *d)
 {
     for (unsigned c = 0; c < FLS_CHUNKS; c++) {
@@ -8379,6 +8621,7 @@ static void fls_free_chunks_and_block(TEB_FLS_DATA_ *d)
 }
 static void fls_drain_retired(void)
 {
+    fls_drain_retired_ctxs();
     if (__builtin_expect(!__atomic_load_n(&fls_retired_pending, __ATOMIC_ACQUIRE), 1)) return;
     FLS_LIST_ENTRY_ *list = nullptr;
     {
@@ -8393,6 +8636,7 @@ static void fls_drain_retired(void)
         fls_free_chunks_and_block(d);
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_fls_drain_hook, fls_drain_retired)
 static void fls_drain_retired_undo(void *) { fls_drain_retired(); }
 static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(void)
 {
@@ -8546,6 +8790,17 @@ static void fls_drain_retired(fls_free_ctx *list)
 {
     while (list) { fls_free_ctx *nx = list->next_retired; free(list); list = nx; }
 }
+static void fls_drain_retired_ctxs(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_fls_retired_ctxs, __ATOMIC_ACQUIRE), 1)) return;
+    fls_free_ctx *list = nullptr;
+    {
+        tt::ScopedLock l(tls_lock);
+        list = g_fls_retired_ctxs;
+        g_fls_retired_ctxs = nullptr;
+    }
+    fls_drain_retired(list);
+}
 static void fls_free_finish(void *p)
 {
     if (!p) return;
@@ -8565,9 +8820,10 @@ static void fls_free_finish(void *p)
         if (ch->count > 0) ch->count--;
         if (ctx) {
             ctx->next_retired = g_fls_retired_ctxs;
-            g_fls_retired_ctxs = ctx;
+            __atomic_store_n(&g_fls_retired_ctxs, ctx, __ATOMIC_RELEASE);
         }
     }
+    if (ctx) tt_retire_drain_mark(&g_fls_drain_hook);
 }
 static bool fls_free_test_oom(void)
 {
@@ -8607,9 +8863,13 @@ static WINAPI __attribute__((noinline)) BOOL fls_free_slow_ms(DWORD i)
         void *v = __atomic_exchange_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_ACQ_REL);
         if (!v || !cb || oom) continue;
         if (n == cap) {
+            if (cap > SIZE_MAX / 2) { oom = true; continue; }
             size_t ncap = cap ? cap * 2 : 16;
+            size_t vbytes = 0, total = 0;
+            if (!tt::checked_mul(ncap, sizeof(void *), &vbytes) ||
+                !tt::checked_add(offsetof(fls_free_ctx, vals), vbytes, &total)) { oom = true; continue; }
             auto *nv = (cap && __builtin_expect(test_oom, 0)) ? nullptr :
-                (fls_free_ctx *)realloc(ctx, offsetof(fls_free_ctx, vals) + ncap * sizeof(void *));
+                (fls_free_ctx *)realloc(ctx, total);
             if (!nv) { oom = true; continue; }
             ctx = nv;
             cap = ncap;
@@ -8774,14 +9034,17 @@ static void fls_retire_at_end(void *p)
 {
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)p;
     if (!d) return;
-    tt::PlainLock tl(tls_lock);
-    tt::PlainLock ll(fls_list_lock);
-    fls_unlink_locked(d);
-    for (fls_run &r : fls_runs)
-        if (r.data == d) r.data = NULL;
-    d->fls_list_entry.Flink = fls_retired_head;
-    fls_retired_head = &d->fls_list_entry;
-    __atomic_store_n(&fls_retired_pending, 1u, __ATOMIC_RELEASE);
+    {
+        tt::PlainLock tl(tls_lock);
+        tt::PlainLock ll(fls_list_lock);
+        fls_unlink_locked(d);
+        for (fls_run &r : fls_runs)
+            if (r.data == d) r.data = NULL;
+        d->fls_list_entry.Flink = fls_retired_head;
+        fls_retired_head = &d->fls_list_entry;
+        __atomic_store_n(&fls_retired_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_fls_drain_hook);
 }
 /* RtlProcessFlsData(teb_fls_data, flags): bit 0 = run FLS callbacks and unlink from global list
  * (preserving entry Flink/Blink); bit 1 = unlink (if still linked) and free data chunks and TEB_FLS_DATA. */
@@ -8790,27 +9053,30 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
     fls_drain_retired();
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)teb_fls_data;
     if (!d) return;
+    tt::UnwindUndo u_seh(nullptr, (flags & 3) == 3 ? fls_drain_retired_undo : [](void *) {}, /*at_end=*/false);
+    tt::UnwindUndo u_end((flags & 3) == 3 ? d : nullptr, fls_retire_at_end, /*at_end=*/true);
     if (flags & 1) {
-        /* When flags & 2 is also set, guarantee unlink + retire on TerminateThread (inner at_end=true)
-         * and immediate free on SEH/longjmp unwind (outer at_end=false). */
-        tt::UnwindUndo u_seh(nullptr, (flags & 2) ? fls_drain_retired_undo : [](void *) {}, /*at_end=*/false);
-        tt::UnwindUndo u_end((flags & 2) ? d : nullptr, fls_retire_at_end, /*at_end=*/true);
         /* an exception or a jump out of a callback: that one is over (at a thread's end none leaves it: tt_fls_thread_callbacks) */
         tt::UnwindUndo left(nullptr, [](void *) { tt::ScopedLock l(tls_lock); fls_run_end(tt_current()->serial, false); });
         fls_run_callbacks(d);
         left.end();
-        u_end.end();
-        u_seh.end();
     }
     if (flags & 2) {
+        tt_nosuspend_enter();
         pthread_mutex_lock(&tls_lock);
         pthread_mutex_lock(&fls_list_lock);
         fls_unlink_locked(d);
         pthread_mutex_unlock(&fls_list_lock);
         for (fls_run &r : fls_runs)
             if (r.data == d) r.data = NULL;
+        u_end.end();
+        u_seh.end();
         pthread_mutex_unlock(&tls_lock);
         fls_free_chunks_and_block(d);
+        tt_nosuspend_leave();
+    } else {
+        u_end.end();
+        u_seh.end();
     }
 }
 void tt_fls_destroy(void **values) { tt_RtlProcessFlsData(values, 3); }

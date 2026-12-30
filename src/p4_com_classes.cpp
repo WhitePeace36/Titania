@@ -39,6 +39,8 @@
 #include "util/guid.h"
 #include "util/live_com.h"
 #include "util/peek_len.h"
+#include "util/nosuspend.h"
+#include "util/retire_drain.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
 static inline bool p4_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
@@ -440,21 +442,23 @@ template <typename T>
 struct ComBoxPin {
     tt::ComBoxNode<T> *h_ = nullptr;
     tt::UnwindUndo undo_;
+    static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<tt::ComBoxNode<T> *>(p)->release(); }
     __attribute__((always_inline)) ComBoxPin()
-        : undo_(nullptr, [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); }) {}
+        : undo_(nullptr, drop) {}
     __attribute__((always_inline)) explicit ComBoxPin(ComBox<T> &&box)
         : h_(box.detach()),
-          undo_(static_cast<void *>(h_), [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); }) {}
+          undo_(static_cast<void *>(h_), drop) {}
     __attribute__((always_inline)) explicit ComBoxPin(const ComBox<T> &box)
         : h_(box.node()),
-          undo_(nullptr, [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); })
+          undo_(nullptr, drop)
     {
         if (h_) { h_->pin(); undo_.held(h_); }
     }
     __attribute__((always_inline)) ~ComBoxPin()
     {
+        undo_.back();
         undo_.end();
-        if (h_) h_->release();
+        if (h_) { tt::ComBoxNode<T> *old = h_; h_ = nullptr; old->release(); }
     }
     void set(ComBox<T> &&box)
     {
@@ -19912,12 +19916,38 @@ struct SpCancelFlag {
     SpCancelFlag *next_retired = nullptr;
 };
 static SpCancelFlag *g_retired_sp_cancel = nullptr;
+struct SpRetiredJobNode {
+    SpRetiredJobNode *next = nullptr;
+    void (*destroy)(SpRetiredJobNode *) = nullptr;
+};
+static SpRetiredJobNode *g_retired_sp_jobs = nullptr;
 static void drain_retired_sp_cancel()
 {
-    if (__builtin_expect(__atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED) != nullptr, 0)) {
+    if (__builtin_expect(__atomic_load_n(&g_retired_sp_cancel, __ATOMIC_ACQUIRE) != nullptr, 0)) {
         SpCancelFlag *list = __atomic_exchange_n(&g_retired_sp_cancel, (SpCancelFlag *)nullptr, __ATOMIC_ACQ_REL);
         while (list) { SpCancelFlag *n = list->next_retired; delete list; list = n; }
     }
+    if (__builtin_expect(__atomic_load_n(&g_retired_sp_jobs, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+        SpRetiredJobNode *jlist = __atomic_exchange_n(&g_retired_sp_jobs, (SpRetiredJobNode *)nullptr, __ATOMIC_ACQ_REL);
+        while (jlist) { SpRetiredJobNode *n = jlist->next; jlist->destroy(jlist); jlist = n; }
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_p4_sp_drain_hook, drain_retired_sp_cancel)
+static void retire_sp_cancel(SpCancelFlag *c)
+{
+    if (!c) return;
+    SpCancelFlag *h = __atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED);
+    do { c->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sp_cancel, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_p4_sp_drain_hook);
+}
+static void retire_sp_job(SpRetiredJobNode *j)
+{
+    if (!j) return;
+    SpRetiredJobNode *h = __atomic_load_n(&g_retired_sp_jobs, __ATOMIC_RELAXED);
+    do { j->next = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sp_jobs, &h, j, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_p4_sp_drain_hook);
 }
 
 class SpTTSEngineSiteObj final : public tt::Com<SpTTSEngineSiteObj, ISpTTSEngineSite_> {
@@ -20494,11 +20524,12 @@ class SpVoiceObj final : public ISpVoice_ {
             if (!self->spawning_unwound_.load(std::memory_order_acquire))
                 self->drop_life_ref_if_not_last();
         }
-        if (old_cancel && __atomic_sub_fetch(&old_cancel->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-            SpCancelFlag *h = __atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED);
-            do { old_cancel->next_retired = h; }
-            while (!__atomic_compare_exchange_n(&g_retired_sp_cancel, &h, old_cancel, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        }
+        if (old_cancel && __atomic_sub_fetch(&old_cancel->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_sp_cancel(old_cancel);
+    }
+    static void undo_worker_life_ref(void *p)
+    {
+        if (p) static_cast<SpVoiceObj *>(p)->drop_life_ref_if_not_last();
     }
     static DWORD cur_tid()
     {
@@ -20530,14 +20561,11 @@ class SpVoiceObj final : public ISpVoice_ {
                 self->drop_life_ref_if_not_last();
             pthread_cond_broadcast(&self->cv_);
         }
-        if (old_cancel && __atomic_sub_fetch(&old_cancel->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-            SpCancelFlag *h = __atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED);
-            do { old_cancel->next_retired = h; }
-            while (!__atomic_compare_exchange_n(&g_retired_sp_cancel, &h, old_cancel, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        }
+        if (old_cancel && __atomic_sub_fetch(&old_cancel->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_sp_cancel(old_cancel);
     }
 
-    struct SpeakJob {
+    struct SpeakJob : SpRetiredJobNode {
         SpVoiceObj *self = nullptr;
         std::u16string text;
         SpParsedFrags parsed;
@@ -20550,7 +20578,34 @@ class SpVoiceObj final : public ISpVoice_ {
         ComBox<ISpTTSEngine_> eng;
         ComBox<ISpStreamFormat_> stm;
         SharedBox<SpCancelFlag> cancel;
+        SpeakJob() { destroy = [](SpRetiredJobNode *n) { delete static_cast<SpeakJob *>(n); }; }
     };
+    static void undo_worker_entry(void *p)
+    {
+        if (!p) return;
+        auto *job = static_cast<SpeakJob *>(p);
+        SpVoiceObj *self = job->self;
+        SpCancelFlag *old_cancel = nullptr;
+        {
+            tt::PlainLock l(self->mu_);
+            if (!__atomic_load_n(&job->cancel->spawn_orphaned, __ATOMIC_ACQUIRE)) {
+                self->running_state_ = 1; /* SPRS_DONE */
+                self->speaking_ = false;
+                self->speaking_tid_ = 0;
+                old_cancel = self->cur_cancel_.detach();
+                pthread_cond_broadcast(&self->cv_);
+            }
+            if (!self->speaking_unwound_.load(std::memory_order_acquire))
+                self->drop_life_ref_if_not_last();
+        }
+        if (old_cancel && __atomic_sub_fetch(&old_cancel->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_sp_cancel(old_cancel);
+        /* Detach guest COM boxes so TT_RETIRE_DRAIN_HOOK never invokes guest AppCall::Release(). */
+        job->tok.detach();
+        job->eng.detach();
+        job->stm.detach();
+        retire_sp_job(job);
+    }
 
     void ensure_mta()
     {
@@ -20745,7 +20800,9 @@ class SpVoiceObj final : public ISpVoice_ {
         auto *job = static_cast<SpeakJob *>(arg);
         SpVoiceObj *self = job->self;
         tt::UnwindUndo speak_ref_undo(self, undo_life_ref);
+        tt::UnwindUndo life_end_undo(nullptr, undo_worker_life_ref, /*at_end=*/true);
         tt::UnwindUndo speak_undo(nullptr, undo_speaking, /*at_end=*/true);
+        tt::UnwindUndo entry_undo(job, undo_worker_entry, /*at_end=*/true);
         tt::UnwindUndo speak_mark_undo(nullptr, undo_speaking_mark);
         bool orphaned = false;
         {
@@ -20755,19 +20812,37 @@ class SpVoiceObj final : public ISpVoice_ {
             } else {
                 self->spawn_worker_acked_ = true;
                 self->speaking_tid_ = cur_tid();
-                speak_undo.held(self);
                 speak_mark_undo.held(self);
                 while (self->spawning_ && !tt_process_only_exiter())
                     tt_cond_wait_look(&self->cv_, &self->mu_);
             }
         }
         if (orphaned) {
-            delete job;
-            speak_ref_undo.end();
-            self->drop_life_ref();
+            ComBox<ISpObjectToken_> d_tok;
+            ComBox<ISpTTSEngine_> d_eng;
+            ComBox<ISpStreamFormat_> d_stm;
+            SharedBox<SpCancelFlag> d_cancel;
+            {
+                tt::NoSuspend ns;
+                d_tok = std::move(job->tok);
+                d_eng = std::move(job->eng);
+                d_stm = std::move(job->stm);
+                d_cancel = std::move(job->cancel);
+                life_end_undo.held(self);
+                entry_undo.end();
+                delete job;
+            }
+            d_tok.reset(); d_eng.reset(); d_stm.reset(); d_cancel.reset();
+            bool destroy_self = false;
+            {
+                tt::NoSuspend ns;
+                life_end_undo.end();
+                speak_ref_undo.end();
+                destroy_self = (self->life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
+            }
+            if (destroy_self) delete self;
             return 0;
         }
-        tt::UnwindUndo job_undo(job, [](void *p) { delete static_cast<SpeakJob *>(p); });
         using fn_coinit = HRESULT (WINAPI *)(void *, DWORD);
         using fn_couninit = void (WINAPI *)(void);
         auto co_init = lookup_fn<fn_coinit>("ole32", "CoInitializeEx");
@@ -20776,8 +20851,23 @@ class SpVoiceObj final : public ISpVoice_ {
 
         HRESULT hr = execute_speak_job(job);
         ULONG sn = job->stream_num;
-        job_undo.held(nullptr);
-        delete job; /* release ComBox refs off-lock */
+        {
+            ComBox<ISpObjectToken_> d_tok;
+            ComBox<ISpTTSEngine_> d_eng;
+            ComBox<ISpStreamFormat_> d_stm;
+            SharedBox<SpCancelFlag> d_cancel;
+            {
+                tt::NoSuspend ns;
+                d_tok = std::move(job->tok);
+                d_eng = std::move(job->eng);
+                d_stm = std::move(job->stm);
+                d_cancel = std::move(job->cancel);
+                speak_undo.held(self);
+                entry_undo.end();
+                delete job;
+            }
+            /* release ComBox refs off-lock and off-NoSuspend */
+        }
 
         {
             tt::ScopedLock lk(self->mu_);
@@ -20788,13 +20878,20 @@ class SpVoiceObj final : public ISpVoice_ {
             self->speaking_tid_ = 0;
             self->cur_cancel_.reset();
             speak_mark_undo.end();
+            life_end_undo.held(self);
             speak_undo.end();
-            speak_ref_undo.end();
             pthread_cond_broadcast(&self->cv_);
         }
 
         if (did_co && co_uninit) co_uninit();
-        self->drop_life_ref();
+        bool destroy_self = false;
+        {
+            tt::NoSuspend ns;
+            life_end_undo.end();
+            speak_ref_undo.end();
+            destroy_self = (self->life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
+        }
+        if (destroy_self) delete self;
         return 0;
     }
 
@@ -21539,6 +21636,7 @@ public:
             DWORD err = 0;
             HANDLE h = tt_thread_create_native((void *)async_worker_proc, job, &err);
             if (!h) {
+                bool destroy_self = false;
                 {
                     tt::ScopedLock lk(mu_);
                     spawning_ = false;
@@ -21548,16 +21646,17 @@ public:
                     spawn_mark_undo.end();
                     spawn_undo.end();
                     speak_ref_undo.end();
+                    destroy_self = (life_refs_.fetch_sub(2, std::memory_order_acq_rel) == 2);
                     pthread_cond_broadcast(&cv_);
                 }
                 delete job;
-                drop_life_ref();
-                drop_life_ref();
+                if (destroy_self) delete this;
                 return E_OUTOFMEMORY;
             }
             auto gtid = lookup_fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
             DWORD wtid = gtid ? gtid(h) : 0;
             HANDLE stale_h = nullptr;
+            bool destroy_self = false;
             {
                 tt::ScopedLock lk(mu_);
                 if (dead_) {
@@ -21571,9 +21670,10 @@ public:
                 spawn_mark_undo.end();
                 spawn_undo.end();
                 speak_ref_undo.end();
+                destroy_self = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
                 pthread_cond_broadcast(&cv_);
             }
-            drop_life_ref();
+            if (destroy_self) delete this;
             if (stale_h) {
                 auto wfso = lookup_fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
                 auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
