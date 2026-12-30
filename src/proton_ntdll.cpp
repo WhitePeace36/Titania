@@ -451,7 +451,6 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     memcpy(size, &need, sizeof need);
     return st;
 }
-extern "C" __attribute__((visibility("default"), used))
 NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition)
 {
     return tt_wine_nt_to_unix_file_name((const OBJECT_ATTRIBUTES_ *)attr, name, size, disposition);

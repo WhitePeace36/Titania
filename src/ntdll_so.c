@@ -132,7 +132,14 @@ void *PsGetCurrentThreadId(void)
 #ifdef __x86_64__
 static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
 __attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
-__attribute__((used, visibility("hidden"))) uint64_t __tt_syscall_disp_hits;
+__attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
+__attribute__((used, visibility("hidden"), section(".data"))) uint8_t __tt_diag_enabled = 0;
+__attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_syscall_disp_hits;
+__attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_unix_call_disp_hits;
+void __tt_set_diag_enabled(int on)
+{
+    __atomic_store_n(&__tt_diag_enabled, on ? (uint8_t)1 : (uint8_t)0, __ATOMIC_RELEASE);
+}
 void __tt_set_syscall_dispatcher(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_syscall_dispatch_target, fn, __ATOMIC_RELEASE);
@@ -144,15 +151,17 @@ __asm__(
     "__wine_syscall_dispatcher:\n"
     "    .cfi_startproc\n"
     "    .cfi_def_cfa_offset 16\n"
-    "    lock addq $1, __tt_syscall_disp_hits(%rip)\n"
+    "    cmpb $0, __tt_diag_enabled(%rip)\n"
+    "    jne 1f\n"
+    "    movq __tt_syscall_dispatch_target(%rip), %r11\n"
+    "    jmpq *%r11\n"
+    "1:  lock addq $1, __tt_syscall_disp_hits(%rip)\n"
     "    movq __tt_syscall_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
     ".popsection\n"
 );
-__attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
-__attribute__((used, visibility("hidden"))) uint64_t __tt_unix_call_disp_hits;
 void __tt_set_unix_call_dispatcher(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_unix_call_dispatch_target, fn, __ATOMIC_RELEASE);
@@ -163,7 +172,11 @@ __asm__(
     ".type __wine_unix_call_dispatcher,@function\n"
     "__wine_unix_call_dispatcher:\n"
     "    .cfi_startproc\n"
-    "    lock addq $1, __tt_unix_call_disp_hits(%rip)\n"
+    "    cmpb $0, __tt_diag_enabled(%rip)\n"
+    "    jne 1f\n"
+    "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
+    "    jmpq *%r11\n"
+    "1:  lock addq $1, __tt_unix_call_disp_hits(%rip)\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
     "    .cfi_endproc\n"

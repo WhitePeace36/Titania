@@ -5883,10 +5883,11 @@ static void record_core_fb_path(const char *n, const char *p, const uint8_t *bas
 {
     for (auto &r : core_fb_paths) {
         if (!strcmp(r.name, n)) {
+            if (__atomic_load_n(&r.text_len, __ATOMIC_ACQUIRE) != 0) return;
             snprintf(r.path, sizeof r.path, "%s", p ? p : "");
             r.base = base;
             r.text_rva = text_rva;
-            r.text_len = text_len;
+            __atomic_store_n(&r.text_len, text_len, __ATOMIC_RELEASE);
             return;
         }
     }
@@ -5898,20 +5899,24 @@ void tt_builtin_log_core_file_back_paths(void)
     for (const auto &r : core_fb_paths)
         if (r.path[0]) tt_log("file-back: %s.dll -> %s\n", r.name, r.path);
 }
+extern "C" int tt_vm_program_prot(const void *addr);
 static long diff_core_text(const core_fb_record &r, uint32_t *first_rva)
 {
     *first_rva = 0;
-    if (!r.path[0] || !r.base || !r.text_len) return -1;
+    uint32_t text_len = __atomic_load_n(&r.text_len, __ATOMIC_ACQUIRE);
+    if (!text_len || !r.path[0] || !r.base) return -1;
     int fd;
     do { fd = open(r.path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     uint8_t dbuf[4096], lbuf[4096];
     long diffs = 0;
-    for (uint32_t off = 0; off < r.text_len; ) {
-        size_t chunk = r.text_len - off > sizeof dbuf ? sizeof dbuf : (size_t)(r.text_len - off);
+    for (uint32_t off = 0; off < text_len; ) {
+        size_t chunk = text_len - off > sizeof dbuf ? sizeof dbuf : (size_t)(text_len - off);
         ssize_t n;
         do { n = pread(fd, dbuf, chunk, (off_t)(r.text_rva + off)); } while (n < 0 && errno == EINTR);
         if (n <= 0) { close(fd); return -1; }
+        int prot = tt_vm_program_prot(r.base + r.text_rva + off);
+        if (prot >= 0 && ((prot & 0x100) || (prot & 0xFF) == 1)) { close(fd); return -1; }
         if (!tt_peek_copy(lbuf, r.base + r.text_rva + off, (size_t)n)) { close(fd); return -1; }
         for (ssize_t i = 0; i < n; i++) {
             if (dbuf[i] != lbuf[i]) {

@@ -60,6 +60,7 @@
 
 std::vector<std::string> tt_proton_wine_dirs(void);   /* proton.cpp */
 bool tt_anticheat_is_bridge(const char *unix_path);   /* anticheat.cpp */
+bool tt_anticheat_eos_game(void);                     /* anticheat.cpp */
 
 namespace {
 
@@ -278,6 +279,8 @@ void record_shim(void *h)
     __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_get_counters_fn, (ntdll_get_counters_fn)dlsym(h, "__tt_ntdll_get_counters"), __ATOMIC_RELEASE);
+    if (auto set_diag = (void (*)(int))dlsym(h, "__tt_set_diag_enabled"))
+        set_diag(tt_debug ? 1 : 0);
     if (auto set_ucall = (void (*)(void *))dlsym(h, "__tt_set_ntdll_unix_call"))
         set_ucall((void *)tt_ntdll_unix_call);
 #ifdef __x86_64__
@@ -643,7 +646,7 @@ static UnixlibLowData *unixlib_low_data(void)
 #endif
 
 static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len);
-extern "C" NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition);
+extern NTSTATUS tt_wine_nt_to_unix_file_name_unix(const void *attr, char *name, ULONG *size, UINT disposition);
 extern NTSTATUS tt_wine_get_unix_env_unix(const char *name, char *val, unsigned int len);
 extern NTSTATUS tt_wine_set_unix_env_unix(const char *name, const char *val);
 extern unsigned int tt_wine_dbg_ftrace_unix(char *str, unsigned int size, unsigned int ctx);
@@ -697,6 +700,14 @@ static NTSTATUS ntdll_unix_call_dispatch(unsigned int code, void *args)
 extern "C" __attribute__((visibility("default"), used))
 NTSTATUS tt_ntdll_unix_call(unsigned int code, void *args)
 {
+    if (!tt_thread_has_teb()) {
+#ifdef __x86_64__
+        /* Keep EOS orig thread (TID==PID, borrowed %gs) host-only so we never overwrite %gs or arm BLOCK-mode SUD. */
+        if (!tt_anticheat_eos_game() || gettid() != getpid()) tt_ensure_thread();
+#else
+        tt_ensure_thread();
+#endif
+    }
     return ntdll_unix_call_dispatch(code, args);
 }
 
