@@ -87,15 +87,6 @@ static inline bool re_peek_u16_s(const WCHAR *p, size_t wlen, std::u16string &ou
     if (!tt_probe_peek_copy(out.data(), p, wlen * sizeof(char16_t))) { out.clear(); return false; }
     return true;
 }
-static inline bool re_peek_u8_s(const char *p, size_t len, std::string &out, bool *oom = nullptr)
-{
-    if (oom) *oom = false;
-    out.clear();
-    if (!len) return true;
-    if (!tt::try_str_reset_resize(out, len)) { if (oom) *oom = true; return false; }
-    if (!tt_probe_peek_copy(out.data(), p, len)) { out.clear(); return false; }
-    return true;
-}
 
 enum : UINT {
     WM_USER_ = 0x400,
@@ -2038,9 +2029,8 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     bool sel = (st_snap.flags & ST_SELECTION) != 0, keep = (st_snap.flags & ST_KEEPUNDO) != 0;
     char first_ch = 0;
     if (text && re_peek((const char *)text, &first_ch) && first_ch == '{') {
-        size_t alen = 0;
         std::string raw;
-        if (!tt_peek_len((const char *)text, &alen) || !re_peek_u8_s((const char *)text, alen, raw)) return 0;
+        if (!tt_peek_guest_astr((const char *)text, raw)) return 0;
         if (is_rtf(raw.data(), raw.size() < 6 ? raw.size() : 6)) {
             int r = load_rtf(e, raw.data(), raw.size(), sel, keep);
             if (r < 0) return 0;
@@ -2051,13 +2041,11 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     std::u16string s;
     if (text) {
         if (st_snap.codepage == 1200) {
-            size_t wlen = 0;
-            if (!tt_peek_len((const WCHAR *)text, &wlen) || !re_peek_u16_s((const WCHAR *)text, wlen, s)) return 0;
+            if (!tt_peek_guest_wstr((const WCHAR *)text, s)) return 0;
         } else {
             const char *a = (const char *)text;
-            size_t n = 0;
             std::string raw;
-            if (!tt_peek_len(a, &n) || !re_peek_u8_s(a, n, raw)) return 0;
+            if (!tt_peek_guest_astr(a, raw)) return 0;
             const char *rp = raw.data();
             size_t rn = raw.size();
             if (rn >= 3 && (unsigned char)rp[0] == 0xEF && (unsigned char)rp[1] == 0xBB && (unsigned char)rp[2] == 0xBF) { rp += 3; rn -= 3; s = cp_decode(65001, rp, rn); }
@@ -3378,13 +3366,12 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (!ft || (ex ? !tt_mem_writable(ft, sizeof *ft) : !tt_mem_readable(ft, fsz)) ||
             !tt_probe_peek_copy(&snap, ft, fsz) || !snap.text) return -1;
         bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || unicode_window(h);
-        size_t plen = 0;
         std::u16string pat;
         if (w) {
-            if (!tt_peek_len((const WCHAR *)snap.text, &plen) || !re_peek_u16_s((const WCHAR *)snap.text, plen, pat)) return -1;
+            if (!tt_peek_guest_wstr((const WCHAR *)snap.text, pat)) return -1;
         } else {
             std::string raw;
-            if (!tt_peek_len((const char *)snap.text, &plen) || !re_peek_u8_s((const char *)snap.text, plen, raw)) return -1;
+            if (!tt_peek_guest_astr((const char *)snap.text, raw)) return -1;
             pat = cp_decode(0, raw.data(), raw.size());
         }
         int n = len(e);
@@ -4662,26 +4649,6 @@ void ts_sync_host_rect(text_services *s, const RECT *prc)
     s->cached_h = (DWORD)std::max<LONG>(0, rc.bottom - rc.top);
 }
 
-static bool re_peek_u16(const WCHAR *p, size_t wlen, std::u16string &out, bool *oom = nullptr)
-{
-    if (oom) *oom = false;
-    out.clear();
-    if (!wlen) return true;
-    if (!tt::try_str_reset_resize(out, wlen)) { if (oom) *oom = true; return false; }
-    if (!tt_peek_copy(out.data(), p, wlen * sizeof(char16_t))) { out.clear(); return false; }
-    return true;
-}
-
-static bool re_peek_u8(const char *p, size_t len, std::string &out, bool *oom = nullptr)
-{
-    if (oom) *oom = false;
-    out.clear();
-    if (!len) return true;
-    if (!tt::try_str_reset_resize(out, len)) { if (oom) *oom = true; return false; }
-    if (!tt_peek_copy(out.data(), p, len)) { out.clear(); return false; }
-    return true;
-}
-
 HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM wp, LPARAM lp, LRESULT *plres)
 {
     text_services *s = ts_from_ts(iface);
@@ -4692,20 +4659,16 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     switch (msg) {
     case 0x000C: { /* WM_SETTEXT */
         const char *a = (const char *)lp;
-        size_t alen = 0;
-        char hdr[6] = {};
-        if (a && tt_peek_len(a, &alen) && alen >= 5 && tt_peek_copy(hdr, a, std::min<size_t>(alen, 6)) && is_rtf(hdr, std::min<size_t>(alen, 6))) {
-            std::string rtf_buf;
-            if (!re_peek_u8(a, alen, rtf_buf)) { res = 0; break; }
+        char first_ch = 0;
+        std::string rtf_buf;
+        if (a && re_peek(a, &first_ch) && first_ch == '{' && tt_peek_guest_astr(a, rtf_buf) &&
+            rtf_buf.size() >= 5 && is_rtf(rtf_buf.data(), std::min<size_t>(rtf_buf.size(), 6))) {
             load_rtf(e, rtf_buf.data(), rtf_buf.size(), false, false);
         } else {
             doc nd;
             {
                 std::u16string t;
-                if (lp) {
-                    size_t wlen = 0;
-                    if (!tt_peek_len((const WCHAR *)lp, &wlen) || !re_peek_u16((const WCHAR *)lp, wlen, t)) { res = 0; break; }
-                }
+                if (lp && !tt_peek_guest_wstr((const WCHAR *)lp, t)) { res = 0; break; }
                 nd = text_doc(e, t);
             }
             set_document(e, std::move(nd), false);
@@ -4782,10 +4745,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         size_t norm_len = 0;
         {
             std::u16string t;
-            if (lp) {
-                size_t wlen = 0;
-                if (!tt_peek_len((const WCHAR *)lp, &wlen) || !re_peek_u16((const WCHAR *)lp, wlen, t)) { res = 0; break; }
-            }
+            if (lp && !tt_peek_guest_wstr((const WCHAR *)lp, t)) { res = 0; break; }
             int n = len(e);
             int lo = std::min(sel_lo(e), n), hi = std::min(sel_hi(e), n);
             if (lo > hi) lo = hi;
@@ -4830,12 +4790,11 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         bool sel_only = wp && (st_cp.flags & ST_SELECTION);
         std::u16string t;
         if (lp) {
-            size_t slen = 0;
             if (cp == 1200) {
-                if (!tt_peek_len((const WCHAR *)lp, &slen) || !re_peek_u16((const WCHAR *)lp, slen, t)) { res = 0; break; }
+                if (!tt_peek_guest_wstr((const WCHAR *)lp, t)) { res = 0; break; }
             } else {
                 std::string raw;
-                if (!tt_peek_len((const char *)lp, &slen) || !re_peek_u8((const char *)lp, slen, raw)) { res = 0; break; }
+                if (!tt_peek_guest_astr((const char *)lp, raw)) { res = 0; break; }
                 t = cp_decode(tt_cp_resolve(cp), raw.data(), raw.size());
             }
         }
@@ -5147,10 +5106,8 @@ HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
         {
             std::u16string t;
             if (pszText) {
-                size_t wlen = 0;
                 bool oom = false;
-                if (!tt_peek_len(pszText, &wlen)) return (HRESULT)0x80070057;
-                if (!re_peek_u16(pszText, wlen, t, &oom)) return oom ? (HRESULT)0x8007000E : (HRESULT)0x80070057;
+                if (!tt_peek_guest_wstr(pszText, t, false, &oom)) return oom ? (HRESULT)0x8007000E : (HRESULT)0x80070057;
             }
             nd = text_doc(&s->editor, t);
         }

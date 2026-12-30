@@ -21,6 +21,7 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
@@ -4544,24 +4545,20 @@ static const PkgDef *find_pkg_def(const std::string &n)
 /* 0: fault, 1: valid (out set), 2: >=256 chars (no known SSPI package) */
 static int read_pkg_name_w(const WCHAR *name, std::string &out)
 {
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(name, 256, &len)) return 0;
-    if (len >= 256) return 2;
-    WCHAR buf[256];
-    if (len && !tt_peek_copy(buf, name, len * sizeof(WCHAR))) return 0;
-    buf[len] = 0;
-    out = u8(buf);
-    return 1;
+    std::u16string w;
+    switch (tt_peek_cstr_u16(name, w, 256, false)) {
+    case TT_PROBE_STR_OK:       out = u8((const WCHAR *)w.c_str()); return 1;
+    case TT_PROBE_STR_TOO_LONG: return 2;
+    default:                    return 0;
+    }
 }
 static int read_pkg_name_a(const char *name, std::string &out)
 {
-    size_t len = 0;
-    if (!tt_safe_strnlen(name, 1, 256, &len)) return 0;
-    if (len >= 256) return 2;
-    char buf[256];
-    if (len && !tt_peek_copy(buf, name, len)) return 0;
-    out.assign(buf, len);
-    return 1;
+    switch (tt_peek_cstr_u8(name, out, 256, false)) {
+    case TT_PROBE_STR_OK:       return 1;
+    case TT_PROBE_STR_TOO_LONG: return 2;
+    default:                    return 0;
+    }
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {

@@ -4238,51 +4238,15 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallA(void *h, const char *section, c
 
 bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars)
 {
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (max_chars) {
-        if (!tt_safe_cwcsnlen(s, max_chars, &len)) return false;
-    } else {
-        if (!tt_peek_len(s, &len)) return false;
-    }
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    tt::TryBuf tmp;
-    if (bytes) {
-        WCHAR chunk[512];
-        for (size_t off = 0; off < len; ) {
-            size_t take = std::min<size_t>(512u, len - off);
-            if (!tt_peek_copy(chunk, s + off, take * sizeof(WCHAR))) return false;
-            if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
-            off += take;
-        }
-    }
-    if (len) out.assign(reinterpret_cast<const char16_t *>(tmp.data()), len);
-    return true;
+    return tt_read_guest_wstr(s, out, max_chars ? max_chars : SIZE_MAX);
 }
 
 bool probe_astr_in(const char *s, ustr &out, size_t max_chars)
 {
     out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (max_chars) {
-        if (!tt_safe_cstrnlen(s, max_chars, &len)) return false;
-    } else {
-        if (!tt_peek_len(s, &len)) return false;
-    }
-    tt::TryBuf tmp;
-    if (len) {
-        char chunk[1024];
-        for (size_t off = 0; off < len; ) {
-            size_t take = std::min<size_t>(sizeof chunk, len - off);
-            if (!tt_peek_copy(chunk, s + off, take)) return false;
-            if (!tmp.append(chunk, take)) return false;
-            off += take;
-        }
-    }
-    if (tmp.size() && !tt_acp_to_u16(tmp.data(), tmp.size(), out)) return false;
+    std::string tmp;
+    if (!tt_read_guest_astr(s, tmp, max_chars ? max_chars : SIZE_MAX)) return false;
+    if (!tmp.empty() && !tt_acp_to_u16(tmp.data(), tmp.size(), out)) return false;
     return true;
 }
 

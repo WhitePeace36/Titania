@@ -11,7 +11,7 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
+#include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
 #include <openssl/evp.h>
@@ -1054,37 +1054,16 @@ static HRESULT snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::str
     size_t bytes = 0;
     if (!arr || !tt::checked_mul<size_t>(count, sizeof *arr, &bytes) || !tt_mem_readable(arr, bytes))
         return WS_E_INVALIDARG;
-    struct CSlice { size_t off, len; };
-    tt::TryBuf slice_tb;
-    tt::TryBuf buf;
-    size_t total_bytes = 0;
     for (ULONG i = 0; i < count; i++) {
         const char *s = nullptr;
-        if (!tt_peek_copy(&s, &arr[i], sizeof s)) return WS_E_INVALIDARG;
-        if (!s) { bad_content = true; return WS_S_OK; }
-        size_t n = 0;
-        if (!tt_peek_len(s, &n)) return WS_E_INVALIDARG;
-        size_t next_tot = 0;
-        if (!tt::checked_add<size_t>(total_bytes, n, &next_tot))
-            return WS_E_INVALIDARG;
-        size_t off = buf.size();
-        if (n && !buf.append(s, n)) return WS_E_OUTOFMEMORY;
-        CSlice sl = { off, n };
-        if (!slice_tb.append(&sl, sizeof sl)) return WS_E_OUTOFMEMORY;
-        total_bytes = next_tot;
-    }
-    size_t n_slices = slice_tb.size() / sizeof(CSlice);
-    size_t vec_bytes = 0, probe_bytes = 0;
-    if (n_slices > out.max_size() || total_bytes >= std::string().max_size() ||
-        !tt::checked_mul<size_t>(n_slices, sizeof(std::string), &vec_bytes) ||
-        !tt::checked_add<size_t>(vec_bytes, total_bytes, &probe_bytes) ||
-        !tt::checked_add<size_t>(probe_bytes, n_slices, &probe_bytes) ||
-        !tt::try_alloc_probe(probe_bytes))
-        return WS_E_OUTOFMEMORY;
-    out.reserve(n_slices);
-    const CSlice *sp = (const CSlice *)slice_tb.data();
-    for (size_t i = 0; i < n_slices; i++) {
-        out.emplace_back(sp[i].len ? std::string(buf.data() + sp[i].off, sp[i].len) : std::string());
+        if (!tt_peek_copy(&s, &arr[i], sizeof s)) { std::vector<std::string>().swap(out); return WS_E_INVALIDARG; }
+        if (!s) { std::vector<std::string>().swap(out); bad_content = true; return WS_S_OK; }
+        std::string item;
+        tt_probe_str_status st = tt_peek_cstr_u8(s, item, SIZE_MAX, false);
+        if (st == TT_PROBE_STR_OOM) { std::vector<std::string>().swap(out); return WS_E_OUTOFMEMORY; }
+        if (st != TT_PROBE_STR_OK) { std::vector<std::string>().swap(out); return WS_E_INVALIDARG; }
+        if (!tt::try_vec_grow(out, out.size() + 1u)) { std::vector<std::string>().swap(out); return WS_E_OUTOFMEMORY; }
+        out.push_back(std::move(item));
     }
     return WS_S_OK;
 }

@@ -16,6 +16,7 @@
 #include "util/poll_eintr.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
@@ -591,29 +592,7 @@ void copy_utf8_to_wbuf(const std::string &s, WCHAR *dst, size_t cap)
 
 bool read_wlan_str(const WCHAR *s, std::u16string &out, bool *oom = nullptr)
 {
-    if (oom) *oom = false;
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (len > out.capacity()) {
-        std::u16string().swap(out);
-        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
-        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab) ||
-            !tt::try_alloc_probe(ab)) {
-            if (oom) *oom = true;
-            return false;
-        }
-    }
-    out.resize(len);
-    if (!tt_peek_copy(out.data(), s, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(s, out, /*allow_null=*/false, oom);
 }
 
 std::string read_trimmed(const std::string &path)

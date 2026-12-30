@@ -7,7 +7,6 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
-#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <errno.h>
 #include <pthread.h>
@@ -26,15 +25,7 @@ TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00,
 
 static bool read_wstr_unbounded(const WCHAR *p, std::u16string &out)
 {
-    out.clear();
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (len && !tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(p, out);
 }
 
 static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)

@@ -122,12 +122,12 @@ static bool non_empty_wstr(const WCHAR *s)
 static bool read_wstr_opt(const WCHAR *p, tt_wstr &out)
 {
     out.clear();
-    if (!p) return true;
-    size_t n = 0, bytes = 0;
-    if (!tt_peek_len(p, &n)) return false;
-    if (!n) return true;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, n)) return false;
-    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(p, tmp, /*allow_null=*/true)) return false;
+    if (!tmp.empty()) {
+        if (!tt::try_str_reset_resize(out, tmp.size())) return false;
+        memcpy(&out[0], tmp.data(), tmp.size() * sizeof(WCHAR));
+    }
     return true;
 }
 static bool is_local_server(const WCHAR *name)
@@ -153,15 +153,13 @@ static bool is_local_server(const WCHAR *name)
 static tt_wstr read_str_arg(const void *p, bool wide)
 {
     if (!p) return tt_wstr();
-    size_t n = 0;
     if (wide) {
         tt_wstr out;
         if (!read_wstr_opt((const WCHAR *)p, out)) return tt_wstr();
         return out;
     }
-    if (!tt_peek_len((const char *)p, &n) || !n) return tt_wstr();
     std::string a;
-    if (!tt::try_str_reset_resize(a, n) || !tt_probe_peek_copy(&a[0], p, n)) return tt_wstr();
+    if (!tt_peek_guest_astr((const char *)p, a) || a.empty()) return tt_wstr();
     return tt_ws_from_acp(a.c_str());
 }
 static bool read_wstr_nonempty(const WCHAR *p, tt_wstr &out)
@@ -2325,17 +2323,11 @@ static bool probe_reg_wstr(const WCHAR *s, bool required, tt_wstr *out)
 
 static bool probe_reg_astr(const char *s, bool required, tt_wstr *out)
 {
-    if (!s) {
-        if (required) return false;
-        out->clear();
-        return true;
-    }
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (required && len == 0) return false;
+    out->clear();
     std::string a;
-    if (!tt::try_str_reset_resize(a, len)) return false;
-    if (len && !tt_probe_peek_copy(&a[0], s, len)) return false;
+    if (!tt_peek_guest_astr(s, a, /*allow_null=*/!required)) return false;
+    if (!s) return true;
+    if (required && a.empty()) return false;
     *out = tt_ws_from_acp(a.c_str());
     return !required || !out->empty();
 }

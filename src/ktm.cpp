@@ -9,6 +9,7 @@
 #include "util/handle_rights.h"
 #include "util/named_object.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
@@ -90,14 +91,9 @@ static HANDLE open_existing(tt_object *o, DWORD access)
     return h;
 }
 
-static bool read_optional_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 1024)
+static bool read_optional_wstr(const WCHAR *s, std::u16string &out)
 {
-    out.clear();
-    if (!s) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &n) || n >= max_chars) return false;
-    out.assign((const char16_t *)s, n);
-    return true;
+    return tt_peek_guest_wstr(s, out, /*allow_null=*/true);
 }
 
 constexpr size_t KTM_OVERLAPPED_SIZE = sizeof(ULONG_PTR) * 3 + 8; /* 32 on x64, 20 on i386 */

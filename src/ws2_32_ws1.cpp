@@ -657,27 +657,23 @@ static bool read_rnr_str(const void *ptr, bool wide, std::string &out)
     out.clear();
     if (!ptr) return true;
     if (wide) {
-        size_t n = 0;
-        if (!tt_peek_len((const WCHAR *)ptr, &n)) return false;
-        if (n) {
-            size_t bytes = 0;
-            if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-            std::u16string w(n, u'\0');
-            if (!tt_peek_copy(&w[0], ptr, bytes)) return false;
+        std::u16string w;
+        if (!tt_peek_guest_wstr((const WCHAR *)ptr, w)) return false;
+        if (!w.empty()) {
             tt::U8 u((const WCHAR *)w.c_str());
+            if (!u.c_str()) return false;
             out = u.c_str();
         }
     } else {
-        size_t n = 0;
-        if (!tt_peek_len((const char *)ptr, &n)) return false;
-        if (n) {
-            std::string acp(n, '\0');
-            if (!tt_peek_copy(&acp[0], ptr, n)) return false;
+        std::string acp;
+        if (!tt_peek_guest_astr((const char *)ptr, acp)) return false;
+        if (!acp.empty()) {
             WCHAR *w = tt_acp2w(acp.c_str(), -1);
             if (!w) return false;
             tt::U8 u(w);
-            out = u.c_str();
             free(w);
+            if (!u.c_str()) return false;
+            out = u.c_str();
         }
     }
     return true;
@@ -1068,10 +1064,8 @@ static std::vector<char> hostent_blob(const std::string &name, const std::vector
 }
 static bool rnr_copy_wstr(const WCHAR *p, std::string &out)
 {
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(p, 32768, &n)) return false;
-    std::u16string tmp(n, u'\0');
-    if (n && !tt_peek_copy(tmp.data(), p, n * sizeof(WCHAR))) return false;
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(p, tmp)) return false;
     tt::U8 u8((const WCHAR *)tmp.c_str());
     if (!u8.c_str()) return false;
     out = u8.c_str();
@@ -1079,11 +1073,7 @@ static bool rnr_copy_wstr(const WCHAR *p, std::string &out)
 }
 static bool rnr_copy_astr(const char *p, std::string &out)
 {
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(p, 32768, &n)) return false;
-    out.assign(n, '\0');
-    if (n && !tt_peek_copy(out.data(), p, n)) return false;
-    return true;
+    return tt_peek_guest_astr(p, out);
 }
 static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags, HANDLE *out)
 {

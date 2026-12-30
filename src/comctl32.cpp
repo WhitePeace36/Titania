@@ -175,13 +175,12 @@ std::string pager_w2a(const WCHAR *ws, size_t max_chars = 0)
     if (!ws || ((uintptr_t)ws >> 16) == 0) return {};
     std::u16string tmp;
     if (max_chars) {
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(ws, max_chars, &n) || !tt_peek_guest_wstr_n(ws, n, tmp)) return {};
+        if (!tt_peek_guest_wstr_n(ws, max_chars, tmp)) return {};
+        size_t nul = tmp.find(u'\0');
+        if (nul != std::u16string::npos) tmp.resize(nul);
     } else if (!tt_peek_guest_wstr(ws, tmp)) {
         return {};
     }
-    size_t nul = tmp.find(u'\0');
-    if (nul != std::u16string::npos) tmp.resize(nul);
     tt::A8 a((const WCHAR *)tmp.c_str());
     if (!a.c_str()) return {};
     std::string out;

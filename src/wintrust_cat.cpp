@@ -5454,23 +5454,19 @@ static BOOL wvt_try_der_wrap_put(BYTE tag, const std::vector<BYTE> &body, BYTE *
     return wvt_put_encoded(wrapped, pbEncoded, pcbEncoded);
 }
 
-static bool wvt_read_guest_wstr(const WCHAR *src, std::vector<WCHAR> &out, DWORD &err)
+static bool wvt_read_guest_wstr(const WCHAR *src, std::u16string &out, DWORD &err)
 {
-    out.clear();
-    if (!src) return true;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(src, &len)) { err = E_ACCESS_VIOLATION; return false; }
-    if (!len) return true;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) { err = E_ASN1_LARGE; return false; }
-    if (!tt::try_alloc_probe(bytes)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    out.resize(len);
-    if (!tt_peek_copy(out.data(), src, bytes)) { out.clear(); err = E_ACCESS_VIOLATION; return false; }
-    return true;
+    switch (tt_peek_cstr_u16(src, out, SIZE_MAX, false)) {
+    case TT_PROBE_STR_OK:
+    case TT_PROBE_STR_NULL: return true;
+    case TT_PROBE_STR_OOM:  err = ERROR_NOT_ENOUGH_MEMORY; return false;
+    default:                err = E_ACCESS_VIOLATION; return false;
+    }
 }
 
 static bool wvt_encode_bmp_tagged(BYTE tag, const WCHAR *src, std::vector<BYTE> &out, DWORD &err)
 {
-    std::vector<WCHAR> w;
+    std::u16string w;
     if (!wvt_read_guest_wstr(src, w, err)) return false;
     size_t byte_len = 0, add = 0;
     if (!tt::checked_mul(w.size(), (size_t)2, &byte_len) ||
@@ -5609,7 +5605,7 @@ static bool wvt_encode_spc_link(const SPC_LINK_ *link, std::vector<BYTE> &out, D
     memcpy(&copy, link, sizeof copy);
     switch (copy.dwLinkChoice) {
     case SPC_URL_LINK_CHOICE_: {
-        std::vector<WCHAR> w;
+        std::u16string w;
         if (!wvt_read_guest_wstr(copy.pwszUrl, w, err)) return false;
         if (w.size() > 0x7FFFFFFFu) { err = E_ASN1_LARGE; return false; }
         std::vector<BYTE> ascii;

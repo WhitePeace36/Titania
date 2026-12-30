@@ -19,7 +19,6 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
-#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
@@ -172,18 +171,12 @@ HRESULT get_astr(IStream *s, tt::TryBuf &out, size_t *out_len)
 /* Read an unbounded guest UTF-16 string fault-safely without artificial cap or TOCTOU. */
 HRESULT peek_guest_ustr(const WCHAR *s, ustr &out)
 {
-    out.clear();
-    if (!s) return S_OK;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(s, &len)) return E_POINTER;
-    if (!len) return S_OK;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
-    WCHAR *tmp = (WCHAR *)malloc(bytes);
-    if (!tmp) return E_OUTOFMEMORY;
-    if (!tt_peek_copy(tmp, s, bytes)) { free(tmp); return E_POINTER; }
-    out.assign((const char16_t *)tmp, len);
-    free(tmp);
-    return S_OK;
+    switch (tt_peek_cstr_u16(s, out, SIZE_MAX, false)) {
+    case TT_PROBE_STR_OK:
+    case TT_PROBE_STR_NULL: return S_OK;
+    case TT_PROBE_STR_OOM:  return E_OUTOFMEMORY;
+    default:                return E_POINTER;
+    }
 }
 
 IRunningObjectTable *rot()

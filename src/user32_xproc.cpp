@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
@@ -90,14 +91,14 @@ static void wpos_in(const xm_wpos *o, WINDOWPOS *p)
 void tt_user32::put(std::vector<uint8_t> &v, const void *p, size_t n) { v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n); }
 static bool put_wstr_probed(std::vector<uint8_t> &v, const void *str, bool ansi)
 {
-    size_t len = 0;
     if (ansi) {
-        if (!tt_safe_cstrnlen((const char *)str, XM_MAX_CHARS, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        tt::TryBuf abuf;
-        if (!abuf.resize(len + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-        if (len && !tt_peek_copy(abuf.data(), str, len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        abuf.data()[len] = 0;
-        WCHAR *t = tt_acp2w(abuf.data(), (int)len);
+        std::string a;
+        tt_probe_str_status st = tt_peek_cstr_u8((const char *)str, a, XM_MAX_CHARS, false);
+        if (st != TT_PROBE_STR_OK) {
+            tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_);
+            return false;
+        }
+        WCHAR *t = tt_acp2w(a.c_str(), (int)a.size());
         if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         size_t bytes = (tt_wcslen(t) + 1u) * sizeof(WCHAR);
         size_t total = 0;
@@ -109,22 +110,19 @@ static bool put_wstr_probed(std::vector<uint8_t> &v, const void *str, bool ansi)
         put(v, t, bytes);
         free(t);
     } else {
-        if (!tt_safe_cwcsnlen((const WCHAR *)str, XM_MAX_CHARS, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        size_t units = 0, bytes = 0, total = 0;
-        if (!tt::checked_add(len, (size_t)1u, &units) || !tt::checked_mul(units, sizeof(WCHAR), &bytes) ||
+        std::u16string w;
+        tt_probe_str_status st = tt_peek_cstr_u16((const WCHAR *)str, w, XM_MAX_CHARS, false);
+        if (st != TT_PROBE_STR_OK) {
+            tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_);
+            return false;
+        }
+        size_t bytes = 0, total = 0;
+        if (!tt::checked_mul(w.size() + 1u, sizeof(WCHAR), &bytes) ||
             !tt::checked_add(v.size(), bytes, &total) || !tt::try_vec_grow(v, total)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return false;
         }
-        size_t base = v.size();
-        v.resize(total);
-        if (len && !tt_peek_copy(v.data() + base, str, len * sizeof(WCHAR))) {
-            v.resize(base);
-            tt_set_last_error(ERROR_NOACCESS_);
-            return false;
-        }
-        WCHAR nul = 0;
-        memcpy(v.data() + base + len * sizeof(WCHAR), &nul, sizeof nul);
+        put(v, w.c_str(), bytes);
     }
     return true;
 }

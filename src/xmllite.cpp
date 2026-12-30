@@ -19,7 +19,6 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/istream_read.h"
-#include "util/peek_len.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -299,17 +298,7 @@ Fn api_xl(const char *dll, const char *name)
 
 bool read_guest_wstr_xl(const WCHAR *p, std::u16string &out)
 {
-    out.clear();
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (len) {
-        if (!tt::try_str_reset_resize(out, len)) return false;
-        if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    }
-    return true;
+    return tt_peek_guest_wstr(p, out);
 }
 
 std::string u16_to_ascii_lower(const std::u16string &s)

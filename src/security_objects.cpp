@@ -5,6 +5,7 @@
 #include "console_session.h"
 #include "util/base64.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "ktm_internal.h"
@@ -1561,16 +1562,15 @@ static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, voi
 static bool read_w_u8(const WCHAR *s, std::string &out, bool &present, DWORD *err)
 {
     out.clear(); present = false;
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 32768, &len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
-    if (len >= 32768) { *err = ERROR_INVALID_PARAMETER; return false; }
-    std::vector<WCHAR> w;
-    if (!tt::try_vec_grow(w, len + 1)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    w.resize(len + 1);
-    if (len && !tt_peek_copy(w.data(), s, len * sizeof(WCHAR))) { *err = 998 /* ERROR_NOACCESS */; return false; }
-    w[len] = 0;
-    char *u = tt_w2u(w.data(), -1);
+    std::u16string w;
+    switch (tt_peek_cstr_u16(s, w, 32768, false)) {
+    case TT_PROBE_STR_NULL:     return true;
+    case TT_PROBE_STR_FAULT:    *err = 998 /* ERROR_NOACCESS */; return false;
+    case TT_PROBE_STR_TOO_LONG: *err = ERROR_INVALID_PARAMETER; return false;
+    case TT_PROBE_STR_OOM:      *err = ERROR_NOT_ENOUGH_MEMORY; return false;
+    case TT_PROBE_STR_OK:       break;
+    }
+    char *u = tt_w2u((const WCHAR *)w.c_str(), -1);
     if (!u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     out = u; free(u); present = true;
     return true;
@@ -1578,13 +1578,14 @@ static bool read_w_u8(const WCHAR *s, std::string &out, bool &present, DWORD *er
 static bool read_a_u8(const char *s, std::string &out, bool &present, DWORD *err, unsigned cp = tt_acp)
 {
     out.clear(); present = false;
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 32768, &len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
-    if (len >= 32768) { *err = ERROR_INVALID_PARAMETER; return false; }
     std::string raw;
-    if (!tt::try_str_reset_resize(raw, len)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    if (len && !tt_peek_copy(&raw[0], s, len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
+    switch (tt_peek_cstr_u8(s, raw, 32768, false)) {
+    case TT_PROBE_STR_NULL:     return true;
+    case TT_PROBE_STR_FAULT:    *err = 998 /* ERROR_NOACCESS */; return false;
+    case TT_PROBE_STR_TOO_LONG: *err = ERROR_INVALID_PARAMETER; return false;
+    case TT_PROBE_STR_OOM:      *err = ERROR_NOT_ENOUGH_MEMORY; return false;
+    case TT_PROBE_STR_OK:       break;
+    }
     tt::AU au(raw.c_str(), cp);
     if (!au.c_str()) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     out = au.c_str(); present = true;

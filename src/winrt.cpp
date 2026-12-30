@@ -15,7 +15,6 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
-#include "util/peek_len.h"
 #include "util/reg_internal.h"
 #include "util/try_alloc.h"
 #include <algorithm>
@@ -1086,15 +1085,11 @@ HRESULT elements_sig_u16(const RoLocator *loc, UINT32 n, const std::u16string *e
 }
 static HRESULT read_ro_wstr(const WCHAR *p, std::u16string &out)
 {
-    out.clear();
-    if (!p) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len) || !len) return E_INVALIDARG;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
-    if (!tt::try_str_reset_resize(out, len)) return E_OUTOFMEMORY;
-    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return E_INVALIDARG; }
-    return S_OK;
+    switch (tt_peek_cstr_u16(p, out, SIZE_MAX, false)) {
+    case TT_PROBE_STR_OK:  return out.empty() ? E_INVALIDARG : S_OK;
+    case TT_PROBE_STR_OOM: return E_OUTOFMEMORY;
+    default:               return E_INVALIDARG;
+    }
 }
 thread_local RoBuilderState *pending;
 /* the builder's methods: validate self + args first, commit + set only on success */

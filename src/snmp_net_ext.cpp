@@ -387,14 +387,9 @@ struct WSD_SOAP_FAULT_T {
     WSDXML_ELEMENT_T *Detail;
 };
 
-static bool read_wstr_wsd(const WCHAR *p, std::u16string &out, size_t maxc = 2048)
+static bool read_wstr_wsd(const WCHAR *p, std::u16string &out, size_t maxc = SIZE_MAX)
 {
-    out.clear();
-    if (!p) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(p, maxc, &n) || n >= maxc) return false;
-    out.assign((const char16_t *)p, n);
-    return true;
+    return tt_read_guest_wstr(p, out, maxc, /*allow_null=*/true);
 }
 
 static bool com_ptr_readable(const void *p)
@@ -3237,24 +3232,14 @@ public:
 namespace {
 
 /* ---- Shared helpers ---- */
-static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t maxc = 4096)
+static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t maxc = SIZE_MAX)
 {
-    out.clear();
-    if (!p) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(p, maxc, &n) || n >= maxc) return false;
-    out.assign((const char16_t *)p, n);
-    return true;
+    return tt_read_guest_wstr(p, out, maxc, /*allow_null=*/true);
 }
 
-static bool read_astr_std(const char *p, std::string &out, size_t maxc = 4096)
+static bool read_astr_std(const char *p, std::string &out, size_t maxc = SIZE_MAX)
 {
-    out.clear();
-    if (!p) return true;
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, maxc, &n) || n >= maxc) return false;
-    out.assign(p, n);
-    return true;
+    return tt_read_guest_astr(p, out, maxc, /*allow_null=*/true);
 }
 
 static uint64_t monotonic_ms()
@@ -4513,7 +4498,7 @@ static WINAPI INT tt_SnmpUtilAnsiToUnicode(const char *pSrc, WCHAR **ppDst, BOOL
     }
     if (!pSrc) return -1;
     std::string a;
-    if (!read_astr_std(pSrc, a, 32768)) {
+    if (!read_astr_std(pSrc, a)) {
         snmp_raise_av(0, pSrc);
         return -1;
     }
@@ -4541,7 +4526,7 @@ static WINAPI INT tt_SnmpUtilUnicodeToAnsi(const WCHAR *pSrc, char **ppDst, BOOL
     }
     if (!pSrc) return -1;
     std::u16string w;
-    if (!read_wstr_u16(pSrc, w, 32768)) {
+    if (!read_wstr_u16(pSrc, w)) {
         snmp_raise_av(0, pSrc);
         return -1;
     }

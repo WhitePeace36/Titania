@@ -23811,3 +23811,24 @@ src/esent.cpp                         ^test_h47_p1_str_custom_b_1440\b
 src/file_map.cpp                      ^test_h47_p1_str_custom_b_1440\b
 src/gdi_font_emf_ext.cpp              ^test_h47_p1_str_custom_b_1440\b
 tests/test_h47_p1_str_custom_b_1440.c ^test_h47_p1_str_custom_b_1440\b
+
+# test_h47_p1_str_custom_d_1440: Bug Hunt 47 H47-SIB-02 batch D custom two-pass guest string helpers
+src/comctl32.cpp                      ^test_h47_p1_str_custom_d_1440\b
+src/ktm.cpp                           ^test_h47_p1_str_custom_d_1440\b
+src/snmp_net_ext.cpp                  ^test_h47_p1_str_custom_d_1440\b
+src/ole32_moniker.cpp                 ^test_h47_p1_str_custom_d_1440\b
+src/xmllite.cpp                       ^test_h47_p1_str_custom_d_1440\b
+src/setupapi_inf.cpp                  ^test_h47_p1_str_custom_d_1440\b
+src/richedit.cpp                      ^test_h47_p1_str_custom_d_1440\b
+src/schannel.cpp                      ^test_h47_p1_str_custom_d_1440\b
+src/security_objects.cpp              ^test_h47_p1_str_custom_d_1440\b
+src/user32_xproc.cpp                  ^test_h47_p1_str_custom_d_1440\b
+src/websocket.cpp                     ^test_h47_p1_str_custom_d_1440\b
+src/winrt.cpp                         ^test_h47_p1_str_custom_d_1440\b
+src/winspool_ext.cpp                  ^test_h47_p1_str_custom_d_1440\b
+src/wintrust_cat.cpp                  ^test_h47_p1_str_custom_d_1440\b
+src/wlanapi.cpp                       ^test_h47_p1_str_custom_d_1440\b
+src/wldap32.cpp                       ^test_h47_p1_str_custom_d_1440\b
+src/wmiutils.cpp                      ^test_h47_p1_str_custom_d_1440\b
+src/ws2_32_ws1.cpp                    ^test_h47_p1_str_custom_d_1440\b
+tests/test_h47_p1_str_custom_d_1440.c ^test_h47_p1_str_custom_d_1440\b
