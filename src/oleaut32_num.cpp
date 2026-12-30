@@ -461,7 +461,8 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    BSTR z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
     bool nz_int = !(v > -1.0 && v < 1.0);
     static void *s_vtst, *s_gdf, *s_gtf;
     auto vtst = oa_num_cached<INT (WINAPI *)(DATE, SYSTEMTIME_ *)>(&s_vtst, "oleaut32", "VariantTimeToSystemTime");
@@ -516,8 +517,10 @@ static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags,
         if (k <= 0) return E_INVALIDARG;
         n += k - 1;
     }
-    *out = tt_alloc_bstr(b, (size_t)n);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    BSTR res = tt_alloc_bstr(b, (size_t)n);
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { tt_SysFreeString(res); return E_POINTER; }
+    return S_OK;
 }
 
 /* as Windows: VarParseNumFromStr (currency, &H/&O, parentheses, ...) + VarNumFromParseNum (oleaut32_var.cpp) */
@@ -545,15 +548,19 @@ static WINAPI TT_NOSP HRESULT tt_VarBstrFromDec(const DECIMAL_ *x, LCID lcid, UL
     (void)flags;
     if (!x || !out) return E_INVALIDARG;
     if (x->scale > 28 || (x->sign & 0x7F)) return E_INVALIDARG;
-    *out = dec_to_bstr(from_decimal(*x), lcid);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    BSTR res = dec_to_bstr(from_decimal(*x), lcid);
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { tt_SysFreeString(res); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI TT_NOSP HRESULT tt_VarBstrFromCy(CY_ c, LCID lcid, ULONG flags, BSTR *out)
 {
     if (flags & ~0xD00003FFu) { TT_COLD_CALL(oa_num_set_gle_cold, ERROR_INVALID_PARAMETER, 0); return E_INVALIDARG; }
     if (!out) return E_INVALIDARG;
-    *out = dec_to_bstr(from_cy(c.int64), lcid);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    BSTR res = dec_to_bstr(from_cy(c.int64), lcid);
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &res, sizeof res)) { tt_SysFreeString(res); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI TT_NOSP HRESULT tt_VarCyFromDec(const DECIMAL_ *x, CY_ *out)
 {

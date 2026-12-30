@@ -3637,8 +3637,10 @@ public:
             if (idx_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
                 break;
         }
-        *pp = new (std::nothrow) CifComponentObj(items_[cur]);
-        return *pp ? S_OK_ : E_OUTOFMEMORY_;
+        ICifComponent_ *comp = new (std::nothrow) CifComponentObj(items_[cur]);
+        if (!comp) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(pp, &comp, sizeof comp)) { comp->Release(); return E_POINTER_; }
+        return S_OK_;
     }
     HRESULT WINAPI Reset() override { idx_.store(0, std::memory_order_release); return S_OK_; }
 };
@@ -3726,8 +3728,10 @@ public:
         std::vector<CifRefPtr<CifCompData>> v;
         for (const auto &kv : comps_) v.push_back(kv.second);
         pthread_mutex_unlock(&mu_);
-        *out = new (std::nothrow) EnumCifComponentsObj(std::move(v));
-        return *out ? S_OK_ : E_OUTOFMEMORY_;
+        IEnumCifComponents_ *en = new (std::nothrow) EnumCifComponentsObj(std::move(v));
+        if (!en) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(out, &en, sizeof en)) { en->Release(); return E_POINTER_; }
+        return S_OK_;
     }
     HRESULT WINAPI FindComponent(const char *id, ICifComponent_ **p) override {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
@@ -3739,8 +3743,10 @@ public:
         CifRefPtr<CifCompData> sp = (it != comps_.end()) ? it->second : CifRefPtr<CifCompData>();
         pthread_mutex_unlock(&mu_);
         if (!sp) return E_FAIL_;
-        *p = new (std::nothrow) CifComponentObj(std::move(sp));
-        return *p ? S_OK_ : E_OUTOFMEMORY_;
+        ICifComponent_ *comp = new (std::nothrow) CifComponentObj(std::move(sp));
+        if (!comp) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(p, &comp, sizeof comp)) { comp->Release(); return E_POINTER_; }
+        return S_OK_;
     }
     HRESULT WINAPI EnumGroups(void **out, DWORD, void *) override {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
@@ -3786,8 +3792,10 @@ public:
         pthread_mutex_lock(&mu_);
         comps_[str_lower(s)] = c;
         pthread_mutex_unlock(&mu_);
-        *p = new (std::nothrow) CifComponentObj(std::move(c));
-        return *p ? S_OK_ : E_OUTOFMEMORY_;
+        ICifComponent_ *comp = new (std::nothrow) CifComponentObj(std::move(c));
+        if (!comp) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(p, &comp, sizeof comp)) { comp->Release(); return E_POINTER_; }
+        return S_OK_;
     }
     HRESULT WINAPI CreateGroup(const char *, void **p) override {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;

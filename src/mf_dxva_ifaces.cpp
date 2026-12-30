@@ -2700,8 +2700,10 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
-        *notify = new (std::nothrow) CdmSuspendNotify;
-        return *notify ? S_OK : E_OUTOFMEMORY;
+        IMFCdmSuspendNotify_ *n = new (std::nothrow) CdmSuspendNotify;
+        if (!n) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(notify, &n, sizeof n)) { n->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 

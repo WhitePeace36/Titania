@@ -1718,10 +1718,12 @@ HRESULT WINAPI HwndFragmentTearOff::Navigate(int direction, IRawElementProviderF
 
 HRESULT WINAPI HwndFragmentTearOff::GetRuntimeId(SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal) || !tt_poke_zero(pRetVal, sizeof *pRetVal)) return E_POINTER;
     int ids[2] = { 42, (int)(intptr_t)owner->hwnd() };
-    *pRetVal = make_int_safearray(ids, 2);
-    return *pRetVal ? S_OK : E_OUTOFMEMORY;
+    SAFEARRAY *sa = make_int_safearray(ids, 2);
+    if (!sa) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(pRetVal, &sa, sizeof sa)) { sa_destroy(sa); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT WINAPI HwndFragmentTearOff::get_BoundingRectangle(UiaRect_ *pRetVal)
@@ -2505,8 +2507,10 @@ HRESULT WINAPI AccFragmentTearOff::GetRuntimeId(SAFEARRAY **pRetVal)
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
     *pRetVal = nullptr;
     int ids[3] = { 42, (int)(uintptr_t)owner_->acc_, (int)owner_->child_id_ };
-    *pRetVal = make_int_safearray(ids, 3);
-    return *pRetVal ? S_OK : E_OUTOFMEMORY;
+    SAFEARRAY *sa = make_int_safearray(ids, 3);
+    if (!sa) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(pRetVal, &sa, sizeof sa)) { sa_destroy(sa); return E_POINTER; }
+    return S_OK;
 }
 HRESULT WINAPI AccFragmentTearOff::get_BoundingRectangle(UiaRect_ *pRetVal)
 {
@@ -4939,8 +4943,10 @@ public:
     HRESULT WINAPI BuildUpdatedCache(IUIAutomationCacheRequest_ *, IUIAutomationElement_ **updated) override
     {
         if (!updated || !tt_mem_writable(updated, sizeof *updated)) return E_POINTER;
-        *updated = make_com_element_from_node(hnode_, is_v8_);
-        return *updated ? S_OK : E_OUTOFMEMORY;
+        IUIAutomationElement_ *e = make_com_element_from_node(hnode_, is_v8_);
+        if (!e) return E_OUTOFMEMORY;
+        if (!uia_poke(updated, e)) { e->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetCurrentPropertyValue(int pid, VARIANT *v) override { return GetCurrentPropertyValueEx(pid, FALSE, v); }
     HRESULT WINAPI GetCurrentPropertyValueEx(int pid, BOOL ignoreDef, VARIANT *v) override
@@ -5070,9 +5076,11 @@ public:
     }
     HRESULT WINAPI GetCachedChildren(IUIAutomationElementArray_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new (std::nothrow) ComElementArray({});
-        return *c ? S_OK : E_OUTOFMEMORY;
+        if (!c || !tt_mem_writable(c, sizeof *c) || !tt_poke_zero(c, sizeof *c)) return E_POINTER;
+        IUIAutomationElementArray_ *a = new (std::nothrow) ComElementArray({});
+        if (!a) return E_OUTOFMEMORY;
+        if (!uia_poke(c, a)) { a->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_CurrentProcessId(int *r) override { return get_int_prop(PROP_ProcessId, r); }
     HRESULT WINAPI get_CurrentControlType(int *r) override { return get_int_prop(PROP_ControlType, r, CT_Custom); }
@@ -5787,15 +5795,19 @@ public:
     }
     HRESULT WINAPI CreateTrueCondition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new (std::nothrow) ComBoolCondition(TRUE);
-        return *c ? S_OK : E_OUTOFMEMORY;
+        if (!c || !tt_mem_writable(c, sizeof *c) || !tt_poke_zero(c, sizeof *c)) return E_POINTER;
+        IUIAutomationCondition_ *cond = new (std::nothrow) ComBoolCondition(TRUE);
+        if (!cond) return E_OUTOFMEMORY;
+        if (!uia_poke(c, cond)) { cond->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI CreateFalseCondition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new (std::nothrow) ComBoolCondition(FALSE);
-        return *c ? S_OK : E_OUTOFMEMORY;
+        if (!c || !tt_mem_writable(c, sizeof *c) || !tt_poke_zero(c, sizeof *c)) return E_POINTER;
+        IUIAutomationCondition_ *cond = new (std::nothrow) ComBoolCondition(FALSE);
+        if (!cond) return E_OUTOFMEMORY;
+        if (!uia_poke(c, cond)) { cond->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI CreatePropertyCondition(int pid, VARIANT v, IUIAutomationCondition_ **c) override { return CreatePropertyConditionEx(pid, v, PCF_None, c); }
     HRESULT WINAPI CreatePropertyConditionEx(int pid, VARIANT v, int fl, IUIAutomationCondition_ **c) override
@@ -5806,8 +5818,10 @@ public:
         if (pid == PROP_RuntimeId &&
             (v.vt != (VT_I4 | VT_ARRAY) || !sa_validate_1d(v.parray, sizeof(int32_t), VT_I4, false, nullptr, nullptr)))
             return E_INVALIDARG;
-        *c = new (std::nothrow) ComPropCondition(pid, v, fl);
-        return *c ? S_OK : E_OUTOFMEMORY;
+        IUIAutomationCondition_ *cond = new (std::nothrow) ComPropCondition(pid, v, fl);
+        if (!cond) return E_OUTOFMEMORY;
+        if (!uia_poke(c, cond)) { cond->Release(); return E_POINTER; }
+        return S_OK;
     }
     template <class MultiCond>
     HRESULT create_cond_pair(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out)
@@ -6327,8 +6341,10 @@ public:
         if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !arr || !tt_mem_readable(arr, bytes))))
             return E_INVALIDARG;
-        *out = make_int_safearray(arr, (size_t)cnt);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        SAFEARRAY *sa = make_int_safearray(arr, (size_t)cnt);
+        if (!sa) return E_OUTOFMEMORY;
+        if (!uia_poke(out, sa)) { sa_destroy(sa); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI IntSafeArrayToNativeArray(SAFEARRAY *sa, int **arr, int *cnt) override
     {
@@ -6465,8 +6481,10 @@ public:
         case PROP_FrameworkId: s = u"FrameworkId"; break;
         default: *name = nullptr; return E_INVALIDARG;
         }
-        *name = bstr_lit(s);
-        return *name ? S_OK : E_OUTOFMEMORY;
+        BSTR b = bstr_lit(s);
+        if (!b) return E_OUTOFMEMORY;
+        if (!uia_poke(name, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetPatternProgrammaticName(int pat, BSTR *name) override
     {
@@ -6509,8 +6527,10 @@ public:
         case 10033: s = u"CustomNavigationPattern"; break;
         default: *name = nullptr; return E_INVALIDARG;
         }
-        *name = bstr_lit(s);
-        return *name ? S_OK : E_OUTOFMEMORY;
+        BSTR b = bstr_lit(s);
+        if (!b) return E_OUTOFMEMORY;
+        if (!uia_poke(name, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI PollForPotentialSupportedPatterns(IUIAutomationElement_ *, SAFEARRAY **ids, SAFEARRAY **names) override
     {
@@ -7070,8 +7090,10 @@ static WINAPI HRESULT tt_UiaHostProviderFromHwnd(HWND hwnd, IRawElementProviderS
     *elprov = nullptr;
     if (!hwnd) return E_INVALIDARG;
     if (!is_valid_hwnd(hwnd)) return (HRESULT)0x80040201u /* UIA_E_ELEMENTNOTAVAILABLE */;
-    *elprov = new (std::nothrow) UiaHwndHostProvider(hwnd);
-    return *elprov ? S_OK : E_OUTOFMEMORY;
+    IRawElementProviderSimple_ *prov = new (std::nothrow) UiaHwndHostProvider(hwnd);
+    if (!prov) return E_OUTOFMEMORY;
+    if (!uia_poke(elprov, prov)) { prov->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG child_id, DWORD flags, IRawElementProviderSimple_ **elprov)

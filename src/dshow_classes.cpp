@@ -98,6 +98,13 @@ static HRESULT locked_poke_bstr(pthread_mutex_t &mu, const std::u16string &field
     return S_OK;
 }
 
+static HRESULT ds_publish_bstr(BSTR *pb, BSTR b)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!ds_poke(pb, b)) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
+}
+
 /* ================================================================== Common HRESULTs & constants */
 
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111;
@@ -10124,8 +10131,10 @@ public:
     HRESULT WINAPI QueryId(WCHAR **id) override
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
-        *id = ds::co_wcsdup(name_);
-        return *id ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = ds::co_wcsdup(name_);
+        if (!s) return E_OUTOFMEMORY;
+        if (!ds_poke(id, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI QueryAccept(const AM_MEDIA_TYPE *mt) override
     {
@@ -13709,8 +13718,7 @@ HRESULT WINAPI AMMultiMediaStreamDSS::get_FileName(BSTR *pVal)
     pthread_mutex_lock(&owner_->lock_);
     std::u16string f = owner_->filename_;
     pthread_mutex_unlock(&owner_->lock_);
-    *pVal = alloc_bstr_u16(f);
-    return *pVal ? S_OK : E_OUTOFMEMORY;
+    return ds_publish_bstr(pVal, alloc_bstr_u16(f));
 }
 HRESULT WINAPI AMMultiMediaStreamDSS::put_FileName(BSTR newVal)
 {
@@ -17906,8 +17914,7 @@ public:
         pthread_mutex_lock(&lock_);
         GUID g = sub_clsid_;
         pthread_mutex_unlock(&lock_);
-        *b = alloc_bstr_u16(guid_to_u16(g));
-        return *b ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(b, alloc_bstr_u16(guid_to_u16(g)));
     }
     HRESULT WINAPI GetSubObjectLoaded(BOOL *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = FALSE; return S_OK; }
     HRESULT WINAPI GetTimelineType(DWORD *t) override
@@ -17933,8 +17940,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::u16string nm = user_name_;
         pthread_mutex_unlock(&lock_);
-        *n = alloc_bstr_u16(nm);
-        return *n ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(n, alloc_bstr_u16(nm));
     }
     HRESULT WINAPI SetUserName(BSTR n) override
     {
@@ -18088,8 +18094,7 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetGroupName(BSTR *name)
     pthread_mutex_lock(&owner_->lock_);
     std::u16string s = owner_->group_name_;
     pthread_mutex_unlock(&owner_->lock_);
-    *name = tt_alloc_bstr(s);
-    return *name ? S_OK : E_OUTOFMEMORY;
+    return ds_publish_bstr(name, tt_alloc_bstr(s));
 }
 HRESULT WINAPI AMTimelineGroupTearOff::SetPreviewMode(BOOL preview)
 {
@@ -18345,9 +18350,9 @@ public:
     HRESULT WINAPI SetDefaultEffect(GUID *g) override { GUID v{}; if (!g || !tt_mem_readable(g, sizeof(GUID)) || !tt_probe_peek_copy(&v, g, sizeof(v))) return E_POINTER; tt::ScopedLock l(lock_); def_eff_ = v; return S_OK; }
     HRESULT WINAPI GetDefaultEffect(GUID *g) override { return locked_poke_field(lock_, def_eff_, g); }
     HRESULT WINAPI SetDefaultTransitionB(BSTR) override { return S_OK; }
-    HRESULT WINAPI GetDefaultTransitionB(BSTR *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; pthread_mutex_lock(&lock_); GUID g = def_trans_; pthread_mutex_unlock(&lock_); *b = alloc_bstr_u16(guid_to_u16(g)); return *b ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI GetDefaultTransitionB(BSTR *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; pthread_mutex_lock(&lock_); GUID g = def_trans_; pthread_mutex_unlock(&lock_); return ds_publish_bstr(b, alloc_bstr_u16(guid_to_u16(g))); }
     HRESULT WINAPI SetDefaultEffectB(BSTR) override { return S_OK; }
-    HRESULT WINAPI GetDefaultEffectB(BSTR *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; pthread_mutex_lock(&lock_); GUID g = def_eff_; pthread_mutex_unlock(&lock_); *b = alloc_bstr_u16(guid_to_u16(g)); return *b ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI GetDefaultEffectB(BSTR *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; pthread_mutex_lock(&lock_); GUID g = def_eff_; pthread_mutex_unlock(&lock_); return ds_publish_bstr(b, alloc_bstr_u16(guid_to_u16(g))); }
 };
 
 static void parse_avi_all_streams(const std::vector<BYTE> &buf,
@@ -19535,8 +19540,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::u16string u = url_;
         pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(u);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pb, alloc_bstr_u16(u));
     }
     HRESULT WINAPI get_name(BSTR *pb) override
     {
@@ -19544,8 +19548,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::u16string n = name_;
         pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(n);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pb, alloc_bstr_u16(n));
     }
     HRESULT WINAPI put_name(BSTR pb) override
     {
@@ -19561,7 +19564,7 @@ public:
     HRESULT WINAPI get_imageSourceHeight(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI get_markerCount(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getMarkerTime(LONG, double *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0.0; return S_OK; }
-    HRESULT WINAPI getMarkerName(LONG, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getMarkerName(LONG, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
     HRESULT WINAPI get_duration(double *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
@@ -19571,7 +19574,7 @@ public:
         *p = wmp_probe_mp3_duration(u);
         return S_OK;
     }
-    HRESULT WINAPI get_durationString(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16(u"00:00"); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_durationString(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16(u"00:00")); }
     HRESULT WINAPI get_attributeCount(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
@@ -19623,8 +19626,7 @@ public:
         auto it = attrs_.find(key);
         if (it != attrs_.end()) val = it->second;
         pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(val);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pb, alloc_bstr_u16(val));
     }
     HRESULT WINAPI setItemInfo(BSTR k, BSTR v) override
     {
@@ -19637,7 +19639,7 @@ public:
         attr_cur_valid_ = false;
         return S_OK;
     }
-    HRESULT WINAPI getItemInfoByAtom(LONG, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getItemInfoByAtom(LONG, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
     HRESULT WINAPI isMemberOf(IWMPPlaylist_ *, VARIANT_BOOL *pv) override { if (!pv || !tt_mem_writable(pv, sizeof(*pv))) return E_POINTER; *pv = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI isReadOnlyItem(BSTR, VARIANT_BOOL *pv) override { if (!pv || !tt_mem_writable(pv, sizeof(*pv))) return E_POINTER; *pv = VARIANT_FALSE; return S_OK; }
 };
@@ -19683,8 +19685,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::u16string n = name_;
         pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(n);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pb, alloc_bstr_u16(n));
     }
     HRESULT WINAPI put_name(BSTR pb) override
     {
@@ -19759,8 +19760,7 @@ public:
         auto it = attrs_.find(key);
         if (it != attrs_.end()) val = it->second;
         pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(val);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pb, alloc_bstr_u16(val));
     }
     HRESULT WINAPI setItemInfo(BSTR k, BSTR v) override
     {
@@ -20303,7 +20303,7 @@ public:
     HRESULT WINAPI fastReverse() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }
     HRESULT WINAPI get_currentPosition(double *p) override;
     HRESULT WINAPI put_currentPosition(double) override;
-    HRESULT WINAPI get_currentPositionString(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16(u"00:00"); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_currentPositionString(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16(u"00:00")); }
     HRESULT WINAPI next() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }
     HRESULT WINAPI previous() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }
     HRESULT WINAPI get_currentItem(IWMPMedia_ **pp) override;
@@ -20334,7 +20334,7 @@ public:
 
     HRESULT WINAPI get_bandWidth(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI get_recoveredPackets(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI get_sourceProtocol(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_sourceProtocol(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
     HRESULT WINAPI get_receivedPackets(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI get_lostPackets(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI get_receptionQuality(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 100; return S_OK; }
@@ -20347,11 +20347,11 @@ public:
     HRESULT WINAPI get_bitRate(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getProxySettings(BSTR, LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI setProxySettings(BSTR, LONG) override { return S_OK; }
-    HRESULT WINAPI getProxyName(BSTR, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getProxyName(BSTR, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
     HRESULT WINAPI setProxyName(BSTR, BSTR) override { return S_OK; }
     HRESULT WINAPI getProxyPort(BSTR, LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI setProxyPort(BSTR, LONG) override { return S_OK; }
-    HRESULT WINAPI getProxyExceptionList(BSTR, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getProxyExceptionList(BSTR, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
     HRESULT WINAPI setProxyExceptionList(BSTR, BSTR) override { return S_OK; }
     HRESULT WINAPI getProxyBypassForLocal(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI setProxyBypassForLocal(BSTR, VARIANT_BOOL) override { return S_OK; }
@@ -20853,8 +20853,7 @@ public:
         tt::IUnknown *site_raw = nullptr;
         if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
         query_site_usermode(site_raw);
-        *pbstrURL = alloc_bstr_u16(u);
-        return *pbstrURL ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pbstrURL, alloc_bstr_u16(u));
     }
     HRESULT WINAPI put_URL(BSTR pbstrURL) override
     {
@@ -21048,8 +21047,7 @@ public:
     HRESULT WINAPI get_versionInfo(BSTR *pbstr) override
     {
         if (!pbstr || !tt_mem_writable(pbstr, sizeof(*pbstr))) return E_POINTER;
-        *pbstr = alloc_bstr_u16(u"12.0." TT_WIN_BUILD_U16 u".1");
-        return *pbstr ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pbstr, alloc_bstr_u16(u"12.0." TT_WIN_BUILD_U16 u".1"));
     }
     HRESULT WINAPI launchURL(BSTR url) override
     {
@@ -21113,8 +21111,7 @@ public:
     HRESULT WINAPI get_status(BSTR *pbstr) override
     {
         if (!pbstr || !tt_mem_writable(pbstr, sizeof(*pbstr))) return E_POINTER;
-        *pbstr = alloc_bstr_u16(u"Ready");
-        return *pbstr ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pbstr, alloc_bstr_u16(u"Ready"));
     }
     HRESULT WINAPI get_dvd(IDispatch **pp) override;
     HRESULT WINAPI newPlaylist(BSTR bstrName, BSTR, IDispatch **pp) override
@@ -21161,8 +21158,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::u16string m = ui_mode_;
         pthread_mutex_unlock(&lock_);
-        *pbstrMode = alloc_bstr_u16(m);
-        return *pbstrMode ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pbstrMode, alloc_bstr_u16(m));
     }
     HRESULT WINAPI get_stretchToFit(VARIANT_BOOL *pb) override { return locked_poke_field(lock_, stretch_, pb); }
     HRESULT WINAPI put_stretchToFit(VARIANT_BOOL pb) override { pthread_mutex_lock(&lock_); stretch_ = pb ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&lock_); return S_OK; }
@@ -21365,8 +21361,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::u16string s = src;
         pthread_mutex_unlock(&lock_);
-        *out = alloc_bstr_u16(s);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(out, alloc_bstr_u16(s));
     }
     WINAPI HRESULT put_str(std::u16string &dst, BSTR v)
     {
@@ -21426,8 +21421,7 @@ public:
         if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
         *pb = nullptr;
         if (idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
-        *pb = alloc_bstr_u16(items_[(size_t)idx]);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        return ds_publish_bstr(pb, alloc_bstr_u16(items_[(size_t)idx]));
     }
 };
 
@@ -21739,7 +21733,7 @@ public:
     }
     WMP_DISPATCH_BY_NAME(IWMPDVD_wmp, kWmpDvdTable)
     HRESULT WINAPI get_isAvailable(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_domain(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_domain(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
     HRESULT WINAPI topMenu() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }
     HRESULT WINAPI titleMenu() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }
     HRESULT WINAPI back() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }

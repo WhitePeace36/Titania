@@ -1761,9 +1761,11 @@ HRESULT WINAPI ShellFolderPersist::Initialize(const void *pidl)
 }
 HRESULT WINAPI ShellFolderPersist::GetCurFolder(void **out)
 {
-    if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
-    *out = pidl_dup(owner_->abs());
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !can_write(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+    void *p = pidl_dup(owner_->abs());
+    if (!p) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
+    return S_OK;
 }
 HRESULT WINAPI ShellFolderPersist::InitializeEx(void *, const void *pidlRoot, const void *ppfti)
 {

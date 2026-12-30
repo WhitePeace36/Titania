@@ -25670,3 +25670,19 @@ src/setupapi_inf.cpp                   ^test_h56_p1_dlk67_av5_1440\b
 src/winmm_midi.cpp                     ^test_h56_p1_dlk67_av5_1440\b
 src/process_env.cpp                    ^test_h56_p1_dlk67_av5_1440\b
 tests/test_h56_p1_dlk67_av5_1440.c     ^test_h56_p1_dlk67_av5_1440\b
+
+# test_h56_p1_d3dkmt_av6_1440: Hunt 56 P1/P2 d3dkmt PRF-02/08/09 + ws2_32_dns PRF-03 + H56-AV-06
+src/d3dkmt.cpp                         ^test_h56_p1_d3dkmt_av6_1440\b
+src/ws2_32_dns.cpp                     ^test_h56_p1_d3dkmt_av6_1440\b
+src/dshow_classes.cpp                  ^test_h56_p1_d3dkmt_av6_1440\b
+src/mf_dxva_ifaces.cpp                 ^test_h56_p1_d3dkmt_av6_1440\b
+src/mf_ext.cpp                         ^test_h56_p1_d3dkmt_av6_1440\b
+src/oleaut32_ext.cpp                   ^test_h56_p1_d3dkmt_av6_1440\b
+src/oleaut32_num.cpp                   ^test_h56_p1_d3dkmt_av6_1440\b
+src/p3_com_sat.cpp                     ^test_h56_p1_d3dkmt_av6_1440\b
+src/p3_zero_empty.cpp                  ^test_h56_p1_d3dkmt_av6_1440\b
+src/propsys.cpp                        ^test_h56_p1_d3dkmt_av6_1440\b
+src/shell32_folder.cpp                 ^test_h56_p1_d3dkmt_av6_1440\b
+src/shell32_ui.cpp                     ^test_h56_p1_d3dkmt_av6_1440\b
+src/uiautomation.cpp                   ^test_h56_p1_d3dkmt_av6_1440\b
+tests/test_h56_p1_d3dkmt_av6_1440.c    ^test_h56_p1_d3dkmt_av6_1440\b

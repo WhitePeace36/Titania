@@ -3984,17 +3984,20 @@ public:
     }
     HRESULT WINAPI GetDisplayText(WCHAR **ppszDisplay) override
     {
-        if (!ppszDisplay || !tt_mem_writable(ppszDisplay, sizeof(*ppszDisplay))) return E_POINTER_;
-        *ppszDisplay = tt_co_wcsdup((const WCHAR *)e_.display.c_str());
-        return *ppszDisplay ? S_OK : E_OUTOFMEMORY_;
+        if (!ppszDisplay || !tt_mem_writable(ppszDisplay, sizeof(*ppszDisplay)) || !tt_poke_zero(ppszDisplay, sizeof(*ppszDisplay))) return E_POINTER_;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)e_.display.c_str());
+        if (!s) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(ppszDisplay, &s, sizeof s)) { co_free(s); return E_POINTER_; }
+        return S_OK;
     }
     HRESULT WINAPI GetImageReference(WCHAR **ppszImageRes) override
     {
-        if (!ppszImageRes || !tt_mem_writable(ppszImageRes, sizeof(*ppszImageRes))) return E_POINTER_;
-        *ppszImageRes = nullptr;
+        if (!ppszImageRes || !tt_mem_writable(ppszImageRes, sizeof(*ppszImageRes)) || !tt_poke_zero(ppszImageRes, sizeof(*ppszImageRes))) return E_POINTER_;
         if (e_.image_ref.empty()) return E_FAIL_;
-        *ppszImageRes = tt_co_wcsdup((const WCHAR *)e_.image_ref.c_str());
-        return *ppszImageRes ? S_OK : E_OUTOFMEMORY_;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)e_.image_ref.c_str());
+        if (!s) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(ppszImageRes, &s, sizeof s)) { co_free(s); return E_POINTER_; }
+        return S_OK;
     }
 };
 
@@ -4135,8 +4138,10 @@ public:
         const char16_t *tn = (v.vt == VT_BOOL) ? u"System.StructuredQueryType.Boolean"
                            : (v.vt == VT_LPWSTR) ? u"System.StructuredQueryType.String"
                            : u"System.StructuredQueryType.Integer";
-        *ppszValueTypeName = tt_co_wcsdup((const WCHAR *)tn);
-        return *ppszValueTypeName ? S_OK : E_OUTOFMEMORY_;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)tn);
+        if (!s) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(ppszValueTypeName, &s, sizeof s)) { co_free(s); return E_POINTER_; }
+        return S_OK;
     }
     HRESULT WINAPI GetValueNormalization(WCHAR **ppszNormalization) override
     {
@@ -4170,9 +4175,11 @@ public:
     }
     HRESULT WINAPI GetLocale(WCHAR **ppszLocaleName) override
     {
-        if (!ppszLocaleName || !tt_mem_writable(ppszLocaleName, sizeof(*ppszLocaleName))) return E_POINTER_;
-        *ppszLocaleName = tt_co_wcsdup((const WCHAR *)u"");
-        return *ppszLocaleName ? S_OK : E_OUTOFMEMORY_;
+        if (!ppszLocaleName || !tt_mem_writable(ppszLocaleName, sizeof(*ppszLocaleName)) || !tt_poke_zero(ppszLocaleName, sizeof(*ppszLocaleName))) return E_POINTER_;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)u"");
+        if (!s) return E_OUTOFMEMORY_;
+        if (!tt_probe_poke_copy(ppszLocaleName, &s, sizeof s)) { co_free(s); return E_POINTER_; }
+        return S_OK;
     }
     HRESULT WINAPI GetLeafConditionInfo(PROPERTYKEY *ppropkey, int *pcop, PROPVARIANT *ppropvar) override
     {

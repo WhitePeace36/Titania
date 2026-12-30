@@ -2839,16 +2839,20 @@ struct DtcDispenserImpl final : ITransactionDispenser_ {
     HRESULT WINAPI GetOptionsObject(ITransactionOptions_ **ppOptions) override
     {
         if (!tt_probe_out_ptr((void **)ppOptions)) return E_INVALIDARG;
-        *ppOptions = new (std::nothrow) DtcOptionsImpl();
-        return *ppOptions ? S_OK : E_OUTOFMEMORY;
+        ITransactionOptions_ *opt = new (std::nothrow) DtcOptionsImpl();
+        if (!opt) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppOptions, &opt, sizeof opt)) { opt->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI BeginTransaction(tt::IUnknown *punkOuter, LONG isoLevel, ULONG isoFlags,
                                     ITransactionOptions_ *, ITransaction_ **ppTx) override
     {
         if (punkOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         if (!tt_probe_out_ptr((void **)ppTx)) return E_INVALIDARG;
-        *ppTx = new (std::nothrow) DtcTransactionImpl(isoLevel, isoFlags);
-        return *ppTx ? S_OK : E_OUTOFMEMORY;
+        ITransaction_ *tx = new (std::nothrow) DtcTransactionImpl(isoLevel, isoFlags);
+        if (!tx) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppTx, &tx, sizeof tx)) { tx->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -2981,8 +2985,11 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
 static CDECL HRESULT tt_GetDispenserManager(void **ppDispenserManager)
 {
     if (!tt_probe_out_ptr(ppDispenserManager)) return E_INVALIDARG;
-    *ppDispenserManager = new (std::nothrow) MtxDispenserManagerImpl();
-    return *ppDispenserManager ? S_OK : E_OUTOFMEMORY;
+    auto *dm = new (std::nothrow) MtxDispenserManagerImpl();
+    if (!dm) return E_OUTOFMEMORY;
+    void *p = static_cast<IDispenserManager_ *>(dm);
+    if (!tt_probe_poke_copy(ppDispenserManager, &p, sizeof p)) { dm->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ================================================================== rometadata (1 export) */

@@ -209,6 +209,17 @@ static int own_addresses(const char *service, const addrinfo *hints, addrinfo **
     int last = EAI_NONAME;
     if (!getifaddrs(&ifs)) {
         for (int pass6 = 1; pass6 >= 0; pass6--) {   /* IPv6 first, as Windows orders its own addresses */
+            int want_fam = pass6 ? AF_INET6 : AF_INET;
+            if (fam != AF_UNSPEC && fam != want_fam) continue;
+            bool has_fam = false;
+            for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+                if (i->ifa_addr && (i->ifa_flags & IFF_UP) && (i->ifa_flags & IFF_RUNNING) &&
+                    !(i->ifa_flags & IFF_LOOPBACK) && i->ifa_addr->sa_family == want_fam) {
+                    has_fam = true;
+                    break;
+                }
+            }
+            if (!has_fam) continue;
             /* the default route's adapter first, then the others in interface order: Windows orders by interface
              * metric, which puts the adapter with the default route first (bug: a docker0/virbr0/wg0 with a lower
              * index came first, gethostbyname(own name)[0] was its address) */

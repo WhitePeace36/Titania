@@ -315,8 +315,10 @@ template <class Src> HRESULT pv_get_string(Src &s, USHORT vt, void **out)
         tt::TryBuf raw;
         HRESULT rhr = pv_read_chunked(s, cb, raw);
         if (rhr < 0) return rhr;
-        *out = (void *)tt_SysAllocStringByteLen(raw.size() ? (const char *)raw.data() : "", cb);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        WCHAR *b = tt_SysAllocStringByteLen(raw.size() ? (const char *)raw.data() : "", cb);
+        if (!b) return E_OUTOFMEMORY;
+        *out = (void *)b;
+        return S_OK;
     }
     size_t unit = vt == VT_LPWSTR ? 2 : 1;
     if (cb < unit || cb % unit) return E_INVALIDDATA_;
@@ -1077,8 +1079,10 @@ static WINAPI HRESULT tt_MFCreateURLFromPath(const WCHAR *path, WCHAR **url)
     if (hr < 0) return hr;
     if (cch >= buf.size()) return E_FAIL;
     buf[cch] = 0;
-    *url = tt_co_wcsdup(buf.data());
-    return *url ? S_OK : E_OUTOFMEMORY;
+    WCHAR *u = tt_co_wcsdup(buf.data());
+    if (!u) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(url, &u, sizeof u)) { co_free(u); return E_POINTER; }
+    return S_OK;
 }
 
 /* platform identity: undocumented; MF version 2.0 (MF_VERSION 0x00020070) on a little-endian x86 */

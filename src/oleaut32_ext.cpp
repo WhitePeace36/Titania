@@ -203,10 +203,18 @@ static WINAPI HRESULT tt_VarDateFromUdate(UDATE_ *pudateIn, ULONG dwFlags, DATE 
     return tt_VarDateFromUdateEx(pudateIn, 0x0409, dwFlags, pdateOut);
 }
 
+static HRESULT oa_poke_bstr(BSTR *out, BSTR b, HRESULT fail_hr = E_POINTER)
+{
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &b, sizeof b)) { tt_SysFreeString(b); return fail_hr; }
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_VarMonthName(int iMonth, int fAbbrev, ULONG dwFlags, BSTR *pbstrOut)
 {
     if (!pbstrOut || iMonth < 1 || iMonth > 12) return E_INVALIDARG;
-    *pbstrOut = nullptr;
+    BSTR z = nullptr;
+    if (!tt_probe_poke_copy(pbstrOut, &z, sizeof z)) return E_POINTER;
     static const char16_t *const full[12] = {
         u"January", u"February", u"March", u"April", u"May", u"June",
         u"July", u"August", u"September", u"October", u"November", u"December"
@@ -219,14 +227,14 @@ static WINAPI HRESULT tt_VarMonthName(int iMonth, int fAbbrev, ULONG dwFlags, BS
     DWORD lctype = (fAbbrev ? 0x44u : 0x38u) + (DWORD)(iMonth - 1);
     std::u16string s = get_locale_str(0x0400 /* LOCALE_USER_DEFAULT */, lctype | no_ov,
                                       fAbbrev ? abbr[iMonth - 1] : full[iMonth - 1]);
-    *pbstrOut = u16_to_bstr(s);
-    return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+    return oa_poke_bstr(pbstrOut, u16_to_bstr(s), E_POINTER);
 }
 
 static WINAPI HRESULT tt_VarWeekdayName(int iWeekday, int fAbbrev, int iFirstDay, ULONG dwFlags, BSTR *pbstrOut)
 {
     if (!pbstrOut || iWeekday < 1 || iWeekday > 7 || iFirstDay < 0 || iFirstDay > 7) return E_INVALIDARG;
-    *pbstrOut = nullptr;
+    BSTR z = nullptr;
+    if (!tt_probe_poke_copy(pbstrOut, &z, sizeof z)) return E_POINTER;
     /* LOCALE_SDAYNAME1..7 are Mon..Sun (0x2A..0x30), abbrev 0x31..0x37.
      * In Automation: 1=Sunday, 2=Monday, ..., 7=Saturday; iFirstDay==0 uses LOCALE_IFIRSTDAYOFWEEK. */
     DWORD no_ov = (dwFlags & 0x0004) ? 0x80000000u : 0u;
@@ -246,8 +254,7 @@ static WINAPI HRESULT tt_VarWeekdayName(int iWeekday, int fAbbrev, int iFirstDay
     };
     DWORD lctype = (fAbbrev ? 0x31u : 0x2Au) + (DWORD)loc_idx;
     std::u16string s = get_locale_str(0x0400, lctype | no_ov, fAbbrev ? abbr[loc_idx] : full[loc_idx]);
-    *pbstrOut = u16_to_bstr(s);
-    return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+    return oa_poke_bstr(pbstrOut, u16_to_bstr(s), E_POINTER);
 }
 
 static WINAPI HRESULT tt_GetAltMonthNames(LCID lcid, WCHAR ***prgp)
@@ -447,8 +454,7 @@ HRESULT format_number_core(double val, LCID lcid, int num_dig, int inc_lead, int
         if (is_currency) res += curr_sym;
         res += body;
     }
-    *pbstrOut = u16_to_bstr(res);
-    return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+    return oa_poke_bstr(pbstrOut, u16_to_bstr(res), E_INVALIDARG);
 }
 
 bool wci_eq(const WCHAR *a, const char *b)
@@ -593,8 +599,7 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out, int
         if (*p == ':') { res += get_locale_str(lcid, 0x1E /* LOCALE_STIME */, u":"); p++; continue; }
         res.push_back((char16_t)*p++);
     }
-    *out = u16_to_bstr(res);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return oa_poke_bstr(out, u16_to_bstr(res), E_INVALIDARG);
 }
 
 /* the ';'-separated sections of a format, quotes and escapes kept */
@@ -730,8 +735,7 @@ HRESULT format_num_pattern(double val, const WCHAR *fmt, LCID lcid, BSTR *out)
             else place(res, ed, ei++, n_exp);
         }
     }
-    *out = u16_to_bstr(res);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return oa_poke_bstr(out, u16_to_bstr(res), E_INVALIDARG);
 }
 
 /* A string by a user format: '@' (a character or a space) and '&' (a character or nothing) placeholders filled from
@@ -767,8 +771,7 @@ HRESULT format_str_pattern(const WCHAR *str, const WCHAR *fmt, BSTR *out)
         k++;
     }
     while (pos < len) res.push_back(cs(str[pos++]));
-    *out = u16_to_bstr(res);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    return oa_poke_bstr(out, u16_to_bstr(res), E_INVALIDARG);
 }
 
 } // namespace
@@ -1624,8 +1627,7 @@ struct OleFontImpl final : IFont_ {
             tt::ScopedLock l(lock);
             nm = name;
         }
-        *pname = tt_alloc_bstr(nm.data(), nm.size());
-        return *pname ? S_OK : E_OUTOFMEMORY;
+        return oa_poke_bstr(pname, tt_alloc_bstr(nm.data(), nm.size()), E_POINTER);
     }
     HRESULT WINAPI put_Name(BSTR nm) override
     {
@@ -3845,10 +3847,8 @@ struct DispTypeInfoImpl final : ITypeInfo {
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
         if (iface) return iface->GetMops(memid, out);
-        if (!mops.empty()) {
-            *out = tt_alloc_bstr(mops.data(), mops.size());
-            return *out ? S_OK : E_OUTOFMEMORY;
-        }
+        if (!mops.empty())
+            return oa_poke_bstr(out, tt_alloc_bstr(mops.data(), mops.size()), E_POINTER);
         *out = nullptr;
         return S_OK;
     }
@@ -6166,10 +6166,8 @@ HRESULT WINAPI CreateTypeInfoView::GetMops(MEMBERID memid, BSTR *out)
         auto it = parent->mops.find(memid);
         if (it != parent->mops.end()) s = it->second;
     }
-    if (!s.empty()) {
-        *out = tt_alloc_bstr(s.data(), s.size());
-        return *out ? S_OK : E_OUTOFMEMORY;
-    }
+    if (!s.empty())
+        return oa_poke_bstr(out, tt_alloc_bstr(s.data(), s.size()), E_POINTER);
     return S_OK;
 }
 
@@ -7665,16 +7663,20 @@ struct LiveTypeComp final : ITypeComp {
 static HRESULT make_ti_typecomp(ITypeInfo *ti, ITypeComp **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = new (std::nothrow) LiveTypeComp(ti);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+    ITypeComp *tc = new (std::nothrow) LiveTypeComp(ti);
+    if (!tc) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &tc, sizeof tc)) { tc->Release(); return E_POINTER; }
+    return S_OK;
 }
 HRESULT WINAPI CreateTypeLibView::GetTypeComp(ITypeComp **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = new (std::nothrow) LiveTypeComp(parent);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+    ITypeComp *tc = new (std::nothrow) LiveTypeComp(parent);
+    if (!tc) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(out, &tc, sizeof tc)) { tc->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *phRefType)

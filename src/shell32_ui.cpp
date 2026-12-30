@@ -761,8 +761,17 @@ public:
         if (!picon || !tt_mem_writable(picon, sizeof(*picon))) return E_POINTER;
         HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetIcon, HANDLE, void *, int, UINT);
-        *picon = fn ? fn(hg.get(), i, flags) : nullptr;
-        return *picon ? S_OK : E_FAIL;
+        HANDLE h = fn ? fn(hg.get(), i, flags) : nullptr;
+        if (!h) {
+            HANDLE z = nullptr;
+            (void)tt_probe_poke_copy(picon, &z, sizeof z);
+            return E_FAIL;
+        }
+        if (!tt_probe_poke_copy(picon, &h, sizeof h)) {
+            if (auto di = TT_BUILTIN_FN("user32", DestroyIcon, BOOL, HANDLE)) di(h);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetImageInfo(int i, void *pInfo) override
     {
@@ -2570,23 +2579,33 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAssocHandler_u32 }); }
     HRESULT WINAPI GetName(WCHAR **ppsz) override
     {
-        if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
-        *ppsz = co_dup_w(exe_);
-        return *ppsz ? S_OK : E_OUTOFMEMORY;
+        if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz)) || !tt_poke_zero(ppsz, sizeof(*ppsz))) return E_POINTER;
+        WCHAR *s = co_dup_w(exe_);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppsz, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetUIName(WCHAR **ppsz) override
     {
-        if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
-        *ppsz = co_dup_w(ui_name_.empty() ? exe_ : ui_name_);
-        return *ppsz ? S_OK : E_OUTOFMEMORY;
+        if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz)) || !tt_poke_zero(ppsz, sizeof(*ppsz))) return E_POINTER;
+        WCHAR *s = co_dup_w(ui_name_.empty() ? exe_ : ui_name_);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppsz, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetIconLocation(WCHAR **ppszPath, int *pIndex) override
     {
-        if (!ppszPath || !pIndex || !tt_mem_writable(ppszPath, sizeof(*ppszPath)) || !tt_mem_writable(pIndex, sizeof(*pIndex)))
+        if (!ppszPath || !pIndex || !tt_mem_writable(ppszPath, sizeof(*ppszPath)) || !tt_mem_writable(pIndex, sizeof(*pIndex)) ||
+            !tt_poke_zero(ppszPath, sizeof(*ppszPath)) || !tt_poke_zero(pIndex, sizeof(*pIndex)))
             return E_POINTER;
-        *ppszPath = co_dup_w(exe_);
-        *pIndex = 0;
-        return *ppszPath ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = co_dup_w(exe_);
+        if (!s) return E_OUTOFMEMORY;
+        int idx = 0;
+        if (!tt_probe_poke_copy(pIndex, &idx, sizeof idx) || !tt_probe_poke_copy(ppszPath, &s, sizeof s)) {
+            tt_CoTaskMemFree(s);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI IsRecommended() override { return recommended_ ? S_OK : S_FALSE; }
     HRESULT WINAPI MakeDefault(const WCHAR *) override { return S_OK; }
