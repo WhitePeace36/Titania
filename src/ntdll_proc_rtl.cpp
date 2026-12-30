@@ -403,21 +403,6 @@ static_assert(sizeof(RTL_HEAP_TAG_INFO_) == (TT_64 ? 16 : 12), "RTL_HEAP_TAG_INF
 /* Genuine Win32 14-bit heap tag index limit: RtlCreateTagHeap returns first_index << 18 in ULONG */
 constexpr size_t MAX_WIN32_HEAP_TAG_INDEX = 0x3FFFu;
 
-template <typename Map>
-bool map_insert_oom_ok(const Map &m)
-{
-    size_t need = sizeof(typename Map::value_type) + 64u;
-    size_t next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t nb = std::max<size_t>(m.bucket_count(), (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 struct HeapTagRecord {
     WCHAR *guest_name; /* guest heap buffer (25 WCHARs: 24 chars + NUL) */
     ULONG allocs;
@@ -511,7 +496,7 @@ static WINAPI void tt_RtlProtectHeap(HANDLE heap, BOOLEAN make_readonly)
     tt::ScopedLock l(g_heap_extra_lock);
     auto it = g_heap_protected.find(heap);
     if (it != g_heap_protected.end()) it->second = (make_readonly != 0);
-    else if (map_insert_oom_ok(g_heap_protected)) g_heap_protected[heap] = (make_readonly != 0);
+    else if (tt::try_hash_insert_probe(g_heap_protected)) g_heap_protected[heap] = (make_readonly != 0);
 }
 
 static WINAPI BOOLEAN tt_RtlZeroHeap(HANDLE heap, ULONG flags)
@@ -640,15 +625,22 @@ static WINAPI ULONG tt_RtlCreateTagHeap(HANDLE heap, ULONG flags, const WCHAR *t
     bool ok = false;
     {
         tt::ScopedLock l(g_heap_extra_lock);
-        auto it = g_heap_tags.find(heap);
-        if (it != g_heap_tags.end() || map_insert_oom_ok(g_heap_tags)) {
-            HeapTagTable &tbl = (it != g_heap_tags.end()) ? it->second : g_heap_tags[heap];
-            if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX &&
-                tbl.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size()) {
-                size_t new_n = tbl.tags.size() + added.size();
-                if (tt::try_vec_grow(tbl.tags, new_n)) {
+        if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX) {
+            auto it = g_heap_tags.find(heap);
+            if (it != g_heap_tags.end()) {
+                HeapTagTable &tbl = it->second;
+                if (tbl.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size() &&
+                    tt::try_vec_grow(tbl.tags, tbl.tags.size() + added.size())) {
                     first_index = (ULONG)(tbl.tags.size() + 1u);
                     for (auto &rec : added) tbl.tags.push_back(rec);
+                    ok = true;
+                }
+            } else {
+                HeapTagTable tbl;
+                if (tt::try_vec_grow(tbl.tags, added.size()) && tt::try_hash_insert_probe(g_heap_tags)) {
+                    first_index = 1u;
+                    for (auto &rec : added) tbl.tags.push_back(rec);
+                    g_heap_tags.emplace(heap, std::move(tbl));
                     ok = true;
                 }
             }
@@ -1444,9 +1436,12 @@ static RcuDomain *rcu_domain_get_slow(void *domain, bool create, tt::UnwindUndo 
         if (ref_undo) ref_undo->held(it->second);
         return it->second;
     }
-    if (!map_insert_oom_ok(g_rtl_rcu_domains)) return nullptr;
     RcuDomain *d = new (std::nothrow) RcuDomain();
     if (!d) return nullptr;
+    if (!tt::try_hash_insert_probe(g_rtl_rcu_domains)) {
+        delete d;
+        return nullptr;
+    }
     d->refs = 2u; /* 1 for map ownership + 1 for caller */
     g_rtl_rcu_domains[domain] = d;
     RcuCacheSlot &s = g_rtl_rcu_cache[rcu_cache_slot(domain)];
@@ -1506,7 +1501,7 @@ static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
     bool ok = false;
     {
         tt::ScopedLock l(g_rtl_rcu_alloc_mu);
-        ok = map_insert_oom_ok(g_rtl_rcu_allocs);
+        ok = tt::try_hash_insert_probe(g_rtl_rcu_allocs);
         if (ok) g_rtl_rcu_allocs.insert(p);
     }
     if (!ok) {
@@ -1891,7 +1886,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
     bool ins_ok = false;
     {
         tt::ScopedLock l(g_ums_mu);
-        if (map_insert_oom_ok(g_ums_lists)) {
+        if (tt::try_hash_insert_probe(g_ums_lists)) {
             id = (g_ums_next += 4u) | 2u;
             g_ums_lists[id] = std::move(o);
             ins_ok = true;
@@ -1983,7 +1978,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
     bool ins_ok = false;
     {
         tt::ScopedLock l(g_ums_mu);
-        if (map_insert_oom_ok(g_ums_ctxs)) {
+        if (tt::try_hash_insert_probe(g_ums_ctxs)) {
             id = (g_ums_next += 4u) | 2u;
             g_ums_ctxs[id] = std::move(o);
             ins_ok = true;
@@ -2925,7 +2920,7 @@ static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size)
     bool ok = false;
     {
         tt::ScopedLock l(g_rtl_dbg_mu);
-        ok = map_insert_oom_ok(g_rtl_dbg_allocs);
+        ok = tt::try_hash_insert_probe(g_rtl_dbg_allocs);
         if (ok) g_rtl_dbg_allocs.insert(p);
     }
     if (!ok) {

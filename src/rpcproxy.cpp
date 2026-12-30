@@ -934,21 +934,6 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     }
     return S_OK;
 }
-template <class C>
-static bool rpc_hash_insert_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static void free_unregistered_proxy(void *arg)
 {
     auto *sp = static_cast<StdProxy *>(arg);
@@ -1074,7 +1059,7 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     bool map_ok = false;
     {
         tt::ScopedLock l(stdproxy_live_lock);
-        if (live_stdproxies.find(&p->PVtbl) != live_stdproxies.end() || rpc_hash_insert_oom_ok(live_stdproxies)) {
+        if (live_stdproxies.find(&p->PVtbl) != live_stdproxies.end() || tt::try_hash_insert_probe(live_stdproxies)) {
             live_stdproxies[&p->PVtbl] = p;
             map_ok = true;
         }

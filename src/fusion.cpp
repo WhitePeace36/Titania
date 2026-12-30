@@ -1537,20 +1537,6 @@ static std::u16string u16_from_uint(unsigned v)
     return out;
 }
 
-template <class C>
-static bool fusion_hash_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t bc = c.bucket_count() >= (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash = 0;
-        if (!tt::checked_mul(bc, (size_t)3u * sizeof(void *), &rehash) || !tt::checked_add(need, rehash, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 class AssemblyNameImpl;
 static pthread_mutex_t g_live_asm_names_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<AssemblyNameImpl *> g_live_asm_names;
@@ -1617,7 +1603,7 @@ public:
     bool publish()
     {
         pthread_mutex_lock(&g_live_asm_names_lock);
-        if (!fusion_hash_oom_ok(g_live_asm_names)) {
+        if (!tt::try_hash_insert_probe(g_live_asm_names)) {
             pthread_mutex_unlock(&g_live_asm_names_lock);
             return false;
         }

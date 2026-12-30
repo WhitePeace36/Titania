@@ -24209,3 +24209,25 @@ src/kernel32_console_vdm_ext.cpp      ^test_h50_p1_uni8_hash_b_1440\b
 src/kernel32_ext.cpp                  ^test_h50_p1_uni8_hash_b_1440\b
 src/kernel32_more.cpp                 ^test_h50_p1_uni8_hash_b_1440\b
 tests/test_h50_p1_uni8_hash_b_1440.c  ^test_h50_p1_uni8_hash_b_1440\b
+# test_h50_p1_uni8_hash_d_1440: Bug Hunt 50 H50-UNI-08 batch D hash probe unification (20 files)
+src/com_runtime.cpp                   ^test_h50_p1_uni8_hash_d_1440\b
+src/fusion.cpp                        ^test_h50_p1_uni8_hash_d_1440\b
+src/mfsource.cpp                      ^test_h50_p1_uni8_hash_d_1440\b
+src/mshtml_dom.cpp                    ^test_h50_p1_uni8_hash_d_1440\b
+src/ntdll_proc_rtl.cpp                ^test_h50_p1_uni8_hash_d_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_h50_p1_uni8_hash_d_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h50_p1_uni8_hash_d_1440\b
+src/ntdll_trace_ext.cpp               ^test_h50_p1_uni8_hash_d_1440\b
+src/ole32_storage.cpp                 ^test_h50_p1_uni8_hash_d_1440\b
+src/oleaut32_ext.cpp                  ^test_h50_p1_uni8_hash_d_1440\b
+src/p2_inst_ext.cpp                   ^test_h50_p1_uni8_hash_d_1440\b
+src/p2_web_ifaces.cpp                 ^test_h50_p1_uni8_hash_d_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h50_p1_uni8_hash_d_1440\b
+src/p3_adsldpc.cpp                    ^test_h50_p1_uni8_hash_d_1440\b
+src/perflib.cpp                       ^test_h50_p1_uni8_hash_d_1440\b
+src/pipe.cpp                          ^test_h50_p1_uni8_hash_d_1440\b
+src/process_thread.cpp                ^test_h50_p1_uni8_hash_d_1440\b
+src/profile.cpp                       ^test_h50_p1_uni8_hash_d_1440\b
+src/rpc_rt.cpp                        ^test_h50_p1_uni8_hash_d_1440\b
+src/rpcproxy.cpp                      ^test_h50_p1_uni8_hash_d_1440\b
+tests/test_h50_p1_uni8_hash_d_1440.c  ^test_h50_p1_uni8_hash_d_1440\b

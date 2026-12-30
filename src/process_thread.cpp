@@ -52,18 +52,7 @@ bool tt_thread_boost_get(const tt_thread *t)
 template <typename Map>
 static bool try_map_ensure_insert(Map &m, const typename Map::key_type &k)
 {
-    if (m.find(k) != m.end()) return true;
-    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
-    if (__builtin_add_overflow(m.size(), (size_t)1u, &next_sz)) return false;
-    size_t cur_bc = m.bucket_count();
-    if (cur_bc == 0 || next_sz >= cur_bc) {
-        size_t base = cur_bc >= 16u ? cur_bc : 16u;
-        size_t bbytes = 0;
-        if (__builtin_mul_overflow(base, (size_t)3u * sizeof(void *), &bbytes) ||
-            __builtin_add_overflow(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
+    return m.find(k) != m.end() || tt::try_hash_insert_probe(m);
 }
 static void nt_prio_erase_serial(uint64_t serial);
 static void thread_boost_set(const tt_thread *t, bool dis)

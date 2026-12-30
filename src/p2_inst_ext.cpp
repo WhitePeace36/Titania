@@ -2229,16 +2229,7 @@ static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags
                 size_t dsl = upath.rfind('/');
                 std::string dkey = (dsl != std::string::npos) ? upath.substr(0, dsl + 1) : std::string("./");
                 if (st->dirty_dirs.find(dkey) == st->dirty_dirs.end()) {
-                    size_t next_sz = 0, need = sizeof(std::string) + 64u, bbytes = 0;
-                    const size_t bc = st->dirty_dirs.bucket_count();
-                    bool can_ins = tt::checked_add(st->dirty_dirs.size(), (size_t)1u, &next_sz) &&
-                                   tt::checked_add(need, dkey.size(), &need);
-                    if (can_ins && next_sz >= bc) {
-                        const size_t next_b = std::max<size_t>(bc, (size_t)16u);
-                        can_ins = tt::checked_mul(next_b, (size_t)3u * sizeof(void *), &bbytes) &&
-                                  tt::checked_add(need, bbytes, &need);
-                    }
-                    if (can_ins && tt::try_alloc_probe(need)) st->dirty_dirs.insert(std::move(dkey));
+                    if (tt::try_hash_insert_probe(st->dirty_dirs, dkey.size())) st->dirty_dirs.insert(std::move(dkey));
                     else if (tt_sync_folder(upath.c_str()) != 0) { err = ERROR_WRITE_FAULT_; ok = false; break; }
                 }
             }
@@ -5119,12 +5110,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         mstask_dll_refs++;
         tt::ScopedLock l(live_lock());
         auto &ls = live_set();
-        size_t bc = ls.bucket_count();
-        size_t nb = (ls.size() + 1u >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-        size_t rehash_b = 0, need = 0;
-        if (!__builtin_mul_overflow(nb, 3u * sizeof(void *), &rehash_b) &&
-            !__builtin_add_overflow(rehash_b, sizeof(void *) + 64u, &need) &&
-            tt::try_alloc_probe(need))
+        if (tt::try_hash_insert_probe(ls))
             ls.insert(static_cast<void *>(static_cast<IScheduledWorkItem_ *>(this)));
     }
     ~MsTaskImpl()

@@ -5171,15 +5171,7 @@ ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
 }
 static bool ctl_try_set_insert(std::unordered_set<void *> &s, void *p)
 {
-    size_t need = 64u, next_sz = 0;
-    if (!tt::checked_add(s.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= s.bucket_count()) {
-        size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(s.bucket_count(), 16u), 3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    if (!tt::try_alloc_probe(need)) return false;
+    if (!tt::try_hash_insert_probe(s)) return false;
     s.insert(p);
     return true;
 }

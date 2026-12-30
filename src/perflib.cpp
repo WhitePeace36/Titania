@@ -525,22 +525,6 @@ static WINAPI ULONG tt_PerfStopProvider(HANDLE h)
     delete p;
     return 0;
 }
-template <typename C>
-static bool perflib_hash_probe_bytes(const C &c, size_t *out) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u;
-    size_t bc = c.bucket_count(), next = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next)) return false;
-    if (next >= bc) {
-        size_t base = bc < 16u ? 16u : bc, buckets = 0, bbytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u, &buckets) ||
-            !tt::checked_mul(buckets, sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
 static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl, ULONG size)
 {
     if (!tmpl || size < sizeof *tmpl) return ERR_INVALID_PARAMETER;
@@ -572,8 +556,7 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
     if (!tt::try_vec_grow(p->sets, p->sets.size() + 1)) return ERR_OUTOFMEMORY;
     Counterset *s = new (std::nothrow) Counterset();
     if (!s) return ERR_OUTOFMEMORY;
-    size_t map_need = 0;
-    if (!perflib_hash_probe_bytes(p->sets_by_guid, &map_need) || !tt::try_alloc_probe(map_need)) {
+    if (!tt::try_hash_insert_probe(p->sets_by_guid)) {
         delete s;
         return ERR_OUTOFMEMORY;
     }
@@ -637,9 +620,9 @@ static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID
     if (!i) { delete ie; tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
     size_t m1 = 0, m2 = 0, m3 = 0, map_need = 0;
     bool need_cnt = p->inst_count_by_set.find(set_g) == p->inst_count_by_set.end();
-    if (!perflib_hash_probe_bytes(p->inst_by_ptr, &m1) ||
-        !perflib_hash_probe_bytes(p->inst_by_key, &m2) ||
-        (need_cnt && !perflib_hash_probe_bytes(p->inst_count_by_set, &m3)) ||
+    if (!tt::hash_insert_probe_bytes(p->inst_by_ptr, &m1) ||
+        !tt::hash_insert_probe_bytes(p->inst_by_key, &m2) ||
+        (need_cnt && !tt::hash_insert_probe_bytes(p->inst_count_by_set, &m3)) ||
         !tt::checked_add(m1, m2, &map_need) ||
         !tt::checked_add(map_need, m3, &map_need) ||
         !tt::try_alloc_probe(map_need)) {

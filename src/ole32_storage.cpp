@@ -896,17 +896,7 @@ public:
     bool publish()
     {
         tt::ScopedLock l(live_storage_lock);
-        size_t need = sizeof(decltype(live_storages)::value_type) + 64u, next_sz = 0;
-        if (!tt::checked_add(live_storages.size(), (size_t)1u, &next_sz)) return false;
-        size_t bc = live_storages.bucket_count();
-        if (bc == 0 || next_sz >= bc) {
-            size_t base = bc >= 16u ? bc : 16u;
-            size_t bytes = 0;
-            if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bytes) ||
-                !tt::checked_add(need, bytes, &need))
-                return false;
-        }
-        if (!tt::try_alloc_probe(need)) return false;
+        if (!tt::try_hash_insert_probe(live_storages)) return false;
         live_storages[static_cast<const void *>(static_cast<IStorage *>(this))] = this;
         return true;
     }

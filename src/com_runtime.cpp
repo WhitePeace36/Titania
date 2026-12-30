@@ -1602,16 +1602,7 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
 static bool try_hmod_set_insert(std::unordered_set<HMODULE> &set, HMODULE m)
 {
     if (set.find(m) != set.end()) return true;
-    if (set.size() >= set.max_size()) return false;
-    size_t need = sizeof(HMODULE) + (size_t)64u;
-    size_t bc = set.bucket_count();
-    if (set.size() + 1u >= bc) {
-        size_t rb = 0;
-        if (!tt::checked_mul(std::max<size_t>(bc, (size_t)16u), (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    if (!tt::try_alloc_probe(need)) return false;
+    if (set.size() >= set.max_size() || !tt::try_hash_insert_probe(set)) return false;
     set.insert(m);
     return true;
 }

@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
 #include "wic.h"
@@ -7243,14 +7244,9 @@ static bool style_bucket_push(std::unordered_map<std::u16string, std::vector<siz
 {
     auto it = map.find(key);
     if (it == map.end()) {
-        size_t need_bytes = 0;
-        if (map.size() + 1u >= map.bucket_count()) {
-            size_t bc = std::max<size_t>(map.bucket_count(), 16u);
-            if (!tt::checked_mul(bc, 3u * sizeof(void *), &need_bytes) || !tt::try_alloc_probe(need_bytes))
-                return false;
-        }
         std::u16string kcopy;
-        if (!try_u16_assign(kcopy, key.data(), key.size())) return false;
+        if (!try_u16_assign(kcopy, key.data(), key.size()) || !tt::try_hash_insert_probe(map))
+            return false;
         auto ins = map.emplace(std::move(kcopy), std::vector<size_t>());
         it = ins.first;
     }

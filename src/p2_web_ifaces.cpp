@@ -4929,24 +4929,6 @@ static std::shared_ptr<SomTypeData> get_or_make_builtin_type(SomModel &m, const 
     return t;
 }
 
-template <class Map>
-static bool som_map_oom_ok(const Map &m, size_t extra_bytes = 0)
-{
-    size_t next_sz = 0, need = sizeof(typename Map::value_type) + 64u;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz) ||
-        !tt::checked_add(need, extra_bytes, &need))
-        return false;
-    const size_t bc = m.bucket_count();
-    if (next_sz >= bc) {
-        const size_t next_b = std::max<size_t>(bc, (size_t)16u);
-        size_t bbytes = 0;
-        if (!tt::checked_mul(next_b, (size_t)3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static std::shared_ptr<SomTypeData> resolve_type_ref(SomModel &m, const std::string &qname)
 {
     if (qname.empty()) return get_or_make_builtin_type(m, "anyType");
@@ -5199,7 +5181,7 @@ static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr
         std::unordered_map<std::string, std::shared_ptr<SomIdConstraintData>> keys_by_name;
         for (auto &k : e->id_constraints) {
             if (k && k->item_type != kSomKeyref && keys_by_name.find(k->name) == keys_by_name.end()) {
-                if (!som_map_oom_ok(keys_by_name, k->name.size())) return nullptr;
+                if (!tt::try_hash_insert_probe(keys_by_name, k->name.size())) return nullptr;
                 keys_by_name.emplace(k->name, k);
             }
         }
@@ -5231,7 +5213,7 @@ static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *targ
             if (auto t = parse_xsd_type(*m, c, m->target_ns, 0)) {
                 if (!tt::try_vec_grow(m->types, m->types.size() + 1)) return nullptr;
                 if (m->types_by_name.find(t->name) == m->types_by_name.end()) {
-                    if (!som_map_oom_ok(m->types_by_name, t->name.size())) return nullptr;
+                    if (!tt::try_hash_insert_probe(m->types_by_name, t->name.size())) return nullptr;
                     m->types_by_name.emplace(t->name, t);
                 }
                 m->types.push_back(std::move(t));
@@ -5301,7 +5283,7 @@ static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *targ
             if (!e) continue;
             auto it = elems_by_name.find(e->name);
             if (it == elems_by_name.end()) {
-                if (!som_map_oom_ok(elems_by_name, e->name.size())) return nullptr;
+                if (!tt::try_hash_insert_probe(elems_by_name, e->name.size())) return nullptr;
                 elems_by_name.emplace(e->name, ElemSlot{ e, {} });
             } else if (!it->second.second) {
                 it->second.second = e;

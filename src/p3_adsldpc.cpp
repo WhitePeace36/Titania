@@ -510,28 +510,6 @@ struct LexerSideState {
     bool excl_dis = false;
     bool fslash_dis = false;
 };
-template <class M>
-static bool ads_map_probe_bytes(const M &m, size_t node_bytes, size_t *out)
-{
-    size_t need = node_bytes, next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = m.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t rb = 0;
-        if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    *out = need;
-    return true;
-}
-template <class M>
-static bool ads_map_can_insert(const M &m, size_t node_bytes)
-{
-    size_t need = 0;
-    return ads_map_probe_bytes(m, node_bytes, &need) && tt::try_alloc_probe(need);
-}
-
 static std::unordered_map<void *, LexerSideState> g_lexers;
 
 static ADS_THISCALL CLexerObj_ *tt_CLexer_ctor(CLexerObj_ *self)
@@ -541,7 +519,7 @@ static ADS_THISCALL CLexerObj_ *tt_CLexer_ctor(CLexerObj_ *self)
     pthread_mutex_lock(&g_lexer_mu);
     auto it = g_lexers.find(self);
     if (it != g_lexers.end()) it->second = LexerSideState{};
-    else if (ads_map_can_insert(g_lexers, 128u)) g_lexers.emplace(self, LexerSideState{});
+    else if (tt::try_hash_insert_probe(g_lexers)) g_lexers.emplace(self, LexerSideState{});
     pthread_mutex_unlock(&g_lexer_mu);
     return self;
 }
@@ -562,7 +540,7 @@ static ADS_THISCALL HRESULT tt_CLexer_InitializePath(CLexerObj_ *self, WCHAR *sz
     pthread_mutex_lock(&g_lexer_mu);
     auto it = g_lexers.find(self);
     if (it == g_lexers.end()) {
-        if (!ads_map_can_insert(g_lexers, 128u)) {
+        if (!tt::try_hash_insert_probe(g_lexers)) {
             pthread_mutex_unlock(&g_lexer_mu);
             return E_OUTOFMEMORY_;
         }
@@ -580,7 +558,7 @@ static ADS_THISCALL void tt_CLexer_SetAtDisabler(CLexerObj_ *self, BOOL bFlag)
     pthread_mutex_lock(&g_lexer_mu);
     auto it = g_lexers.find(self);
     if (it == g_lexers.end()) {
-        if (!ads_map_can_insert(g_lexers, 128u)) { pthread_mutex_unlock(&g_lexer_mu); return; }
+        if (!tt::try_hash_insert_probe(g_lexers)) { pthread_mutex_unlock(&g_lexer_mu); return; }
         it = g_lexers.emplace(self, LexerSideState{}).first;
     }
     it->second.at_dis = (bFlag != 0);
@@ -593,7 +571,7 @@ static ADS_THISCALL void tt_CLexer_SetExclaimnationDisabler(CLexerObj_ *self, BO
     pthread_mutex_lock(&g_lexer_mu);
     auto it = g_lexers.find(self);
     if (it == g_lexers.end()) {
-        if (!ads_map_can_insert(g_lexers, 128u)) { pthread_mutex_unlock(&g_lexer_mu); return; }
+        if (!tt::try_hash_insert_probe(g_lexers)) { pthread_mutex_unlock(&g_lexer_mu); return; }
         it = g_lexers.emplace(self, LexerSideState{}).first;
     }
     it->second.excl_dis = (bFlag != 0);
@@ -606,7 +584,7 @@ static ADS_THISCALL void tt_CLexer_SetFSlashDisabler(CLexerObj_ *self, BOOL bFla
     pthread_mutex_lock(&g_lexer_mu);
     auto it = g_lexers.find(self);
     if (it == g_lexers.end()) {
-        if (!ads_map_can_insert(g_lexers, 128u)) { pthread_mutex_unlock(&g_lexer_mu); return; }
+        if (!tt::try_hash_insert_probe(g_lexers)) { pthread_mutex_unlock(&g_lexer_mu); return; }
         it = g_lexers.emplace(self, LexerSideState{}).first;
     }
     it->second.fslash_dis = (bFlag != 0);
@@ -2465,7 +2443,7 @@ static AdsLdapMsg *store_msg(std::unique_ptr<AdsLdapMsg> m)
     m->msg_id = g_next_msg_id.fetch_add(1, std::memory_order_relaxed);
     AdsLdapMsg *raw = m.get();
     pthread_mutex_lock(&g_ldap_mu);
-    if (!ads_map_can_insert(g_msgs, 128u)) {
+    if (!tt::try_hash_insert_probe(g_msgs)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return nullptr;
     }
@@ -2488,7 +2466,7 @@ static WINAPI HRESULT tt_LdapOpenObject2(const WCHAR *szDomainName, const WCHAR 
     sp->port = (dwPort && dwPort != (DWORD)-1) ? dwPort : 389u;
     void *key = sp.get();
     pthread_mutex_lock(&g_ldap_mu);
-    if (!ads_map_can_insert(g_sessions, 128u)) {
+    if (!tt::try_hash_insert_probe(g_sessions)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return E_OUTOFMEMORY_;
     }
@@ -2547,12 +2525,11 @@ static WINAPI HRESULT tt_LdapcSetStickyServer(const WCHAR *szDomain, const WCHAR
         if (it != g_sticky_servers.end()) {
             it->second = std::move(s);
         } else {
-            size_t db = 0, sb = 0, nb = 0;
+            size_t db = 0, sb = 0, extra = 0;
             if (!tt::checked_mul(dk.size(), sizeof(char16_t), &db) ||
                 !tt::checked_mul(s.size(), sizeof(char16_t), &sb) ||
-                !tt::checked_add(db, sb, &nb) ||
-                !tt::checked_add(nb, (size_t)128u, &nb) ||
-                !ads_map_can_insert(g_sticky_servers, nb)) {
+                !tt::checked_add(db, sb, &extra) ||
+                !tt::try_hash_insert_probe(g_sticky_servers, extra)) {
                 pthread_mutex_unlock(&g_ldap_mu);
                 return E_OUTOFMEMORY_;
             }
@@ -3029,7 +3006,7 @@ static WINAPI HRESULT tt_LdapSearchInitPage(void *hLdap, const WCHAR *base, ULON
     if (sizelimit && ps->all_results.size() > sizelimit) ps->all_results.resize(sizelimit);
     void *key = ps.get();
     pthread_mutex_lock(&g_ldap_mu);
-    if (!ads_map_can_insert(g_pages, 128u)) {
+    if (!tt::try_hash_insert_probe(g_pages)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return E_OUTOFMEMORY_;
     }
@@ -3067,11 +3044,15 @@ static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *time
         size_t take = page_size ? std::min<size_t>(page_size, ps.all_results.size() - ps.offset)
                                 : (ps.all_results.size() - ps.offset);
         std::unique_ptr<AdsLdapMsg> m(new (std::nothrow) AdsLdapMsg());
-        if (!m || !tt::try_vec_grow(m->results, take) || !ads_map_can_insert(g_msgs, 128u)) {
+        if (!m || !tt::try_vec_grow(m->results, take)) {
             pthread_mutex_unlock(&g_ldap_mu);
             return E_OUTOFMEMORY_;
         }
         m->results.assign(ps.all_results.begin() + ps.offset, ps.all_results.begin() + ps.offset + take);
+        if (!tt::try_hash_insert_probe(g_msgs)) {
+            pthread_mutex_unlock(&g_ldap_mu);
+            return E_OUTOFMEMORY_;
+        }
         m->msg_id = g_next_msg_id.fetch_add(1, std::memory_order_relaxed);
         raw_msg = m.get();
         g_msgs.emplace(raw_msg, std::move(m));
@@ -3118,7 +3099,7 @@ static WINAPI HRESULT tt_LdapFirstEntry(void *hLdap, void *res, void **ppEntry)
     cur->msg = it->second.get();
     cur->index = 0;
     void *key = cur.get();
-    if (!ads_map_can_insert(g_entry_cursors, 128u)) {
+    if (!tt::try_hash_insert_probe(g_entry_cursors)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return E_OUTOFMEMORY_;
     }
@@ -3149,7 +3130,7 @@ static WINAPI HRESULT tt_LdapNextEntry(void *hLdap, void *pEntry, void **ppNextE
     cur->msg = it->second->msg;
     cur->index = it->second->index + 1;
     void *key = cur.get();
-    if (!ads_map_can_insert(g_entry_cursors, 128u)) {
+    if (!tt::try_hash_insert_probe(g_entry_cursors)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return E_OUTOFMEMORY_;
     }
@@ -3226,7 +3207,7 @@ static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **pp
         first = iter->names[0];
         iter->next_idx = 1;
         key = iter.get();
-        if (!ads_map_can_insert(g_attr_iters, 128u)) {
+        if (!tt::try_hash_insert_probe(g_attr_iters)) {
             pthread_mutex_unlock(&g_ldap_mu);
             return E_OUTOFMEMORY_;
         }
@@ -3616,7 +3597,7 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
     if (it != g_schemas_by_server.end()) {
         auto sp = it->second;
         if (g_schemas.find(sp.get()) == g_schemas.end()) {
-            if (!ads_map_can_insert(g_schemas, 128u)) {
+            if (!tt::try_hash_insert_probe(g_schemas)) {
                 pthread_mutex_unlock(&g_schema_mu);
                 return nullptr;
             }
@@ -3626,9 +3607,8 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
         pthread_mutex_unlock(&g_schema_mu);
         return sp;
     }
-    size_t kb = 0, node_b = 0, b1 = 0, b2 = 0, total = 0;
-    if (!tt::checked_mul(key.size(), sizeof(char16_t), &kb) ||
-        !tt::checked_add(kb, (size_t)128u, &node_b)) {
+    size_t kb = 0, b1 = 0, b2 = 0, total = 0;
+    if (!tt::checked_mul(key.size(), sizeof(char16_t), &kb)) {
         pthread_mutex_unlock(&g_schema_mu);
         return nullptr;
     }
@@ -3638,8 +3618,8 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
         return nullptr;
     }
     sp->server.assign(key);
-    if (!ads_map_probe_bytes(g_schemas_by_server, node_b, &b1) ||
-        !ads_map_probe_bytes(g_schemas, 128u, &b2) ||
+    if (!tt::hash_insert_probe_bytes(g_schemas_by_server, &b1, kb) ||
+        !tt::hash_insert_probe_bytes(g_schemas, &b2) ||
         !tt::checked_add(b1, b2, &total) ||
         !tt::try_alloc_probe(total)) {
         pthread_mutex_unlock(&g_schema_mu);
@@ -4326,7 +4306,7 @@ static WINAPI HRESULT tt_ADSIOpenDSObject(const WCHAR *pszDNName, const WCHAR *p
 
     void *key = obj.get();
     pthread_mutex_lock(&g_adsi_mu);
-    if (!ads_map_can_insert(g_adsi_objs, 128u)) {
+    if (!tt::try_hash_insert_probe(g_adsi_objs)) {
         pthread_mutex_unlock(&g_adsi_mu);
         return E_OUTOFMEMORY_;
     }
@@ -4617,7 +4597,7 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
     if (prefs.dwSizeLimit && sh->rows.size() > prefs.dwSizeLimit) sh->rows.resize(prefs.dwSizeLimit);
     void *key = sh.get();
     pthread_mutex_lock(&g_ldap_mu);
-    if (!ads_map_can_insert(g_searches, 128u)) {
+    if (!tt::try_hash_insert_probe(g_searches)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return E_OUTOFMEMORY_;
     }
@@ -5045,7 +5025,7 @@ static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, cons
                                   attr_ptrs.empty() ? nullptr : attr_ptrs.data(), 0);
     void *key = sh.get();
     pthread_mutex_lock(&g_ldap_mu);
-    if (!ads_map_can_insert(g_searches, 128u)) {
+    if (!tt::try_hash_insert_probe(g_searches)) {
         pthread_mutex_unlock(&g_ldap_mu);
         return E_OUTOFMEMORY_;
     }

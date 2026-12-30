@@ -2115,21 +2115,6 @@ static WINAPI NTSTATUS_S tt_RtlAppxIsFileOwnedByTrustedInstaller(HANDLE file, BO
     return ST_OK;
 }
 
-template <class C>
-static bool sec_hash_insert_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_bytes = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
-            !tt::checked_add(need, rehash_bytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static WINAPI void *tt_RtlCreateBoundaryDescriptor(const UNICODE_STRING *name, ULONG flags)
 {
     NTSTATUS pst = 0;
@@ -2143,7 +2128,7 @@ static WINAPI void *tt_RtlCreateBoundaryDescriptor(const UNICODE_STRING *name, U
     uintptr_t id = 0;
     {
         tt::ScopedLock l(g_bd_mu);
-        if (!sec_hash_insert_oom_ok(g_bd_map)) return nullptr;
+        if (!tt::try_hash_insert_probe(g_bd_map)) return nullptr;
         id = (g_bd_next_id += 4u) | 2u;
         while (!id || g_bd_map.find(id) != g_bd_map.end()) id = (g_bd_next_id += 4u) | 2u;
         g_bd_map[id] = std::move(o);
@@ -2242,7 +2227,7 @@ static WINAPI NTSTATUS_S tt_RtlSetProtectedPolicy(const GUID *guid, ULONG_PTR va
             prev = it->second;
             it->second = val;
         } else {
-            if (!sec_hash_insert_oom_ok(g_ppol_map)) return ST_NO_MEMORY_S;
+            if (!tt::try_hash_insert_probe(g_ppol_map)) return ST_NO_MEMORY_S;
             g_ppol_map.emplace(k, val);
         }
     }

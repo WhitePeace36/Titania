@@ -107,21 +107,6 @@ static bool rpc_try_str_assign(std::string &dst, const std::string &src) noexcep
     dst.assign(src.data(), src.size());
     return true;
 }
-template <typename C>
-static bool rpc_hash_can_insert(const C &c, size_t extra = 0) noexcept
-{
-    size_t total = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (extra && !tt::checked_add(total, extra, &total)) return false;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    size_t bc = c.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t rb = 0;
-        if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(total, rb, &total))
-            return false;
-    }
-    return tt::try_alloc_probe(total);
-}
 static bool rpc_poke_ptr(void *dst, void *val) { return tt_poke((void **)dst, val); }
 struct GuidHash { size_t operator()(const GUID &g) const { return (size_t)tt_fnv1a_64(&g, sizeof(g)); } };
 struct GuidEq { bool operator()(const GUID &a, const GUID &b) const { return tt_guid_eq(a, b); } };
@@ -202,7 +187,7 @@ static bool rpc_buf_track(void *p)
 {
     if (!p) return true;
     tt::ScopedLock l(g_rpc_bufs_lock);
-    if (!rpc_hash_can_insert(g_rpc_bufs)) return false;
+    if (!tt::try_hash_insert_probe(g_rpc_bufs)) return false;
     g_rpc_bufs.insert(p);
     return true;
 }
@@ -252,7 +237,7 @@ void *binding_publish(Binding *b)
 {
     BindShard &s = bind_shard(b);
     tt::ScopedWrLock l(s.lock);
-    if (!rpc_hash_can_insert(s.bindings)) return nullptr;
+    if (!tt::try_hash_insert_probe(s.bindings)) return nullptr;
     s.bindings.insert(b);
     return b;
 }
@@ -877,7 +862,7 @@ DWORD WINAPI conn_thread(void *p)
         if (it == assocs->end()) {
             a = new (std::nothrow) Assoc;
             if (a) {
-                if (!rpc_hash_can_insert(*assocs, k.size() + 1u)) {
+                if (!tt::try_hash_insert_probe(*assocs, k.size() + 1u)) {
                     delete a;
                     a = nullptr;
                 } else {
@@ -1479,7 +1464,7 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
     {
         BindShard &s = bind_shard(c);
         tt::ScopedWrLock l(s.lock);
-        if (!rpc_hash_can_insert(s.cctx)) { delete c; return RPC_S_OUT_OF_MEMORY; }
+        if (!tt::try_hash_insert_probe(s.cctx)) { delete c; return RPC_S_OUT_OF_MEMORY; }
         __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);   /* the context handle keeps the association */
         s.cctx.insert(c);
     }
@@ -1525,7 +1510,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
         s->users = 1;
         {
             tt::ScopedLock l(srv_lock);
-            if (!rpc_hash_can_insert(g_live_sctx) || !tt::try_vec_grow(call->ctxs, call->ctxs.size() + 1u)) {
+            if (!tt::try_vec_grow(call->ctxs, call->ctxs.size() + 1u) || !tt::try_hash_insert_probe(g_live_sctx)) {
                 delete s;
                 *status = RPC_S_OUT_OF_MEMORY;
                 return nullptr;
@@ -1594,7 +1579,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_alloc_standalone(void)
     s->users = 1;
     {
         tt::ScopedLock l(srv_lock);
-        if (!rpc_hash_can_insert(g_live_sctx)) { delete s; return nullptr; }
+        if (!tt::try_hash_insert_probe(g_live_sctx)) { delete s; return nullptr; }
         g_live_sctx.insert(&s->h);
     }
     return &s->h;
@@ -1656,7 +1641,7 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)
             del = sctx_drop_hold_locked(s, hold);
         } else {
             if (!s->registered) {
-                if (!call || !rpc_hash_can_insert(call->assoc->ctxs)) {
+                if (!call || !tt::try_hash_insert_probe(call->assoc->ctxs)) {
                     del = sctx_drop_hold_locked(s, hold);
                 } else {
                     s->uuid = fresh_uuid;
@@ -2183,10 +2168,10 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
         bucket.push_back(std::move(entry));
         return 0;
     }
-    if (!rpc_hash_can_insert(*itf_map)) return RPC_S_OUT_OF_MEMORY;
     std::vector<std::shared_ptr<Itf>> bucket;
     if (!tt::try_vec_grow(bucket, 1)) return RPC_S_OUT_OF_MEMORY;
     bucket.push_back(std::move(entry));
+    if (!tt::try_hash_insert_probe(*itf_map)) return RPC_S_OUT_OF_MEMORY;
     itf_map->emplace(key, std::move(bucket));
     return 0;
 }

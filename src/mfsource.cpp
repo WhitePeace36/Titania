@@ -352,20 +352,6 @@ static std::unordered_set<const void *> g_live_stream_bs;
 static pthread_rwlock_t g_bsi_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const void *> g_live_bs_istream;
 
-template <class C>
-static bool live_can_insert(const C &c)
-{
-    size_t need = 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t nb = std::max<size_t>(c.bucket_count(), (size_t)16u);
-        size_t rb = 0;
-        if (!tt::checked_mul(nb, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 struct IByteCount : tt::IUnknown { ULONG n; };
 class ByteCount final : public tt::Com<ByteCount, IByteCount> {
     LONG live_refs_ = 1;
@@ -402,7 +388,7 @@ public:
         bool ok = false;
         {
             tt::ScopedWrLock l(g_mfsrc_live_lock);
-            if (live_can_insert(g_live_byte_counts)) {
+            if (tt::try_hash_insert_probe(g_live_byte_counts)) {
                 g_live_byte_counts.insert(static_cast<void *>(static_cast<IByteCount *>(bc)));
                 ok = true;
             }
@@ -781,7 +767,7 @@ public:
         bool ok = false;
         {
             tt::ScopedWrLock l(g_sbs_live_lock);
-            if (live_can_insert(g_live_stream_bs)) {
+            if (tt::try_hash_insert_probe(g_live_stream_bs)) {
                 g_live_stream_bs.insert(static_cast<const IMFByteStream_ *>(obj));
                 ok = true;
             }
@@ -1105,7 +1091,7 @@ public:
         bool ok = false;
         {
             tt::ScopedWrLock l(g_bsi_live_lock);
-            if (live_can_insert(g_live_bs_istream)) {
+            if (tt::try_hash_insert_probe(g_live_bs_istream)) {
                 g_live_bs_istream.insert(static_cast<const IStream_ *>(s));
                 ok = true;
             }
@@ -3332,7 +3318,7 @@ public:
         bool ok = false;
         {
             tt::ScopedWrLock l(g_mfsrc_live_lock);
-            if (live_can_insert(g_live_resolver_results)) {
+            if (tt::try_hash_insert_probe(g_live_resolver_results)) {
                 g_live_resolver_results.insert(static_cast<void *>(static_cast<IResolverResult *>(rr)));
                 ok = true;
             }

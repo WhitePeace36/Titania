@@ -21,6 +21,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/try_alloc.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -958,11 +959,7 @@ static WINAPI NTSTATUS tt_EtwNotificationRegister(const void *guid, ULONG type, 
     if (!reg_h) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(reg_h, sizeof *reg_h, &pst)) return pst;
     pthread_mutex_lock(&g_etw_mu);
-    size_t next_sz = 0, bc = g_etw_notifs.bucket_count(), b_bytes = 0, need = 0;
-    bool ok_sz = tt::checked_add(g_etw_notifs.size(), (size_t)1u, &next_sz);
-    size_t base = (ok_sz && next_sz >= bc) ? (bc > 16u ? bc : 16u) : 0u;
-    if (!ok_sz || !tt::checked_mul(base, sizeof(void *) * 3u, &b_bytes) ||
-        !tt::checked_add(b_bytes, sizeof(EtwNotifReg) + 64u, &need) || !tt::try_alloc_probe(need)) {
+    if (!tt::try_hash_insert_probe(g_etw_notifs)) {
         pthread_mutex_unlock(&g_etw_mu);
         return ST_NO_MEMORY;
     }

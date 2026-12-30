@@ -7034,15 +7034,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             for (char &ch : hl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
             tt::ScopedLock lk3(g_http_proto_mu);
             if (g_http_seen_hosts.find(hl) == g_http_seen_hosts.end()) {
-                size_t need = sizeof(std::string) + 32u;
-                size_t next_sz = 0;
-                bool ok_probe = tt::checked_add(g_http_seen_hosts.size(), (size_t)1, &next_sz);
-                if (ok_probe && next_sz >= g_http_seen_hosts.bucket_count()) {
-                    size_t rb = 0;
-                    ok_probe = tt::checked_mul(std::max<size_t>(16u, g_http_seen_hosts.bucket_count()), 3u * sizeof(void *), &rb) &&
-                               tt::checked_add(need, rb, &need);
-                }
-                if (ok_probe && tt::try_alloc_probe(need))
+                if (tt::try_hash_insert_probe(g_http_seen_hosts))
                     g_http_seen_hosts.insert(std::move(hl));
                 first_host = true;
             }

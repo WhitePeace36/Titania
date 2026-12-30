@@ -237,21 +237,6 @@ struct PortSecState {
 static pthread_mutex_t g_port_sec_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const PortChannel *, PortSecState> g_port_sec;
 
-template <class C>
-static bool port_umap_oom_ok(const C &c) noexcept
-{
-    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
-    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= c.bucket_count()) {
-        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
-        size_t rehash_b = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_b) ||
-            !tt::checked_add(need, rehash_b, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static void *port_capture_client_token(ULONG sqos_level, bool effective_only)
 {
     int cap = (int)(sqos_level <= 3u ? sqos_level : 2u);
@@ -268,7 +253,7 @@ static bool port_set_client_sqos(const PortChannel *cli, ULONG level, bool dynam
         tt::ScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(cli);
         if (it == g_port_sec.end()) {
-            if (!port_umap_oom_ok(g_port_sec)) {
+            if (!tt::try_hash_insert_probe(g_port_sec)) {
                 l.unlock();
                 if (connect_tok) tt_sec_release_pipe_token(connect_tok);
                 return false;
@@ -316,24 +301,31 @@ bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid,
         tt::ScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(target);
         if (it == g_port_sec.end()) {
-            if (!port_umap_oom_ok(g_port_sec)) {
+            const std::unordered_map<ULONG, PortMsgTok> empty_toks;
+            size_t b1 = 0, b2 = 0, total = 0;
+            if (!tt::hash_insert_probe_bytes(g_port_sec, &b1) ||
+                !tt::hash_insert_probe_bytes(empty_toks, &b2) ||
+                !tt::checked_add(b1, b2, &total) ||
+                !tt::try_alloc_probe(total)) {
                 l.unlock();
                 tt_sec_release_pipe_token(tok);
                 return false;
             }
             it = g_port_sec.emplace(target, PortSecState{}).first;
-        }
-        auto mit = it->second.msg_toks.find(mid);
-        if (mit != it->second.msg_toks.end()) {
-            old_tok = mit->second.tok;
-            mit->second = PortMsgTok{ tok, cid };
-        } else {
-            if (!port_umap_oom_ok(it->second.msg_toks)) {
-                l.unlock();
-                tt_sec_release_pipe_token(tok);
-                return false;
-            }
             it->second.msg_toks.emplace(mid, PortMsgTok{ tok, cid });
+        } else {
+            auto mit = it->second.msg_toks.find(mid);
+            if (mit != it->second.msg_toks.end()) {
+                old_tok = mit->second.tok;
+                mit->second = PortMsgTok{ tok, cid };
+            } else {
+                if (!tt::try_hash_insert_probe(it->second.msg_toks)) {
+                    l.unlock();
+                    tt_sec_release_pipe_token(tok);
+                    return false;
+                }
+                it->second.msg_toks.emplace(mid, PortMsgTok{ tok, cid });
+            }
         }
     }
     if (old_tok) tt_sec_release_pipe_token(old_tok);

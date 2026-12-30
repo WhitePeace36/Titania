@@ -3254,18 +3254,6 @@ static int g_rioc_epfd = -1;
 static int g_rioc_state = 0; /* 0 = off, 1 = starting, 2 = running */
 static pthread_cond_t g_rioc_cv = PTHREAD_COND_INITIALIZER;
 
-template <class M> static bool rioc_map_insert_oom_ok(const M &m)
-{
-    size_t need = 64u;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t bkt = 0;
-        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
-        if (__builtin_mul_overflow(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
-
 static void pipe_rioc_send(int fd, uint32_t op, uint64_t ov, uint32_t status, uint32_t bytes)
 {
     if (fd < 0) return;
@@ -3308,7 +3296,7 @@ static void *rioc_watcher_thread(void *arg)
                             if (m.op == 1u) {
                                 auto ait = ep.armed.find(m.ov);
                                 if (ait != ep.armed.end()) ait->second++;
-                                else if (rioc_map_insert_oom_ok(ep.armed)) ep.armed.emplace(m.ov, 1u);
+                                else if (tt::try_hash_insert_probe(ep.armed)) ep.armed.emplace(m.ov, 1u);
                             } else if (m.op == 3u) {
                                 auto ait = ep.armed.find(m.ov);
                                 if (ait != ep.armed.end() && --ait->second == 0) ep.armed.erase(ait);
@@ -3406,7 +3394,7 @@ static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
     {
         tt::ScopedLock l(g_rioc_mu);
         if (tt::try_vec_grow(g_rioc_eps, g_rioc_eps.size() + 1u) &&
-            (g_rioc_idx.find(sv[0]) != g_rioc_idx.end() || rioc_map_insert_oom_ok(g_rioc_idx))) {
+            (g_rioc_idx.find(sv[0]) != g_rioc_idx.end() || tt::try_hash_insert_probe(g_rioc_idx))) {
             __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
             ref_added = true;
             g_rioc_idx[sv[0]] = g_rioc_eps.size();
@@ -3717,7 +3705,7 @@ uint64_t tt_pipe_read_pend_begin(tt_object *o, DWORD n)
     if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u && p->n && p->slot >= 0) {
         PendRdKey key{ p->n, p->slot };
         auto it = g_pend_rd_objs.find(key);
-        if (it == g_pend_rd_objs.end() && rioc_map_insert_oom_ok(g_pend_rd_objs))
+        if (it == g_pend_rd_objs.end() && tt::try_hash_insert_probe(g_pend_rd_objs))
             it = g_pend_rd_objs.emplace(key, std::vector<tt_object *>{}).first;
         if (it != g_pend_rd_objs.end()) {
             if (tt::try_vec_grow(it->second, it->second.size() + 1u))
