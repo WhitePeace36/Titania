@@ -2013,6 +2013,7 @@ done:
     }
     if (close_buf) free(close_buf);
     if (do_free) {
+        free(impl->limit_stack);
         impl->pub.magic = 0;
         free(impl);
     }

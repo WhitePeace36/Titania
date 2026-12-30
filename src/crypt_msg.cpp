@@ -3283,9 +3283,9 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         return (LONG)0x80070057;
     }
     const bool have_full_wtd = dsnap.cbStruct >= sizeof(WINTRUST_DATA_) &&
-                               tt_probe_peek_copy(&dsnap, d, sizeof(WINTRUST_DATA_));
-    if (have_full_wtd && dsnap.cbStruct < sizeof(WINTRUST_DATA_))
-        dsnap.cbStruct = sizeof(WINTRUST_DATA_);
+                               tt_probe_peek_copy((char *)&dsnap + MIN_WTD_SZ,
+                                                  (const char *)d + MIN_WTD_SZ,
+                                                  sizeof(WINTRUST_DATA_) - MIN_WTD_SZ);
     if (dsnap.dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
         { wvt_ref s = take_wvt(dsnap.hWVTStateData); }
         tt_poke(&d->hWVTStateData, (HANDLE)nullptr);

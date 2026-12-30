@@ -1561,7 +1561,7 @@ static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, con
     }
     if (!have_idp) return TRUE;
     DWORD err;
-    ISSUING_DP *ip = (ISSUING_DP *)decode_alloc(x509_type(54), idp.Value.pbData, idp.Value.cbData, &err);
+    ISSUING_DP *ip = decode_ext<ISSUING_DP>(&idp, 54, &err);
     if (!ip) return fail(err);
     bool ok = true;
     EXT bc{};

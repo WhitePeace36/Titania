@@ -3346,9 +3346,9 @@ static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *f
     push16(cur_off);
     push16((uint16_t)ndrp_vt_to_fc(ret_vt));
 
-    if (!tt_mem_writable(p1, out.size())) return (HRESULT)0x80070057u;
-    memcpy(p1, out.data(), out.size());
-    *p2 = (USHORT)out.size();
+    if (!tt_probe_poke_copy(p1, out.data(), out.size())) return (HRESULT)0x80070057u;
+    USHORT out_len = (USHORT)out.size();
+    if (!tt_poke_copy(p2, &out_len, sizeof(out_len))) return (HRESULT)0x80070057u;
     return S_OK;
 }
 static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHORT *len)
@@ -3780,8 +3780,7 @@ static WINAPI LONG tt_I_RpcTransDatagramAllocate(void *ep, void **buf, unsigned 
         if (addr) tt_poke(addr, (void *)nullptr);
         return (LONG)RPC_S_OUT_OF_MEMORY_;
     }
-    if (!tt_poke(buf, p) || !tt_poke(len, sz)) {
-        tt_poke(buf, (void *)nullptr);
+    if (!tt_poke(len, sz) || !tt_poke(buf, p)) {
         tt_I_RpcFree(p);
         return RPC_S_INVALID_ARG;
     }
