@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
+#include "util/com_cold.h"
 #include <cstdarg>
 #include <new>
 #include <pthread.h>
@@ -356,12 +357,12 @@ struct HandlerNode {
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             auto *h = handler;
             int32_t a = apt;
             delete this;
             tt_winrt_release_on_apt(a, h);
-        }
+        });
     }
     static void addref_cb(void *p) { static_cast<HandlerNode *>(p)->addref(); }
     static void release_cb(void *p) { static_cast<HandlerNode *>(p)->release(); }
@@ -374,12 +375,12 @@ struct AsyncHandlerNode {
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             auto *h = handler;
             int32_t a = apt;
             delete this;
             tt_winrt_release_on_apt(a, h);
-        }
+        });
     }
     static void addref_cb(void *p) { static_cast<AsyncHandlerNode *>(p)->addref(); }
     static void release_cb(void *p) { static_cast<AsyncHandlerNode *>(p)->release(); }
@@ -431,7 +432,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -709,7 +710,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -1489,7 +1490,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -1786,7 +1787,7 @@ ShutdownDeferralObj::~ShutdownDeferralObj()
 ULONG WINAPI ShutdownDeferralObj::Release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (!r) {
+    if (!r) TT_COM_COLD({
         DispatcherQueueImpl *q = queue_;
         queue_ = nullptr;
         bool need_complete = (__atomic_exchange_n(&completed_, 1, __ATOMIC_ACQ_REL) == 0);
@@ -1797,7 +1798,7 @@ ULONG WINAPI ShutdownDeferralObj::Release()
             q_undo.end();
             q->Release();
         }
-    }
+    });
     return (ULONG)r;
 }
 
@@ -1929,10 +1930,10 @@ struct DedicatedStartCtx {
     LONG refs;
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             if (ready_ev) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(ready_ev);
             delete this;
-        }
+        });
     }
 };
 
@@ -2037,7 +2038,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
+        if (!r) TT_COM_COLD({
             DispatcherQueueImpl *q = queue_;
             HANDLE wt = worker_thread_;
             queue_ = nullptr;
@@ -2065,7 +2066,7 @@ public:
                 wt_undo.end();
                 cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(wt);
             }
-        }
+        });
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -2597,7 +2598,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 };
@@ -2698,7 +2699,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 };

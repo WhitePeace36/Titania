@@ -27,6 +27,7 @@
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
 #include "gdi.h"
+#include "util/com_cold.h"
 #include <cfloat>
 #include <climits>
 #include <deque>
@@ -127,7 +128,7 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) TT_COM_COLD(unreg(); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -505,7 +506,7 @@ public:
     ULONG stream_refs_ = 0;              /* external COM refs on stream_/type_handler_ (guarded by lock_) */
     bool stream_holds_app_ = false;      /* stream_ holds 1 app_ref_ on Sink until Shutdown() or stream_refs_==0 */
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
-    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) TT_COM_DELETE_THIS(); }
     ULONG stream_addref_locked()
     {
         ref();

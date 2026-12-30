@@ -24,6 +24,7 @@
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/com_cold.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <math.h>
@@ -1313,7 +1314,7 @@ struct IPropDataImpl final : IPropData_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI GetLastError(HRESULT hResult, ULONG ulFlags, void **lppMAPIError) override {
@@ -2000,7 +2001,7 @@ struct MapiMemoryStream final : IStream_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             /* Move guest RTF backing out and destroy `this` before running any guest COM calls
              * so SEH/longjmp unwinds in Seek/Write/SetSize/Release never leak `this` or `mu_`. */
             RtfFlushCtx *flush_ctx = nullptr;
@@ -2016,7 +2017,7 @@ struct MapiMemoryStream final : IStream_ {
             delete this;
             if (flush_ctx) (void)flush_rtf_ctx(flush_ctx);
             else drop_back.reset();
-        }
+        });
         return r;
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
@@ -2409,7 +2410,7 @@ struct MapiProgressWrapper final : IMAPIProgress_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI Progress(ULONG v, ULONG c, ULONG t) override {
@@ -2452,7 +2453,7 @@ struct MapiAdviseSinkWrapper final : IMAPIAdviseSink_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     ULONG WINAPI OnNotify(ULONG c, void *n) override {
@@ -3886,7 +3887,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             PFN_CALLERRELEASE cb = rel_cb_;
             ULONG data = rel_data_;
             MapiTableDataImpl *ow = owner_;
@@ -3897,7 +3898,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
                 undo.end();
             }
             delete this;
-        }
+        });
         return r;
     }
     HRESULT WINAPI GetLastError(HRESULT hRes, ULONG, void **lppErr) override {
@@ -4128,7 +4129,7 @@ struct MapiTableDataImpl final : ITableData_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI HrGetView(SSortOrderSet *, PFN_CALLERRELEASE lpRel, ULONG ulData, void **lppTable) override {
@@ -4464,7 +4465,7 @@ struct MapiCallbackAdviseSink final : IMAPIAdviseSink_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     ULONG WINAPI OnNotify(ULONG cNotif, void *lpNotif) override {
@@ -4563,7 +4564,7 @@ struct IMsgOnIStgImpl final : IMessage_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             PFN_MSGCALLRELEASE cb = rel_cb_;
             ULONG cd = caller_data_;
             if (cb && tt_code_callable((const void *)cb)) {
@@ -4573,7 +4574,7 @@ struct IMsgOnIStgImpl final : IMessage_ {
                 undo.end();
             }
             delete this;
-        }
+        });
         return r;
     }
     /* IMAPIProp delegation (slots 3..13) */
@@ -4711,7 +4712,7 @@ struct MapiTnefImpl final : ITnef_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI AddProps(ULONG, ULONG, LPVOID, SPropTagArray *lpPropList) override {

@@ -26,6 +26,7 @@
 #include "util/k32_alloc.h"
 #include "util/stack_room.h"
 #include "com.h"
+#include "util/com_cold.h"
 #include "ffmpeg_libs.h"
 #ifdef TT_HAVE_FFMPEG
 #include "util/av_palette.h"
@@ -722,10 +723,10 @@ struct ClipFileBox {
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void unpin()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             if (file) { tt::AppCall app; file->Release(); }
             delete this;
-        }
+        });
     }
 };
 static pthread_mutex_t g_clip_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -3099,7 +3100,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Create(LONG_PTR, LONG_PTR) override { return AVIERR_UNSUPPORTED_; }
@@ -3324,7 +3325,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -3449,10 +3450,10 @@ class CompressedStreamImpl final : public IAVIStream_ {
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void unpin()
         {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
                 if (stream) { tt::AppCall app; stream->Release(); }
                 delete this;
-            }
+            });
         }
     };
 
@@ -3502,7 +3503,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Create(LONG_PTR lParam1, LONG_PTR lParam2) override
@@ -3958,7 +3959,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -4911,7 +4912,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -5500,7 +5501,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObject) override

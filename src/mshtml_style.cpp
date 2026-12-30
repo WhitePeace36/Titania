@@ -10,6 +10,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/com_cold.h"
 
 #include <pthread.h>
 #include <cmath>
@@ -2741,7 +2742,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
@@ -2991,7 +2992,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {

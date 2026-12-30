@@ -27,6 +27,7 @@
 #include "util/pe_view.h"
 #include "util/try_alloc.h"
 #include "winrt.h"
+#include "util/com_cold.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -2221,7 +2222,7 @@ struct RoBufferMarshalerImpl final : IMarshal_wt_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *pCid) override
     {
         if (!pCid || !tt_mem_writable(pCid, sizeof(*pCid))) return E_INVALIDARG;
@@ -2280,7 +2281,7 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
         return tt_winrt_iids(count, iids, { &IID_IMapView_HSTRING_Object_wt_ });
@@ -2395,11 +2396,11 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
         void unpin()
         {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
                 tt::IInspectable *u = p;
                 delete this;
                 tt::com_release_safe(u);
-            }
+            });
         }
     };
     class InspRef {
@@ -2437,7 +2438,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
         return tt_winrt_iids(count, iids, { &IID_IPropertySet_wt_, &IID_IMap_HSTRING_Object_wt_ });
@@ -2629,7 +2630,7 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
         return tt_winrt_iids(count, iids, { &IID_IPropertySetSerializer_wt_ });
@@ -2716,7 +2717,7 @@ struct DtcTransactionImpl final : ITransaction_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Commit(BOOL fRetaining, DWORD, DWORD) override
     {
         if (fRetaining) return XACT_E_NOTSUPPORTED_;
@@ -2751,7 +2752,7 @@ struct DtcOptionsImpl final : ITransactionOptions_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI SetOptions(XACTOPT_ *p) override
     {
         if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
@@ -2785,7 +2786,7 @@ struct DtcDispenserImpl final : ITransactionDispenser_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetOptionsObject(ITransactionOptions_ **ppOptions) override
     {
         if (!tt_probe_out_ptr((void **)ppOptions)) return E_INVALIDARG;
@@ -2861,7 +2862,7 @@ struct MtxHolderImpl final : IHolder_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI AllocResource(ULONG_PTR, ULONG_PTR *resid) override
     {
         if (!tt_probe_write_obj(resid)) return E_INVALIDARG;
@@ -2889,7 +2890,7 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI RegisterDispenser(tt::IUnknown *driver, const WCHAR *, IHolder_ **holder) override
     {
         if (!holder || !tt_mem_writable(holder, sizeof(*holder))) return E_INVALIDARG;
@@ -3824,7 +3825,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
 
     void WINAPI CloseEnum(void *h) override
     {
@@ -4706,7 +4707,7 @@ struct RoOptSlot {
     RoOptSlot() { tt_VariantInit(&val); }
     ~RoOptSlot() { tt_VariantClear(&val); }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) TT_COM_DELETE_THIS(); }
 };
 
 struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
@@ -4729,7 +4730,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI DefineScope(const GUID &, DWORD, const GUID &riid, tt::IUnknown **ppIUnk) override
     {
         if (!ppIUnk) return E_INVALIDARG;

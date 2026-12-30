@@ -14,6 +14,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/try_shared.h"
+#include "util/com_cold.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -463,7 +464,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 

@@ -30,6 +30,7 @@
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "util/wipe.h"
+#include "util/com_cold.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -686,7 +687,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete static_cast<Self *>(this); }
+        if (!r) TT_COM_COLD(unreg(); delete static_cast<Self *>(this));
         return (ULONG)r;
     }
     HRESULT part_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)

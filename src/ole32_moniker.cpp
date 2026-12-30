@@ -22,6 +22,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
+#include "util/com_cold.h"
 #include <pthread.h>
 #include <string.h>
 #include <string>
@@ -365,10 +366,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unpublish();
-            static_cast<D *>(this)->destroy_self();
-        }
+        if (!r) TT_COM_COLD(unpublish(); static_cast<D *>(this)->destroy_self());
         return (ULONG)r;
     }
     HRESULT marshal_size_max(DWORD, void *, DWORD, DWORD *sz)
@@ -1256,7 +1254,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2325,7 +2323,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

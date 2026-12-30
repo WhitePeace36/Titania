@@ -35,6 +35,7 @@
 #include "util/unwind_undo.h"
 #include "util/utf8_span.h"
 #include "util/win_id.h"
+#include "util/com_cold.h"
 
 #include <pthread.h>
 
@@ -2204,7 +2205,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -4445,7 +4446,7 @@ HRESULT WINAPI ThreadMgrImpl::ClientIdTearOff::GetClientId(const GUID &rclsid, T
 ULONG WINAPI ThreadMgrImpl::Release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (r == 0) {
+    if (r == 0) TT_COM_COLD({
         pthread_mutex_lock(&g_tm_lock);
         if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
             auto it = g_thread_mgrs.find(thread_id_);
@@ -4455,10 +4456,10 @@ ULONG WINAPI ThreadMgrImpl::Release()
             }
             pthread_mutex_unlock(&g_tm_lock);
             delete this;
-            return 0;
+            return;
         }
         pthread_mutex_unlock(&g_tm_lock);
-    }
+    });
     return (ULONG)r;
 }
 
@@ -4769,7 +4770,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -5044,7 +5045,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -6589,10 +6590,7 @@ HRESULT WINAPI ContextImpl::GetDocumentMgr(ITfDocumentMgr_ **ppDm)
 ULONG WINAPI DocumentMgrImpl::Release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (r == 0) {
-        delete this;
-        return 0;
-    }
+    if (r == 0) TT_COM_DELETE_THIS();
     return (ULONG)r;
 }
 
@@ -8559,14 +8557,14 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             pthread_mutex_lock(&g_langbar_mgrs_lock);
             for (auto it = g_langbar_mgrs.begin(); it != g_langbar_mgrs.end(); ++it) {
                 if (*it == this) { g_langbar_mgrs.erase(it); break; }
             }
             pthread_mutex_unlock(&g_langbar_mgrs_lock);
             delete this;
-        }
+        });
         return (ULONG)r;
     }
 

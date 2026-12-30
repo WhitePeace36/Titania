@@ -35,6 +35,7 @@
 #include "util/try_alloc.h"
 #include "util/wire_buf.h"
 #include "util/unwind_undo.h"
+#include "util/com_cold.h"
 #include <limits.h>
 #include <new>
 #include <pthread.h>
@@ -387,11 +388,11 @@ struct UnkBox {
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             tt::IUnknown *old = ptr;
             delete this;
             if (old) { tt::AppCall app; old->Release(); }
-        }
+        });
     }
 };
 /* Non-composite (atomic) monikers return S_OK with *out = NULL per MSDN IMoniker::Enum. */
@@ -414,11 +415,11 @@ struct MedBox {
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             STGMEDIUM_ old = med;
             delete this;
             release_med_full(old);
-        }
+        });
     }
 };
 
@@ -537,7 +538,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetClassID(GUID *out) override
@@ -924,7 +925,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetClassID(GUID *out) override { if (!out) return E_POINTER; *out = CLSID_ObjrefMoniker_; return S_OK; }
@@ -1242,7 +1243,7 @@ public:
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, FORMATETC_ *rgelt, ULONG *fetched) override
     {
         if (!rgelt && celt) return E_INVALIDARG;
@@ -1304,7 +1305,7 @@ public:
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, STATDATA_ *rgelt, ULONG *fetched) override
     {
         if (!rgelt && celt) return E_INVALIDARG;
@@ -2145,7 +2146,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         return E_NOINTERFACE;
     }
     ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG inner_release() { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG inner_release() { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
 
 public:
     explicit DataCache(const GUID &c, tt::IUnknown *outer = nullptr) : outer_(outer), clsid_(c)
@@ -3601,7 +3602,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
 
     /* IOleObject */
     HRESULT WINAPI SetClientSite(tt::IUnknown *s) override
@@ -7673,7 +7674,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI OnStartBinding(DWORD, void *) { return S_OK; }
     virtual HRESULT WINAPI GetPriority(LONG *p) { if (p && tt_mem_writable(p, sizeof *p)) *p = 0; return S_OK; }
     virtual HRESULT WINAPI OnLowResource(DWORD) { return S_OK; }

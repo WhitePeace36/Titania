@@ -33,6 +33,7 @@
 #include "util/file_save.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/com_cold.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -1864,7 +1865,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 

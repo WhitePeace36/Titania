@@ -24,6 +24,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "shell32_ns.h"
+#include "util/com_cold.h"
 #include <algorithm>
 #include <map>
 #include <string>
@@ -451,7 +452,7 @@ struct MinShellView_cd final : public tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI GetWindow(HWND *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = hwnd; return hwnd ? S_OK : E_FAIL; }
     virtual HRESULT WINAPI ContextSensitiveHelp(BOOL) { return S_OK; }
     virtual HRESULT WINAPI TranslateAcceleratorSV(void *) { return S_FALSE; }
@@ -599,7 +600,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     /* IFolderView */
     virtual HRESULT WINAPI GetCurrentViewMode(UINT *m) { if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER; *m = tt::locked_copy(mu, view_mode); return S_OK; }
     virtual HRESULT WINAPI SetCurrentViewMode(UINT m) { tt::ScopedLock l(mu); view_mode = m; return S_OK; }
@@ -905,7 +906,7 @@ struct OfnHeadlessState {
     int last_cw = 0, last_ch = 0;
     wstr folder;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_DELETE_THIS(); }
 };
 static uint64_t g_ofn_saved_delta = 0;
 
@@ -1675,7 +1676,7 @@ struct BrowseDlgState {
     bool destroyed = false;
     ~BrowseDlgState() { browse_free_pidl(sel_pidl); }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_DELETE_THIS(); }
 };
 
 static void browse_headless_unwind(void *p)
@@ -2029,7 +2030,7 @@ struct HeadlessDlgState {
     std::vector<wstr> exts;
     wstr pending_full;
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_DELETE_THIS(); }
 };
 
 static void headless_dlg_unwind(void *p)
@@ -2717,7 +2718,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
+        if (!r) TT_COM_COLD(delete static_cast<Derived *>(this));
         return (ULONG)r;
     }
 

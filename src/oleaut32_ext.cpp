@@ -28,6 +28,7 @@
 #include "util/try_shared.h"
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
+#include "util/com_cold.h"
 #include <locale.h>
 #include <math.h>
 #include <pthread.h>
@@ -1610,7 +1611,7 @@ struct OleFontImpl final : IFont_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI get_Name(BSTR *pname) override
@@ -1878,7 +1879,7 @@ struct FontConnEnum final : tt_snap::IEnumBase<tt_snap::CONNECTDATA_> {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
+        if (!r) TT_COM_COLD({
             tt::CallRefs refs;
             for (size_t i = items.size(); i--;) {
                 if (FontPoint::SinkBox *b = items[i].second.detach())
@@ -1886,7 +1887,7 @@ struct FontConnEnum final : tt_snap::IEnumBase<tt_snap::CONNECTDATA_> {
             }
             items.clear();
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
@@ -2506,7 +2507,7 @@ struct OlePictureImpl final : IPicture_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI get_Handle(UINT *pHandle) override
@@ -3632,7 +3633,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override
@@ -4609,7 +4610,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             state &= ~TI_OWNED_BIT;
             del = (state == 0u);
         }
-        if (del) delete this;
+        if (del) TT_COM_DELETE_THIS();
     }
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -6173,7 +6174,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI CreateTypeInfo(WCHAR *szName, int tkind, ICreateTypeInfo_ **ppCTInfo) override
@@ -6757,7 +6758,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
         }
     }
     if (rel_lib) rel_lib->Release();
-    if (del_self) delete this;
+    if (del_self) TT_COM_DELETE_THIS();
     return r;
 }
 
@@ -7006,7 +7007,7 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override
@@ -7390,7 +7391,7 @@ struct LiveTypeComp final : ITypeComp {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Bind(WCHAR *szName, ULONG lHashVal, WORD wFlags, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
     {
         if (!szName || !ppTInfo || !pDescKind || !pBindPtr) return E_INVALIDARG;

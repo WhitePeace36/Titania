@@ -26,6 +26,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/com_cold.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -344,7 +345,7 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IAsyncOpBool, &IID_IAsyncInfo }); }
@@ -481,7 +482,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IAsyncOpProgBuf, &IID_IAsyncInfo }); }
@@ -664,7 +665,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IAsyncOpProgU32, &IID_IAsyncInfo }); }
@@ -850,7 +851,7 @@ struct PositionedInputStream final : IInputStream_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IInputStream, &IID_IClosable }); }
@@ -989,7 +990,7 @@ struct PositionedOutputStream final : IOutputStream_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IOutputStream, &IID_IClosable }); }
@@ -1285,10 +1286,10 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             unpublish();
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
@@ -1691,7 +1692,7 @@ struct MemWinRtBuffer final : IBuffer_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IBuffer }); }
@@ -1722,7 +1723,7 @@ struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Invoke(void *, int st) override

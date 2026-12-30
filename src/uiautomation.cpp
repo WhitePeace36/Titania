@@ -54,6 +54,7 @@ extern HWND tt_user_focus_window(void);
 #include <vector>
 
 #include "uia_ids.h"
+#include "util/com_cold.h"
 
 /* COM interfaces invoked on caller-supplied objects must have external linkage (CLAUDE.md) */
 namespace tt_uia {
@@ -1113,11 +1114,11 @@ struct ProviderHolder {
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             IRawElementProviderSimple_ *p = prov;
             delete this;
             tt::com_release_safe(p);
-        }
+        });
     }
 private:
     explicit ProviderHolder(IRawElementProviderSimple_ *p) : prov(p) {}
@@ -1207,7 +1208,7 @@ struct UiaEventSub {
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             ProviderHolder *rph = root_prov_holder;
             auto *ev = com_ev_handler;
             auto *pr = com_prop_handler;
@@ -1227,7 +1228,7 @@ struct UiaEventSub {
             tt::com_release_safe(ch);
             tt::com_release_safe(no);
             tt::com_release_safe(at);
-        }
+        });
     }
 };
 std::unordered_map<uintptr_t, UiaEventSub *> g_events;
@@ -1485,7 +1486,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -8591,7 +8592,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override

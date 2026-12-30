@@ -19,6 +19,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
+#include "util/com_cold.h"
 #include <math.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -621,7 +622,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     DWORD WINAPI GetSize() override { return (DWORD)items_.size(); }
@@ -722,7 +723,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     DWORD WINAPI GetSize() override { return (DWORD)entries_.size(); }
@@ -815,7 +816,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -910,7 +911,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -1149,7 +1150,7 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             {
                 tt::ScopedLock l(g_d3drm_lock);
                 detach_creator_locked();
@@ -1157,7 +1158,7 @@ public:
             st_.fire_destroy_cbs(&i2);
             if (owner_ref_) { owner_ref_->Release(); owner_ref_ = nullptr; }
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -1543,7 +1544,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -1786,7 +1787,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
@@ -2714,7 +2715,7 @@ public:
         tt::IUnknown *obj;
         explicit RefBox(tt::IUnknown *o) : obj(o) {}
         void inc() { refs.fetch_add(1, std::memory_order_relaxed); }
-        void dec() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) { tt::IUnknown *o = obj; delete this; tt::com_release_safe(o); } }
+        void dec() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) TT_COM_COLD(tt::IUnknown *o = obj; delete this; tt::com_release_safe(o)); }
     };
     struct LoadedMat {
         D3DCOLOR color = 0xffffffffu;
@@ -2755,11 +2756,11 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             { tt::ScopedLock l(g_d3drm_lock); untrack_builder(this); }
             st_.fire_destroy_cbs(&i2);
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -4488,7 +4489,7 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             std::vector<D3DRMFrame *> drop_kids;
             {
                 tt::ScopedLock l(g_d3drm_lock);
@@ -4499,7 +4500,7 @@ public:
             st_.fire_destroy_cbs(&i2);
             for (auto *c : drop_kids) c->release();
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -5727,11 +5728,11 @@ class D3DRM_D3DDevice1 final {
         void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void drop()
         {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
                 tt::IUnknown *p = ptr;
                 delete this;
                 tt::com_release_safe(p);
-            }
+            });
         }
     };
     struct Mat4_ { float m[16]; };
@@ -6040,7 +6041,7 @@ public:
     ULONG release()
     {
         LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -6565,7 +6566,7 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             {
                 tt::ScopedLock l(g_d3drm_lock);
                 untrack_device(this);
@@ -6580,7 +6581,7 @@ public:
             if (clipper_) { tt::com_release_safe(clipper_); clipper_ = nullptr; }
             if (owner_ref_) { tt::com_release_safe(owner_ref_); owner_ref_ = nullptr; }
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -6707,7 +6708,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Initialize(tt::IUnknown *) override { return S_OK; }
@@ -7562,7 +7563,7 @@ public:
     ULONG release()
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) {
+        if (r == 0) TT_COM_COLD({
             {
                 tt::ScopedLock l(g_d3drm_lock);
                 if (dev_obj_) {
@@ -7573,7 +7574,7 @@ public:
             }
             st_.fire_destroy_cbs(&i1);
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -7665,7 +7666,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -7731,7 +7732,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -7887,7 +7888,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -7999,7 +8000,7 @@ public:
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) { st_.fire_destroy_cbs(this); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this); return (ULONG)r; }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
     {
         if (o) return CLASS_E_NOAGGREGATION;
@@ -8134,7 +8135,7 @@ public:
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) { st_.fire_destroy_cbs(this); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this); return (ULONG)r; }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
     {
         if (o) return CLASS_E_NOAGGREGATION;
@@ -8198,7 +8199,7 @@ public:
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) { st_.fire_destroy_cbs(this); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this); return (ULONG)r; }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
     {
         if (o) return CLASS_E_NOAGGREGATION;
@@ -8328,7 +8329,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        if (r == 0) TT_COM_COLD(st_.fire_destroy_cbs(this); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
@@ -8530,7 +8531,7 @@ public:
     {
         LONG ir = r.fetch_sub(1, std::memory_order_acq_rel) - 1;
         LONG tot = total_ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (tot == 0) delete this;
+        if (tot == 0) TT_COM_DELETE_THIS();
         return (ULONG)ir;
     }
     HRESULT qi(const GUID &iid, void **out)

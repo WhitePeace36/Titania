@@ -31,6 +31,7 @@
 #include "util/proc_table.h"
 #include "util/win_id.h"
 #include "iphlpapi_shared.h"
+#include "util/com_cold.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -483,7 +484,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI AddNamespace(const WCHAR *uri, const WCHAR *prefix, WSDXML_NAMESPACE_T **ppNs) override {
@@ -561,7 +562,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI Serialize(WCHAR *buf, DWORD cch, BOOL fSafe) override {
@@ -782,7 +783,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI GetLocalAddress(IWSDUdpAddressObj **ppAddr) override {
@@ -916,7 +917,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI Serialize(WCHAR *buf, DWORD cch, BOOL fSafe) override {
@@ -1035,7 +1036,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI GetLocalAddress(IWSDUnknown **ppAddr) override {
@@ -1240,7 +1241,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
@@ -2168,7 +2169,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) TT_COM_DELETE_THIS();
         return r;
     }
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
@@ -2500,7 +2501,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = --ref_;
-        if (!r) {
+        if (!r) TT_COM_COLD({
             auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
             if (v && tt::try_vec_grow(*v, services_.size())) {
                 for (auto &kv : services_) if (kv.second) v->push_back(kv.second);
@@ -2516,7 +2517,7 @@ public:
             if (c) c->release();
             u_v.end();
             if (v) drain_wsd_nodes(v);
-        }
+        });
         return r;
     }
     HRESULT WINAPI Init(const WCHAR *pszLocalId, IWSDXMLContextObj *pContext,
@@ -2732,7 +2733,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = --ref_;
-        if (!r) {
+        if (!r) TT_COM_COLD({
             tt::ComBoxNode<IWSDUnknown> *a = addr_;
             tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
             addr_ = nullptr;
@@ -2742,7 +2743,7 @@ public:
             if (a) a->release();
             u_c.end();
             if (c) c->release();
-        }
+        });
         return r;
     }
     HRESULT WINAPI Init(const WCHAR *pszDeviceId, IWSDUnknown *pDeviceAddress, const WCHAR *pszLocalId,
@@ -2858,7 +2859,7 @@ public:
         return HR_E_NOINTF_;
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) TT_COM_DELETE_THIS(); return r; }
     HRESULT WINAPI Write(const BYTE *pBuffer, DWORD dwBytesToWrite, DWORD *pdwNumberOfBytesWritten) override
     {
         if (!pdwNumberOfBytesWritten || !tt_mem_writable(pdwNumberOfBytesWritten, sizeof(DWORD))) return HR_E_POINTER_;
@@ -2925,12 +2926,12 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = --ref_;
-        if (!r) {
+        if (!r) TT_COM_COLD({
             tt::ComBoxNode<IWSDUnknown> *a = addr_;
             addr_ = nullptr;
             delete this;
             if (a) a->release();
-        }
+        });
         return r;
     }
     HRESULT WINAPI GetAddress(IWSDUnknown **pp) override
@@ -3006,12 +3007,12 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = --ref_;
-        if (!r) {
+        if (!r) TT_COM_COLD({
             tt::ComBoxNode<IWSDUnknown> *a = addr_;
             addr_ = nullptr;
             delete this;
             if (a) a->release();
-        }
+        });
         return r;
     }
     HRESULT WINAPI GetAddress(IWSDUnknown **pp) override
@@ -3104,12 +3105,12 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = --ref_;
-        if (!r) {
+        if (!r) TT_COM_COLD({
             tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
             ctx_ = nullptr;
             delete this;
             if (c) c->release();
-        }
+        });
         return r;
     }
     HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) override
@@ -3179,7 +3180,7 @@ public:
         return (HRESULT)0x80004002u; /* E_NOINTERFACE */
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) TT_COM_DELETE_THIS(); return r; }
     HRESULT WINAPI Init(ULONG grfFlags, ULONG cAttributes, const void *aAttributes, ULONG *pFlags) override
     {
         (void)grfFlags; (void)cAttributes; (void)aAttributes;
