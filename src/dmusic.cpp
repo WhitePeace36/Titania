@@ -30,6 +30,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/box_vec.h"
 #include "util/try_alloc.h"
 #include "util/call_refs.h"
@@ -756,31 +757,17 @@ static int64_t mul_div_i64(int64_t val, int64_t num, int64_t den)
 static bool guid_less(const GUID &a, const GUID &b) { return memcmp(&a, &b, sizeof(GUID)) < 0; }
 struct GuidLess { bool operator()(const GUID &a, const GUID &b) const { return guid_less(a, b); } };
 
-/* Safe guest-memory IStream reader without holding locks (64 KiB streaming chunks, fallible TryBuf) */
+/* Safe guest-memory IStream reader without holding locks (streaming chunks, fallible TryBuf) */
 static HRESULT read_entire_stream(IStream_ *stm, tt::TryBuf &out)
 {
     if (!tt_probe_com_iface(stm, 4, true)) return E_POINTER;
-    out = tt::TryBuf();
-    const size_t chunk_sz = 65536u;
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_sz + sizeof(ULONG), false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { tt_heap_free(p); }, false);
-    ULONG *ggot = (ULONG *)(gbuf + chunk_sz);
-    HRESULT ret = S_OK;
-    for (;;) {
-        *ggot = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = stm->Read(gbuf, (ULONG)chunk_sz, ggot); }
-        if (hr < 0) { ret = hr; break; }
-        ULONG got = *ggot;
-        if (got == 0) break;
-        if (got > chunk_sz || !out.append(gbuf, got)) { ret = E_OUTOFMEMORY; break; }
-        if (hr == S_FALSE) break;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    if (ret < 0) out = tt::TryBuf();
-    return ret;
+    return tt_istream_read_all(stm, out);
+}
+
+[[gnu::noinline, gnu::section(".text")]]
+static HRESULT dm_write_guest_stream(IStream_ *stm, const void *src, size_t len)
+{
+    return tt_istream_write_exact(stm, src, len, nullptr, E_OUTOFMEMORY, true, true);
 }
 
 /* ================================================================== COM Base & Interfaces */
@@ -1526,39 +1513,18 @@ struct DmObjectCore {
     HRESULT save_stream(IStream_ *pStm, BOOL fClearDirty)
     {
         if (!tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
-        auto *snap = new (std::nothrow) tt::TryBuf();
+        tt::Box<tt::TryBuf> snap;
         if (!snap) return E_OUTOFMEMORY;
-        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool copy_ok = true;
         {
             tt::ScopedLock l(mtx);
             if (raw_data.size() > 0) copy_ok = snap->append(raw_data.data(), raw_data.size());
         }
-        if (!copy_ok) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        if (!copy_ok) return E_OUTOFMEMORY;
         if (snap->size() > 0) {
-            size_t chunk_cap = std::min<size_t>(snap->size(), 65536u);
-            size_t total = ((chunk_cap + 7u) & ~size_t(7u)) + sizeof(ULONG);
-            BYTE *gbuf = (BYTE *)tt_heap_alloc(total, false);
-            if (!gbuf) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
-            tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { tt_heap_free(p); }, false);
-            ULONG *gwrote = (ULONG *)(gbuf + ((chunk_cap + 7u) & ~size_t(7u)));
-            size_t off = 0;
-            while (off < snap->size()) {
-                ULONG chunk = (ULONG)std::min<size_t>(snap->size() - off, chunk_cap);
-                memcpy(gbuf, snap->data() + off, chunk);
-                *gwrote = 0;
-                HRESULT hr = E_FAIL;
-                { tt::AppCall app; hr = pStm->Write(gbuf, chunk, gwrote); }
-                if (hr < 0) { gbuf_undo.end(); tt_heap_free(gbuf); snap_undo.end(); delete snap; return hr; }
-                ULONG wrote = *gwrote;
-                if (wrote == 0 || wrote > chunk) { gbuf_undo.end(); tt_heap_free(gbuf); snap_undo.end(); delete snap; return STG_E_MEDIUMFULL_; }
-                off += wrote;
-            }
-            gbuf_undo.end();
-            tt_heap_free(gbuf);
+            HRESULT hr = tt_istream_write_exact(pStm, snap->data(), snap->size(), nullptr, STG_E_MEDIUMFULL_, false, true);
+            if (hr < 0) return hr;
         }
-        snap_undo.end();
-        delete snap;
         if (fClearDirty) {
             tt::ScopedLock l(mtx);
             dirty = false;
@@ -1673,8 +1639,7 @@ public:
         bool has_start = false;
         if (smf_pos_fix_ && tt_probe_com_iface(pStm, 6, true)) {
             uint64_t cur = 0;
-            HRESULT shr = E_FAIL;
-            { tt::AppCall app; shr = pStm->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur); }
+            HRESULT shr = tt_istream_seek(pStm, 0, 1 /* STREAM_SEEK_CUR */, &cur, true);
             if (shr == S_OK) { start_pos = cur; has_start = true; }
         }
         bool is_smf = false;
@@ -1685,10 +1650,8 @@ public:
         if (hr >= 0 && is_smf) {
             uint64_t upos = smf_end;
             if (upos <= (uint64_t)INT64_MAX && start_pos <= (uint64_t)INT64_MAX - upos &&
-                tt_probe_com_iface(pStm, 6, true)) {
-                tt::AppCall app;
-                (void)pStm->Seek((int64_t)(start_pos + upos), 0 /* STREAM_SEEK_SET */, nullptr);
-            }
+                tt_probe_com_iface(pStm, 6, true))
+                (void)tt_istream_seek(pStm, (int64_t)(start_pos + upos), 0 /* STREAM_SEEK_SET */, nullptr, true);
         }
         return hr;
     }
@@ -8465,12 +8428,11 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
             ssize_t n = tt_read_some_fd(fd, chunk.get(), 65536u);
             if (n < 0) { hr = DMUS_E_LOADER_FAILEDOPEN_; break; }
             if (n == 0) break;
-            ULONG w = 0;
-            HRESULT whr = stm->Write(chunk.get(), (ULONG)n, &w);
-            if (whr < 0 || w != (ULONG)n) { hr = whr < 0 ? whr : E_OUTOFMEMORY; break; }
+            HRESULT whr = tt_istream_write_exact(stm, chunk.get(), (size_t)n, nullptr, E_OUTOFMEMORY, false, true);
+            if (whr < 0) { hr = whr; break; }
         }
         close(fd);
-        if (hr >= 0) hr = stm->Seek(0, 0, nullptr);
+        if (hr >= 0) hr = tt_istream_seek(stm, 0, 0, nullptr, true);
         if (hr < 0) { stm->Release(); return hr; }
         *out_stm = stm;
         return S_OK;
@@ -8569,15 +8531,9 @@ public:
                 return E_INVALIDARG;
             load_stm = tt_create_memory_stream();
             if (!load_stm) return E_OUTOFMEMORY;
-            size_t total = (size_t)d.llMemLength, off = 0;
-            while (off < total) {
-                ULONG take = (ULONG)std::min<size_t>(total - off, 65536u);
-                ULONG w = 0;
-                HRESULT whr = load_stm->Write(d.pbMemData + off, take, &w);
-                if (whr < 0 || w != take) { load_stm->Release(); return whr < 0 ? whr : E_OUTOFMEMORY; }
-                off += take;
-            }
-            HRESULT shr = load_stm->Seek(0, 0, nullptr);
+            HRESULT whr = dm_write_guest_stream(load_stm, d.pbMemData, (size_t)d.llMemLength);
+            if (whr < 0) { load_stm->Release(); return whr; }
+            HRESULT shr = tt_istream_seek(load_stm, 0, 0, nullptr, true);
             if (shr < 0) { load_stm->Release(); return shr; }
             release_stm = true;
             have_source = true;

@@ -322,16 +322,7 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
             memcpy(dup, src.bytes.data(), src.bytes.size());
             {
                 tt::ScopedLock lk(g_wds_lock);
-                size_t bc = g_wds_data_allocs.bucket_count();
-                size_t need = sizeof(void *) * 3u;
-                if (g_wds_data_allocs.size() + 1u >= bc) {
-                    size_t nbc = bc < 16u ? 16u : bc, bb = 0;
-                    if (__builtin_mul_overflow(nbc, 3u * sizeof(void *), &bb) || __builtin_add_overflow(need, bb, &need)) {
-                        tt_heap_free(dup);
-                        return false;
-                    }
-                }
-                if (!tt::try_alloc_probe(need)) {
+                if (!tt::try_hash_insert_probe(g_wds_data_allocs)) {
                     tt_heap_free(dup);
                     return false;
                 }

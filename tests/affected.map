@@ -24121,3 +24121,19 @@ src/winrt_classes_ext.cpp             ^test_h50_p1_d3d10_rem_1440\b
 src/registry.cpp                      ^test_h50_p1_d3d10_rem_1440\b
 src/mshtml_dom.cpp                    ^test_h50_p1_d3d10_rem_1440\b
 tests/test_h50_p1_d3d10_rem_1440.c    ^test_h50_p1_d3d10_rem_1440\b
+# test_h50_p1_abi5_tail_1440: Bug Hunt 50 H50-ABI-01/05, H50-UNI-03/04/08, H48-PRF-07 tail
+src/setupapi_inf.cpp                  ^test_h50_p1_abi5_tail_1440\b
+src/p2_web_script_classes.cpp         ^test_h50_p1_abi5_tail_1440\b
+src/spawn.cpp                         ^test_h50_p1_abi5_tail_1440\b
+src/com_runtime.cpp                   ^test_h50_p1_abi5_tail_1440\b
+src/d3drm.cpp                         ^test_h50_p1_abi5_tail_1440\b
+src/windows_storage.cpp               ^test_h50_p1_abi5_tail_1440\b
+src/dsound.cpp                        ^test_h50_p1_abi5_tail_1440\b
+src/fusion.cpp                        ^test_h50_p1_abi5_tail_1440\b
+src/dmusic.cpp                        ^test_h50_p1_abi5_tail_1440\b
+src/snmp_net_ext.cpp                  ^test_h50_p1_abi5_tail_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h50_p1_abi5_tail_1440\b
+src/process_env.cpp                   ^test_h50_p1_abi5_tail_1440\b
+src/user32_misc.cpp                   ^test_h50_p1_abi5_tail_1440\b
+src/ws2_32_ext.cpp                    ^test_h50_p1_abi5_tail_1440\b
+tests/test_h50_p1_abi5_tail_1440.c    ^test_h50_p1_abi5_tail_1440\b

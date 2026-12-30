@@ -20,6 +20,7 @@
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/keep_errno.h"
 #include "util/live_com.h"
 #include "util/pe_view.h"
@@ -3524,8 +3525,8 @@ public:
                     hr = Read(buf, want, &got);
                     if (hr_failed(hr) || !got) break;
                     tr += got;
-                    ULONG wr = 0;
-                    { tt::AppCall app; hr = dst->Write(buf, got, &wr); }
+                    size_t wr = 0;
+                    hr = tt_istream_write_exact(dst, buf, got, &wr, E_FAIL, false, true);
                     tw += wr;
                     if (hr_failed(hr)) break;
                 }

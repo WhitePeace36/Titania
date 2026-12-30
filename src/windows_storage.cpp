@@ -296,18 +296,7 @@ struct IRandomAccessStreamReferenceStatics_ : tt::IInspectable {
 
 static std::atomic<uint32_t> g_async_id{1};
 
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    static void rel(void *x) { if (x && !tt_unwind_ending) static_cast<tt::IUnknown *>(x)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x) : u(x), undo(nullptr, rel)
-    {
-        if (u) { u->AddRef(); undo.held(u); }
-    }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
+using SelfPin = tt::SelfPin<tt::IUnknown>;
 
 /* Delegating wrapper exposing IRandomAccessStreamWithContentType + IContentTypeProvider + IRandomAccessStream + IInputStream + IOutputStream + IClosable with unified COM identity */
 struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {

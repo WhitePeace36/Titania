@@ -31,6 +31,7 @@
 #include "util/try_alloc.h"
 #include "util/proc_table.h"
 #include "util/win_id.h"
+#include "util/xml_esc.h"
 #include "iphlpapi_shared.h"
 #include "util/com_cold.h"
 #include <arpa/inet.h>
@@ -1333,16 +1334,7 @@ struct IWSDiscoveryPublisherNotifyObj : public IWSDUnknown {
 
 static std::string wsd_xml_escape(const std::string &s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '&') out += "&amp;";
-        else if (c == '<') out += "&lt;";
-        else if (c == '>') out += "&gt;";
-        else if (c == '"') out += "&quot;";
-        else out.push_back(c);
-    }
-    return out;
+    return tt_xml_escape_u8(s, TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
 }
 
 static std::string wsd_gen_uuid_urn()

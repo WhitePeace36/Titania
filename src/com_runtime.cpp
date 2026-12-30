@@ -3317,15 +3317,6 @@ public:
         for (param &p : params_) tt_heap_free(p.key);
         pthread_mutex_destroy(&lock_);
     }
-    bool try_addref()
-    {
-        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *b = static_cast<BindCtx *>(p);
@@ -3356,31 +3347,12 @@ public:
         if (!r) destroy(this);
         return (ULONG)r;
     }
-    struct SelfPin {
-        BindCtx *self_;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit SelfPin(BindCtx *s)
-            : self_(nullptr), undo_(nullptr, [](void *p) { if (p) static_cast<BindCtx *>(p)->Release(); })
-        {
-            if (s && s->try_addref()) {
-                self_ = s;
-                undo_.held(s);
-            }
-        }
-        __attribute__((always_inline)) ~SelfPin()
-        {
-            undo_.end();
-            if (self_) self_->Release();
-        }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IBindCtx }); }
     HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override
     {
         if (!obj) return S_OK;
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<BindCtx> pin(this);
         { tt::AppCall app; obj->AddRef(); }
         { tt::ScopedLock lk(lock_); bound_.push_back(obj); }
         return S_OK;
@@ -3420,7 +3392,7 @@ public:
         };
         auto *b = new (std::nothrow) Batch();
         if (!b) {
-            SelfPin pin(this);
+            tt::SelfPin<BindCtx> pin(this);
             for (;;) {
                 tt::IUnknown *o = nullptr;
                 {
@@ -3502,7 +3474,7 @@ public:
     {
         if (!key || !obj) return E_INVALIDARG;
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<BindCtx> pin(this);
         WCHAR *dup = nullptr;
         HRESULT phr = peek_dup_wstr(key, true, &dup);
         if (phr < 0) return phr;

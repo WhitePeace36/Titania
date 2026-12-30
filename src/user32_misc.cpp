@@ -1094,18 +1094,7 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
         uh->desk_bind_refs++;
         return TRUE;
     }
-    size_t need = sizeof(std::pair<const uint64_t, HANDLE>) + 64u;
-    size_t bc = thread_desktops.bucket_count();
-    if (!bc || (float)(thread_desktops.size() + 1u) >= (float)bc * thread_desktops.max_load_factor()) {
-        size_t grow_b = bc > 16u ? bc : 16u;
-        size_t bbytes = 0;
-        if (!tt::checked_mul(grow_b, 3u * sizeof(void *), &bbytes) ||
-            !tt::checked_add(need, bbytes, &need)) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-    }
-    if (!tt::try_alloc_probe(need)) {
+    if (!tt::try_hash_insert_probe(thread_desktops)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }

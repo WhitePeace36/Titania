@@ -42,6 +42,8 @@ static bool p2s_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, l
 static bool p2s_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/fnv1a.h"
 #include "util/guid.h"
+#include "util/host_io.h"
+#include "util/istream_read.h"
 #include "util/oleaut_decl.h"
 #include "util/stack_room.h"
 #include "util/time64.h"
@@ -945,34 +947,6 @@ static inline VarHolder *pin_varbox(tt::CallRefs &refs, VarBox &vb)
     return h;
 }
 
-template <class T>
-struct SelfPinS {
-    T *p_;
-    tt::UnwindUndo undo_;
-    static void addref_obj(T *p)
-    {
-        if constexpr (requires { p->inner_addref(); }) p->inner_addref();
-        else p->AddRef();
-    }
-    static void release_obj(T *p)
-    {
-        if constexpr (requires { p->inner_release(); }) p->inner_release();
-        else p->Release();
-    }
-    __attribute__((always_inline)) explicit SelfPinS(T *p)
-        : p_(p), undo_(p, [](void *x) { if (x) release_obj(static_cast<T *>(x)); })
-    {
-        if (p_) addref_obj(p_);
-    }
-    __attribute__((always_inline)) ~SelfPinS()
-    {
-        undo_.end();
-        if (p_) release_obj(p_);
-    }
-    SelfPinS(const SelfPinS &) = delete;
-    SelfPinS &operator=(const SelfPinS &) = delete;
-};
-
 struct BstrGuard {
     BSTR b = nullptr;
     tt::UnwindUndo u;
@@ -1135,11 +1109,7 @@ static HRESULT alloc_bstr_or_null(const std::u16string &w, BSTR *out)
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-static BSTR alloc_bstr_utf8(const std::string &s)
-{
-    std::u16string w = tt_utf8_to_u16(s);
-    return alloc_bstr(w);
-}
+static BSTR alloc_bstr_utf8(const std::string &s) { return tt_alloc_bstr_utf8_len(s.data(), s.size()); }
 
 static BSTR alloc_bstr_acp_len(const char *s, size_t len)
 {
@@ -1602,7 +1572,7 @@ public:
         if (celt == 0) return S_OK;
 
         /* Snapshot raw VARIANTs under lock? No — items_ is immutable once constructed, only pos_ mutates! */
-        SelfPinS<VariantEnum> self_pin(this);
+        tt::SelfPin<VariantEnum> self_pin(this);
         size_t start = 0, avail = 0;
         pthread_mutex_lock(&mu_);
         start = pos_;
@@ -1695,7 +1665,7 @@ public:
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
         *ppEnum = nullptr;
-        SelfPinS<VariantEnum> self_pin(this);
+        tt::SelfPin<VariantEnum> self_pin(this);
         tt::CallRefs refs;
         size_t cur_pos = 0;
         pthread_mutex_lock(&mu_);
@@ -2293,7 +2263,7 @@ class DictionaryObj final : public IDictionary_ {
                 return E_POINTER;
             if (pCeltFetched) *pCeltFetched = 0;
             if (celt == 0) return S_OK;
-            SelfPinS<LiveEnum> self_pin(this);
+            tt::SelfPin<LiveEnum> self_pin(this);
             tt::BoxVec<VarBox> held_box;
             if (!held_box.v) return E_OUTOFMEMORY;
             std::vector<VarBox> *held = held_box.v;
@@ -2555,7 +2525,7 @@ public:
             }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
         case 0: /* Item */
@@ -2647,7 +2617,7 @@ public:
     HRESULT WINAPI putref_Item(VARIANT *Key, VARIANT *pRetItem) override { return put_Item(Key, pRetItem); }
     HRESULT WINAPI put_Item(VARIANT *Key, VARIANT *pRetItem) override
     {
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         tt::CallRefs refs;
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
@@ -2680,7 +2650,7 @@ public:
     HRESULT WINAPI get_Item(VARIANT *Key, VARIANT *pRetItem) override
     {
         if (!pRetItem || !tt_mem_writable(pRetItem, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         tt::CallRefs refs;
         VARIANT out_v;
         tt_VariantInit(&out_v);
@@ -2720,7 +2690,7 @@ public:
     }
     HRESULT WINAPI Add(VARIANT *Key, VARIANT *Item) override
     {
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         tt::CallRefs refs;
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
@@ -2762,7 +2732,7 @@ public:
         if (!pExists) return CTL_E_ILLEGALFUNCTIONCALL_;
         if (!tt_mem_writable(pExists, sizeof(VARIANT_BOOL))) return E_POINTER;
         *pExists = VARIANT_FALSE;
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
@@ -2775,7 +2745,7 @@ public:
     {
         if (!pItemsArray || !tt_mem_writable(pItemsArray, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pItemsArray);
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         tt::BoxVec<VarBox> snap;
         if (!snap.v) return E_OUTOFMEMORY;
         bool oom = false;
@@ -2795,7 +2765,7 @@ public:
     }
     HRESULT WINAPI put_Key(VARIANT *Key, VARIANT *rhs) override
     {
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         DictKeyNorm kn_old, kn_new;
         HRESULT hr = normalize_dict_key(Key, &kn_old);
         if (hr < 0) return hr;
@@ -2835,7 +2805,7 @@ public:
         if (!pKeysArray) return S_OK;
         if (!tt_mem_writable(pKeysArray, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(pKeysArray);
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         tt::BoxVec<VarBox> snap;
         if (!snap.v) return E_OUTOFMEMORY;
         bool oom = false;
@@ -2855,7 +2825,7 @@ public:
     }
     HRESULT WINAPI Remove(VARIANT *Key) override
     {
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
@@ -2915,7 +2885,7 @@ public:
     HRESULT WINAPI get_HashVal(VARIANT *Key, VARIANT *HashVal) override
     {
         if (!HashVal || !tt_mem_writable(HashVal, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<DictionaryObj> self_pin(this);
+        tt::SelfPin<DictionaryObj> self_pin(this);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         VARIANT rv;
@@ -2963,11 +2933,9 @@ class FileTextStreamObj final : public ITextStream_ {
         if (closed_ || eof_ || h_ == (HANDLE)(LONG_PTR)-1 || !h_) return false;
         rbuf_.clear();
         rpos_ = 0;
-        auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-        if (!rf) { eof_ = true; return false; }
         uint8_t tmp[2048];
         DWORD got = 0;
-        if (!rf(h_, tmp, sizeof tmp, &got, nullptr) || got == 0) {
+        if (!tt_file_read_host(h_, tmp, sizeof tmp, &got) || got == 0) {
             eof_ = true;
             return false;
         }
@@ -3009,8 +2977,6 @@ class FileTextStreamObj final : public ITextStream_ {
         if (closed_ || h_ == (HANDLE)(LONG_PTR)-1 || !h_) return E_FAIL;
         if (mode_ == 1) return CTL_E_BADFILEMODE_;
         if (w.empty()) return S_OK;
-        auto wf = lookup_fn<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
-        if (!wf) return E_FAIL;
 
         std::string raw;
         const void *ptr = nullptr;
@@ -3028,7 +2994,7 @@ class FileTextStreamObj final : public ITextStream_ {
         while (off < total) {
             DWORD chunk = (total - off > 0x100000) ? 0x100000 : (DWORD)(total - off);
             DWORD wr = 0;
-            if (!wf(h_, p + off, chunk, &wr, nullptr) || wr == 0) return E_FAIL;
+            if (!tt_file_write_host(h_, p + off, chunk, &wr) || wr == 0) return E_FAIL;
             off += wr;
         }
         for (char16_t c : w) {
@@ -3582,8 +3548,6 @@ static HRESULT open_text_stream_file(const std::u16string &path, LONG io_mode, b
 
     auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto sfp = lookup_fn<BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD)>("kernel32", "SetFilePointerEx");
-    auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-    auto wf = lookup_fn<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     if (!cf) return E_FAIL;
 
@@ -3600,32 +3564,32 @@ static HRESULT open_text_stream_file(const std::u16string &path, LONG io_mode, b
     if (h == (HANDLE)(LONG_PTR)-1 || !h) return fso_map_win32_err(fso_last_err(), CTL_E_FILENOTFOUND_);
 
     bool unicode = (format == -1); /* TristateTrue */
-    if (io_mode == 1 && format != 0 && rf) {
+    if (io_mode == 1 && format != 0) {
         uint8_t bom[2] = {};
         DWORD got = 0;
-        if (rf(h, bom, 2, &got, nullptr) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE) {
+        if (tt_file_read_host(h, bom, 2, &got) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE) {
             unicode = true;
         } else if (sfp) {
             int64_t zero = 0;
             sfp(h, 0, &zero, 0 /* FILE_BEGIN */);
         }
     } else if (io_mode == 8 && sfp) {
-        if (format == -2 && rf) {
+        if (format == -2) {
             uint8_t bom[2] = {};
             DWORD got = 0;
-            if (rf(h, bom, 2, &got, nullptr) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE) unicode = true;
+            if (tt_file_read_host(h, bom, 2, &got) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE) unicode = true;
         }
         int64_t pos = 0;
         sfp(h, 0, &pos, 2 /* FILE_END */);
-        if (pos == 0 && unicode && wf) {
+        if (pos == 0 && unicode) {
             uint8_t bom[2] = { 0xFF, 0xFE };
             DWORD wr = 0;
-            wf(h, bom, 2, &wr, nullptr);
+            tt_file_write_host(h, bom, 2, &wr);
         }
-    } else if (io_mode == 2 && unicode && wf) {
+    } else if (io_mode == 2 && unicode) {
         uint8_t bom[2] = { 0xFF, 0xFE };
         DWORD wr = 0;
-        if (!wf(h, bom, 2, &wr, nullptr)) {
+        if (!tt_file_write_host(h, bom, 2, &wr)) {
             if (ch) ch(h);
             return E_FAIL;
         }
@@ -3753,7 +3717,7 @@ public:
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
                     return DISP_E_BADPARAMCOUNT_;
-                SelfPinS<DriveObj> self_pin(this);
+                tt::SelfPin<DriveObj> self_pin(this);
                 std::u16string s;
                 HRESULT hr = variant_to_u16(&p->rgvarg[0], &s);
                 if (hr < 0) return hr;
@@ -3955,7 +3919,7 @@ public:
     {
         if (!ppdrive || !tt_mem_writable(ppdrive, sizeof(void *))) return E_POINTER;
         *ppdrive = nullptr;
-        SelfPinS<DriveCollectionObj> self_pin(this);
+        tt::SelfPin<DriveCollectionObj> self_pin(this);
         std::u16string s;
         if (variant_to_u16(&Key, &s) < 0 || s.empty()) return E_INVALIDARG;
         char16_t ch = s[0];
@@ -4064,7 +4028,7 @@ public:
         case 0x3e8:
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
-                SelfPinS<FileObj> self_pin(this);
+                tt::SelfPin<FileObj> self_pin(this);
                 std::u16string s; HRESULT hr = variant_to_u16(&p->rgvarg[0], &s); if (hr < 0) return hr;
                 BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY;
                 hr = put_Name(b); tt_SysFreeString(b); return hr;
@@ -4261,7 +4225,7 @@ public:
     {
         if (!ppfile || !tt_mem_writable(ppfile, sizeof(void *))) return E_POINTER;
         *ppfile = nullptr;
-        SelfPinS<FileCollectionObj> self_pin(this);
+        tt::SelfPin<FileCollectionObj> self_pin(this);
         std::u16string nm;
         if (variant_to_u16(&Key, &nm) < 0 || nm.empty()) return E_INVALIDARG;
         std::u16string full = fso_build_path(dir_, nm);
@@ -4367,7 +4331,7 @@ public:
     {
         if (!ppfolder || !tt_mem_writable(ppfolder, sizeof(void *))) return E_POINTER;
         *ppfolder = nullptr;
-        SelfPinS<FolderCollectionObj> self_pin(this);
+        tt::SelfPin<FolderCollectionObj> self_pin(this);
         std::u16string nm;
         if (variant_to_u16(&Key, &nm) < 0 || nm.empty()) return E_INVALIDARG;
         std::u16string full = fso_build_path(dir_, nm);
@@ -4691,7 +4655,7 @@ public:
         case 0x3e8:
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
-                SelfPinS<FolderObj> self_pin(this);
+                tt::SelfPin<FolderObj> self_pin(this);
                 std::u16string s; HRESULT hr = variant_to_u16(&p->rgvarg[0], &s); if (hr < 0) return hr;
                 BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY;
                 hr = put_Name(b); tt_SysFreeString(b); return hr;
@@ -4917,7 +4881,7 @@ public:
             }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<FileSystemObjectObj> self_pin(this);
+        tt::SelfPin<FileSystemObjectObj> self_pin(this);
         auto arg_bstr = [&](UINT idx, BstrGuard &out) -> HRESULT {
             std::u16string s;
             HRESULT hr = variant_to_u16(&p->rgvarg[idx], &s);
@@ -5712,7 +5676,7 @@ public:
     {
         if (!out_Value || !tt_mem_writable(out_Value, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(out_Value);
-        SelfPinS<WshCollectionObj> self_pin(this);
+        tt::SelfPin<WshCollectionObj> self_pin(this);
         VARIANT v;
         if (deref_variant(Index, &v) < 0) return E_INVALIDARG;
         if (v.vt == VT_BSTR) {
@@ -6456,7 +6420,7 @@ public:
             }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<WshShellObj> self_pin(this);
+        tt::SelfPin<WshShellObj> self_pin(this);
         auto arg_bstr = [&](UINT idx, BstrGuard &out_b) -> HRESULT {
             std::u16string s;
             HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
@@ -7102,7 +7066,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<WshNetworkObj> self_pin(this);
+        tt::SelfPin<WshNetworkObj> self_pin(this);
         VARIANT args_snap[5];
         auto ret_bstr = [&](auto fn) -> HRESULT {
             BSTR b = nullptr;
@@ -7561,7 +7525,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(pdp, one);
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<SubMatchesObj> self_pin(this);
+        tt::SelfPin<SubMatchesObj> self_pin(this);
         if (id == 0 /* Item */) {
             VARIANT arg0;
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg ||
@@ -7759,7 +7723,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(pdp, one);
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<MatchCollectionObj> self_pin(this);
+        tt::SelfPin<MatchCollectionObj> self_pin(this);
         if (id == 0 /* Item */) {
             VARIANT arg0;
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg ||
@@ -8044,7 +8008,7 @@ public:
             }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<RegExpObj> self_pin(this);
+        tt::SelfPin<RegExpObj> self_pin(this);
         auto arg_bstr = [&](UINT idx, BstrGuard &out_b) -> HRESULT {
             std::u16string s;
             HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
@@ -8221,7 +8185,7 @@ public:
     {
         if (!pDestString || !tt_mem_writable(pDestString, sizeof(BSTR))) return E_POINTER;
         *pDestString = nullptr;
-        SelfPinS<RegExpObj> self_pin(this);
+        tt::SelfPin<RegExpObj> self_pin(this);
         tt::Box<std::u16string> src;
         if (!src) return E_OUTOFMEMORY;
         if (!safe_read_wstr(sourceString, src.p, true)) return E_INVALIDARG;
@@ -10878,7 +10842,7 @@ public:
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
-        SelfPinS<ScriptDispatchObj> self_pin(this);
+        tt::SelfPin<ScriptDispatchObj> self_pin(this);
         tt::Box<std::u16string> nm;
         if (!nm) return E_OUTOFMEMORY;
         if (!safe_read_wstr(bstrName, nm.p, false)) return E_INVALIDARG;
@@ -29089,7 +29053,7 @@ public:
     HRESULT WINAPI SetScriptSite(IActiveScriptSite_ *pass) override
     {
         if (!probe_com_vtable(pass, 11)) return E_POINTER;
-        SelfPinS<ActiveScriptEngineObj> self_pin(this);
+        tt::SelfPin<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
         guest_addref(pass);
         ComBox<IActiveScriptSite_> box = adopt_com(pass);
@@ -29194,7 +29158,7 @@ public:
     HRESULT WINAPI SetScriptState(LONG ss) override
     {
         if (ss < 0 || ss > 5) return E_INVALIDARG;
-        SelfPinS<ActiveScriptEngineObj> self_pin(this);
+        tt::SelfPin<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
         if (ss == 4 /* CLOSED */) {
             pthread_mutex_lock(&mu_);
@@ -29453,7 +29417,7 @@ public:
     }
     HRESULT WINAPI Close() override
     {
-        SelfPinS<ActiveScriptEngineObj> self_pin(this);
+        tt::SelfPin<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
         /* Collect cyclic VBScript class instances & invoke Class_Terminate before tearing down host items */
         if (rt_->is_vbscript) {
@@ -29521,7 +29485,7 @@ public:
     }
     HRESULT WINAPI AddNamedItem(const WCHAR *pstrName, DWORD dwFlags) override
     {
-        SelfPinS<ActiveScriptEngineObj> self_pin(this);
+        tt::SelfPin<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
         auto *nm_box = new (std::nothrow) std::u16string();
         if (!nm_box) return E_OUTOFMEMORY;
@@ -29587,7 +29551,7 @@ public:
         const GUID *lib_guid = tt_refiid_ptr(rguidTypeLib);
         GUID g{};
         if (!lib_guid || !tt_probe_read_guid(lib_guid, &g)) return E_INVALIDARG;
-        SelfPinS<ActiveScriptEngineObj> self_pin(this);
+        tt::SelfPin<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
         ScriptDispatchObj *gd_p = nullptr;
         LCID lcid = 0x0409;
@@ -30279,7 +30243,7 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
         if (!is_mod_valid()) return E_FAIL;
-        SelfPinS<ScriptProcedureCollectionObj> self_pin(this);
+        tt::SelfPin<ScriptProcedureCollectionObj> self_pin(this);
         VARIANT v;
         if (FAILED(unwrap_byref_readonly(&Index, &v))) return E_INVALIDARG;
         bool is_name = false;
@@ -30481,7 +30445,7 @@ public:
             return E_POINTER;
         if (pCeltFetched && !p2s_poke(pCeltFetched, (ULONG)0)) return E_POINTER;
         if (celt == 0) return S_OK;
-        SelfPinS<ScriptProcEnum> self_pin(this);
+        tt::SelfPin<ScriptProcEnum> self_pin(this);
         tt::CallRefs refs;
         tt::BoxVec<VARIANT> out_b;
         if (!out_b.v) return E_OUTOFMEMORY;
@@ -30582,7 +30546,7 @@ public:
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
         *ppEnum = nullptr;
-        SelfPinS<ScriptProcEnum> self_pin(this);
+        tt::SelfPin<ScriptProcEnum> self_pin(this);
         pthread_mutex_lock(&mu_);
         UINT cur = pos_;
         pthread_mutex_unlock(&mu_);
@@ -30864,7 +30828,7 @@ public:
             *ppdisp = obj;
             return S_OK;
         }
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         LONG rgen = __atomic_load_n(&host_->reset_gen, __ATOMIC_ACQUIRE);
         LONG cgen = __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE);
@@ -30932,7 +30896,7 @@ public:
     ITypeInfo *get_cached_type_info()
     {
         if (!host_ || !is_valid()) return nullptr;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         LONG rgen = __atomic_load_n(&host_->reset_gen, __ATOMIC_ACQUIRE);
         LONG cgen = __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE);
@@ -31001,7 +30965,7 @@ public:
     {
         *out = nullptr;
         if (!ti || !host_ || !is_valid()) return E_NOINTERFACE;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         LONG rgen = __atomic_load_n(&host_->reset_gen, __ATOMIC_ACQUIRE);
         LONG cgen = __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE);
@@ -31070,7 +31034,7 @@ public:
     {
         DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         switch (id) {
         case 0:     { BSTR b = nullptr; hr = get_Name(&b); return disp_set_bstr(res, b, hr); }
         case 0x3e8: { IDispatch *d = nullptr; hr = get_CodeObject(&d); return disp_set_disp(res, d, hr); }
@@ -31173,7 +31137,7 @@ public:
     HRESULT WINAPI AddCode(BSTR Code) override
     {
         if (!is_valid()) return E_FAIL;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         WCHAR *gc = nullptr;
         size_t c_len = 0;
@@ -31230,7 +31194,7 @@ public:
         if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT))) return E_POINTER;
         pvarResult->vt = VT_EMPTY;
         if (!is_valid()) return E_FAIL;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         WCHAR *ge = nullptr;
         size_t e_len = 0;
@@ -31276,7 +31240,7 @@ public:
     HRESULT WINAPI ExecuteStatement(BSTR Statement) override
     {
         if (!is_valid()) return E_FAIL;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         WCHAR *gs = nullptr;
         {
@@ -31327,7 +31291,7 @@ public:
             return E_POINTER;
         pvarResult->vt = VT_EMPTY;
         if (!is_valid()) return E_FAIL;
-        SelfPinS<ScriptModuleObj> self_pin(this);
+        tt::SelfPin<ScriptModuleObj> self_pin(this);
         tt::CallRefs refs;
         WCHAR *gpn = nullptr;
         {
@@ -31456,7 +31420,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
 {
     if (!plCount || !tt_mem_writable(plCount, sizeof(LONG))) return E_POINTER;
     if (!is_mod_valid()) return E_FAIL;
-    SelfPinS<ScriptProcedureCollectionObj> self_pin(this);
+    tt::SelfPin<ScriptProcedureCollectionObj> self_pin(this);
     /* Win11 msscript.c:4124-4131: Reset() uncaches disp/TI objects, not the cached count; only code_gen invalidates it. */
     LONG cgen = host_ ? __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE) : 0;
     pthread_mutex_lock(&ti_mu_);
@@ -31512,7 +31476,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
     if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
     *pp = nullptr;
     if (!is_mod_valid()) return E_FAIL;
-    SelfPinS<ScriptProcedureCollectionObj> self_pin(this);
+    tt::SelfPin<ScriptProcedureCollectionObj> self_pin(this);
     if (ITypeInfo *ti = get_type_info()) {
         tt::CallRefs refs;
         refs.hold(ti, release_com_safe);
@@ -31679,7 +31643,7 @@ public:
         if (!ppmod || !tt_mem_writable(ppmod, sizeof(void *))) return E_POINTER;
         *ppmod = nullptr;
         if (host_ && !__atomic_load_n(&host_->has_lang, __ATOMIC_ACQUIRE)) return E_FAIL;
-        SelfPinS<ScriptModuleCollectionObj> self_pin(this);
+        tt::SelfPin<ScriptModuleCollectionObj> self_pin(this);
         VARIANT v;
         if (deref_variant(&Index, &v) < 0) return E_INVALIDARG;
         ScriptModuleObj *found = nullptr;
@@ -31720,7 +31684,7 @@ public:
         if (!ppmod || !tt_mem_writable(ppmod, sizeof(void *))) return E_POINTER;
         *ppmod = nullptr;
         if (host_ && !__atomic_load_n(&host_->has_lang, __ATOMIC_ACQUIRE)) return E_FAIL;
-        SelfPinS<ScriptModuleCollectionObj> self_pin(this);
+        tt::SelfPin<ScriptModuleCollectionObj> self_pin(this);
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty()) return E_INVALIDARG;
         IUnknown *obj_unk = nullptr;
@@ -31904,7 +31868,7 @@ class ScriptErrorObj final : public IScriptError_ {
 
     void ensure_excep()
     {
-        SelfPinS<ScriptErrorObj> self_pin(this);
+        tt::SelfPin<ScriptErrorObj> self_pin(this);
         GuestRef<IActiveScriptError_> *g = nullptr;
         uint64_t snap_gen = 0;
         pthread_mutex_lock(&mu_);
@@ -31951,7 +31915,7 @@ class ScriptErrorObj final : public IScriptError_ {
     }
     void ensure_text()
     {
-        SelfPinS<ScriptErrorObj> self_pin(this);
+        tt::SelfPin<ScriptErrorObj> self_pin(this);
         GuestRef<IActiveScriptError_> *g = nullptr;
         uint64_t snap_gen = 0;
         pthread_mutex_lock(&mu_);
@@ -31985,7 +31949,7 @@ class ScriptErrorObj final : public IScriptError_ {
     }
     void ensure_pos()
     {
-        SelfPinS<ScriptErrorObj> self_pin(this);
+        tt::SelfPin<ScriptErrorObj> self_pin(this);
         GuestRef<IActiveScriptError_> *g = nullptr;
         uint64_t snap_gen = 0;
         pthread_mutex_lock(&mu_);
@@ -32020,7 +31984,7 @@ class ScriptErrorObj final : public IScriptError_ {
 public:
     void set_active_error(IActiveScriptError_ *ase)
     {
-        SelfPinS<ScriptErrorObj> self_pin(this);
+        tt::SelfPin<ScriptErrorObj> self_pin(this);
         GuestRef<IActiveScriptError_> *na = nullptr;
         if (ase) {
             na = new (std::nothrow) GuestRef<IActiveScriptError_>(ase);
@@ -32274,7 +32238,7 @@ class ScriptConnPointObj final : public IConnectionPoint_SC_ {
                     return E_POINTER;
             }
             ULONG got = 0;
-            SelfPinS<EnumConnsObj> self_pin(this);
+            tt::SelfPin<EnumConnsObj> self_pin(this);
             while (got < celt && pos_ < items_.size()) {
                 ConnEntry e = items_[pos_++];
                 if (e.sink) {
@@ -32362,7 +32326,7 @@ public:
         if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
         *pdwCookie = 0;
         if (!pUnkSink || !probe_com_ptr(pUnkSink)) return E_POINTER;
-        SelfPinS<ScriptConnPointObj> self_pin(this);
+        tt::SelfPin<ScriptConnPointObj> self_pin(this);
         auto *ref = new (std::nothrow) GuestRef<IUnknown>(pUnkSink);
         if (!ref) return E_OUTOFMEMORY;
         tt::UnwindUndo ref_u(ref, [](void *x) { delete static_cast<GuestRef<IUnknown> *>(x); });
@@ -32470,7 +32434,7 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI SetClientSite(IUnknown *s) override
         {
             if (s && !probe_com_ptr(s)) return E_INVALIDARG;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             GuestRef<IUnknown> *nr = nullptr;
             if (s) {
                 nr = new (std::nothrow) GuestRef<IUnknown>(s);
@@ -32490,7 +32454,7 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             pthread_mutex_lock(&p_->mu_);
             GuestRef<IUnknown> *snap = p_->client_site_;
             if (snap) snap->grab();
@@ -32510,7 +32474,7 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI SetMoniker(DWORD, IUnknown *pmk) override
         {
             if (pmk && !probe_com_ptr(pmk)) return E_INVALIDARG;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             GuestRef<IUnknown> *nr = nullptr;
             if (pmk) {
                 nr = new (std::nothrow) GuestRef<IUnknown>(pmk);
@@ -32530,7 +32494,7 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             pthread_mutex_lock(&p_->mu_);
             GuestRef<IUnknown> *snap = p_->moniker_;
             if (snap) snap->grab();
@@ -32651,36 +32615,12 @@ class ScriptControlObj final : public IScriptControl_ {
         static HRESULT stream_read_exact(ISequentialStream_SC_ *stm, void *dst, size_t need)
         {
             if (need == 0) return S_OK;
-            size_t chunk_cap = need < 4096u ? need : 4096u;
-            void *gbuf = tt_heap_alloc(chunk_cap, false);
-            if (!gbuf) return E_OUTOFMEMORY;
-            tt::CallRefs refs;
-            refs.hold(gbuf, tt_heap_free);
-            size_t off = 0;
-            while (off < need) {
-                ULONG ask = (ULONG)((need - off) < chunk_cap ? (need - off) : chunk_cap);
-                ULONG got = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = stm->Read(gbuf, ask, &got); }
-                if (FAILED(hr)) return hr;
-                if (got == 0 || got > ask) return (HRESULT)0x8003001Eu; /* STG_E_READFAULT */
-                memcpy(static_cast<uint8_t *>(dst) + off, gbuf, got);
-                off += got;
-            }
-            return S_OK;
+            return tt_istream_read_exact(stm, dst, need, nullptr, (HRESULT)0x8003001Eu /* STG_E_READFAULT */);
         }
         static HRESULT stream_write_guest(ISequentialStream_SC_ *stm, void *gbuf, size_t len)
         {
-            size_t off = 0;
-            while (off < len) {
-                ULONG put = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = stm->Write(static_cast<uint8_t *>(gbuf) + off, (ULONG)(len - off), &put); }
-                if (FAILED(hr)) return hr;
-                if (put == 0 || put > len - off) return (HRESULT)0x8003001Du; /* STG_E_WRITEFAULT */
-                off += put;
-            }
-            return S_OK;
+            if (len == 0) return S_OK;
+            return tt_istream_write_exact(stm, gbuf, len, nullptr, (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */);
         }
     public:
         explicit PersistInitTearOff(ScriptControlObj *p) : p_(p) {}
@@ -32703,25 +32643,23 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI Load(IUnknown *pStm) override
         {
             if (!pStm || !probe_com_vtable(pStm, 4)) return E_INVALIDARG;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             auto *stm = reinterpret_cast<ISequentialStream_SC_ *>(pStm);
             Header hdr{};
             HRESULT hr = stream_read_exact(stm, &hdr, sizeof(hdr));
             if (FAILED(hr)) return hr;
             if (hdr.magic != kStreamMagic || hdr.version != kStreamVer || hdr.timeout < -1)
                 return (HRESULT)0x8003001Eu; /* STG_E_READFAULT */
-            if (hdr.lang_chars > (SIZE_MAX - sizeof(WCHAR)) / sizeof(WCHAR)) return E_OUTOFMEMORY;
             tt::CallRefs refs;
             BSTR lang_bstr = nullptr;
             if (hdr.lang_chars > 0) {
-                const size_t lang_bytes = (size_t)hdr.lang_chars * sizeof(WCHAR);
-                WCHAR *lbuf = static_cast<WCHAR *>(tt_heap_alloc(lang_bytes, false));
-                if (!lbuf) return E_OUTOFMEMORY;
-                refs.hold(lbuf, tt_heap_free);
-                hr = stream_read_exact(stm, lbuf, lang_bytes);
+                const uint64_t lang_bytes = (uint64_t)hdr.lang_chars * sizeof(WCHAR);
+                tt::Box<tt::TryBuf> lang_buf;
+                if (!lang_buf) return E_OUTOFMEMORY;
+                hr = tt_istream_read_all(stm, *lang_buf, lang_bytes);
                 if (FAILED(hr)) return hr;
-                lang_bstr = tt_SysAllocStringLen(lbuf, hdr.lang_chars);
-                refs.undo(lbuf);
+                if (lang_buf->size() != lang_bytes) return (HRESULT)0x8003001Eu; /* STG_E_READFAULT */
+                lang_bstr = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(lang_buf->data()), hdr.lang_chars);
                 if (!lang_bstr) return E_OUTOFMEMORY;
                 refs.hold(lang_bstr, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
             }
@@ -32761,7 +32699,7 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI Save(IUnknown *pStm, BOOL fClearDirty) override
         {
             if (!pStm || !probe_com_vtable(pStm, 5)) return E_INVALIDARG;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             void *gbuf = nullptr;
             size_t total = 0;
             {
@@ -32811,7 +32749,7 @@ class ScriptControlObj final : public IScriptControl_ {
         }
         HRESULT WINAPI InitNew() override
         {
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             p_->detach_engine();
             pthread_mutex_lock(&p_->mu_);
             p_->state_ = 0;
@@ -32962,7 +32900,7 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (aspects != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT_;
             if (pAdvSink && !probe_com_ptr(pAdvSink)) return E_INVALIDARG;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             GuestRef<IUnknown> *nr = nullptr;
             if (pAdvSink) {
                 nr = new (std::nothrow) GuestRef<IUnknown>(pAdvSink);
@@ -32983,7 +32921,7 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI GetAdvise(DWORD *pAspects, DWORD *pAdvf, IUnknown **ppAdvSink) override
         {
             if (ppAdvSink && !tt_mem_writable(ppAdvSink, sizeof(void *))) return E_POINTER;
-            SelfPinS<ScriptControlObj> self_pin(p_);
+            tt::SelfPin<ScriptControlObj> self_pin(p_);
             pthread_mutex_lock(&p_->mu_);
             DWORD asp = p_->adv_aspects_;
             DWORD flg = p_->adv_flags_;
@@ -33305,7 +33243,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         bool is_put = (flags & DISPATCH_PROPERTYPUT_) != 0;
         auto get_arg0_u16 = [&](std::u16string &out) -> HRESULT {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
@@ -33417,7 +33355,7 @@ public:
     HRESULT WINAPI put_Language(BSTR v) override
     {
         if (!host_) return E_OUTOFMEMORY;
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         std::u16string s;
         if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
         if (err_) err_->Clear();
@@ -33535,7 +33473,7 @@ public:
     HRESULT WINAPI get_State(LONG *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
         tt::CallRefs refs;
@@ -33558,7 +33496,7 @@ public:
     }
     HRESULT WINAPI put_State(LONG v) override
     {
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
         tt::CallRefs refs;
@@ -33634,7 +33572,7 @@ public:
     }
     HRESULT WINAPI put_UseSafeSubset(VARIANT_BOOL v) override
     {
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         VARIANT_BOOL nv = v ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_lock(&mu_);
         bool changed = (safe_subset_ != nv);
@@ -33704,7 +33642,7 @@ public:
     {
         if (!Object || !probe_com_ptr(Object)) return E_INVALIDARG;
         if (!host_ || !__atomic_load_n(&host_->has_lang, __ATOMIC_ACQUIRE)) return E_FAIL;
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         tt::CallRefs refs;
         WCHAR *gnm = nullptr;
         {
@@ -33732,7 +33670,7 @@ public:
     HRESULT WINAPI Reset() override
     {
         if (!host_ || !__atomic_load_n(&host_->has_lang, __ATOMIC_ACQUIRE)) return E_FAIL;
-        SelfPinS<ScriptControlObj> self_pin(this);
+        tt::SelfPin<ScriptControlObj> self_pin(this);
         if (err_) err_->Clear();
         host_->clear_items();
         if (host_->global_procs) host_->global_procs->clear();
@@ -34365,7 +34303,7 @@ public:
         if (FAILED(unwrap_byref_readonly(&varAtts, &v))) return E_INVALIDARG;
         IUnknown *unk = (v.vt == VT_UNKNOWN) ? v.punkVal : (v.vt == VT_DISPATCH ? static_cast<IUnknown *>(v.pdispVal) : nullptr);
         if (!unk || !probe_com_ptr(unk)) return E_INVALIDARG;
-        SelfPinS<SAXAttributesObj> self_pin(this);
+        tt::SelfPin<SAXAttributesObj> self_pin(this);
         ISAXAttributes_ *sa = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_ISAXAttributes_), (void **)&sa); }
@@ -34426,7 +34364,7 @@ public:
         if (FAILED(unwrap_byref_readonly(&varAtts, &v))) return E_INVALIDARG;
         IUnknown *unk = (v.vt == VT_UNKNOWN) ? v.punkVal : (v.vt == VT_DISPATCH ? static_cast<IUnknown *>(v.pdispVal) : nullptr);
         if (!unk || !probe_com_ptr(unk)) return E_INVALIDARG;
-        SelfPinS<SAXAttributesObj> self_pin(this);
+        tt::SelfPin<SAXAttributesObj> self_pin(this);
         ISAXAttributes_ *sa = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_ISAXAttributes_), (void **)&sa); }
@@ -35614,7 +35552,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
     HRESULT parse_bytes(const std::string &bytes)
     {
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         __atomic_store_n(&aborted_, 0, __ATOMIC_RELEASE);
         tt::CallRefs refs;
         auto *sys_id = new (std::nothrow) std::u16string();
@@ -36061,7 +35999,7 @@ public:
             else if (p == u"__vb_filter_parent") kind = kVbParent;
         }
         if (kind == kUnknown) return E_INVALIDARG;
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         VARIANT v;
         if (unwrap_byref_readonly(&val, &v) < 0) return E_INVALIDARG;
 
@@ -36171,14 +36109,14 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<IUnknown> r;
         pthread_mutex_lock(&mu_); r = resolver_; pthread_mutex_unlock(&mu_);
         return get_com_slot(r, pp);
     }
     HRESULT WINAPI putEntityResolver(IUnknown *r) override
     {
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<IUnknown> nb, old;
         if (r) { if (!probe_com_vtable(r, 4)) return E_INVALIDARG; guest_addref(r); nb = adopt_com(r); if (!nb) return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_); old.swap(resolver_); resolver_ = std::move(nb); pthread_mutex_unlock(&mu_);
@@ -36188,14 +36126,14 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<ISAXContentHandler_> c;
         pthread_mutex_lock(&mu_); c = content_; pthread_mutex_unlock(&mu_);
         return get_com_slot(c, pp);
     }
     HRESULT WINAPI putContentHandler(ISAXContentHandler_ *c) override
     {
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<ISAXContentHandler_> nb, old;
         if (c) { if (!probe_com_vtable(c, 14)) return E_INVALIDARG; guest_addref(c); nb = adopt_com(c); if (!nb) return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_); old.swap(content_); content_ = std::move(nb); pthread_mutex_unlock(&mu_);
@@ -36205,14 +36143,14 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<IUnknown> d;
         pthread_mutex_lock(&mu_); d = dtd_; pthread_mutex_unlock(&mu_);
         return get_com_slot(d, pp);
     }
     HRESULT WINAPI putDTDHandler(IUnknown *d) override
     {
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<IUnknown> nb, old;
         if (d) { if (!probe_com_vtable(d, 5)) return E_INVALIDARG; guest_addref(d); nb = adopt_com(d); if (!nb) return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_); old.swap(dtd_); dtd_ = std::move(nb); pthread_mutex_unlock(&mu_);
@@ -36222,14 +36160,14 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<ISAXErrorHandler_> e;
         pthread_mutex_lock(&mu_); e = error_; pthread_mutex_unlock(&mu_);
         return get_com_slot(e, pp);
     }
     HRESULT WINAPI putErrorHandler(ISAXErrorHandler_ *e) override
     {
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         ComBox<ISAXErrorHandler_> nb, old;
         if (e) { if (!probe_com_vtable(e, 6)) return E_INVALIDARG; guest_addref(e); nb = adopt_com(e); if (!nb) return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_); old.swap(error_); error_ = std::move(nb); pthread_mutex_unlock(&mu_);
@@ -36420,7 +36358,7 @@ public:
     {
         VARIANT v;
         if (unwrap_byref_readonly(&varInput, &v) < 0) return E_INVALIDARG;
-        SelfPinS<SAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<SAXXMLReaderObj> self_pin(this);
         tt::CallRefs doc_refs;   /* the document lives on the heap in refs: the handlers parse_document calls may unwind */
         auto *doc = new (std::nothrow) std::string();
         if (!doc) return E_OUTOFMEMORY;
@@ -36448,25 +36386,15 @@ public:
             tt::CallRefs refs;
             refs.hold(stm, release_com_safe);
             if (!probe_com_vtable(stm, 4)) return E_INVALIDARG;
-            auto *raw = new (std::nothrow) tt::TryBuf();
+            tt::Box<tt::TryBuf> raw;
             if (!raw) return E_OUTOFMEMORY;
-            refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-            char buf[2048];
-            for (;;) {
-                ULONG got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = stm->Read(buf, sizeof(buf), &got); }
-                if (got > sizeof(buf)) got = (ULONG)sizeof(buf);
-                if (got > 0 && !raw->append(buf, got)) return E_OUTOFMEMORY;
-                if (FAILED(rhr)) return rhr;
-                if (rhr == S_FALSE || got == 0) break;
-            }
+            HRESULT rhr = tt_istream_read_all(stm, *raw);
+            if (FAILED(rhr)) return rhr;
             refs.undo(stm);
             if (raw->size()) {
                 if (!tt::try_str_reserve(bytes, raw->size())) return E_OUTOFMEMORY;
                 bytes.assign(reinterpret_cast<const char *>(raw->data()), raw->size());
             }
-            refs.undo(raw);
             if (from_domdoc && !is_msxml6_) format_domdoc_xml(bytes);
         } else if (v.vt == (VT_ARRAY | VT_UI1) && v.parray && tt_mem_readable(v.parray, sizeof(SAFEARRAY))) {
             SAFEARRAY *sa = v.parray;
@@ -36509,9 +36437,8 @@ public:
     {
         std::u16string u;
         if (!safe_read_wstr(url, &u, false) || u.empty()) return E_INVALIDARG;
-        auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (!rf || !ch) return E_FAIL;
+        if (!ch) return E_FAIL;
         tt::CallRefs doc_refs;   /* as in parse() */
         auto *doc = new (std::nothrow) std::string();
         if (!doc) return E_OUTOFMEMORY;
@@ -36524,7 +36451,7 @@ public:
             tt::TryBuf raw;
             char buf[2048];
             DWORD got = 0;
-            while (rf(h, buf, sizeof buf, &got, nullptr) && got > 0) {
+            while (tt_file_read_host(h, buf, sizeof buf, &got) && got > 0) {
                 if (!raw.append(buf, got)) { ch(h); return E_OUTOFMEMORY; }
             }
             ch(h);
@@ -36760,7 +36687,7 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI startElement(BSTR *uri, BSTR *ln, BSTR *qn, IUnknown *oAttrs) override
         {
             if (!uri || !ln || !qn) return E_POINTER;
-            SelfPinS<MXWriterObj> self_pin(p_);
+            tt::SelfPin<MXWriterObj> self_pin(p_);
             const WCHAR *up = nullptr, *lp = nullptr, *qp = nullptr;
             int32_t ul = 0, ll = 0, ql = 0;
             if (!read_bstr_ptr(uri, p_->is_v6_, &up, &ul) ||
@@ -37013,14 +36940,8 @@ class MXWriterObj final : public IMXWriter_ {
         IUnknown *u_raw = pin_box(refs, u);
         ISequentialStream_ *s_raw = pin_box(refs, s);
         if (was_dom && u_raw) tt_msxml_sax_end_doc(u_raw);
-        if (flush_zero && s_raw && probe_com_vtable(s_raw, 5)) {
-            void *gempty = stage_guest_bytes_s(refs, "", 1);
-            if (gempty) {
-                ULONG wr = 0;
-                tt::AppCall app;
-                s_raw->Write(gempty, 0, &wr);
-            }
-        }
+        if (flush_zero && s_raw && probe_com_vtable(s_raw, 5))
+            (void)tt_istream_write_exact(s_raw, "", 0);
     }
 
     static bool is_utf16_enc(const std::u16string &e)
@@ -37128,7 +37049,7 @@ class MXWriterObj final : public IMXWriter_ {
 
     HRESULT flush_internal(bool force)
     {
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         tt::CallRefs refs;
         ISequentialStream_ *stm_raw = nullptr;
         void *gdata = nullptr;
@@ -37168,23 +37089,15 @@ class MXWriterObj final : public IMXWriter_ {
         }
         if (write_bom) {
             static const unsigned char kBom[2] = { 0xFF, 0xFE };
-            void *gbom = stage_guest_bytes_s(refs, kBom, 2);
-            if (!gbom) return E_OUTOFMEMORY;
-            ULONG wr = 0;
-            if (probe_com_vtable(stm_raw, 5)) { tt::AppCall app; (void)stm_raw->Write(gbom, 2, &wr); }
-            refs.undo(gbom);
+            if (probe_com_vtable(stm_raw, 5)) (void)tt_istream_write_exact(stm_raw, kBom, 2);
         }
-        if (gdata) {
-            ULONG wr = 0;
-            tt::AppCall app;
-            return stm_raw->Write(gdata, gdata_len, &wr);
-        }
+        if (gdata) return tt_istream_write_exact(stm_raw, gdata, gdata_len);
         return S_OK;
     }
 
     HRESULT on_start_doc()
     {
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         ComBox<IUnknown> dom;
         pthread_mutex_lock(&mu_);
         if (out_is_dom_ && out_unk_) {
@@ -37232,12 +37145,7 @@ class MXWriterObj final : public IMXWriter_ {
             ISequentialStream_ *bom_raw = pin_box(refs, bom_stm);
             if (bom_raw && probe_com_vtable(bom_raw, 5)) {
                 static const unsigned char kBom[2] = { 0xFF, 0xFE };
-                void *gbom = stage_guest_bytes_s(refs, kBom, 2);
-                if (gbom) {
-                    ULONG wr = 0;
-                    tt::AppCall app;
-                    (void)bom_raw->Write(gbom, 2, &wr);
-                }
+                (void)tt_istream_write_exact(bom_raw, kBom, 2);
             }
         }
         return S_OK;
@@ -37245,7 +37153,7 @@ class MXWriterObj final : public IMXWriter_ {
 
     HRESULT on_end_doc()
     {
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         ComBox<IUnknown> dom;
         pthread_mutex_lock(&mu_);
         if (out_is_dom_ && out_unk_) {
@@ -37265,7 +37173,7 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_start_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                           const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
     {
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         {   /* heap-boxed across pAttr AppCalls and destroyed before flush_internal() */
             struct StartElemData {
                 std::u16string u, l, q;
@@ -37345,7 +37253,7 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_end_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                         const WCHAR *qn, int32_t nQn)
     {
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         {
             std::u16string u, l, q;
             if (!read_sax_str(uri, nUri, false, &u) || !read_sax_str(ln, nLn, false, &l) || !read_sax_str(qn, nQn, false, &q))
@@ -37748,7 +37656,7 @@ public:
     {
         VARIANT v;
         if (deref_variant(&Destination, &v) < 0) return E_INVALIDARG;
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         tt::CallRefs refs;
         ISequentialStream_ *raw_stm = nullptr;
         IUnknown *raw_unk = nullptr;
@@ -37816,7 +37724,7 @@ public:
     HRESULT WINAPI get_output(VARIANT *Destination) override
     {
         if (!Destination || !tt_mem_writable(Destination, sizeof(VARIANT))) return E_POINTER;
-        SelfPinS<MXWriterObj> self_pin(this);
+        tt::SelfPin<MXWriterObj> self_pin(this);
         tt_VariantInit(Destination);
         ComBox<IUnknown> unk;
         std::u16string b;
@@ -38212,7 +38120,7 @@ public:
 
     HRESULT WINAPI SetFactory(IUnknown *f) override
     {
-        SelfPinS<XMLParserObj> self_pin(this);
+        tt::SelfPin<XMLParserObj> self_pin(this);
         ComBox<IUnknown> nb, old;
         if (f) { if (!probe_com_ptr(f)) return E_INVALIDARG; guest_addref(f); nb = adopt_com(f); if (!nb) return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_); old.swap(factory_); factory_ = std::move(nb); pthread_mutex_unlock(&mu_);
@@ -38222,7 +38130,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
-        SelfPinS<XMLParserObj> self_pin(this);
+        tt::SelfPin<XMLParserObj> self_pin(this);
         ComBox<IUnknown> f;
         pthread_mutex_lock(&mu_); f = factory_; pthread_mutex_unlock(&mu_);
         if (f) {
@@ -38278,7 +38186,7 @@ public:
     HRESULT WINAPI SetInput(IUnknown *pStm) override
     {
         if (!probe_com_ptr(pStm)) return E_INVALIDARG;
-        SelfPinS<XMLParserObj> self_pin(this);
+        tt::SelfPin<XMLParserObj> self_pin(this);
         std::string bytes;
         HRESULT hr = tt_msxml_read_stream(pStm, &bytes);
         if (hr < 0) return hr;
@@ -38605,17 +38513,7 @@ class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
         ISequentialStream_ *resp_stream = cs_raw;
         XhrMemStream *mem_stream = nullptr;
         if (cs_raw && !resp_bytes_box->empty()) {
-            if (tt_probe_com_slots(cs_raw, {4})) {
-                size_t off = 0;
-                while (off < resp_bytes_box->size()) {
-                    ULONG n = static_cast<ULONG>(std::min<size_t>(resp_bytes_box->size() - off, 65536));
-                    ULONG wr = 0;
-                    HRESULT whr;
-                    { tt::AppCall app; whr = cs_raw->Write(resp_bytes_box->data() + off, n, &wr); }
-                    if (FAILED(whr) || wr == 0 || wr > n) break;
-                    off += wr;
-                }
-            }
+            (void)tt_istream_write_all(cs_raw, resp_bytes_box->data(), resp_bytes_box->size());
             refs.undo(resp_bytes_box);
         } else if (!cs_raw) {
             mem_stream = new (std::nothrow) XhrMemStream(std::move(*resp_bytes_box));
@@ -38656,7 +38554,7 @@ public:
         if (pass && !safe_read_wstr(pass, &pa, true)) return E_INVALIDARG;
         if (proxy_user && !safe_read_wstr(proxy_user, &pu, true)) return E_INVALIDARG;
         if (proxy_pass && !safe_read_wstr(proxy_pass, &pp, true)) return E_INVALIDARG;
-        SelfPinS<FreeThreadedXMLHTTP60Obj> self_pin(this);
+        tt::SelfPin<FreeThreadedXMLHTTP60Obj> self_pin(this);
         ComBox<IUnknown> new_cb, old_cb;
         if (callback) {
             if (!probe_com_ptr(callback)) return E_INVALIDARG;
@@ -38688,7 +38586,7 @@ public:
     }
     HRESULT WINAPI Send(ISequentialStream_ *pBody, ULONGLONG cbBody) override
     {
-        SelfPinS<FreeThreadedXMLHTTP60Obj> self_pin(this);
+        tt::SelfPin<FreeThreadedXMLHTTP60Obj> self_pin(this);
         {
             pthread_mutex_lock(&mu_);
             bool is_open = opened_;
@@ -38698,24 +38596,13 @@ public:
         std::string body_bytes;
         if (pBody) {
             if (!tt_probe_com_slots(pBody, {3})) return E_INVALIDARG;
-            char buf[2048];
-            ULONGLONG remaining = cbBody;
-            for (;;) {
-                ULONG want = sizeof(buf);
-                if (cbBody > 0) {
-                    if (remaining == 0) break;
-                    if (remaining < want) want = static_cast<ULONG>(remaining);
-                }
-                ULONG got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = pBody->Read(buf, want, &got); }
-                if (FAILED(rhr)) return rhr;
-                if (got > want) return E_FAIL;
-                if (got == 0) break;
-                if (!tt::try_alloc_probe(got)) return E_OUTOFMEMORY;
-                body_bytes.append(buf, got);
-                if (cbBody > 0) remaining -= got;
-                if (rhr == S_FALSE && cbBody == 0) break;
+            tt::Box<tt::TryBuf> body_raw;
+            if (!body_raw) return E_OUTOFMEMORY;
+            HRESULT rhr = tt_istream_read_all(pBody, *body_raw, cbBody > 0 ? cbBody : ~0ull);
+            if (FAILED(rhr)) return rhr;
+            if (body_raw->size()) {
+                if (!tt::try_str_reserve(body_bytes, body_raw->size())) return E_OUTOFMEMORY;
+                body_bytes.assign(reinterpret_cast<const char *>(body_raw->data()), body_raw->size());
             }
         }
 
@@ -38846,7 +38733,7 @@ public:
     }
     HRESULT WINAPI SetCustomResponseStream(ISequentialStream_ *stream) override
     {
-        SelfPinS<FreeThreadedXMLHTTP60Obj> self_pin(this);
+        tt::SelfPin<FreeThreadedXMLHTTP60Obj> self_pin(this);
         ComBox<ISequentialStream_> ns, old;
         if (stream) { if (!probe_com_ptr(stream)) return E_INVALIDARG; guest_addref(stream); ns = adopt_com(stream); if (!ns) return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_); old.swap(custom_stream_); custom_stream_ = std::move(ns); pthread_mutex_unlock(&mu_);
@@ -39040,13 +38927,12 @@ public:
         std::u16string path;
         if (!safe_read_wstr(pwcsName, &path, false) || path.empty()) return (HRESULT)0x800300FCu /* STG_E_INVALIDNAME */;
         auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (cf && rf && ch) {
+        if (cf && ch) {
             HANDLE hf = cf(pwcsName, 0x80000000u, 7u, nullptr, 3u, 0, nullptr);
             if (hf != (HANDLE)(LONG_PTR)-1) {
                 char sig[4] = {}; DWORD got = 0;
-                BOOL ok = rf(hf, sig, 4, &got, nullptr);
+                BOOL ok = tt_file_read_host(hf, sig, 4, &got);
                 ch(hf);
                 if (ok && got == 4 && memcmp(sig, "ITSF", 4) == 0) return S_OK;
             }
@@ -39181,9 +39067,8 @@ static std::string chm_normalize_obj_path(const std::u16string &raw)
 static bool chm_read_object(const std::u16string &chm_path, const std::string &norm_obj, std::vector<uint8_t> *out)
 {
     auto cf = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto rf = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
     auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (!cf || !rf || !ch) return false;
+    if (!cf || !ch) return false;
 
     HANDLE hf = cf(reinterpret_cast<const WCHAR *>(chm_path.c_str()), 0x80000000u /* GENERIC_READ */,
                    1 | 2 | 4 /* FILE_SHARE_READ|WRITE|DELETE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
@@ -39194,7 +39079,7 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
         std::unique_ptr<uint8_t[]> tmp(new (std::nothrow) uint8_t[16384]);
         if (!tmp) { ch(hf); return false; }
         DWORD got = 0;
-        while (rf(hf, tmp.get(), 16384, &got, nullptr) && got > 0) {
+        while (tt_file_read_host(hf, tmp.get(), 16384, &got) && got > 0) {
             if (!file.append(tmp.get(), got)) { ch(hf); return false; }
         }
     }
@@ -39428,7 +39313,7 @@ public:
     }
     HRESULT WINAPI Start(const WCHAR *szUrl, IUnknown *pOIProtSink, IUnknown *pOIBindInfo, DWORD, ULONG_PTR) override
     {
-        SelfPinS<ITSProtocolObj> self_pin(this);
+        tt::SelfPin<ITSProtocolObj> self_pin(this);
         struct ItsStartState {
             std::u16string url, chm_path, req_u16;
             std::string norm_obj, req_name;
@@ -39665,28 +39550,22 @@ public:
     HRESULT WINAPI Load(void *pStm) override
     {
         if (!pStm || !probe_com_vtable(static_cast<IUnknown *>(pStm), 5)) return E_INVALIDARG;
-        SelfPinS<MsitMonikerObj> self_pin(this);
-        auto *stm = static_cast<IStmRw_ITSS_ *>(pStm);
-        ULONG chars = 0, got = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = stm->Read(&chars, sizeof chars, &got); }
-        if (hr < 0 || got != sizeof chars) return E_FAIL;
+        tt::SelfPin<MsitMonikerObj> self_pin(this);
+        ULONG chars = 0;
+        HRESULT hr = tt_istream_read_exact(pStm, &chars, sizeof chars, nullptr, E_FAIL);
+        if (hr < 0) return E_FAIL;
+        const uint64_t need_bytes = (uint64_t)chars * 2u;
         tt::Box<std::u16string> disp_box;
-        if (!disp_box || !tt::try_str_reset_resize(*disp_box, chars)) return E_OUTOFMEMORY;
+        if (!disp_box) return E_OUTOFMEMORY;
         std::u16string &disp = *disp_box;
         if (chars > 0) {
-            WCHAR tmp[1024];
-            ULONG rem = chars, off = 0;
-            while (rem > 0) {
-                ULONG step = rem < 1024u ? rem : 1024u;
-                ULONG need_b = step * 2u;
-                got = 0;
-                { tt::AppCall app; hr = stm->Read(tmp, need_b, &got); }
-                if (hr < 0 || got != need_b) return E_FAIL;
-                memcpy(&disp[off], tmp, need_b);
-                off += step;
-                rem -= step;
-            }
+            tt::Box<tt::TryBuf> raw_box;
+            if (!raw_box) return E_OUTOFMEMORY;
+            hr = tt_istream_read_all(pStm, *raw_box, need_bytes);
+            if (hr < 0) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
+            if (raw_box->size() != need_bytes) return E_FAIL;
+            if (!tt::try_str_reset_resize(disp, chars)) return E_OUTOFMEMORY;
+            memcpy(&disp[0], raw_box->data(), (size_t)need_bytes);
         }
         std::u16string new_chm;
         std::string new_obj;
@@ -39719,7 +39598,7 @@ public:
     HRESULT WINAPI Save(void *pStm, BOOL) override
     {
         if (!pStm || !probe_com_vtable(static_cast<IUnknown *>(pStm), 5)) return E_INVALIDARG;
-        SelfPinS<MsitMonikerObj> self_pin(this);
+        tt::SelfPin<MsitMonikerObj> self_pin(this);
         tt::Box<std::u16string> disp_box;
         if (!disp_box) return E_OUTOFMEMORY;
         std::u16string &disp = *disp_box;
@@ -39730,19 +39609,13 @@ public:
         }
         disp = disp_name_;
         pthread_mutex_unlock(&mu_);
-        auto *stm = static_cast<IStmRw_ITSS_ *>(pStm);
-        ULONG chars = (ULONG)disp.size(), wrote = 0;
-        tt::CallRefs srefs;
-        void *gchars = stage_guest_bytes_s(srefs, &chars, sizeof chars);
-        if (!gchars) return E_OUTOFMEMORY;
-        HRESULT hr;
-        { tt::AppCall app; hr = stm->Write(gchars, sizeof chars, &wrote); }
-        if (hr < 0 || wrote != sizeof chars) return hr < 0 ? hr : E_FAIL;
+        if (disp.size() > UINT32_MAX / 2u) return E_OUTOFMEMORY;
+        ULONG chars = (ULONG)disp.size();
+        HRESULT hr = tt_istream_write_exact(pStm, &chars, sizeof chars, nullptr, E_FAIL);
+        if (hr < 0) return hr;
         if (chars > 0) {
-            void *gdisp = stage_guest_bytes_s(srefs, disp.data(), chars * 2u);
-            if (!gdisp) return E_OUTOFMEMORY;
-            { tt::AppCall app; hr = stm->Write(gdisp, chars * 2u, &wrote); }
-            if (hr < 0 || wrote != chars * 2u) return hr < 0 ? hr : E_FAIL;
+            hr = tt_istream_write_exact(pStm, disp.data(), (size_t)chars * 2u, nullptr, E_FAIL);
+            if (hr < 0) return hr;
         }
         return S_OK;
     }
@@ -40030,7 +39903,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI SetClientSite(IUnknown *s) override
         {
-            SelfPinS<HHCtrlObj> self_pin(p_);
+            tt::SelfPin<HHCtrlObj> self_pin(p_);
             SiteBox *nb = nullptr;
             if (s) {
                 if (!probe_com_ptr(s)) return E_INVALIDARG;
@@ -40051,7 +39924,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            SelfPinS<HHCtrlObj> self_pin(p_);
+            tt::SelfPin<HHCtrlObj> self_pin(p_);
             pthread_mutex_lock(&site_mu_);
             SiteBox *b = site_;
             if (b) b->pin();
@@ -40068,7 +39941,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         HRESULT WINAPI Close(DWORD) override { return S_OK; }
         HRESULT WINAPI SetMoniker(DWORD, IUnknown *pmk) override
         {
-            SelfPinS<HHCtrlObj> self_pin(p_);
+            tt::SelfPin<HHCtrlObj> self_pin(p_);
             SiteBox *nb = nullptr;
             if (pmk) {
                 if (!probe_com_ptr(pmk)) return E_INVALIDARG;
@@ -40089,7 +39962,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            SelfPinS<HHCtrlObj> self_pin(p_);
+            tt::SelfPin<HHCtrlObj> self_pin(p_);
             pthread_mutex_lock(&site_mu_);
             SiteBox *b = moniker_;
             if (b) b->pin();
@@ -40373,16 +40246,15 @@ static int wsc_hex_val(char16_t c)
 static bool wsc_read_file(const std::u16string &url, std::string *out)
 {
     out->clear();
-    auto read_f = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
     auto close_h = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (!read_f || !close_h) return false;
+    if (!close_h) return false;
     HANDLE hf = tt_open_local_url_file(url, false);
     if (!hf || hf == (HANDLE)(intptr_t)-1) return false;
     tt::TryBuf raw;
     char buf[2048];
     for (;;) {
         DWORD got = 0;
-        if (!read_f(hf, buf, (DWORD)sizeof(buf), &got, nullptr) || got == 0) break;
+        if (!tt_file_read_host(hf, buf, (DWORD)sizeof(buf), &got) || got == 0) break;
         if (!raw.append(buf, got)) { close_h(hf); out->clear(); return false; }
     }
     close_h(hf);
@@ -40993,7 +40865,7 @@ public:
         DISPPARAMS one;
         disp_snapshot(pdp, one);
         if (id < 1 || (size_t)id > members_.size()) return DISP_E_MEMBERNOTFOUND;
-        SelfPinS<ScriptletObj> self_pin(this);
+        tt::SelfPin<ScriptletObj> self_pin(this);
         size_t idx = (size_t)(id - 1);
         const WscMember &m = members_[idx];
         const MemberBinding &b = bindings_[idx];
@@ -41207,7 +41079,7 @@ public:
         GUID want_iid;
         if (!tt_probe_peek_copy(&want_iid, riid, sizeof(want_iid))) return E_INVALIDARG;
         if (outer) return CLASS_E_NOAGGREGATION_;
-        SelfPinS<ScriptletClassFactory> self_pin(this);
+        tt::SelfPin<ScriptletClassFactory> self_pin(this);
         hr = ensure_templates();
         if (hr < 0) return hr;
         /* templates_ is write-once after ensure_templates() and lives for the lifetime of this factory. */

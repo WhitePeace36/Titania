@@ -243,16 +243,7 @@ static bool looks_like_short_comp(const char *comp, size_t cl)
 template <class Map>
 static bool ci_map_can_insert(const Map &m, size_t node_bytes) noexcept
 {
-    size_t need = node_bytes;
-    const size_t bc = m.bucket_count();
-    if (m.size() + 1u >= bc) {
-        const size_t grow = bc < 16u ? 16u : bc;
-        size_t bbytes = 0;
-        if (__builtin_mul_overflow(grow, 3u * sizeof(void *), &bbytes) ||
-            __builtin_add_overflow(need, bbytes, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
+    return tt::try_hash_insert_probe(m, node_bytes);
 }
 /* The numbers go by the sorted names, so they are the same in every process; a number is left out where a file has that name. */
 static std::shared_ptr<const CiShortNames> ci_short_names(const CiNames &names)

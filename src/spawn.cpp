@@ -6992,6 +6992,8 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
     std::u16string n;
     if (poa.present) {
         if (NTSTATUS st = tt_nt_new_object_name(&poa.local_oa, access, n)) return st;
+        if ((poa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+            return (NTSTATUS)0xC0000061u;   /* STATUS_PRIVILEGE_NOT_HELD */
     }
     tt::U8 name(n.empty() ? NULL : (const WCHAR *)n.c_str());
     bool inherit = poa.present && (poa.local_oa.Attributes & J_OBJ_INHERIT);

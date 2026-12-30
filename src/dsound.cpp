@@ -57,6 +57,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/istream_read.h"
 #include "util/muldiv64.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
@@ -1864,67 +1865,30 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     {
         if (!stm || !tt_probe_com_slots(stm, { 3 }, false)) return E_POINTER;
         tt::SelfPin<BufferConfig> pin(this);
-        auto *loaded = new (std::nothrow) tt::TryBuf();
+        tt::Box<tt::TryBuf> loaded;
         if (!loaded) return E_OUTOFMEMORY;
-        tt::UnwindUndo drop_loaded(loaded, [](void *p) { delete (tt::TryBuf *)p; });
-        BYTE buf[2048];
-        HRESULT out_hr = S_OK;
-        for (;;) {
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
-            if (hr < 0) { out_hr = hr; break; }
-            if (!got) break;
-            if (got > sizeof(buf) || !loaded->append(buf, got)) {
-                out_hr = E_OUTOFMEMORY;
-                break;
-            }
-            if (hr == S_FALSE) break;
-        }
+        HRESULT out_hr = tt_istream_read_all(stm, *loaded);
         if (out_hr == S_OK) {
             tt::ScopedLock l(lock);
             data.swap(*loaded);
             dirty = false;
             desc.dwValidData |= DMUS_OBJ_LOADED_;
         }
-        drop_loaded.end();
-        delete loaded;
         return out_hr;
     }
     HRESULT WINAPI Save(IStream_ds *stm, BOOL clear_dirty) override
     {
         if (!stm || !tt_probe_com_slots(stm, { 4 }, false)) return E_POINTER;
         tt::SelfPin<BufferConfig> pin(this);
-        auto *snap = new (std::nothrow) tt::TryBuf();
+        tt::Box<tt::TryBuf> snap;
         if (!snap) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock);
-            if (!snap->append(data.data(), data.size())) {
-                delete snap;
-                return E_OUTOFMEMORY;
-            }
+            if (!snap->append(data.data(), data.size())) return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo drop_snap(snap, [](void *p) { delete (tt::TryBuf *)p; });
-        ULONG gcap = snap->size() < 65536 ? (ULONG)snap->size() : 65536u;
-        BYTE *gbuf = gcap ? (BYTE *)tt_heap_alloc(gcap, false) : nullptr;
-        if (gcap && !gbuf) { drop_snap.end(); delete snap; return E_OUTOFMEMORY; }
-        tt::UnwindUndo drop_gbuf(gbuf, tt_heap_free, false);
-        size_t off = 0;
         HRESULT out_hr = S_OK;
-        while (off < snap->size()) {
-            ULONG chunk = (ULONG)(snap->size() - off > gcap ? gcap : snap->size() - off);
-            memcpy(gbuf, snap->data() + off, chunk);
-            ULONG wrote = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stm->Write(gbuf, chunk, &wrote); }
-            if (hr < 0) { out_hr = hr; break; }
-            if (!wrote || wrote > chunk) { out_hr = (HRESULT)0x80030070; break; }   /* STG_E_MEDIUMFULL */
-            off += wrote;
-        }
-        drop_gbuf.end();
-        tt_heap_free(gbuf);
-        drop_snap.end();
-        delete snap;
+        if (snap->size() > 0)
+            out_hr = tt_istream_write_exact(stm, snap->data(), snap->size(), nullptr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
         if (out_hr == S_OK && clear_dirty) { tt::ScopedLock l(lock); dirty = false; }
         return out_hr;
     }

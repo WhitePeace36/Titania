@@ -29,6 +29,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/host_io.h"
 #include "util/mb_tail.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
@@ -3579,7 +3580,6 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
     CABINET_INFO_W ci = { wc(st->dir), W(u""), W(u""), st->cab.set_id, st->cab.index };
     call_file_cb(cb, ctx, SPFILENOTIFY_CABINETINFO, (UINT_PTR)&ci, 0);
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *dd_t)(WORD, WORD, uint64_t *);
     typedef BOOL (WINAPI *lf_t)(const uint64_t *, uint64_t *);
     typedef BOOL (WINAPI *sft_t)(HANDLE, const uint64_t *, const uint64_t *, const uint64_t *);
@@ -3636,7 +3636,7 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
     };
     auto put = [&](const uint8_t *data, size_t n) {
         DWORD w = 0;
-        if (st->out != (HANDLE)-1 && n && (!k32<wf_t>("WriteFile")(st->out, data, (DWORD)n, &w, nullptr) || w != n)) write_err = true;
+        if (st->out != (HANDLE)-1 && n && (!tt_file_write_host(st->out, data, (DWORD)n, &w) || w != n)) write_err = true;
     };
     /* Members may share or overlap their data (one folder offset for one file stored under several
      * names), and then their parts arrive interleaved. FDI hands the members over one after the
@@ -3762,7 +3762,7 @@ DWORD decompress_or_copy(const ustr &src, const ustr &dst, const UINT *type)
         HANDLE h = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(wc(src), 0x80000000, 1, nullptr, 3, 0, nullptr);
         if (h != (HANDLE)-1) {
             BYTE b[8]; DWORD n = 0;
-            if (k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile")(h, b, 8, &n, nullptr) && n == 8) {
+            if (tt_file_read_host(h, b, 8, &n) && n == 8) {
                 static const BYTE lz[8] = { 'S', 'Z', 'D', 'D', 0x88, 0xF0, 0x27, 0x33 };
                 if (!memcmp(b, lz, 8)) t = 1;
                 else if (!memcmp(b, "KWAJ", 4) || !memcmp(b, "MSCF", 4)) t = 2;
@@ -8077,9 +8077,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
         if (ieq(fn, want_name) || fold(base_of(fn)) == want_base) {
             make_dirs(dir_of(dst_file));
             typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-            typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            auto wf = k32<wf_t>("WriteFile");
             prepare_overwrite(dst_file);
             HANDLE hf = k32<cf_t>("CreateFileW")(wc(dst_file), 0x40000000u, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
             if (hf == (HANDLE)-1) {
@@ -8091,7 +8089,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
                     while (n > 0) {
                         DWORD chunk = n > 0x7fffffffu ? 0x7fffffffu : (DWORD)n;
                         DWORD wr = 0;
-                        BOOL put = wf(hf, p, chunk, &wr, nullptr);
+                        BOOL put = tt_file_write_host(hf, p, chunk, &wr);
                         if (!put || wr != chunk) {
                             err = !put && last_error() ? last_error() : 112 /* ERROR_DISK_FULL */;
                             return false;
@@ -9207,10 +9205,8 @@ WINAPI DWORD tt_ReadAsciiOrUnicodeTextFile(HANDLE hfile, TEXTFILE_READ_BUFFER_ *
     memset(result, 0, sizeof(*result));
     if (!hfile || hfile == (HANDLE)(intptr_t)-1) return ERR_INVALID_HANDLE;
     typedef DWORD (WINAPI *gfs_t)(HANDLE, DWORD *);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     auto gfs = k32<gfs_t>("GetFileSize");
-    auto rf = k32<rf_t>("ReadFile");
-    if (!gfs || !rf) return ERR_INVALID_FUNCTION;
+    if (!gfs) return ERR_INVALID_FUNCTION;
     set_error(0);
     DWORD hi = 0;
     DWORD lo = gfs(hfile, &hi);
@@ -9221,7 +9217,7 @@ WINAPI DWORD tt_ReadAsciiOrUnicodeTextFile(HANDLE hfile, TEXTFILE_READ_BUFFER_ *
     DWORD total_read = 0;
     while (total_read < lo) {
         DWORD got = 0;
-        if (!rf(hfile, raw.get() + total_read, lo - total_read, &got, nullptr))
+        if (!tt_file_read_host(hfile, raw.get() + total_read, lo - total_read, &got))
             return last_error() ? last_error() : ERR_INVALID_DATA;
         if (got == 0) break;
         total_read += got;

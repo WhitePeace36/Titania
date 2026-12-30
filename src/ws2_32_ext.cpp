@@ -853,12 +853,130 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
 
 typedef struct { LONG lNetworkEvents; int iErrorCode[10]; } WSANETWORKEVENTS_;
 
-static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
+extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
+extern WINAPI void tt_object_destroy_ms(tt_object *o);
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static HANDLE (WINAPI *g_wsa_create_event)(void *, BOOL, BOOL, LPCSTR);
+static BOOL (WINAPI *g_wsa_set_event)(HANDLE);
+static BOOL (WINAPI *g_wsa_reset_event)(HANDLE);
+static DWORD (WINAPI *g_wsa_wfmoex)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+static BOOL (WINAPI *g_wsa_is_window)(HWND);
+
+#if TT_64
+extern "C" {
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+}
+static WINAPI __attribute__((noinline, cold)) void ext_nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
+static inline __attribute__((always_inline)) void ext_nosuspend_leave(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ext_nosuspend_leave_slow();
+    }
+}
+static inline __attribute__((always_inline)) void ext_obj_release(tt_object *o)
+{
+    if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+        tt_object_destroy_ms(o);
+}
+struct ext_sref_fast {
+    tt_sock *s = nullptr;
+    tt_object *o;
+    int fd;
+    tt_thread *owner;
+    int slot;
+    uintptr_t mark;
+    __attribute__((always_inline)) bool acquire(SOCKET h)
+    {
+        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking, 0))
+            return false;
+        tt_object *obj = tt_handle_get_ms((HANDLE)h, TT_OBJ_FILE, nullptr);
+        if (__builtin_expect(!obj, 0)) return false;
+        tt_sock *sk = __atomic_load_n(&obj->u.file.sock, __ATOMIC_ACQUIRE);
+        tt_thread *me = sock_me;
+        if (__builtin_expect(!sk || !me, 0)) {
+            ext_obj_release(obj);
+            return false;
+        }
+        pin_table *pt = (pin_table *)me->sock_pins;
+        uintptr_t mk = (uintptr_t)this;
+        if (__builtin_expect(!pt || pt->n >= pt->cap || (pt->n && pt->low < mk), 0)) {
+            ext_obj_release(obj);
+            return false;
+        }
+        tt_nosuspend_enter();
+        __atomic_add_fetch(&sk->inflight, 1, __ATOMIC_SEQ_CST);
+        int sl = (int)pt->n++;
+        pt->r[sl] = { sk, obj, mk };
+        if (mk < pt->low) pt->low = mk;
+        ext_nosuspend_leave();
+        int f = __atomic_load_n(&obj->u.file.fd, __ATOMIC_SEQ_CST);
+        o = obj; s = sk; fd = f; owner = me; slot = sl; mark = mk;
+        if (__builtin_expect(f < 0, 0)) { release(); return false; }
+        return true;
+    }
+    __attribute__((always_inline)) void release()
+    {
+        if (!s) return;
+        tt_nosuspend_enter();
+        bool mine = true;
+        pin_table *pt = (pin_table *)owner->sock_pins;
+        if (__builtin_expect(pt && (uint32_t)slot < pt->n && pt->r[slot].pin == s && pt->r[slot].mark == mark, 1)) {
+            pt->r[slot].pin = nullptr;
+            while (pt->n && !pt->r[pt->n - 1].pin) pt->n--;
+            if (!pt->n) pt->low = UINTPTR_MAX;
+        } else {
+            mine = false;
+        }
+        if (__builtin_expect(mine, 1)) {
+            if (__builtin_expect(__atomic_sub_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST) == 0 &&
+                                 __atomic_load_n(&s->nretired, __ATOMIC_SEQ_CST) != 0, 0))
+                sref_close_retired_ms(s);
+        }
+        ext_nosuspend_leave();
+        if (__builtin_expect(mine, 1)) ext_obj_release(o);
+        s = nullptr;
+    }
+    void transfer_to(sref &dst)
+    {
+        dst.o = tt::Ref(o);
+        dst.s = s;
+        dst.fd = fd;
+        dst.pin = s;
+        dst.owner = owner;
+        dst.slot = slot;
+        dst.mark = mark;
+        s = nullptr;
+    }
+    __attribute__((always_inline)) ~ext_sref_fast() { release(); }
+};
+#else
+struct ext_sref_fast {
+    tt_sock *s = nullptr;
+    void transfer_to(sref &) {}
+};
+#endif
+
+static inline bool ext_sref_take(sref &r, SOCKET h, ext_sref_fast *rf)
+{
+    if (rf && rf->s) { rf->transfer_to(r); return true; }
+    return r.get(h);
+}
+
+static WINAPI __attribute__((noinline, cold)) int wsa_event_select_slow(SOCKET h, HANDLE ev, LONG mask, ext_sref_fast *rf, tt_object *ev_obj)
 {
     tt::KeepErrno keep_errno;
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
-    tt_object *e = nullptr;
-    if (mask) {
+    sref r;
+    if (!ext_sref_take(r, h, rf)) {
+        if (ev_obj) tt_object_release(ev_obj);
+        return SOCKET_ERROR;
+    }
+    tt_object *e = ev_obj;
+    if (mask && !e) {
         e = tt_handle_get(ev, TT_OBJ_EVENT);
         if (!e) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     }
@@ -868,13 +986,13 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
      * the event is set again for those the new mask has, the rest come when the app re-enables them */
     tt_object *old = ev_bind_set_locked(s, e);
     __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
-    s->hwnd = nullptr; s->wmsg = 0;   /* cancels WSAAsyncSelect */
+    __atomic_store_n(&s->hwnd, (HWND)nullptr, __ATOMIC_RELEASE); s->wmsg = 0;   /* cancels WSAAsyncSelect */
     if (__builtin_expect(tt_debug > (s->state == ST_CONNECTING ? 2 : 1), 0)) {
         static unsigned ev_sel_n;
         if (tt_trace_budget(&ev_sel_n, "WSAEventSelect"))
             TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     }
-    s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
+    __atomic_store_n(&s->nonblock, true, __ATOMIC_RELEASE);   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
     if (e) {
         const bool want_rd = (mask & WS_FD_READ) && !(s->recorded & WS_FD_READ) && (s->enabled & WS_FD_READ);
         const bool want_rd_stream = want_rd && s->type == SOCK_STREAM && s->state == ST_CONNECTED;
@@ -925,26 +1043,92 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     if (old) tt_object_release(old);
     return wsa_ok(0);
 }
+static WINAPI TT_NOSP int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
+{
+#if TT_64
+    if (__builtin_expect(tt_debug <= 1, 1)) {
+        ext_sref_fast r;
+        if (__builtin_expect(r.acquire(h), 1)) {
+            tt_object *e = nullptr;
+            if (mask) {
+                e = tt_handle_get_ms(ev, TT_OBJ_EVENT, nullptr);
+                if (__builtin_expect(!e, 0)) {
+                    r.release();
+                    set_wsa(WSAEINVAL);
+                    return SOCKET_ERROR;
+                }
+            }
+            tt_sock *s = r.s;
+            if (!__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&s->ev, __ATOMIC_ACQUIRE) == e &&
+                __atomic_load_n(&s->hwnd, __ATOMIC_ACQUIRE) == nullptr &&
+                __atomic_load_n(&s->mask, __ATOMIC_ACQUIRE) == mask &&
+                __atomic_load_n(&s->nonblock, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&s->quiet, __ATOMIC_ACQUIRE)) {
+                if (!e) {
+                    r.release();
+                    return wsa_ok(0);
+                }
+                LONG rec = __atomic_load_n(&s->recorded, __ATOMIC_ACQUIRE);
+                if (!(rec & mask)) {
+                    LONG ena = __atomic_load_n(&s->enabled, __ATOMIC_ACQUIRE);
+                    int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+                    bool dead = __atomic_load_n(&s->dead, __ATOMIC_ACQUIRE);
+                    const bool want_rd = (mask & WS_FD_READ) && !(rec & WS_FD_READ) && (ena & WS_FD_READ);
+                    const bool want_rd_stream = want_rd && s->type == SOCK_STREAM && st == ST_CONNECTED;
+                    const bool want_rd_dgram = want_rd && s->type != SOCK_STREAM && st != ST_LISTENING && st != ST_CONNECTING;
+                    const bool want_wr = !dead && (mask & WS_FD_WRITE) && !(rec & WS_FD_WRITE) && (ena & WS_FD_WRITE) &&
+                        (st == ST_CONNECTED ||
+                         (s->type != SOCK_STREAM && st != ST_LISTENING && st != ST_CONNECTING && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) >= 0));
+                    short pev = 0;
+                    if (want_rd_stream) pev |= (short)(POLLIN | POLLRDHUP | POLLHUP | POLLERR);
+                    else if (want_rd_dgram) pev |= POLLIN;
+                    if (want_wr) pev |= POLLOUT;
+                    if (!pev) {
+                        ext_obj_release(e);
+                        r.release();
+                        return wsa_ok(0);
+                    }
+                    pollfd pf = { r.fd, pev, 0 };
+                    if (tt_host_syscall3_ms(SYS_poll, (long)&pf, 1, 0) == 0) {
+                        ext_obj_release(e);
+                        r.release();
+                        return wsa_ok(0);
+                    }
+                }
+            }
+            return wsa_event_select_slow(h, ev, mask, &r, e);
+        }
+    }
+#endif
+    return wsa_event_select_slow(h, ev, mask, nullptr, nullptr);
+}
 /* WSAAsyncSelect: the WSAEventSelect machinery with messages instead of an event. A new selection
  * (also of the other kind) replaces the old one and starts over: whatever is ready now (data, a
  * writable connected socket, a pending connection, a hang-up) is posted again, FD_CONNECT only on
  * the transition. lEvent 0 cancels; the socket stays non-blocking either way. */
 #define WS_FD_ALL_EVENTS 0x3FF   /* FD_READ ... FD_ADDRESS_LIST_CHANGE */
-static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
+static WINAPI __attribute__((noinline, cold)) int wsa_async_select_slow(SOCKET h, HWND hwnd, UINT msg, LONG mask, ext_sref_fast *rf, bool hwnd_ok)
 {
     tt::KeepErrno keep_errno;
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (mask) {
-        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+    sref r; if (!ext_sref_take(r, h, rf)) return SOCKET_ERROR;
+    if (mask && !hwnd_ok) {
+        auto is_win = __atomic_load_n(&g_wsa_is_window, __ATOMIC_ACQUIRE);
+        if (!is_win) {
+            is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+            if (is_win) __atomic_store_n(&g_wsa_is_window, is_win, __ATOMIC_RELEASE);
+        }
         if (!is_win || !is_win(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     }
     tt_sock *s = r.s;
     pthread_mutex_lock(&s->m);
     tt_object *old = ev_bind_set_locked(s, nullptr);   /* cancels WSAEventSelect */
-    s->hwnd = mask ? hwnd : nullptr; s->wmsg = msg; s->wparam = h;
+    __atomic_store_n(&s->hwnd, mask ? hwnd : (HWND)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->wmsg, msg, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->wparam, h, __ATOMIC_RELAXED);
     __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->enabled, (LONG)WS_FD_ALL_EVENTS, __ATOMIC_RELAXED);
     __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
-    s->nonblock = true;
+    __atomic_store_n(&s->nonblock, true, __ATOMIC_RELEASE);
     if (__builtin_expect(tt_debug > 1, 0)) {
         static unsigned async_sel_n;
         if (tt_trace_budget(&async_sel_n, "WSAAsyncSelect"))
@@ -969,14 +1153,56 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
     if (old) tt_object_release(old);
     return wsa_ok(0);
 }
-static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne)
+static WINAPI TT_NOSP int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
+#if TT_64
+    if (__builtin_expect(tt_debug <= 1, 1)) {
+        ext_sref_fast r;
+        if (__builtin_expect(r.acquire(h), 1)) {
+            bool hwnd_ok = false;
+            if (mask) {
+                auto is_win = __atomic_load_n(&g_wsa_is_window, __ATOMIC_ACQUIRE);
+                if (__builtin_expect(is_win != nullptr, 1)) {
+                    if (__builtin_expect(!is_win(hwnd), 0)) {
+                        r.release();
+                        set_wsa(WSAEINVAL);
+                        return SOCKET_ERROR;
+                    }
+                    hwnd_ok = true;
+                }
+            } else {
+                tt_sock *s = r.s;
+                if (!__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&s->ev, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&s->hwnd, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&s->mask, __ATOMIC_ACQUIRE) == 0 &&
+                    __atomic_load_n(&s->enabled, __ATOMIC_ACQUIRE) == (LONG)WS_FD_ALL_EVENTS &&
+                    __atomic_load_n(&s->recorded, __ATOMIC_ACQUIRE) == 0 &&
+                    !__atomic_load_n(&s->quiet, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&s->nonblock, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&s->wmsg, __ATOMIC_RELAXED) == msg &&
+                    __atomic_load_n(&s->wparam, __ATOMIC_RELAXED) == h &&
+                    !__atomic_load_n(&s->rd_eof, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
+                    r.release();
+                    return wsa_ok(0);
+                }
+            }
+            return wsa_async_select_slow(h, hwnd, msg, mask, &r, hwnd_ok);
+        }
+    }
+#endif
+    return wsa_async_select_slow(h, hwnd, msg, mask, nullptr, false);
+}
+static WINAPI __attribute__((noinline, cold)) int wsa_enum_network_events_slow(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne, ext_sref_fast *rf)
+{
+    sref r; if (!ext_sref_take(r, h, rf)) return SOCKET_ERROR;
     if (!ne) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!user_writable(ne, sizeof *ne)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    static BOOL (WINAPI *pResetEvent)(HANDLE);
-    auto reset_ev = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
-    if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, reset_ev, __ATOMIC_RELEASE); }
+    auto reset_ev = __atomic_load_n(&g_wsa_reset_event, __ATOMIC_ACQUIRE);
+    if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&g_wsa_reset_event, reset_ev, __ATOMIC_RELEASE); }
     int errs[10] = {};
     pthread_mutex_lock(&r.s->m);
     if (ev && (!reset_ev || !reset_ev(ev))) {   /* validate/reset before mutating recorded events (H16F-9) */
@@ -1000,13 +1226,56 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
     return 0;
 }
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
+static WINAPI TT_NOSP int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne)
+{
+#if TT_64
+    if (__builtin_expect(tt_debug <= 1, 1)) {
+        ext_sref_fast r;
+        if (__builtin_expect(r.acquire(h), 1)) {
+            if (__builtin_expect(!ne, 0)) {
+                r.release();
+                set_wsa(WSAEINVAL);
+                return SOCKET_ERROR;
+            }
+            if (__builtin_expect(!user_writable(ne, sizeof *ne), 0)) {
+                r.release();
+                set_wsa(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            tt_sock *s = r.s;
+            auto empty_now = [&]() __attribute__((always_inline)) -> bool {
+                if (__atomic_load_n(&s->deferred_reenable, __ATOMIC_ACQUIRE) != 0) return false;
+                if (!__atomic_load_n(&s->ev, __ATOMIC_ACQUIRE)) return true;
+                return (__atomic_load_n(&s->recorded, __ATOMIC_ACQUIRE) & __atomic_load_n(&s->mask, __ATOMIC_ACQUIRE)) == 0;
+            };
+            if (!ev) {
+                if (empty_now()) {
+                    ne->lNetworkEvents = 0;
+                    r.release();
+                    return 0;
+                }
+            } else {
+                auto reset_ev = __atomic_load_n(&g_wsa_reset_event, __ATOMIC_ACQUIRE);
+                if (reset_ev && empty_now()) {
+                    if (__builtin_expect(!reset_ev(ev), 0)) {
+                        r.release();
+                        set_wsa(WSAEINVAL);
+                        return SOCKET_ERROR;
+                    }
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (__builtin_expect(empty_now(), 1)) {
+                        ne->lNetworkEvents = 0;
+                        r.release();
+                        return 0;
+                    }
+                }
+            }
+            return wsa_enum_network_events_slow(h, ev, ne, &r);
+        }
+    }
 #endif
-static HANDLE (WINAPI *g_wsa_create_event)(void *, BOOL, BOOL, LPCSTR);
-static BOOL (WINAPI *g_wsa_set_event)(HANDLE);
-static BOOL (WINAPI *g_wsa_reset_event)(HANDLE);
-static DWORD (WINAPI *g_wsa_wfmoex)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+    return wsa_enum_network_events_slow(h, ev, ne, nullptr);
+}
 static WINAPI __attribute__((noinline, cold)) HANDLE wsa_create_event_slow(void)
 {
     auto fn = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA");
