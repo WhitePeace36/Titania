@@ -105,7 +105,14 @@ struct gdi_late_bits {
 };
 void deselect(gdi_obj *o, gdi_late_bits *late = nullptr);
 void destroy(gdi_obj *o, gdi_late_bits *late = nullptr);
-void ensure_stock();
+extern int stock_ready;
+WINAPI __attribute__((noinline, cold)) void ensure_stock_slow();
+static inline __attribute__((always_inline)) void ensure_stock()
+{
+    if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE) ||
+                         (tt_thread_has_teb() && tt_current() && !__atomic_load_n(&tt_current()->msgq, __ATOMIC_ACQUIRE)), 0))
+        ensure_stock_slow();
+}
 gdi_bitmap *new_bitmap(int w, int h, int bpp);
 void select_ref(HGDIOBJ h);
 extern HGDIOBJ stock[22];

@@ -1399,7 +1399,7 @@ size_t tt_syscall_stub_span(int set);
 uint32_t tt_syscall_stub_count(int set);
 void tt_syscall_write_stubs(int set, uint8_t *at);
 void tt_syscall_stack_init(void *lo, void *top);
-bool tt_syscall_on_stack(uintptr_t sp);
+WINAPI bool tt_syscall_on_stack(uintptr_t sp);
 bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top);
 void tt_syscall_stack_unwind(uintptr_t sp);
 void tt_syscall_fiber_park(int delta);
@@ -2072,7 +2072,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
  * handle, `need` not granted) */
 DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);
 NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);
-bool tt_process_is_self(const tt_object *o);   /* spawn.cpp: a process object of this process (not of an ended one that had our pid) */
+WINAPI bool tt_process_is_self(const tt_object *o);   /* spawn.cpp: a process object of this process (not of an ended one that had our pid) */
 /* writes process memory (kernel32_ext.cpp): 0 or the Win32 error; unprotect: WriteProcessMemory's PAGE_EXECUTE(_READ)
  * handling, else NtWriteVirtualMemory's */
 DWORD tt_vm_write(HANDLE process, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect);
@@ -2298,7 +2298,7 @@ void tt_seh_thread_exit(void);
 /* ---- unicode / paths ---- */
 WINAPI char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */
 WINAPI WCHAR *tt_u2w(const char *s, int len);          /* UTF-8 -> malloc'd UTF-16 */
-size_t tt_wcslen(const WCHAR *w);
+WINAPI size_t tt_wcslen(const WCHAR *w);
 WINAPI int    tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);  /* returns units written (or needed if out==NULL) */
 int    tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen);
 /* ---- the ANSI and OEM code pages (src/codepage.cpp). Text is UTF-8 inside Titania; "A" functions
@@ -2428,7 +2428,7 @@ static inline unsigned tt_session_id(void) { return tt_session0 ? 0u : 1u; }
 void   tt_env_set(const char *name, const char *value);
 extern int tt_argc;
 extern char **tt_argv;
-DWORD tt_errno_to_win(int e);
+WINAPI DWORD tt_errno_to_win(int e);
 /* Atomically write n bytes to path via a random O_EXCL|O_NOFOLLOW temp file in the same directory,
  * EINTR-safe write loop, optional fsync, close, and rename (unlinks temp and preserves errno on error;
  * refuses non-regular existing destinations; safe_util.cpp). */
@@ -3008,8 +3008,8 @@ inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
 }
 
 #ifdef __x86_64__
-extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align);   /* loader.cpp: guest-stack scratch inside tt_ntb_bridge */
-extern "C" bool tt_ntb_on_stack_fn(uintptr_t sp);                 /* loader.cpp: sp is on host bridge stack */
+extern "C" WINAPI void *tt_ntb_guest_scratch(size_t sz, size_t align);   /* loader.cpp: guest-stack scratch inside tt_ntb_bridge */
+extern "C" WINAPI bool tt_ntb_on_stack_fn(uintptr_t sp);                 /* loader.cpp: sp is on host bridge stack */
 #endif
 
 /* Guest-addressable scratch (< tt_probe_user_max()): uses tt_ntb_bridge's guest-stack scratch when

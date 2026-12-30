@@ -19,7 +19,7 @@
 /* the queue of every thread that ended (tt_user_thread_exit): posts to it fail, nothing reads it */
 struct tt_msgq tt_user32::dead_queue;
 int tt_user32::queues_live;   /* allocated and not freed yet (a test hook reads it) */
-struct tt_msgq *tt_user32::queue_of(tt_thread *t)
+WINAPI __attribute__((noinline, cold)) struct tt_msgq *tt_user32::queue_of_slow(tt_thread *t)
 {
     if (!t) return &dead_queue;
     if (!__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE)) {

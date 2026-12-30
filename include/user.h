@@ -269,7 +269,7 @@ void    tt_pace_restart(tt_pace *p);                                  /* start o
 
 /* backend (wayland.c) */
 bool  tt_wl_available(void);
-int   tt_wl_monitor_count(void);
+WINAPI int   tt_wl_monitor_count(void);
 tt_monitor *tt_wl_monitor(int i);
 int   tt_wl_monitor_by_id(uint32_t id);   /* the monitor's position now, -1: gone */
 void  tt_wl_lock(void);

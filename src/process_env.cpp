@@ -39,7 +39,7 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_bt
 
 /* ------------------------------------------------------------------ paths */
 
-DWORD tt_errno_to_win(int e)
+WINAPI DWORD tt_errno_to_win(int e)
 {
     switch (e) {
     case 0: return 0;

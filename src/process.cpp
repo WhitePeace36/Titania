@@ -106,17 +106,25 @@ void tt_log(const char *fmt, ...)
 bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first)
 {
     constexpr unsigned USED_UP = 0x80000000u;
-    timespec ts = {};
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-    const unsigned now = (unsigned)ts.tv_sec & ~USED_UP;
     unsigned old = __atomic_load_n(n, __ATOMIC_RELAXED), lines;
+    bool have_now = false;
+    unsigned now = 0;
+    auto get_now = [&]() -> unsigned {
+        if (!have_now) {
+            timespec ts = {};
+            clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+            now = (unsigned)ts.tv_sec & ~USED_UP;
+            have_now = true;
+        }
+        return now;
+    };
     do {
         lines = old;
         if (old & USED_UP) {
-            if (((now - old) & ~USED_UP) < 10) return false;
+            if (((get_now() - old) & ~USED_UP) < 10) return false;
             lines = first - std::max(first / 10, 1u);
         }
-    } while (!__atomic_compare_exchange_n(n, &old, lines < first ? lines + 1 : USED_UP | now, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    } while (!__atomic_compare_exchange_n(n, &old, lines < first ? lines + 1 : USED_UP | get_now(), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     if (lines >= first) tt_log("%s: further lines are not logged for up to 10 s\n", what);
     return lines < first;
 }
@@ -521,7 +529,7 @@ __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return tt
 
 /* ------------------------------------------------------------------ unicode */
 
-size_t tt_wcslen(const WCHAR *w) { return w ? tt_u16_len(w) : 0; }
+WINAPI size_t tt_wcslen(const WCHAR *w) { return w ? tt_u16_len(w) : 0; }
 
 static __attribute__((noinline)) int u8_to_u16(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
 {

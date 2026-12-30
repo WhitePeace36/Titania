@@ -534,7 +534,7 @@ static void add_output(struct wl_output *o, uint32_t name)
     tt_vblank_mode(o, 0);   /* its vblank counter starts now; the mode event sets the rate */
 }
 
-int tt_wl_monitor_count(void)
+WINAPI int tt_wl_monitor_count(void)
 {
     tt_wl_available();
     return mon_cur().n;

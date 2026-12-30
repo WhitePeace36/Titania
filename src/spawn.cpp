@@ -4615,7 +4615,7 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetExitCodeProcess(HAN
 bool tt_process_sd_get(tt_object *o, std::vector<BYTE> *out) { sd_place w; return sd_place_of(o, &w) && tt_proclist_sd_get(w.page, w.pid, w.start, w.tid, out); }
 bool tt_process_sd_put(tt_object *o, const std::vector<BYTE> &sd) { sd_place w; return !sd_place_of(o, &w) || !tt_proclist_sd_put(w.page, w.pid, w.start, w.tid, sd); }
 /* the process object stands for this process (not for an ended one whose pid we have now) */
-bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == (pid_t)tt_self_pid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
+WINAPI bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == (pid_t)tt_self_pid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
 /* the exit code is published before the kill, so the monitor reports it; false: not a process handle, or the process has
  * ended (bug: true) or is a host one */
 bool tt_spawn_terminate_obj(tt_object *o, UINT code)

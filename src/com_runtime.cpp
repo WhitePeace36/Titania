@@ -1033,7 +1033,7 @@ void tt_com_ei_set(tt::IUnknown *ei)
     if (fn_p) fn_p(0, ei);
 }
 /* a builtin DLL's DllGetClassObject: needs no apartment, unlike CoGetClassObject */
-HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
+WINAPI HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;

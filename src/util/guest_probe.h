@@ -26,7 +26,7 @@ static inline void tt_raise_av(bool is_write = false, const void *addr = nullptr
 
 /* ---- user-mode range & value probes (clamped to tt_probe_user_max()) ---- */
 
-static inline bool tt_probe_read(const void *p, size_t n)
+static inline __attribute__((always_inline)) bool tt_probe_read(const void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
@@ -34,7 +34,7 @@ static inline bool tt_probe_read(const void *p, size_t n)
     return tt_probe_read_range(p, n, &st);
 }
 
-static inline bool tt_probe_write(void *p, size_t n)
+static inline __attribute__((always_inline)) bool tt_probe_write(void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
@@ -43,7 +43,7 @@ static inline bool tt_probe_write(void *p, size_t n)
 }
 
 template <typename T>
-static inline bool tt_probe_read_val(const T *p, T *out)
+static inline __attribute__((always_inline)) bool tt_probe_read_val(const T *p, T *out)
 {
     if (!p) return false;
     NTSTATUS st = 0;
@@ -51,7 +51,7 @@ static inline bool tt_probe_read_val(const T *p, T *out)
 }
 
 template <typename T>
-static inline bool tt_probe_write_val(T *p, const T &val)
+static inline __attribute__((always_inline)) bool tt_probe_write_val(T *p, const T &val)
 {
     if (!p) return false;
     NTSTATUS st = 0;

@@ -506,7 +506,14 @@ static inline uint32_t qs_report(uint16_t qs)
     return QS_INTERNAL_ | ((qs & QS_KEY_) ? (uint32_t)QS_KEY_ : (uint32_t)QS_POSTED_);
 }
 bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0, uint16_t input_src = 0);
-struct tt_msgq *queue_of(tt_thread *t);
+WINAPI __attribute__((noinline, cold)) struct tt_msgq *queue_of_slow(tt_thread *t);
+static inline __attribute__((always_inline)) struct tt_msgq *queue_of(tt_thread *t)
+{
+    if (__builtin_expect(!t, 0)) return &dead_queue;
+    struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(q != nullptr, 1)) return q;
+    return queue_of_slow(t);
+}
 WINAPI __attribute__((noinline, cold)) void msgq_lock_slow(uint32_t *lk);
 WINAPI bool msgq_grow(struct tt_msgq *q);
 WINAPI __attribute__((noinline, cold)) void msgq_unlock_wake(uint32_t *lk);

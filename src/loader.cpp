@@ -2514,8 +2514,8 @@ extern "C" uintptr_t tt_ntb_stack_ensure(void)
     tt_ntb_stack_cur = tt_ntb_stack_top;
     return tt_ntb_stack_cur;
 }
-extern "C" bool tt_ntb_on_stack_fn(uintptr_t sp) { return tt_ntb_on_stack(sp); }
-extern "C" void *tt_ntb_guest_scratch(size_t sz, size_t align)
+extern "C" WINAPI bool tt_ntb_on_stack_fn(uintptr_t sp) { return tt_ntb_on_stack(sp); }
+extern "C" WINAPI void *tt_ntb_guest_scratch(size_t sz, size_t align)
 {
     tt_ntb_host_frame *h = tt_ntb_host_rec;
     if (!h || !h->guest_rec) return nullptr;

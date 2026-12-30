@@ -2,7 +2,7 @@
  * programs call, but without their demand that the thread has initialised COM */
 #pragma once
 #include "com.h"
-HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out);   /* a builtin DLL's DllGetClassObject */
+WINAPI HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out);   /* a builtin DLL's DllGetClassObject */
 HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out);   /* also where Windows loads the server itself (MFT activation) */
 /* Reusable FTM tear-off QueryInterface helper (marshal.cpp): handles IID_IMarshal / IID_IMarshal2
  * (and IID_IAgileObject when with_agile is true) while preserving outer's canonical IUnknown identity. */

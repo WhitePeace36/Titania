@@ -366,7 +366,7 @@ static void *w32_unimpl_export(unsigned i)
     return w32_returns_ntstatus(w32_list[i].name) ? w32_unimpl_s[idx] : w32_unimpl_z[idx];
 }
 extern "C" char tt_wow64_transition[];
-static void *w32_wow64_transition = tt_wow64_transition;   /* WOW64's win32u has its own Wow64Transition */
+extern "C" void *tt_low_data_alloc(size_t size, size_t align);
 #endif
 /* win32u.dll's export table is registered cheaply from a constructor and populated on the first load or system32
  * image read of win32u (tt_win32u_init): console programs without user32/gdi32 never pay it (review 271 M2, L4).
@@ -420,7 +420,10 @@ void tt_win32u_init(void)
             w32_exports[n++] = (tt_export){ w32_list[i].name, tt_w32_syscall_fn[i] ? tt_w32_syscall_fn[i] : w32_unimpl_export(i) };
         }
 #ifndef __x86_64__
-        w32_exports[n++] = (tt_export){ "Wow64Transition", (void *)&w32_wow64_transition };
+        if (void **slot = static_cast<void **>(tt_low_data_alloc(sizeof(void *), alignof(void *)))) {
+            *slot = (void *)tt_wow64_transition;
+            w32_exports[n++] = (tt_export){ "Wow64Transition", (void *)slot };
+        }
 #endif
         __atomic_store_n(&w32_export_tab.count, n, __ATOMIC_RELEASE);
 #ifdef __x86_64__
@@ -830,7 +833,7 @@ void tt_syscall_stack_init(void *lo, void *top)
     tt_sys_stack_cur = t - 16u;        /* active high-water mark (lowered across callbacks/fiber switches) */
     tt_sys_fiber_parked = 0;
 }
-bool tt_syscall_on_stack(uintptr_t sp)
+WINAPI bool tt_syscall_on_stack(uintptr_t sp)
 {
     uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
     return lo && top > lo && sp >= lo && sp <= top;
@@ -2469,12 +2472,20 @@ __asm__(".pushsection .text\n"
         "    jmp tt_wow64_transition\n"
         ".size tt_KiIntSystemCall, .-tt_KiIntSystemCall\n"
         ".popsection\n");
-static void *wow64_transition_ptr = tt_wow64_transition;
 TT_EXPORTS("ntdll", syscall_wow64,
-    { "Wow64Transition", (void *)&wow64_transition_ptr },
     { "KiFastSystemCall", (void *)tt_KiFastSystemCall },
     { "KiFastSystemCallRet", (void *)tt_KiFastSystemCallRet },
     { "KiIntSystemCall", (void *)tt_KiIntSystemCall })
+static tt_export syscall_wow64_data_exp[1];
+static tt_export_table syscall_wow64_data_tab = { "ntdll", syscall_wow64_data_exp, 1, NULL };
+__attribute__((constructor)) static void syscall_wow64_data_init(void)
+{
+    void **slot = static_cast<void **>(tt_low_data_alloc(sizeof(void *), alignof(void *)));
+    if (!slot) return;
+    *slot = (void *)tt_wow64_transition;
+    syscall_wow64_data_exp[0] = { "Wow64Transition", (void *)slot };
+    tt_register_exports(&syscall_wow64_data_tab);
+}
 /* i386 Syscall User Dispatch (W19-147): intercept guest `int 0x80` before it reaches the Linux kernel.
  * On 32-bit x86 Linux, glibc routes normal host syscalls and rt_sigreturn through vDSO (`__kernel_vsyscall`
  * and `__kernel_rt_sigreturn`), so allowing `[vdso32_lo, vdso32_lo + vdso32_len)` gives zero SIGSYS traps
@@ -2733,7 +2744,7 @@ void tt_syscall_thread_init(size_t)
         __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
 }
 void tt_syscall_stack_init(void *, void *) {}
-bool tt_syscall_on_stack(uintptr_t sp)
+WINAPI bool tt_syscall_on_stack(uintptr_t sp)
 {
     uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
     return lo && top > lo && sp >= lo && sp <= top;

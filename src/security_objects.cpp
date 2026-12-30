@@ -427,7 +427,7 @@ static int mapping_sd_xattr_fd(const tt_object *o)
      * user-file-backed (SEC_FILE) and SEC_IMAGE sections never touch xattrs on the backing file. */
     return !(o->u.mapping.prot & (0x800000u /* SEC_FILE */ | 0x1000000u /* SEC_IMAGE */)) ? o->u.mapping.fd : -1;
 }
-extern bool tt_process_is_self(const tt_object *o);
+extern WINAPI bool tt_process_is_self(const tt_object *o);
 bool tt_process_sd_get(tt_object *o, std::vector<BYTE> *out);   /* spawn.cpp */
 bool tt_process_sd_put(tt_object *o, const std::vector<BYTE> &sd);
 static tt_thread *self_thread(const tt_object *o, HANDLE pseudo_h)   /* the thread of ours that is meant, or NULL */

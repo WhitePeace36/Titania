@@ -653,7 +653,7 @@ uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg)
 HGDIOBJ tt_gdi::stock[22];
 gdi_bitmap *tt_gdi::default_bitmap;
 static pthread_once_t stock_once = PTHREAD_ONCE_INIT;
-static int stock_ready = 0;
+int tt_gdi::stock_ready = 0;
 static gdi_brush *new_brush(int style, COLORREF c, int hatch)
 {
     gdi_brush *b = new (std::nothrow) gdi_brush();
@@ -706,7 +706,7 @@ static void init_stock()
     stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
     __atomic_store_n(&stock_ready, 1, __ATOMIC_RELEASE);
 }
-void tt_gdi::ensure_stock()
+WINAPI __attribute__((noinline, cold)) void tt_gdi::ensure_stock_slow()
 {
     gdi_ensure_gui_thread();
     if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) pthread_once(&stock_once, init_stock);
