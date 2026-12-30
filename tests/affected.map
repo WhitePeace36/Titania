@@ -22763,3 +22763,15 @@ src/user32.cpp                        ^test_h47_p1_uni02_05_av8_1440\b
 src/console_output.cpp                ^test_h47_p1_uni02_05_av8_1440\b
 src/ntdll.cpp                         ^test_h47_p1_uni02_05_av8_1440\b
 tests/test_h47_p1_uni02_05_av8_1440.c ^test_h47_p1_uni02_05_av8_1440\b
+
+# test_h46_p1_unw02_05_com_1440: Hunt 46/47 COM unwind chaining & header cap
+src/msctf.cpp                         ^test_h46_p1_unw02_05_com_1440\b
+src/wmi.cpp                           ^test_h46_p1_unw02_05_com_1440\b
+src/p4_com_classes.cpp                ^test_h46_p1_unw02_05_com_1440\b
+src/p123_com_classes.cpp              ^test_h46_p1_unw02_05_com_1440\b
+src/netprofm.cpp                      ^test_h46_p1_unw02_05_com_1440\b
+src/uiautomation.cpp                  ^test_h46_p1_unw02_05_com_1440\b
+src/uia_patterns.inc                  ^test_h46_p1_unw02_05_com_1440\b
+src/video_device_handles.cpp          ^test_h46_p1_unw02_05_com_1440\b
+src/wic_meta.cpp                      ^test_h46_p1_unw02_05_com_1440\b
+tests/test_h46_p1_unw02_05_com_1440.c ^test_h46_p1_unw02_05_com_1440\b

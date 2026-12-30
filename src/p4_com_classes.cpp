@@ -695,6 +695,38 @@ public:
     VarBoxNode *detach() noexcept { auto *r = h_; h_ = nullptr; return r; }
 };
 
+template <typename BoxT>
+static void drain_box_vec_elems(std::vector<BoxT> &v)
+{
+    while (!v.empty()) {
+        BoxT it = std::move(v.back());
+        v.pop_back();
+        it.reset();
+    }
+}
+template <typename BoxT>
+static void drain_box_vec(void *p)
+{
+    auto *v = static_cast<std::vector<BoxT> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo rearm(v, drain_box_vec<BoxT>);
+        drain_box_vec_elems(*v);
+        rearm.end();
+    } else {
+        for (auto &it : *v) (void)it.detach();
+    }
+    delete v;
+}
+static void clear_heap_variant(void *p)
+{
+    VARIANT *vp = static_cast<VARIANT *>(p);
+    if (!vp) return;
+    VARIANT v = *vp;
+    delete vp;
+    if (!tt_unwind_ending) tt_VariantClear(&v);
+}
+
 struct VarBoxPin {
     VarBoxNode *h_ = nullptr;
     tt::UnwindUndo undo_;
@@ -5604,13 +5636,7 @@ public:
         if (!o || !p4_poke(o, (IUnknown *)nullptr)) return E_POINTER;
         auto *snap = new (std::nothrow) std::vector<ComBox<_Parameter_>>();
         if (!snap) return E_OUTOFMEMORY;
-        auto drain_snap = [&]() {
-            while (!snap->empty()) {
-                ComBox<_Parameter_> it = std::move(snap->back());
-                snap->pop_back();
-            }
-        };
-        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<ComBox<_Parameter_>> *>(p); });
+        tt::UnwindUndo snap_undo(snap, drain_box_vec<ComBox<_Parameter_>>);
         bool snap_ok = true;
         {
             tt::ScopedLock l(mu_);
@@ -5622,17 +5648,11 @@ public:
         }
         if (!snap_ok) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
         auto *vars = new (std::nothrow) std::vector<VarBox>();
-        if (!vars) { drain_snap(); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
-        auto drain_vars = [&]() {
-            while (!vars->empty()) {
-                VarBox it = std::move(vars->back());
-                vars->pop_back();
-            }
-        };
-        tt::UnwindUndo vars_undo(vars, [](void *p) { delete static_cast<std::vector<VarBox> *>(p); });
+        if (!vars) { drain_box_vec_elems(*snap); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        tt::UnwindUndo vars_undo(vars, drain_box_vec<VarBox>);
         if (!tt::try_vec_grow(*vars, snap->size())) {
             vars_undo.end(); delete vars;
-            drain_snap(); snap_undo.end(); delete snap;
+            drain_box_vec_elems(*snap); snap_undo.end(); delete snap;
             return E_OUTOFMEMORY;
         }
         for (auto &it : *snap) {
@@ -5643,17 +5663,17 @@ public:
             v.pdispVal = static_cast<IDispatch *>(it->ptr);
             VarBox vb = adopt_var(v);
             if (!vb) {
-                drain_vars(); vars_undo.end(); delete vars;
-                drain_snap(); snap_undo.end(); delete snap;
+                drain_box_vec_elems(*vars); vars_undo.end(); delete vars;
+                drain_box_vec_elems(*snap); snap_undo.end(); delete snap;
                 return E_OUTOFMEMORY;
             }
             vars->push_back(std::move(vb));
         }
         auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(*vars));
-        tt::UnwindUndo en_undo(en, [](void *p) { if (p) static_cast<SimpleEnumVariantObj *>(p)->Release(); });
-        drain_vars();
+        tt::UnwindUndo en_undo(en, [](void *p) { if (p && !tt_unwind_ending) static_cast<SimpleEnumVariantObj *>(p)->Release(); });
+        drain_box_vec_elems(*vars);
         vars_undo.end(); delete vars;
-        drain_snap();
+        drain_box_vec_elems(*snap);
         snap_undo.end(); delete snap;
         if (!en) { en_undo.end(); return E_OUTOFMEMORY; }
         en_undo.end();
@@ -10305,21 +10325,18 @@ public:
             hr = make_byte_safearray(chunk.data(), chunk.size(), hv);
             chunk.clear(); chunk.shrink_to_fit();
             if (hr < 0) { delete hv; return hr; }
-            tt::UnwindUndo v_undo(hv, [](void *p) {
-                VARIANT *vp = static_cast<VARIANT *>(p);
-                tt_VariantClear(vp);
-                delete vp;
-            });
+            tt::UnwindUndo v_undo(hv, clear_heap_variant);
             { tt::AppCall app; hr = dest->Write(*hv); }
-            tt_VariantClear(hv);
+            VARIANT v = *hv;
             v_undo.end();
             delete hv;
+            tt_VariantClear(&v);
         } else {
             if (!tt_probe_com_slots(dest, {31}, false)) return E_INVALIDARG;
             BSTR b = alloc_bstr(txt);
             txt.clear(); txt.shrink_to_fit();
             if (!b) return E_OUTOFMEMORY;
-            tt::UnwindUndo b_undo(b, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+            tt::UnwindUndo b_undo(b, [](void *p) { if (!tt_unwind_ending) tt_SysFreeString(static_cast<BSTR>(p)); });
             { tt::AppCall app; hr = dest->WriteText(b, 0); }
             b_undo.end();
             tt_SysFreeString(b);
@@ -13074,19 +13091,36 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         struct PropSetsGuard {
             DBPROPSET_ *sets = nullptr;
             ULONG count = 0;
+            void drain()
+            {
+                if (!sets) return;
+                while (count > 0) {
+                    DBPROPSET_ &s = sets[count - 1];
+                    if (s.rgProperties) {
+                        while (s.cProperties > 0) {
+                            ULONG j = --s.cProperties;
+                            VARIANT v = s.rgProperties[j].vValue;
+                            tt_VariantInit(&s.rgProperties[j].vValue);
+                            tt_VariantClear(&v);
+                        }
+                        DBPROP_ *props = s.rgProperties;
+                        s.rgProperties = nullptr;
+                        tt_CoTaskMemFree(props);
+                    }
+                    count--;
+                }
+                DBPROPSET_ *sp = sets;
+                sets = nullptr;
+                tt_CoTaskMemFree(sp);
+            }
             static void undo(void *p)
             {
                 auto *g = static_cast<PropSetsGuard *>(p);
                 if (!g) return;
-                if (g->sets) {
-                    for (ULONG k = 0; k < g->count; k++) {
-                        if (g->sets[k].rgProperties) {
-                            for (ULONG j = 0; j < g->sets[k].cProperties; j++)
-                                tt_VariantClear(&g->sets[k].rgProperties[j].vValue);
-                            tt_CoTaskMemFree(g->sets[k].rgProperties);
-                        }
-                    }
-                    tt_CoTaskMemFree(g->sets);
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(g, undo);
+                    g->drain();
+                    rearm.end();
                 }
                 delete g;
             }
@@ -13130,8 +13164,9 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 }
                 if (!p4_poke(pc, (ULONG)1) || !p4_poke(prg, (void *)set)) {
                     p4_poke(pc, (ULONG)0);
+                    guard->drain();
                     g_undo.end();
-                    PropSetsGuard::undo(guard);
+                    delete guard;
                     return E_POINTER;
                 }
                 g_undo.end();
@@ -13214,7 +13249,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                         size_t props_sz = sizeof(DBPROP_) * kDbInitCount;
                         DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
                         if (!props) {
-                            g_undo.end(); PropSetsGuard::undo(guard);
+                            guard->drain(); g_undo.end(); delete guard;
                             snap_undo.end(); delete snap;
                             return E_OUTOFMEMORY;
                         }
@@ -13234,7 +13269,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 size_t props_sz = sizeof(DBPROP_) * cnt;
                 DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
                 if (!props) {
-                    g_undo.end(); PropSetsGuard::undo(guard);
+                    guard->drain(); g_undo.end(); delete guard;
                     snap_undo.end(); delete snap;
                     return E_OUTOFMEMORY;
                 }
@@ -13260,8 +13295,9 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             delete snap;
             if (!p4_poke(pc, cPropIDSets) || !p4_poke(prg, (void *)out_sets)) {
                 p4_poke(pc, (ULONG)0);
+                guard->drain();
                 g_undo.end();
-                PropSetsGuard::undo(guard);
+                delete guard;
                 return E_POINTER;
             }
             g_undo.end();

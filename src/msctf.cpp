@@ -906,64 +906,72 @@ template <typename T>
 using ComHolder = tt::ComBoxNode<T>;
 
 template <typename T>
-class ComBox {
-    ComHolder<T> *h_ = nullptr;
-public:
-    ComBox() = default;
-    explicit ComBox(ComHolder<T> *h) noexcept : h_(h) {}
-    ComBox(const ComBox &o) : h_(o.h_) { if (h_) h_->pin(); }
-    ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
-    ComBox &operator=(const ComBox &o)
-    {
-        if (h_ != o.h_) {
-            ComHolder<T> *old = h_;
-            h_ = o.h_;
-            if (h_) h_->pin();
-            if (old) old->release();
-        }
-        return *this;
+using ComBox = tt::ComBox<T>;
+
+template <typename T>
+static void unref_com_holder(void *p)
+{
+    if (p && !tt_unwind_ending) static_cast<ComHolder<T> *>(p)->release();
+}
+template <typename T>
+static void unref_raw_com(void *p)
+{
+    if (p && !tt_unwind_ending) com_safe_release(static_cast<T *>(p));
+}
+template <typename T>
+static void drain_combox_vec_elems(std::vector<ComBox<T>> &v)
+{
+    while (!v.empty()) {
+        ComBox<T> b = std::move(v.back());
+        v.pop_back();
+        b.reset();
     }
-    ComBox &operator=(ComBox &&o) noexcept
-    {
-        if (this != &o) {
-            ComHolder<T> *old = h_;
-            h_ = o.h_;
-            o.h_ = nullptr;
-            if (old) old->release();
-        }
-        return *this;
+}
+template <typename T>
+static void drain_combox_vec(void *p)
+{
+    auto *v = static_cast<std::vector<ComBox<T>> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo rearm(v, drain_combox_vec<T>);
+        drain_combox_vec_elems(*v);
+        rearm.end();
+    } else {
+        for (auto &b : *v) (void)b.detach();
     }
-    ~ComBox() { reset(); }
-    void reset()
-    {
-        ComHolder<T> *old = h_;
-        h_ = nullptr;
-        if (old) old->release();
+    delete v;
+}
+template <typename K, typename T>
+static void drain_pair_combox_vec_elems(std::vector<std::pair<K, ComBox<T>>> &v)
+{
+    while (!v.empty()) {
+        ComBox<T> b = std::move(v.back().second);
+        v.pop_back();
+        b.reset();
     }
-    ComHolder<T> *release_holder() noexcept
-    {
-        ComHolder<T> *old = h_;
-        h_ = nullptr;
-        return old;
+}
+template <typename K, typename T>
+static void drain_pair_combox_vec(void *p)
+{
+    auto *v = static_cast<std::vector<std::pair<K, ComBox<T>>> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo rearm(v, drain_pair_combox_vec<K, T>);
+        drain_pair_combox_vec_elems(*v);
+        rearm.end();
+    } else {
+        for (auto &e : *v) (void)e.second.detach();
     }
-    static void unref_holder(void *p)
-    {
-        if (p) static_cast<ComHolder<T> *>(p)->release();
-    }
-    void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
-    explicit operator bool() const { return h_ != nullptr; }
-    bool operator==(std::nullptr_t) const { return h_ == nullptr; }
-    bool operator!=(std::nullptr_t) const { return h_ != nullptr; }
-    ComHolder<T> *operator->() const { return h_; }
-};
+    delete v;
+}
 template <typename T> static ComBox<T> adopt_com(T *p)
 {
-    return ComBox<T>(ComHolder<T>::adopt(p));
+    return ComBox<T>::adopt(p);
 }
 template <typename T> static ComBox<T> retain_com(T *p, size_t min_slots = 3)
 {
     if (!p || !tt_probe_com_iface(p, min_slots, true)) return {};
-    return ComBox<T>(ComHolder<T>::retain(p));
+    return ComBox<T>::retain(p);
 }
 
 static inline HRESULT ctf_qi_local(IUnknown *obj, const GUID &iid, void **out)
@@ -1098,11 +1106,19 @@ public:
             {
                 auto *s = static_cast<SnapGuard *>(p);
                 if (!s) return;
-                auto rem = std::move(s->out);
-                auto bx = std::move(s->boxes);
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(s, cleanup);
+                    while (!s->out.empty()) {
+                        IUnknown *u = s->out.back();
+                        s->out.pop_back();
+                        com_safe_release(u);
+                    }
+                    drain_combox_vec_elems(s->boxes);
+                    rearm.end();
+                } else {
+                    for (auto &b : s->boxes) (void)b.detach();
+                }
                 delete s;
-                for (IUnknown *u : rem) com_safe_release(u);
-                bx.clear();
             }
         };
         auto *sg = new (std::nothrow) SnapGuard();
@@ -1115,13 +1131,15 @@ public:
         sg->out.reserve(sg->boxes.size());
         tt::UnwindUndo guard(sg, SnapGuard::cleanup);
         for (auto &b : sg->boxes) {
-            if (b->ptr && tt_probe_com_iface(b->ptr, 3, true)) {
-                com_safe_addref(b->ptr);
-                sg->out.push_back(b->ptr);
+            IUnknown *p = b.get();
+            if (p && tt_probe_com_iface(p, 3, true)) {
+                com_safe_addref(p);
+                sg->out.push_back(p);
             }
         }
-        guard.end();
+        drain_combox_vec_elems(sg->boxes);
         std::vector<IUnknown *> out = std::move(sg->out);
+        guard.end();
         delete sg;
         return out;
     }
@@ -1131,17 +1149,28 @@ struct SinkListUndo {
     std::vector<IUnknown *> list;
     size_t idx = 0;
     IUnknown *extra = nullptr;
+    void drain()
+    {
+        while (idx < list.size()) {
+            IUnknown *s = list[idx++];
+            com_safe_release(s);
+        }
+        if (extra) {
+            IUnknown *ex = extra;
+            extra = nullptr;
+            com_safe_release(ex);
+        }
+    }
     static void run(void *p)
     {
-        if (!p) return;
         auto *u = static_cast<SinkListUndo *>(p);
-        std::vector<IUnknown *> rem;
-        if (u->idx < u->list.size())
-            rem.assign(u->list.begin() + (ptrdiff_t)u->idx, u->list.end());
-        IUnknown *ex = u->extra;
+        if (!u) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(u, run);
+            u->drain();
+            rearm.end();
+        }
         delete u;
-        for (IUnknown *s : rem) com_safe_release(s);
-        if (ex) com_safe_release(ex);
     }
 };
 
@@ -1166,8 +1195,9 @@ static void notify_sinks_guarded(SinkTable &sinks, const GUID &iid, size_t slots
         su->idx++;
         com_safe_release(u);
     }
+    su->drain();
     guard.end();
-    SinkListUndo::run(su);
+    delete su;
 }
 
 /* Generic tear-off for ITfSource delegating lifetime & QI to Owner */
@@ -1240,29 +1270,44 @@ class TfObjEnum final : public tt::Com<TfObjEnum<EnumIface, ElemIface, EnumIID>,
     struct AdoptTag {};
     TfObjEnum(AdoptTag, std::vector<ElemIface *> items, size_t pos) : items_(std::move(items)), pos_(pos) { obj_inc(); }
 public:
+    static void drain_held(void *p)
+    {
+        auto *v = static_cast<std::vector<ElemIface *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(v, drain_held);
+            while (!v->empty()) {
+                ElemIface *x = v->back();
+                v->pop_back();
+                com_safe_release(x);
+            }
+            rearm.end();
+        }
+        delete v;
+    }
     static TfObjEnum *create(const std::vector<ElemIface *> &items, size_t pos = 0)
     {
         auto *held = new (std::nothrow) std::vector<ElemIface *>();
         if (!held) return nullptr;
         held->reserve(items.size());
-        tt::UnwindUndo guard(held, [](void *p) {
-            auto *v = static_cast<std::vector<ElemIface *> *>(p);
-            auto rem = std::move(*v);
-            delete v;
-            for (auto *x : rem) com_safe_release(x);
-        });
+        tt::UnwindUndo guard(held, drain_held);
         for (auto *p : items) {
             com_safe_addref(p);
             held->push_back(p);
         }
-        auto *e = new (std::nothrow) TfObjEnum(AdoptTag{}, std::move(*held), pos);
-        guard.end();
+        auto *e = new (std::nothrow) TfObjEnum(AdoptTag{}, {}, pos);
         if (!e) {
-            auto rem = std::move(*held);
+            while (!held->empty()) {
+                ElemIface *x = held->back();
+                held->pop_back();
+                com_safe_release(x);
+            }
+            guard.end();
             delete held;
-            for (auto *x : rem) com_safe_release(x);
             return nullptr;
         }
+        e->items_ = std::move(*held);
+        guard.end();
         delete held;
         return e;
     }
@@ -1303,17 +1348,27 @@ public:
         struct NextGuard {
             ElemIface **out;
             std::vector<ElemIface *> added;
+            void drain()
+            {
+                ElemIface *z = nullptr;
+                while (!added.empty()) {
+                    size_t i = added.size() - 1;
+                    ElemIface *x = added.back();
+                    added.pop_back();
+                    tt_poke_copy(&out[i], &z, sizeof z);
+                    com_safe_release(x);
+                }
+            }
             static void cleanup(void *p)
             {
                 auto *g = static_cast<NextGuard *>(p);
-                auto rem = std::move(g->added);
-                ElemIface **dst = g->out;
-                delete g;
-                ElemIface *z = nullptr;
-                for (size_t i = 0; i < rem.size(); i++) {
-                    tt_poke_copy(&dst[i], &z, sizeof z);
-                    com_safe_release(rem[i]);
+                if (!g) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(g, cleanup);
+                    g->drain();
+                    rearm.end();
                 }
+                delete g;
             }
         };
         auto *ng = new (std::nothrow) NextGuard{ rgOut, {} };
@@ -1335,12 +1390,14 @@ public:
         }
         bool ok = (fetched == 0 || tt_poke_copy(rgOut, ng->added.data(), (size_t)fetched * sizeof(ElemIface *))) &&
                   (!pcFetched || ctf_poke(pcFetched, fetched));
-        guard.end();
         if (!ok) {
             pos_ = start_pos;
-            NextGuard::cleanup(ng);
+            ng->drain();
+            guard.end();
+            delete ng;
             return E_POINTER;
         }
+        guard.end();
         delete ng;
         return fetched == ulCount ? S_OK : S_FALSE;
     }
@@ -1444,8 +1501,9 @@ public:
             su->idx++;
             com_safe_release(u);
         }
+        su->drain();
         guard.end();
-        SinkListUndo::run(su);
+        delete su;
     }
 
     void clear_value()
@@ -1534,17 +1592,17 @@ public:
         if (has_unk_) {
             ComBox<IUnknown> unk = val_unk_;
             pthread_mutex_unlock(&lock_);
-            IUnknown *p = unk ? unk->ptr : nullptr;
+            IUnknown *p = unk ? unk.get() : nullptr;
             if (p) {
                 if (!tt_probe_com_iface(p, 3, true)) return E_FAIL;
-                auto *h = unk.release_holder();
-                tt::UnwindUndo unk_guard(h, ComBox<IUnknown>::unref_holder);
+                auto *h = unk.detach();
+                tt::UnwindUndo unk_guard(h, unref_com_holder<IUnknown>);
                 {
                     tt::AppCall app;
                     p->AddRef();
                 }
                 unk_guard.end();
-                ComBox<IUnknown>::unref_holder(h);
+                unref_com_holder<IUnknown>(h);
             }
             VARIANT outv {};
             tt_VariantInit(&outv);
@@ -1618,8 +1676,10 @@ public:
             box = res.first->second;
             pthread_mutex_unlock(&lock_);
         }
-        box->ptr->AddRef();
-        *ppcomp = box->ptr;
+        CompartmentImpl *comp = box.get();
+        if (!comp) return E_OUTOFMEMORY;
+        comp->AddRef();
+        *ppcomp = comp;
         return S_OK;
     }
 
@@ -1637,7 +1697,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (!box) return S_OK;
-        box->ptr->clear_value();
+        box->clear_value();
         return S_OK;
     }
 
@@ -2043,16 +2103,16 @@ class ContextImpl final : public ITfContext_ {
                 auto *st = static_cast<InsStage *>(tt_heap_alloc(sizeof(InsStage), true));
                 if (!st) return E_OUTOFMEMORY;
                 tt::UnwindUndo st_guard(st, tt_heap_free);
-                auto *ah = acp.release_holder();
+                auto *ah = acp.detach();
                 {
-                    tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+                    tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
                     if (tt_probe_com_iface(ah->ptr, 17, true)) {
                         tt::AppCall app;
                         hr = ah->ptr->InsertTextAtSelection(dwFlags, pchText, ucch, &st->acp_start, &st->acp_end, &st->tc);
                     }
                     acp_guard.end();
                 }
-                ComBox<ITextStoreACP_>::unref_holder(ah);
+                unref_com_holder<ITextStoreACP_>(ah);
                 acp_start = st->acp_start;
                 acp_end = st->acp_end;
                 st_guard.end();
@@ -2079,22 +2139,22 @@ class ContextImpl final : public ITfContext_ {
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
             CtfSelfPin<ContextImpl> self_pin(o_);
             ComBox<ITextStoreACP_> acp = o_->retain_text_store();
-            if (!acp || !tt_probe_com_iface(acp->ptr, 18, true)) return E_FAIL;
-            auto *ah = acp.release_holder();
+            if (!acp || !tt_probe_com_iface(acp.get(), 18, true)) return E_FAIL;
+            auto *ah = acp.detach();
             struct InsEmbStage { LONG acp_start; LONG acp_end; TS_TEXTCHANGE_ tc; };
             auto *st = static_cast<InsEmbStage *>(tt_heap_alloc(sizeof(InsEmbStage), true));
-            if (!st) { ComBox<ITextStoreACP_>::unref_holder(ah); return E_OUTOFMEMORY; }
+            if (!st) { unref_com_holder<ITextStoreACP_>(ah); return E_OUTOFMEMORY; }
             tt::UnwindUndo st_guard(st, tt_heap_free);
             HRESULT hr = E_FAIL;
             {
-                tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+                tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
                 {
                     tt::AppCall app;
                     hr = ah->ptr->InsertEmbeddedAtSelection(dwFlags, pDataObject, &st->acp_start, &st->acp_end, &st->tc);
                 }
                 acp_guard.end();
             }
-            ComBox<ITextStoreACP_>::unref_holder(ah);
+            unref_com_holder<ITextStoreACP_>(ah);
             LONG acp_start = st->acp_start, acp_end = st->acp_end;
             st_guard.end();
             tt_heap_free(st);
@@ -2221,11 +2281,11 @@ public:
 
         HRESULT ahr = E_FAIL;
         ComBox<ITfContextOwnerCompositionSink_> ocs;
-        auto *acp_h = acp.release_holder();
+        auto *acp_h = acp.detach();
         {
             tt::UnwindUndo sink_guard(sink, [](void *p) { static_cast<AcpSinkImpl *>(p)->Release(); });
             {
-                tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
+                tt::UnwindUndo acp_guard(acp_h, unref_com_holder<ITextStoreACP_>);
                 if (acp_h && tt_probe_com_iface(acp_h->ptr, 5, true)) {
                     GUID g_sink = IID_ITextStoreACPSink_;
                     {
@@ -2243,7 +2303,7 @@ public:
                 }
                 acp_guard.end();
             }
-            ComBox<ITextStoreACP_>::unref_holder(acp_h);
+            unref_com_holder<ITextStoreACP_>(acp_h);
             sink_guard.end();
         }
         sink->Release();
@@ -2276,6 +2336,28 @@ public:
         return ahr;
     }
 
+    static void drain_pending_sessions_elems(std::deque<PendingSessionEntry> &q)
+    {
+        while (!q.empty()) {
+            auto *pes_h = q.front().pes.detach();
+            q.pop_front();
+            unref_com_holder<ITfEditSession_>(pes_h);
+        }
+    }
+    static void drain_pending_sessions(void *p)
+    {
+        auto *q = static_cast<std::deque<PendingSessionEntry> *>(p);
+        if (!q) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(q, drain_pending_sessions);
+            drain_pending_sessions_elems(*q);
+            rearm.end();
+        } else {
+            for (auto &e : *q) (void)e.pes.detach();
+        }
+        delete q;
+    }
+
     void unadvise_text_store(bool call_unadvise = true)
     {
         ComBox<ITextStoreACP_> acp;
@@ -2283,7 +2365,7 @@ public:
         CompositionImpl *drop_comp = nullptr;
         AcpSinkImpl *sink = nullptr;
         bool was_advised = false;
-        tt::Box<std::deque<PendingSessionEntry>> drop_pending;
+        auto *drop_pending = new (std::nothrow) std::deque<PendingSessionEntry>();
         pthread_mutex_lock(&lock_);
         acp = std::move(text_store_);
         ocs = std::move(owner_comp_sink_);
@@ -2301,47 +2383,44 @@ public:
         pthread_mutex_unlock(&lock_);
         if (sink) sink->detach_ctx();
 
-        auto *acp_h = acp.release_holder();
-        auto *ocs_h = ocs.release_holder();
+        auto *acp_h = acp.detach();
+        auto *ocs_h = ocs.detach();
         tt::UnwindUndo sink_guard(sink, [](void *p) { if (p) static_cast<AcpSinkImpl *>(p)->Release(); });
-        tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
-        tt::UnwindUndo ocs_guard(ocs_h, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        tt::UnwindUndo acp_guard(acp_h, unref_com_holder<ITextStoreACP_>);
+        tt::UnwindUndo ocs_guard(ocs_h, unref_com_holder<ITfContextOwnerCompositionSink_>);
         tt::UnwindUndo comp_guard(drop_comp, [](void *p) { if (p) release_composition(static_cast<CompositionImpl *>(p)); });
+        tt::UnwindUndo pend_guard(drop_pending, drain_pending_sessions);
 
         if (drop_pending) {
-            while (!drop_pending->empty()) {
-                auto *pes_h = drop_pending->front().pes.release_holder();
-                drop_pending->pop_front();
-                ComBox<ITfEditSession_>::unref_holder(pes_h);
-            }
-            drop_pending.u.end();
-            delete drop_pending.p;
-            drop_pending.p = nullptr;
+            drain_pending_sessions_elems(*drop_pending);
+            pend_guard.end();
+            delete drop_pending;
         } else {
+            pend_guard.end();
             for (;;) {
                 ComHolder<ITfEditSession_> *pes_h = nullptr;
                 bool has = false;
                 pthread_mutex_lock(&lock_);
                 if (!pending_sessions_.empty()) {
-                    pes_h = pending_sessions_.front().pes.release_holder();
+                    pes_h = pending_sessions_.front().pes.detach();
                     pending_sessions_.pop_front();
                     has = true;
                 }
                 pthread_mutex_unlock(&lock_);
                 if (!has) break;
-                ComBox<ITfEditSession_>::unref_holder(pes_h);
+                unref_com_holder<ITfEditSession_>(pes_h);
             }
         }
         comp_guard.end();
         release_composition(drop_comp);
         ocs_guard.end();
-        ComBox<ITfContextOwnerCompositionSink_>::unref_holder(ocs_h);
+        unref_com_holder<ITfContextOwnerCompositionSink_>(ocs_h);
         if (acp_h && call_unadvise && was_advised && sink && tt_probe_com_iface(acp_h->ptr, 5, true)) {
             tt::AppCall app;
             acp_h->ptr->UnadviseSink(sink);
         }
         acp_guard.end();
-        ComBox<ITextStoreACP_>::unref_holder(acp_h);
+        unref_com_holder<ITextStoreACP_>(acp_h);
         sink_guard.end();
         if (sink) sink->Release();
     }
@@ -2420,8 +2499,9 @@ public:
             su->idx++;
             com_safe_release(u);
         }
+        su->drain();
         guard.end();
-        SinkListUndo::run(su);
+        delete su;
     }
 
     HRESULT on_lock_granted(DWORD dwLockFlags)
@@ -2458,9 +2538,9 @@ public:
 
         HRESULT hr = S_OK;
         if (u->pes) {
-            if (tt_probe_com_iface(u->pes->ptr, 4, true)) {
+            if (tt_probe_com_iface(u->pes.get(), 4, true)) {
                 tt::AppCall app;
-                hr = u->pes->ptr->DoEditSession(cookie);
+                hr = u->pes->DoEditSession(cookie);
             }
             if (write) notify_end_edit(cookie);
         }
@@ -2475,16 +2555,16 @@ public:
     {
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
-        ITextStoreACP_ *ptr = acp->ptr;
-        auto *h = acp.release_holder();
-        tt::UnwindUndo acp_guard(h, ComBox<ITextStoreACP_>::unref_holder);
+        ITextStoreACP_ *ptr = acp.get();
+        auto *h = acp.detach();
+        tt::UnwindUndo acp_guard(h, unref_com_holder<ITextStoreACP_>);
         HRESULT lock_hr = S_OK;
         if (tt_probe_com_iface(ptr, 6, true)) {
             tt::AppCall app;
             ptr->RequestLock(TS_LF_READ_, &lock_hr);
         }
         acp_guard.end();
-        ComBox<ITextStoreACP_>::unref_holder(h);
+        unref_com_holder<ITextStoreACP_>(h);
         return S_OK;
     }
 
@@ -2537,9 +2617,9 @@ public:
         bool write = (dwFlags & 0x6u) == 0x6u;
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (acp) {
-            ITextStoreACP_ *acp_ptr = acp->ptr;
-            auto *acp_h = acp.release_holder();
-            tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
+            ITextStoreACP_ *acp_ptr = acp.get();
+            auto *acp_h = acp.detach();
+            tt::UnwindUndo acp_guard(acp_h, unref_com_holder<ITextStoreACP_>);
             if (write && tt_probe_com_iface(acp_ptr, 7, true)) {
                 TS_STATUS_ st{};
                 HRESULT shr = S_OK;
@@ -2549,7 +2629,7 @@ public:
                 }
                 if (shr == S_OK && (st.dwDynamicFlags & TS_SD_READONLY_)) {
                     acp_guard.end();
-                    ComBox<ITextStoreACP_>::unref_holder(acp_h);
+                    unref_com_holder<ITextStoreACP_>(acp_h);
                     HRESULT ro_hr = TS_E_READONLY_;
                     return ctf_poke(phrSession, ro_hr) ? S_OK : E_POINTER;
                 }
@@ -2557,7 +2637,7 @@ public:
             ComBox<ITfEditSession_> pes_box = retain_com(pes, 4);
             if (!pes_box) {
                 acp_guard.end();
-                ComBox<ITextStoreACP_>::unref_holder(acp_h);
+                unref_com_holder<ITextStoreACP_>(acp_h);
                 HRESULT ef = E_FAIL;
                 ctf_poke(phrSession, ef);
                 return E_OUTOFMEMORY;
@@ -2565,7 +2645,7 @@ public:
             auto *pu = new (std::nothrow) PendingUndo{ this, 0, {} };
             if (!pu) {
                 acp_guard.end();
-                ComBox<ITextStoreACP_>::unref_holder(acp_h);
+                unref_com_holder<ITextStoreACP_>(acp_h);
                 HRESULT ef = E_FAIL;
                 ctf_poke(phrSession, ef);
                 return E_OUTOFMEMORY;
@@ -2584,9 +2664,9 @@ public:
 
             HRESULT lock_hr = E_FAIL;
             HRESULT req_hr = E_FAIL;
-            if (tt_probe_com_iface(pu->acp->ptr, 6, true)) {
+            if (tt_probe_com_iface(pu->acp.get(), 6, true)) {
                 tt::AppCall app;
-                req_hr = pu->acp->ptr->RequestLock(lock_flags, &lock_hr);
+                req_hr = pu->acp.get()->RequestLock(lock_flags, &lock_hr);
             }
             pending_guard.back();
             pending_guard.end();
@@ -2662,29 +2742,29 @@ public:
         CtfSelfPin<ContextImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
-        auto *ah = acp.release_holder();
+        auto *ah = acp.detach();
         size_t arr_bytes = 0, stage_bytes = 0;
         if (__builtin_mul_overflow((size_t)ulCount, sizeof(TS_SELECTION_ACP_), &arr_bytes) ||
             __builtin_add_overflow(sizeof(ULONG) + alignof(TS_SELECTION_ACP_), arr_bytes, &stage_bytes)) {
-            ComBox<ITextStoreACP_>::unref_holder(ah);
+            unref_com_holder<ITextStoreACP_>(ah);
             return E_OUTOFMEMORY;
         }
         auto *raw_st = static_cast<uint8_t *>(tt_heap_alloc(stage_bytes, true));
-        if (!raw_st) { ComBox<ITextStoreACP_>::unref_holder(ah); return E_OUTOFMEMORY; }
+        if (!raw_st) { unref_com_holder<ITextStoreACP_>(ah); return E_OUTOFMEMORY; }
         tt::UnwindUndo st_guard(raw_st, tt_heap_free);
         auto *fetched_p = reinterpret_cast<ULONG *>(raw_st);
         size_t arr_off = (sizeof(ULONG) + alignof(TS_SELECTION_ACP_) - 1u) & ~(alignof(TS_SELECTION_ACP_) - 1u);
         auto *tmp = reinterpret_cast<TS_SELECTION_ACP_ *>(raw_st + arr_off);
         HRESULT hr = S_OK;
         {
-            tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
             if (tt_probe_com_iface(ah->ptr, 9, true)) {
                 tt::AppCall app;
                 hr = ah->ptr->GetSelection(ulIndex, ulCount, tmp, fetched_p);
             }
             acp_guard.end();
         }
-        ComBox<ITextStoreACP_>::unref_holder(ah);
+        unref_com_holder<ITextStoreACP_>(ah);
         if (hr < 0) { st_guard.end(); tt_heap_free(raw_st); return hr; }
         ULONG fetched = *fetched_p;
         if (fetched > ulCount) fetched = ulCount;
@@ -2749,8 +2829,8 @@ public:
         auto *hdr = reinterpret_cast<SetSelHdr *>(raw_st);
         size_t arr_off = (sizeof(SetSelHdr) + alignof(TS_SELECTION_ACP_) - 1u) & ~(alignof(TS_SELECTION_ACP_) - 1u);
         auto *tmp = reinterpret_cast<TS_SELECTION_ACP_ *>(raw_st + arr_off);
-        auto *acp_h = acp.release_holder();
-        tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
+        auto *acp_h = acp.detach();
+        tt::UnwindUndo acp_guard(acp_h, unref_com_holder<ITextStoreACP_>);
         HRESULT hr = S_OK;
         for (ULONG i = 0; i < ulCount; i++) {
             LONG start = 0, len = 0;
@@ -2796,7 +2876,7 @@ public:
         }
     done:
         acp_guard.end();
-        ComBox<ITextStoreACP_>::unref_holder(acp_h);
+        unref_com_holder<ITextStoreACP_>(acp_h);
         st_guard.end();
         tt_heap_free(raw_st);
         snap_guard.end();
@@ -2825,16 +2905,16 @@ public:
             auto *ep = static_cast<LONG *>(tt_heap_alloc(sizeof(LONG), true));
             if (!ep) return E_OUTOFMEMORY;
             tt::UnwindUndo ep_guard(ep, tt_heap_free);
-            auto *ah = acp.release_holder();
+            auto *ah = acp.detach();
             {
-                tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+                tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
                 if (tt_probe_com_iface(ah->ptr, 24, true)) {
                     tt::AppCall app;
                     ah->ptr->GetEndACP(ep);
                 }
                 acp_guard.end();
             }
-            ComBox<ITextStoreACP_>::unref_holder(ah);
+            unref_com_holder<ITextStoreACP_>(ah);
             end_pos = *ep;
             ep_guard.end();
             tt_heap_free(ep);
@@ -2945,7 +3025,7 @@ public:
         ContextImpl *found = nullptr;
         pthread_mutex_lock(&g_dm_ctx_lock);
         for (ContextImpl *c : owned_ctxs_) {
-            if (static_cast<ITfContext_ *>(c) == top->ptr && c->try_addref()) {
+            if (static_cast<ITfContext_ *>(c) == top.get() && c->try_addref()) {
                 found = c;
                 break;
             }
@@ -3030,7 +3110,7 @@ public:
         c = stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{});
         pthread_mutex_unlock(&lock_);
         if (c) {
-            ITfContext_ *p = c->ptr;
+            ITfContext_ *p = c.get();
             com_safe_addref(p);
             if (!ctf_poke(ppic, p)) { com_safe_release(p); return E_POINTER; }
         }
@@ -3046,7 +3126,7 @@ public:
         c = stack_[1] ? stack_[1] : (stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{}));
         pthread_mutex_unlock(&lock_);
         if (c) {
-            ITfContext_ *p = c->ptr;
+            ITfContext_ *p = c.get();
             com_safe_addref(p);
             if (!ctf_poke(ppic, p)) { com_safe_release(p); return E_POINTER; }
         }
@@ -3062,8 +3142,8 @@ public:
         c1 = stack_[1];
         pthread_mutex_unlock(&lock_);
         std::vector<ITfContext_ *> list;
-        if (c0) list.push_back(c0->ptr);
-        if (c1) list.push_back(c1->ptr);
+        if (c0) list.push_back(c0.get());
+        if (c1) list.push_back(c1.get());
         auto *e = new (std::nothrow) TfObjEnum<IEnumTfContexts_, ITfContext_, &IID_IEnumTfContexts_>(list);
         if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
         *ppEnum = e;
@@ -3363,17 +3443,17 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             focus = o_->focus_;
             pthread_mutex_unlock(&o_->lock_);
 
-            auto *sh = sink.release_holder();
-            tt::UnwindUndo sink_guard(sh, ComBox<ITfKeyEventSink_>::unref_holder);
-            auto *fh = focus.release_holder();
-            tt::UnwindUndo focus_guard(fh, ComBox<ITfDocumentMgr_>::unref_holder);
+            auto *sh = sink.detach();
+            tt::UnwindUndo sink_guard(sh, unref_com_holder<ITfKeyEventSink_>);
+            auto *fh = focus.detach();
+            tt::UnwindUndo focus_guard(fh, unref_com_holder<ITfDocumentMgr_>);
             if (fh && tt_probe_com_iface(fh->ptr, 7, true)) {
                 tt::AppCall app;
                 fh->ptr->GetTop(&top);
             }
             tt::UnwindUndo top_guard(top, [](void *p) { com_safe_release(static_cast<ITfContext_ *>(p)); });
             focus_guard.end();
-            ComBox<ITfDocumentMgr_>::unref_holder(fh);
+            unref_com_holder<ITfDocumentMgr_>(fh);
             HRESULT hr = S_OK;
             if (sh && tt_probe_com_iface(sh->ptr, 8, true)) {
                 tt::AppCall app;
@@ -3385,7 +3465,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             top_guard.end();
             com_safe_release(top);
             sink_guard.end();
-            ComBox<ITfKeyEventSink_>::unref_holder(sh);
+            unref_com_holder<ITfKeyEventSink_>(sh);
             return hr;
         }
     public:
@@ -3418,14 +3498,14 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             }
             pthread_mutex_unlock(&o_->lock_);
             if (fire_fg) {
-                auto *bh = box.release_holder();
-                tt::UnwindUndo box_guard(bh, ComBox<ITfKeyEventSink_>::unref_holder);
+                auto *bh = box.detach();
+                tt::UnwindUndo box_guard(bh, unref_com_holder<ITfKeyEventSink_>);
                 if (bh && tt_probe_com_iface(bh->ptr, 4, true)) {
                     tt::AppCall app;
                     bh->ptr->OnSetFocus(TRUE);
                 }
                 box_guard.end();
-                ComBox<ITfKeyEventSink_>::unref_holder(bh);
+                unref_com_holder<ITfKeyEventSink_>(bh);
             }
             return S_OK;
         }
@@ -3593,17 +3673,17 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                 }
             }
             pthread_mutex_unlock(&o_->lock_);
-            if (!sink || !tt_probe_com_iface(sink->ptr, 9, true)) return S_OK;
-            ITfKeyEventSink_ *ptr = sink->ptr;
-            auto *h = sink.release_holder();
-            tt::UnwindUndo sink_guard(h, ComBox<ITfKeyEventSink_>::unref_holder);
+            if (!sink || !tt_probe_com_iface(sink.get(), 9, true)) return S_OK;
+            ITfKeyEventSink_ *ptr = sink.get();
+            auto *h = sink.detach();
+            tt::UnwindUndo sink_guard(h, unref_com_holder<ITfKeyEventSink_>);
             HRESULT hr;
             {
                 tt::AppCall app;
                 hr = ptr->OnPreservedKey(pic, g, pfEaten);
             }
             sink_guard.end();
-            ComBox<ITfKeyEventSink_>::unref_holder(h);
+            unref_com_holder<ITfKeyEventSink_>(h);
             return hr;
         }
     } keystroke_tearoff_;
@@ -3782,8 +3862,8 @@ public:
         }
         pthread_mutex_unlock(&g_dm_ctx_lock);
         if (ext) {
-            com_safe_addref(ext->ptr);
-            *out_dm = ext->ptr;
+            com_safe_addref(ext.get());
+            *out_dm = ext.get();
         } else {
             *out_dm = owned;
         }
@@ -3793,7 +3873,7 @@ public:
     ITfDocumentMgr_ *current_focus_raw()
     {
         pthread_mutex_lock(&lock_);
-        ITfDocumentMgr_ *p = focus_ ? focus_->ptr : nullptr;
+        ITfDocumentMgr_ *p = focus_ ? focus_.get() : nullptr;
         pthread_mutex_unlock(&lock_);
         return p;
     }
@@ -3827,7 +3907,7 @@ public:
         pthread_mutex_lock(&lock_);
         f = focus_;
         pthread_mutex_unlock(&lock_);
-        ITfDocumentMgr_ *raw = f ? f->ptr : nullptr;
+        ITfDocumentMgr_ *raw = f ? f.get() : nullptr;
         ITfDocumentMgr_ *looked = nullptr;
         if (!raw && h) {
             lookup_hwnd_focus(h, &looked);
@@ -3897,15 +3977,14 @@ public:
         if (drop.empty()) return;
         auto *drop_vec = new (std::nothrow) std::vector<ComBox<ITfTextInputProcessor_>>(std::move(drop));
         if (!drop_vec) return;
-        tt::UnwindUndo drop_guard(drop_vec, [](void *p) {
-            delete static_cast<std::vector<ComBox<ITfTextInputProcessor_>> *>(p);
-        });
+        tt::UnwindUndo drop_guard(drop_vec, drain_combox_vec<ITfTextInputProcessor_>);
         for (auto &tip : *drop_vec) {
-            if (tip && tt_probe_com_iface(tip->ptr, 5, true)) {
+            if (tip && tt_probe_com_iface(tip.get(), 5, true)) {
                 tt::AppCall app;
-                tip->ptr->Deactivate();
+                tip->Deactivate();
             }
         }
+        drain_combox_vec_elems(*drop_vec);
         drop_guard.end();
         delete drop_vec;
     }
@@ -4076,30 +4155,29 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (deactivated) {
-            auto *pf_h = prev_focus.release_holder();
+            auto *pf_h = prev_focus.detach();
             auto *tip_vec = new (std::nothrow) std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>>(std::move(tips));
-            tt::UnwindUndo pf_guard(pf_h, ComBox<ITfDocumentMgr_>::unref_holder);
+            tt::UnwindUndo pf_guard(pf_h, unref_com_holder<ITfDocumentMgr_>);
             {
-                tt::UnwindUndo tips_guard(tip_vec, [](void *p) {
-                    delete static_cast<std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> *>(p);
-                });
+                tt::UnwindUndo tips_guard(tip_vec, drain_pair_combox_vec<GUID, ITfTextInputProcessor_>);
                 if (pf_h) {
                     cancel_dm_wayland_comp(pf_h->ptr);
                     notify_set_focus(nullptr, pf_h->ptr);
                 }
                 if (tip_vec) {
                     for (auto &p : *tip_vec) {
-                        if (p.second && tt_probe_com_iface(p.second->ptr, 5, true)) {
+                        if (p.second && tt_probe_com_iface(p.second.get(), 5, true)) {
                             tt::AppCall app;
-                            p.second->ptr->Deactivate();
+                            p.second->Deactivate();
                         }
                     }
+                    drain_pair_combox_vec_elems(*tip_vec);
                 }
                 tips_guard.end();
             }
             delete tip_vec;
             pf_guard.end();
-            ComBox<ITfDocumentMgr_>::unref_holder(pf_h);
+            unref_com_holder<ITfDocumentMgr_>(pf_h);
             sync_imm_for_current_focus();
         }
         return S_OK;
@@ -4117,7 +4195,7 @@ public:
         f = focus_;
         pthread_mutex_unlock(&lock_);
         if (!f) return S_FALSE;
-        ITfDocumentMgr_ *p = f->ptr;
+        ITfDocumentMgr_ *p = f.get();
         com_safe_addref(p);
         if (!ctf_poke(ppdimFocus, p)) { com_safe_release(p); return E_POINTER; }
         return S_OK;
@@ -4135,20 +4213,20 @@ public:
         focus_ = next;
         pthread_mutex_unlock(&lock_);
 
-        auto *nh = next.release_holder();
-        auto *ph = prev.release_holder();
+        auto *nh = next.detach();
+        auto *ph = prev.detach();
         {
-            tt::UnwindUndo n_guard(nh, ComBox<ITfDocumentMgr_>::unref_holder);
+            tt::UnwindUndo n_guard(nh, unref_com_holder<ITfDocumentMgr_>);
             {
-                tt::UnwindUndo p_guard(ph, ComBox<ITfDocumentMgr_>::unref_holder);
+                tt::UnwindUndo p_guard(ph, unref_com_holder<ITfDocumentMgr_>);
                 if (ph && (!nh || ph->ptr != nh->ptr)) cancel_dm_wayland_comp(ph->ptr);
                 notify_set_focus(nh ? nh->ptr : nullptr, ph ? ph->ptr : nullptr);
                 p_guard.end();
             }
-            ComBox<ITfDocumentMgr_>::unref_holder(ph);
+            unref_com_holder<ITfDocumentMgr_>(ph);
             n_guard.end();
         }
-        ComBox<ITfDocumentMgr_>::unref_holder(nh);
+        unref_com_holder<ITfDocumentMgr_>(nh);
         sync_imm_for_current_focus();
         return S_OK;
     }
@@ -4187,7 +4265,7 @@ public:
         pthread_mutex_unlock(&g_dm_ctx_lock);
         new_box.reset(); /* drop extra ref if owned */
         if (prev_ext) {
-            ITfDocumentMgr_ *p = prev_ext->ptr;
+            ITfDocumentMgr_ *p = prev_ext.get();
             com_safe_addref(p);
             prev_ext.reset();
             if (!ctf_poke(ppdimPrev, p)) { com_safe_release(p); return E_POINTER; }
@@ -4615,20 +4693,20 @@ public:
         old_sink = std::move(sink_);
         sink_ = std::move(new_sink);
         pthread_mutex_unlock(&lock_);
-        if (old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
-            auto *sh = old_sink.release_holder();
+        if (old_sink && tt_probe_com_iface(old_sink.get(), 4, true)) {
+            auto *sh = old_sink.detach();
             AddRef();
             {
                 tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
                 {
-                    tt::UnwindUndo sink_guard(sh, ComBox<ITfCompositionSink_>::unref_holder);
+                    tt::UnwindUndo sink_guard(sh, unref_com_holder<ITfCompositionSink_>);
                     {
                         tt::AppCall app;
                         sh->ptr->OnCompositionTerminated(ec, this);
                     }
                     sink_guard.end();
                 }
-                ComBox<ITfCompositionSink_>::unref_holder(sh);
+                unref_com_holder<ITfCompositionSink_>(sh);
                 self_guard.end();
             }
             Release();
@@ -4655,9 +4733,9 @@ public:
         pthread_mutex_unlock(&lock_);
         tt::UnwindUndo ctx_guard(prev_ctx, [](void *p) { if (p) static_cast<ContextImpl *>(p)->Release(); });
         if (!was_ended) {
-            if (old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
-                auto *sh = old_sink.release_holder();
-                tt::UnwindUndo sink_guard(sh, ComBox<ITfCompositionSink_>::unref_holder);
+            if (old_sink && tt_probe_com_iface(old_sink.get(), 4, true)) {
+                auto *sh = old_sink.detach();
+                tt::UnwindUndo sink_guard(sh, unref_com_holder<ITfCompositionSink_>);
                 AddRef();
                 tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
                 {
@@ -4667,7 +4745,7 @@ public:
                 self_guard.end();
                 Release();
                 sink_guard.end();
-                ComBox<ITfCompositionSink_>::unref_holder(sh);
+                unref_com_holder<ITfCompositionSink_>(sh);
             }
             if (prev_ctx) {
                 AddRef();
@@ -4914,11 +4992,11 @@ public:
         tt::UnwindUndo drop_guard(drop, [](void *p) { drain_prop_spans(static_cast<std::vector<PropSpan> *>(p)); });
         while (!drop->empty()) {
             PropVarBox *vb = drop->back().val.release_box();
-            auto *sh = drop->back().store.release_holder();
+            auto *sh = drop->back().store.detach();
             drop->pop_back();
             if (sh) {
                 tt::UnwindUndo vb_guard(vb, PropVarRef::unref_box);
-                ComBox<ITfPropertyStore_>::unref_holder(sh);
+                unref_com_holder<ITfPropertyStore_>(sh);
                 vb_guard.end();
             }
             if (vb) PropVarRef::unref_box(vb);
@@ -5045,17 +5123,17 @@ public:
         pthread_mutex_unlock(&lock_);
         if (!found) return S_FALSE;
         if (store) {
-            auto *sh = store.release_holder();
+            auto *sh = store.detach();
             HRESULT hr = E_FAIL;
             {
-                tt::UnwindUndo store_guard(sh, ComBox<ITfPropertyStore_>::unref_holder);
+                tt::UnwindUndo store_guard(sh, unref_com_holder<ITfPropertyStore_>);
                 if (tt_probe_com_iface(sh->ptr, 6, true)) {
                     tt::AppCall app;
                     hr = sh->ptr->GetData(pvarValue);
                 }
                 store_guard.end();
             }
-            ComBox<ITfPropertyStore_>::unref_holder(sh);
+            unref_com_holder<ITfPropertyStore_>(sh);
             return hr;
         }
         if (!vbox) return S_OK;
@@ -5256,9 +5334,9 @@ public:
         });
         for (ULONG i = 0; i < tracked_.size(); i++) {
             VARIANT v; tt_VariantInit(&v);
-            if (tracked_[i] && tt_probe_com_iface(tracked_[i]->ptr, 6, true)) {
+            if (tracked_[i] && tt_probe_com_iface(tracked_[i].get(), 6, true)) {
                 tt::AppCall app;
-                tracked_[i]->ptr->GetValue(ec, pRange, &v);
+                tracked_[i]->GetValue(ec, pRange, &v);
             }
             LONG idx = (LONG)i;
             HRESULT hr = psape(sa, &idx, &v);
@@ -5324,7 +5402,7 @@ public:
         if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
         AddRef();
         tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeBackupImpl *>(p)->Release(); });
-        ITfRange_ *target = pRange ? pRange : (orig_range_ ? orig_range_->ptr : nullptr);
+        ITfRange_ *target = pRange ? pRange : (orig_range_ ? orig_range_.get() : nullptr);
         if (!target || !tt_probe_com_iface(target, 5, true)) { self_guard.end(); Release(); return E_INVALIDARG; }
         void *q = nullptr;
         HRESULT qhr = ctf_qi_local(target, IID_ITfRangeACP_, &q);
@@ -5740,13 +5818,23 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TerminateComposition(ITfC
     struct TargetGuard {
         std::vector<CompositionImpl *> v;
         size_t idx = 0;
+        void drain()
+        {
+            while (idx < v.size()) {
+                CompositionImpl *c = v[idx++];
+                c->Release();
+            }
+        }
         static void cleanup(void *p)
         {
             auto *g = static_cast<TargetGuard *>(p);
-            auto rem = std::move(g->v);
-            size_t i = g->idx;
+            if (!g) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo rearm(g, cleanup);
+                g->drain();
+                rearm.end();
+            }
             delete g;
-            for (; i < rem.size(); i++) rem[i]->Release();
         }
     };
     auto *tg = new (std::nothrow) TargetGuard();
@@ -5975,8 +6063,8 @@ HRESULT WINAPI RangeImpl::GetText(TfEditCookie ec, DWORD dwFlags, WCHAR *pchText
         return S_OK;
     }
     if (!ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
-    if (!tt_probe_com_slots(acp->ptr, {10}, true)) return E_FAIL;
-    auto *ah = acp.release_holder();
+    if (!tt_probe_com_slots(acp.get(), {10}, true)) return E_FAIL;
+    auto *ah = acp.detach();
     AddRef();
     ULONG ret = 0;
     LONG next_acp = start_;
@@ -5984,14 +6072,14 @@ HRESULT WINAPI RangeImpl::GetText(TfEditCookie ec, DWORD dwFlags, WCHAR *pchText
     {
         tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
         {
-            tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
             {
                 tt::AppCall app;
                 hr = ah->ptr->GetText(start_, end_, pchText, cchMax, &ret, nullptr, 0, nullptr, &next_acp);
             }
             acp_guard.end();
         }
-        ComBox<ITextStoreACP_>::unref_holder(ah);
+        unref_com_holder<ITextStoreACP_>(ah);
         if (hr >= 0) {
             if ((dwFlags & 1u /* TF_TF_MOVESTART */) && next_acp >= start_)
                 start_ = next_acp <= end_ ? next_acp : end_;
@@ -6026,22 +6114,22 @@ HRESULT WINAPI RangeImpl::SetText(TfEditCookie ec, DWORD dwFlags, const WCHAR *p
         return S_OK;
     }
     if (!ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
-    if (!tt_probe_com_slots(acp->ptr, {11}, true)) return E_FAIL;
-    auto *ah = acp.release_holder();
+    if (!tt_probe_com_slots(acp.get(), {11}, true)) return E_FAIL;
+    auto *ah = acp.detach();
     AddRef();
     TS_TEXTCHANGE_ tc{ start_, end_, ne };
     HRESULT hr = E_FAIL;
     {
         tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
         {
-            tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
             {
                 tt::AppCall app;
                 hr = ah->ptr->SetText(dwFlags & 1u /* TS_ST_CORRECTION */, start_, end_, pchText, ucch, &tc);
             }
             acp_guard.end();
         }
-        ComBox<ITextStoreACP_>::unref_holder(ah);
+        unref_com_holder<ITextStoreACP_>(ah);
         if (hr >= 0) end_ = tc.acpNewEnd >= start_ ? tc.acpNewEnd : start_;
         self_guard.end();
     }
@@ -6103,10 +6191,10 @@ static HRESULT range_shift_acp(ContextImpl *ctx, TfEditCookie ec, LONG cur, LONG
         *out_shifted = next - cur;
         return S_OK;
     }
-    if (!tt_probe_com_slots(acp->ptr, {10}, true)) return E_FAIL;
+    if (!tt_probe_com_slots(acp.get(), {10}, true)) return E_FAIL;
 
-    auto *ah = acp.release_holder();
-    tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+    auto *ah = acp.detach();
+    tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
 
     if (cchReq > 0) {
         LONG doc_end = 0;
@@ -6162,7 +6250,7 @@ static HRESULT range_shift_acp(ContextImpl *ctx, TfEditCookie ec, LONG cur, LONG
         auto *segs = new (std::nothrow) std::vector<Seg>();
         if (!segs) {
             acp_guard.end();
-            ComBox<ITextStoreACP_>::unref_holder(ah);
+            unref_com_holder<ITextStoreACP_>(ah);
             return E_OUTOFMEMORY;
         }
         tt::UnwindUndo segs_guard(segs, [](void *p) { delete static_cast<std::vector<Seg> *>(p); });
@@ -6215,7 +6303,7 @@ static HRESULT range_shift_acp(ContextImpl *ctx, TfEditCookie ec, LONG cur, LONG
     }
 
     acp_guard.end();
-    ComBox<ITextStoreACP_>::unref_holder(ah);
+    unref_com_holder<ITextStoreACP_>(ah);
     return S_OK;
 }
 
@@ -6319,18 +6407,18 @@ HRESULT WINAPI RangeImpl::GetFormattedText(TfEditCookie ec, void **pp)
     *pp = nullptr;
     if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
     ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
-    if (!acp || !tt_probe_com_iface(acp->ptr, 13, true)) return TF_E_NOOBJECT_;
-    auto *ah = acp.release_holder();
+    if (!acp || !tt_probe_com_iface(acp.get(), 13, true)) return TF_E_NOOBJECT_;
+    auto *ah = acp.detach();
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+        tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
         {
             tt::AppCall app;
             hr = ah->ptr->GetFormattedText(start_, end_, pp);
         }
         acp_guard.end();
     }
-    ComBox<ITextStoreACP_>::unref_holder(ah);
+    unref_com_holder<ITextStoreACP_>(ah);
     return hr;
 }
 HRESULT WINAPI RangeImpl::GetEmbedded(TfEditCookie ec, const GUID &rguidService, const GUID &riid, IUnknown **pp)
@@ -6341,18 +6429,18 @@ HRESULT WINAPI RangeImpl::GetEmbedded(TfEditCookie ec, const GUID &rguidService,
     if (!SinkTable::read_refguid(rguidService, &svc) || !SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
     if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
     ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
-    if (!acp || !tt_probe_com_iface(acp->ptr, 14, true)) return TF_E_NOOBJECT_;
-    auto *ah = acp.release_holder();
+    if (!acp || !tt_probe_com_iface(acp.get(), 14, true)) return TF_E_NOOBJECT_;
+    auto *ah = acp.detach();
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+        tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
         {
             tt::AppCall app;
             hr = ah->ptr->GetEmbedded(start_, svc, iid, pp);
         }
         acp_guard.end();
     }
-    ComBox<ITextStoreACP_>::unref_holder(ah);
+    unref_com_holder<ITextStoreACP_>(ah);
     return hr;
 }
 HRESULT WINAPI RangeImpl::InsertEmbedded(TfEditCookie ec, DWORD dwFlags, void *pDataObject)
@@ -6360,22 +6448,22 @@ HRESULT WINAPI RangeImpl::InsertEmbedded(TfEditCookie ec, DWORD dwFlags, void *p
     if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
     if (!pDataObject || !tt_probe_com_iface(pDataObject, 3, true)) return E_INVALIDARG;
     ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
-    if (!acp || !tt_probe_com_iface(acp->ptr, 16, true)) return E_FAIL;
-    auto *ah = acp.release_holder();
+    if (!acp || !tt_probe_com_iface(acp.get(), 16, true)) return E_FAIL;
+    auto *ah = acp.detach();
     AddRef();
     TS_TEXTCHANGE_ tc{};
     HRESULT hr = E_FAIL;
     {
         tt::UnwindUndo self_guard(this, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
         {
-            tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+            tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
             {
                 tt::AppCall app;
                 hr = ah->ptr->InsertEmbedded(dwFlags, start_, end_, pDataObject, &tc);
             }
             acp_guard.end();
         }
-        ComBox<ITextStoreACP_>::unref_holder(ah);
+        unref_com_holder<ITextStoreACP_>(ah);
         if (hr >= 0) end_ = tc.acpNewEnd;
         self_guard.end();
     }
@@ -6569,21 +6657,21 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
     stack_[0] = box; /* local `box` keeps ctx alive across post-unlock notifications */
     pthread_mutex_unlock(&lock_);
 
-    auto *bh = box.release_holder();
-    tt::UnwindUndo box_guard(bh, ComBox<ITfContext_>::unref_holder);
+    auto *bh = box.detach();
+    tt::UnwindUndo box_guard(bh, unref_com_holder<ITfContext_>);
     if (ContextImpl *ci = find_owned_ctx(bh->ptr)) {
         HRESULT ahr = ci->advise_text_store();
         if (ahr < 0) {
             pthread_mutex_lock(&lock_);
-            if (stack_[0] && stack_[0]->ptr == bh->ptr) {
+            if (stack_[0] && stack_[0].get() == bh->ptr) {
                 stack_[0] = std::move(stack_[1]);
                 if (!stack_[0]) initialized_ = was_initialized;
-            } else if (stack_[1] && stack_[1]->ptr == bh->ptr) {
+            } else if (stack_[1] && stack_[1].get() == bh->ptr) {
                 stack_[1].reset();
             }
             pthread_mutex_unlock(&lock_);
             box_guard.end();
-            ComBox<ITfContext_>::unref_holder(bh);
+            unref_com_holder<ITfContext_>(bh);
             return ahr;
         }
     }
@@ -6598,7 +6686,7 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
         if (is_focused) ThreadMgrImpl::sync_imm_for_current_focus();
     }
     box_guard.end();
-    ComBox<ITfContext_>::unref_holder(bh);
+    unref_com_holder<ITfContext_>(bh);
     return S_OK;
 }
 
@@ -6619,36 +6707,36 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
             pthread_mutex_unlock(&lock_);
             if (!top) break;
             had_any = true;
-            auto *th = top.release_holder();
+            auto *th = top.detach();
             {
-                tt::UnwindUndo top_guard(th, ComBox<ITfContext_>::unref_holder);
+                tt::UnwindUndo top_guard(th, unref_com_holder<ITfContext_>);
                 if (ContextImpl *ci = find_owned_ctx(th->ptr)) ci->cancel_wayland_composition();
                 if (tm) tm->notify_pop_ctx(th->ptr);
                 ComBox<ITfContext_> popped;
                 pthread_mutex_lock(&lock_);
-                if (stack_[0] && stack_[0]->ptr == th->ptr) {
+                if (stack_[0] && stack_[0].get() == th->ptr) {
                     popped = std::move(stack_[0]);
                     stack_[0] = std::move(stack_[1]);
                 }
                 pthread_mutex_unlock(&lock_);
                 if (!popped) {
                     top_guard.end();
-                    ComBox<ITfContext_>::unref_holder(th);
+                    unref_com_holder<ITfContext_>(th);
                     break;
                 }
-                auto *ph = popped.release_holder();
+                auto *ph = popped.detach();
                 {
-                    tt::UnwindUndo pop_guard(ph, ComBox<ITfContext_>::unref_holder);
+                    tt::UnwindUndo pop_guard(ph, unref_com_holder<ITfContext_>);
                     if (ContextImpl *ci = find_owned_ctx(ph->ptr)) {
                         ci->clear_dm();
                         ci->unadvise_text_store();
                     }
                     pop_guard.end();
                 }
-                ComBox<ITfContext_>::unref_holder(ph);
+                unref_com_holder<ITfContext_>(ph);
                 top_guard.end();
             }
-            ComBox<ITfContext_>::unref_holder(th);
+            unref_com_holder<ITfContext_>(th);
         }
         if (!had_any) {
             tm_guard.end();
@@ -6675,10 +6763,10 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     top = stack_[0];
     pthread_mutex_unlock(&lock_);
 
-    auto *th = top.release_holder();
+    auto *th = top.detach();
     bool is_focused = false;
     {
-        tt::UnwindUndo top_guard(th, ComBox<ITfContext_>::unref_holder);
+        tt::UnwindUndo top_guard(th, unref_com_holder<ITfContext_>);
         if (ContextImpl *ci = find_owned_ctx(th->ptr)) ci->cancel_wayland_composition();
         /* Fire OnPopContext while context is still on top and GetDocumentMgr still returns this */
         if (ThreadMgrImpl *tm = lock_tm()) {
@@ -6691,27 +6779,27 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
 
         ComBox<ITfContext_> popped;
         pthread_mutex_lock(&lock_);
-        if (stack_[0] && stack_[0]->ptr == th->ptr) {
+        if (stack_[0] && stack_[0].get() == th->ptr) {
             popped = std::move(stack_[0]);
             stack_[0] = std::move(stack_[1]);
         }
         pthread_mutex_unlock(&lock_);
 
         if (popped) {
-            auto *ph = popped.release_holder();
+            auto *ph = popped.detach();
             {
-                tt::UnwindUndo pop_guard(ph, ComBox<ITfContext_>::unref_holder);
+                tt::UnwindUndo pop_guard(ph, unref_com_holder<ITfContext_>);
                 if (ContextImpl *ci = find_owned_ctx(ph->ptr)) {
                     ci->clear_dm();
                     ci->unadvise_text_store();
                 }
                 pop_guard.end();
             }
-            ComBox<ITfContext_>::unref_holder(ph);
+            unref_com_holder<ITfContext_>(ph);
         }
         top_guard.end();
     }
-    ComBox<ITfContext_>::unref_holder(th);
+    unref_com_holder<ITfContext_>(th);
     if (is_focused) ThreadMgrImpl::sync_imm_for_current_focus();
     return S_OK;
 }
@@ -6727,22 +6815,22 @@ bool ContextImpl::notify_owner_start_comp(CompositionImpl *comp, BOOL *pfOk)
 {
     if (pfOk) *pfOk = TRUE;
     ComBox<ITfContextOwnerCompositionSink_> ocs = retain_owner_comp_sink();
-    if (!ocs || !tt_probe_com_iface(ocs->ptr, 6, true)) return true;
+    if (!ocs || !tt_probe_com_iface(ocs.get(), 6, true)) return true;
     BOOL *ok_buf = (BOOL *)tt_heap_alloc(sizeof(BOOL), true);
     if (!ok_buf) return false;
     *ok_buf = TRUE;
     tt::UnwindUndo ok_guard(ok_buf, tt_heap_free);
-    auto *oh = ocs.release_holder();
+    auto *oh = ocs.detach();
     HRESULT hr = S_OK;
     {
-        tt::UnwindUndo ocs_guard(oh, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        tt::UnwindUndo ocs_guard(oh, unref_com_holder<ITfContextOwnerCompositionSink_>);
         {
             tt::AppCall app;
             hr = oh->ptr->OnStartComposition(comp->view_iface(), ok_buf);
         }
         ocs_guard.end();
     }
-    ComBox<ITfContextOwnerCompositionSink_>::unref_holder(oh);
+    unref_com_holder<ITfContextOwnerCompositionSink_>(oh);
     BOOL ok = *ok_buf;
     ok_guard.end();
     tt_heap_free(ok_buf);
@@ -6753,20 +6841,20 @@ bool ContextImpl::notify_owner_start_comp(CompositionImpl *comp, BOOL *pfOk)
 void ContextImpl::notify_owner_update_comp(CompositionImpl *comp, LONG s, LONG e)
 {
     ComBox<ITfContextOwnerCompositionSink_> ocs = retain_owner_comp_sink();
-    if (!ocs || !tt_probe_com_iface(ocs->ptr, 6, true)) return;
+    if (!ocs || !tt_probe_com_iface(ocs.get(), 6, true)) return;
     auto *rng = new (std::nothrow) RangeImpl(this, s, e);
     if (!rng) return;
     tt::UnwindUndo r_guard(rng, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
-    auto *oh = ocs.release_holder();
+    auto *oh = ocs.detach();
     {
-        tt::UnwindUndo ocs_guard(oh, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        tt::UnwindUndo ocs_guard(oh, unref_com_holder<ITfContextOwnerCompositionSink_>);
         {
             tt::AppCall app;
             oh->ptr->OnUpdateComposition(comp->view_iface(), rng);
         }
         ocs_guard.end();
     }
-    ComBox<ITfContextOwnerCompositionSink_>::unref_holder(oh);
+    unref_com_holder<ITfContextOwnerCompositionSink_>(oh);
     r_guard.end();
     rng->Release();
 }
@@ -6774,17 +6862,17 @@ void ContextImpl::notify_owner_update_comp(CompositionImpl *comp, LONG s, LONG e
 void ContextImpl::notify_owner_end_comp(CompositionImpl *comp)
 {
     ComBox<ITfContextOwnerCompositionSink_> ocs = retain_owner_comp_sink();
-    if (!ocs || !tt_probe_com_iface(ocs->ptr, 6, true)) return;
-    auto *oh = ocs.release_holder();
+    if (!ocs || !tt_probe_com_iface(ocs.get(), 6, true)) return;
+    auto *oh = ocs.detach();
     {
-        tt::UnwindUndo ocs_guard(oh, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        tt::UnwindUndo ocs_guard(oh, unref_com_holder<ITfContextOwnerCompositionSink_>);
         {
             tt::AppCall app;
             oh->ptr->OnEndComposition(comp->view_iface());
         }
         ocs_guard.end();
     }
-    ComBox<ITfContextOwnerCompositionSink_>::unref_holder(oh);
+    unref_com_holder<ITfContextOwnerCompositionSink_>(oh);
 }
 
 /* Guest-buffer-safe ITextStoreACP helpers (called only inside an active lock session). */
@@ -7028,11 +7116,11 @@ public:
         if (!ctx_) return S_OK;
         ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
         if (!acp) return S_OK;
-        auto *ah = acp.release_holder();
-        tt::UnwindUndo g(ah, ComBox<ITextStoreACP_>::unref_holder);
+        auto *ah = acp.detach();
+        tt::UnwindUndo g(ah, unref_com_holder<ITextStoreACP_>);
         ok_ = acp_query_cursor_rect_in_lock(ah->ptr, &rc_);
         g.end();
-        ComBox<ITextStoreACP_>::unref_holder(ah);
+        unref_com_holder<ITextStoreACP_>(ah);
         return S_OK;
     }
 };
@@ -7105,14 +7193,14 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
             pthread_mutex_unlock(&lock_);
             break;
         }
-        auto *ah = acp.release_holder();
-        tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+        auto *ah = acp.detach();
+        tt::UnwindUndo acp_guard(ah, unref_com_holder<ITextStoreACP_>);
         sync_active_comp();
 
         if (ev.cancel_only) {
             end_active_comp(ah->ptr, true);
             acp_guard.end();
-            ComBox<ITextStoreACP_>::unref_holder(ah);
+            unref_com_holder<ITextStoreACP_>(ah);
             continue;
         }
 
@@ -7304,7 +7392,7 @@ HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
             pthread_mutex_unlock(&lock_);
         }
         acp_guard.end();
-        ComBox<ITextStoreACP_>::unref_holder(ah);
+        unref_com_holder<ITextStoreACP_>(ah);
     }
     ime_unwind.end();
     return S_OK;
@@ -8481,46 +8569,50 @@ public:
     {
         auto *snapshot = new (std::nothrow) std::vector<ComBox<ITfLangBarItem_>>();
         auto *to_remove = new (std::nothrow) std::vector<ITfLangBarItem_ *>();
-        if (!snapshot || !to_remove) { delete snapshot; delete to_remove; return; }
+        auto *dropped = new (std::nothrow) std::vector<ComBox<ITfLangBarItem_>>();
+        if (!snapshot || !to_remove || !dropped) { delete snapshot; delete to_remove; delete dropped; return; }
         pthread_mutex_lock(&lock_);
         *snapshot = items_;
         pthread_mutex_unlock(&lock_);
 
         {
-            tt::UnwindUndo snap_guard(snapshot, [](void *p) { delete static_cast<std::vector<ComBox<ITfLangBarItem_>> *>(p); });
+            tt::UnwindUndo drop_guard(dropped, drain_combox_vec<ITfLangBarItem_>);
+            tt::UnwindUndo snap_guard(snapshot, drain_combox_vec<ITfLangBarItem_>);
             tt::UnwindUndo rem_guard(to_remove, [](void *p) { delete static_cast<std::vector<ITfLangBarItem_ *> *>(p); });
             for (auto &i : *snapshot) {
                 if (!i) continue;
                 TF_LANGBARITEMINFO_ info {};
                 HRESULT ghr = E_FAIL;
-                if (tt_probe_com_iface(i->ptr, 4, true)) {
+                if (tt_probe_com_iface(i.get(), 4, true)) {
                     tt::AppCall app;
-                    ghr = i->ptr->GetInfo(&info);
+                    ghr = i->GetInfo(&info);
                 }
                 if (ghr == S_OK && info.clsidService == rclsid)
-                    to_remove->push_back(i->ptr);
+                    to_remove->push_back(i.get());
             }
             rem_guard.end();
-            snap_guard.end();
-        }
-
-        std::vector<ComBox<ITfLangBarItem_>> dropped;
-        if (!to_remove->empty()) {
-            pthread_mutex_lock(&lock_);
-            for (auto *target : *to_remove) {
-                for (auto it = items_.begin(); it != items_.end(); ) {
-                    if (*it && (*it)->ptr == target) {
-                        dropped.push_back(std::move(*it));
-                        it = items_.erase(it);
-                    } else {
-                        ++it;
+            if (!to_remove->empty()) {
+                pthread_mutex_lock(&lock_);
+                for (auto *target : *to_remove) {
+                    for (auto it = items_.begin(); it != items_.end(); ) {
+                        if (*it && it->get() == target) {
+                            dropped->push_back(std::move(*it));
+                            it = items_.erase(it);
+                        } else {
+                            ++it;
+                        }
                     }
                 }
+                pthread_mutex_unlock(&lock_);
             }
-            pthread_mutex_unlock(&lock_);
+            delete to_remove;
+            drain_combox_vec_elems(*snapshot);
+            snap_guard.end();
+            delete snapshot;
+            drain_combox_vec_elems(*dropped);
+            drop_guard.end();
         }
-        delete to_remove;
-        delete snapshot;
+        delete dropped;
     }
 
     HRESULT WINAPI EnumItems(IEnumTfLangBarItems_ **ppEnum) override
@@ -8530,6 +8622,19 @@ public:
         struct EnumSnap {
             std::vector<ComBox<ITfLangBarItem_>> copy;
             std::vector<ITfLangBarItem_ *> raw;
+            static void cleanup(void *p)
+            {
+                auto *s = static_cast<EnumSnap *>(p);
+                if (!s) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(s, cleanup);
+                    drain_combox_vec_elems(s->copy);
+                    rearm.end();
+                } else {
+                    for (auto &b : s->copy) (void)b.detach();
+                }
+                delete s;
+            }
         };
         auto *snap = new (std::nothrow) EnumSnap();
         if (!snap) return E_OUTOFMEMORY;
@@ -8537,11 +8642,14 @@ public:
         snap->copy = items_;
         pthread_mutex_unlock(&lock_);
         snap->raw.reserve(snap->copy.size());
-        for (auto &i : snap->copy) if (i) snap->raw.push_back(i->ptr);
-        tt::UnwindUndo snap_guard(snap, [](void *p) { delete static_cast<EnumSnap *>(p); });
+        for (auto &i : snap->copy) if (i) snap->raw.push_back(i.get());
+        tt::UnwindUndo snap_guard(snap, EnumSnap::cleanup);
         auto *e = TfObjEnum<IEnumTfLangBarItems_, ITfLangBarItem_, &IID_IEnumTfLangBarItems_>::create(snap->raw);
+        tt::UnwindUndo enum_guard(e, [](void *p) { if (p && !tt_unwind_ending) static_cast<IEnumTfLangBarItems_ *>(p)->Release(); });
+        drain_combox_vec_elems(snap->copy);
         snap_guard.end();
         delete snap;
+        enum_guard.end();
         if (!e) return E_OUTOFMEMORY;
         *ppEnum = e;
         return S_OK;
@@ -8560,29 +8668,34 @@ public:
         pthread_mutex_unlock(&lock_);
 
         ITfLangBarItem_ *found = nullptr;
+        tt::UnwindUndo found_guard(nullptr, unref_raw_com<ITfLangBarItem_>);
         {
-            tt::UnwindUndo copy_guard(copy, [](void *p) { delete static_cast<std::vector<ComBox<ITfLangBarItem_>> *>(p); });
+            tt::UnwindUndo copy_guard(copy, drain_combox_vec<ITfLangBarItem_>);
             for (auto &i : *copy) {
                 if (!i) continue;
                 TF_LANGBARITEMINFO_ info {};
                 HRESULT ghr = E_FAIL;
-                if (tt_probe_com_iface(i->ptr, 4, true)) {
+                if (tt_probe_com_iface(i.get(), 4, true)) {
                     tt::AppCall app;
-                    ghr = i->ptr->GetInfo(&info);
+                    ghr = i->GetInfo(&info);
                 }
                 if (ghr == S_OK && info.guidItem == g) {
-                    found = i->ptr;
+                    found = i.get();
                     com_safe_addref(found);
+                    found_guard.held(found);
                     break;
                 }
             }
+            drain_combox_vec_elems(*copy);
             copy_guard.end();
         }
         delete copy;
         if (!ctf_poke(ppItem, found)) {
+            found_guard.end();
             com_safe_release(found);
             return E_POINTER;
         }
+        found_guard.end();
         return found ? S_OK : S_FALSE;
     }
 
@@ -8604,7 +8717,7 @@ public:
         ComBox<ITfLangBarItem_> rel;
         pthread_mutex_lock(&lock_);
         for (auto it = items_.begin(); it != items_.end(); ++it) {
-            if (*it && (*it)->ptr == punk) { rel = std::move(*it); items_.erase(it); break; }
+            if (*it && it->get() == punk) { rel = std::move(*it); items_.erase(it); break; }
         }
         pthread_mutex_unlock(&lock_);
         if (!rel) return S_FALSE;
@@ -8704,9 +8817,9 @@ public:
         ULONG take = (ULONG)std::min((size_t)ulCount, copy->size());
         HRESULT poke_hr = S_OK;
         {
-            tt::UnwindUndo copy_guard(copy, [](void *p) { delete static_cast<std::vector<ComBox<ITfLangBarItem_>> *>(p); });
+            tt::UnwindUndo copy_guard(copy, drain_combox_vec<ITfLangBarItem_>);
             for (ULONG idx = 0; idx < take; idx++) {
-                ITfLangBarItem_ *item = (*copy)[idx]->ptr;
+                ITfLangBarItem_ *item = (*copy)[idx].get();
                 if (pInfo) {
                     TF_LANGBARITEMINFO_ info {};
                     if (tt_probe_com_iface(item, 4, true)) {
@@ -8728,39 +8841,57 @@ public:
                 struct AddedGuard {
                     ITfLangBarItem_ **out;
                     std::vector<ITfLangBarItem_ *> added;
+                    void drain()
+                    {
+                        ITfLangBarItem_ *z = nullptr;
+                        while (!added.empty()) {
+                            size_t i = added.size() - 1;
+                            ITfLangBarItem_ *x = added.back();
+                            added.pop_back();
+                            tt_poke_copy(&out[i], &z, sizeof z);
+                            com_safe_release(x);
+                        }
+                    }
                     static void cleanup(void *p)
                     {
                         auto *g = static_cast<AddedGuard *>(p);
-                        auto rem = std::move(g->added);
-                        ITfLangBarItem_ **dst = g->out;
-                        delete g;
-                        ITfLangBarItem_ *z = nullptr;
-                        for (size_t i = 0; i < rem.size(); i++) {
-                            tt_poke_copy(&dst[i], &z, sizeof z);
-                            com_safe_release(rem[i]);
+                        if (!g) return;
+                        if (!tt_unwind_ending) {
+                            tt::UnwindUndo rearm(g, cleanup);
+                            g->drain();
+                            rearm.end();
                         }
+                        delete g;
                     }
                 };
                 auto *ag = new (std::nothrow) AddedGuard{ ppItem, {} };
-                if (!ag) { copy_guard.end(); delete copy; return E_OUTOFMEMORY; }
+                if (!ag) {
+                    drain_combox_vec_elems(*copy);
+                    copy_guard.end();
+                    delete copy;
+                    return E_OUTOFMEMORY;
+                }
                 tt::UnwindUndo add_guard(ag, AddedGuard::cleanup);
                 for (ULONG idx = 0; idx < take; idx++) {
-                    ITfLangBarItem_ *item = (*copy)[idx]->ptr;
+                    ITfLangBarItem_ *item = (*copy)[idx].get();
                     com_safe_addref(item);
                     ag->added.push_back(item);
                 }
                 bool ok = (take == 0 || tt_poke_copy(ppItem, ag->added.data(), (size_t)take * sizeof(ITfLangBarItem_ *))) &&
                           (!pcFetched || ctf_poke(pcFetched, take));
-                add_guard.end();
                 if (!ok) {
-                    AddedGuard::cleanup(ag);
+                    ag->drain();
+                    add_guard.end();
+                    delete ag;
                     poke_hr = E_POINTER;
                 } else {
+                    add_guard.end();
                     delete ag;
                 }
             } else if (poke_hr == S_OK && pcFetched && !ctf_poke(pcFetched, take)) {
                 poke_hr = E_POINTER;
             }
+            drain_combox_vec_elems(*copy);
             copy_guard.end();
         }
         delete copy;
@@ -8785,14 +8916,23 @@ public:
             std::vector<GUID> guids;
             std::vector<DWORD> cookies;
             ULONG advised = 0;
+            void drain()
+            {
+                while (advised > 0) {
+                    DWORD c = cookies[--advised];
+                    self->UnadviseItemSink(c);
+                }
+            }
             static void cleanup(void *p)
             {
                 auto *b = static_cast<AdviseBatch *>(p);
+                if (!b) return;
                 std::vector<ITfLangBarItemSink_ *>().swap(b->sinks);
                 std::vector<GUID>().swap(b->guids);
-                while (b->advised > 0) {
-                    DWORD c = b->cookies[--b->advised];
-                    b->self->UnadviseItemSink(c);
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(b, cleanup);
+                    b->drain();
+                    rearm.end();
                 }
                 delete b;
             }
@@ -8817,10 +8957,7 @@ public:
         for (ULONG i = 0; i < ulCount; i++) {
             HRESULT hr = AdviseItemSink(batch->sinks[i], &batch->cookies[i], batch->guids[i]);
             if (hr != S_OK) {
-                while (batch->advised > 0) {
-                    DWORD c = batch->cookies[--batch->advised];
-                    UnadviseItemSink(c);
-                }
+                batch->drain();
                 guard.end();
                 delete batch;
                 return hr;
@@ -8828,10 +8965,7 @@ public:
             batch->advised = i + 1;
         }
         if (!tt_poke_copy(pdwCookie, batch->cookies.data(), b3)) {
-            while (batch->advised > 0) {
-                DWORD c = batch->cookies[--batch->advised];
-                UnadviseItemSink(c);
-            }
+            batch->drain();
             guard.end();
             delete batch;
             return E_POINTER;
@@ -9610,13 +9744,23 @@ static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid)
     struct MgrGuard {
         std::vector<LangBarItemMgrImpl *> v;
         size_t idx = 0;
+        void drain()
+        {
+            while (idx < v.size()) {
+                LangBarItemMgrImpl *m = v[idx++];
+                m->Release();
+            }
+        }
         static void cleanup(void *p)
         {
             auto *g = static_cast<MgrGuard *>(p);
-            auto rem = std::move(g->v);
-            size_t i = g->idx;
+            if (!g) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo rearm(g, cleanup);
+                g->drain();
+                rearm.end();
+            }
             delete g;
-            for (; i < rem.size(); i++) rem[i]->Release();
         }
     };
     auto *mg = new (std::nothrow) MgrGuard();

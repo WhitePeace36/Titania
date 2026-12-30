@@ -4048,22 +4048,36 @@ public:
             tt::TryBuf staged;
             size_t done = 0;
             size_t rel_from = 0;
+            void drain()
+            {
+                if (auto *b = buf) {
+                    buf = nullptr;
+                    tt_CoTaskMemFree(b);
+                }
+                auto *ptrs = reinterpret_cast<IUIAutomationCondition_ *const *>(staged.data());
+                while (rel_from < done) {
+                    auto *c = ptrs[rel_from++];
+                    tt::com_release_safe(c);
+                }
+            }
+            static void cleanup(void *p)
+            {
+                auto *s = static_cast<NativeArrState *>(p);
+                if (!s) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(s, cleanup);
+                    s->drain();
+                    rearm.end();
+                }
+                delete s;
+            }
         };
         auto *st = new (std::nothrow) NativeArrState();
         if (!st || !st->staged.reserve(nb)) { delete st; return E_OUTOFMEMORY; }
         auto *buf = (IUIAutomationCondition_ **)tt_CoTaskMemAlloc(nb);
         if (!buf) { delete st; return E_OUTOFMEMORY; }
         st->buf = buf;
-        tt::UnwindUndo arr_undo(st, [](void *p) {
-            auto *s = static_cast<NativeArrState *>(p);
-            if (s->buf) { auto *b = s->buf; s->buf = nullptr; tt_CoTaskMemFree(b); }
-            auto *ptrs = reinterpret_cast<IUIAutomationCondition_ *const *>(s->staged.data());
-            while (s->rel_from < s->done) {
-                auto *c = ptrs[s->rel_from++];
-                tt::com_release_safe(c);
-            }
-            delete s;
-        });
+        tt::UnwindUndo arr_undo(st, NativeArrState::cleanup);
         for (size_t i = 0; i < n; ++i) {
             IUIAutomationCondition_ *ch = child_at(i);
             IUIAutomationCondition_ *out_ch = (ch && tt::com_addref_safe(ch)) ? ch : nullptr;
@@ -4080,14 +4094,7 @@ public:
             ok = false;
         }
         if (!ok) {
-            auto *b = st->buf;
-            st->buf = nullptr;
-            tt_CoTaskMemFree(b);
-            auto *ptrs = reinterpret_cast<IUIAutomationCondition_ *const *>(st->staged.data());
-            while (st->rel_from < st->done) {
-                auto *c = ptrs[st->rel_from++];
-                tt::com_release_safe(c);
-            }
+            st->drain();
             arr_undo.end();
             delete st;
             return E_POINTER;

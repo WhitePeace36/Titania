@@ -1212,6 +1212,25 @@ public:
         if (!r) delete this;
         return (ULONG)r;
     }
+    static void drain_var_vec_elems(std::vector<VARIANT> &v)
+    {
+        while (!v.empty()) {
+            VARIANT tv = v.back();
+            v.pop_back();
+            tt_VariantClear(&tv);
+        }
+    }
+    static void drain_var_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<VARIANT> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(v, drain_var_vec);
+            drain_var_vec_elems(*v);
+            rearm.end();
+        }
+        delete v;
+    }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
         if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
@@ -1238,16 +1257,8 @@ public:
             rollback_pos();
             return E_OUTOFMEMORY;
         }
-        /* Pop each element BEFORE tt_VariantClear so an SEH unwind inside guest Release() never double-clears it. */
-        tt::UnwindUndo tmp_undo(tmp, [](void *p) {
-            auto *v = static_cast<std::vector<VARIANT> *>(p);
-            while (!v->empty()) {
-                VARIANT tv = v->back();
-                v->pop_back();
-                tt_VariantClear(&tv);
-            }
-            delete v;
-        });
+        /* Pop each element BEFORE tt_VariantClear and re-arm so chained SEH never leaks or double-clears. */
+        tt::UnwindUndo tmp_undo(tmp, drain_var_vec);
         if (take > 0 && !tt::try_vec_grow(*tmp, take)) {
             tmp_undo.end();
             delete tmp;
@@ -1260,11 +1271,7 @@ public:
             HRESULT hr = tt_VariantCopy(&v, &items_[start + i]);
             if (hr < 0) {
                 rollback_pos();
-                while (!tmp->empty()) {
-                    VARIANT tv = tmp->back();
-                    tmp->pop_back();
-                    tt_VariantClear(&tv);
-                }
+                drain_var_vec_elems(*tmp);
                 tmp_undo.end();
                 delete tmp;
                 return hr;
@@ -1283,11 +1290,7 @@ public:
         }
         if (!ok) {
             rollback_pos();
-            while (!tmp->empty()) {
-                VARIANT tv = tmp->back();
-                tmp->pop_back();
-                tt_VariantClear(&tv);
-            }
+            drain_var_vec_elems(*tmp);
             tmp_undo.end();
             delete tmp;
             return E_POINTER;
@@ -1488,6 +1491,7 @@ enum : DWORD {
     WH_OPT_ENABLE_FEATURE   = 79,
     WH_OPT_SECURE_PROTOCOLS = 84,
     WH_OPT_REDIRECT_POLICY  = 88,
+    WH_OPT_MAX_RESP_HDR     = 91,
     WH_OPT_REDIRECT_NEVER   = 0,
     WH_OPT_REDIRECT_NOT_TO_HTTP = 1,
     WH_OPT_REDIRECT_ALWAYS  = 2,
@@ -2125,7 +2129,7 @@ public:
         /* Snapshot request parameters under lock and transition ST_OPENED/ST_DONE -> ST_SENT */
         std::u16string method, url, ua, proxy_srv, bypass, c_user, c_pass;
         std::vector<std::pair<std::u16string, std::u16string>> hdrs;
-        LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0, protocols = 0;
+        LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0, protocols = 0, max_resp_hdr = 65536;
         bool has_c = false, redir = true, redir_to_http = false, revocation = false;
         uint32_t my_gen = 0;
         State prev_state = ST_OPENED;
@@ -2147,6 +2151,7 @@ public:
             c_user = cred_user_; c_pass = cred_pass_; c_flags = cred_flags_; has_c = has_creds_;
             ssl_ign = ssl_ignore_flags_;
             if (protocols_set_) protocols = secure_protocols_;
+            max_resp_hdr = max_resp_header_sz_;
             redir = enable_redirects_;
             redir_to_http = https_to_http_redirects_;
             revocation = enable_crl_check_;
@@ -2261,6 +2266,10 @@ public:
             DWORD rp = !redir ? WH_OPT_REDIRECT_NEVER : redir_to_http ? WH_OPT_REDIRECT_ALWAYS : WH_OPT_REDIRECT_NOT_TO_HTTP;
             wh_setopt(hrq, WH_OPT_REDIRECT_POLICY, &rp, sizeof(rp));
             if (DWORD on = 1 /* WINHTTP_ENABLE_SSL_REVOCATION */; revocation) wh_setopt(hrq, WH_OPT_ENABLE_FEATURE, &on, sizeof on);
+            if (max_resp_hdr != 65536) {
+                DWORD mrh = (DWORD)max_resp_hdr;
+                wh_setopt(hrq, WH_OPT_MAX_RESP_HDR, &mrh, sizeof mrh);
+            }
         }
         if (has_c && wh_setopt) {   /* no scheme named: nothing is sent before a 401 or 407, and then the best one that it offers */
             const DWORD opt = c_flags == 1 /* FOR_PROXY */ ? 0x1002 /* WINHTTP_OPTION_PROXY_USERNAME */ : 0x1000 /* WINHTTP_OPTION_USERNAME */;
@@ -2329,7 +2338,7 @@ public:
         std::u16string raw_hdrs_full;
         DWORD rh_bytes = 0;
         wh_qhdr(hrq, WH_QUERY_RAW_HEADERS_CRLF, nullptr, nullptr, &rh_bytes, nullptr);
-        if (rh_bytes > 0 && rh_bytes <= (1u << 20)) {
+        if (rh_bytes > 0) {
             size_t wcap = (size_t)(rh_bytes / sizeof(WCHAR)) + 2u;
             std::vector<WCHAR> buf;
             if (!tt::try_vec_grow(buf, wcap)) return E_OUTOFMEMORY;

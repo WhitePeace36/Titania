@@ -2909,16 +2909,29 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         VARIANT ev;
         prop np;
         PfvState() { tt_VariantInit(&deref); tt_VariantInit(&ev); }
+        void drain()
+        {
+            if (ev.vt != VT_EMPTY) {
+                VARIANT e = ev;
+                tt_VariantInit(&ev);
+                tt_VariantClear(&e);
+            }
+            if (deref.vt != VT_EMPTY) {
+                VARIANT d = deref;
+                tt_VariantInit(&deref);
+                tt_VariantClear(&d);
+            }
+        }
         static void cleanup(void *x)
         {
             auto *s = static_cast<PfvState *>(x);
             if (!s) return;
-            VARIANT d = s->deref, e = s->ev;
-            delete s;
             if (!tt_unwind_ending) {
-                tt_VariantClear(&e);
-                tt_VariantClear(&d);
+                tt::UnwindUndo rearm(s, cleanup);
+                s->drain();
+                rearm.end();
             }
+            delete s;
         }
     };
     struct PfvGuard {
@@ -2928,8 +2941,9 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         __attribute__((always_inline)) ~PfvGuard()
         {
             undo.back();
+            if (s && !tt_unwind_ending) s->drain();
             undo.end();
-            PfvState::cleanup(s);
+            delete s;
         }
         PfvGuard(const PfvGuard &) = delete;
         PfvGuard &operator=(const PfvGuard &) = delete;
@@ -3607,13 +3621,24 @@ public:
             prop np;
             VARIANT deref;
             PutState() { tt_VariantInit(&deref); }
+            void drain()
+            {
+                if (deref.vt != VT_EMPTY) {
+                    VARIANT d = deref;
+                    tt_VariantInit(&deref);
+                    tt_VariantClear(&d);
+                }
+            }
             static void cleanup(void *x)
             {
                 auto *s = static_cast<PutState *>(x);
                 if (!s) return;
-                VARIANT d = s->deref;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(s, cleanup);
+                    s->drain();
+                    rearm.end();
+                }
                 delete s;
-                if (!tt_unwind_ending) tt_VariantClear(&d);
             }
         };
         struct PutGuard {
@@ -3623,8 +3648,9 @@ public:
             __attribute__((always_inline)) ~PutGuard()
             {
                 undo.back();
+                if (s && !tt_unwind_ending) s->drain();
                 undo.end();
-                PutState::cleanup(s);
+                delete s;
             }
             PutGuard(const PutGuard &) = delete;
             PutGuard &operator=(const PutGuard &) = delete;
@@ -3968,18 +3994,21 @@ public:
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_VariantClear(&tmp);
             }
+            void drain()
+            {
+                if (mv.vt != VT_EMPTY) clear_var(mv);
+                if (ov.vt != VT_EMPTY) clear_var(ov);
+            }
             static void cleanup(void *x)
             {
                 auto *s = static_cast<CmpSnap *>(x);
                 if (!s) return;
-                VARIANT mv = s->mv, ov = s->ov;
-                tt_VariantInit(&s->mv);
-                tt_VariantInit(&s->ov);
-                delete s;
                 if (!tt_unwind_ending) {
-                    tt_VariantClear(&mv);
-                    tt_VariantClear(&ov);
+                    tt::UnwindUndo rearm(s, cleanup);
+                    s->drain();
+                    rearm.end();
                 }
+                delete s;
             }
         };
         struct CmpSnapGuard {
@@ -3989,8 +4018,9 @@ public:
             __attribute__((always_inline)) ~CmpSnapGuard()
             {
                 undo.back();
+                if (p && !tt_unwind_ending) p->drain();
                 undo.end();
-                CmpSnap::cleanup(p);
+                delete p;
             }
             CmpSnapGuard(const CmpSnapGuard &) = delete;
             CmpSnapGuard &operator=(const CmpSnapGuard &) = delete;
@@ -4232,21 +4262,34 @@ public:
         std::string mname;
         std::vector<prop> in_props, out_props;
         SigScratch *gs = nullptr;
+        void drain()
+        {
+            if (SigScratch *g = gs) {
+                if (BSTR pn = g->pname) {
+                    g->pname = nullptr;
+                    tt_SysFreeString(pn);
+                }
+                if (g->val.vt != VT_EMPTY) {
+                    VARIANT v = g->val;
+                    tt_VariantInit(&g->val);
+                    tt_VariantClear(&v);
+                }
+                gs = nullptr;
+                tt_heap_free(g);
+            }
+        }
         static void cleanup(void *p) {
             auto *st = static_cast<PutMethodState *>(p);
             if (!st) return;
-            BSTR pn = nullptr;
-            VARIANT v{};
-            tt_VariantInit(&v);
-            if (SigScratch *gs = st->gs) {
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo rearm(st, cleanup);
+                st->drain();
+                rearm.end();
+            } else if (SigScratch *g = st->gs) {
                 st->gs = nullptr;
-                pn = gs->pname;
-                v = gs->val;
-                tt_heap_free(gs);
+                tt_heap_free(g);
             }
             delete st;
-            if (pn) tt_SysFreeString(pn);
-            tt_VariantClear(&v);
         }
     };
     static HRESULT snapshot_param_sig(IWbemClassObject *sig, SigScratch *gs, std::vector<prop> &props)
@@ -4784,13 +4827,24 @@ HRESULT WINAPI QualifierSet::Put(LPCWSTR name, VARIANT *val, LONG flavor)
         std::string n;
         VARIANT copy;
         QPutState() { tt_VariantInit(&copy); }
+        void drain()
+        {
+            if (copy.vt != VT_EMPTY) {
+                VARIANT c = copy;
+                tt_VariantInit(&copy);
+                tt_VariantClear(&c);
+            }
+        }
         static void cleanup(void *x)
         {
             auto *s = static_cast<QPutState *>(x);
             if (!s) return;
-            VARIANT c = s->copy;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo rearm(s, cleanup);
+                s->drain();
+                rearm.end();
+            }
             delete s;
-            if (!tt_unwind_ending) tt_VariantClear(&c);
         }
     };
     struct QPutGuard {
@@ -4800,8 +4854,9 @@ HRESULT WINAPI QualifierSet::Put(LPCWSTR name, VARIANT *val, LONG flavor)
         __attribute__((always_inline)) ~QPutGuard()
         {
             undo.back();
+            if (s && !tt_unwind_ending) s->drain();
             undo.end();
-            QPutState::cleanup(s);
+            delete s;
         }
         QPutGuard(const QPutGuard &) = delete;
         QPutGuard &operator=(const QPutGuard &) = delete;
@@ -7302,7 +7357,11 @@ class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
         {
             auto *bl = static_cast<BoxList *>(p);
             if (!bl) return;
-            if (!tt_unwind_ending) bl->drain();
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo rearm(bl, cleanup);
+                bl->drain();
+                rearm.end();
+            }
             delete bl;
         }
     };
@@ -7368,7 +7427,11 @@ public:
             {
                 auto *st = static_cast<AddState *>(p);
                 if (!st) return;
-                if (!tt_unwind_ending) st->drain_boxes();
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(st, cleanup);
+                    st->drain_boxes();
+                    rearm.end();
+                }
                 delete st;
             }
         };
@@ -7512,7 +7575,11 @@ public:
             {
                 auto *s = static_cast<GetObjState *>(p);
                 if (!s) return;
-                if (!tt_unwind_ending) s->drain();
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(s, cleanup);
+                    s->drain();
+                    rearm.end();
+                }
                 delete s;
             }
         };
@@ -7599,7 +7666,11 @@ public:
             {
                 auto *s = static_cast<AllState *>(p);
                 if (!s) return;
-                if (!tt_unwind_ending) s->drain();
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(s, cleanup);
+                    s->drain();
+                    rearm.end();
+                }
                 delete s;
             }
         };
@@ -7962,49 +8033,79 @@ public:
             BSTR bp = nullptr;
             IWbemClassObject *fresh = nullptr;
             RefreshScratch *gs = nullptr;
-            static void cleanup(void *p) {
-                auto *st = (RefreshState *)p;
-                if (st->active) {
-                    auto *av = st->active;
-                    st->active = nullptr;
+            void unlink_active()
+            {
+                if (active) {
+                    auto *av = active;
+                    active = nullptr;
                     for (size_t i = av->size(); i-- > 0;) {
-                        if ((*av)[i] == st->self) {
+                        if ((*av)[i] == self) {
                             av->erase(av->begin() + (ptrdiff_t)i);
                             break;
                         }
                     }
                 }
-                VARIANT v{};
-                tt_VariantInit(&v);
-                BSTR pn = nullptr;
-                IWbemClassObject *gs_fresh = nullptr;
-                if (RefreshScratch *gs = st->gs) {
+            }
+            void drain_guest()
+            {
+                if (RefreshScratch *g = gs) {
+                    if (g->v.vt != VT_EMPTY) {
+                        VARIANT v = g->v;
+                        tt_VariantInit(&g->v);
+                        tt_VariantClear(&v);
+                    }
+                    if (BSTR pn = g->pn) {
+                        g->pn = nullptr;
+                        tt_SysFreeString(pn);
+                    }
+                    if (IWbemClassObject *gf = g->fresh) {
+                        g->fresh = nullptr;
+                        if (gf != fresh) tt::com_release_safe(gf);
+                    }
+                    gs = nullptr;
+                    tt_heap_free(g);
+                }
+                if (BSTR x = bp) {
+                    bp = nullptr;
+                    tt_SysFreeString(x);
+                }
+                if (IWbemClassObject *f = fresh) {
+                    fresh = nullptr;
+                    tt::com_release_safe(f);
+                }
+                while (!snap_objs.empty()) {
+                    auto &e = snap_objs.back();
+                    if (auto *ns = e.ns) { e.ns = nullptr; ns->release(); }
+                    if (auto *ob = e.obj) { e.obj = nullptr; ob->release(); }
+                    snap_objs.pop_back();
+                }
+                while (!snap_enums.empty()) {
+                    auto &e = snap_enums.back();
+                    if (auto *ns = e.ns) { e.ns = nullptr; ns->release(); }
+                    if (auto *en = e.en) { e.en = nullptr; en->release(); }
+                    snap_enums.pop_back();
+                }
+                while (!snap_children.empty()) {
+                    auto *ch = snap_children.back().child;
+                    snap_children.pop_back();
+                    if (ch) ch->release();
+                }
+            }
+            static void cleanup(void *p) {
+                auto *st = (RefreshState *)p;
+                if (!st) return;
+                st->unlink_active();
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(st, cleanup);
+                    st->drain_guest();
+                    rearm.end();
+                } else if (RefreshScratch *g = st->gs) {
                     st->gs = nullptr;
-                    v = gs->v;
-                    pn = gs->pn;
-                    gs_fresh = gs->fresh;
-                    tt_heap_free(gs);
-                }
-                tt_VariantClear(&v);
-                if (pn) tt_SysFreeString(pn);
-                if (st->bp) { BSTR x = st->bp; st->bp = nullptr; tt_SysFreeString(x); }
-                IWbemClassObject *f = st->fresh; st->fresh = nullptr;
-                if (!f) f = gs_fresh;
-                if (f && tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
-                for (auto &e : st->snap_objs) {
-                    auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
-                    auto *ob = e.obj; e.obj = nullptr; if (ob) ob->release();
-                }
-                for (auto &e : st->snap_enums) {
-                    auto *ns = e.ns; e.ns = nullptr; if (ns) ns->release();
-                    auto *en = e.en; e.en = nullptr; if (en) en->release();
-                }
-                for (auto &e : st->snap_children) {
-                    auto *ch = e.child; e.child = nullptr; if (ch) ch->release();
+                    tt_heap_free(g);
                 }
                 Refresher *s = st->self; st->self = nullptr;
                 delete st;
-                if (s) s->Release();
+                if (s && !tt_unwind_ending) s->Release();
             }
         };
 
@@ -8017,9 +8118,17 @@ public:
         this->AddRef();
         st->self = this;
         tt::UnwindUndo undo(st, RefreshState::cleanup, false);
-        if (!tt::try_vec_grow(active_refreshers, active_refreshers.size() + 1)) {
+        auto finish_state = [&]() {
+            st->unlink_active();
+            if (!tt_unwind_ending) st->drain_guest();
+            else if (RefreshScratch *g = st->gs) { st->gs = nullptr; tt_heap_free(g); }
             undo.end();
-            RefreshState::cleanup(st);
+            Refresher *s = st->self; st->self = nullptr;
+            delete st;
+            if (s && !tt_unwind_ending) s->Release();
+        };
+        if (!tt::try_vec_grow(active_refreshers, active_refreshers.size() + 1)) {
+            finish_state();
             return WBEM_E_OUT_OF_MEMORY;
         }
         active_refreshers.push_back(this);
@@ -8054,8 +8163,7 @@ public:
         }
         lk2.unlock();
         if (snap_oom) {
-            undo.end();
-            RefreshState::cleanup(st);
+            finish_state();
             return WBEM_E_OUT_OF_MEMORY;
         }
 
@@ -8115,8 +8223,7 @@ public:
             if (tt_probe_com_iface(e.child->p, 4, true)) { tt::AppCall app; e.child->p->Refresh(flags); }
             auto *ch = e.child; e.child = nullptr; if (ch) ch->release();
         }
-        undo.end();
-        RefreshState::cleanup(st);
+        finish_state();
         return S_OK;
     }
 };

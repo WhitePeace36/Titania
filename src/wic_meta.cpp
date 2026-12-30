@@ -3821,16 +3821,37 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
         if (!wic_meta_count_ok(cnt, sizeof(ItemRef))) {
             w_undo.end(); w->Release(); return E_OUTOFMEMORY;
         }
-        struct PvTriple { PROPVARIANT sc, id, val; };
-        auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };
+        struct PvTriple {
+            PROPVARIANT sc, id, val;
+            static void clear_one(PROPVARIANT &v)
+            {
+                if (v.vt != VT_EMPTY) {
+                    PROPVARIANT tmp = v;
+                    memset(&v, 0, sizeof v);
+                    wic_pv_clear(&tmp);
+                }
+            }
+            void drain()
+            {
+                clear_one(sc);
+                clear_one(id);
+                clear_one(val);
+            }
+            static void cleanup(void *x)
+            {
+                auto *t = static_cast<PvTriple *>(x);
+                if (!t) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(t, cleanup);
+                    t->drain();
+                    rearm.end();
+                }
+                tt_heap_free(t);
+            }
+        };
         PvTriple *pvs = static_cast<PvTriple *>(tt_heap_alloc(sizeof(PvTriple), true));
         if (!pvs) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo pv_undo(pvs, [](void *x) {
-            auto *t = (PvTriple *)x;
-            PvTriple tmp = *t;
-            tt_heap_free(t);
-            wic_pv_clear(&tmp.sc); wic_pv_clear(&tmp.id); wic_pv_clear(&tmp.val);
-        });
+        tt::UnwindUndo pv_undo(pvs, PvTriple::cleanup);
         bool fast_ifd_ui = (mr->fmt == GUID_MetadataFormatIfd || mr->fmt == GUID_MetadataFormatExif ||
                             mr->fmt == GUID_MetadataFormatGps || mr->fmt == GUID_MetadataFormatInterop);
         auto *idx_map = fast_ifd_ui ? new (std::nothrow) std::unordered_map<uint64_t, size_t>() : nullptr;
@@ -3851,14 +3872,14 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
             if (SUCCEEDED(vhr)) {
                 if (depth + 1 < 16) {
                     if (IWICMetadataReader_ *sub_r = as_reader(pvs->val)) {
-                        tt::UnwindUndo sub_r_undo(sub_r, [](void *x) { tt::com_release_safe((IWICMetadataReader_ *)x); });
+                        tt::UnwindUndo sub_r_undo(sub_r, [](void *x) { if (!tt_unwind_ending) tt::com_release_safe((IWICMetadataReader_ *)x); });
                         IWICMetadataWriter_ *sub_w = nullptr;
                         HRESULT shr = wic_create_metadata_writer_from_reader_depth(sub_r, vendor, depth + 1, budget, ancestors, &sub_w);
                         if (shr == E_OUTOFMEMORY) {
                             if (sub_w) sub_w->Release();
                             sub_r_undo.end();
                             tt::com_release_safe(sub_r);
-                            clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
+                            pvs->drain();
                             map_undo.end(); delete idx_map;
                             pv_undo.end(); tt_heap_free(pvs);
                             w_undo.end(); w->Release();
@@ -3902,8 +3923,8 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
                 } else {
                     w->SetValue(&pvs->sc, &pvs->id, &pvs->val);
                 }
-                clear_one(pvs->sc); clear_one(pvs->id); clear_one(pvs->val);
             }
+            pvs->drain();
         }
         map_undo.end();
         delete idx_map;

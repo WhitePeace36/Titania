@@ -357,17 +357,30 @@ public:
     }
 };
 
+template <typename T>
+static void uia_drain_com_vec(void *p)
+{
+    auto *v = static_cast<std::vector<T *> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo rearm(v, uia_drain_com_vec<T>);
+        while (!v->empty()) {
+            T *e = v->back();
+            v->pop_back();
+            tt::com_release_safe(e);
+        }
+        rearm.end();
+    }
+    delete v;
+}
+
 static HRESULT uia_prov_sa_to_tr_array(SAFEARRAY *sa, bool is_v8, IUIAutomationTextRangeArray_ **out)
 {
     tt::CallRefs refs;
     if (sa) refs.hold(sa, uia_destroy_sa);
     auto *ranges = new (std::nothrow) std::vector<IUIAutomationTextRange_ *>();
     if (!ranges) return E_OUTOFMEMORY;
-    refs.hold(ranges, [](void *p) {
-        auto *v = static_cast<std::vector<IUIAutomationTextRange_ *> *>(p);
-        for (auto *r : *v) tt::com_release_safe(r);
-        delete v;
-    });
+    refs.hold(ranges, uia_drain_com_vec<IUIAutomationTextRange_>);
     if (sa) {
         VARTYPE vt = VT_EMPTY;
         LONG lb = 0, ub = -1;
@@ -420,11 +433,7 @@ static HRESULT uia_prov_sa_to_elem_array(SAFEARRAY *sa, bool is_v8, IUIAutomatio
     if (sa) refs.hold(sa, uia_destroy_sa);
     auto *elems = new (std::nothrow) std::vector<IUIAutomationElement_ *>();
     if (!elems) return E_OUTOFMEMORY;
-    refs.hold(elems, [](void *p) {
-        auto *v = static_cast<std::vector<IUIAutomationElement_ *> *>(p);
-        for (auto *e : *v) tt::com_release_safe(e);
-        delete v;
-    });
+    refs.hold(elems, uia_drain_com_vec<IUIAutomationElement_>);
     if (sa) {
         VARTYPE vt = VT_EMPTY;
         LONG lb = 0, ub = -1;

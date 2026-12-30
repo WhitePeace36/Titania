@@ -288,23 +288,32 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
     }
     tt::UnwindUndo old_u(old, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
     if (!states.empty()) {
-        struct StatesClean { std::vector<tt::IUnknown *> v; size_t next; };
-        auto *sc = new (std::nothrow) StatesClean{ std::move(states), 0 };
-        if (sc) {
-            tt::UnwindUndo sc_u(sc, [](void *p) {
+        struct StatesClean {
+            std::vector<tt::IUnknown *> v;
+            size_t next = 0;
+            void drain()
+            {
+                while (next < v.size()) {
+                    tt::IUnknown *u = v[next++];
+                    tt::com_release_safe(u);
+                }
+            }
+            static void cleanup(void *p)
+            {
                 auto *c = static_cast<StatesClean *>(p);
+                if (!c) return;
                 if (!tt_unwind_ending) {
-                    while (c->next < c->v.size()) {
-                        tt::IUnknown *u = c->v[c->next++];
-                        tt::com_release_safe(u);
-                    }
+                    tt::UnwindUndo rearm(c, cleanup);
+                    c->drain();
+                    rearm.end();
                 }
                 delete c;
-            });
-            while (sc->next < sc->v.size()) {
-                tt::IUnknown *u = sc->v[sc->next++];
-                tt::com_release_safe(u);
             }
+        };
+        auto *sc = new (std::nothrow) StatesClean{ std::move(states), 0 };
+        if (sc) {
+            tt::UnwindUndo sc_u(sc, StatesClean::cleanup);
+            sc->drain();
             sc_u.end();
             delete sc;
         } else {

@@ -592,25 +592,38 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         const ULONG left = (ULONG)items.size() - base, todo = n < left ? n : left;
         if (!tt_probe_write_array(out, todo, sizeof(CONNECTDATA_)) || (got && !tt_mem_writable(got, sizeof *got)))
             return E_POINTER;
-        struct Rollback { ConnSnapEnum *self; ULONG base; ULONG count; ULONG rel_idx; };
+        struct Rollback {
+            ConnSnapEnum *self;
+            ULONG base;
+            ULONG count;
+            ULONG rel_idx;
+            void drain()
+            {
+                while (rel_idx < count) {
+                    ULONG j = rel_idx++;
+                    tt::com_release_safe(self->items[base + j].box->p);
+                }
+            }
+            static void cleanup(void *p)
+            {
+                auto *r = static_cast<Rollback *>(p);
+                if (!r) return;
+                auto *self = r->self;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo rearm(r, cleanup);
+                    r->drain();
+                    rearm.end();
+                }
+                delete r;
+                if (self && !tt_unwind_ending) self->Release();
+            }
+        };
         auto *rb = new (std::nothrow) Rollback{ this, base, 0, 0 };
         if (!rb) return E_OUTOFMEMORY;
         this->AddRef();
-        tt::UnwindUndo undo(rb, [](void *p) {
-            auto *r = static_cast<Rollback *>(p);
-            auto *self = r->self;
-            while (r->rel_idx < r->count) {
-                ULONG j = r->rel_idx++;
-                tt::com_release_safe(self->items[r->base + j].box->p);
-            }
-            delete r;
-            self->Release();
-        }, false);
+        tt::UnwindUndo undo(rb, Rollback::cleanup, false);
         auto fail_rollback = [&](HRESULT hr) -> HRESULT {
-            while (rb->rel_idx < rb->count) {
-                ULONG j = rb->rel_idx++;
-                tt::com_release_safe(items[rb->base + j].box->p);
-            }
+            rb->drain();
             undo.end();
             delete rb;
             if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
