@@ -4453,6 +4453,8 @@ extern "C" void tt_set_real_class(HWND h, const char *cls)
 {
     if (!h || !cls) return;
     tt::ScopedWrLock l(g_real_cls_lock);
+    if (g_real_cls_map.find(h) != g_real_cls_map.end()) return;
+    if (!tt::try_hash_insert_probe(g_real_cls_map)) return;
     if (g_real_cls_map.emplace(h, cls).second)
         __atomic_add_fetch(&g_real_cls_count, 1, __ATOMIC_RELEASE);
 }

@@ -1715,9 +1715,20 @@ static WINAPI NTSTATUS tt_NtRegisterThreadTerminatePort(HANDLE port_h)
         g_term_ports = new (std::nothrow) std::unordered_map<uint64_t, term_entry>();
         if (!g_term_ports) return ST_NO_MEMORY;
     }
-    term_entry &e = (*g_term_ports)[tt_current()->serial];
-    e.created = created;
-    e.ports.push_back(ch);
+    uint64_t ser = tt_current()->serial;
+    auto it = g_term_ports->find(ser);
+    bool added = false;
+    if (it == g_term_ports->end()) {
+        if (!tt::try_hash_insert_probe(*g_term_ports)) return ST_NO_MEMORY;
+        it = g_term_ports->emplace(ser, term_entry{}).first;
+        added = true;
+    }
+    if (!tt::try_vec_grow(it->second.ports, it->second.ports.size() + 1u)) {
+        if (added) g_term_ports->erase(it);
+        return ST_NO_MEMORY;
+    }
+    it->second.created = created;
+    it->second.ports.push_back(ch);
     __atomic_add_fetch(&g_term_count, 1, __ATOMIC_RELEASE);
     return ST_OK;
 }
@@ -2041,6 +2052,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 SIZE_T need = msg_need(rep);
                 if (recv_sz && rlen < need) {
                     if (!ws->ch->disconnected) {
+                        if (!tt::try_deque_push_ok(ws->ch->inbox)) return ST_NO_MEMORY;
                         ws->ch->inbox.push_front(std::move(rep));
                         pthread_cond_broadcast(&ws->ch->cv);
                     }
@@ -2054,6 +2066,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 if (cst == ST_BUFFER_TOO_SMALL) {
                     tt::ScopedLock clk2(ws->ch->mu);
                     if (!ws->ch->disconnected) {
+                        if (!tt::try_deque_push_ok(ws->ch->inbox)) return ST_NO_MEMORY;
                         ws->ch->inbox.push_front(std::move(rep));
                         pthread_cond_broadcast(&ws->ch->cv);
                     }
@@ -2117,6 +2130,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     if (cst == ST_BUFFER_TOO_SMALL) {
         tt::ScopedLock clk2(ws->ch->mu);
         if (!ws->ch->disconnected) {
+            if (!tt::try_deque_push_ok(ws->ch->inbox)) return ST_NO_MEMORY;
             ws->ch->inbox.push_front(std::move(m));
             pthread_cond_broadcast(&ws->ch->cv);
         }
@@ -2184,6 +2198,8 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     if (!bd) return ST_INVALID_PARAMETER;
     const bool bad_access = (!create && !access) || (access & ~0xF30F000Fu);
     if (create) {
+        if ((oa_copy.Attributes & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+            return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         if (bad_access) return ST_ACCESS_DENIED;
         if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2288,7 +2304,9 @@ bool ea_store_one(int fd, const EaEntry &e)
         rc = fremovexattr(fd, xname.c_str());
         if (rc == 0 || errno == ENODATA) return true;
     } else {
-        std::vector<BYTE> raw(1 + e.value.size());
+        std::vector<BYTE> raw;
+        if (!tt::try_vec_grow(raw, 1u + e.value.size())) { errno = ENOMEM; return false; }
+        raw.resize(1u + e.value.size());
         raw[0] = e.flags;
         memcpy(raw.data() + 1, e.value.data(), e.value.size());
         rc = fsetxattr(fd, xname.c_str(), raw.data(), raw.size(), 0);
@@ -2296,17 +2314,57 @@ bool ea_store_one(int fd, const EaEntry &e)
     }
     if (errno == EOPNOTSUPP || errno == ENOTSUP) {
         tt::ScopedLock l(g_ea_lock);
-        auto &vec = g_ea_fallback[{ st.st_dev, st.st_ino }];
+        EaKey key{ st.st_dev, st.st_ino };
+        auto mit = g_ea_fallback.find(key);
+        if (e.value.empty()) {
+            if (mit != g_ea_fallback.end()) {
+                auto &vec = mit->second;
+                auto it = std::find_if(vec.begin(), vec.end(), [&](const EaEntry &x) {
+                    if (x.name.size() != e.name.size()) return false;
+                    for (size_t i = 0; i < x.name.size(); i++)
+                        if (toupper((unsigned char)x.name[i]) != toupper((unsigned char)e.name[i])) return false;
+                    return true;
+                });
+                if (it != vec.end()) vec.erase(it);
+                if (vec.empty()) g_ea_fallback.erase(mit);
+                g_ea_fallback_cnt.store((uint32_t)g_ea_fallback.size(), std::memory_order_release);
+            }
+            return true;
+        }
+        EaEntry copy;
+        if (!tt::try_str_reserve(copy.name, e.name.size()) || !tt::try_vec_grow(copy.value, e.value.size())) {
+            errno = ENOMEM;
+            return false;
+        }
+        copy.flags = e.flags;
+        copy.name = e.name;
+        copy.value = e.value;
+        bool added_key = false;
+        if (mit == g_ea_fallback.end()) {
+            if (!tt::try_alloc_probe(sizeof(std::pair<const EaKey, std::vector<EaEntry>>) + 64u)) {
+                errno = ENOMEM;
+                return false;
+            }
+            mit = g_ea_fallback.emplace(key, std::vector<EaEntry>{}).first;
+            added_key = true;
+        }
+        auto &vec = mit->second;
         auto it = std::find_if(vec.begin(), vec.end(), [&](const EaEntry &x) {
-            if (x.name.size() != e.name.size()) return false;
+            if (x.name.size() != copy.name.size()) return false;
             for (size_t i = 0; i < x.name.size(); i++)
-                if (toupper((unsigned char)x.name[i]) != toupper((unsigned char)e.name[i])) return false;
+                if (toupper((unsigned char)x.name[i]) != toupper((unsigned char)copy.name[i])) return false;
             return true;
         });
-        if (e.value.empty()) { if (it != vec.end()) vec.erase(it); }
-        else if (it != vec.end()) *it = e;
-        else vec.push_back(e);
-        if (vec.empty()) g_ea_fallback.erase({ st.st_dev, st.st_ino });
+        if (it != vec.end()) {
+            *it = std::move(copy);
+        } else {
+            if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+                if (added_key) g_ea_fallback.erase(mit);
+                errno = ENOMEM;
+                return false;
+            }
+            vec.push_back(std::move(copy));
+        }
         g_ea_fallback_cnt.store((uint32_t)g_ea_fallback.size(), std::memory_order_release);
         return true;
     }
@@ -2406,7 +2464,7 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
         off = next_pos;
     }
     for (const auto &e : parsed) {
-        if (!ea_store_one(f->u.file.fd, e)) return ST_ACCESS_DENIED;
+        if (!ea_store_one(f->u.file.fd, e)) return errno == ENOMEM ? ST_NO_MEMORY : ST_ACCESS_DENIED;
     }
     IOSB_ io = { { ST_OK }, 0 };
     memcpy(iosb, &io, sizeof io);
@@ -2822,6 +2880,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
             if (type == 0xFFFFu) {
                 /* locale.nls (NtInitializeNlsFiles): ptr[4]=0x1000 offset to NSDS block (tail[0]=8, tail[3]='NSDS'). */
                 sz = 0x2000u;
+                if (!tt::try_vec_grow(data, sz)) return nullptr;
                 data.assign(sz, 0);
                 uint32_t *hdr = (uint32_t *)data.data();
                 hdr[0] = 0x00010000u;
@@ -2850,6 +2909,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
                 size_t wc_bytes = dbcs ? (65536u * 2u) : 65536u;
                 size_t raw_bytes = (13u + wc_off_words) * 2u + wc_bytes;
                 sz = (raw_bytes + 0xFFFu) & ~(size_t)0xFFFu;
+                if (!tt::try_vec_grow(data, sz)) return nullptr;
                 data.assign(sz, 0);
                 uint16_t *w = (uint16_t *)data.data();
                 w[0] = 13u;
@@ -2907,6 +2967,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
             } else if (type == 12) {
                 /* Win11 10.0.26100 exact normalization section sizes: NFC(1)=0xE000, NFD(2)=0xD000, NFKC(5)=0x14000, NFKD(6)=0x12000, IDNA(13)=0x14000 */
                 sz = id == 1 ? 0xE000u : id == 2 ? 0xD000u : id == 6 ? 0x12000u : 0x14000u;
+                if (!tt::try_vec_grow(data, sz)) return nullptr;
                 data.assign(sz, 0);
                 uint16_t *hdr = (uint16_t *)data.data();
                 /* Header (0x00..0x3F): Unicode version 15.1.0.0, UTF-16 form name, form flags, max expansion, table offsets */
@@ -2958,6 +3019,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
             } else {
                 /* Type 14 (Win11 10.0.26100 size 0x3000): NLS extended locale/sortkey header + ASCII primary weights */
                 sz = 0x3000u;
+                if (!tt::try_vec_grow(data, sz)) return nullptr;
                 data.assign(sz, 0);
                 uint16_t *hdr = (uint16_t *)data.data();
                 hdr[0] = 6u; hdr[1] = 4u; hdr[2] = 3u; hdr[3] = 0u;   /* Win11 NLS version 6.4.3.0 */
@@ -2978,6 +3040,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
                 if (w <= 0) { close(fd); return nullptr; }
                 off += (size_t)w;
             }
+            if (!tt::try_hash_insert_probe(cache)) { close(fd); return nullptr; }
             cache.emplace(key, nls_fd_entry{ fd, sz });
         }
     }

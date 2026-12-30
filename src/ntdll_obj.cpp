@@ -2933,9 +2933,10 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
         if (st) return st;
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
-        return (NTSTATUS)0xC0000061;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    if (access & ~0xF31F0003u) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     SA sa = sa_of(oa ? &oa_copy : nullptr);
     bool manual = (attrs & 0x80000000u) != 0;   /* EX_TIMER_NOTIFICATION: manual-reset, else synchronization */

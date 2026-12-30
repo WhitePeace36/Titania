@@ -309,11 +309,18 @@ struct ProfileObj {
     ~ProfileObj() { tt::kill_magic(magic); pthread_mutex_destroy(&mu); close_file(file); }
 };
 
+struct TrcLut {
+    static constexpr size_t N = 1024;
+    float table[3][N + 1];
+};
+
 struct ColorSpaceModel {
     DWORD data_space = ICC_SPACE_RGB;
     double gamma[3] = { 2.2, 2.2, 2.2 };
     bool is_srgb_trc[3] = { true, true, true };
     std::vector<double> lut[3];
+    const TrcLut *fwd_lut = nullptr;
+    const TrcLut *inv_lut = nullptr;
     /* 3x3 row-major matrix mapping linear RGB -> CIE XYZ (D50) */
     double to_xyz[9] = {
         0.4360747, 0.3850649, 0.1430804,
@@ -334,10 +341,13 @@ struct TransformObj {
     DWORD intent = 0;
     ColorSpaceModel src;
     ColorSpaceModel dst;
+    TrcLut src_fwd_lut{};
+    TrcLut dst_inv_lut{};
     void addref() noexcept { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
     void release() noexcept { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
     ~TransformObj() { tt::kill_magic(magic); }
 };
+void init_transform_luts(TransformObj &t);
 
 pthread_mutex_t g_cms_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<std::string, std::vector<std::string>> g_device_profiles; /* lowercase dev -> list of filenames */
@@ -380,6 +390,7 @@ HANDLE register_profile(CmsRef<ProfileObj> p)
 
 HANDLE register_transform(CmsRef<TransformObj> t)
 {
+    init_transform_luts(*t.get());
     HANDLE h = (HANDLE)t.get();
     tt::ScopedLock lk(g_cms_lock);
     if (!tt::try_hash_insert_probe(g_live_transforms)) {
@@ -1059,9 +1070,10 @@ ColorSpaceModel build_model_from_lcs(LONG csType, const CIEXYZTRIPLE_ &ep, DWORD
     return m;
 }
 
-double trc_to_linear(const ColorSpaceModel &m, int ch, double v)
+double trc_to_linear_exact(const ColorSpaceModel &m, int ch, double v)
 {
-    v = std::clamp(v, 0.0, 1.0);
+    if (!(v > 0.0)) v = 0.0;
+    else if (v > 1.0) v = 1.0;
     if (!m.lut[ch].empty()) {
         double pos = v * (double)(m.lut[ch].size() - 1);
         size_t i0 = (size_t)pos;
@@ -1075,9 +1087,10 @@ double trc_to_linear(const ColorSpaceModel &m, int ch, double v)
     return pow(v, m.gamma[ch]);
 }
 
-double trc_from_linear(const ColorSpaceModel &m, int ch, double v)
+double trc_from_linear_exact(const ColorSpaceModel &m, int ch, double v)
 {
-    v = std::clamp(v, 0.0, 1.0);
+    if (!(v > 0.0)) v = 0.0;
+    else if (v > 1.0) v = 1.0;
     if (!m.lut[ch].empty()) {
         /* Binary search inverse of monotonic TRC LUT */
         const auto &L = m.lut[ch];
@@ -1094,6 +1107,52 @@ double trc_from_linear(const ColorSpaceModel &m, int ch, double v)
         return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055);
     }
     return pow(v, 1.0 / m.gamma[ch]);
+}
+
+void init_transform_luts(TransformObj &t)
+{
+    t.src.fwd_lut = nullptr;
+    t.dst.inv_lut = nullptr;
+    for (int ch = 0; ch < 3; ch++) {
+        for (size_t i = 0; i <= TrcLut::N; i++) {
+            double u = (double)i / (double)TrcLut::N;
+            t.src_fwd_lut.table[ch][i] = (float)trc_to_linear_exact(t.src, ch, u);
+            t.dst_inv_lut.table[ch][i] = (float)trc_from_linear_exact(t.dst, ch, u * u);
+        }
+    }
+    t.src.fwd_lut = &t.src_fwd_lut;
+    t.dst.inv_lut = &t.dst_inv_lut;
+}
+
+inline double trc_to_linear(const ColorSpaceModel &m, int ch, double v)
+{
+    if (!(v > 0.0)) v = 0.0;
+    else if (v > 1.0) v = 1.0;
+    if (__builtin_expect(m.fwd_lut != nullptr, 1)) {
+        double pos = v * (double)TrcLut::N;
+        size_t i0 = (size_t)pos;
+        size_t i1 = i0 < TrcLut::N ? i0 + 1 : TrcLut::N;
+        double f = pos - (double)i0;
+        const float *L = m.fwd_lut->table[ch];
+        return (double)L[i0] + ((double)L[i1] - (double)L[i0]) * f;
+    }
+    return trc_to_linear_exact(m, ch, v);
+}
+
+inline double trc_from_linear(const ColorSpaceModel &m, int ch, double v)
+{
+    if (!(v > 0.0)) v = 0.0;
+    else if (v > 1.0) v = 1.0;
+    if (__builtin_expect(m.inv_lut != nullptr, 1)) {
+        if (m.is_srgb_trc[ch] && m.lut[ch].empty() && v <= 0.0031308) return v * 12.92;
+        double pos = sqrt(v) * (double)TrcLut::N;
+        size_t i0 = (size_t)pos;
+        size_t i1 = i0 < TrcLut::N ? i0 + 1 : TrcLut::N;
+        double f = pos - (double)i0;
+        const float *L = m.inv_lut->table[ch];
+        return (double)L[i0] + ((double)L[i1] - (double)L[i0]) * f;
+    }
+    return trc_from_linear_exact(m, ch, v);
 }
 
 void rgb_to_xyz(const ColorSpaceModel &m, double r, double g, double b, double xyz[3])

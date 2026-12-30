@@ -8,6 +8,7 @@
 #include "util/plain_lock.h"
 #include "util/proc_numbers.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
@@ -5787,16 +5788,20 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     bool has_inline = false;
     size_t inline_off = 0;
-    pthread_mutex_lock(&g_heap_meta_lock);
-    auto ins = g_heap_user_info.emplace(ptr, heap_user_info_{ h, user_val, mh ? 0x200u : 0u, false, 0 });
-    if (!ins.second) {
-        ins.first->second.heap = h;
-        ins.first->second.val = user_val;
-        has_inline = ins.first->second.has_inline;
-        inline_off = ins.first->second.inline_off;
+    {
+        tt::ScopedLock lk(g_heap_meta_lock);
+        auto it = g_heap_user_info.find(ptr);
+        if (it != g_heap_user_info.end()) {
+            it->second.heap = h;
+            it->second.val = user_val;
+            has_inline = it->second.has_inline;
+            inline_off = it->second.inline_off;
+        } else {
+            if (!tt::try_hash_insert_probe(g_heap_user_info)) return FALSE;
+            g_heap_user_info.emplace(ptr, heap_user_info_{ h, user_val, mh ? 0x200u : 0u, false, 0 });
+        }
+        heap_user_info_bloom_add_locked(ptr);
     }
-    heap_user_info_bloom_add_locked(ptr);
-    pthread_mutex_unlock(&g_heap_meta_lock);
     if (has_inline) {
         NTSTATUS pst = 0;
         tt_probe_write_val((void **)((uint8_t *)ptr + inline_off) + 1, user_val, &pst);
@@ -5810,13 +5815,18 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
     HeapKeepLastError keep;
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
-    pthread_mutex_lock(&g_heap_meta_lock);
-    auto ins = g_heap_user_info.emplace(ptr, heap_user_info_{ h, mh, mh ? 0x200u : 0u, false, 0 });
-    heap_user_info_ &ent = ins.first->second;
-    ent.heap = h;
-    ent.flags = (ent.flags & ~clear_flags) | set_flags;
-    heap_user_info_bloom_add_locked(ptr);
-    pthread_mutex_unlock(&g_heap_meta_lock);
+    {
+        tt::ScopedLock lk(g_heap_meta_lock);
+        auto it = g_heap_user_info.find(ptr);
+        if (it == g_heap_user_info.end()) {
+            if (!tt::try_hash_insert_probe(g_heap_user_info)) return FALSE;
+            it = g_heap_user_info.emplace(ptr, heap_user_info_{ h, mh, mh ? 0x200u : 0u, false, 0 }).first;
+        }
+        heap_user_info_ &ent = it->second;
+        ent.heap = h;
+        ent.flags = (ent.flags & ~clear_flags) | set_flags;
+        heap_user_info_bloom_add_locked(ptr);
+    }
     return TRUE;
 }
 

@@ -1919,13 +1919,13 @@ static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1);
 static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n || !buf) return l + 1;   /* no buffer: the size, whatever n says */ memcpy(buf, s, l + 1); return l; }
 /* a UTF-8 path from Titania's internals in a file function's ANSI (or OEM) buffer: its length, or the
  * size needed with the NUL */
-static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n)
+static WINAPI __attribute__((noinline)) DWORD copy_out_a(const char *s, LPSTR buf, DWORD n)
 {
     tt::UA a(s, tt_file_cp());
     if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return copy_out_u8(a, buf, n);
 }
-static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n)
+static WINAPI __attribute__((noinline)) DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n)
 {
     WCHAR *w = tt_u2w(s, -1);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }

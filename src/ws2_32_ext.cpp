@@ -11,6 +11,7 @@
 #include "util/io_closed.h"
 #include "util/named_object.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
@@ -2249,7 +2250,7 @@ static WINAPI DWORD tt_WahCreateHandleContextTable(void **table)
     {
         tt::ScopedWrLock l(g_wah_mu);
         if (!g_wah_tables) g_wah_tables = new (std::nothrow) std::unordered_set<void *>;
-        if (!g_wah_tables) { delete wt; return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!g_wah_tables || !tt::try_hash_insert_probe(*g_wah_tables)) { delete wt; return ERROR_NOT_ENOUGH_MEMORY; }
         g_wah_tables->insert(wt);
     }
     if (!tt_poke(table, (void *)wt)) {
@@ -2284,12 +2285,13 @@ static WINAPI WahHandleContext_ *tt_WahInsertHandleContext(void *table, WahHandl
     HANDLE key = ctx->Handle;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return nullptr;
-    pthread_mutex_lock(&wt->mu);
     WahHandleContext_ *prev = nullptr;
-    auto it = wt->entries.find(key);
-    if (it != wt->entries.end()) { prev = it->second; it->second = ctx; }
-    else { wt->entries[key] = ctx; prev = ctx; }
-    pthread_mutex_unlock(&wt->mu);
+    {
+        tt::ScopedLock l(wt->mu);
+        auto it = wt->entries.find(key);
+        if (it != wt->entries.end()) { prev = it->second; it->second = ctx; }
+        else if (tt::try_hash_insert_probe(wt->entries)) { wt->entries.emplace(key, ctx); prev = ctx; }
+    }
     wah_table_release(wt);
     return prev;
 }

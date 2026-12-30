@@ -9985,6 +9985,7 @@ run "test_h51_p0_com1_av2_1440 (Bug Hunt 51 P0 H51-COM-01/02/03, H51-UNI-01, H51
 run "test_h51_p1_uni4_caps_1440 (Bug Hunt 51 P1s: H51-UNI-03/04/05, H51-AV-08, H51-ABI-03)" "TEST_H51_P1_UNI4_CAPS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_uni4_caps_1440.exe
 run "test_h51_p1_com5_av8_1440 (Bug Hunt 51 P1s: H51-COM-04..09 COM/SEH teardown & handle ABA, H51-AV-07/08/09 RO *out & locked STL, H51-ABI-03 hlink <2GiB IStream, H51-PRF-07 dcomp transform parents)" "TEST_H51_P1_COM5_AV8_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_com5_av8_1440.exe
 run "test_h51_p0_opc_rpc_av2_1440 (Bug Hunt 51 P0/P1/P2: OPC/ROT/RPC/DNS/SNMP/Kernel32/Fusion/Moniker/OleAut32/MSHTML/ADO/D3D10)" "TEST_H51_P0_OPC_RPC_AV2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p0_opc_rpc_av2_1440.exe
+run "test_h51_p1_av6_dlk5_perf4_1440 (Bug Hunt 51 P1: H51-DLK-05/06/07/08, H51-PRF-04/05/08, H51-AV-06, H51-ABI-05)" "TEST_H51_P1_AV6_DLK5_PERF4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h51_p1_av6_dlk5_perf4_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

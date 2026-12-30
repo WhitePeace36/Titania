@@ -24386,3 +24386,21 @@ src/p4_com_classes.cpp                ^test_h51_p0_opc_rpc_av2_1440\b
 src/rpc_rt.cpp                        ^test_h51_p0_opc_rpc_av2_1440\b
 src/snmp_net_ext.cpp                  ^test_h51_p0_opc_rpc_av2_1440\b
 tests/test_h51_p0_opc_rpc_av2_1440.c  ^test_h51_p0_opc_rpc_av2_1440\b
+
+# test_h51_p1_av6_dlk5_perf4_1440: Bug Hunt 51 P1 (H51-DLK-05/06/07/08, H51-PRF-04/05/08, H51-AV-06, H51-ABI-05)
+src/file.cpp                          ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/wlanapi.cpp                       ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/urlmon.cpp                        ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/mscms.cpp                         ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/d2d1_target.cpp                   ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/d2d1_effect_render.cpp            ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/atom.cpp                          ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/file_path.cpp                     ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/ntdll_obj.cpp                     ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/ntdll_ldr.cpp                     ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/ntdll_proc_rtl.cpp                ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/kernel32_heap.cpp                 ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/ws2_32_ext.cpp                    ^test_h51_p1_av6_dlk5_perf4_1440\b
+src/user32_misc.cpp                   ^test_h51_p1_av6_dlk5_perf4_1440\b
+tests/test_h51_p1_av6_dlk5_perf4_1440.c ^test_h51_p1_av6_dlk5_perf4_1440\b

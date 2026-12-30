@@ -832,6 +832,7 @@ NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean)
             return ST_SUCCESS;
         }
     }
+    if (!tt::try_vec_grow(g_sec_mem_cbs, g_sec_mem_cbs.size() + 1u)) return ST_NO_MEMORY;
     g_sec_mem_cbs.push_back({ callback, returns_boolean });
     return ST_SUCCESS;
 }
@@ -858,11 +859,13 @@ static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
 {
     auto *snap = new (std::nothrow) std::vector<SecureMemCbEntry>();
     if (!snap) return FALSE;
+    bool snap_ok = true;
     {
         tt::ScopedLock l(g_sec_mem_lock);
-        *snap = g_sec_mem_cbs;
+        if (!tt::try_vec_grow(*snap, g_sec_mem_cbs.size())) snap_ok = false;
+        else *snap = g_sec_mem_cbs;
     }
-    if (snap->empty()) { delete snap; return FALSE; }
+    if (!snap_ok || snap->empty()) { delete snap; return FALSE; }
     auto drop = [](void *p) { delete static_cast<std::vector<SecureMemCbEntry> *>(p); };
     bool any_flushed = false;
     {

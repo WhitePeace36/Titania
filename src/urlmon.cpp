@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/unwind_lock.h"
+#include "util/plain_lock.h"
 #include "util/istream_read.h"
 #include "com.h"
 #include "com_server.h"
@@ -8459,6 +8460,15 @@ class NsBindSink final : public IInternetProtocolSink_um {
         }
     }
 
+    static void done_at_end(void *p)
+    {
+        auto *self = static_cast<NsBindSink *>(p);
+        if (!self) return;
+        tt::PlainLock lk(self->mu_);
+        self->done_ = true;
+        pthread_cond_broadcast(&self->cv_);
+    }
+
     void exec_result(HRESULT hr, const std::u16string &res)
     {
         tt::CallRefs self_refs;
@@ -8466,6 +8476,7 @@ class NsBindSink final : public IInternetProtocolSink_um {
         self_refs.hold(this);
         if (stopped_) return;
         stopped_ = true;
+        tt::UnwindUndo done_undo(this, done_at_end, true);
         result_hr_ = hr;
         bind_->set_result(hr == S_OK ? GUID{} : clsid_, (DWORD)hr);
         if (!obj_mode_) {
@@ -8493,9 +8504,12 @@ class NsBindSink final : public IInternetProtocolSink_um {
             if (locked_ && tt_probe_com_slots(drop_proto, { 12 }, false)) { tt::AppCall app; drop_proto->UnlockRequest(); }
             if (tt_probe_com_slots(drop_proto, { 6 }, false)) { tt::AppCall app; drop_proto->Terminate(0); }
         }
-        tt::ScopedLock lk(mu_);
-        done_ = true;
-        pthread_cond_broadcast(&cv_);
+        {
+            tt::ScopedLock lk(mu_);
+            done_ = true;
+            pthread_cond_broadcast(&cv_);
+            done_undo.end();
+        }
     }
 
 public:
@@ -8652,6 +8666,7 @@ public:
         self_refs.hold(this);
         if (stopped_) return;
         stopped_ = true;
+        tt::UnwindUndo done_undo(this, done_at_end, true);
         result_hr_ = hr;
         bind_->set_result(hr == S_OK ? GUID{} : clsid_, (DWORD)hr);
         if (!obj_mode_ && bsc_ && !bsc_stopped_) {
@@ -8666,9 +8681,12 @@ public:
             if (locked_ && tt_probe_com_slots(drop_proto, { 12 }, false)) { tt::AppCall app; drop_proto->UnlockRequest(); }
             if (tt_probe_com_slots(drop_proto, { 6 }, false)) { tt::AppCall app; drop_proto->Terminate(0); }
         }
-        tt::ScopedLock lk(mu_);
-        done_ = true;
-        pthread_cond_broadcast(&cv_);
+        {
+            tt::ScopedLock lk(mu_);
+            done_ = true;
+            pthread_cond_broadcast(&cv_);
+            done_undo.end();
+        }
     }
     void force_stop(HRESULT hr) { exec_result(hr, std::u16string()); }
 

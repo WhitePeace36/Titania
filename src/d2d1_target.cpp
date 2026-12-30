@@ -8,6 +8,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include <array>
 #include <float.h>
 #include <new>
 #include <type_traits>
@@ -226,6 +227,8 @@ struct GdiUserFns {
     BOOL (WINAPI *IsIconic)(HWND);
     BOOL (WINAPI *IsWindow)(HWND);
     BOOL (WINAPI *GetClientRect)(HWND, RECT *);
+    int (WINAPI *SaveDC)(HDC);
+    BOOL (WINAPI *RestoreDC)(HDC, int);
 };
 static const GdiUserFns &gdi_user()
 {
@@ -240,6 +243,8 @@ static const GdiUserFns &gdi_user()
         (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsIconic"),
         (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow"),
         (BOOL (WINAPI *)(HWND, RECT *))tt_builtin_lookup("user32", "GetClientRect"),
+        (int (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "SaveDC"),
+        (BOOL (WINAPI *)(HDC, int))tt_builtin_lookup("gdi32", "RestoreDC"),
     };
     return f;
 }
@@ -315,10 +320,17 @@ struct RT {
     HDC gdi_dc = nullptr;
     void *gdi_dib = nullptr, *gdi_old = nullptr;
     BYTE *gdi_bits = nullptr;
+    UINT32 gdi_w = 0, gdi_h = 0;
+    /* Reusable cached DC/DIB across GetDC/ReleaseDC pairs (recreated only on resize, freed in ~RT). */
+    HDC gdi_cache_dc = nullptr;
+    void *gdi_cache_dib = nullptr, *gdi_cache_old = nullptr;
+    BYTE *gdi_cache_bits = nullptr;
+    UINT32 gdi_cache_w = 0, gdi_cache_h = 0;
     bool gdi_compat = false;
     HRESULT get_dc(UINT32 mode, HDC *out);
     HRESULT release_dc(const RECT *update);
     void gdi_free();
+    void gdi_cache_free();
 
     ~RT();
     UINT32 width() const { return target ? target->w : 0; }
@@ -1509,6 +1521,7 @@ RT::~RT()
     d3d::release(swapchain);
     d3d::release(staging);
     gdi_free();
+    gdi_cache_free();
     if (memdc) {
         const auto &gu = gdi_user();
         gu.SelectObject(memdc, old_bmp);
@@ -4052,17 +4065,24 @@ HRESULT WINAPI DCFront::CreateLookupTable3D(UINT32 precision, const UINT32 *exte
     std::vector<float> rgba;
     if (!tt::try_vec_grow(rgba, n_texels * 4u)) return E_OUTOFMEMORY;
     rgba.resize(n_texels * 4u);
+    static const std::array<float, 256> srgb8_lut = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; i++) t[i] = srgb_to_linear(i / 255.0f);
+        return t;
+    }();
     for (UINT32 z = 0; z < ext[2]; z++) {
         for (UINT32 y = 0; y < ext[1]; y++) {
             const BYTE *row = data + (size_t)z * str[1] + (size_t)y * str[0];
             for (UINT32 x = 0; x < ext[0]; x++) {
                 const BYTE *px = row + (size_t)x * bpp;
                 float *dst = &rgba[((size_t)(z * ext[1] + y) * ext[0] + x) * 4u];
-                if (precision == 1u || precision == 2u) {
-                    for (int c = 0; c < 4; c++) {
-                        float v = px[c] / 255.0f;
-                        dst[c] = (precision == 2u && c < 3) ? srgb_to_linear(v) : v;
-                    }
+                if (precision == 1u) {
+                    for (int c = 0; c < 4; c++) dst[c] = px[c] / 255.0f;
+                } else if (precision == 2u) {
+                    dst[0] = srgb8_lut[px[0]];
+                    dst[1] = srgb8_lut[px[1]];
+                    dst[2] = srgb8_lut[px[2]];
+                    dst[3] = px[3] / 255.0f;
                 } else if (precision == 3u) {
                     uint16_t u[4];
                     memcpy(u, px, 8);
@@ -4681,6 +4701,7 @@ static void gdi_destroy_dc(HDC dc, void *old, void *dib)
 {
     if (!dc) return;
     const auto &gu = gdi_user();
+    if (gu.RestoreDC) gu.RestoreDC(dc, 1);
     if (old) gu.SelectObject(dc, old);
     if (dib) gu.DeleteObject(dib);
     gu.DeleteDC(dc);
@@ -4689,6 +4710,14 @@ void RT::gdi_free()
 {
     HDC dc = gdi_dc; void *old = gdi_old, *dib = gdi_dib;
     gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
+    gdi_w = gdi_h = 0;
+    gdi_destroy_dc(dc, old, dib);
+}
+void RT::gdi_cache_free()
+{
+    HDC dc = gdi_cache_dc; void *old = gdi_cache_old, *dib = gdi_cache_dib;
+    gdi_cache_dc = nullptr; gdi_cache_dib = gdi_cache_old = nullptr; gdi_cache_bits = nullptr;
+    gdi_cache_w = gdi_cache_h = 0;
     gdi_destroy_dc(dc, old, dib);
 }
 struct GdiDcCleanup {
@@ -4706,12 +4735,15 @@ static void gdi_dc_cleanup(void *p)
     if (dc || dib) gdi_destroy_dc(dc, old, dib);
     if (tgt && !tt_unwind_ending) tgt->Release();
 }
-/* Called off FLock: creates the GDI DC/DIB and runs D3D11 queries/readback outside FLock, then installs under FLock. */
+/* Called off FLock: reuses cached GDI DC/DIB on matching size (or creates one on first use/resize), runs readback/clear off FLock, then installs under FLock. */
 HRESULT RT::get_dc(UINT32 mode, HDC *out)
 {
     if (mode > 1u) return E_INVALIDARG;
     if (d3d::removed_reason(dev->dev) != S_OK) return D2DERR_RECREATE_TARGET;
     UINT32 w = 0, h = 0;
+    HDC dc = nullptr;
+    void *old = nullptr, *dib = nullptr, *bits = nullptr;
+    UINT32 cw = 0, ch = 0;
     {
         FLock l(factory);
         if (gdi_dc || !target) return D2DERR_WRONG_STATE;   /* a DC is out, or a DC target is not bound yet */
@@ -4720,15 +4752,30 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
             return D2DERR_TARGET_NOT_GDI_COMPATIBLE;
         if (!drawing) return D2DERR_WRONG_STATE;
         w = width(); h = height();
+        if (gdi_cache_dc) {
+            dc = gdi_cache_dc; old = gdi_cache_old; dib = gdi_cache_dib;
+            bits = gdi_cache_bits; cw = gdi_cache_w; ch = gdi_cache_h;
+            gdi_cache_dc = nullptr; gdi_cache_old = gdi_cache_dib = nullptr;
+            gdi_cache_bits = nullptr; gdi_cache_w = gdi_cache_h = 0;
+        }
     }
     const auto &gu = gdi_user();
-    HDC dc = gu.CreateCompatibleDC(nullptr);
-    if (!dc) return E_OUTOFMEMORY;
-    BMIH bi = { sizeof bi, (LONG)w, -(LONG)h, 1, 32, 0, 0, 0, 0, 0, 0 };
-    void *bits = nullptr;
-    void *dib = gu.CreateDIBSection(dc, &bi, 0, &bits, nullptr, 0);
-    void *old = dib ? gu.SelectObject(dc, dib) : nullptr;
-    if (!dib || !bits) { gdi_destroy_dc(dc, old, dib); return E_OUTOFMEMORY; }
+    if (dc && (cw != w || ch != h)) {
+        gdi_destroy_dc(dc, old, dib);
+        dc = nullptr; old = dib = nullptr; bits = nullptr;
+    }
+    if (dc) {
+        if (mode == 1 /* D2D1_DC_INITIALIZE_MODE_CLEAR */)
+            memset(bits, 0, (size_t)w * (size_t)h * 4u);
+    } else {
+        dc = gu.CreateCompatibleDC(nullptr);
+        if (!dc) return E_OUTOFMEMORY;
+        BMIH bi = { sizeof bi, (LONG)w, -(LONG)h, 1, 32, 0, 0, 0, 0, 0, 0 };
+        dib = gu.CreateDIBSection(dc, &bi, 0, &bits, nullptr, 0);
+        old = dib ? gu.SelectObject(dc, dib) : nullptr;
+        if (!dib || !bits) { gdi_destroy_dc(dc, old, dib); return E_OUTOFMEMORY; }
+        if (gu.SaveDC) gu.SaveDC(dc);
+    }
     auto *gc = new (std::nothrow) GdiDcCleanup{ dc, old, dib, nullptr };
     if (!gc) { gdi_destroy_dc(dc, old, dib); return E_OUTOFMEMORY; }
     tt::UnwindUndo gcu(gc, gdi_dc_cleanup);
@@ -4740,7 +4787,7 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
             !(target->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) || !target->tex) {
             hr = D2DERR_WRONG_STATE;
         } else {
-            /* CLEAR: a new DIB section is zero, transparent black */
+            /* CLEAR: fresh DIB is zeroed by CreateDIBSection; reused DIB was zeroed above */
             if (mode == 0 /* D2D1_DC_INITIALIZE_MODE_COPY */) hr = readback((BYTE *)bits, w * 4);
             if (SUCCEEDED(hr) && (gdi_dc || !target || !drawing || width() != w || height() != h ||
                 !(target->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) || !target->tex)) {
@@ -4748,6 +4795,7 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
             }
             if (SUCCEEDED(hr)) {
                 gdi_dc = dc; gdi_old = old; gdi_dib = dib; gdi_bits = (BYTE *)bits;
+                gdi_w = w; gdi_h = h;
                 res = dc;
                 gc->dc = nullptr; gc->old = gc->dib = nullptr;
             }
@@ -4759,11 +4807,13 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
     *out = res;
     return S_OK;
 }
-/* Called off FLock: detaches GDI handles under FLock, then submits/updates D3D11 texture and destroys GDI DC/DIB off FLock. */
+/* Called off FLock: detaches GDI handles under FLock, updates D3D11 texture off FLock, then returns DC/DIB to cache (or destroys on resize). */
 HRESULT RT::release_dc(const RECT *update)
 {
     HDC old_dc = nullptr;
     void *old_obj = nullptr, *old_dib = nullptr;
+    BYTE *old_bits = nullptr;
+    UINT32 old_w = 0, old_h = 0;
     Bitmap *tgt = nullptr;
     d3d::BOX box = {};
     BYTE *src_bits = nullptr;
@@ -4788,18 +4838,33 @@ HRESULT RT::release_dc(const RECT *update)
             tgt->AddRef();
         }
         old_dc = gdi_dc; old_obj = gdi_old; old_dib = gdi_dib;
+        old_bits = gdi_bits; old_w = gdi_w; old_h = gdi_h;
         gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
+        gdi_w = gdi_h = 0;
     }
+    auto stash_or_keep = [&](GdiDcCleanup *gc) {
+        const auto &gu = gdi_user();
+        if (!gu.RestoreDC || !gu.SaveDC || !gu.RestoreDC(old_dc, 1) || !gu.SaveDC(old_dc)) return;
+        FLock l(factory);
+        if (!gdi_cache_dc && width() == old_w && height() == old_h) {
+            gdi_cache_dc = old_dc; gdi_cache_old = old_obj; gdi_cache_dib = old_dib;
+            gdi_cache_bits = old_bits; gdi_cache_w = old_w; gdi_cache_h = old_h;
+            old_dc = nullptr; old_obj = old_dib = nullptr;
+            if (gc) { gc->dc = nullptr; gc->old = gc->dib = nullptr; }
+        }
+    };
     if (tgt) {
         auto *gc = new (std::nothrow) GdiDcCleanup{ old_dc, old_obj, old_dib, tgt };
         tt::UnwindUndo gcu(gc, gdi_dc_cleanup);
         dev->submit();   /* after the draws recorded before GetDC */
         { OwnCtxLock cl(dev); d3d::update(dev->ctx, tgt->tex, &box, src_bits, src_pitch); }
+        stash_or_keep(gc);
         gcu.end();
         if (gc) gdi_dc_cleanup(gc);
-        else { gdi_destroy_dc(old_dc, old_obj, old_dib); tgt->Release(); }
+        else { if (old_dc) gdi_destroy_dc(old_dc, old_obj, old_dib); tgt->Release(); }
     } else {
-        gdi_destroy_dc(old_dc, old_obj, old_dib);
+        stash_or_keep(nullptr);
+        if (old_dc) gdi_destroy_dc(old_dc, old_obj, old_dib);
     }
     return S_OK;
 }

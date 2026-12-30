@@ -1462,7 +1462,15 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     uint8_t *copy = (uint8_t *)tt_heap_alloc(hdr_sz, false);
     if (!copy) return ST_NO_MEMORY;
     if (!tt_peek_copy(copy, base, hdr_sz)) { tt_heap_free(copy); return ST_INVALID_IMAGE_FORMAT; }
-    { tt::ScopedLock l(g_oop_img_lock); g_oop_img_bufs.insert(copy); }
+    bool oop_inserted = false;
+    {
+        tt::ScopedLock l(g_oop_img_lock);
+        if (tt::try_hash_insert_probe(g_oop_img_bufs)) {
+            g_oop_img_bufs.insert(copy);
+            oop_inserted = true;
+        }
+    }
+    if (!oop_inserted) { tt_heap_free(copy); return ST_NO_MEMORY; }
 
     memset(image, 0, sizeof(*image));
     image->HeadersBuffer.Buffer = copy;
@@ -1723,8 +1731,15 @@ extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DW
         {
             tt::ScopedLock l(g_alt_res_lock);
             if (is_live_alt_res_owner(h)) {
-                auto &st = g_alt_res_map[h];
-                already_missed = !st.missed.insert(miss_key).second;
+                auto it = g_alt_res_map.find(h);
+                if (it == g_alt_res_map.end() && tt::try_hash_insert_probe(g_alt_res_map))
+                    it = g_alt_res_map.emplace(h, AltResModState{}).first;
+                if (it != g_alt_res_map.end()) {
+                    if (it->second.missed.count(miss_key))
+                        already_missed = true;
+                    else if (tt::try_hash_insert_probe(it->second.missed))
+                        it->second.missed.insert(miss_key);
+                }
             }
         }
         if (out_err) *out_err = already_missed ? 15105u : 15100u /* ERROR_MUI_FILE_NOT_FOUND */;
@@ -1732,25 +1747,39 @@ extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DW
     }
     HMODULE dup = nullptr;
     HMODULE res_mod = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock l(g_alt_res_lock);
         if (!is_live_alt_res_owner(h)) {
             dup = alt;
         } else {
-            auto &st = g_alt_res_map[h];
-            auto lit = st.loaded.find(key);
-            if (lit != st.loaded.end()) {
+            auto it = g_alt_res_map.find(h);
+            if (it == g_alt_res_map.end()) {
+                if (tt::try_hash_insert_probe(g_alt_res_map))
+                    it = g_alt_res_map.emplace(h, AltResModState{}).first;
+                else
+                    oom = true;
+            }
+            if (it == g_alt_res_map.end()) {
                 dup = alt;
-                res_mod = lit->second.alt_mod;
             } else {
-                st.loaded[key] = { alt, b, sz, raw, key, 0 };
-                res_mod = alt;
+                auto lit = it->second.loaded.find(key);
+                if (lit != it->second.loaded.end()) {
+                    dup = alt;
+                    res_mod = lit->second.alt_mod;
+                } else if (!tt::try_hash_insert_probe(it->second.loaded)) {
+                    dup = alt;
+                    oom = true;
+                } else {
+                    it->second.loaded.emplace(key, AltResEntry{ alt, b, sz, raw, key, 0 });
+                    res_mod = alt;
+                }
             }
         }
     }
     if (dup) free_alt_mod(dup);
     if (!res_mod) {
-        if (out_err) *out_err = 15100u /* ERROR_MUI_FILE_NOT_FOUND */;
+        if (out_err) *out_err = oom ? ERROR_NOT_ENOUGH_MEMORY : 15100u /* ERROR_MUI_FILE_NOT_FOUND */;
         return false;
     }
     if (out_alt) *out_alt = res_mod;
@@ -1823,26 +1852,40 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
     HMODULE duplicate_to_free = nullptr;
     void *res_base = nullptr;
     SIZE_T res_size = 0;
+    bool oom = false;
     {
         tt::ScopedLock l(g_alt_res_lock);
         if (!is_live_alt_res_owner(h)) {
             duplicate_to_free = alt;
         } else {
-            auto &st = g_alt_res_map[h];
-            auto lit = st.loaded.find(key);
-            if (lit != st.loaded.end()) {
+            auto it = g_alt_res_map.find(h);
+            if (it == g_alt_res_map.end()) {
+                if (tt::try_hash_insert_probe(g_alt_res_map))
+                    it = g_alt_res_map.emplace(h, AltResModState{}).first;
+                else
+                    oom = true;
+            }
+            if (it == g_alt_res_map.end()) {
                 duplicate_to_free = alt;
-                res_base = (void *)lit->second.alt_mod;
-                res_size = lit->second.size;
             } else {
-                st.loaded[key] = { alt, b, sz, raw, key, flags };
-                res_base = (void *)alt;
-                res_size = sz;
+                auto lit = it->second.loaded.find(key);
+                if (lit != it->second.loaded.end()) {
+                    duplicate_to_free = alt;
+                    res_base = (void *)lit->second.alt_mod;
+                    res_size = lit->second.size;
+                } else if (!tt::try_hash_insert_probe(it->second.loaded)) {
+                    duplicate_to_free = alt;
+                    oom = true;
+                } else {
+                    it->second.loaded.emplace(key, AltResEntry{ alt, b, sz, raw, key, flags });
+                    res_base = (void *)alt;
+                    res_size = sz;
+                }
             }
         }
     }
     if (duplicate_to_free) free_alt_mod(duplicate_to_free);
-    if (!res_base) return ST_MUI_FILE_NOT_FOUND;
+    if (!res_base) return oom ? ST_NO_MEMORY : ST_MUI_FILE_NOT_FOUND;
     *out_base = res_base;
     if (out_size) *out_size = res_size;
     return ST_SUCCESS;

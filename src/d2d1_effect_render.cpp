@@ -49,6 +49,9 @@ struct IccRgbModel {
     float gamma[3] = { 2.2f, 2.2f, 2.2f };
     bool is_srgb_trc[3] = {};
     std::vector<float> lut[3];
+    static constexpr size_t LUT_N = 1024;
+    std::vector<float> fwd_lut[3];
+    std::vector<float> inv_lut[3];
     static float s15f16(const BYTE *p) { return (float)(int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) / 65536.0f; }
     static uint32_t be32(const BYTE *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
     static uint16_t be16(const BYTE *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
@@ -117,7 +120,7 @@ struct IccRgbModel {
         if (has_xyz[0] && has_xyz[1] && has_xyz[2] && invert3(r.m, r.inv)) r.valid = true;
         return r;
     }
-    float to_lin(int c, float v) const
+    float to_lin_exact(int c, float v) const
     {
         if (is_srgb_trc[c]) return srgb_to_linear(v);
         if (!lut[c].empty()) {
@@ -126,9 +129,10 @@ struct IccRgbModel {
             float t = f - (float)i;
             return lut[c][i] * (1 - t) + lut[c][j] * t;
         }
+        if (gamma[c] == 1.0f) return v;
         return v >= 0.f ? powf(v, gamma[c]) : -powf(-v, gamma[c]);
     }
-    float from_lin(int c, float v) const
+    float from_lin_exact(int c, float v) const
     {
         if (is_srgb_trc[c]) return linear_to_srgb(v);
         if (!lut[c].empty()) {
@@ -140,8 +144,58 @@ struct IccRgbModel {
             float span = tb[j] - tb[i], t = span > 1e-6f ? (v - tb[i]) / span : 0.f;
             return ((float)i + t) / (float)(tb.size() - 1);
         }
+        if (gamma[c] == 1.0f) return v;
         float ig = gamma[c] > 1e-4f ? (1.0f / gamma[c]) : 1.0f;
         return v >= 0.f ? powf(v, ig) : -powf(-v, ig);
+    }
+    void prepare_fwd_lut()
+    {
+        for (int c = 0; c < 3; c++) {
+            if (!fwd_lut[c].empty()) continue;
+            if (!is_srgb_trc[c] && lut[c].empty() && gamma[c] == 1.0f) continue;
+            if (!tt::try_vec_grow(fwd_lut[c], LUT_N + 1u)) continue;
+            fwd_lut[c].resize(LUT_N + 1u);
+            for (size_t i = 0; i <= LUT_N; i++)
+                fwd_lut[c][i] = to_lin_exact(c, (float)i / (float)LUT_N);
+        }
+    }
+    void prepare_inv_lut()
+    {
+        for (int c = 0; c < 3; c++) {
+            if (!inv_lut[c].empty()) continue;
+            if (!is_srgb_trc[c] && lut[c].empty() && gamma[c] == 1.0f) continue;
+            if (!tt::try_vec_grow(inv_lut[c], LUT_N + 1u)) continue;
+            inv_lut[c].resize(LUT_N + 1u);
+            for (size_t i = 0; i <= LUT_N; i++) {
+                float u = (float)i / (float)LUT_N;
+                inv_lut[c][i] = from_lin_exact(c, u * u);
+            }
+        }
+    }
+    float to_lin(int c, float v) const
+    {
+        if (__builtin_expect(!fwd_lut[c].empty() && v >= 0.f && v <= 1.f, 1)) {
+            float pos = v * (float)LUT_N;
+            size_t i = (size_t)pos;
+            size_t j = i < LUT_N ? i + 1 : LUT_N;
+            float t = pos - (float)i;
+            const float *L = fwd_lut[c].data();
+            return L[i] + (L[j] - L[i]) * t;
+        }
+        return to_lin_exact(c, v);
+    }
+    float from_lin(int c, float v) const
+    {
+        if (__builtin_expect(!inv_lut[c].empty() && v >= 0.f && v <= 1.f, 1)) {
+            if (is_srgb_trc[c] && lut[c].empty() && v <= 0.0031308f) return v * 12.92f;
+            float pos = sqrtf(v) * (float)LUT_N;
+            size_t i = (size_t)pos;
+            size_t j = i < LUT_N ? i + 1 : LUT_N;
+            float t = pos - (float)i;
+            const float *L = inv_lut[c].data();
+            return L[i] + (L[j] - L[i]) * t;
+        }
+        return from_lin_exact(c, v);
     }
     void to_xyz(const float rgb[3], float xyz[3]) const
     {
@@ -1757,6 +1811,8 @@ struct Renderer {
                     }
                     if (!sm.valid) sm = IccRgbModel::make_srgb(false);
                     if (!dm.valid) dm = IccRgbModel::make_srgb(false);
+                    sm.prepare_fwd_lut();
+                    dm.prepare_inv_lut();
                     for (UINT32 y = 0; y < oh; y++) {
                         double py = o.y + (y + 0.5) / o.ky;
                         for (UINT32 x = 0; x < ow; x++) {

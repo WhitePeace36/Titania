@@ -20,6 +20,7 @@
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include "util/retire_drain.h"
@@ -1660,26 +1661,56 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
     return ERR_SUCCESS_;
 }
 
+static void wlan_waiter_at_end(void *p)
+{
+    if (!p) return;
+    auto *r = static_cast<active_cb_rec *>(p);
+    wlan_state &st = state();
+    tt::PlainLock l(st.lock);
+    if (r->idx < st.handles.size() && st.handles[r->idx].gen == r->gen && st.handles[r->idx].waiters > 0)
+        st.handles[r->idx].waiters--;
+    r->next_retired = st.retired_cbs;
+    __atomic_store_n(&st.retired_cbs, r, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_wlan_cb_drain_hook);
+}
+
 static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
 {
     if (!hClientHandle || pReserved) return ERR_INVALID_PARAMETER_;
     tt_undo_left();
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
-    size_t idx = 0;
-    wlan_handle *e = lookup_handle_locked(st, hClientHandle, &idx);
-    if (!e) return ERR_INVALID_HANDLE_;
-    uint32_t my_gen = e->gen;
-    e->active = false;
-    st.handle_map.erase(hClientHandle);
-    e->notif_src = 0;
-    e->callback = nullptr;
-    e->callback_ctx = nullptr;
-    e->cb_epoch++;
-    e->waiters++;
-    while (st.handles[idx].gen == my_gen && has_other_cb_locked(st.handles[idx]) && !tt_process_only_exiter())
-        tt_cond_wait_look(&st.cb_cond, &st.lock);
-    st.handles[idx].waiters--;
+    reap_retired_cbs(st);
+    tt::UnwindUndo w_undo(nullptr, wlan_waiter_at_end, true);
+    active_cb_rec *wrec = nullptr;
+    {
+        tt::ScopedLock l(st.lock);
+        size_t idx = 0;
+        wlan_handle *e = lookup_handle_locked(st, hClientHandle, &idx);
+        if (!e) return ERR_INVALID_HANDLE_;
+        uint32_t my_gen = e->gen;
+        e->active = false;
+        st.handle_map.erase(hClientHandle);
+        e->notif_src = 0;
+        e->callback = nullptr;
+        e->callback_ctx = nullptr;
+        e->cb_epoch++;
+        if (has_other_cb_locked(st.handles[idx]) && !tt_process_only_exiter()) {
+            wrec = new (std::nothrow) active_cb_rec{ idx, my_gen, pthread_t{}, 0 };
+            if (wrec) {
+                e->waiters++;
+                w_undo.held(wrec);
+            }
+            while (st.handles[idx].gen == my_gen && has_other_cb_locked(st.handles[idx]) && !tt_process_only_exiter())
+                tt_cond_wait_look(&st.cb_cond, &st.lock);
+            if (wrec) {
+                if (st.handles[idx].gen == my_gen && st.handles[idx].waiters > 0)
+                    st.handles[idx].waiters--;
+                w_undo.end();
+                delete wrec;
+                wrec = nullptr;
+            }
+        }
+    }
     return ERR_SUCCESS_;
 }
 
@@ -1718,6 +1749,8 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
     wlan_state &st = state();
     DWORD prev = 0;
     tt_undo_left();
+    reap_retired_cbs(st);
+    tt::UnwindUndo w_undo(nullptr, wlan_waiter_at_end, true);
     {
         tt::ScopedLock l(st.lock);
         size_t idx = 0;
@@ -1736,13 +1769,22 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
         e->callback = new_cb;
         e->callback_ctx = new_ctx;
         e->has_last = false;
-        if (need_drain) {
-            e->waiters++;
+        if (need_drain && has_other_cb_locked(st.handles[idx], true, drain_epoch) && !tt_process_only_exiter()) {
+            active_cb_rec *wrec = new (std::nothrow) active_cb_rec{ idx, my_gen, pthread_t{}, 0 };
+            if (wrec) {
+                e->waiters++;
+                w_undo.held(wrec);
+            }
             while (st.handles[idx].gen == my_gen &&
                    has_other_cb_locked(st.handles[idx], true, drain_epoch) &&
                    !tt_process_only_exiter())
                 tt_cond_wait_look(&st.cb_cond, &st.lock);
-            st.handles[idx].waiters--;
+            if (wrec) {
+                if (st.handles[idx].gen == my_gen && st.handles[idx].waiters > 0)
+                    st.handles[idx].waiters--;
+                w_undo.end();
+                delete wrec;
+            }
         }
     }
     /* Ensure the shared rtnetlink monitor is active before any registering caller returns */

@@ -1353,7 +1353,8 @@ static WINAPI TT_NOSP ATOM_ tt_DeleteAtom(ATOM_ a)   /* 0 for a gone atom too (E
     if (a >= MAXINTATOM_) ok_or_error(local_delete(get_local_table(), a));
     return 0;
 }
-static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
     uint32_t ucount = (uint32_t)count;
     if (ucount == 0) { tt_set_last_error(234); return 0; }
@@ -1365,11 +1366,26 @@ static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
     size_t max_chars = (size_t)ucount - 1;
     if ((size_t)(len / 2) > max_chars) len = (ULONG)(max_chars * 2);
     if (!tt_mem_writable(buf, (size_t)len + sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (len) memcpy(buf, tmp, len);
-    buf[len / 2] = 0;
-    return len / 2;
+    size_t nchars = (size_t)(len / 2);
+    for (size_t i = 0; i < nchars; i++) buf[i] = tmp[i];
+    buf[nchars] = 0;
+    return (UINT)nchars;
 }
-static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
+static WINAPI __attribute__((noinline, cold))
+UINT get_atom_name_a_slow(const WCHAR *w, UINT wl, char *buf, uint32_t ucount)
+{
+    char t[MAX_ATOM_LEN * 3 + 1];
+    int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
+    if (len < 0) len = 0;
+    size_t max_chars = (size_t)ucount - 1;
+    size_t c = (size_t)len < max_chars ? (size_t)len : max_chars;
+    if (!tt_mem_writable(buf, c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (c) memcpy(buf, t, c);
+    buf[c] = 0;
+    return (UINT)c;
+}
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
 {
     uint32_t ucount = (uint32_t)count;
     if (ucount == 0) { tt_set_last_error(234); return 0; }
@@ -1378,13 +1394,13 @@ static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
     UINT wl = tt_GetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
     if (ucount == 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
-    char t[MAX_ATOM_LEN * 3 + 1];
-    int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
-    if (len < 0) len = 0;
+    for (UINT i = 0; i < wl; i++)
+        if (__builtin_expect(w[i] >= 0x80u, 0))
+            return get_atom_name_a_slow(w, wl, buf, ucount);
     size_t max_chars = (size_t)ucount - 1;
-    size_t c = (size_t)len < max_chars ? (size_t)len : max_chars;
+    size_t c = (size_t)wl < max_chars ? (size_t)wl : max_chars;
     if (!tt_mem_writable(buf, c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (c) memcpy(buf, t, c);
+    for (size_t i = 0; i < c; i++) buf[i] = (char)(uint8_t)w[i];
     buf[c] = 0;
     return (UINT)c;
 }
