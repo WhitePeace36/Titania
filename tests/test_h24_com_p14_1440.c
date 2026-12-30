@@ -149,10 +149,19 @@ static void test_imagelist_merge(void)
         ImageList_Destroy(hm_h);
     }
 
-    /* Win11 32768 limit + overflow rejection */
-    CHECK(ImageList_Merge(h1, 0, h2, 0, 32768, 0) == NULL, "ImageList_Merge >32768 wide rejected");
-    CHECK(ImageList_Merge(h1, 0, h2, 0, -32769, 0) == NULL, "ImageList_Merge <-32768 rejected");
+    /* H49-UNI-08: artificial 32768 cap lifted; overflow / impossible size cleanly rejected */
+    {
+        HIMAGELIST hm_big = ImageList_Merge(h1, 0, h2, 0, 32768, 0);
+        CHECK(hm_big != NULL, "ImageList_Merge width 32784 (>32768) accepted (H49-UNI-08)");
+        if (hm_big) {
+            int cx = 0, cy = 0;
+            CHECK(ImageList_GetIconSize(hm_big, &cx, &cy) && cx == 32784 && cy == 16,
+                  "merged >32768 size expected 32784x16 got %dx%d", cx, cy);
+            ImageList_Destroy(hm_big);
+        }
+    }
     CHECK(ImageList_Merge(h1, 0, h2, 0, INT_MAX, 0) == NULL, "ImageList_Merge INT_MAX rejected");
+    CHECK(ImageList_Merge(h1, 0, h2, 0, 0x10000000, 0x10000000) == NULL, "ImageList_Merge overflow rejected");
 
     DeleteObject(b1);
     DeleteObject(b2);

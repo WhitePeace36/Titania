@@ -25,6 +25,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -2781,9 +2782,7 @@ static WINAPI HRESULT tt_wiasWritePageBufToStream(MINIDRV_TRANSFER_CONTEXT_ *pmd
     if (tc.lItemSize < 0) return E_INVALIDARG;
     if (tc.lItemSize == 0) return S_OK;
     if (!tc.pTransferBuffer || !tt_mem_readable(tc.pTransferBuffer, (size_t)tc.lItemSize)) return E_INVALIDARG;
-    ULONG written = 0;
-    tt::AppCall app;
-    return pStream->Write(tc.pTransferBuffer, (ULONG)tc.lItemSize, &written);
+    return tt_istream_write_exact(pStream, tc.pTransferBuffer, (size_t)tc.lItemSize, nullptr, E_FAIL, true);
 }
 
 static WINAPI HRESULT tt_wiasWritePropBin(BYTE *pWiasContext, ULONG propid, LONG cbVal, const BYTE *pbVal)
@@ -4486,17 +4485,14 @@ public:
         auto *raw = new (std::nothrow) std::string();
         if (!raw) return E_OUTOFMEMORY;
         refs.hold(raw, [](void *p) { delete static_cast<std::string *>(p); });
-        auto *gc = static_cast<char *>(tt_heap_alloc(1, true));
-        if (!gc) return E_OUTOFMEMORY;
-        refs.hold(gc, tt_heap_free);
         for (;;) {
-            ULONG got = 0;
-            HRESULT rhr = E_FAIL;
-            { tt::AppCall app; rhr = pStm->Read(gc, 1, &got); }
+            char ch = 0;
+            size_t got = 0;
+            HRESULT rhr = tt_istream_read_exact(pStm, &ch, 1, &got, S_OK);
             if (FAILED(rhr)) return rhr;
             if (got == 0) break;
             if (!tt::try_str_reserve(*raw, raw->size() + 1)) return E_OUTOFMEMORY;
-            raw->push_back(*gc);
+            raw->push_back(ch);
             size_t n = raw->size();
             if ((n >= 4 && raw->compare(n - 4, 4, "\r\n\r\n") == 0) ||
                 (n >= 2 && raw->compare(n - 2, 2, "\n\n") == 0)) break;
@@ -4524,24 +4520,25 @@ public:
     {
         if (!tt_probe_com_slots(pStm, {4}, false)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        void *gbuf = nullptr;
-        size_t out_sz = 0;
+        tt::Box<std::string> out;
+        if (!out) return E_OUTOFMEMORY;
         {
-            std::string out;
-            {
-                tt::ScopedLock lk(mu_);
-                for (const auto &r : rows_) { out += r.name; out += ": "; out += r.data; out += "\r\n"; }
-                out += "\r\n";
+            tt::ScopedLock lk(mu_);
+            for (const auto &r : rows_) {
+                size_t need = 0;
+                if (!tt::checked_add(out->size(), r.name.size(), &need) ||
+                    !tt::checked_add(need, r.data.size(), &need) ||
+                    !tt::checked_add(need, (size_t)4u, &need) ||
+                    !tt::try_str_reserve(*out, need))
+                    return E_OUTOFMEMORY;
+                *out += r.name; *out += ": "; *out += r.data; *out += "\r\n";
             }
-            out_sz = out.size();
-            gbuf = tt_heap_alloc(out_sz, false);
-            if (!gbuf) return E_OUTOFMEMORY;
-            memcpy(gbuf, out.data(), out_sz);
-            refs.hold(gbuf, tt_heap_free);
+            size_t need = 0;
+            if (!tt::checked_add(out->size(), (size_t)2u, &need) || !tt::try_str_reserve(*out, need))
+                return E_OUTOFMEMORY;
+            *out += "\r\n";
         }
-        ULONG wr = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)out_sz, &wr); }
+        HRESULT hr = tt_istream_write_all(pStm, out->data(), out->size());
         if (SUCCEEDED(hr) && fClearDirty) {
             tt::ScopedLock lk(mu_);
             dirty_ = false;
@@ -5622,50 +5619,28 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
 {
     (void)cpi;
     if (!tt_probe_com_slots(pInStream, {3}, false) || !tt_probe_com_slots(pOutStream, {4}, false)) return E_INVALIDARG;
-    tt::CallRefs refs;
-    auto *in = new (std::nothrow) std::string();
-    if (!in) return E_OUTOFMEMORY;
-    refs.hold(in, [](void *p) { delete static_cast<std::string *>(p); });
-    auto *buf = static_cast<char *>(tt_heap_alloc(1024, false));
-    if (!buf) return E_OUTOFMEMORY;
-    refs.hold(buf, tt_heap_free);
-    for (;;) {
-        ULONG got = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = pInStream->Read(buf, 1024, &got); }
-        if (FAILED(hr)) return hr;
-        if (got > 1024) got = 1024;
-        if (got > 0) {
-            size_t need = 0;
-            if (!tt::checked_add(in->size(), (size_t)got, &need) || !tt::try_str_reserve(*in, need))
-                return E_OUTOFMEMORY;
-            in->append(buf, got);
-        }
-        if (got == 0) break;
-    }
-    refs.undo(buf);
-    void *gout = nullptr;
-    size_t out_sz = 0;
+    tt::Box<tt::TryBuf> in_buf;
+    if (!in_buf) return E_OUTOFMEMORY;
+    HRESULT hr = tt_istream_read_all(pInStream, *in_buf);
+    if (FAILED(hr)) return hr;
+    tt::Box<tt::TryBuf> out_buf;
+    if (!out_buf) return E_OUTOFMEMORY;
     {
-        std::string out;
-        auto append_out = [&](const char *s, size_t n) -> bool {
-            size_t need = 0;
-            if (!tt::checked_add(out.size(), n, &need) || !tt::try_str_reserve(out, need))
-                return false;
-            out.append(s, n);
-            return true;
-        };
+        const char *in_p = in_buf->data();
+        const size_t in_n = in_buf->size();
+        auto append_out = [&](const char *s, size_t n) -> bool { return out_buf->append(s, n); };
         if (!append_out("<html><body>", 12)) return E_OUTOFMEMORY;
-        for (size_t i = 0; i < in->size(); ) {
-            if ((*in)[i] == '<') {
-                if (i + 1 < in->size() && (*in)[i + 1] == '<') {
+        for (size_t i = 0; i < in_n; ) {
+            if (in_p[i] == '<') {
+                if (i + 1 < in_n && in_p[i + 1] == '<') {
                     if (!append_out("&lt;", 4)) return E_OUTOFMEMORY;
                     i += 2;
                     continue;
                 }
-                size_t gt = in->find('>', i + 1);
+                const char *gt_p = static_cast<const char *>(memchr(in_p + i + 1, '>', in_n - (i + 1)));
+                size_t gt = gt_p ? (size_t)(gt_p - in_p) : std::string::npos;
                 if (gt != std::string::npos && gt - i < 32) {
-                    std::string tag = in->substr(i + 1, gt - i - 1);
+                    std::string tag(in_p + i + 1, gt - i - 1);
                     bool closing = (!tag.empty() && tag[0] == '/');
                     std::string name = closing ? tag.substr(1) : tag;
                     const char *html = nullptr;
@@ -5680,31 +5655,16 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
                 }
                 if (!append_out("&lt;", 4)) return E_OUTOFMEMORY;
                 i++;
-            } else if ((*in)[i] == '&') { if (!append_out("&amp;", 5)) return E_OUTOFMEMORY; i++; }
-            else if ((*in)[i] == '>') { if (!append_out("&gt;", 4)) return E_OUTOFMEMORY; i++; }
-            else if ((*in)[i] == '\n') { if (!append_out("<br>", 4)) return E_OUTOFMEMORY; i++; }
-            else if ((*in)[i] == '\r') { i++; }
-            else { char ch = (*in)[i++]; if (!append_out(&ch, 1)) return E_OUTOFMEMORY; }
+            } else if (in_p[i] == '&') { if (!append_out("&amp;", 5)) return E_OUTOFMEMORY; i++; }
+            else if (in_p[i] == '>') { if (!append_out("&gt;", 4)) return E_OUTOFMEMORY; i++; }
+            else if (in_p[i] == '\n') { if (!append_out("<br>", 4)) return E_OUTOFMEMORY; i++; }
+            else if (in_p[i] == '\r') { i++; }
+            else { char ch = in_p[i++]; if (!append_out(&ch, 1)) return E_OUTOFMEMORY; }
         }
         if (!append_out("</body></html>", 14)) return E_OUTOFMEMORY;
-        out_sz = out.size();
-        gout = tt_heap_alloc(out_sz, false);
-        if (!gout) return E_OUTOFMEMORY;
-        memcpy(gout, out.data(), out_sz);
-        refs.hold(gout, tt_heap_free);
     }
-    refs.undo(in);
-    size_t off = 0;
-    HRESULT whr = S_OK;
-    while (off < out_sz) {
-        size_t rem = out_sz - off;
-        ULONG chunk = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
-        ULONG wr = 0;
-        { tt::AppCall app; whr = pOutStream->Write(static_cast<const char *>(gout) + off, chunk, &wr); }
-        if (FAILED(whr) || rem <= 0x7FFFFFFFu || wr == 0) return whr;
-        off += (wr <= chunk ? wr : chunk);
-    }
-    return whr;
+    in_buf->reset();
+    return tt_istream_write_all(pOutStream, out_buf->data(), out_buf->size());
 }
 
 static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreationDistribution,
@@ -5747,14 +5707,12 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
             break;
         }
         if (got == 0) break;
-        ULONG wr = 0;
-        { tt::AppCall app; io_hr = stm->Write(buf, got, &wr); }
+        io_hr = tt_istream_write_exact(stm, buf, got, nullptr, (HRESULT)0x80030070u);
         if (FAILED(io_hr)) break;
-        if (wr < got) { io_hr = (HRESULT)0x80030070u; break; }
     }
     refs.undo(h);
     if (FAILED(io_hr)) return io_hr;
-    { tt::AppCall app; io_hr = stm->Seek(0, 0, nullptr); }
+    io_hr = tt_istream_seek(stm, 0, 0, nullptr);
     if (FAILED(io_hr)) return io_hr;
     if (!tt_poke_copy(ppStream, &stm, sizeof(stm))) return E_POINTER;
     refs.give(stm);

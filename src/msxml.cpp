@@ -26,6 +26,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/io_threads.h"
 #include "util/disp_result.h"
 #include "util/disp_table.h"
@@ -2762,11 +2763,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (pcbWritten) *pcbWritten = 0;
             if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return (HRESULT)0x80030009L; /* STG_E_INVALIDPOINTER */
             SelfPin self_pin(this);
-            constexpr size_t CHUNK = 65536;
-            char *tmp = (char *)tt_heap_alloc(CHUNK, false);
-            if (!tmp) return E_OUTOFMEMORY;
-            tt::CallRefs refs;
-            refs.hold(tmp, tt_heap_free);
+            constexpr size_t CHUNK = 4096;
+            char tmp[CHUNK];
             uint64_t total_rd = 0, total_wr = 0;
             HRESULT hr = S_OK;
             while (total_rd < cb) {
@@ -2783,19 +2781,10 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 }
                 if (!take) break;
                 total_rd += take;
-                size_t off = 0;
-                while (off < take) {
-                    ULONG wr = 0;
-                    {
-                        tt::AppCall app;
-                        hr = pstm->Write(tmp + off, (ULONG)(take - off), &wr);
-                    }
-                    if (wr > (ULONG)(take - off)) wr = (ULONG)(take - off);
-                    total_wr += wr;
-                    off += wr;
-                    if (hr < 0 || wr == 0) break;
-                }
-                if (hr < 0 || off < take) break;
+                size_t wr = 0;
+                hr = tt_istream_write_exact(pstm, tmp, take, &wr, E_FAIL);
+                total_wr += wr;
+                if (hr < 0 || wr < take) break;
             }
             if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return E_POINTER;
             if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return E_POINTER;
@@ -3904,18 +3893,6 @@ struct Attribute : NodeImpl<IXMLDOMAttribute> {
     HRESULT WINAPI put_value(VARIANT v) override { return put_nodeValue(v); }
 };
 
-template <class M> static bool msx_map_insert_oom_ok(const M &m, size_t extra = 0)
-{
-    size_t need = 64u;
-    if (__builtin_add_overflow(need, extra, &need)) return false;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t bkt = 0;
-        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 xmlAttrPtr find_attr(xmlNodePtr e, const std::string &qn, Document *d = nullptr)
 {
     if (d) {
@@ -3930,7 +3907,7 @@ xmlAttrPtr find_attr(xmlNodePtr e, const std::string &qn, Document *d = nullptr)
         for (xmlAttrPtr a = e->properties; a; a = a->next) {
             if (!hit && qname((xmlNodePtr)a) == qn) hit = a;
             if (!cache_oom && (++n >= 16u || it != d->attr_cache.end())) {
-                if (it == d->attr_cache.end() && !msx_map_insert_oom_ok(d->attr_cache, sizeof(Document::AttrCache))) {
+                if (it == d->attr_cache.end() && !tt::try_hash_insert_probe(d->attr_cache)) {
                     cache_oom = true;
                     continue;
                 }
@@ -3941,7 +3918,7 @@ xmlAttrPtr find_attr(xmlNodePtr e, const std::string &qn, Document *d = nullptr)
                 bool ok = true;
                 for (xmlAttrPtr p = e->properties; p; p = p->next) {
                     std::string pqn = qname((xmlNodePtr)p);
-                    if (ac.by_name.find(pqn) == ac.by_name.end() && !msx_map_insert_oom_ok(ac.by_name, pqn.size() + 1u)) {
+                    if (ac.by_name.find(pqn) == ac.by_name.end() && !tt::try_hash_insert_probe(ac.by_name, pqn.size() + 1u)) {
                         ok = false;
                         break;
                     }
@@ -4112,7 +4089,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
                     else if (ac->tail) { ac->tail->next = a; a->prev = ac->tail; }
                     else { xmlAttrPtr p = node->properties; while (p->next) p = p->next; p->next = a; a->prev = p; }
                     d->dom_gen++; d->dirty = true;
-                    if (ac->by_name.find(n) != ac->by_name.end() || msx_map_insert_oom_ok(ac->by_name, n.size() + 1u)) {
+                    if (ac->by_name.find(n) != ac->by_name.end() || tt::try_hash_insert_probe(ac->by_name, n.size() + 1u)) {
                         ac->tail = a; ac->by_name[n] = a; ac->gen = d->dom_gen;
                     }
                 }
@@ -4216,7 +4193,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
             if (src_doc && src_doc != d) { rebind_subtree(a, d, old_docs); src_doc->dom_gen++; }
             if (d) {
                 d->dom_gen++;
-                if (ac && (ac->by_name.find(aqn) != ac->by_name.end() || msx_map_insert_oom_ok(ac->by_name, aqn.size() + 1u))) {
+                if (ac && (ac->by_name.find(aqn) != ac->by_name.end() || tt::try_hash_insert_probe(ac->by_name, aqn.size() + 1u))) {
                     ac->tail = (xmlAttrPtr)a; ac->by_name[aqn] = (xmlAttrPtr)a; ac->gen = d->dom_gen;
                 }
             }
@@ -8418,26 +8395,7 @@ static HRESULT write_stream_all(ISequentialStream_ *st, const std::string &data)
 {
     if (!tt_probe_com_iface(st, 5, true)) return E_INVALIDARG;
     if (data.empty()) return S_OK;
-    constexpr size_t kStageMax = 65536;
-    size_t stage_sz = data.size() < kStageMax ? data.size() : kStageMax;
-    char *stage = (char *)tt_heap_alloc(stage_sz, false);
-    if (!stage) return E_OUTOFMEMORY;
-    tt::CallRefs refs;
-    refs.hold(stage, tt_heap_free);
-    size_t off = 0;
-    while (off < data.size()) {
-        size_t rem = data.size() - off;
-        ULONG chunk = rem > stage_sz ? (ULONG)stage_sz : (ULONG)rem;
-        memcpy(stage, data.data() + off, chunk);
-        ULONG w = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = st->Write(stage, chunk, &w); }
-        if (hr < 0) return hr;
-        if (!w) break;
-        if (w > chunk) w = chunk;
-        off += w;
-    }
-    return S_OK;
+    return tt_istream_write_all(st, data.data(), data.size());
 }
 /* parameters as XPath expressions, optional namespace URI, or cloned node/node-set documents */
 struct XslNodeDoc {
@@ -11523,24 +11481,20 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
     bool exact = false;      /* left is the stream's end, no Read beyond it */
     if (is && tt_probe_com_iface(is, 6, true)) {
         uint64_t pos = 0, end = 0, np = 0;
-        HRESULT shr;
-        { tt::AppCall app; shr = is->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+        HRESULT shr = tt_istream_seek(is, 0, 1 /* STREAM_SEEK_CUR */, &pos);
         bool have_pos = shr >= 0;
         if (!have_pos) pos = 0;   /* whatever a failing Seek left there */
-        HRESULT ehr = E_FAIL;
-        if (have_pos) { tt::AppCall app; ehr = is->Seek(0, 2 /* STREAM_SEEK_END */, &end); }
+        HRESULT ehr = have_pos ? tt_istream_seek(is, 0, 2 /* STREAM_SEEK_END */, &end) : E_FAIL;
         if (have_pos && ehr >= 0) {
-            HRESULT hr;
-            { tt::AppCall app; hr = is->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, &np); }
-            if (hr < 0 && end >= pos) { tt::AppCall app; hr = is->Seek(-(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np); }   /* SET refused */
+            HRESULT hr = tt_istream_seek(is, (int64_t)pos, 0 /* STREAM_SEEK_SET */, &np);
+            if (hr < 0 && end >= pos) hr = tt_istream_seek(is, -(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np);   /* SET refused */
             if (hr < 0) return hr;
             left = end > pos ? end - pos : 0;
             exact = true;
         } else if (tt_probe_com_iface(is, 13, true)) {
             /* no end position: Stat's size from the start as a hint (a stream without Seek: assume position 0) */
             STATSTG_ stat = {};
-            HRESULT sthr;
-            { tt::AppCall app; sthr = is->Stat(&stat, 1 /* STATFLAG_NONAME */); }
+            HRESULT sthr = tt_istream_stat(is, &stat, sizeof(stat), 1 /* STATFLAG_NONAME */);
             if (sthr >= 0) {
                 if (stat.cbSize) left = stat.cbSize > pos ? stat.cbSize - pos : 0;
                 /* STATFLAG_NONAME ignored: the name is CoTaskMemAlloc'd */
@@ -11549,18 +11503,20 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
             if (!left) left = ~0ull;   /* a hint of 0 (or already past it): read on */
         }
     }
-    char *buf = (char *)tt_heap_alloc(65536, false);
-    if (!buf) return E_OUTOFMEMORY;
-    refs.hold(buf, tt_heap_free);
+    char buf[4096];
     while (left) {
-        ULONG want = left < 65536u ? (ULONG)left : 65536u, got = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = st->Read(buf, want, &got); }
-        if (hr < 0 || !got) break;
-        if (got > want) got = want;   /* a stream that reports more than it was asked for */
-        if ((size_t)got > out->max_size() - out->size()) { out->clear(); return E_OUTOFMEMORY; }
-        out->append(buf, got);
-        if (hr == S_FALSE) break;
+        size_t want = left < sizeof(buf) ? (size_t)left : sizeof(buf), got = 0;
+        HRESULT hr = tt_istream_read_exact(st, buf, want, &got, S_FALSE);
+        if (got) {
+            size_t need = 0;
+            if (!tt::checked_add(out->size(), got, &need) || !tt::try_str_reserve(*out, need)) {
+                out->clear();
+                return E_OUTOFMEMORY;
+            }
+            out->append(buf, got);
+        }
+        if (hr == E_OUTOFMEMORY) { out->clear(); return E_OUTOFMEMORY; }
+        if (hr < 0 || hr == S_FALSE || !got) break;
         if (left != ~0ull && !(left -= got) && !exact) left = ~0ull;   /* past a Stat hint: on to the real end */
     }
     return S_OK;

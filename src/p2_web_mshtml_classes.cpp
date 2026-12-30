@@ -32,6 +32,7 @@
 #include "util/io_threads.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
@@ -396,13 +397,22 @@ static inline void com_rel_m(void *p)
 }
 
 template <class T>
+static inline void drop_pinned_sp(void *x)
+{
+    if (tt_unwind_ending) return;
+    auto *h = static_cast<std::shared_ptr<T> *>(x);
+    std::shared_ptr<T> local(std::move(*h));
+    delete h;
+}
+
+template <class T>
 static inline T *pin_sp(tt::CallRefs &refs, std::shared_ptr<T> &sp)
 {
     if (!sp) return nullptr;
     T *p = sp.get();
     auto *h = new (std::nothrow) std::shared_ptr<T>(std::move(sp));
     if (!h) return nullptr;
-    refs.hold(h, [](void *x) { delete static_cast<std::shared_ptr<T> *>(x); });
+    refs.hold(h, drop_pinned_sp<T>);
     return p;
 }
 
@@ -2147,31 +2157,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
-            struct LoadScratch { ULONG got; uint8_t chunk[65536]; };
-            tt::CallRefs refs;
-            auto *raw = new (std::nothrow) tt::TryBuf();
+            tt::Box<tt::TryBuf> raw;
             if (!raw) return E_OUTOFMEMORY;
-            refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-            auto *sc = static_cast<LoadScratch *>(tt_heap_alloc(sizeof(LoadScratch), false));
-            if (!sc) return E_OUTOFMEMORY;
-            refs.hold(sc, tt_heap_free);
-            for (;;) {
-                ULONG want = raw->size() == 0 ? 4096u : (ULONG)sizeof(sc->chunk);
-                sc->got = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = pStm->Read(sc->chunk, want, &sc->got); }
-                if (err_hr(hr)) return hr;
-                ULONG got = sc->got;
-                if (got == 0) break;
-                if (got > want) return E_FAIL;
-                if (!raw->append(sc->chunk, got)) return E_OUTOFMEMORY;
-                if (hr == S_FALSE) break;
-            }
-            refs.undo(sc);
+            HRESULT hr = tt_istream_read_all(pStm, *raw);
+            if (err_hr(hr)) return hr;
             {
                 std::u16string html = tt_mshtml::tt_mshtml_decode_html(
                     raw->size() ? std::string((const char *)raw->data(), raw->size()) : std::string());
-                refs.undo(raw);
+                raw->reset();
                 o_->ensure_about_blank_moniker();
                 o_->ingest_html(html, false);
             }
@@ -2188,18 +2181,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
-            tt::CallRefs refs;
-            void *gbuf;
-            size_t utf8_sz;
-            {   /* staged, then gone before Write: a stream that unwinds leaks no host copy */
-                std::string utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
-                gbuf = stage_guest_bytes_m(refs, utf8.data(), utf8.size());
-                utf8_sz = utf8.size();
-            }
-            if (!gbuf) return E_OUTOFMEMORY;
-            ULONG written = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)utf8_sz, &written); }
+            tt::Box<std::string> utf8;
+            if (!utf8) return E_OUTOFMEMORY;
+            *utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
+            HRESULT hr = tt_istream_write_exact(pStm, utf8->data(), utf8->size(), nullptr, E_FAIL);
             if (ok_hr(hr) && fClearDirty) {
                 tt::ScopedLock lk2(o_->mu_); o_->dirty_ = false; lk2.unlock();
             }
@@ -3116,40 +3101,20 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {3})) return E_INVALIDARG;
-                struct HistReadScratch { uint32_t len; ULONG cb; uint8_t buf[65536]; };
-                tt::CallRefs refs;
-                auto *sc = static_cast<HistReadScratch *>(tt_heap_alloc(sizeof(HistReadScratch), true));
-                if (!sc) return E_OUTOFMEMORY;
-                refs.hold(sc, tt_heap_free);
-                HRESULT hr;
-                { tt::AppCall app; hr = pStream->Read(&sc->len, sizeof(sc->len), &sc->cb); }
-                uint32_t len = sc->len;
+                uint32_t len = 0;
+                HRESULT hr = tt_istream_read_exact(pStream, &len, sizeof(len), nullptr, E_FAIL);
                 size_t want_bytes = 0;
-                if (ok_hr(hr) && sc->cb == sizeof(sc->len) && len > 0 &&
-                    tt::checked_mul((size_t)len, sizeof(WCHAR), &want_bytes)) {
-                    auto *raw = new (std::nothrow) tt::TryBuf();
+                if (ok_hr(hr) && len > 0 && tt::checked_mul((size_t)len, sizeof(WCHAR), &want_bytes)) {
+                    tt::Box<tt::TryBuf> raw;
                     if (!raw) return E_OUTOFMEMORY;
-                    refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-                    size_t left = want_bytes;
-                    bool read_ok = true;
-                    while (left > 0) {
-                        ULONG chunk = left > sizeof(sc->buf) ? (ULONG)sizeof(sc->buf) : (ULONG)left;
-                        sc->cb = 0;
-                        { tt::AppCall app; hr = pStream->Read(sc->buf, chunk, &sc->cb); }
-                        ULONG got = sc->cb;
-                        if (err_hr(hr) || got == 0 || got > chunk || !raw->append(sc->buf, got)) {
-                            read_ok = false;
-                            break;
-                        }
-                        left -= got;
-                    }
-                    if (read_ok && raw->size() == want_bytes) {
-                        std::u16string u((const char16_t *)raw->data(), len);
+                    hr = tt_istream_read_all(pStream, *raw, want_bytes);
+                    if (ok_hr(hr) && raw->size() == want_bytes) {
+                        std::u16string u;
+                        if (!tt::try_str_reserve(u, len)) return E_OUTOFMEMORY;
+                        u.assign((const char16_t *)raw->data(), len);
                         tt::ScopedLock lk2(o_->mu_); o_->url_ = std::move(u); lk2.unlock();
                     }
-                    refs.undo(raw);
                 }
-                refs.undo(sc);
             }
             if (o_->doc_ext_) {
                 o_->doc_ext_->post_set_title();
@@ -3163,32 +3128,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {4})) return E_INVALIDARG;
-                struct HistWriteScratch { uint32_t len; ULONG cb; uint8_t buf[65536]; };
-                tt::CallRefs refs;
-                auto *u_box = new (std::nothrow) std::u16string();
+                tt::Box<std::u16string> u_box;
                 if (!u_box) return E_OUTOFMEMORY;
-                refs.hold(u_box, [](void *x) { delete static_cast<std::u16string *>(x); });
-                tt::ScopedLock lk2(o_->mu_); *u_box = o_->url_; lk2.unlock();
+                { tt::ScopedLock lk2(o_->mu_); *u_box = o_->url_; }
                 uint32_t len = (uint32_t)std::min<size_t>(u_box->size(), UINT32_MAX / sizeof(WCHAR));
-                auto *sc = static_cast<HistWriteScratch *>(tt_heap_alloc(sizeof(HistWriteScratch), true));
-                if (!sc) return E_OUTOFMEMORY;
-                refs.hold(sc, tt_heap_free);
-                sc->len = len;
-                HRESULT hr = S_OK;
-                { tt::AppCall app; hr = pStream->Write(&sc->len, sizeof(sc->len), &sc->cb); }
-                if (ok_hr(hr) && len > 0) {
-                    const uint8_t *p = reinterpret_cast<const uint8_t *>(u_box->data());
-                    size_t left = (size_t)len * sizeof(WCHAR);
-                    while (left > 0) {
-                        ULONG chunk = left > sizeof(sc->buf) ? (ULONG)sizeof(sc->buf) : (ULONG)left;
-                        memcpy(sc->buf, p, chunk);
-                        sc->cb = 0;
-                        { tt::AppCall app; hr = pStream->Write(sc->buf, chunk, &sc->cb); }
-                        if (err_hr(hr) || sc->cb != chunk) break;
-                        p += chunk;
-                        left -= chunk;
-                    }
-                }
+                HRESULT hr = tt_istream_write_exact(pStream, &len, sizeof(len), nullptr, E_FAIL);
+                if (ok_hr(hr) && len > 0)
+                    (void)tt_istream_write_all(pStream, u_box->data(), (size_t)len * sizeof(WCHAR));
             }
             return S_OK;
         }
@@ -4508,30 +4454,32 @@ public:
 
     void fire_property_changed(DISPID dispid)
     {
-        auto *snap = new (std::nothrow) std::vector<std::shared_ptr<IPropertyNotifySink_m>>();
-        if (!snap) return;
-        tt::ScopedLock lk2(mu_);
-        for (const auto &kv : prop_sinks_) snap->push_back(kv.second);
-        lk2.unlock();
-        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<std::shared_ptr<IPropertyNotifySink_m>> *>(p); });
+        tt::BoxVec<std::shared_ptr<IPropertyNotifySink_m>> snap_box;
+        if (!snap_box.v) return;
+        auto *snap = snap_box.v;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(*snap, prop_sinks_.size())) return;
+            for (const auto &kv : prop_sinks_) snap->push_back(kv.second);
+        }
         for (const auto &s : *snap) {
             if (s && tt_probe_com_slots(s.get(), {3})) {
                 tt::AppCall app;
                 s->OnChanged(dispid);
             }
         }
-        snap_u.end();
-        delete snap;
     }
 
     bool fire_doc_cp_event(DISPID dispid, IDispatch *ev_obj)
     {
-        auto *snap = new (std::nothrow) std::vector<DocEventSink>();
-        if (!snap) return false;
-        tt::ScopedLock lk2(mu_);
-        *snap = event_sinks_;
-        lk2.unlock();
-        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<DocEventSink> *>(p); });
+        tt::BoxVec<DocEventSink> snap_box;
+        if (!snap_box.v) return false;
+        auto *snap = snap_box.v;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(*snap, event_sinks_.size())) return false;
+            *snap = event_sinks_;
+        }
         static const GUID kGuidNull = {};
         bool cancelled = false;
         for (const auto &s : *snap) {
@@ -4556,8 +4504,6 @@ public:
             if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE) cancelled = true;
             tt_VariantClear(&res);
         }
-        snap_u.end();
-        delete snap;
         return cancelled;
     }
 
@@ -5908,9 +5854,8 @@ class CUriObj final : public IUri_m {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             SelfPinM<CUriObj> pin(o_);
             auto read_exact = [&](void *dst, ULONG n, HRESULT &hr_out) -> bool {
-                ULONG got = 0;
-                { tt::AppCall app; hr_out = pStm->Read(dst, n, &got); }
-                return !err_hr(hr_out) && got == n;
+                hr_out = tt_istream_read_exact(pStm, dst, n, nullptr, E_FAIL);
+                return ok_hr(hr_out);
             };
             uint32_t first = 0;
             HRESULT hr = S_OK;
@@ -5918,23 +5863,9 @@ class CUriObj final : public IUri_m {
 
             auto read_to_buf = [&](size_t bytes, tt::TryBuf &out, HRESULT &hr_out) -> bool {
                 if (!bytes) return true;
-                struct ChunkScratch { ULONG got; uint8_t buf[65536]; };
-                auto *sc = static_cast<ChunkScratch *>(tt_heap_alloc(sizeof(ChunkScratch), false));
-                if (!sc) { hr_out = E_OUTOFMEMORY; return false; }
-                tt::UnwindUndo sc_u(sc, tt_heap_free);
-                size_t rem = bytes;
-                while (rem > 0) {
-                    ULONG want = (ULONG)(rem < sizeof(sc->buf) ? rem : sizeof(sc->buf));
-                    sc->got = 0;
-                    { tt::AppCall app; hr_out = pStm->Read(sc->buf, want, &sc->got); }
-                    if (err_hr(hr_out) || sc->got == 0) { sc_u.end(); tt_heap_free(sc); return false; }
-                    ULONG take = sc->got < want ? sc->got : want;
-                    if (!out.append(sc->buf, take)) { sc_u.end(); tt_heap_free(sc); hr_out = E_OUTOFMEMORY; return false; }
-                    rem -= take;
-                }
-                sc_u.end();
-                tt_heap_free(sc);
-                return true;
+                size_t base = out.size();
+                hr_out = tt_istream_read_all(pStm, out, bytes, true);
+                return ok_hr(hr_out) && (out.size() - base) == bytes;
             };
             std::u16string s;
             DWORD flags = Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m;
@@ -6043,9 +5974,7 @@ class CUriObj final : public IUri_m {
             }
             /* Uninitialized CUri: 7-DWORD header + 0 property count (size 34 = 8*4 + 2). */
             DWORD hdr[8] = { 34, 0, 0, 0, 0, 0, 0, 0 };
-            ULONG written = 0;
-            tt::AppCall app;
-            return pStm->Write(hdr, sizeof hdr, &written);
+            return tt_istream_write_exact(pStm, hdr, sizeof hdr, nullptr, E_FAIL);
         }
         HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
         {
@@ -6137,8 +6066,7 @@ class CUriObj final : public IUri_m {
             if (err_hr(hr)) return hr;
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY;
             DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
-            ULONG written = 0;
-            { tt::AppCall app; hr = pStm->Write(mhdr, sizeof mhdr, &written); }
+            hr = tt_istream_write_exact(pStm, mhdr, sizeof mhdr, nullptr, E_FAIL);
             if (err_hr(hr)) return hr;
             return o_->persist_.Save(pStm, FALSE);
         }
@@ -6149,10 +6077,8 @@ class CUriObj final : public IUri_m {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             SelfPinM<CUriObj> pin(o_);
             DWORD mhdr[2] = {};
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = pStm->Read(mhdr, sizeof mhdr, &got); }
-            if (err_hr(hr) || got != sizeof mhdr) return err_hr(hr) ? hr : E_FAIL;
+            HRESULT hr = tt_istream_read_exact(pStm, mhdr, sizeof mhdr, nullptr, E_FAIL);
+            if (err_hr(hr)) return hr;
             hr = o_->persist_.Load(pStm);
             if (err_hr(hr)) return hr;
             return o_->QueryInterface(riid, ppv);
@@ -7538,19 +7464,15 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     post_u.held(ptok);
                 }
 
-                void *buf = tt_heap_alloc(0x20000, false);
                 auto *body = new (std::nothrow) tt::TryBuf();
-                if (buf) refs.hold(buf, free_guest_heap_m);
-                if (body) refs.hold(body, [](void *x) { delete static_cast<tt::TryBuf *>(x); });
-                if (buf && body) {
+                if (body) {
+                    refs.hold(body, [](void *x) { delete static_cast<tt::TryBuf *>(x); });
+                    char chunk[4096];
                     for (;;) {
-                        ULONG got = 0;
-                        HRESULT rhr = E_FAIL;
-                        { tt::AppCall ac; rhr = pstm->Read(buf, 0x20000, &got); }
-                        if (err_hr(rhr) || got == 0) break;
-                        if (got > 0x20000) break;
-                        if (!body->append(buf, got)) break;
-                        if (rhr == S_FALSE) break;
+                        size_t got = 0;
+                        HRESULT rhr = tt_istream_read_exact(pstm, chunk, sizeof(chunk), &got, S_FALSE);
+                        if (got && !body->append(chunk, got)) break;
+                        if (err_hr(rhr) || rhr == S_FALSE || !got) break;
                     }
                 }
                 {
@@ -7567,7 +7489,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 }
                 PostToken::drain_refs();
                 if (body) refs.undo(body);
-                if (buf) refs.undo(buf);
             } else {
                 tt::ScopedLock lk3(mu_);
                 http_post_stream_done_ = true;
@@ -7706,7 +7627,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                                 post_stm_h = new (std::nothrow) std::shared_ptr<IStream_m>(std::move(sp_stm));
                                 if (post_stm_h) {
                                     post_stm_p = post_stm_h->get();
-                                    refs.hold(post_stm_h, [](void *x) { delete static_cast<std::shared_ptr<IStream_m> *>(x); });
+                                    refs.hold(post_stm_h, drop_pinned_sp<IStream_m>);
                                 }
                             }
                         }
@@ -7785,7 +7706,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                         if (neg_sp) {
                             neg_h = new (std::nothrow) std::shared_ptr<IHttpNegotiate_m>(std::move(neg_sp));
                             if (neg_h) {
-                                refs.hold(neg_h, [](void *x) { delete static_cast<std::shared_ptr<IHttpNegotiate_m> *>(x); });
+                                refs.hold(neg_h, drop_pinned_sp<IHttpNegotiate_m>);
                                 WCHAR *extra = nullptr;
                                 WCHAR *gurl = stage_guest_wstr_m(refs, url);
                                 WCHAR *gempty = stage_guest_wstr_m(refs, std::u16string{});
@@ -7823,7 +7744,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 { tt::AppCall ac; phr = pOIBindInfo->GetBindString(BINDSTRING_POST_COOKIE_m, &pc, 1, &fetched); }
                 if (phr >= 0 && pc) tt_CoTaskMemFree(pc);
             }
-            if (post_stm_p) { tt::AppCall ac; post_stm_p->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
+            if (post_stm_p) (void)tt_istream_seek(post_stm_p, 0, 0 /* STREAM_SEEK_SET */, nullptr);
         }
 
         bool sync_mode = !(bindf & BINDF_ASYNCHRONOUS_m) && !(grfPI & PI_FORCE_ASYNC_m);
@@ -8304,25 +8225,9 @@ public:
                             if (!err_hr(bhr) && stm) {
                                 tt::UnwindUndo stm_u(stm, [](void *x) { tt::com_release_safe(static_cast<IStream_m *>(x)); });
                                 if (tt_probe_com_slots(stm, {3})) {
-                                    constexpr size_t kMkChunk = 65536;
-                                    void *chunk = tt_heap_alloc(kMkChunk, false);
-                                    if (!chunk) {
-                                        oom = true;
-                                    } else {
-                                        mk_refs.hold(chunk, free_guest_heap_m);
-                                        ok = true;
-                                        for (;;) {
-                                            ULONG got = 0;
-                                            HRESULT rhr = E_FAIL;
-                                            { tt::AppCall ac; rhr = stm->Read(chunk, (ULONG)kMkChunk, &got); }
-                                            if (err_hr(rhr)) { ok = false; break; }
-                                            if (got == 0) break;
-                                            if (got > kMkChunk) { ok = false; break; }
-                                            if (!body->append(chunk, got)) { ok = false; oom = true; break; }
-                                            if (rhr == S_FALSE) break;
-                                        }
-                                        mk_refs.undo(chunk);
-                                    }
+                                    HRESULT rhr = tt_istream_read_all(stm, *body);
+                                    if (rhr == E_OUTOFMEMORY) oom = true;
+                                    else if (!err_hr(rhr)) ok = true;
                                 }
                                 stm_u.end();
                                 tt::com_release_safe(stm);
@@ -9108,11 +9013,9 @@ public:
              !tt_mem_readable(ppUnk, bytes)))
             return E_POINTER;
         SelfPinM<PropertyPageObj> pin(this);
-        tt::CallRefs refs;
-        using UnkVec = std::vector<std::shared_ptr<tt::IUnknown>>;
-        auto *next = new (std::nothrow) UnkVec();
-        if (!next) return E_OUTOFMEMORY;
-        refs.hold(next, [](void *x) { delete static_cast<UnkVec *>(x); });
+        tt::BoxVec<std::shared_ptr<tt::IUnknown>> next_box;
+        if (!next_box.v) return E_OUTOFMEMORY;
+        auto *next = next_box.v;
         if (cObjects > 0) {
             if (!tt::try_vec_grow(*next, cObjects)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cObjects; i++) {

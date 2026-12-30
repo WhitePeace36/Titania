@@ -9876,6 +9876,7 @@ run "test_h49_p0_com1_nextp_1440 (Bug Hunt 49 P0 Wave 3: H49-COM-01/02/05, H49-U
 run "test_h49_p1_av6_com4_5_1440 (Bug Hunt 49 W6 H49-AV-06 locked STL OOM guards across 16 files + H49-COM-05 mfdxgi D3D12Staging chained-SEH teardown)" "TEST_H49_P1_AV6_COM4_5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h49_p1_av6_com4_5_1440.exe
 run "test_h49_p1_uni4_com5_rem_1440 (Bug Hunt 49 Wave 11: H49-UNI-04/07/09, H49-COM-05/07, H49-PRF-08 across 14 files)" "TEST_H49_P1_UNI4_COM5_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=0 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h49_p1_uni4_com5_rem_1440.exe
 run "test_h49_p1_prf7_com2_4_1440 (Bug Hunt 49 Wave 8: H49-PRF-07 XMM6-15/WaveSlot/winsta, H49-COM-02/03/05 & H49-UNI-03/04 across 14 files)" "TEST_H49_P1_PRF7_COM2_4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h49_p1_prf7_com2_4_1440.exe
+run "test_h49_p1_uni3_istream_1440 (Bug Hunt 48/49 Guest IStream Unification H48-UNI-03/H49-UNI-03 + H49-COM-02/COM-04/UNI-04/UNI-08)" "TEST_H49_P1_UNI3_ISTREAM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h49_p1_uni3_istream_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -542,10 +542,16 @@ static WINAPI HRESULT tt_ReadClassStg(IStorage_ *stg, GUID *clsid)
 {
     if (!stg || !clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_INVALIDARG_;
     if (!tt_probe_com_iface(stg, 18, true)) return E_INVALIDARG_;
-    STATSTG_ st = {};
+    auto *st = static_cast<STATSTG_ *>(tt_heap_alloc(sizeof(STATSTG_), true));
+    if (!st) return E_OUTOFMEMORY_;
+    tt::UnwindUndo st_u(st, tt_heap_free);
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->Stat(&st, 1 /* STATFLAG_NONAME */); }
-    GUID res = hr >= 0 ? st.clsid : CLSID_NULL_;
+    { tt::AppCall app; hr = stg->Stat(st, 1 /* STATFLAG_NONAME */); }
+    GUID res = hr >= 0 ? st->clsid : CLSID_NULL_;
+    WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
+    st_u.end();
+    tt_heap_free(st);
+    if (pwcs) tt_CoTaskMemFree(pwcs);
     if (!tt_poke_copy(clsid, &res, sizeof res)) return E_POINTER_;
     return hr;
 }
@@ -711,8 +717,10 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, OleBuf *out)
     HRESULT shr = E_FAIL;
     { tt::AppCall app; shr = s->Stat(&os->st, 1 /* STATFLAG_NONAME */); }
     uint64_t left = shr >= 0 ? os->st.cbSize : ~0ull;
+    WCHAR *pwcs = shr >= 0 ? os->st.pwcsName : nullptr;
     os_u.end();
     tt_heap_free(os);
+    if (pwcs) tt_CoTaskMemFree(pwcs);
     HRESULT res = tt_istream_read_all(s, *out->p, left);
     s_u.end();
     tt::com_release_safe(s);
@@ -746,11 +754,16 @@ static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHA
 {
     if (!stg || !tt_probe_com_iface(stg, 18, true)) return E_INVALIDARG_;
     /* Win11 probes existing "\1CompObj" with STGM_SHARE_EXCLUSIVE before Stat + CreateStream */
-    WCHAR gname[16];
-    copy_stg_name(gname, compobj_name);
-    IStream_ *existing = nullptr;
+    struct OpenStage { WCHAR name[16]; IStream_ *s; };
+    auto *os = static_cast<OpenStage *>(tt_heap_alloc(sizeof(OpenStage), true));
+    if (!os) return E_OUTOFMEMORY_;
+    tt::UnwindUndo os_u(os, tt_heap_free);
+    copy_stg_name(os->name, compobj_name);
     HRESULT ohr = E_FAIL;
-    { tt::AppCall app; ohr = stg->OpenStream(gname, nullptr, 0x10 /* STGM_SHARE_EXCLUSIVE */, 0, &existing); }
+    { tt::AppCall app; ohr = stg->OpenStream(os->name, nullptr, 0x10 /* STGM_SHARE_EXCLUSIVE */, 0, &os->s); }
+    IStream_ *existing = os->s;
+    os_u.end();
+    tt_heap_free(os);
     if (ohr >= 0 && existing && tt_probe_com_iface(existing, 3, true)) { tt::AppCall app; existing->Release(); }
     GUID clsid = CLSID_NULL_;
     tt_ReadClassStg(stg, &clsid);
@@ -854,31 +867,36 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
 static WINAPI HRESULT tt_SetConvertStg(IStorage_ *stg, BOOL convert)
 {
     if (!stg || !tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG_;
-    WCHAR gname[16];
-    copy_stg_name(gname, ole_name);
-    IStream_ *s = nullptr;
+    struct OpenStage { WCHAR name[16]; IStream_ *s; };
+    auto *os = static_cast<OpenStage *>(tt_heap_alloc(sizeof(OpenStage), true));
+    if (!os) return E_OUTOFMEMORY_;
+    tt::UnwindUndo os_u(os, tt_heap_free);
+    copy_stg_name(os->name, ole_name);
     bool created = false;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->OpenStream(gname, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &s); }
+    { tt::AppCall app; hr = stg->OpenStream(os->name, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &os->s); }
     if (hr == (HRESULT)0x80030002 /* STG_E_FILENOTFOUND */) {
-        { tt::AppCall app; hr = stg->CreateStream(gname, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
+        { tt::AppCall app; hr = stg->CreateStream(os->name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &os->s); }
         created = (hr >= 0);
     }
+    IStream_ *s = os->s;
+    os_u.end();
+    tt_heap_free(os);
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
     tt::CallRefs refs;
     refs.hold(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
     if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG_;
     uint8_t d[20] = {};
-    ULONG got = 0;
-    if (!created) { tt::AppCall app; s->Read(d, sizeof d, &got); }
-    else { d[0] = 1; d[3] = 2; }
+    if (!created) {
+        (void)tt_istream_read_exact(s, d, sizeof d, nullptr, S_FALSE);
+    } else {
+        d[0] = 1; d[3] = 2;
+    }
     DWORD flags = d[4] | (d[5] << 8) | (d[6] << 16) | ((DWORD)d[7] << 24);
     DWORD nf = convert ? (flags | 4u) : (flags & ~4u);
     for (int i = 0; i < 4; i++) d[4 + i] = (uint8_t)(nf >> (i * 8));
-    { tt::AppCall app; s->Seek(0, 0, nullptr); }
-    ULONG put = 0;
-    { tt::AppCall app; hr = s->Write(d, sizeof d, &put); }
-    return hr;
+    (void)tt_istream_seek(s, 0, 0, nullptr);
+    return tt_istream_write_exact(s, d, sizeof d, nullptr, (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */);
 }
 static WINAPI HRESULT tt_GetConvertStg(IStorage_ *stg)
 {

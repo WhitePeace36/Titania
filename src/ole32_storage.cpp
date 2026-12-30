@@ -23,6 +23,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/keep_errno.h"
 #include "util/live_com.h"
 #include "util/call_refs.h"
@@ -250,10 +251,31 @@ struct LockBytesBacking final : cfb::Backing {
         if (locked) call([&] { return lb->UnlockRegion(0x7FFFFF80ULL, 1, 2); });
         call([&] { return lb->Release(); });
     }
+    HRESULT stat_lb(STATSTG *out)
+    {
+        if (own) {
+            STATSTG st = {};
+            HRESULT hr = lb->Stat(&st, STATFLAG_NONAME);
+            WCHAR *pwcs = hr >= 0 ? st.pwcsName : nullptr;
+            if (hr >= 0) { *out = st; out->pwcsName = nullptr; }
+            if (pwcs) tt_CoTaskMemFree(pwcs);
+            return hr;
+        }
+        auto *st = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+        if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
+        tt::UnwindUndo st_u(st, tt_heap_free, false);
+        HRESULT hr = call([&] { return lb->Stat(st, STATFLAG_NONAME); });
+        WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
+        if (hr >= 0) { *out = *st; out->pwcsName = nullptr; }
+        st_u.end();
+        tt_heap_free(st);
+        if (pwcs) tt_CoTaskMemFree(pwcs);
+        return hr;
+    }
     HRESULT acquire_lock()
     {
         STATSTG st = {};
-        if (call([&] { return lb->Stat(&st, STATFLAG_NONAME); }) >= 0 && (st.grfLocksSupported & 2u /* LOCK_EXCLUSIVE */)) {
+        if (stat_lb(&st) >= 0 && (st.grfLocksSupported & 2u /* LOCK_EXCLUSIVE */)) {
             HRESULT hr = call([&] { return lb->LockRegion(0x7FFFFF80ULL, 1, 2); });
             if (hr < 0) return hr;
             locked = true;
@@ -270,60 +292,68 @@ struct LockBytesBacking final : cfb::Backing {
             if (n > end - off) n = (size_t)(end - off);
         }
         if (!n) return S_OK;
-        uint8_t *bounce = nullptr;
+        struct ReadStage { ULONG r; uint8_t buf[1]; };
+        ReadStage *stage = nullptr;
         size_t bcap = 0;
         if (!own) {
             bcap = std::min<size_t>(n, 65536u);
-            bounce = (uint8_t *)tt_heap_alloc(bcap, false);
-            if (!bounce) return cfb::STG_E_INSUFFICIENTMEMORY;
+            stage = static_cast<ReadStage *>(tt_heap_alloc(offsetof(ReadStage, buf) + bcap, false));
+            if (!stage) return cfb::STG_E_INSUFFICIENTMEMORY;
         }
-        tt::UnwindUndo b_u(bounce, tt_heap_free, false);
+        tt::UnwindUndo b_u(stage, tt_heap_free, false);
         HRESULT res = S_OK;
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), r = 0;
-            void *dst = own ? buf : (void *)bounce;
-            HRESULT hr = call([&] { return lb->ReadAt(off, dst, k, &r); });
+            void *dst = own ? buf : (void *)stage->buf;
+            ULONG *pr = own ? &r : &stage->r;
+            *pr = 0;
+            HRESULT hr = call([&] { return lb->ReadAt(off, dst, k, pr); });
             if (hr < 0) { res = hr; break; }
+            r = *pr;
             if (r > k) r = k;
-            if (!own && r) memcpy(buf, bounce, r);
+            if (!own && r) memcpy(buf, stage->buf, r);
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
-            if (r < k) break;   /* the end: no ReadAt at it (bug: one more, the Guild Wars 2 crash class) */
+            if (!r || hr == S_FALSE || (!end_known && r < k)) break;   /* the end: no ReadAt at it (bug: one more, the Guild Wars 2 crash class) */
         }
         b_u.end();
-        if (bounce) tt_heap_free(bounce);
+        if (stage) tt_heap_free(stage);
         return res;
     }
     HRESULT write(uint64_t off, const void *buf, size_t n) override
     {
         if (!n) return S_OK;
-        uint8_t *bounce = nullptr;
+        struct WriteStage { ULONG w; uint8_t buf[1]; };
+        WriteStage *stage = nullptr;
         size_t bcap = 0;
         if (!own) {
             bcap = std::min<size_t>(n, 65536u);
-            bounce = (uint8_t *)tt_heap_alloc(bcap, false);
-            if (!bounce) return cfb::STG_E_INSUFFICIENTMEMORY;
+            stage = static_cast<WriteStage *>(tt_heap_alloc(offsetof(WriteStage, buf) + bcap, false));
+            if (!stage) return cfb::STG_E_INSUFFICIENTMEMORY;
         }
-        tt::UnwindUndo b_u(bounce, tt_heap_free, false);
+        tt::UnwindUndo b_u(stage, tt_heap_free, false);
         HRESULT res = S_OK;
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), w = 0;
-            if (!own) memcpy(bounce, buf, k);
-            const void *src = own ? buf : (const void *)bounce;
-            HRESULT hr = call([&] { return lb->WriteAt(off, src, k, &w); });
+            if (!own) memcpy(stage->buf, buf, k);
+            const void *src = own ? buf : (const void *)stage->buf;
+            ULONG *pw = own ? &w : &stage->w;
+            *pw = 0;
+            HRESULT hr = call([&] { return lb->WriteAt(off, src, k, pw); });
             if (hr < 0) { res = hr; break; }
+            w = *pw;
             if (!w) { res = cfb::STG_E_WRITEFAULT; break; }
             if (w > k) w = k;
             off += w; n -= w; buf = (const uint8_t *)buf + w;
             if (end_known && off > end) end = off;
         }
         b_u.end();
-        if (bounce) tt_heap_free(bounce);
+        if (stage) tt_heap_free(stage);
         return res;
     }
     HRESULT size(uint64_t *n) override
     {
         STATSTG st = {};
-        HRESULT hr = call([&] { return lb->Stat(&st, STATFLAG_NONAME); });
+        HRESULT hr = stat_lb(&st);
         if (hr < 0) return hr;
         *n = st.cbSize;
         return S_OK;
@@ -725,9 +755,8 @@ public:
             if (!tt_probe_com_iface(dst, 6, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
                 return cfb::STG_E_INVALIDPOINTER;
         }
-        uint64_t dpos;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
-        HRESULT dh;
-        { tt::AppCall app; dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); }
+        uint64_t dpos = 0;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
+        HRESULT dh = tt_istream_seek(dst, 0, 1 /* STREAM_SEEK_CUR */, &dpos);
         if (dh < 0) return dh;
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
@@ -740,10 +769,11 @@ public:
             if (n && !buf) return E_OUTOFMEMORY;
             tt::UnwindUndo buf_u(buf, tt_heap_free);
             while (n) {
-                ULONG got = 0, put = 0;
+                ULONG got = 0;
                 if ((hr = Read(buf, (ULONG)std::min<uint64_t>(n, 65536u), &got)) < 0 || !got) break;
                 total_r += got;
-                { tt::AppCall app; hr = dst->Write(buf, got, &put); }
+                size_t put = 0;
+                hr = tt_istream_write_exact(dst, buf, got, &put, cfb::STG_E_WRITEFAULT);
                 total_w += put;
                 if (hr < 0) break;
                 n -= got;
@@ -1475,10 +1505,8 @@ public:
                     hr = t->read(n, off, buf, 65536, &got);
                 }
                 if (hr < 0 || !got) break;
-                ULONG w = 0;
-                { tt::AppCall app; hr = s->Write(buf, (ULONG)got, &w); }
-                if (hr < 0) break;
-                if (w < got) { hr = cfb::STG_E_WRITEFAULT; break; }   /* a move destroys the source after S_OK */
+                hr = tt_istream_write_exact(s, buf, got, nullptr, cfb::STG_E_WRITEFAULT);
+                if (hr < 0) break;   /* a move destroys the source after S_OK */
                 off += got;
             }
             refs.undo(buf);
@@ -1888,9 +1916,16 @@ tt::ComPtr<Storage> as_ours(IStorage *s)
 /* the storage a program's IStorage hands its calls on to, if it does so on this thread: Stat changes nothing and tells it */
 tt::ComPtr<Storage> behind(IStorage *s)
 {
-    STATSTG st = {};
+    auto *st = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+    if (!st) return {};
+    tt::UnwindUndo st_u(st, tt_heap_free);
     asked = nullptr;
-    { tt::AppCall app; s->Stat(&st, STATFLAG_NONAME); }
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = s->Stat(st, STATFLAG_NONAME); }
+    WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
+    st_u.end();
+    tt_heap_free(st);
+    if (pwcs) tt_CoTaskMemFree(pwcs);
     return as_ours(asked);
 }
 
@@ -2182,14 +2217,19 @@ static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, D
     tt::Box<ustr> path_b;
     if (!path_b) return cfb::STG_E_INSUFFICIENTMEMORY;
     if (has_name) *path_b = std::move(nm);
-    STATSTG st = {};
+    auto *st = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+    if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
+    tt::UnwindUndo st_u(st, tt_heap_free);
     HRESULT hr;
-    { tt::AppCall app; hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */); }
+    { tt::AppCall app; hr = priority->Stat(st, 0 /* STATFLAG_DEFAULT */); }
+    WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
+    st_u.end();
+    tt_heap_free(st);
     if (hr < 0) return hr;
     bool have_path = has_name;
-    if (st.pwcsName) {
-        bool ok = read_wstr_safe(st.pwcsName, *path_b);
-        tt_CoTaskMemFree(st.pwcsName);
+    if (pwcs) {
+        bool ok = read_wstr_safe(pwcs, *path_b);
+        tt_CoTaskMemFree(pwcs);
         if (!ok) {
             { tt::AppCall app; priority->Release(); }
             return cfb::STG_E_INVALIDPOINTER;
@@ -2272,17 +2312,35 @@ static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 static WINAPI HRESULT tt_StgIsStorageILockBytes(ILockBytes *lb)
 {
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
-    uint8_t sig[8] = {};
-    ULONG got = 0;
     static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
-    STATSTG st = {};
+    struct Stage { STATSTG st; uint8_t sig[8]; ULONG got; };
+    auto *sg = static_cast<Stage *>(tt_heap_alloc(sizeof(Stage), true));
+    if (!sg) return cfb::STG_E_INSUFFICIENTMEMORY;
+    tt::UnwindUndo sg_u(sg, tt_heap_free);
     HRESULT shr;
-    { tt::AppCall app; shr = lb->Stat(&st, STATFLAG_NONAME); }
-    if (shr >= 0 && st.cbSize < 8) return S_FALSE;   /* no Read past the program's end */
-    HRESULT hr;
-    { tt::AppCall app; hr = lb->ReadAt(0, sig, 8, &got); }
+    { tt::AppCall app; shr = lb->Stat(&sg->st, STATFLAG_NONAME); }
+    WCHAR *pwcs = shr >= 0 ? sg->st.pwcsName : nullptr;
+    if (pwcs) tt_CoTaskMemFree(pwcs);
+    if (shr >= 0 && sg->st.cbSize < 8) {   /* no Read past the program's end */
+        sg_u.end();
+        tt_heap_free(sg);
+        return S_FALSE;
+    }
+    ULONG off = 0;
+    HRESULT hr = S_OK;
+    while (off < 8) {
+        sg->got = 0;
+        { tt::AppCall app; hr = lb->ReadAt(off, sg->sig + off, 8 - off, &sg->got); }
+        if (hr < 0) break;
+        ULONG got = sg->got;
+        if (got == 0 || got > 8 - off || (shr < 0 && got < 8 - off)) break;
+        off += got;
+    }
+    bool match = (hr >= 0 && off == 8 && !memcmp(sg->sig, SIG, 8));
+    sg_u.end();
+    tt_heap_free(sg);
     if (hr < 0) return hr;
-    return got == 8 && !memcmp(sig, SIG, 8) ? S_OK : S_FALSE;
+    return match ? S_OK : S_FALSE;
 }
 
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode, DWORD reserved, IStorage **out)

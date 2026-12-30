@@ -27,6 +27,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/locked_copy.h"
 #include "util/disp_table.h"
 #include "util/oleaut_decl.h"
@@ -2183,48 +2184,43 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         return S_OK;
     }
     static constexpr uint32_t kCtrlStateMagic = 0x57425031u; /* "WBP1" */
+    static void read_stream_up_to(IStream_ *st, tt::TryBuf &out, size_t limit)
+    {
+        char chunk[4096];
+        while (out.size() < limit) {
+            size_t want = std::min<size_t>(sizeof(chunk), limit - out.size());
+            size_t got = 0;
+            HRESULT hr = tt_istream_read_exact(st, chunk, want, &got, S_FALSE);
+            if (got && !out.append(chunk, got)) break;
+            if (hr < 0 || hr == S_FALSE || !got) break;
+        }
+    }
     static std::string read_stream_exact_or_all(IStream_ *st, size_t *out_hdr_total)
     {
         if (out_hdr_total) *out_hdr_total = 0;
-        auto *body_p = new (std::nothrow) std::string();
-        if (!body_p) return {};
-        tt::UnwindUndo body_undo(body_p, [](void *p) { delete static_cast<std::string *>(p); });
-        void *gbuf = tt_heap_alloc(2048u, false);
-        if (!gbuf) { body_undo.end(); delete body_p; return {}; }
-        tt::UnwindUndo buf_undo(gbuf, tt_heap_free);
-        auto read_up_to = [&](size_t limit) {
-            while (body_p->size() < limit) {
-                ULONG ask = (ULONG)std::min<size_t>(2048u, limit - body_p->size());
-                ULONG g = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = st->Read(gbuf, ask, &g); }
-                if (FAILED(hr) || !g) break;
-                body_p->append(static_cast<const char *>(gbuf), std::min<size_t>(g, ask));
-            }
-        };
-        read_up_to(32u);
+        tt::Box<tt::TryBuf> body_b;
+        if (!body_b) return {};
+        read_stream_up_to(st, *body_b, 32u);
         bool done = false;
-        if (body_p->size() >= 32u) {
+        if (body_b->size() >= 32u) {
             uint32_t hdr[8];
-            memcpy(hdr, body_p->data(), sizeof hdr);
+            memcpy(hdr, body_b->data(), sizeof hdr);
             if (hdr[0] == 0x0000004Cu && hdr[4] == kCtrlStateMagic) {
                 const size_t total = hdr[3] ? 214u : 156u;
                 if (out_hdr_total) *out_hdr_total = total;
-                read_up_to(total);
+                read_stream_up_to(st, *body_b, total);
                 done = true;
             }
         }
-        if (!done && body_p->size() >= 4u) {
+        if (!done && body_b->size() >= 4u) {
             uint32_t magic0 = 0;
-            memcpy(&magic0, body_p->data(), sizeof magic0);
+            memcpy(&magic0, body_b->data(), sizeof magic0);
             if (magic0 == 0x0000004Cu) done = true;
         }
-        if (!done) read_up_to(tt_mshtml::kMaxHtml);
-        buf_undo.end();
-        tt_heap_free(gbuf);
-        std::string res = std::move(*body_p);
-        body_undo.end();
-        delete body_p;
+        if (!done) read_stream_up_to(st, *body_b, tt_mshtml::kMaxHtml);
+        std::string res;
+        if (!body_b->empty() && tt::try_str_reserve(res, body_b->size()))
+            res.assign(body_b->data(), body_b->size());
         return res;
     }
     bool apply_control_state(const std::string &bytes)
@@ -2297,25 +2293,26 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!stg || !tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG;
         SelfPin pin(this);
         static const WCHAR kContents[] = { 'C','o','n','t','e','n','t','s',0 };
-        WCHAR *gname = static_cast<WCHAR *>(tt_heap_alloc(sizeof kContents, false));
-        if (!gname) return E_OUTOFMEMORY;
-        memcpy(gname, kContents, sizeof kContents);
+        struct StgOpenStage { WCHAR name[9]; void *stm; };
+        auto *os = static_cast<StgOpenStage *>(tt_heap_alloc(sizeof(StgOpenStage), true));
+        if (!os) return E_OUTOFMEMORY;
+        memcpy(os->name, kContents, sizeof kContents);
         tt::CallRefs refs;
-        refs.hold(gname, tt_heap_free);
-        void *stm = nullptr;
+        refs.hold(os, tt_heap_free);
         HRESULT hr;
         {
             tt::AppCall app;
             hr = static_cast<IStorage_ie *>(stg)->OpenStream(
-                gname, nullptr, 0x10u /* STGM_READ|STGM_SHARE_EXCLUSIVE */, 0, &stm);
+                os->name, nullptr, 0x10u /* STGM_READ|STGM_SHARE_EXCLUSIVE */, 0, &os->stm);
         }
-        refs.undo(gname);
+        void *stm = os->stm;
+        if (SUCCEEDED(hr) && stm) refs.hold(stm, release_unk_safe);
+        refs.undo(os);
         if (FAILED(hr) || !stm) {
             /* OleLoad passes an empty storage for controls saved on Windows without our Contents stream. */
             if (hr == (HRESULT)0x80030002u /* STG_E_FILENOTFOUND */) return S_OK;
             return FAILED(hr) ? hr : S_OK;
         }
-        refs.hold(stm, release_unk_safe);
         return load_control_stream(stm);
     }
     HRESULT load_page_stream(void *stream, bool is_document)
@@ -2324,14 +2321,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!stream) return E_INVALIDARG;
         if (!tt_probe_com_iface(stream, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        auto *st = static_cast<IStream_ *>(stream);
-        return load_page(read_page_bytes([&](char *b, DWORD n, DWORD *got) {
-            ULONG g = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = st->Read(b, n, &g); }
-            *got = g;
-            return SUCCEEDED(hr);
-        }), true);
+        tt::Box<tt::TryBuf> body_b;
+        if (!body_b) return E_OUTOFMEMORY;
+        read_stream_up_to(static_cast<IStream_ *>(stream), *body_b, tt_mshtml::kMaxHtml);
+        std::string body;
+        if (!body_b->empty()) {
+            if (!tt::try_str_reserve(body, body_b->size())) return E_OUTOFMEMORY;
+            body.assign(body_b->data(), body_b->size());
+        }
+        return load_page(body, true);
     }
 
     std::string saved_page()
@@ -2392,21 +2390,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         if (!stream || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        void *gbuf = nullptr;
-        ULONG sz = 0;
-        {
-            const std::string bytes = serialize_control_state();
-            sz = (ULONG)bytes.size();
-            gbuf = tt_heap_alloc(sz ? sz : 1u, false);
-            if (!gbuf) return E_OUTOFMEMORY;
-            if (sz) memcpy(gbuf, bytes.data(), sz);
-        }
-        tt::UnwindUndo buf_undo(gbuf, tt_heap_free);
-        ULONG n = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = static_cast<IStream_ *>(stream)->Write(gbuf, sz, &n); }
-        buf_undo.end();
-        tt_heap_free(gbuf);
+        tt::Box<std::string> bytes;
+        if (!bytes) return E_OUTOFMEMORY;
+        *bytes = serialize_control_state();
+        HRESULT hr = tt_istream_write_exact(stream, bytes->data(), bytes->size(), nullptr, E_FAIL);
         if (SUCCEEDED(hr) && clear_dirty) { tt::ScopedLock lk(mu_); persist_dirty_ = false; }
         return hr;
     }
@@ -2415,43 +2402,32 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!stg || !tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
         static const WCHAR kContents[] = { 'C','o','n','t','e','n','t','s',0 };
-        WCHAR *gname = static_cast<WCHAR *>(tt_heap_alloc(sizeof kContents, false));
-        if (!gname) return E_OUTOFMEMORY;
-        memcpy(gname, kContents, sizeof kContents);
+        struct StgCreateStage { WCHAR name[9]; void *stm; };
+        auto *cs = static_cast<StgCreateStage *>(tt_heap_alloc(sizeof(StgCreateStage), true));
+        if (!cs) return E_OUTOFMEMORY;
+        memcpy(cs->name, kContents, sizeof kContents);
         tt::CallRefs refs;
-        refs.hold(gname, tt_heap_free);
-        void *stm = nullptr;
+        refs.hold(cs, tt_heap_free);
         HRESULT hr;
         {
             tt::AppCall app;
             hr = static_cast<IStorage_ie *>(stg)->CreateStream(
-                gname, 0x1011u /* STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE */, 0, 0, &stm);
+                cs->name, 0x1011u /* STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE */, 0, 0, &cs->stm);
         }
-        refs.undo(gname);
+        void *stm = cs->stm;
+        if (SUCCEEDED(hr) && stm) refs.hold(stm, release_unk_safe);
+        refs.undo(cs);
         if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
-        refs.hold(stm, release_unk_safe);
         return save_control_stream(stm, TRUE);
     }
     HRESULT save_page(void *stream)
     {
         if (!stream || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        void *gbuf = nullptr;
-        ULONG sz = 0;
-        {
-            const std::string bytes = saved_page();
-            sz = (ULONG)bytes.size();
-            gbuf = tt_heap_alloc(sz ? sz : 1u, false);
-            if (!gbuf) return E_OUTOFMEMORY;
-            if (sz) memcpy(gbuf, bytes.data(), sz);
-        }
-        tt::UnwindUndo buf_undo(gbuf, tt_heap_free);
-        ULONG n = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = static_cast<IStream_ *>(stream)->Write(gbuf, sz, &n); }
-        buf_undo.end();
-        tt_heap_free(gbuf);
-        return hr;
+        tt::Box<std::string> bytes;
+        if (!bytes) return E_OUTOFMEMORY;
+        *bytes = saved_page();
+        return tt_istream_write_exact(stream, bytes->data(), bytes->size(), nullptr, E_FAIL);
     }
 
     std::shared_ptr<const tt_mshtml::HtmlText> page_text()

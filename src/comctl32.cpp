@@ -21,6 +21,7 @@
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
 #include "util/str_conv.h"
@@ -3507,10 +3508,10 @@ void il_grow_max(imagelist *p, size_t count, size_t added = 1)
 {
     if (p->max_images <= 0) p->max_images = 1;
     if (count >= (size_t)p->max_images) {
-        int step = std::max((int)added, il_grow_aligned(p->grow)) + 1;
-        p->max_images = std::min(p->max_images + step, 65535);
-        if ((size_t)p->max_images <= count)
-            p->max_images = std::min((int)count + 1, 65535);
+        int64_t step = (int64_t)std::max<size_t>(added, (size_t)il_grow_aligned(p->grow)) + 1;
+        int64_t next = (int64_t)p->max_images + step;
+        if (count < (size_t)INT_MAX && next <= (int64_t)count) next = (int64_t)count + 1;
+        p->max_images = next > INT_MAX ? INT_MAX : (int)next;
     }
 }
 void il_init_default_palette(imagelist *p)
@@ -3625,18 +3626,28 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
     HANDLE br = g32<csb_t>("CreateSolidBrush")(bk); RECT r = { x, y, x + cx, y + cy }; u32<fr_t>("FillRect")(dc, &r, br); g32<do_t>("DeleteObject")(br);
 }
 }
+static bool il_dims_ok(int cx, int cy, bool allow_zero)
+{
+    if (cx < 0 || cy < 0 || (!allow_zero && (cx == 0 || cy == 0))) return false;
+    if (cx == 0 || cy == 0) return true;
+    size_t px = 0;
+    return tt::checked_mul((size_t)cx, (size_t)cy, &px) &&
+           tt::checked_mul(px, (size_t)4u, &px) &&
+           tt::can_alloc_hw(px);
+}
 static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int grow)
 {
     bool ddb = (flags & 0xFEu) == 0xFEu /* ILC_COLORDDB */;
-    if (cx < 0 || cy < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
+    if (!il_dims_ok(cx, cy, ddb)) return nullptr;
     if ((flags & 0xFEu) == 0u) flags |= 4u /* ILC_COLOR4 */;
-    int init = initial > 0 ? std::min(initial, 65534) : 0;
+    int init = initial > 0 ? initial : 0;
     int gr = grow > 0 ? grow : 1;
     imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, gr, {}, CLR_NONE_, {} };
     if (!p) return nullptr;
-    p->max_images = init + 1;
+    size_t cap = init > 0 ? (size_t)init : 4u;
+    if (!tt::try_vec_grow(p->images, cap)) { tt::kill_magic(p->magic); delete p; return nullptr; }
+    p->max_images = (init < INT_MAX) ? (init + 1) : INT_MAX;
     for (int &o : p->overlay) o = -1;
-    p->images.reserve((size_t)(init > 0 ? init : 4));
     il_init_default_palette(p);
     return p;
 }
@@ -3959,7 +3970,7 @@ static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imageli
 static WINAPI BOOL tt_ImageList_SetIconSize(void *h, int cx, int cy)
 {
     imagelist *p = il(h);
-    if (!p || cx < 0 || cy < 0 || cx > 32768 || cy > 32768) return FALSE;
+    if (!p || !il_dims_ok(cx, cy, true)) return FALSE;
     for (image &im : p->images) destroy_icon(im.icon);
     p->cx = cx; p->cy = cy; p->images.clear();
     p->atlas_dirty = true;
@@ -5537,7 +5548,7 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
     int64_t x1 = std::max<int64_t>(p1->cx, (int64_t)dx + p2->cx);
     int64_t y1 = std::max<int64_t>(p1->cy, (int64_t)dy + p2->cy);
     int64_t w64 = x1 - x0, h64 = y1 - y0;
-    if (w64 <= 0 || h64 <= 0 || w64 > 32768 || h64 > 32768) return NULL;
+    if (w64 <= 0 || h64 <= 0 || w64 > INT_MAX || h64 > INT_MAX) return NULL;
     int w = (int)w64, h = (int)h64;
     size_t px_bytes = 0, mask_bytes = 0;
     size_t mask_stride = (((size_t)w + 15u) / 16u) * 2u;
@@ -5635,59 +5646,13 @@ struct com_IStream { const com_IStreamVtbl *lpVtbl; };
 HRESULT stm_write_all_hr(com_IStream *s, const void *buf, size_t cb)
 {
     if (cb == 0) return S_OK;
-    constexpr size_t kChunk = 65536u;
-    size_t cap = std::min(cb, kChunk);
-    uint8_t *stage = (uint8_t *)tt_heap_alloc(cap, false);
-    if (!stage) return E_OUTOFMEMORY;
-    tt::UnwindUndo stage_undo(stage, tt_heap_free);
-    const uint8_t *p = (const uint8_t *)buf;
-    HRESULT hr = S_OK;
-    while (cb > 0) {
-        ULONG n = (ULONG)std::min(cb, cap);
-        memcpy(stage, p, n);
-        ULONG off = 0;
-        while (off < n) {
-            ULONG wr = 0;
-            { tt::AppCall app; hr = s->lpVtbl->Write(s, stage + off, n - off, &wr); }
-            if (hr < 0) goto out;
-            if (wr == 0 || wr > n - off) { hr = E_FAIL; goto out; }
-            off += wr;
-        }
-        p += n; cb -= n;
-    }
-out:
-    stage_undo.end();
-    tt_heap_free(stage);
-    return hr;
+    return tt_istream_write_exact(s, buf, cb, nullptr, E_FAIL);
 }
 
 HRESULT stm_read_all_hr(com_IStream *s, void *buf, size_t cb)
 {
     if (cb == 0) return S_OK;
-    constexpr size_t kChunk = 65536u;
-    size_t cap = std::min(cb, kChunk);
-    uint8_t *stage = (uint8_t *)tt_heap_alloc(cap, false);
-    if (!stage) return E_OUTOFMEMORY;
-    tt::UnwindUndo stage_undo(stage, tt_heap_free);
-    uint8_t *p = (uint8_t *)buf;
-    HRESULT hr = S_OK;
-    while (cb > 0) {
-        ULONG n = (ULONG)std::min(cb, cap);
-        ULONG off = 0;
-        while (off < n) {
-            ULONG rd = 0;
-            { tt::AppCall app; hr = s->lpVtbl->Read(s, stage + off, n - off, &rd); }
-            if (hr < 0) goto out;
-            if (rd == 0 || rd > n - off) { hr = E_FAIL; goto out; }
-            off += rd;
-        }
-        memcpy(p, stage, n);
-        p += n; cb -= n;
-    }
-out:
-    stage_undo.end();
-    tt_heap_free(stage);
-    return hr;
+    return tt_istream_read_exact(s, buf, cb, nullptr, E_FAIL);
 }
 
 constexpr DWORD ILP_NORMAL_ = 0;
@@ -6241,7 +6206,7 @@ HRESULT WINAPI iml_GetStatistics(com_IImageList *s, IMAGELISTSTATS_ *stats)
 }
 HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int initial, int grow)
 {
-    if (!s || cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768 || initial < 0 || grow < 0)
+    if (!s || !il_dims_ok(cx, cy, false) || initial < 0 || grow < 0)
         return E_INVALIDARG;
     imagelist *p = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
     if (!p) {
@@ -6255,17 +6220,17 @@ HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int
         return (HRESULT)0x8000FFFF; /* E_UNEXPECTED: lost concurrent initialization race */
     }
     if (p->magic != IL_MAGIC) return E_FAIL;
+    if (initial > 0 && !tt::try_vec_grow(p->images, (size_t)initial)) return E_OUTOFMEMORY;
     for (image &im : p->images) destroy_icon(im.icon);
     il_free_atlas(p);
     p->images.clear();
-    p->cx = cx; p->cy = cy; p->flags = flags; p->grow = grow > 0 ? std::min(grow, 65535) : 1;
+    p->cx = cx; p->cy = cy; p->flags = flags; p->grow = grow > 0 ? grow : 1;
     p->bk = CLR_NONE_;
     for (int &o : p->overlay) o = -1;
-    int init = initial > 0 ? std::min(initial, 65534) : 0;
-    p->max_images = init + 1;
+    int init = initial > 0 ? initial : 0;
+    p->max_images = (init < INT_MAX) ? (init + 1) : INT_MAX;
     memset(p->palette, 0, sizeof(p->palette));
     il_init_default_palette(p);
-    if (init > 0) p->images.reserve((size_t)init);
     return S_OK;
 }
 HRESULT WINAPI iml_Replace2(com_IImageList *s, int i, HANDLE img, HANDLE mask, void *unk, DWORD flags)

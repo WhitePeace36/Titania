@@ -18,6 +18,7 @@
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
@@ -1462,20 +1463,16 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
             refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
         }
         if (stream_ != stm) return E_FAIL_;
-        constexpr ULONG kChunkSz = 65536;
-        uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunkSz, false);
-        if (!chunk) return E_OUTOFMEMORY_;
-        refs.hold(chunk, tt_heap_free);
-        ULONG got = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = stm->Read(chunk, kChunkSz, &got); }
+        constexpr size_t kChunkSz = 4096u;
+        uint8_t chunk[kChunkSz];
+        size_t got = 0;
+        HRESULT hr = tt_istream_read_exact(stm, chunk, kChunkSz, &got, S_OK, false, false, false);
         if (FAILED(hr)) return hr;
         if (stream_ != stm) return E_FAIL_;
         if (got == 0) {
             stream_eof_ = true;
             return S_OK;
         }
-        if (got > kChunkSz) got = kChunkSz;
         if (!raw_bytes_.append(chunk, got))
             return E_OUTOFMEMORY_;
         return S_OK;
@@ -2805,33 +2802,19 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
     static HRESULT write_bytes_to_stream(ISequentialStream_xl *stm, const tt::TryBuf &bytes,
                                          ISequentialStream_xl *const *live_slot)
     {
-        tt::CallRefs refs;
         if (bytes.size() == 0) {
-            uint8_t *zero = (uint8_t *)tt_heap_alloc(1, true);
-            if (!zero) return E_OUTOFMEMORY_;
-            refs.hold(zero, tt_heap_free);
-            ULONG wr = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stm->Write(zero, 0, &wr); }
+            HRESULT hr = tt_istream_write_exact(stm, nullptr, 0, nullptr, E_FAIL_);
             return FAILED(hr) ? hr : S_OK;
         }
-        constexpr size_t kStageMax = 65536;
-        size_t stage_sz = bytes.size() < kStageMax ? bytes.size() : kStageMax;
-        uint8_t *stage = (uint8_t *)tt_heap_alloc(stage_sz, false);
-        if (!stage) return E_OUTOFMEMORY_;
-        refs.hold(stage, tt_heap_free);
+        constexpr size_t kChunkMax = 16384u;
         size_t off = 0;
         while (off < bytes.size()) {
             if (live_slot && *live_slot != stm) return E_FAIL_;
-            ULONG chunk = (bytes.size() - off > stage_sz) ? (ULONG)stage_sz : (ULONG)(bytes.size() - off);
-            memcpy(stage, bytes.data() + off, chunk);
-            ULONG wr = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stm->Write(stage, chunk, &wr); }
+            size_t chunk = bytes.size() - off;
+            if (chunk > kChunkMax) chunk = kChunkMax;
+            HRESULT hr = tt_istream_write_exact(stm, bytes.data() + off, chunk, nullptr, E_FAIL_);
             if (FAILED(hr)) return hr;
-            if (wr == 0) return E_FAIL_;
-            if (wr > chunk) wr = chunk;
-            off += wr;
+            off += chunk;
         }
         return S_OK;
     }

@@ -849,13 +849,14 @@ static void test_r1_regressions(HMODULE cc)
         if (hm) ImageList_Destroy(hm);
     }
 
-    /* 5. Finding 6: SetIconSize > 32768 cap & rclsid checked before punkOuter */
+    /* 5. Finding 6: SetIconSize > 32768 allowed (checked overflow rejected) & rclsid checked before punkOuter */
     {
         HIMAGELIST hs = ImageList_Create(16, 16, ILC_COLOR32, 1, 1);
         CHECK(hs != NULL, "R1 SetIconSize cap list");
         if (hs) {
-            CHECK(ImageList_SetIconSize(hs, 32769, 16) == FALSE, "R1 SetIconSize cx > 32768 rejected");
-            CHECK(ImageList_SetIconSize(hs, 16, 32769) == FALSE, "R1 SetIconSize cy > 32768 rejected");
+            CHECK(ImageList_SetIconSize(hs, 32769, 16) == TRUE, "R1 SetIconSize cx > 32768 accepted (H49-UNI-08)");
+            CHECK(ImageList_SetIconSize(hs, 16, 32769) == TRUE, "R1 SetIconSize cy > 32768 accepted (H49-UNI-08)");
+            CHECK(ImageList_SetIconSize(hs, 0x40000000, 0x40000000) == FALSE, "R1 SetIconSize overflow rejected");
             ImageList_Destroy(hs);
         }
         void *out = (void *)(INT_PTR)0x1234;

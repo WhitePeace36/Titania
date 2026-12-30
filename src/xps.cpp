@@ -11,6 +11,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -664,26 +665,20 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         }
         if (!pstm || !tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
         size_t n = 0;
-        BYTE *chunk = nullptr;
+        tt::Box<tt::TryBuf> chunk;
+        if (!chunk) return E_OUTOFMEMORY;
         {
             tt::ScopedLock g(mu_);
             ULONGLONG avail = pos_ < data_.len ? (data_.len - pos_) : 0;
-            n = (size_t)std::min<ULONGLONG>(cb, std::min<ULONGLONG>(avail, 0xFFFFFFFFu));
+            n = (size_t)std::min<ULONGLONG>(cb, avail);
             if (n) {
-                chunk = (BYTE *)tt_heap_alloc(n, false);
-                if (!chunk) return E_OUTOFMEMORY;
-                memcpy(chunk, data_.p + (size_t)pos_, n);
+                if (!chunk->assign(data_.p + (size_t)pos_, n)) return E_OUTOFMEMORY;
                 pos_ += n;
             }
         }
-        ULONG wr = 0;
+        size_t wr = 0;
         HRESULT hr = S_OK;
-        if (chunk) {
-            tt::UnwindUndo undo_chunk(chunk, tt_heap_free);
-            { tt::AppCall app; hr = pstm->Write(chunk, (ULONG)n, &wr); }
-            undo_chunk.end();
-            tt_heap_free(chunk);
-        }
+        if (n) hr = tt_istream_write_exact(pstm, chunk->data(), n, &wr, STG_E_MEDIUMFULL_);
         ULONGLONG nr = (ULONGLONG)n, nw = (ULONGLONG)wr;
         if (pcbRead && !tt_probe_poke_copy(pcbRead, &nr, sizeof(nr))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &nw, sizeof(nw))) {
@@ -1024,12 +1019,10 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             if (rd == 0) break;
             total_rd += rd;
             rem -= rd;
-            ULONG wr = 0;
-            HRESULT whr;
-            { tt::AppCall app; whr = pstm->Write(buf, rd, &wr); }
+            size_t wr = 0;
+            HRESULT whr = tt_istream_write_exact(pstm, buf, rd, &wr, STG_E_MEDIUMFULL_);
             total_wr += wr;
             if (whr < 0) { hr = whr; break; }
-            if (wr < rd) { hr = STG_E_MEDIUMFULL_; break; }
         }
         undo_buf.end();
         tt_heap_free(buf);

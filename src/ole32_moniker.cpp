@@ -18,6 +18,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -132,62 +133,27 @@ ustr from_ansi(const char *s, size_t n)
     return r;
 }
 
-/* stream helpers for Load/Save (stage through guest stack so host heap pointers never cross AppCall) */
+/* stream helpers for Load/Save (guest-staged <2 GiB chunks + partial-transfer loops) */
 HRESULT put(IStream *s, const void *d, ULONG n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
-    const uint8_t *src = static_cast<const uint8_t *>(d);
-    uint8_t chunk[2048];
-    ULONG off = 0;
-    do {
-        ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
-        if (step) memcpy(chunk, src + off, step);
-        ULONG w = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = s->Write(chunk, step, &w); }
-        if (hr < 0) return hr;
-        if (w != step) return STG_E_READFAULT_;
-        off += step;
-    } while (off < n);
-    return S_OK;
+    return tt_istream_write_exact(s, d, n, nullptr, STG_E_READFAULT_);
 }
 HRESULT get(IStream *s, void *d, ULONG n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
-    uint8_t *dst = static_cast<uint8_t *>(d);
-    uint8_t chunk[2048];
-    ULONG off = 0;
-    while (off < n) {
-        ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
-        ULONG r = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = s->Read(chunk, step, &r); }
-        if (hr < 0) return hr;
-        if (r > step) r = step;
-        if (r) memcpy(dst + off, chunk, r);
-        off += r;
-        if (r < step) return STG_E_READFAULT_;
-    }
-    return S_OK;
+    if (!n) return S_OK;
+    return tt_istream_read_exact(s, d, n, nullptr, STG_E_READFAULT_);
 }
-/* Stream-read n bytes into a fallible TryBuf in 2 KiB stack chunks (never pre-allocates n bytes before reading). */
+/* Stream-read n bytes into a fallible TryBuf (never pre-allocates n bytes before reading). */
 HRESULT read_stream_buf(IStream *s, ULONG n, tt::TryBuf &out)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
-    uint8_t chunk[2048];
-    ULONG off = 0;
-    while (off < n) {
-        ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
-        ULONG r = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = s->Read(chunk, step, &r); }
-        if (hr < 0) return hr;
-        if (r > step) r = step;
-        if (r && !out.append(chunk, r)) return E_OUTOFMEMORY;
-        off += r;
-        if (r < step) return STG_E_READFAULT_;
-    }
-    return S_OK;
+    if (!n) return S_OK;
+    size_t base = out.size();
+    HRESULT hr = tt_istream_read_all(s, out, n, true);
+    if (hr < 0) return hr;
+    return (out.size() - base == n) ? S_OK : STG_E_READFAULT_;
 }
 HRESULT put32(IStream *s, DWORD v) { return put(s, &v, 4); }
 HRESULT get32(IStream *s, DWORD *v) { return get(s, v, 4); }
@@ -1105,9 +1071,9 @@ public:
         if (!gitem) return E_OUTOFMEMORY;
         GUID giid = IID_IParseDisplayName;
         { tt::AppCall app; hr = c->GetObject(gitem, spd, bc, giid, (void **)&pdn); }
+        if (hr >= 0 && pdn) refs.hold(pdn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         refs.undo(c);
         if (hr < 0 || !pdn) return hr;
-        refs.hold(pdn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!tt_probe_com_iface(pdn, 4, true)) return E_UNEXPECTED_;
         { tt::AppCall app; hr = pdn->ParseDisplayName(bc, name, eaten, out); }
         return hr;
@@ -2575,11 +2541,22 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
         typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
         /* priority mode reads past any share mode of other opens */
         HRESULT hr = api<oss_t>("ole32", "StgOpenStorage")(path, nullptr, 0x40000 /* STGM_PRIORITY */, nullptr, 0, &s);
-        if (hr >= 0) {
-            tt_stg::STATSTG st = {};
-            hr = s->Stat(&st, tt_stg::STATFLAG_NONAME);
-            s->Release();
-            if (hr >= 0 && !(st.clsid == CLSID_NULL_)) { *clsid = st.clsid; return S_OK; }
+        if (hr >= 0 && s) {
+            tt::CallRefs srefs;
+            srefs.hold(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (tt_probe_com_iface(s, 18, true)) {
+                auto *st = static_cast<tt_stg::STATSTG *>(tt_heap_alloc(sizeof(tt_stg::STATSTG), true));
+                if (st) {
+                    srefs.hold(st, tt_heap_free);
+                    { tt::AppCall app; hr = s->Stat(st, tt_stg::STATFLAG_NONAME); }
+                    GUID g = st->clsid;
+                    WCHAR *pwcs = hr >= 0 ? st->pwcsName : nullptr;
+                    srefs.undo(st);
+                    if (pwcs) tt_CoTaskMemFree(pwcs);
+                    srefs.undo(s);
+                    if (hr >= 0 && !(g == CLSID_NULL_)) { *clsid = g; return S_OK; }
+                }
+            }
         }
     }
     ustr p = wz(path);

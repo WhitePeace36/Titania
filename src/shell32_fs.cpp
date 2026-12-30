@@ -10,6 +10,7 @@
 #include "util/dir_rm.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/guid.h"
@@ -254,20 +255,10 @@ public:
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 3 }, false)) return E_INVALIDARG;
         SelfPin pin(this);
-        auto *stm = static_cast<IStream_fs *>(pStm);
         struct { GUID clsid; DWORD cb; } hdr{};
         static_assert(sizeof(hdr) == 20);
-        void *ghdr = tt_heap_alloc(sizeof(hdr), false);
-        if (!ghdr) return E_OUTOFMEMORY;
-        ULONG got = 0;
-        HRESULT hr = E_FAIL;
-        {
-            tt::UnwindUndo u(ghdr, [](void *x) { tt_heap_free(x); });
-            { tt::AppCall app; hr = stm->Read(ghdr, (ULONG)sizeof(hdr), &got); }
-            if (hr >= 0 && got >= sizeof(GUID)) memcpy(&hdr, ghdr, got < sizeof(hdr) ? got : sizeof(hdr));
-            u.end();
-        }
-        tt_heap_free(ghdr);
+        size_t got = 0;
+        HRESULT hr = tt_istream_read_exact(pStm, &hdr, sizeof(hdr), &got, S_FALSE);
         if (hr < 0) return hr;
         if (got < sizeof(GUID)) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
         DWORD cb_extra = (got >= sizeof(hdr)) ? hdr.cb : 0;
@@ -275,33 +266,18 @@ public:
         if (!box.v) return E_OUTOFMEMORY;
         std::vector<uint8_t> &extra = *box.v;
         if (cb_extra > 0) {
-            size_t chunk_cap = cb_extra < 65536u ? (size_t)cb_extra : 65536u;
-            uint8_t *gchunk = (uint8_t *)tt_heap_alloc(chunk_cap, false);
-            if (!gchunk) return E_OUTOFMEMORY;
+            uint8_t chunk[4096];
             DWORD left = cb_extra;
-            HRESULT lhr = S_OK;
-            {
-                tt::UnwindUndo u(gchunk, [](void *x) { tt_heap_free(x); });
-                while (left > 0) {
-                    ULONG want = left > (DWORD)chunk_cap ? (ULONG)chunk_cap : (ULONG)left;
-                    ULONG rd = 0;
-                    { tt::AppCall app; hr = stm->Read(gchunk, want, &rd); }
-                    if (hr < 0 || rd == 0 || rd > want) {
-                        lhr = hr < 0 ? hr : (HRESULT)0x8003001Eu;
-                        break;
-                    }
-                    size_t want_sz = 0;
-                    if (!tt::checked_add(extra.size(), (size_t)rd, &want_sz) || !tt::try_vec_grow(extra, want_sz)) {
-                        lhr = E_OUTOFMEMORY;
-                        break;
-                    }
-                    extra.insert(extra.end(), gchunk, gchunk + rd);
-                    left -= rd;
-                }
-                u.end();
+            while (left > 0) {
+                size_t want = left > sizeof(chunk) ? sizeof(chunk) : (size_t)left;
+                hr = tt_istream_read_exact(pStm, chunk, want, nullptr, (HRESULT)0x8003001Eu);
+                if (hr < 0) return hr;
+                size_t want_sz = 0;
+                if (!tt::checked_add(extra.size(), want, &want_sz) || !tt::try_vec_grow(extra, want_sz))
+                    return E_OUTOFMEMORY;
+                extra.insert(extra.end(), chunk, chunk + want);
+                left -= (DWORD)want;
             }
-            tt_heap_free(gchunk);
-            if (lhr < 0) return lhr;
         }
         tt::ScopedLock lk(mu_);
         clsid_ = hdr.clsid;
@@ -313,7 +289,6 @@ public:
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 4 }, false)) return E_INVALIDARG;
         SelfPin pin(this);
-        auto *stm = static_cast<IStream_fs *>(pStm);
         GUID cur_clsid{};
         tt::BoxVec<uint8_t> box;   /* lives across the stream's Write */
         if (!box.v) return E_OUTOFMEMORY;
@@ -328,43 +303,11 @@ public:
         }
         if (snap.size() > UINT32_MAX - 20u) return E_OUTOFMEMORY;
         struct { GUID clsid; DWORD cb; } hdr{ cur_clsid, (DWORD)snap.size() };
-        void *ghdr = tt_heap_alloc(sizeof(hdr), false);
-        if (!ghdr) return E_OUTOFMEMORY;
-        memcpy(ghdr, &hdr, sizeof(hdr));
-        ULONG put = 0;
-        HRESULT hr = E_FAIL;
-        {
-            tt::UnwindUndo u(ghdr, [](void *x) { tt_heap_free(x); });
-            { tt::AppCall app; hr = stm->Write(ghdr, (ULONG)sizeof(hdr), &put); }
-            u.end();
-        }
-        tt_heap_free(ghdr);
+        HRESULT hr = tt_istream_write_exact(pStm, &hdr, sizeof(hdr), nullptr, (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */);
         if (hr < 0) return hr;
-        if (put != sizeof(hdr)) return (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */;
         if (!snap.empty()) {
-            size_t chunk_cap = snap.size() < 65536u ? snap.size() : 65536u;
-            uint8_t *gchunk = (uint8_t *)tt_heap_alloc(chunk_cap, false);
-            if (!gchunk) return E_OUTOFMEMORY;
-            size_t off = 0;
-            HRESULT lhr = S_OK;
-            {
-                tt::UnwindUndo u(gchunk, [](void *x) { tt_heap_free(x); });
-                while (off < snap.size()) {
-                    size_t n = snap.size() - off;
-                    if (n > chunk_cap) n = chunk_cap;
-                    memcpy(gchunk, snap.data() + off, n);
-                    put = 0;
-                    { tt::AppCall app; hr = stm->Write(gchunk, (ULONG)n, &put); }
-                    if (hr < 0 || put != n) {
-                        lhr = hr < 0 ? hr : (HRESULT)0x8003001Du;
-                        break;
-                    }
-                    off += n;
-                }
-                u.end();
-            }
-            tt_heap_free(gchunk);
-            if (lhr < 0) return lhr;
+            hr = tt_istream_write_exact(pStm, snap.data(), snap.size(), nullptr, (HRESULT)0x8003001Du);
+            if (hr < 0) return hr;
         }
         if (fClearDirty) { tt::ScopedLock lk(mu_); dirty_ = false; }
         return S_OK;
