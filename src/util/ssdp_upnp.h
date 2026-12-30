@@ -12,6 +12,7 @@
 #include "ascii.h"
 #include "poll_eintr.h"
 #include "try_alloc.h"
+#include "xml_esc.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -112,33 +113,15 @@ static inline std::string_view tt_upnp_trim(std::string_view s)
 static inline std::string tt_upnp_xml_escape(std::string_view s)
 {
     std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) {
-        if (c == '&') out += "&amp;";
-        else if (c == '<') out += "&lt;";
-        else if (c == '>') out += "&gt;";
-        else if (c == '"') out += "&quot;";
-        else if (c == '\'') out += "&apos;";
-        else if (c >= 0x20u || c == '\t') out.push_back((char)c);
-    }
+    if (!tt_xml_escape_append_impl(out, s.data(), s.size(), TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL))
+        out.clear();
     return out;
 }
 
 static inline std::string tt_upnp_xml_unescape(std::string_view s)
 {
     std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '&') {
-            std::string_view rem = s.substr(i);
-            if (rem.rfind("&amp;", 0) == 0)  { out.push_back('&');  i += 4; continue; }
-            if (rem.rfind("&lt;", 0) == 0)   { out.push_back('<');  i += 3; continue; }
-            if (rem.rfind("&gt;", 0) == 0)   { out.push_back('>');  i += 3; continue; }
-            if (rem.rfind("&quot;", 0) == 0) { out.push_back('"');  i += 5; continue; }
-            if (rem.rfind("&apos;", 0) == 0) { out.push_back('\''); i += 5; continue; }
-        }
-        out.push_back(s[i]);
-    }
+    if (!tt_xml_unescape_impl(s.data(), s.size(), out)) out.clear();
     return out;
 }
 

@@ -20,6 +20,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/guid.h"
 #include "util/keep_errno.h"
 #include "com.h"
@@ -410,13 +411,14 @@ struct VirtualStreamImpl final : IStream_sat {
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (tr < cb) {
             ULONG ch = (ULONG)std::min<ULONGLONG>(sizeof(tmp), cb - tr);
-            ULONG r = 0, w = 0;
+            ULONG r = 0;
             hr = Read(tmp, ch, &r);
             if (FAILED(hr) || !r) break;
             tr += r;
-            { tt::AppCall app; hr = pstm->Write(tmp, r, &w); }
+            size_t w = 0;
+            hr = tt_istream_write_exact(pstm, tmp, r, &w, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
             tw += w;
-            if (FAILED(hr) || w < r) break;
+            if (FAILED(hr)) break;
         }
         bool out_ok = true;
         if (pcbR && !tt_probe_poke_copy(pcbR, &tr, sizeof(tr))) out_ok = false;
@@ -1008,13 +1010,11 @@ struct MimeSubStreamImpl final : IStream_sat {
         lk2.unlock();
         if (want == 0 || !base_) return S_FALSE;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        ULONGLONG np = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = base_->Seek((LONGLONG)cur, 0 /* STREAM_SEEK_SET */, &np); }
+        HRESULT hr = tt_istream_seek(base_, (int64_t)cur, 0 /* STREAM_SEEK_SET */, nullptr);
         if (FAILED(hr)) return hr;
-        ULONG got = 0;
-        { tt::AppCall app; hr = base_->Read(pv, want, &got); }
-        if (got > want) got = want;
+        size_t got_sz = 0;
+        hr = tt_istream_read_exact(base_, pv, want, &got_sz, S_FALSE, /*dst_is_guest=*/true);
+        ULONG got = (ULONG)got_sz;
         if (SUCCEEDED(hr)) {
             tt::ScopedLock lk3(mu_); pos_ = cur + got; lk3.unlock();
             if (pcbRead && !tt_probe_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
@@ -1061,15 +1061,14 @@ struct MimeSubStreamImpl final : IStream_sat {
             }
             if (got == 0) break;
             total_r += got;
-            ULONG wr = 0;
-            { tt::AppCall app; hr = pstm->Write(buf, got, &wr); }
+            size_t wr = 0;
+            hr = tt_istream_write_exact(pstm, buf, got, &wr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
             total_w += wr;
             if (FAILED(hr)) {
                 if (pcbRead) (void)tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r));
                 if (pcbWritten) (void)tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w));
                 return hr;
             }
-            if (wr < got) break;
         }
         bool out_ok = true;
         if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r))) out_ok = false;
@@ -1867,9 +1866,8 @@ struct MimeBodyImpl final : IMimeBody_sat {
         refs.hold(hdrs, [](void *p) { delete static_cast<std::string *>(p); });
         char c = 0;
         for (;;) {
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = pStm->Read(&c, 1, &got); }
+            size_t got = 0;
+            HRESULT hr = tt_istream_read_exact(pStm, &c, 1, &got, S_FALSE);
             if (FAILED(hr)) return hr;
             if (got == 0) break;
             if (!tt::try_str_reserve(*hdrs, hdrs->size() + 1)) return E_OUTOFMEMORY;
@@ -2400,15 +2398,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!tt_probe_com_slots(src, { 12 }, true)) return E_POINTER;
             STATSTG_SAT st{};
             uint64_t sz = 0;
-            HRESULT shr;
-            { tt::AppCall app; shr = src->Stat(&st, 1 /* STATFLAG_NONAME */); }
-            if (SUCCEEDED(shr)) sz = st.cbSize;
-            ULONGLONG end_pos = 0;
+            if (SUCCEEDED(tt_istream_stat(src, &st, sizeof(st), 1 /* STATFLAG_NONAME */, true))) sz = st.cbSize;
+            uint64_t end_pos = 0;
             if (sz == 0) {
                 if (!tt_probe_com_slots(src, { 5 }, true)) return E_POINTER;
-                HRESULT khr;
-                { tt::AppCall app; khr = src->Seek(0, 2 /* STREAM_SEEK_END */, &end_pos); }
-                if (SUCCEEDED(khr)) sz = end_pos;
+                if (SUCCEEDED(tt_istream_seek(src, 0, 2 /* STREAM_SEEK_END */, &end_pos, true))) sz = end_pos;
             }
             auto *sub = MimeSubStreamImpl::create(src, sz);
             if (!sub) return E_OUTOFMEMORY;
@@ -2418,23 +2412,9 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         if (src) {
             if (!tt_probe_com_slots(src, { 3, 5 }, true)) return E_POINTER;
-            ULONGLONG np = 0;
-            { tt::AppCall app; src->Seek(0, 0, &np); }
-            *raw = tt::TryBuf();
-            static constexpr ULONG kChunk = 65536;
-            auto *buf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
-            if (!buf) return E_OUTOFMEMORY;
-            refs.hold(buf, tt_heap_free);
-            for (;;) {
-                if (!tt_probe_com_slots(src, { 3 }, true)) return E_POINTER;
-                ULONG got = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = src->Read(buf, kChunk, &got); }
-                if (FAILED(hr)) return hr;
-                if (got > kChunk) got = kChunk;
-                if (got > 0 && !raw->append(buf, got)) return E_OUTOFMEMORY;
-                if (got == 0) break;
-            }
+            (void)tt_istream_seek(src, 0, 0, nullptr, true);
+            HRESULT hr = tt_istream_read_all(src, *raw);
+            if (FAILED(hr)) return hr;
         }
         auto *vs = new (std::nothrow) VirtualStreamImpl();
         if (!vs) return E_OUTOFMEMORY;
@@ -2652,11 +2632,9 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
 
         for (;;) {
-            ULONG got = 0;
-            HRESULT rhr;
-            { tt::AppCall app; rhr = stm->Read(buf, kChunk, &got); }
+            size_t got = 0;
+            HRESULT rhr = tt_istream_read_exact(stm, buf, kChunk, &got, S_FALSE);
             if (FAILED(rhr)) return rhr;
-            if (got > kChunk) got = kChunk;
             if (got > 0) {
                 if (ctx->lfd >= 0) {
                     tt::KeepErrno keep_errno;
@@ -2669,7 +2647,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
                     if (e) return (HRESULT)(0x80070000u | (e & 0xFFFFu));
                 }
             }
-            if (got == 0) break;
+            if (got == 0 || rhr == S_FALSE) break;
         }
 
         if (ctx->lfd >= 0) {
@@ -3546,19 +3524,8 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         auto *loaded = new (std::nothrow) tt::TryBuf();
         if (!loaded) return E_OUTOFMEMORY;
         refs.hold(loaded, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        static constexpr ULONG kChunk = 65536;
-        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
-        if (!buf) return E_OUTOFMEMORY;
-        refs.hold(buf, tt_heap_free);
-        for (;;) {
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = pStm->Read(buf, kChunk, &got); }
-            if (FAILED(hr)) return hr;
-            if (got > kChunk) got = kChunk;
-            if (got > 0 && !loaded->append(buf, got)) return E_OUTOFMEMORY;
-            if (got == 0) break;
-        }
+        HRESULT hr = tt_istream_read_all(pStm, *loaded);
+        if (FAILED(hr)) return hr;
         std::vector<BodyHold> parsed, old_bodies;
         parse_message_bodies(reinterpret_cast<const uint8_t *>(loaded->data()), loaded->size(), parsed);
         tt::ScopedLock lk2(mu_);
@@ -3583,23 +3550,8 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (!ok) return E_OUTOFMEMORY;
         }
         HRESULT hr = S_OK;
-        if (snap->size() > 0) {
-            static constexpr ULONG kChunk = 65536;
-            auto *gbuf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
-            if (!gbuf) return E_OUTOFMEMORY;
-            refs.hold(gbuf, tt_heap_free);
-            size_t off = 0;
-            while (off < snap->size()) {
-                ULONG step = (ULONG)std::min<size_t>(snap->size() - off, kChunk);
-                memcpy(gbuf, snap->data() + off, step);
-                ULONG wr = 0;
-                { tt::AppCall app; hr = pStm->Write(gbuf, step, &wr); }
-                if (FAILED(hr)) break;
-                if (wr > step) wr = step;
-                if (wr == 0) { hr = E_FAIL; break; }
-                off += wr;
-            }
-        }
+        if (snap->size() > 0)
+            hr = tt_istream_write_exact(pStm, snap->data(), snap->size());
         if (SUCCEEDED(hr) && fClearDirty) { tt::ScopedLock lk2(mu_); dirty_ = false; lk2.unlock(); }
         return hr;
     }
@@ -3637,24 +3589,18 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI LoadOffsetTable(IStream_sat *pStm) override {
         if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        auto *gbuf = static_cast<BODYOFFSETS_ *>(tt_heap_alloc(sizeof(BODYOFFSETS_), true));
-        if (!gbuf) return E_OUTOFMEMORY;
-        refs.hold(gbuf, tt_heap_free);
-        ULONG got = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = pStm->Read(gbuf, sizeof(DWORD), &got); }
-        if (FAILED(hr) || got < sizeof(DWORD)) return E_FAIL;
         DWORD count = 0;
-        memcpy(&count, gbuf, sizeof(count));
+        HRESULT hr = tt_istream_read_exact(pStm, &count, sizeof(count), nullptr, E_FAIL);
+        if (FAILED(hr)) return E_FAIL;
         auto *offs = new (std::nothrow) std::vector<BODYOFFSETS_>();
         if (!offs) return E_OUTOFMEMORY;
         refs.hold(offs, [](void *p) { delete static_cast<std::vector<BODYOFFSETS_> *>(p); });
         for (DWORD i = 0; i < count; i++) {
-            got = 0;
-            { tt::AppCall app; hr = pStm->Read(gbuf, sizeof(BODYOFFSETS_), &got); }
-            if (FAILED(hr) || got < sizeof(BODYOFFSETS_)) return E_FAIL;
+            BODYOFFSETS_ bo{};
+            hr = tt_istream_read_exact(pStm, &bo, sizeof(bo), nullptr, E_FAIL);
+            if (FAILED(hr)) return E_FAIL;
             if (!tt::try_vec_grow(*offs, offs->size() + 1)) return E_OUTOFMEMORY;
-            offs->push_back(*gbuf);
+            offs->push_back(bo);
         }
         tt::ScopedLock lk2(mu_);
         for (size_t i = 0; i < offs->size() && i < bodies_.size(); i++) {
@@ -3673,19 +3619,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         tt::ScopedLock lk2(mu_);
         for (const auto &b : bodies_) offs->push_back(b->offsets_);
         lk2.unlock();
-        auto *gbuf = static_cast<BODYOFFSETS_ *>(tt_heap_alloc(sizeof(BODYOFFSETS_), true));
-        if (!gbuf) return E_OUTOFMEMORY;
-        refs.hold(gbuf, tt_heap_free);
         DWORD count = (DWORD)offs->size();
-        memcpy(gbuf, &count, sizeof(count));
-        ULONG wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = pStm->Write(gbuf, sizeof(count), &wr); }
+        HRESULT hr = tt_istream_write_exact(pStm, &count, sizeof(count));
         if (FAILED(hr)) return hr;
         for (const auto &o : *offs) {
-            *gbuf = o;
-            wr = 0;
-            { tt::AppCall app; hr = pStm->Write(gbuf, sizeof(BODYOFFSETS_), &wr); }
+            hr = tt_istream_write_exact(pStm, &o, sizeof(BODYOFFSETS_));
             if (FAILED(hr)) return hr;
         }
         return S_OK;
@@ -3738,27 +3676,21 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             memcpy(ghdrs, hdrs.data(), hdr_len);
             refs.hold(ghdrs, tt_heap_free);
         }
-        ULONG wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = pStm->Write(ghdrs, (ULONG)hdr_len, &wr); }
+        HRESULT hr = tt_istream_write_exact(pStm, ghdrs, hdr_len);
         if (FAILED(hr)) return hr;
         IStream_sat *ds = nullptr;
         if (SUCCEEDED(bp->GetData(10 /* IET_CURRENT */, &ds)) && ds) {
             refs.hold(ds);
-            auto *buf = static_cast<uint8_t *>(tt_heap_alloc(4096, false));
-            if (!buf) return E_OUTOFMEMORY;
-            refs.hold(buf, tt_heap_free);
+            uint8_t buf[4096];
             for (;;) {
-                ULONG got = 0;
-                HRESULT rhr = ds->Read(buf, 4096, &got);
+                size_t got = 0;
+                HRESULT rhr = tt_istream_read_exact(ds, buf, sizeof(buf), &got, S_FALSE);
                 if (FAILED(rhr)) return rhr;
-                if (got > 4096) got = 4096;
                 if (got > 0) {
-                    wr = 0;
-                    { tt::AppCall app; hr = pStm->Write(buf, got, &wr); }
+                    hr = tt_istream_write_exact(pStm, buf, got);
                     if (FAILED(hr)) return hr;
                 }
-                if (got == 0) break;
+                if (got == 0 || rhr == S_FALSE) break;
             }
         }
         return S_OK;

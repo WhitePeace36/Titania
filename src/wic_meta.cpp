@@ -13,6 +13,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -273,16 +274,7 @@ static IWICMetadataWriter_ *as_writer(const PROPVARIANT &v)
 }
 
 namespace {
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
+using SelfPin = tt::SelfPin<tt::IUnknown>;
 static void pv_detach_clear(PROPVARIANT *v)
 {
     if (!v || v->vt == VT_EMPTY) return;
@@ -438,11 +430,8 @@ public:
             tt::UnwindUndo sb_undo(sb, [](void *p) { ((StreamBox *)p)->release(); });
             *s = nullptr;
             IStream_ *st = sb->s;
-            if (pos <= (uint64_t)INT64_MAX && tt_probe_com_slots(st, { 5 })) {
-                uint64_t np = 0;
-                tt::AppCall app;
-                (void)st->Seek((int64_t)pos, 0, &np);
-            }
+            if (pos <= (uint64_t)INT64_MAX && tt_probe_com_slots(st, { 5 }))
+                (void)tt_istream_seek(st, (int64_t)pos, 0, nullptr, true);
             if (!tt::com_addref_safe(st)) { sb_undo.end(); sb->release(); return E_FAIL; }
             if (!tt_poke(s, st)) {
                 tt::com_release_safe(st);
@@ -592,27 +581,15 @@ public:
             if (raced) raced->release();
         }
         uint64_t start_pos = 0;
-        { tt::AppCall app; (void)s->Seek(0, 1, &start_pos); }
+        (void)tt_istream_seek(s, 0, 1, &start_pos, true);
         { tt::ScopedLock l(mu); load_pos = start_pos; }
         /* Read from current stream position into fallible buffer; keep buf_heap guarded across later AppCalls */
         auto *buf_heap = new (std::nothrow) tt::TryBuf();
         if (!buf_heap) return E_OUTOFMEMORY;
         tt::UnwindUndo buf_undo(buf_heap, [](void *p) { delete (tt::TryBuf *)p; });
         struct BufGuard { tt::TryBuf *p; tt::UnwindUndo &u; ~BufGuard() { u.end(); delete p; } } buf_guard{ buf_heap, buf_undo };
-        BYTE *tmp = (BYTE *)tt_heap_alloc(4096, false);
-        if (!tmp) return E_OUTOFMEMORY;
-        tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
-        struct TmpGuard { BYTE *p; tt::UnwindUndo &u; ~TmpGuard() { u.end(); tt_heap_free(p); } } tmp_guard{ tmp, tmp_undo };
-        for (;;) {
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Read(tmp, 4096, &got); }
-            if (FAILED(hr)) return hr;
-            if (!got) break;
-            if (got > 4096) got = 4096;
-            if (!buf_heap->append(tmp, got)) return E_OUTOFMEMORY;
-            if (hr == S_FALSE) break;
-        }
+        HRESULT rhr = tt_istream_read_all(s, *buf_heap);
+        if (FAILED(rhr)) return rhr;
         auto *fresh_heap = new (std::nothrow) std::vector<ItemRef *>();
         if (!fresh_heap) return E_OUTOFMEMORY;
         tt::UnwindUndo fresh_undo(fresh_heap, [](void *p) {
@@ -772,34 +749,24 @@ public:
                 }
             }
         } else if (fmt == GUID_MetadataFormatIfd || fmt == GUID_MetadataFormatExif || fmt == GUID_MetadataFormatGps) {
-            uint64_t cur_off = 0, np = 0;
+            uint64_t cur_off = 0;
             /* buf was read from current stream pos; to resolve absolute TIFF offsets, also read from start if cur_off > 0 */
             auto *full_heap = new (std::nothrow) tt::TryBuf();
             if (!full_heap) return E_OUTOFMEMORY;
             tt::UnwindUndo full_undo(full_heap, [](void *x) { delete (tt::TryBuf *)x; });
             BufGuard full_guard{ full_heap, full_undo };
             bool le = !(opts & 1);   /* WICPersistOptionBigEndian = 1 */
-            HRESULT shr;
-            { tt::AppCall app; shr = s->Seek(0, 1, &cur_off); }
+            HRESULT shr = tt_istream_seek(s, 0, 1, &cur_off, true);
             if (SUCCEEDED(shr)) {
                 /* cur_off is now after our read; compute original offset = cur_off - n */
                 uint64_t orig_off = cur_off >= n ? cur_off - n : 0;
                 HRESULT zhr = E_FAIL;
-                if (orig_off > 0 && orig_off <= (uint64_t)INT64_MAX && orig_off <= SIZE_MAX) {
-                    tt::AppCall app;
-                    zhr = s->Seek(0, 0, &np);
-                }
+                if (orig_off > 0 && orig_off <= (uint64_t)INT64_MAX && orig_off <= SIZE_MAX)
+                    zhr = tt_istream_seek(s, 0, 0, nullptr, true);
                 if (SUCCEEDED(zhr)) {
-                    for (;;) {
-                        ULONG got = 0;
-                        HRESULT rhr;
-                        { tt::AppCall app; rhr = s->Read(tmp, sizeof tmp, &got); }
-                        if (FAILED(rhr) || !got) break;
-                        if (got > sizeof tmp) got = sizeof tmp;
-                        if (!full_heap->append(tmp, got)) return E_OUTOFMEMORY;
-                        if (rhr == S_FALSE) break;
-                    }
-                    { tt::AppCall app; (void)s->Seek((int64_t)cur_off, 0, &np); }
+                    HRESULT fhr = tt_istream_read_all(s, *full_heap);
+                    if (fhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+                    (void)tt_istream_seek(s, (int64_t)cur_off, 0, nullptr, true);
                 }
                 const BYTE *base = !full_heap->size() ? p : (const BYTE *)full_heap->data();
                 size_t blen = !full_heap->size() ? n : full_heap->size();
@@ -1048,35 +1015,18 @@ public:
                     auto fn_csohg = (csohg_t)tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
                     if (fn_csohg && SUCCEEDED(fn_csohg(nullptr, TRUE, (void **)&mem)) && mem) {
                         tt::UnwindUndo mu2(mem, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-                        BYTE *tmp = (BYTE *)tt_heap_alloc(4096, false);
-                        if (!tmp) { mu2.end(); tt::com_release_safe(mem); su.end(); tt::com_release_safe(sps); return E_OUTOFMEMORY; }
-                        tt::UnwindUndo tu(tmp, tt_heap_free);
-                        memcpy(tmp, tiff_hdr, 8);
-                        ULONG hw = 0;
-                        HRESULT whr;
-                        { tt::AppCall app; whr = mem->Write(tmp, 8, &hw); }
-                        if (SUCCEEDED(whr) && hw == 8) {
+                        HRESULT whr = tt_istream_write_exact(mem, tiff_hdr, 8);
+                        if (SUCCEEDED(whr)) {
                             HRESULT shr;
                             { tt::AppCall app; shr = sps->SaveEx(mem, opts, FALSE); }
                             if (SUCCEEDED(shr)) {
-                                uint64_t np = 0;
-                                { tt::AppCall app; (void)mem->Seek(0, 0, &np); }
-                                for (;;) {
-                                    ULONG got = 0;
-                                    HRESULT rhr;
-                                    { tt::AppCall app; rhr = mem->Read(tmp, 4096, &got); }
-                                    if (FAILED(rhr) || !got) break;
-                                    if (got > 4096) got = 4096;
-                                    if (!out.append(tmp, got)) { tu.end(); tt_heap_free(tmp); mu2.end(); tt::com_release_safe(mem); su.end(); tt::com_release_safe(sps); return E_OUTOFMEMORY; }
-                                    if (rhr == S_FALSE) break;
-                                }
-                                tu.end(); tt_heap_free(tmp);
+                                (void)tt_istream_seek(mem, 0, 0, nullptr);
+                                HRESULT rhr = tt_istream_read_all(mem, out, ~0ull, true);
                                 mu2.end(); tt::com_release_safe(mem);
                                 su.end(); tt::com_release_safe(sps);
-                                return S_OK;
+                                return rhr == E_OUTOFMEMORY ? E_OUTOFMEMORY : S_OK;
                             }
                         }
-                        tu.end(); tt_heap_free(tmp);
                         mu2.end(); tt::com_release_safe(mem);
                     }
                     su.end(); tt::com_release_safe(sps);
@@ -1258,9 +1208,7 @@ public:
         uint32_t base_off = 0;
         if (tt_probe_com_slots(s, { 5 })) {
             uint64_t cur_pos = 0;
-            HRESULT shr;
-            { tt::AppCall app; shr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur_pos); }
-            if (SUCCEEDED(shr)) {
+            if (SUCCEEDED(tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &cur_pos))) {
                 if (cur_pos > 0xFFFFFFFFull) return E_INVALIDARG;
                 base_off = (uint32_t)cur_pos;
             }
@@ -1270,24 +1218,8 @@ public:
         tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
         HRESULT hr = serialize_items(opts, *buf, base_off);
         if (FAILED(hr)) { bu.end(); delete buf; return hr; }
-        if (buf->size() > 0) {
-            size_t chunk_cap = std::min<size_t>(buf->size(), 65536u);
-            BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_cap, false);
-            if (!gbuf) { bu.end(); delete buf; return E_OUTOFMEMORY; }
-            tt::UnwindUndo gu(gbuf, tt_heap_free);
-            size_t off = 0;
-            while (off < buf->size()) {
-                ULONG n = (ULONG)std::min<size_t>(chunk_cap, buf->size() - off);
-                memcpy(gbuf, buf->data() + off, n);
-                ULONG written = 0;
-                { tt::AppCall app; hr = s->Write(gbuf, n, &written); }
-                if (FAILED(hr)) break;
-                if (written < n) { hr = WINCODEC_ERR_STREAMWRITE; break; }
-                off += n;
-            }
-            gu.end();
-            tt_heap_free(gbuf);
-        }
+        if (buf->size() > 0)
+            hr = tt_istream_write_exact(s, buf->data(), buf->size(), nullptr, WINCODEC_ERR_STREAMWRITE);
         bu.end();
         delete buf;
         (void)clear; /* Win11 26100 metadata writers keep IsDirty() == S_OK across SaveEx */
@@ -3532,24 +3464,20 @@ public:
         memcpy(&cg, container, sizeof(cg));
         *r = FALSE;
         BOOL matched = FALSE;
-        uint64_t saved = 0, np = 0;
-        { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
+        uint64_t saved = 0;
+        (void)tt_istream_seek(s, 0, 1, &saved);
         for (UINT i = 0; i < h->npats; i++) {
             if (*h->pats[i].container != cg) continue;
             const MetaPatDef &pd = h->pats[i];
             if (pd.len > 64) continue;
             BYTE buf[64];
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Seek((int64_t)(saved + pd.pos), 0, &np); }
-            if (FAILED(hr)) continue;
-            ULONG got = 0;
-            { tt::AppCall app; hr = s->Read(buf, pd.len, &got); }
-            if (FAILED(hr) || got < pd.len) continue;
+            if (FAILED(tt_istream_seek(s, (int64_t)(saved + pd.pos), 0, nullptr))) continue;
+            if (FAILED(tt_istream_read_exact(s, buf, pd.len))) continue;
             bool ok = true;
             for (UINT k = 0; k < pd.len; k++) if ((buf[k] & pd.mask[k]) != (pd.pat[k] & pd.mask[k])) { ok = false; break; }
             if (ok) { matched = TRUE; break; }
         }
-        { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+        (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr);
         if (!tt_poke(r, matched)) return E_INVALIDARG;
         return S_OK;
     }
@@ -3734,8 +3662,8 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
     GUID cg{};
     memcpy(&cg, container, sizeof(cg));
     *out = nullptr;
-    uint64_t saved = 0, np = 0;
-    { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
+    uint64_t saved = 0;
+    (void)tt_istream_seek(s, 0, 1, &saved);
     const MetaHandlerDef *found = nullptr;
     uint64_t data_off = 0;
     for (const auto &h : meta_handlers) {
@@ -3745,12 +3673,8 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
             const MetaPatDef &pd = h.pats[i];
             if (pd.len > 64) continue;
             BYTE buf[64];
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Seek((int64_t)(saved + pd.pos), 0, &np); }
-            if (FAILED(hr)) continue;
-            ULONG got = 0;
-            { tt::AppCall app; hr = s->Read(buf, pd.len, &got); }
-            if (FAILED(hr) || got < pd.len) continue;
+            if (FAILED(tt_istream_seek(s, (int64_t)(saved + pd.pos), 0, nullptr))) continue;
+            if (FAILED(tt_istream_read_exact(s, buf, pd.len))) continue;
             bool ok = true;
             for (UINT k = 0; k < pd.len; k++) if ((buf[k] & pd.mask[k]) != (pd.pat[k] & pd.mask[k])) { ok = false; break; }
             if (ok) { found = &h; data_off = pd.data_off; break; }
@@ -3758,7 +3682,7 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
         if (found) break;
     }
     if (saved > (uint64_t)INT64_MAX || data_off > (uint64_t)INT64_MAX - saved) return E_INVALIDARG;
-    { tt::AppCall app; (void)s->Seek((int64_t)(saved + data_off), 0, &np); }
+    (void)tt_istream_seek(s, (int64_t)(saved + data_off), 0, nullptr);
     if (!found) {
         if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
         found = &meta_handlers[0];   /* Unknown */
@@ -3835,7 +3759,7 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
                 tt::UnwindUndo stm_undo(src_stm, [](void *x) { tt::com_release_safe((IStream_ *)x); });
                 if (tt_probe_com_slots(src_stm, { 3, 5 })) {
                     uint64_t pos = 0;
-                    { tt::AppCall app; (void)src_stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+                    (void)tt_istream_seek(src_stm, 0, 1 /* STREAM_SEEK_CUR */, &pos);
                     IWICStream_ *cloned = nullptr;
                     if (SUCCEEDED(wic_create_stream(&cloned)) && cloned) {
                         tt::UnwindUndo cl_undo(cloned, [](void *x) { ((IWICStream_ *)x)->Release(); });

@@ -20,6 +20,7 @@
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/xml_esc.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -753,15 +754,9 @@ bool xml_escaped_len_u16(const std::u16string &s, size_t *out)
 {
     size_t n = 0;
     for (char16_t c : s) {
-        if ((c < 0x20u && c != 0x09u && c != 0x0Au && c != 0x0Du) || c == 0xFFFEu || c == 0xFFFFu)
-            continue;
+        if (tt_xml_is_illegal_ctrl((uint32_t)(uint16_t)c)) continue;
         size_t add = 1;
-        switch (c) {
-        case u'&': add = 5; break;
-        case u'<': case u'>': add = 4; break;
-        case u'\'': case u'"': add = 6; break;
-        default: break;
-        }
+        tt_xml_esc_entity((uint32_t)(uint16_t)c, TT_XML_ESC_ATTR, &add);
         if (!tt::checked_add(n, add, &n)) return false;
     }
     *out = n;
@@ -770,27 +765,12 @@ bool xml_escaped_len_u16(const std::u16string &s, size_t *out)
 
 void append_xml_escaped_u16(std::u16string &out, const std::u16string &s)
 {
-    for (char16_t c : s) {
-        if ((c < 0x20u && c != 0x09u && c != 0x0Au && c != 0x0Du) || c == 0xFFFEu || c == 0xFFFFu)
-            continue;
-        switch (c) {
-        case u'&': out += u"&amp;"; break;
-        case u'<': out += u"&lt;"; break;
-        case u'>': out += u"&gt;"; break;
-        case u'\'': out += u"&apos;"; break;
-        case u'"': out += u"&quot;"; break;
-        default: out.push_back(c); break;
-        }
-    }
+    (void)tt_xml_escape_append_u16(out, s, TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
 }
 
 std::u16string xml_escape_u16(const std::u16string &s)
 {
-    std::u16string out;
-    size_t need = 0;
-    if (!xml_escaped_len_u16(s, &need) || !tt::try_str_reserve(out, need)) return out;
-    append_xml_escaped_u16(out, s);
-    return out;
+    return tt_xml_escape_u16(s, TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
 }
 
 std::u16string ascii_to_u16(const char *s)
@@ -1889,50 +1869,7 @@ bool parse_iso8601_ft(const std::u16string &s, uint64_t *out)
 
 std::u16string xml_unescape_u16(const std::u16string &s)
 {
-    if (s.find(u'&') == std::u16string::npos) return s;
-    std::u16string out;
-    if (!tt::try_str_reserve(out, s.size())) return s;
-    for (size_t i = 0; i < s.size();) {
-        if (s[i] == u'&') {
-            size_t semi = s.find(u';', i + 1);
-            if (semi != std::u16string::npos && semi - i <= 12) {
-                std::u16string ent = s.substr(i + 1, semi - i - 1);
-                if (ent == u"lt") { out.push_back(u'<'); i = semi + 1; continue; }
-                if (ent == u"gt") { out.push_back(u'>'); i = semi + 1; continue; }
-                if (ent == u"amp") { out.push_back(u'&'); i = semi + 1; continue; }
-                if (ent == u"apos") { out.push_back(u'\''); i = semi + 1; continue; }
-                if (ent == u"quot") { out.push_back(u'"'); i = semi + 1; continue; }
-                if (ent.size() >= 2 && ent[0] == u'#') {
-                    bool hex = (ent[1] == u'x' || ent[1] == u'X');
-                    size_t k = hex ? 2 : 1;
-                    uint32_t cp = 0;
-                    bool ok = (k < ent.size());
-                    for (; k < ent.size() && ok; k++) {
-                        char16_t c = ent[k];
-                        uint32_t d = 0;
-                        if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
-                        else if (hex && c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
-                        else if (hex && c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
-                        else { ok = false; break; }
-                        cp = cp * (hex ? 16u : 10u) + d;
-                        if (cp > 0x10FFFFu) { ok = false; break; }
-                    }
-                    if (ok && cp > 0) {
-                        if (cp <= 0xFFFFu) out.push_back((char16_t)cp);
-                        else {
-                            cp -= 0x10000u;
-                            out.push_back((char16_t)(0xD800u | (cp >> 10)));
-                            out.push_back((char16_t)(0xDC00u | (cp & 0x3FFu)));
-                        }
-                        i = semi + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push_back(s[i++]);
-    }
-    return out;
+    return tt_xml_unescape_u16(s);
 }
 
 bool parse_event_xml_record(const std::u16string &xml, EvtEventData &ev)

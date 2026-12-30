@@ -13,6 +13,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
@@ -589,20 +590,20 @@ public:
             tt::ScopedLock l(lock);
             if (init) return WINCODEC_ERR_WRONGSTATE;
         }
-        uint64_t saved = 0, np = 0;
-        { tt::AppCall app; s->Seek(0, 1, &saved); }
+        uint64_t saved = 0;
+        (void)tt_istream_seek(s, 0, 1, &saved, true);
         BYTE head[128]; ULONG got = 0;
         HRESULT hr = wic_stream_head(s, head, sizeof head, &got);   /* bug: a Read of sizeof head crossed a short stream's end */
-        if (FAILED(hr)) { { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); } return hr; }
+        if (FAILED(hr)) { (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true); return hr; }
         if (!wic_codec_matches(codec, head, got)) {
-            { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
+            (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
             return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG;
         }
         auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
         if (!tmp) return E_OUTOFMEMORY;
         tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete (std::shared_ptr<wic_bytes> *)p; });
         hr = wic_stream_bytes(s, *tmp, true);
-        { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
+        (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
         if (FAILED(hr)) { tmp_undo.end(); delete tmp; return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG; }
         DWORD out_caps = 0;
         bool raced = false;
@@ -674,8 +675,7 @@ public:
         delete tmp;
         if (!adopted) { tt::AppCall app; s->Release(); }
         if (FAILED(hr)) return hr;
-        uint64_t np = 0;
-        { tt::AppCall app; s->Seek(0, 0, &np); }
+        (void)tt_istream_seek(s, 0, 0, nullptr, true);
         return S_OK;
     }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *codec->container; return S_OK; }
@@ -2512,7 +2512,7 @@ public:
         tt::UnwindUndo out_undo(out, [](void *p) { delete (tt::TryBuf *)p; });
         HRESULT hr = kind->write_multi ? kind->write_multi(*out, frames, global_pal) : kind->write(*out, *frames[0]);
         if (SUCCEEDED(hr)) hr = wic_stream_write(stream, (const BYTE *)out->data(), out->size());
-        if (SUCCEEDED(hr) && *codec->container == GUID_ContainerFormatBmp) { uint64_t np = 0; tt::AppCall app; stream->Seek(0, 0, &np); }
+        if (SUCCEEDED(hr) && *codec->container == GUID_ContainerFormatBmp) (void)tt_istream_seek(stream, 0, 0, nullptr, true);
         out_undo.end();
         delete out;
         if (FAILED(hr)) return hr;
@@ -2897,6 +2897,7 @@ static inline uint32_t dpi_scale_u32(double d, double factor)
 }
 static HRESULT png_write(tt::TryBuf &out, EncFrame &f)
 {
+    /* PNG spec (ISO 15948): IHDR width/height are 31-bit (PNG_UINT_31_MAX) */
     if (f.w > 0x7fffffffu || f.h > 0x7fffffffu) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     int ct, depth; bool bgr = false, swap = false;
     const GUID &g = *f.pf->guid;
@@ -3264,10 +3265,13 @@ static HRESULT tiff_write_multi(tt::TryBuf &out, const std::vector<std::shared_p
         else if (g == GUID_WICPixelFormat32bppCMYK) { bps = 8; spp = 4; photo = 5; }
         else return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
 
-        UINT rb = wic_row_bytes(f.pf->bpp, f.w);
-        uint64_t strip_bytes64 = (uint64_t)rb * f.h;
-        if (strip_bytes64 > 0x7fffffffull || (uint64_t)out.size() + strip_bytes64 + 4096ull > 0xffffffffull)
+        uint64_t rb64 = ((uint64_t)f.w * f.pf->bpp + 7ull) / 8ull;
+        uint64_t strip_bytes64 = 0, need_bytes = 0;
+        if (__builtin_mul_overflow(rb64, (uint64_t)f.h, &strip_bytes64) || strip_bytes64 > 0xffffffffull ||
+            __builtin_add_overflow((uint64_t)out.size(), strip_bytes64, &need_bytes) ||
+            need_bytes > 0xffffffffull - 4096ull || need_bytes > SIZE_MAX)
             return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+        size_t rb = (size_t)rb64;
         uint32_t strip_off = (uint32_t)out.size();
         uint32_t strip_bytes = (uint32_t)strip_bytes64;
         if (swap_bgr) {
@@ -3346,8 +3350,11 @@ static HRESULT tiff_write_multi(tt::TryBuf &out, const std::vector<std::shared_p
         if (f.thumb.bgr.p && f.thumb.w && f.thumb.h) {
             if ((out.size() & 1) && !put8(out, 0)) return E_OUTOFMEMORY;
             uint32_t tstrip_off = (uint32_t)out.size();
-            uint64_t tstrip_bytes64 = (uint64_t)f.thumb.w * f.thumb.h * 3ull;
-            if (tstrip_bytes64 <= 0x7fffffffull && (uint64_t)out.size() + tstrip_bytes64 + 256ull <= 0xffffffffull) {
+            uint64_t tpx = (uint64_t)f.thumb.w * f.thumb.h;
+            uint64_t tstrip_bytes64 = 0, tneed = 0;
+            if (!__builtin_mul_overflow(tpx, 3ull, &tstrip_bytes64) && tstrip_bytes64 <= 0xffffffffull &&
+                !__builtin_add_overflow((uint64_t)out.size(), tstrip_bytes64, &tneed) &&
+                tneed <= 0xffffffffull - 256ull && tneed <= SIZE_MAX) {
                 BYTE rgb[3];
                 for (UINT y = 0; y < f.thumb.h; y++) {
                     const BYTE *r = f.thumb.bgr.p + (size_t)y * f.thumb.stride;
@@ -3966,11 +3973,11 @@ public:
     {
         if (!tt_probe_com_iface(s, 6, true) || !r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapDecoderInfo_ *>(this));
-        uint64_t pos = 0, np;
-        { tt::AppCall app; s->Seek(0, 1, &pos); }
+        uint64_t pos = 0;
+        (void)tt_istream_seek(s, 0, 1, &pos, true);
         BYTE head[16]; ULONG got = 0;
         HRESULT hr = wic_stream_head(s, head, sizeof head, &got);   /* bug: a Read of sizeof head crossed a short stream's end */
-        { tt::AppCall app; s->Seek((int64_t)pos, 0, &np); }
+        (void)tt_istream_seek(s, (int64_t)pos, 0, nullptr, true);
         if (FAILED(hr)) return hr;
         BOOL matched = wic_codec_matches(c, head, got) ? TRUE : FALSE;
         if (!tt_poke(r, matched)) return E_INVALIDARG;

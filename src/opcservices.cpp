@@ -27,6 +27,7 @@
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/xml_esc.h"
 #include <zlib.h>
 #include <algorithm>
 #include <atomic>
@@ -1161,33 +1162,12 @@ public:
 
 static void append_xml_escaped(std::string &out, const std::string &s)
 {
-    for (char c : s) {
-        switch (c) {
-        case '&': out.append("&amp;"); break;
-        case '<': out.append("&lt;"); break;
-        case '>': out.append("&gt;"); break;
-        case '"': out.append("&quot;"); break;
-        case '\'': out.append("&apos;"); break;
-        default: out.push_back(c); break;
-        }
-    }
+    (void)tt_xml_escape_append_u8(out, s, TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
 }
 
 static std::string xml_unescape(const std::string &s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '&') {
-            if (s.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
-            if (s.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
-            if (s.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 3; continue; }
-            if (s.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
-            if (s.compare(i, 6, "&apos;") == 0) { out.push_back('\''); i += 5; continue; }
-        }
-        out.push_back(s[i]);
-    }
-    return out;
+    return tt_xml_unescape_u8(s);
 }
 
 /* ================================================================== Relationships */

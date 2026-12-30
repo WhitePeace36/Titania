@@ -953,14 +953,7 @@ public:
         return GetIconSize(pcx, pcy);
     }
     HRESULT WINAPI SetOriginalSize(int, int, int) override { return S_OK; }
-    struct SelfPin {
-        static ImageListComImpl *pin_add(ImageListComImpl *p) { p->AddRef(); return p; }
-        ImageListComImpl *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(ImageListComImpl *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ImageListComImpl *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
+    using SelfPin = tt::SelfPin<ImageListComImpl>;
     HRESULT WINAPI SetCallback(tt::IUnknown *punk) override
     {
         if (punk && !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
@@ -1181,14 +1174,7 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
             }
         }
     };
-    struct SelfPin {
-        static ShellFolderViewImpl *pin_add(ShellFolderViewImpl *p) { p->AddRef(); return p; }
-        ShellFolderViewImpl *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(ShellFolderViewImpl *p)
-            : s(pin_add(p)), undo(s, [](void *x) { if (x && !tt_unwind_ending) static_cast<ShellFolderViewImpl *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
+    using SelfPin = tt::SelfPin<ShellFolderViewImpl>;
     struct ViewPropEntry {
         std::vector<uint8_t> pidl;
         PropKey_u32 key{};

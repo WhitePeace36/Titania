@@ -1343,15 +1343,7 @@ public:
     }
 };
 
-template <class T> struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel) { self->AddRef(); undo.held(self); }
-    __attribute__((always_inline)) ~SelfPin() { undo.back(); undo.end(); self->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
+using tt::SelfPin;
 
 class XAudio2Ext;
 class XAudio2 final : public tt::Com<XAudio2, IXAudio2> {

@@ -23,6 +23,7 @@
 #include "com.h"
 #include "istream.h"
 #include "util/box_vec.h"
+#include "util/istream_read.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -330,28 +331,12 @@ bool read_stream_to_buf_dnd(IStream_ *s, tt::TryBuf &out)
     uint64_t old = 0;
     bool have_old = false;
     if (tt_probe_com_slots(s, { 5 })) {
-        tt::AppCall app;
-        have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
-        s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        have_old = tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
+        (void)tt_istream_seek(s, 0, 0 /* STREAM_SEEK_SET */, nullptr);
     }
-    constexpr size_t kChunk = 65536u;
-    uint8_t *tmp = (uint8_t *)tt_heap_alloc(kChunk, false);
-    if (!tmp) return false;
-    tt::UnwindUndo tmp_u(tmp, tt_heap_free, false);
-    bool ok = true;
-    for (;;) {
-        ULONG got = 0;
-        HRESULT rhr;
-        { tt::AppCall app; rhr = s->Read(tmp, (ULONG)kChunk, &got); }
-        if (rhr < 0) { ok = false; break; }
-        if (!got) break;
-        if (got > kChunk) got = (ULONG)kChunk;
-        if (!out.append(tmp, got)) { ok = false; break; }
-    }
-    if (have_old) { tt::AppCall app; s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr); }
-    tmp_u.end();
-    tt_heap_free(tmp);
-    return ok;
+    HRESULT rhr = tt_istream_read_all(s, out);
+    if (have_old) (void)tt_istream_seek(s, (int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr);
+    return rhr >= 0;
 }
 
 bool dup_medium_dnd(WORD cf, const STGMEDIUM_ &src, STGMEDIUM_ &dst)
@@ -664,27 +649,10 @@ public:
         } else {
             if (!tt_probe_com_slots(lm.hGlobal, { 4 })) {
                 hr = E_INVALIDARG;
-            } else {
+            } else if (buf->size() == 0) {
                 hr = S_OK;
-                size_t stage_sz = buf->size() < 65536u ? buf->size() : 65536u;
-                void *stage = stage_sz ? tt_heap_alloc(stage_sz, false) : nullptr;
-                if (stage_sz && !stage) {
-                    hr = E_OUTOFMEMORY;
-                } else {
-                    tt::UnwindUndo stage_u(stage, [](void *p) { if (p) tt_heap_free(p); }, false);
-                    size_t off = 0;
-                    while (off < buf->size()) {
-                        ULONG chunk = (ULONG)((buf->size() - off) < stage_sz ? (buf->size() - off) : stage_sz);
-                        memcpy(stage, buf->data() + off, chunk);
-                        ULONG wr = 0;
-                        { tt::AppCall app; hr = ((IStream_ *)lm.hGlobal)->Write(stage, chunk, &wr); }
-                        if (FAILED(hr)) break;
-                        if (wr == 0) { hr = STG_E_MEDIUMFULL; break; }
-                        off += (size_t)wr < (size_t)chunk ? (size_t)wr : (size_t)chunk;
-                    }
-                    stage_u.end();
-                    if (stage) tt_heap_free(stage);
-                }
+            } else {
+                hr = tt_istream_write_exact(lm.hGlobal, buf->data(), buf->size(), nullptr, STG_E_MEDIUMFULL);
             }
         }
         buf_u.end();

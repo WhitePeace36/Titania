@@ -24018,3 +24018,22 @@ src/rpcproxy.cpp                      ^test_h50_p1_uni3_selfpin_1440\b
 src/shell32_fs.cpp                    ^test_h50_p1_uni3_selfpin_1440\b
 src/shell32_menu.cpp                  ^test_h50_p1_uni3_selfpin_1440\b
 tests/test_h50_p1_uni3_selfpin_1440.c ^test_h50_p1_uni3_selfpin_1440\b
+# test_h50_p1_uni3_4_b_1440: Bug Hunt 50 P1 H50-UNI-03/04/08/09
+src/shell32_pidl.cpp                  ^test_h50_p1_uni3_4_b_1440\b
+src/shell32_ui.cpp                    ^test_h50_p1_uni3_4_b_1440\b
+src/shelllink.cpp                     ^test_h50_p1_uni3_4_b_1440\b
+src/taskschd.cpp                      ^test_h50_p1_uni3_4_b_1440\b
+src/uiautomation.cpp                  ^test_h50_p1_uni3_4_b_1440\b
+src/wic.cpp                           ^test_h50_p1_uni3_4_b_1440\b
+src/wic_meta.cpp                      ^test_h50_p1_uni3_4_b_1440\b
+src/xaudio2_voice.cpp                 ^test_h50_p1_uni3_4_b_1440\b
+src/util/stream_copy.h                ^test_h50_p1_uni3_4_b_1440\b
+src/wic_codecs.cpp                    ^test_h50_p1_uni3_4_b_1440\b
+src/p4_satellites.cpp                 ^test_h50_p1_uni3_4_b_1440\b
+src/urlmon.cpp                        ^test_h50_p1_uni3_4_b_1440\b
+src/oledrag.cpp                       ^test_h50_p1_uni3_4_b_1440\b
+src/p4_doc_satellites.cpp             ^test_h50_p1_uni3_4_b_1440\b
+src/wevtapi.cpp                       ^test_h50_p1_uni3_4_b_1440\b
+src/opcservices.cpp                   ^test_h50_p1_uni3_4_b_1440\b
+src/util/ssdp_upnp.h                  ^test_h50_p1_uni3_4_b_1440\b
+tests/test_h50_p1_uni3_4_b_1440.c     ^test_h50_p1_uni3_4_b_1440\b

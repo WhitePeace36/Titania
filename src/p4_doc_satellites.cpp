@@ -17,6 +17,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/xml_esc.h"
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
@@ -213,19 +214,7 @@ static bool drm_read_opt_duration(const SYSTEMTIME_ *p, SYSTEMTIME_ *out, bool *
 
 static std::u16string drm_xml_unescape(const std::u16string &s)
 {
-    std::u16string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == u'&') {
-            if (s.compare(i, 5, u"&amp;") == 0) { out.push_back(u'&'); i += 4; continue; }
-            if (s.compare(i, 4, u"&lt;") == 0)  { out.push_back(u'<'); i += 3; continue; }
-            if (s.compare(i, 4, u"&gt;") == 0)  { out.push_back(u'>'); i += 3; continue; }
-            if (s.compare(i, 6, u"&quot;") == 0){ out.push_back(u'"'); i += 5; continue; }
-            if (s.compare(i, 6, u"&apos;") == 0){ out.push_back(u'\''); i += 5; continue; }
-        }
-        out.push_back(s[i]);
-    }
-    return out;
+    return tt_xml_unescape_u16(s);
 }
 
 static void drm_invoke_callback(DRMCALLBACK_ cb, UINT msg, HRESULT hr, void *param, void *ctx)
@@ -237,16 +226,7 @@ static void drm_invoke_callback(DRMCALLBACK_ cb, UINT msg, HRESULT hr, void *par
 
 static std::u16string drm_xml_escape(const std::u16string &s)
 {
-    std::u16string out;
-    out.reserve(s.size());
-    for (char16_t c : s) {
-        if (c == u'&') out += u"&amp;";
-        else if (c == u'<') out += u"&lt;";
-        else if (c == u'>') out += u"&gt;";
-        else if (c == u'"') out += u"&quot;";
-        else out.push_back(c);
-    }
-    return out;
+    return tt_xml_escape_u16(s, TT_XML_ESC_ATTR | TT_XML_ESC_STRIP_CTRL);
 }
 
 /* ============================================================================

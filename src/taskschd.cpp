@@ -1142,22 +1142,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
 template <typename T>
 static inline bool ts_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
 
-template <class T> struct TsSelfPin {
-    T *p_;
-    tt::UnwindUndo undo_;
-    [[gnu::always_inline]] explicit TsSelfPin(T *p)
-        : p_(p), undo_(static_cast<void *>(p), [](void *x) { static_cast<T *>(x)->Release(); })
-    {
-        p_->AddRef();
-    }
-    [[gnu::always_inline]] ~TsSelfPin()
-    {
-        undo_.end();
-        p_->Release();
-    }
-    TsSelfPin(const TsSelfPin &) = delete;
-    TsSelfPin &operator=(const TsSelfPin &) = delete;
-};
+template <class T> using TsSelfPin = tt::SelfPin<T>;
 
 /* Coerce a non-BSTR collection index to 1-based LONG via VariantChangeType (may invoke guest IDispatch::Invoke). */
 HRESULT index_of_i4(const VARIANT &v, LONG *i)

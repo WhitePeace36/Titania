@@ -181,16 +181,7 @@ static std::unordered_set<const void *> &wic_live_streams()
     return *s;
 }
 
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
+using SelfPin = tt::SelfPin<tt::IUnknown>;
 
 class WicStream final : public tt::Com<WicStream, IWICStream_> {
 public:

@@ -12,6 +12,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/k32_alloc.h"
@@ -772,14 +773,7 @@ public:
         if (r == 0) delete this;
         return (ULONG)r;
     }
-    struct SelfPin {
-        static TransferStub_s32 *pin_add(TransferStub_s32 *p) { p->AddRef(); return p; }
-        TransferStub_s32 *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(TransferStub_s32 *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<TransferStub_s32 *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
+    using SelfPin = tt::SelfPin<TransferStub_s32>;
 
     HRESULT WINAPI Advise(ITransferAdviseSink *psink, DWORD *pdwCookie) override
     {
@@ -1324,14 +1318,7 @@ public:
         return E_NOINTERFACE;
     }
 
-    struct ItemSelfPin {
-        static ShellItem2Impl *pin_add(ShellItem2Impl *p) { p->AddRef(); return p; }
-        ShellItem2Impl *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit ItemSelfPin(ShellItem2Impl *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ShellItem2Impl *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~ItemSelfPin() { undo.end(); s->Release(); }
-    };
+    using ItemSelfPin = tt::SelfPin<ShellItem2Impl>;
 
     HRESULT WINAPI BindToHandler(void *pbc, const GUID &bhid, const GUID &riid, void **ppv) override
     {
@@ -2050,14 +2037,7 @@ class CIDLDataObject final : public tt::Com<CIDLDataObject, IDataObject_s32> {
     std::vector<uint8_t> folder_pidl_;
     std::vector<std::vector<uint8_t>> item_pidls_;
     WORD cf_ida_ = clip_format(u"Shell IDList Array"), cf_name_ = clip_format(u"FileName"), cf_namew_ = clip_format(u"FileNameW");
-    struct SelfPin {
-        static CIDLDataObject *pin_add(CIDLDataObject *p) { p->AddRef(); return p; }
-        CIDLDataObject *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(CIDLDataObject *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<CIDLDataObject *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
+    using SelfPin = tt::SelfPin<CIDLDataObject>;
     struct GdiBox {
         LONG refs = 1;
         HANDLE h = nullptr;
@@ -2271,20 +2251,11 @@ public:
             return S_OK;
         }
         if (!mcopy.hGlobal || !tt_probe_com_iface(mcopy.hGlobal, 5, true)) return E_INVALIDARG;
-        auto *stm = static_cast<IStream_s32 *>(mcopy.hGlobal);
-        size_t out_sz = out.size();
-        void *gbuf = tt_heap_alloc(out_sz ? out_sz : 1, false);
-        if (!gbuf) return E_OUTOFMEMORY;
-        if (out_sz) memcpy(gbuf, out.data(), out_sz);
-        out.clear();
-        out.shrink_to_fit();
-        tt::UnwindUndo gbuf_u(gbuf, [](void *p) { tt_heap_free(p); }, false);
-        ULONG written = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = stm->Write(gbuf, (ULONG)out_sz, &written); }
-        gbuf_u.end();
-        tt_heap_free(gbuf);
-        return hr;
+        SelfPin pin(this);
+        tt::Box<std::vector<uint8_t>> gvec;
+        if (!gvec) return E_OUTOFMEMORY;
+        gvec->swap(out);
+        return tt_istream_write_exact(mcopy.hGlobal, gvec->data(), gvec->size(), nullptr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
     }
     HRESULT WINAPI QueryGetData(FORMATETC_s32 *fmt) override
     {
@@ -2762,17 +2733,12 @@ static WINAPI HRESULT tt_ILSaveToStream(IStream_s32 *pstm, const void *pidl)
     if (sz > 0xFFFF) return E_FAIL;
     USHORT wlen = (USHORT)sz;
     { tt::AppCall app; pstm->AddRef(); }
-    ULONG written = 0;
     HRESULT hr;
     {
         tt::UnwindUndo undo_stm(pstm, rel_com_safe);
-        { tt::AppCall app; hr = pstm->Write(&wlen, sizeof(wlen), &written); }
-        if (hr >= 0 && written != sizeof(wlen)) hr = (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
-        if (hr >= 0 && wlen > 0) {
-            written = 0;
-            { tt::AppCall app; hr = pstm->Write(pidl, wlen, &written); }
-            if (hr >= 0 && written != wlen) hr = (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
-        }
+        hr = tt_istream_write_exact(pstm, &wlen, sizeof(wlen), nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */);
+        if (hr >= 0 && wlen > 0)
+            hr = tt_istream_write_exact(pstm, pidl, wlen, nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */, true);
         undo_stm.end();
     }
     tt::com_release_safe(pstm);
@@ -2787,28 +2753,25 @@ static WINAPI HRESULT tt_ILLoadFromStreamEx(IStream_s32 *pstm, void **ppidl)
     { tt::AppCall app; pstm->AddRef(); }
     tt::UnwindUndo undo_stm(pstm, rel_com_safe);
     USHORT wlen = 0;
-    ULONG got = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = pstm->Read(&wlen, sizeof(wlen), &got); }
+    HRESULT hr = tt_istream_read_exact(pstm, &wlen, sizeof(wlen));
     auto done = [&](HRESULT res) -> HRESULT {
         undo_stm.end();
         tt::com_release_safe(pstm);
         return res;
     };
-    if (hr < 0 || got != sizeof(wlen)) return done(hr < 0 ? hr : E_FAIL);
+    if (hr < 0) return done(hr);
     if (wlen == 0) return done(S_OK);
     if (wlen < 2) return done(E_FAIL);
     void *buf = sh_alloc_mem(wlen);
     if (!buf) return done(E_OUTOFMEMORY);
-    got = 0;
     {
         tt::UnwindUndo undo_buf(buf, sh_free_mem);
-        { tt::AppCall app; hr = pstm->Read(buf, wlen, &got); }
+        hr = tt_istream_read_exact(pstm, buf, wlen);
         undo_stm.end();
         tt::com_release_safe(pstm);
         undo_buf.end();
     }
-    if (hr < 0 || got != wlen || safe_pidl_size_bounded(buf, wlen) != wlen) {
+    if (hr < 0 || safe_pidl_size_bounded(buf, wlen) != wlen) {
         sh_free_mem(buf);
         return hr < 0 ? hr : E_FAIL;
     }

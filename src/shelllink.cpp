@@ -16,6 +16,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/istream_read.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -1027,14 +1028,7 @@ HRESULT WINAPI PersistStream::IsDirty()
  * say what to read; the size from Stat only tells whether the optional extra data (and its terminal block) is there,
  * so a link at the very end of a stream without a terminal block does not read at the end either. */
 namespace {
-struct LinkSelfPin {
-    static ShellLink *pin_add(ShellLink *p) { p->AddRef(); return p; }
-    ShellLink *s;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit LinkSelfPin(ShellLink *p)
-        : s(pin_add(p)), undo(s, [](void *x) { static_cast<ShellLink *>(x)->Release(); }) {}
-    __attribute__((always_inline)) ~LinkSelfPin() { undo.end(); s->Release(); }
-};
+using LinkSelfPin = tt::SelfPin<ShellLink>;
 struct LinkBuf {
     uint8_t *data = nullptr;
     size_t size = 0;
@@ -1075,19 +1069,10 @@ struct LinkReader {
             lb->cap = ncap;
         }
         size_t total_got = 0;
-        while (total_got < n) {
-            size_t rem = n - total_got;
-            ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
-            ULONG got = 0;
-            HRESULT r;
-            { tt::AppCall app; r = s->Read(lb->data + at + total_got, want, &got); }
-            if (got > want) got = want;
-            total_got += got;
-            lb->size = at + total_got;
-            if (left != ~0ull) left = left > got ? left - got : 0;
-            if (r < 0) { hr = r; return false; }
-            if (!got || got < want || r == S_FALSE) break;
-        }
+        HRESULT r = tt_istream_read_exact(s, lb->data + at, n, &total_got, S_FALSE);
+        lb->size = at + total_got;
+        if (left != ~0ull) left = left > total_got ? left - total_got : 0;
+        if (r < 0) { hr = r; return false; }
         if (total_got != n) { hr = E_FAIL; at_end = !total_got; return false; }
         return true;
     }
@@ -1106,11 +1091,9 @@ HRESULT WINAPI PersistStream::Load(IStream_ *s)
     LinkReader r{ s, lb };
     STATSTG_ st = {};
     uint64_t pos = 0;
-    HRESULT shr, qhr;
-    { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
-    if (shr >= 0) {
-        { tt::AppCall app; qhr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
-        if (qhr >= 0) r.left = st.cbSize > pos ? st.cbSize - pos : 0;
+    if (tt_istream_stat(s, &st, sizeof(st), 1 /* STATFLAG_NONAME */) >= 0) {
+        if (tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0)
+            r.left = st.cbSize > pos ? st.cbSize - pos : 0;
     }
     auto finish = [&](HRESULT res) -> HRESULT {
         undo_lb.end();
@@ -1152,29 +1135,10 @@ HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
     if (!s) return E_POINTER;
     if (!tt_probe_com_slots(s, { 4 }, false)) return E_INVALIDARG;
     LinkSelfPin pin(o);
-    size_t sz = 0;
-    uint8_t *buf = nullptr;
-    {
-        std::vector<uint8_t> img;
-        if (!o->image(&img)) return E_OUTOFMEMORY;
-        sz = img.size();
-        if (sz > UINT32_MAX) return E_FAIL;
-        if (sz) {
-            buf = (uint8_t *)tt_heap_alloc(sz, false);
-            if (!buf) return E_OUTOFMEMORY;
-            memcpy(buf, img.data(), sz);
-        }
-    }
-    ULONG put = 0;
-    HRESULT hr;
-    {
-        tt::UnwindUndo undo_buf(buf, [](void *p) { if (p) tt_heap_free(p); });
-        { tt::AppCall app; hr = s->Write(buf, (ULONG)sz, &put); }
-        undo_buf.end();
-    }
-    if (buf) tt_heap_free(buf);
+    tt::Box<std::vector<uint8_t>> img;
+    if (!img || !o->image(&*img)) return E_OUTOFMEMORY;
+    HRESULT hr = tt_istream_write_exact(s, img->data(), img->size(), nullptr, (HRESULT)0x8003001D /* STG_E_WRITEFAULT */);
     if (hr < 0) return hr;
-    if (put != (ULONG)sz) return (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
     if (clear_dirty) {
         tt::ScopedLock g(o->lock);
         o->dirty = false;

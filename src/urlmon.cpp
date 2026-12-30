@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/unwind_lock.h"
+#include "util/istream_read.h"
 #include "com.h"
 #include "com_server.h"
 #include "orpc.h"
@@ -2700,49 +2701,44 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             tt::CallRefs self_ref;
             owner_->AddRef();
             self_ref.hold(owner_);
-            GuestBuf gtmp, graw;
-            if (!gtmp.alloc(256)) return E_OUTOFMEMORY_;
             DWORD hdr[7] = {};
-            ULONG rd = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(hdr), &rd); }
-            if (FAILED(hr) || rd != sizeof(hdr)) return FAILED(hr) ? hr : E_FAIL_;
-            memcpy(hdr, gtmp.p, sizeof(hdr));
+            HRESULT hr = tt_istream_read_exact(s, hdr, sizeof(hdr), nullptr, E_FAIL_);
+            if (FAILED(hr)) return hr;
             DWORD prop_count = 0;
-            { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(prop_count), &rd); }
-            if (FAILED(hr) || rd != sizeof(prop_count)) return FAILED(hr) ? hr : E_FAIL_;
-            memcpy(&prop_count, gtmp.p, sizeof(prop_count));
-            size_t raw_n = 0;
+            hr = tt_istream_read_exact(s, &prop_count, sizeof(prop_count), nullptr, E_FAIL_);
+            if (FAILED(hr)) return hr;
+            tt::Box<tt::TryBuf> raw_buf;
+            if (!raw_buf) return E_OUTOFMEMORY_;
             bool have_raw = false;
             for (DWORD i = 0; i < prop_count; i++) {
                 DWORD ph[2] = {};
-                { tt::AppCall app; hr = s->Read(gtmp.p, sizeof(ph), &rd); }
-                if (FAILED(hr) || rd != sizeof(ph)) return FAILED(hr) ? hr : E_FAIL_;
-                memcpy(ph, gtmp.p, sizeof(ph));
+                hr = tt_istream_read_exact(s, ph, sizeof(ph), nullptr, E_FAIL_);
+                if (FAILED(hr)) return hr;
                 DWORD prop_id = ph[0], prop_bytes = ph[1];
                 if (prop_id == Uri_PROPERTY_RAW_URI_ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
-                    if (!graw.alloc(prop_bytes)) return E_OUTOFMEMORY_;
-                    { tt::AppCall app; hr = s->Read(graw.p, prop_bytes, &rd); }
-                    if (FAILED(hr) || rd != prop_bytes) return FAILED(hr) ? hr : E_FAIL_;
-                    raw_n = prop_bytes / sizeof(WCHAR);
-                    while (raw_n > 0 && graw.w()[raw_n - 1] == 0) raw_n--;
+                    hr = tt_istream_read_all(s, *raw_buf, prop_bytes);
+                    if (FAILED(hr)) return hr;
+                    if (raw_buf->size() != prop_bytes) return E_FAIL_;
                     have_raw = true;
                 } else {
+                    BYTE skip[256];
                     DWORD rem = prop_bytes;
                     while (rem > 0) {
-                        DWORD chunk = rem < 256u ? rem : 256u;
-                        { tt::AppCall app; hr = s->Read(gtmp.p, chunk, &rd); }
-                        if (FAILED(hr) || rd != chunk) return FAILED(hr) ? hr : E_FAIL_;
+                        DWORD chunk = rem < sizeof(skip) ? rem : (DWORD)sizeof(skip);
+                        hr = tt_istream_read_exact(s, skip, chunk, nullptr, E_FAIL_);
+                        if (FAILED(hr)) return hr;
                         rem -= chunk;
                     }
                 }
             }
             if (!have_raw) return E_FAIL_;
+            size_t raw_n = raw_buf->size() / sizeof(WCHAR);
+            const char16_t *rp = reinterpret_cast<const char16_t *>(raw_buf->data());
+            while (raw_n > 0 && rp[raw_n - 1] == 0) raw_n--;
             std::u16string raw;
             if (!tt::try_str_reset_resize(raw, raw_n)) return E_OUTOFMEMORY_;
-            if (raw_n) memcpy(&raw[0], graw.w(), raw_n * sizeof(char16_t));
-            graw.reset();
-            gtmp.reset();
+            if (raw_n) memcpy(&raw[0], rp, raw_n * sizeof(char16_t));
+            raw_buf->reset();
             ParsedUri parsed;
             hr = parse_uri(raw, hdr[3], parsed);
             if (FAILED(hr)) return hr;
@@ -2791,47 +2787,29 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             }
             if (extra_empty_path) total += 3 * sizeof(DWORD);
             if (total > 0x7ffffffdu) return E_OUTOFMEMORY_;
-            GuestBuf gbuf;
+            tt::Box<tt::TryBuf> out;
+            if (!out) return E_OUTOFMEMORY_;
             DWORD hdr[7] = { (DWORD)total + 2, 0, 0, owner_->u_.flags, 0, 0, 0 };
             DWORD count = (DWORD)nprops + (extra_empty_path ? 1u : 0u);
-            ULONG wr = 0;
-            HRESULT hr;
-            if (!gbuf.copy(hdr, sizeof(hdr))) return E_OUTOFMEMORY_;
-            { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(hdr), &wr); }
-            if (hr < 0) return hr;
-            if (!gbuf.copy(&count, sizeof(count))) return E_OUTOFMEMORY_;
-            { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(count), &wr); }
-            if (hr < 0) return hr;
+            if (!out->append(hdr, sizeof(hdr)) || !out->append(&count, sizeof(count))) return E_OUTOFMEMORY_;
             for (size_t i = 0; i < nprops; i++) {
                 DWORD p = props[i];
                 if (p <= Uri_PROPERTY_USER_NAME_) {
                     const auto &sv = owner_->u_.str[p];
                     DWORD pb = (DWORD)((sv.size() + 1) * sizeof(WCHAR));
                     DWORD ph[2] = { p, pb };
-                    if (!gbuf.copy(ph, sizeof(ph))) return E_OUTOFMEMORY_;
-                    { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(ph), &wr); }
-                    if (hr < 0) return hr;
-                    if (!gbuf.set_w(sv)) return E_OUTOFMEMORY_;
-                    { tt::AppCall app; hr = s->Write(gbuf.p, pb, &wr); }
-                    if (hr < 0) return hr;
+                    if (!out->append(ph, sizeof(ph)) || !out->append(sv.c_str(), pb)) return E_OUTOFMEMORY_;
                 } else {
                     DWORD ph[3] = { p, sizeof(DWORD), owner_->u_.dw[p - 15] };
-                    if (!gbuf.copy(ph, sizeof(ph))) return E_OUTOFMEMORY_;
-                    { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(ph), &wr); }
-                    if (hr < 0) return hr;
+                    if (!out->append(ph, sizeof(ph))) return E_OUTOFMEMORY_;
                 }
             }
             if (extra_empty_path) {
                 static const WCHAR kSlash[2] = { '/', 0 };
                 DWORD ph[2] = { Uri_PROPERTY_PATH_, (DWORD)sizeof(kSlash) };
-                if (!gbuf.copy(ph, sizeof(ph))) return E_OUTOFMEMORY_;
-                { tt::AppCall app; hr = s->Write(gbuf.p, sizeof(ph), &wr); }
-                if (hr < 0) return hr;
-                if (!gbuf.copy(kSlash, sizeof(kSlash))) return E_OUTOFMEMORY_;
-                { tt::AppCall app; hr = s->Write(gbuf.p, (DWORD)sizeof(kSlash), &wr); }
-                if (hr < 0) return hr;
+                if (!out->append(ph, sizeof(ph)) || !out->append(kSlash, sizeof(kSlash))) return E_OUTOFMEMORY_;
             }
-            return S_OK;
+            return tt_istream_write_exact(s, out->data(), out->size(), nullptr, E_FAIL_);
         }
         HRESULT WINAPI Save(void *stm, BOOL) override { return save_impl(stm, false); }
         uint64_t size_max_impl(bool for_marshal) const
@@ -2901,11 +2879,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             uint64_t psize = owner_->pstm_.size_max_impl(true);
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
             DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
-            GuestBuf gmhdr;
-            if (!gmhdr.copy(mhdr, sizeof(mhdr))) return E_OUTOFMEMORY_;
-            ULONG wr = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Write(gmhdr.p, sizeof(mhdr), &wr); }
+            HRESULT hr = tt_istream_write_exact(s, mhdr, sizeof(mhdr), nullptr, E_FAIL_);
             if (FAILED(hr)) return hr;
             return owner_->pstm_.save_impl(pStm, true);
         }
@@ -2918,12 +2892,9 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             tt::CallRefs self_ref;
             owner_->AddRef();
             self_ref.hold(owner_);
-            GuestBuf gmhdr;
-            if (!gmhdr.alloc(2 * sizeof(DWORD))) return E_OUTOFMEMORY_;
-            ULONG rd = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Read(gmhdr.p, 2 * sizeof(DWORD), &rd); }
-            if (FAILED(hr) || rd != 2 * sizeof(DWORD)) return FAILED(hr) ? hr : E_FAIL_;
+            DWORD mhdr[2] = {};
+            HRESULT hr = tt_istream_read_exact(s, mhdr, sizeof(mhdr), nullptr, E_FAIL_);
+            if (FAILED(hr)) return hr;
             hr = owner_->pstm_.Load(pStm);
             if (FAILED(hr)) return hr;
             return owner_->QueryInterface(riid, ppv);
@@ -9402,35 +9373,15 @@ public:
         tt::CallRefs self_ref;
         AddRef();
         self_ref.hold(this);
-        GuestBuf gbuf;
-        if (!gbuf.alloc(sizeof(DWORD))) return E_OUTOFMEMORY_;
         DWORD cb = 0;
-        ULONG rd = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Read(gbuf.p, sizeof cb, &rd); }
-        if (hr < 0 || rd != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
-        memcpy(&cb, gbuf.p, sizeof cb);
+        HRESULT hr = tt_istream_read_exact(s, &cb, sizeof(cb), nullptr, STG_E_READFAULT_);
+        if (hr < 0) return hr;
         if (cb < 2 || (cb & 1)) return E_FAIL_;
-        DWORD chunk_cap = cb < (64u << 10) ? cb : (64u << 10);
-        if (!gbuf.alloc(chunk_cap)) return E_OUTOFMEMORY_;
-        auto *tb = new (std::nothrow) tt::TryBuf();
+        tt::Box<tt::TryBuf> tb;
         if (!tb) return E_OUTOFMEMORY_;
-        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        struct TbGuard {
-            tt::TryBuf *p; tt::UnwindUndo &u;
-            ~TbGuard() { u.end(); delete p; }
-        } tb_guard{ tb, tb_undo };
-        DWORD got = 0;
-        while (got < cb) {
-            DWORD want = cb - got;
-            if (want > chunk_cap) want = chunk_cap;
-            rd = 0;
-            { tt::AppCall app; hr = s->Read(gbuf.p, want, &rd); }
-            if (hr < 0) return hr;
-            if (rd == 0 || rd > want) return STG_E_READFAULT_;
-            if (!tb->append(gbuf.p, rd)) return E_OUTOFMEMORY_;
-            got += rd;
-        }
+        hr = tt_istream_read_all(s, *tb, cb);
+        if (hr < 0) return hr;
+        if (tb->size() != cb) return STG_E_READFAULT_;
         WCHAR nul = 0;
         if (!tb->append(&nul, sizeof nul)) return E_OUTOFMEMORY_;
         WCHAR *wp = reinterpret_cast<WCHAR *>(tb->data());
@@ -9456,25 +9407,17 @@ public:
         (void)fClearDirty;
         IStream_um *s = (IStream_um *)stm;
         if (!tt_probe_com_slots(s, { 4 }, false)) return E_POINTER;
-        GuestBuf gcb, gu;
-        DWORD cb = 0;
-        {
-            std::u16string u = get_url_string();
-            size_t cb_sz = 0;
-            if (!tt::checked_add(u.size(), (size_t)1, &cb_sz) ||
-                !tt::checked_mul(cb_sz, sizeof(WCHAR), &cb_sz) || cb_sz > UINT32_MAX)
-                return E_OUTOFMEMORY_;
-            cb = (DWORD)cb_sz;
-            if (!gu.set_w(u)) return E_OUTOFMEMORY_;
-        }
-        if (!gcb.copy(&cb, sizeof cb)) return E_OUTOFMEMORY_;
-        ULONG wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Write(gcb.p, sizeof cb, &wr); }
-        if (hr < 0 || wr != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
-        { tt::AppCall app; hr = s->Write(gu.p, cb, &wr); }
-        if (hr < 0 || wr != cb) return hr < 0 ? hr : STG_E_READFAULT_;
-        return S_OK;
+        tt::Box<std::u16string> ubox;
+        if (!ubox) return E_OUTOFMEMORY_;
+        *ubox = get_url_string();
+        size_t cb_sz = 0;
+        if (!tt::checked_add(ubox->size(), (size_t)1, &cb_sz) ||
+            !tt::checked_mul(cb_sz, sizeof(WCHAR), &cb_sz) || cb_sz > UINT32_MAX)
+            return E_OUTOFMEMORY_;
+        DWORD cb = (DWORD)cb_sz;
+        HRESULT hr = tt_istream_write_exact(s, &cb, sizeof(cb), nullptr, STG_E_READFAULT_);
+        if (hr < 0) return hr;
+        return tt_istream_write_exact(s, ubox->c_str(), cb, nullptr, STG_E_READFAULT_);
     }
 
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
@@ -14516,16 +14459,15 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     }
 
     if (lfd >= 0) {
-        stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        (void)tt_istream_seek(stm, 0, 0 /* STREAM_SEEK_SET */, nullptr);
         BYTE buf[2048];
-        ULONG rd = 0;
         HRESULT write_hr = S_OK;
         for (;;) {
-            rd = 0;
-            HRESULT rhr = stm->Read(buf, sizeof buf, &rd);
+            size_t rd = 0;
+            HRESULT rhr = tt_istream_read_exact(stm, buf, sizeof buf, &rd, S_FALSE);
             if (FAILED(rhr)) { write_hr = rhr; break; }
-            if (rd == 0) break;
-            if (!tt_write_all_fd(lfd, buf, rd)) { write_hr = E_FAIL_; break; }
+            if (rd && !tt_write_all_fd(lfd, buf, rd)) { write_hr = E_FAIL_; break; }
+            if (rd == 0 || rhr == S_FALSE) break;
         }
         if (SUCCEEDED(write_hr) && tt_fd_close_error(lfd)) write_hr = E_FAIL_;
         if (close(lfd) && SUCCEEDED(write_hr)) write_hr = E_FAIL_;
@@ -14550,20 +14492,21 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     bool existed = (tt_get_last_error() == 183u /* ERROR_ALREADY_EXISTS */);
 
     /* Reset stream to start in case a callback read from it */
-    stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    (void)tt_istream_seek(stm, 0, 0 /* STREAM_SEEK_SET */, nullptr);
     BYTE buf[2048];
-    ULONG rd = 0;
     HRESULT write_hr = S_OK;
     for (;;) {
-        rd = 0;
-        HRESULT rhr = stm->Read(buf, sizeof buf, &rd);
+        size_t rd = 0;
+        HRESULT rhr = tt_istream_read_exact(stm, buf, sizeof buf, &rd, S_FALSE);
         if (FAILED(rhr)) { write_hr = rhr; break; }
-        if (rd == 0) break;
-        DWORD wr = 0;
-        if (!wf(hFile, buf, rd, &wr, nullptr) || wr != rd) {
-            write_hr = E_FAIL_;
-            break;
+        if (rd) {
+            DWORD wr = 0;
+            if (!wf(hFile, buf, (DWORD)rd, &wr, nullptr) || wr != (DWORD)rd) {
+                write_hr = E_FAIL_;
+                break;
+            }
         }
+        if (rd == 0 || rhr == S_FALSE) break;
     }
     if (SUCCEEDED(write_hr) && tt_handle_close_error(hFile)) write_hr = E_FAIL_;
     ch(hFile);

@@ -1847,19 +1847,7 @@ public:
     HRESULT WINAPI RespondToWinEvent(DWORD idWinEvent, HWND hwnd, LONG idObject, LONG idChild, IProxyProviderWinEventSink_ *pSink) override;
 };
 
-template <class T> struct UiaSelfPin {
-    T *p;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit UiaSelfPin(T *x)
-        : p(x), undo(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
-    {
-        p->AddRef();
-        undo.held(p);
-    }
-    __attribute__((always_inline)) ~UiaSelfPin() { undo.end(); p->Release(); }
-    UiaSelfPin(const UiaSelfPin &) = delete;
-    UiaSelfPin &operator=(const UiaSelfPin &) = delete;
-};
+template <class T> using UiaSelfPin = tt::SelfPin<T>;
 
 class UiaIAccessibleProvider final : public IRawElementProviderSimple_ {
     LONG refs_ = 1;
