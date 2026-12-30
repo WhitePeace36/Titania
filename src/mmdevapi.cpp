@@ -587,7 +587,6 @@ void drain_retired_drv_midi()
 {
     if (__builtin_expect(!__atomic_load_n(&g_drv_midi_retired, __ATOMIC_ACQUIRE), 1)) return;
     DrvMidi *list = nullptr;
-    tt::NoStop ns;
     {
         tt::ScopedLock l(g_drv_midi_lock);
         list = g_drv_midi_retired;

@@ -303,9 +303,9 @@ static std::u16string *snapshot_wstr_box(const WCHAR *w, size_t nlen, HRESULT *e
 {
     size_t bytes = 0;
     if (nlen && !tt::checked_mul(nlen, sizeof(WCHAR), &bytes)) { *err = E_OUTOFMEMORY; return nullptr; }
-    if (bytes && !tt::try_alloc_probe(bytes + 32)) { *err = E_OUTOFMEMORY; return nullptr; }
-    auto *s = new (std::nothrow) std::u16string(nlen, u'\0');
+    auto *s = new (std::nothrow) std::u16string();
     if (!s) { *err = E_OUTOFMEMORY; return nullptr; }
+    if (nlen && !tt::try_str_reset_resize(*s, nlen)) { delete s; *err = E_OUTOFMEMORY; return nullptr; }
     if (nlen && !tt_peek_copy(&(*s)[0], w, bytes)) { delete s; *err = E_INVALIDARG; return nullptr; }
     *err = S_OK;
     return s;

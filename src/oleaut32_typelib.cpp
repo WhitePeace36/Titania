@@ -3264,20 +3264,88 @@ static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARI
 }
 
 /* ------------------------------------------------------------------ CreateStdDispatch */
-class StdDispatch final : public tt::AggCom<StdDispatch, IDispatch> {
+class StdDispatch final : public IDispatch {
+    struct InnerUnk final : tt::IUnknown {
+        StdDispatch *self_;
+        explicit InnerUnk(StdDispatch *s) : self_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return self_->inner_qi(g, out);
+        }
+        ULONG WINAPI AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI Release() override { return self_->inner_release(); }
+    };
+    LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
 public:
     void *self; ITypeInfo *ti;
     /* Adopts an already-AddRef'd ITypeInfo (pre-retained by tt_CreateStdDispatch before operator new). */
-    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *owned_t) : self(s), ti(owned_t) { set_outer(o); }
-    ~StdDispatch() { tt::com_release_safe(ti); }
+    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *owned_t) : outer_(o), self(s), ti(owned_t) {}
+    ~StdDispatch() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *d = static_cast<StdDispatch *>(p);
+        if (!d || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(d, destroy);
+            if (ITypeInfo *t = d->ti) { d->ti = nullptr; tt::com_release_safe(t); }
+            rearm.end();
+        }
+        delete d;
+    }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (!outer() && *piid == IID_IUnknown) { inner_addref(); *out = inner_unknown(); return S_OK; }
-        return qi(*piid, out, { &IID_IDispatch_ });
+        if (!outer_ && *piid == IID_IUnknown) { inner_addref(); *out = inner_unknown(); return S_OK; }
+        if (*piid == IID_IDispatch_) {
+            if (outer_ && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDispatch *>(this), static_cast<IDispatch *>(this));
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (outer_) return tt_com_outer_qi(outer_, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return inner_qi(g, out);
+    }
+    ULONG WINAPI AddRef() override
+    {
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 1)) return 0;
+            tt::AppCall app;
+            return outer_->AddRef();
+        }
+        return inner_addref();
+    }
+    ULONG WINAPI Release() override
+    {
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 2)) return 0;
+            tt::AppCall app;
+            return outer_->Release();
+        }
+        return inner_release();
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override

@@ -313,6 +313,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         }
     } cb_tearoff_;
 
+    LONG own_refs_ = 1;
 public:
     ContextMenu(HWND hwnd, IShellFolder_s32 *psf, Pidl folder, std::vector<Pidl> items, LPFNDFMCALLBACK_ fn, IContextMenuCB_ *cb)
         : hwnd_(hwnd), folder_(std::move(folder)), items_(std::move(items)), cb_fn_(fn), cb_obj_(cb)
@@ -324,13 +325,27 @@ public:
         psf_ = tt::ComBoxNode<IShellFolder_s32>::adopt(owned_sf);
         if (cb_obj_ && !tt::com_addref_safe(cb_obj_)) cb_obj_ = nullptr;
     }
-    ~ContextMenu()
+    ~ContextMenu() { pthread_mutex_destroy(&site_mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (site_) site_->release();
-        if (data_) data_->release();
-        if (psf_) psf_->release();
-        tt::com_release_safe(cb_obj_);
-        pthread_mutex_destroy(&site_mu_);
+        auto *self = static_cast<ContextMenu *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (auto *s = self->site_) { self->site_ = nullptr; s->release(); }
+            if (auto *d = self->data_) { self->data_ = nullptr; d->release(); }
+            if (auto *f = self->psf_) { self->psf_ = nullptr; f->release(); }
+            if (auto *cb = self->cb_obj_) { self->cb_obj_ = nullptr; tt::com_release_safe(cb); }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

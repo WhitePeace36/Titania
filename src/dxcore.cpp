@@ -847,14 +847,14 @@ public:
             size_t oidx = 0;
             if (oit == notifs_by_obj_.end()) {
                 std::vector<uint32_t> nv;
+                if (!tt::try_vec_grow(nv, 1)) return E_OUTOFMEMORY;
+                nv.push_back(cookie);
                 size_t b1 = 0, b2 = 0, total = 0;
-                if (!tt::try_vec_grow(nv, 1) ||
-                    !tt::hash_insert_probe_bytes(notifs_by_cookie_, &b1) ||
+                if (!tt::hash_insert_probe_bytes(notifs_by_cookie_, &b1) ||
                     !tt::hash_insert_probe_bytes(notifs_by_obj_, &b2) ||
                     !tt::checked_add(b1, b2, &total) ||
                     !tt::try_alloc_probe(total))
                     return E_OUTOFMEMORY;
-                nv.push_back(cookie);
                 notifs_by_obj_.emplace(dxCoreObject, std::move(nv));
             } else {
                 size_t next_v = 0;

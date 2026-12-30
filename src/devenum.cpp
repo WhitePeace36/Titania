@@ -8869,24 +8869,38 @@ WINAPI DWORD watcher(void *)
     if (done_ws) finish_watcher_state(done_ws);
     return 0;
 }
+static void reset_watcher_started(void *p)
+{
+    if (p) __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
+}
 /* (called without notif_lock) */
 void ensure_watcher()
 {
     if (__atomic_load_n(&watcher_started, __ATOMIC_ACQUIRE)) return;
-    HANDLE t = nullptr;
-    tt_object *tobj = nullptr;
-    tt_nosuspend_enter();   /* a caller terminated in here would leave the flag without a thread */
-    if (!__atomic_exchange_n(&watcher_started, true, __ATOMIC_ACQ_REL)) {
-        if (__atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE) < 0) __atomic_store_n(&kick_fd, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_RELEASE);
-        DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
-        t = tt_thread_create_internal(0, watcher, nullptr, 0, nullptr, &err);
-        if (t) tobj = tt_handle_get(t, TT_OBJ_THREAD);
-        else __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);   /* the next call tries again */
+    tt::UnwindUndo start_undo(nullptr, reset_watcher_started, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        if (__atomic_exchange_n(&watcher_started, true, __ATOMIC_ACQ_REL)) return;
+        start_undo.held(&watcher_started);
     }
-    tt_nosuspend_leave();
-    if (tobj) {
-        tt_handle_close_if(t, tobj);
-        tt_object_release(tobj);
+    if (__atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE) < 0) {
+        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        int neg = -1;
+        if (fd >= 0 && !__atomic_compare_exchange_n(&kick_fd, &neg, fd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            close(fd);
+    }
+    DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
+    HANDLE t = tt_thread_create_internal(0, watcher, nullptr, 0, nullptr, &err);
+    if (t) {
+        start_undo.end();
+        if (tt_object *tobj = tt_handle_get(t, TT_OBJ_THREAD)) {
+            tt_handle_close_if(t, tobj);
+            tt_object_release(tobj);
+        }
+    } else {
+        tt::NoStop ns;
+        __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);   /* the next call tries again */
+        start_undo.end();
     }
 }
 Notif *add_notif(Notif *n)

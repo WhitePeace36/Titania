@@ -44,23 +44,28 @@ template <class Item> struct SnapEnum final : IEnumBase<Item> {
         for (const Item &x : items)
             if (auto *u = unk_of(x)) refs.give(u);
     }
-    ~SnapEnum()
+    ~SnapEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (const Item &x : items) if (auto *u = unk_of(x)) tt::com_release_safe(u);
+        auto *self = static_cast<SnapEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items.empty()) {
+                Item x = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (auto *u = unk_of(x)) tt::com_release_safe(u);
+            }
+            rearm.end();
+        }
+        delete self;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            tt::CallRefs refs;
-            for (size_t i = items.size(); i--;) {
-                if (auto *u = unk_of(items[i]))
-                    refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            }
-            items.clear();
-            delete this;
-        }
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override

@@ -9,6 +9,7 @@
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/random.h"
 #include "util/win_id.h"
@@ -2316,6 +2317,7 @@ static WINAPI BOOL tt_WTSEnableChildSessions(BOOL enable)
     tt_set_last_error(0);
     return TRUE;
 }
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2335,15 +2337,15 @@ static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
         uint64_t my_flush = g_wts_ev_flush_seq;
         uint64_t my_state = g_wts_ev_state_seq;
         for (;;) {
-            if (g_wts_ev_flush_seq != my_flush) { result = 0; break; }
+            if (g_wts_ev_flush_seq != my_flush || tt_process_only_exiter()) { result = 0; break; }
             if (g_wts_ev_state_seq != my_state && (g_wts_ev_last_bits & mask)) {
                 result = g_wts_ev_last_bits & mask;
                 break;
             }
-            pthread_cond_wait(&g_wts_ev_cv, &g_wts_ev_lock);
+            tt_cond_wait_look(&g_wts_ev_cv, &g_wts_ev_lock);
         }
     }
-    *flags = result;
+    if (!tt_poke(flags, result)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }

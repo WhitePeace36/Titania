@@ -556,11 +556,9 @@ static bool dosdev_parse_blob(const uint8_t *data, size_t len, std::unordered_ma
     if (!rd32(count) || count > (len - off) / 12) return false;
     out.clear();
     if (count) {
-        size_t buckets_probe = 0, nodes_probe = 0, total_probe = 0;
+        size_t buckets_probe = 0;
         if (__builtin_mul_overflow((size_t)count + 8u, 3u * sizeof(void *), &buckets_probe) ||
-            __builtin_mul_overflow((size_t)count, sizeof(std::pair<const std::string, DosDevEntry>) + 4u * sizeof(void *), &nodes_probe) ||
-            __builtin_add_overflow(buckets_probe, nodes_probe, &total_probe) ||
-            !tt::try_alloc_probe(total_probe))
+            !tt::try_alloc_probe(buckets_probe))
             return false;
         out.reserve(count);
     }
@@ -578,10 +576,13 @@ static bool dosdev_parse_blob(const uint8_t *data, size_t len, std::unordered_ma
             e.targets.push_back(std::move(t));
         }
         if (!key.empty() && !e.targets.empty()) {
-            if (out.find(key) == out.end() &&
-                !tt::try_alloc_probe(sizeof(std::pair<const std::string, DosDevEntry>) + 4u * sizeof(void *)))
-                return false;
-            out[std::move(key)] = std::move(e);
+            auto it = out.find(key);
+            if (it != out.end()) {
+                it->second = std::move(e);
+            } else {
+                if (!tt::try_hash_insert_probe(out)) return false;
+                out.emplace(std::move(key), std::move(e));
+            }
         }
     }
     return off == len;
@@ -984,15 +985,21 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
             auto it = g_dosdev_map.find(key);
             if (it == g_dosdev_map.end()) {
                 DosDevEntry ne;
+                std::string kcopy;
                 if (!tt::try_str_reserve(ne.orig_name, dev_u8.size()) ||
-                    !tt::try_vec_grow(ne.targets, 1) ||
-                    !tt::try_alloc_probe(sizeof(std::pair<const std::string, DosDevEntry>) + key.size() + 64)) {
+                    !tt::try_str_reserve(kcopy, key.size()) ||
+                    !tt::try_vec_grow(ne.targets, 1)) {
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return FALSE;
                 }
-                ne.orig_name = dev_u8;
+                ne.orig_name.assign(dev_u8.data(), dev_u8.size());
+                kcopy.assign(key.data(), key.size());
                 ne.targets.push_back(std::move(stored));
-                g_dosdev_map.emplace(key, std::move(ne));
+                if (!tt::try_hash_insert_probe(g_dosdev_map)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                g_dosdev_map.emplace(std::move(kcopy), std::move(ne));
             } else {
                 auto &entry = it->second;
                 if (!tt::try_vec_grow(entry.targets, entry.targets.size() + 1)) {
@@ -3981,6 +3988,16 @@ static void mailslot_nt_complete_sync(tt_object *o, void *iosb_ptr, tt_object *e
     if (port) tt_iocp_post_announced(port, key, nt_apc_ctx, 0, bytes);
 }
 
+static void mailslot_retire_sw_undo(void *p)
+{
+    auto *sw = (mailslot_sync_wait *)p;
+    if (!sw) return;
+    tt::PlainLock lk(g_mailslot_lock);
+    sw->next_retired = g_mailslot_retired_sw;
+    __atomic_store_n(&g_mailslot_retired_sw, sw, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
+}
+
 static void mailslot_sync_undo(void *p)
 {
     auto *sw = (mailslot_sync_wait *)p;
@@ -3998,11 +4015,7 @@ static void mailslot_sync_undo(void *p)
         }
         last = (--sw->refs == 0);
     }
-    if (!last) return;
-    tt::PlainLock lk(g_mailslot_lock);
-    sw->next_retired = g_mailslot_retired_sw;
-    __atomic_store_n(&g_mailslot_retired_sw, sw, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
+    if (last) mailslot_retire_sw_undo(sw);
 }
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
@@ -4017,6 +4030,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     if (nt && ev) tt_event_reset(ev);
 
     tt::UnwindUndo sw_undo(nullptr, mailslot_sync_undo, true);
+    tt::UnwindUndo retire_undo(nullptr, mailslot_retire_sw_undo, true);
     mailslot_buf msg;
     NTSTATUS pop_st = 0;
     pthread_mutex_lock(&c->mu);
@@ -4188,15 +4202,17 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         if (retire_sw) {
             {
                 tt::NoStop ns;
-                mailslot_file_unlock(c);
-                pthread_mutex_unlock(&c->mu);
-                {
-                    tt::PlainLock lk(g_mailslot_lock);
-                    retire_sw->next_retired = g_mailslot_retired_sw;
-                    __atomic_store_n(&g_mailslot_retired_sw, retire_sw, __ATOMIC_RELEASE);
-                    tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
-                }
+                retire_undo.held(retire_sw);
                 sw_undo.end();
+            }
+            mailslot_file_unlock(c);
+            pthread_mutex_unlock(&c->mu);
+            {
+                tt::ScopedLock lk(g_mailslot_lock);
+                retire_sw->next_retired = g_mailslot_retired_sw;
+                __atomic_store_n(&g_mailslot_retired_sw, retire_sw, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
+                retire_undo.end();
             }
             mailslot_drain_retired_sw();
         } else {

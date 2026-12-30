@@ -947,15 +947,35 @@ HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
 
 /* ------------------------------------------------------------------ IEnumVARIANT over dispatch objects */
 struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
+    LONG own_refs_ = 1;
     std::vector<IDispatch *> items;
     ULONG at = 0;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     struct AdoptTag {};
     EnumVariant(AdoptTag, std::vector<IDispatch *> &&v, ULONG start = 0) : items(std::move(v)), at(start) {}
-    ~EnumVariant()
+    ~EnumVariant() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        pthread_mutex_destroy(&mu_);
-        for (auto *i : items) if (i) tt::com_release_safe(i);
+        auto *self = static_cast<EnumVariant *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items.empty()) {
+                IDispatch *i = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (i) tt::com_release_safe(i);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     static void release_disp(void *p) { tt::com_release_safe(static_cast<IDispatch *>(p)); }
     static EnumVariant *create(const std::vector<IDispatch *> &v, ULONG start = 0)
@@ -2047,7 +2067,28 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     static const GUID &iid() { return IID_ITaskDefinition_; }
     TriggerCollection *triggers_ = nullptr;
     explicit TaskDefinition(Node *task) : Part(task, "") { node_unref(task); }   /* adopts the tree's reference */
-    ~TaskDefinition() { if (triggers_) { tt::AppCall app; triggers_->Release(); } }
+    ~TaskDefinition() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TaskDefinition *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unreg();
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (TriggerCollection *tc = self->triggers_) {
+                self->triggers_ = nullptr;
+                tt::com_release_safe(tc);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&this->own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
     HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out_ok(out)) return E_POINTER; auto *r = make_part<RegistrationInfo>(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
     HRESULT WINAPI put_RegistrationInfo(IRegistrationInfo_ *v) override { return copy_part(v, p.root, "RegistrationInfo"); }
@@ -2164,6 +2205,7 @@ struct RunningTask final : Disp<RunningTask, IRunningTask_> {
 };
 struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCollection_> {
     static const GUID &iid() { return IID_IRunningTaskCollection_; }
+    LONG own_refs_ = 1;
     std::vector<RunningTask *> items;
     RunningTaskCollection() = default;
     static RunningTaskCollection *create(const std::vector<Instance> &v)
@@ -2177,7 +2219,30 @@ struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCol
         }
         return c;
     }
-    ~RunningTaskCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
+    ~RunningTaskCollection() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RunningTaskCollection *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items.empty()) {
+                RunningTask *i = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (i) tt::com_release_safe(i);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRunningTaskCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRunningTask_ **out) override
@@ -2452,8 +2517,32 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
 
 struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegisteredTaskCollection_> {
     static const GUID &iid() { return IID_IRegisteredTaskCollection_; }
+    LONG own_refs_ = 1;
     std::vector<RegisteredTask *> items;
-    ~RegisteredTaskCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
+    ~RegisteredTaskCollection() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RegisteredTaskCollection *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items.empty()) {
+                RegisteredTask *i = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (i) tt::com_release_safe(i);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRegisteredTaskCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRegisteredTask_ **out) override
@@ -2736,8 +2825,32 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
 
 struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
     static const GUID &iid() { return IID_ITaskFolderCollection_; }
+    LONG own_refs_ = 1;
     std::vector<TaskFolder *> items;
-    ~FolderCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
+    ~FolderCollection() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<FolderCollection *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            while (!self->items.empty()) {
+                TaskFolder *i = self->items.back();
+                self->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (i) tt::com_release_safe(i);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolderCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, ITaskFolder_ **out) override

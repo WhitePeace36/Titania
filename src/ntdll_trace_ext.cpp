@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/readlink_str.h"
 #include "util/try_alloc.h"
 #include <deque>
 #include <memory>
@@ -617,6 +618,10 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     if (!compute_trace_hash_staged(db, count, local_trace, trace_bytes, heap_trace.p, &h))
         return FALSE;
 
+    size_t alloc_sz = 0;
+    if (__builtin_add_overflow(sizeof(RTL_TRACE_BLOCK_), trace_bytes, &alloc_sz))
+        return FALSE;
+
     RTL_TRACE_BLOCK_ *res_blk = nullptr;
     {
         tt::CallLock<pthread_mutex_t> lk(&db->Lock);
@@ -630,27 +635,50 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
                 break;
             }
         }
-        if (!res_blk) {
-            size_t alloc_sz = 0;
-            if (__builtin_add_overflow(sizeof(RTL_TRACE_BLOCK_), trace_bytes, &alloc_sz))
-                return FALSE;
-            if (db->MaximumSize && (alloc_sz > db->MaximumSize || db->CurrentSize > db->MaximumSize - alloc_sz))
-                return FALSE;
-
-            /* Guest heap keeps blk and blk->Trace <= tt_probe_user_max() on non-LAA i386 */
-            RTL_TRACE_BLOCK_ *blk = (RTL_TRACE_BLOCK_ *)tt_heap_alloc(alloc_sz, true);
-            if (!blk) return FALSE;
-            blk->Magic = kTraceBlockMagic;
-            blk->Count = 1;
-            blk->Size = count;
-            blk->Trace = (void **)(blk + 1);
-            memcpy(blk->Trace, local_trace, trace_bytes);
-            blk->Next = db->Buckets[bidx];
-            db->Buckets[bidx] = blk;
-            db->NoOfTraces++;
-            db->CurrentSize += alloc_sz;
-            res_blk = blk;
+        if (!res_blk && db->MaximumSize &&
+            (alloc_sz > db->MaximumSize || db->CurrentSize > db->MaximumSize - alloc_sz))
+            return FALSE;
+    }
+    if (!res_blk) {
+        /* Guest heap keeps blk and blk->Trace <= tt_probe_user_max() on non-LAA i386 (allocated outside CallLock). */
+        RTL_TRACE_BLOCK_ *blk = (RTL_TRACE_BLOCK_ *)tt_heap_alloc(alloc_sz, true);
+        if (!blk) return FALSE;
+        blk->Magic = kTraceBlockMagic;
+        blk->Count = 1;
+        blk->Size = count;
+        blk->Trace = (void **)(blk + 1);
+        memcpy(blk->Trace, local_trace, trace_bytes);
+        RTL_TRACE_BLOCK_ *discard = nullptr;
+        {
+            tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+            if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
+                discard = blk;
+            } else {
+                ULONG bidx = h % db->NoOfBuckets;
+                for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
+                    if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
+                        b->Count++;
+                        res_blk = b;
+                        discard = blk;
+                        break;
+                    }
+                }
+                if (!res_blk) {
+                    if (db->MaximumSize &&
+                        (alloc_sz > db->MaximumSize || db->CurrentSize > db->MaximumSize - alloc_sz)) {
+                        discard = blk;
+                    } else {
+                        blk->Next = db->Buckets[bidx];
+                        db->Buckets[bidx] = blk;
+                        db->NoOfTraces++;
+                        db->CurrentSize += alloc_sz;
+                        res_blk = blk;
+                    }
+                }
+            }
         }
+        if (discard) tt_heap_free(discard);
+        if (!res_blk) return FALSE;
     }
     if (out_block && !tt_poke_copy(out_block, &res_blk, sizeof res_blk)) return FALSE;
     return TRUE;
@@ -827,10 +855,10 @@ ULONG query_cpu_mhz()
     if (cached) return cached;
     ULONG mhz = 2400;
     if (FILE *f = fopen("/proc/cpuinfo", "re")) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
+        std::string line;
+        while (tt_getline_str(f, line)) {
             double v = 0;
-            if (sscanf(line, "cpu MHz : %lf", &v) == 1 && v >= 100.0 && v < 100000.0) {
+            if (sscanf(line.c_str(), "cpu MHz : %lf", &v) == 1 && v >= 100.0 && v < 100000.0) {
                 mhz = (ULONG)(v + 0.5);
                 break;
             }

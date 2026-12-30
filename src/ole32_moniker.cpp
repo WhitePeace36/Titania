@@ -2571,7 +2571,8 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
                     srefs.undo(st);
                     if (pwcs) tt_CoTaskMemFree(pwcs);
                     srefs.undo(s);
-                    if (hr >= 0 && !(g == CLSID_NULL_)) { *clsid = g; return S_OK; }
+                    if (hr >= 0 && !(g == CLSID_NULL_))
+                        return tt_poke_copy(clsid, &g, sizeof(g)) ? S_OK : E_POINTER;
                 }
             }
         }

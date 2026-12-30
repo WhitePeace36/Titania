@@ -493,6 +493,7 @@ HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const
 /* ---- image sources ---- */
 namespace {
 struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
+    LONG own_refs_ = 1;
     Device *dev;
     IWICBitmapSource_ *src;   /* NULL once let go of (RELEASE_SOURCE); changes only while it is made */
     D2D1_PIXEL_FORMAT pf;     /* of the cache: the alpha mode asked for */
@@ -504,15 +505,41 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     { dev->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1ImageSourceFromWic *>(this), this, this, ObjKind::ImageSource); }
     void unpublish() { live_unreg(static_cast<ID2D1ImageSourceFromWic *>(this)); }
-    ~ImageSource()
+    ~ImageSource() { unpublish(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        unpublish();
-        if (cache) cache->Release();
-        IWICBitmapSource_ *old_src = src;
-        src = nullptr;
-        dev->Release();
-        if (old_src && !tt_unwind_ending && tt_probe_com_iface(old_src, 3, true))
-            d3d::release(old_src);
+        auto *self = static_cast<ImageSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (Bitmap *b = self->cache) { self->cache = nullptr; b->Release(); }
+            if (IWICBitmapSource_ *s = self->src) { self->src = nullptr; tt::com_release_safe(s); }
+            if (Device *d = self->dev) { self->dev = nullptr; d->Release(); }
+            rearm.end();
+        }
+        delete self;
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override
+    {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
+        return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+    }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy(this);
+        return (ULONG)r;
     }
     /* Decodes off FLock (dropping FLock if caller already holds it) so guest WIC callbacks never deadlock FLock. */
     HRESULT ensure()

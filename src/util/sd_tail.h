@@ -138,10 +138,14 @@ struct tt_sd_tail_lock {
                     }
                 }
             } else {
-                if (!++st->next_gen) ++st->next_gen;
-                rd_gen = st->next_gen;
-                st->readers.push_back({ fd, at, rd_gen, 1u, 0u, true, false });
-                acquire = true;
+                if (!tt::try_vec_grow(st->readers, st->readers.size() + 1)) {
+                    ok = false;
+                } else {
+                    if (!++st->next_gen) ++st->next_gen;
+                    rd_gen = st->next_gen;
+                    st->readers.push_back({ fd, at, rd_gen, 1u, 0u, true, false });
+                    acquire = true;
+                }
             }
         }
         if (acquire) {
@@ -185,6 +189,29 @@ struct tt_sd_tail_at {
     uint64_t where(off_t at) const { return (uint64_t)at + sizeof *this + place * TT_SD_MAX; }
 };
 static_assert(sizeof(tt_sd_tail_at) == 8);
+static inline ssize_t tt_sd_pread_some_ns(int fd, void *buf, size_t n, uint64_t off)
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    ssize_t r = tt_pread_some(fd, buf, n, off);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+    return r;
+}
+static inline bool tt_sd_pread_all_ns(int fd, void *buf, size_t n, uint64_t off)
+{
+    ssize_t r = tt_sd_pread_some_ns(fd, buf, n, off);
+    return r >= 0 && (size_t)r == n;
+}
+static inline bool tt_sd_pwrite_all_ns(int fd, const void *buf, size_t n, uint64_t off)
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    bool r = tt_pwrite_all(fd, buf, n, off);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+    return r;
+}
 /* at: the same page-aligned offset behind the object's pages for every user of the file. sd empty: none from now on */
 static inline bool tt_sd_tail_put(int fd, off_t at, const std::vector<BYTE> &sd)
 {
@@ -192,10 +219,10 @@ static inline bool tt_sd_tail_put(int fd, off_t at, const std::vector<BYTE> &sd)
     if (sd.empty() && !fstat(fd, &st) && st.st_size <= at) return true;
     tt_sd_tail_lock l(fd, at, F_WRLCK);
     tt_sd_tail_at w = {};
-    if (!l.ok || tt_pread_some(fd, &w, sizeof w, (uint64_t)at) < 0) return false;
+    if (!l.ok || tt_sd_pread_some_ns(fd, &w, sizeof w, (uint64_t)at) < 0) return false;
     /* place != 1 keeps legacy v1 bytes at at+4 intact until the header flips if upgrading from v1 */
     w = { (uint32_t)sd.size(), (uint32_t)(!sd.empty() && w.n && w.place != 1) };
-    return tt_pwrite_all(fd, sd.data(), sd.size(), w.where(at)) && tt_pwrite_all(fd, &w, sizeof w, (uint64_t)at);
+    return tt_sd_pwrite_all_ns(fd, sd.data(), sd.size(), w.where(at)) && tt_sd_pwrite_all_ns(fd, &w, sizeof w, (uint64_t)at);
 }
 /* false: there is none */
 static inline bool tt_sd_tail_get(int fd, off_t at, std::vector<BYTE> *out)
@@ -203,24 +230,40 @@ static inline bool tt_sd_tail_get(int fd, off_t at, std::vector<BYTE> *out)
     tt_sd_tail_at w = {};
     ssize_t r = tt_pread_some(fd, &w, sizeof w, (uint64_t)at);
     if (!r || (r >= 4 && !w.n)) return false;
-    tt_sd_tail_lock l(fd, at, F_RDLCK);
-    if (l.ok) {
-        ssize_t rn = tt_pread_some(fd, &w.n, sizeof w.n, (uint64_t)at);
-        if (!rn) return false;
-        if (rn == (ssize_t)sizeof w.n) {
-            if (!w.n) return false;
-            if (w.n >= 20 && w.n <= TT_SD_MAX && tt_pread_all(fd, &w.place, sizeof w.place, (uint64_t)at + sizeof w.n)) {
-                uint64_t off = 0;
-                if (w.place <= 1) off = w.where(at);
-                else if ((w.place & 0x8000FFFFu) == 0x80000001u) off = (uint64_t)at + 4;   /* legacy v1 (pre-3219da38b): no place word */
-                if (off) {
-                    out->resize(w.n);
-                    if (tt_pread_all(fd, out->data(), w.n, off)) return true;
+    size_t hint = (r >= 4 && w.n >= 20 && w.n <= TT_SD_MAX) ? (size_t)w.n : (size_t)TT_SD_NOBODY.n;
+    for (;;) {
+        if (!tt::try_vec_grow(*out, hint)) break;
+        size_t need_more = 0;
+        {
+            tt_sd_tail_lock l(fd, at, F_RDLCK);
+            if (l.ok) {
+                ssize_t rn = tt_sd_pread_some_ns(fd, &w.n, sizeof w.n, (uint64_t)at);
+                if (!rn) return false;
+                if (rn == (ssize_t)sizeof w.n) {
+                    if (!w.n) return false;
+                    if (w.n >= 20 && w.n <= TT_SD_MAX && tt_sd_pread_all_ns(fd, &w.place, sizeof w.place, (uint64_t)at + sizeof w.n)) {
+                        uint64_t off = 0;
+                        if (w.place <= 1) off = w.where(at);
+                        else if ((w.place & 0x8000FFFFu) == 0x80000001u) off = (uint64_t)at + 4;   /* legacy v1 (pre-3219da38b): no place word */
+                        if (off) {
+                            if (w.n > out->capacity()) {
+                                need_more = w.n;
+                            } else {
+                                out->resize(w.n);
+                                if (tt_sd_pread_all_ns(fd, out->data(), w.n, off)) return true;
+                            }
+                        }
+                    }
                 }
             }
         }
+        if (!need_more) break;
+        hint = need_more;
     }
-    out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
+    if (tt::try_vec_grow(*out, TT_SD_NOBODY.n))
+        out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
+    else
+        out->clear();
     return true;
 }
 

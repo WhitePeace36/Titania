@@ -3239,11 +3239,12 @@ static HRESULT load_picture_file(const WCHAR *path, const GUID &iid, void **out,
     }
     ch(f);
     if (read_ok && buf.size() > 0) {
-        if (!tt::try_alloc_probe(buf.size())) return E_OUTOFMEMORY;
         OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
-        hr = p ? p->load_bytes_locked(reinterpret_cast<const uint8_t *>(buf.data()), buf.size()) : E_OUTOFMEMORY;
+        if (!p) return E_OUTOFMEMORY;
+        if (!tt::try_alloc_probe(buf.size())) { p->Release(); return E_OUTOFMEMORY; }
+        hr = p->load_bytes_locked(reinterpret_cast<const uint8_t *>(buf.data()), buf.size());
         if (hr >= 0) hr = p->QueryInterface(iid, out);
-        if (p) p->Release();
+        p->Release();
     }
     return hr;
 }
@@ -6946,7 +6947,21 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     ITypeInfo *inner;
     int target_syskind;
     CtlScaledTypeInfo(ITypeInfo *ti, int sk) : inner(ti), target_syskind(sk) {}
-    ~CtlScaledTypeInfo() { tt::com_release_safe(inner); }
+    ~CtlScaledTypeInfo() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CtlScaledTypeInfo *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (ITypeInfo *in = self->inner) {
+                self->inner = nullptr;
+                tt::com_release_safe(in);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -6963,7 +6978,7 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override

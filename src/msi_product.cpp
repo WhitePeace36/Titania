@@ -4577,14 +4577,16 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                     if (ci != dcache.end()) { base = ci->second; break; }
                     auto it = dtab.find(cur);
                     if (it == dtab.end() || visiting.count(cur)) break;
-                    size_t vneed = 0;
-                    if (!tt::checked_mul(cur.size(), sizeof(char16_t), &vneed) ||
-                        !tt::checked_add(vneed, sizeof(ustr) + 64u, &vneed) ||
-                        !tt::try_alloc_probe(vneed) ||
+                    ustr cur_copy, vis_copy;
+                    if (!tt::try_str_reserve(cur_copy, cur.size()) ||
+                        !tt::try_str_reserve(vis_copy, cur.size()) ||
                         !tt::try_vec_grow(chain, chain.size() + 1))
                         break;
-                    visiting.insert(cur);
-                    chain.push_back(cur);
+                    cur_copy.assign(cur.data(), cur.size());
+                    vis_copy.assign(cur.data(), cur.size());
+                    if (!tt::try_alloc_probe(sizeof(ustr) + 64u)) break;
+                    visiting.insert(std::move(vis_copy));
+                    chain.push_back(std::move(cur_copy));
                     cur = it->second.parent;
                 }
                 for (size_t i = chain.size(); i-- > 0;) {

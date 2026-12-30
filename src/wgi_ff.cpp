@@ -162,6 +162,7 @@ class AsyncOp final : public tt::Com<AsyncOp, IAsyncOp> {
     bool closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }   /* Close may run on another thread */
     int status() const { return error_ < 0 ? ST_ERROR : ST_COMPLETED; }
     const GUID &iid() const { return is_bool_ ? IID_IAsyncOp_Bool : IID_IAsyncOp_LoadResult; }
+    LONG own_refs_ = 1;
 public:
     AsyncOp(bool is_bool, int32_t value, HRESULT error) : is_bool_(is_bool), value_(value), error_(error)
     {
@@ -175,12 +176,27 @@ public:
             ((IAsyncOpHandler *)p)->Release();
         }
     }
-    ~AsyncOp()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        IAsyncOpHandler *h = handler_;
-        handler_ = nullptr;
-        pthread_mutex_destroy(&lock_);
-        release_handler_safe(h);
+        auto *self = static_cast<AsyncOp *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo rearm(self, destroy);
+            if (IAsyncOpHandler *h = self->handler_) {
+                self->handler_ = nullptr;
+                release_handler_safe(h);
+            }
+            rearm.end();
+        }
+        delete self;
+    }
+    ~AsyncOp() { pthread_mutex_destroy(&lock_); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
     {

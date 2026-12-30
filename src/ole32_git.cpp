@@ -7,8 +7,10 @@
 #include "com.h"
 #include "istream.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include <pthread.h>
 #include <map>
 #include <new>
@@ -62,10 +64,22 @@ public:
         refs.hold(s);
         hr = ole32<marshal_t>("CoMarshalInterface")(s, IID_IUnknown, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
         if (hr < 0) return hr;
+        std::map<DWORD, IStream_ *> *new_map = nullptr;
+        if (!__atomic_load_n(&entries, __ATOMIC_ACQUIRE)) {
+            new_map = new (std::nothrow) std::map<DWORD, IStream_ *>;
+            if (!new_map) {
+                s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                ole32<release_data_t>("CoReleaseMarshalData")(s);
+                return E_OUTOFMEMORY;
+            }
+        }
         DWORD c = 0;
-        {
+        if (tt::try_alloc_probe(sizeof(std::pair<const DWORD, IStream_ *>) + 64u)) {
             tt::ScopedWrLock l(lock);
-            if (!entries) entries = new (std::nothrow) std::map<DWORD, IStream_ *>;
+            if (!entries) {
+                __atomic_store_n(&entries, new_map, __ATOMIC_RELEASE);
+                new_map = nullptr;
+            }
             if (entries) {
                 DWORD start = next_cookie ? next_cookie : 1;
                 DWORD cand = start;
@@ -80,7 +94,29 @@ public:
                 } while (cand != start);
             }
         }
-        if (c) { refs.give(s); *cookie = c; return S_OK; }
+        delete new_map;
+        if (c) {
+            if (!tt_poke(cookie, c)) {
+                bool mine = false;
+                {
+                    tt::ScopedWrLock l(lock);
+                    auto it = entries ? entries->find(c) : std::map<DWORD, IStream_ *>::iterator{};
+                    if (entries && it != entries->end() && it->second == s) {
+                        entries->erase(it);
+                        mine = true;
+                    }
+                }
+                if (mine) {
+                    s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                    ole32<release_data_t>("CoReleaseMarshalData")(s);
+                } else {
+                    refs.give(s);
+                }
+                return E_POINTER;
+            }
+            refs.give(s);
+            return S_OK;
+        }
         s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         ole32<release_data_t>("CoReleaseMarshalData")(s);
         return E_OUTOFMEMORY;

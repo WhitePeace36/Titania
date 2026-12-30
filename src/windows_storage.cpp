@@ -2010,8 +2010,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     {
         if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
         *cur = nullptr;
-        tt::UnwindUndo self_undo(static_cast<IIterator_Inspectable_ws *>(this), [](void *p) { static_cast<IIterator_Inspectable_ws *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IIterator_Inspectable_ws> self_pin(this);
         size_t i = 0;
         { tt::ScopedLock lk(mu); i = idx; }
         HRESULT hr = S_OK;
@@ -2025,8 +2024,6 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
                 hr = E_POINTER;
             }
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
