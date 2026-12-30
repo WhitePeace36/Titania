@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
+#include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -276,16 +277,15 @@ public:
             if (!k) { ULONG z = 0; if (got && !wic_poke_val(got, z)) return E_INVALIDARG; return S_OK; }   /* at the region's end: the inner stream is not read there */
             if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
             uint64_t saved = 0;
-            bool has_saved;
-            { tt::AppCall app; has_saved = SUCCEEDED(inner->Seek(0, 1, &saved)); }
-            uint64_t np; HRESULT hr;
-            { tt::AppCall app; hr = inner->Seek((int64_t)(off + rpos), 0, &np); }
-            if (FAILED(hr)) { if (has_saved) { tt::AppCall app; inner->Seek((int64_t)saved, 0, nullptr); } return hr; }
-            ULONG g = 0;
-            { tt::AppCall app; hr = inner->Read(buf, (ULONG)k, &g); }
-            if (g > k) g = (ULONG)k;
-            if (has_saved) { tt::AppCall app; inner->Seek((int64_t)saved, 0, nullptr); }
+            bool has_saved = SUCCEEDED(tt_istream_seek(inner, 0, 1, &saved, true));
+            HRESULT hr = tt_istream_seek(inner, (int64_t)(off + rpos), 0, nullptr, true);
+            if (FAILED(hr)) { if (has_saved) (void)tt_istream_seek(inner, (int64_t)saved, 0, nullptr, true); return hr; }
+            size_t g_sz = 0;
+            hr = tt_istream_read_exact(inner, buf, (size_t)k, &g_sz, S_FALSE, /*dst_is_guest=*/true, /*check_iunk=*/true, /*allow_partial_loop=*/true);
+            if (g_sz > k) g_sz = (size_t)k;
+            if (has_saved) (void)tt_istream_seek(inner, (int64_t)saved, 0, nullptr, true);
             if (SUCCEEDED(hr)) {
+                ULONG g = (ULONG)g_sz;
                 rpos += g;
                 if (got && !wic_poke_val(got, g)) return E_INVALIDARG;
             }
@@ -317,16 +317,15 @@ public:
             if (!k) { ULONG z = 0; if (done && !wic_poke_val(done, z)) return E_INVALIDARG; return S_OK; }
             if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
             uint64_t saved = 0;
-            bool has_saved;
-            { tt::AppCall app; has_saved = SUCCEEDED(inner->Seek(0, 1, &saved)); }
-            uint64_t np; HRESULT hr;
-            { tt::AppCall app; hr = inner->Seek((int64_t)(off + rpos), 0, &np); }
-            if (FAILED(hr)) { if (has_saved) { tt::AppCall app; inner->Seek((int64_t)saved, 0, nullptr); } return hr; }
-            ULONG w = 0;
-            { tt::AppCall app; hr = inner->Write(buf, (ULONG)k, &w); }
-            if (w > k) w = (ULONG)k;
-            if (has_saved) { tt::AppCall app; inner->Seek((int64_t)saved, 0, nullptr); }
+            bool has_saved = SUCCEEDED(tt_istream_seek(inner, 0, 1, &saved, true));
+            HRESULT hr = tt_istream_seek(inner, (int64_t)(off + rpos), 0, nullptr, true);
+            if (FAILED(hr)) { if (has_saved) (void)tt_istream_seek(inner, (int64_t)saved, 0, nullptr, true); return hr; }
+            size_t w_sz = 0;
+            hr = tt_istream_write_exact(inner, buf, (size_t)k, &w_sz, WINCODEC_ERR_STREAMWRITE, /*src_is_guest=*/true, /*check_iunk=*/true);
+            if (w_sz > k) w_sz = (size_t)k;
+            if (has_saved) (void)tt_istream_seek(inner, (int64_t)saved, 0, nullptr, true);
             if (SUCCEEDED(hr)) {
+                ULONG w = (ULONG)w_sz;
                 rpos += w;
                 if (done && !wic_poke_val(done, w)) return E_INVALIDARG;
             }
@@ -338,14 +337,10 @@ public:
     uint64_t region_end() const
     {
         STATSTG_ st = {};
-        if (inner && tt_probe_com_iface(inner, 13, true)) {
-            HRESULT shr;
-            { tt::AppCall app; shr = inner->Stat(&st, 1); }
-            if (SUCCEEDED(shr)) {
-                if (st.pwcsName) tt_CoTaskMemFree(st.pwcsName);
-                uint64_t avail = st.cbSize > off ? st.cbSize - off : 0;
-                return std::min(max, avail);
-            }
+        if (inner && SUCCEEDED(tt_istream_stat(inner, &st, sizeof(st), 1, true))) {
+            if (st.pwcsName) tt_CoTaskMemFree(st.pwcsName);
+            uint64_t avail = st.cbSize > off ? st.cbSize - off : 0;
+            return std::min(max, avail);
         }
         return max;
     }
@@ -580,17 +575,12 @@ static bool stream_data_incomplete(const BYTE *p, size_t n)
  * unavailable (a forward-only stream). false: neither is known. */
 static bool stream_length(IStream_ *s, uint64_t *len)
 {
-    uint64_t end = 0, np;
+    uint64_t end = 0;
     STATSTG_ st = {};
-    bool have_end = false;
-    if (tt_probe_com_iface(s, 6, true)) {
-        { tt::AppCall app; have_end = SUCCEEDED(s->Seek(0, 2 /* STREAM_SEEK_END */, &end)); }
-        if (have_end) { tt::AppCall app; s->Seek(0, 0, &np); }
-    }
-    if (tt_probe_com_iface(s, 13, true)) {
-        HRESULT shr;
-        { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
-        if (SUCCEEDED(shr) && st.pwcsName) tt_CoTaskMemFree(st.pwcsName);   /* NONAME ignored */
+    bool have_end = SUCCEEDED(tt_istream_seek(s, 0, 2 /* STREAM_SEEK_END */, &end, true));
+    if (have_end) (void)tt_istream_seek(s, 0, 0, nullptr, true);
+    if (SUCCEEDED(tt_istream_stat(s, &st, sizeof(st), 1 /* STATFLAG_NONAME */, true))) {
+        if (st.pwcsName) tt_CoTaskMemFree(st.pwcsName);   /* NONAME ignored */
     }
     *len = have_end && end ? end : st.cbSize ? st.cbSize : 0;
     return have_end || st.cbSize;
@@ -603,16 +593,16 @@ HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got)
 {
     *got = 0;
     if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
-    uint64_t np, size;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Seek(0, 0, &np); }
+    uint64_t size = 0;
+    HRESULT hr = tt_istream_seek(s, 0, 0, nullptr, true);
     if (FAILED(hr)) return hr;
     if (!stream_length(s, &size)) size = max;
     ULONG want = size < max ? (ULONG)size : max;
     if (!want) return S_OK;
-    { tt::AppCall app; hr = s->Read(head, want, got); }
+    size_t got_sz = 0;
+    hr = tt_istream_read_exact(s, head, want, &got_sz, S_OK, /*dst_is_guest=*/false, /*check_iunk=*/true, /*allow_partial_loop=*/true);
     if (FAILED(hr)) { *got = 0; return hr; }
-    if (*got > want) *got = want;   /* a Read that reports more than it was asked for */
+    *got = (ULONG)got_sz;
     return S_OK;
 }
 static WicStream *wic_stream_try_pin(IStream_ *s)
@@ -665,8 +655,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
         }
         ws->Release();
     }
-    uint64_t np;
-    { tt::AppCall app; s->Seek(0, 0, &np); }
+    (void)tt_istream_seek(s, 0, 0, nullptr, true);
     /* With a known size, no Read at the end: the parts stop at the size, as Windows' decoders never read at or past
      * the end of the stream (bug: Reads until one returned nothing, which is a Read at the end; Guild Wars 2's own
      * IStream over an array asserts on it: "Index: 332324, Count: 332324" decoding its splash image). Without one
@@ -676,31 +665,18 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
      * as without a size (stream_data_incomplete). Grow via fallible TryBuf so real OOM returns E_OUTOFMEMORY. */
     uint64_t size = 0;
     if (!stream_length(s, &size)) size = 0;
-    constexpr size_t kChunk = 65536;
-    BYTE *tmp = (BYTE *)tt_heap_alloc(kChunk, true);
-    if (!tmp) return E_OUTOFMEMORY;
-    tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
-    auto *raw_buf = new (std::nothrow) tt::TryBuf();
-    if (!raw_buf) { tmp_undo.end(); tt_heap_free(tmp); return E_OUTOFMEMORY; }
-    tt::UnwindUndo buf_undo(raw_buf, [](void *p) { delete (tt::TryBuf *)p; });
-    bool lazy = false;
-    HRESULT ret = S_OK;
-    for (;;) {
-        ULONG got = 0, ask = (ULONG)kChunk;
-        if (size) {
-            uint64_t left = size > raw_buf->size() ? size - raw_buf->size() : 0;
-            if (!left && (exact_size || !stream_data_incomplete((const BYTE *)raw_buf->data(), raw_buf->size()))) break;
-            if (!left) { size = 0; lazy = true; continue; }
-            if (left < ask) ask = (ULONG)left;
+    tt::Box<tt::TryBuf> raw_buf;
+    if (!raw_buf) return E_OUTOFMEMORY;
+    HRESULT ret = tt_istream_read_all(s, *raw_buf, size ? size : ~0ull, false);
+    if (SUCCEEDED(ret) && size && !exact_size && stream_data_incomplete((const BYTE *)raw_buf->data(), raw_buf->size())) {
+        constexpr size_t kChunk = 4096u;
+        BYTE chunk[kChunk];
+        for (;;) {
+            size_t got = 0;
+            HRESULT hr = tt_istream_read_exact(s, chunk, kChunk, &got, S_FALSE, false, true, true);
+            if (got && !raw_buf->append(chunk, got)) { ret = E_OUTOFMEMORY; break; }
+            if (FAILED(hr) || !got || hr == S_FALSE) break;   /* past the claimed size: an error is the end */
         }
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Read(tmp, ask, &got); }
-        if (got > ask) got = ask;   /* a stream that reports more than it was asked for */
-        if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
-        if (FAILED(hr)) { ret = hr; break; }
-        if (!got) break;
-        if (!raw_buf->append(tmp, got)) { ret = E_OUTOFMEMORY; break; }
-        if (hr == S_FALSE) break;
     }
     if (SUCCEEDED(ret)) {
         auto b = tt::try_make_shared<wic_bytes_buf>();
@@ -712,10 +688,6 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
             out = std::move(b);
         }
     }
-    buf_undo.end();
-    delete raw_buf;
-    tmp_undo.end();
-    tt_heap_free(tmp);
     return ret;
 }
 
@@ -723,25 +695,7 @@ HRESULT wic_stream_write(IStream_ *s, const void *p, size_t n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
     if (!n) return S_OK;
-    size_t cap = std::min<size_t>(n, 65536);
-    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gb_undo(gbuf, tt_heap_free);
-    const BYTE *b = (const BYTE *)p;
-    HRESULT ret = S_OK;
-    while (n) {
-        ULONG chunk = (ULONG)std::min<size_t>(n, cap), done = 0;
-        memcpy(gbuf, b, chunk);
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Write(gbuf, chunk, &done); }
-        if (FAILED(hr)) { ret = hr; break; }
-        if (!done) { ret = WINCODEC_ERR_STREAMWRITE; break; }
-        if (done > chunk) done = chunk;
-        b += done; n -= done;
-    }
-    gb_undo.end();
-    tt_heap_free(gbuf);
-    return ret;
+    return tt_istream_write_exact(s, p, n, nullptr, WINCODEC_ERR_STREAMWRITE, /*src_is_guest=*/false, /*check_iunk=*/true);
 }
 
 /* ===================================================================== palette */
@@ -1048,7 +1002,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     /* review R2: each copy at most 2 GiB (1 GiB in a 32-bit process, WIC_ALLOC_MAX), both from calloc (wic_buf) so
      * that a failure is E_OUTOFMEMORY (a std::vector that cannot allocate terminates the process) */
     size_t ssize, dsize;
-    if (!tt_dib_stride(w, spf->bpp, &sstride64) || !wic_alloc_size(sstride64, h, 1, &ssize) || ssize > 0x7fffffff) return E_OUTOFMEMORY;
+    if (!tt_dib_stride(w, spf->bpp, &sstride64) || !wic_alloc_size(sstride64, h, 1, &ssize) || !tt::can_alloc_hw(ssize)) return E_OUTOFMEMORY;
     UINT sstride = (UINT)sstride64;
     if (want == spf) {
         stride = sstride;
@@ -1070,7 +1024,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     }
     if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     uint64_t dstride64 = 0;
-    if (!tt_dib_stride(w, want->bpp, &dstride64) || !wic_alloc_size(dstride64, h, 1, &dsize) || dsize > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
+    if (!tt_dib_stride(w, want->bpp, &dstride64) || !wic_alloc_size(dstride64, h, 1, &dsize) || !tt::can_alloc_hw(dsize)) return E_OUTOFMEMORY;   /* the converted copy too */
     BYTE *tmp = (BYTE *)tt_heap_alloc(ssize ? ssize : 1, true);
     if (!tmp) return E_OUTOFMEMORY;
     tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
@@ -1297,7 +1251,8 @@ static WINAPI HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
     if (!w || !h) return E_INVALIDARG;
     uint64_t stride = 0;
     size_t size = 0;
-    if (!tt_dib_stride(w, pf->bpp, &stride) || stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size) || size > 0x7fffffff) return WIC_E_OVERFLOW;
+    if (!tt_dib_stride(w, pf->bpp, &stride) || stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size)) return WIC_E_OVERFLOW;
+    if (!tt::can_alloc_hw(size)) return E_OUTOFMEMORY;
     BYTE *d = (BYTE *)tt_heap_alloc(size, true);
     if (!d) return E_OUTOFMEMORY;
     Bitmap *b = new (std::nothrow) Bitmap();
@@ -1758,7 +1713,7 @@ public:
     {
         uint64_t ostride64 = 0;
         size_t obytes = 0;
-        if (!tt_dib_stride(w, pf->bpp, &ostride64) || ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff)
+        if (!tt_dib_stride(w, pf->bpp, &ostride64) || ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || !tt::can_alloc_hw(obytes))
             return E_OUTOFMEMORY;
         dst_stride = (UINT)ostride64;
         int elem, ch, alpha;
@@ -2310,7 +2265,7 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
     h = (UINT)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
     uint64_t stride64 = 0;
     size_t bytes = 0;
-    if (!tt_dib_stride(w, bpp, &stride64) || stride64 > 0xffffffffull || !wic_alloc_size(stride64, h, 1, &bytes) || bytes > 0x7fffffff) return E_OUTOFMEMORY;
+    if (!tt_dib_stride(w, bpp, &stride64) || stride64 > 0xffffffffull || !wic_alloc_size(stride64, h, 1, &bytes) || !tt::can_alloc_hw(bytes)) return E_OUTOFMEMORY;
     if (!px.alloc(bytes)) return E_OUTOFMEMORY;
     stride_out = (UINT)stride64;
     BMI_ bi; memset(&bi, 0, sizeof bi);
@@ -2852,9 +2807,7 @@ public:
         if (!tt_probe_com_slots(stream_, { 4 })) return WINCODEC_ERR_STREAMWRITE;
         /* Verify stream is writable; modified metadata without reserved padding requires full re-encode */
         BYTE z = 0;
-        ULONG wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = stream_->Write(&z, 0, &wr); }
+        HRESULT hr = tt_istream_write_exact(stream_, &z, 0, nullptr, WINCODEC_ERR_STREAMWRITE, false, false);
         if (FAILED(hr)) return WINCODEC_ERR_STREAMWRITE;
         return (HRESULT)0x88982f8cu; /* WINCODEC_ERR_INSUFFICIENTBUFFER */
     }
@@ -2995,21 +2948,21 @@ public:
     {
         (void)vendor;
         if (!tt_probe_out_ptr((void **)d) || !tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
-        uint64_t saved = 0, np = 0, size = 0;
-        bool has_saved;
-        { tt::AppCall app; has_saved = SUCCEEDED(s->Seek(0, 1, &saved)); }
+        uint64_t saved = 0, size = 0;
+        bool has_saved = SUCCEEDED(tt_istream_seek(s, 0, 1, &saved, true));
         BYTE head[128]; ULONG got = 0;
         HRESULT hr = S_OK;
         if (has_saved && saved > 0 && saved <= (uint64_t)INT64_MAX) {
             if (!stream_length(s, &size)) size = saved + sizeof head;
-            { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
+            (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
             ULONG want = size > saved ? (ULONG)std::min<uint64_t>(sizeof head, size - saved) : 0;
-            if (want) { tt::AppCall app; hr = s->Read(head, want, &got); }
-            if (got > want) got = want;
-            { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
+            size_t got_sz = 0;
+            if (want) hr = tt_istream_read_exact(s, head, want, &got_sz, S_OK, false, true, true);
+            got = (ULONG)got_sz;
+            (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
         } else {
             hr = wic_stream_head(s, head, sizeof head, &got);
-            { tt::AppCall app; s->Seek(0, 0, &np); }
+            (void)tt_istream_seek(s, 0, 0, nullptr, true);
         }
         if (FAILED(hr)) return hr;
         size_t n;
@@ -3027,7 +2980,7 @@ public:
                 return S_OK;
             }
             dec->Release();
-            { tt::AppCall app; s->Seek(0, 0, &np); }
+            (void)tt_istream_seek(s, 0, 0, nullptr, true);
             return hr;
         }
         return WINCODEC_ERR_COMPONENTNOTFOUND;
@@ -3335,7 +3288,7 @@ public:
             /* monochrome icon: the mask bitmap holds the AND mask above the XOR mask */
             w = mw; h = mh / 2;
             size_t obytes = 0;
-            if (!mask.p || !w || !h || !wic_alloc_size(w, h, 4, &obytes) || obytes > 0x7fffffff || !out.alloc(obytes))
+            if (!mask.p || !w || !h || !wic_alloc_size(w, h, 4, &obytes) || !tt::can_alloc_hw(obytes) || !out.alloc(obytes))
                 return !w || !h ? E_FAIL : E_OUTOFMEMORY;
             for (UINT y = 0; y < h; y++)
                 for (UINT x = 0; x < w; x++) {
@@ -3816,8 +3769,8 @@ static WINAPI HRESULT tt_WICMatchMetadataContent(const GUID *fmt, const GUID *ve
         for (tt::IUnknown *u : *v) u->Release();
         delete v;
     });
-    uint64_t saved = 0, np = 0;
-    { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
+    uint64_t saved = 0;
+    (void)tt_istream_seek(s, 0, 1, &saved, true);
     wic_enum_metadata_handlers(WICMetadataReader, *items);
     GUID found = {};
     bool matched = false;
@@ -3833,7 +3786,7 @@ static WINAPI HRESULT tt_WICMatchMetadataContent(const GUID *fmt, const GUID *ve
                     GUID vg = {};
                     if (FAILED(ri->GetVendorGUID(&vg)) || vg != vend) { refs.undo(ri); continue; }
                 }
-                { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+                (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
                 BOOL ok = FALSE;
                 HRESULT hr = ri->MatchesPattern(&container, s, &ok);
                 if (SUCCEEDED(hr) && ok) {
@@ -3847,7 +3800,7 @@ static WINAPI HRESULT tt_WICMatchMetadataContent(const GUID *fmt, const GUID *ve
     items_undo.end();
     for (tt::IUnknown *u : *items) u->Release();
     delete items;
-    { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+    (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
     if (!matched) {
         GUID z = {};
         (void)tt_poke_copy(out, &z, sizeof z);
@@ -3882,16 +3835,8 @@ static WINAPI HRESULT tt_WICSerializeMetadataContent(const GUID *fmt, tt::IUnkno
             hdr[2] = (BYTE)(clen >> 8);
             hdr[3] = (BYTE)clen;
         }
-        BYTE *ghdr = (BYTE *)tt_heap_alloc(hdr_len, false);
-        if (!ghdr) { ps_undo.end(); tt::com_release_safe(ps); return E_OUTOFMEMORY; }
-        memcpy(ghdr, hdr, hdr_len);
-        tt::UnwindUndo gh_undo(ghdr, tt_heap_free);
-        ULONG written = 0;
-        { tt::AppCall app; hr = s->Write(ghdr, hdr_len, &written); }
-        gh_undo.end();
-        tt_heap_free(ghdr);
+        hr = tt_istream_write_exact(s, hdr, hdr_len, nullptr, WINCODEC_ERR_STREAMWRITE, false, true);
         if (FAILED(hr)) { ps_undo.end(); tt::com_release_safe(ps); return hr; }
-        if (written < hdr_len) { ps_undo.end(); tt::com_release_safe(ps); return WINCODEC_ERR_STREAMWRITE; }
     }
     if (is_wic_ps) {
         { tt::AppCall app; hr = ps->SaveEx(s, opt, TRUE); }

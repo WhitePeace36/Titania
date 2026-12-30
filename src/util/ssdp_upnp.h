@@ -171,7 +171,7 @@ static inline bool tt_upnp_parse_http_url(std::string_view url, tt_upnp_url &out
 {
     out = {};
     url = tt_upnp_trim(url);
-    if (url.size() < 8 || url.size() > 1024) return false;
+    if (url.size() < 8) return false;
     for (unsigned char c : url) {
         if (c <= 0x20u || c >= 0x7Fu) return false;
     }
@@ -206,16 +206,18 @@ static inline bool tt_upnp_parse_http_url(std::string_view url, tt_upnp_url &out
               (c >= '0' && c <= '9') || c == '.' || c == '-'))
             return false;
     }
-    out.host = std::string(host);
+    if (!tt::try_str_reserve(out.host, host.size()) || !tt::try_str_reserve(out.path, path.size()))
+        return false;
+    out.host.assign(host.data(), host.size());
     out.port = port;
-    out.path = std::string(path);
+    out.path.assign(path.data(), path.size());
     return true;
 }
 
 static inline bool tt_upnp_resolve_rel_url(const tt_upnp_url &base, std::string_view rel, tt_upnp_url &out)
 {
     rel = tt_upnp_trim(rel);
-    if (rel.empty() || rel.size() > 1024) return false;
+    if (rel.empty()) return false;
     for (unsigned char c : rel) {
         if (c <= 0x20u || c >= 0x7Fu) return false;
     }
@@ -230,17 +232,27 @@ static inline bool tt_upnp_resolve_rel_url(const tt_upnp_url &base, std::string_
     size_t colon = rel.find(':');
     if (colon != std::string_view::npos && (first_sep == std::string_view::npos || colon < first_sep))
         return false;
-    out = base;
+    std::string next_host, next_path;
+    if (!tt::try_str_reserve(next_host, base.host.size())) return false;
+    next_host = base.host;
     if (rel.front() == '/') {
-        out.path = std::string(rel);
+        if (!tt::try_str_reserve(next_path, rel.size())) return false;
+        next_path.assign(rel.data(), rel.size());
     } else {
         std::string_view bp = base.path;
         size_t q = bp.find('?');
         if (q != std::string_view::npos) bp = bp.substr(0, q);
         size_t sl = bp.rfind('/');
-        std::string dir = (sl == std::string_view::npos) ? "/" : std::string(bp.substr(0, sl + 1));
-        out.path = dir + std::string(rel);
+        std::string_view dir = (sl == std::string_view::npos) ? std::string_view("/") : bp.substr(0, sl + 1);
+        size_t total = 0;
+        if (!tt::checked_add(dir.size(), rel.size(), &total) || !tt::try_str_reserve(next_path, total))
+            return false;
+        next_path.assign(dir.data(), dir.size());
+        next_path.append(rel.data(), rel.size());
     }
+    out.host = std::move(next_host);
+    out.port = base.port;
+    out.path = std::move(next_path);
     return true;
 }
 
@@ -287,11 +299,14 @@ static inline bool tt_ssdp_parse_response(std::string_view resp, tt_ssdp_hit &ou
         if (col == std::string_view::npos || col == 0) continue;
         std::string_view k = tt_upnp_trim(line.substr(0, col));
         std::string_view v = tt_upnp_trim(line.substr(col + 1));
-        if (!tt_ssdp_is_safe_token(v, 1024)) continue;
-        if (tt_ascii_ieq(k, "LOCATION")) out.location = std::string(v);
-        else if (tt_ascii_ieq(k, "USN")) out.usn = std::string(v);
-        else if (tt_ascii_ieq(k, "ST")) out.st = std::string(v);
-        else if (tt_ascii_ieq(k, "SERVER")) out.server = std::string(v);
+        if (!tt_ssdp_is_safe_token(v, SIZE_MAX)) continue;
+        auto assign_sv = [](std::string &dst, std::string_view sv) {
+            if (tt::try_str_reserve(dst, sv.size())) dst.assign(sv.data(), sv.size());
+        };
+        if (tt_ascii_ieq(k, "LOCATION")) assign_sv(out.location, v);
+        else if (tt_ascii_ieq(k, "USN")) assign_sv(out.usn, v);
+        else if (tt_ascii_ieq(k, "ST")) assign_sv(out.st, v);
+        else if (tt_ascii_ieq(k, "SERVER")) assign_sv(out.server, v);
     }
     tt_upnp_url parsed;
     if (out.location.empty() || !tt_upnp_parse_http_url(out.location, parsed)) return false;
@@ -389,7 +404,7 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
 {
     http_status = 0;
     std::string().swap(resp_body);
-    if (!tt_ssdp_is_safe_token(url.host, 253) || !tt_ssdp_is_safe_token(url.path, 1024)) return false;
+    if (!tt_ssdp_is_safe_token(url.host, 253) || !tt_ssdp_is_safe_token(url.path, SIZE_MAX)) return false;
 
     /* Numeric IPv4 literals only: never block in getaddrinfo() and block SSRF to non-LAN/metadata targets. */
     sockaddr_in sa{};
@@ -419,13 +434,35 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
         }
     }
 
-    std::string req = std::string(method) + " " + url.path + " HTTP/1.1\r\n" +
-                      "Host: " + url.host + ":" + std::to_string(url.port) + "\r\n" +
-                      "Connection: close\r\n" + extra_headers;
+    std::string cl_hdr;
     if (!req_body.empty() || strcmp(method, "POST") == 0)
-        req += "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
-    req += "\r\n";
-    req += req_body;
+        cl_hdr = "Content-Length: " + std::to_string(req_body.size()) + "\r\n";
+    std::string port_s = std::to_string(url.port);
+    size_t req_len = 0;
+    if (!tt::checked_add(strlen(method), url.path.size(), &req_len) ||
+        !tt::checked_add(req_len, url.host.size(), &req_len) ||
+        !tt::checked_add(req_len, port_s.size(), &req_len) ||
+        !tt::checked_add(req_len, extra_headers.size(), &req_len) ||
+        !tt::checked_add(req_len, cl_hdr.size(), &req_len) ||
+        !tt::checked_add(req_len, req_body.size(), &req_len) ||
+        !tt::checked_add(req_len, (size_t)64u, &req_len)) {
+        close(fd);
+        return false;
+    }
+    std::string req;
+    if (!tt::try_str_reserve(req, req_len)) { close(fd); return false; }
+    req.append(method);
+    req.append(" ");
+    req.append(url.path);
+    req.append(" HTTP/1.1\r\nHost: ");
+    req.append(url.host);
+    req.append(":");
+    req.append(port_s);
+    req.append("\r\nConnection: close\r\n");
+    req.append(extra_headers);
+    req.append(cl_hdr);
+    req.append("\r\n");
+    req.append(req_body);
 
     size_t sent = 0;
     while (sent < req.size()) {

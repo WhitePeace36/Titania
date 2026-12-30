@@ -1072,13 +1072,17 @@ static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h,
     tt::UnwindUndo qbuf_undo(qbuf, tt_heap_free);
     *ret_len.get() = 0;
     NTSTATUS st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
-    if ((st == (NTSTATUS)0xC0000023 || st == (NTSTATUS)0xC0000004) && *ret_len.get() > cap && *ret_len.get() <= 0x20000u) {
+    while (st == (NTSTATUS)0xC0000023 || st == (NTSTATUS)0xC0000004) {
+        ULONG need = *ret_len.get();
+        if (need <= cap) break;
+        if (!tt::can_alloc_hw(need)) { qbuf_undo.end(); tt_heap_free(qbuf); ret_undo.end(); return (LONG)0x8007000E; }
         qbuf_undo.held(nullptr);
         tt_heap_free(qbuf);
-        cap = *ret_len.get();
+        cap = need;
         qbuf = (uint8_t *)tt_heap_alloc(cap, true);
         if (!qbuf) { qbuf_undo.end(); ret_undo.end(); return (LONG)0x8007000E; }
         qbuf_undo.held(qbuf);
+        *ret_len.get() = 0;
         st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
     }
     qbuf_undo.end();

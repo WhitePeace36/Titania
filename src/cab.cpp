@@ -27,14 +27,14 @@ namespace {
 inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 
-/* a NUL-terminated name of at most 1023 bytes, read in blocks up to cbCabinet (bug: one read per
+/* a NUL-terminated name read in blocks up to cbCabinet (bug: one read per
    byte, two FDI callbacks each); a cabinet shorter than its cbCabinet falls back to single bytes */
 bool read_sz(tt_cab &c, uint64_t &off, std::string &out)
 {
     out.clear();
     char buf[256];
     bool bytewise = false;
-    while (out.size() < 1024) {
+    for (;;) {
         size_t n = bytewise || c.size <= off ? 1 : (size_t)std::min<uint64_t>(sizeof buf, c.size - off);
         if (!c.read(off, buf, n)) {
             if (n == 1) return false;
@@ -43,17 +43,23 @@ bool read_sz(tt_cab &c, uint64_t &off, std::string &out)
         }
         if (const char *z = (const char *)memchr(buf, 0, n)) {
             size_t len = (size_t)(z - buf);
-            if (out.size() + len >= 1024) return false;
-            if (!tt::try_str_reserve(out, out.size() + len)) return false;
+            size_t total = 0;
+            uint64_t next_off = 0;
+            if (!tt::checked_add(out.size(), len, &total) || !tt::try_str_reserve(out, total) ||
+                __builtin_add_overflow(off, (uint64_t)(len + 1u), &next_off))
+                return false;
             out.append(buf, len);
-            off += len + 1;
+            off = next_off;
             return true;
         }
-        if (!tt::try_str_reserve(out, out.size() + n)) return false;
+        size_t total = 0;
+        uint64_t next_off = 0;
+        if (!tt::checked_add(out.size(), n, &total) || !tt::try_str_reserve(out, total) ||
+            __builtin_add_overflow(off, (uint64_t)n, &next_off))
+            return false;
         out.append(buf, n);
-        off += n;
+        off = next_off;
     }
-    return false;
 }
 } // namespace
 

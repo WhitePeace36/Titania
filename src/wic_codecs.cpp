@@ -60,26 +60,62 @@ static HRESULT copy_ascii(const char *s, UINT cch, WCHAR *out, UINT *actual)
 static_assert(sizeof(VARIANT_) == sizeof(VARIANT));
 namespace {
 using SelfPin = tt::SelfPin<tt::IUnknown>;
+static HRESULT wic_pin_qi(tt::IUnknown *self, void *iface, const GUID &iid, void **out,
+                          std::initializer_list<const GUID *> iids)
+{
+    void *zero = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &zero, sizeof(zero)))
+        return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    GUID g{};
+    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    bool match = g == IID_IUnknown;
+    for (const GUID *x : iids) match = match || g == *x;
+    if (!match) return E_NOINTERFACE;
+    self->AddRef();
+    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) {
+        self->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+template <class Derived, class I> class PinComDestroy : public I {
+    LONG refs_ = 1;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        Derived::destroy_cb(static_cast<Derived *>(reinterpret_cast<PinComDestroy *>(self)));
+        return 0;
+    }
+public:
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        return wic_pin_qi(this, static_cast<I *>(this), iid, out, iids);
+    }
+};
+
 template <class Derived, class I> class PinCom : public tt::Com<Derived, I> {
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        void *zero = nullptr;
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &zero, sizeof(zero)))
-            return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
-        bool match = g == IID_IUnknown;
-        for (const GUID *x : iids) match = match || g == *x;
-        if (!match) return E_NOINTERFACE;
-        this->AddRef();
-        void *res = static_cast<I *>(this);
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
-            this->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return wic_pin_qi(this, static_cast<I *>(this), iid, out, iids);
     }
 };
 
@@ -136,7 +172,7 @@ struct FalliblePtrList {
     }
 };
 
-class PropBag final : public PinCom<PropBag, IPropertyBag2_> {
+class PropBag final : public PinComDestroy<PropBag, IPropertyBag2_> {
 public:
     struct Prop {
         std::unique_ptr<char16_t[]> name;
@@ -146,7 +182,25 @@ public:
     };
     std::unique_ptr<Prop[]> props;
     size_t props_n = 0;
-    ~PropBag() { for (size_t i = 0; i < props_n; i++) tt_VariantClear((VARIANT *)&props[i].v); }
+    ~PropBag() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy_cb(void *p)
+    {
+        auto *b = static_cast<PropBag *>(p);
+        if (!b) return;
+        if (!tt_unwind_ending && b->props && b->props_n) {
+            tt::UnwindUndo retry(b, destroy_cb);
+            while (b->props_n) {
+                size_t i = --b->props_n;
+                VARIANT v;
+                memcpy(&v, &b->props[i].v, sizeof v);
+                memset(&b->props[i].v, 0, sizeof b->props[i].v);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_VariantClear(&v);
+            }
+            retry.end();
+        }
+        delete b;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IPropertyBag2_ }); }
     Prop *find(const WCHAR *n)
     {
@@ -486,7 +540,7 @@ static std::unordered_set<const void *> &wic_live_frame_encodes()
     return *s;
 }
 
-class Decoder final : public PinCom<Decoder, IWICBitmapDecoder_> {
+class Decoder final : public PinComDestroy<Decoder, IWICBitmapDecoder_> {
 public:
     const wic_codec *codec;
     wic_decoder_backend *be;
@@ -500,13 +554,31 @@ public:
     }
     ~Decoder()
     {
-        {
-            tt::ScopedLock l(g_wic_decoder_lock);
-            wic_live_decoders().erase(static_cast<const IWICBitmapDecoder_ *>(this));
-        }
-        if (stream) { tt::AppCall app; stream->Release(); }
         delete be;
         pthread_mutex_destroy(&lock);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy_cb(void *p)
+    {
+        auto *d = static_cast<Decoder *>(p);
+        if (!d) return;
+        {
+            tt::ScopedLock l(g_wic_decoder_lock);
+            wic_live_decoders().erase(static_cast<const IWICBitmapDecoder_ *>(d));
+        }
+        if (d->be) {
+            delete d->be;
+            d->be = nullptr;
+        }
+        if (!tt_unwind_ending && d->stream) {
+            tt::UnwindUndo retry(d, destroy_cb);
+            if (IStream_ *s = d->stream) {
+                d->stream = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            retry.end();
+        }
+        delete d;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
@@ -1891,11 +1963,27 @@ struct EncKind {
     bool meta_before_init = false;
 };
 
-class BlockWriterEnum final : public PinCom<BlockWriterEnum, IEnumUnknown_> {
+class BlockWriterEnum final : public PinComDestroy<BlockWriterEnum, IEnumUnknown_> {
 public:
     FalliblePtrList<tt::IUnknown> items;
     size_t pos = 0;
-    ~BlockWriterEnum() { for (auto *u : items) tt::com_release_safe(u); }
+    ~BlockWriterEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy_cb(void *p)
+    {
+        auto *e = static_cast<BlockWriterEnum *>(p);
+        if (!e) return;
+        if (!tt_unwind_ending && !e->items.empty()) {
+            tt::UnwindUndo retry(e, destroy_cb);
+            while (!e->items.empty()) {
+                tt::IUnknown *u = e->items.back();
+                e->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(u);
+            }
+            retry.end();
+        }
+        delete e;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
     HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
     {
@@ -2172,7 +2260,7 @@ public:
     HRESULT WINAPI GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w) override;
 };
 
-class Encoder final : public tt::Com<Encoder, IWICBitmapEncoder_> {
+class Encoder final : public PinComDestroy<Encoder, IWICBitmapEncoder_> {
 public:
     const wic_codec *codec; const EncKind *kind;
     IStream_ *stream = nullptr;
@@ -2183,29 +2271,33 @@ public:
     WICDdsParameters dds_params = { 1, 1, 1, 1, 1, 77 /* DXGI_FORMAT_BC3_UNORM */, 1 /* WICDdsTexture2D */, 0 /* WICDdsAlphaModeUnknown */ };
     bool dds_bad_init = false;
     Encoder(const wic_codec *c, const EncKind *k) : codec(c), kind(k) {}
-    ~Encoder()
+    ~Encoder() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy_cb(void *p)
     {
-        if (!tt_unwind_ending && (stream || !frames.empty())) {
-            tt::UnwindUndo retry(this, [](void *p) { delete static_cast<Encoder *>(p); });
-            if (IStream_ *s = stream) {
-                stream = nullptr;
+        auto *e = static_cast<Encoder *>(p);
+        if (!e) return;
+        if (!tt_unwind_ending && (e->stream || !e->frames.empty())) {
+            tt::UnwindUndo retry(e, destroy_cb);
+            if (IStream_ *s = e->stream) {
+                e->stream = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt::com_release_safe(s);
             }
-            while (!frames.empty()) {
-                auto fr = std::move(frames.back());
-                frames.pop_back();
+            while (!e->frames.empty()) {
+                auto fr = std::move(e->frames.back());
+                e->frames.pop_back();
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 fr.reset();
             }
             retry.end();
         }
+        delete e;
     }
     bool is_dds() const { return *codec->container == GUID_ContainerFormatDds; }
     static bool dds_valid_params(const WICDdsParameters &p, uint64_t *out_total_bytes = nullptr)
     {
         if (!p.Width || !p.Height || !p.Depth || !p.MipLevels || !p.ArraySize) return false;
-        if (p.Width > 65536u || p.Height > 65536u || p.Depth > 2048u || p.MipLevels > 17u || p.ArraySize > 2048u) return false;
+        if (p.MipLevels > 32u) return false;
         if (!(p.DxgiFormat == 71 || p.DxgiFormat == 72 || p.DxgiFormat == 74 || p.DxgiFormat == 75 || p.DxgiFormat == 77 || p.DxgiFormat == 78)) return false;
         if (p.Dimension > 2u) return false; /* 1D, 2D, 3D only; cubemaps unsupported on Win11 WIC DDS */
         if (p.Dimension == 0u && p.Height != 1u) return false;
@@ -2222,33 +2314,40 @@ public:
             UINT dd = (p.Dimension == 2u) ? std::max(1u, p.Depth >> m) : 1u;
             uint64_t bw = ((uint64_t)mw + 3u) / 4u;
             uint64_t bh = ((uint64_t)mh + 3u) / 4u;
-            uint64_t slice_bytes = 0, mip_slices = 0, mip_bytes = 0;
-            if (__builtin_mul_overflow(bw * bh, (uint64_t)block_bytes, &slice_bytes)) return false;
+            uint64_t blocks = 0, slice_bytes = 0, mip_slices = 0, mip_bytes = 0;
+            if (__builtin_mul_overflow(bw, bh, &blocks) ||
+                __builtin_mul_overflow(blocks, (uint64_t)block_bytes, &slice_bytes)) return false;
             if (m == 0u && slice_bytes > UINT32_MAX) return false;
             if (__builtin_mul_overflow((uint64_t)dd, (uint64_t)p.ArraySize, &mip_slices)) return false;
-            if (__builtin_add_overflow(total_frames, mip_slices, &total_frames) || total_frames > 65536u) return false;
+            if (__builtin_add_overflow(total_frames, mip_slices, &total_frames) || total_frames > SIZE_MAX) return false;
             if (__builtin_mul_overflow(slice_bytes, mip_slices, &mip_bytes)) return false;
-            if (__builtin_add_overflow(total_bytes, mip_bytes, &total_bytes) || total_bytes > 0x7fffffffu) return false;
+            if (__builtin_add_overflow(total_bytes, mip_bytes, &total_bytes) || total_bytes > SIZE_MAX) return false;
         }
         if (out_total_bytes) *out_total_bytes = total_bytes;
         return true;
     }
     bool dds_subresource_at(size_t idx, UINT *out_a, UINT *out_m, UINT *out_s, UINT *out_w = nullptr, UINT *out_h = nullptr) const
     {
-        size_t cur = 0;
-        for (UINT a = 0; a < dds_params.ArraySize; a++) {
-            for (UINT m = 0; m < dds_params.MipLevels; m++) {
-                UINT dd = (dds_params.Dimension == 2u && m < 32u) ? std::max(1u, dds_params.Depth >> m) : 1u;
-                if (idx < cur + dd) {
-                    if (out_a) *out_a = a;
-                    if (out_m) *out_m = m;
-                    if (out_s) *out_s = (UINT)(idx - cur);
-                    if (out_w) *out_w = m < 32u ? std::max(1u, dds_params.Width >> m) : 1u;
-                    if (out_h) *out_h = m < 32u ? std::max(1u, dds_params.Height >> m) : 1u;
-                    return true;
-                }
-                cur += dd;
+        size_t per_array = 0;
+        for (UINT m = 0; m < dds_params.MipLevels; m++) {
+            UINT dd = (dds_params.Dimension == 2u && m < 32u) ? std::max(1u, dds_params.Depth >> m) : 1u;
+            if (__builtin_add_overflow(per_array, (size_t)dd, &per_array)) return false;
+        }
+        if (!per_array) return false;
+        size_t a = idx / per_array;
+        if (a >= dds_params.ArraySize) return false;
+        size_t rem = idx % per_array;
+        for (UINT m = 0; m < dds_params.MipLevels; m++) {
+            UINT dd = (dds_params.Dimension == 2u && m < 32u) ? std::max(1u, dds_params.Depth >> m) : 1u;
+            if (rem < dd) {
+                if (out_a) *out_a = (UINT)a;
+                if (out_m) *out_m = m;
+                if (out_s) *out_s = (UINT)rem;
+                if (out_w) *out_w = m < 32u ? std::max(1u, dds_params.Width >> m) : 1u;
+                if (out_h) *out_h = m < 32u ? std::max(1u, dds_params.Height >> m) : 1u;
+                return true;
             }
+            rem -= dd;
         }
         return false;
     }
@@ -3496,12 +3595,12 @@ HRESULT Encoder::dds_write_all(wic_buf &out) const
         dds_subresource_at(i, nullptr, nullptr, nullptr, &mw, &mh);
         if (frames[i]->w != mw || frames[i]->h != mh) return WINCODEC_ERR_WRONGSTATE;
     }
-    if (!out.alloc((size_t)total_bytes)) return E_OUTOFMEMORY;
+    if (total_bytes > SIZE_MAX || !tt::can_alloc_hw((size_t)total_bytes) || !out.alloc((size_t)total_bytes)) return E_OUTOFMEMORY;
     bool is_bc1 = dds_params.DxgiFormat == 71 || dds_params.DxgiFormat == 72;
     bool is_bc2 = dds_params.DxgiFormat == 74 || dds_params.DxgiFormat == 75;
     UINT block_bytes = is_bc1 ? 8u : 16u;
-    uint32_t bw0 = (dds_params.Width + 3u) / 4u, bh0 = (dds_params.Height + 3u) / 4u;
-    uint32_t lin_sz = (uint32_t)((uint64_t)bw0 * (uint64_t)bh0 * (uint64_t)block_bytes);
+    uint64_t bw0 = ((uint64_t)dds_params.Width + 3u) / 4u, bh0 = ((uint64_t)dds_params.Height + 3u) / 4u;
+    uint32_t lin_sz = (uint32_t)(bw0 * bh0 * (uint64_t)block_bytes);
     uint32_t flags = 0x1u | 0x2u | 0x4u | 0x1000u | 0x80000u;
     if (dds_params.MipLevels > 1u) flags |= 0x20000u;
     if (dds_params.Dimension == 2u) flags |= 0x800000u;
@@ -3529,14 +3628,14 @@ HRESULT Encoder::dds_write_all(wic_buf &out) const
     wr32(dds_params.ArraySize);
     wr32(dds_params.AlphaMode);
     for (const auto &fr : frames) {
-        UINT bw = (fr->w + 3u) / 4u, bh = (fr->h + 3u) / 4u;
-        for (UINT by = 0; by < bh; by++) {
-            for (UINT bx = 0; bx < bw; bx++) {
+        uint64_t bw = ((uint64_t)fr->w + 3u) / 4u, bh = ((uint64_t)fr->h + 3u) / 4u;
+        for (uint64_t by = 0; by < bh; by++) {
+            for (uint64_t bx = 0; bx < bw; bx++) {
                 if (off + block_bytes > out.n) return WINCODEC_ERR_BADIMAGE;
                 BYTE px[16][4];
                 for (int k = 0; k < 16; k++) {
-                    UINT x = std::min(bx * 4u + (UINT)(k & 3), fr->w - 1u);
-                    UINT y = std::min(by * 4u + (UINT)(k >> 2), fr->h - 1u);
+                    UINT x = (UINT)std::min<uint64_t>(bx * 4u + (uint64_t)(k & 3), fr->w - 1u);
+                    UINT y = (UINT)std::min<uint64_t>(by * 4u + (uint64_t)(k >> 2), fr->h - 1u);
                     memcpy(px[k], fr->px.p + (size_t)y * fr->stride + 4u * x, 4);
                 }
                 if (is_bc1) {

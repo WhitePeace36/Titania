@@ -2888,7 +2888,7 @@ static WINAPI NTSTATUS tt_NtUserDisplayConfigGetDeviceInfo(void *packet)
     if (!w32_probe_w_st(packet, 20, &pst)) return pst;
     UINT hdr_size = 0;
     if (!w32_read_val_st((const UINT *)((const BYTE *)packet + 4), &hdr_size, &pst)) return pst;
-    if (hdr_size < 20u || hdr_size > 65536u) return W32_ST_INVALID_PARAM;
+    if (hdr_size < 20u) return W32_ST_INVALID_PARAM;
     if (!w32_probe_w_st(packet, hdr_size, &pst)) return pst;
     W32_FN(LONG, "user32", DisplayConfigGetDeviceInfo, void *);
     if (!fn) return W32_ST_UNSUCCESSFUL;

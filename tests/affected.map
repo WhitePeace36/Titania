@@ -23588,3 +23588,17 @@ src/session.cpp                       ^test_h49_p1_dlk4_6_com6_1440\b
 src/ntdll.cpp                         ^test_h49_p1_dlk4_6_com6_1440\b
 src/schannel.cpp                      ^test_h49_p1_dlk4_6_com6_1440\b
 tests/test_h49_p1_dlk4_6_com6_1440.c  ^test_h49_p1_dlk4_6_com6_1440\b
+# test_h49_p1_prf6_uni6_8_1440: Bug Hunt 49 W5 H49-PRF-06, H49-UNI-06/07/08, H49-UNI-03/04, H48-AV-08, H49-COM-05
+src/util/guest_array.h                ^test_h49_p1_prf6_uni6_8_1440\b
+include/module_lookup.h               ^test_h49_p1_prf6_uni6_8_1440\b
+src/win32u_ext.cpp                    ^test_h49_p1_prf6_uni6_8_1440\b
+src/licensing.cpp                     ^test_h49_p1_prf6_uni6_8_1440\b
+src/loader_api.cpp                    ^test_h49_p1_prf6_uni6_8_1440\b
+src/console_output.cpp                ^test_h49_p1_prf6_uni6_8_1440\b
+src/process_thread.cpp                ^test_h49_p1_prf6_uni6_8_1440\b
+src/windows_storage.cpp               ^test_h49_p1_prf6_uni6_8_1440\b
+src/cab.cpp                           ^test_h49_p1_prf6_uni6_8_1440\b
+src/util/ssdp_upnp.h                  ^test_h49_p1_prf6_uni6_8_1440\b
+src/wic.cpp                           ^test_h49_p1_prf6_uni6_8_1440\b
+src/wic_codecs.cpp                    ^test_h49_p1_prf6_uni6_8_1440\b
+tests/test_h49_p1_prf6_uni6_8_1440.c  ^test_h49_p1_prf6_uni6_8_1440\b

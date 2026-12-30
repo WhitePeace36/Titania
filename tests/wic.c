@@ -568,16 +568,17 @@ static void test_wide_source(void)
     CHECKHR(IWICPalette_InitializeFromBitmap(p, &s.iface, 16, FALSE), E_OUTOFMEMORY);
     CHECK(s.bad == 0);
     /* review 116 F3 follow-up: every reader of a whole source gets its buffers from wic_buf (no std::vector that ends
-     * the process when it cannot allocate). The encoder's WriteSource, converting (128bppRGBAFloat -> PNG's 64bppRGBA,
-     * a 2 GiB + 8 byte row): a clean E_OUTOFMEMORY, the source never asked with a short stride */
+     * the process when it cannot allocate). The encoder's WriteSource, converting (128bppRGBAFloat -> PNG's 64bppRGBA):
+     * a 2-row image is >4 GiB (WIC_ALLOC_MAX) -> a clean E_OUTOFMEMORY, the source never asked with a short stride */
+    wide_src s2 = { { &ws_vtbl }, (1u << 28) + 1, 2, 0, 0 };
     IWICBitmapEncoder *e = NULL; IWICBitmapFrameEncode *f = NULL; IStream *st = mem_stream();
     CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &e), S_OK);
     CHECKHR(IWICBitmapEncoder_Initialize(e, st, WICBitmapEncoderNoCache), S_OK);
     CHECKHR(IWICBitmapEncoder_CreateNewFrame(e, &f, NULL), S_OK);
     CHECKHR(IWICBitmapFrameEncode_Initialize(f, NULL), S_OK);
-    s.calls = s.bad = 0;
-    if (f) CHECKHR(IWICBitmapFrameEncode_WriteSource(f, &s.iface, NULL), E_OUTOFMEMORY);
-    CHECK(s.bad == 0);
+    s2.calls = s2.bad = 0;
+    if (f) CHECKHR(IWICBitmapFrameEncode_WriteSource(f, &s2.iface, NULL), E_OUTOFMEMORY);
+    CHECK(s2.bad == 0);
     if (f) IWICBitmapFrameEncode_Release(f);
     IWICBitmapEncoder_Release(e); IStream_Release(st);
     /* a small source whose CopyPixels fails: its error comes back (the buffers already allocated are freed), for

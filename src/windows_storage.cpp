@@ -32,13 +32,13 @@
 #include "util/copy_over.h"
 #include <atomic>
 #include <algorithm>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -2327,7 +2327,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? 1u : 0u)) {
                     size_t sep = dst_path.find_last_of(u"\\/");
                     std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
-                    { tt::ScopedLock lk(p->mu); p->path = dst_path; p->name = nn; }
+                    { tt::ScopedLock lk(p->mu); p->path = std::move(dst_path); p->name = std::move(nn); }
                     hr = S_OK;
                 } else {
                     DWORD e = tt_get_last_error();
@@ -3076,7 +3076,16 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         for (const char *p = buf; *p; p++) t.push_back((char16_t)*p);
         {
             tt::ScopedLock lk(mu);
-            entries[t] = { std::move(ab->path), std::move(ab->meta) };
+            auto it = entries.find(t);
+            if (it == entries.end()) {
+                size_t probe = 0;
+                if (!tt::checked_add(sizeof(decltype(entries)::value_type), (size_t)128u, &probe) ||
+                    !tt::try_alloc_probe(probe))
+                    return E_OUTOFMEMORY;
+                entries.emplace(t, AccessRec{ std::move(ab->path), std::move(ab->meta) });
+            } else {
+                it->second = AccessRec{ std::move(ab->path), std::move(ab->meta) };
+            }
         }
         return tt_hstring_create(t.c_str(), token);
     }
@@ -3098,7 +3107,16 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         rb->meta = read_opt_hstr(metadata);
         if (!extract_item_path(file, rb->path)) return E_INVALIDARG;
         tt::ScopedLock lk(mu);
-        entries[std::move(rb->key)] = { std::move(rb->path), std::move(rb->meta) };
+        auto it = entries.find(rb->key);
+        if (it == entries.end()) {
+            size_t probe = 0;
+            if (!tt::checked_add(sizeof(decltype(entries)::value_type), (size_t)128u, &probe) ||
+                !tt::try_alloc_probe(probe))
+                return E_OUTOFMEMORY;
+            entries.emplace(std::move(rb->key), AccessRec{ std::move(rb->path), std::move(rb->meta) });
+        } else {
+            it->second = AccessRec{ std::move(rb->path), std::move(rb->meta) };
+        }
         return S_OK;
     }
     HRESULT WINAPI GetItemAsync(HSTRING token, tt::IInspectable **op) override { return get_item_async_impl(token, 0, op); }
@@ -3168,8 +3186,15 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         std::vector<std::pair<std::u16string, std::u16string>> snap;
         {
             tt::ScopedLock lk(mu);
-            snap.reserve(entries.size());
-            for (const auto &kv : entries) snap.emplace_back(kv.first, kv.second.metadata);
+            if (!tt::try_vec_grow(snap, entries.size())) return E_OUTOFMEMORY;
+            for (const auto &kv : entries) {
+                std::u16string k, m;
+                if (!tt::try_str_reserve(k, kv.first.size()) || !tt::try_str_reserve(m, kv.second.metadata.size()))
+                    return E_OUTOFMEMORY;
+                k = kv.first;
+                m = kv.second.metadata;
+                snap.emplace_back(std::move(k), std::move(m));
+            }
         }
         *value = new (std::nothrow) AccessListEntryViewObj(std::move(snap));
         return *value ? S_OK : E_OUTOFMEMORY;
@@ -3494,73 +3519,43 @@ struct TaskAddDocObj final : IRunnableTask_ws {
 
 /* Shared mutable state backing Global_WindowsStorage_* and storage caches */
 static bool path_is_equal_or_under(const std::u16string &cand_raw, const std::u16string &root_raw);
-static constexpr size_t kMaxPkgPathGrants = 4096;
 struct PkgPathGrants {
-    using Entry = std::pair<std::u16string, std::u16string>;
-    using ListIt = std::list<Entry>::iterator;
-    std::list<Entry> lru;
-    std::unordered_map<std::u16string, std::unordered_map<std::u16string, ListIt>> by_pkg;
+    std::unordered_map<std::u16string, std::unordered_set<std::u16string>> by_pkg;
 
     bool grant(const std::u16string &pkg, const std::u16string &path)
     {
         auto pit = by_pkg.find(pkg);
         if (pit != by_pkg.end()) {
-            auto it = pit->second.find(path);
-            if (it != pit->second.end()) {
-                lru.splice(lru.end(), lru, it->second);
-                return true;
-            }
+            if (pit->second.count(path)) return true;
+            size_t path_chars = 0, path_bytes = 0, need = 0;
+            if (!tt::checked_add(path.size(), (size_t)1u, &path_chars) ||
+                !tt::checked_mul(path_chars, sizeof(char16_t), &path_bytes) ||
+                !tt::hash_insert_probe_bytes(pit->second, &need, path_bytes) ||
+                !tt::try_alloc_probe(need))
+                return false;
+            pit->second.emplace(path);
+            return true;
         }
-        size_t chars = 0, str_bytes = 0, probe = 256u;
+        size_t chars = 0, str_bytes = 0, outer_need = 0, inner_need = 0, total = 0;
+        std::unordered_set<std::u16string> empty_set;
         if (!tt::checked_add(pkg.size(), path.size(), &chars) ||
             !tt::checked_add(chars, (size_t)2u, &chars) ||
-            !tt::checked_mul(chars, (size_t)2u * sizeof(char16_t), &str_bytes) ||
-            !tt::checked_add(probe, str_bytes, &probe))
+            !tt::checked_mul(chars, sizeof(char16_t), &str_bytes) ||
+            !tt::hash_insert_probe_bytes(by_pkg, &outer_need, str_bytes) ||
+            !tt::hash_insert_probe_bytes(empty_set, &inner_need) ||
+            !tt::checked_add(outer_need, inner_need, &total) ||
+            !tt::try_alloc_probe(total))
             return false;
-        if (by_pkg.size() + 1u >= by_pkg.bucket_count()) {
-            size_t bc = by_pkg.bucket_count();
-            size_t nb = bc > 16u ? bc : 16u;
-            size_t rb = 0;
-            if (!tt::checked_mul(nb, (size_t)3u * sizeof(void *), &rb) ||
-                !tt::checked_add(probe, rb, &probe))
-                return false;
-        }
-        size_t inner_rb = 0;
-        if (pit != by_pkg.end()) {
-            if (pit->second.size() + 1u >= pit->second.bucket_count()) {
-                size_t bc = pit->second.bucket_count();
-                size_t nb = bc > 16u ? bc : 16u;
-                if (!tt::checked_mul(nb, (size_t)3u * sizeof(void *), &inner_rb)) return false;
-            }
-        } else {
-            inner_rb = 16u * 3u * sizeof(void *);
-        }
-        if (!tt::checked_add(probe, inner_rb, &probe) || !tt::try_alloc_probe(probe))
-            return false;
-        while (lru.size() >= kMaxPkgPathGrants && !lru.empty()) {
-            const Entry &old = lru.front();
-            auto op = by_pkg.find(old.first);
-            if (op != by_pkg.end()) {
-                op->second.erase(old.second);
-                if (op->second.empty()) by_pkg.erase(op);
-            }
-            lru.pop_front();
-        }
-        lru.emplace_back(pkg, path);
-        auto lit = std::prev(lru.end());
-        by_pkg[pkg][path] = lit;
+        by_pkg[pkg].emplace(path);
         return true;
     }
 
-    bool query(const std::u16string &pkg, const std::u16string &path)
+    bool query(const std::u16string &pkg, const std::u16string &path) const
     {
         auto pit = by_pkg.find(pkg);
         if (pit == by_pkg.end()) return false;
-        for (auto &kv : pit->second) {
-            if (path_is_equal_or_under(path, kv.first)) {
-                lru.splice(lru.end(), lru, kv.second);
-                return true;
-            }
+        for (const auto &root : pit->second) {
+            if (path_is_equal_or_under(path, root)) return true;
         }
         return false;
     }
@@ -5667,7 +5662,14 @@ static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags
     if (cookie == 0) cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
     {
         tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-        tt_windows_storage::g_change_reg_cookies[cookie] = 0;
+        auto it = tt_windows_storage::g_change_reg_cookies.find(cookie);
+        if (it == tt_windows_storage::g_change_reg_cookies.end()) {
+            if (!tt::try_alloc_probe(sizeof(decltype(tt_windows_storage::g_change_reg_cookies)::value_type) + 128u))
+                return E_OUTOFMEMORY;
+            tt_windows_storage::g_change_reg_cookies.emplace(cookie, 0u);
+        } else {
+            it->second = 0u;
+        }
     }
     *pCookie = cookie;
     return S_OK;
@@ -5759,8 +5761,9 @@ static WINAPI HRESULT tt_ws_STORAGE_AddNewFolderToFrequentPlaces(tt_windows_stor
         tt_windows_storage::cotask_free(pszPath);
         if (ok) {
             tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-            if (tt_windows_storage::g_frequent_places.size() < 256)
-                tt_windows_storage::g_frequent_places.push_back(std::move(path));
+            auto &fp = tt_windows_storage::g_frequent_places;
+            if (!tt::try_vec_grow(fp, fp.size() + 1u)) return E_OUTOFMEMORY;
+            fp.push_back(std::move(path));
         }
     }
     return S_OK;
@@ -5876,7 +5879,14 @@ static WINAPI HRESULT tt_ws_ApplyProviderSettings(const void *pSettings, DWORD c
     if (!copy.append(pSettings, cbSettings))
         return E_OUTOFMEMORY;
     tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-    tt_windows_storage::g_provider_settings[0] = std::move(copy);
+    auto it = tt_windows_storage::g_provider_settings.find(0);
+    if (it == tt_windows_storage::g_provider_settings.end()) {
+        if (!tt::try_alloc_probe(sizeof(decltype(tt_windows_storage::g_provider_settings)::value_type) + 128u))
+            return E_OUTOFMEMORY;
+        tt_windows_storage::g_provider_settings.emplace(0, std::move(copy));
+    } else {
+        it->second = std::move(copy);
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSettings, DWORD *pcbSettings)

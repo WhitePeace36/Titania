@@ -47,7 +47,7 @@ static inline const char *module_full_name(const tt_module *m)
 }
 
 /* Raw lookup helpers: caller MUST already hold tt::ModListRead, tt::ModListSignalRead, or tt_loader_lock. */
-static inline tt_module *find_module_by_addr_locked(const void *addr)
+static WINAPI inline tt_module *find_module_by_addr_locked(const void *addr)
 {
     uintptr_t a = (uintptr_t)addr;
     for (int tries = 0; tries < 4; tries++) {   /* (bounded: a signal handler on a thread that is changing it) */

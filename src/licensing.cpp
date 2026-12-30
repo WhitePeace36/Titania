@@ -13,6 +13,7 @@
 #include "fingerprint.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <pthread.h>
@@ -2510,10 +2511,9 @@ static WINAPI HRESULT tt_AmsiUacScan(HAMSICONTEXT amsiContext, const void *reque
 {
     if (!amsiContext || !requestContext || !result) return E_INVALIDARG;
     if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
-    if (!tt_mem_readable(requestContext, sizeof(ULONG))) return E_POINTER;
     ULONG ctx_len = 0;
-    memcpy(&ctx_len, requestContext, sizeof(ULONG));
-    if (ctx_len < sizeof(ULONG) || ctx_len > 65536u) return E_INVALIDARG;
+    if (!tt_peek_copy(&ctx_len, requestContext, sizeof(ULONG))) return E_POINTER;
+    if (ctx_len < sizeof(ULONG)) return E_INVALIDARG;
     if (!tt_mem_readable(requestContext, ctx_len)) return E_POINTER;
     if (!amsi_validate(amsiContext, nullptr)) return E_INVALIDARG;
 

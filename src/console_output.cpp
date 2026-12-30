@@ -2388,8 +2388,8 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
                 DWORD got = fn(nullptr, (WCHAR *)tmp.data(), (DWORD)cap);
                 if (got == 0) { tmp.clear(); break; }
                 if (got < cap) { tmp.resize(got); break; }
-                if (cap >= 32768) { tmp.resize(32767); break; }
-                cap = cap < 16384 ? cap * 2 : 32768;
+                if (cap == (size_t)UINT32_MAX) { tmp.clear(); break; }
+                cap = cap <= (size_t)UINT32_MAX / 2u ? cap * 2u : (size_t)UINT32_MAX;
             }
         }
     }

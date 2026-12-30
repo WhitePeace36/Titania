@@ -11,7 +11,7 @@
 
 /* memmove's part for tt_copy_short: dst begins inside src, so from the end. What the vectors leave goes through a buffer, which copies
  * the rest or finds the fault again */
-static __attribute__((noinline)) bool tt_copy_backwards(void *dst, const void *src, size_t n)
+static inline WINAPI __attribute__((noinline, cold, no_stack_protector)) bool tt_copy_backwards(void *dst, const void *src, size_t n)
 {
     const uint8_t *s = (const uint8_t *)src + n;
     uint8_t *d = (uint8_t *)dst + n;
@@ -50,7 +50,7 @@ static __attribute__((noinline)) bool tt_copy_backwards(void *dst, const void *s
 /* tt_poke_copy for up to a few KB (a row of pixels, some points), where `rep movsb` takes longer to start than to copy. A fault: the
  * rest by tt_poke_copy, which copies up to the very byte. Like there, a fresh stack page as dst must have been touched before.
  * The two may overlap, as for memmove: a program scrolls its own DIB section with the section as the source */
-static inline bool tt_copy_short(void *dst, const void *src, size_t n)
+static inline WINAPI __attribute__((noinline)) bool tt_copy_short(void *dst, const void *src, size_t n)
 {
     if (__builtin_expect((uintptr_t)dst - (uintptr_t)src < n && dst != src, 0)) return tt_copy_backwards(dst, src, n);
     const uint8_t *s = (const uint8_t *)src;

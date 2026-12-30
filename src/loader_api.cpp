@@ -3243,8 +3243,9 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     WCHAR *w = ws;
     DWORD wcap = 1024;
     DWORD n = tt_GetModuleFileNameW(h, w, wcap);
-    while (n >= wcap && wcap < 65536u) {
-        wcap *= 2u;
+    while (n >= wcap) {
+        if (wcap == UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        wcap = (wcap <= UINT32_MAX / 2u) ? (wcap * 2u) : UINT32_MAX;
         if (!tt::try_vec_grow(wdyn, wcap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         wdyn.resize(wcap);
         w = wdyn.data();
