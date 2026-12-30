@@ -3519,16 +3519,12 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     }
     /* the few devices that do not know OVERLAPPED (/dev/null): done */
     if (ok && !__atomic_load_n(&q->completed, __ATOMIC_ACQUIRE)) tt_nt_req_complete(o, q, 0, done, true);
-    if (qn) {
-        {
-            tt::NoStop ns;
-            q_undo.end();
-        }
-        delete qn;
-    } else {
+    {
+        tt::NoStop ns;
         q_undo.end();
+        st = tt_nt_req_end(q, ok, e, st);
     }
-    st = tt_nt_req_end(q, ok, e, st);
+    delete qn;
     tt_set_last_error(saved);
     return st;
 }

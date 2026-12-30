@@ -2828,7 +2828,7 @@ void *reactor_main(void *)
     auto sync_slot = [&](EpollSlot *s) -> bool {
         uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
         if (!want) {
-            if (s->in_epoll && s->armed_events)
+            if (s->in_epoll)
                 (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
             erase_slot(s->fd);
             return true;
@@ -2872,7 +2872,7 @@ void *reactor_main(void *)
         if (!sync_slot(s)) {
             *dst = nullptr;
             if (!s->rd && !s->wr && !s->acc) {
-                if (s->in_epoll && s->armed_events)
+                if (s->in_epoll)
                     (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
                 erase_slot(fd);
             }
@@ -2913,7 +2913,7 @@ void *reactor_main(void *)
             bool pipe_end = p->listen_fd < 0 && p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
             bool need_worker = pipe_end && p->write &&
                                (tt_pipe_xpw_write_busy(p->o) || tt_pipe_quota_blocked(p->o, p->n - p->done));
-            if (!need_worker && arm_op(p)) break;
+            if (!need_worker && !p->no_reactor && arm_op(p)) break;
             if (!need_worker) p->no_reactor = true;
             if (pool_reserve()) {
                 bool was_cancelled = false;
@@ -2938,7 +2938,7 @@ void *reactor_main(void *)
             p = complete_and_promote(p, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, PS_REACTOR, -1);
         }
     };
-    auto handle_ready = [&](pending *p, uint32_t revents) {
+    auto handle_ready = [&](EpollSlot *s, pending *p, uint32_t revents) {
         DWORD status = ST_CANCELLED, bytes = 0;
         bool fin = false;
         if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
@@ -2976,6 +2976,10 @@ void *reactor_main(void *)
             }
         }
         if (fin) {
+            if (p->owns_fd && p->fd >= 0 && s && s->in_epoll) {
+                (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, p->fd, nullptr);
+                s->in_epoll = false;
+            }
             pending *next = complete_and_promote(p, status, bytes, PS_REACTOR, -1);
             process_chain(next);
         } else {
@@ -3067,14 +3071,14 @@ void *reactor_main(void *)
             if (rd) s->rd = nullptr;
             if (wr) s->wr = nullptr;
             s->dispatching = true;
-            if (acc) handle_ready(acc, rev);
-            if (rd) handle_ready(rd, rev);
-            if (wr) handle_ready(wr, rev);
+            if (acc) handle_ready(s, acc, rev);
+            if (rd) handle_ready(s, rd, rev);
+            if (wr) handle_ready(s, wr, rev);
             s->dispatching = false;
             uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
             if (!want) {
                 if (owned_fd || (rev & (EPOLLERR | EPOLLHUP))) {
-                    if (!owned_fd && s->in_epoll)
+                    if (s->in_epoll)
                         (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
                     erase_slot(s->fd);
                 } else {

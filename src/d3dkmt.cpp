@@ -1826,7 +1826,6 @@ struct alignas(64) kmt_state {
     uint32_t fast_sync_n = 0;
     bool fast_sync_overflow = false;
     alignas(64) uint32_t wait_entering = 0;      /* Dekker-ordered with fast-path Signal for async_waiters */
-    uint32_t async_waiters_n = 0;    /* atomic mirror of async_waiters.size() */
     alignas(64) UINT next_seq = 1;
     UINT next_global_seq = 1;
     std::unordered_map<std::string, std::pair<std::string, const kmt_nt_bundle *>> named_ci_map;
@@ -4503,7 +4502,6 @@ static void kmt_async_waiter_unlink_locked(kmt_state *st, kmt_async_waiter *aw,
             if (idx < st->async_waiters.size()) back->all_idx = idx;
         }
     }
-    __atomic_store_n(&st->async_waiters_n, (uint32_t)st->async_waiters.size(), __ATOMIC_RELEASE);
     for (const auto &wp : aw->linked_objs) {
         auto sp = wp.lock();
         if (!sp) continue;
@@ -5740,7 +5738,6 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
                             __atomic_add_fetch(&uo->async_waiters, 1u, __ATOMIC_SEQ_CST);
                         }
                         for (kmt_fence_map *um : uniq_shms) um->async_waiter_list.push_back(aw);
-                        __atomic_store_n(&st->async_waiters_n, (uint32_t)st->async_waiters.size(), __ATOMIC_SEQ_CST);
                         kmt_fence_watch_need_locked(st, objs, count);
                         aw = nullptr;
                     }
