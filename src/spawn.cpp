@@ -7577,7 +7577,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (!tt_probe_write_range(CreateInfo, sizeof(PS_CREATE_INFO_), &pst)) return pst;
 
     PS_CREATE_INFO_ ci = {};
-    memcpy(&ci, CreateInfo, sizeof ci);
+    if (!tt_probe_peek_copy(&ci, CreateInfo, sizeof ci)) return UP_ACCESS_VIOLATION;
     if (ci.Size != sizeof(PS_CREATE_INFO_) || ci.State != PsCreateInitialState) return UP_INVALID_PARAMETER;
     USHORT prohibited_chars = (USHORT)(ci.InitState.InitFlags >> 16);
 
@@ -7588,6 +7588,10 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     tt_probed_oa proc_oa, thr_oa;
     if (NTSTATUS st = tt_probe_oa_copy(ProcessObjectAttributes, &proc_oa, true, true)) return st;
     if (NTSTATUS st = tt_probe_oa_copy(ThreadObjectAttributes, &thr_oa, true, true)) return st;
+    if (((proc_oa.present && (proc_oa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */)) ||
+         (thr_oa.present && (thr_oa.local_oa.Attributes & 0x10u /* OBJ_PERMANENT */))) &&
+        !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
     bool proc_inherit = proc_oa.present && (proc_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     bool thread_inherit = thr_oa.present && (thr_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     struct { DWORD n; void *sd; BOOL inh; } proc_sa_box = { sizeof proc_sa_box, proc_oa.present ? proc_oa.local_oa.SecurityDescriptor : nullptr, proc_inherit },
@@ -7606,21 +7610,25 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     UP_RUPP_ &pp = *pp_box;
     size_t pp_avail = 0;
     if (!tt_probe_read_range(ProcessParameters, MIN_RUPP, &pst)) return pst;
-    memcpy(&pp, ProcessParameters, MIN_RUPP);
+    if (!tt_probe_peek_copy(&pp, ProcessParameters, MIN_RUPP))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : UP_ACCESS_VIOLATION;
     pp_avail = MIN_RUPP;
     if (pp.Length >= MIN_RUPP && pp.Length < sizeof(UP_RUPP_)) {
         if (pp.Length > MIN_RUPP) {
             if (!tt_probe_read_range((const uint8_t *)ProcessParameters + MIN_RUPP, pp.Length - MIN_RUPP, &pst))
                 return pst;
-            memcpy((uint8_t *)&pp + MIN_RUPP, (const uint8_t *)ProcessParameters + MIN_RUPP, pp.Length - MIN_RUPP);
+            if (!tt_probe_peek_copy((uint8_t *)&pp + MIN_RUPP, (const uint8_t *)ProcessParameters + MIN_RUPP, pp.Length - MIN_RUPP))
+                return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : UP_ACCESS_VIOLATION;
             pp_avail = pp.Length;
         }
     } else {
         if (tt_probe_read_range((const uint8_t *)ProcessParameters + MIN_RUPP, MID_RUPP - MIN_RUPP, &pst)) {
-            memcpy((uint8_t *)&pp + MIN_RUPP, (const uint8_t *)ProcessParameters + MIN_RUPP, MID_RUPP - MIN_RUPP);
+            if (!tt_probe_peek_copy((uint8_t *)&pp + MIN_RUPP, (const uint8_t *)ProcessParameters + MIN_RUPP, MID_RUPP - MIN_RUPP))
+                return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : UP_ACCESS_VIOLATION;
             pp_avail = MID_RUPP;
             if (tt_probe_read_range((const uint8_t *)ProcessParameters + MID_RUPP, sizeof(UP_RUPP_) - MID_RUPP, &pst)) {
-                memcpy((uint8_t *)&pp + MID_RUPP, (const uint8_t *)ProcessParameters + MID_RUPP, sizeof(UP_RUPP_) - MID_RUPP);
+                if (!tt_probe_peek_copy((uint8_t *)&pp + MID_RUPP, (const uint8_t *)ProcessParameters + MID_RUPP, sizeof(UP_RUPP_) - MID_RUPP))
+                    return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : UP_ACCESS_VIOLATION;
                 pp_avail = sizeof(UP_RUPP_);
             } else if (pst == (NTSTATUS)0x80000001u) {
                 return pst;
@@ -7684,14 +7692,15 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     const uint8_t *attr_base = (const uint8_t *)AttributeList + sizeof(SIZE_T);
     for (SIZE_T i = 0; i < attr_count; i++) {
         PS_ATTRIBUTE_ a = {};
-        memcpy(&a, attr_base + i * sizeof(PS_ATTRIBUTE_), sizeof a);
+        if (!tt_probe_peek_copy(&a, attr_base + i * sizeof(PS_ATTRIBUTE_), sizeof a)) return UP_ACCESS_VIOLATION;
         switch (a.Attribute) {
         case UP_ATTR_IMAGE_NAME: {
             if (has_image_name) return UP_INVALID_PARAMETER;
             if (a.Size == 0 || a.Size > 0xFFFEu || (a.Size & 1)) return UP_OBJECT_NAME_INVALID;
             if (!tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
+            if (!tt::try_str_reserve(nt_image_name, a.Size / 2)) return UP_NO_MEMORY;
             nt_image_name.resize(a.Size / 2);
-            memcpy(nt_image_name.data(), a.ValuePtr, a.Size);
+            if (!tt_probe_peek_copy(nt_image_name.data(), a.ValuePtr, a.Size)) return UP_ACCESS_VIOLATION;
             has_image_name = true;
             break;
         }

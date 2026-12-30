@@ -10510,6 +10510,7 @@ for fd in list(fds.values()):
 run "test_h55_p0_proc_idle_av5_1440 (Hunt 55 P0 proc/idle/AV-05/PRF-04: nosuspend-safe thread_create_sd_unwind, services.exe System-IL + SeDebugPrivilege parity, WinRT CreateWatcher *out, core WINAPI helpers)" "TEST_H55_P0_PROC_IDLE_AV5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p0_proc_idle_av5_1440.exe
 run "test_h55_p0_tks5_rpc_av5_1440 (TKS-5 + RUN30 KZ Untrusted LowBox IL=0x1000 & H55-AV-05 rpcrt4_ext fault-safe *out writeback)" "TEST_H55_P0_TKS5_RPC_AV5_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p0_tks5_rpc_av5_1440.exe
 run "test_h55_p1_final_tail_1440 (Hunt 55 P1 final tail: mfsource/ole32_propset COM-02, urlmon AV-05, ole32_ext PRF-05)" "TEST_H55_P1_FINAL_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h55_p1_final_tail_1440.exe
+run "test_h56_p0_av1_av2_av3_1440 (Hunt 56 P0/P1 H56-UNW-01 + AV-01/02/03/05 + ABI-01 + WSDXML UNI-02)" "TEST_H56_P0_AV1_AV2_AV3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h56_p0_av1_av2_av3_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -2113,17 +2113,21 @@ static WINAPI void *tt_AtlModuleExtractCreateWndData(ATL_MODULEW_ *pM)
 static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!pM || !tt_mem_writable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) return E_INVALIDARG;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+    void *null_v = nullptr;
+    if (!ppv || !tt_poke_copy(ppv, &null_v, sizeof(null_v))) return E_POINTER;
+    GUID want_clsid{}, want_iid{};
+    if (!rclsid || !riid || !tt_peek_copy(&want_clsid, rclsid, sizeof(GUID)) || !tt_peek_copy(&want_iid, riid, sizeof(GUID)))
         return E_INVALIDARG;
-    GUID want_clsid = *rclsid;
-    GUID want_iid = *riid;
-    if (!pM->m_pObjMap) return CLASS_E_CLASSNOTAVAILABLE_;
-    for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; tt_mem_readable(e, sizeof(*e)) && e->pclsid; e++) {
-        if (!tt_mem_readable(e->pclsid, sizeof(GUID))) return E_INVALIDARG;
-        if (*e->pclsid == want_clsid && e->pfnGetClassObject) {
-            ATL_CREATORFUNC_ get_co = e->pfnGetClassObject;
+    ATL_OBJMAP_ENTRYW_ *obj_map = nullptr;
+    if (!tt_peek_copy(&obj_map, &pM->m_pObjMap, sizeof(obj_map)) || !obj_map) return CLASS_E_CLASSNOTAVAILABLE_;
+    for (ATL_OBJMAP_ENTRYW_ *e = obj_map;; e++) {
+        ATL_OBJMAP_ENTRYW_ esnap{};
+        if (!tt_peek_copy(&esnap, e, sizeof(esnap)) || !esnap.pclsid) break;
+        GUID entry_clsid{};
+        if (!tt_peek_copy(&entry_clsid, esnap.pclsid, sizeof(GUID))) return E_INVALIDARG;
+        if (entry_clsid == want_clsid && esnap.pfnGetClassObject) {
+            ATL_CREATORFUNC_ get_co = esnap.pfnGetClassObject;
+            void *create_inst = (void *)esnap.pfnCreateInstance;
             if (!tt_code_callable((const void *)get_co) || !tt_mem_writable(&e->pCF, sizeof(e->pCF)))
                 return E_INVALIDARG;
             tt::CallRefs refs;
@@ -2141,7 +2145,7 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
                         hr = E_OUTOFMEMORY;
                     } else {
                         tt::AppCall app;
-                        hr = get_co((void *)e->pfnCreateInstance, sg_unk.ptr(), (void **)&e->pCF);
+                        hr = get_co(create_inst, sg_unk.ptr(), (void **)&e->pCF);
                     }
                 }
                 if (!tt_peek_copy(&cf, &e->pCF, sizeof(cf))) cf = nullptr;

@@ -975,7 +975,7 @@ struct DrawGuestBuf {
     bool sbo_ok = false;
     tt::UnwindUndo undo;
     static void free_cb(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
-    DrawGuestBuf() noexcept : undo(nullptr, free_cb)
+    [[gnu::always_inline]] DrawGuestBuf() noexcept : undo(nullptr, free_cb)
     {
         uintptr_t p = (uintptr_t)sbo;
         uintptr_t umax = tt_probe_user_max();
@@ -1007,7 +1007,7 @@ struct DrawGuestBuf {
         if (zero && need) memset(heap, 0, need);
         return heap;
     }
-    ~DrawGuestBuf() noexcept
+    [[gnu::always_inline]] ~DrawGuestBuf() noexcept
     {
         undo.end();
         if (heap) tt_heap_free(heap);

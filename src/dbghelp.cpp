@@ -908,6 +908,7 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
     tt::ScopedLock l(sym_lock);
     /* again: TRUE with ERROR_INVALID_HANDLE, and each call needs its own SymCleanup (Windows) */
     for (sym_process *p : procs) if (p->handle == process) { p->refs++; tt_set_last_error(ERROR_INVALID_HANDLE_); return TRUE; }
+    if (!tt::try_vec_grow(procs, procs.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     sym_process *p = new (std::nothrow) sym_process();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     p->handle = process;
@@ -1977,9 +1978,9 @@ bool fill_line_entry(IMAGEHLP_LINEW_ *dst, module_info &m, const line_entry &e, 
 template <class LineT>
 BOOL line_from_addr_t(HANDLE process, DWORD64 addr, DWORD *disp, LineT *line)
 {
-    bool line_ok = line && tt_mem_writable(line, sizeof(*line));
+    DWORD in_sz = 0;
+    bool line_ok = line && tt_mem_writable(line, sizeof(*line)) && tt_probe_peek_copy(&in_sz, &line->SizeOfStruct, sizeof(in_sz));
     bool line_ro = line && !line_ok;
-    DWORD in_sz = line_ok ? line->SizeOfStruct : 0;
     bool disp_ok = !disp || tt_mem_writable(disp, sizeof(*disp));
     LineT out{};
     out.SizeOfStruct = sizeof(out);
@@ -2002,17 +2003,23 @@ BOOL line_from_addr_t(HANDLE process, DWORD64 addr, DWORD *disp, LineT *line)
         if (!fill_line_entry(&out, *m, *it, idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         out_disp = (DWORD)(addr - it->addr);
     }
-    *line = out;
-    if (disp) *disp = out_disp;
+    if (!tt_probe_poke_copy(line, &out, sizeof(out)) || (disp && !tt_probe_poke_copy(disp, &out_disp, sizeof(out_disp)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     return TRUE;
 }
 
 template <class LineT>
 BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_name, DWORD line_num, LONG *disp, LineT *line)
 {
-    bool line_ok = line && tt_mem_writable(line, sizeof(*line));
-    DWORD in_sz = line_ok ? line->SizeOfStruct : 0;
+    DWORD in_sz = 0;
+    bool line_ok = line && tt_mem_writable(line, sizeof(*line)) && tt_probe_peek_copy(&in_sz, &line->SizeOfStruct, sizeof(in_sz));
     bool disp_ok = !disp || tt_mem_writable(disp, sizeof(*disp));
+    std::string file_copy, mod_copy;
+    bool file_oom = false, mod_oom = false;
+    bool file_ok = file_name && tt_peek_guest_astr(file_name, file_copy, false, &file_oom);
+    bool mod_ok = !mod_name || tt_peek_guest_astr(mod_name, mod_copy, false, &mod_oom);
     LineT out{};
     out.SizeOfStruct = sizeof(out);
     LONG out_disp = 0;
@@ -2020,20 +2027,25 @@ BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_nam
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        if (!file_name || !*file_name || !line_ok || !disp_ok || in_sz != sizeof(*line)) {
+        if (file_oom || mod_oom) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!file_ok || file_copy.empty() || !mod_ok || !line_ok || !disp_ok || in_sz != sizeof(*line)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
 
-        bool mod_matched = !(mod_name && *mod_name);
+        bool has_mod = !mod_copy.empty();
+        bool mod_matched = !has_mod;
         module_info *best_mod = nullptr;
         const line_entry *best = nullptr;
         size_t best_idx = 0;
         DWORD best_delta = UINT32_MAX;
-        std::string nq = norm_line_path(file_name);
+        std::string nq = norm_line_path(file_copy.c_str());
         bool query_has_sep = nq.find('\\') != std::string::npos;
         for (auto &m : p->mods) {
-            if (mod_name && *mod_name && strcasecmp(m.name.c_str(), mod_name) != 0) continue;
+            if (has_mod && strcasecmp(m.name.c_str(), mod_copy.c_str()) != 0) continue;
             mod_matched = true;
             load_pdb(p, m);
             if (m.lines.empty()) continue;
@@ -2057,17 +2069,18 @@ BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_nam
         if (!fill_line_entry(&out, *best_mod, *best, best_idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         out_disp = (LONG)best->line_num - (LONG)line_num;
     }
-    *line = out;
-    if (disp) *disp = out_disp;
+    if (!tt_probe_poke_copy(line, &out, sizeof(out)) || (disp && !tt_probe_poke_copy(disp, &out_disp, sizeof(out_disp)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     return TRUE;
 }
 
 template <class LineT>
 BOOL line_step_t(HANDLE process, LineT *line, bool next)
 {
-    bool line_ok = line && tt_mem_writable(line, sizeof(*line));
     LineT in_line{};
-    if (line_ok) in_line = *line;
+    bool line_ok = line && tt_mem_writable(line, sizeof(*line)) && tt_probe_peek_copy(&in_line, line, sizeof(in_line));
     LineT out{};
     out.SizeOfStruct = sizeof(out);
     {
@@ -2112,7 +2125,7 @@ BOOL line_step_t(HANDLE process, LineT *line, bool next)
         }
     }
 done:
-    *line = out;
+    if (!tt_probe_poke_copy(line, &out, sizeof(out))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 
@@ -3668,17 +3681,28 @@ static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const 
         if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(buf, tok_str.c_str(), sz_out);
         void *drop = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock l(sym_lock);
             sym_process *p = find_proc(process);
             if (!p) { drop = buf; }
             else {
-                auto [it, ins] = p->srcsrv_tok_a.emplace(std::move(tok_str), buf);
-                tok_out = it->second;
-                if (!ins) drop = buf;
+                auto it = p->srcsrv_tok_a.find(tok_str);
+                if (it != p->srcsrv_tok_a.end()) {
+                    tok_out = it->second;
+                    drop = buf;
+                } else if (!tt::try_hash_insert_probe(p->srcsrv_tok_a)) {
+                    drop = buf;
+                    oom = true;
+                } else {
+                    auto [ins_it, ins] = p->srcsrv_tok_a.emplace(std::move(tok_str), buf);
+                    tok_out = ins_it->second;
+                    if (!ins) drop = buf;
+                }
             }
         }
         if (drop) tt_heap_free(drop);
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tok_out) return FALSE;
     }
     if (!tt_poke_copy(token, &tok_out, sizeof tok_out) || !tt_poke_copy(size, &sz_out, sizeof sz_out)) {
@@ -3726,17 +3750,28 @@ static WINAPI BOOL tt_SymGetSourceFileTokenW(HANDLE process, ULONG64 base, const
         if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(buf, tok_w.c_str(), sz_out);
         void *drop = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock l(sym_lock);
             sym_process *p = find_proc(process);
             if (!p) { drop = buf; }
             else {
-                auto [it, ins] = p->srcsrv_tok_w.emplace(std::move(tok_key), buf);
-                tok_out = it->second;
-                if (!ins) drop = buf;
+                auto it = p->srcsrv_tok_w.find(tok_key);
+                if (it != p->srcsrv_tok_w.end()) {
+                    tok_out = it->second;
+                    drop = buf;
+                } else if (!tt::try_hash_insert_probe(p->srcsrv_tok_w)) {
+                    drop = buf;
+                    oom = true;
+                } else {
+                    auto [ins_it, ins] = p->srcsrv_tok_w.emplace(std::move(tok_key), buf);
+                    tok_out = ins_it->second;
+                    if (!ins) drop = buf;
+                }
             }
         }
         if (drop) tt_heap_free(drop);
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tok_out) return FALSE;
     }
     if (!tt_poke_copy(token, &tok_out, sizeof tok_out) || !tt_poke_copy(size, &sz_out, sizeof sz_out)) {

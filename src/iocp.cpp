@@ -5233,19 +5233,19 @@ static WINAPI LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG thread
     bool has_name = false;
     if (oa) {
         if (tt_oa_misaligned(oa)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
-        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (!tt_probe_read_val((const IOCP_OA_ *)oa, &oa_copy, &pst)) return (LONG)pst;
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
         if (oa_copy.ObjectName) {
-            if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
-            UNICODE_STRING us;
-            memcpy(&us, oa_copy.ObjectName, sizeof us);
+            UNICODE_STRING us{};
+            if (!tt_probe_read_val(oa_copy.ObjectName, &us, &pst)) return (LONG)pst;
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
             if (us.Length && !tt_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
             if ((us.Length & 1) || us.Length >= 0xFFFE) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
+                if (!tt::try_str_reserve(name_u16, us.Length / 2)) return (LONG)0xC0000017; /* STATUS_NO_MEMORY */
                 name_u16.resize(us.Length / 2);
-                memcpy(name_u16.data(), us.Buffer, us.Length);
+                if (!tt_probe_peek_copy(name_u16.data(), us.Buffer, us.Length))
+                    return (LONG)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
                 has_name = true;
             }
         }
@@ -5357,21 +5357,21 @@ static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
-    if (!oa || !tt_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
-    memcpy(&oa_copy, oa, sizeof oa_copy);
+    if (!oa || !tt_probe_read_val((const IOCP_OA_ *)oa, &oa_copy, &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;
     if (!oa_copy.ObjectName) return oa_copy.RootDirectory ? (LONG)0xC0000033 : (LONG)0xC000003B;
-    if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
-    UNICODE_STRING us;
-    memcpy(&us, oa_copy.ObjectName, sizeof us);
+    UNICODE_STRING us{};
+    if (!tt_probe_read_val(oa_copy.ObjectName, &us, &pst)) return (LONG)pst;
     if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002;
     if (us.Length && !tt_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
     if ((us.Length & 1) || us.Length >= 0xFFFE || us.Length > us.MaximumLength) return (LONG)0xC0000033;
     std::u16string name_u16;
     if (us.Length) {
+        if (!tt::try_str_reserve(name_u16, us.Length / 2)) return (LONG)0xC0000017; /* STATUS_NO_MEMORY */
         name_u16.resize(us.Length / 2);
-        memcpy(name_u16.data(), us.Buffer, us.Length);
+        if (!tt_probe_peek_copy(name_u16.data(), us.Buffer, us.Length))
+            return (LONG)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
     }
     bool has_name = !name_u16.empty();
     std::u16string given = name_u16;
@@ -5416,8 +5416,7 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     if (type > 1 /* MemoryReserveObjectTypeUserApc=0, IoCompletion=1 */) return (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     if (oa) {
-        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
-        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (!tt_probe_read_val((const IOCP_OA_ *)oa, &oa_copy, &pst)) return (LONG)pst;
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;
         if (oa_copy.ObjectName) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID (reserve objects cannot be named) */
     }

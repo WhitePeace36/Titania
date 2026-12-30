@@ -1509,17 +1509,22 @@ struct SIP_DISPATCH_LOCAL_ {
 #pragma pack(pop)
 static WINAPI LONG tt_SoftpubInitialize(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
-    if (!pd->padwTrustStepErrors || !tt_mem_readable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_WVTINIT_ + 1) * sizeof(DWORD)))
+    PROV_DATA pds{};
+    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    DWORD step_err = 0;
+    if (!pds.padwTrustStepErrors ||
+        !tt_mem_readable(pds.padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_WVTINIT_ + 1) * sizeof(DWORD)) ||
+        !tt_peek_copy(&step_err, &pds.padwTrustStepErrors[TRUSTERROR_STEP_FINAL_WVTINIT_], sizeof(step_err)))
         return 1; /* S_FALSE */
-    if (pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_WVTINIT_] != 0) return 1; /* S_FALSE */
+    if (step_err != 0) return 1; /* S_FALSE */
     return 0; /* S_OK */
 }
 static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
-    if (!pd->pWintrustData) { tt_raise_av(0, nullptr); return 1; }
-    DWORD *step_errs = pd->padwTrustStepErrors;
+    PROV_DATA pds{};
+    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!pds.pWintrustData) { tt_raise_av(0, nullptr); return 1; }
+    DWORD *step_errs = pds.padwTrustStepErrors;
     if (!step_errs ||
         !tt_mem_writable(step_errs, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD))) {
         tt_raise_av(1, step_errs);
@@ -1529,23 +1534,25 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
         tt_poke(&step_errs[TRUSTERROR_STEP_FINAL_OBJPROV_], err);
         return 1; /* S_FALSE */
     };
-    const WINTRUST_DATA_ *wd = (const WINTRUST_DATA_ *)pd->pWintrustData;
-    if (!tt_mem_readable(wd, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *)))
+    WINTRUST_DATA_ wd{};
+    if (!tt_peek_copy(&wd, pds.pWintrustData, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *)))
         return set_err(ERROR_INVALID_PARAMETER);
-    if (wd->dwUnionChoice == 5 /* WTD_CHOICE_CERT */) return 0; /* S_OK */
-    if (wd->dwUnionChoice != 1 /* WTD_CHOICE_FILE */) return set_err(ERROR_INVALID_PARAMETER);
-    const WINTRUST_FILE_INFO_ *fi = (const WINTRUST_FILE_INFO_ *)wd->pChoice;
-    if (!fi || !tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))
+    if (wd.dwUnionChoice == 5 /* WTD_CHOICE_CERT */) return 0; /* S_OK */
+    if (wd.dwUnionChoice != 1 /* WTD_CHOICE_FILE */) return set_err(ERROR_INVALID_PARAMETER);
+    const WINTRUST_FILE_INFO_ *fi_ptr = (const WINTRUST_FILE_INFO_ *)wd.pChoice;
+    WINTRUST_FILE_INFO_ fi{};
+    if (!fi_ptr || !tt_peek_copy(&fi, fi_ptr, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))
         return set_err(ERROR_INVALID_PARAMETER);
-    HANDLE fi_hFile = fi->hFile;
-    const WCHAR *fi_path = fi->pcwszFilePath;
+    HANDLE fi_hFile = fi.hFile;
+    const WCHAR *fi_path = fi.pcwszFilePath;
     GUID_ subj{};
-    bool has_known = fi->cbStruct >= sizeof(WINTRUST_FILE_INFO_) &&
-                     tt_mem_readable(fi, sizeof(WINTRUST_FILE_INFO_)) &&
-                     fi->pgKnownSubject && tt_mem_readable(fi->pgKnownSubject, sizeof(GUID_));
-    if (has_known) {
-        subj = *fi->pgKnownSubject;
-    } else {
+    bool has_known = false;
+    if (fi.cbStruct >= sizeof(WINTRUST_FILE_INFO_)) {
+        GUID_ *pg = nullptr;
+        if (tt_peek_copy(&pg, &fi_ptr->pgKnownSubject, sizeof(pg)) && pg && tt_peek_copy(&subj, pg, sizeof(subj)))
+            has_known = true;
+    }
+    if (!has_known) {
         typedef BOOL (WINAPI *ret_subj_t)(const WCHAR *, HANDLE, GUID_ *);
         auto fn_ret = (ret_subj_t)tt_builtin_lookup("crypt32", "CryptSIPRetrieveSubjectGuid");
         if (!fn_ret || !fn_ret(fi_path, fi_hFile, &subj))
@@ -2276,32 +2283,36 @@ static const WCHAR *wt_guest_empty_wstr(void)
 
 static WINAPI const WCHAR *tt_WTHelperGetFileName(WINTRUST_DATA_ *d)
 {
-    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *))) return nullptr;
-    if (!d->pChoice) return wt_guest_empty_wstr();
-    if (d->dwUnionChoice == 1 /* WTD_CHOICE_FILE */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_FILE_INFO_, hFile))) return wt_guest_empty_wstr();
-        const WCHAR *p = ((WINTRUST_FILE_INFO_ *)d->pChoice)->pcwszFilePath;
-        return p ? p : wt_guest_empty_wstr();
+    WINTRUST_DATA_ wd{};
+    if (!d || !tt_peek_copy(&wd, d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *))) return nullptr;
+    if (!wd.pChoice) return wt_guest_empty_wstr();
+    if (wd.dwUnionChoice == 1 /* WTD_CHOICE_FILE */) {
+        WINTRUST_FILE_INFO_ fi{};
+        if (!tt_peek_copy(&fi, wd.pChoice, offsetof(WINTRUST_FILE_INFO_, hFile))) return wt_guest_empty_wstr();
+        return fi.pcwszFilePath ? fi.pcwszFilePath : wt_guest_empty_wstr();
     }
-    if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_CATALOG_INFO_, hMemberFile))) return wt_guest_empty_wstr();
-        const WCHAR *p = ((WINTRUST_CATALOG_INFO_ *)d->pChoice)->pcwszMemberFilePath;
-        return p ? p : wt_guest_empty_wstr();
+    if (wd.dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */) {
+        WINTRUST_CATALOG_INFO_ ci{};
+        if (!tt_peek_copy(&ci, wd.pChoice, offsetof(WINTRUST_CATALOG_INFO_, hMemberFile))) return wt_guest_empty_wstr();
+        return ci.pcwszMemberFilePath ? ci.pcwszMemberFilePath : wt_guest_empty_wstr();
     }
     return wt_guest_empty_wstr();
 }
 
 static WINAPI HANDLE tt_WTHelperGetFileHandle(WINTRUST_DATA_ *d)
 {
-    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *)) || !d->pChoice)
+    WINTRUST_DATA_ wd{};
+    if (!d || !tt_peek_copy(&wd, d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *)) || !wd.pChoice)
         return (HANDLE)(intptr_t)-1;
     HANDLE h = nullptr;
-    if (d->dwUnionChoice == 1 /* WTD_CHOICE_FILE */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject))) return (HANDLE)(intptr_t)-1;
-        h = ((WINTRUST_FILE_INFO_ *)d->pChoice)->hFile;
-    } else if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_CATALOG_INFO_, pbCalculatedFileHash))) return (HANDLE)(intptr_t)-1;
-        h = ((WINTRUST_CATALOG_INFO_ *)d->pChoice)->hMemberFile;
+    if (wd.dwUnionChoice == 1 /* WTD_CHOICE_FILE */) {
+        WINTRUST_FILE_INFO_ fi{};
+        if (!tt_peek_copy(&fi, wd.pChoice, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject))) return (HANDLE)(intptr_t)-1;
+        h = fi.hFile;
+    } else if (wd.dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */) {
+        WINTRUST_CATALOG_INFO_ ci{};
+        if (!tt_peek_copy(&ci, wd.pChoice, offsetof(WINTRUST_CATALOG_INFO_, pbCalculatedFileHash))) return (HANDLE)(intptr_t)-1;
+        h = ci.hMemberFile;
     } else {
         return (HANDLE)(intptr_t)-1;
     }

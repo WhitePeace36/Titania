@@ -1127,12 +1127,11 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
                                        const CRYPTUI_WIZ_EXPORT_INFO_ *pExportInfo, void *pvoid)
 {
     (void)hwndParent; (void)pwszWizardTitle;
-    if (!pExportInfo || !tt_mem_readable(pExportInfo, sizeof(*pExportInfo))) {
+    CRYPTUI_WIZ_EXPORT_INFO_ info{};
+    if (!pExportInfo || !tt_peek_copy(&info, pExportInfo, sizeof(info))) {
         tt_set_last_error(E_INVALIDARG_U32_);
         return FALSE;
     }
-    CRYPTUI_WIZ_EXPORT_INFO_ info{};
-    memcpy(&info, pExportInfo, sizeof(info));
     if (info.dwSize != sizeof(CRYPTUI_WIZ_EXPORT_INFO_)) {
         tt_set_last_error(E_INVALIDARG_U32_);
         return FALSE;
@@ -1263,22 +1262,42 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
         pCloseStore(tmp, 0);
         return ok;
     }
-    case CRYPTUI_WIZ_EXPORT_CRL_:
-        if (!info.pCRLContext || !tt_mem_readable(info.pCRLContext, sizeof(cr::CRL_CONTEXT)) ||
-            !info.pCRLContext->pbCrlEncoded || !info.pCRLContext->cbCrlEncoded ||
-            !tt_mem_readable(info.pCRLContext->pbCrlEncoded, info.pCRLContext->cbCrlEncoded)) {
+    case CRYPTUI_WIZ_EXPORT_CRL_: {
+        cr::CRL_CONTEXT crl_snap{};
+        if (!info.pCRLContext || !tt_peek_copy(&crl_snap, info.pCRLContext, sizeof(crl_snap)) ||
+            !crl_snap.pbCrlEncoded || !crl_snap.cbCrlEncoded) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        return write_host_file(info.pwszExportFileName, info.pCRLContext->pbCrlEncoded, info.pCRLContext->cbCrlEncoded) ? TRUE : FALSE;
-    case CRYPTUI_WIZ_EXPORT_CTL_:
-        if (!info.pCTLContext || !tt_mem_readable(info.pCTLContext, sizeof(cr::CTL_CONTEXT)) ||
-            !info.pCTLContext->pbCtlEncoded || !info.pCTLContext->cbCtlEncoded ||
-            !tt_mem_readable(info.pCTLContext->pbCtlEncoded, info.pCTLContext->cbCtlEncoded)) {
+        tt::TryBuf der;
+        if (!der.resize(crl_snap.cbCrlEncoded)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_probe_peek_copy(der.bytes(), crl_snap.pbCrlEncoded, crl_snap.cbCrlEncoded)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        return write_host_file(info.pwszExportFileName, info.pCTLContext->pbCtlEncoded, info.pCTLContext->cbCtlEncoded) ? TRUE : FALSE;
+        return write_host_file(info.pwszExportFileName, der.bytes(), der.size()) ? TRUE : FALSE;
+    }
+    case CRYPTUI_WIZ_EXPORT_CTL_: {
+        cr::CTL_CONTEXT ctl_snap{};
+        if (!info.pCTLContext || !tt_peek_copy(&ctl_snap, info.pCTLContext, sizeof(ctl_snap)) ||
+            !ctl_snap.pbCtlEncoded || !ctl_snap.cbCtlEncoded) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        tt::TryBuf der;
+        if (!der.resize(ctl_snap.cbCtlEncoded)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_probe_peek_copy(der.bytes(), ctl_snap.pbCtlEncoded, ctl_snap.cbCtlEncoded)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        return write_host_file(info.pwszExportFileName, der.bytes(), der.size()) ? TRUE : FALSE;
+    }
     case CRYPTUI_WIZ_EXPORT_STORE_:
         return save_store_blob(info.hCertStore, CERT_STORE_SAVE_AS_STORE_);
     case CRYPTUI_WIZ_EXPORT_STORE_CERTS_:

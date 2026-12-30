@@ -870,27 +870,28 @@ BOOL notify(DWORD msg, Req &q)
 
 static WINAPI BOOL tt_Shell_NotifyIconW(DWORD msg, const NIDW *d)
 {
-    if (!d || !tt_mem_readable(d, offsetof(NIDW, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+    NIDW snap{};
+    if (!d || !tt_probe_peek_copy(&snap, d, offsetof(NIDW, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     Req q = {};
-    q.level = level_of<NIDW>(d->cbSize, 2);
+    q.level = level_of<NIDW>(snap.cbSize, 2);
     if (!q.level) {
         if (msg != NIM_DELETE_) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
         q.level = 1;
     }
-    q.hwnd = d->hWnd; q.id = d->uID;
-    if (tt_mem_readable(d, offsetof(NIDW, szTip) + 64 * sizeof(WCHAR))) {
-        q.flags = d->uFlags; q.cbmsg = d->uCallbackMessage; q.icon = d->hIcon;
-        size_t tipmax = q.level >= 2 ? 128 : 64;
-        if (q.level >= 2 && !tt_mem_readable(d->szTip, tipmax * sizeof(WCHAR))) tipmax = 64;
-        q.tip.assign((const char16_t *)d->szTip, tt_wcsnlen(d->szTip, tipmax - 1));
+    q.hwnd = snap.hWnd; q.id = snap.uID;
+    if (tt_probe_peek_copy(&snap.uFlags, &d->uFlags, offsetof(NIDW, szTip) + 64 * sizeof(WCHAR) - offsetof(NIDW, uFlags))) {
+        q.flags = snap.uFlags; q.cbmsg = snap.uCallbackMessage; q.icon = snap.hIcon;
+        size_t tipmax = 64;
+        if (q.level >= 2 && tt_probe_peek_copy(snap.szTip + 64, d->szTip + 64, 64 * sizeof(WCHAR))) tipmax = 128;
+        q.tip.assign((const char16_t *)snap.szTip, tt_wcsnlen(snap.szTip, tipmax - 1));
     }
-    if (q.level >= 2 && tt_mem_readable(d, offsetof(NIDW, guidItem))) {
-        q.state = d->dwState; q.state_mask = d->dwStateMask; q.version = d->uVersion; q.info_flags = d->dwInfoFlags;
-        q.info.assign((const char16_t *)d->szInfo, tt_wcsnlen(d->szInfo, 255));
-        q.info_title.assign((const char16_t *)d->szInfoTitle, tt_wcsnlen(d->szInfoTitle, 63));
+    if (q.level >= 2 && tt_probe_peek_copy(&snap.dwState, &d->dwState, offsetof(NIDW, guidItem) - offsetof(NIDW, dwState))) {
+        q.state = snap.dwState; q.state_mask = snap.dwStateMask; q.version = snap.uVersion; q.info_flags = snap.dwInfoFlags;
+        q.info.assign((const char16_t *)snap.szInfo, tt_wcsnlen(snap.szInfo, 255));
+        q.info_title.assign((const char16_t *)snap.szInfoTitle, tt_wcsnlen(snap.szInfoTitle, 63));
     }
-    if (q.level >= 3 && tt_mem_readable(d, offsetof(NIDW, hBalloonIcon))) q.guid = d->guidItem;
-    if (q.level >= 4 && tt_mem_readable(d, sizeof(NIDW))) q.balloon_icon = d->hBalloonIcon;
+    if (q.level >= 3 && tt_probe_peek_copy(&snap.guidItem, &d->guidItem, sizeof(snap.guidItem))) q.guid = snap.guidItem;
+    if (q.level >= 4 && tt_probe_peek_copy(&snap.hBalloonIcon, &d->hBalloonIcon, sizeof(snap.hBalloonIcon))) q.balloon_icon = snap.hBalloonIcon;
     return notify(msg, q);
 }
 static std::u16string a2w(const char *s, size_t max)
@@ -904,26 +905,27 @@ static std::u16string a2w(const char *s, size_t max)
 }
 static WINAPI BOOL tt_Shell_NotifyIconA(DWORD msg, const NIDA *d)
 {
-    if (!d || !tt_mem_readable(d, offsetof(NIDA, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+    NIDA snap{};
+    if (!d || !tt_probe_peek_copy(&snap, d, offsetof(NIDA, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     Req q = {};
-    q.level = level_of<NIDA>(d->cbSize, 1);
+    q.level = level_of<NIDA>(snap.cbSize, 1);
     if (!q.level) {
         if (msg != NIM_DELETE_) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
         q.level = 1;
     }
-    q.hwnd = d->hWnd; q.id = d->uID;
-    if (tt_mem_readable(d, offsetof(NIDA, szTip) + 64)) {
-        q.flags = d->uFlags; q.cbmsg = d->uCallbackMessage; q.icon = d->hIcon;
-        size_t tipmax = q.level >= 2 ? 128 : 64;
-        if (q.level >= 2 && !tt_mem_readable(d->szTip, tipmax)) tipmax = 64;
-        q.tip = a2w(d->szTip, tipmax - 1);
+    q.hwnd = snap.hWnd; q.id = snap.uID;
+    if (tt_probe_peek_copy(&snap.uFlags, &d->uFlags, offsetof(NIDA, szTip) + 64 - offsetof(NIDA, uFlags))) {
+        q.flags = snap.uFlags; q.cbmsg = snap.uCallbackMessage; q.icon = snap.hIcon;
+        size_t tipmax = 64;
+        if (q.level >= 2 && tt_probe_peek_copy(snap.szTip + 64, d->szTip + 64, 64)) tipmax = 128;
+        q.tip = a2w(snap.szTip, tipmax - 1);
     }
-    if (q.level >= 2 && tt_mem_readable(d, offsetof(NIDA, guidItem))) {
-        q.state = d->dwState; q.state_mask = d->dwStateMask; q.version = d->uVersion; q.info_flags = d->dwInfoFlags;
-        q.info = a2w(d->szInfo, 255); q.info_title = a2w(d->szInfoTitle, 63);
+    if (q.level >= 2 && tt_probe_peek_copy(&snap.dwState, &d->dwState, offsetof(NIDA, guidItem) - offsetof(NIDA, dwState))) {
+        q.state = snap.dwState; q.state_mask = snap.dwStateMask; q.version = snap.uVersion; q.info_flags = snap.dwInfoFlags;
+        q.info = a2w(snap.szInfo, 255); q.info_title = a2w(snap.szInfoTitle, 63);
     }
-    if (q.level >= 3 && tt_mem_readable(d, offsetof(NIDA, hBalloonIcon))) q.guid = d->guidItem;
-    if (q.level >= 4 && tt_mem_readable(d, sizeof(NIDA))) q.balloon_icon = d->hBalloonIcon;
+    if (q.level >= 3 && tt_probe_peek_copy(&snap.guidItem, &d->guidItem, sizeof(snap.guidItem))) q.guid = snap.guidItem;
+    if (q.level >= 4 && tt_probe_peek_copy(&snap.hBalloonIcon, &d->hBalloonIcon, sizeof(snap.hBalloonIcon))) q.balloon_icon = snap.hBalloonIcon;
     return notify(msg, q);
 }
 namespace {
@@ -933,12 +935,10 @@ static_assert(sizeof(NotifyIconId_) == (TT_64 ? 40 : 28) && offsetof(NotifyIconI
 static WINAPI HRESULT tt_Shell_NotifyIconGetRect(const void *id_in, RECT *rect)
 {
     if (!id_in || !rect) return E_INVALIDARG;
-    if (!tt_mem_readable(id_in, sizeof(DWORD)) || !tt_mem_writable(rect, sizeof(RECT))) return E_INVALIDARG;
-    DWORD cb = 0;
-    memcpy(&cb, id_in, sizeof cb);
-    if (cb != sizeof(NotifyIconId_) || !tt_mem_readable(id_in, sizeof(NotifyIconId_))) return E_INVALIDARG;
+    NotifyIconId_ snap{};
+    if (!tt_probe_peek_copy(&snap, id_in, sizeof(snap)) || snap.cbSize != sizeof(NotifyIconId_)) return E_INVALIDARG;
     RECT zero = {};
-    memcpy(rect, &zero, sizeof zero);
+    if (!tt_probe_poke_copy(rect, &zero, sizeof zero)) return E_INVALIDARG;
     /* StatusNotifierItem does not expose screen geometry; report E_FAIL honestly (same as Windows when hidden). */
     return E_FAIL;
 }

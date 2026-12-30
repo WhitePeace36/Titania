@@ -25574,3 +25574,17 @@ src/ole32_propset.cpp                 ^test_h55_p1_final_tail_1440\b
 src/urlmon.cpp                        ^test_h55_p1_final_tail_1440\b
 src/ole32_ext.cpp                     ^test_h55_p1_final_tail_1440\b
 tests/test_h55_p1_final_tail_1440.c   ^test_h55_p1_final_tail_1440\b
+src/dwrite_layout.cpp                 ^test_h56_p0_av1_av2_av3_1440\b
+src/dbghelp.cpp                       ^test_h56_p0_av1_av2_av3_1440\b
+src/atl.cpp                           ^test_h56_p0_av1_av2_av3_1440\b
+src/cryptnet.cpp                      ^test_h56_p0_av1_av2_av3_1440\b
+src/cryptui.cpp                       ^test_h56_p0_av1_av2_av3_1440\b
+src/snmp_net_ext.cpp                  ^test_h56_p0_av1_av2_av3_1440\b
+src/toolbar.cpp                       ^test_h56_p0_av1_av2_av3_1440\b
+src/trayicon.cpp                      ^test_h56_p0_av1_av2_av3_1440\b
+src/wintrust_cat.cpp                  ^test_h56_p0_av1_av2_av3_1440\b
+src/iocp.cpp                          ^test_h56_p0_av1_av2_av3_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h56_p0_av1_av2_av3_1440\b
+src/ntdll_thread.cpp                  ^test_h56_p0_av1_av2_av3_1440\b
+src/spawn.cpp                         ^test_h56_p0_av1_av2_av3_1440\b
+tests/test_h56_p0_av1_av2_av3_1440.c  ^test_h56_p0_av1_av2_av3_1440\b

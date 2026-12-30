@@ -122,7 +122,9 @@ NTSTATUS capture_oa(const OA *oa, tt_oa &out, bool create)
     if (!create) return ST_SUCCESS;
     if (const BYTE *sd = (const BYTE *)out.SecurityDescriptor) {
         if (!tt_sec::probe_sd_read((const SD_ *)sd, &pst)) return pst;   /* the header, its SIDs and ACLs */
-        if (sd[0] != 1 /* SECURITY_DESCRIPTOR_REVISION */) return ST_UNKNOWN_REVISION;
+        BYTE rev = 0;
+        if (!tt_probe_peek_copy(&rev, sd, 1)) return ST_ACCESS_VIOLATION;
+        if (rev != 1 /* SECURITY_DESCRIPTOR_REVISION */) return ST_UNKNOWN_REVISION;
     }
     if (out.SecurityQualityOfService && !tt_probe_read_range(out.SecurityQualityOfService, 12 /* SECURITY_QUALITY_OF_SERVICE */, &pst))
         return pst;
@@ -252,7 +254,11 @@ static WINAPI NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const
         return ST_ACCESS_VIOLATION;
     }
     HANDLE null_h = nullptr;
-    memcpy(out, &null_h, sizeof null_h);
+    if (probe_out) {
+        if (!tt_probe_poke_copy(out, &null_h, sizeof null_h)) return ST_ACCESS_VIOLATION;
+    } else {
+        memcpy(out, &null_h, sizeof null_h);
+    }
     if (TT_64 && (flags & ~0x7Fu)) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
     ULONG oa_attrs = 0;
     struct { DWORD len; const void *sd; BOOL inherit; } sab = { sizeof sab, nullptr, FALSE };
@@ -269,13 +275,18 @@ static WINAPI NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const
             oa_attrs = oa->Attributes;
         }
     }
+    if ((oa_attrs & 0x10u /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     struct out_attr { void *val; SIZE_T *ret; SIZE_T sz; bool is_cid; };
     std::vector<out_attr> outs;
     bool want_cid = false, want_teb = false;
     if (attrs) {
-        if (probe_attr && !tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
         SIZE_T total_len = 0;
-        memcpy(&total_len, &attrs->TotalLength, sizeof total_len);
+        if (probe_attr) {
+            if (!tt_probe_read_val(&attrs->TotalLength, &total_len, &pst)) return pst;
+        } else {
+            total_len = attrs->TotalLength;
+        }
         if (total_len < sizeof(SIZE_T) + sizeof(PS_ATTRIBUTE) ||
             (total_len - sizeof(SIZE_T)) % sizeof(PS_ATTRIBUTE) != 0)
             return ST_INVALID_PARAMETER;
@@ -283,8 +294,13 @@ static WINAPI NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const
         size_t probe_bytes = sizeof(SIZE_T) + nattrs * sizeof(PS_ATTRIBUTE);
         if (probe_attr && !tt_probe_read_range(attrs, probe_bytes, &pst)) return pst;
         for (size_t i = 0; i < nattrs; i++) {
-            PS_ATTRIBUTE a;
-            memcpy(&a, (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE), sizeof a);
+            PS_ATTRIBUTE a{};
+            const void *src = (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE);
+            if (probe_attr) {
+                if (!tt_probe_peek_copy(&a, src, sizeof a)) return ST_ACCESS_VIOLATION;
+            } else {
+                memcpy(&a, src, sizeof a);
+            }
             if (a.Attribute == 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */) {
                 if (TT_64 ? (a.Size != sizeof(CLIENT_ID_)) : (a.Size == 0)) return ST_INVALID_PARAMETER;
                 SIZE_T cpsz = a.Size < sizeof(CLIENT_ID_) ? a.Size : sizeof(CLIENT_ID_);

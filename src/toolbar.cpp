@@ -591,17 +591,19 @@ int tb_text_out(const std::u16string &s, void *buf, int n, bool ansi)
     if (!buf || n <= 0) return 0;
     if (!ansi) {
         int k = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
-        if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
-        if (k) memcpy(buf, s.data(), (size_t)k * 2);
-        ((WCHAR *)buf)[k] = 0;
+        WCHAR z = 0;
+        if (!tt_mem_writable(buf, (size_t)(k + 1) * sizeof(WCHAR))) return 0;
+        if (k && !tt_probe_poke_copy(buf, s.data(), (size_t)k * sizeof(WCHAR))) return 0;
+        if (!tt_probe_poke_copy((WCHAR *)buf + k, &z, sizeof(z))) return 0;
         return k;
     }
     tt::A8 u((const WCHAR *)s.c_str());
     if (!u.c_str()) return 0;
     int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
+    char z = 0;
     if (!tt_mem_writable(buf, (size_t)k + 1)) return 0;
-    if (k) memcpy(buf, u.c_str(), (size_t)k);
-    ((char *)buf)[k] = 0;
+    if (k && !tt_probe_poke_copy(buf, u.c_str(), (size_t)k)) return 0;
+    if (!tt_probe_poke_copy((char *)buf + k, &z, 1)) return 0;
     return k;
 }
 
@@ -889,29 +891,31 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
 
 LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || !tt_mem_writable(bi, sizeof(TBBUTTONINFO_)) || bi->cbSize != sizeof(TBBUTTONINFO_)) return -1;
-    int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
+    TBBUTTONINFO_ snap{};
+    if (!bi || !tt_probe_peek_copy(&snap, bi, sizeof(snap)) || !tt_mem_writable(bi, sizeof(snap)) || snap.cbSize != sizeof(TBBUTTONINFO_)) return -1;
+    int i = index_of(t, (int)id, snap.dwMask & TBIF_BYINDEX);
     if (i < 0) return -1;
     button &b = t->buttons[(size_t)i];
-    if (bi->dwMask & TBIF_COMMAND) bi->idCommand = b.id;
-    if (bi->dwMask & TBIF_IMAGE) bi->iImage = b.image;
-    if (bi->dwMask & TBIF_LPARAM) bi->lParam = b.data;
-    if (bi->dwMask & TBIF_SIZE) bi->cx = (WORD)(is_sep(b) ? b.cx : b.rect.right - b.rect.left);
-    if (bi->dwMask & TBIF_STATE) bi->fsState = b.state;
-    if (bi->dwMask & TBIF_STYLE) bi->fsStyle = b.style;
-    if ((bi->dwMask & TBIF_TEXT) && bi->pszText) {   /* only the button's own text, not the string list */
-        if (b.text) tb_text_out(*b.text, bi->pszText, bi->cchText, ansi);
-        else if (bi->cchText > 0 && tt_mem_writable(bi->pszText, ansi ? 1 : sizeof(WCHAR))) {
-            if (ansi) *(char *)bi->pszText = 0; else *(WCHAR *)bi->pszText = 0;
+    if (snap.dwMask & TBIF_COMMAND) snap.idCommand = b.id;
+    if (snap.dwMask & TBIF_IMAGE) snap.iImage = b.image;
+    if (snap.dwMask & TBIF_LPARAM) snap.lParam = b.data;
+    if (snap.dwMask & TBIF_SIZE) snap.cx = (WORD)(is_sep(b) ? b.cx : b.rect.right - b.rect.left);
+    if (snap.dwMask & TBIF_STATE) snap.fsState = b.state;
+    if (snap.dwMask & TBIF_STYLE) snap.fsStyle = b.style;
+    (void)tt_probe_poke_copy(bi, &snap, sizeof(snap));
+    if ((snap.dwMask & TBIF_TEXT) && snap.pszText) {   /* only the button's own text, not the string list */
+        if (b.text) tb_text_out(*b.text, snap.pszText, snap.cchText, ansi);
+        else if (snap.cchText > 0) {
+            WCHAR z = 0;
+            (void)tt_probe_poke_copy(snap.pszText, &z, ansi ? 1 : sizeof(WCHAR));
         }
     }
     return i;
 }
 LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || !tt_mem_readable(bi, sizeof(TBBUTTONINFO_))) return FALSE;
     TBBUTTONINFO_ snap = {};
-    memcpy(&snap, bi, sizeof(snap));
+    if (!bi || !tt_probe_peek_copy(&snap, bi, sizeof(snap))) return FALSE;
     if (snap.cbSize != sizeof(TBBUTTONINFO_)) return FALSE;
     int i = index_of(t, (int)id, snap.dwMask & TBIF_BYINDEX);
     if (i < 0) return FALSE;
@@ -981,8 +985,11 @@ WCHAR *tb_tip_tls_copy(const std::u16string &s)
 
 LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
 {
-    if (!nm || !tt_mem_writable(nm, ansi_tip ? sizeof(NMTTDISPINFOA_) : sizeof(NMTTDISPINFOW_))) return 0;
-    int i = index_of(t, (int)nm->idFrom, false);
+    UINT_PTR id_from = 0;
+    if (!nm || !tt_mem_writable(nm, ansi_tip ? sizeof(NMTTDISPINFOA_) : sizeof(NMTTDISPINFOW_)) ||
+        !tt_probe_peek_copy(&id_from, &nm->idFrom, sizeof(id_from)))
+        return 0;
+    int i = index_of(t, (int)id_from, false);
     if (i < 0) return 0;
     button &b = t->buttons[(size_t)i];
     bool handled = false;
@@ -1001,18 +1008,31 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
             }
             if (t->dead) return 0;
             std::u16string s;
-            if (t->unicode) {
-                if (tb->g.pszText && tt_mem_readable(tb->g.pszText, sizeof(WCHAR)) && *(WCHAR *)tb->g.pszText) s = tb_text_in(tb->g.pszText, false);
-            } else {
-                if (tb->g.pszText && tt_mem_readable(tb->g.pszText, 1) && *(char *)tb->g.pszText) s = tb_text_in(tb->g.pszText, true);
+            void *psz = nullptr;
+            if (tt_probe_peek_copy(&psz, &tb->g.pszText, sizeof(psz)) && psz) {
+                if (t->unicode) {
+                    WCHAR ch = 0;
+                    if (tt_probe_peek_copy(&ch, psz, sizeof(ch)) && ch) s = tb_text_in(psz, false);
+                } else {
+                    char ch = 0;
+                    if (tt_probe_peek_copy(&ch, psz, sizeof(ch)) && ch) s = tb_text_in(psz, true);
+                }
             }
-            if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && (i = index_of(t, (int)nm->idFrom, false)) >= 0 && !(t->buttons[(size_t)i].style & BTNS_SHOWTEXT)) {
+            if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && (i = index_of(t, (int)id_from, false)) >= 0 && !(t->buttons[(size_t)i].style & BTNS_SHOWTEXT)) {
                 const std::u16string *bt = text_of(t, t->buttons[(size_t)i]);
                 if (bt) s = *bt;
             }
             if (!s.empty()) {
-                if (ansi_tip) { NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm; tb_text_out(s, di->szText, 80, true); di->lpszText = di->szText; }
-                else { NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm; di->lpszText = tb_tip_tls_copy(s); }
+                if (ansi_tip) {
+                    NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm;
+                    tb_text_out(s, di->szText, 80, true);
+                    void *p = di->szText;
+                    (void)tt_probe_poke_copy(&di->lpszText, &p, sizeof(p));
+                } else {
+                    NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm;
+                    void *p = tb_tip_tls_copy(s);
+                    (void)tt_probe_poke_copy(&di->lpszText, &p, sizeof(p));
+                }
                 handled = true;
             }
         }
@@ -1022,20 +1042,31 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
     if (!ansi_tip) {
         NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm;
         if (t->unicode) {
-            LRESULT r = send(t->notify, 0x004E, nm->idFrom, (LPARAM)di);
-            if (di->lpszText && ((ULONG_PTR)di->lpszText < 0x10000 || (tt_mem_readable(di->lpszText, sizeof(WCHAR)) && *(WCHAR *)di->lpszText))) return r;
+            LRESULT r = send(t->notify, 0x004E, id_from, (LPARAM)di);
+            void *lpsz = nullptr;
+            if (tt_probe_peek_copy(&lpsz, &di->lpszText, sizeof(lpsz)) && lpsz) {
+                if ((ULONG_PTR)lpsz < 0x10000) return r;
+                WCHAR ch = 0;
+                if (tt_probe_peek_copy(&ch, lpsz, sizeof(ch)) && ch) return r;
+            }
         }
+        NMTTDISPINFOW_ di_snap{};
+        if (!tt_probe_peek_copy(&di_snap, di, sizeof(di_snap))) return 0;
         tt::GuestScratch<NMTTDISPINFOA_> a;
         if (!a) return 0;
         tt::UnwindUndo a_u(a.heap ? (void *)a.get() : nullptr, tt_heap_free);
-        a->hdr = di->hdr; a->hdr.code = (UINT)TTN_GETDISPINFOA; a->lpszText = a->szText; a->hinst = di->hinst; a->uFlags = di->uFlags; a->lParam = di->lParam;
-        LRESULT r = send(t->notify, 0x004E, nm->idFrom, (LPARAM)a.get());
-        di->hinst = a->hinst;
-        if ((ULONG_PTR)a->lpszText < 0x10000) di->lpszText = a->lpszText;
-        else di->lpszText = tb_tip_tls_copy(tb_text_in(a->lpszText, true));
+        a->hdr = di_snap.hdr; a->hdr.code = (UINT)TTN_GETDISPINFOA; a->lpszText = a->szText; a->hinst = di_snap.hinst; a->uFlags = di_snap.uFlags; a->lParam = di_snap.lParam;
+        LRESULT r = send(t->notify, 0x004E, id_from, (LPARAM)a.get());
+        HINSTANCE a_hinst = nullptr;
+        void *a_lpsz = nullptr;
+        (void)tt_probe_peek_copy(&a_hinst, &a->hinst, sizeof(a_hinst));
+        (void)tt_probe_peek_copy(&a_lpsz, &a->lpszText, sizeof(a_lpsz));
+        (void)tt_probe_poke_copy(&di->hinst, &a_hinst, sizeof(a_hinst));
+        void *out_lpsz = ((ULONG_PTR)a_lpsz < 0x10000) ? a_lpsz : (void *)tb_tip_tls_copy(tb_text_in(a_lpsz, true));
+        (void)tt_probe_poke_copy(&di->lpszText, &out_lpsz, sizeof(out_lpsz));
         return r;
     }
-    return send(t->notify, 0x004E, nm->idFrom, (LPARAM)nm);
+    return send(t->notify, 0x004E, id_from, (LPARAM)nm);
 }
 
 int map_accelerator(toolbar *t, WCHAR ch)

@@ -1231,9 +1231,10 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
                                  bool allow_file_scheme, bool *from_cache_out = nullptr)
 {
     if (from_cache_out) *from_cache_out = false;
-    if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
+    void *null_obj = nullptr;
+    bool out_ok = ppvObject && tt_poke_copy(ppvObject, &null_obj, sizeof null_obj);
     size_t url_len = 0;
-    if (!pszUrl || !tt_peek_len(pszUrl, &url_len) || !url_len || !ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject))
+    if (!pszUrl || !tt_peek_len(pszUrl, &url_len) || !url_len || !out_ok)
         return fail(ERROR_INVALID_PARAMETER);
 
     if (is_cancelled()) return fail(ERROR_CANCELLED_);
@@ -1261,19 +1262,22 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     const FT *resync = nullptr;
     FT *last_sync_ptr = nullptr;
     DWORD *http_status_ptr = nullptr;
-    if (pAuxInfo && tt_mem_readable(pAuxInfo, sizeof(DWORD))) {
-        DWORD aux_cb = pAuxInfo->cbSize;
+    DWORD aux_cb = 0;
+    if (pAuxInfo && tt_peek_copy(&aux_cb, &pAuxInfo->cbSize, sizeof(aux_cb))) {
+        FT *p_last = nullptr;
         if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *)) &&
-            pAuxInfo->pLastSyncTime && tt_mem_writable(pAuxInfo->pLastSyncTime, sizeof(FT)))
-            last_sync_ptr = pAuxInfo->pLastSyncTime;
+            tt_peek_copy(&p_last, &pAuxInfo->pLastSyncTime, sizeof(p_last)) &&
+            p_last && tt_mem_writable(p_last, sizeof(FT)))
+            last_sync_ptr = p_last;
+        DWORD max_url_bytes = 0;
         if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD)) &&
-            pAuxInfo->dwMaxUrlRetrievalByteCount)
-            max_bytes = (size_t)pAuxInfo->dwMaxUrlRetrievalByteCount;
+            tt_peek_copy(&max_url_bytes, &pAuxInfo->dwMaxUrlRetrievalByteCount, sizeof(max_url_bytes)) &&
+            max_url_bytes)
+            max_bytes = (size_t)max_url_bytes;
+        FT *p_resync = nullptr;
         if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *)) &&
-            pAuxInfo->pftCacheResync && tt_peek_copy(&resync_val, pAuxInfo->pftCacheResync, sizeof(FT)))
+            tt_peek_copy(&p_resync, &pAuxInfo->pftCacheResync, sizeof(p_resync)) &&
+            p_resync && tt_peek_copy(&resync_val, p_resync, sizeof(FT)))
             resync = &resync_val;
         if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD) &&
             tt_mem_writable(&pAuxInfo->dwHttpStatusCode, sizeof(DWORD)))

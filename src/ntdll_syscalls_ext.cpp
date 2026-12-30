@@ -3107,17 +3107,19 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
 #ifdef __x86_64__
     /* CONTEXT64 offsets: Rcx=0x80, Rdx=0x88, Rip=0xF8 */
     uint64_t rcx = 0, rdx = 0, rip = 0;
-    memcpy(&rcx, (const BYTE *)ctx + 0x80, 8);
-    memcpy(&rdx, (const BYTE *)ctx + 0x88, 8);
-    memcpy(&rip, (const BYTE *)ctx + 0xF8, 8);
+    if (!tt_probe_peek_copy(&rcx, (const BYTE *)ctx + 0x80, 8) ||
+        !tt_probe_peek_copy(&rdx, (const BYTE *)ctx + 0x88, 8) ||
+        !tt_probe_peek_copy(&rip, (const BYTE *)ctx + 0xF8, 8))
+        return ST_ACCESS_VIOLATION;
     start = (void *)(uintptr_t)(rcx ? rcx : rip);
     arg   = (void *)(uintptr_t)rdx;
 #else
     /* CONTEXT32 offsets: Ebx=0xA4, Eax=0xB0, Eip=0xB8 */
     uint32_t ebx = 0, eax = 0, eip = 0;
-    memcpy(&ebx, (const BYTE *)ctx + 0xA4, 4);
-    memcpy(&eax, (const BYTE *)ctx + 0xB0, 4);
-    memcpy(&eip, (const BYTE *)ctx + 0xB8, 4);
+    if (!tt_probe_peek_copy(&ebx, (const BYTE *)ctx + 0xA4, 4) ||
+        !tt_probe_peek_copy(&eax, (const BYTE *)ctx + 0xB0, 4) ||
+        !tt_probe_peek_copy(&eip, (const BYTE *)ctx + 0xB8, 4))
+        return ST_ACCESS_VIOLATION;
     start = (void *)(uintptr_t)(eax ? eax : eip);
     arg   = (void *)(uintptr_t)ebx;
 #endif
@@ -3130,7 +3132,7 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
     }
     NTSTATUS r = tt_nt_create_thread_ex_internal(out, access, oa, process, start, arg, suspended ? 1u : 0u, 0, 0, 0,
                                                  cid ? &attrs : nullptr, true, true, false);
-    if (r == ST_OK && cid) memcpy(cid, &local_cid, sizeof local_cid);
+    if (r == ST_OK && cid && !tt_probe_poke_copy(cid, &local_cid, sizeof local_cid)) return ST_ACCESS_VIOLATION;
     return r;
 }
 
