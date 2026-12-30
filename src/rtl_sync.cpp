@@ -378,6 +378,45 @@ static WINAPI __attribute__((noinline, cold)) void barrier_probe_straddle(BARRIE
     __atomic_fetch_or((uint8_t *)&b->state + sizeof(b->state) - 1, 0, __ATOMIC_RELAXED);
     (void)*(const volatile uint8_t *)((const uint8_t *)b + sizeof(BARRIER) - 1);
 }
+static __thread unsigned barrier_spin_misses, barrier_spin_skips;
+static WINAPI __attribute__((noinline, cold)) void ms_barrier_wait(uint32_t *phase, uint32_t mine, DWORD raw_spin)
+{
+    if (raw_spin > 0) {
+        int base = tt_wait_spin_budget();
+        int cap = 0;
+        if (base > 0) {
+            if (barrier_spin_misses >= 3u) {
+                if (++barrier_spin_skips >= 16u) { barrier_spin_skips = 0; cap = (base + 3) >> 2; }
+            } else {
+                barrier_spin_skips = 0;
+                cap = barrier_spin_misses == 2u ? ((base + 3) >> 2)
+                    : barrier_spin_misses == 1u ? ((base + 1) >> 1) : base;
+            }
+        }
+        DWORD spin = cap > 0 ? (raw_spin < (DWORD)cap ? raw_spin : (DWORD)cap) : 0u;
+        if (spin > 0) {
+            for (DWORD i = 0; i < spin; i++) {
+                uint32_t p = __atomic_load_n(phase, __ATOMIC_ACQUIRE);
+                if ((p & ~PHASE_SLEEPER) != mine) {
+                    if (barrier_spin_misses) barrier_spin_misses--;
+                    return;
+                }
+                if (p & PHASE_SLEEPER) break;
+                __builtin_ia32_pause();
+            }
+            if (barrier_spin_misses < 3u) barrier_spin_misses++;
+        }
+    }
+    for (;;) {
+        uint32_t p = __atomic_load_n(phase, __ATOMIC_ACQUIRE);
+        if ((p & ~PHASE_SLEEPER) != mine) break;
+        if (!(p & PHASE_SLEEPER)) {
+            if (!__atomic_compare_exchange_n(phase, &p, p | PHASE_SLEEPER, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                continue;
+        }
+        ms_futex_wait(phase, mine | PHASE_SLEEPER);
+    }
+}
 static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
 {
     uint32_t *phase = (uint32_t *)&b->state, *inside = (uint32_t *)&b->inside;
@@ -420,23 +459,9 @@ static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
         if ((flags & SPIN_ONLY) && !(flags & BLOCK_ONLY)) {
             while ((__atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) == mine) __builtin_ia32_pause();
         } else {
-            DWORD spin = (flags & BLOCK_ONLY) ? 0 : b->spin;
-            for (DWORD i = 0; i < spin; i++) {
-                if ((__atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) != mine) goto done;
-                __builtin_ia32_pause();
-            }
-            for (;;) {
-                uint32_t p = __atomic_load_n(phase, __ATOMIC_ACQUIRE);
-                if ((p & ~PHASE_SLEEPER) != mine) break;
-                if (!(p & PHASE_SLEEPER)) {
-                    if (!__atomic_compare_exchange_n(phase, &p, p | PHASE_SLEEPER, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                        continue;
-                }
-                ms_futex_wait(phase, mine | PHASE_SLEEPER);
-            }
+            ms_barrier_wait(phase, mine, (flags & BLOCK_ONLY) ? 0u : b->spin);
         }
     }
-done:
     if (counted) {
         uint32_t rem = __atomic_sub_fetch(inside, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(rem == INSIDE_DELETE_WAIT, 0)) ms_futex_wake_all(inside);

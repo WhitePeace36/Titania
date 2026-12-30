@@ -870,13 +870,30 @@ static inline uint32_t *surface_draw_futex(const gdi_bitmap *b)
 }
 WINAPI __attribute__((noinline, cold)) void tt_gdi::gdi_surface_draw_wait(gdi_bitmap *b)
 {
-    for (int i = 0; i < 256; i++) {
-        if ((__atomic_load_n(&b->draw_inflight, __ATOMIC_ACQUIRE) & ~SURFACE_DRAW_WAITED) == 0u) {
+    static __thread unsigned draw_spin_misses, draw_spin_skips;
+    int base = tt_wait_spin_budget();
+    if (base > 64) base = 64;
+    int spin = 0;
+    if (base > 0) {
+        if (draw_spin_misses >= 3u) {
+            if (++draw_spin_skips >= 16u) { draw_spin_skips = 0; spin = (base + 3) >> 2; }
+        } else {
+            draw_spin_skips = 0;
+            spin = draw_spin_misses == 2u ? ((base + 3) >> 2)
+                 : draw_spin_misses == 1u ? ((base + 1) >> 1) : base;
+        }
+    }
+    for (int i = 0; i < spin; i++) {
+        uint32_t v = __atomic_load_n(&b->draw_inflight, __ATOMIC_ACQUIRE);
+        if ((v & ~SURFACE_DRAW_WAITED) == 0u) {
             __atomic_store_n(&b->draw_inflight, 0u, __ATOMIC_RELAXED);
+            if (draw_spin_misses) draw_spin_misses--;
             return;
         }
+        if (v & SURFACE_DRAW_WAITED) break;
         __builtin_ia32_pause();
     }
+    if (spin > 0 && draw_spin_misses < 3u) draw_spin_misses++;
     uint32_t *fw = surface_draw_futex(b);
     tt_nosuspend_enter();   /* nested (>= 2) under gdi_lock so suspend_handler never parks us holding gdi_lock */
     for (;;) {

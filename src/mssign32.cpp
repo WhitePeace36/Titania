@@ -264,7 +264,7 @@ bool read_win_file_nofollow(const WCHAR *win_path, std::vector<uint8_t> &out)
     std::string u8 = w2u(wcopy.data());
     char *unix_path = tt_win_to_unix(u8.c_str());
     if (!unix_path) return false;
-    bool ok = tt_read_regular_file(unix_path, out, UINT32_MAX, true);
+    bool ok = tt_read_regular_file(unix_path, out, SIZE_MAX, true);
     free(unix_path);
     return ok;
 }
@@ -288,7 +288,7 @@ bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out)
         }
         if (got == 0) break;
         size_t next_sz = 0;
-        if (!tt::checked_add(out.size(), (size_t)got, &next_sz) || next_sz > UINT32_MAX ||
+        if (!tt::checked_add(out.size(), (size_t)got, &next_sz) ||
             !tt::try_vec_grow(out, next_sz)) {
             explicit_bzero(chunk, sizeof chunk);
             if (!out.empty()) explicit_bzero(out.data(), out.size());
@@ -1152,7 +1152,7 @@ static WINAPI BOOL tt_PvkPrivateKeyLoad(
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     std::vector<uint8_t> data;
-    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_) {
+    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_ || (uint64_t)data.size() > UINT32_MAX) {
         if (!data.empty()) explicit_bzero(data.data(), data.size());
         return fail(ERROR_INVALID_DATA);
     }
@@ -1293,7 +1293,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContext(
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     std::vector<uint8_t> data;
-    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_) {
+    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_ || (uint64_t)data.size() > UINT32_MAX) {
         if (!data.empty()) explicit_bzero(data.data(), data.size());
         return fail(ERROR_INVALID_DATA);
     }
@@ -1310,7 +1310,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextA(
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     std::vector<uint8_t> data;
-    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_) {
+    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_ || (uint64_t)data.size() > UINT32_MAX) {
         if (!data.empty()) explicit_bzero(data.data(), data.size());
         return fail(ERROR_INVALID_DATA);
     }
@@ -1364,7 +1364,7 @@ static WINAPI HRESULT tt_PvkGetCryptProv(
 
     if (pwszPvkFile) {
         std::vector<uint8_t> data;
-        if (!read_win_file_nofollow(pwszPvkFile, data) || data.size() < PVK_HDR_SIZE_) {
+        if (!read_win_file_nofollow(pwszPvkFile, data) || data.size() < PVK_HDR_SIZE_ || (uint64_t)data.size() > UINT32_MAX) {
             if (!data.empty()) explicit_bzero(data.data(), data.size());
             return hresult_from_err(ERROR_FILE_NOT_FOUND_);
         }
@@ -1618,7 +1618,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             : (pSignerCert->pSpcChainInfo && tt_mem_readable(pSignerCert->pSpcChainInfo, sizeof(SIGNER_SPC_CHAIN_INFO_))
                    ? pSignerCert->pSpcChainInfo->pwszSpcFile : nullptr);
         std::vector<uint8_t> spc_bytes;
-        if (!spc_path || !read_win_file_nofollow(spc_path, spc_bytes)) {
+        if (!spc_path || !read_win_file_nofollow(spc_path, spc_bytes) || (uint64_t)spc_bytes.size() > UINT32_MAX) {
             cleanup_prov();
             cleanup_certs();
             return hresult_from_err(ERROR_FILE_NOT_FOUND_);

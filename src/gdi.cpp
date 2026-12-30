@@ -32,14 +32,40 @@ static thread_local int g_gdi_my_stripe = -1;
 static thread_local int gdi_lock_depth = 0;
 
 constexpr uint32_t stripe_waited = 1u << 31;   /* the writer sleeps until the last reader has left */
+struct gdi_spin_adapt { unsigned misses, skips; };
+static inline int gdi_spin_cap(int max_spin)
+{
+    int b = tt_wait_spin_budget();
+    return b <= 0 ? 0 : (b < max_spin ? b : max_spin);
+}
+static inline int gdi_spin_budget(gdi_spin_adapt *st, int max_spin)
+{
+    int base = gdi_spin_cap(max_spin);
+    if (base <= 0) return 0;
+    if (st->misses >= 3u) {
+        if (++st->skips < 16u) return 0;
+        st->skips = 0;
+        return (base + 3) >> 2;
+    }
+    st->skips = 0;
+    if (st->misses == 2u) return (base + 3) >> 2;
+    if (st->misses == 1u) return (base + 1) >> 1;
+    return base;
+}
 /* a reader can stay for a whole BitBlt. No tt_ns_blocked: this thread has g_gdi_mu, a suspend must wait for its release */
 static WINAPI __attribute__((noinline, cold)) void gdi_wait_stripe_idle(uint32_t k)
 {
+    static __thread gdi_spin_adapt stripe_spin;
     uint32_t *u = &g_gdi_stripes[k].in_use;
-    for (int i = 0; i < 1024; i++) {
-        if (__atomic_load_n(u, __ATOMIC_ACQUIRE) == 0u) return;
+    int spin = gdi_spin_budget(&stripe_spin, 64);
+    for (int i = 0; i < spin; i++) {
+        if (__atomic_load_n(u, __ATOMIC_ACQUIRE) == 0u) {
+            if (stripe_spin.misses) stripe_spin.misses--;
+            return;
+        }
         __builtin_ia32_pause();
     }
+    if (spin > 0 && stripe_spin.misses < 3u) stripe_spin.misses++;
     for (uint32_t v; (v = __atomic_fetch_or(u, stripe_waited, __ATOMIC_ACQUIRE) | stripe_waited) != stripe_waited; ) tt_futex_wait(u, v, nullptr);
     __atomic_fetch_and(u, ~stripe_waited, __ATOMIC_RELAXED);
 }
@@ -95,7 +121,8 @@ bool tt_stop_due(void);   /* process_suspend.cpp */
 static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
 {
     uint32_t v;
-    for (int i = 0; i < 200; i++) {
+    int spin = gdi_spin_cap(16);
+    for (int i = 0; i < spin; i++) {
         if (__atomic_load_n(&g_gdi_late, __ATOMIC_ACQUIRE) == 0u) return;
         __builtin_ia32_pause();
     }
@@ -116,7 +143,7 @@ static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
 extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
 static WINAPI __attribute__((noinline, cold)) void gdi_lock_slow(void)
 {
-    tt_count_lock_acquire_slow(&g_gdi_mu, 200);
+    tt_count_lock_acquire_slow(&g_gdi_mu, 64);
 }
 /* Both words are free before anybody is woken. Bug: the readers were woken first and took this thread's CPU while it still had
  * g_gdi_mu: next to 60 threads that measure text four that draw got 70 calls through in 0.35 s, one waited for 120 ms */
@@ -209,19 +236,25 @@ static __attribute__((noinline)) void gdi_wait_writer(void)
 }
 static WINAPI __attribute__((noinline, cold)) int gdi_shared_enter_slow(int s)
 {
+    static __thread gdi_spin_adapt rdr_spin;
+    uint32_t spin_lim = (uint32_t)gdi_spin_budget(&rdr_spin, 64);
     uint32_t spins = 0;
+    bool spin_missed = false;
     uint32_t since = 0;
     bool late = false;
     for (;;) {
-        while (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) != 0u, 0)) {
-            if (++spins < 256u) { __builtin_ia32_pause(); continue; }
+        uint32_t v;
+        while (__builtin_expect((v = __atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE)) != 0u, 0)) {
+            if (!spin_missed && v == 1u && spins < spin_lim) { spins++; __builtin_ia32_pause(); continue; }
+            if (spin_lim > 0u && !spin_missed) { spin_missed = true; if (rdr_spin.misses < 3u) rdr_spin.misses++; }
             if (!since) since = gdi_wait_start();
-            else if (!late && gdi_is_late(since)) { tt_nosuspend_enter(); gdi_late_enter(); late = true; spins = 0; continue; }
+            else if (!late && gdi_is_late(since)) { tt_nosuspend_enter(); gdi_late_enter(); late = true; continue; }
             gdi_wait_writer();
         }
         if (__builtin_expect(!late, 1)) tt_nosuspend_enter();
         __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
         if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_SEQ_CST) == 0u, 1)) {
+            if (spin_lim > 0u && !spin_missed && rdr_spin.misses) rdr_spin.misses--;
             if (__builtin_expect(late, 0)) gdi_late_leave();
             return s;
         }

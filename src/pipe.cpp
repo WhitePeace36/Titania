@@ -7707,7 +7707,7 @@ int tt_pipe_client_imp_level(tt_object *o, void **tok_out)
             __atomic_load_n(&sl->client_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid();
         if (prefer_sidecar) {
             std::vector<uint8_t> blob;
-            if (tt_read_regular_file(tok_sidecar_path(p->n, p->slot, g).c_str(), blob, 1u << 20))
+            if (tt_read_regular_file(tok_sidecar_path(p->n, p->slot, g).c_str(), blob, SIZE_MAX))
                 *tok_out = tt_sec_pipe_token_from_blob(blob.data(), blob.size(), (int)(q & 3u));
         }
         if (!*tok_out) {
@@ -7720,7 +7720,7 @@ int tt_pipe_client_imp_level(tt_object *o, void **tok_out)
         }
         if (!*tok_out && !prefer_sidecar) {
             std::vector<uint8_t> blob;
-            if (tt_read_regular_file(tok_sidecar_path(p->n, p->slot, g).c_str(), blob, 1u << 20))
+            if (tt_read_regular_file(tok_sidecar_path(p->n, p->slot, g).c_str(), blob, SIZE_MAX))
                 *tok_out = tt_sec_pipe_token_from_blob(blob.data(), blob.size(), (int)(q & 3u));
         }
     }

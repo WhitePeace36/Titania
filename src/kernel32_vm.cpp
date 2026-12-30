@@ -177,15 +177,21 @@ static WINAPI inline void mem_lock_leave(bool dirty = true)
     if (__builtin_expect(mem_warn_kind != 0, 0)) mem_lock_leave_warn();
     else mem_lock_release(dirty);
 }
-/* In a long loop: whoever waits for mem_lock gets it now. Bug: let go and taken again at once, it stayed with the loop, which was
- * faster than the thread it had just woken. 100 us at most: the waiter may have been ended, or get no processor. */
+/* In a long loop: whoever waits for mem_lock gets it now without busy-spinning 100 us on clock_gettime.
+ * Brief calibrated pause + sched_yield; mem_lock_enter's tt_count_lock_acquire_slow already yields <=100 us via futex. */
 static void mem_lock_give_turn(void)
 {
     const bool waited = __atomic_load_n(&mem_lock, __ATOMIC_RELAXED) > 1;
     const unsigned left = vm_seq + 1;
     mem_lock_leave();
-    if (waited)
-        for (const uint64_t end = tt_monotonic_100ns() + 1000; __atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == left && tt_monotonic_100ns() < end; ) __builtin_ia32_pause();
+    if (waited) {
+        int b = tt_wait_spin_budget();
+        int spin = b <= 0 ? 0 : (b < 32 ? b : 32);
+        for (int i = 0; i < spin && __atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == left; i++)
+            __builtin_ia32_pause();
+        if (__atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == left)
+            sched_yield();
+    }
     mem_lock_enter();
 }
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a

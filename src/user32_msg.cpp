@@ -1602,6 +1602,7 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
         __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     };
     static __thread unsigned getmsg_spin_misses, getmsg_spin_skips;
+    bool spun = false;
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (!msg_hwnd_valid(h)) {
@@ -1614,9 +1615,19 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
             return m->message != WM_QUIT;
         }
         int64_t t = next_timer_ms(h, a, b);
-        if (t != 0) {
+        if (!spun && t != 0) {
+            spun = true;
+            int base = tt_wait_spin_budget();
             int spin = 0;
-            if (getmsg_spin_misses < 2 || (++getmsg_spin_skips & 31u) == 0) spin = tt_wait_spin_budget();
+            if (base > 0) {
+                if (getmsg_spin_misses >= 3u) {
+                    if (++getmsg_spin_skips >= 32u) { getmsg_spin_skips = 0; spin = (base + 3) >> 2; }
+                } else {
+                    getmsg_spin_skips = 0;
+                    spin = getmsg_spin_misses == 2u ? ((base + 3) >> 2)
+                         : getmsg_spin_misses == 1u ? ((base + 1) >> 1) : base;
+                }
+            }
             if (spin > 0) {
                 bool woke = false;
                 for (int sp = 0; sp < spin; sp++) {
@@ -1624,10 +1635,10 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
                     __builtin_ia32_pause();
                 }
                 if (woke) {
-                    getmsg_spin_misses = 0;
+                    if (getmsg_spin_misses) getmsg_spin_misses--;
                     continue;
                 }
-                if (getmsg_spin_misses < 2) getmsg_spin_misses++;
+                if (getmsg_spin_misses < 3u) getmsg_spin_misses++;
             }
         }
         struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };

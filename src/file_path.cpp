@@ -581,7 +581,7 @@ static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has
     ssize_t n = getxattr(upath, "user.wine.sd", sbuf, sizeof sbuf);
     if (n < 0 && errno == ERANGE) {
         ssize_t need = getxattr(upath, "user.wine.sd", nullptr, 0);
-        if (need > 0 && need <= 65536) {
+        if (need > 0 && (size_t)need <= TT_SD_MAX && tt::try_vec_grow(big, (size_t)need)) {
             big.resize((size_t)need);
             n = getxattr(upath, "user.wine.sd", big.data(), big.size());
             b = big.data();
@@ -597,7 +597,7 @@ static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has
         char hex[65];
         for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", b[4 + i]);
         std::string sp = std::string(tt_prefix) + "/security/" + hex;
-        if (tt_read_regular_file(sp.c_str(), big, 65536) && !big.empty()) { b = big.data(); n = (ssize_t)big.size(); }
+        if (tt_read_regular_file(sp.c_str(), big, TT_SD_MAX) && !big.empty()) { b = big.data(); n = (ssize_t)big.size(); }
     }
     DWORD label = 0x2000u, policy = 1u;
     if (n >= 22 && b[0] == 1 && b[1] == 0) {

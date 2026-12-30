@@ -22931,3 +22931,15 @@ src/mfsinks.cpp                       ^test_h47_p1_com_rem_s1_1440\b
 src/mfsource.cpp                      ^test_h47_p1_com_rem_s1_1440\b
 src/marshal.cpp                       ^test_h47_p1_com_rem_s1_1440\b
 tests/test_h47_p1_com_rem_s1_1440.c   ^test_h47_p1_com_rem_s1_1440\b
+
+# test_h46_p2_spn05_08_rmw_1440: H46-SPN-05..08, H46-RMW-12, H46-SEC-08
+src/user32_msg.cpp                    ^test_h46_p2_spn05_08_rmw_1440\b
+src/user32_xlate.cpp                  ^test_h46_p2_spn05_08_rmw_1440\b
+src/rtl_sync.cpp                      ^test_h46_p2_spn05_08_rmw_1440\b
+src/gdi.cpp                           ^test_h46_p2_spn05_08_rmw_1440\b
+src/gdi_region.cpp                    ^test_h46_p2_spn05_08_rmw_1440\b
+src/kernel32_vm.cpp                   ^test_h46_p2_spn05_08_rmw_1440\b
+src/file_path.cpp                     ^test_h46_p2_spn05_08_rmw_1440\b
+src/pipe.cpp                          ^test_h46_p2_spn05_08_rmw_1440\b
+src/mssign32.cpp                      ^test_h46_p2_spn05_08_rmw_1440\b
+tests/test_h46_p2_spn05_08_rmw_1440.c ^test_h46_p2_spn05_08_rmw_1440\b

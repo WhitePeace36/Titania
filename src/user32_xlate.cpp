@@ -1017,6 +1017,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     tt::UnwindUndo on_unwind(s, send_unwound);
     static __thread unsigned send_spin_misses, send_spin_skips;
+    bool spun = false;
     /* Marshaled pointer messages (xkind == 1) abandon immediately on timeout without waiting for WndProc;
      * late covers only unmarshaled opaque pointer messages (done 5), where SMTO_BLOCK pumps to avoid deadlock. */
     auto give_up = [&](int why) {
@@ -1031,11 +1032,21 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         struct tt_msgq *mq = pump_sent_msg ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;   /* made by whoever sends to us first */
         if (mq && mq != &dead_queue && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); continue; }
         if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) && d != 5) break;
-        /* Adaptive short spin before futex sleep: cross-thread SendMessage ping-pong avoids both
-         * sender futex_wait and receiver futex_wake syscalls; long waits back off after 2 misses. */
-        if (timeout != 0) {
+        /* Adaptive short spin at most once per wait: cross-thread SendMessage ping-pong avoids both
+         * sender futex_wait and receiver futex_wake syscalls; long waits decay gradually and probe at 1/4 budget. */
+        if (!spun && timeout != 0) {
+            spun = true;
+            int base = tt_wait_spin_budget();
             int spin = 0;
-            if (send_spin_misses < 2 || (++send_spin_skips & 31u) == 0) spin = tt_wait_spin_budget();
+            if (base > 0) {
+                if (send_spin_misses >= 3u) {
+                    if (++send_spin_skips >= 32u) { send_spin_skips = 0; spin = (base + 3) >> 2; }
+                } else {
+                    send_spin_skips = 0;
+                    spin = send_spin_misses == 2u ? ((base + 3) >> 2)
+                         : send_spin_misses == 1u ? ((base + 1) >> 1) : base;
+                }
+            }
             if (spin > 0) {
                 bool woke = false;
                 for (int sp = 0; sp < spin; sp++) {
@@ -1048,11 +1059,11 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
                     __builtin_ia32_pause();
                 }
                 if (woke) {
-                    send_spin_misses = 0;
+                    if (send_spin_misses) send_spin_misses--;
                     if (d && d != 5) break;
                     continue;
                 }
-                if (send_spin_misses < 2) send_spin_misses++;
+                if (send_spin_misses < 3u) send_spin_misses++;
             }
         }
         /* Whatever ends the wait wakes this thread (bug: it looked every 5 ms, 200 times a second): the answer, a message sent to it,
