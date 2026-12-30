@@ -4720,7 +4720,7 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max, bool check, bool
 {
     if (o->u.process.host) {
         if (max) access = TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED;
-        else if (!access || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
+        else if (!(access & ~TT_PROCESS_ACCESS_TRACKED) || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
     } else if (check) {
         extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
         DWORD raw_req = max ? 0x02000000u : (access & TT_PROCESS_ACCESS_TRACKED) ? (access & 0x011FFFFFu) : (access ? (access & 0x011FFFFFu) : 0x001FFFFFu);

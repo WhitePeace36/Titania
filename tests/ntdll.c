@@ -4077,12 +4077,14 @@ static void test_thread_process_io_syscalls(void)
     }
     if (pcur) CloseHandle(pcur);
     CHECK(saw_self_proc == 1);
-    /* DesiredAccess = 0 succeeds and grants no PROCESS_QUERY_INFORMATION */
-    HANDLE p0 = NULL;
-    CHECK(pNtGetNextProcess(NULL, 0, 0, 0, &p0) == 0 && p0 != NULL);
-    if (p0) {
-        CHECK(pNtGetNextThread(p0, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_ACC_DENIED);
-        CloseHandle(p0);
+    /* DesiredAccess = 0 returns STATUS_NO_MORE_ENTRIES and zeroes *out (Win11 26100) */
+    HANDLE p0 = (HANDLE)(ULONG_PTR)0xdead;
+    CHECK(pNtGetNextProcess(NULL, 0, 0, 0, &p0) == ST_NO_MORE && p0 == NULL);
+    HANDLE plim = NULL;
+    CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &plim) == 0 && plim != NULL);
+    if (plim) {
+        CHECK(pNtGetNextThread(plim, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_ACC_DENIED);
+        CloseHandle(plim);
     }
     CHECK(GetLastError() == 0xABCDEF01);
 

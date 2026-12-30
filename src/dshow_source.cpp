@@ -92,7 +92,7 @@ public:
             if (!receiver || !tt_probe_com_iface(receiver, 10, true)) return E_POINTER;
             FilterPin self_pin(filter_);
             {
-                tt::ScopedLock l(filter_->lock_);
+                tt::UnwindLock l(filter_->lock_);
                 if (peer_) return VFW_E_ALREADY_CONNECTED;
                 if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
             }
@@ -162,7 +162,7 @@ public:
         }
         HRESULT WINAPI Reset() override
         {
-            tt::ScopedLock l(f_->lock_);
+            tt::UnwindLock l(f_->lock_);
             if (!tt::try_vec_grow(snap_, f_->pins_.size())) return E_OUTOFMEMORY;
             snap_.assign(f_->pins_.begin(), f_->pins_.end());
             pos_ = 0;
@@ -241,7 +241,7 @@ public:
         if (!tt_poke_copy(out, &z, sizeof(z))) return E_POINTER;
         std::vector<IPin_ *> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!tt::try_vec_grow(snap, pins_.size())) return E_OUTOFMEMORY;
             snap.assign(pins_.begin(), pins_.end());
         }
@@ -286,7 +286,7 @@ public:
             return E_OUTOFMEMORY;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (file_) {
                 if (dup_path) tt_CoTaskMemFree(dup_path);
                 mt_free(&tmp_mt);
@@ -340,7 +340,7 @@ public:
         }
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (file_) {
                 hr = E_UNEXPECTED;
             } else {
@@ -603,7 +603,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
         std::u16string path_copy;
         std::vector<BYTE> fmt_bytes;
         {
-            tt::ScopedLock l(f_->lock_);
+            tt::UnwindLock l(f_->lock_);
             if (f_->path_) {
                 has_path = true;
                 size_t plen = tt_wcslen(f_->path_);

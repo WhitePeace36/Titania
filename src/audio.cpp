@@ -4687,14 +4687,15 @@ public:
     explicit SessionEnumerator(std::vector<Session *> l) : list_(std::move(l)) {}
     ~SessionEnumerator() { for (Session *s : list_) session_release(s); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionEnumerator }); }
-    HRESULT WINAPI GetCount(int *n) override { if (!n) return E_POINTER; *n = (int)list_.size(); return S_OK; }
+    HRESULT WINAPI GetCount(int *n) override { int c = (int)list_.size(); return n && tt_poke_copy(n, &c, sizeof c) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetSession(int i, IAudioSessionControl **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         if (i < 0 || (size_t)i >= list_.size()) return E_INVALIDARG;
-        *out = new (std::nothrow) SessionControl(list_[i]);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        IAudioSessionControl *ctrl = new (std::nothrow) SessionControl(list_[i]);
+        if (!ctrl) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out, &ctrl, sizeof ctrl)) { ctrl->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -4705,23 +4706,25 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionManager, &IID_IAudioSessionManager2 }); }
     HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD, IAudioSessionControl **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         Session *s = session_get(d_, session);
         if (!s) return E_OUTOFMEMORY;
-        *out = new (std::nothrow) SessionControl(s);
+        IAudioSessionControl *ctrl = new (std::nothrow) SessionControl(s);
         session_release(s);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!ctrl) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out, &ctrl, sizeof ctrl)) { ctrl->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD, ISimpleAudioVolume **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         Session *s = session_get(d_, session);
         if (!s) return E_OUTOFMEMORY;
-        *out = new (std::nothrow) SimpleVolume(s);
+        ISimpleAudioVolume *vol = new (std::nothrow) SimpleVolume(s);
         session_release(s);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!vol) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(out, &vol, sizeof vol)) { vol->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetSessionEnumerator(IAudioSessionEnumerator **out) override
     {
@@ -5521,9 +5524,11 @@ public:
     }
     HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) override
     {
-        if (!enumerator || !tt_mem_writable(enumerator, sizeof(*enumerator))) return E_POINTER;
-        *enumerator = new (std::nothrow) AudioFormatEnumerator(SPATIAL_RATE);
-        return *enumerator ? S_OK : E_OUTOFMEMORY;
+        if (!enumerator || !tt_poke_zero(enumerator, sizeof(*enumerator))) return E_POINTER;
+        IAudioFormatEnumerator *e = new (std::nothrow) AudioFormatEnumerator(SPATIAL_RATE);
+        if (!e) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(enumerator, &e, sizeof e)) { e->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
     {

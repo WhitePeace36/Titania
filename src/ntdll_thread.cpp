@@ -699,6 +699,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
         prev_pid = self ? tt_self_pid() : (DWORD)pr->u.process.pid;
         have_prev = true;
     }
+    if (!access) return ST_NO_MORE_ENTRIES;
     extern bool tt_privilege_enabled(DWORD luid);
     extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
     if (access & 0x0CE00000u) return ST_ACCESS_DENIED;

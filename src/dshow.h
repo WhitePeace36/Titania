@@ -601,13 +601,20 @@ void weak_pin_undo(void *arg);
 void weak_drain(const void *key);
 
 template <class T>
+static inline T locked_copy(pthread_mutex_t &m, const T &v)
+{
+    tt::UnwindLock l(m);
+    return v;
+}
+
+template <class T>
 static inline T *weak_addref(pthread_mutex_t *lock, T *const *slot, const void *key)
 {
     tt::UnwindUndo u(nullptr, weak_pin_undo, true);
     T *p = nullptr;
     WeakStripe *st = nullptr;
     {
-        tt::ScopedLock l(*lock);
+        tt::UnwindLock l(*lock);
         p = *slot;
         if (p) st = weak_pin_enter(key, u);
     }
@@ -959,7 +966,7 @@ inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a, tt::Call
     IMemAllocator_ *old_a = nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) {
             old_in = input_; input_ = in;
             old_a = alloc_; alloc_ = a;
@@ -979,7 +986,7 @@ inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a, tt::Call
 }
 inline bool OutputPin::connected_locked()
 {
-    tt::ScopedLock l(filter_->lock_);
+    tt::UnwindLock l(filter_->lock_);
     return peer_ != nullptr;
 }
 inline IMemAllocator_ *OutputPin::pin_alloc()
@@ -988,7 +995,7 @@ inline IMemAllocator_ *OutputPin::pin_alloc()
     IMemAllocator_ *a = nullptr;
     WeakStripe *st = nullptr;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         a = alloc_;
         if (a) st = weak_pin_enter(&alloc_, u);
     }
@@ -1003,7 +1010,7 @@ inline IMemInputPin_ *OutputPin::pin_input()
     IMemInputPin_ *in = nullptr;
     WeakStripe *st = nullptr;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         in = input_;
         if (in) st = weak_pin_enter(alloc_ ? (const void *)&alloc_ : (const void *)&input_, u);
     }

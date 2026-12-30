@@ -1323,8 +1323,14 @@ static __attribute__((noinline)) xseg *xh_map_seg(xheap *h, size_t need, bool *f
 static xchunk *xh_link_seg(xheap *h, xseg *s)
 {
     if (h->nsegs == h->segs_cap) {
-        unsigned cap = h->segs_cap ? h->segs_cap * 2 : 16;
-        xseg_at *at = (xseg_at *)realloc(h->segs, cap * sizeof *at);
+        unsigned cap = 16;
+        if (h->segs_cap) {
+            if (h->segs_cap > UINT_MAX / 2u) { s->next = h->dead_segs; h->dead_segs = s; return NULL; }
+            cap = h->segs_cap * 2u;
+        }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof *h->segs, &bytes)) { s->next = h->dead_segs; h->dead_segs = s; return NULL; }
+        xseg_at *at = (xseg_at *)realloc(h->segs, bytes);
         if (!at) { s->next = h->dead_segs; h->dead_segs = s; return NULL; }
         h->segs = at; h->segs_cap = cap;
     }

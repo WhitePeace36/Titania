@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -101,6 +102,16 @@ static DShowRef slot_swap(const void *key, DShowRef next)
 static DShowRef slot_take(const void *key)
 {
     return slot_swap(key, {});
+}
+/* tt_unwind_ending-safe detach: raw rwlock without tt_nosuspend, no allocation, no map erase/delete. */
+static void slot_detach_plain(const void *key)
+{
+    pthread_rwlock_wrlock(&g_slot_mu);
+    if (g_slots) {
+        auto it = g_slots->find(key);
+        if (it != g_slots->end()) it->second = nullptr;
+    }
+    pthread_rwlock_unlock(&g_slot_mu);
 }
 static DShowRef slot_pin(const void *key)
 {
@@ -864,7 +875,7 @@ class EnumPins final : public tt::Com<EnumPins, IEnumPins_> {
     size_t pos_ = 0;
     void snapshot()
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         pins_.assign(owner_->pins_.begin(), owner_->pins_.end());
     }
 public:
@@ -1066,7 +1077,7 @@ HRESULT BasePin::ConnectionMediaType(AM_MEDIA_TYPE *mt)
     WeakStripe *st = nullptr;
     HRESULT pre_hr = S_OK;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (!peer_) { pre_hr = VFW_E_NOT_CONNECTED; }
         else {
             snap = mt_;
@@ -1148,9 +1159,9 @@ static void connect_unwound(void *self)
     if (!self) return;
     BasePin *p = (BasePin *)self;
     if (tt_unwind_ending) {
-        tt::ScopedLock l(p->filter_->lock_);
+        tt::PlainLock l(p->filter_->lock_);
         p->peer_ = nullptr;
-        (void)slot_take(&p->peer_).detach();
+        slot_detach_plain(&p->peer_);
         memset(&p->mt_, 0, sizeof p->mt_);
         if (p->dir_ == PINDIR_OUTPUT) {
             ((OutputPin *)p)->input_ = nullptr;
@@ -1266,7 +1277,7 @@ HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     if (mt && !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
     FilterPin self_pin(filter_);
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
     }
@@ -1355,7 +1366,7 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
     }
     if (req.cbAlign <= 0) req.cbAlign = 1;
     auto install = [&](IMemAllocator_ *a) -> HRESULT {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_ != peer) return VFW_E_NOT_CONNECTED;
         refs.give(a);
         refs.give(inp);
@@ -1449,7 +1460,7 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
     if (!fbox) { tt::com_release_safe(fresh); tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
     DShowRef drop, keep;
     {
-        tt::ScopedLock l(pin_->filter_->lock_);
+        tt::UnwindLock l(pin_->filter_->lock_);
         if (!pin_->alloc_) {
             pin_->alloc_ = fresh;
             keep = fbox;
@@ -1474,7 +1485,7 @@ HRESULT InputPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly)
     if (!abox) { tt::com_release_safe(alloc); return E_OUTOFMEMORY; }
     DShowRef old;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         alloc_ = alloc;
         readonly_ = readonly != 0;
         old = slot_swap(&alloc_, std::move(abox));
@@ -1527,7 +1538,7 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
     if (!connector || !mt || !tt_mem_readable(mt, sizeof *mt) || !tt_probe_com_slots(connector, { 9 })) return E_POINTER;
     FilterPin self_pin(filter_);
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
     }
@@ -1796,7 +1807,7 @@ HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
     }
     DShowBox *old = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         clock_ = clock;
         old = slot_swap(&clock_, std::move(cbox)).detach();
         cond_broadcast();
@@ -1843,7 +1854,7 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
     IFilterGraph_ *g = nullptr;
     WeakStripe *st = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         wcopy(nm, 128, name_);
         g = graph_;
         if (g) st = weak_pin_enter(&graph_, u);
@@ -1869,7 +1880,7 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     }
     bool had_prev = false, had_prev_sink = false;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         had_prev = (graph_ != nullptr && graph_ != graph);
         graph_ = graph;
         pthread_mutex_lock(&sink_lock_);
@@ -2032,7 +2043,7 @@ void Renderer::stop_eos_thread()
 {
     HANDLE th = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         eos_gen_++;
         cond_broadcast();
         th = eos_thread_;
@@ -2053,7 +2064,7 @@ void Renderer::eos_thread_proc(void *arg)
         DShowRef clk;
         REFERENCE_TIME start = 0;
         {
-            tt::ScopedLock l(r->lock_);
+            tt::UnwindLock l(r->lock_);
             if (!(r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) ||
                 tt_process_only_exiter() || tt_process_is_terminating())
                 break;
@@ -2079,7 +2090,7 @@ void Renderer::eos_thread_proc(void *arg)
         if (now >= target) { send = true; break; }
         REFERENCE_TIME ms = (target - now) / 10000 + 1;
         {
-            tt::ScopedLock l(r->lock_);
+            tt::UnwindLock l(r->lock_);
             if (!(r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) ||
                 tt_process_only_exiter() || tt_process_is_terminating())
                 break;
@@ -2087,7 +2098,7 @@ void Renderer::eos_thread_proc(void *arg)
         }
     }
     if (send) {
-        tt::ScopedLock l(r->lock_);
+        tt::UnwindLock l(r->lock_);
         if (r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_)
             r->complete_sent_ = true;
         else
@@ -2425,7 +2436,7 @@ HRESULT Renderer::begin_flush(InputPin *)
 }
 HRESULT Renderer::end_flush(InputPin *)
 {
-    tt::ScopedLock l(lock_);
+    tt::UnwindLock l(lock_);
     flushing_ = false;
     last_end_ = 0;
     have_cur_time_ = false;

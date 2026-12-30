@@ -875,7 +875,9 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     HANDLE h = op(access, (oa_attrs & 0x2 /* OBJ_INHERIT */) != 0, pid);
     DWORD e = tt_get_last_error();
     tt_set_last_error(saved);
-    NTSTATUS st = h ? ST_SUCCESS : (e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_CID);
+    NTSTATUS st = h ? ST_SUCCESS
+        : (e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED
+        : (e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_INVALID_CID));
     if (h) memcpy(out, &h, sizeof h);
     return st;
 }

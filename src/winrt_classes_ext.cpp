@@ -2865,9 +2865,31 @@ class PropertyValueImpl final : public IPropertyValue_ {
         if (hstr_) tt_hstring_delete(hstr_);
         for (uint32_t i = 0; i < hstr_count_; ++i) if (hstr_arr_[i]) tt_hstring_delete(hstr_arr_[i]);
         free(hstr_arr_);
-        for (uint32_t i = 0; i < obj_count_; ++i) if (obj_arr_[i]) tt::com_release_safe(obj_arr_[i]);
+        if (!tt_unwind_ending) {
+            while (obj_count_ > 0) {
+                tt::IInspectable *o = obj_arr_[--obj_count_];
+                obj_arr_[obj_count_] = nullptr;
+                if (o) tt::com_release_safe(o);
+            }
+        }
         free(obj_arr_);
     }
+    static void drop_self(void *q)
+    {
+        auto *p = static_cast<PropertyValueImpl *>(q);
+        if (!p) return;
+        if (!tt_unwind_ending && p->obj_count_ > 0) {
+            tt::UnwindUndo retry(p, drop_self);
+            while (p->obj_count_ > 0) {
+                tt::IInspectable *o = p->obj_arr_[--p->obj_count_];
+                p->obj_arr_[p->obj_count_] = nullptr;
+                if (o) tt::com_release_safe(o);
+            }
+            retry.end();
+        }
+        delete p;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(PropertyValueImpl *p) { drop_self(p); }
 public:
     explicit PropertyValueImpl(int32_t t = PT_Empty) : type_(t) { ref_if_.outer = this; }
     void set_u8(uint8_t v) { scalar_.u8 = v; }
@@ -2967,7 +2989,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPropertyValue_ }); }
     static const char16_t *runtime_class_name_for_type(int32_t t)
     {
@@ -5811,7 +5833,32 @@ class JsonArrayImpl final : public IJsonArray_ {
     };
     ValueTearOff val_;
     StringableTearOff strable_;
-    ~JsonArrayImpl() { for (auto *i : items_) if (i) tt::com_release_safe(i); }
+    ~JsonArrayImpl()
+    {
+        if (!tt_unwind_ending) {
+            while (!items_.empty()) {
+                IJsonValue_ *i = items_.back();
+                items_.pop_back();
+                if (i) tt::com_release_safe(i);
+            }
+        }
+    }
+    static void drop_self(void *q)
+    {
+        auto *p = static_cast<JsonArrayImpl *>(q);
+        if (!p) return;
+        if (!tt_unwind_ending && !p->items_.empty()) {
+            tt::UnwindUndo retry(p, drop_self);
+            while (!p->items_.empty()) {
+                IJsonValue_ *i = p->items_.back();
+                p->items_.pop_back();
+                if (i) tt::com_release_safe(i);
+            }
+            retry.end();
+        }
+        delete p;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(JsonArrayImpl *p) { drop_self(p); }
     template <class Fn>
     HRESULT call_item_at(uint32_t idx, Fn &&fn)
     {
@@ -5887,7 +5934,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IJsonArray_, &IID_IJsonValue_, &IID_IStringable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Json.JsonArray", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -6955,11 +7002,31 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
     }
     ~CoreTextEditContextImpl()
     {
-        std::vector<std::pair<int64_t, tt::IUnknown *>> drop;
-        { tt::ScopedLock l(mu_); drop.swap(handlers_); }
-        for (auto &kv : drop) tt::com_release_safe(kv.second);
+        if (!tt_unwind_ending) {
+            while (!handlers_.empty()) {
+                tt::IUnknown *h = handlers_.back().second;
+                handlers_.pop_back();
+                if (h) tt::com_release_safe(h);
+            }
+        }
         pthread_mutex_destroy(&mu_);
     }
+    static void drop_self(void *q)
+    {
+        auto *p = static_cast<CoreTextEditContextImpl *>(q);
+        if (!p) return;
+        if (!tt_unwind_ending && !p->handlers_.empty()) {
+            tt::UnwindUndo retry(p, drop_self);
+            while (!p->handlers_.empty()) {
+                tt::IUnknown *h = p->handlers_.back().second;
+                p->handlers_.pop_back();
+                if (h) tt::com_release_safe(h);
+            }
+            retry.end();
+        }
+        delete p;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreTextEditContextImpl *p) { drop_self(p); }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -6971,7 +7038,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICoreTextEditContext_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Text.Core.CoreTextEditContext", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -15148,7 +15215,14 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
         HRESULT WINAPI First(IIterator_<tt::IInspectable *> **first) override
         {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
-            return inspectable_first_out(IID_IIterator_SpeechRecConstraint_, outer->snapshot(0, SIZE_MAX), first);
+            tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> snap;
+            if (!snap) return E_OUTOFMEMORY;
+            HRESULT hr = outer->snapshot_into(0, SIZE_MAX, *snap);
+            if (hr < 0) return hr;
+            auto *it = new (std::nothrow) InspectableSnapshotIterator(IID_IIterator_SpeechRecConstraint_, std::move(*snap));
+            if (!it) return E_OUTOFMEMORY;
+            if (!wr_poke(first, static_cast<IIterator_<tt::IInspectable *> *>(it))) { it->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
     IterTearOff iter_;
@@ -15173,17 +15247,21 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     }
     /* under mu_: true if p was retired (the caller must not release it) */
     bool retire_locked(tt::IInspectable *p) { if (!p || !readers_) return false; retired_.push_back(p); return true; }
+    static void drain_inspectables(std::vector<tt::IInspectable *> *v)
+    {
+        while (!v->empty()) {
+            tt::IInspectable *q = v->back();
+            v->pop_back();
+            if (q) tt::com_release_safe(q);
+        }
+    }
     static void drop_drain(void *p)
     {
         auto *v = static_cast<std::vector<tt::IInspectable *> *>(p);
         if (!v) return;
         if (!tt_unwind_ending) {
             tt::UnwindUndo cont(v, drop_drain);
-            while (!v->empty()) {
-                tt::IInspectable *q = v->back();
-                v->pop_back();
-                if (q) tt::com_release_safe(q);
-            }
+            drain_inspectables(v);
             cont.end();
         }
         delete v;
@@ -15210,29 +15288,39 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
         if (self->readers_ > 0) self->readers_--;
         tt_mutex_unlock_plain(&self->mu_);
     }
-    /* AddRef'd copy of items_[start, start + cap) */
-    std::vector<tt::IInspectable *> snapshot(size_t start, size_t cap)
+    /* AddRef'd copy of items_[start, start + cap) into caller-owned boxed vector `out` */
+    HRESULT snapshot_into(size_t start, size_t cap, std::vector<tt::IInspectable *> &out)
     {
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
-        WinrtUnwindBox<std::vector<tt::IInspectable *>> snap;
-        if (!snap) return {};
+        tt::BoxVec<tt::IInspectable *> raw;
+        if (!raw.v) return E_OUTOFMEMORY;
         tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         {
             tt::ScopedLock l(mu_);
-            for (size_t i = start; i < items_.size() && i - start < cap; ++i) snap->push_back(items_[i]);
+            size_t avail = start < items_.size() ? items_.size() - start : 0;
+            size_t n = avail < cap ? avail : cap;
+            if (n > 0) {
+                if (!tt::try_vec_grow(*raw.v, n)) return E_OUTOFMEMORY;
+                raw.v->assign(items_.begin() + (ptrdiff_t)start, items_.begin() + (ptrdiff_t)(start + n));
+            }
             readers_++;
             r_undo.held(this);
         }
         tt::CallRefs refs;
-        for (auto *p : *snap) {
+        for (auto *p : *raw.v) {
             if (p) {
                 { tt::AppCall app; p->AddRef(); }
                 refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
             }
         }
         end_read_and_drain(&r_undo);
-        for (auto *p : *snap) if (p) refs.give(p);
-        return std::move(*snap);
+        if (!raw.v->empty() && !tt::try_vec_grow(out, raw.v->size())) return E_OUTOFMEMORY;
+        out.clear();
+        for (auto *p : *raw.v) {
+            if (p) refs.give(p);
+            out.push_back(p);
+        }
+        return S_OK;
     }
 public:
     ConstraintVectorImpl() { iter_.outer = this; }
@@ -15271,9 +15359,14 @@ public:
     HRESULT WINAPI GetAt(uint32_t idx, tt::IInspectable **item) override
     {
         if (!tt_probe_out_ptr((void **)item)) return E_POINTER;
-        std::vector<tt::IInspectable *> snap = snapshot(idx, 1);
-        if (snap.empty()) return E_BOUNDS;
-        if (!wr_poke(item, snap[0])) { if (snap[0]) tt::com_release_safe(snap[0]); return E_POINTER; }
+        tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> snap;
+        if (!snap) return E_OUTOFMEMORY;
+        HRESULT hr = snapshot_into(idx, 1, *snap);
+        if (hr < 0) return hr;
+        if (snap->empty()) return E_BOUNDS;
+        tt::IInspectable *p = (*snap)[0];
+        if (!wr_poke(item, p)) return E_POINTER;
+        snap->clear();
         return S_OK;
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; uint32_t n = 0; { tt::ScopedLock l(mu_); n = (uint32_t)items_.size(); } *sz = n; return S_OK; }
@@ -15281,10 +15374,13 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         static constexpr GUID kVecViewConstraint = { 0x341dee1d, 0x6ac2, 0x5d06, { 0x90,0x26,0xb3,0x0a,0xda,0x20,0x56,0x65 } };
-        std::vector<tt::IInspectable *> snap = snapshot(0, UINT32_MAX);
+        tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> snap;
+        if (!snap) return E_OUTOFMEMORY;
+        HRESULT hr = snapshot_into(0, UINT32_MAX, *snap);
+        if (hr < 0) return hr;
         auto *view = new (std::nothrow) InspectableVectorViewImpl(
-            kVecViewConstraint, IID_IIterable_SpeechRecConstraint_, IID_IIterator_SpeechRecConstraint_, std::move(snap));
-        if (!view) { for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); } return E_OUTOFMEMORY; }
+            kVecViewConstraint, IID_IIterable_SpeechRecConstraint_, IID_IIterator_SpeechRecConstraint_, std::move(*snap));
+        if (!view) return E_OUTOFMEMORY;
         if (!wr_poke(v, static_cast<IVectorView_<tt::IInspectable *> *>(view))) { view->Release(); return E_POINTER; }
         return S_OK;
     }
@@ -15373,57 +15469,77 @@ public:
     }
     HRESULT WINAPI Clear() override
     {
-        std::vector<tt::IInspectable *> old;
-        { tt::ScopedLock l(mu_); old.swap(items_); for (auto *&p : old) if (retire_locked(p)) p = nullptr; }
-        tt::CallRefs refs;
-        for (auto *p : old) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-        for (auto *p : old) if (p) refs.undo(p);
+        tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> old;
+        if (!old) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(mu_);
+            if (readers_ && !items_.empty()) {
+                size_t need = 0;
+                if (!tt::checked_add(retired_.size(), items_.size(), &need) || !tt::try_vec_grow(retired_, need))
+                    return E_OUTOFMEMORY;
+            }
+            old->swap(items_);
+            for (auto *&p : *old) if (retire_locked(p)) p = nullptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
         if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!wr_poke(actual, (uint32_t)0)) return E_POINTER;
         if (cap == 0) return S_OK;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !items || !tt_mem_writable(items, bytes)) return E_POINTER;
-        std::vector<tt::IInspectable *> snap = snapshot(start, cap);
-        for (size_t i = 0; i < snap.size(); ++i) items[i] = snap[i];
-        *actual = (uint32_t)snap.size();
+        if (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !items || !zero_out(items, bytes)) return E_POINTER;
+        tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> snap;
+        if (!snap) return E_OUTOFMEMORY;
+        HRESULT hr = snapshot_into(start, cap, *snap);
+        if (hr < 0) return hr;
+        const uint32_t n = (uint32_t)snap->size();
+        const size_t nbytes = (size_t)n * sizeof(tt::IInspectable *);
+        if (n > 0 && !tt_poke_copy(items, snap->data(), nbytes)) {
+            (void)wr_poke_zero(items, nbytes);
+            return E_POINTER;
+        }
+        if (!wr_poke(actual, n)) {
+            if (n > 0) (void)wr_poke_zero(items, nbytes);
+            return E_POINTER;
+        }
+        snap->clear();
         return S_OK;
     }
     HRESULT WINAPI ReplaceAll(uint32_t count, tt::IInspectable *const *items) override
     {
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
-        tt::CallRefs refs;
-        tt::IInspectable **snap = nullptr;
+        tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> fresh;
+        tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> old;
+        if (!fresh || !old) return E_OUTOFMEMORY;
         if (count > 0) {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || !items || !tt_mem_readable(items, bytes)) return E_POINTER;
-            snap = (tt::IInspectable **)malloc(bytes);
-            if (!snap) return E_OUTOFMEMORY;
-            if (!tt_probe_peek_copy(snap, items, bytes)) { free(snap); return E_POINTER; }
+            if (!tt::try_vec_grow(*fresh, count)) return E_OUTOFMEMORY;
+            tt::BoxVec<tt::IInspectable *> snap;
+            if (!snap.v || !tt::try_vec_grow(*snap.v, count)) return E_OUTOFMEMORY;
+            snap.v->resize(count);
+            if (!tt_probe_peek_copy(snap.v->data(), items, bytes)) return E_POINTER;
             for (uint32_t i = 0; i < count; ++i)
-                if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
-            refs.hold(snap, free);
+                if ((*snap.v)[i] && !tt_probe_com_iface((*snap.v)[i], 3, true)) return E_INVALIDARG;
             for (uint32_t i = 0; i < count; ++i) {
-                tt::IInspectable *el = snap[i];
-                if (el) {
-                    { tt::AppCall app; el->AddRef(); }
-                    refs.hold(el, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-                }
+                tt::IInspectable *el = (*snap.v)[i];
+                if (el) { tt::AppCall app; el->AddRef(); }
+                fresh->push_back(el);
             }
         }
-        std::vector<tt::IInspectable *> fresh;
-        if (count > 0) {
-            fresh.assign(snap, snap + count);
-            for (uint32_t i = 0; i < count; ++i) if (snap[i]) refs.give(snap[i]);
-            refs.undo(snap);
+        {
+            tt::ScopedLock l(mu_);
+            if (readers_ && !items_.empty()) {
+                size_t need = 0;
+                if (!tt::checked_add(retired_.size(), items_.size(), &need) || !tt::try_vec_grow(retired_, need))
+                    return E_OUTOFMEMORY;
+            }
+            old->swap(items_);
+            items_.swap(*fresh);
+            for (auto *&p : *old) if (retire_locked(p)) p = nullptr;
         }
-        std::vector<tt::IInspectable *> old;
-        { tt::ScopedLock l(mu_); old.swap(items_); items_.swap(fresh); for (auto *&p : old) if (retire_locked(p)) p = nullptr; }
-        for (auto *p : old) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
-        for (auto *p : old) if (p) refs.undo(p);
         return S_OK;
     }
 };
@@ -19578,19 +19694,19 @@ public:
         HRESULT hr = E_FAIL;
         GUID giid = IID_IInputStream_mem_;
         { tt::AppCall app; hr = stm->QueryInterface(giid, (void **)&is); }
+        if (hr >= 0 && is) refs.hold(is, [](void *p) { tt::com_release_safe(static_cast<IInputStream_mem_ *>(p)); });
         refs.undo(stm);
         if (hr < 0 || !is) return hr < 0 ? hr : E_NOINTERFACE;
-        refs.hold(is, [](void *p) { tt::com_release_safe(static_cast<IInputStream_mem_ *>(p)); });
         if (!tt_probe_com_iface(is, 7, true)) return E_UNEXPECTED_;
         auto *tmp_buf = BufferImpl::make(count, nullptr, 0);
         if (!tmp_buf) return E_OUTOFMEMORY;
         refs.hold(tmp_buf);
         IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> *rop = nullptr;
         { tt::AppCall app; hr = is->ReadAsync(tmp_buf, count, opts, &rop); }
+        if (hr >= 0 && rop) refs.hold(rop, [](void *p) { tt::com_release_safe(static_cast<IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> *>(p)); });
         refs.undo(is);
         uint32_t nread = 0;
         if (hr >= 0 && rop) {
-            refs.hold(rop, [](void *p) { tt::com_release_safe(static_cast<IAsyncOperationWithProgress_<IBuffer_ *, uint32_t> *>(p)); });
             if (!tt_probe_com_iface(rop, 11, true)) {
                 hr = E_UNEXPECTED_;
             } else {

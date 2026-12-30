@@ -68,7 +68,7 @@ template <typename T>
 static inline HRESULT locked_poke_field(pthread_mutex_t &mu, const T &field, T *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    T v = tt::locked_copy(mu, field);
+    T v = ds::locked_copy(mu, field);
     return tt_probe_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
 }
 
@@ -3691,7 +3691,7 @@ public:
         if (!mt || !tt_probe_peek_copy(&snap, mt, sizeof(snap))) return E_POINTER;
         GUID accept_major;
         {
-            tt::ScopedLock l(filter_->lock_);
+            tt::UnwindLock l(filter_->lock_);
             accept_major = accept_major_;
         }
         if (accept_major != GUID_NULL_ && snap.majortype != accept_major) return S_FALSE;
@@ -3848,7 +3848,7 @@ struct StreamCtrlState {
         REFERENCE_TIME start_val = 0;
         if (ptStart && (!tt_mem_readable(ptStart, sizeof(*ptStart)) || !tt_probe_peek_copy(&start_val, ptStart, sizeof(start_val))))
             return E_POINTER;
-        tt::ScopedLock l(lk);
+        tt::UnwindLock l(lk);
         if (!ptStart) {
             info_.dwFlags &= ~(1u /* AM_STREAM_INFO_START_DEFINED */ | 4u /* DISCARDING */);
             info_.tStart = 0;
@@ -3871,7 +3871,7 @@ struct StreamCtrlState {
         REFERENCE_TIME stop_val = 0;
         if (ptStop && (!tt_mem_readable(ptStop, sizeof(*ptStop)) || !tt_probe_peek_copy(&stop_val, ptStop, sizeof(stop_val))))
             return E_POINTER;
-        tt::ScopedLock l(lk);
+        tt::UnwindLock l(lk);
         if (!ptStop) {
             info_.dwFlags &= ~(2u /* AM_STREAM_INFO_STOP_DEFINED */ | 0x10u /* STOP_SEND_EXTRA */);
             info_.dwFlags |= 4u;
@@ -3893,7 +3893,7 @@ struct StreamCtrlState {
     HRESULT get_info(pthread_mutex_t &lk, void *pInfo)
     {
         if (!pInfo || !tt_mem_writable(pInfo, sizeof(AM_STREAM_INFO_DS))) return E_POINTER;
-        AM_STREAM_INFO_DS snap = tt::locked_copy(lk, info_);
+        AM_STREAM_INFO_DS snap = ds::locked_copy(lk, info_);
         return tt_probe_poke_copy(pInfo, &snap, sizeof(snap)) ? S_OK : E_POINTER;
     }
 };
@@ -4019,7 +4019,7 @@ public:
         std::shared_ptr<IMemAllocator_> old_a;
         std::shared_ptr<IMemInputPin_> old_i;
         {
-            tt::ScopedLock l(filter_->lock_);
+            tt::UnwindLock l(filter_->lock_);
             old_a.swap(rec_alloc_ref_);
             rec_alloc_ref_.swap(ra);
             old_i.swap(rec_input_ref_);
@@ -4121,7 +4121,7 @@ public:
             std::shared_ptr<IMemAllocator_> old_a;
             std::shared_ptr<IMemInputPin_> old_i;
             {
-                tt::ScopedLock l(filter_->lock_);
+                tt::UnwindLock l(filter_->lock_);
                 if (!alloc_) old_a.swap(rec_alloc_ref_);
                 if (!input_) old_i.swap(rec_input_ref_);
             }
@@ -4140,7 +4140,7 @@ public:
     void buffer_props(ALLOCATOR_PROPERTIES *p) override
     {
         if (fmt_kind_ == 8) {
-            tt::ScopedLock l(filter_->lock_);
+            tt::UnwindLock l(filter_->lock_);
             LONG def_cb = 32000;
             if (mt_.formattype == kFORMAT_WaveFormatEx && mt_.pbFormat && mt_.cbFormat >= 16) {
                 const auto *wf = (const WAVEFORMATEX_DS *)mt_.pbFormat;
@@ -4486,7 +4486,7 @@ public:
             bool has_rec_fmt = false;
             WAVEFORMATEX_DS rec_fmt_snap{};
             {
-                tt::ScopedLock l(filter_->lock_);
+                tt::UnwindLock l(filter_->lock_);
                 has_rec_fmt = rec_fmt_set_;
                 rec_fmt_snap = rec_fmt_;
             }
@@ -4747,7 +4747,7 @@ HRESULT WINAPI GenericOutBufNeg::SuggestAllocatorProperties(const ALLOCATOR_PROP
 {
     ALLOCATOR_PROPERTIES prop{};
     if (!pprop || !tt_mem_readable(pprop, sizeof(*pprop)) || !tt_probe_peek_copy(&prop, pprop, sizeof(prop))) return E_POINTER;
-    tt::ScopedLock l(pin_->filter_->lock_);
+    tt::UnwindLock l(pin_->filter_->lock_);
     pin_->rec_alloc_ = prop;
     pin_->rec_alloc_set_ = true;
     return S_OK;
@@ -4759,7 +4759,7 @@ HRESULT WINAPI GenericOutBufNeg::GetAllocatorProperties(ALLOCATOR_PROPERTIES *pp
     ALLOCATOR_PROPERTIES fallback{};
     bool conn = false;
     {
-        tt::ScopedLock l(pin_->filter_->lock_);
+        tt::UnwindLock l(pin_->filter_->lock_);
         conn = pin_->connected();
         if (conn) {
             if (pin_->alloc_) a = pin_->rec_alloc_ref_;
@@ -4808,7 +4808,7 @@ HRESULT WINAPI GenericOutStreamCfg::SetFormat(AM_MEDIA_TYPE *pmt)
     if (!tt_peek_copy(&wf, snap.pbFormat, copy_cb)) return (HRESULT)0x80040200;
     if (wf.wFormatTag != 1 || wf.nChannels < 1 || wf.nChannels > 2 || !wf.nSamplesPerSec)
         return (HRESULT)0x80040200;
-    tt::ScopedLock l(pin_->filter_->lock_);
+    tt::UnwindLock l(pin_->filter_->lock_);
     pin_->rec_fmt_ = wf;
     pin_->rec_fmt_set_ = true;
     return S_OK;
@@ -4987,17 +4987,17 @@ public:
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI get_FrequencyDivider(ULONG *v) override { return locked_poke_field(owner_->lock_, freq_div_, v); }
-        HRESULT WINAPI put_FrequencyDivider(ULONG v) override { if (v != 1 && v != 2 && v != 4) return E_INVALIDARG; tt::ScopedLock l(owner_->lock_); freq_div_ = v; return S_OK; }
+        HRESULT WINAPI put_FrequencyDivider(ULONG v) override { if (v != 1 && v != 2 && v != 4) return E_INVALIDARG; tt::UnwindLock l(owner_->lock_); freq_div_ = v; return S_OK; }
         HRESULT WINAPI get_DecoderAccuracy(ULONG *v) override { return locked_poke_field(owner_->lock_, accuracy_, v); }
-        HRESULT WINAPI put_DecoderAccuracy(ULONG v) override { if (v > 3) return E_INVALIDARG; tt::ScopedLock l(owner_->lock_); accuracy_ = v; return S_OK; }
+        HRESULT WINAPI put_DecoderAccuracy(ULONG v) override { if (v > 3) return E_INVALIDARG; tt::UnwindLock l(owner_->lock_); accuracy_ = v; return S_OK; }
         HRESULT WINAPI get_Stereo(ULONG *v) override { return locked_poke_field(owner_->lock_, stereo_, v); }
-        HRESULT WINAPI put_Stereo(ULONG v) override { if (v != 1 && v != 2) return E_INVALIDARG; tt::ScopedLock l(owner_->lock_); stereo_ = v; return S_OK; }
+        HRESULT WINAPI put_Stereo(ULONG v) override { if (v != 1 && v != 2) return E_INVALIDARG; tt::UnwindLock l(owner_->lock_); stereo_ = v; return S_OK; }
         HRESULT WINAPI get_DecoderWordSize(ULONG *v) override { return locked_poke_field(owner_->lock_, word_size_, v); }
-        HRESULT WINAPI put_DecoderWordSize(ULONG v) override { if (v != 8 && v != 16) return E_INVALIDARG; tt::ScopedLock l(owner_->lock_); word_size_ = v; return S_OK; }
+        HRESULT WINAPI put_DecoderWordSize(ULONG v) override { if (v != 8 && v != 16) return E_INVALIDARG; tt::UnwindLock l(owner_->lock_); word_size_ = v; return S_OK; }
         HRESULT WINAPI get_IntegerDecode(ULONG *v) override { return locked_poke_field(owner_->lock_, int_decode_, v); }
-        HRESULT WINAPI put_IntegerDecode(ULONG v) override { if (v > 1) return E_INVALIDARG; tt::ScopedLock l(owner_->lock_); int_decode_ = v; return S_OK; }
+        HRESULT WINAPI put_IntegerDecode(ULONG v) override { if (v > 1) return E_INVALIDARG; tt::UnwindLock l(owner_->lock_); int_decode_ = v; return S_OK; }
         HRESULT WINAPI get_DualMode(ULONG *v) override { return locked_poke_field(owner_->lock_, dual_mode_, v); }
-        HRESULT WINAPI put_DualMode(ULONG v) override { if (v > 2) return E_INVALIDARG; tt::ScopedLock l(owner_->lock_); dual_mode_ = v; return S_OK; }
+        HRESULT WINAPI put_DualMode(ULONG v) override { if (v > 2) return E_INVALIDARG; tt::UnwindLock l(owner_->lock_); dual_mode_ = v; return S_OK; }
         HRESULT WINAPI get_AudioFormat(void *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(MPEG1WAVEFORMAT_DS))) return E_POINTER;
@@ -5327,7 +5327,7 @@ public:
     {
         DsRefPtr<ColorConvState> st;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             st = color_state_;
         }
         if (st) st->clear_pending();
@@ -5336,7 +5336,7 @@ public:
     {
         DsRefPtr<ColorConvState> st;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             st.swap(color_state_);
         }
         if (st) st->deactivate();
@@ -5404,7 +5404,7 @@ public:
         std::shared_ptr<IMemAllocator_> a;
         std::vector<HANDLE> detached;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             th = rec_thread_; rec_thread_ = nullptr;
             ctx = rec_ctx_; rec_ctx_ = nullptr;
             if (decommit) {
@@ -5425,7 +5425,7 @@ public:
     {
         std::vector<IMediaSample_ *> drop;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             drop.swap(rec_held_);
         }
         for (auto *s : drop) if (s) s->Release();
@@ -5434,7 +5434,7 @@ public:
     {
         std::shared_ptr<IMemAllocator_> a;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!outs_.empty()) a = outs_[0]->rec_alloc_ref_;
         }
         if (!a) return;
@@ -5445,7 +5445,7 @@ public:
             held.push_back(s);
         }
         if (!held.empty()) {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             rec_held_.insert(rec_held_.end(), held.begin(), held.end());
         }
     }
@@ -5556,7 +5556,7 @@ public:
             std::shared_ptr<IMemInputPin_> inp;
             bool already = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 already = (rec_thread_ != nullptr);
                 if (!already && !outs_.empty()) {
                     a = outs_[0]->rec_alloc_ref_;
@@ -5571,7 +5571,7 @@ public:
                 if (th) {
                     bool keep = false, detached = false;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::UnwindLock l(lock_);
                         if (!rec_thread_ && state_ == State_Running) {
                             rec_ctx_ = ctx;
                             rec_thread_ = th;
@@ -5755,7 +5755,7 @@ public:
                     AM_MEDIA_TYPE copy{}, old_mt{};
                     if (safe_mt_copy(&copy, in_dyn) >= 0) {
                         {
-                            tt::ScopedLock l(lock_);
+                            tt::UnwindLock l(lock_);
                             old_mt = in_->mt_;
                             in_->mt_ = copy;
                         }
@@ -5769,7 +5769,7 @@ public:
             {
                 DsRefPtr<ColorConvState> st;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::UnwindLock l(lock_);
                     st = color_state_;
                 }
                 if (st) {
@@ -5785,7 +5785,7 @@ public:
                     AM_MEDIA_TYPE copy{}, old_mt{};
                     if (safe_mt_copy(&copy, pre_dyn) >= 0) {
                         {
-                            tt::ScopedLock l(lock_);
+                            tt::UnwindLock l(lock_);
                             old_mt = op->mt_;
                             op->mt_ = copy;
                         }
@@ -5808,7 +5808,7 @@ public:
                     AM_MEDIA_TYPE copy{}, old_mt{};
                     if (safe_mt_copy(&copy, dyn) >= 0) {
                         {
-                            tt::ScopedLock l(lock_);
+                            tt::UnwindLock l(lock_);
                             old_mt = op->mt_;
                             op->mt_ = copy;
                         }
@@ -5832,7 +5832,7 @@ public:
                 MtSnap in_snap, out_snap;
                 bool have_in = false, have_out = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::UnwindLock l(lock_);
                     have_out = out_snap.copy_from_locked(op->mt_);
                     if (in_) have_in = in_snap.copy_from_locked(in_->mt_);
                 }
@@ -5893,7 +5893,7 @@ public:
                 AM_MEDIA_TYPE copy{}, old_mt{};
                 if (safe_mt_copy(&copy, dyn) >= 0) {
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::UnwindLock l(lock_);
                         old_mt = op->mt_;
                         op->mt_ = copy;
                     }
@@ -5910,7 +5910,7 @@ public:
             DWORD in_sub_d1 = 0;
             bool have_in = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (op->mt_.pbFormat && op->mt_.cbFormat >= sizeof(VIDEOINFOHEADER_))
                     memcpy(&out_vh, op->mt_.pbFormat, sizeof(out_vh));
                 out_sample_sz = op->mt_.lSampleSize;
@@ -5989,7 +5989,7 @@ public:
             tt::BoxVec<BYTE> in_fmt, out_fmt;
             if (!in_fmt.v || !out_fmt.v) return E_OUTOFMEMORY;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= 16 && op->mt_.pbFormat && op->mt_.cbFormat >= 16) {
                     if (!tt::try_vec_grow(*in_fmt.v, in_->mt_.cbFormat) ||
                         !tt::try_vec_grow(*out_fmt.v, op->mt_.cbFormat))
@@ -6093,7 +6093,7 @@ public:
             DWORD sample_rate = 44100;
             WORD out_ch = 2, out_bits = 16;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (clsid_ == CLSID_CMpegAudioCodec && in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= sizeof(MPEG1WAVEFORMAT_DS)) {
                     MPEG1WAVEFORMAT_DS mwf{};
                     memcpy(&mwf, in_->mt_.pbFormat, sizeof(mwf));
@@ -6271,7 +6271,7 @@ public:
             {
                 MtSnap out_mt_snap;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::UnwindLock l(lock_);
                     if (!out_mt_snap.copy_from_locked(op->mt_)) return E_OUTOFMEMORY;
                 }
                 out_sample_sz = out_mt_snap.mt.lSampleSize;
@@ -6393,7 +6393,7 @@ public:
                     MtSnap out_mt_snap;
                     bool have_mt = false;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::UnwindLock l(lock_);
                         have_mt = out_mt_snap.copy_from_locked(op->mt_);
                     }
                     out_sample_sz = out_mt_snap.mt.lSampleSize;
@@ -6560,7 +6560,7 @@ void GenericOutPin::sync_color_out_alloc()
     DsRefPtr<ColorConvState> st;
     std::shared_ptr<IMemAllocator_> a;
     {
-        tt::ScopedLock l(tf->lock_);
+        tt::UnwindLock l(tf->lock_);
         st = tf->color_state_;
         a = rec_alloc_ref_;
     }
@@ -6570,7 +6570,7 @@ HRESULT GenericInPin::receive_can_block()
 {
     std::shared_ptr<IMemInputPin_> inp;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         for (size_t i = 0; ; ++i) {
             ds::BasePin *p = filter_->pin(i);
             if (!p) break;
@@ -6594,7 +6594,7 @@ HRESULT GenericInPin::on_connect(IPin_ *)
             if (st) {
                 std::shared_ptr<IMemAllocator_> out_a;
                 {
-                    tt::ScopedLock l(tf->lock_);
+                    tt::UnwindLock l(tf->lock_);
                     if (!tf->outs_.empty() && tf->outs_[0] && tf->outs_[0]->connected())
                         out_a = tf->outs_[0]->rec_alloc_ref_;
                     st->active = true;
@@ -6854,7 +6854,7 @@ public:
         {
             if (!streams || !tt_mem_writable(streams, sizeof(*streams))) return E_POINTER;
             DWORD n;
-            { tt::ScopedLock l(owner_->lock_); n = (DWORD)owner_->outs_.size(); }
+            { tt::UnwindLock l(owner_->lock_); n = (DWORD)owner_->outs_.size(); }
             return ds_poke(streams, n) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI Info(LONG index, AM_MEDIA_TYPE **media_type, DWORD *flags, LCID *lcid,
@@ -6869,7 +6869,7 @@ public:
             if (unknown) { if (!tt_mem_writable(unknown, sizeof(*unknown))) return E_POINTER; *unknown = nullptr; }
             PullSplitterOutPin *pin = nullptr;
             {
-                tt::ScopedLock l(owner_->lock_);
+                tt::UnwindLock l(owner_->lock_);
                 if (index < 0 || (size_t)index >= owner_->outs_.size()) return S_FALSE;
                 pin = owner_->outs_[(size_t)index];
             }
@@ -6917,7 +6917,7 @@ public:
         }
         HRESULT WINAPI Enable(LONG index, DWORD) override
         {
-            tt::ScopedLock l(owner_->lock_);
+            tt::UnwindLock l(owner_->lock_);
             if (index < 0 || (size_t)index >= owner_->outs_.size()) return E_INVALIDARG;
             return S_OK;
         }
@@ -7432,7 +7432,7 @@ public:
         tt::BoxVec<PullSplitterOutPin *> act;
         if (!act.v) return;
         {
-            tt::ScopedLock l(self->lock_);
+            tt::UnwindLock l(self->lock_);
             for (auto *op : self->outs_) {
                 if (op->connected() && tt::try_vec_grow(*act.v, act.v->size() + 1u))
                     act.v->push_back(op);
@@ -7564,7 +7564,7 @@ public:
     {
         HANDLE th = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             __atomic_store_n(&stop_worker_, true, __ATOMIC_RELEASE);
             th = worker_;
             worker_ = nullptr;
@@ -7602,7 +7602,7 @@ public:
         tt::BoxVec<PullSplitterOutPin *> pins;
         if (!pins.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             while (stopping_ && !tt_process_only_exiter()) cond_wait();   /* a concurrent Stop() owns the join */
             if (state_ == State_Stopped || tt_process_only_exiter()) return S_OK;
             if (!tt::try_vec_grow(*pins.v, outs_.size())) return E_OUTOFMEMORY;
@@ -7622,7 +7622,7 @@ public:
         for (;;) {
             HANDLE th = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 th = worker_;
                 worker_ = nullptr;
                 if (!th) {
@@ -7794,7 +7794,7 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
         std::vector<PullSplitterOutPin *> snap;
         bool active = false;
         {
-            tt::ScopedLock l(pin_->sf_->lock_);
+            tt::UnwindLock l(pin_->sf_->lock_);
             active = (pin_->sf_->state_ != State_Stopped);
             if (active) {
                 snap = pin_->sf_->outs_;
@@ -7806,7 +7806,7 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
             pin_->sf_->stop_streaming();
             for (auto *o : snap) if (o->connected_locked()) o->deliver_end_flush();
             {
-                tt::ScopedLock l(pin_->sf_->lock_);
+                tt::UnwindLock l(pin_->sf_->lock_);
                 if (pin_->sf_->state_ != State_Stopped && !pin_->sf_->stopping_ && !pin_->sf_->worker_) {
                     __atomic_store_n(&pin_->sf_->stop_worker_, false, __ATOMIC_RELEASE);
                     pin_->sf_->worker_ = ds::thread_start(PullSplitterFilter::stream_proc, pin_->sf_);
@@ -13701,7 +13701,7 @@ public:
         if (hr < 0) return hr;
         bool send_now = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (state_ == State_Running && eos_ && !complete_sent_) {
                 complete_sent_ = true;
                 send_now = true;
@@ -13788,7 +13788,7 @@ public:
     {
         bool send_now = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             eos_ = true;
             if (state_ == State_Running && !complete_sent_) {
                 complete_sent_ = true;
@@ -13827,7 +13827,7 @@ ULONG WINAPI FileWriterPersistStream::Release() { return owner_->Release(); }
 HRESULT WINAPI FileWriterPersistStream::GetClassID(GUID *clsid) { return owner_->GetClassID(clsid); }
 HRESULT WINAPI FileWriterPersistStream::IsDirty()
 {
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     return dirty_ ? S_OK : S_FALSE;
 }
 HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
@@ -13866,7 +13866,7 @@ HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
     }
     refs.undo(stm);
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         owner_->mode_ = hdr[1] & 1u;
         owner_->file_ = std::move(*path);
         dirty_ = false;
@@ -13886,7 +13886,7 @@ HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
     tt::Box<std::u16string> path;
     if (!path) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         mode = owner_->mode_;
         if (!tt::try_str_reserve(*path, owner_->file_.size())) return E_OUTOFMEMORY;
         *path = owner_->file_;
@@ -13916,7 +13916,7 @@ HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
     }
     refs.undo(stm);
     if (hr >= 0 && fClearDirty) {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         dirty_ = false;
     }
     return hr;
@@ -13925,7 +13925,7 @@ HRESULT WINAPI FileWriterPersistStream::GetSizeMax(uint64_t *pcbSize)
 {
     if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER;
     uint64_t sz;
-    { tt::ScopedLock l(owner_->lock_); sz = 3 * sizeof(DWORD) + (uint64_t)owner_->file_.size() * sizeof(char16_t); }
+    { tt::UnwindLock l(owner_->lock_); sz = 3 * sizeof(DWORD) + (uint64_t)owner_->file_.size() * sizeof(char16_t); }
     return tt_probe_poke_copy(pcbSize, &sz, sizeof(sz)) ? S_OK : E_POINTER;
 }
 
@@ -13945,7 +13945,7 @@ HRESULT WINAPI FileWriterSink::SetFileName(const WCHAR *pszFileName, const AM_ME
     }
     std::shared_ptr<AM_MEDIA_TYPE> old_mt;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         owner_->file_ = std::move(s);
         owner_->pstream_.dirty_ = true;
         old_mt.swap(owner_->mt_);
@@ -13964,7 +13964,7 @@ HRESULT WINAPI FileWriterSink::GetCurFile(WCHAR **ppszFileName, AM_MEDIA_TYPE *p
     std::u16string f;
     std::shared_ptr<AM_MEDIA_TYPE> cur_mt;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         if (!tt::try_str_reserve(f, owner_->file_.size())) return E_OUTOFMEMORY;
         f.assign(owner_->file_);
         cur_mt = owner_->mt_;
@@ -13996,7 +13996,7 @@ HRESULT WINAPI FileWriterSink::GetCurFile(WCHAR **ppszFileName, AM_MEDIA_TYPE *p
 HRESULT WINAPI FileWriterSink::SetMode(DWORD dwFlags)
 {
     if (dwFlags & ~1u /* AM_FILE_OVERWRITE */) return E_INVALIDARG;
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->mode_ = dwFlags;
     owner_->pstream_.dirty_ = true;
     return S_OK;
@@ -14070,7 +14070,7 @@ public:
             {
                 std::u16string key;
                 if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
-                tt::ScopedLock l(pin_->filter_->lock_);
+                tt::UnwindLock l(pin_->filter_->lock_);
                 auto it = props_.find(key);
                 if (it == props_.end()) return E_INVALIDARG;
                 cur = it->second;
@@ -14098,7 +14098,7 @@ public:
             if (hr < 0) return hr;
             DsRefPtr<OwnedVar> old;
             {
-                tt::ScopedLock l(pin_->filter_->lock_);
+                tt::UnwindLock l(pin_->filter_->lock_);
                 refs.give(nv_raw);
                 DsRefPtr<OwnedVar> nv(nv_raw);
                 auto it = props_.find(*key);
@@ -14277,7 +14277,7 @@ public:
             {
                 std::shared_ptr<IMemInputPin_> inp;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::UnwindLock l(lock_);
                     if (out_ && out_->connected()) inp = out_->rec_input_ref_;
                 }
                 if (inp && !hold_shared(refs, std::move(inp), &raw_inp)) return E_OUTOFMEMORY;
@@ -14369,7 +14369,7 @@ ULONG WINAPI AviMuxConfigTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI AviMuxConfigTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI AviMuxConfigTearOff::SetMasterStream(LONG iStream)
 {
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->master_stream_ = iStream;
     return S_OK;
 }
@@ -14379,7 +14379,7 @@ HRESULT WINAPI AviMuxConfigTearOff::GetMasterStream(LONG *pStream)
 }
 HRESULT WINAPI AviMuxConfigTearOff::SetOutputCompatibilityIndex(BOOL fOldIndex)
 {
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->old_index_ = fOldIndex ? TRUE : FALSE;
     return S_OK;
 }
@@ -14396,7 +14396,7 @@ HRESULT WINAPI AviMuxInterleavingTearOff::put_Mode(int mode)
     if (mode < 0 || mode > 3) return E_INVALIDARG;
     bool need_reconn = false;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         if (owner_->interleave_mode_ != mode) {
             owner_->interleave_mode_ = mode;
             if (owner_->out_->connected()) need_reconn = true;
@@ -14420,7 +14420,7 @@ HRESULT WINAPI AviMuxInterleavingTearOff::put_Interleaving(const REFERENCE_TIME 
     REFERENCE_TIME iv = 0, pr = 0;
     if (prtInterleave && (!tt_mem_readable(prtInterleave, sizeof(*prtInterleave)) || !tt_probe_peek_copy(&iv, prtInterleave, sizeof(iv)))) return E_POINTER;
     if (prtPreroll && (!tt_mem_readable(prtPreroll, sizeof(*prtPreroll)) || !tt_probe_peek_copy(&pr, prtPreroll, sizeof(pr)))) return E_POINTER;
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     if (prtInterleave) owner_->interleave_time_ = iv;
     if (prtPreroll) owner_->preroll_time_ = pr;
     return S_OK;
@@ -14431,7 +14431,7 @@ HRESULT WINAPI AviMuxInterleavingTearOff::get_Interleaving(REFERENCE_TIME *prtIn
     if (prtPreroll && !tt_mem_writable(prtPreroll, sizeof(*prtPreroll))) return E_POINTER;
     REFERENCE_TIME iv, pr;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         iv = owner_->interleave_time_;
         pr = owner_->preroll_time_;
     }
@@ -14481,7 +14481,7 @@ HRESULT WINAPI AviMuxSeekingTearOff::IsUsingTimeFormat(const GUID *fmt)
     if (!fmt || !tt_mem_readable(fmt, sizeof(GUID))) return E_POINTER;
     GUID g{};
     memcpy(&g, fmt, sizeof(GUID));
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     if (g == owner_->time_format_) return S_OK;
     if (owner_->time_format_ == TIME_FORMAT_MEDIA_TIME && g == TIME_FORMAT_BYTE) return S_OK;
     return S_FALSE;
@@ -14492,7 +14492,7 @@ HRESULT WINAPI AviMuxSeekingTearOff::SetTimeFormat(const GUID *fmt)
     GUID g{};
     memcpy(&g, fmt, sizeof(GUID));
     if (!(g == TIME_FORMAT_MEDIA_TIME) && !(g == TIME_FORMAT_BYTE)) return E_INVALIDARG;
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->time_format_ = g;
     return S_OK;
 }
@@ -15501,7 +15501,7 @@ public:
         if (flushing_) return S_FALSE;
         return input && eos_ ? VFW_E_SAMPLE_REJECTED_EOS : S_OK;
     }
-    HRESULT gate(unsigned gen, bool input) { tt::ScopedLock l(lock_); return gate_locked(gen, input); }
+    HRESULT gate(unsigned gen, bool input) { tt::UnwindLock l(lock_); return gate_locked(gen, input); }
     static void snap_over(void *self)
     {
         if (!self) return;
@@ -15510,7 +15510,7 @@ public:
             tt::PlainLock l(f->lock_);
             if (--f->snap_inflight_ == 0) f->cond_broadcast_plain();
         } else {
-            tt::ScopedLock l(f->lock_);
+            tt::UnwindLock l(f->lock_);
             if (--f->snap_inflight_ == 0) f->cond_broadcast();
         }
     }
@@ -15522,7 +15522,7 @@ public:
             tt::PlainLock l(f->lock_);
             f->eos_ = false;
         } else {
-            tt::ScopedLock l(f->lock_);
+            tt::UnwindLock l(f->lock_);
             f->eos_ = false;
         }
     }
@@ -15589,7 +15589,7 @@ public:
     HRESULT pause_locked()
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!dmo_ && !inner_unk_) return E_FAIL;
             if (state_ == State_Paused) return S_OK;
             if (state_ != State_Stopped) {
@@ -15625,7 +15625,7 @@ public:
             return commit_hr;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             state_ = State_Paused;
             flushing_ = false;
             eos_ = false;
@@ -15646,7 +15646,7 @@ public:
         self_pin.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
         tt::UnwindLock sl(state_lock_);
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!dmo_ && !inner_unk_) return E_FAIL;
             if (state_ == State_Stopped) return S_OK;
             state_ = State_Stopped;   /* now: an exception below must not leave the filter half stopped */
@@ -15689,7 +15689,7 @@ public:
         tt::UnwindLock sl(state_lock_);
         bool need_pause = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (!dmo_ && !inner_unk_) return E_FAIL;
             if (state_ == State_Running) { start_ = start; return S_OK; }
             need_pause = (state_ == State_Stopped);
@@ -15699,7 +15699,7 @@ public:
             if (hr < 0) return hr;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             start_ = start;
             state_ = State_Running;
             cond_broadcast();
@@ -15819,7 +15819,7 @@ public:
         DWORD nout = 0;
         unsigned gen;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             gen = stop_gen_;
             if (HRESULT ghr = gate_locked(gen, true); ghr != S_OK) return ghr;
             for (ds::BasePin *p : pins_) {
@@ -15885,7 +15885,7 @@ public:
         tt::CallRefs self_pin;
         self_pin.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             flushing_ = true;
         }
         tt::CallRefs refs;
@@ -15903,7 +15903,7 @@ public:
         {
             tt::UnwindLock stl(stream_lock_);
             {
-                tt::ScopedLock l(lock_);   /* before the DMO's Flush, which can raise; a Receive waits for stream_lock_ */
+                tt::UnwindLock l(lock_);   /* before the DMO's Flush, which can raise; a Receive waits for stream_lock_ */
                 flushing_ = false;
                 eos_ = false;
             }
@@ -15986,7 +15986,7 @@ public:
         tt::IUnknown *iu = nullptr;
         std::shared_ptr<IMediaObject_> cur;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             iu = inner_unk_;
             cur = dmo_;
         }
@@ -16021,7 +16021,7 @@ public:
         std::shared_ptr<IMediaObject_> old_dmo;
         std::shared_ptr<IWMResizerProps_> old_rp;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             iu = inner_unk_; inner_unk_ = nullptr;
             old_rp = std::move(rp_);
             old_dmo = std::move(dmo_);
@@ -16048,7 +16048,7 @@ public:
         std::shared_ptr<IMediaObject_> cur_dmo;
         std::shared_ptr<IWMResizerProps_> cur_rp;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             iu = inner_unk_;
             cur_dmo = dmo_;
             cur_rp = rp_;
@@ -16076,7 +16076,7 @@ ULONG WINAPI DmoWrapperMediaObjectTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI DmoWrapperMediaObjectTearOff::Release() { return owner_->Release(); }
 std::shared_ptr<IMediaObject_> DmoWrapperMediaObjectTearOff::snap()
 {
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     return owner_->dmo_;
 }
 
@@ -16085,7 +16085,7 @@ ULONG WINAPI DmoWrapperResizerPropsTearOff::AddRef() { return owner_->AddRef(); 
 ULONG WINAPI DmoWrapperResizerPropsTearOff::Release() { return owner_->Release(); }
 std::shared_ptr<IWMResizerProps_> DmoWrapperResizerPropsTearOff::snap()
 {
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     return owner_->rp_;
 }
 
@@ -16264,7 +16264,7 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
     (void)category;
     if (!tt_mem_readable(&clsid, sizeof(GUID)) || !tt_mem_readable(&category, sizeof(GUID))) return E_POINTER;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         if (owner_->dmo_ || owner_->inner_unk_) return E_UNEXPECTED;
     }
     GUID c{}, cat{};
@@ -16318,7 +16318,7 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
     std::shared_ptr<IMediaObject_> dead_mo;
     std::shared_ptr<IWMResizerProps_> dead_rp;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         if (owner_->dmo_ || owner_->inner_unk_) {
             already_init = true;
         } else {
@@ -16402,7 +16402,7 @@ HRESULT WINAPI DmoWrapperPersistStreamTearOff::Save(void *pStm, BOOL)
     refs.hold(stm, [](void *x) { tt::com_release_safe(static_cast<ISeqStream_ds *>(x)); });
     GUID g[2]{};
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         g[0] = owner_->dmo_clsid_;
         g[1] = owner_->dmo_cat_;
     }
@@ -16664,7 +16664,7 @@ public:
             std::shared_ptr<IMemAllocator_> old_a;
             std::shared_ptr<IMemInputPin_> old_i;
             {
-                tt::ScopedLock l(filter_->lock_);
+                tt::UnwindLock l(filter_->lock_);
                 old_a.swap(alloc_ref_); alloc_ref_.swap(ra);
                 old_i.swap(input_ref_); input_ref_.swap(ri);
             }
@@ -16680,7 +16680,7 @@ public:
             std::shared_ptr<IMemAllocator_> old_a;
             std::shared_ptr<IMemInputPin_> old_i;
             {
-                tt::ScopedLock l(filter_->lock_);
+                tt::UnwindLock l(filter_->lock_);
                 if (!alloc_) old_a.swap(alloc_ref_);
                 if (!input_) old_i.swap(input_ref_);
             }
@@ -16794,7 +16794,7 @@ public:
         std::vector<HANDLE> ths;
         std::vector<std::shared_ptr<IMemAllocator_>> allocs;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             ths.swap(workers_);
             if (decommit) {
                 for (ds::BasePin *p : pins_) {
@@ -16813,7 +16813,7 @@ public:
     {
         stop_workers(true);
         std::shared_ptr<tt::IUnknown> drop_r;
-        { tt::ScopedLock l(lock_); drop_r.swap(wm_reader_); }
+        { tt::UnwindLock l(lock_); drop_r.swap(wm_reader_); }
         drop_r.reset();
     }
 
@@ -16826,7 +16826,7 @@ public:
         std::vector<std::shared_ptr<AM_MEDIA_TYPE>> vid_mts, aud_mts;
         if (asf_read_file_head(f, head, 65536))
             asf_parse_header_types(head, vid_mts, aud_mts);
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (pins_.empty()) {
             auto *v = new (std::nothrow) AsfOutPin(this, DSW("Raw Video 0"), MEDIATYPE_Video, std::move(vid_mts));
             auto *a = new (std::nothrow) AsfOutPin(this, DSW("Raw Audio 1"), MEDIATYPE_Audio, std::move(aud_mts));
@@ -16840,7 +16840,7 @@ public:
     {
         if (g) {
             std::u16string f;
-            { tt::ScopedLock l(lock_); f = file_; }
+            { tt::UnwindLock l(lock_); f = file_; }
             if (!f.empty()) {
                 HRESULT hr = open_file(f);
                 if (hr < 0) return hr;
@@ -16851,7 +16851,7 @@ public:
 
     HRESULT WINAPI Stop() override
     {
-        { tt::ScopedLock l(lock_); if (pins_.empty()) return E_FAIL; }
+        { tt::UnwindLock l(lock_); if (pins_.empty()) return E_FAIL; }
         stop_workers(true);
         return SafeBaseFilter::Stop();
     }
@@ -16862,7 +16862,7 @@ public:
         stop_workers(false);
         std::vector<StreamPinTarget> targets;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             for (ds::BasePin *p : pins_) {
                 auto *op = static_cast<AsfOutPin *>(p);
                 if (op->alloc_ref_ && op->input_ref_)
@@ -16890,7 +16890,7 @@ public:
             }
             bool keep = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (state_ == State_Running && workers_.empty()) {
                     workers_.swap(spawned);
                     keep = true;
@@ -16902,9 +16902,9 @@ public:
         }
         return hr;
     }
-    HRESULT on_stop() override  { tt::ScopedLock l(lock_); return pins_.empty() ? E_FAIL : S_OK; }
-    HRESULT on_pause() override { tt::ScopedLock l(lock_); return pins_.empty() ? E_FAIL : S_OK; }
-    HRESULT on_run() override   { tt::ScopedLock l(lock_); return pins_.empty() ? E_FAIL : S_OK; }
+    HRESULT on_stop() override  { tt::UnwindLock l(lock_); return pins_.empty() ? E_FAIL : S_OK; }
+    HRESULT on_pause() override { tt::UnwindLock l(lock_); return pins_.empty() ? E_FAIL : S_OK; }
+    HRESULT on_run() override   { tt::UnwindLock l(lock_); return pins_.empty() ? E_FAIL : S_OK; }
 
     HRESULT query_extra(const GUID &iid, void **out) override
     {
@@ -16920,14 +16920,14 @@ public:
         }
         if (iid == IID_IWMHeaderInfo_ds || iid == IID_IWMReaderAdvanced_ds || iid == IID_IWMReaderAdvanced2_ds) {
             std::shared_ptr<tt::IUnknown> rdr;
-            { tt::ScopedLock l(lock_); rdr = wm_reader_; }
+            { tt::UnwindLock l(lock_); rdr = wm_reader_; }
             if (!rdr) {
                 typedef HRESULT (WINAPI *wmcr_t)(tt::IUnknown *, DWORD, tt::IUnknown **);
                 auto fn = (wmcr_t)tt_builtin_lookup("wmvcore", "WMCreateReader");
                 tt::IUnknown *raw = nullptr;
                 if (fn && fn(nullptr, 0, &raw) >= 0 && raw) {
                     rdr = make_com_shared(raw, false);
-                    tt::ScopedLock l(lock_);
+                    tt::UnwindLock l(lock_);
                     if (!wm_reader_) wm_reader_ = rdr;
                     else rdr = wm_reader_;
                 }
@@ -16954,13 +16954,13 @@ HRESULT WINAPI WMAsfFileSource::Load(const WCHAR *file, const AM_MEDIA_TYPE *mt)
     if (!safe_read_wstr(file, 4096, &s)) return E_POINTER;
     bool in_graph = false;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         if (!owner_->file_.empty()) return E_FAIL;
         owner_->file_ = s;
         in_graph = owner_->graph_ != nullptr;
     }
     HRESULT hr = in_graph ? owner_->open_file(s) : S_OK;
-    if (hr < 0) { tt::ScopedLock l(owner_->lock_); owner_->file_.clear(); }   /* not loaded: a later Load may try again */
+    if (hr < 0) { tt::UnwindLock l(owner_->lock_); owner_->file_.clear(); }   /* not loaded: a later Load may try again */
     return hr;
 }
 HRESULT WINAPI WMAsfFileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
@@ -16969,7 +16969,7 @@ HRESULT WINAPI WMAsfFileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
     if (mt && !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
     std::u16string f;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         if (!tt::try_str_reserve(f, owner_->file_.size())) return E_OUTOFMEMORY;
         f.assign(owner_->file_);
     }
@@ -17308,7 +17308,7 @@ ULONG WINAPI DvdControl2TearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI DvdControl2TearOff::SelectParentalLevel(ULONG level)
 {
     if (level < 1 || level > 8) return E_INVALIDARG;
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->parental_level_ = level;
     return S_OK;
 }
@@ -17316,7 +17316,7 @@ HRESULT WINAPI DvdControl2TearOff::SelectParentalCountry(BYTE country[2])
 {
     BYTE cc[2]{};
     if (!country || !tt_mem_readable(country, 2) || !tt_probe_peek_copy(cc, country, 2)) return E_POINTER;
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->country_[0] = cc[0];
     owner_->country_[1] = cc[1];
     return S_OK;
@@ -17325,7 +17325,7 @@ HRESULT WINAPI DvdControl2TearOff::SetDVDDirectory(const WCHAR *path)
 {
     std::u16string s;
     if (path && !safe_read_wstr(path, 4096, &s)) return E_POINTER;
-    tt::ScopedLock l(owner_->lock_);
+    tt::UnwindLock l(owner_->lock_);
     owner_->dvd_dir_ = std::move(s);
     return S_OK;
 }
@@ -17340,7 +17340,7 @@ HRESULT WINAPI DvdInfo2TearOff::GetPlayerParentalLevel(ULONG *level, BYTE countr
     ULONG lvl;
     BYTE cc[2];
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         lvl = owner_->parental_level_;
         cc[0] = owner_->country_[0];
         cc[1] = owner_->country_[1];
@@ -17399,7 +17399,7 @@ HRESULT WINAPI DvdControl2TearOff::SetState(tt::IUnknown *st, DWORD, tt::IUnknow
     { tt::AppCall ac; hr = ds->GetParentalLevel(&lvl); }
     refs.undo(ds);
     if (hr >= 0 && lvl >= 1 && lvl <= 8) {
-        tt::ScopedLock l(owner_->lock_);
+        tt::UnwindLock l(owner_->lock_);
         owner_->parental_level_ = lvl;
     }
     return S_OK;
@@ -17409,7 +17409,7 @@ HRESULT WINAPI DvdInfo2TearOff::GetState(tt::IUnknown **st)
     if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
     *st = nullptr;
     ULONG lvl = 8;
-    { tt::ScopedLock l(owner_->lock_); lvl = owner_->parental_level_; }
+    { tt::UnwindLock l(owner_->lock_); lvl = owner_->parental_level_; }
     auto *obj = new (std::nothrow) DvdStateImpl(0, lvl);
     if (!obj) return E_OUTOFMEMORY;
     *st = obj;
@@ -17430,7 +17430,7 @@ HRESULT WINAPI DvdInfo2TearOff::GetDVDDirectory(WCHAR *path, ULONG size, ULONG *
 {
     if (!ret_size || !tt_mem_writable(ret_size, sizeof(*ret_size))) return E_POINTER;
     std::u16string dir;
-    { tt::ScopedLock l(owner_->lock_); dir = owner_->dvd_dir_; }
+    { tt::UnwindLock l(owner_->lock_); dir = owner_->dvd_dir_; }
     ULONG need = (ULONG)(dir.size() + 1);
     if (!ds_poke(ret_size, need)) return E_POINTER;
     if (!path || size == 0) return S_OK;
@@ -19297,6 +19297,9 @@ public:
     std::u16string url_;
     std::u16string name_;
     std::map<std::u16string, std::u16string> attrs_;
+    size_t attr_cur_idx_ = 0;
+    std::map<std::u16string, std::u16string>::const_iterator attr_cur_it_{};
+    bool attr_cur_valid_ = false;
 
     WmpMediaImpl(std::u16string url, std::u16string name)
         : url_(std::move(url)), name_(std::move(name)) {}
@@ -19377,14 +19380,34 @@ public:
         if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
         *pb = nullptr;
         if (idx < 0) return E_INVALIDARG;
-        pthread_mutex_lock(&lock_);
-        if ((size_t)idx >= attrs_.size()) { pthread_mutex_unlock(&lock_); return E_INVALIDARG; }
-        auto it = attrs_.begin();
-        std::advance(it, idx);
-        std::u16string k = it->first;
-        pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(k);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        std::u16string k;
+        {
+            tt::ScopedLock l(lock_);
+            const size_t want = (size_t)idx;
+            if (want >= attrs_.size()) return E_INVALIDARG;
+            auto it = attrs_.cbegin();
+            if (attr_cur_valid_) {
+                if (want >= attr_cur_idx_) {
+                    it = attr_cur_it_;
+                    std::advance(it, (ptrdiff_t)(want - attr_cur_idx_));
+                } else if (attr_cur_idx_ - want < want) {
+                    it = attr_cur_it_;
+                    std::advance(it, -(ptrdiff_t)(attr_cur_idx_ - want));
+                } else {
+                    std::advance(it, (ptrdiff_t)want);
+                }
+            } else {
+                std::advance(it, (ptrdiff_t)want);
+            }
+            attr_cur_idx_ = want;
+            attr_cur_it_ = it;
+            attr_cur_valid_ = true;
+            k = it->first;
+        }
+        BSTR b = alloc_bstr_u16(k);
+        if (!b) return E_OUTOFMEMORY;
+        if (!ds_poke(pb, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI getItemInfo(BSTR k, BSTR *pb) override
     {
@@ -19405,9 +19428,9 @@ public:
         std::u16string key, val;
         if (!safe_read_wstr(k, 1024, &key)) return E_POINTER;
         if (v && !safe_read_wstr(v, 4096, &val)) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         attrs_[std::move(key)] = std::move(val);
-        pthread_mutex_unlock(&lock_);
+        attr_cur_valid_ = false;
         return S_OK;
     }
     HRESULT WINAPI getItemInfoByAtom(LONG, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
@@ -19421,6 +19444,9 @@ public:
     std::u16string name_;
     std::vector<std::shared_ptr<IWMPMedia_>> items_;
     std::map<std::u16string, std::u16string> attrs_;
+    size_t attr_cur_idx_ = 0;
+    std::map<std::u16string, std::u16string>::const_iterator attr_cur_it_{};
+    bool attr_cur_valid_ = false;
 
     explicit WmpPlaylistImpl(std::u16string name = u"Playlist1") : name_(std::move(name)) {}
     ~WmpPlaylistImpl()
@@ -19477,14 +19503,34 @@ public:
         if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
         *pb = nullptr;
         if (idx < 0) return E_INVALIDARG;
-        pthread_mutex_lock(&lock_);
-        if ((size_t)idx >= attrs_.size()) { pthread_mutex_unlock(&lock_); return E_INVALIDARG; }
-        auto it = attrs_.begin();
-        std::advance(it, idx);
-        std::u16string k = it->first;
-        pthread_mutex_unlock(&lock_);
-        *pb = alloc_bstr_u16(k);
-        return *pb ? S_OK : E_OUTOFMEMORY;
+        std::u16string k;
+        {
+            tt::ScopedLock l(lock_);
+            const size_t want = (size_t)idx;
+            if (want >= attrs_.size()) return E_INVALIDARG;
+            auto it = attrs_.cbegin();
+            if (attr_cur_valid_) {
+                if (want >= attr_cur_idx_) {
+                    it = attr_cur_it_;
+                    std::advance(it, (ptrdiff_t)(want - attr_cur_idx_));
+                } else if (attr_cur_idx_ - want < want) {
+                    it = attr_cur_it_;
+                    std::advance(it, -(ptrdiff_t)(attr_cur_idx_ - want));
+                } else {
+                    std::advance(it, (ptrdiff_t)want);
+                }
+            } else {
+                std::advance(it, (ptrdiff_t)want);
+            }
+            attr_cur_idx_ = want;
+            attr_cur_it_ = it;
+            attr_cur_valid_ = true;
+            k = it->first;
+        }
+        BSTR b = alloc_bstr_u16(k);
+        if (!b) return E_OUTOFMEMORY;
+        if (!ds_poke(pb, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_item(LONG idx, IWMPMedia_ **pp) override
     {
@@ -19518,9 +19564,9 @@ public:
         std::u16string key, val;
         if (!safe_read_wstr(k, 1024, &key)) return E_POINTER;
         if (v && !safe_read_wstr(v, 4096, &val)) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         attrs_[std::move(key)] = std::move(val);
-        pthread_mutex_unlock(&lock_);
+        attr_cur_valid_ = false;
         return S_OK;
     }
     HRESULT WINAPI get_isIdentical(IWMPPlaylist_ *other, VARIANT_BOOL *pv) override

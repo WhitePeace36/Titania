@@ -1926,24 +1926,30 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         params->SetRemoteAddress(addr);
         addr->Release();
 
-        auto *snap = new (std::nothrow) std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>>();
-        if (snap) {
-            { tt::ScopedLock lk(mu_); *snap = sinks_; }
-            tt::UnwindUndo arena_undo(arena, [](void *x) { delete static_cast<ProbeArena *>(x); });
-            tt::UnwindUndo params_undo(params, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
-            tt::UnwindUndo snap_undo(snap, [](void *x) { delete static_cast<std::vector<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> *>(x); });
-            for (const auto &s : *snap) {
-                if (stop_.load(std::memory_order_acquire)) break;
-                if (s && tt_probe_com_iface(s.get(), 5, true)) {
-                    tt::AppCall ac;
-                    s->ProbeHandler(&soap, params);
+        tt::UnwindUndo arena_undo(arena, [](void *x) { delete static_cast<ProbeArena *>(x); });
+        tt::UnwindUndo params_undo(params, [](void *x) { static_cast<WsdUdpMsgParamsImpl *>(x)->Release(); });
+        {
+            tt::BoxVec<tt::ComBox<IWSDiscoveryPublisherNotifyObj>> snap;
+            if (snap.v) {
+                bool ok = true;
+                {
+                    tt::ScopedLock lk(mu_);
+                    if (!tt::try_vec_grow(*snap.v, sinks_.size())) ok = false;
+                    else *snap.v = sinks_;
+                }
+                if (ok) {
+                    for (const auto &s : *snap.v) {
+                        if (stop_.load(std::memory_order_acquire)) break;
+                        if (s && tt_probe_com_iface(s.get(), 5, true)) {
+                            tt::AppCall ac;
+                            s->ProbeHandler(&soap, params);
+                        }
+                    }
                 }
             }
-            snap_undo.end();
-            delete snap;
-            params_undo.end();
-            arena_undo.end();
         }
+        params_undo.end();
+        arena_undo.end();
         params->Release();
         delete arena;
     }
@@ -7323,12 +7329,28 @@ constexpr DWORD ERR_FILE_NOT_FOUND_ = 2u;
 
 enum class ClusEnumKind : uint8_t { Cluster, Group, Node, Resource, Network, ResType };
 
+template <class Iter>
+struct ClusEnumCursor {
+    size_t idx = 0;
+    Iter it{};
+    bool valid = false;
+    ClusEnumCursor() = default;
+    ClusEnumCursor(const ClusEnumCursor &) {}
+    ClusEnumCursor &operator=(const ClusEnumCursor &) { valid = false; return *this; }
+    ClusEnumCursor(ClusEnumCursor &&) noexcept {}
+    ClusEnumCursor &operator=(ClusEnumCursor &&) noexcept { valid = false; return *this; }
+};
+
 struct ClusRegKey {
+    using ValMap = std::unordered_map<std::u16string, std::pair<DWORD, std::vector<BYTE>>>;
+    using SubSet = std::unordered_set<std::u16string>;
     HANDLE cluster = nullptr;
     std::u16string path;
-    std::unordered_map<std::u16string, std::pair<DWORD, std::vector<BYTE>>> values;
-    std::unordered_set<std::u16string> subkeys;
+    ValMap values;
+    SubSet subkeys;
     std::vector<BYTE> sec_desc;
+    ClusEnumCursor<SubSet::const_iterator> sub_cur;
+    ClusEnumCursor<ValMap::const_iterator> val_cur;
 };
 
 struct ClusNode {
@@ -8513,8 +8535,9 @@ static WINAPI LONG tt_ClusterRegCreateKey(HANDLE hKey, const WCHAR *subKey, DWOR
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         existed = it->second.subkeys.count(sk) > 0;
         it->second.subkeys.insert(sk);
+        it->second.sub_cur.valid = false;
         nh = (HANDLE)(st.next_h++);
-        st.regkeys[nh] = ClusRegKey{ it->second.cluster, it->second.path + u"\\" + sk, {}, {}, {} };
+        st.regkeys[nh] = ClusRegKey{ it->second.cluster, it->second.path + u"\\" + sk, {}, {}, {}, {}, {} };
     }
     *phResult = nh;
     if (pDisp) *pDisp = existed ? 2u /* REG_OPENED_EXISTING_KEY */ : 1u /* REG_CREATED_NEW_KEY */;
@@ -8533,7 +8556,7 @@ static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD 
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (!sk.empty() && !it->second.subkeys.count(sk)) return (LONG)ERR_FILE_NOT_FOUND_;
         nh = (HANDLE)(st.next_h++);
-        st.regkeys[nh] = ClusRegKey{ it->second.cluster, sk.empty() ? it->second.path : (it->second.path + u"\\" + sk), {}, {}, {} };
+        st.regkeys[nh] = ClusRegKey{ it->second.cluster, sk.empty() ? it->second.path : (it->second.path + u"\\" + sk), {}, {}, {}, {}, {} };
     }
     *phResult = nh;
     return ERROR_SUCCESS;
@@ -8545,7 +8568,11 @@ static WINAPI LONG tt_ClusterRegDeleteKey(HANDLE hKey, const WCHAR *subKey)
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
-    return it->second.subkeys.erase(sk) ? ERROR_SUCCESS : (LONG)ERR_FILE_NOT_FOUND_;
+    if (it->second.subkeys.erase(sk)) {
+        it->second.sub_cur.valid = false;
+        return ERROR_SUCCESS;
+    }
+    return (LONG)ERR_FILE_NOT_FOUND_;
 }
 static WINAPI LONG tt_ClusterRegCloseKey(HANDLE hKey)
 {
@@ -8561,8 +8588,17 @@ static WINAPI LONG tt_ClusterRegEnumKey(HANDLE hKey, DWORD idx, WCHAR *name, DWO
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (idx >= it->second.subkeys.size()) return (LONG)ERR_NO_MORE_ITEMS_;
-        auto sit = it->second.subkeys.begin();
-        std::advance(sit, idx);
+        auto &cur = it->second.sub_cur;
+        auto sit = it->second.subkeys.cbegin();
+        if (cur.valid && idx >= cur.idx) {
+            sit = cur.it;
+            std::advance(sit, (ptrdiff_t)(idx - cur.idx));
+        } else {
+            std::advance(sit, (ptrdiff_t)idx);
+        }
+        cur.idx = idx;
+        cur.it = sit;
+        cur.valid = true;
         found = *sit;
     }
     if (ft) memset(ft, 0, 8);
@@ -8582,6 +8618,7 @@ static WINAPI LONG tt_ClusterRegSetValue(HANDLE hKey, const WCHAR *valName, DWOR
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
     it->second.values[vn] = { type, std::move(v) };
+    it->second.val_cur.valid = false;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_ClusterRegDeleteValue(HANDLE hKey, const WCHAR *valName)
@@ -8591,7 +8628,11 @@ static WINAPI LONG tt_ClusterRegDeleteValue(HANDLE hKey, const WCHAR *valName)
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
-    return it->second.values.erase(vn) ? ERROR_SUCCESS : (LONG)ERR_FILE_NOT_FOUND_;
+    if (it->second.values.erase(vn)) {
+        it->second.val_cur.valid = false;
+        return ERROR_SUCCESS;
+    }
+    return (LONG)ERR_FILE_NOT_FOUND_;
 }
 static WINAPI LONG tt_ClusterRegQueryValue(HANDLE hKey, const WCHAR *valName, DWORD *pType, BYTE *data, DWORD *pcbData)
 {
@@ -8638,8 +8679,17 @@ static WINAPI LONG tt_ClusterRegEnumValue(HANDLE hKey, DWORD idx, WCHAR *valName
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (idx >= it->second.values.size()) return (LONG)ERR_NO_MORE_ITEMS_;
-        auto vit = it->second.values.begin();
-        std::advance(vit, idx);
+        auto &cur = it->second.val_cur;
+        auto vit = it->second.values.cbegin();
+        if (cur.valid && idx >= cur.idx) {
+            vit = cur.it;
+            std::advance(vit, (ptrdiff_t)(idx - cur.idx));
+        } else {
+            std::advance(vit, (ptrdiff_t)idx);
+        }
+        cur.idx = idx;
+        cur.it = vit;
+        cur.valid = true;
         vn = vit->first;
         vtype = vit->second.first;
         vdata = vit->second.second;

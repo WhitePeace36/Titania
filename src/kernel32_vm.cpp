@@ -738,10 +738,11 @@ static int elf_collect_cb(struct dl_phdr_info *info, size_t size, void *data)
     }
     if (lo < hi) {
         if (c->n == c->cap) {
+            if (c->cap <= 0 || c->cap > INT_MAX / 2) return 0;
             int ncap = c->cap * 2;
-            if (ncap <= c->cap) return 0;
-            elf_span *nb = (elf_span *)(c->heap ? realloc(c->out, (size_t)ncap * sizeof(elf_span))
-                                                : malloc((size_t)ncap * sizeof(elf_span)));
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)ncap, sizeof(elf_span), &bytes)) return 0;
+            elf_span *nb = (elf_span *)(c->heap ? realloc(c->out, bytes) : malloc(bytes));
             if (!nb) return 0;
             if (!c->heap) memcpy(nb, c->out, (size_t)c->n * sizeof(elf_span));
             c->out = nb;
