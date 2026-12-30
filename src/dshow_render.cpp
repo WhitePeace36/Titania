@@ -33,6 +33,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
+#include "util/retire_obj.h"
 
 extern bool tt_process_in_exit_process(void);
 extern bool tt_process_only_exiter(void);
@@ -522,7 +523,9 @@ static HWND g_quartz_ui_hwnd = nullptr;
 static DWORD g_quartz_ui_tid = 0;
 struct QuartzUiInit {
     HANDLE ready;
+    tt_object *ready_obj = nullptr;
     HANDLE th = nullptr;
+    tt_object *th_obj = nullptr;
     QuartzUiInit *next_retired = nullptr;
     std::atomic<int> refs{2};
 };
@@ -547,8 +550,10 @@ static void quartz_ui_drain_retired()
     QuartzUiInit *list = __atomic_exchange_n(&g_retired_ui_inits, (QuartzUiInit *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         QuartzUiInit *next = list->next_retired;
-        if (list->th) tt_handle_close(list->th);
-        if (list->ready) tt_handle_close(list->ready);
+        if (list->th) tt_handle_close_if(list->th, list->th_obj);
+        if (list->th_obj) tt_object_release(list->th_obj);
+        if (list->ready) tt_handle_close_if(list->ready, list->ready_obj);
+        if (list->ready_obj) tt_object_release(list->ready_obj);
         delete list;
         list = next;
     }
@@ -612,18 +617,41 @@ static HWND ensure_quartz_ui_thread()
     }
     typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
     static const wfmo_t wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjects");
-    HANDLE ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    tt::UnwindUndo init_undo(nullptr, quartz_ui_init_retire, /*at_end=*/true);
+    HANDLE ev = nullptr;
+    QuartzUiInit *init = nullptr;
+    tt_object *ev_obj = nullptr;
+    tt_retire_obj_node *oom_ret = nullptr;
+    {
+        tt::NoStop ns;
+        ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ev) {
+            ev_obj = tt_handle_get(ev, 0);
+            init = new (std::nothrow) QuartzUiInit{ ev, ev_obj };
+            if (init) {
+                init_undo.held(init);
+            } else {
+                oom_ret = tt_retire_obj_alloc(ev_obj, ev);
+                if (oom_ret) tt_retire_obj_at_end(oom_ret);
+            }
+        }
+    }
     if (ev) {
-        auto *init = new (std::nothrow) QuartzUiInit{ ev };
         if (init) {
-            tt::UnwindUndo init_undo(nullptr, quartz_ui_init_retire, /*at_end=*/true);
-            HANDLE th = thread_start(quartz_ui_thread_proc, init);
-            if (th) {
-                {
-                    tt::NoStop ns;
+            HANDLE th = nullptr;
+            {
+                tt::NoStop ns;
+                th = thread_start(quartz_ui_thread_proc, init);
+                if (th) {
                     init->th = th;
-                    init_undo.held(init);
+                    init->th_obj = tt_handle_get(th, 0);
+                } else {
+                    init_undo.end();
+                    init->refs.fetch_sub(1, std::memory_order_acq_rel);
+                    quartz_ui_init_retire(init);
                 }
+            }
+            if (th) {
                 if (wfmo) {
                     HANDLE hs[2] = { ev, th };
                     wfmo(2, hs, FALSE, 0xFFFFFFFFu /* INFINITE */);
@@ -635,13 +663,13 @@ static HWND ensure_quartz_ui_thread()
                     init_undo.end();
                     quartz_ui_init_retire(init);
                 }
-            } else {
-                init_undo.end();
-                tt_handle_close(ev);
-                delete init;
             }
         } else {
-            tt_handle_close(ev);
+            if (oom_ret) tt_retire_obj_drain();
+            else {
+                tt_handle_close_if(ev, ev_obj);
+                if (ev_obj) tt_object_release(ev_obj);
+            }
         }
     }
     {
@@ -856,13 +884,17 @@ struct VrwPin {
     {
         if (!r || !st) return;
         {
-            tt::ScopedLock l(st->mu);
-            tt_pin_drop(st);
-            if (st->active) --st->active;
-            pthread_cond_broadcast(&st->cv);
-            undo_.end();
+            tt::NoStop ns;
+            {
+                tt::ScopedLock l(st->mu);
+                tt_pin_drop(st);
+                if (st->active) --st->active;
+                pthread_cond_broadcast(&st->cv);
+                undo_.end();
+            }
+            st->release_deferred();
         }
-        st->release();
+        VrwState::drain_retired();
     }
     VrwPin(const VrwPin &) = delete;
     VrwPin &operator=(const VrwPin &) = delete;
@@ -963,13 +995,17 @@ struct Notify9Pin {
     {
         if (!r || !st) return;
         {
-            tt::ScopedLock l(st->mu);
-            tt_pin_drop(st);
-            if (st->active) --st->active;
-            pthread_cond_broadcast(&st->cv);
-            undo_.end();
+            tt::NoStop ns;
+            {
+                tt::ScopedLock l(st->mu);
+                tt_pin_drop(st);
+                if (st->active) --st->active;
+                pthread_cond_broadcast(&st->cv);
+                undo_.end();
+            }
+            st->release_deferred();
         }
-        st->release();
+        Notify9State::drain_retired();
     }
     Notify9Pin(const Notify9Pin &) = delete;
     Notify9Pin &operator=(const Notify9Pin &) = delete;
@@ -1283,8 +1319,31 @@ public:
             static_cast<FrameBuf *>(p)->unpin_deferred();
         }
         __attribute__((always_inline)) UnwindFrameRef() : u(nullptr, drop_fn, true) {}
-        __attribute__((always_inline)) void set(FrameBuf *b) { r.reset(b); u.held(b); }
-        __attribute__((always_inline)) ~UnwindFrameRef() { u.back(); u.end(); }
+        __attribute__((always_inline)) void set(FrameBuf *b)
+        {
+            FrameBuf *old = nullptr;
+            {
+                tt::NoStop ns;
+                old = r.b;
+                r.b = b;
+                u.held(b);
+                if (old) old->unpin_deferred();
+            }
+            if (old) FrameBuf::drain_retired();
+        }
+        __attribute__((always_inline)) ~UnwindFrameRef()
+        {
+            FrameBuf *old = nullptr;
+            u.back();
+            {
+                tt::NoStop ns;
+                u.end();
+                old = r.b;
+                r.b = nullptr;
+                if (old) old->unpin_deferred();
+            }
+            if (old) FrameBuf::drain_retired();
+        }
         UnwindFrameRef(const UnwindFrameRef &) = delete;
         UnwindFrameRef &operator=(const UnwindFrameRef &) = delete;
     };

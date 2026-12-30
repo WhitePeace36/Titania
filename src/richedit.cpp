@@ -8807,17 +8807,18 @@ HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *iface, void *lpdataobj, WOR
         {
             auto *u = static_cast<StgUndo *>(x);
             if (!u) return;
-            if (u->locked && u->stg.h) { tt_GlobalUnlock(u->stg.h); u->locked = false; }
-            if (u->stg.pUnkForRelease) {
-                tt::IUnknown *rel = u->stg.pUnkForRelease;
-                u->stg.pUnkForRelease = nullptr;
-                if (tt_probe_com_iface(rel, 3, true)) { tt::AppCall app; rel->Release(); }
-            } else if (u->stg.tymed == 1 /* TYMED_HGLOBAL */ && u->stg.h) {
-                HANDLE h = u->stg.h;
-                u->stg.h = nullptr;
-                tt_GlobalFree(h);
-            }
+            tt_tom::STGMEDIUM_ stg = u->stg;
+            bool locked = u->locked;
             delete u;
+            if (locked && stg.h) tt_GlobalUnlock(stg.h);
+            if (stg.pUnkForRelease) {
+                if (!tt_unwind_ending && tt_probe_com_iface(stg.pUnkForRelease, 3, true)) {
+                    tt::AppCall app;
+                    stg.pUnkForRelease->Release();
+                }
+            } else if (stg.tymed == 1 /* TYMED_HGLOBAL */ && stg.h) {
+                tt_GlobalFree(stg.h);
+            }
         }
     };
     struct ReGetDataStage {

@@ -28,6 +28,7 @@
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
+#include "util/retire_drain.h"
 #include "util/call_refs.h"
 #include "util/disp_table.h"
 #include "util/unwind_lock.h"
@@ -763,6 +764,7 @@ public:
                 AsyncGate *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
                 do { next_retired = h; }
                 while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                tt_retire_drain_mark(&quartz_drain_hook_);
             }
         }
         static void drain_retired()
@@ -791,7 +793,11 @@ public:
             ChangeToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
             do { next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&quartz_drain_hook_);
         }
+    };
+    static inline tt_retire_drain_hook quartz_drain_hook_ = {
+        [] { AsyncGate::drain_retired(); ChangeToken::drain_retired(); }, nullptr, 0u, 0u
     };
     struct Changer { pthread_t thread; enum Kind { Change, Start, Stop } kind; };
     std::vector<Changer> changers_;       /* the threads in start_filters() (Start), in stop() (Stop) and those with another Changing */
@@ -1688,7 +1694,11 @@ public:
                     HRESULT chr;
                     { tt::AppCall app; chr = out->ConnectedTo(&peer); }
                     if (chr >= 0 && peer) {
+                        tt::UnwindUndo peer_u(peer, [](void *p) {
+                            if (!tt_unwind_ending) tt::com_release_safe(static_cast<IPin_ *>(p));
+                        });
                         if (tt_probe_com_slots(peer, { 5 })) { tt::AppCall app; peer->Disconnect(); }
+                        peer_u.end();
                         tt::com_release_safe(peer);
                     }
                     { tt::AppCall app; out->Disconnect(); }
@@ -1703,6 +1713,9 @@ public:
             auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
             IBaseFilter_ *ms = nullptr;
             if (cci && cci(&kCLSID_MPEG1Splitter, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&ms) >= 0 && ms) {
+                tt::UnwindUndo ms_u(ms, [](void *p) {
+                    if (!tt_unwind_ending) tt::com_release_safe(static_cast<IBaseFilter_ *>(p));
+                });
                 if (AddFilter(ms, DSW("MPEG-I Stream Splitter")) >= 0) {
                     if (connect_to_filter(out, ms, nullptr) >= 0) {
                         bool hit_existing = false;
@@ -1721,7 +1734,8 @@ public:
                             }
                         }
                         if (hit_existing) {
-                            ms->Release();
+                            ms_u.end();
+                            tt::com_release_safe(ms);
                             if (pushed_self) visited.pop_back();
                             return;
                         }
@@ -1729,7 +1743,8 @@ public:
                     }
                     RemoveFilter(ms);
                 }
-                ms->Release();
+                ms_u.end();
+                tt::com_release_safe(ms);
             }
         }
         /* Titania's real built-in splitter/renderers first so stub mapper entries cannot preempt playback */
@@ -2845,8 +2860,12 @@ public:
             }
         }
         if (!g) {
-            worker_undo.end();
-            gate->drop();
+            {
+                tt::NoStop ns;
+                worker_undo.end();
+                gate->drop_deferred();
+            }
+            AsyncGate::drain_retired();
             return;
         }
         for (;;) {
@@ -2854,10 +2873,7 @@ public:
             {
                 tt::ScopedLock al(g->async_lock_);
                 while (!g->async_quit_ && !g->run_pending_ && !tt_process_only_exiter()) tt_cond_wait_look(&g->async_cond_, &g->async_lock_);
-                if (g->async_quit_ || tt_process_only_exiter()) {
-                    worker_undo.end();
-                    break;
-                }
+                if (g->async_quit_ || tt_process_only_exiter()) break;
                 gen = g->run_gen_;
             }
             std::vector<FilterBox *> boxes;
@@ -2903,8 +2919,17 @@ public:
             }
             if (ref) {
                 if (!g->inner_release()) {
-                    worker_undo.end();
-                    gate->drop();
+                    {
+                        tt::NoStop ns;
+                        {
+                            tt::ScopedLock gl(gate->mu);
+                            gate->cleaned = true;
+                            gate->g = nullptr;
+                            worker_undo.end();
+                        }
+                        gate->drop_deferred();
+                    }
+                    AsyncGate::drain_retired();
                     return;   /* the graph is gone (~Graph detached gate->g = nullptr) */
                 }
                 tt::ScopedLock al(g->async_lock_);
@@ -2918,11 +2943,16 @@ public:
             }
         }
         {
-            tt::ScopedLock gl(gate->mu);
-            gate->cleaned = true;
-            gate->g = nullptr;
+            tt::NoStop ns;
+            {
+                tt::ScopedLock gl(gate->mu);
+                gate->cleaned = true;
+                gate->g = nullptr;
+                worker_undo.end();
+            }
+            gate->drop_deferred();
         }
-        gate->drop();
+        AsyncGate::drain_retired();
     }
     HRESULT schedule_run(unsigned gen)
     {

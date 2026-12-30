@@ -3712,8 +3712,12 @@ public:
                 tt::ScopedLock l(sink->lock_);
                 if (sink->clock_ == n) { clear_ref = sink->clock_; sink->clock_ = nullptr; }
             }
-            if (clear_ref) { tt::AppCall app; clear_ref->drop(); }
-            { tt::AppCall app; n->drop(); }
+            if (clear_ref) {
+                tt::UnwindUndo n_u(n, drop_clock_ref);
+                { tt::AppCall app; clear_ref->drop(); }
+                n_u.end();
+            }
+            if (n) { tt::AppCall app; n->drop(); }
         }
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override

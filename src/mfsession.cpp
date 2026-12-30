@@ -1195,9 +1195,12 @@ public:
     {
         *full_out = nullptr;
         if (!tt_probe_com_iface(t, 19, true)) return false;
+        auto rel_mt = [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); };
         IMFMediaType_ *cloned = clone_with_frame_size(want, src_ref);
+        tt::UnwindUndo cloned_u(cloned, rel_mt);
         IMFMediaType_ *cand = cloned ? cloned : want;
-        bool ok = false;
+        IMFMediaType_ *matched = nullptr;
+        tt::UnwindUndo matched_u(nullptr, rel_mt);
         HRESULT shr;
         { tt::AppCall app; shr = t->SetOutputType(0, cand, 0); }
         if (shr >= 0) {
@@ -1205,18 +1208,24 @@ public:
             HRESULT ghr;
             { tt::AppCall app; ghr = t->GetOutputCurrentType(0, &full); }
             if (ghr >= 0 && full) {
-                if (tt_probe_com_iface(full, 33, true) && type_covers(want, full)) { *full_out = full; ok = true; }
-                else tt::com_release_safe(full);
+                matched_u.held(full);
+                if (tt_probe_com_iface(full, 33, true) && type_covers(want, full)) {
+                    matched = full;
+                } else {
+                    matched_u.held(nullptr);
+                    tt::com_release_safe(full);
+                }
             }
         }
-        if (cloned) cloned->Release();
-        if (ok) return true;
+        if (cloned) { cloned_u.end(); cloned->Release(); }
+        if (matched) { matched_u.end(); *full_out = matched; return true; }
         /* Partial target types (e.g. SampleGrabberSink audio Float/2ch without sr/ba/abps): match against MFT's available outputs. */
         for (DWORD ai = 0; ai < 32; ai++) {
             IMFMediaType_ *avail = nullptr;
             HRESULT ahr;
             { tt::AppCall app; ahr = t->GetOutputAvailableType(0, ai, &avail); }
             if (ahr < 0 || !avail) break;
+            tt::UnwindUndo avail_u(avail, rel_mt);
             if (tt_probe_com_iface(avail, 33, true) && type_covers(want, avail)) {
                 HRESULT set_hr;
                 { tt::AppCall app; set_hr = t->SetOutputType(0, avail, 0); }
@@ -1225,15 +1234,21 @@ public:
                     HRESULT ghr;
                     { tt::AppCall app; ghr = t->GetOutputCurrentType(0, &full); }
                     if (ghr >= 0 && full) {
-                        if (tt_probe_com_iface(full, 33, true) && type_covers(want, full)) { *full_out = full; ok = true; }
-                        else tt::com_release_safe(full);
+                        matched_u.held(full);
+                        if (tt_probe_com_iface(full, 33, true) && type_covers(want, full)) {
+                            matched = full;
+                        } else {
+                            matched_u.held(nullptr);
+                            tt::com_release_safe(full);
+                        }
                     }
                 }
             }
+            avail_u.end();
             tt::com_release_safe(avail);
-            if (ok) break;
+            if (matched) { matched_u.end(); *full_out = matched; return true; }
         }
-        return ok;
+        return false;
     }
     /* Builds candidate ordering for sink target types (prefers same subtype as `prefer_sub` for audio; reverse for multi-type video). */
     static std::vector<size_t> sink_order(const std::vector<IMFMediaType_ *> &sinks, bool video, const GUID *prefer_sub)
@@ -2161,43 +2176,48 @@ public:
         UINT32 enable_xvp = 0;
         ctx.xvp_on = t->GetUINT32(MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_, &enable_xvp) >= 0 && enable_xvp != 0;
 
-        std::vector<Node *> sources;
+        tt::BoxVec<Node *> sources_bv;
+        if (!sources_bv.v) return E_OUTOFMEMORY;
+        auto &sources = *sources_bv.v;
         for (auto *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) sources.push_back(n);
         HRESULT hr = sources.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
         for (Node *n : sources) {
             if (hr < 0) break;
+            tt::CallRefs lrefs;
             IMFPresentationDescriptor_ *pd = nullptr;
             IMFStreamDescriptor_ *sd = nullptr;
             if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, StackGuid(IID_IMFPresentationDescriptor), (void **)&pd) < 0 || !pd) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
             tt::com_release_safe(pd);
             if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, StackGuid(IID_IMFStreamDescriptor), (void **)&sd) < 0 || !sd) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
+            lrefs.hold(sd, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
             UINT64 mstart = 0;
             if (n->GetUINT64(MF_TOPONODE_MEDIASTART, &mstart) < 0)
                 n->SetUINT64(MF_TOPONODE_MEDIASTART, 0);
             IMFMediaTypeHandler_ *h = nullptr;
             HRESULT mhr = E_FAIL;
             if (tt_probe_com_slots(sd, { 34 })) { tt::AppCall app; mhr = sd->GetMediaTypeHandler(&h); }
-            tt::com_release_safe(sd);
+            if (mhr >= 0 && h)
+                lrefs.hold(h, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaTypeHandler_ *>(p)); });
+            lrefs.undo(sd);
             if (mhr < 0 || !h || !tt_probe_com_slots(h, { 5, 6, 7 })) {
-                if (mhr >= 0 && h) tt::com_release_safe(h);
                 hr = MF_E_INVALIDMEDIATYPE;
                 break;
             }
-            tt::CallRefs lrefs;
-            lrefs.hold(h, [](void *p) { tt::com_release_safe(static_cast<IMFMediaTypeHandler_ *>(p)); });
 
             UINT32 enum_src = 0;
             t->GetUINT32(MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_, &enum_src);
             UINT32 src_method = node_connect_method(n) & 0xFFFFu;
 
-            std::vector<IMFMediaType_ *> cand_types;
+            tt::BoxVec<IMFMediaType_ *> cand_bv;
+            if (!cand_bv.v) { hr = E_OUTOFMEMORY; break; }
+            auto &cand_types = *cand_bv.v;
             if (enum_src) {
                 for (DWORD i = 0; i < 64; i++) {
                     IMFMediaType_ *mt = nullptr;
                     HRESULT ghr;
                     { tt::AppCall app; ghr = h->GetMediaTypeByIndex(i, &mt); }
                     if (ghr < 0 || !mt) break;
-                    lrefs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    lrefs.hold(mt, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                     cand_types.push_back(mt);
                 }
             } else {
@@ -2205,13 +2225,13 @@ public:
                 HRESULT ghr;
                 { tt::AppCall app; ghr = h->GetCurrentMediaType(&mt); }
                 if (ghr >= 0 && mt) {
-                    lrefs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    lrefs.hold(mt, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                     cand_types.push_back(mt);
                 } else {
                     mt = nullptr;
                     { tt::AppCall app; ghr = h->GetMediaTypeByIndex(0, &mt); }
                     if (ghr >= 0 && mt) {
-                        lrefs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                        lrefs.hold(mt, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                         { tt::AppCall app; h->SetCurrentMediaType(mt); }
                         cand_types.push_back(mt);
                     }
@@ -5475,13 +5495,29 @@ public:
         AddRef();
         refs.hold(this);
         refs.hold(t);
+        static auto drain_node_snap = [](void *p) {
+            struct Drainer {
+                static void run(void *x)
+                {
+                    auto *v = static_cast<std::vector<Node *> *>(x);
+                    if (!v) return;
+                    if (!tt_unwind_ending) {
+                        tt::UnwindUndo cont(v, run);
+                        while (!v->empty()) {
+                            Node *n = v->back();
+                            v->pop_back();
+                            if (n) n->Release();
+                        }
+                        cont.end();
+                    }
+                    delete v;
+                }
+            };
+            Drainer::run(p);
+        };
         auto *snap = new (std::nothrow) std::vector<Node *>();
         if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *p) {
-            auto *v = static_cast<std::vector<Node *> *>(p);
-            for (auto *x : *v) x->Release();
-            delete v;
-        });
+        refs.hold(snap, drain_node_snap);
         {
             tt::ScopedLock tl(t->mutex());
             *snap = t->nodes_;

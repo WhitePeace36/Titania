@@ -581,9 +581,11 @@ public:
         if (FAILED(hr)) { delete tmp; return hr; }
         tt::UnwindUndo tmp_u(tmp, [](void *p) {
             auto *sm = static_cast<STGMEDIUM_ *>(p);
-            if (!tt_unwind_ending && sm->tymed)
-                api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(sm);
+            if (!sm) return;
+            STGMEDIUM_ stg = *sm;
             delete sm;
+            if (!tt_unwind_ending && stg.tymed)
+                api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stg);
         }, false);
         auto *buf = new (std::nothrow) tt::TryBuf();
         if (!buf) {

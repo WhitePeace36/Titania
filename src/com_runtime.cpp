@@ -3623,10 +3623,14 @@ private:
 static WINAPI HRESULT tt_CreateBindCtx(DWORD reserved, IBindCtx **out)
 {
     if (reserved & ~1u) return E_INVALIDARG;   /* Windows 26100 takes 1 (oracle), not 0xdeadbeef (Wine's moniker tests) */
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
-    *out = new (std::nothrow) BindCtx();
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!out || !tt_poke(out, (IBindCtx *)nullptr)) return E_INVALIDARG;
+    IBindCtx *bc = new (std::nothrow) BindCtx();
+    if (!bc) return E_OUTOFMEMORY;
+    if (!tt_poke(out, bc)) {
+        bc->Release();
+        return E_INVALIDARG;
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_twinui_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)

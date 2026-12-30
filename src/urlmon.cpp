@@ -45,6 +45,7 @@
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/k32_alloc.h"
@@ -5910,11 +5911,36 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (drop) tt_heap_free(drop);
     }
 
+    struct ContToken {
+        BindProtocolObj *obj;
+        pid_t tid;
+        ContToken *next_retired = nullptr;
+        static inline ContToken *retired_head = nullptr;
+        static void drain_retired()
+        {
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            ContToken *list = __atomic_exchange_n(&retired_head, (ContToken *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { ContToken *n = list->next_retired; delete list; list = n; }
+        }
+        static void retire(ContToken *tok)
+        {
+            ContToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { tok->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    };
+
+    static inline tt_retire_drain_hook cont_drain_hook_ = {
+        [] { ContToken::drain_retired(); }, nullptr, 0u, 0u
+    };
+
     static void unwind_continue(void *p)
     {
-        auto *self_obj = static_cast<BindProtocolObj *>(p);
-        pid_t self = tt_current()->tid;
-        pthread_mutex_lock(&self_obj->mu_);
+        auto *tok = static_cast<ContToken *>(p);
+        if (!tok) return;
+        BindProtocolObj *self_obj = tok->obj;
+        pid_t self = tok->tid;
+        tt_mutex_lock_plain(&self_obj->mu_);
         for (size_t i = self_obj->cont_tids_.size(); i > 0; i--) {
             if (self_obj->cont_tids_[i - 1] == self) {
                 self_obj->cont_tids_.erase(self_obj->cont_tids_.begin() + (ptrdiff_t)(i - 1));
@@ -5922,11 +5948,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             }
         }
         pthread_cond_broadcast(&self_obj->cont_cv_);
-        pthread_mutex_unlock(&self_obj->mu_);
+        tt_mutex_unlock_plain(&self_obj->mu_);
+        ContToken::retire(tok);
+        tt_retire_drain_mark(&cont_drain_hook_);
     }
 
     HRESULT continue_inner(PROTOCOLDATA_um *pd)
     {
+        ContToken::drain_retired();
         /* Track in-flight Continue() so cross-thread Terminate() waits before resetting inner_,
          * while same-thread redirects inside Continue() can tear down and destroy the old
          * aggregated protocol immediately before Continue() returns. */
@@ -5937,30 +5966,48 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         IInternetProtocol_um *raw = nullptr;
         ComPin<tt::IUnknown> iu;
         pid_t self = tt_current()->tid;
-        pthread_mutex_lock(&mu_);
-        raw = inner_.get();
-        if (raw) {
-            cont_tids_.push_back(self);
-        } else {
-            iu.hold(inner_unk_.pin_node());
+        ContToken *tok = nullptr;
+        bool oom = false;
+        tt::UnwindUndo cont_u(nullptr, unwind_continue, /*at_end=*/true);
+        {
+            tt::ScopedLock lk(mu_);
+            raw = inner_.get();
+            if (raw) {
+                tok = new (std::nothrow) ContToken{ this, self, nullptr };
+                if (!tok || !tt::try_vec_grow(cont_tids_, cont_tids_.size() + 1)) {
+                    delete tok;
+                    tok = nullptr;
+                    oom = true;
+                } else {
+                    cont_tids_.push_back(self);
+                    cont_u.held(tok);
+                }
+            } else {
+                iu.hold(inner_unk_.pin_node());
+            }
         }
-        pthread_mutex_unlock(&mu_);
+        if (oom) {
+            free_switch_copy(pd);
+            return E_OUTOFMEMORY;
+        }
 
         HRESULT hr = E_FAIL_;
         if (raw) {
+            if (com_vtbl_ok(raw, 5)) { tt::AppCall app; hr = raw->Continue(pd); }
             {
-                tt_unwind_entry on_unwind(this, unwind_continue);
-                if (com_vtbl_ok(raw, 5)) { tt::AppCall app; hr = raw->Continue(pd); }
-            }
-            pthread_mutex_lock(&mu_);
-            for (size_t i = cont_tids_.size(); i > 0; i--) {
-                if (cont_tids_[i - 1] == self) {
-                    cont_tids_.erase(cont_tids_.begin() + (ptrdiff_t)(i - 1));
-                    break;
+                tt::ScopedLock lk(mu_);
+                for (size_t i = cont_tids_.size(); i > 0; i--) {
+                    if (cont_tids_[i - 1] == self) {
+                        cont_tids_.erase(cont_tids_.begin() + (ptrdiff_t)(i - 1));
+                        break;
+                    }
                 }
+                pthread_cond_broadcast(&cont_cv_);
+                cont_u.end();
+                ContToken::retire(tok);
+                tt_retire_drain_mark(&cont_drain_hook_);
             }
-            pthread_cond_broadcast(&cont_cv_);
-            pthread_mutex_unlock(&mu_);
+            ContToken::drain_retired();
         } else if (iu && com_vtbl_ok(iu.get(), 3)) {
             IInternetProtocol_um *p = nullptr;
             HRESULT qhr = um_qi_local(iu.get(), IID_IInternetProtocol_um, &p);

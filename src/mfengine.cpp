@@ -2045,9 +2045,14 @@ public:
             drain_worker_notify();
         }
         if (n) refs.undo(n);   /* the program may free or unload its callback once Shutdown has returned */
-        end_self_undo.end();
-        self_undo.end();
-        if (!__atomic_sub_fetch(&app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) gone();   /* bug: freed here when a callback released it meanwhile */
+        bool last = false;
+        {
+            tt::NoStop ns;
+            end_self_undo.end();
+            self_undo.end();
+            last = !__atomic_sub_fetch(&app_refs_, SELF_REFS, __ATOMIC_ACQ_REL);
+        }
+        if (last) gone();   /* bug: freed here when a callback released it meanwhile */
         return S_OK;
     }
 

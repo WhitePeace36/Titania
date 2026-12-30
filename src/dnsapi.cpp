@@ -25,6 +25,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/box_vec.h"
 #include "util/wipe.h"
 #include <arpa/inet.h>
@@ -3131,17 +3132,22 @@ mdns_query_op *sd_retired_queries = nullptr;
 SdPinSet *sd_retired_pin_sets = nullptr;
 uint32_t sd_has_retired = 0;
 
+static void sd_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_dns_sd_drain_hook, sd_drain_retired)
+
 void sd_retire_browse_locked(browse_op *op)
 {
     op->next_retired = sd_retired_browses;
     sd_retired_browses = op;
     __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dns_sd_drain_hook);
 }
 void sd_retire_query_locked(mdns_query_op *op)
 {
     op->next_retired = sd_retired_queries;
     sd_retired_queries = op;
     __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dns_sd_drain_hook);
 }
 static void sd_delete_pin_sets(SdPinSet *pl);
 void sd_drain_retired()
@@ -3835,6 +3841,7 @@ void unwind_sd_pin_set(void *p)
     ps->next_retired = sd_retired_pin_sets;
     sd_retired_pin_sets = ps;
     __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dns_sd_drain_hook);
     tt_mutex_unlock_plain(&sd_lock);
 }
 
@@ -6210,37 +6217,57 @@ static WINAPI LONG tt_DnsMapRcodeToStatus(BYTE rcode)
     if (rcode <= 18) return (LONG)rcode_error(rcode);
     return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
 }
+static const char *dns_guest_cstr(char **slot, const char *lit)
+{
+    char *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    size_t len = strlen(lit) + 1u;
+    char *p = static_cast<char *>(tt_heap_alloc(len, false));
+    if (!p) return nullptr;
+    memcpy(p, lit, len);
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
 static WINAPI const char *tt_DnsStatusString(LONG status)
 {
-    switch ((DWORD)status) {
-    case 0:    return "NO_ERROR";
-    case 87:   return "ERROR_INVALID_PARAMETER";
-    case 120:  return "ERROR_CALL_NOT_IMPLEMENTED";
-    case 123:  return "ERROR_INVALID_NAME";
-    case 234:  return "ERROR_MORE_DATA";
-    case 1223: return "ERROR_CANCELLED";
-    case 1460: return "ERROR_TIMEOUT";
-    case 9001: return "DNS_ERROR_RCODE_FORMAT_ERROR";
-    case 9002: return "DNS_ERROR_RCODE_SERVER_FAILURE";
-    case 9003: return "DNS_ERROR_RCODE_NAME_ERROR";
-    case 9004: return "DNS_ERROR_RCODE_NOT_IMPLEMENTED";
-    case 9005: return "DNS_ERROR_RCODE_REFUSED";
-    case 9006: return "DNS_ERROR_RCODE_YXDOMAIN";
-    case 9007: return "DNS_ERROR_RCODE_YXRRSET";
-    case 9008: return "DNS_ERROR_RCODE_NXRRSET";
-    case 9009: return "DNS_ERROR_RCODE_NOTAUTH";
-    case 9010: return "DNS_ERROR_RCODE_NOTZONE";
-    case 9016: return "DNS_ERROR_RCODE_BADSIG";
-    case 9017: return "DNS_ERROR_RCODE_BADKEY";
-    case 9018: return "DNS_ERROR_RCODE_BADTIME";
-    case 9501: return "DNS_INFO_NO_RECORDS";
-    case 9502: return "DNS_ERROR_BAD_PACKET";
-    case 9506: return "DNS_REQUEST_PENDING";
-    case 9556: return "DNS_ERROR_NON_RFC_NAME";
-    case 9560: return "DNS_ERROR_INVALID_NAME_CHAR";
-    case 9852: return "DNS_ERROR_NO_DNS_SERVERS";
-    default:   return "DNS_STATUS_UNKNOWN";
-    }
+    static constexpr struct { DWORD code; const char *name; } kStatuses[] = {
+        { 0,    "NO_ERROR" },
+        { 87,   "ERROR_INVALID_PARAMETER" },
+        { 120,  "ERROR_CALL_NOT_IMPLEMENTED" },
+        { 123,  "ERROR_INVALID_NAME" },
+        { 234,  "ERROR_MORE_DATA" },
+        { 1223, "ERROR_CANCELLED" },
+        { 1460, "ERROR_TIMEOUT" },
+        { 9001, "DNS_ERROR_RCODE_FORMAT_ERROR" },
+        { 9002, "DNS_ERROR_RCODE_SERVER_FAILURE" },
+        { 9003, "DNS_ERROR_RCODE_NAME_ERROR" },
+        { 9004, "DNS_ERROR_RCODE_NOT_IMPLEMENTED" },
+        { 9005, "DNS_ERROR_RCODE_REFUSED" },
+        { 9006, "DNS_ERROR_RCODE_YXDOMAIN" },
+        { 9007, "DNS_ERROR_RCODE_YXRRSET" },
+        { 9008, "DNS_ERROR_RCODE_NXRRSET" },
+        { 9009, "DNS_ERROR_RCODE_NOTAUTH" },
+        { 9010, "DNS_ERROR_RCODE_NOTZONE" },
+        { 9016, "DNS_ERROR_RCODE_BADSIG" },
+        { 9017, "DNS_ERROR_RCODE_BADKEY" },
+        { 9018, "DNS_ERROR_RCODE_BADTIME" },
+        { 9501, "DNS_INFO_NO_RECORDS" },
+        { 9502, "DNS_ERROR_BAD_PACKET" },
+        { 9506, "DNS_REQUEST_PENDING" },
+        { 9556, "DNS_ERROR_NON_RFC_NAME" },
+        { 9560, "DNS_ERROR_INVALID_NAME_CHAR" },
+        { 9852, "DNS_ERROR_NO_DNS_SERVERS" },
+    };
+    static char *s_status_guest[sizeof(kStatuses) / sizeof(kStatuses[0])] = {};
+    static char *s_unknown_guest = nullptr;
+    DWORD code = (DWORD)status;
+    for (size_t i = 0; i < sizeof(kStatuses) / sizeof(kStatuses[0]); i++)
+        if (kStatuses[i].code == code) return dns_guest_cstr(&s_status_guest[i], kStatuses[i].name);
+    return dns_guest_cstr(&s_unknown_guest, "DNS_STATUS_UNKNOWN");
 }
 static WINAPI BOOL tt_DnsNameCompare_UTF8(const char *a, const char *b)
 {
@@ -6267,16 +6294,19 @@ static WINAPI LONG tt_DnsValidateNameOrIp_TempW(const WCHAR *pwszName, int Forma
         return 0;
     return (LONG)validate(u16.c_str(), Format);
 }
+static char *g_dns_type_guest[sizeof(g_dns_types) / sizeof(g_dns_types[0])] = {};
+static char *g_dns_type_unknown_guest = nullptr;
 static WINAPI const char *tt_DnsRecordStringForType(WORD wType)
 {
-    for (const dns_type_entry &e : g_dns_types)
-        if (e.type == wType) return e.name;
-    return "UNKNOWN";
+    for (size_t i = 0; i < sizeof(g_dns_types) / sizeof(g_dns_types[0]); i++)
+        if (g_dns_types[i].type == wType) return dns_guest_cstr(&g_dns_type_guest[i], g_dns_types[i].name);
+    return dns_guest_cstr(&g_dns_type_unknown_guest, "UNKNOWN");
 }
 static WINAPI const char *tt_DnsRecordStringForWritableType(WORD wType)
 {
-    for (const dns_type_entry &e : g_dns_types)
-        if (e.type == wType) return e.writable ? e.name : nullptr;
+    for (size_t i = 0; i < sizeof(g_dns_types) / sizeof(g_dns_types[0]); i++)
+        if (g_dns_types[i].type == wType)
+            return g_dns_types[i].writable ? dns_guest_cstr(&g_dns_type_guest[i], g_dns_types[i].name) : nullptr;
     return nullptr;
 }
 static WINAPI WORD tt_DnsRecordTypeForName(const char *pszName, DWORD cchName)
@@ -8110,14 +8140,21 @@ static WINAPI void tt_DnsFreeCustomServers(DWORD *cnt, void **servers)
 }
 static WINAPI DWORD tt_DnsGetApplicationIdentifier(const WCHAR *app, WCHAR **id_out, DWORD *len_out)
 {
-    if (len_out && tt_mem_writable(len_out, sizeof *len_out)) *len_out = 0;
+    DWORD zero_len = 0;
+    if (len_out && tt_mem_writable(len_out, sizeof *len_out)) (void)tt_poke_copy(len_out, &zero_len, sizeof zero_len);
     if (!id_out || !tt_mem_writable(id_out, sizeof *id_out)) return ERROR_INVALID_PARAMETER;
-    *id_out = nullptr;
+    WCHAR *zero_id = nullptr;
+    if (!tt_poke_copy(id_out, &zero_id, sizeof zero_id)) return ERROR_INVALID_PARAMETER;
     std::u16string a;
     if (!app || !dns26_wstr(app, a, 1024) || a.empty()) return ERROR_INVALID_PARAMETER;
-    *id_out = dns26_wdup(a);
-    if (!*id_out) return ERROR_NOT_ENOUGH_MEMORY;
-    if (len_out && tt_mem_writable(len_out, sizeof *len_out)) *len_out = (DWORD)a.size();
+    WCHAR *dup = dns26_wdup(a);
+    if (!dup) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt_poke_copy(id_out, &dup, sizeof dup)) {
+        tt_DnsApiFree(dup);
+        return ERROR_INVALID_PARAMETER;
+    }
+    DWORD len = (DWORD)a.size();
+    if (len_out && tt_mem_writable(len_out, sizeof *len_out)) (void)tt_poke_copy(len_out, &len, sizeof len);
     return 0;
 }
 static WINAPI DWORD tt_DnsGetApplicationSettings(DWORD *cnt, void **servers, void *settings)
