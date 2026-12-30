@@ -282,36 +282,16 @@ void drain_retired_classes()
     }
     for (tt::IUnknown *o : drop) disconnect_and_release(o);
 }
-/* unpin a reg_class by cookie after unlocked AddRef(); classes_lock must NOT be held */
-void unpin_class(DWORD cookie)
-{
-    bool maybe_dead = false;
-    {
-        tt::ScopedRdLock l(classes_lock);
-        auto it = classes.find(cookie);
-        if (it != classes.end() &&
-            __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 &&
-            it->second.revoked) {
-            __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_RELEASE);
-            maybe_dead = true;
-        }
-    }
-    if (!maybe_dead) return;
-    unpin_class_reap(cookie);
-}
 void unpin_class_unwind(void *p)
 {
     auto *c = static_cast<reg_class *>(p);
     if (!c) return;
-    if (tt_unwind_ending) {
-        /* Decrement c->in_use first (never touching c afterward) then flag global
-         * classes_retired_pending so any concurrent revoke seeing in_use > 0 runs
-         * strictly before our flag update and off-TERM_STK callers reap it safely. */
-        __atomic_sub_fetch(&c->in_use, 1, __ATOMIC_SEQ_CST);
-        __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_SEQ_CST);
-        return;
-    }
-    unpin_class(c->cookie);
+    /* at_end=true runs under tt_nosuspend >= 1 even on SEH/longjmp unwind: decrement
+     * c->in_use first (never touching c afterward) then flag global classes_retired_pending
+     * so any concurrent revoke seeing in_use > 0 runs strictly before our flag update and
+     * off-lock callers reap it safely. */
+    __atomic_sub_fetch(&c->in_use, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_SEQ_CST);
 }
 /* a registration activations can still get: CoSuspendClassObjects (and CoReleaseServerProcess at 0) hides a local
  * server's class object as REGCLS_SUSPENDED does, also from its own process (Windows 10 1709+); classes_lock held */
@@ -2101,9 +2081,9 @@ void drain_retired_rot()
     for (rot_entry &e : dead) rot_destroy_unlocked(e);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */
-void rot_unpin(const std::vector<DWORD> &cookies)
+void rot_unpin(const std::vector<DWORD> &cookies, tt::UnwindUndo *u = nullptr)
 {
-    if (cookies.empty()) return;
+    if (cookies.empty()) { if (u) u->end(); return; }
     std::vector<DWORD> maybe_dead;
     {
         tt::ScopedRdLock l(rot_lock);
@@ -2117,6 +2097,7 @@ void rot_unpin(const std::vector<DWORD> &cookies)
                     __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
             }
         }
+        if (u) u->end();
     }
     if (maybe_dead.empty()) return;
     std::vector<rot_entry> dead;
@@ -2134,9 +2115,9 @@ void rot_unpin(const std::vector<DWORD> &cookies)
     }
     for (rot_entry &e : dead) rot_destroy_unlocked(e);
 }
-void rot_unpin_entries(const std::vector<rot_entry *> &entries)
+void rot_unpin_entries(const std::vector<rot_entry *> &entries, tt::UnwindUndo *u = nullptr)
 {
-    if (entries.empty()) return;
+    if (entries.empty()) { if (u) u->end(); return; }
     std::vector<DWORD> maybe_dead;
     {
         tt::ScopedRdLock l(rot_lock);
@@ -2148,6 +2129,7 @@ void rot_unpin_entries(const std::vector<rot_entry *> &entries)
                     __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
             }
         }
+        if (u) u->end();
     }
     if (maybe_dead.empty()) return;
     std::vector<rot_entry> dead;
@@ -2169,34 +2151,26 @@ void unpin_rot_one_unwind(void *p)
 {
     auto *e = static_cast<rot_entry *>(p);
     if (!e) return;
-    if (tt_unwind_ending) {
-        /* Decrement e->in_use first (never touching e afterward) then flag global
-         * rot_retired_pending so any concurrent revoke seeing in_use > 0 runs
-         * strictly before our flag update and off-TERM_STK callers reap it safely. */
-        __atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST);
-        __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
-        return;
-    }
-    rot_unpin({ e->cookie });
+    /* at_end=true runs under tt_nosuspend >= 1 even on SEH/longjmp unwind: decrement e->in_use
+     * first (never touching e afterward) then flag global rot_retired_pending for off-lock reap. */
+    __atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
 }
 void unpin_rot_vec_unwind(void *p)
 {
     auto *v = static_cast<RotPinVec *>(p);
     if (!v) return;
-    if (tt_unwind_ending) {
-        if (!v->entries.empty()) {
-            for (rot_entry *e : v->entries)
-                __atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST);
-            __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
-        }
-        RotPinVec *h = __atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_RELAXED);
-        do { v->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_rot_pin_vecs, &h, v, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_rot_pin_vec_drain_hook);
-        return;
+    /* at_end=true runs under tt_nosuspend >= 1 even on SEH/longjmp unwind: release pins
+     * atomically and retire the vector node to the drain hook without locks/free/guest calls. */
+    if (!v->entries.empty()) {
+        for (rot_entry *e : v->entries)
+            __atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&rot_retired_pending, 1, __ATOMIC_SEQ_CST);
     }
-    rot_unpin_entries(v->entries);
-    delete v;
+    RotPinVec *h = __atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_RELAXED);
+    do { v->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_rot_pin_vecs, &h, v, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rot_pin_vec_drain_hook);
 }
 
 void now_filetime(FILETIME *t)
@@ -2414,32 +2388,34 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
 DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
 {
     drain_retired_rot();
+    if (comp && !comp->empty()) {
+        tt::ScopedRdLock l(rot_lock);
+        auto cit = rot_by_comp.find(bytes_hash(comp->data(), comp->size()));
+        if (cit != rot_by_comp.end()) {
+            for (DWORD ck : cit->second) {
+                auto it = rot.find(ck);
+                if (it != rot.end() && !it->second.revoked && it->second.comp == *comp) return ck;
+            }
+        }
+        return 0;
+    }
+    if (!name) return 0;
     tt::BoxVec<std::pair<DWORD, IMoniker *>> cand;
     if (!cand.v) return 0;
     auto *pinned = new (std::nothrow) RotPinVec();
     if (!pinned) return 0;
+    DWORD fast_hit = 0;
     tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_vec_unwind, /*at_end=*/true);
     {
         tt::ScopedRdLock l(rot_lock);
-        if (comp && !comp->empty()) {
-            auto cit = rot_by_comp.find(bytes_hash(comp->data(), comp->size()));
-            if (cit != rot_by_comp.end()) {
-                for (DWORD ck : cit->second) {
-                    auto it = rot.find(ck);
-                    if (it != rot.end() && !it->second.revoked && it->second.comp == *comp) { delete pinned; return ck; }
-                }
+        auto mit = rot_by_moniker.find(name);
+        if (mit != rot_by_moniker.end()) {
+            for (DWORD ck : mit->second) {
+                auto it = rot.find(ck);
+                if (it != rot.end() && !it->second.revoked) { fast_hit = ck; break; }
             }
-            delete pinned;
-            return 0;
         }
-        if (name) {
-            auto mit = rot_by_moniker.find(name);
-            if (mit != rot_by_moniker.end()) {
-                for (DWORD ck : mit->second) {
-                    auto it = rot.find(ck);
-                    if (it != rot.end() && !it->second.revoked) { delete pinned; return ck; }
-                }
-            }
+        if (!fast_hit) {
             for (auto &kv : rot) {
                 rot_entry &e = kv.second;
                 if (e.revoked || !e.name || !e.comp.empty()) continue;
@@ -2452,7 +2428,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
             if (!pinned->entries.empty()) pin_u.held(pinned);
         }
     }
-    if (pinned->entries.empty()) { delete pinned; return 0; }
+    if (fast_hit || pinned->entries.empty()) { delete pinned; return fast_hit; }
     DWORD hit = 0;
     for (auto &[ck, m] : *cand.v) {
         if (tt_probe_com_iface(m, 14, true)) {
@@ -2461,8 +2437,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
             if (eq == S_OK) { hit = ck; break; }
         }
     }
-    pin_u.end();
-    rot_unpin_entries(pinned->entries);
+    rot_unpin_entries(pinned->entries, &pin_u);
     delete pinned;
     return hit;
 }
@@ -2495,25 +2470,21 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
     }
     if (!pinned_e) return MK_E_UNAVAILABLE;
     if (irot_raw) {
-        pin_u.end();
-        rot_unpin({ ck });
+        rot_unpin({ ck }, &pin_u);
         if (raw_obj.v->empty()) return MK_E_UNAVAILABLE;
         return rot_unmarshal_from_bytes(raw_obj.v->data(), raw_obj.v->size(), IID_IUnknown, (void **)out);
     }
     if (!obj) {
-        pin_u.end();
-        rot_unpin({ ck });
+        rot_unpin({ ck }, &pin_u);
         return MK_E_UNAVAILABLE;
     }
     if (!tt_probe_com_iface(obj, 3, true)) {   /* freed or corrupt: no reference of ours to hand out or release */
-        pin_u.end();
-        rot_unpin({ ck });
+        rot_unpin({ ck }, &pin_u);
         return MK_E_UNAVAILABLE;
     }
     { tt::AppCall app; obj->AddRef(); }
     tt::UnwindUndo obj_u(obj, [](void *p) { if (p && !tt_unwind_ending) tt_com_safe_release(p); });
-    pin_u.end();
-    rot_unpin({ ck });
+    rot_unpin({ ck }, &pin_u);
     long cur_apt = tt_com_apartment();
     if (reg_apt >= 0 && cur_apt >= 0 && reg_apt != cur_apt) {
         HRESULT hr = tt_marshal_cross_apt(obj, reg_apt, IID_IUnknown, (void **)out);
@@ -2932,8 +2903,7 @@ public:
             if (!pinned->entries.empty()) pin_u.held(pinned);
         }
         if (oom) {
-            pin_u.end();
-            rot_unpin_entries(pinned->entries);
+            rot_unpin_entries(pinned->entries, &pin_u);
             delete pinned;
             return E_OUTOFMEMORY;
         }
@@ -2950,8 +2920,7 @@ public:
         MonikerEnum *en = MonikerEnum::create(names); /* AddRefs each name outside rot_lock while entries are pinned */
         if (en) temp_refs.hold(static_cast<IEnumMoniker *>(en));
         if (pinned) {
-            pin_u.end();
-            rot_unpin_entries(pinned->entries);
+            rot_unpin_entries(pinned->entries, &pin_u);
             delete pinned;
         }
         if (!en) return E_OUTOFMEMORY;
@@ -3186,8 +3155,7 @@ HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE *
             if (n) ob.assign(buf, buf + n);
         } else if (pinned_e) {
             (void)rot_marshal_to_bytes(pinned_obj, IID_IUnknown, 3 /* MSHCTX_INPROC */, 2 /* MSHLFLAGS_TABLEWEAK */, &ob, snap_apt);
-            pin_u.end();
-            rot_unpin({ cookie });
+            rot_unpin({ cookie }, &pin_u);
         } else if (destroy_now) {
             rot_encode_entry_obj(dead, &ob);
         }
@@ -3276,8 +3244,8 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
                     ok = false;
                 }
             }
-            pin_u.end();
-            if (pinned_e) rot_unpin({ ck });
+            if (pinned_e) rot_unpin({ ck }, &pin_u);
+            else pin_u.end();
             if (!ok) return MK_E_UNAVAILABLE;
             IrotIfaceData_ *d = irot_alloc_data(data.data(), data.size());
             if (!d) return E_OUTOFMEMORY;

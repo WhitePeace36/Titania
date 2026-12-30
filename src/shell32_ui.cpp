@@ -20,6 +20,7 @@
 #include "util/reg_list.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
@@ -2655,9 +2656,15 @@ struct PropSheetExtArrayImpl {
         retry.end();
         delete a;
     }
-    void unpin()
+    void unpin(tt::UnwindUndo *u = nullptr)
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        bool zero = false;
+        {
+            tt::NoStop ns;
+            zero = (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0);
+            if (u) u->end();
+        }
+        if (zero) {
             tt::UnwindUndo undo(this, drop_arr);
             while (!handlers.empty()) {
                 auto *ext = handlers.back();
@@ -2672,16 +2679,13 @@ struct PropSheetExtArrayImpl {
     {
         auto *a = static_cast<PropSheetExtArrayImpl *>(x);
         if (!a) return;
-        if (tt_unwind_ending) {
-            if (__atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                PropSheetExtArrayImpl *h = __atomic_load_n(&g_retired_psxa, __ATOMIC_RELAXED);
-                do { a->retired_next = h; }
-                while (!__atomic_compare_exchange_n(&g_retired_psxa, &h, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-                tt_retire_drain_mark(&g_psxa_drain_hook);
-            }
-            return;
+        /* at_end=true runs under tt_nosuspend >= 1 even on SEH/longjmp unwind: atomic dec + retire only. */
+        if (__atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            PropSheetExtArrayImpl *h = __atomic_load_n(&g_retired_psxa, __ATOMIC_RELAXED);
+            do { a->retired_next = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_psxa, &h, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_psxa_drain_hook);
         }
-        a->unpin();
     }
 };
 static void drain_retired_psxa(void)
@@ -3507,8 +3511,7 @@ static WINAPI UINT tt_SHAddFromPropSheetExtArray(HANDLE hpsxa, void *lpfnAddPage
             if (hr >= 0) added++;
         }
     }
-    undo_arr.end();
-    arr->unpin();
+    arr->unpin(&undo_arr);
     return added;
 }
 
@@ -3533,8 +3536,7 @@ static WINAPI UINT tt_SHReplaceFromPropSheetExtArray(HANDLE hpsxa, UINT uPageID,
             if (hr >= 0) count++;
         }
     }
-    undo_arr.end();
-    arr->unpin();
+    arr->unpin(&undo_arr);
     return count;
 }
 

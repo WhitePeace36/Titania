@@ -470,20 +470,17 @@ void release_trace_db_undo(void *p)
 {
     auto *db = static_cast<RTL_TRACE_DATABASE_ *>(p);
     if (!db) return;
-    if (tt_unwind_ending) {
-        bool retired = false;
-        {
-            tt::PlainLock l(g_trace_db_lock);
-            if (--db->Refs == 0) {
-                db->RetiredNext = g_retired_trace_dbs;
-                g_retired_trace_dbs = db;
-                retired = true;
-            }
+    /* at_end=true runs under tt_nosuspend >= 1 even on SEH/longjmp unwind: PlainLock + retire only. */
+    bool retired = false;
+    {
+        tt::PlainLock l(g_trace_db_lock);
+        if (--db->Refs == 0) {
+            db->RetiredNext = g_retired_trace_dbs;
+            g_retired_trace_dbs = db;
+            retired = true;
         }
-        if (retired) tt_retire_drain_mark(&g_trace_db_drain_hook);
-        return;
     }
-    release_trace_db(db);
+    if (retired) tt_retire_drain_mark(&g_trace_db_drain_hook);
 }
 void trace_free_undo(void *p) { free(p); }
 

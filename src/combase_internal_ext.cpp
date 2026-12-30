@@ -722,14 +722,15 @@ static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId, tt::UnwindUndo *undo =
     return nullptr;
 }
 
-static void unpin_agg_id(AggIdHandler *agg)
+static void unpin_agg_id(AggIdHandler *agg, tt::UnwindUndo *undo = nullptr)
 {
-    if (!agg) return;
+    if (!agg) { if (undo) undo->end(); return; }
     bool del = false;
     {
         tt::ScopedLock l(g_live_id_lock);
         if (--agg->pins == 0 && agg->dead)
             del = true;
+        if (undo) undo->end();
     }
     if (del) AggIdHandler::destroy(agg);
 }
@@ -738,20 +739,17 @@ static void unpin_agg_id_unwind(void *p)
 {
     auto *agg = static_cast<AggIdHandler *>(p);
     if (!agg) return;
-    if (tt_unwind_ending) {
-        bool retired = false;
-        {
-            tt::PlainLock l(g_live_id_lock);
-            if (--agg->pins == 0 && agg->dead) {
-                agg->retired_next = g_retired_agg_ids;
-                g_retired_agg_ids = agg;
-                retired = true;
-            }
+    /* at_end=true runs under tt_nosuspend >= 1 even on SEH/longjmp unwind: PlainLock + retire only. */
+    bool retired = false;
+    {
+        tt::PlainLock l(g_live_id_lock);
+        if (--agg->pins == 0 && agg->dead) {
+            agg->retired_next = g_retired_agg_ids;
+            g_retired_agg_ids = agg;
+            retired = true;
         }
-        if (retired) tt_retire_drain_mark(&g_agg_id_drain_hook);
-        return;
     }
-    unpin_agg_id(agg);
+    if (retired) tt_retire_drain_mark(&g_agg_id_drain_hook);
 }
 
 HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
@@ -2265,8 +2263,7 @@ static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
     if (pinned) {
         ULONG r = 0;
         if (tt::com_outer_slot_ok(pinned->outer, 2)) { tt::AppCall app; r = pinned->outer->Release(); }
-        agg_undo.end();
-        unpin_agg_id(pinned);
+        unpin_agg_id(pinned, &agg_undo);
         return r;
     }
     typedef ULONG (WINAPI *rel_fn_t)(tt::IUnknown *);
@@ -2285,8 +2282,7 @@ static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnk
     if (!agg) return E_INVALIDARG;
     if (pHandler) { tt::AppCall app; pHandler->AddRef(); }
     tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
-    agg_undo.end();
-    unpin_agg_id(agg);
+    unpin_agg_id(agg, &agg_undo);
     if (old && tt::com_outer_slot_ok(old, 2)) { tt::AppCall app; old->Release(); }
     return S_OK;
 }
