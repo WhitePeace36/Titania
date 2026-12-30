@@ -29,7 +29,30 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
+#include "util/retire_drain.h"
 namespace tt_xa2 {
+static Engine::CommitScope *g_retired_commit_scopes = nullptr;
+
+static void drain_retired_commit_scopes(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_commit_scopes, __ATOMIC_ACQUIRE), 1)) return;
+    Engine::CommitScope *list = __atomic_exchange_n(&g_retired_commit_scopes, (Engine::CommitScope *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        Engine::CommitScope *next = list->prev;
+        delete list;
+        list = next;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_xa2_commit_drain_hook, drain_retired_commit_scopes)
+
+void Engine::retire_commit_scope(CommitScope *scope)
+{
+    if (!scope) return;
+    CommitScope *head = __atomic_load_n(&g_retired_commit_scopes, __ATOMIC_RELAXED);
+    do { scope->prev = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_commit_scopes, &head, scope, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_xa2_commit_drain_hook);
+}
 /* ------------------------------------------------------------------ formats */
 
 const short adpcm_std_coef[7][2] = { { 256, 0 }, { 512, -256 }, { 0, 0 }, { 192, 64 }, { 240, 0 }, { 460, -208 }, { 392, -232 } };
@@ -388,8 +411,11 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, std::
     for (size_t i = 0; i < pending.size(); i++)
         if (pending[i].v != v && pending[i].d != v) { if (k != i) pending[k] = std::move(pending[i]); k++; }
     pending.resize(k);
-    for (CommitScope *c = committing; c; c = c->prev)
-        for (Pending &p : c->due) if (p.v == v || p.d == v) p.dropped = true;
+    {
+        tt::ScopedLock cl(commit_mx);
+        for (CommitScope *c = committing; c; c = c->prev)
+            for (Pending &p : c->due) if (p.v == v || p.d == v) p.dropped = true;
+    }
     if (v->kind == MASTER) master = nullptr;
     if (in_pass) {
         v->dead = true;

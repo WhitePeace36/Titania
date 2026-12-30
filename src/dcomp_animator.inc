@@ -157,30 +157,27 @@ struct AnimatorWaitHandle {
     AnimatorWaitHandle *next = NULL;
 };
 AnimatorWaitHandle *retired_wait_handles = NULL;
-/* at_end = true: strictly PlainLock-only intrusive retire (no tt_handle_close/delete/ScopedLock). */
-void animator_retire_wait(void *p)
-{
-    auto *w = static_cast<AnimatorWaitHandle *>(p);
-    if (!w) return;
-    tt::PlainLock l(lock);
-    w->next = retired_wait_handles;
-    __atomic_store_n(&retired_wait_handles, w, __ATOMIC_RELEASE);
-}
 void animator_drain_retired_waits()
 {
     if (__builtin_expect(__atomic_load_n(&retired_wait_handles, __ATOMIC_ACQUIRE) == NULL, 1)) return;
-    AnimatorWaitHandle *list = NULL;
-    {
-        Lock l;
-        list = retired_wait_handles;
-        __atomic_store_n(&retired_wait_handles, (AnimatorWaitHandle *)NULL, __ATOMIC_RELEASE);
-    }
+    AnimatorWaitHandle *list = __atomic_exchange_n(&retired_wait_handles, (AnimatorWaitHandle *)NULL, __ATOMIC_ACQ_REL);
     while (list) {
         AnimatorWaitHandle *next = list->next;
         if (list->h) tt_handle_close(list->h);
         delete list;
         list = next;
     }
+}
+TT_RETIRE_DRAIN_HOOK(g_dcomp_wait_drain_hook, animator_drain_retired_waits)
+/* at_end = true: strictly lock-free intrusive retire (no tt_handle_close/delete/ScopedLock). */
+void animator_retire_wait(void *p)
+{
+    auto *w = static_cast<AnimatorWaitHandle *>(p);
+    if (!w) return;
+    AnimatorWaitHandle *head = __atomic_load_n(&retired_wait_handles, __ATOMIC_RELAXED);
+    do { w->next = head; }
+    while (!__atomic_compare_exchange_n(&retired_wait_handles, &head, w, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dcomp_wait_drain_hook);
 }
 /* the frame at time frame for t (held), unless somebody composed it already; dev_node: the device the animator may use for it */
 void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)

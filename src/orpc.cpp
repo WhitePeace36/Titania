@@ -35,6 +35,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/io_threads.h"
 #include "util/memory_fault.h"
 #include "util/oleaut_decl.h"
@@ -3099,6 +3100,7 @@ void drain_retired_calls()
         ml = n;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_orpc_call_drain_hook, drain_retired_calls)
 void sta_call_run(void *p)
 {
     StaCall *c = (StaCall *)p;
@@ -3124,9 +3126,12 @@ void sta_call_end_unwind(void *p)
     if (!tt_unwind_ending) return;
     StaCall *c = (StaCall *)p;
     if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        tt::PlainLock l(retired_call_lock);
-        c->retired_next = retired_sta_head;
-        __atomic_store_n(&retired_sta_head, c, __ATOMIC_RELEASE);
+        {
+            tt::PlainLock l(retired_call_lock);
+            c->retired_next = retired_sta_head;
+            __atomic_store_n(&retired_sta_head, c, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_orpc_call_drain_hook);
     }
 }
 
@@ -3147,9 +3152,12 @@ void mta_call_end_unwind(void *p)
     if (!tt_unwind_ending) return;
     MtaCall *c = (MtaCall *)p;
     if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        tt::PlainLock l(retired_call_lock);
-        c->retired_next = retired_mta_head;
-        __atomic_store_n(&retired_mta_head, c, __ATOMIC_RELEASE);
+        {
+            tt::PlainLock l(retired_call_lock);
+            c->retired_next = retired_mta_head;
+            __atomic_store_n(&retired_mta_head, c, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_orpc_call_drain_hook);
     }
 }
 DWORD WINAPI mta_call_thread(void *p)

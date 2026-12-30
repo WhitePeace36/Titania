@@ -23211,3 +23211,17 @@ src/seh.cpp                           ^test_h48_p0_av01_02_uni1_1440\b
 src/seh_host_unwind.cpp               ^test_h48_p0_av01_02_uni1_1440\b
 src/ws2_32.cpp                        ^test_h48_p0_av01_02_uni1_1440\b
 tests/test_h48_p0_av01_02_uni1_1440.c ^test_h48_p0_av01_02_uni1_1440\b
+src/rtworkq.cpp                       ^test_h48_p1_dlk01_08_atend_1440\b
+src/mfsource.cpp                      ^test_h48_p1_dlk01_08_atend_1440\b
+src/xaudio2_internal.h                ^test_h48_p1_dlk01_08_atend_1440\b
+src/xaudio2.cpp                       ^test_h48_p1_dlk01_08_atend_1440\b
+src/dshow_classes.cpp                 ^test_h48_p1_dlk01_08_atend_1440\b
+src/webservices_channel.cpp           ^test_h48_p1_dlk01_08_atend_1440\b
+src/dcomp.cpp                         ^test_h48_p1_dlk01_08_atend_1440\b
+src/dcomp_animator.inc                ^test_h48_p1_dlk01_08_atend_1440\b
+src/wpcap.cpp                         ^test_h48_p1_dlk01_08_atend_1440\b
+src/orpc.cpp                          ^test_h48_p1_dlk01_08_atend_1440\b
+src/fiber.cpp                         ^test_h48_p1_dlk01_08_atend_1440\b
+src/winmm_wave.cpp                    ^test_h48_p1_dlk01_08_atend_1440\b
+src/winmm_mci.cpp                     ^test_h48_p1_dlk01_08_atend_1440\b
+tests/test_h48_p1_dlk01_08_atend_1440.c ^test_h48_p1_dlk01_08_atend_1440\b

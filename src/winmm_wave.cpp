@@ -29,6 +29,7 @@
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1981,6 +1982,7 @@ void drain_ps_orphans()
         player_finish_cleanup(q, false);
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_winmm_ps_drain_hook, drain_ps_orphans)
 
 /* finds 'fmt ' and 'data' in a RIFF WAVE image */
 bool parse_wave(player *p)
@@ -2337,6 +2339,7 @@ void ps_play_unwind(void *arg)
 {
     if (!arg) return;
     player *q = (player *)arg;
+    bool retired = false;
     {
         tt::PlainLock l(ps_lock);
         /* Leave q->wo/done_ev/stop intact and defer cleanup to ps_orphans (off-unwind):
@@ -2346,20 +2349,24 @@ void ps_play_unwind(void *arg)
             q->refs--;   /* drop play()'s ref; transfer ps_current's 1 ref to ps_orphans */
             q->next_orphan = ps_orphans;
             ps_orphans = q;
+            retired = true;
         } else {
             q->refs--;   /* tt_PlaySoundW already owns ps_current's ref */
             if (q->refs <= 0) {
                 q->next_orphan = ps_orphans;
                 ps_orphans = q;
+                retired = true;
             }
         }
     }
+    if (retired) tt_retire_drain_mark(&g_winmm_ps_drain_hook);
     pthread_cond_broadcast(&ps_cv);
 }
 void ps_spawn_unwind(void *arg)
 {
     if (!arg) return;
     player *q = (player *)arg;
+    bool retired = false;
     {
         tt::PlainLock l(ps_lock);
         if (!q->spawning) {
@@ -2368,11 +2375,13 @@ void ps_spawn_unwind(void *arg)
                 q->refs--;
                 q->next_orphan = ps_orphans;
                 ps_orphans = q;
+                retired = true;
             } else {
                 q->refs--;
                 if (q->refs <= 0) {
                     q->next_orphan = ps_orphans;
                     ps_orphans = q;
+                    retired = true;
                 }
             }
         } else {
@@ -2388,9 +2397,11 @@ void ps_spawn_unwind(void *arg)
             if (q->refs <= 0) {
                 q->next_orphan = ps_orphans;
                 ps_orphans = q;
+                retired = true;
             }
         }
     }
+    if (retired) tt_retire_drain_mark(&g_winmm_ps_drain_hook);
     pthread_cond_broadcast(&ps_cv);
 }
 /* plays p to the end (or until stopped) on the calling thread, then frees it */

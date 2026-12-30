@@ -515,6 +515,7 @@ static DWORD WINAPI reg_wait_thread(void *p)
     reg_wait_ctx *c = (reg_wait_ctx *)p;
     SetEvent(c->ready_ev);
     RegNotifyChangeKeyValue(c->key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, FALSE);
+    Sleep(INFINITE);
     return 0;
 }
 
@@ -654,85 +655,91 @@ static void test_h46_sib_27(void)
     HANDLE cth = CreateThread(NULL, 0, sib27_client_thread, &cctx, 0, NULL);
     CHECK(cth != NULL, "sib27 client CreateThread");
     if (cth) {
-        CHECK(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0, "sib27 ready");
-        PORT_BUF_ creq;
-        memset(&creq, 0, sizeof creq);
-        st = pNtListenPort(srv, &creq.hdr);
-        CHECK(st == ST_SUCCESS, "sib27 NtListenPort st=0x%08x", (unsigned)st);
+        DWORD w_ready = WaitForSingleObject(ready, 5000);
+        CHECK(w_ready == WAIT_OBJECT_0, "sib27 ready");
         HANDLE comm = NULL;
-        st = pNtAcceptConnectPort(&comm, 0x88, &creq.hdr, TRUE, NULL, NULL);
-        CHECK(st == ST_SUCCESS && comm != NULL, "sib27 NtAcceptConnectPort st=0x%08x", (unsigned)st);
-        st = pNtCompleteConnectPort(comm);
-        CHECK(st == ST_SUCCESS, "sib27 NtCompleteConnectPort st=0x%08x", (unsigned)st);
+        if (w_ready == WAIT_OBJECT_0) {
+            PORT_BUF_ creq;
+            memset(&creq, 0, sizeof creq);
+            st = pNtListenPort(srv, &creq.hdr);
+            CHECK(st == ST_SUCCESS, "sib27 NtListenPort st=0x%08x", (unsigned)st);
+            st = pNtAcceptConnectPort(&comm, 0x88, &creq.hdr, TRUE, NULL, NULL);
+            CHECK(st == ST_SUCCESS && comm != NULL, "sib27 NtAcceptConnectPort st=0x%08x", (unsigned)st);
+            st = pNtCompleteConnectPort(comm);
+            CHECK(st == ST_SUCCESS, "sib27 NtCompleteConnectPort st=0x%08x", (unsigned)st);
 
-        /* Receive LPC_DATAGRAM from NtRequestPort */
-        PORT_BUF_ dg;
-        memset(&dg, 0, sizeof dg);
-        ULONG_PTR pctx = 0;
-        st = pNtReplyWaitReceivePort(srv, &pctx, NULL, &dg.hdr);
-        CHECK(st == ST_SUCCESS, "sib27 recv dgram st=0x%08x", (unsigned)st);
-        CHECK(dg.hdr.u2.s2.Type == 3 /* LPC_DATAGRAM */, "sib27 dgram type=%u", (unsigned)dg.hdr.u2.s2.Type);
-        CHECK(dg.hdr.u1.s1.DataLength == 5 && memcmp(dg.body, "DGRAM", 5) == 0, "sib27 dgram body");
+            /* Receive LPC_DATAGRAM from NtRequestPort */
+            PORT_BUF_ dg;
+            memset(&dg, 0, sizeof dg);
+            ULONG_PTR pctx = 0;
+            st = pNtReplyWaitReceivePort(srv, &pctx, NULL, &dg.hdr);
+            CHECK(st == ST_SUCCESS, "sib27 recv dgram st=0x%08x", (unsigned)st);
+            CHECK(dg.hdr.u2.s2.Type == 3 /* LPC_DATAGRAM */, "sib27 dgram type=%u", (unsigned)dg.hdr.u2.s2.Type);
+            CHECK(dg.hdr.u1.s1.DataLength == 5 && memcmp(dg.body, "DGRAM", 5) == 0, "sib27 dgram body");
 
-        /* Impersonate client of datagram: must succeed and carry Low-IL! */
-        st = pNtImpersonateClientOfPort(srv, &dg.hdr);
-        CHECK(st == ST_SUCCESS, "sib27 NtImpersonateClientOfPort(dgram) st=0x%08x", (unsigned)st);
-        if (st == ST_SUCCESS) {
-            HANDLE ttok = NULL;
-            BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &ttok);
-            CHECK(opened && ttok != NULL, "sib27 OpenThreadToken(dgram)");
-            if (ttok) {
-                DWORD il = get_token_il(ttok);
-                CHECK(il == SECURITY_MANDATORY_LOW_RID, "sib27 dgram token IL=0x%x want 0x1000", (unsigned)il);
-                CloseHandle(ttok);
+            /* Impersonate client of datagram: must succeed and carry Low-IL! */
+            st = pNtImpersonateClientOfPort(srv, &dg.hdr);
+            CHECK(st == ST_SUCCESS, "sib27 NtImpersonateClientOfPort(dgram) st=0x%08x", (unsigned)st);
+            if (st == ST_SUCCESS) {
+                HANDLE ttok = NULL;
+                BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &ttok);
+                CHECK(opened && ttok != NULL, "sib27 OpenThreadToken(dgram)");
+                if (ttok) {
+                    DWORD il = get_token_il(ttok);
+                    CHECK(il == SECURITY_MANDATORY_LOW_RID, "sib27 dgram token IL=0x%x want 0x1000", (unsigned)il);
+                    CloseHandle(ttok);
+                }
+                RevertToSelf();
             }
-            RevertToSelf();
+
+            /* Trigger Part B */
+            SetEvent(step2);
+
+            /* Receive client's LPC_REQUEST */
+            PORT_BUF_ req;
+            memset(&req, 0, sizeof req);
+            st = pNtReplyWaitReceivePort(srv, &pctx, NULL, &req.hdr);
+            CHECK(st == ST_SUCCESS, "sib27 recv req st=0x%08x", (unsigned)st);
+
+            /* Previous datagram token must have been cleaned up on next receive */
+            st = pNtImpersonateClientOfPort(srv, &dg.hdr);
+            CHECK(st != ST_SUCCESS, "sib27 stale dgram imp must fail (got 0x%08x)", (unsigned)st);
+            if (st == ST_SUCCESS) RevertToSelf();
+
+            /* Current request token must work before NtReplyWaitReplyPort */
+            st = pNtImpersonateClientOfPort(srv, &req.hdr);
+            CHECK(st == ST_SUCCESS, "sib27 pre-reply imp st=0x%08x", (unsigned)st);
+            if (st == ST_SUCCESS) RevertToSelf();
+
+            /* Reply via NtReplyWaitReplyPort (on comm port so both comm and srv msg_toks erasure are exercised!) */
+            PORT_BUF_ rep;
+            memset(&rep, 0, sizeof rep);
+            rep.hdr.u1.s1.DataLength = 4;
+            rep.hdr.u1.s1.TotalLength = (USHORT)(sizeof(PORT_MSG_) + 4);
+            rep.hdr.MessageId = req.hdr.MessageId;
+            rep.hdr.ClientId = req.hdr.ClientId;
+            memcpy(rep.body, "REP1", 4);
+            st = pNtReplyWaitReplyPort(comm, &rep.hdr);
+            CHECK(st == ST_SUCCESS, "sib27 NtReplyWaitReplyPort st=0x%08x", (unsigned)st);
+            CHECK(rep.hdr.u1.s1.DataLength == 4 && memcmp(rep.body, "ACK2", 4) == 0, "sib27 rep2 body");
+
+            /* After NtReplyWaitReplyPort, msg_toks for req.hdr.MessageId MUST be erased! */
+            st = pNtImpersonateClientOfPort(srv, &req.hdr);
+            CHECK(st != ST_SUCCESS, "sib27 post-NtReplyWaitReplyPort imp(srv) must fail (got 0x%08x)", (unsigned)st);
+            if (st == ST_SUCCESS) RevertToSelf();
+            st = pNtImpersonateClientOfPort(comm, &req.hdr);
+            CHECK(st != ST_SUCCESS, "sib27 post-NtReplyWaitReplyPort imp(comm) must fail (got 0x%08x)", (unsigned)st);
+            if (st == ST_SUCCESS) RevertToSelf();
+
+            SetEvent(done);
+            CHECK(WaitForSingleObject(cth, 5000) == WAIT_OBJECT_0, "sib27 client join");
+            CHECK(cctx.dgram_st == ST_SUCCESS, "sib27 NtRequestPort st=0x%08x", (unsigned)cctx.dgram_st);
+            CHECK(cctx.req_st == ST_SUCCESS, "sib27 NtRequestWaitReplyPort st=0x%08x", (unsigned)cctx.req_st);
+            CHECK(cctx.rep2_st == ST_SUCCESS, "sib27 client NtReplyPort st=0x%08x", (unsigned)cctx.rep2_st);
+        } else {
+            TerminateThread(cth, 1);
+            WaitForSingleObject(cth, 5000);
         }
-
-        /* Trigger Part B */
-        SetEvent(step2);
-
-        /* Receive client's LPC_REQUEST */
-        PORT_BUF_ req;
-        memset(&req, 0, sizeof req);
-        st = pNtReplyWaitReceivePort(srv, &pctx, NULL, &req.hdr);
-        CHECK(st == ST_SUCCESS, "sib27 recv req st=0x%08x", (unsigned)st);
-
-        /* Previous datagram token must have been cleaned up on next receive */
-        st = pNtImpersonateClientOfPort(srv, &dg.hdr);
-        CHECK(st != ST_SUCCESS, "sib27 stale dgram imp must fail (got 0x%08x)", (unsigned)st);
-        if (st == ST_SUCCESS) RevertToSelf();
-
-        /* Current request token must work before NtReplyWaitReplyPort */
-        st = pNtImpersonateClientOfPort(srv, &req.hdr);
-        CHECK(st == ST_SUCCESS, "sib27 pre-reply imp st=0x%08x", (unsigned)st);
-        if (st == ST_SUCCESS) RevertToSelf();
-
-        /* Reply via NtReplyWaitReplyPort (on comm port so both comm and srv msg_toks erasure are exercised!) */
-        PORT_BUF_ rep;
-        memset(&rep, 0, sizeof rep);
-        rep.hdr.u1.s1.DataLength = 4;
-        rep.hdr.u1.s1.TotalLength = (USHORT)(sizeof(PORT_MSG_) + 4);
-        rep.hdr.MessageId = req.hdr.MessageId;
-        rep.hdr.ClientId = req.hdr.ClientId;
-        memcpy(rep.body, "REP1", 4);
-        st = pNtReplyWaitReplyPort(comm, &rep.hdr);
-        CHECK(st == ST_SUCCESS, "sib27 NtReplyWaitReplyPort st=0x%08x", (unsigned)st);
-        CHECK(rep.hdr.u1.s1.DataLength == 4 && memcmp(rep.body, "ACK2", 4) == 0, "sib27 rep2 body");
-
-        /* After NtReplyWaitReplyPort, msg_toks for req.hdr.MessageId MUST be erased! */
-        st = pNtImpersonateClientOfPort(srv, &req.hdr);
-        CHECK(st != ST_SUCCESS, "sib27 post-NtReplyWaitReplyPort imp(srv) must fail (got 0x%08x)", (unsigned)st);
-        if (st == ST_SUCCESS) RevertToSelf();
-        st = pNtImpersonateClientOfPort(comm, &req.hdr);
-        CHECK(st != ST_SUCCESS, "sib27 post-NtReplyWaitReplyPort imp(comm) must fail (got 0x%08x)", (unsigned)st);
-        if (st == ST_SUCCESS) RevertToSelf();
-
-        SetEvent(done);
-        CHECK(WaitForSingleObject(cth, 5000) == WAIT_OBJECT_0, "sib27 client join");
-        CHECK(cctx.dgram_st == ST_SUCCESS, "sib27 NtRequestPort st=0x%08x", (unsigned)cctx.dgram_st);
-        CHECK(cctx.req_st == ST_SUCCESS, "sib27 NtRequestWaitReplyPort st=0x%08x", (unsigned)cctx.req_st);
-        CHECK(cctx.rep2_st == ST_SUCCESS, "sib27 client NtReplyPort st=0x%08x", (unsigned)cctx.rep2_st);
         CloseHandle(cth);
         if (comm) CloseHandle(comm);
     }

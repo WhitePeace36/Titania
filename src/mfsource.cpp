@@ -25,6 +25,7 @@
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
+#include "util/retire_drain.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -1836,6 +1837,25 @@ struct SafeHostLock {
     SafeHostLock &operator=(const SafeHostLock &) = delete;
 };
 
+class MediaSource;
+struct IoLeaveToken {
+    MediaSource *src;
+    pthread_t tid;
+    IoLeaveToken *next_retired;
+};
+static IoLeaveToken *g_retired_io_tokens = nullptr;
+static void drain_retired_io_tokens(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_io_tokens, __ATOMIC_ACQUIRE), 1)) return;
+    IoLeaveToken *list = __atomic_exchange_n(&g_retired_io_tokens, (IoLeaveToken *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        IoLeaveToken *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_mfsource_io_tok_drain_hook, drain_retired_io_tokens)
+
 class MediaSource final : public EventGen<MediaSource, IOrigin> {
 public:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -2290,33 +2310,51 @@ public:
         }
         tt_av_close(&drop_fmt, &drop_io);
     }
-    void io_pop_one(bool prefer_self)
+    void io_pop_tid(pthread_t target)
     {
-        if (io_tids_.empty()) return;
-        if (prefer_self) {
-            for (size_t i = io_tids_.size(); i--;)
-                if (pthread_equal(io_tids_[i], pthread_self())) { io_tids_.erase(io_tids_.begin() + (long)i); return; }
-        }
-        io_tids_.erase(io_tids_.begin());
+        for (size_t i = io_tids_.size(); i--;)
+            if (pthread_equal(io_tids_[i], target)) { io_tids_.erase(io_tids_.begin() + (long)i); return; }
     }
     static void io_leave(void *p)
     {
-        if (!p) return;
-        MediaSource *s = (MediaSource *)p;
-        tt_mutex_lock_plain(&s->lock_);
-        s->io_pop_one(true);
-        tt_mutex_unlock_plain(&s->lock_);
+        auto *tok = static_cast<IoLeaveToken *>(p);
+        if (!tok) return;
+        if (MediaSource *s = tok->src) {
+            tt_mutex_lock_plain(&s->lock_);
+            s->io_pop_tid(tok->tid);
+            tt_mutex_unlock_plain(&s->lock_);
+        }
+        if (tt_unwind_ending || tt_nosuspend) {
+            IoLeaveToken *head = __atomic_load_n(&g_retired_io_tokens, __ATOMIC_RELAXED);
+            do { tok->next_retired = head; }
+            while (!__atomic_compare_exchange_n(&g_retired_io_tokens, &head, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_mfsource_io_tok_drain_hook);
+        } else {
+            delete tok;
+        }
     }
     void seek(LONGLONG t)
     {
         if (!fmt_ || state_ == SHUTDOWN) return;
         tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
-        io_tids_.push_back(pthread_self());
-        undo.held(this);
+        if (!tt::try_vec_grow(io_tids_, io_tids_.size() + 1u)) return;
+        IoLeaveToken *tok = nullptr;
+        {
+            tt::NoStop ns;
+            tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
+            if (!tok) return;
+            io_tids_.push_back(tok->tid);
+            undo.held(tok);
+        }
         { tt::AppCall app; av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD); }
         undo.back();
-        io_pop_one(true);
-        undo.end();
+        {
+            tt::NoStop ns;
+            io_pop_tid(tok->tid);
+            undo.end();
+            delete tok;
+        }
+        drain_retired_io_tokens();
         if (state_ == SHUTDOWN) return;
         for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
         demux_eof_ = false; ended_ = false;
@@ -2473,13 +2511,37 @@ public:
             if (pkt && !tt_unwind_ending) av.av_packet_free(&pkt);
         });
         tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
-        io_tids_.push_back(pthread_self());
-        undo.held(this);
+        if (!tt::try_vec_grow(io_tids_, io_tids_.size() + 1u)) {
+            free_p.end();
+            av.av_packet_free(&p);
+            demux_eof_ = true;
+            return;
+        }
+        IoLeaveToken *tok = nullptr;
+        {
+            tt::NoStop ns;
+            tok = new (std::nothrow) IoLeaveToken{ this, pthread_self(), nullptr };
+            if (tok) {
+                io_tids_.push_back(tok->tid);
+                undo.held(tok);
+            }
+        }
+        if (!tok) {
+            free_p.end();
+            av.av_packet_free(&p);
+            demux_eof_ = true;
+            return;
+        }
         int r;
         { tt::AppCall app; r = av.av_read_frame(fmt_, p); }
         undo.back();
-        io_pop_one(true);
-        undo.end();
+        {
+            tt::NoStop ns;
+            io_pop_tid(tok->tid);
+            undo.end();
+            delete tok;
+        }
+        drain_retired_io_tokens();
         free_p.end();
         if (r < 0 || state_ == SHUTDOWN) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM/shutdown ends it too */
         for (auto *s : streams_)

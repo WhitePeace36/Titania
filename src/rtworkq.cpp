@@ -28,6 +28,7 @@
 #include "util/leaf.h"
 #include "util/peek_len.h"
 #include "util/random.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/sent_messages.h"
 #include "util/try_alloc.h"
@@ -1386,6 +1387,7 @@ struct TimedItem {
     int refs;                /* periodic items: atomic table + active callbacks (bit 30 = PERIODIC_STOPPED) */
     LONG priority;           /* waiting work item priority */
     int mem_refs;            /* periodic items: atomic 1 for payload + 1 for timer teardown */
+    TimedItem *next_retired = nullptr;
 };
 
 pthread_mutex_t timed_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1463,10 +1465,33 @@ void free_item(TimedItem *it)
     rel_com(ctx);
 }
 
+TimedItem *retired_periodic_head = nullptr;
+
+void drain_retired_periodic(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_periodic_head, __ATOMIC_ACQUIRE), 1)) return;
+    TimedItem *list = __atomic_exchange_n(&retired_periodic_head, (TimedItem *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        TimedItem *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_rtworkq_periodic_drain_hook, drain_retired_periodic)
+
 void periodic_mem_unref(TimedItem *it)
 {
-    if (__atomic_sub_fetch(&it->mem_refs, 1, __ATOMIC_ACQ_REL) == 0)
-        delete it;
+    if (__atomic_sub_fetch(&it->mem_refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (tt_unwind_ending || tt_nosuspend) {
+            TimedItem *head = __atomic_load_n(&retired_periodic_head, __ATOMIC_RELAXED);
+            do { it->next_retired = head; }
+            while (!__atomic_compare_exchange_n(&retired_periodic_head, &head, it, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_rtworkq_periodic_drain_hook);
+        } else {
+            delete it;
+            drain_retired_periodic();
+        }
+    }
 }
 
 void periodic_dec_active(bool plain)

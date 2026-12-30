@@ -935,6 +935,8 @@ public:
     /* CommitChanges running (innermost first): the operations it runs, so a voice destroyed meanwhile
      * drops its own. On the heap: an effect's SetParameters may leave the call by a jump. spare_commit: one to use again */
     struct CommitScope { Engine *e; std::vector<Pending> due; CommitScope *prev; } *committing = nullptr, *spare_commit = nullptr;
+    pthread_mutex_t commit_mx = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock after Engine::lock: guards committing/spare_commit */
+    static void retire_commit_scope(CommitScope *scope);     /* defined in xaudio2.cpp (non-COMDAT single TU) */
     /* the processing pass: the voices it walks, the submixes in stage order, voices destroyed during it
      * (reused buffers: no allocation per pass once they have grown) */
     std::vector<Voice *> order, subs, doomed;
@@ -1041,8 +1043,17 @@ public:
         while (!voices.empty()) destroy(voices.back(), true);
         if (dev_event) close_h(dev_event);
         if (wake) close_h(wake);
-        delete spare_commit;
-        for (CommitScope *c = committing; c; c = c->prev) c->e = nullptr;
+        CommitScope *sp = nullptr;
+        {
+            tt::ScopedLock cl(commit_mx);
+            sp = spare_commit;
+            spare_commit = nullptr;
+            for (CommitScope *c = committing; c; c = c->prev)
+                __atomic_store_n(&c->e, (Engine *)nullptr, __ATOMIC_RELEASE);
+            committing = nullptr;
+        }
+        delete sp;
+        pthread_mutex_destroy(&commit_mx);
         pthread_mutex_destroy(&stream_mx);
         pthread_cond_destroy(&busy_cv);
         pthread_mutex_destroy(&busy_mx);
@@ -1141,9 +1152,14 @@ public:
     {
         EngineHold l(lock);
         if (pending.empty()) return S_OK;
-        CommitScope *scope = spare_commit ? spare_commit : new (std::nothrow) CommitScope;
+        CommitScope *scope = nullptr;
+        {
+            tt::ScopedLock cl(commit_mx);
+            scope = spare_commit;
+            spare_commit = nullptr;
+        }
+        if (!scope) scope = new (std::nothrow) CommitScope;
         if (!scope) return E_OUTOFMEMORY;
-        spare_commit = nullptr;
         std::vector<Pending> &due = scope->due;
         size_t keep = 0;
         for (size_t i = 0; i < pending.size(); i++) {
@@ -1151,9 +1167,12 @@ public:
             else { if (keep != i) pending[keep] = std::move(pending[i]); keep++; }
         }
         pending.resize(keep);
-        scope->e = this;
-        scope->prev = committing;   /* an effect's SetParameters may call back in */
-        committing = scope;
+        __atomic_store_n(&scope->e, this, __ATOMIC_RELEASE);
+        {
+            tt::ScopedLock cl(commit_mx);
+            scope->prev = committing;   /* an effect's SetParameters may call back in */
+            committing = scope;
+        }
         {
             tt_unwind_entry on_unwind(scope, commit_end);
             /* SetParameters runs without the lock: first, so that no pass comes between the others */
@@ -1161,19 +1180,53 @@ public:
             if (in_pass) hold_set(due);
             for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) run_pending(p);
         }
-        commit_end(scope);
+        {
+            tt::ScopedLock cl(commit_mx);
+            for (CommitScope **pp = &committing; *pp; pp = &(*pp)->prev)
+                if (*pp == scope) { *pp = scope->prev; break; }
+            scope->prev = nullptr;
+        }
+        scope->due.clear();
+        CommitScope *drop = nullptr;
+        {
+            tt::ScopedLock cl(commit_mx);
+            if (!spare_commit) spare_commit = scope;
+            else drop = scope;
+        }
+        delete drop;
         return S_OK;
     }
     static void commit_end(void *p)
     {
         CommitScope *scope = (CommitScope *)p;
-        Engine *e = scope->e;
+        if (!scope) return;
+        Engine *e = __atomic_load_n(&scope->e, __ATOMIC_ACQUIRE);
+        if (tt_unwind_ending || tt_nosuspend) {
+            if (e) {
+                tt::PlainLock cl(e->commit_mx);
+                for (CommitScope **pp = &e->committing; *pp; pp = &(*pp)->prev)
+                    if (*pp == scope) { *pp = scope->prev; break; }
+                scope->prev = nullptr;
+                __atomic_store_n(&scope->e, (Engine *)nullptr, __ATOMIC_RELEASE);
+            }
+            retire_commit_scope(scope);
+            return;
+        }
         if (!e) { delete scope; return; }   /* (left by a jump that nobody reported in time: the engine is gone) */
-        EngineHold l(e->lock);
-        for (CommitScope **pp = &e->committing; *pp; pp = &(*pp)->prev)
-            if (*pp == scope) { *pp = scope->prev; break; }
+        {
+            tt::ScopedLock cl(e->commit_mx);
+            for (CommitScope **pp = &e->committing; *pp; pp = &(*pp)->prev)
+                if (*pp == scope) { *pp = scope->prev; break; }
+            scope->prev = nullptr;
+        }
         scope->due.clear();
-        if (e->spare_commit) delete scope; else e->spare_commit = scope;
+        CommitScope *drop = nullptr;
+        {
+            tt::ScopedLock cl(e->commit_mx);
+            if (!e->spare_commit) e->spare_commit = scope;
+            else drop = scope;
+        }
+        delete drop;
     }
 
     Voice *find(IXAudio2Voice *i)

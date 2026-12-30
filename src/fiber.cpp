@@ -14,6 +14,7 @@
 #include "stack_room.h"
 #include "util/stack_sizes.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
 #include <unordered_set>
@@ -1003,34 +1004,39 @@ extern "C" bool tt_fiber_switch_fn(uintptr_t fn)
 #endif
 }
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
+static void fiber_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_fiber_drain_hook, fiber_drain_retired)
 /* at_end=true unwind/termination cleanup: strictly PlainLock + atomics + intrusive retire (zero free/munmap/ScopedLock). */
 static void fiber_retire_at_end(void *p)
 {
     tt_fiber *f = (tt_fiber *)p;
     if (!f) return;
-    tt::PlainLock pl(conv_fiber_lock);
-    if (!f->alloc_size) {
-        tt_conv_stack *e = f->conv;
-        f->conv = nullptr;
-        if (e) {
-            if (e->alloc_size) { f->mem = (uint8_t *)e->dealloc; f->alloc_size = e->alloc_size; }
-            for (size_t i = 0; i < conv_stacks.size(); i++) {
-                if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+    {
+        tt::PlainLock pl(conv_fiber_lock);
+        if (!f->alloc_size) {
+            tt_conv_stack *e = f->conv;
+            f->conv = nullptr;
+            if (e) {
+                if (e->alloc_size) { f->mem = (uint8_t *)e->dealloc; f->alloc_size = e->alloc_size; }
+                for (size_t i = 0; i < conv_stacks.size(); i++) {
+                    if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+                }
+                if (tt_fiber_park *park = e->park) {
+                    e->park = nullptr;
+                    __atomic_store_n(&park->done, 1, __ATOMIC_RELEASE);
+                    tt_futex_wake(&park->done, 1);
+                    park->next = retired_parks;
+                    retired_parks = park;
+                }
+                e->retire_next = retired_conv_stacks;
+                retired_conv_stacks = e;
             }
-            if (tt_fiber_park *park = e->park) {
-                e->park = nullptr;
-                __atomic_store_n(&park->done, 1, __ATOMIC_RELEASE);
-                tt_futex_wake(&park->done, 1);
-                park->next = retired_parks;
-                retired_parks = park;
-            }
-            e->retire_next = retired_conv_stacks;
-            retired_conv_stacks = e;
         }
+        f->retire_next = retired_fibers;
+        retired_fibers = f;
+        __atomic_store_n(&retired_pending, 1u, __ATOMIC_RELEASE);
     }
-    f->retire_next = retired_fibers;
-    retired_fibers = f;
-    __atomic_store_n(&retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_fiber_drain_hook);
 }
 static void fiber_drain_retired(void)
 {

@@ -46,6 +46,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_array.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"

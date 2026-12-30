@@ -30,6 +30,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 #include "util/guest_probe.h"
@@ -1645,14 +1646,14 @@ void destroy(Device *d, tt::UnwindLock *lk = nullptr)
 }
 pthread_mutex_t orphan_lock = PTHREAD_MUTEX_INITIALIZER;
 Device *closed_orphans = nullptr;
-/* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
-void reap(tt::UnwindLock *lk = nullptr)
+void drain_closed_orphans_lk(tt::UnwindLock *lk)
 {
+    if (__builtin_expect(!__atomic_load_n(&closed_orphans, __ATOMIC_ACQUIRE), 1)) return;
     Device *orphans = nullptr;
     {
         tt::ScopedLock ol(orphan_lock);
         orphans = closed_orphans;
-        closed_orphans = nullptr;
+        __atomic_store_n(&closed_orphans, (Device *)nullptr, __ATOMIC_RELEASE);
     }
     while (orphans) {
         Device *d = orphans;
@@ -1663,6 +1664,13 @@ void reap(tt::UnwindLock *lk = nullptr)
         delete d;
         destroy_video_hwnds(vh, ch, lk);
     }
+}
+void drain_closed_orphans(void) { drain_closed_orphans_lk(nullptr); }
+TT_RETIRE_DRAIN_HOOK(g_mci_orphan_drain_hook, drain_closed_orphans)
+/* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
+void reap(tt::UnwindLock *lk = nullptr)
+{
+    drain_closed_orphans_lk(lk);
     std::vector<Device *> z;
     for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) z.push_back(d); }
     for (auto *d : z) {
@@ -2022,9 +2030,12 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     orphan = dev->closed && dev->waiters == 0;
                 }
                 if (orphan) {
-                    tt::PlainLock ol(orphan_lock);
-                    dev->next_orphan = closed_orphans;
-                    closed_orphans = dev;
+                    {
+                        tt::PlainLock ol(orphan_lock);
+                        dev->next_orphan = closed_orphans;
+                        __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
+                    }
+                    tt_retire_drain_mark(&g_mci_orphan_drain_hook);
                 }
             }, /*at_end=*/true);
             {
@@ -2149,9 +2160,12 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     orphan = dev->closed && dev->waiters == 0;
                 }
                 if (orphan) {
-                    tt::PlainLock ol(orphan_lock);
-                    dev->next_orphan = closed_orphans;
-                    closed_orphans = dev;
+                    {
+                        tt::PlainLock ol(orphan_lock);
+                        dev->next_orphan = closed_orphans;
+                        __atomic_store_n(&closed_orphans, dev, __ATOMIC_RELEASE);
+                    }
+                    tt_retire_drain_mark(&g_mci_orphan_drain_hook);
                 }
             }, /*at_end=*/true);
             uint64_t my_gen;

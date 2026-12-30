@@ -40,6 +40,7 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
@@ -15445,15 +15446,25 @@ public:
     {
         if (!self) return;
         DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
-        tt::ScopedLock l(f->lock_);
-        if (--f->snap_inflight_ == 0) f->cond_broadcast();
+        if (tt_unwind_ending || tt_nosuspend) {
+            tt::PlainLock l(f->lock_);
+            if (--f->snap_inflight_ == 0) f->cond_broadcast_plain();
+        } else {
+            tt::ScopedLock l(f->lock_);
+            if (--f->snap_inflight_ == 0) f->cond_broadcast();
+        }
     }
     static void eos_unwound(void *self)
     {
         if (!self) return;
         DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
-        tt::ScopedLock l(f->lock_);
-        f->eos_ = false;
+        if (tt_unwind_ending || tt_nosuspend) {
+            tt::PlainLock l(f->lock_);
+            f->eos_ = false;
+        } else {
+            tt::ScopedLock l(f->lock_);
+            f->eos_ = false;
+        }
     }
     /* Lock order: state_lock_ -> stream_lock_ -> lock_.
      * Copies raw output pin pointers under lock_ while bumping snap_inflight_,
@@ -15466,7 +15477,7 @@ public:
         auto &res = *out_box.v;
         res.clear();
         DWORD nout = 0;
-        tt::CallEntry u(snap_over);
+        tt::UnwindUndo u((void *)nullptr, snap_over, /*at_end=*/true);
         {
             tt::UnwindLock l(lock_);
             size_t out_n = 0;
@@ -15509,7 +15520,7 @@ public:
             }
             if (wake) cond_broadcast();
         }
-        u.pop();
+        u.end();
         if (out_count) *out_count = nout;
         return true;
     }
@@ -15864,7 +15875,7 @@ public:
         refs.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
         DWORD in_idx = 0, nout = 0;
         unsigned gen;
-        tt::CallEntry not_ended(eos_unwound);
+        tt::UnwindUndo not_ended((void *)nullptr, eos_unwound, /*at_end=*/true);
         {
             tt::UnwindLock l(lock_);
             gen = stop_gen_;
@@ -15888,7 +15899,7 @@ public:
                 eos_ = false;
                 not_ended.held(nullptr);
             }
-            not_ended.pop();
+            not_ended.end();
             return E_OUTOFMEMORY;
         }
         const auto &outs = *outs_box.v;
@@ -15905,7 +15916,7 @@ public:
             if (active) with_dmo({ 16 }, [](IMediaObject_ *mo) { return mo->Flush(); });
         }
         if (active) for (auto &s : outs) if (s.peer && tt_probe_com_slots(s.peer, { 14 })) { tt::AppCall app; s.peer->EndOfStream(); }
-        not_ended.pop();
+        not_ended.end();
         return S_OK;
     }
     /* Calls fn(mo) with a live IMediaObject_ whether aggregated or non-aggregated. */

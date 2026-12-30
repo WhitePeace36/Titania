@@ -17,6 +17,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -1341,18 +1342,14 @@ static void pcap_handle_destroy(PcapHandle *p)
 static void reap_retired_pcaps()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_pcaps, __ATOMIC_ACQUIRE), 1)) return;
-    PcapHandle *list;
-    {
-        tt::ScopedLock l(g_pcap_lock);
-        list = g_retired_pcaps;
-        __atomic_store_n(&g_retired_pcaps, nullptr, __ATOMIC_RELAXED);
-    }
+    PcapHandle *list = __atomic_exchange_n(&g_retired_pcaps, (PcapHandle *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         PcapHandle *next = list->next_retired;
         pcap_handle_destroy(list);
         list = next;
     }
 }
+TT_RETIRE_DRAIN_HOOK(g_wpcap_drain_hook, reap_retired_pcaps)
 
 static void pcap_handle_release(void *vp)
 {
@@ -1360,9 +1357,10 @@ static void pcap_handle_release(void *vp)
     if (!p) return;
     if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         if (tt_unwind_ending || tt_nosuspend) {
-            tt::PlainLock l(g_pcap_lock);
-            p->next_retired = g_retired_pcaps;
-            __atomic_store_n(&g_retired_pcaps, p, __ATOMIC_RELEASE);
+            PcapHandle *head = __atomic_load_n(&g_retired_pcaps, __ATOMIC_RELAXED);
+            do { p->next_retired = head; }
+            while (!__atomic_compare_exchange_n(&g_retired_pcaps, &head, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_wpcap_drain_hook);
         } else {
             pcap_handle_destroy(p);
         }

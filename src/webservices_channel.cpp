@@ -17,6 +17,7 @@
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
+#include "util/retire_drain.h"
 #include "util/tls_out.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
@@ -133,6 +134,7 @@ struct WS_MESSAGE {
     WS_CHANNEL *linked = nullptr;          /* WS_CHANNEL::msg has it, in linkDir (g_links) */
     int linkDir = 0;
     bool freed = false;                    /* WsFreeMessage came while a call used it: that call deletes it (g_links) */
+    bool retired = false;                  /* owned by retired ChannelCall drain (g_links) */
     pid_t resetting = 0;                   /* the thread inside WsResetMessage (g_links) */
     pid_t busyTid = 0;                     /* the thread inside a WS_MESSAGE API call (g_links) */
     uint32_t busyDepth = 0;                /* reentrant nesting depth on busyTid (g_links) */
@@ -406,7 +408,7 @@ HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
     WS_MESSAGE *gone = nullptr;
     {
         tt::ScopedLock l(g_links);
-        if (!valid_message(message)) return E_INVALIDARG;
+        if (!valid_message(message) || message->retired) return E_INVALIDARG;
         if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
         if (message->freed) {
             gone = message_reclaim_if_freed_locked(message);
@@ -2553,21 +2555,21 @@ static void channel_close_socket_locked(WS_CHANNEL *ch) {
     ch->recvRest.clear();
 }
 
-static void channel_shutdown_socket_locked(WS_CHANNEL *ch) {
+static void channel_shutdown_socket_locked(WS_CHANNEL *ch, bool ending = false) {
     tt::KeepErrno keep_errno;
     if (ch->tls) ch->tls->ended.store(true, std::memory_order_relaxed);
     if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
-    if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
+    if (!ending && ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
 }
 
 /* ends every I/O of the channel (ch->lock held): what waits for the peer and what waits for its turn */
-static void channel_wake_locked(WS_CHANNEL *ch) {
+static void channel_wake_locked(WS_CHANNEL *ch, bool ending = false) {
     tt::KeepErrno keep_errno;
     ch->aborted = true;
     ch->ends++;
-    if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
+    if (!ending && ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
     if (ch->wakeFd >= 0) { uint64_t one = 1; ssize_t r; do { r = write(ch->wakeFd, &one, sizeof(one)); } while (r < 0 && errno == EINTR); (void)r; }
-    else channel_shutdown_socket_locked(ch);
+    else channel_shutdown_socket_locked(ch, ending);
     if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     pthread_cond_broadcast(&ch->cond);
 }
@@ -2595,17 +2597,22 @@ static void message_unlink_locked(WS_MESSAGE *m) {
     m->linked = nullptr;
 }
 static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m) {
-    if (!m->freed || message_in_call_locked(m)) return nullptr;
+    if (!m->freed || m->retired || message_in_call_locked(m)) return nullptr;
     message_unlink_locked(m);
     message_gone_locked(m);
     return m;
 }
 /* The direction's message goes. The result, if any, is for the caller to delete: its WsFreeMessage came during the call. */
-static WS_MESSAGE *channel_unlink_locked(WS_CHANNEL *ch, int dir) {
+static WS_MESSAGE *channel_unlink_locked(WS_CHANNEL *ch, int dir, bool defer_unregister = false) {
     WS_MESSAGE *m = ch->msg[dir];
     if (m) message_unlink_locked(m);
-    if (!m || !m->freed ||
-        (m->resetting && !tt_thread_tid_stopped(m->resetting, false)) ||
+    if (!m || !m->freed || m->retired) return nullptr;
+    if (defer_unregister) {
+        if (m->resetting || m->busyTid) return nullptr;
+        m->retired = true;
+        return m;
+    }
+    if ((m->resetting && !tt_thread_tid_stopped(m->resetting, false)) ||
         (m->busyTid && !tt_thread_tid_stopped(m->busyTid, false)))
         return nullptr;
     message_gone_locked(m);
@@ -2614,10 +2621,10 @@ static WS_MESSAGE *channel_unlink_locked(WS_CHANNEL *ch, int dir) {
 
 /* A thread is gone in the middle of its I/O. The socket it was connecting is nobody's now; a frame half read or half written leaves
  * a connection that is out of step: the channel is aborted. */
-static void channel_io_lost_locked(WS_CHANNEL *ch, int dir, bool connects) {
+static void channel_io_lost_locked(WS_CHANNEL *ch, int dir, bool connects, bool ending = false) {
     if (connects && ch->connectFd >= 0) { close(ch->connectFd); ch->connectFd = -1; }
     if (dir >= 0 && ch->onWire[dir] && ch->binding != WS_UDP_CHANNEL_BINDING) {
-        channel_wake_locked(ch);
+        channel_wake_locked(ch, ending);
         ch->state = WS_CHANNEL_STATE_FAULTED;
     }
 }
@@ -2668,8 +2675,8 @@ static void channel_abort_native(WS_CHANNEL *ch) {
     if (ch->io.idle()) channel_close_socket_locked(ch);
 }
 
-static void channel_delete(WS_CHANNEL *ch) {
-    auto freeCb = (!tt_unwind_ending && ch->isCustom) ? ch->customCbs.freeChannelCallback : nullptr;
+static void channel_delete(WS_CHANNEL *ch, bool skip_guest_cb = false) {
+    auto freeCb = (!tt_unwind_ending && !skip_guest_cb && ch->isCustom) ? ch->customCbs.freeChannelCallback : nullptr;
     void *inst = ch->customInstance;
     ch->magic = 0;
     delete ch;
@@ -2743,6 +2750,8 @@ struct ChannelCall {
     bool closeAfter = false;  /* nothing more can follow on the connection */
     bool connected = false;   /* io() found a connection */
     bool keep = false;        /* the message stays the channel's: a Start that worked */
+    WS_MESSAGE *retired_gone = nullptr;
+    ChannelCall *next_retired = nullptr;
 
     void enter_locked(WS_CHANNEL *c) { ch = c; c->calls++; ends = c->ends; active = true; }
     void io_enter_locked() { ch->io.enter(); inIo = true; }
@@ -2859,24 +2868,43 @@ struct ChannelCall {
     }
     void io_pause() { tt::ScopedLock l(ch->lock); io_pause_locked(); }
     bool io_resume() { tt::ScopedLock l(ch->lock); return io_resume_locked(); }
-    void io_leave_locked(bool left = false) {
+    void io_leave_locked(bool left = false, bool ending = false) {
         const bool wasInIo = std::exchange(inIo, false);
         const bool wasPaused = std::exchange(ioPaused, false);
         if ((wasInIo && ch->io.leave(tid)) || wasPaused) {
-            if (left) channel_io_lost_locked(ch, dir, connects);
+            if (left) channel_io_lost_locked(ch, dir, connects, ending);
             if (dir >= 0) ch->onWire[dir] = false;
         }
         if (std::exchange(closeAfter, false) && ends == ch->ends) {
             ch->closeWhenIdle = true;
             /* half a frame went out: nothing more can follow it, and no answer will come for the reader */
-            if (dir == WRITE) channel_shutdown_socket_locked(ch);
+            if (dir == WRITE) channel_shutdown_socket_locked(ch, ending);
         }
-        if (ch->io.idle() && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
+        if (!ending && ch->io.idle() && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
         pthread_cond_broadcast(&ch->cond);
     }
+    static void drain_retired_calls(void);
+    static void retire_call(ChannelCall *c);
     /* left: an exception, a longjmp or the end of the thread leaves the call where it is */
-    void end(bool left = false) {
-        if (!active) return;
+    void end(bool left = false, bool defer_retire = false) {
+        if (!active) {
+            if (defer_retire) ch = nullptr;
+            return;
+        }
+        if (defer_retire) {
+            tt::PlainLock l(ch->lock);
+            active = false;
+            if (opens && ch->opener == tid) ch->opener = 0;
+            if (owns && ch->owner[dir] == tid) {
+                tt::PlainLock links(g_links);
+                ch->owner[dir] = 0;
+                if (!keep || ch->freed || (ch->msg[dir] && ch->msg[dir]->freed))
+                    retired_gone = channel_unlink_locked(ch, dir, /*defer_unregister=*/true);
+            }
+            io_leave_locked(left, /*ending=*/true);
+            /* Keep ch->calls pinned until drain_retired_calls() finishes off-unwind close/delete. */
+            return;
+        }
         WS_MESSAGE *gone = nullptr;
         bool last = false;
         {
@@ -2893,8 +2921,47 @@ struct ChannelCall {
         }
         if (last) channel_delete(ch);
         delete gone;
+        drain_retired_calls();
     }
 };
+static ChannelCall *g_retired_ws_calls = nullptr;
+void ChannelCall::drain_retired_calls(void) {
+    if (__builtin_expect(!__atomic_load_n(&g_retired_ws_calls, __ATOMIC_ACQUIRE), 1)) return;
+    ChannelCall *list = __atomic_exchange_n(&g_retired_ws_calls, (ChannelCall *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        ChannelCall *c = list;
+        list = c->next_retired;
+        if (c->retired_gone) {
+            {
+                tt::ScopedLock links(g_links);
+                message_gone_locked(c->retired_gone);
+            }
+            delete c->retired_gone;
+        }
+        WS_CHANNEL *ch = c->ch;
+        delete c;
+        if (ch) {
+            bool last = false;
+            {
+                tt::ScopedLock l(ch->lock);
+                if (ch->aborted || ch->closeWhenIdle) {
+                    if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
+                    if (ch->io.idle()) channel_close_socket_locked(ch);
+                }
+                last = !--ch->calls && ch->objGone;
+            }
+            if (last) channel_delete(ch, /*skip_guest_cb=*/true);
+        }
+    }
+}
+TT_RETIRE_DRAIN_HOOK(g_ws_channel_drain_hook, ChannelCall::drain_retired_calls)
+void ChannelCall::retire_call(ChannelCall *c) {
+    if (!c) return;
+    ChannelCall *head = __atomic_load_n(&g_retired_ws_calls, __ATOMIC_RELAXED);
+    do { c->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_ws_calls, &head, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_channel_drain_hook);
+}
 /* It ends with the function that has it, also when an exception or a longjmp leaves that function, or its thread ends in a callback
  * (then no destructor runs: the state is on the heap for on_unwind). */
 struct ChannelIoScope {
@@ -2908,8 +2975,14 @@ struct ChannelIoScope {
 private:
     static void left(void *p) {
         if (!p) return;
-        std::unique_ptr<ChannelCall> c((ChannelCall *)p);
-        c->end(true);
+        ChannelCall *c = (ChannelCall *)p;
+        if (tt_unwind_ending || tt_nosuspend) {
+            c->end(true, true);
+            ChannelCall::retire_call(c);
+        } else {
+            std::unique_ptr<ChannelCall> own(c);
+            own->end(true, false);
+        }
     }
 };
 
@@ -5340,7 +5413,7 @@ HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERR
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(g_links);
-        if (!valid_message(message)) return E_INVALIDARG;
+        if (!valid_message(message) || message->retired) return E_INVALIDARG;
         if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
         if (message->freed) {
             gone = message_reclaim_if_freed_locked(message);
