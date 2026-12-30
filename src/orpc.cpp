@@ -3180,16 +3180,15 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         tt::UnwindUndo clean_undo(nullptr, mta_call_clean_unwind, false);
         tt::UnwindUndo end_undo(nullptr, mta_call_end_unwind, true);
         tt::UnwindUndo wait_undo(nullptr, mta_call_wait_unwind, false);
-        MtaCall *c = nullptr;
-        HANDLE t = nullptr;
+        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, nullptr, false, false, 2, nullptr };
+        if (!c) return E_OUTOFMEMORY;
+        DWORD err = 0;
+        HANDLE t = tt_thread_create_native((void *)mta_call_thread, c, &err);
+        if (!t) { delete c; return E_OUTOFMEMORY; }
+        tt_object *t_obj = tt_handle_get(t, TT_OBJ_THREAD);
         {
             tt::NoSuspend ns;
-            c = new (std::nothrow) MtaCall{ f, arg, nullptr, nullptr, false, false, 2, nullptr };
-            if (!c) return E_OUTOFMEMORY;
-            DWORD err = 0;
-            t = tt_thread_create_native((void *)mta_call_thread, c, &err);
-            if (!t) { delete c; return E_OUTOFMEMORY; }
-            c->t_obj = tt_handle_get(t, TT_OBJ_THREAD);
+            c->t_obj = t_obj;
             __atomic_store_n(&c->t, t, __ATOMIC_RELEASE);
             clean_undo.held(c);
             end_undo.held(c);
@@ -3201,37 +3200,38 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         else
             c->waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
         bool ok = false;
+        bool waited = false;
         {
             tt::NoSuspend ns;
             wait_undo.end();
             end_undo.end();
             clean_undo.end();
             ok = __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE);
-            /* Once thread t has exited, deleting c directly also reclaims it if ExitThread/TerminateThread skipped unref. */
-            if (c->waited) { c->close_thread(); delete c; } else c->unref();
+            waited = c->waited;
         }
+        /* Once thread t has exited, deleting c directly also reclaims it if ExitThread/TerminateThread skipped unref. */
+        if (waited) { c->close_thread(); delete c; } else c->unref();
         return ok ? S_OK : (HRESULT)0x800706BEu /* RPC_S_CALL_FAILED */;
     }
     if (here <= 0 || here == apt) return run_in(apt, f, arg);
     tt::UnwindUndo clean_undo(nullptr, sta_call_clean_unwind, false);
     tt::UnwindUndo end_undo(nullptr, sta_call_end_unwind, true);
     tt::UnwindUndo wait_undo(nullptr, sta_call_wait_unwind, false);
-    StaCall *c = nullptr;
+    HANDLE done = fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return E_OUTOFMEMORY;
+    tt_object *done_obj = tt_handle_get(done, TT_OBJ_EVENT);
+    StaCall *c = new (std::nothrow) StaCall{ f, arg, done, done_obj, S_OK, 2, nullptr };
+    if (!c) {
+        if (done_obj) { tt_handle_close_if(done, done_obj); tt_object_release(done_obj); }
+        return E_OUTOFMEMORY;
+    }
+    if (!run_async(apt, sta_call_run, c, sta_call_fail)) {
+        c->close_done();
+        delete c;
+        return RPC_E_DISCONNECTED_;
+    }
     {
         tt::NoSuspend ns;
-        HANDLE done = fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
-        if (!done) return E_OUTOFMEMORY;
-        tt_object *done_obj = tt_handle_get(done, TT_OBJ_EVENT);
-        c = new (std::nothrow) StaCall{ f, arg, done, done_obj, S_OK, 2, nullptr };
-        if (!c) {
-            if (done_obj) { tt_handle_close_if(done, done_obj); tt_object_release(done_obj); }
-            return E_OUTOFMEMORY;
-        }
-        if (!run_async(apt, sta_call_run, c, sta_call_fail)) {
-            c->close_done();
-            delete c;
-            return RPC_E_DISCONNECTED_;
-        }
         clean_undo.held(c);
         end_undo.held(c);
         wait_undo.held(c);
@@ -3246,8 +3246,8 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         end_undo.end();
         clean_undo.end();
         hr = c->hr;
-        c->unref();
     }
+    c->unref();
     return hr;
 }
 

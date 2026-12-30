@@ -1531,29 +1531,31 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
      * (native pthread, no TEB) never triggers first-time registry access / token_of(-6) -> tt_teb(). */
     (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name();
     tt::UnwindUndo spawn_undo((void *)nullptr, gai_spawn_unwind, /*at_end=*/true);
-    gai_req *q = nullptr;
+    gai_req *q = new (std::nothrow) gai_req();
     int fail_err = 0;
-    {
-        tt::NoStop ns;
-        q = new (std::nothrow) gai_req();
-        if (!q) {
-            free(name_snap); free(serv_snap);
-            fail_err = ERROR_NOT_ENOUGH_MEMORY;
-        } else {
-            q->name = name_snap; q->name_len = nlen; q->service = serv_snap; q->has_hints = hints;
-            if (hints) q->hints = hints_snap;
-            q->result = result; q->ov = ov; q->cb = cb;
-            q->timeout_ms = timeout ? (int64_t)to_snap.tv_sec * 1000 + to_snap.tv_usec / 1000 : -1;
+    if (!q) {
+        free(name_snap); free(serv_snap);
+        fail_err = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        q->name = name_snap; q->name_len = nlen; q->service = serv_snap; q->has_hints = hints;
+        if (hints) q->hints = hints_snap;
+        q->result = result; q->ov = ov; q->cb = cb;
+        q->timeout_ms = timeout ? (int64_t)to_snap.tv_sec * 1000 + to_snap.tv_usec / 1000 : -1;
+        bool queued = false;
+        {
             tt::ScopedLock l(gai_lock);
             if (tt::try_vec_grow(gai_pending, gai_pending.size() + 1)) {
+                tt::NoStop ns;
                 q->id = gai_next++;
                 gai_pending.push_back(q);
                 spawn_undo.held(q);
-            } else {
-                delete q;
-                q = nullptr;
-                fail_err = WSAENOBUFS;
+                queued = true;
             }
+        }
+        if (!queued) {
+            delete q;
+            q = nullptr;
+            fail_err = WSAENOBUFS;
         }
     }
     if (fail_err) {
@@ -1575,19 +1577,18 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
     if (cancel) *cancel = (HANDLE)q->id;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    tt_nosuspend_enter();
+    { tt::ScopedLock lk(q->m); q->lookup_started = true; }
     int pr = pthread_create(&t, &a, gai_lookup, q);
-    if (!pr) { tt::ScopedLock lk(q->m); q->lookup_started = true; }
-    tt_nosuspend_leave();
+    if (pr) { tt::ScopedLock lk(q->m); q->lookup_started = false; }
     pthread_attr_destroy(&a);
     if (!pr) { tt::ScopedLock lk(q->m); q->worker_creating = true; }
     HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
-        tt_nosuspend_enter();
         __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         {
             tt::ScopedLock lk(q->m);
+            q->worker_creating = false;
             q->abandoned = true;
             q->completing = true;
             q->ov_done = true;
@@ -1597,27 +1598,29 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
             tt::ScopedLock l(gai_lock);
             gai_unlink_locked(q);
         }
-        spawn_undo.end();
+        {
+            tt::NoStop ns;
+            spawn_undo.end();
+        }
         if (pr) gai_unref(q);
         gai_unref(q);
         gai_unref(q);
-        tt_nosuspend_leave();
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
     }
+    tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
+    tt_object *raw_tr = tr.get();
+    if (raw_tr) tt_handle_close_if(th, raw_tr);
     {
-        tt::NoSuspend ns;
-        tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
-        tt_object *raw_tr = tr.get();
-        if (raw_tr) tt_handle_close_if(th, raw_tr);
+        tt::ScopedLock lk(q->m);
+        q->worker = std::move(tr);
+        pthread_cond_broadcast(&q->c);
         {
-            tt::ScopedLock lk(q->m);
-            q->worker = std::move(tr);
-            pthread_cond_broadcast(&q->c);
+            tt::NoStop ns;
             spawn_undo.end();
         }
-        gai_unref(q);
     }
+    gai_unref(q);
     set_wsa(WSA_IO_PENDING);
     return WSA_IO_PENDING;
 }

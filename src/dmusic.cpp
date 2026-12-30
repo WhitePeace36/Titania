@@ -5857,23 +5857,19 @@ private:
         }
         if (need_spawn) {
             DWORD err = 0;
-            HANDLE h = nullptr;
-            bool drop_worker_destroy = false;
             {
                 tt::NoSuspend ns;
-                h = tt_thread_create_native((void *)player_thread_entry, ps, &err);
-                if (h) {
-                    tok->ps = nullptr;
-                    tok->worker_ref = false;
-                    tok->stale = h; /* owned by tok until published to player_thr_ or closed */
-                } else {
-                    tok->ps = nullptr;
-                    tok->worker_ref = false;
-                    delete ps;
-                    drop_worker_destroy = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
-                }
+                tok->ps = nullptr;
+                tok->worker_ref = false;
             }
-            if (drop_worker_destroy) delete this;
+            HANDLE h = tt_thread_create_native((void *)player_thread_entry, ps, &err);
+            if (h) {
+                tt::NoSuspend ns;
+                tok->stale = h; /* owned by tok until published to player_thr_ or closed */
+            } else {
+                delete ps;
+                if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+            }
             HANDLE stale = nullptr;
             bool join_stale = false;
             {
@@ -5909,9 +5905,9 @@ private:
                 {
                     tt::NoSuspend ns;
                     tok->stale = nullptr;
-                    using CloseFn = BOOL (WINAPI *)(HANDLE);
-                    if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
                 }
+                using CloseFn = BOOL (WINAPI *)(HANDLE);
+                if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
                 if (join_stale) {
                     tt::ScopedLock l(mtx_);
                     player_spawning_ = false;
@@ -5919,15 +5915,13 @@ private:
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
-            bool destroy_self = false;
             {
                 tt::NoSuspend ns;
                 spawn_undo.end();
                 tok->spawner_ref = false;
-                delete tok;
-                destroy_self = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
             }
-            if (destroy_self) delete this;
+            delete tok;
+            if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
         }
     }
 

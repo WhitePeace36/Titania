@@ -38,6 +38,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/unwind_lock.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/known_wait.h"
 #include "util/unwind_undo.h"
@@ -2138,6 +2139,12 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
     tt_undo_left();
     MidiIn *m = nullptr;
     bool exiting = false;
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock l(in_lock);
+        static_cast<MidiIn *>(p)->closing = false;
+        pthread_cond_broadcast(&in_handles_idle);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(in_lock);
         m = find_in_locked(h);
@@ -2145,13 +2152,18 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         if (!m->queued.empty()) return MIDIERR_STILLPLAYING;
         m->closing = true;
         m->running = false;
+        close_undo.held(m);
         exiting = tt_process_only_exiter();
         while (!exiting && m->users) {
             if (tt_process_only_exiter()) { exiting = true; break; }
             tt_cond_wait_look(&in_handles_idle, &in_lock);
         }
-        auto it = std::find(in_handles.begin(), in_handles.end(), m);
-        if (it != in_handles.end()) in_handles.erase(it);
+        {
+            tt::NoStop ns;
+            auto it = std::find(in_handles.begin(), in_handles.end(), m);
+            if (it != in_handles.end()) in_handles.erase(it);
+            close_undo.end();
+        }
     }
     {
         tt::ScopedLock lk(g_midi_conn_lock);

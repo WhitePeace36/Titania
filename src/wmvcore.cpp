@@ -37,6 +37,7 @@
 #include "util/xml_esc.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -4214,14 +4215,48 @@ struct Op { OpType type; LONGLONG pos = 0, dur = 0; float rate = 1; void *ctx = 
 constexpr size_t SETTING_DEDICATED = 1;   /* setting_defs[1]: DedicatedDeliveryThread */
 /* the state the reader object and its delivery thread share; the thread holds a reference while it runs */
 struct AsyncState {
+    struct RpcJobBase {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        void (*run)(RpcJobBase *) = nullptr;
+        void (*destroy)(RpcJobBase *) = nullptr;
+        bool done = false;
+        int refs = 1;
+        RpcJobBase *next_retired = nullptr;
+        ~RpcJobBase() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
+        static void retire(RpcJobBase *j);
+        static void drain_retired();
+        static void drop_at_end(void *p)
+        {
+            auto *j = static_cast<RpcJobBase *>(p);
+            if (!j) return;
+            if (__atomic_sub_fetch(&j->refs, 1, __ATOMIC_ACQ_REL) == 0)
+                retire(j);
+        }
+    };
+    template <class Fn> struct RpcVoidJob : RpcJobBase {
+        Fn fn;
+        explicit RpcVoidJob(Fn &&f) : fn(std::move(f))
+        {
+            run = [](RpcJobBase *b) { static_cast<RpcVoidJob *>(b)->fn(); };
+            destroy = [](RpcJobBase *b) { delete static_cast<RpcVoidJob *>(b); };
+        }
+    };
+    template <class Fn, class Out> struct RpcOutJob : RpcJobBase {
+        Fn fn;
+        Out out;
+        RpcOutJob(Fn &&f, const Out &init) : fn(std::move(f)), out(init)
+        {
+            run = [](RpcJobBase *b) { auto *self = static_cast<RpcOutJob *>(b); self->fn(self->out); };
+            destroy = [](RpcJobBase *b) { delete static_cast<RpcOutJob *>(b); };
+        }
+    };
     struct RpcWorker {
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-        void (*fn)(void *) = nullptr;
-        void *arg = nullptr;
+        RpcJobBase *job = nullptr;
         bool running = false;
         bool stop_req = false;
-        bool has_work = false;
         AsyncState *owner = nullptr;
 
         ~RpcWorker() { stop(); pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
@@ -4229,12 +4264,22 @@ struct AsyncState {
         {
             RpcWorker *w = (RpcWorker *)p;
             if (!w) return;
-            tt::PlainLock l(w->mu);
-            w->fn = nullptr;
-            w->arg = nullptr;
-            w->has_work = false;
-            w->running = false;
-            pthread_cond_broadcast(&w->cv);
+            RpcJobBase *cur = nullptr;
+            {
+                tt::PlainLock l(w->mu);
+                cur = w->job;
+                w->job = nullptr;
+                w->running = false;
+                pthread_cond_broadcast(&w->cv);
+            }
+            if (cur) {
+                {
+                    tt::PlainLock jl(cur->mu);
+                    cur->done = true;
+                    pthread_cond_broadcast(&cur->cv);
+                }
+                RpcJobBase::drop_at_end(cur);
+            }
         }
         static void entry(void *p)
         {
@@ -4242,21 +4287,40 @@ struct AsyncState {
             tt::UnwindUndo worker_guard(w, entry_unwound, /*at_end=*/true);
             tt::UnwindUndo tl_guard(w, [](void *) { AsyncState::tl_state = nullptr; }, /*at_end=*/false);
             AsyncState::tl_state = w->owner;
-            pthread_mutex_lock(&w->mu);
             for (;;) {
-                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&w->cv, &w->mu);
-                if (!w->has_work && (w->stop_req || tt_process_only_exiter())) break;
-                auto f = w->fn; void *a = w->arg;
-                pthread_mutex_unlock(&w->mu);
-                f(a);
-                pthread_mutex_lock(&w->mu);
-                w->fn = nullptr; w->arg = nullptr; w->has_work = false;
-                pthread_cond_broadcast(&w->cv);
+                RpcJobBase *j = nullptr;
+                {
+                    tt::ScopedLock l(w->mu);
+                    while (!w->job && !w->stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&w->cv, &w->mu);
+                    if (!w->job && (w->stop_req || tt_process_only_exiter())) {
+                        worker_guard.end();
+                        w->running = false;
+                        pthread_cond_broadcast(&w->cv);
+                        break;
+                    }
+                    j = w->job;
+                }
+                j->run(j);
+                {
+                    tt::ScopedLock jl(j->mu);
+                    j->done = true;
+                    pthread_cond_broadcast(&j->cv);
+                }
+                bool drop_now = false;
+                {
+                    tt::ScopedLock l(w->mu);
+                    {
+                        tt::NoStop ns;
+                        w->job = nullptr;
+                        if (__atomic_sub_fetch(&j->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                            RpcJobBase::retire(j);
+                            drop_now = true;
+                        }
+                    }
+                    pthread_cond_broadcast(&w->cv);
+                }
+                if (drop_now) RpcJobBase::drain_retired();
             }
-            worker_guard.end();
-            w->running = false;
-            pthread_cond_broadcast(&w->cv);
-            pthread_mutex_unlock(&w->mu);
             tl_guard.end();
             AsyncState::tl_state = nullptr;
         }
@@ -4264,20 +4328,88 @@ struct AsyncState {
         {
             tt::ScopedLock l(mu);
             if (running) return true;
-            owner = o; stop_req = false; has_work = false; running = true;
+            owner = o; stop_req = false; job = nullptr; running = true;
             if (!tt_mf_thread(entry, this)) { running = false; return false; }
             return true;
         }
+        static void finish_caller(RpcJobBase *j, tt::UnwindUndo &job_undo)
+        {
+            bool drop_now = false;
+            {
+                tt::NoStop ns;
+                job_undo.end();
+                if (__atomic_sub_fetch(&j->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                    RpcJobBase::retire(j);
+                    drop_now = true;
+                }
+            }
+            if (drop_now) RpcJobBase::drain_retired();
+        }
         template <class F> bool call(F &&f)
         {
-            using Fn = typename std::remove_reference<F>::type;
-            tt::ScopedLock l(mu);
-            while (has_work && running && !stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
-            if (!running || stop_req || tt_process_only_exiter()) return false;
-            auto thunk = [](void *p) { (*static_cast<Fn *>(p))(); };
-            fn = thunk; arg = &f; has_work = true;
-            pthread_cond_broadcast(&cv);
-            while (has_work && running && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+            using Fn = typename std::decay<F>::type;
+            RpcJobBase::drain_retired();
+            auto *j = new (std::nothrow) RpcVoidJob<Fn>(Fn(std::forward<F>(f)));
+            if (!j) return false;
+            tt::UnwindUndo job_undo(j, RpcJobBase::drop_at_end, /*at_end=*/true);
+            bool submitted = false;
+            {
+                tt::ScopedLock l(mu);
+                while (job && running && !stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+                if (running && !stop_req && !tt_process_only_exiter()) {
+                    {
+                        tt::NoStop ns;
+                        __atomic_add_fetch(&j->refs, 1, __ATOMIC_ACQ_REL);
+                        job = j;
+                    }
+                    submitted = true;
+                    pthread_cond_broadcast(&cv);
+                }
+            }
+            if (!submitted) {
+                finish_caller(j, job_undo);
+                return false;
+            }
+            {
+                tt::ScopedLock jl(j->mu);
+                while (!j->done && !tt_process_only_exiter()) tt_cond_wait_look(&j->cv, &j->mu);
+            }
+            finish_caller(j, job_undo);
+            return true;
+        }
+        template <class Out, class F> bool call(F &&f, Out &out_dst)
+        {
+            using Fn = typename std::decay<F>::type;
+            RpcJobBase::drain_retired();
+            auto *j = new (std::nothrow) RpcOutJob<Fn, Out>(Fn(std::forward<F>(f)), out_dst);
+            if (!j) return false;
+            tt::UnwindUndo job_undo(j, RpcJobBase::drop_at_end, /*at_end=*/true);
+            bool submitted = false;
+            {
+                tt::ScopedLock l(mu);
+                while (job && running && !stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+                if (running && !stop_req && !tt_process_only_exiter()) {
+                    {
+                        tt::NoStop ns;
+                        __atomic_add_fetch(&j->refs, 1, __ATOMIC_ACQ_REL);
+                        job = j;
+                    }
+                    submitted = true;
+                    pthread_cond_broadcast(&cv);
+                }
+            }
+            if (!submitted) {
+                finish_caller(j, job_undo);
+                return false;
+            }
+            bool done = false;
+            {
+                tt::ScopedLock jl(j->mu);
+                while (!j->done && !tt_process_only_exiter()) tt_cond_wait_look(&j->cv, &j->mu);
+                done = j->done;
+            }
+            if (done) out_dst = j->out;
+            finish_caller(j, job_undo);
             return true;
         }
         void stop()
@@ -4411,13 +4543,16 @@ struct AsyncState {
              * and the sample already read (pending) is kept */
             bool here = op.pos == (LONGLONG)WM_START_CURRENTPOSITION;
             if (!here) drop_pending();
-            auto do_seek = [&]() {
-                tt::UnwindLock c(core.lock);
-                if (!here) { core.seek(op.pos, op.dur); start_pos = op.pos; }
+            auto do_seek = [self = this, here, pos = op.pos, dur = op.dur]() {
+                tt::UnwindLock c(self->core.lock);
+                if (!here) { self->core.seek(pos, dur); self->start_pos = pos; }
                 else {
-                    start_pos = pending.smp ? std::min(pending.ts, core.position()) : core.position();
-                    core.range_end = op.dur && op.dur <= INT64_MAX - start_pos ? start_pos + op.dur : -1;
-                    if (pending.smp && core.range_end >= 0 && pending.ts >= core.range_end) { pending.s->eos = true; drop_pending(); }
+                    self->start_pos = self->pending.smp ? std::min(self->pending.ts, self->core.position()) : self->core.position();
+                    self->core.range_end = dur && dur <= INT64_MAX - self->start_pos ? self->start_pos + dur : -1;
+                    if (self->pending.smp && self->core.range_end >= 0 && self->pending.ts >= self->core.range_end) {
+                        self->pending.s->eos = true;
+                        self->drop_pending();
+                    }
                 }
             };
             if (!io_worker.call(do_seek)) do_seek();
@@ -4473,17 +4608,25 @@ struct AsyncState {
         }
         HRESULT hr = E_FAIL;
         if (!stale && (!f.compressed || cba)) {
+            struct AllocOut { HRESULT hr = E_FAIL; INSSBuffer_ *b = nullptr; };
             Allocator a{ alloc, this };
-            auto do_alloc = [&]() { hr = WmCore::make_buffer(r, f, app ? &a : nullptr, &b); };
-            if (!app || !io_worker.call(do_alloc)) do_alloc();
+            auto do_alloc = [r, f, app, a](AllocOut &out) {
+                RawSample rs = r;
+                Allocator al = a;
+                out.hr = WmCore::make_buffer(rs, f, app ? &al : nullptr, &out.b);
+            };
+            AllocOut aout;
+            if (!app || !io_worker.call(do_alloc, aout)) do_alloc(aout);
+            hr = aout.hr;
+            b = aout.b;
         }
         if (hr >= 0 && b) {
             refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<INSSBuffer_ *>(p)); });
             QWORD dur = (QWORD)std::max<LONGLONG>(r.dur, 0);
-            auto do_cb = [&]() {
+            auto do_cb = [f, ts = (QWORD)r.ts, dur, flags = r.flags, b, cb = this->cb, cba = this->cba, ctx = this->ctx]() {
                 tt::AppCall ac;
-                if (f.compressed) { if (cba) cba->OnStreamSample(f.number, (QWORD)r.ts, dur, r.flags, b, ctx); }
-                else if (cb) cb->OnSample(f.out_num, (QWORD)r.ts, dur, r.flags, b, ctx);
+                if (f.compressed) { if (cba) cba->OnStreamSample(f.number, ts, dur, flags, b, ctx); }
+                else if (cb) cb->OnSample(f.out_num, ts, dur, flags, b, ctx);
             };
             RpcWorker *ow = dedicated ? get_out_worker(f.out_num) : nullptr;
             if (!ow || !ow->call(do_cb)) do_cb();
@@ -4561,10 +4704,15 @@ struct AsyncState {
             if (act == ACT_OP) {
                 if (!handle(op)) break;
             } else if (act == ACT_READ) {
-                RawSample r;
-                HRESULT hr = E_FAIL;
-                auto do_read = [&]() { tt::UnwindLock c(core.lock); hr = core.read(nullptr, &r); };
-                if (!io_worker.call(do_read)) do_read();
+                struct ReadOut { RawSample r; HRESULT hr = E_FAIL; };
+                auto do_read = [self = this](ReadOut &out) {
+                    tt::UnwindLock c(self->core.lock);
+                    out.hr = self->core.read(nullptr, &out.r);
+                };
+                ReadOut rout;
+                if (!io_worker.call(do_read, rout)) do_read(rout);
+                RawSample r = rout.r;
+                HRESULT hr = rout.hr;
                 if (hr < 0) {
                     status(WMT_END_OF_STREAMING, ctx);
                     status(WMT_EOF, ctx);
@@ -4582,7 +4730,7 @@ struct AsyncState {
         }
         /* closed: stop helper threads and close core before releasing callbacks */
         stop_out_workers();
-        auto do_close = [&]() { tt::UnwindLock c(core.lock); if (core.is_open()) core.close(); };
+        auto do_close = [self = this]() { tt::UnwindLock c(self->core.lock); if (self->core.is_open()) self->core.close(); };
         if (!io_worker.call(do_close)) do_close();
         io_worker.stop();
         drop_pending();
@@ -4619,7 +4767,7 @@ struct AsyncState {
         tl_state = nullptr;
         s->stop_out_workers();
         {
-            auto do_close = [&]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
+            auto do_close = [s]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
             if (!s->io_worker.call(do_close)) do_close();
         }
         s->io_worker.stop();
@@ -4663,6 +4811,27 @@ struct AsyncState {
     static __thread AsyncState *tl_state;   /* the delivery thread's reader (calls from callbacks) */
 };
 __thread AsyncState *AsyncState::tl_state;
+static AsyncState::RpcJobBase *g_retired_wmv_rpc_jobs = nullptr;
+static void wmv_drain_retired_rpc_jobs() { AsyncState::RpcJobBase::drain_retired(); }
+TT_RETIRE_DRAIN_HOOK(g_wmv_rpc_job_drain_hook, wmv_drain_retired_rpc_jobs)
+void AsyncState::RpcJobBase::retire(RpcJobBase *j)
+{
+    RpcJobBase *head = __atomic_load_n(&g_retired_wmv_rpc_jobs, __ATOMIC_RELAXED);
+    do { j->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_wmv_rpc_jobs, &head, j, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wmv_rpc_job_drain_hook);
+}
+void AsyncState::RpcJobBase::drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_wmv_rpc_jobs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    RpcJobBase *list = __atomic_exchange_n(&g_retired_wmv_rpc_jobs, (RpcJobBase *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        RpcJobBase *next = list->next_retired;
+        list->destroy(list);
+        list = next;
+    }
+}
 
 class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
     LONG own_refs_ = 1;
@@ -4976,7 +5145,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
         s->stop_out_workers();
-        auto do_close = [&]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
+        auto do_close = [s]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
         if (!s->io_worker.call(do_close)) do_close();
         s->io_worker.stop();
     }
@@ -5008,7 +5177,7 @@ public:
         /* stop any leftover workers and close core BEFORE extracting/releasing stale callbacks */
         st_->stop_out_workers();
         {
-            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); if (st_->core.is_open()) st_->core.close(); };
+            auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); if (st->core.is_open()) st->core.close(); };
             if (!st_->io_worker.call(do_close)) do_close();
         }
         st_->io_worker.stop();
@@ -5033,17 +5202,16 @@ public:
         }
         HRESULT hr = E_OUTOFMEMORY;
         if (st_->io_worker.start(st_)) {
-            const char *u = saved_path.empty() ? nullptr : saved_path.c_str();
-            auto do_open = [&]() {
-                tt::UnwindLock c(st_->core.lock);
-                if (st_->core.is_open()) { hr = E_UNEXPECTED_; return; }
-                hr = st_->core.open(u, stm, true);
+            auto do_open = [st = st_, path = saved_path, stm](HRESULT &out_hr) {
+                tt::UnwindLock c(st->core.lock);
+                if (st->core.is_open()) { out_hr = E_UNEXPECTED_; return; }
+                out_hr = st->core.open(path.empty() ? nullptr : path.c_str(), stm, true);
             };
-            if (!st_->io_worker.call(do_open)) do_open();
+            if (!st_->io_worker.call(do_open, hr)) do_open(hr);
         }
         if (hr < 0) {
             {
-                auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); if (st_->core.is_open()) st_->core.close(); };
+                auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); if (st->core.is_open()) st->core.close(); };
                 if (!st_->io_worker.call(do_close)) do_close();
             }
             guest_guard.end();
@@ -5095,7 +5263,7 @@ public:
         if (!op_ok) {
             if (cba) refs.undo(cba);
             if (cb) refs.undo(cb);
-            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); if (st_->core.is_open()) st_->core.close(); };
+            auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); if (st->core.is_open()) st->core.close(); };
             if (!st_->io_worker.call(do_close)) do_close();
             guest_guard.end();
             st_->io_worker.stop();
@@ -5124,7 +5292,7 @@ public:
             if (cba) refs.undo(cba);
             if (cb) refs.undo(cb);
             fail_guest.end();
-            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); st_->core.close(); };
+            auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); st->core.close(); };
             if (!st_->io_worker.call(do_close)) do_close();
             st_->io_worker.stop();
             {

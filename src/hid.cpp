@@ -28,10 +28,15 @@
 #include "util/guest_probe.h"
 #include "util/hid_pad_report.h"
 #include "util/io_closed.h"
+#include "util/io_threads.h"
 #include "util/leaf.h"
 #include "util/mem_block.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/steam_input_filter.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1783,7 +1788,15 @@ struct tt_hidh {
     pthread_t wth;
     bool wth_started, wstop;
     uint64_t wend;                   /* with wstop: tt_monotonic_100ns() from which no further report is sent */
-    struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
+    struct sync {
+        tt_object *obj;
+        tt_hidh *h;
+        uint64_t issuer;
+        bool cancelled;
+        bool linked;
+        int refs;
+        sync *next_drop;
+    };
     std::vector<sync *> syncs;
     bool dead, stop;
     tt_completing completing;
@@ -2397,9 +2410,50 @@ static bool hid_pend_locked(tt_object *o, std::deque<tt_hidh::pend> &q, OVL *ov,
     q.push_back({ ov, buf, tt_issuer(), busy, apc, apc_th });
     return true;
 }
+static tt_hidh::sync *g_hid_deferred_syncs = nullptr;
+static void hid_drain_deferred_syncs();
+TT_RETIRE_DRAIN_HOOK(g_hid_sync_drain_hook, hid_drain_deferred_syncs)
+static void hid_retire_sync(tt_hidh::sync *s)
+{
+    tt_hidh::sync *head = __atomic_load_n(&g_hid_deferred_syncs, __ATOMIC_RELAXED);
+    do { s->next_drop = head; }
+    while (!__atomic_compare_exchange_n(&g_hid_deferred_syncs, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_hid_sync_drain_hook);
+}
+static void hid_drain_deferred_syncs()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_hid_deferred_syncs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    tt_hidh::sync *list = __atomic_exchange_n(&g_hid_deferred_syncs, (tt_hidh::sync *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        tt_hidh::sync *next = list->next_drop;
+        tt_object *drop = list->obj;
+        delete list;
+        if (drop) tt_object_release(drop);
+        list = next;
+    }
+}
+static void hid_sync_undo(void *p)
+{
+    auto *s = static_cast<tt_hidh::sync *>(p);
+    if (!s) return;
+    bool retire = false;
+    {
+        tt::PlainLock l(s->h->m);
+        if (s->linked) {
+            for (size_t i = 0; i < s->h->syncs.size(); i++)
+                if (s->h->syncs[i] == s) { s->h->syncs.erase(s->h->syncs.begin() + (long)i); break; }
+            s->linked = false;
+            s->refs--;
+        }
+        retire = (--s->refs == 0);
+    }
+    if (retire) hid_retire_sync(s);
+}
 BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
                     void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
+    hid_drain_deferred_syncs();
     tt_hidh *h = o->u.file.hid;
     OVL *ov = (OVL *)ovp;
     if (!h->can_read) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -2420,40 +2474,71 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     }
     if (ov && !apc) tt_overlapped_start(ov);
     tt_test_until_closed(o);
-    pthread_mutex_lock(&h->m);
-    if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
-        pthread_mutex_unlock(&h->m);
-        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
-        return FALSE;
+    tt::UnwindUndo sync_undo((void *)nullptr, hid_sync_undo, /*at_end=*/true);
+    bool need_drain = false;
+    DWORD fail_err = 0;
+    bool pending_ret = false;
+    bool apc_ret = false;
+    {
+        tt::ScopedLock l(h->m);
+        if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
+            fail_err = 995 /* ERROR_OPERATION_ABORTED */;
+        } else if (!h->count && !h->dead && ov && o->u.file.overlapped) {
+            bool queued = hid_pend_locked(o, h->pending, ov, (uint8_t *)buf, apc, apc_th);
+            if (!queued) fail_err = 998 /* ERROR_NOACCESS */;
+            else if (apc) apc_ret = true;
+            else pending_ret = true;
+        } else {
+            /* synchronous: until a report, an unplug or a cancel (CancelSynchronousIo, CancelIoEx; bug: nothing but input or
+             * an unplug ended it, a thread stuck in it held up the program's exit) */
+            bool cancelled = false;
+            if (!h->count && !h->dead) {
+                tt_hidh::sync *me = tt::try_vec_grow(h->syncs, h->syncs.size() + 1)
+                    ? new (std::nothrow) tt_hidh::sync{ o, h, tt_issuer(), false, true, 2, nullptr }
+                    : nullptr;
+                if (!me) {
+                    fail_err = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
+                    {
+                        tt::NoStop ns;
+                        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+                        h->syncs.push_back(me);
+                        sync_undo.held(me);
+                    }
+                    while (!h->count && !h->dead && !me->cancelled && !tt_process_only_exiter())
+                        tt_cond_wait_look(&h->c, &h->m);
+                    cancelled = me->cancelled || tt_process_only_exiter();
+                    if (me->linked) {
+                        for (size_t i = 0; i < h->syncs.size(); i++)
+                            if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
+                        me->linked = false;
+                        me->refs--;
+                    }
+                    {
+                        tt::NoStop ns;
+                        sync_undo.end();
+                        if (--me->refs == 0) {
+                            hid_retire_sync(me);
+                            need_drain = true;
+                        }
+                    }
+                }
+            }
+            if (!fail_err) {
+                if (cancelled) fail_err = 995 /* ERROR_OPERATION_ABORTED */;
+                else if (!h->count) fail_err = 1167 /* ERROR_DEVICE_NOT_CONNECTED */;
+                else {
+                    memcpy(tmp, h->ring + h->head * L, L);
+                    h->head = (h->head + 1) % h->nbuf;
+                    h->count--;
+                }
+            }
+        }
     }
-    if (!h->count && !h->dead && ov && o->u.file.overlapped) {
-        bool queued = hid_pend_locked(o, h->pending, ov, (uint8_t *)buf, apc, apc_th);
-        pthread_mutex_unlock(&h->m);
-        if (!queued) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        if (apc) return TRUE;
-        tt_set_last_error(997 /* ERROR_IO_PENDING */);
-        return FALSE;
-    }
-    /* synchronous: until a report, an unplug or a cancel (CancelSynchronousIo, CancelIoEx; bug: nothing but input or
-     * an unplug ended it, a thread stuck in it held up the program's exit) */
-    tt_hidh::sync me = { tt_issuer(), false };
-    h->syncs.push_back(&me);
-    while (!h->count && !h->dead && !me.cancelled) pthread_cond_wait(&h->c, &h->m);
-    for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == &me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
-    if (me.cancelled) {
-        pthread_mutex_unlock(&h->m);
-        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
-        return FALSE;
-    }
-    if (!h->count) {
-        pthread_mutex_unlock(&h->m);
-        tt_set_last_error(1167 /* ERROR_DEVICE_NOT_CONNECTED */);
-        return FALSE;
-    }
-    memcpy(tmp, h->ring + h->head * L, L);
-    h->head = (h->head + 1) % h->nbuf;
-    h->count--;
-    pthread_mutex_unlock(&h->m);
+    if (need_drain) hid_drain_deferred_syncs();
+    if (apc_ret) return TRUE;
+    if (pending_ret) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
+    if (fail_err) { tt_set_last_error(fail_err); return FALSE; }
     if (L && !tt_poke_copy(buf, tmp, L)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
@@ -2538,8 +2623,16 @@ void tt_hid_thread_gone(uint64_t thread)
         for (tt_hidh *h : hid_list.handles) {
             pthread_mutex_lock(&h->m);
             size_t sw = 0;
-            for (size_t i = 0; i < h->syncs.size(); i++)
-                if (h->syncs[i]->issuer != thread) h->syncs[sw++] = h->syncs[i];
+            for (size_t i = 0; i < h->syncs.size(); i++) {
+                tt_hidh::sync *s = h->syncs[i];
+                if (s->issuer == thread) {
+                    s->cancelled = true;
+                    s->linked = false;
+                    if (--s->refs == 0) hid_retire_sync(s);
+                } else {
+                    h->syncs[sw++] = s;
+                }
+            }
             h->syncs.resize(sw);
             if (!h->obj->port) {
                 for (auto *q : { &h->pending, &h->writes }) {
@@ -2569,6 +2662,7 @@ void tt_hid_thread_gone(uint64_t thread)
         tt_object_release(p.first);
     }
     for (tt_object *o : to_drain) { hid_drain_in_flight(o->u.file.hid); tt_object_release(o); }
+    hid_drain_deferred_syncs();
 }
 
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */

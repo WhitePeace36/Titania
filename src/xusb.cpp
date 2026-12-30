@@ -331,29 +331,31 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
         tt_joy_pad s;
         bool ok = tt_joy_gamepad(h->joy, &s);
         bool cancelled = false, done = false;
+        bool need_drain = false;
         {
-            tt::NoStop ns;
-            tt_object *drop = nullptr;
-            {
-                tt::ScopedLock l(xs.lock);
-                cancelled = me->cancelled || tt_process_only_exiter();
-                done = cancelled || wait_done(h, w, ok, s);
-                if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
-                if (done) {
-                    if (me->linked) {
-                        unlist_sync(h, me);
-                        me->linked = false;
-                        me->refs--;
-                    }
+            tt::ScopedLock l(xs.lock);
+            cancelled = me->cancelled || tt_process_only_exiter();
+            done = cancelled || wait_done(h, w, ok, s);
+            if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
+            if (done) {
+                if (me->linked) {
+                    unlist_sync(h, me);
+                    me->linked = false;
+                    me->refs--;
+                }
+                {
+                    tt::NoStop ns;
                     undo.end();
                     if (--me->refs == 0) {
-                        drop = me->obj;
-                        delete me;
+                        me->next_drop = xs.deferred_syncs;
+                        __atomic_store_n(&xs.deferred_syncs, me, __ATOMIC_RELEASE);
+                        tt_retire_drain_mark(&g_xusb_sync_drain_hook);
+                        need_drain = true;
                     }
                 }
             }
-            if (drop) tt_object_release(drop);
         }
+        if (need_drain) drain_deferred_syncs();
         if (done) {
             if (cancelled) return fail(995 /* ERROR_OPERATION_ABORTED */);
             if (!ok) return fail(ERROR_DEVICE_NOT_CONNECTED_);

@@ -547,33 +547,93 @@ void tt_ws2::afd_close_shared(tt_sock *s, tt_object *owner, std::vector<afd_poll
         if (won) out.push_back(p);
     }
 }
+struct afd_probe_item { tt_object *o; ULONG_PTR h; int mask, flags, status, init_f; };
+struct afd_probe_batch {
+    afd_probe_batch *next_retired;
+    ULONG probed;
+    afd_probe_item items[1];
+};
+static afd_probe_batch *g_retired_afd_probes = nullptr;
+static void afd_drain_retired_probes();
+TT_RETIRE_DRAIN_HOOK(g_afd_probe_drain_hook, afd_drain_retired_probes)
+static void afd_retire_probe_batch(afd_probe_batch *b)
+{
+    afd_probe_batch *head = __atomic_load_n(&g_retired_afd_probes, __ATOMIC_RELAXED);
+    do { b->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_afd_probes, &head, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_afd_probe_drain_hook);
+}
+static void afd_drain_retired_probes()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_afd_probes, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    afd_probe_batch *list = __atomic_exchange_n(&g_retired_afd_probes, (afd_probe_batch *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        afd_probe_batch *next = list->next_retired;
+        ULONG n = __atomic_load_n(&list->probed, __ATOMIC_ACQUIRE);
+        for (ULONG i = 0; i < n; i++)
+            if (list->items[i].o) tt_object_release(list->items[i].o);
+        free(list);
+        list = next;
+    }
+}
+static void afd_probe_undo(void *p)
+{
+    auto *b = static_cast<afd_probe_batch *>(p);
+    if (b) afd_retire_probe_batch(b);
+}
 static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG inl, void *out, ULONG outl, DWORD *err)
 {
+    afd_drain_retired_probes();
     poll_params h;
     if (inl < sizeof h + sizeof(poll_sock) || outl < inl) return STATUS_INVALID_PARAMETER;
     memcpy(&h, in, sizeof h);
     if (!h.count || (inl - sizeof h) / sizeof(poll_sock) < h.count) return STATUS_INVALID_PARAMETER;
-    struct probe_item { tt_object *o; ULONG_PTR h; int mask, flags, status, init_f; };
-    constexpr ULONG SBO_N = 16;
-    probe_item sbo[SBO_N];
     size_t ibytes = 0;
-    if (h.count > SBO_N && !tt::checked_mul((size_t)h.count, sizeof(probe_item), &ibytes)) return (NTSTATUS)0xC000009A;
-    probe_item *items = h.count <= SBO_N ? sbo : (probe_item *)malloc(ibytes);
-    if (!items) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+    if (!tt::checked_mul((size_t)h.count, sizeof(afd_probe_item), &ibytes) ||
+        ibytes > SIZE_MAX - offsetof(afd_probe_batch, items))
+        return (NTSTATUS)0xC000009A;
+    auto *batch = (afd_probe_batch *)malloc(offsetof(afd_probe_batch, items) + ibytes);
+    if (!batch) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+    batch->next_retired = nullptr;
+    batch->probed = 0;
+    afd_probe_item *items = batch->items;
     struct probe_guard {
-        probe_item *items, *sbo; ULONG probed = 0;
-        ~probe_guard() {
-            for (ULONG i = 0; i < probed; i++) if (items[i].o) tt_object_release(items[i].o);
-            if (items != sbo) free(items);
+        afd_probe_batch *batch;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit probe_guard(afd_probe_batch *b)
+            : batch(b), undo(b, afd_probe_undo, /*at_end=*/true) {}
+        __attribute__((always_inline)) ~probe_guard() {
+            afd_probe_batch *b = batch;
+            batch = nullptr;
+            if (!b) return;
+            if (tt_unwind_ending || tt_nosuspend) {
+                undo.end();
+                afd_retire_probe_batch(b);
+                return;
+            }
+            {
+                tt::NoStop ns;
+                undo.end();
+            }
+            ULONG n = __atomic_load_n(&b->probed, __ATOMIC_ACQUIRE);
+            for (ULONG i = 0; i < n; i++) if (b->items[i].o) tt_object_release(b->items[i].o);
+            free(b);
         }
-    } guard{ items, sbo, 0 };
+        probe_guard(const probe_guard &) = delete;
+        probe_guard &operator=(const probe_guard &) = delete;
+    } guard(batch);
     bool any = false;
     for (ULONG i = 0; i < h.count; i++) {
         poll_sock x;
         memcpy(&x, (const char *)in + sizeof h + i * sizeof x, sizeof x);
-        tt_object *so = tt_handle_get((HANDLE)x.socket, TT_OBJ_FILE);
-        items[i] = { so, x.socket, x.flags | P_CLOSE, 0, 0, 0 };
-        guard.probed = i + 1;
+        tt_object *so = nullptr;
+        {
+            tt::NoStop ns;
+            so = tt_handle_get((HANDLE)x.socket, TT_OBJ_FILE);
+            items[i] = { so, x.socket, x.flags | P_CLOSE, 0, 0, 0 };
+            __atomic_store_n(&batch->probed, i + 1, __ATOMIC_RELEASE);
+        }
         tt_sock *s = so ? __atomic_load_n(&so->u.file.sock, __ATOMIC_ACQUIRE) : nullptr;
         if (so && !s) s = adopt(so);
         if (!s || !s->type || s->closed) {
@@ -612,7 +672,6 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         return 0;
     }
     if (!reactor_ensure()) return (NTSTATUS)0xC000009A;   /* (its timeout needs the reactor too) */
-    tt::NoSuspend ns;   /* keep registration, afd_exit_watch, claim_poll/finishing, poll_release & afd_finish atomic vs TerminateThread/SuspendThread */
     bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
     uint64_t issuer = tt_issuer();
     bool cancel_on_exit = !keep_on_exit && issuer != 0;
@@ -625,6 +684,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         p->e = (afd_ent *)calloc(h.count, sizeof *p->e);
         if (!p->e) { delete p; return (NTSTATUS)0xC000009A; }
     }
+    tt::NoSuspend ns;   /* keep registration, afd_exit_watch, claim_poll/finishing, poll_release & afd_finish atomic vs TerminateThread/SuspendThread */
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     for (ULONG i = 0; i < h.count; i++) {
         p->e[i] = { p, items[i].o, items[i].h, items[i].mask, 0, 0, nullptr, false, false };

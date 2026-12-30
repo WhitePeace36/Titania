@@ -1195,13 +1195,19 @@ bool ae_has_token(std::string_view val, const char *tok, bool check_q)
 }
 /* Per-origin active transfer limiter for INTERNET_OPTION_MAX_CONNS_PER_SERVER (SNU-16). */
 struct HostSlots {
+    struct Origin;
     struct Waiter {
         tt_http_req *req;
         DWORD limit;
         pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
         Waiter *oprev = nullptr, *onext = nullptr;
         Waiter *gprev = nullptr, *gnext = nullptr;
+        HostSlots *owner = nullptr;
+        Origin *orig = nullptr;
+        std::string origin;
         bool signaled = false;
+        bool linked = false;
+        Waiter *next_retired = nullptr;
     };
     struct Origin {
         DWORD active = 0;
@@ -1247,9 +1253,27 @@ struct HostSlots {
             }
         }
     }
+    static void retire_waiter(Waiter *w);
+    static void drain_retired_waiters();
+    static void waiter_at_end(void *p)
+    {
+        auto *w = static_cast<Waiter *>(p);
+        if (!w) return;
+        HostSlots *hs = w->owner;
+        if (hs) {
+            tt::PlainLock lk(hs->mu);
+            if (w->linked && w->orig) {
+                hs->unlink_locked(*w->orig, w);
+                w->linked = false;
+                if (w->signaled || w->orig->active < w->limit) signal_one_locked(*w->orig);
+            }
+        }
+        retire_waiter(w);
+    }
     /* returns 1: acquired, 0: cancelled, -1: timed out */
     int acquire(const std::string &origin, DWORD limit, tt_http_req *r, long wait_ms)
     {
+        drain_retired_waiters();
         int64_t deadline_ns = -1;
         if (wait_ms > 0) {
             tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
@@ -1258,8 +1282,11 @@ struct HostSlots {
             if (now_ns >= 0 && add_ns <= (uint64_t)(INT64_MAX - now_ns))
                 deadline_ns = now_ns + (int64_t)add_ns;
         }
-        Waiter w{ r, limit };
-        bool linked = false;
+        Waiter *w = new (std::nothrow) Waiter{ r, limit };
+        if (!w) return 0;
+        w->owner = this;
+        w->origin = origin;
+        tt::UnwindUndo waiter_undo(w, waiter_at_end, /*at_end=*/true);
         int rc = 0;
         {
             tt::ScopedLock lk(mu);
@@ -1269,14 +1296,15 @@ struct HostSlots {
                 { tt::ScopedLock rl(r->mu); c = r->cancel; }
                 if (c || tt_process_only_exiter()) { rc = 0; break; }
                 if (o.active < limit) { o.active++; rc = 1; break; }
-                if (!linked) {
-                    link_locked(o, &w);
-                    linked = true;
+                if (!w->linked) {
+                    w->orig = &o;
+                    link_locked(o, w);
+                    w->linked = true;
                     { tt::ScopedLock rl(r->mu); c = r->cancel; }
                     if (c || tt_process_only_exiter()) { rc = 0; break; }
                 }
-                bool waited = tt_cond_wait_look(&w.cv, &mu, deadline_ns);
-                w.signaled = false;
+                bool waited = tt_cond_wait_look(&w->cv, &mu, deadline_ns);
+                w->signaled = false;
                 if (!waited) {
                     { tt::ScopedLock rl(r->mu); c = r->cancel; }
                     if (c || tt_process_only_exiter()) { rc = 0; break; }
@@ -1285,11 +1313,13 @@ struct HostSlots {
                     break;
                 }
             }
-            if (linked) unlink_locked(o, &w);
+            if (w->linked) { unlink_locked(o, w); w->linked = false; }
             if (rc <= 0) signal_one_locked(o);
             if (o.active == 0 && !o.head) origins.erase(origin);
+            waiter_undo.end();
         }
-        pthread_cond_destroy(&w.cv);
+        pthread_cond_destroy(&w->cv);
+        delete w;
         if (rc < 0) {
             tt::ScopedLock rl(r->mu);
             r->timed_out = true;
@@ -1321,6 +1351,36 @@ struct HostSlots {
     }
 };
 HostSlots *g_host_slots = nullptr;
+static HostSlots::Waiter *g_retired_http_waiters = nullptr;
+static void http_drain_retired_waiters();
+TT_RETIRE_DRAIN_HOOK(g_http_waiter_drain_hook, http_drain_retired_waiters)
+void HostSlots::retire_waiter(Waiter *w)
+{
+    Waiter *head = __atomic_load_n(&g_retired_http_waiters, __ATOMIC_RELAXED);
+    do { w->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_http_waiters, &head, w, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_http_waiter_drain_hook);
+}
+void HostSlots::drain_retired_waiters()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_http_waiters, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    Waiter *list = __atomic_exchange_n(&g_retired_http_waiters, (Waiter *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        Waiter *next = list->next_retired;
+        HostSlots *hs = list->owner;
+        if (hs && !list->origin.empty()) {
+            tt::ScopedLock lk(hs->mu);
+            auto it = hs->origins.find(list->origin);
+            if (it != hs->origins.end() && it->second.active == 0 && !it->second.head)
+                hs->origins.erase(it);
+        }
+        pthread_cond_destroy(&list->cv);
+        delete list;
+        list = next;
+    }
+}
+static void http_drain_retired_waiters() { HostSlots::drain_retired_waiters(); }
 HostSlots &host_slots()
 {
     static HostSlots *p = [] {

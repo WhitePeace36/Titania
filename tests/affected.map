@@ -24648,3 +24648,19 @@ src/kernel32.cpp                       ^test_h51_p1_perf2_core_1440\b
 src/security.cpp                       ^test_h51_p1_perf2_core_1440\b
 src/ntdll.cpp                          ^test_h51_p1_perf2_core_1440\b
 tests/test_h51_p1_perf2_core_1440.c    ^test_h51_p1_perf2_core_1440\b
+# test_h52_p0_dlk1_com1_1440: Bug Hunt 52 P0+P1 DLK/COM unwind+NoSuspend fixes across 14 files
+src/http.cpp                           ^test_h52_p0_dlk1_com1_1440\b
+src/hid.cpp                            ^test_h52_p0_dlk1_com1_1440\b
+src/webservices_channel.cpp            ^test_h52_p0_dlk1_com1_1440\b
+src/wmvcore.cpp                        ^test_h52_p0_dlk1_com1_1440\b
+src/file.cpp                           ^test_h52_p0_dlk1_com1_1440\b
+src/winmm_midi.cpp                     ^test_h52_p0_dlk1_com1_1440\b
+src/ws2_32_afd.cpp                     ^test_h52_p0_dlk1_com1_1440\b
+src/devenum.cpp                        ^test_h52_p0_dlk1_com1_1440\b
+src/dmusic.cpp                         ^test_h52_p0_dlk1_com1_1440\b
+src/orpc.cpp                           ^test_h52_p0_dlk1_com1_1440\b
+src/threadpool.cpp                     ^test_h52_p0_dlk1_com1_1440\b
+src/ws2_32_dns.cpp                     ^test_h52_p0_dlk1_com1_1440\b
+src/ktm_internal.h                     ^test_h52_p0_dlk1_com1_1440\b
+src/xusb.cpp                           ^test_h52_p0_dlk1_com1_1440\b
+tests/test_h52_p0_dlk1_com1_1440.c     ^test_h52_p0_dlk1_com1_1440\b

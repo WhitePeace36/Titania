@@ -331,9 +331,21 @@ struct RmRefGuard {
     }
     __attribute__((always_inline)) ~RmRefGuard()
     {
-        tt::NoSuspend ns;
-        undo.end();
-        tt_object_release(obj);
+        if (!obj) return;
+        tt_object *o = obj;
+        obj = nullptr;
+        bool last = false;
+        {
+            tt::NoSuspend ns;
+            int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+            while (r > 1 && !__atomic_compare_exchange_n(&o->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            undo.end();
+            if (r <= 1) {
+                rm_retire_ref(o);
+                last = true;
+            }
+        }
+        if (last) rm_drain_retired();
     }
     RmRefGuard(const RmRefGuard &) = delete;
     RmRefGuard &operator=(const RmRefGuard &) = delete;

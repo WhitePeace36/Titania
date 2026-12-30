@@ -8902,31 +8902,69 @@ Notif *add_notif(Notif *n)
     ensure_watcher();
     return n;
 }
+static void remove_notif_at_end(void *p)
+{
+    Notif *n = static_cast<Notif *>(p);
+    if (!n) return;
+    bool mark = false;
+    {
+        tt::PlainLock l(notif_lock);
+        n->refs--;
+        if (!n->busy && !n->refs) {
+            tt::kill_magic(n->magic);
+            n->next_retired = retired_notifs;
+            __atomic_store_n(&retired_notifs, n, __ATOMIC_RELEASE);
+            mark = true;
+        }
+    }
+    if (mark) tt_retire_drain_mark(&g_devenum_drain_hook);
+}
 bool remove_notif(Notif *n)
 {
     tt_undo_left();
+    drain_retired_notifs();
     bool restart = false;
+    bool need_drain = false;
+    tt::UnwindUndo ref_undo(nullptr, remove_notif_at_end, /*at_end=*/true);
     {
         tt::ScopedLock l(notif_lock);
         auto it = std::find(notifs.begin(), notifs.end(), n);
         if (it == notifs.end() || n->magic != NOTIFY_MAGIC || n->dead) return false;
         n->dead = true;
         notifs.erase(it);
-        n->refs++;
+        {
+            tt::NoStop ns;
+            n->refs++;
+            ref_undo.held(n);
+        }
         /* wait for running callbacks, unless this is one of them */
         if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
             while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
-        n->refs--;
-        if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
+        {
+            tt::NoStop ns;
+            ref_undo.end();
+            n->refs--;
+            if (!n->busy && !n->refs) {
+                tt::kill_magic(n->magic);
+                n->next_retired = retired_notifs;
+                __atomic_store_n(&retired_notifs, n, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_devenum_drain_hook);
+                need_drain = true;
+            }
+        }
         restart = !notifs.empty() && __atomic_load_n(&watcher_needs_restart, __ATOMIC_ACQUIRE);
     }
+    if (need_drain) drain_retired_notifs();
     if (restart && !tt_process_is_terminating()) ensure_watcher();
     return true;
 }
 bool remove_notif_by_id(uintptr_t handle_id)
 {
     tt_undo_left();
+    drain_retired_notifs();
     bool restart = false;
+    bool need_drain = false;
+    tt::UnwindUndo ref_undo(nullptr, remove_notif_at_end, /*at_end=*/true);
     {
         tt::ScopedLock l(notif_lock);
         auto it = std::find_if(notifs.begin(), notifs.end(), [handle_id](const Notif *r) { return r->handle_id == handle_id; });
@@ -8935,13 +8973,28 @@ bool remove_notif_by_id(uintptr_t handle_id)
         if (n->magic != NOTIFY_MAGIC || n->dead) return false;
         n->dead = true;
         notifs.erase(it);
-        n->refs++;
+        {
+            tt::NoStop ns;
+            n->refs++;
+            ref_undo.held(n);
+        }
         if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
             while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
-        n->refs--;
-        if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
+        {
+            tt::NoStop ns;
+            ref_undo.end();
+            n->refs--;
+            if (!n->busy && !n->refs) {
+                tt::kill_magic(n->magic);
+                n->next_retired = retired_notifs;
+                __atomic_store_n(&retired_notifs, n, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_devenum_drain_hook);
+                need_drain = true;
+            }
+        }
         restart = !notifs.empty() && __atomic_load_n(&watcher_needs_restart, __ATOMIC_ACQUIRE);
     }
+    if (need_drain) drain_retired_notifs();
     if (restart && !tt_process_is_terminating()) ensure_watcher();
     return true;
 }
