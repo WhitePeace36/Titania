@@ -32,7 +32,6 @@
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/host_io.h"
-#include <optional>
 #include <unordered_map>
 namespace d2d {
 
@@ -619,8 +618,7 @@ void Device::submit()
         }
     }
     if (!need_drain) return;
-    std::optional<tt::SelfPin<ID2D1Device7>> dev_pin;
-    dev_pin.emplace(static_cast<ID2D1Device7 *>(this));
+    tt::SelfPin<ID2D1Device7> dev_pin(static_cast<ID2D1Device7 *>(this));
     {
         FUnlock unl(factory);
         for (;;) {
@@ -718,7 +716,6 @@ void Device::submit()
             bu.end();
             submit_batch_cleanup(b);
         }
-        dev_pin.reset();
     }
 }
 void *Device::sampler(bool linear, UINT ex, UINT ey)

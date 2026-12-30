@@ -2507,15 +2507,16 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
     } poll_wh_pop = { &poll_wh, &poll_wh_on };
     auto pop_poll_wh = [&]() { if (poll_wh_on) { poll_wh_on = false; tt_wait_q_pop(&poll_wh); } };
     pipe_efd_slot_get(true);
+    tt::UnwindUndo efd_u(nullptr, [](void *p) {
+        int f = (int)(intptr_t)p - 1;
+        if (f >= 0) close(f);
+    }, /*at_end=*/true);
     efd = pipe_efd_take(false);
     if (efd < 0) efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (efd < 0) return sio.poll(pfs, nfds, timeout_ms);
+    if (efd < 0) { efd_u.end(); return sio.poll(pfs, nfds, timeout_ms); }
+    efd_u.held((void *)(intptr_t)(efd + 1));
     bool alert_early = false;
     {
-        tt::UnwindUndo efd_u((void *)(intptr_t)(efd + 1), [](void *p) {
-            int f = (int)(intptr_t)p - 1;
-            if (f >= 0) close(f);
-        }, /*at_end=*/true);
         tt::NoSuspend ns;
         efd_u.end();
         prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
@@ -2967,8 +2968,13 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
             if (efd < 0) return (NTSTATUS)0xC000009A;
             efd_u.held((void *)(intptr_t)(efd + 1));
         }
-        efd_u.end();
-        if (efd >= 0) pipe_efd_put(true, efd);
+        if (efd >= 0) {
+            tt::NoSuspend ns;
+            efd_u.end();
+            pipe_efd_put(true, efd);
+        } else {
+            efd_u.end();
+        }
         while (!is_front) {
             struct pollfd pfs[2] = { { mqw.efd, POLLIN, 0 }, { fd, own_close(p, POLLRDHUP), 0 } };
             if (pipe_sio_poll_n(sio, sio_on && p->alertable, pfs, 2, -1) < 0) {
