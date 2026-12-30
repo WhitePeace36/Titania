@@ -1451,7 +1451,7 @@ template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *ou
 BOOL tt_console_report(DWORD *count, DWORD v, BOOL ok)
 {
     if (ok) return put(count, v);
-    if (count && tt_mem_writable(count, sizeof *count)) *count = v;
+    if (count) (void)tt_poke(count, v);
     return FALSE;
 }
 /* kernel32.cpp's console_kind: screen buffers and ConDrv\Output are console output handles,
@@ -1871,7 +1871,7 @@ static BOOL write_cells_host(HANDLE h, const WCHAR *chars, const WORD *attrs, DW
 }
 static BOOL write_cells(HANDLE h, const WCHAR *chars, const WORD *attrs, DWORD n, COORD_ c, DWORD *done)
 {
-    if (done && tt_mem_writable(done, sizeof *done)) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     size_t avail = 0;
     {
         tt::ScopedLock l(lock);
@@ -1886,20 +1886,20 @@ static BOOL write_cells(HANDLE h, const WCHAR *chars, const WORD *attrs, DWORD n
     if (!tt_mem_readable(src, count * sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     WORD *host = (WORD *)malloc(count * sizeof(WORD));
     if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(host, src, count * sizeof(WORD));
+    if (!tt_peek_copy(host, src, count * sizeof(WORD))) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     BOOL ok = write_cells_host(h, chars ? (const WCHAR *)host : nullptr, attrs ? host : nullptr, (DWORD)count, c, done);
     free(host);
     return ok;
 }
 static WINAPI BOOL tt_WriteConsoleOutputCharacterW(HANDLE h, const WCHAR *s, DWORD n, COORD_ c, DWORD *done)
 {
-    if (done && tt_mem_writable(done, sizeof *done)) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     if (n && !s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return write_cells(h, s ? s : (const WCHAR *)u"", nullptr, n, c, done);
 }
 static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWORD n, COORD_ c, DWORD *done)
 {
-    if (done && tt_mem_writable(done, sizeof *done)) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     if (n && !s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     size_t avail = 0;
     {
@@ -1914,13 +1914,18 @@ static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWOR
     if (!tt::checked_mul(avail, (size_t)4u, &max_in)) max_in = SIZE_MAX;
     size_t in_n = (size_t)n < max_in ? (size_t)n : max_in;
     if (!tt_mem_readable(s, in_n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    char *host = (char *)malloc(in_n);
+    if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_peek_copy(host, s, in_n)) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     AnsiBuf w;
-    if (!from_ansi_safe(s, in_n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    bool ok = from_ansi_safe(host, in_n, &w);
+    free(host);
+    if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return write_cells_host(h, w.data ? w.data : (const WCHAR *)u"", nullptr, (DWORD)w.len, c, done);
 }
 static WINAPI BOOL tt_WriteConsoleOutputAttribute(HANDLE h, const WORD *a, DWORD n, COORD_ c, DWORD *done)
 {
-    if (done && tt_mem_writable(done, sizeof *done)) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     if (n && !a) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static const WORD none = 0;
     return write_cells(h, nullptr, a ? a : &none, n, c, done);
@@ -1928,7 +1933,7 @@ static WINAPI BOOL tt_WriteConsoleOutputAttribute(HANDLE h, const WORD *a, DWORD
 
 static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COORD_ c, DWORD *done)
 {
-    if (done && tt_mem_writable(done, sizeof *done)) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     if (n && !out) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* (sweep125 43-62) */
     WORD *host = nullptr;
     DWORD got = 0;
@@ -1948,10 +1953,12 @@ static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COOR
         size_t bytes = ansi ? (size_t)got : (size_t)got * sizeof(WORD);
         if (!tt_mem_writable(out, bytes)) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         if (ansi) {
-            char *dst = (char *)out;
-            for (DWORD i = 0; i < got; i++) dst[i] = to_ansi_cell((WCHAR)host[i]);
+            /* host holds got WORDs (2*got bytes); convert in-place to got ANSI bytes, then fault-safe poke. */
+            char *abuf = (char *)host;
+            for (DWORD i = 0; i < got; i++) abuf[i] = to_ansi_cell((WCHAR)host[i]);
+            if (!tt_poke_copy(out, abuf, bytes)) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         } else {
-            memcpy(out, host, bytes);
+            if (!tt_poke_copy(out, host, bytes)) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         }
     }
     free(host);

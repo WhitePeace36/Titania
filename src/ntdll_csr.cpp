@@ -40,8 +40,6 @@ constexpr DWORD    EX_DATATYPE_MISALIGNMENT  = 0x80000002u;
 constexpr DWORD    EX_ACCESS_VIOLATION       = 0xC0000005u;
 
 constexpr ULONG CSR_MAX_MESSAGE_SIZE     = 0x10000u;     /* 64 KiB CSR port view default */
-constexpr ULONG CSR_MAX_CAPTURE_ARGS     = 0x100000u;
-constexpr ULONG CSR_MAX_CAPTURE_BYTES    = 0x04000000u;  /* 64 MiB safety ceiling */
 
 /* Exact Windows _CSR_CAPTURE_HEADER / _CSR_CAPTURE_BUFFER ABI layout */
 struct CSR_CAPTURE_BUFFER_ {
@@ -122,9 +120,6 @@ bool align4_checked(ULONG len, ULONG *out)
 
 static WINAPI CSR_CAPTURE_BUFFER_ *tt_CsrAllocateCaptureBuffer(ULONG ArgumentCount, ULONG BufferSize)
 {
-    if (ArgumentCount > CSR_MAX_CAPTURE_ARGS || BufferSize > CSR_MAX_CAPTURE_BYTES)
-        return nullptr;
-
     /* Header up to PointerOffsetsArray[0] + ArgumentCount pointer slots + BufferSize + alignment slack */
     size_t hdr = offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray);
     size_t ptr_bytes = 0, slack = 0, tmp = 0, total = 0;
@@ -138,7 +133,7 @@ static WINAPI CSR_CAPTURE_BUFFER_ *tt_CsrAllocateCaptureBuffer(ULONG ArgumentCou
     if (tmp < sizeof(CSR_CAPTURE_BUFFER_)) tmp = sizeof(CSR_CAPTURE_BUFFER_);
     if (__builtin_add_overflow(tmp, (size_t)7u, &total)) return nullptr;
     total &= ~(size_t)7u;
-    if (total > (size_t)CSR_MAX_CAPTURE_BYTES + (size_t)0x1000000u || total > 0x7FFFFFFFu)
+    if (total > 0x7FFFFFFFu || !tt::can_alloc_hw(total))
         return nullptr;
 
     BYTE *mem = (BYTE *)tt_heap_alloc(total, true);
@@ -395,7 +390,6 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
     if (!tt_probe_write_range(InOutCaptureBuffer, sizeof(*InOutCaptureBuffer), &pst)) return pst;
     if (NumberOfStringsToCapture == 0) return ST_SUCCESS;
     if (!StringsToCapture) return ST_INVALID_PARAMETER;
-    if (NumberOfStringsToCapture > CSR_MAX_CAPTURE_ARGS) return ST_INVALID_PARAMETER;
 
     size_t arr_bytes = 0;
     if (__builtin_mul_overflow((size_t)NumberOfStringsToCapture, sizeof(UNICODE_STRING *), &arr_bytes))
@@ -425,7 +419,7 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
             ULONG need = (ULONG)copy.Length + (ULONG)sizeof(WCHAR);
             ULONG aligned = (need + 3u) & ~3u;
             if (__builtin_add_overflow(total_data, (size_t)aligned, &total_data) ||
-                total_data > CSR_MAX_CAPTURE_BYTES)
+                total_data > 0x7FFFFFFFu)
                 return ST_NO_MEMORY;
         }
         saved.push_back(SavedStr{ us, copy });

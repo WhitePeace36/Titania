@@ -406,13 +406,16 @@ static bool read_target_mem(const DebugClientObj *o, uint64_t addr, void *buf, s
     return read_target_mem_h(h, addr, buf, len, got_out);
 }
 
-static std::string strip_mod_name(const std::string &path)
+static void strip_mod_name(const std::string &path, std::string &out)
 {
+    out.clear();
     size_t slash = path.find_last_of("\\/");
-    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
-    size_t dot = base.find_last_of('.');
-    if (dot != std::string::npos) base.resize(dot);
-    return base;
+    size_t start = (slash == std::string::npos) ? 0u : slash + 1u;
+    size_t len = path.size() - start;
+    size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos && dot >= start) len = dot - start;
+    if (len && tt::try_str_reserve(out, len))
+        out.assign(path.data() + start, len);
 }
 
 static bool ieq_str(const std::string &a, const char *b)
@@ -464,16 +467,20 @@ static void refresh_modules_locked(DebugClientObj *o)
     auto pminfo = (minfo_t)tt_builtin_lookup("psapi", "GetModuleInformation");
     if (!penum) return;
     DWORD needed = 0;
-    std::vector<HANDLE> mods(128);
+    std::vector<HANDLE> mods;
+    if (!tt::try_vec_grow(mods, 128u)) return;
+    mods.resize(128u);
     if (!penum(o->proc_handle, mods.data(), (DWORD)(mods.size() * sizeof(HANDLE)), &needed)) return;
-    for (int i = 0; i < 8 && needed > mods.size() * sizeof(HANDLE); i++) {   /* (more may be loaded meanwhile) */
-        size_t count = needed / sizeof(HANDLE);
-        if (count > 8192) count = 8192;
-        if (count == mods.size()) break;
+    for (int i = 0; i < 8 && (size_t)needed > mods.size() * sizeof(HANDLE); i++) {   /* (more may be loaded meanwhile) */
+        size_t count = (size_t)needed / sizeof(HANDLE);
+        size_t cb = 0;
+        if (count <= mods.size() || !tt::checked_mul(count, sizeof(HANDLE), &cb) || cb > 0xFFFFFFFFu) break;
+        if (!tt::try_vec_grow(mods, count)) return;
         mods.resize(count);
-        if (!penum(o->proc_handle, mods.data(), (DWORD)(mods.size() * sizeof(HANDLE)), &needed)) return;
+        if (!penum(o->proc_handle, mods.data(), (DWORD)cb, &needed)) return;
     }
-    size_t count = std::min<size_t>(mods.size(), needed / sizeof(HANDLE));
+    size_t count = std::min<size_t>(mods.size(), (size_t)needed / sizeof(HANDLE));
+    std::vector<char> path_buf;
     for (size_t i = 0; i < count; i++) {
         ModuleInfo mi{};
         mi.base = (uint64_t)(uintptr_t)mods[i];
@@ -484,11 +491,25 @@ static void refresh_modules_locked(DebugClientObj *o)
                 mi.size = info.SizeOfImage;
             }
         }
-        char path[1024] = {};
-        if (pfname && pfname(o->proc_handle, mods[i], path, sizeof path))
-            mi.image_path = path;
-        mi.module_name = strip_mod_name(mi.image_path);
+        if (pfname) {
+            if (path_buf.empty() && tt::try_vec_grow(path_buf, 1024u)) path_buf.resize(1024u);
+            if (!path_buf.empty()) {
+                DWORD plen = pfname(o->proc_handle, mods[i], path_buf.data(), (DWORD)path_buf.size());
+                while (plen >= path_buf.size() - 1u && path_buf.size() <= 0x40000000u) {
+                    size_t next_cap = path_buf.size() * 2u;
+                    if (!tt::try_vec_grow(path_buf, next_cap)) break;
+                    path_buf.resize(next_cap);
+                    plen = pfname(o->proc_handle, mods[i], path_buf.data(), (DWORD)path_buf.size());
+                }
+                if (plen) {
+                    size_t actual = strnlen(path_buf.data(), path_buf.size());
+                    if (tt::try_str_reserve(mi.image_path, actual)) mi.image_path.assign(path_buf.data(), actual);
+                }
+            }
+        }
+        strip_mod_name(mi.image_path, mi.module_name);
         parse_pe_meta(o, mi);
+        if (!tt::try_vec_grow(o->modules, o->modules.size() + 1u)) break;
         o->modules.push_back(std::move(mi));
     }
     if (!o->modules.empty() && o->modules[0].machine)

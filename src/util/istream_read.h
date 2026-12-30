@@ -8,6 +8,7 @@
 #include "com.h"
 #include "box_vec.h"
 #include "com_slots.h"
+#include "guest_copy.h"
 #include "try_alloc.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -118,4 +119,194 @@ static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t l
     st_undo.end();
     tt_heap_free(st);
     return res;
+}
+
+static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, size_t *got_out = nullptr,
+                                            HRESULT short_hr = E_FAIL, bool dst_is_guest = false,
+                                            bool check_iunk = false, bool allow_partial_loop = true)
+{
+    if (got_out) *got_out = 0;
+    if (!stm || !tt_probe_com_slots(stm, { 3 }, check_iunk)) return E_POINTER;
+
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, stm, sizeof(void *));
+    using read_fn_t = HRESULT (WINAPI *)(void *, void *, ULONG, ULONG *);
+    read_fn_t read_fn = nullptr;
+    memcpy(&read_fn, static_cast<const uint8_t *>(vtbl) + 3 * sizeof(void *), sizeof(void *));
+
+    constexpr size_t kChunk = 16384u;
+    struct ReadStage {
+        ULONG got;
+        uint8_t buf[1];
+    };
+    const size_t chunk_cap = len == 0 ? 1u : (len < kChunk ? len : kChunk);
+    auto *st = static_cast<ReadStage *>(tt_heap_alloc(offsetof(ReadStage, buf) + chunk_cap, false));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+
+    size_t done = 0;
+    HRESULT res = S_OK;
+    const HRESULT bad_got_hr = short_hr < 0 ? short_hr : E_FAIL;
+    if (len == 0) {
+        st->got = 0;
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall ac;
+            hr = read_fn(stm, st->buf, 0, &st->got);
+        }
+        if (hr < 0) res = hr;
+        else if (st->got != 0) res = bad_got_hr;
+    } else {
+        uint8_t *out = static_cast<uint8_t *>(dst);
+        while (done < len) {
+            size_t rem = len - done;
+            ULONG want = (ULONG)(rem < chunk_cap ? rem : chunk_cap);
+            st->got = 0;
+            HRESULT hr = E_FAIL;
+            {
+                tt::AppCall ac;
+                hr = read_fn(stm, st->buf, want, &st->got);
+            }
+            if (hr < 0) { res = hr; break; }
+            ULONG got = st->got;
+            if (got > want) { res = bad_got_hr; break; }
+            if (got) {
+                if (dst_is_guest) {
+                    if (!tt_poke_copy(out + done, st->buf, got)) { res = E_POINTER; break; }
+                } else {
+                    memcpy(out + done, st->buf, got);
+                }
+                done += got;
+            }
+            if (got == 0 || hr == S_FALSE || !allow_partial_loop) {
+                if (done < len) res = short_hr;
+                break;
+            }
+        }
+    }
+    if (got_out) *got_out = done;
+    st_undo.end();
+    tt_heap_free(st);
+    return res;
+}
+
+static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t len, size_t *put_out = nullptr,
+                                             HRESULT short_hr = E_FAIL, bool src_is_guest = false,
+                                             bool check_iunk = false)
+{
+    if (put_out) *put_out = 0;
+    if (!stm || !tt_probe_com_slots(stm, { 4 }, check_iunk)) return E_POINTER;
+
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, stm, sizeof(void *));
+    using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
+    write_fn_t write_fn = nullptr;
+    memcpy(&write_fn, static_cast<const uint8_t *>(vtbl) + 4 * sizeof(void *), sizeof(void *));
+
+    constexpr size_t kChunk = 16384u;
+    struct WriteStage {
+        ULONG put;
+        uint8_t buf[1];
+    };
+    const size_t chunk_cap = len == 0 ? 1u : (len < kChunk ? len : kChunk);
+    auto *st = static_cast<WriteStage *>(tt_heap_alloc(offsetof(WriteStage, buf) + chunk_cap, false));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+
+    size_t done = 0;
+    HRESULT res = S_OK;
+    const HRESULT fail_short_hr = short_hr < 0 ? short_hr : E_FAIL;
+    if (len == 0) {
+        st->put = 0;
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall ac;
+            hr = write_fn(stm, st->buf, 0, &st->put);
+        }
+        if (hr < 0) res = hr;
+        else if (st->put != 0) res = fail_short_hr;
+    } else {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        while (done < len) {
+            ULONG n = (ULONG)((len - done) < chunk_cap ? (len - done) : chunk_cap);
+            if (src_is_guest) {
+                if (!tt_peek_copy(st->buf, p + done, n)) { res = E_POINTER; break; }
+            } else {
+                memcpy(st->buf, p + done, n);
+            }
+            ULONG sub = 0;
+            while (sub < n) {
+                st->put = 0;
+                HRESULT hr = E_FAIL;
+                {
+                    tt::AppCall ac;
+                    hr = write_fn(stm, st->buf + sub, n - sub, &st->put);
+                }
+                if (hr < 0) { res = hr; break; }
+                ULONG put = st->put;
+                if (!put || put > n - sub) { res = fail_short_hr; break; }
+                sub += put;
+                done += put;
+            }
+            if (res < 0) break;
+        }
+    }
+    if (put_out) *put_out = done;
+    st_undo.end();
+    tt_heap_free(st);
+    return res;
+}
+
+static inline HRESULT tt_istream_stat(void *stm, void *out, size_t out_sz, DWORD flags = 1 /* STATFLAG_NONAME */,
+                                      bool check_iunk = false)
+{
+    if (!stm || !out || !out_sz || !tt_probe_com_slots(stm, { 12 }, check_iunk)) return E_POINTER;
+
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, stm, sizeof(void *));
+    using stat_fn_t = HRESULT (WINAPI *)(void *, void *, DWORD);
+    stat_fn_t stat_fn = nullptr;
+    memcpy(&stat_fn, static_cast<const uint8_t *>(vtbl) + 12 * sizeof(void *), sizeof(void *));
+
+    void *st = tt_heap_alloc(out_sz, true);
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    HRESULT hr = E_FAIL;
+    {
+        tt::AppCall ac;
+        hr = stat_fn(stm, st, flags);
+    }
+    if (hr >= 0) memcpy(out, st, out_sz);
+    st_undo.end();
+    tt_heap_free(st);
+    return hr;
+}
+
+static inline HRESULT tt_istream_seek(void *stm, int64_t off, DWORD origin, uint64_t *newpos_out = nullptr,
+                                      bool check_iunk = false)
+{
+    if (!stm || !tt_probe_com_slots(stm, { 5 }, check_iunk)) return E_POINTER;
+
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, stm, sizeof(void *));
+    using seek_fn_t = HRESULT (WINAPI *)(void *, int64_t, DWORD, uint64_t *);
+    seek_fn_t seek_fn = nullptr;
+    memcpy(&seek_fn, static_cast<const uint8_t *>(vtbl) + 5 * sizeof(void *), sizeof(void *));
+
+    if (!newpos_out) {
+        tt::AppCall ac;
+        return seek_fn(stm, off, origin, nullptr);
+    }
+    auto *st = static_cast<uint64_t *>(tt_heap_alloc(sizeof(uint64_t), true));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    HRESULT hr = E_FAIL;
+    {
+        tt::AppCall ac;
+        hr = seek_fn(stm, off, origin, st);
+    }
+    if (hr >= 0) *newpos_out = *st;
+    st_undo.end();
+    tt_heap_free(st);
+    return hr;
 }

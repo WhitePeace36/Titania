@@ -365,7 +365,7 @@ static void test_csr(HMODULE ntdll)
     cb_t pCb = (cb_t)GetProcAddress(ntdll, "CsrpProcessCallbackRequest");
 
     /* Capture buffer allocation & overflow rejection */
-    CHECK(pAllocBuf(0x200000, 64) == NULL, "CsrAllocateCaptureBuffer huge args rejected");
+    CHECK(pAllocBuf(0x40000000u, 64) == NULL, "CsrAllocateCaptureBuffer huge args rejected");
     CHECK(pAllocBuf(1, 0x80000000u) == NULL, "CsrAllocateCaptureBuffer huge bytes rejected");
 
     CSR_CAPTURE_BUFFER_T *cb = pAllocBuf(4, 128);

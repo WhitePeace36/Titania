@@ -424,7 +424,7 @@ void put_file_path(std::vector<uint8_t> &b, size_t off, const std::vector<uint8_
 }
 
 /* BOOT_ENTRY_LIST / EFI_DRIVER_ENTRY_LIST of every Boot#### / Driver#### the firmware has */
-void build_entry_list(bool boot, std::vector<uint8_t> &out)
+bool build_entry_list(bool boot, std::vector<uint8_t> &out)
 {
     out.clear();
     const char *prefix = boot ? "Boot" : "Driver";
@@ -435,39 +435,48 @@ void build_entry_list(bool boot, std::vector<uint8_t> &out)
         std::vector<uint8_t> raw;
         LoadOption o;
         if (!efi_read(option_var(prefix, id).c_str(), raw) || !parse_load_option(raw, o)) continue;
-        ULONG hdr = boot ? BOOT_ENTRY_HDR : DRIVER_ENTRY_HDR;
-        ULONG os_len = boot ? (ULONG)o.optional.size() : 0;
-        ULONG name_off = align4(hdr + os_len);
-        ULONG path_off = align4(name_off + (ULONG)o.desc.size());
-        ULONG len = path_off + FILE_PATH_HDR + (ULONG)o.path.size();
-        ULONG elem = align4(4 + len);
-        if (out.size() + elem > (1u << 24)) break;
+        size_t hdr = boot ? BOOT_ENTRY_HDR : DRIVER_ENTRY_HDR;
+        size_t os_len = boot ? o.optional.size() : 0;
+        size_t name_off = 0, path_off = 0, len = 0, elem = 0, next_sz = 0;
+        if (__builtin_add_overflow(hdr, os_len, &name_off) ||
+            __builtin_add_overflow(name_off, (size_t)3u, &name_off)) return false;
+        name_off &= ~(size_t)3u;
+        if (__builtin_add_overflow(name_off, o.desc.size(), &path_off) ||
+            __builtin_add_overflow(path_off, (size_t)3u, &path_off)) return false;
+        path_off &= ~(size_t)3u;
+        if (__builtin_add_overflow(path_off, (size_t)FILE_PATH_HDR, &len) ||
+            __builtin_add_overflow(len, o.path.size(), &len) ||
+            __builtin_add_overflow(len, (size_t)7u, &elem)) return false;
+        elem &= ~(size_t)3u;
         size_t at = out.size();
+        if (__builtin_add_overflow(at, elem, &next_sz) || next_sz > 0xFFFFFFFFu) return false;
+        if (!tt::try_vec_grow(out, next_sz)) return false;
         if (prev != (size_t)-1) put32(out, prev, (ULONG)(at - prev));
-        out.resize(at + elem, 0);
+        out.resize(next_sz, 0);
         size_t e = at + 4;   /* NextEntryOffset (0 for the last), then the entry */
         if (boot) {
             ULONG attrs = (o.attrs & 1u) ? BOOT_ENTRY_ATTRIBUTE_ACTIVE : 0;
             if (o.optional.size() >= 8 && !memcmp(o.optional.data(), "WINDOWS", 8)) attrs |= BOOT_ENTRY_ATTRIBUTE_WINDOWS;
             put32(out, e, BOOT_ENTRY_VERSION);
-            put32(out, e + 4, len);
+            put32(out, e + 4, (ULONG)len);
             put32(out, e + 8, id);
             put32(out, e + 12, attrs);
-            put32(out, e + 16, name_off);
-            put32(out, e + 20, path_off);
-            put32(out, e + 24, os_len);
+            put32(out, e + 16, (ULONG)name_off);
+            put32(out, e + 20, (ULONG)path_off);
+            put32(out, e + 24, (ULONG)os_len);
             if (os_len) memcpy(out.data() + e + BOOT_ENTRY_HDR, o.optional.data(), os_len);
         } else {
             put32(out, e, EFI_DRIVER_ENTRY_VERSION);
-            put32(out, e + 4, len);
+            put32(out, e + 4, (ULONG)len);
             put32(out, e + 8, id);
-            put32(out, e + 12, name_off);
-            put32(out, e + 16, path_off);
+            put32(out, e + 12, (ULONG)name_off);
+            put32(out, e + 16, (ULONG)path_off);
         }
         memcpy(out.data() + e + name_off, o.desc.data(), o.desc.size());
         put_file_path(out, e + path_off, o.path);
         prev = at;
     }
+    return true;
 }
 
 /* the checks every boot-store call makes after its probes: SeSystemEnvironmentPrivilege, then a UEFI firmware
@@ -565,11 +574,11 @@ NTSTATUS enumerate_entries(bool boot, void *buf, ULONG *buf_len)
     if (room && !wr(buf, room, sizeof(ULONG), &st)) return st;
     if (NTSTATUS e = boot_store_gate()) return e;
     std::vector<uint8_t> list;
-    build_entry_list(boot, list);
+    if (!build_entry_list(boot, list)) return ST_NO_MEMORY;
     ULONG need = (ULONG)list.size();
     put_ulong(buf_len, need);
     if (room < need) return ST_BUFFER_TOO_SMALL;
-    if (need) memcpy(buf, list.data(), need);
+    if (need && !tt_poke_copy(buf, list.data(), need)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 

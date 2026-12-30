@@ -22748,3 +22748,18 @@ src/ntdll_propset.cpp                 ^test_h46_p1_pko03_av5_6_1440\b
 src/crypt32_ext.cpp                   ^test_h46_p1_pko03_av5_6_1440\b
 src/winspool_ext.cpp                  ^test_h46_p1_pko03_av5_6_1440\b
 tests/test_h46_p1_pko03_av5_6_1440.c  ^test_h46_p1_pko03_av5_6_1440\b
+
+# test_h47_p1_uni02_05_av8_1440: Hunt 47 P1 UNI-02/UNI-05/AV-06/AV-08
+src/util/istream_read.h               ^test_h47_p1_uni02_05_av8_1440\b
+src/ole32_ole1.cpp                    ^test_h47_p1_uni02_05_av8_1440\b
+src/shlwapi_stream.cpp                ^test_h47_p1_uni02_05_av8_1440\b
+src/mlang.cpp                         ^test_h47_p1_uni02_05_av8_1440\b
+src/ntdll_csr.cpp                     ^test_h47_p1_uni02_05_av8_1440\b
+src/ntdll_sysadmin_syscalls.cpp       ^test_h47_p1_uni02_05_av8_1440\b
+src/usp10.cpp                         ^test_h47_p1_uni02_05_av8_1440\b
+src/dbgeng.cpp                        ^test_h47_p1_uni02_05_av8_1440\b
+src/ntdll_rtl_range.cpp               ^test_h47_p1_uni02_05_av8_1440\b
+src/user32.cpp                        ^test_h47_p1_uni02_05_av8_1440\b
+src/console_output.cpp                ^test_h47_p1_uni02_05_av8_1440\b
+src/ntdll.cpp                         ^test_h47_p1_uni02_05_av8_1440\b
+tests/test_h47_p1_uni02_05_av8_1440.c ^test_h47_p1_uni02_05_av8_1440\b

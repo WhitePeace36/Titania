@@ -1005,9 +1005,13 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     if (!out_ht || !tt_mem_writable(out_ht, sizeof(*out_ht))) return FALSE;
     ULONG sz = 128u;
     if (init_size > sz) {
-        sz = 1u;
-        while (sz < init_size && sz < (1u << 20)) sz <<= 1;
+        if (init_size > 0x80000000u) return FALSE;
+        while (sz < init_size) sz <<= 1;
     }
+    size_t dir_bytes = 0;
+    if (__builtin_mul_overflow((size_t)sz, sizeof(LIST_ENTRY_), &dir_bytes) ||
+        !tt::can_alloc_hw(dir_bytes))
+        return FALSE;
     HT_TABLE_ *ht = nullptr;
     if (!tt_peek_copy(&ht, out_ht, sizeof ht)) return FALSE;
     bool owned = false;
@@ -1018,7 +1022,7 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     } else {
         if (!tt_mem_writable(ht, sizeof(HT_TABLE_))) return FALSE;
     }
-    LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)tt_heap_alloc((size_t)sz * sizeof(LIST_ENTRY_), true);
+    LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)tt_heap_alloc(dir_bytes, true);
     if (!buckets) { if (owned) tt_heap_free(ht); return FALSE; }
     for (ULONG i = 0; i < sz; i++) { buckets[i].Flink = &buckets[i]; buckets[i].Blink = &buckets[i]; }
     HT_TABLE_ tmp = {};
@@ -1198,7 +1202,12 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
     if (!tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t) || t.NumEnumerators) return FALSE;
     LIST_ENTRY_ *ob = (LIST_ENTRY_ *)t.Directory;
     ULONG old_sz = t.TableSize;
-    if (old_sz == 0 || old_sz >= (1u << 20)) return FALSE;
+    if (old_sz == 0 || (old_sz & (old_sz - 1u)) != 0 || old_sz >= 0x80000000u) return FALSE;
+    ULONG new_sz = old_sz << 1;
+    size_t new_bytes = 0;
+    if (__builtin_mul_overflow((size_t)new_sz, sizeof(LIST_ENTRY_), &new_bytes) ||
+        !tt::can_alloc_hw(new_bytes))
+        return FALSE;
     {
         tt::ScopedLock l(g_ht_lock);
         auto it = g_ht_dirs.find(ob);
@@ -1228,8 +1237,7 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
         }
         if (b_le.Blink != prev) return FALSE;
     }
-    ULONG new_sz = old_sz << 1;
-    LIST_ENTRY_ *nb = (LIST_ENTRY_ *)tt_heap_alloc((size_t)new_sz * sizeof(LIST_ENTRY_), true);
+    LIST_ENTRY_ *nb = (LIST_ENTRY_ *)tt_heap_alloc(new_bytes, true);
     if (!nb) return FALSE;
     for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
     bool tracked = false;

@@ -60,8 +60,13 @@ void tt_user_ensure_gui_thread(void)
  * queue meanwhile */
 WINAPI __attribute__((noinline, cold)) bool tt_user32::msgq_grow(struct tt_msgq *q)
 {
+    if (q->mask < 0 || q->mask >= INT_MAX / 2) return false;
     int cap = q->mask + 1;
-    msgq_entry *n = (msgq_entry *)malloc(2 * (size_t)cap * sizeof *n);
+    int new_cap = cap * 2;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)new_cap, sizeof(msgq_entry), &bytes) || !tt::can_alloc_hw(bytes))
+        return false;
+    msgq_entry *n = (msgq_entry *)malloc(bytes);
     if (!n) return false;
     memcpy(n, q->e, (size_t)cap * sizeof *n);
     if (q->tail < q->head) {   /* what stood at the start goes on behind the old end */
@@ -71,7 +76,7 @@ WINAPI __attribute__((noinline, cold)) bool tt_user32::msgq_grow(struct tt_msgq 
     }
     free(q->e);
     q->e = n;
-    q->mask = 2 * cap - 1;
+    q->mask = new_cap - 1;
     return true;
 }
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */

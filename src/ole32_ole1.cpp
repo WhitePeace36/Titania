@@ -20,6 +20,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/istream_read.h"
 #include "util/unwind_undo.h"
 #include <string.h>
 
@@ -450,11 +451,9 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, const STGMEDIUM_ &in_med
         tt::UnwindUndo buf_u(buf, tt_heap_free);
         for (DWORD left = size; left;) {
             DWORD n = left < kChunk ? left : kChunk;
-            ULONG put = 0;
             if (!os_get(os, buf, n)) { buf_u.end(); tt_heap_free(buf); return CONVERT10_E_OLESTREAM_GET_; }
-            HRESULT hr;
-            { tt::AppCall app; hr = in_med.u.pstm->Write(buf, n, &put); }
-            if (hr < 0 || put != n) { buf_u.end(); tt_heap_free(buf); return hr < 0 ? hr : STG_E_WRITEFAULT_; }
+            HRESULT hr = tt_istream_write_exact(in_med.u.pstm, buf, n, nullptr, STG_E_WRITEFAULT_);
+            if (hr < 0) { buf_u.end(); tt_heap_free(buf); return hr; }
             left -= n;
         }
         buf_u.end();
@@ -557,19 +556,11 @@ struct OleHeader { DWORD version, flags, update_opt, reserved; };   /* little-en
 
 static HRESULT read_all(IStream *s, void *p, ULONG n)
 {
-    if (!tt_probe_com_slots(s, {3}, false)) return E_POINTER;
-    ULONG got = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Read(p, n, &got); }
-    return hr < 0 ? hr : got == n ? S_OK : STG_E_READFAULT_;
+    return tt_istream_read_exact(s, p, n, nullptr, STG_E_READFAULT_);
 }
 static HRESULT write_all(IStream *s, const void *p, ULONG n)
 {
-    if (!tt_probe_com_slots(s, {4}, false)) return E_POINTER;
-    ULONG put = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Write(p, n, &put); }
-    return hr < 0 ? hr : put == n ? S_OK : STG_E_WRITEFAULT_;
+    return tt_istream_write_exact(s, p, n, nullptr, STG_E_WRITEFAULT_);
 }
 
 /* create, or open what is there */
@@ -624,10 +615,9 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
     refs.undo(gname);
     if (hr < 0 || !s) return hr < 0 ? hr : E_UNEXPECTED_;
     refs.hold(s, release_com);
-    if (!tt_probe_com_slots(s, {3}, false)) return E_POINTER;
     OleHeader h = {};
-    ULONG got = 0;
-    { tt::AppCall app; hr = s->Read(&h, sizeof h, &got); }
+    size_t got = 0;
+    hr = tt_istream_read_exact(s, &h, sizeof h, &got, S_FALSE);
     if (hr < 0 || (got && got < sizeof h))
         return hr < 0 ? hr : STG_E_READFAULT_;
     bool fresh = !got;
@@ -635,8 +625,7 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
     DWORD nf = document ? h.flags | OBJFLAGS_DOCUMENT : h.flags & ~OBJFLAGS_DOCUMENT;
     if (fresh || nf != h.flags) {
         h.flags = nf;
-        if (!tt_probe_com_slots(s, {5}, false)) return E_POINTER;
-        { tt::AppCall app; hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
+        hr = tt_istream_seek(s, 0, 0 /* STREAM_SEEK_SET */);
         if (hr >= 0) {
             DWORD no_moniker = 0;
             hr = write_all(s, &h, fresh ? sizeof h : 8);
@@ -696,21 +685,19 @@ static WINAPI HRESULT tt_ReadOleStg(IStorage *stg, DWORD *flags, DWORD *update_o
 /* the moniker as CLSID + its Save, behind its byte count (0: none) */
 static HRESULT write_moniker(IStream *s, IMoniker *mk)
 {
-    if (!tt_probe_com_slots(s, {5}, false)) return E_POINTER;
     DWORD size = 0;
     uint64_t at = 0, end = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &at); }
+    HRESULT hr = tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &at);
     if (hr >= 0) hr = write_all(s, &size, 4);
     if (hr < 0 || !mk) return hr;
     if (!tt_probe_com_slots(mk, {0}, false)) return E_POINTER;
     hr = api<HRESULT (WINAPI *)(IMoniker *, IStream *)>("ole32", "OleSaveToStream")(mk, s);
-    if (hr >= 0) { tt::AppCall app; hr = s->Seek(0, 1, &end); }
+    if (hr >= 0) hr = tt_istream_seek(s, 0, 1, &end);
     if (hr < 0) return hr;
     if (end < at + 4 || end - at - 4 > 0xFFFFFFFFu) return STG_E_MEDIUMFULL_;
     size = (DWORD)(end - at - 4);
-    { tt::AppCall app; hr = s->Seek((int64_t)at, 0, nullptr); }
-    if (hr >= 0 && (hr = write_all(s, &size, 4)) >= 0) { tt::AppCall app; hr = s->Seek((int64_t)end, 0, nullptr); }
+    hr = tt_istream_seek(s, (int64_t)at, 0);
+    if (hr >= 0 && (hr = write_all(s, &size, 4)) >= 0) hr = tt_istream_seek(s, (int64_t)end, 0);
     return hr;
 }
 /* A fresh "\1Ole": header (the document and convert bits of the old stream survive), then the object's relative moniker

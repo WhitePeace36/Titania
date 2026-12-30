@@ -953,8 +953,26 @@ struct usp_cache {
 };
 pthread_mutex_t caches_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<usp_cache *> caches;   /* every live cache, referenced or idle */
-std::deque<usp_cache *> idle;             /* caches nobody references, least recently released first */
 constexpr size_t IDLE_MAX = 16;
+usp_cache *idle[IDLE_MAX];                /* caches nobody references, least recently released first (zero-alloc teardown) */
+size_t idle_n = 0;
+
+template <class C>
+inline bool usp_hash_insert_probe(const C &c, size_t extra = 0)
+{
+    size_t need = sizeof(typename C::value_type) + 64u;
+    if (__builtin_add_overflow(need, extra, &need)) return false;
+    size_t next_sz = 0;
+    if (__builtin_add_overflow(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t nb = c.bucket_count() > 16u ? c.bucket_count() : 16u;
+        size_t bbytes = 0;
+        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
+            __builtin_add_overflow(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 
 typedef HANDLE (WINAPI *GetCurrentObject_t)(HDC, UINT);
 typedef int (WINAPI *GetObjectW_t)(HANDLE, int, void *);
@@ -1290,7 +1308,16 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
             && c->tm.tmMaxCharWidth == tm.tmMaxCharWidth && c->tm.tmWeight == tm.tmWeight && c->tm.tmInternalLeading == tm.tmInternalLeading;
     };
     auto take = [&](usp_cache *c) {   /* under caches_lock */
-        if (!c->refs++) { idle.erase(std::find(idle.begin(), idle.end(), c)); c->life++; }
+        if (!c->refs++) {
+            for (size_t i = 0; i < idle_n; i++) {
+                if (idle[i] == c) {
+                    if (i + 1 < idle_n) memmove(&idle[i], &idle[i + 1], (idle_n - i - 1) * sizeof(idle[0]));
+                    idle_n--;
+                    break;
+                }
+            }
+            c->life++;
+        }
     };
     usp_cache *picked = nullptr;
     {
@@ -1302,6 +1329,7 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
         usp_cache *c = create_cache(hdc, lf, tm);
         if (!c) return E_OUTOFMEMORY;
         c->font_id = font_id;
+        bool insert_oom = false;
         {
             tt::ScopedLock l(caches_lock);
             for (usp_cache *o : caches)
@@ -1311,10 +1339,15 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
                     break;
                 }
             if (!picked) {
-                caches.insert(c);
-                picked = c;
+                if (!usp_hash_insert_probe(caches)) {
+                    insert_oom = true;
+                } else {
+                    caches.insert(c);
+                    picked = c;
+                }
             }
         }
+        if (insert_oom) { destroy_cache(c); return E_OUTOFMEMORY; }
         if (picked != c) destroy_cache(c);
     }
     if (!tt_poke(psc, (void *)picked)) {
@@ -1332,10 +1365,13 @@ static WINAPI __attribute__((noinline)) void release_cache(usp_cache *c)
     auto it = caches.find(c);
     if (it == caches.end() || c->refs <= 0) return;
     if (--c->refs) return;
-    idle.push_back(c);
-    if (idle.size() <= IDLE_MAX) return;
-    usp_cache *victim = idle.front();
-    idle.pop_front();
+    if (idle_n < IDLE_MAX) {
+        idle[idle_n++] = c;
+        return;
+    }
+    usp_cache *victim = idle[0];
+    memmove(&idle[0], &idle[1], (IDLE_MAX - 1) * sizeof(idle[0]));
+    idle[IDLE_MAX - 1] = c;
     caches.erase(victim);
     l.unlock();
     destroy_cache(victim);
@@ -1671,7 +1707,8 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
                 if (real && !any) { l.unlock(); *psa = sa_local; return USP_E_SCRIPT_NOT_IN_FONT; }
             }
         }
-        if ((int)gl.size() > max || gl.size() > 65536) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
+        /* Win11 ABI: pwLogClust elements are 16-bit WORD glyph indices (0..65535); runs >65536 cannot be represented (tests/usp10.c). */
+        if (gl.size() > 65536 || (int)gl.size() > max) { l.unlock(); *psa = sa_local; return E_OUTOFMEMORY; }
         if (!usp_vec_resize(local_out, gl.size()) || !usp_vec_resize(local_logclust, (size_t)n) || !usp_vec_resize(local_va, gl.size())) {
             l.unlock(); *psa = sa_local; return E_OUTOFMEMORY;
         }
@@ -1684,12 +1721,22 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
             if (c->runs.size() >= 4096 || c->runs_glyphs >= (1u << 20)) { c->runs_old.swap(c->runs); c->runs.clear(); c->runs_glyphs = 0; }
             uint64_t key = run_key(local_out.data(), ng, sa_local.fRTL);
             c->runs_old.erase(key);
-            place_run &r = c->runs[key];
-            c->runs_glyphs += (size_t)ng;
-            r.glyphs.assign(local_out.data(), local_out.data() + ng);
-            r.dadv.resize(gl.size()); r.du.resize(gl.size()); r.dv.resize(gl.size());
-            for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
-            r.rtl = sa_local.fRTL;
+            auto it_run = c->runs.find(key);
+            if (it_run != c->runs.end() || usp_hash_insert_probe(c->runs)) {
+                place_run &r = (it_run != c->runs.end()) ? it_run->second : c->runs[key];
+                if (tt::try_vec_grow(r.glyphs, (size_t)ng) &&
+                    tt::try_vec_grow(r.dadv, gl.size()) &&
+                    tt::try_vec_grow(r.du, gl.size()) &&
+                    tt::try_vec_grow(r.dv, gl.size())) {
+                    c->runs_glyphs += (size_t)ng;
+                    r.glyphs.assign(local_out.data(), local_out.data() + ng);
+                    r.dadv.resize(gl.size()); r.du.resize(gl.size()); r.dv.resize(gl.size());
+                    for (size_t k = 0; k < gl.size(); k++) { r.dadv[k] = gl[k].dadv; r.du[k] = gl[k].du; r.dv[k] = gl[k].dv; }
+                    r.rtl = sa_local.fRTL;
+                } else {
+                    c->runs.erase(key);
+                }
+            }
         } else if (!sa_local.fNoGlyphIndex && (!c->runs.empty() || !c->runs_old.empty())) {
             /* the same glyphs shaped again without adjustments (other features): no stale ones */
             uint64_t key = run_key(local_out.data(), ng, sa_local.fRTL);
@@ -2725,10 +2772,25 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
     d->size.cx = x;
     if (d->sc) d->size.cy = ((usp_cache *)d->sc)->tm.tmHeight;
     else if (hdc) { pthread_once(&gdi_once, gdi_load); TEXTMETRICW_ tm = {}; if (gdi.GetTextMetricsW(hdc, &tm)) d->size.cy = tm.tmHeight; }
-    pthread_mutex_lock(&g_usp_ssa_lock);
-    g_usp_ssa_live.insert(d);
-    pthread_mutex_unlock(&g_usp_ssa_lock);
-    *pssa = d;
+    {
+        tt::ScopedLock l(g_usp_ssa_lock);
+        if (!usp_hash_insert_probe(g_usp_ssa_live)) {
+            l.unlock();
+            tt_ScriptFreeCache(&d->sc);
+            delete d;
+            return E_OUTOFMEMORY;
+        }
+        g_usp_ssa_live.insert(d);
+    }
+    if (!tt_poke(pssa, (void *)d)) {
+        {
+            tt::ScopedLock l(g_usp_ssa_lock);
+            g_usp_ssa_live.erase(d);
+        }
+        tt_ScriptFreeCache(&d->sc);
+        delete d;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI TT_NOSP HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, int nglyphs, int charset, DWORD flags, int req_width,
@@ -2740,16 +2802,18 @@ static WINAPI TT_NOSP HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, i
 }
 static WINAPI __attribute__((noinline)) HRESULT script_string_free_ms(void **pssa)
 {
-    if (!tt_mem_writable(pssa, sizeof(*pssa)) || !*pssa) return E_INVALIDARG;
-    void *p = *pssa;
-    pthread_mutex_lock(&g_usp_ssa_lock);
-    bool tracked = g_usp_ssa_live.erase(p) > 0;
-    pthread_mutex_unlock(&g_usp_ssa_lock);
+    void *p = nullptr;
+    if (!tt_mem_writable(pssa, sizeof(*pssa)) || !tt_peek_ptr(pssa, &p) || !p) return E_INVALIDARG;
+    bool tracked = false;
+    {
+        tt::ScopedLock l(g_usp_ssa_lock);
+        tracked = g_usp_ssa_live.erase(p) > 0;
+    }
     if (!tracked) return E_INVALIDARG;
     ssa_data *d = (ssa_data *)p;
     if (d->sc) tt_ScriptFreeCache(&d->sc);
     delete d;
-    *pssa = nullptr;
+    (void)tt_poke(pssa, (void *)nullptr);
     return S_OK;
 }
 static WINAPI TT_NOSP HRESULT tt_ScriptStringFree(void **pssa)
@@ -2761,10 +2825,8 @@ static WINAPI __attribute__((noinline)) const SIZE *script_string_psize_ms(void 
 {
     ssa_data *d = (ssa_data *)ssa;
     /* Win11 returns &ssa->size without dereferencing invalid/unmapped handles; honor SSA_GLYPHS for live handles under lock. */
-    pthread_mutex_lock(&g_usp_ssa_lock);
-    const SIZE *res = (g_usp_ssa_live.find(d) != g_usp_ssa_live.end()) ? ((d->flags & SSA_GLYPHS) ? &d->size : nullptr) : &d->size;
-    pthread_mutex_unlock(&g_usp_ssa_lock);
-    return res;
+    tt::ScopedLock l(g_usp_ssa_lock);
+    return (g_usp_ssa_live.find(d) != g_usp_ssa_live.end()) ? ((d->flags & SSA_GLYPHS) ? &d->size : nullptr) : &d->size;
 }
 static WINAPI TT_NOSP const SIZE *tt_ScriptString_pSize(void *ssa)
 {
@@ -2775,10 +2837,8 @@ static WINAPI TT_NOSP const int *tt_ScriptString_pcOutChars(void *ssa) { ssa_dat
 static WINAPI __attribute__((noinline)) const SCRIPT_LOGATTR_ *script_string_plogattr_ms(void *ssa)
 {
     ssa_data *d = (ssa_data *)ssa;
-    pthread_mutex_lock(&g_usp_ssa_lock);
-    const SCRIPT_LOGATTR_ *res = (g_usp_ssa_live.find(d) != g_usp_ssa_live.end() && (d->flags & SSA_BREAK)) ? d->logattr.data() : nullptr;
-    pthread_mutex_unlock(&g_usp_ssa_lock);
-    return res;
+    tt::ScopedLock l(g_usp_ssa_lock);
+    return (g_usp_ssa_live.find(d) != g_usp_ssa_live.end() && (d->flags & SSA_BREAK)) ? d->logattr.data() : nullptr;
 }
 static WINAPI TT_NOSP const SCRIPT_LOGATTR_ *tt_ScriptString_pLogAttr(void *ssa)
 {
@@ -2949,15 +3009,27 @@ static std::unordered_set<void *> g_usp_allocs;
 static WINAPI TT_NOSP BOOL tt_LpkPresent(void) { return FALSE; }
 static WINAPI __attribute__((noinline)) HRESULT usp_alloc_ms(int size, void **ptr)
 {
-    if (!tt_mem_writable(ptr, sizeof(*ptr))) return (HRESULT)0x80070057; /* E_INVALIDARG */
-    *ptr = nullptr;
+    if (!tt_mem_writable(ptr, sizeof(*ptr)) || !tt_poke(ptr, (void *)nullptr)) return (HRESULT)0x80070057; /* E_INVALIDARG */
     if (size < 0) return (HRESULT)0x80070057;
     void *p = calloc(1, size > 0 ? (size_t)size : 1u);
     if (!p) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
-    pthread_mutex_lock(&g_usp_alloc_lock);
-    g_usp_allocs.insert(p);
-    pthread_mutex_unlock(&g_usp_alloc_lock);
-    *ptr = p;
+    {
+        tt::ScopedLock l(g_usp_alloc_lock);
+        if (!usp_hash_insert_probe(g_usp_allocs)) {
+            l.unlock();
+            free(p);
+            return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+        }
+        g_usp_allocs.insert(p);
+    }
+    if (!tt_poke(ptr, p)) {
+        {
+            tt::ScopedLock l(g_usp_alloc_lock);
+            g_usp_allocs.erase(p);
+        }
+        free(p);
+        return (HRESULT)0x80070057; /* E_INVALIDARG */
+    }
     return S_OK;
 }
 static WINAPI TT_NOSP HRESULT tt_UspAllocCache(int size, void **ptr)
@@ -2972,9 +3044,11 @@ static WINAPI TT_NOSP HRESULT tt_UspAllocTemp(int size, void **ptr)
 }
 static WINAPI __attribute__((noinline)) HRESULT usp_free_mem_ms(void *ptr)
 {
-    pthread_mutex_lock(&g_usp_alloc_lock);
-    bool tracked = g_usp_allocs.erase(ptr) > 0;
-    pthread_mutex_unlock(&g_usp_alloc_lock);
+    bool tracked = false;
+    {
+        tt::ScopedLock l(g_usp_alloc_lock);
+        tracked = g_usp_allocs.erase(ptr) > 0;
+    }
     if (!tracked) return (HRESULT)0x80070057;
     free(ptr);
     return S_OK;

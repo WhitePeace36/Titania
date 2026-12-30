@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
+#include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include <new>
 #include <vector>
@@ -122,20 +123,32 @@ struct FileStream final : IStream_ {
         if (!dst || !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
         uint64_t in = 0, out = 0;
         constexpr size_t CHUNK = 65536;
-        BYTE *buf = (BYTE *)tt_heap_alloc(CHUNK, false);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
-        if (!buf) return E_OUTOFMEMORY;
+        struct CopyStage {
+            ULONG put;
+            BYTE buf[CHUNK];
+        };
+        auto *st = (CopyStage *)tt_heap_alloc(sizeof(CopyStage), false);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
+        if (!st) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
         tt::CallRefs refs;
-        refs.hold(buf, tt_heap_free);
+        refs.hold(st, tt_heap_free);
         AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (in < n) {
-            ULONG want = (ULONG)(n - in < CHUNK ? n - in : CHUNK), got = 0, put_ = 0;
-            if (FAILED(hr = Read(buf, want, &got)) || !got) break;
+            ULONG want = (ULONG)(n - in < CHUNK ? n - in : CHUNK), got = 0;
+            if (FAILED(hr = Read(st->buf, want, &got)) || !got) break;
             in += got;
-            { tt::AppCall app; hr = dst->Write(buf, got, &put_); }
-            if (FAILED(hr)) break;
-            out += put_;
-            if (put_ < got) break;
+            ULONG sub = 0;
+            while (sub < got) {
+                st->put = 0;
+                { tt::AppCall app; hr = dst->Write(st->buf + sub, got - sub, &st->put); }
+                if (FAILED(hr)) break;
+                ULONG put_ = st->put;
+                if (put_ > got - sub) { hr = E_FAIL; break; }
+                out += put_;
+                if (!put_) break;
+                sub += put_;
+            }
+            if (FAILED(hr) || sub < got) break;
         }
         if (rd && !tt_poke_copy(rd, &in, sizeof in)) return STG_E_INVALIDPOINTER_;
         if (wr && !tt_poke_copy(wr, &out, sizeof out)) return STG_E_INVALIDPOINTER_;
@@ -310,33 +323,25 @@ static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
 {
     if (!istream_slot_ok(s, 3)) return E_INVALIDARG;
     if (n && (!buf || !shl_probe_pages(buf, n, true))) return E_INVALIDARG;
-    ULONG got = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Read(buf, n, &got); }
-    return SUCCEEDED(hr) && got != n ? E_FAIL : hr;
+    return tt_istream_read_exact(s, buf, n, nullptr, E_FAIL, true);
 }
 static WINAPI HRESULT tt_IStream_Write(IStream_ *s, const void *buf, ULONG n)
 {
     if (!istream_slot_ok(s, 4)) return E_INVALIDARG;
     if (n && (!buf || !shl_probe_pages(buf, n, false))) return E_INVALIDARG;
-    ULONG put_ = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Write(buf, n, &put_); }
-    return SUCCEEDED(hr) && put_ != n ? E_FAIL : hr;
+    return tt_istream_write_exact(s, buf, n, nullptr, E_FAIL, true);
 }
 static WINAPI HRESULT tt_IStream_Reset(IStream_ *s)
 {
     if (!istream_slot_ok(s, 5)) return E_INVALIDARG;
-    tt::AppCall app;
-    return s->Seek(0, 0, nullptr);
+    return tt_istream_seek(s, 0, 0);
 }
 static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
 {
     if (!istream_slot_ok(s, 12)) return E_INVALIDARG;
     if (size && !shl_probe_pages(size, sizeof *size, true)) return E_POINTER;
     STATSTG_ st{};
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
+    HRESULT hr = tt_istream_stat(s, &st, sizeof st, 1 /* STATFLAG_NONAME */);
     if (SUCCEEDED(hr) && size && !tt_poke_copy(size, &st.cbSize, sizeof st.cbSize)) return E_POINTER;
     return hr;
 }
@@ -346,15 +351,11 @@ static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
 {
     if (!istream_slot_ok(s, 12)) return FALSE;
     STATSTG_ st{};
-    HRESULT shr;
-    { tt::AppCall app; shr = s->Stat(&st, 1); }
-    if (SUCCEEDED(shr)) return st.cbSize == 0;
+    if (SUCCEEDED(tt_istream_stat(s, &st, sizeof st, 1))) return st.cbSize == 0;
     if (!istream_slot_ok(s, 3)) return TRUE;
-    DWORD d; ULONG got = 0;
-    HRESULT rhr;
-    { tt::AppCall app; rhr = s->Read(&d, sizeof d, &got); }
-    if (FAILED(rhr) || got != sizeof d) return TRUE;
-    if (istream_slot_ok(s, 5)) { tt::AppCall app; s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
+    DWORD d = 0;
+    if (FAILED(tt_istream_read_exact(s, &d, sizeof d, nullptr, E_FAIL, false, false, false))) return TRUE;
+    if (istream_slot_ok(s, 5)) (void)tt_istream_seek(s, 0, 0 /* STREAM_SEEK_SET */);
     return FALSE;
 }
 
@@ -485,24 +486,19 @@ static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
     size_t used = 0;
     if (list && !db_used_safe(list, &used)) return E_INVALIDARG;
-    ULONG put_ = 0;
     if (list) {
         const BYTE *base = (const BYTE *)list;
         for (size_t off = 0; off < used; ) {
             DWORD outer_sz = 0, item_sig = 0, it_sz = 0;
             size_t it_off = 0;
             if (!db_read_hdr(base, off, used, &outer_sz, &item_sig, &it_off, &it_sz)) return E_INVALIDARG;
-            HRESULT hr;
-            { tt::AppCall app; hr = s->Write(base + it_off, it_sz, &put_); }
+            HRESULT hr = tt_istream_write_exact(s, base + it_off, it_sz, nullptr, E_FAIL, true);
             if (FAILED(hr)) return hr;
-            if (put_ != it_sz) return E_FAIL;
             off += outer_sz;
         }
     }
     DWORD zero = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = s->Write(&zero, sizeof zero, &put_); }
-    return SUCCEEDED(hr) && put_ != sizeof zero ? E_FAIL : hr;
+    return tt_istream_write_exact(s, &zero, sizeof zero, nullptr, E_FAIL);
 }
 /* reads items up to a zero size, a short read or an item over 64 KB (the stream is put back before
  * its size, which is left for the caller); a read error is returned. Any list in *list is freed. */
@@ -520,18 +516,14 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
     HRESULT hr = S_OK;
     for (;;) {
         DWORD size = 0;
-        ULONG got = 0;
-        { tt::AppCall app; hr = s->Read(&size, sizeof size, &got); }
+        size_t got = 0;
+        hr = tt_istream_read_exact(s, &size, sizeof size, &got, S_FALSE);
         if (FAILED(hr) || got != sizeof size || !size) break;
         if (size > 0xffff) {
             if (tt_probe_com_iface(s, 6, true)) {
                 uint64_t pos = 0;
-                HRESULT shr;
-                { tt::AppCall app; shr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
-                if (SUCCEEDED(shr)) {
-                    tt::AppCall app;
-                    s->Seek(pos >= 4 ? (int64_t)(pos - 4) : 0, 0 /* STREAM_SEEK_SET */, nullptr);
-                }
+                if (SUCCEEDED(tt_istream_seek(s, 0, 1 /* STREAM_SEEK_CUR */, &pos)))
+                    (void)tt_istream_seek(s, pos >= 4 ? (int64_t)(pos - 4) : 0, 0 /* STREAM_SEEK_SET */);
             }
             break;
         }
@@ -543,7 +535,7 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         }
         BYTE *item = scratch + sizeof(DBH);
         memcpy(item, &size, sizeof size);
-        { tt::AppCall app; hr = s->Read(item + 4, size - 4, &got); }
+        hr = tt_istream_read_exact(s, item + 4, size - 4, &got, S_FALSE);
         if (FAILED(hr) || got != size - 4) break;
         DWORD sig = 0;
         memcpy(&sig, item + 4, sizeof sig);
