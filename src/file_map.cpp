@@ -3,6 +3,7 @@
 #include "module_lookup.h"
 #include "util/handle_rights.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/sa_copy.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
@@ -929,30 +930,23 @@ WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR nam
 {
     return open_section_u8(file_map_to_section_access(access), inherit != 0, name);
 }
-static bool probe_wname_u8(LPCWSTR n, char **out_u8, size_t *out_len, DWORD fault_err)
+static __attribute__((noinline)) bool probe_wname_u8(LPCWSTR n, char **out_u8, size_t *out_len, DWORD fault_err)
 {
     *out_u8 = NULL;
     *out_len = 0;
-    if (!n) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(n, 32768, &len)) { tt_set_last_error(fault_err); return false; }
-    WCHAR sbuf[260];
-    WCHAR *snap = sbuf;
-    if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
-        snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
-        if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    }
-    if (len && !tt_peek_copy(snap, n, len * sizeof(WCHAR))) {
-        if (snap != sbuf) free(snap);
-        tt_set_last_error(fault_err);
+    std::u16string tmp;
+    tt_probe_str_status st = tt_peek_cstr_u16(n, tmp, 32768 /* UNICODE_STRING max + NUL */, false);
+    if (st == TT_PROBE_STR_NULL) return true;
+    if (st != TT_PROBE_STR_OK) {
+        tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY
+                        : st == TT_PROBE_STR_TOO_LONG ? 206 /* ERROR_FILENAME_EXCED_RANGE */
+                        : fault_err);
         return false;
     }
-    snap[len] = 0;
-    char *u = tt_w2u(snap, (int)len);
-    if (snap != sbuf) free(snap);
+    char *u = tt_w2u((const WCHAR *)tmp.c_str(), (int)tmp.size());
     if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     *out_u8 = u;
-    *out_len = len;
+    *out_len = tmp.size();
     return true;
 }
 /* Internal section creation/open with atomic tracked access rights (ntdll_vm.cpp: NtCreateSection{,Ex},

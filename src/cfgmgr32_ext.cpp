@@ -33,7 +33,6 @@
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/guid.h"
 #include "util/random.h"
 #include "util/sized_read.h"
@@ -235,26 +234,12 @@ F lookup_fn(const char *dll, const char *name)
 
 bool probe_read_astr(const char *s, std::string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_peek_len(s, &n)) return false;
-    if (!tt::try_str_reset_resize(out, n)) return false;
-    if (n && !tt_peek_copy(&out[0], s, n)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_astr(s, out);
 }
 
 bool probe_read_wstr(const WCHAR *s, std::u16string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_peek_len(s, &n)) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::try_str_reset_resize(out, n)) return false;
-    if (bytes && !tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 std::u16string acp_to_u16(const std::string &s)

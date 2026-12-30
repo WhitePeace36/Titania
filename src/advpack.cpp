@@ -24,7 +24,7 @@
 #include "util/copy_over.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
+#include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -285,21 +285,7 @@ DWORD last_err() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
 
 bool probe_wstr(const WCHAR *s, ustr &out)
 {
-    out.clear();
-    if (!s) return true;
-    size_t n = 0;
-    if (!tt_peek_len(s, &n)) return false;
-    if (n > out.max_size()) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    if (n > out.capacity()) {
-        ustr().swap(out);
-        size_t probe = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out.resize(n);
-    if (bytes && !tt_peek_copy(out.data(), s, bytes)) { ustr().swap(out); return false; }
-    return true;
+    return tt_peek_guest_wstr(s, out, true);
 }
 
 bool probe_astr(const char *s, ustr &out, size_t *raw_len_out = nullptr)
@@ -307,20 +293,10 @@ bool probe_astr(const char *s, ustr &out, size_t *raw_len_out = nullptr)
     out.clear();
     if (raw_len_out) *raw_len_out = 0;
     if (!s) return true;
-    size_t n = 0;
-    if (!tt_peek_len(s, &n)) return false;
-    tt::TryBuf tmp;
-    if (n) {
-        char chunk[1024];
-        for (size_t off = 0; off < n; ) {
-            size_t take = std::min<size_t>(sizeof chunk, n - off);
-            if (!tt_peek_copy(chunk, s + off, take)) return false;
-            if (!tmp.append(chunk, take)) return false;
-            off += take;
-        }
-        if (!tt_acp_to_u16(tmp.data(), tmp.size(), out)) return false;
-    }
-    if (raw_len_out) *raw_len_out = n;
+    std::string tmp;
+    if (!tt_peek_guest_astr(s, tmp)) return false;
+    if (!tmp.empty() && !tt_acp_to_u16(tmp.data(), tmp.size(), out)) return false;
+    if (raw_len_out) *raw_len_out = tmp.size();
     return true;
 }
 

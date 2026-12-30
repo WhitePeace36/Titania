@@ -400,27 +400,11 @@ static bool read_lsa_us(const LSA_US_ *us_in, std::u16string &out, bool allow_em
 
 static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 static bool safe_read_astr(const char *s, size_t, std::string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (!len) return true;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_astr(s, out);
 }
 static int peek_guest_trybuf(const void *src, size_t n, tt::TryBuf &out)
 {

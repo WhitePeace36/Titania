@@ -2235,15 +2235,10 @@ std::string cng_upper(const std::string &s)
 
 bool cng_read_wstr(const WCHAR *w, std::string &out, size_t = 0)
 {
-    if (!w) return false;
-    size_t n = 0;
-    if (!tt_peek_len(w, &n) || n == 0) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    std::vector<WCHAR> tmp(n + 1);
-    if (!tt_peek_copy(tmp.data(), w, bytes)) return false;
-    tmp[n] = 0;
-    out = cr::w2u(tmp.data());
+    out.clear();
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(w, tmp) || tmp.empty()) return false;
+    out = cr::w2u((const WCHAR *)tmp.c_str());
     return !out.empty();
 }
 

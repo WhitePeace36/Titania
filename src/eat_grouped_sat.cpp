@@ -33,7 +33,6 @@
 #include "util/base64.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/sd_probe.h"
 #include "util/com_alloc.h"
@@ -130,28 +129,12 @@ bool guid_eq(const sat_guid &a, const sat_guid &b)
 
 bool read_astr(const char *s, size_t /*max_chars*/, std::string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_peek_len(s, &n)) return false;
-    if (n) {
-        if (!tt_probe_try_resize_str(out, n)) return false;
-        if (!tt_probe_peek_copy(&out[0], s, n)) { out.clear(); return false; }
-    }
-    return true;
+    return tt_peek_guest_astr(s, out);
 }
 
 bool read_wstr(const WCHAR *s, size_t /*max_chars*/, std::u16string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0, bytes = 0;
-    if (!tt_peek_len(s, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    if (n) {
-        if (!tt_probe_try_resize_str(out, n)) return false;
-        if (!tt_probe_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
-    }
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 bool read_us(const void *p, std::u16string &out, sat_unicode_string *snap_out = nullptr)
@@ -2697,11 +2680,7 @@ struct CRED_W_ {
 
 static bool read_full_wstr(const WCHAR *s, std::u16string &out)
 {
-    size_t len = 0;
-    if (!s || !tt_peek_len(s, &len)) return false;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (len && !tt_peek_copy(out.data(), s, len * sizeof(WCHAR))) return false;
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 static bool append_u32_tb(tt::TryBuf &b, uint32_t v) { return b.append(&v, 4); }

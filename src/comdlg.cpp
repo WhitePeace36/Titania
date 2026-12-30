@@ -15,7 +15,6 @@
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
 #include "util/code_ptr.h"
 #include "util/host_name.h"
 #include "util/win_path.h"
@@ -1097,28 +1096,22 @@ static int try_peek_wstr_c(const WCHAR *p, wstr &dst, bool allow_null, size_t *o
 {
     dst.clear();
     if (out_len) *out_len = 0;
-    if (!p) return allow_null ? 1 : 0;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(p, &len)) return 0;
-    if (!len) return 1;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_str_reserve(dst, len)) return -1;
-    dst.resize(len);
-    if (!tt_peek_copy(&dst[0], p, bytes)) { dst.clear(); return 0; }
-    if (out_len) *out_len = len;
+    std::u16string tmp;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, tmp, allow_null, &oom)) return oom ? -1 : 0;
+    if (!tmp.empty()) {
+        if (!tt::try_str_reset_resize(dst, tmp.size())) return -1;
+        memcpy(&dst[0], tmp.data(), tmp.size() * sizeof(WCHAR));
+    }
+    if (out_len) *out_len = tmp.size();
     return 1;
 }
 static int try_peek_astr_c(const char *p, std::string &dst, size_t *out_len = nullptr)
 {
-    dst.clear();
     if (out_len) *out_len = 0;
-    if (!p) return 0;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return 0;
-    if (!len) return 1;
-    if (!tt::try_str_reserve(dst, len)) return -1;
-    dst.resize(len);
-    if (!tt_peek_copy(&dst[0], p, len)) { dst.clear(); return 0; }
-    if (out_len) *out_len = len;
+    bool oom = false;
+    if (!tt_peek_guest_astr(p, dst, false, &oom)) return oom ? -1 : 0;
+    if (out_len) *out_len = dst.size();
     return 1;
 }
 /* "Name\0spec\0Name\0spec\0\0" */

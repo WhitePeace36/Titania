@@ -93,38 +93,12 @@ static bool try_umap_insert_probe(const M &m) noexcept
 
 static bool peek_wstr_local(const WCHAR *p, std::u16string &out, bool *oom = nullptr)
 {
-    if (oom) *oom = false;
-    out.clear();
-    if (!p) return false;
-    size_t len = 0, bytes = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    if (!len) return true;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, len)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(p, out, false, oom);
 }
 
-static bool peek_astr_local(const char *p, std::string &out, size_t max_len = SIZE_MAX, bool *oom = nullptr)
+static bool peek_astr_local(const char *p, std::string &out, size_t = SIZE_MAX, bool *oom = nullptr)
 {
-    if (oom) *oom = false;
-    out.clear();
-    if (!p) return false;
-    size_t len = 0;
-    if (max_len == SIZE_MAX) {
-        if (!tt_peek_len(p, &len)) return false;
-    } else {
-        if (!tt_safe_cstrnlen(p, max_len, &len)) return false;
-    }
-    if (!len) return true;
-    if (!tt::try_str_reset_resize(out, len)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    if (!tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_astr(p, out, false, oom);
 }
 
 static bool digest_guest_bytes(const BYTE *src, size_t len, const EVP_MD *md, BYTE *out, unsigned int *out_len)

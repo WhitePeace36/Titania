@@ -7,6 +7,7 @@
  *   CAPI_KDF, SP800_108_CTR_HMAC, SP800_56A_CONCAT, HKDF, TLS1_1/1_2_KDF), BCryptDeriveKeyPBKDF2,
  *   BCryptDeriveKeyCapi. ECC blobs carry big-endian coordinates; curve25519's X is the u-coordinate
  *   big-endian (Y zero), its private value the clamped scalar big-endian (as SymCrypt exports it). */
+#include "util/guest_probe.h"
 namespace {
 std::vector<BYTE> private_blob(EVP_PKEY *k, DWORD algid);
 EVP_PKEY *from_private_blob(const BYTE *d, size_t n, DWORD *err);
@@ -1838,14 +1839,10 @@ struct pkcs1_info { const WCHAR *alg; };
 struct pss_info { const WCHAR *alg; ULONG salt; };
 struct oaep_info { const WCHAR *alg; BYTE *label; ULONG cblabel; };
 enum { PAD_NONE = 1, PAD_PKCS1 = 2, PAD_OAEP = 4, PAD_PSS = 8 };
-/* stage a guest NUL-terminated hash algorithm name into a local buffer (<= 128 WCHARs) */
-static bool peek_alg_wname(const WCHAR *alg, WCHAR out[129])
+/* stage a guest NUL-terminated hash algorithm name in a single pass */
+static bool peek_alg_wname(const WCHAR *alg, std::u16string &out)
 {
-    size_t len = 0;
-    if (!alg || !tt_safe_cwcsnlen(alg, 128, &len)) return false;
-    if (len && !tt_peek_copy(out, alg, len * sizeof(WCHAR))) return false;
-    out[len] = 0;
-    return true;
+    return tt_peek_guest_wstr(alg, out);
 }
 /* an EVP_PKEY_CTX set up for an RSA signature (ECDSA and DSA take the hash as it is) */
 static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_PKEY_CTX *c)
@@ -1855,9 +1852,9 @@ static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_
             pkcs1_info pi{};
             if (!tt_peek_copy(&pi, pad, sizeof pi)) return ST_INVALID_PARAMETER;
             if (pi.alg) {
-                WCHAR alg_buf[129];
+                std::u16string alg_buf;
                 if (!peek_alg_wname(pi.alg, alg_buf)) return ST_INVALID_PARAMETER;
-                const EVP_MD *md = md_of(hash_from_wname(alg_buf));
+                const EVP_MD *md = md_of(hash_from_wname((const WCHAR *)alg_buf.c_str()));
                 if (md && cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
             }
         }
@@ -1865,9 +1862,9 @@ static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_
     }
     if (flags & PAD_PSS) {
         pss_info pi{};
-        WCHAR alg_buf[129];
+        std::u16string alg_buf;
         if (!pad || !tt_peek_copy(&pi, pad, sizeof pi) || !peek_alg_wname(pi.alg, alg_buf)) return ST_INVALID_PARAMETER;
-        int h = hash_from_wname(alg_buf);
+        int h = hash_from_wname((const WCHAR *)alg_buf.c_str());
         const EVP_MD *md = md_of(h);
         if (!md) return ST_NOT_SUPPORTED;
         if (cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
@@ -1880,9 +1877,9 @@ static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_
         if (!pad || !tt_peek_copy(&pi, pad, sizeof pi)) return ST_INVALID_PARAMETER;
         if (EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) <= 0) return ST_INVALID_PARAMETER;
         if (pi.alg) {   /* without an algorithm the hash is padded as it is, with no DigestInfo */
-            WCHAR alg_buf[129];
+            std::u16string alg_buf;
             if (!peek_alg_wname(pi.alg, alg_buf)) return ST_INVALID_PARAMETER;
-            const EVP_MD *md = md_of(hash_from_wname(alg_buf));
+            const EVP_MD *md = md_of(hash_from_wname((const WCHAR *)alg_buf.c_str()));
             if (!md) return ST_NOT_SUPPORTED;
             if (cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
             if (EVP_PKEY_CTX_set_signature_md(c, md) <= 0) return ST_INVALID_PARAMETER;
@@ -2076,7 +2073,7 @@ static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pa
         }
     }
     oaep_info oaep{};
-    WCHAR oaep_alg[129] = {};
+    std::u16string oaep_alg;
     if (padding == RSA_PKCS1_OAEP_PADDING) {
         if (!oi || !tt_peek_copy(&oaep, oi, sizeof oaep)) return ST_INVALID_PARAMETER;
         if (!oaep.alg || !peek_alg_wname(oaep.alg, oaep_alg)) return ST_INVALID_PARAMETER;
@@ -2087,7 +2084,7 @@ static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pa
     NTSTATUS_ st = c && (enc ? EVP_PKEY_encrypt_init(c) : EVP_PKEY_decrypt_init(c)) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, padding) > 0 ? ST_OK : ST_INVALID_PARAMETER;
     if (!st && padding == RSA_PKCS1_PADDING && !enc) EVP_PKEY_CTX_ctrl_str(c, "rsa_pkcs1_implicit_rejection", "0");   /* report failures, as Windows */
     if (!st && padding == RSA_PKCS1_OAEP_PADDING) {
-        const EVP_MD *md = md_of(hash_from_wname(oaep_alg));
+        const EVP_MD *md = md_of(hash_from_wname((const WCHAR *)oaep_alg.c_str()));
         if (!md) st = ST_INVALID_PARAMETER;
         else if (EVP_PKEY_CTX_set_rsa_oaep_md(c, md) <= 0 || EVP_PKEY_CTX_set_rsa_mgf1_md(c, md) <= 0) st = ST_INVALID_PARAMETER;
         else if (oaep.cblabel) {

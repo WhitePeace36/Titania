@@ -24,8 +24,8 @@
 #include "util/endian.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/code_ptr.h"
-#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
@@ -255,14 +255,24 @@ template <class Ch> bool read_guest_str_buf(const Ch *s, GuestStrBuf<Ch> &out, b
 {
     out.buf.reset();
     out.len = 0;
-    if (!s) {
+    tt_probe_str_status st;
+    size_t len = 0;
+    std::string a;
+    std::u16string w;
+    if constexpr (sizeof(Ch) == 1) {
+        st = tt_peek_cstr_u8(reinterpret_cast<const char *>(s), a, SIZE_MAX, false);
+        len = a.size();
+    } else {
+        st = tt_peek_cstr_u16(reinterpret_cast<const WCHAR *>(s), w, SIZE_MAX, false);
+        len = w.size();
+    }
+    if (st == TT_PROBE_STR_NULL) {
         if (allow_null) return true;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) {
-        tt_set_last_error(ERR_NOACCESS_);
+    if (st != TT_PROBE_STR_OK) {
+        tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERR_NOACCESS_);
         return false;
     }
     size_t bytes = 0, need = 0;
@@ -275,9 +285,9 @@ template <class Ch> bool read_guest_str_buf(const Ch *s, GuestStrBuf<Ch> &out, b
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
-    if (len && !tt_peek_copy(tmp.get(), s, bytes)) {
-        tt_set_last_error(ERR_NOACCESS_);
-        return false;
+    if (bytes) {
+        if constexpr (sizeof(Ch) == 1) memcpy(tmp.get(), a.data(), bytes);
+        else memcpy(tmp.get(), w.data(), bytes);
     }
     tmp[len] = 0;
     out.buf = std::move(tmp);
@@ -287,28 +297,28 @@ template <class Ch> bool read_guest_str_buf(const Ch *s, GuestStrBuf<Ch> &out, b
 
 bool read_guest_cstr(LPCSTR s, std::string &out, bool allow_null = false)
 {
-    out.clear();
-    GuestStrBuf<char> tmp;
-    if (!read_guest_str_buf(s, tmp, allow_null)) return false;
-    if (tmp.len > out.max_size()) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    tt_probe_str_status st = tt_peek_cstr_u8(s, out, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OK) return true;
+    if (st == TT_PROBE_STR_NULL) {
+        if (allow_null) return true;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    if (tmp.len) out.assign(tmp.buf.get(), tmp.len);
-    return true;
+    tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERR_NOACCESS_);
+    return false;
 }
 
 bool read_guest_wstr(LPCWSTR s, std::u16string &out, bool allow_null = false)
 {
-    out.clear();
-    GuestStrBuf<WCHAR> tmp;
-    if (!read_guest_str_buf(s, tmp, allow_null)) return false;
-    if (tmp.len > out.max_size()) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    tt_probe_str_status st = tt_peek_cstr_u16(s, out, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OK) return true;
+    if (st == TT_PROBE_STR_NULL) {
+        if (allow_null) return true;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    if (tmp.len) out.assign((const char16_t *)tmp.buf.get(), tmp.len);
-    return true;
+    tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERR_NOACCESS_);
+    return false;
 }
 
 bool acp_to_u16_buf(const char *a, size_t len, GuestStrBuf<WCHAR> &out)

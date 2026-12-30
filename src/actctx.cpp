@@ -42,6 +42,7 @@
 #include "util/fd_io.h"
 #include "util/file_sources.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/random.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
@@ -2647,28 +2648,11 @@ template <class T> static size_t actctx_min_size(DWORD flags)
 }
 static bool snap_guest_wstr(LPCWSTR p, std::u16string &out, bool *oom = nullptr)
 {
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &len)) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len + 1u, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    out.resize(len);
-    if (len && !tt_peek_copy(&out[0], p, len * sizeof(WCHAR))) return false;
-    return true;
+    return tt_peek_guest_wstr(p, out, false, oom);
 }
 static bool snap_guest_cstr(LPCSTR p, std::string &out, bool *oom = nullptr)
 {
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(p, SIZE_MAX, &len)) return false;
-    if (len == SIZE_MAX || !tt::try_alloc_probe(len + 1u)) {
-        if (oom) *oom = true;
-        return false;
-    }
-    out.resize(len);
-    if (len && !tt_peek_copy(&out[0], p, len)) return false;
-    return true;
+    return tt_peek_guest_astr(p, out, false, oom);
 }
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {

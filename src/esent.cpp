@@ -923,30 +923,10 @@ std::string wstr_to_utf8(const WCHAR *w)
 
 bool read_jet_wstr(const WCHAR *w, std::string &out, size_t = 0)
 {
-    size_t n = 0;
-    if (!w || !tt_peek_len(w, &n)) return false;
-    if (n == 0) { out.clear(); return true; }
-    size_t bytes = 0;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    WCHAR stack_buf[256];
-    tt::TryBuf heap_buf;
-    const WCHAR *p = stack_buf;
-    if (n + 1 > 256) {
-        WCHAR z = 0;
-        BYTE chunk[2048];
-        for (size_t off = 0; off < bytes; ) {
-            size_t take = bytes - off < sizeof(chunk) ? bytes - off : sizeof(chunk);
-            if (!tt_peek_copy(chunk, (const BYTE *)w + off, take)) return false;
-            if (!heap_buf.append(chunk, take)) return false;
-            off += take;
-        }
-        if (!heap_buf.append(&z, sizeof(WCHAR))) return false;
-        p = reinterpret_cast<const WCHAR *>(heap_buf.data());
-    } else {
-        if (!tt_peek_copy(stack_buf, w, bytes)) return false;
-        stack_buf[n] = 0;
-    }
-    out = wstr_to_utf8(p);
+    out.clear();
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(w, tmp)) return false;
+    if (!tmp.empty()) out = wstr_to_utf8((const WCHAR *)tmp.c_str());
     return true;
 }
 

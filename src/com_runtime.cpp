@@ -39,7 +39,6 @@
 #include "util/readdir.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/win_id.h"
 #include <memory>
 #include "util/memory_fault.h"
@@ -3477,18 +3476,17 @@ public:
     static HRESULT peek_dup_wstr(const WCHAR *key, bool guest_heap, WCHAR **out)
     {
         *out = nullptr;
-        size_t klen = 0, n1 = 0, bytes = 0;
-        if (!tt_peek_len(key, &klen)) return E_INVALIDARG;
-        if (!tt::checked_add(klen, (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes))
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(key, tmp, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        size_t n1 = 0, bytes = 0;
+        if (!tt::checked_add(tmp.size(), (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes))
             return E_OUTOFMEMORY;
         WCHAR *buf = guest_heap ? (WCHAR *)tt_heap_alloc(bytes, false) : (WCHAR *)malloc(bytes);
         if (!buf) return E_OUTOFMEMORY;
-        if (klen && !tt_peek_copy(buf, key, klen * sizeof(WCHAR))) {
-            if (guest_heap) tt_heap_free(buf);
-            else free(buf);
-            return E_INVALIDARG;
-        }
-        buf[klen] = 0;
+        if (!tmp.empty()) memcpy(buf, tmp.data(), tmp.size() * sizeof(WCHAR));
+        buf[tmp.size()] = 0;
         *out = buf;
         return S_OK;
     }

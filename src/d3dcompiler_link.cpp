@@ -291,28 +291,22 @@ bool read_guest_cstr_buf(const char *p, GuestCStr &out)
 {
     out.buf.reset();
     out.len = 0;
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
+    std::string s;
+    if (!tt_peek_guest_astr(p, s)) return false;
     size_t need = 0;
-    if (!tt::checked_add(len, (size_t)1u, &need)) return false;
+    if (!tt::checked_add(s.size(), (size_t)1u, &need)) return false;
     std::unique_ptr<char[]> tmp(new (std::nothrow) char[need]);
     if (!tmp) return false;
-    if (len && !tt_peek_copy(tmp.get(), p, len)) return false;
-    tmp[len] = '\0';
+    if (!s.empty()) memcpy(tmp.get(), s.data(), s.size());
+    tmp[s.size()] = '\0';
     out.buf = std::move(tmp);
-    out.len = len;
+    out.len = s.size();
     return true;
 }
 
 bool read_guest_str_unbounded(const char *p, std::string &out)
 {
-    out.clear();
-    GuestCStr tmp;
-    if (!read_guest_cstr_buf(p, tmp)) return false;
-    if (tmp.len > out.max_size()) return false;
-    if (tmp.len) out.assign(tmp.buf.get(), tmp.len);
-    return true;
+    return tt_peek_guest_astr(p, out);
 }
 
 bool expand_macros_buf(const std::string &in, const std::unordered_map<std::string, std::string> &macros,

@@ -200,14 +200,9 @@ struct FallibleBytes {
     const BYTE *data() const { return p; }
     size_t size() const { return n; }
 };
-bool peek_cstr(const char *src, size_t max_len, std::string &out)
+bool peek_cstr(const char *src, size_t /*max_len*/, std::string &out)
 {
-    size_t n = 0;
-    if (!src || max_len > 256 || !tt_safe_cstrnlen(src, max_len, &n) || n >= max_len) return false;
-    char tmp[256];
-    if (n && !tt_peek_copy(tmp, src, n)) return false;
-    out.assign(tmp, n);
-    return true;
+    return tt_peek_guest_astr(src, out);
 }
 struct ParamResult {
     enum Kind { K_ERR, K_BYTES, K_SIZE_ONLY, K_DECODE, K_ATTRS, K_CERT_ID, K_CERT_INFO, K_ALGID, K_RECIPIENT } kind = K_ERR;

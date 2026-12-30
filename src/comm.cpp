@@ -25,7 +25,6 @@
 #include "util/io_closed.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
-#include "util/peek_len.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/io_threads.h"
@@ -1454,21 +1453,11 @@ int port_name(const WCHAR *name, WCHAR *val)
 }
 bool read_comm_wstr(const WCHAR *p, std::u16string &out)
 {
-    out.clear();
-    size_t len = 0;
-    if (!p || !tt_peek_len(p, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (len && !tt_probe_peek_copy(&out[0], p, len * sizeof(WCHAR))) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(p, out);
 }
 bool read_comm_astr(const char *p, std::string &out)
 {
-    out.clear();
-    size_t len = 0;
-    if (!p || !tt_peek_len(p, &len)) return false;
-    if (!tt_probe_try_resize_str(out, len)) return false;
-    if (len && !tt_probe_peek_copy(&out[0], p, len)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_astr(p, out);
 }
 }
 static WINAPI BOOL tt_GetDefaultCommConfigW(const WCHAR *name, COMMCONFIG_ *cc, DWORD *size)

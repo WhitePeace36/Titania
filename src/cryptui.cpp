@@ -11,6 +11,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
@@ -339,19 +340,9 @@ static Fn c32_fn(const char *name)
 static bool read_wstr_utf8(const WCHAR *w, std::string &out)
 {
     out.clear();
-    if (!w) return false;
-    size_t n = 0;
-    if (!tt_peek_len(w, &n) || n == 0) return false;
-    tt::TryBuf tmp;
-    WCHAR chunk[1024];
-    for (size_t off = 0; off < n;) {
-        size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
-        if (!tt_peek_copy(chunk, w + off, take * sizeof(WCHAR)) || !tmp.append(chunk, take * sizeof(WCHAR))) return false;
-        off += take;
-    }
-    WCHAR z = 0;
-    if (!tmp.append(&z, sizeof z)) return false;
-    out = cr::w2u((const WCHAR *)tmp.data());
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(w, tmp) || tmp.empty()) return false;
+    out = cr::w2u((const WCHAR *)tmp.c_str());
     return !out.empty();
 }
 

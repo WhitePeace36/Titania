@@ -20,7 +20,6 @@
 #include "util/base64.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
@@ -1973,15 +1972,9 @@ bool select_xml_encoding(const CRYPT_XML_BLOB_ &blob, const char *&out_enc)
 bool read_wstr_u8(const WCHAR *ws, std::string &out)
 {
     out.clear();
-    if (!ws) return false;
-    size_t len = 0;
-    if (!tt_peek_len(ws, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    std::u16string tmp(len, 0);
-    if (!tt_peek_copy(&tmp[0], ws, bytes)) return false;
-    out = tt_u16_to_utf8(tmp);
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(ws, tmp)) return false;
+    if (!tmp.empty()) out = tt_u16_to_utf8(tmp);
     return true;
 }
 

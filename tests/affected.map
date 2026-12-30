@@ -23791,3 +23791,23 @@ src/mf_ext.cpp                        ^test_h47_p1_str_custom_a_1440\b
 src/shreg.cpp                         ^test_h47_p1_str_custom_a_1440\b
 src/webauthn.cpp                      ^test_h47_p1_str_custom_a_1440\b
 tests/test_h47_p1_str_custom_a_1440.c ^test_h47_p1_str_custom_a_1440\b
+# test_h47_p1_str_custom_b_1440: H47-SIB-02 P1-C batch B single-pass guest string helpers
+src/actctx.cpp                        ^test_h47_p1_str_custom_b_1440\b
+src/advapi32_lsa_efs_safer.cpp        ^test_h47_p1_str_custom_b_1440\b
+src/advpack.cpp                       ^test_h47_p1_str_custom_b_1440\b
+src/cfgmgr32_ext.cpp                  ^test_h47_p1_str_custom_b_1440\b
+src/com_runtime.cpp                   ^test_h47_p1_str_custom_b_1440\b
+src/comdlg.cpp                        ^test_h47_p1_str_custom_b_1440\b
+src/comm.cpp                          ^test_h47_p1_str_custom_b_1440\b
+src/crypt32_ext.cpp                   ^test_h47_p1_str_custom_b_1440\b
+src/crypt_cmsg_param.cpp              ^test_h47_p1_str_custom_b_1440\b
+src/crypto_cng_asym.inc               ^test_h47_p1_str_custom_b_1440\b
+src/crypto_ncrypt.inc                 ^test_h47_p1_str_custom_b_1440\b
+src/cryptui.cpp                       ^test_h47_p1_str_custom_b_1440\b
+src/cryptxml.cpp                      ^test_h47_p1_str_custom_b_1440\b
+src/d3dcompiler_link.cpp              ^test_h47_p1_str_custom_b_1440\b
+src/eat_grouped_sat.cpp               ^test_h47_p1_str_custom_b_1440\b
+src/esent.cpp                         ^test_h47_p1_str_custom_b_1440\b
+src/file_map.cpp                      ^test_h47_p1_str_custom_b_1440\b
+src/gdi_font_emf_ext.cpp              ^test_h47_p1_str_custom_b_1440\b
+tests/test_h47_p1_str_custom_b_1440.c ^test_h47_p1_str_custom_b_1440\b
