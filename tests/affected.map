@@ -24935,3 +24935,8 @@ src/vcruntime.cpp                      ^test_h52_p2_tail_flock_1440\b
 src/misc.cpp                           ^test_h52_p2_tail_flock_1440\b
 src/msctf.cpp                          ^test_h52_p2_tail_flock_1440\b
 tests/test_h52_p2_tail_flock_1440.c    ^test_h52_p2_tail_flock_1440\b
+
+# test_dshow_livelock_sib_1440: DirectShow AudioRenderer write_ds small-buffer livelock + DirectSound small-buffer ring loops
+src/dshow_render.cpp                   ^test_dshow_livelock_sib_1440\b
+src/dsound.cpp                         ^test_dshow_livelock_sib_1440\b
+tests/test_dshow_livelock_sib_1440.c   ^test_dshow_livelock_sib_1440\b

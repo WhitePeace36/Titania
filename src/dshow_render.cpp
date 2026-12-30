@@ -6248,9 +6248,12 @@ public:
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
     void write_ds(const BYTE *p, DWORD n, tt::UnwindLock &dev_l)
     {
-        if (!size_ || !wf_.nBlockAlign) return;
+        if (!wf_.nBlockAlign || size_ < wf_.nBlockAlign) return;
         DWORD silence = size_ / 4;
-        DWORD min_space = size_ < (DWORD)wf_.nBlockAlign * 16 ? (DWORD)wf_.nBlockAlign : (DWORD)wf_.nBlockAlign * 16;
+        DWORD quarter = (size_ / 4) - (size_ / 4) % wf_.nBlockAlign;
+        DWORD want_min = (DWORD)wf_.nBlockAlign * 16;
+        if (want_min > quarter) want_min = quarter;
+        if (want_min < wf_.nBlockAlign) want_min = wf_.nBlockAlign;
         while (n) {
             DWORD play = 0, wr = 0;
             buf_->GetCurrentPosition(&play, &wr);
@@ -6268,6 +6271,10 @@ public:
             }
             DWORD space = (DWORD)(size_ - (written_ - played_));
             space -= space % wf_.nBlockAlign;
+            /* Never require more free space than size_ - safe can ever offer (small buffers livelock otherwise). */
+            DWORD max_space = size_ > safe ? size_ - safe : 0;
+            max_space -= max_space % wf_.nBlockAlign;
+            DWORD min_space = max_space && want_min > max_space ? max_space : want_min;
             if (space < min_space) {
                 {
                     tt::NoStop ns;
