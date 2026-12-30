@@ -2218,17 +2218,29 @@ public:
             QElem e;
             std::vector<IWICMetadataReader_ *> roots;
             PROPVARIANT *gpv = nullptr;   /* [0]=sc, [1]=qid/id, [2]=v (< 2 GiB guest heap) */
-            void drain() {
-                if (gpv) {
-                    pv_detach_clear(&gpv[2]);
-                    pv_detach_clear(&gpv[0]);
-                    pv_detach_clear(&gpv[1]);
+            static void destroy(void *x) {
+                if (!x || tt_unwind_ending) return;
+                auto *st = static_cast<QueryState *>(x);
+                tt::UnwindUndo again(st, destroy);
+                while (!st->roots.empty()) {
+                    IWICMetadataReader_ *r = st->roots.back();
+                    st->roots.pop_back();
+                    tt::com_release_safe(r);
                 }
-                e.clear();
-                release_all(roots);
+                if (st->gpv) {
+                    pv_detach_clear(&st->gpv[2]);
+                    pv_detach_clear(&st->gpv[0]);
+                    pv_detach_clear(&st->gpv[1]);
+                    PROPVARIANT *g = st->gpv;
+                    st->gpv = nullptr;
+                    tt_heap_free(g);
+                }
+                pv_detach_clear(&st->e.schema);
+                pv_detach_clear(&st->e.id);
+                again.end();
+                delete st;
             }
             ~QueryState() {
-                drain();
                 if (gpv) { tt_heap_free(gpv); gpv = nullptr; }
             }
         };
@@ -2236,7 +2248,7 @@ public:
         if (!st) return E_OUTOFMEMORY;
         st->gpv = (PROPVARIANT *)tt_heap_alloc(3 * sizeof(PROPVARIANT), true);
         if (!st->gpv) { delete st; return E_OUTOFMEMORY; }
-        tt::UnwindUndo st_undo(st, [](void *x) { if (x) delete static_cast<QueryState *>(x); });
+        tt::UnwindUndo st_undo(st, QueryState::destroy);
         if (nested) st->loc = location;
         HRESULT result = WINCODEC_ERR_INVALIDQUERYREQUEST;
         while (*p == '/') {
@@ -2395,9 +2407,8 @@ public:
             refs.undo(cur);
             cur = c;   /* adopts as_reader's reference (tracked in refs) */
         }
-        st->drain();
         st_undo.end();
-        delete st;
+        QueryState::destroy(st);
         if (cur) refs.undo(cur);
         return result;
     }
@@ -2413,15 +2424,26 @@ public:
             std::vector<IWICMetadataReader_ *> roots;
             std::vector<std::pair<GUID, int>> seen;
             PROPVARIANT *gpv = nullptr;   /* [0]=id, [1]=v (< 2 GiB guest heap) */
-            void drain() {
-                if (gpv) {
-                    pv_detach_clear(&gpv[0]);
-                    pv_detach_clear(&gpv[1]);
+            static void destroy(void *x) {
+                if (!x || tt_unwind_ending) return;
+                auto *st = static_cast<EnumState *>(x);
+                tt::UnwindUndo again(st, destroy);
+                while (!st->roots.empty()) {
+                    IWICMetadataReader_ *r = st->roots.back();
+                    st->roots.pop_back();
+                    tt::com_release_safe(r);
                 }
-                release_all(roots);
+                if (st->gpv) {
+                    pv_detach_clear(&st->gpv[0]);
+                    pv_detach_clear(&st->gpv[1]);
+                    PROPVARIANT *g = st->gpv;
+                    st->gpv = nullptr;
+                    tt_heap_free(g);
+                }
+                again.end();
+                delete st;
             }
             ~EnumState() {
-                drain();
                 if (gpv) { tt_heap_free(gpv); gpv = nullptr; }
             }
         };
@@ -2429,7 +2451,7 @@ public:
         if (!st) { en_undo.end(); en->Release(); return E_OUTOFMEMORY; }
         st->gpv = (PROPVARIANT *)tt_heap_alloc(2 * sizeof(PROPVARIANT), true);
         if (!st->gpv) { delete st; en_undo.end(); en->Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo st_undo(st, [](void *p) { if (p) delete static_cast<EnumState *>(p); });
+        tt::UnwindUndo st_undo(st, EnumState::destroy);
         if (!nested) {
             snapshot_root_blocks(st->roots);
             for (auto *b : st->roots) {
@@ -2459,8 +2481,7 @@ public:
             { tt::AppCall app; chr = r->GetCount(&n); }
             if (SUCCEEDED(chr)) {
                 if (!wic_meta_count_ok(n, sizeof(ItemRef))) {
-                    st->drain();
-                    st_undo.end(); delete st;
+                    st_undo.end(); EnumState::destroy(st);
                     en_undo.end(); en->Release();
                     (void)tt_poke(e, (IEnumString_ *)nullptr);
                     return E_OUTOFMEMORY;
@@ -2478,9 +2499,8 @@ public:
                 }
             }
         }
-        st->drain();
         st_undo.end();
-        delete st;
+        EnumState::destroy(st);
         en_undo.end();
         if (!tt_poke(e, (IEnumString_ *)en)) { en->Release(); return E_INVALIDARG; }
         return S_OK;
@@ -2809,15 +2829,23 @@ public:
         struct WalkState {
             QElem se;
             PROPVARIANT *gpv = nullptr;   /* [0]=sc, [1]=id (< 2 GiB guest heap) */
-            void drain() {
-                if (gpv) {
-                    pv_detach_clear(&gpv[0]);
-                    pv_detach_clear(&gpv[1]);
+            static void destroy(void *x) {
+                if (!x || tt_unwind_ending) return;
+                auto *st = static_cast<WalkState *>(x);
+                tt::UnwindUndo again(st, destroy);
+                if (st->gpv) {
+                    pv_detach_clear(&st->gpv[0]);
+                    pv_detach_clear(&st->gpv[1]);
+                    PROPVARIANT *g = st->gpv;
+                    st->gpv = nullptr;
+                    tt_heap_free(g);
                 }
-                se.clear();
+                pv_detach_clear(&st->se.schema);
+                pv_detach_clear(&st->se.id);
+                again.end();
+                delete st;
             }
             ~WalkState() {
-                drain();
                 if (gpv) { tt_heap_free(gpv); gpv = nullptr; }
             }
         };
@@ -2825,7 +2853,7 @@ public:
         if (!st) return E_OUTOFMEMORY;
         st->gpv = (PROPVARIANT *)tt_heap_alloc(2 * sizeof(PROPVARIANT), true);
         if (!st->gpv) { delete st; return E_OUTOFMEMORY; }
-        tt::UnwindUndo st_undo(st, [](void *x) { if (x) delete static_cast<WalkState *>(x); });
+        tt::UnwindUndo st_undo(st, WalkState::destroy);
         tt::CallRefs refs;
         IWICMetadataWriter_ *owned_cur = nullptr;
         HRESULT result = WINCODEC_ERR_INVALIDQUERYREQUEST;
@@ -2880,9 +2908,8 @@ public:
             result = hr;
             break;
         }
-        st->drain();
         st_undo.end();
-        delete st;
+        WalkState::destroy(st);
         if (owned_cur) refs.undo(owned_cur);
         return result;
     }

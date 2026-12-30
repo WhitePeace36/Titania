@@ -3436,6 +3436,8 @@ namespace {
 struct strip {
     std::atomic<LONG> refs{ 1 };
     HANDLE bmp = nullptr, mask = nullptr;
+    uint32_t *bits = nullptr;   /* top-down 32bpp DIB pixel buffer when created by il_create_topdown_dib32() */
+    int bits_w = 0, bits_h = 0;
     ~strip()
     {
         typedef BOOL (WINAPI *do_t)(HANDLE);
@@ -3472,6 +3474,33 @@ struct StripPtr {
 };
 /* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
 struct image { HANDLE icon = nullptr; StripPtr s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; bool has_alpha = false; };
+struct il_draw_cache {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    HDC tmp_dc = nullptr;
+    HANDLE tmp_dib = nullptr, tmp_old = nullptr;
+    uint32_t *tmp_px = nullptr;
+    int tmp_w = 0, tmp_h = 0;
+    HDC src_dc = nullptr;
+    il_draw_cache() = default;
+    il_draw_cache(const il_draw_cache &) {}
+    il_draw_cache &operator=(const il_draw_cache &) { return *this; }
+    ~il_draw_cache()
+    {
+        typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+        typedef BOOL (WINAPI *dd_t)(HDC);
+        typedef BOOL (WINAPI *do_t)(HANDLE);
+        auto pSo = g32<so_t>("SelectObject");
+        auto pDd = g32<dd_t>("DeleteDC");
+        auto pDo = g32<do_t>("DeleteObject");
+        if (tmp_dc) {
+            if (pSo && tmp_old) pSo(tmp_dc, tmp_old);
+            if (pDd) pDd(tmp_dc);
+        }
+        if (tmp_dib && pDo) pDo(tmp_dib);
+        if (src_dc && pDd) pDd(src_dc);
+        pthread_mutex_destroy(&mu);
+    }
+};
 struct imagelist {
     uint32_t magic; int cx, cy; UINT flags; int grow;
     std::vector<image> images; COLORREF bk; int overlay[16];
@@ -3479,6 +3508,7 @@ struct imagelist {
     DWORD palette[256] = {}; int max_images = 1;
     HANDLE atlas_bmp = nullptr, atlas_mask = nullptr;
     bool atlas_dirty = true;
+    il_draw_cache draw_cache;
 };
 static void il_free_atlas(imagelist *p)
 {
@@ -3779,6 +3809,7 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
         if (!il_read_topdown_bits32(bmp, (int)b.width, (int)b.height, src_px)) return -1;
         st->bmp = il_create_topdown_dib32((int)b.width, (int)b.height, &dst_px);
         if (!st->bmp || !dst_px) return -1;
+        st->bits = dst_px; st->bits_w = (int)b.width; st->bits_h = (int)b.height;
         memcpy(dst_px, src_px.p, src_px.n * sizeof(uint32_t));
         il_buf mask_px;
         BITMAP_ mb = {};
@@ -4150,15 +4181,21 @@ static WINAPI BOOL tt_ImageList_SetOverlayImage(void *h, int i, int overlay)
 static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, int xbm, int ybm,
                            COLORREF bk, UINT style, DWORD dwRop, DWORD fState, DWORD frame)
 {
+    (void)dwRop;
     if (!im.s || !im.s->bmp || cx <= 0 || cy <= 0) return false;
     bool need_rop = ((style & 0x40u /* ILD_ROP */) != 0u) && !im.has_alpha;
     if (need_rop) return false;
     size_t npix = 0, nbytes = 0;
     if (!tt::checked_mul((size_t)cx, (size_t)cy, &npix) || !tt::checked_mul(npix, sizeof(uint32_t), &nbytes)) return false;
-    BITMAP_ sb = {};
-    if (!bitmap_info(im.s->bmp, &sb) || sb.bpp != 32) return false;
+    const uint32_t *src_px = im.s->bits;
+    int src_w = im.s->bits_w, src_h = im.s->bits_h;
     il_buf spx;
-    if (!il_read_topdown_bits32(im.s->bmp, (int)sb.width, (int)sb.height, spx)) return false;
+    if (!src_px || src_w <= 0 || src_h <= 0) {
+        BITMAP_ sb = {};
+        if (!bitmap_info(im.s->bmp, &sb) || sb.bpp != 32) return false;
+        if (!il_read_topdown_bits32(im.s->bmp, (int)sb.width, (int)sb.height, spx)) return false;
+        src_px = spx.p; src_w = (int)sb.width; src_h = (int)sb.height;
+    }
     il_buf mpx;
     BITMAP_ mb = {};
     bool have_mask = !im.has_alpha && (p->flags & ILC_MASK) && !(style & 0x20u /* ILD_IMAGE */) &&
@@ -4178,23 +4215,67 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
     auto pDd = g32<dd_t>("DeleteDC");
     auto pDo = g32<do_t>("DeleteObject");
     if (!pCcdc || !pSo || !pBb || !pDd || !pDo) return false;
+    HDC tmp_dc = nullptr;
+    HANDLE tmp_dib = nullptr, tmp_old = nullptr;
     uint32_t *tmp_px = nullptr;
-    HANDLE tmp_dib = il_create_topdown_dib32(cx, cy, &tmp_px);
-    if (!tmp_dib || !tmp_px) { if (tmp_dib) pDo(tmp_dib); return false; }
-    HDC tmp_dc = pCcdc(dc);
-    if (!tmp_dc) { pDo(tmp_dib); return false; }
-    HANDLE old_tmp = pSo(tmp_dc, tmp_dib);
+    int tmp_w = 0, tmp_h = 0;
+    {
+        tt::ScopedLock l(p->draw_cache.mu);
+        tmp_dc = p->draw_cache.tmp_dc; p->draw_cache.tmp_dc = nullptr;
+        tmp_dib = p->draw_cache.tmp_dib; p->draw_cache.tmp_dib = nullptr;
+        tmp_old = p->draw_cache.tmp_old; p->draw_cache.tmp_old = nullptr;
+        tmp_px = p->draw_cache.tmp_px; p->draw_cache.tmp_px = nullptr;
+        tmp_w = p->draw_cache.tmp_w; p->draw_cache.tmp_w = 0;
+        tmp_h = p->draw_cache.tmp_h; p->draw_cache.tmp_h = 0;
+    }
+    auto release_tmp = [&]() {
+        if (tmp_dc && tmp_dib && tmp_px) {
+            tt::ScopedLock l(p->draw_cache.mu);
+            if (!p->draw_cache.tmp_dc) {
+                p->draw_cache.tmp_dc = tmp_dc; p->draw_cache.tmp_dib = tmp_dib;
+                p->draw_cache.tmp_old = tmp_old; p->draw_cache.tmp_px = tmp_px;
+                p->draw_cache.tmp_w = tmp_w; p->draw_cache.tmp_h = tmp_h;
+                tmp_dc = nullptr; tmp_dib = nullptr; tmp_old = nullptr; tmp_px = nullptr;
+                return;
+            }
+        }
+        if (tmp_dc) { if (tmp_old) pSo(tmp_dc, tmp_old); pDd(tmp_dc); tmp_dc = nullptr; }
+        if (tmp_dib) { pDo(tmp_dib); tmp_dib = nullptr; }
+    };
+    if (!tmp_dc || !tmp_dib || !tmp_px || tmp_w < cx || tmp_h < cy) {
+        int nw = std::max(tmp_w, cx), nh = std::max(tmp_h, cy);
+        uint32_t *npx = nullptr;
+        HANDLE ndib = il_create_topdown_dib32(nw, nh, &npx);
+        if (!ndib || !npx) {
+            if (ndib) pDo(ndib);
+            release_tmp();
+            return false;
+        }
+        if (!tmp_dc) {
+            tmp_dc = pCcdc(NULL);
+            if (!tmp_dc) {
+                pDo(ndib);
+                release_tmp();
+                return false;
+            }
+        }
+        HANDLE prev = pSo(tmp_dc, ndib);
+        if (tmp_dib) pDo(tmp_dib);
+        else tmp_old = prev;
+        tmp_dib = ndib; tmp_px = npx; tmp_w = nw; tmp_h = nh;
+    }
     /* Round-trip via GDI BitBlt(SRCCOPY): honors viewport/window org, clipping, transforms, and top-down/bottom-up DIBs while preserving 32-bit alpha */
     pBb(tmp_dc, 0, 0, cx, cy, dc, x, y, 0x00CC0020u /* SRCCOPY */);
     int sx0 = im.index * p->cx + xbm, sy0 = ybm;
     for (int row = 0; row < cy; row++) {
         int sy = sy0 + row;
-        if (sy < 0 || sy >= sb.height) continue;
-        uint32_t *drow = tmp_px + (size_t)row * (size_t)cx;
+        if (sy < 0 || sy >= src_h) continue;
+        uint32_t *drow = tmp_px + (size_t)row * (size_t)tmp_w;
+        const uint32_t *srow = src_px + (size_t)sy * (size_t)src_w;
         for (int col = 0; col < cx; col++) {
             int sx = sx0 + col;
-            if (sx < 0 || sx >= sb.width) continue;
-            uint32_t sp = spx.p[(size_t)sy * (size_t)sb.width + (size_t)sx];
+            if (sx < 0 || sx >= src_w) continue;
+            uint32_t sp = srow[sx];
             uint32_t dp = drow[col];
             if (fState & 0x4u /* ILS_SATURATE */) {
                 uint32_t a = sp >> 24, r = (sp >> 16) & 0xFFu, g = (sp >> 8) & 0xFFu, b = sp & 0xFFu;
@@ -4264,9 +4345,7 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
         }
     }
     pBb(dc, x, y, cx, cy, tmp_dc, 0, 0, 0x00CC0020u /* SRCCOPY */);
-    pSo(tmp_dc, old_tmp);
-    pDd(tmp_dc);
-    pDo(tmp_dib);
+    release_tmp();
     return true;
 }
 static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, COLORREF bk, UINT style,
@@ -4288,7 +4367,14 @@ static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx
     typedef BOOL (WINAPI *tb_t)(HDC, int, int, int, int, HDC, int, int, int, int, UINT); typedef BOOL (WINAPI *mb_t)(HDC, int, int, int, int, HDC, int, int, HANDLE, int, int, DWORD);
     static ccdc_t ccdc = g32<ccdc_t>("CreateCompatibleDC"); static so_t so = g32<so_t>("SelectObject"); static bb_t bb = g32<bb_t>("BitBlt"); static dd_t dd = g32<dd_t>("DeleteDC");
     static tb_t tblt = g32<tb_t>("GdiTransparentBlt"); static mb_t mblt = g32<mb_t>("MaskBlt");
-    HDC src = ccdc(dc);
+    HDC src = nullptr;
+    {
+        tt::ScopedLock l(p->draw_cache.mu);
+        src = p->draw_cache.src_dc;
+        p->draw_cache.src_dc = nullptr;
+    }
+    if (!src) src = ccdc(NULL);
+    if (!src) return;
     HANDLE old = so(src, im.s->bmp);
     int sx = im.index * p->cx + xbm;
     DWORD rop = (style & 0x40u /* ILD_ROP */) ? dwRop : 0x00CC0020u /* SRCCOPY */;
@@ -4298,7 +4384,11 @@ static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx
     else if (im.s->mask) mblt(dc, x, y, cx, cy, src, sx, ybm, im.s->mask, sx, ybm, 0xCCAA0020 /* MAKEROP4(dest, SRCCOPY): 1=transparent, 0=opaque */);
     else tblt(dc, x, y, cx, cy, src, sx, ybm, cx, cy, im.key);
     so(src, old);
-    dd(src);
+    {
+        tt::ScopedLock l(p->draw_cache.mu);
+        if (!p->draw_cache.src_dc) { p->draw_cache.src_dc = src; src = nullptr; }
+    }
+    if (src) dd(src);
 }
 static WINAPI BOOL tt_ImageList_DrawEx(void *h, int i, HDC dc, int x, int y, int dx, int dy, COLORREF bk, COLORREF fg, UINT style)
 {

@@ -570,6 +570,28 @@ inline void com_unpin(ComNode *n) { if (n) n->release(); }
 inline void com_unpin_cb(void *p) { if (p && !tt_unwind_ending) static_cast<ComNode *>(p)->release(); }
 inline ComNode *com_adopt(void *owned) { return owned ? ComNode::adopt(static_cast<tt::IUnknown *>(owned)) : NULL; }
 inline ComNode *com_retain(void *p) { return p ? ComNode::retain(static_cast<tt::IUnknown *>(p)) : NULL; }
+struct SrvBox {
+    LONG refs = 1;
+    ComNode *srv = NULL;   /* cached SRV (guarded by dcomp::lock, created lazily on first draw) */
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            ComNode *s = srv;
+            srv = NULL;
+            delete this;
+            if (!tt_unwind_ending) com_unpin(s);
+        }
+    }
+};
+inline SrvBox *srv_box_pin(SrvBox *b) { if (b) b->pin(); return b; }
+inline void srv_box_unpin(SrvBox *b) { if (b) b->release(); }
+inline void srv_box_unpin_cb(void *p) { if (p && !tt_unwind_ending) static_cast<SrvBox *>(p)->release(); }
+inline SrvBox *srv_box_ensure_locked(SrvBox *&slot)
+{
+    if (!slot) slot = new (std::nothrow) SrvBox();
+    return srv_box_pin(slot);
+}
 enum { DEV_CreateTexture2D = 5, DEV_CreateRenderTargetView = 9, DEV_GetImmediateContext = 40,
        CTX_CopySubresourceRegion = 46, CTX_CopyResource = 47, CTX_ClearRenderTargetView = 50,
        TEX_GetDesc = 10, DXGIDEV_GetAdapter = 7, DXGIOBJ_GetParent = 6, FAC_CreateSwapChainForHwnd = 15,
@@ -881,6 +903,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     ComNode *dev = NULL;
     void *factory = NULL, *output = NULL;   /* referenced: ID3D11Device (host-pinned), the factory, the restrict-to output */
     ComNode *back = NULL, *front = NULL;    /* ID3D11Texture2D: buffer 0, what was presented last (host-pinned for lock-free COM refs) */
+    SrvBox *front_srv = NULL;               /* cached SRV for front (guarded by Lock, invalidated on ResizeBuffers/Release) */
     uint32_t getbuf_gen = 0;                /* under Lock: bumped by GetBuffer so ResizeBuffers detects concurrent buffer borrows */
     SwapDesc1 desc = {};
     UINT presents = 0, latency = 1, src_w = 0, src_h = 0, rotation = 1 /* IDENTITY */, colorspace = 0;
@@ -933,11 +956,13 @@ struct SwapChain final : IDXGISwapChain4_ {
             std::vector<Priv> pv = std::move(priv);
             D12 *d12_p = d12;
             ComNode *b_p = back, *f_p = front, *dev_p = dev;
+            SrvBox *fs_p = front_srv;
             void *out_p = output, *fac_p = factory;
             HANDLE w_h = waitable;
             delete this;
             for (Priv &p : pv) if (p.u) p.u->unpin();
             if (d12_p) d12_free(d12_p);
+            srv_box_unpin(fs_p);
             com_unpin(b_p); com_unpin(f_p);
             rel(out_p); rel(fac_p);
             com_unpin(dev_p);
@@ -1316,6 +1341,7 @@ struct SwapChain final : IDXGISwapChain4_ {
                 chk_undo.end();
             }
             ComNode *old_back = NULL, *old_front = NULL;
+            SrvBox *old_front_srv = NULL;
             bool retry = false;
             {
                 Lock l;
@@ -1323,6 +1349,7 @@ struct SwapChain final : IDXGISwapChain4_ {
                     retry = true;
                 } else if (r2 <= 2) {
                     old_back = back; old_front = front;
+                    old_front_srv = front_srv; front_srv = NULL;
                     back = b; front = f;
                     b_undo.end(); f_undo.end();
                     desc.w = nw; desc.h = nh; desc.format = nf; if (count) desc.buffers = count;
@@ -1331,10 +1358,11 @@ struct SwapChain final : IDXGISwapChain4_ {
                     __atomic_store_n(&presents, 0, __ATOMIC_RELAXED);   /* the next present copies everything */
                 }
             }
-            tt::UnwindUndo ob_undo(old_back, com_unpin_cb), of_undo(old_front, com_unpin_cb);
+            tt::UnwindUndo ob_undo(old_back, com_unpin_cb), of_undo(old_front, com_unpin_cb), ofs_undo(old_front_srv, srv_box_unpin_cb);
             com_unpin(chk);
-            if (retry) { b_undo.end(); com_unpin(b); f_undo.end(); com_unpin(f); continue; }
-            if (r2 > 2) { b_undo.end(); com_unpin(b); f_undo.end(); com_unpin(f); return DXGI_ERROR_INVALID_CALL_; }
+            if (retry) { ofs_undo.end(); b_undo.end(); com_unpin(b); f_undo.end(); com_unpin(f); continue; }
+            if (r2 > 2) { ofs_undo.end(); b_undo.end(); com_unpin(b); f_undo.end(); com_unpin(f); return DXGI_ERROR_INVALID_CALL_; }
+            ofs_undo.end(); srv_box_unpin(old_front_srv);
             ob_undo.end(); com_unpin(old_back);
             of_undo.end(); com_unpin(old_front);
             return S_OK;
@@ -2536,15 +2564,19 @@ struct RectClip final : Obj<IDCompRectClip, DCompKind::RectClip> {
 #undef TT_CLIPPROP
 };
 
-struct TileNode { UINT gx, gy; ComNode *tex; TileNode *next; };
+struct TileNode { UINT gx, gy; ComNode *tex; TileNode *next; SrvBox *srv = NULL; };
 static void free_tiles_unwind(void *p);
 static void free_tiles(TileNode *head)
 {
     while (head) {
         TileNode *nx = head->next;
         ComNode *t = head->tex;
+        SrvBox *s = head->srv;
         delete head;
         tt::UnwindUndo rest_u(nx, free_tiles_unwind);
+        tt::UnwindUndo t_u(t, com_unpin_cb);
+        if (s) srv_box_unpin(s);
+        t_u.end();
         if (t) com_unpin(t);
         rest_u.end();
         head = nx;
@@ -2559,6 +2591,7 @@ static TileNode *find_tile(TileNode *head, UINT gx, UINT gy)
 
 struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     ComNode *d3d = NULL, *tex = NULL;   /* referenced (host-pinned): the ID3D11Device that draws it, and its single D3D11Texture2D (non-sparse) */
+    SrvBox *tex_srv = NULL;             /* cached SRV for tex (guarded by Lock, invalidated on Resize/destroy) */
     void *draw_tex = NULL;              /* in-flight BeginDraw sub-region texture (sparse virtual surface) */
     RECT draw_rc = {};                  /* in-flight BeginDraw sub-region rect (sparse virtual surface) */
     TileNode *tiles = NULL;             /* committed sparse 512x512 grid tiles (when virt && (w > 16384 || h > 16384)) */
@@ -2570,12 +2603,15 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     {
         void *dt = draw_tex;
         TileNode *tl = tiles;
+        SrvBox *ts = tex_srv;
         ComNode *tx = tex, *dv = d3d;
         delete this;
+        tt::UnwindUndo dv_u(dv, com_unpin_cb), tx_u(tx, com_unpin_cb), ts_u(ts, srv_box_unpin_cb), tl_u(tl, free_tiles_unwind);
         rel(dt);
-        free_tiles(tl);
-        com_unpin(tx);
-        com_unpin(dv);
+        tl_u.end(); free_tiles(tl);
+        ts_u.end(); srv_box_unpin(ts);
+        tx_u.end(); com_unpin(tx);
+        dv_u.end(); com_unpin(dv);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2944,6 +2980,9 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
                         ComNode *ot = ex->tex;
                         ex->tex = bn->tex;
                         bn->tex = ot;
+                        SrvBox *os = ex->srv;
+                        ex->srv = bn->srv;
+                        bn->srv = os;
                         bn->next = drop;
                         drop = bn;
                     } else {
@@ -3014,18 +3053,22 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     bool want_sparse = nw > MAX_D3D11_TEX || nh > MAX_D3D11_TEX;
     if (!nw || !nh) {
         ComNode *drop_tex = NULL;
+        SrvBox *drop_srv = NULL;
         TileNode *drop_tiles = NULL;
         {
             Lock l;
             if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
             if (nw == w && nh == h) { touch(); return S_OK; }
             drop_tex = tex; tex = NULL;
+            drop_srv = tex_srv; tex_srv = NULL;
             drop_tiles = tiles; tiles = NULL;
             w = nw; h = nh;
             touch();
         }
-        com_unpin(drop_tex);
-        free_tiles(drop_tiles);
+        tt::UnwindUndo dt_u(drop_tiles, free_tiles_unwind), tx_u(drop_tex, com_unpin_cb);
+        srv_box_unpin(drop_srv);
+        tx_u.end(); com_unpin(drop_tex);
+        dt_u.end(); free_tiles(drop_tiles);
         return S_OK;
     }
     if (want_sparse) {
@@ -3118,6 +3161,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
             }
         }
         ComNode *drop_tex = NULL;
+        SrvBox *drop_srv = NULL;
         TileNode *drop_tiles = NULL;
         {
             Lock l;
@@ -3125,6 +3169,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
             if (hr == S_OK) {
                 if (old_tex) {
                     drop_tex = tex; tex = NULL;
+                    drop_srv = tex_srv; tex_srv = NULL;
                     drop_tiles = tiles; tiles = built; built = NULL;
                 } else {
                     for (TileNode **pp = &tiles; *pp; ) {
@@ -3136,6 +3181,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
                         TileNode *bn = built; built = bn->next;
                         if (TileNode *ex = find_tile(tiles, bn->gx, bn->gy)) {
                             ComNode *ot = ex->tex; ex->tex = bn->tex; bn->tex = ot;
+                            SrvBox *os = ex->srv; ex->srv = bn->srv; bn->srv = os;
                             bn->next = drop_tiles; drop_tiles = bn;
                         } else { bn->next = tiles; tiles = bn; }
                     }
@@ -3148,8 +3194,10 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
             busy = false;
             clear_busy.end();
         }
-        com_unpin(drop_tex);
-        free_tiles(drop_tiles);
+        tt::UnwindUndo dt_u(drop_tiles, free_tiles_unwind), tx_u(drop_tex, com_unpin_cb);
+        srv_box_unpin(drop_srv);
+        tx_u.end(); com_unpin(drop_tex);
+        dt_u.end(); free_tiles(drop_tiles);
         return hr;
     }
     void *raw_t = make_texture(com_ptr(d3d), c.ctx, nw, nh, cur_fmt, old_tex);
@@ -3171,10 +3219,13 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         }
     }
     ComNode *drop_tex = NULL;
+    SrvBox *drop_srv = NULL;
     TileNode *drop_tiles = NULL;
     {
         Lock l;
         drop_tex = tex;
+        drop_srv = tex_srv;
+        tex_srv = NULL;
         drop_tiles = tiles;
         tiles = NULL;
         tex = t; w = nw; h = nh;
@@ -3183,8 +3234,10 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
         touch();
     }
     drop_t.end();
-    com_unpin(drop_tex);
-    free_tiles(drop_tiles);
+    tt::UnwindUndo dt_u(drop_tiles, free_tiles_unwind), tx_u(drop_tex, com_unpin_cb);
+    srv_box_unpin(drop_srv);
+    tx_u.end(); com_unpin(drop_tex);
+    dt_u.end(); free_tiles(drop_tiles);
     return S_OK;
 }
 
@@ -3408,7 +3461,7 @@ struct Scene {
         return false;
     }
 };
-struct Item { ComNode *tex; Hom m; RECT cut; int cuts[max_cuts]; int ncuts; int layer; float opacity; bool opaque; UINT w, h; };   /* tex host-pinned; clips copied by value so compose runs off-lock */
+struct Item { ComNode *tex; Hom m; RECT cut; int cuts[max_cuts]; int ncuts; int layer; float opacity; bool opaque; UINT w, h; SrvBox *srv_box = NULL; void **layer_srv = NULL; };   /* tex/srv_box host-pinned; clips copied by value so compose runs off-lock */
 struct TargetJunk {
     void *rtv = NULL, *bb = NULL, *chain = NULL;
     ComNode *adev = NULL, *chain_dev = NULL;
@@ -3420,7 +3473,9 @@ struct TargetJunk {
     {
         if (tt_unwind_ending) return;
         while (!stale_items.empty()) {
-            ComNode *tx = stale_items.back().tex;
+            Item &back = stale_items.back();
+            if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+            ComNode *tx = back.tex;
             stale_items.pop_back();
             if (tx) com_unpin(tx);
         }
@@ -3984,12 +4039,13 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy, 
     for (const Node &n : s.nodes) {
         if (!n.content || !(n.alpha > 0) || (n.hide_back && n.back) || n.cut.right <= n.cut.left || n.cut.bottom <= n.cut.top) continue;
         ComNode *tex = NULL, *d = NULL;
+        SrvBox **srv_slot = NULL;
         bool opaque = false;
         Hom m = n.g;
         UINT w = 0, h = 0;
         if (SwapChain *sc = node_swapchain_locked(n)) {
             if (__atomic_load_n(&sc->presents, __ATOMIC_RELAXED) && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
-                tex = sc->front; d = sc->dev;
+                tex = sc->front; d = sc->dev; srv_slot = &sc->front_srv;
                 opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
                 w = sc->src_w; h = sc->src_h;
                 /* the swapchain's own scale and translation (SetMatrixTransform) come first */
@@ -3998,7 +4054,7 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy, 
         } else if (!n.content_handle) {
             Surface *f = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content));
             if (f && (f->drawing || f->busy)) *busy = true;
-            else if (f && f->tex) { tex = f->tex; d = f->d3d; opaque = f->alpha != 1 /* PREMULTIPLIED; UNSPECIFIED means IGNORE */; w = f->w; h = f->h; }
+            else if (f && f->tex) { tex = f->tex; d = f->d3d; srv_slot = &f->tex_srv; opaque = f->alpha != 1 /* PREMULTIPLIED; UNSPECIFIED means IGNORE */; w = f->w; h = f->h; }
             else if (f && f->tiles) {
                 d = f->d3d; opaque = f->alpha != 1;
                 if (d && (!*dev || com_ptr(*dev) == com_ptr(d))) {
@@ -4009,7 +4065,8 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy, 
                         if (!tt::try_vec_grow(out, out.size() + 1)) { if (oom) *oom = true; return; }
                         Hom tm = then(affine(1, 0, 0, 1, (float)x0, (float)y0), m);
                         Item it = { com_pin(tl->tex), tm, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque,
-                                    std::min(VIRT_TILE, f->w - x0), std::min(VIRT_TILE, f->h - y0) };
+                                    std::min(VIRT_TILE, f->w - x0), std::min(VIRT_TILE, f->h - y0),
+                                    srv_box_ensure_locked(tl->srv), NULL };
                         for (int k = 0; k < n.ncuts && k < max_cuts; k++) it.cuts[k] = n.cuts[k];
                         out.push_back(it);
                     }
@@ -4020,7 +4077,8 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy, 
         if (tex && d && (!*dev || com_ptr(*dev) == com_ptr(d))) {
             if (!tt::try_vec_grow(out, out.size() + 1)) { if (oom) *oom = true; return; }
             if (!*dev) *dev = com_pin(d);
-            Item it = { com_pin(tex), m, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque, w, h };
+            Item it = { com_pin(tex), m, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque, w, h,
+                        srv_slot ? srv_box_ensure_locked(*srv_slot) : NULL, NULL };
             for (int k = 0; k < n.ncuts && k < max_cuts; k++) it.cuts[k] = n.cuts[k];
             out.push_back(it);
         }
@@ -4057,8 +4115,9 @@ ComNode *Target::device() const
     return com_pin(d);
 }
 /* what drawing an item needs, made once per target device */
-struct Pipe { void *dev, *ctx1, *state, *vs, *ps, *cb, *gvs, *gps, *gcb, *blend, *noblend, *rast, *linear, *point; void *scratch; void *saved_prev; TexDesc sd; bool ok;
-              struct { void *tex, *rtv; UINT w, h; } layers[max_layers]; };   /* layers: by depth, made when first needed */
+struct Pipe { void *dev, *ctx1, *state, *vs, *ps, *cb, *gvs, *gps, *gcb, *blend, *noblend, *rast, *linear, *point; void *saved_prev; bool ok;
+              struct { void *tex, *srv; UINT w, h, fmt; } scratches[4]; uint32_t scratch_next;
+              struct { void *tex, *rtv, *srv; UINT w, h; } layers[max_layers]; };   /* layers: by depth, made when first needed */
 struct BlendRT { BOOL enable; UINT src, dst, op, srca, dsta, opa; uint8_t mask, pad[3]; };
 struct BlendDesc { BOOL a2c, independent; BlendRT rt[8]; };
 static_assert(sizeof(BlendDesc) == 264);
@@ -4079,11 +4138,16 @@ void pipe_free(Pipe *p)
     if (!p || tt_unwind_ending) return;
     tt::UnwindUndo u(p, pipe_free_unwind);
     for (int i = max_layers; i--;) {
+        if (void *srv = p->layers[i].srv) { p->layers[i].srv = NULL; rel(srv); }
         if (void *rtv = p->layers[i].rtv) { p->layers[i].rtv = NULL; rel(rtv); }
         if (void *tex = p->layers[i].tex) { p->layers[i].tex = NULL; rel(tex); }
     }
-    void **objs[15] = { &p->ctx1, &p->state, &p->vs, &p->ps, &p->cb, &p->gvs, &p->gps, &p->gcb,
-                        &p->blend, &p->noblend, &p->rast, &p->linear, &p->point, &p->scratch, &p->dev };
+    for (int i = 4; i--;) {
+        if (void *srv = p->scratches[i].srv) { p->scratches[i].srv = NULL; rel(srv); }
+        if (void *tex = p->scratches[i].tex) { p->scratches[i].tex = NULL; rel(tex); }
+    }
+    void **objs[14] = { &p->ctx1, &p->state, &p->vs, &p->ps, &p->cb, &p->gvs, &p->gps, &p->gcb,
+                        &p->blend, &p->noblend, &p->rast, &p->linear, &p->point, &p->dev };
     for (void **slot : objs) {
         if (void *o = *slot) { *slot = NULL; rel(o); }
     }
@@ -4155,31 +4219,103 @@ Pipe *pipe_make(void *dev)
     return p;
 }
 /* a shader resource view of tex; content made without SHADER_RESOURCE (a swapchain's buffers) goes through
- * a scratch copy first. Referenced, NULL: none */
-void *item_srv(Pipe *p, void *ctx, void *tex, const TexDesc &d)
+ * a cached scratch copy first. Returns SRV pointer (sets *out_pin when caller must com_unpin, or *out_owned when caller must rel). */
+void *item_srv(Pipe *p, void *ctx, const Item &it, void *tex, const TexDesc &d, ComNode **out_pin, bool *out_owned)
 {
-    void *src = tex;
-    struct SrvScratch { TexDesc sd; Box b; void *out; };
-    tt::GuestScratch<SrvScratch> sc;
-    if (!sc) return NULL;
-    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+    *out_pin = NULL;
+    *out_owned = false;
     if (!(d.bind & 0x8 /* SHADER_RESOURCE */)) {
-        if (!p->scratch || p->sd.w != d.w || p->sd.h != d.h || p->sd.format != d.format) {
-            void *old = p->scratch; p->scratch = NULL; rel(old);
+        struct SrvScratch { TexDesc sd; Box b; void *out; };
+        tt::GuestScratch<SrvScratch> sc;
+        if (!sc) return NULL;
+        tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+        int hit = -1, empty = -1;
+        for (int i = 0; i < 4; i++) {
+            if (p->scratches[i].tex && p->scratches[i].w == d.w && p->scratches[i].h == d.h && p->scratches[i].fmt == d.format) {
+                hit = i;
+                break;
+            }
+            if (!p->scratches[i].tex && empty < 0) empty = i;
+        }
+        int idx = hit >= 0 ? hit : (empty >= 0 ? empty : (int)(p->scratch_next++ & 3u));
+        auto &slot = p->scratches[idx];
+        if (hit < 0) {
+            void *osrv = slot.srv, *otex = slot.tex;
+            slot = {};
+            tt::UnwindUndo otex_u(otex, d11_rel_unwind);
+            rel(osrv);
+            otex_u.end();
+            rel(otex);
             sc->sd = { d.w, d.h, 1, 1, d.format, 1, 0, 0, 0x8, 0, 0 };
             sc->out = NULL;
-            if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(p->dev, DEV_CreateTexture2D, &sc->sd, nullptr, &sc->out) < 0) { sc_u.end(); return NULL; }
-            p->scratch = sc->out;
-            p->sd = sc->sd;
+            if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(p->dev, DEV_CreateTexture2D, &sc->sd, nullptr, &sc->out) < 0 || !sc->out) {
+                sc_u.end();
+                return NULL;
+            }
+            void *ntex = sc->out;
+            tt::UnwindUndo ntex_u(ntex, d11_rel_unwind);
+            sc->out = NULL;
+            if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, ntex, nullptr, &sc->out) < 0 || !sc->out) {
+                ntex_u.end();
+                rel(ntex);
+                sc_u.end();
+                return NULL;
+            }
+            ntex_u.end();
+            slot.tex = ntex;
+            slot.srv = sc->out;
+            slot.w = d.w; slot.h = d.h; slot.fmt = d.format;
         }
         sc->b = { 0, 0, 0, d.w, d.h, 1 };
-        d11_copy_subres(ctx, p->scratch, 0, 0, tex, &sc->b);
-        src = p->scratch;
+        d11_copy_subres(ctx, slot.tex, 0, 0, tex, &sc->b);
+        sc_u.end();
+        return slot.srv;
     }
-    sc->out = NULL;
-    if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, src, nullptr, &sc->out) < 0) { sc_u.end(); return NULL; }
-    void *srv = sc->out;
+    if (it.layer_srv) {
+        if (*it.layer_srv) return *it.layer_srv;
+        tt::GuestScratch<void *> sc;
+        if (!sc) return NULL;
+        tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+        *sc.get() = NULL;
+        if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, tex, nullptr, sc.get()) < 0) {
+            sc_u.end();
+            return NULL;
+        }
+        *it.layer_srv = *sc.get();
+        sc_u.end();
+        return *it.layer_srv;
+    }
+    if (it.srv_box) {
+        ComNode *cached = NULL;
+        { Lock l; cached = com_pin(it.srv_box->srv); }
+        if (cached) { *out_pin = cached; return cached->ptr; }
+        tt::GuestScratch<void *> sc;
+        if (!sc) return NULL;
+        tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+        *sc.get() = NULL;
+        if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, tex, nullptr, sc.get()) < 0 || !*sc.get()) {
+            sc_u.end();
+            return NULL;
+        }
+        void *raw = *sc.get();
+        sc_u.end();
+        ComNode *ns = com_adopt(raw);
+        if (!ns) return NULL;
+        { Lock l; if (!it.srv_box->srv) it.srv_box->srv = com_pin(ns); }
+        *out_pin = ns;
+        return ns->ptr;
+    }
+    tt::GuestScratch<void *> sc;
+    if (!sc) return NULL;
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+    *sc.get() = NULL;
+    if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, tex, nullptr, sc.get()) < 0) {
+        sc_u.end();
+        return NULL;
+    }
+    void *srv = *sc.get();
     sc_u.end();
+    *out_owned = true;
     return srv;
 }
 /* An item as a quad, its scissor r, on a W x H render target: the shaders and their constants. The plain pair takes
@@ -4490,9 +4626,12 @@ bool is_bgra(UINT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == 91 /* B8G8
 void draw(Target *t, void *ctx, void *rtv, const std::vector<Cut> &cuts, const Item &it, const TexDesc &d, UINT iw, UINT ih, const RECT &r)
 {
     Pipe *p = t->pipe;
-    void *srv = item_srv(p, ctx, com_ptr(it.tex), d);
+    ComNode *srv_pin = NULL;
+    bool srv_owned = false;
+    void *srv = item_srv(p, ctx, it, com_ptr(it.tex), d, &srv_pin, &srv_owned);
     if (!srv) return;
-    tt::UnwindUndo srv_u(srv, d11_rel_unwind);
+    tt::UnwindUndo pin_u(srv_pin, com_unpin_cb);
+    tt::UnwindUndo srv_u(srv_owned ? srv : NULL, d11_rel_unwind);
     float W = (float)t->cw, H = (float)t->ch;
     if (set_shaders(p, ctx, cuts, it, iw, ih, d, W, H)) {
         Viewport vp = { 0, 0, W, H, 0, 1 };
@@ -4512,7 +4651,9 @@ void draw(Target *t, void *ctx, void *rtv, const std::vector<Cut> &cuts, const I
         __atomic_add_fetch(&drawn, 1, __ATOMIC_RELAXED);
     }
     srv_u.end();
-    rel(srv);
+    pin_u.end();
+    if (srv_owned) rel(srv);
+    if (srv_pin) com_unpin(srv_pin);
 }
 /* layers that hold one picture need no texture: what they fade it by goes to it (exactly the same then). Items come out
  * with the layer that is left, -1: the target. */
@@ -4532,7 +4673,14 @@ void fold_layers(std::vector<Layer> &layers, std::vector<Item> &items, std::vect
 void *layer_open(Target *t, void *ctx, const Layer &l)
 {
     auto &x = t->pipe->layers[l.depth];
-    if (x.rtv && (x.w != t->cw || x.h != t->ch)) { void *ortv = x.rtv, *otex = x.tex; x = {}; rel(ortv); rel(otex); }
+    if (x.rtv && (x.w != t->cw || x.h != t->ch)) {
+        void *osrv = x.srv, *ortv = x.rtv, *otex = x.tex;
+        x = {};
+        tt::UnwindUndo otex_u(otex, d11_rel_unwind), ortv_u(ortv, d11_rel_unwind);
+        rel(osrv);
+        ortv_u.end(); rel(ortv);
+        otex_u.end(); rel(otex);
+    }
     if (!x.rtv) {
         bool lok = false;
         {
@@ -4572,7 +4720,7 @@ void *layer_switch(Target *t, void *ctx, const std::vector<Cut> &cuts, std::vect
         RECT all = { 0, 0, (LONG)t->cw, (LONG)t->ch };
         if (x.rtv && into) {
             ComNode tmp_node(static_cast<tt::IUnknown *>(x.tex));
-            draw(t, ctx, into, cuts, { &tmp_node, ident33, everything, {}, 0, l.parent, l.alpha, false, t->cw, t->ch }, d, t->cw, t->ch, all);
+            draw(t, ctx, into, cuts, { &tmp_node, ident33, everything, {}, 0, l.parent, l.alpha, false, t->cw, t->ch, NULL, &x.srv }, d, t->cw, t->ch, all);
         }
     }
     int path[max_layers], n = 0;
@@ -4679,7 +4827,9 @@ void drop_item_vec(void *p)
     auto *v = static_cast<std::vector<Item> *>(p);
     tt::UnwindUndo retry(v, drop_item_vec);
     while (!v->empty()) {
-        ComNode *tx = v->back().tex;
+        Item &back = v->back();
+        if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+        ComNode *tx = back.tex;
         v->pop_back();
         if (tx) com_unpin(tx);
     }
@@ -4691,7 +4841,9 @@ void drop_item_vec_free(void *p)
     auto *v = static_cast<std::vector<Item> *>(p);
     tt::UnwindUndo retry(v, drop_item_vec_free);
     while (!v->empty()) {
-        ComNode *tx = v->back().tex;
+        Item &back = v->back();
+        if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+        ComNode *tx = back.tex;
         v->pop_back();
         if (tx) com_unpin(tx);
     }
@@ -4712,7 +4864,11 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             stale->swap(t->scratch_items);
             pthread_mutex_unlock(&lock);
             tt::UnwindUndo stale_u(stale, drop_item_vec_free);
-            while (!stale->empty()) { ComNode *tx = stale->back().tex; stale->pop_back(); if (tx) com_unpin(tx); }
+            while (!stale->empty()) {
+                Item &back = stale->back();
+                if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+                ComNode *tx = back.tex; stale->pop_back(); if (tx) com_unpin(tx);
+            }
             stale_u.end();
             delete stale;
             pthread_mutex_lock(&lock);
@@ -4720,7 +4876,11 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             std::vector<Item> local_stale;
             local_stale.swap(t->scratch_items);
             pthread_mutex_unlock(&lock);
-            while (!local_stale.empty()) { ComNode *tx = local_stale.back().tex; local_stale.pop_back(); if (tx) com_unpin(tx); }
+            while (!local_stale.empty()) {
+                Item &back = local_stale.back();
+                if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+                ComNode *tx = back.tex; local_stale.pop_back(); if (tx) com_unpin(tx);
+            }
             pthread_mutex_lock(&lock);
         }
         if (t->dead || t->presenting || t->claims) return NULL;
@@ -4822,7 +4982,11 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             out = t->chain; ref(out);
         }
         tt::UnwindUndo out_u(out, rel_chain_unwind);
-        while (!items.empty()) { ComNode *tx = items.back().tex; items.pop_back(); if (tx) com_unpin(tx); }
+        while (!items.empty()) {
+            Item &back = items.back();
+            if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+            ComNode *tx = back.tex; items.pop_back(); if (tx) com_unpin(tx);
+        }
         items_u.end();
         d_u.end();
         com_unpin(d); d = NULL;
@@ -4854,7 +5018,11 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
         tt::UnwindUndo d_u(d, com_unpin_cb);
         tt::UnwindUndo drop_u(drop, drop_item_vec_free);
         if (drop) {
-            while (!drop->empty()) { ComNode *tx = drop->back().tex; drop->pop_back(); if (tx) com_unpin(tx); }
+            while (!drop->empty()) {
+                Item &back = drop->back();
+                if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+                ComNode *tx = back.tex; drop->pop_back(); if (tx) com_unpin(tx);
+            }
             drop_u.end();
             delete drop;
         }

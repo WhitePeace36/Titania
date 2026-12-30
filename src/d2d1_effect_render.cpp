@@ -1132,10 +1132,48 @@ struct Renderer {
         if (!c) return D2D1_COLOR_SPACE_SRGB;
         return c->space;
     }
+    struct CpuStagingCache final : tt::IUnknown {
+        LONG refs = 1;
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        void *stg = nullptr;
+        UINT32 w = 0, h = 0, fmt = 0;
+        ~CpuStagingCache() { pthread_mutex_destroy(&mu); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            (void)iid;
+            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override
+        {
+            LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+            if (r == 0) {
+                void *s = stg;
+                stg = nullptr;
+                delete this;
+                if (s && !tt_unwind_ending) d3d::release(s);
+            }
+            return (ULONG)r;
+        }
+    };
+    static CpuStagingCache *get_cpu_staging_cache_locked(Device *d)
+    {
+        auto *c = static_cast<CpuStagingCache *>(d->cpu_stg_cache);
+        if (!c) {
+            c = new (std::nothrow) CpuStagingCache();
+            if (!c) return nullptr;
+            d->cpu_stg_cache = c;   /* Device keeps initial ref; released in ~Device() */
+        }
+        c->AddRef();
+        return c;
+    }
     struct CpuReadState {
         Device *dev = nullptr;
         Bitmap *src = nullptr;
+        CpuStagingCache *cache = nullptr;
         void *stg = nullptr;
+        void *old_stg = nullptr;
         bool mapped = false;
     };
     static void cpu_read_cleanup(void *p)
@@ -1147,10 +1185,20 @@ struct Renderer {
             cs->mapped = false;
             if (!tt_unwind_ending && cs->dev && cs->stg) { OwnCtxLock cl(cs->dev); d3d::unmap(cs->dev->ctx, cs->stg); }
         }
+        if (cs->old_stg) {
+            void *s = cs->old_stg;
+            cs->old_stg = nullptr;
+            if (!tt_unwind_ending) d3d::release(s);
+        }
         if (cs->stg) {
             void *s = cs->stg;
             cs->stg = nullptr;
             if (!tt_unwind_ending) d3d::release(s);
+        }
+        if (cs->cache) {
+            CpuStagingCache *c = cs->cache;
+            cs->cache = nullptr;
+            if (!tt_unwind_ending) c->Release();
         }
         if (cs->src) {
             Bitmap *b = cs->src;
@@ -1176,12 +1224,32 @@ struct Renderer {
         if (!cs) return false;
         cs->dev = dev; dev->AddRef();
         cs->src = src.b; src.b->AddRef();
+        cs->cache = get_cpu_staging_cache_locked(dev);
         tt::UnwindUndo csu(cs, cpu_read_cleanup);
         HRESULT mhr = E_FAIL;
         {
             FUnlock unl(dev->factory);
-            d3d::TEX2D_DESC td = { w, h0, 1, 1, fmt, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
-            if (SUCCEEDED(d3d::create_tex2d(cs->dev->dev, &td, nullptr, &cs->stg)) && cs->stg) {
+            if (cs->cache) {
+                tt::ScopedLock cl(cs->cache->mu);
+                if (cs->cache->stg) {
+                    if (cs->cache->w == w && cs->cache->h == h0 && cs->cache->fmt == fmt) {
+                        cs->stg = cs->cache->stg;
+                    } else {
+                        cs->old_stg = cs->cache->stg;
+                    }
+                    cs->cache->stg = nullptr;
+                }
+            }
+            if (cs->old_stg) {
+                void *s = cs->old_stg;
+                cs->old_stg = nullptr;
+                d3d::release(s);
+            }
+            if (!cs->stg) {
+                d3d::TEX2D_DESC td = { w, h0, 1, 1, fmt, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
+                if (FAILED(d3d::create_tex2d(cs->dev->dev, &td, nullptr, &cs->stg))) cs->stg = nullptr;
+            }
+            if (cs->stg) {
                 cs->dev->submit();
                 d3d::MAPPED m = {};
                 OwnCtxLock cl(cs->dev);
@@ -1210,6 +1278,14 @@ struct Renderer {
                     }
                     cs->mapped = false;
                     d3d::unmap(cs->dev->ctx, cs->stg);
+                }
+                if (cs->cache && SUCCEEDED(mhr)) {
+                    tt::ScopedLock cml(cs->cache->mu);
+                    if (!cs->cache->stg) {
+                        cs->cache->stg = cs->stg;
+                        cs->cache->w = w; cs->cache->h = h0; cs->cache->fmt = fmt;
+                        cs->stg = nullptr;
+                    }
                 }
             }
             csu.end();
@@ -1564,85 +1640,229 @@ struct Renderer {
             const float *kv = reinterpret_cast<const float *>(km.data());
             const size_t kn = km.size() / 4;
             const float div = fabsf(e.f(5)[0]) > 1e-6f ? e.f(5)[0] : 1.f, bias = e.f(6)[0];
+            const float inv_div = 1.f / div;
             const bool keep_a = e.u(8) != 0, cl = e.u(10) != 0;
             const int cx = (int)(kw / 2), cy = (int)(kh / 2);
-            for (UINT32 y = 0; y < oh; y++) {
-                const double py = o.y + (y + 0.5) / o.ky;
-                float *row = &out_buf[(size_t)y * ow * 4u];
-                for (UINT32 x = 0; x < ow; x++) {
-                    const double px = o.x + (x + 0.5) / o.kx;
-                    float acc[4] = {};
-                    for (UINT32 ky = 0; ky < kh; ky++) {
-                        size_t row_off = 0;
-                        if (!tt::checked_mul((size_t)ky, (size_t)kw, &row_off) || row_off >= kn) break;
-                        for (UINT32 kx = 0; kx < kw; kx++) {
-                            size_t ki = row_off + kx;
-                            if (ki >= kn) break;
-                            float w0 = kv[ki];
-                            if (w0 == 0.f) continue;
-                            float sp[4];
-                            sample_buf(in0, a, px + ((int)kx - cx), py + ((int)ky - cy), sp);
-                            for (int ch = 0; ch < 4; ch++) acc[ch] += sp[ch] * w0;
+            const bool aligned_int = !in0.empty() && a.b && a.kx == o.kx && a.ky == o.ky &&
+                                     a.kx == floor(a.kx) && a.ky == floor(a.ky) &&
+                                     a.kx >= 1.0 && a.kx <= 64.0 && a.ky >= 1.0 && a.ky <= 64.0 &&
+                                     fabs((o.x - a.x) * a.kx) < 1e8 && fabs((o.y - a.y) * a.ky) < 1e8;
+            if (aligned_int) {
+                const int bx = (int)floor((o.x - a.x) * a.kx + 0.5);
+                const int by = (int)floor((o.y - a.y) * a.ky + 0.5);
+                const int sx_step = (int)a.kx, sy_step = (int)a.ky;
+                const int aw = (int)a.b->w, ah = (int)a.b->h;
+                const float *in0p = in0.data();
+                for (UINT32 y = 0; y < oh; y++) {
+                    const int iy0 = by + (int)y;
+                    float *row = &out_buf[(size_t)y * ow * 4u];
+                    for (UINT32 x = 0; x < ow; x++) {
+                        const int ix0 = bx + (int)x;
+                        float acc[4] = {};
+                        for (UINT32 ky = 0; ky < kh; ky++) {
+                            size_t row_off = 0;
+                            if (!tt::checked_mul((size_t)ky, (size_t)kw, &row_off) || row_off >= kn) break;
+                            int iy = iy0 + ((int)ky - cy) * sy_step;
+                            if ((unsigned)iy >= (unsigned)ah) continue;
+                            const float *srow = in0p + (size_t)iy * (size_t)aw * 4u;
+                            for (UINT32 kx = 0; kx < kw; kx++) {
+                                size_t ki = row_off + kx;
+                                if (ki >= kn) break;
+                                float w0 = kv[ki];
+                                if (w0 == 0.f) continue;
+                                int ix = ix0 + ((int)kx - cx) * sx_step;
+                                if ((unsigned)ix >= (unsigned)aw) continue;
+                                const float *sp = srow + (size_t)ix * 4u;
+                                acc[0] += sp[0] * w0; acc[1] += sp[1] * w0;
+                                acc[2] += sp[2] * w0; acc[3] += sp[3] * w0;
+                            }
                         }
+                        float *dst = row + (size_t)x * 4u;
+                        for (int ch = 0; ch < 4; ch++) dst[ch] = acc[ch] * inv_div + bias;
+                        if (keep_a)
+                            dst[3] = ((unsigned)ix0 < (unsigned)aw && (unsigned)iy0 < (unsigned)ah)
+                                   ? in0p[((size_t)iy0 * (size_t)aw + (size_t)ix0) * 4u + 3u] : 0.f;
+                        if (cl) for (int ch = 0; ch < 4; ch++) dst[ch] = std::clamp(dst[ch], 0.f, 1.f);
                     }
-                    float *dst = row + (size_t)x * 4u;
-                    for (int ch = 0; ch < 4; ch++) dst[ch] = acc[ch] / div + bias;
-                    if (keep_a) {
-                        float p[4];
-                        sample_buf(in0, a, px, py, p);
-                        dst[3] = p[3];
+                }
+            } else {
+                for (UINT32 y = 0; y < oh; y++) {
+                    const double py = o.y + (y + 0.5) / o.ky;
+                    float *row = &out_buf[(size_t)y * ow * 4u];
+                    for (UINT32 x = 0; x < ow; x++) {
+                        const double px = o.x + (x + 0.5) / o.kx;
+                        float acc[4] = {};
+                        for (UINT32 ky = 0; ky < kh; ky++) {
+                            size_t row_off = 0;
+                            if (!tt::checked_mul((size_t)ky, (size_t)kw, &row_off) || row_off >= kn) break;
+                            for (UINT32 kx = 0; kx < kw; kx++) {
+                                size_t ki = row_off + kx;
+                                if (ki >= kn) break;
+                                float w0 = kv[ki];
+                                if (w0 == 0.f) continue;
+                                float sp[4];
+                                sample_buf(in0, a, px + ((int)kx - cx), py + ((int)ky - cy), sp);
+                                for (int ch = 0; ch < 4; ch++) acc[ch] += sp[ch] * w0;
+                            }
+                        }
+                        float *dst = row + (size_t)x * 4u;
+                        for (int ch = 0; ch < 4; ch++) dst[ch] = acc[ch] * inv_div + bias;
+                        if (keep_a) {
+                            float p[4];
+                            sample_buf(in0, a, px, py, p);
+                            dst[3] = p[3];
+                        }
+                        if (cl) for (int ch = 0; ch < 4; ch++) dst[ch] = std::clamp(dst[ch], 0.f, 1.f);
                     }
-                    if (cl) for (int ch = 0; ch < 4; ch++) dst[ch] = std::clamp(dst[ch], 0.f, 1.f);
                 }
             }
             break;
         }
         case FX_EXT_SHARPEN: {
             const float sh = e.f(0)[0], th = e.f(1)[0];
-            for_each_px([&](double px, double py, float p[4], float *dst) {
-                float n0[4], n1[4], n2[4], n3[4];
-                sample_buf(in0, a, px - 1, py, n0); sample_buf(in0, a, px + 1, py, n1);
-                sample_buf(in0, a, px, py - 1, n2); sample_buf(in0, a, px, py + 1, n3);
-                for (int ch = 0; ch < 3; ch++) {
-                    float diff = p[ch] - 0.25f * (n0[ch] + n1[ch] + n2[ch] + n3[ch]);
-                    dst[ch] = std::clamp(p[ch] + (fabsf(diff) > th ? diff * sh : 0.f), 0.f, 1.f);
+            const bool aligned_int = !in0.empty() && a.b && a.kx == o.kx && a.ky == o.ky &&
+                                     a.kx == floor(a.kx) && a.ky == floor(a.ky) &&
+                                     a.kx >= 1.0 && a.kx <= 64.0 && a.ky >= 1.0 && a.ky <= 64.0 &&
+                                     fabs((o.x - a.x) * a.kx) < 1e8 && fabs((o.y - a.y) * a.ky) < 1e8;
+            if (aligned_int) {
+                static constexpr float z4[4] = {};
+                const int bx = (int)floor((o.x - a.x) * a.kx + 0.5);
+                const int by = (int)floor((o.y - a.y) * a.ky + 0.5);
+                const int sx_step = (int)a.kx, sy_step = (int)a.ky;
+                const int aw = (int)a.b->w, ah = (int)a.b->h;
+                const float *in0p = in0.data();
+                auto at = [&](int ix, int iy) -> const float * {
+                    return ((unsigned)ix < (unsigned)aw && (unsigned)iy < (unsigned)ah)
+                         ? (in0p + ((size_t)iy * (size_t)aw + (size_t)ix) * 4u) : z4;
+                };
+                for (UINT32 y = 0; y < oh; y++) {
+                    const int iy = by + (int)y;
+                    float *row = &out_buf[(size_t)y * ow * 4u];
+                    for (UINT32 x = 0; x < ow; x++) {
+                        const int ix = bx + (int)x;
+                        const float *p = at(ix, iy);
+                        const float *n0 = at(ix - sx_step, iy), *n1 = at(ix + sx_step, iy);
+                        const float *n2 = at(ix, iy - sy_step), *n3 = at(ix, iy + sy_step);
+                        float *dst = row + (size_t)x * 4u;
+                        for (int ch = 0; ch < 3; ch++) {
+                            float diff = p[ch] - 0.25f * (n0[ch] + n1[ch] + n2[ch] + n3[ch]);
+                            dst[ch] = std::clamp(p[ch] + (fabsf(diff) > th ? diff * sh : 0.f), 0.f, 1.f);
+                        }
+                        dst[3] = p[3];
+                    }
                 }
-                dst[3] = p[3];
-            });
+            } else {
+                for_each_px([&](double px, double py, float p[4], float *dst) {
+                    float n0[4], n1[4], n2[4], n3[4];
+                    sample_buf(in0, a, px - 1, py, n0); sample_buf(in0, a, px + 1, py, n1);
+                    sample_buf(in0, a, px, py - 1, n2); sample_buf(in0, a, px, py + 1, n3);
+                    for (int ch = 0; ch < 3; ch++) {
+                        float diff = p[ch] - 0.25f * (n0[ch] + n1[ch] + n2[ch] + n3[ch]);
+                        dst[ch] = std::clamp(p[ch] + (fabsf(diff) > th ? diff * sh : 0.f), 0.f, 1.f);
+                    }
+                    dst[3] = p[3];
+                });
+            }
             break;
         }
         case FX_EXT_EDGE_DETECTION: {
             const float s = e.f(0)[0], k = e.u(2) ? 1.f : 2.f;
             const bool keep_a = e.u(3) != 0;
-            for_each_px([&](double px, double py, float p[4], float *dst) {
-                float lum3[9];
-                for (int dy = -1; dy <= 1; dy++)
-                    for (int dx = -1; dx <= 1; dx++) {
-                        float sp[4];
-                        sample_buf(in0, a, px + dx, py + dy, sp);
-                        lum3[(dy + 1) * 3 + (dx + 1)] = 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+            const bool aligned_int = !in0.empty() && a.b && a.kx == o.kx && a.ky == o.ky &&
+                                     a.kx == floor(a.kx) && a.ky == floor(a.ky) &&
+                                     a.kx >= 1.0 && a.kx <= 64.0 && a.ky >= 1.0 && a.ky <= 64.0 &&
+                                     fabs((o.x - a.x) * a.kx) < 1e8 && fabs((o.y - a.y) * a.ky) < 1e8;
+            if (aligned_int) {
+                const int bx = (int)floor((o.x - a.x) * a.kx + 0.5);
+                const int by = (int)floor((o.y - a.y) * a.ky + 0.5);
+                const int sx_step = (int)a.kx, sy_step = (int)a.ky;
+                const int aw = (int)a.b->w, ah = (int)a.b->h;
+                const float *in0p = in0.data();
+                auto lum_i = [&](int ix, int iy) -> float {
+                    if ((unsigned)ix >= (unsigned)aw || (unsigned)iy >= (unsigned)ah) return 0.f;
+                    const float *sp = in0p + ((size_t)iy * (size_t)aw + (size_t)ix) * 4u;
+                    return 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+                };
+                for (UINT32 y = 0; y < oh; y++) {
+                    const int iy = by + (int)y;
+                    float *row = &out_buf[(size_t)y * ow * 4u];
+                    for (UINT32 x = 0; x < ow; x++) {
+                        const int ix = bx + (int)x;
+                        float lum3[9];
+                        for (int dy = -1; dy <= 1; dy++)
+                            for (int dx = -1; dx <= 1; dx++)
+                                lum3[(dy + 1) * 3 + (dx + 1)] = lum_i(ix + dx * sx_step, iy + dy * sy_step);
+                        float gx = (lum3[2] + k * lum3[5] + lum3[8]) - (lum3[0] + k * lum3[3] + lum3[6]);
+                        float gy = (lum3[6] + k * lum3[7] + lum3[8]) - (lum3[0] + k * lum3[1] + lum3[2]);
+                        float mag = std::clamp(sqrtf(gx * gx + gy * gy) * s, 0.f, 1.f);
+                        float *dst = row + (size_t)x * 4u;
+                        float pa = keep_a && (unsigned)ix < (unsigned)aw && (unsigned)iy < (unsigned)ah
+                                 ? in0p[((size_t)iy * (size_t)aw + (size_t)ix) * 4u + 3u] : 0.f;
+                        dst[0] = dst[1] = dst[2] = mag; dst[3] = keep_a ? pa : 1.f;
                     }
-                float gx = (lum3[2] + k * lum3[5] + lum3[8]) - (lum3[0] + k * lum3[3] + lum3[6]);
-                float gy = (lum3[6] + k * lum3[7] + lum3[8]) - (lum3[0] + k * lum3[1] + lum3[2]);
-                float mag = std::clamp(sqrtf(gx * gx + gy * gy) * s, 0.f, 1.f);
-                dst[0] = dst[1] = dst[2] = mag; dst[3] = keep_a ? p[3] : 1.f;
-            });
+                }
+            } else {
+                for_each_px([&](double px, double py, float p[4], float *dst) {
+                    float lum3[9];
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            float sp[4];
+                            sample_buf(in0, a, px + dx, py + dy, sp);
+                            lum3[(dy + 1) * 3 + (dx + 1)] = 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+                        }
+                    float gx = (lum3[2] + k * lum3[5] + lum3[8]) - (lum3[0] + k * lum3[3] + lum3[6]);
+                    float gy = (lum3[6] + k * lum3[7] + lum3[8]) - (lum3[0] + k * lum3[1] + lum3[2]);
+                    float mag = std::clamp(sqrtf(gx * gx + gy * gy) * s, 0.f, 1.f);
+                    dst[0] = dst[1] = dst[2] = mag; dst[3] = keep_a ? p[3] : 1.f;
+                });
+            }
             break;
         }
         case FX_EXT_EMBOSS: {
             const float ht = e.f(0)[0], rad = e.f(1)[0] * 3.14159265f / 180.f;
             const float ca = cosf(rad), sa = sinf(rad);
-            auto lum_at = [&](double sx, double sy) {
-                float sp[4];
-                sample_buf(in0, a, sx, sy, sp);
-                return 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
-            };
-            for_each_px([&](double px, double py, float p[4], float *dst) {
-                float gx = lum_at(px + 1, py) - lum_at(px - 1, py);
-                float gy = lum_at(px, py + 1) - lum_at(px, py - 1);
-                float val = std::clamp(0.5f + (gx * ca + gy * sa) * ht, 0.f, 1.f);
-                dst[0] = dst[1] = dst[2] = val * p[3]; dst[3] = p[3];
-            });
+            const bool aligned_int = !in0.empty() && a.b && a.kx == o.kx && a.ky == o.ky &&
+                                     a.kx == floor(a.kx) && a.ky == floor(a.ky) &&
+                                     a.kx >= 1.0 && a.kx <= 64.0 && a.ky >= 1.0 && a.ky <= 64.0 &&
+                                     fabs((o.x - a.x) * a.kx) < 1e8 && fabs((o.y - a.y) * a.ky) < 1e8;
+            if (aligned_int) {
+                const int bx = (int)floor((o.x - a.x) * a.kx + 0.5);
+                const int by = (int)floor((o.y - a.y) * a.ky + 0.5);
+                const int sx_step = (int)a.kx, sy_step = (int)a.ky;
+                const int aw = (int)a.b->w, ah = (int)a.b->h;
+                const float *in0p = in0.data();
+                auto lum_i = [&](int ix, int iy) -> float {
+                    if ((unsigned)ix >= (unsigned)aw || (unsigned)iy >= (unsigned)ah) return 0.f;
+                    const float *sp = in0p + ((size_t)iy * (size_t)aw + (size_t)ix) * 4u;
+                    return 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+                };
+                for (UINT32 y = 0; y < oh; y++) {
+                    const int iy = by + (int)y;
+                    float *row = &out_buf[(size_t)y * ow * 4u];
+                    for (UINT32 x = 0; x < ow; x++) {
+                        const int ix = bx + (int)x;
+                        float gx = lum_i(ix + sx_step, iy) - lum_i(ix - sx_step, iy);
+                        float gy = lum_i(ix, iy + sy_step) - lum_i(ix, iy - sy_step);
+                        float val = std::clamp(0.5f + (gx * ca + gy * sa) * ht, 0.f, 1.f);
+                        float pa = ((unsigned)ix < (unsigned)aw && (unsigned)iy < (unsigned)ah)
+                                 ? in0p[((size_t)iy * (size_t)aw + (size_t)ix) * 4u + 3u] : 0.f;
+                        float *dst = row + (size_t)x * 4u;
+                        dst[0] = dst[1] = dst[2] = val * pa; dst[3] = pa;
+                    }
+                }
+            } else {
+                auto lum_at = [&](double sx, double sy) {
+                    float sp[4];
+                    sample_buf(in0, a, sx, sy, sp);
+                    return 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+                };
+                for_each_px([&](double px, double py, float p[4], float *dst) {
+                    float gx = lum_at(px + 1, py) - lum_at(px - 1, py);
+                    float gy = lum_at(px, py + 1) - lum_at(px, py - 1);
+                    float val = std::clamp(0.5f + (gx * ca + gy * sa) * ht, 0.f, 1.f);
+                    dst[0] = dst[1] = dst[2] = val * p[3]; dst[3] = p[3];
+                });
+            }
             break;
         }
         default:

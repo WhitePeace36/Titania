@@ -464,8 +464,11 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
                 if (it != g_bmpsrc_map.end()) *hbox = it->second.wic;
             }
             tt::UnwindUndo hu(hbox, [](void *p) {
+                if (!p || tt_unwind_ending) return;
                 auto *b = static_cast<std::shared_ptr<WicSrcHold> *>(p);
-                if (!tt_unwind_ending) { FUnlock u(t_flock_factory); delete b; }
+                std::shared_ptr<WicSrcHold> hold = std::move(*b);
+                delete b;
+                if (hold) { FUnlock u(t_flock_factory); hold.reset(); }
             });
             if (*hbox && (*hbox)->src) {
                 tt::IUnknown *src = (*hbox)->src;
@@ -473,7 +476,11 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
                 if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->AddRef(); }
             }
             hu.end();
-            delete hbox;
+            {
+                std::shared_ptr<WicSrcHold> hold = std::move(*hbox);
+                delete hbox;
+                if (hold && !tt_unwind_ending) { FUnlock u(t_flock_factory); hold.reset(); }
+            }
         } else {
             reinterpret_cast<tt::IUnknown *>(e->color)->AddRef();
         }

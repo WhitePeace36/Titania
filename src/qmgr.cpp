@@ -2802,7 +2802,14 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
 {
     CallbackCall *c = new (std::nothrow) CallbackCall();
     if (!c) return;
-    tt::UnwindUndo c_undo(c, [](void *x) { delete static_cast<CallbackCall *>(x); });
+    auto drop_cb_call = [](void *x) {
+        if (!x || tt_unwind_ending) return;
+        auto *cc = static_cast<CallbackCall *>(x);
+        std::shared_ptr<NotifyRef> hold = cc->take_iface();
+        delete cc;
+        hold.reset();
+    };
+    tt::UnwindUndo c_undo(c, drop_cb_call);
     DWORD expected_state = BG_JOB_STATE_TRANSFERRED_;
     {
         tt::ScopedLock l(job->mu);
@@ -2824,7 +2831,10 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
         tt::UnwindUndo uninit_undo(in >= 0 ? (void *)1 : nullptr, [](void *) {
             api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
         });
-        tt::UnwindUndo iface_undo(c, [](void *x) { static_cast<CallbackCall *>(x)->take_iface(); });
+        tt::UnwindUndo iface_undo(c, [](void *x) {
+            if (!x || tt_unwind_ending) return;
+            static_cast<CallbackCall *>(x)->take_iface();
+        });
         HRESULT hr;
         {
             tt::CallRefs home_refs;
@@ -2841,12 +2851,12 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
             uninit_undo.end();
             api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
         }
-        if (hr >= 0) { c_undo.end(); delete c; return; }
+        if (hr >= 0) { c_undo.end(); drop_cb_call(c); return; }
     }
     std::u16string prog = std::move(c->prog);
     std::u16string params = std::move(c->params);
     c_undo.end();
-    delete c;
+    drop_cb_call(c);
     if (prog.empty()) return;
 
     auto create_proc = api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW");

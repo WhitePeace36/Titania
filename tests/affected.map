@@ -24675,3 +24675,20 @@ src/p2_web_script_classes.cpp         ^test_h52_p0_com3_a_1440\b
 src/hnetcfg.cpp                       ^test_h52_p0_com3_a_1440\b
 src/windows_storage.cpp               ^test_h52_p0_com3_a_1440\b
 tests/test_h52_p0_com3_a_1440.c       ^test_h52_p0_com3_a_1440\b
+# test_h52_p1_perf3_6_1440: Bug Hunt 52 Perf H52-PRF-03/04/05/06/08/10/11 + H52-COM-05 + H52-AV-05
+src/comctl32.cpp                       ^test_h52_p1_perf3_6_1440\b
+src/gdiplus_draw.cpp                   ^test_h52_p1_perf3_6_1440\b
+src/dcomp.cpp                          ^test_h52_p1_perf3_6_1440\b
+src/dwrite_layout.cpp                  ^test_h52_p1_perf3_6_1440\b
+src/gdi_misc.cpp                       ^test_h52_p1_perf3_6_1440\b
+src/gdi_blit.cpp                       ^test_h52_p1_perf3_6_1440\b
+src/user32_misc.cpp                    ^test_h52_p1_perf3_6_1440\b
+src/d2d1_effect_render.cpp             ^test_h52_p1_perf3_6_1440\b
+src/d2d1_internal.h                    ^test_h52_p1_perf3_6_1440\b
+src/d2d1_target.cpp                    ^test_h52_p1_perf3_6_1440\b
+src/d2d1_effect.cpp                    ^test_h52_p1_perf3_6_1440\b
+src/wic_codecs.cpp                     ^test_h52_p1_perf3_6_1440\b
+src/winspool_ext.cpp                   ^test_h52_p1_perf3_6_1440\b
+src/wic_meta.cpp                       ^test_h52_p1_perf3_6_1440\b
+src/qmgr.cpp                           ^test_h52_p1_perf3_6_1440\b
+tests/test_h52_p1_perf3_6_1440.c       ^test_h52_p1_perf3_6_1440\b

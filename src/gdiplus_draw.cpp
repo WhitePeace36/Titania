@@ -1698,6 +1698,75 @@ static WINAPI TT_NOSP GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpG
     }
     return Ok;
 }
+struct TextDibCache {
+    HANDLE dib = nullptr;
+    BYTE *bits = nullptr;
+    INT w = 0, h = 0;
+};
+static pthread_mutex_t g_text_dib_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<GpGraphics *, TextDibCache> g_text_dibs;
+static void gp_text_dib_destroy(GpGraphics *g)
+{
+    HANDLE dib = nullptr;
+    {
+        tt::ScopedLock l(g_text_dib_mu);
+        auto it = g_text_dibs.find(g);
+        if (it != g_text_dibs.end()) {
+            dib = it->second.dib;
+            g_text_dibs.erase(it);
+        }
+    }
+    if (dib) gdi().DeleteObject(dib);
+}
+struct TextDibHold {
+    GpGraphics *g = nullptr;
+    TextDibCache c;
+    bool ok = false;
+    TextDibHold(GpGraphics *gr, INT w, INT h) : g(gr)
+    {
+        {
+            tt::ScopedLock l(g_text_dib_mu);
+            auto it = g_text_dibs.find(g);
+            if (it != g_text_dibs.end()) { c = it->second; it->second = {}; }
+        }
+        const Gdi &f = gdi();
+        bool reused = true;
+        if (!c.dib || !c.bits || c.w < w || c.h < h) {
+            INT nw = std::max(c.w, w), nh = std::max(c.h, h);
+            BIH bi = { sizeof bi, nw, -nh, 1, 32, 0, 0, 0, 0, 0, 0 };
+            void *bits = nullptr;
+            HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
+            if (!dib || !bits) { if (dib) f.DeleteObject(dib); return; }
+            if (c.dib) f.DeleteObject(c.dib);
+            c.dib = dib; c.bits = (BYTE *)bits; c.w = nw; c.h = nh;
+            reused = false;
+        }
+        if (reused) {
+            const size_t row_bytes = (size_t)w * 4u, stride = (size_t)c.w * 4u;
+            if (w == c.w) memset(c.bits, 0, (size_t)h * stride);
+            else for (INT y = 0; y < h; y++) memset(c.bits + (size_t)y * stride, 0, row_bytes);
+        }
+        ok = true;
+    }
+    ~TextDibHold()
+    {
+        if (!c.dib) return;
+        {
+            tt::ScopedLock l(g_text_dib_mu);
+            auto it = g_text_dibs.find(g);
+            if (it != g_text_dibs.end()) {
+                if (!it->second.dib) { it->second = c; c = {}; }
+            } else if (tt::try_hash_insert_probe(g_text_dibs)) {
+                g_text_dibs.emplace(g, c);
+                c = {};
+            }
+        }
+        if (c.dib) gdi().DeleteObject(c.dib);
+    }
+    TextDibHold(const TextDibHold &) = delete;
+    TextDibHold &operator=(const TextDibHold &) = delete;
+};
+
 static WINAPI TT_NOSP GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
 {
     if (!g) return InvalidParameter;
@@ -1710,6 +1779,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
     if (g->dib) f.DeleteObject(g->dib);
     if (g->outdc) { f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib); }
     if (g->hwnd) f.ReleaseDC(g->hwnd == (HWND)-1 ? nullptr : g->hwnd, g->hdc);
+    gp_text_dib_destroy(g);
     GpBitmap *rec_bmp = (g->bmp && g->bmp->meta) ? g->bmp : nullptr;
     delete g;
     if (rec_bmp) gp_meta_end_recording(rec_bmp);   /* the recording ends */
@@ -3757,38 +3827,47 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
     if (clip_rect(g, x0, y0, x1, y1, &cc)) {
         /* white text on black in a 32 bpp DIB of the visible part: the coverage */
         INT w = x1 - x0, h = y1 - y0;
-        BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
-        void *bits = nullptr;
-        HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
-        if (!dib || !bits) st = OutOfMemory;
-        else {
-            HANDLE oldb = f.SelectObject(dc, dib);
-            f.SetBkMode(dc, 1 /* TRANSPARENT */);
-            f.SetTextColor(dc, 0xffffff);
-            RECT_ rc = { (LONG)lrintf(clamp_dev(tl.x + pad)) - x0, (LONG)lrintf(clamp_dev(tl.y)) - y0, (LONG)lrintf(clamp_dev(tl.x + tl.w - pad)) - x0, (LONG)lrintf(clamp_dev(tl.y + tl.h)) - y0 };
-            if (rc.right <= rc.left) rc.right = rc.left + 1;
-            f.DrawTextW(dc, s, n, &rc, dtf);
-            Surf sf;
-            st = surf_begin(g, x0, y0, x1, y1, sf);
-            if (st == Ok) {
-                Paint paint(brush, dm, g->st.origin_x, g->st.origin_y, g->st.interp);
-                bool copy = g->st.compositing == CompositingModeSourceCopy;
-                std::vector<uint32_t> src((size_t)w);
-                for (INT y = 0; y < h; y++) {
-                    const BYTE *m = (const BYTE *)bits + (size_t)y * w * 4;
-                    BYTE *row = sf.p + (size_t)y * sf.stride;
-                    cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
-                        paint.span(ra, rb, y + y0, src.data());
-                        for (INT x = ra - x0; x < rb - x0; x++) {
-                            UINT c = std::max({ m[x * 4], m[x * 4 + 1], m[x * 4 + 2] });
-                            if (c) blend(row + x * 4, src[x - (ra - x0)], c == 255 ? 256 : c, copy);
-                        }
-                    });
+        uint32_t src_sbo[512];
+        tt::TryBuf src_heap;
+        uint32_t *src = src_sbo;
+        if ((size_t)w > 512u) {
+            size_t sb = 0;
+            if (!tt::checked_mul((size_t)w, sizeof(uint32_t), &sb) || !src_heap.resize(sb))
+                st = OutOfMemory;
+            else
+                src = reinterpret_cast<uint32_t *>(src_heap.data());
+        }
+        if (st == Ok) {
+            TextDibHold tdib(g, w, h);
+            if (!tdib.ok) st = OutOfMemory;
+            else {
+                HANDLE oldb = f.SelectObject(dc, tdib.c.dib);
+                f.SetBkMode(dc, 1 /* TRANSPARENT */);
+                f.SetTextColor(dc, 0xffffff);
+                RECT_ rc = { (LONG)lrintf(clamp_dev(tl.x + pad)) - x0, (LONG)lrintf(clamp_dev(tl.y)) - y0, (LONG)lrintf(clamp_dev(tl.x + tl.w - pad)) - x0, (LONG)lrintf(clamp_dev(tl.y + tl.h)) - y0 };
+                if (rc.right <= rc.left) rc.right = rc.left + 1;
+                f.DrawTextW(dc, s, n, &rc, dtf);
+                Surf sf;
+                st = surf_begin(g, x0, y0, x1, y1, sf);
+                if (st == Ok) {
+                    Paint paint(brush, dm, g->st.origin_x, g->st.origin_y, g->st.interp);
+                    bool copy = g->st.compositing == CompositingModeSourceCopy;
+                    const size_t dib_stride = (size_t)tdib.c.w * 4u;
+                    for (INT y = 0; y < h; y++) {
+                        const BYTE *m = tdib.c.bits + (size_t)y * dib_stride;
+                        BYTE *row = sf.p + (size_t)y * sf.stride;
+                        cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
+                            paint.span(ra, rb, y + y0, src);
+                            for (INT x = ra - x0; x < rb - x0; x++) {
+                                UINT c = std::max({ m[x * 4], m[x * 4 + 1], m[x * 4 + 2] });
+                                if (c) blend(row + x * 4, src[x - (ra - x0)], c == 255 ? 256 : c, copy);
+                            }
+                        });
+                    }
+                    st = surf_end(g, sf);
                 }
-                st = surf_end(g, sf);
+                f.SelectObject(dc, oldb);
             }
-            f.SelectObject(dc, oldb);
-            f.DeleteObject(dib);
         }
     }
     return st;
@@ -3877,41 +3956,78 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD
     ClipCursor cc;
     if (clip_rect(g, x0, y0, x1, y1, &cc)) {
         INT w = x1 - x0, h = y1 - y0;
-        BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
-        void *bits = nullptr;
-        HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
-        if (!dib || !bits) st = OutOfMemory;
-        else {
-            HANDLE oldb = f.SelectObject(dc, dib);
-            f.SetBkMode(dc, 1);
-            f.SetTextColor(dc, 0xffffff);
-            auto textout = (BOOL (WINAPI *)(HDC, int, int, UINT, const void *, const WORD *, UINT, const INT *))gp_api("gdi32", "ExtTextOutW");
-            auto align = (UINT (WINAPI *)(HDC, UINT))gp_api("gdi32", "SetTextAlign");
-            UINT old_align = align(dc, 24 /* TA_BASELINE */);
-            for (INT i = 0; i < n; i++)
-                textout(dc, (INT)lrintf(clamp_dev(dp[i].X)) - x0, (INT)lrintf(clamp_dev(dp[i].Y)) - y0, (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */, nullptr, text + i, 1, nullptr);
-            align(dc, old_align);
-            Surf sf;
-            st = surf_begin(g, x0, y0, x1, y1, sf);
-            if (st == Ok) {
-                Paint paint(brush, dm, g->st.origin_x, g->st.origin_y, g->st.interp);
-                bool copy = g->st.compositing == CompositingModeSourceCopy;
-                std::vector<uint32_t> src((size_t)w);
-                for (INT y = 0; y < h; y++) {
-                    const BYTE *mk = (const BYTE *)bits + (size_t)y * w * 4;
-                    BYTE *row = sf.p + (size_t)y * sf.stride;
-                    cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
-                        paint.span(ra, rb, y + y0, src.data());
-                        for (INT x = ra - x0; x < rb - x0; x++) {
-                            UINT c = std::max({ mk[x * 4], mk[x * 4 + 1], mk[x * 4 + 2] });
-                            if (c) blend(row + x * 4, src[x - (ra - x0)], c == 255 ? 256 : c, copy);
+        uint32_t src_sbo[512];
+        tt::TryBuf src_heap;
+        uint32_t *src = src_sbo;
+        if ((size_t)w > 512u) {
+            size_t sb = 0;
+            if (!tt::checked_mul((size_t)w, sizeof(uint32_t), &sb) || !src_heap.resize(sb))
+                st = OutOfMemory;
+            else
+                src = reinterpret_cast<uint32_t *>(src_heap.data());
+        }
+        if (st == Ok) {
+            TextDibHold tdib(g, w, h);
+            if (!tdib.ok) st = OutOfMemory;
+            else {
+                HANDLE oldb = f.SelectObject(dc, tdib.c.dib);
+                f.SetBkMode(dc, 1);
+                f.SetTextColor(dc, 0xffffff);
+                auto textout = (BOOL (WINAPI *)(HDC, int, int, UINT, const void *, const WORD *, UINT, const INT *))gp_api("gdi32", "ExtTextOutW");
+                auto align = (UINT (WINAPI *)(HDC, UINT))gp_api("gdi32", "SetTextAlign");
+                UINT old_align = align(dc, 24 /* TA_BASELINE */);
+                const UINT eto = (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */;
+                if (has_surr || (font->style & 12)) {
+                    for (INT i = 0; i < n; i++)
+                        textout(dc, (INT)lrintf(clamp_dev(dp[i].X)) - x0, (INT)lrintf(clamp_dev(dp[i].Y)) - y0, eto, nullptr, text + i, 1, nullptr);
+                } else {
+                    for (INT i = 0; i < n; ) {
+                        INT rx = (INT)lrintf(clamp_dev(dp[i].X)) - x0;
+                        INT ry = (INT)lrintf(clamp_dev(dp[i].Y)) - y0;
+                        INT prev_x = rx;
+                        INT j = i + 1;
+                        while (j < n) {
+                            INT ny = (INT)lrintf(clamp_dev(dp[j].Y)) - y0;
+                            if (ny != ry) break;
+                            INT nx = (INT)lrintf(clamp_dev(dp[j].X)) - x0;
+                            int64_t step = (int64_t)nx - (int64_t)prev_x;
+                            if (step < INT_MIN || step > INT_MAX) break;
+                            dx.p[j - 1 - i] = (INT)step;
+                            prev_x = nx;
+                            j++;
                         }
-                    });
+                        INT run_len = j - i;
+                        if (run_len == 1) {
+                            textout(dc, rx, ry, eto, nullptr, text + i, 1, nullptr);
+                        } else {
+                            dx.p[run_len - 1] = dx.p[j - 1];
+                            textout(dc, rx, ry, eto, nullptr, text + i, (UINT)run_len, dx.p);
+                        }
+                        i = j;
+                    }
                 }
-                st = surf_end(g, sf);
+                align(dc, old_align);
+                Surf sf;
+                st = surf_begin(g, x0, y0, x1, y1, sf);
+                if (st == Ok) {
+                    Paint paint(brush, dm, g->st.origin_x, g->st.origin_y, g->st.interp);
+                    bool copy = g->st.compositing == CompositingModeSourceCopy;
+                    const size_t dib_stride = (size_t)tdib.c.w * 4u;
+                    for (INT y = 0; y < h; y++) {
+                        const BYTE *mk = tdib.c.bits + (size_t)y * dib_stride;
+                        BYTE *row = sf.p + (size_t)y * sf.stride;
+                        cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
+                            paint.span(ra, rb, y + y0, src);
+                            for (INT x = ra - x0; x < rb - x0; x++) {
+                                UINT c = std::max({ mk[x * 4], mk[x * 4 + 1], mk[x * 4 + 2] });
+                                if (c) blend(row + x * 4, src[x - (ra - x0)], c == 255 ? 256 : c, copy);
+                            }
+                        });
+                    }
+                    st = surf_end(g, sf);
+                }
+                f.SelectObject(dc, oldb);
             }
-            f.SelectObject(dc, oldb);
-            f.DeleteObject(dib);
         }
     }
     return st;

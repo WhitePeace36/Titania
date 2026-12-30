@@ -1127,6 +1127,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     std::vector<LoadedShader> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
     std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> resource_textures; /* cached by resourceId */
     std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> vertex_buffers;    /* cached by resourceId */
+    tt::IUnknown *cpu_stg_cache = nullptr;                                       /* reusable CPU staging texture cache (d2d1_effect_render.cpp) */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* Effects (src/d2d1_effect_render.cpp): texel fetches and bytes of new textures recorded since the last submit;
@@ -1228,6 +1229,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         for (auto &s : loaded_shaders) d3d::release(s.ps);
         for (auto &kv : resource_textures) if (kv.second) kv.second->Release();
         for (auto &kv : vertex_buffers) if (kv.second) kv.second->Release();
+        if (cpu_stg_cache) { tt::IUnknown *c = cpu_stg_cache; cpu_stg_cache = nullptr; c->Release(); }
         for (void *p : { state, vs, ps, ps_op, cb_op, ps_fx, ps_kernel, rs, cb, mask, mask_srv }) d3d::release(p);
         for (void *b : blend) d3d::release(b);
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);

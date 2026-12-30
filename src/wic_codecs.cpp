@@ -602,10 +602,17 @@ public:
         }
         auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
         if (!tmp) return E_OUTOFMEMORY;
-        tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete (std::shared_ptr<wic_bytes> *)p; });
+        auto drop_tmp = [](void *p) {
+            if (!p || tt_unwind_ending) return;
+            auto *b = static_cast<std::shared_ptr<wic_bytes> *>(p);
+            std::shared_ptr<wic_bytes> hold = std::move(*b);
+            delete b;
+            hold.reset();
+        };
+        tt::UnwindUndo tmp_undo(tmp, drop_tmp);
         hr = wic_stream_bytes(s, *tmp, true);
         (void)tt_istream_seek(s, (int64_t)saved, 0, nullptr, true);
-        if (FAILED(hr)) { tmp_undo.end(); delete tmp; return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG; }
+        if (FAILED(hr)) { tmp_undo.end(); drop_tmp(tmp); return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG; }
         DWORD out_caps = 0;
         bool raced = false;
         bool adopted = false;
@@ -631,7 +638,7 @@ public:
             }
         }
         tmp_undo.end();
-        delete tmp;
+        drop_tmp(tmp);
         if (!adopted) { tt::AppCall app; s->Release(); }
         if (raced) return WINCODEC_ERR_WRONGSTATE;
         if (FAILED(hr)) return tt_poke(caps, (DWORD)0) ? S_OK : E_INVALIDARG;
@@ -648,9 +655,16 @@ public:
         }
         auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
         if (!tmp) return E_OUTOFMEMORY;
-        tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete (std::shared_ptr<wic_bytes> *)p; });
+        auto drop_tmp = [](void *p) {
+            if (!p || tt_unwind_ending) return;
+            auto *b = static_cast<std::shared_ptr<wic_bytes> *>(p);
+            std::shared_ptr<wic_bytes> hold = std::move(*b);
+            delete b;
+            hold.reset();
+        };
+        tt::UnwindUndo tmp_undo(tmp, drop_tmp);
         HRESULT hr = wic_stream_bytes(s, *tmp);
-        if (FAILED(hr)) { tmp_undo.end(); delete tmp; return hr; }
+        if (FAILED(hr)) { tmp_undo.end(); drop_tmp(tmp); return hr; }
         bool adopted = false;
         { tt::AppCall app; s->AddRef(); }
         {
@@ -673,7 +687,7 @@ public:
             }
         }
         tmp_undo.end();
-        delete tmp;
+        drop_tmp(tmp);
         if (!adopted) { tt::AppCall app; s->Release(); }
         if (FAILED(hr)) return hr;
         (void)tt_istream_seek(s, 0, 0, nullptr, true);

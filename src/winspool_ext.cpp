@@ -1498,8 +1498,8 @@ static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWO
         for (const auto &d : s.drivers) {
             if (all_envs || tt_ws_same_name(d.env, (const WCHAR *)valid_env)) {
                 size_t sb = 0;
-                if (!add_elem_str_bytes(sb, d) || (sb && !tt::try_alloc_probe(sb)) ||
-                    !tt::try_vec_grow(list, list.size() + 1)) {
+                if (!add_elem_str_bytes(sb, d) || !tt::try_vec_grow(list, list.size() + 1) ||
+                    (sb && !tt::try_alloc_probe(sb))) {
                     tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
                     return FALSE;
                 }
@@ -2042,8 +2042,8 @@ static BOOL enum_jobs_impl(HANDLE hp, DWORD first, DWORD count, DWORD level, voi
             if (!tt_ws_same_name(j.printer, d.name.c_str())) continue;
             if (seen >= first && list.size() < count) {
                 size_t sb = 0;
-                if (!add_elem_str_bytes(sb, j) || (sb && !tt::try_alloc_probe(sb)) ||
-                    !tt::try_vec_grow(list, list.size() + 1)) {
+                if (!add_elem_str_bytes(sb, j) || !tt::try_vec_grow(list, list.size() + 1) ||
+                    (sb && !tt::try_alloc_probe(sb))) {
                     tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
                     return FALSE;
                 }
@@ -5736,6 +5736,19 @@ public:
         }
         return list;
     }
+    static void drain_listeners(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *v = static_cast<std::vector<std::shared_ptr<async_notify_reg>> *>(p);
+        tt::UnwindUndo again(v, drain_listeners);
+        while (!v->empty()) {
+            std::shared_ptr<async_notify_reg> reg = std::move(v->back());
+            v->pop_back();
+            reg.reset();
+        }
+        again.end();
+        delete v;
+    }
     HRESULT WINAPI SendNotification(tt_winspool_com::IPrintAsyncNotifyDataObject_ *pData) override
     {
         if (closed_.load(std::memory_order_acquire))
@@ -5744,13 +5757,11 @@ public:
             return E_INVALIDARG;
         AddRef();
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) {
-            static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
+            if (p && !tt_unwind_ending) static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
         });
         auto *listeners = new (std::nothrow) std::vector<std::shared_ptr<async_notify_reg>>(snapshot_listeners());
         if (!listeners) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo list_undo(listeners, [](void *p) {
-            delete static_cast<std::vector<std::shared_ptr<async_notify_reg>> *>(p);
-        });
+        tt::UnwindUndo list_undo(listeners, drain_listeners);
         for (const auto &reg : *listeners) {
             if (reg->cb && tt_probe_com_slots(reg->cb, { 3 }, true)) {
                 tt::AppCall app;
@@ -5758,7 +5769,7 @@ public:
             }
         }
         list_undo.end();
-        delete listeners;
+        drain_listeners(listeners);
         self_undo.end();
         Release();
         return S_OK;
@@ -5771,13 +5782,11 @@ public:
             return (HRESULT)0x80040008u; /* CHANNEL_ALREADY_CLOSED */
         AddRef();
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) {
-            static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
+            if (p && !tt_unwind_ending) static_cast<PrintAsyncNotifyChannelImpl *>(p)->Release();
         });
         auto *listeners = new (std::nothrow) std::vector<std::shared_ptr<async_notify_reg>>(snapshot_listeners());
         if (!listeners) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo list_undo(listeners, [](void *p) {
-            delete static_cast<std::vector<std::shared_ptr<async_notify_reg>> *>(p);
-        });
+        tt::UnwindUndo list_undo(listeners, drain_listeners);
         for (const auto &reg : *listeners) {
             if (reg->cb && tt_probe_com_slots(reg->cb, { 4 }, true)) {
                 tt::AppCall app;
@@ -5785,7 +5794,7 @@ public:
             }
         }
         list_undo.end();
-        delete listeners;
+        drain_listeners(listeners);
         self_undo.end();
         Release();
         return S_OK;

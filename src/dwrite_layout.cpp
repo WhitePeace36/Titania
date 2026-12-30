@@ -967,6 +967,55 @@ IDWriteFontFace *face_for(IDWriteFontCollection *c, const ws &family, int weight
 
 /* ================================================================== ellipsis trimming sign */
 
+template <size_t SBO>
+struct DrawGuestBuf {
+    alignas(8) uint8_t sbo[SBO];
+    uint8_t *heap = nullptr;
+    size_t heap_cap = 0;
+    bool sbo_ok = false;
+    tt::UnwindUndo undo;
+    static void free_cb(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
+    DrawGuestBuf() noexcept : undo(nullptr, free_cb)
+    {
+        uintptr_t p = (uintptr_t)sbo;
+        uintptr_t umax = tt_probe_user_max();
+        bool on_host = false;
+#ifdef __x86_64__
+        on_host = tt::tt_ntb_on_stack_fn(p) || ::tt_syscall_on_stack(p);
+#endif
+        sbo_ok = !on_host && p <= umax && umax - p >= SBO - 1u;
+    }
+    uint8_t *acquire(size_t need, bool zero) noexcept
+    {
+        if (sbo_ok && need <= SBO) {
+            if (zero && need) memset(sbo, 0, need);
+            return sbo;
+        }
+        if (need > heap_cap) {
+            size_t cap_try = need;
+            if (heap_cap && heap_cap <= SIZE_MAX / 2 && heap_cap * 2 > cap_try) cap_try = heap_cap * 2;
+            uint8_t *np = (uint8_t *)tt_heap_alloc(cap_try, zero);
+            if (!np && cap_try > need) { cap_try = need; np = (uint8_t *)tt_heap_alloc(cap_try, zero); }
+            if (!np) return nullptr;
+            uint8_t *old = heap;
+            heap = np;
+            heap_cap = cap_try;
+            undo.held(heap);
+            if (old) tt_heap_free(old);
+            return heap;
+        }
+        if (zero && need) memset(heap, 0, need);
+        return heap;
+    }
+    ~DrawGuestBuf() noexcept
+    {
+        undo.end();
+        if (heap) tt_heap_free(heap);
+    }
+    DrawGuestBuf(const DrawGuestBuf &) = delete;
+    DrawGuestBuf &operator=(const DrawGuestBuf &) = delete;
+};
+
 struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
     AppPtr<IDWriteFontFace> face; FLOAT size = 12; UINT16 glyph = 0; FLOAT advance = 0, ascent = 0, descent = 0; int reading = 0;
     ws locale;
@@ -997,7 +1046,8 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
             WCHAR ell[2];
         };
         size_t loc_bytes = (locale.size() + 1) * sizeof(WCHAR);
-        auto *gb = (EllDrawBuf *)tt_heap_alloc(sizeof(EllDrawBuf) + loc_bytes, true);
+        DrawGuestBuf<256> gscratch;
+        auto *gb = (EllDrawBuf *)gscratch.acquire(sizeof(EllDrawBuf) + loc_bytes, true);
         if (!gb) return E_OUTOFMEMORY;
         WCHAR *gloc = (WCHAR *)(gb + 1);
         memcpy(gloc, locale.c_str(), loc_bytes);
@@ -1008,11 +1058,8 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
         gb->ell[0] = 0x2026; gb->ell[1] = 0;
         gb->run = { face.get(), size, 1, &gb->glyph, &gb->advance, &gb->off, sideways, rtl ? 1u : 0u };
         gb->desc = { gloc, gb->ell, 1, &gb->cluster, 0 };
-        tt::UnwindUndo gb_undo(gb, tt_heap_free);
         HRESULT hr;
         { tt::CallOut app; hr = r->DrawGlyphRun(ctx, rtl ? x + gb->advance : x, y, 0 /* NATURAL */, &gb->run, &gb->desc, NULL); }
-        gb_undo.end();
-        tt_heap_free(gb);
         return hr;
     }
     HRESULT WINAPI TT_NOSP Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
@@ -2892,6 +2939,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             tt::CallOut app;
             return r1 ? r1->DrawInlineObject(ctx, x, y, base_angle, o, FALSE, rtl, e) : r->DrawInlineObject(ctx, x, y, o, FALSE, rtl, e);
         };
+        DrawGuestBuf<1024> gscratch;
         for (const Line &l : lines) {
             if (l.hidden) continue;
             cur = &l;
@@ -2924,7 +2972,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     size_t off_str  = align8(off_cmap + (size_t)(nt ? nt : 1u) * sizeof(UINT16));
                     size_t off_loc  = align8(off_str  + (size_t)(nt + 1u) * sizeof(WCHAR));
                     size_t total    = off_loc + (p.locale.size() + 1u) * sizeof(WCHAR);
-                    auto *gbuf = (uint8_t *)tt_heap_alloc(total, true);
+                    auto *gbuf = gscratch.acquire(total, true);
                     if (!gbuf) return E_OUTOFMEMORY;
                     auto *ggr   = (DWRITE_GLYPH_RUN_ *)gbuf;
                     auto *gdesc = (DWRITE_GLYPH_RUN_DESCRIPTION_ *)(gbuf + off_desc);
@@ -2955,7 +3003,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         run.side, (UINT32)(grtl ? s.level | 1 : s.level)
                     };
                     *gdesc = { gloc, gstr, nt, gcmap, t0 };
-                    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
                     if (!vertical) { tt::CallOut app; hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, ggr, gdesc, p.effect.get()); }
                     else {
                         FLOAT x, y;
@@ -2963,8 +3010,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         tt::CallOut app;
                         hr = r1 ? r1->DrawGlyphRun(ctx, x, y, run.angle, mode, ggr, gdesc, p.effect.get()) : r->DrawGlyphRun(ctx, x, y, mode, ggr, gdesc, p.effect.get());
                     }
-                    gbuf_undo.end();
-                    tt_heap_free(gbuf);
                     if (FAILED(hr)) return hr;
                 }
             }
@@ -2995,13 +3040,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     sj++;
                 }
                 size_t uoff = align8(sizeof(DWRITE_UNDERLINE_));
-                auto *gbuf = (uint8_t *)tt_heap_alloc(uoff + (p.locale.size() + 1u) * sizeof(WCHAR), false);
+                auto *gbuf = gscratch.acquire(uoff + (p.locale.size() + 1u) * sizeof(WCHAR), false);
                 if (!gbuf) return E_OUTOFMEMORY;
                 auto *gu = (DWRITE_UNDERLINE_ *)gbuf;
                 auto *gloc = (WCHAR *)(gbuf + uoff);
                 copy_lower_loc(gloc, p.locale);
                 *gu = { w, run.ul_thick, run.ul_pos, run.cap_height, vertical ? reading : rtl ? 1 : 0, flow, gloc, mode };
-                tt::UnwindUndo gu_undo(gbuf, tt_heap_free);
                 if (!vertical) { tt::CallOut app; hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, gu, p.effect.get()); }
                 else {   /* along the line from its start on the page */
                     FLOAT x, y;
@@ -3009,8 +3053,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     tt::CallOut app;
                     hr = r1 ? r1->DrawUnderline(ctx, x, y, base_angle, gu, p.effect.get()) : r->DrawUnderline(ctx, x, y, gu, p.effect.get());
                 }
-                gu_undo.end();
-                tt_heap_free(gbuf);
                 if (FAILED(hr)) return hr;
                 si = sj;
             }
@@ -3032,13 +3074,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     sj++;
                 }
                 size_t soff = align8(sizeof(DWRITE_STRIKETHROUGH_));
-                auto *gbuf = (uint8_t *)tt_heap_alloc(soff + (p.locale.size() + 1u) * sizeof(WCHAR), false);
+                auto *gbuf = gscratch.acquire(soff + (p.locale.size() + 1u) * sizeof(WCHAR), false);
                 if (!gbuf) return E_OUTOFMEMORY;
                 auto *gst = (DWRITE_STRIKETHROUGH_ *)gbuf;
                 auto *gloc = (WCHAR *)(gbuf + soff);
                 copy_lower_loc(gloc, p.locale);
                 *gst = { w, run.st_thick, run.st_pos, vertical ? reading : rtl ? 1 : 0, flow, gloc, mode };
-                tt::UnwindUndo gst_undo(gbuf, tt_heap_free);
                 if (!vertical) { tt::CallOut app; hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, gst, p.effect.get()); }
                 else {
                     FLOAT x, y;
@@ -3046,8 +3087,6 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     tt::CallOut app;
                     hr = r1 ? r1->DrawStrikethrough(ctx, x, y, base_angle, gst, p.effect.get()) : r->DrawStrikethrough(ctx, x, y, gst, p.effect.get());
                 }
-                gst_undo.end();
-                tt_heap_free(gbuf);
                 if (FAILED(hr)) return hr;
                 si = sj;
             }

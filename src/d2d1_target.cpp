@@ -2008,7 +2008,17 @@ struct RenderingParamsPin {
     tt::ComBox<IDWriteRenderingParams> *box = nullptr;
     Factory *fac = nullptr;
     tt::UnwindUndo undo;
-    static void drop_box(void *p) { FUnlock u(t_flock_factory); delete static_cast<tt::ComBox<IDWriteRenderingParams> *>(p); }
+    static void drop_box(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *b = static_cast<tt::ComBox<IDWriteRenderingParams> *>(p);
+        auto *node = b->detach();
+        delete b;
+        if (node) {
+            FUnlock u(t_flock_factory);
+            node->release();
+        }
+    }
     __attribute__((always_inline)) RenderingParamsPin(tt::ComBox<IDWriteRenderingParams> *b, Factory *f)
         : box(b), fac(f), undo(b, drop_box) {}
     __attribute__((always_inline)) void release_now()
@@ -2016,8 +2026,12 @@ struct RenderingParamsPin {
         undo.end();
         if (auto *b = box) {
             box = nullptr;
-            FUnlock u(fac);
+            auto *node = b->detach();
             delete b;
+            if (node && !tt_unwind_ending) {
+                FUnlock u(fac);
+                node->release();
+            }
         }
     }
     __attribute__((always_inline)) ~RenderingParamsPin() { release_now(); }

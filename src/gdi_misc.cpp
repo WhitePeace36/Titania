@@ -1080,10 +1080,10 @@ static WINAPI BOOL tt_SetDeviceGammaRamp(HDC h, const WORD *r)
     return TRUE;
 }
 /* a printer DC spooling as EMF: true only if the DC is a valid printing metafile DC */
-static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h)
+static WINAPI TT_NOSP BOOL tt_GdiIsMetaPrintDC(HDC h)
 {
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(h);
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = static_cast<gdi_dc *>(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC));
     if (!dc) return FALSE;
     return (dc->print && dc->mf) ? TRUE : FALSE;
 }
@@ -1091,13 +1091,22 @@ static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h)
 /* COLORADJUSTMENT { caSize, caFlags, caIlluminantIndex, caRed/Green/BlueGamma, caReferenceBlack/White, caContrast,
  * caBrightness, caColorfulness, caRedGreenTint }: kept per DC within the documented ranges (StretchBlt's HALFTONE
  * mode would apply it; Titania's halftone stretch does not) */
-static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
+static WINAPI TT_NOSP BOOL tt_GetColorAdjustment(HDC h, void *ca)
 {
     if (ca && !tt_mem_writable(ca, 24)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    int16_t v[12];
+    bool found = false;
+    {
+        gdi_shared_guard_ms sg;
+        gdi_dc *dc = static_cast<gdi_dc *>(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC));
+        if (dc) {
+            found = true;
+            if (ca) memcpy(v, dc->color_adj, sizeof v);
+        }
+    }
+    if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!ca) return FALSE;
-    return tt_poke_copy(ca, dc->color_adj, sizeof dc->color_adj);
+    return tt_poke_copy(ca, v, sizeof v);
 }
 static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 {
@@ -1187,7 +1196,10 @@ static void draw_button_glyph(HDC h, const RECT &r, bool radio, int check, UINT 
     COLORREF fill = pushed && !inactive ? 0xF7E4CC /* #CCE4F7 */ : 0xFFFFFF;
     COLORREF mark = inactive ? 0xCCCCCC : pushed ? 0x995400 : hot ? 0xD77800 : 0x000000;
     HGDIOBJ fb = tt_CreateSolidBrush(frame), ib = tt_CreateSolidBrush(fill), mb = tt_CreateSolidBrush(mark);
-    auto px = [&](int x, int y, HGDIOBJ b) { RECT p = { x0 + x, y0 + y, x0 + x + 1, y0 + y + 1 }; tt_FillRect(h, &p, b); };
+    auto span = [&](int xa, int xb, int y, HGDIOBJ b) {
+        RECT p = { x0 + xa, y0 + y, x0 + xb, y0 + y + 1 };
+        tt_FillRect(h, &p, b);
+    };
     if (!radio) {
         RECT box = { x0, y0, x0 + s, y0 + s }, in = { x0 + 1, y0 + 1, x0 + s - 1, y0 + s - 1 };
         tt_FillRect(h, &box, fb); tt_FillRect(h, &in, ib);
@@ -1197,30 +1209,57 @@ static void draw_button_glyph(HDC h, const RECT &r, bool radio, int check, UINT 
             tt_FillRect(h, &q, mb);
         } else if (check == 1) {   /* the check mark: down from (3,6) to (5,8), then up to (10,3), 2 px thick at 13 px */
             double k = s / 13.0, t = s >= 20 ? 2.0 * k : 1.6;
+            double ht = t * 0.5, ht2 = ht * ht;
+            struct Seg { double x0, y0, dx, dy, inv_l; };
             double ax = 2.5 * k, ay = 6.0 * k, bx = 5.0 * k, by = 8.5 * k, cx = 10.5 * k, cy = 3.0 * k;
-            for (int y = 1; y < s - 1; y++)
+            auto make_seg = [](double x1, double y1, double x2, double y2) -> Seg {
+                double dx = x2 - x1, dy = y2 - y1, l = dx * dx + dy * dy;
+                return { x1, y1, dx, dy, l > 0.0 ? 1.0 / l : 0.0 };
+            };
+            const Seg seg[2] = { make_seg(ax, ay, bx, by), make_seg(bx, by, cx, cy) };
+            for (int y = 1; y < s - 1; y++) {
+                double fy = y + 0.5;
+                int run_x = -1;
                 for (int x = 1; x < s - 1; x++) {
-                    double fx = x + 0.5, fy = y + 0.5, d = 1e9;
-                    const double seg[2][4] = { { ax, ay, bx, by }, { bx, by, cx, cy } };
-                    for (auto &g : seg) {
-                        double dx = g[2] - g[0], dy = g[3] - g[1], l = dx * dx + dy * dy;
-                        double u = l > 0 ? ((fx - g[0]) * dx + (fy - g[1]) * dy) / l : 0;
-                        if (u < 0) u = 0; else if (u > 1) u = 1;
-                        double ex = g[0] + u * dx - fx, ey = g[1] + u * dy - fy, e = sqrt(ex * ex + ey * ey);
-                        if (e < d) d = e;
+                    double fx = x + 0.5, d2 = 1e18;
+                    for (const Seg &g : seg) {
+                        double u = g.inv_l > 0.0 ? ((fx - g.x0) * g.dx + (fy - g.y0) * g.dy) * g.inv_l : 0.0;
+                        if (u < 0.0) u = 0.0; else if (u > 1.0) u = 1.0;
+                        double ex = g.x0 + u * g.dx - fx, ey = g.y0 + u * g.dy - fy;
+                        double e2 = ex * ex + ey * ey;
+                        if (e2 < d2) d2 = e2;
                     }
-                    if (d <= t / 2) px(x, y, mb);
+                    if (d2 <= ht2) {
+                        if (run_x < 0) run_x = x;
+                    } else if (run_x >= 0) {
+                        span(run_x, x, y, mb);
+                        run_x = -1;
+                    }
                 }
+                if (run_x >= 0) span(run_x, s - 1, y, mb);
+            }
         }
     } else {
         double c = (s - 1) / 2.0, ro = s / 2.0, ri = ro - 1.0, rd = s * 3.0 / 13.0;   /* frame, inside, dot (6 px wide at 13 px) */
-        for (int y = 0; y < s; y++)
+        double ro_lim = ro - 0.25, ri_lim = ri - 0.25;
+        double ro2 = ro_lim * ro_lim, ri2 = ri_lim > 0.0 ? ri_lim * ri_lim : 0.0, rd2 = rd * rd;
+        for (int y = 0; y < s; y++) {
+            double dy = y - c, dy2 = dy * dy;
+            if (dy2 > ro2) continue;
+            HGDIOBJ cur_b = nullptr;
+            int run_x = 0;
             for (int x = 0; x < s; x++) {
-                double d = sqrt((x - c) * (x - c) + (y - c) * (y - c));
-                if (d > ro - 0.25) continue;
-                if (check && d < rd) px(x, y, mb);
-                else px(x, y, d >= ri - 0.25 ? fb : ib);
+                double dx = x - c, d2 = dx * dx + dy2;
+                HGDIOBJ b = nullptr;
+                if (d2 <= ro2) b = (check && d2 < rd2) ? mb : (d2 >= ri2 ? fb : ib);
+                if (b != cur_b) {
+                    if (cur_b) span(run_x, x, y, cur_b);
+                    cur_b = b;
+                    run_x = x;
+                }
             }
+            if (cur_b) span(run_x, s, y, cur_b);
+        }
     }
     tt_DeleteObject(fb); tt_DeleteObject(ib); tt_DeleteObject(mb);
 }
@@ -1270,10 +1309,26 @@ static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
             HGDIOBJ white = tt_CreateSolidBrush(0xFFFFFF), black = tt_CreateSolidBrush(0);
             tt_FillRect(h, &rc, white);
             int x0 = rc.left + (w - s) / 2, y0 = rc.top + (hh - s) / 2;
-            double c = (s - 1) / 2.0, ro = s / 2.0;
-            for (int y = 0; y < s; y++)
-                for (int x = 0; x < s; x++)
-                    if (sqrt((x - c) * (x - c) + (y - c) * (y - c)) <= ro - 0.25) { RECT p = { x0 + x, y0 + y, x0 + x + 1, y0 + y + 1 }; tt_FillRect(h, &p, black); }
+            double c = (s - 1) / 2.0, ro_lim = s / 2.0 - 0.25, ro2 = ro_lim * ro_lim;
+            for (int y = 0; y < s; y++) {
+                double dy = y - c, dy2 = dy * dy;
+                if (dy2 > ro2) continue;
+                int run_x = -1;
+                for (int x = 0; x < s; x++) {
+                    double dx = x - c;
+                    if (dx * dx + dy2 <= ro2) {
+                        if (run_x < 0) run_x = x;
+                    } else if (run_x >= 0) {
+                        RECT p = { x0 + run_x, y0 + y, x0 + x, y0 + y + 1 };
+                        tt_FillRect(h, &p, black);
+                        run_x = -1;
+                    }
+                }
+                if (run_x >= 0) {
+                    RECT p = { x0 + run_x, y0 + y, x0 + s, y0 + y + 1 };
+                    tt_FillRect(h, &p, black);
+                }
+            }
             tt_DeleteObject(white); tt_DeleteObject(black);
             return TRUE;
         }
@@ -1287,9 +1342,10 @@ static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
         HGDIOBJ hi = tt_CreateSolidBrush(gsc(20)), sh = tt_CreateSolidBrush(gsc(16));
         tt_FillRect(h, &rc, face); tt_DeleteObject(face);
         for (int k = 0; k < 3; k++) {   /* three diagonal ridges in the corner */
-            for (int i = 0; i < s; i++) {
-                int d = 4 * k + 2, x = rc.right - 1 - i, y = rc.bottom - 1 - (d - i);
-                if (d - i < 0 || d - i >= s) continue;
+            int d = 4 * k + 2;
+            int i0 = std::max(0, d - s + 1), i1 = std::min(s - 1, d);
+            for (int i = i0; i <= i1; i++) {
+                int x = rc.right - 1 - i, y = rc.bottom - 1 - (d - i);
                 RECT a = { x, y, x + 1, y + 1 }, b2 = { x, y + 1, x + 1, y + 2 };
                 tt_FillRect(h, &a, hi); if (b2.bottom <= rc.bottom) tt_FillRect(h, &b2, sh);
             }
