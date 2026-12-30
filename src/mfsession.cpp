@@ -54,6 +54,23 @@ struct StackGuid {
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
     __attribute__((always_inline)) operator const GUID &() const { return g; }
 };
+template <class D>
+static inline bool mfs_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
 }
 
 /* private IIDs: Titania's own objects behind interface pointers */
@@ -3664,6 +3681,8 @@ public:
         for (auto *l : listeners_) if (l->gen == g && l->kind == kind) return S_OK;
         if (kind == 0 || kind == 1 || kind == 2) {
             std::vector<EventListener *> drop;
+            IMFMediaEvent_ *drop_ev[64];
+            size_t n_drop_ev = 0;
             EventListener *reused = nullptr;
             size_t replayed = 0;
             {
@@ -3680,6 +3699,10 @@ public:
                         while (!p->parked_events.empty()) {
                             IMFMediaEvent_ *pe = p->parked_events.front();
                             p->parked_events.pop_front();
+                            if (!mfs_deque_can_push(pending_events_)) {
+                                if (n_drop_ev < 64) drop_ev[n_drop_ev++] = pe;
+                                continue;
+                            }
                             pending_events_.push_back({ p, reused_gen, pe, ++ev_seq_, true, false });
                             replayed++;
                         }
@@ -3690,6 +3713,7 @@ public:
                 }
                 parked_.resize(w);
             }
+            for (size_t k = 0; k < n_drop_ev; k++) tt::com_release_safe(drop_ev[k]);
             for (auto *p : drop) p->Release();
             if (reused) {
                 for (size_t k = 0; k < replayed; k++) reused->AddRef();
@@ -4147,6 +4171,7 @@ public:
         }
         if (p == GOT && s) {
             for (size_t ci : parent.tee_children) {
+                if (!mfs_deque_can_push(branches_[ci].queued)) continue;
                 { tt::AppCall app; s->AddRef(); }
                 branches_[ci].queued.push_back(s);
             }
@@ -4444,7 +4469,8 @@ public:
         uint64_t seq = 0;
         {
             tt::ScopedLock lk(lock_);
-            if (state_ != SHUTDOWN && !shutdown_requested_ && !l->is_stopped_or_stale(ev_gen)) {
+            if (state_ != SHUTDOWN && !shutdown_requested_ && !l->is_stopped_or_stale(ev_gen) &&
+                mfs_deque_can_push(pending_events_)) {
                 seq = ++ev_seq_;
                 pending_events_.push_back({ l, ev_gen, nullptr, seq, false, false });
             }
@@ -4478,7 +4504,8 @@ public:
         bool drop = false, kick = false;
         {
             tt::ScopedLock lk(lock_);
-            if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stale_or_discarded(ev_gen)) drop = true;
+            if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stale_or_discarded(ev_gen) ||
+                !mfs_deque_can_push(pending_events_)) drop = true;
             else {
                 pending_events_.push_back({ l, ev_gen, nullptr, ++ev_seq_, true, true });
                 kick = claim_drain_locked();
@@ -4610,11 +4637,19 @@ public:
             }
             /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
             if (b && (b->await_start || (exec_state_ == STOPPED && pending_ != P_START && pending_ != P_PREROLL))) { if (s) tt::com_release_safe(s); break; }
-            if (b && s && pending_ == P_START) { b->early.push_back(s); break; }   /* the branch restarts first */
+            if (b && s && pending_ == P_START) {
+                if (mfs_deque_can_push(b->early)) b->early.push_back(s);
+                else tt::com_release_safe(s);
+                break;
+            }   /* the branch restarts first */
             if (b && s) {
                 if (b->source_pending) b->source_pending--;
-                b->queued.push_back(s);
-                pump(*b);
+                if (mfs_deque_can_push(b->queued)) {
+                    b->queued.push_back(s);
+                    pump(*b);
+                } else {
+                    tt::com_release_safe(s);
+                }
                 if (pending_ == P_SINK_START && pending_count_ <= 0) maybe_emit_session_started();
             } else if (s) tt::com_release_safe(s);
             break;
@@ -4724,6 +4759,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            if (!mfs_deque_can_push(commands_)) return E_OUTOFMEMORY;
             commands_.push_back(c);
             kick = claim_drain_locked();
         }
@@ -5065,7 +5101,16 @@ public:
                 if (seek_) b.reset();
                 b.trim_pos = start_pos_;
                 b.trim_active = b.has_markin && has_start_pos_ && start_pos_ > 0;
-                for (auto *x : early) { b.queued.push_back(x); if (b.source_pending) b.source_pending--; }
+                if (b.queued.empty()) {
+                    b.queued.swap(early);
+                    for (size_t k = 0; k < b.queued.size() && b.source_pending; k++) b.source_pending--;
+                } else {
+                    for (auto *x : early) {
+                        if (b.source_pending) b.source_pending--;
+                        if (mfs_deque_can_push(b.queued)) b.queued.push_back(x);
+                        else tt::com_release_safe(x);
+                    }
+                }
                 if (eos) { b.source_eos = true; b.source_pending = 0; }
                 if (seek_ && b.sink) {
                     { tt::AppCall app; b.sink->Flush(); }
@@ -5703,7 +5748,8 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
             if (!stopped && anchor->session && anchor->session->try_addref()) {
                 s = anchor->session;
                 ev_gen = generation;
-            } else if (stopped && !discarded && kind == 2 && et == MEStreamSinkRequestSample && anchor->session && parked_events.size() < 64) {
+            } else if (stopped && !discarded && kind == 2 && et == MEStreamSinkRequestSample && anchor->session &&
+                       parked_events.size() < 64 && mfs_deque_can_push(parked_events)) {
                 parked_events.push_back(e);
                 parked_keep = true;
             } else {

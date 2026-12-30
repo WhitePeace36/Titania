@@ -230,6 +230,24 @@ void fill_planes(AVPixelFormat pix, bool swap_uv, BYTE *scan0, LONG pitch, int h
 enum OpKind { OP_SAMPLE, OP_TICK, OP_MARKER, OP_ENDSEG, OP_FLUSH, OP_FINALIZE, OP_QUIT };
 struct Op { OpKind kind; DWORD stream; IMFSample_ *sample; LONGLONG time; void *ctx; DWORD len = 0; };
 
+template <class D>
+static inline bool mfw_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 class Writer;
 /* a stream sink's events, for the writer while it lives */
 class SinkEvents final : public tt::Com<SinkEvents, IMFAsyncCallback_> {
@@ -697,7 +715,7 @@ public:
             pthread_mutex_lock(&lock_);
             if (worker_ && !exited_ && state_ != FINALIZING) {
                 quit_ = true;
-                ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
+                if (mfw_deque_can_push(ops_)) ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
                 pthread_cond_signal(&worker_cond_);
                 wake_throttled_all_locked();
                 pthread_cond_broadcast(&cond_);
@@ -1268,7 +1286,12 @@ public:
     {
         if (s->sink) {
             { tt::AppCall app; smp->AddRef(); }
-            { tt::ScopedLock l(lock_); s->out.push_back(smp); }
+            bool pushed = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (mfw_deque_can_push(s->out)) { s->out.push_back(smp); pushed = true; }
+            }
+            if (!pushed) { tt::com_release_safe(smp); return E_OUTOFMEMORY; }
             return deliver(s, false);
         }
         tt::CallRefs refs;
@@ -1382,7 +1405,12 @@ public:
             hr = tt_av_convert(s->conv, f, TB_100NS, s->fps, &out);
             if (hr >= 0) {
                 if (d > 0) out->SetSampleDuration(d);
-                { tt::ScopedLock l(lock_); s->out.push_back(out); }
+                bool pushed = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (mfw_deque_can_push(s->out)) { s->out.push_back(out); pushed = true; }
+                }
+                if (!pushed) { tt::com_release_safe(out); hr = E_OUTOFMEMORY; }
             }
         } else {
             AVCodecContext *c = s->enc;
@@ -1443,7 +1471,14 @@ public:
             av.av_frame_free(&f);
             refs.undo(b);
             if (hr < 0) return hr;
-            if (out) { tt::ScopedLock l(lock_); s->out.push_back(out); }
+            if (out) {
+                bool pushed = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (mfw_deque_can_push(s->out)) { s->out.push_back(out); pushed = true; }
+                }
+                if (!pushed) { tt::com_release_safe(out); return E_OUTOFMEMORY; }
+            }
             return deliver(s, false);
         }
         AVCodecContext *c = s->enc;
@@ -1598,6 +1633,12 @@ public:
                     out->SetUINT64(MFSampleExtension_DecodeTimestamp, (UINT64)av.av_rescale_q(pkt->dts, c->time_base, TB_100NS));
                 av.av_packet_unref(pkt);
                 tt::ScopedLock l(lock_);
+                if (!mfw_deque_can_push(s->out)) {
+                    l.unlock();
+                    tt::com_release_safe(out);
+                    hr = E_OUTOFMEMORY;
+                    break;
+                }
                 s->out.push_back(out);
             } else {
                 av.av_packet_rescale_ts(pkt, c->time_base, s->st->time_base);
@@ -1729,10 +1770,12 @@ public:
         if (!(*s = stream(index))) return MF_E_INVALIDSTREAMNUMBER;
         return S_OK;
     }
-    void enqueue(const Op &op)
+    bool enqueue(const Op &op)
     {
+        if (!mfw_deque_can_push(ops_)) return false;
         ops_.push_back(op);
         pthread_cond_signal(&worker_cond_);
+        return true;
     }
 
     /* ---------------------------------------------------------------- IMFSinkWriter */
@@ -2027,10 +2070,10 @@ public:
                 }
                 if (state_ != WRITING || quit_ || exited_) hr = error_ < 0 ? error_ : MF_E_INVALIDREQUEST;
                 else if (error_ < 0) hr = error_;
+                else if (!enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr, len })) hr = E_OUTOFMEMORY;
                 else {
                     s->queued++;
                     s->stats.dwByteCountQueued += len;
-                    enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr, len });
                     refs.give(sample);
                 }
             }
@@ -2043,9 +2086,9 @@ public:
         Stream *s;
         HRESULT hr = check_writing(index, &s);
         if (hr < 0) return hr;
+        if (!enqueue(Op{ OP_TICK, index, nullptr, time, nullptr })) return E_OUTOFMEMORY;
         s->stats.llLastStreamTickReceived = time;
         s->stats.qwNumStreamTicksReceived++;
-        enqueue(Op{ OP_TICK, index, nullptr, time, nullptr });
         return S_OK;
     }
     HRESULT WINAPI PlaceMarker(DWORD index, void *context) override
@@ -2055,7 +2098,7 @@ public:
         Stream *s;
         HRESULT hr = check_writing(index, &s);
         if (hr < 0) return hr;
-        enqueue(Op{ OP_MARKER, index, nullptr, 0, context });
+        if (!enqueue(Op{ OP_MARKER, index, nullptr, 0, context })) return E_OUTOFMEMORY;
         return S_OK;
     }
     HRESULT WINAPI NotifyEndOfSegment(DWORD index) override
@@ -2063,11 +2106,15 @@ public:
         tt::ScopedLock l(lock_);
         if (state_ != WRITING) return MF_E_INVALIDREQUEST;
         if (index == ALL_STREAMS) {
-            for (DWORD i = 0; i < streams_.size(); i++) enqueue(Op{ OP_ENDSEG, i, nullptr, 0, nullptr });
+            if (!streams_.empty()) {
+                if (!mfw_deque_can_push(ops_, streams_.size())) return E_OUTOFMEMORY;
+                for (DWORD i = 0; i < streams_.size(); i++) ops_.push_back(Op{ OP_ENDSEG, i, nullptr, 0, nullptr });
+                pthread_cond_signal(&worker_cond_);
+            }
             return S_OK;
         }
         if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-        enqueue(Op{ OP_ENDSEG, index, nullptr, 0, nullptr });
+        if (!enqueue(Op{ OP_ENDSEG, index, nullptr, 0, nullptr })) return E_OUTOFMEMORY;
         return S_OK;
     }
     /* drops the samples still queued, then (on the worker) what the encoders and sinks hold */
@@ -2084,7 +2131,8 @@ public:
                 size_t n_smp = 0;
                 for (const auto &op : ops_)
                     if (op.kind == OP_SAMPLE && (index == ALL_STREAMS || op.stream == index)) n_smp++;
-                if (n_smp && (!drop || !tt::try_vec_grow(*drop, drop->size() + n_smp))) {
+                if ((n_smp && (!drop || !tt::try_vec_grow(*drop, drop->size() + n_smp))) ||
+                    !mfw_deque_can_push(ops_)) {
                     hr = E_OUTOFMEMORY;
                 } else {
                     for (auto it = ops_.begin(); it != ops_.end();) {
@@ -2097,7 +2145,8 @@ public:
                         } else ++it;
                     }
                     if (drop && !drop->empty()) wake_throttled_all_locked();
-                    enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
+                    ops_.push_back(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
+                    pthread_cond_signal(&worker_cond_);
                 }
             }
         }
@@ -2113,9 +2162,12 @@ public:
             pthread_mutex_unlock(&lock_);
             return hr;
         }
+        if (!enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr })) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         state_ = FINALIZING;
         wake_throttled_all_locked();
-        enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr });
         if (callback_) { pthread_mutex_unlock(&lock_); return S_OK; }   /* OnFinalize tells the result */
         while (state_ != FINALIZED && !exited_ && !quit_ && !tt_process_only_exiter())
             tt_cond_wait_look(&cond_, &lock_);

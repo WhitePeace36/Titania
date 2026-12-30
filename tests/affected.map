@@ -22885,3 +22885,14 @@ src/dnsapi.cpp                        ^test_h46_p1_sec06_sd_prb_1440\b
 src/loader_api.cpp                    ^test_h46_p1_sec06_sd_prb_1440\b
 src/webauthn.cpp                      ^test_h46_p1_sec06_sd_prb_1440\b
 tests/test_h46_p1_sec06_sd_prb_1440.c ^test_h46_p1_sec06_sd_prb_1440\b
+# test_h46_p1_oom08_09_dsto_1440: H46-SIB-25/26 + H46-OOM-08/09 (dstorage GetRequests1/GDeflateCodec + locked std::deque push probes)
+src/dstorage.cpp                      ^test_h46_p1_oom08_09_dsto_1440\b
+src/comm.cpp                          ^test_h46_p1_oom08_09_dsto_1440\b
+src/console_input.cpp                 ^test_h46_p1_oom08_09_dsto_1440\b
+src/coremessaging.cpp                 ^test_h46_p1_oom08_09_dsto_1440\b
+src/kernelbase_nls_ext.cpp            ^test_h46_p1_oom08_09_dsto_1440\b
+src/websocket.cpp                     ^test_h46_p1_oom08_09_dsto_1440\b
+src/gamingtcui.cpp                    ^test_h46_p1_oom08_09_dsto_1440\b
+src/mfsession.cpp                     ^test_h46_p1_oom08_09_dsto_1440\b
+src/mfwriter.cpp                      ^test_h46_p1_oom08_09_dsto_1440\b
+tests/test_h46_p1_oom08_09_dsto_1440.c ^test_h46_p1_oom08_09_dsto_1440\b

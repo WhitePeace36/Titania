@@ -33,6 +33,24 @@ namespace tt_cm {
 using tt::IInspectable;
 using tt::IUnknown;
 
+template <class D>
+static inline bool cm_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (!tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) ||
+        !tt::checked_add(chunks, (size_t)8u, &map_slots) ||
+        !tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) ||
+        !tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        !tt::checked_add(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 struct DispatcherQueueOptions_ {
     DWORD dwSize;
     int32_t threadType;     /* DQTYPE_THREAD_DEDICATED = 1, DQTYPE_THREAD_CURRENT = 2 */
@@ -1537,17 +1555,26 @@ public:
         SelfPin pin(this);
         { tt::AppCall app; callback->AddRef(); }
         HWND h = nullptr;
-        bool ok = false;
+        bool ok = false, oom = false;
         tt::ScopedLock lk2(lock_);
         if (state_ <= QState::ShutdownStarting && msg_hwnd_) {
-            if (priority >= DQPRIO_HIGH_) q_high_.push_back(callback);
-            else if (priority <= DQPRIO_LOW_) q_low_.push_back(callback);
-            else q_normal_.push_back(callback);
-            h = msg_hwnd_;
-            ok = true;
+            auto &q = (priority >= DQPRIO_HIGH_) ? q_high_
+                    : (priority <= DQPRIO_LOW_)  ? q_low_
+                                                 : q_normal_;
+            if (!cm_deque_can_push(q)) {
+                oom = true;
+            } else {
+                q.push_back(callback);
+                h = msg_hwnd_;
+                ok = true;
+            }
         }
         lk2.unlock();
 
+        if (oom) {
+            tt::com_release_safe(callback);
+            return E_OUTOFMEMORY;
+        }
         if (!ok) {
             tt::com_release_safe(callback);
             return S_OK;
@@ -2618,6 +2645,7 @@ public:
             if (!tt_probe_peek_copy(msg.data(), data, size)) return E_POINTER;
         }
         tt::ScopedLock lk2(lock_);
+        if (!cm_deque_can_push(msgs_)) return E_OUTOFMEMORY;
         msgs_.push_back(std::move(msg));
         lk2.unlock();
         if (session_) session_->wake_dispatcher();

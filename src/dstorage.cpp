@@ -422,6 +422,37 @@ static inline void *com_vslot(const void *obj, size_t idx)
 /* Non-COMDAT wrappers so tt_peek_table relocs stay in .text rather than COMDAT class methods. */
 [[gnu::noinline, gnu::noipa]] static bool ds_probe_read(const void *p, size_t n) { return tt_probe_read(p, n); }
 [[gnu::noinline, gnu::noipa]] static bool ds_probe_write(void *p, size_t n) { return tt_probe_write(p, n); }
+
+template <class D>
+static inline bool ds_deque_probe_bytes(const D &d, size_t add, size_t *out) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) { *out = 0; return true; }
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0;
+    return tt::checked_add(d.size() / per_chunk, new_chunks + 1u, &chunks) &&
+           tt::checked_add(chunks, (size_t)8u, &map_slots) &&
+           tt::checked_mul(new_chunks, chunk_bytes, &chunk_total) &&
+           tt::checked_mul(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) &&
+           tt::checked_add(chunk_total, map_bytes, out);
+}
+
+template <class M>
+static inline bool ds_umap_probe_bytes(const M &m, size_t *out) noexcept
+{
+    size_t need = sizeof(typename M::value_type) + 64u;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
+        size_t rb = 0;
+        if (!tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    *out = need;
+    return true;
+}
 static inline bool ds_in_user_range(const void *p, size_t n)
 {
     if (!n) return true;
@@ -993,26 +1024,9 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
-    HRESULT WINAPI CompressBuffer(const void *uncompressedData, SIZE_T uncompressedDataSize,
-                                  INT32 compressionSetting, void *compressedBuffer,
-                                  SIZE_T compressedBufferSize, SIZE_T *compressedDataSize) override
-    {
-        if (!tt_probe_write_obj(compressedDataSize)) return E_POINTER;
-        *compressedDataSize = 0;
-        if (uncompressedDataSize > 0 && !ds_probe_read(uncompressedData, uncompressedDataSize))
-            return E_POINTER;
-        if (!ds_probe_write(compressedBuffer, compressedBufferSize))
-            return E_POINTER;
-
-        size_t out_sz = 0;
-        if (!tt_gdeflate::compress(static_cast<const uint8_t *>(uncompressedData), uncompressedDataSize,
-                                   compressionSetting, static_cast<uint8_t *>(compressedBuffer),
-                                   compressedBufferSize, &out_sz)) {
-            return E_INVALIDARG;
-        }
-        *compressedDataSize = out_sz;
-        return S_OK;
-    }
+    HRESULT WINAPI TT_NOSP CompressBuffer(const void *uncompressedData, SIZE_T uncompressedDataSize,
+                                          INT32 compressionSetting, void *compressedBuffer,
+                                          SIZE_T compressedBufferSize, SIZE_T *compressedDataSize) override;
 
     HRESULT WINAPI TT_NOSP DecompressBuffer(const void *compressedData, SIZE_T compressedDataSize,
                                             void *uncompressedBuffer, SIZE_T uncompressedBufferSize,
@@ -1097,50 +1111,16 @@ public:
         return nullptr;
     }
 
-    HRESULT WINAPI GetRequests(UINT32 maxRequests, DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
-                               UINT32 *numRequests) override
-    {
-        return GetRequests1(DS_GET_REQ_SELECT_CUSTOM, maxRequests, requests, numRequests);
-    }
+    HRESULT WINAPI TT_NOSP GetRequests(UINT32 maxRequests, DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+                                       UINT32 *numRequests) override;
 
-    HRESULT WINAPI GetRequests1(UINT32 flags, UINT32 maxRequests,
-                                DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
-                                UINT32 *numRequests) override
-    {
-        if (!tt_probe_write_obj(numRequests)) return E_POINTER;
-        *numRequests = 0;
-        if (maxRequests > 0 && !tt_probe_write_array(requests, maxRequests, sizeof(*requests)))
-            return E_POINTER;
+    [[gnu::noinline]] HRESULT get_requests1_ms(UINT32 flags, UINT32 maxRequests,
+                                                 DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+                                                 UINT32 *numRequests);
 
-        bool want_custom  = (flags == 0) || ((flags & DS_GET_REQ_SELECT_CUSTOM) != 0);
-        bool want_builtin = (flags == 0) || ((flags & DS_GET_REQ_SELECT_BUILTIN) != 0);
-        if (!want_custom && !want_builtin) return E_INVALIDARG;
-
-        std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> matched;
-        {
-            tt::ScopedLock l(lock_);
-            std::deque<Job *> keep;
-            while (!pending_.empty()) {
-                Job *j = pending_.front();
-                pending_.pop_front();
-                bool is_custom = j->req.CompressionFormat >= DS_COMP_CUSTOM_0;
-                bool match = is_custom ? want_custom : want_builtin;
-                if (match && matched.size() < maxRequests) {
-                    j->dequeued = true;
-                    matched.push_back(j->req);
-                } else {
-                    keep.push_back(j);
-                }
-            }
-            pending_.swap(keep);
-            if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
-        }
-        /* Write to guest buffers strictly off-lock with fault-safe copy */
-        UINT32 nout = (UINT32)matched.size();
-        if (nout && !tt_probe_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) return E_POINTER;
-        if (!tt_probe_poke_copy(numRequests, &nout, sizeof nout)) return E_POINTER;
-        return S_OK;
-    }
+    HRESULT WINAPI TT_NOSP GetRequests1(UINT32 flags, UINT32 maxRequests,
+                                        DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+                                        UINT32 *numRequests) override;
 
     HRESULT WINAPI SetRequestResults(UINT32 numResults,
                                      const DSTORAGE_CUSTOM_DECOMPRESSION_RESULT *results) override
@@ -1206,6 +1186,16 @@ public:
         uint64_t id = 0;
         {
             tt::ScopedLock l(lock_);
+            size_t map_need = 0, deq_need = 0, total_need = 0;
+            if (!ds_umap_probe_bytes(inflight_, &map_need) ||
+                !ds_deque_probe_bytes(pending_, 1u, &deq_need) ||
+                !tt::checked_add(map_need, deq_need, &total_need) ||
+                !tt::try_alloc_probe(total_need)) {
+                l.unlock();
+                if (dst_inout) *dst_inout = std::move(j->owned_dst);
+                delete j;
+                return E_OUTOFMEMORY;
+            }
             ensure_event_locked();
             if (++next_id_ == 0) ++next_id_;
             id = next_id_;
@@ -2789,6 +2779,55 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::QueryInterface(const GUID &riid, void **
     return E_NOINTERFACE;
 }
 
+[[gnu::noinline]] static WINAPI HRESULT ds_gdeflate_compress_ms(
+    const void *uncompressedData, SIZE_T uncompressedDataSize,
+    INT32 compressionSetting, void *compressedBuffer,
+    SIZE_T compressedBufferSize, SIZE_T *compressedDataSize)
+{
+    if (uncompressedDataSize > 0 && !ds_probe_read(uncompressedData, uncompressedDataSize))
+        return E_POINTER;
+    if (compressedBufferSize > 0 && !ds_probe_write(compressedBuffer, compressedBufferSize))
+        return E_POINTER;
+    size_t bound = tt_gdeflate::compress_bound(uncompressedDataSize);
+    if (bound == 0 || compressedBufferSize < 8u || !compressedBuffer)
+        return E_INVALIDARG;
+
+    DsBuf src_buf;
+    if (uncompressedDataSize > 0) {
+        if (!src_buf.alloc(uncompressedDataSize)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(src_buf.ptr, uncompressedData, uncompressedDataSize))
+            return E_POINTER;
+    }
+
+    size_t stage_cap = compressedBufferSize < bound ? compressedBufferSize : bound;
+    DsBuf dst_buf;
+    if (!dst_buf.alloc(stage_cap)) return E_OUTOFMEMORY;
+
+    size_t out_sz = 0;
+    if (!tt_gdeflate::compress(src_buf.ptr, uncompressedDataSize, compressionSetting,
+                               dst_buf.ptr, stage_cap, &out_sz)) {
+        return E_INVALIDARG;
+    }
+    if (out_sz > 0 && !tt_poke_copy(compressedBuffer, dst_buf.ptr, out_sz))
+        return E_POINTER;
+    if (!tt_poke(compressedDataSize, (SIZE_T)out_sz))
+        return E_POINTER;
+    return S_OK;
+}
+
+HRESULT WINAPI TT_NOSP DsGDeflateCodec::CompressBuffer(
+    const void *uncompressedData, SIZE_T uncompressedDataSize,
+    INT32 compressionSetting, void *compressedBuffer,
+    SIZE_T compressedBufferSize, SIZE_T *compressedDataSize)
+{
+    SIZE_T z = 0;
+    if (!compressedDataSize || !tt_poke(compressedDataSize, z)) return E_POINTER;
+    if (uncompressedDataSize > 0 && !uncompressedData) return E_POINTER;
+    if (compressedBufferSize > 0 && !compressedBuffer) return E_POINTER;
+    return ds_gdeflate_compress_ms(uncompressedData, uncompressedDataSize, compressionSetting,
+                                   compressedBuffer, compressedBufferSize, compressedDataSize);
+}
+
 [[gnu::noinline]] static WINAPI HRESULT ds_gdeflate_decompress_ms(
     const void *compressedData, SIZE_T compressedDataSize,
     void *uncompressedBuffer, SIZE_T uncompressedBufferSize,
@@ -2801,13 +2840,31 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::QueryInterface(const GUID &riid, void **
     if (compressedDataSize < 8u)
         return E_DS_DECOMPRESSION_ERROR;
 
-    size_t out_sz = 0;
-    if (!tt_gdeflate::decompress(static_cast<const uint8_t *>(compressedData), compressedDataSize,
-                                 static_cast<uint8_t *>(uncompressedBuffer), uncompressedBufferSize,
-                                 &out_sz, num_threads)) {
+    DsBuf src_buf;
+    if (!src_buf.alloc(compressedDataSize)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(src_buf.ptr, compressedData, compressedDataSize))
+        return E_POINTER;
+
+    uint16_t nt = 0;
+    uint32_t ts = 0, lts = 0;
+    size_t parsed_u = 0;
+    if (!tt_gdeflate::parse_header(src_buf.ptr, compressedDataSize, nt, ts, lts, parsed_u) ||
+        parsed_u > uncompressedBufferSize) {
         return E_DS_DECOMPRESSION_ERROR;
     }
-    if (uncompressedDataSize) (void)tt_poke(uncompressedDataSize, (SIZE_T)out_sz);
+
+    DsBuf dst_buf;
+    if (parsed_u > 0 && !dst_buf.alloc(parsed_u)) return E_OUTOFMEMORY;
+
+    size_t out_sz = 0;
+    if (!tt_gdeflate::decompress(src_buf.ptr, compressedDataSize,
+                                 dst_buf.ptr, parsed_u, &out_sz, num_threads)) {
+        return E_DS_DECOMPRESSION_ERROR;
+    }
+    if (out_sz > 0 && !tt_poke_copy(uncompressedBuffer, dst_buf.ptr, out_sz))
+        return E_POINTER;
+    if (uncompressedDataSize && !tt_poke(uncompressedDataSize, (SIZE_T)out_sz))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -2825,6 +2882,69 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
     return ds_gdeflate_decompress_ms(compressedData, compressedDataSize,
                                      uncompressedBuffer, uncompressedBufferSize,
                                      uncompressedDataSize, num_threads_);
+}
+
+[[gnu::noinline]] HRESULT DsCustomDecompQueue::get_requests1_ms(
+    UINT32 flags, UINT32 maxRequests,
+    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+    UINT32 *numRequests)
+{
+    if (maxRequests > 0 && !tt_probe_write_array(requests, maxRequests, sizeof(*requests)))
+        return E_POINTER;
+
+    bool want_custom  = (flags == 0) || ((flags & DS_GET_REQ_SELECT_CUSTOM) != 0);
+    bool want_builtin = (flags == 0) || ((flags & DS_GET_REQ_SELECT_BUILTIN) != 0);
+    if (!want_custom && !want_builtin) return E_INVALIDARG;
+
+    std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> matched;
+    {
+        tt::ScopedLock l(lock_);
+        size_t n_match = 0;
+        for (Job *j : pending_) {
+            bool is_custom = j->req.CompressionFormat >= DS_COMP_CUSTOM_0;
+            bool match = is_custom ? want_custom : want_builtin;
+            if (match && n_match < maxRequests) ++n_match;
+        }
+        if (n_match > 0) {
+            if (!tt::try_vec_grow(matched, n_match)) return E_OUTOFMEMORY;
+            size_t w = 0;
+            for (size_t i = 0; i < pending_.size(); ++i) {
+                Job *j = pending_[i];
+                bool is_custom = j->req.CompressionFormat >= DS_COMP_CUSTOM_0;
+                bool match = is_custom ? want_custom : want_builtin;
+                if (match && matched.size() < maxRequests) {
+                    j->dequeued = true;
+                    matched.push_back(j->req);
+                } else {
+                    pending_[w++] = j;
+                }
+            }
+            pending_.resize(w);
+        }
+        if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
+    }
+    /* Write to guest buffers strictly off-lock with fault-safe copy */
+    UINT32 nout = (UINT32)matched.size();
+    if (nout && !tt_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) return E_POINTER;
+    if (!tt_poke(numRequests, nout)) return E_POINTER;
+    return S_OK;
+}
+
+HRESULT WINAPI TT_NOSP DsCustomDecompQueue::GetRequests(
+    UINT32 maxRequests, DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+    UINT32 *numRequests)
+{
+    return GetRequests1(DS_GET_REQ_SELECT_CUSTOM, maxRequests, requests, numRequests);
+}
+
+HRESULT WINAPI TT_NOSP DsCustomDecompQueue::GetRequests1(
+    UINT32 flags, UINT32 maxRequests,
+    DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
+    UINT32 *numRequests)
+{
+    UINT32 z = 0;
+    if (!numRequests || !tt_poke(numRequests, z)) return E_POINTER;
+    return get_requests1_ms(flags, maxRequests, requests, numRequests);
 }
 
 HRESULT WINAPI TT_NOSP DsQueue::QueryInterface(const GUID &riid, void **ppv)
