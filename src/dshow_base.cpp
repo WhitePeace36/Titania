@@ -498,23 +498,33 @@ public:
     }
     HRESULT WINAPI GetMediaType(AM_MEDIA_TYPE **mt) override
     {
-        if (!mt) return E_POINTER;
-        if (!mt_) { *mt = nullptr; return S_FALSE; }
-        *mt = mt_dup(mt_);
-        return *mt ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(mt))) return E_POINTER;
+        if (!mt_) return S_FALSE;
+        AM_MEDIA_TYPE *dup = mt_dup(mt_);
+        if (!dup) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(mt, &dup, sizeof(dup))) {
+            mt_delete(dup);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *mt) override
     {
-        if (mt && (!tt_mem_readable(mt, sizeof *mt) ||
-                   (mt->cbFormat && mt->pbFormat && !tt_mem_readable(mt->pbFormat, mt->cbFormat))))
-            return E_POINTER;
-        AM_MEDIA_TYPE *old = mt_; mt_ = nullptr;
-        mt_delete(old);
-        flags_ &= ~AM_SAMPLE_TYPECHANGED;
+        AM_MEDIA_TYPE *next = nullptr;
         if (mt) {
-            if (!(mt_ = mt_dup(mt))) return E_OUTOFMEMORY;
-            flags_ |= AM_SAMPLE_TYPECHANGED;
+            next = (AM_MEDIA_TYPE *)co_alloc(sizeof *next);
+            if (!next) return E_OUTOFMEMORY;
+            HRESULT hr = mt_copy(next, mt);
+            if (hr < 0) {
+                tt_CoTaskMemFree(next);
+                return hr;
+            }
         }
+        AM_MEDIA_TYPE *old = mt_;
+        mt_ = next;
+        if (next) flags_ |= AM_SAMPLE_TYPECHANGED;
+        else flags_ &= ~AM_SAMPLE_TYPECHANGED;
+        mt_delete(old);
         return S_OK;
     }
     HRESULT WINAPI IsDiscontinuity() override { return flags_ & AM_SAMPLE_DATADISCONTINUITY ? S_OK : S_FALSE; }

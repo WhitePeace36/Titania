@@ -23,6 +23,7 @@
 #include "fingerprint.h"
 #include "proclist.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/fd_sync.h"
 #include "util/runtime_exe.h"
 #include "util/flock_ns.h"
@@ -673,11 +674,9 @@ std::vector<sc_action> actions_of(const config &c)
 }
 bool read_line(FILE *f, std::string &l)
 {
-    char *p = nullptr; size_t cap = 0;
-    ssize_t n = getline(&p, &cap, f);
-    if (n > 0) l.assign(p, (size_t)n - (p[n - 1] == '\n'));
-    free(p);
-    return n > 0;
+    if (!tt_getline_str(f, l) || l.empty()) return false;
+    if (l.back() == '\n') l.pop_back();
+    return true;
 }
 bool load_config(const std::string &name, config &c)
 {

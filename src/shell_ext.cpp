@@ -24,6 +24,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/file_url.h"
 #include "util/reg_list.h"
 #include "util/guest_copy.h"
@@ -359,14 +360,13 @@ static int host_open_path(const std::u16string &win, int depth)
                 f = fdopen(ufd, "rb");
             if (!f) close(ufd);
         }
-        char *line = nullptr; size_t cap = 0; bool sect = false; std::string url;
-        while (f && getline(&line, &cap, f) >= 0) {
-            char *s = line; while (*s == ' ' || *s == '\t') s++;
-            size_t n = strcspn(s, "\r\n"); s[n] = 0;
-            if (*s == '[') { sect = !strncasecmp(s, "[InternetShortcut]", 18); continue; }
-            if (sect && !strncasecmp(s, "URL=", 4)) { url = s + 4; break; }
+        std::string line; bool sect = false; std::string url;
+        while (f && tt_getline_str(f, line)) {
+            const char *s = line.c_str(); while (*s == ' ' || *s == '\t') s++;
+            size_t n = strcspn(s, "\r\n");
+            if (*s == '[') { sect = (n >= 18 && !strncasecmp(s, "[InternetShortcut]", 18)); continue; }
+            if (sect && n >= 4 && !strncasecmp(s, "URL=", 4)) { url.assign(s + 4, n - 4); break; }
         }
-        free(line);
         if (f) fclose(f);
         tt::U16 w(url.c_str());
         std::u16string uw = (const char16_t *)w.c_str();
@@ -4558,25 +4558,29 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     if (has_exc) { a->has_exclude = true; a->exclude = exc; }
     if (has_blend) { a->has_blend = true; a->bf = bf; }
     std::vector<paint_anim *> fresh;
-    bool oom = !tt::try_vec_grow(fresh, fresh.size() + 1);
+    bool oom = !tt::try_vec_grow(fresh, 1);
     if (!oom) {
+        fresh.push_back(a);
         tt::ScopedLock l(anim_lock);
         auto hit = anim_by_hwnd.find(w);
         if (hit == anim_by_hwnd.end()) {
-            size_t need = 0;
-            if (!tt::hash_insert_probe_bytes(anim_by_hwnd, &need) || !tt::try_hash_insert_probe(anim_to_hwnd, need)) {
+            if (!tt::try_hash_insert_probe(anim_by_hwnd)) {
                 oom = true;
             } else {
-                fresh.push_back(a);
-                anim_by_hwnd.emplace(w, std::move(fresh));
-                anim_to_hwnd[a] = w;
-                __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
+                auto ins = anim_by_hwnd.emplace(w, std::move(fresh));
+                if (!tt::try_hash_insert_probe(anim_to_hwnd)) {
+                    anim_by_hwnd.erase(ins.first);
+                    oom = true;
+                } else {
+                    anim_to_hwnd.emplace(a, w);
+                    __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
+                }
             }
         } else if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !tt::try_hash_insert_probe(anim_to_hwnd)) {
             oom = true;
         } else {
+            anim_to_hwnd.emplace(a, w);
             hit->second.push_back(a);
-            anim_to_hwnd[a] = w;
             __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
         }
     }

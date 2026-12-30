@@ -25686,3 +25686,16 @@ src/shell32_folder.cpp                 ^test_h56_p1_d3dkmt_av6_1440\b
 src/shell32_ui.cpp                     ^test_h56_p1_d3dkmt_av6_1440\b
 src/uiautomation.cpp                   ^test_h56_p1_d3dkmt_av6_1440\b
 tests/test_h56_p1_d3dkmt_av6_1440.c    ^test_h56_p1_d3dkmt_av6_1440\b
+# test_h56_p1_com1b_av6_1440: Hunt 56 P1/P2 COM-01b chained-SEH destroy, UNI-02 depth caps, AV-02/04/06, UNI-01 getline
+src/mshtml_activex.cpp                 ^test_h56_p1_com1b_av6_1440\b
+src/mshtml_doc.cpp                     ^test_h56_p1_com1b_av6_1440\b
+src/mshtml_events.cpp                  ^test_h56_p1_com1b_av6_1440\b
+src/mshtml_xhr.cpp                     ^test_h56_p1_com1b_av6_1440\b
+src/oleaut32_typelib.cpp               ^test_h56_p1_com1b_av6_1440\b
+src/p2_web_script_classes.cpp          ^test_h56_p1_com1b_av6_1440\b
+src/dshow_base.cpp                     ^test_h56_p1_com1b_av6_1440\b
+src/shell_ext.cpp                      ^test_h56_p1_com1b_av6_1440\b
+src/shell32_fs.cpp                     ^test_h56_p1_com1b_av6_1440\b
+src/netsh.cpp                          ^test_h56_p1_com1b_av6_1440\b
+src/services.cpp                       ^test_h56_p1_com1b_av6_1440\b
+tests/test_h56_p1_com1b_av6_1440.c     ^test_h56_p1_com1b_av6_1440\b

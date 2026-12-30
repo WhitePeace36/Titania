@@ -892,9 +892,18 @@ struct VarHolder {
     std::atomic<uint32_t> refs{1};
     VARIANT v;
     explicit VarHolder(VARIANT adopted) : v(adopted) {}
-    ~VarHolder() { tt::AppCall app; tt_VariantClear(&v); }
+    ~VarHolder() = default;
     void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
-    void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
+    void release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            VARIANT tmp = v;
+            v.vt = VT_EMPTY;
+            delete this;
+            tt::AppCall app;
+            tt_VariantClear(&tmp);
+        }
+    }
 };
 
 class VarBox {
@@ -1549,9 +1558,29 @@ class VariantEnum final : public IEnumVARIANT_ {
 
     ~VariantEnum()
     {
-        for (VARIANT &v : items_) tt_VariantClear(&v);
-        if (owner_) owner_->Release();
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<VariantEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty() || self->owner_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                VARIANT tmp = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_VariantClear(&tmp);
+            }
+            if (IUnknown *o = self->owner_) {
+                self->owner_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                o->Release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -1578,7 +1607,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -2258,7 +2287,20 @@ class DictionaryObj final : public IDictionary_ {
         DictionaryObj *dict_;
         uint64_t last_seq_;
         bool at_end_;
-        ~LiveEnum() { dict_->Release(); pthread_mutex_destroy(&emu_); }
+        ~LiveEnum() { pthread_mutex_destroy(&emu_); }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<LiveEnum *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (DictionaryObj *d = self->dict_) {
+                tt::UnwindUndo retry(self, destroy);
+                self->dict_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                d->Release();
+                retry.end();
+            }
+            delete self;
+        }
     public:
         LiveEnum(DictionaryObj *d, uint64_t seq = 0, bool end = false) : dict_(d), last_seq_(seq), at_end_(end) { dict_->AddRef(); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2277,7 +2319,7 @@ class DictionaryObj final : public IDictionary_ {
         ULONG WINAPI Release() override
         {
             LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-            if (!r) delete this;
+            if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
             return (ULONG)r;
         }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
@@ -2417,10 +2459,36 @@ class DictionaryObj final : public IDictionary_ {
 
     ~DictionaryObj()
     {
-        std::list<Entry> trash;
-        index_.clear();
-        trash.swap(entries_);
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DictionaryObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->index_.clear();
+        if (!self->entries_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->entries_.empty()) {
+                Entry &front = self->entries_.front();
+                VarHolder *kh = front.key.detach();
+                VarHolder *vh = front.val.detach();
+                self->entries_.pop_front();
+                if (kh && vh) {
+                    tt::UnwindUndo vh_u(vh, [](void *x) { if (!tt_unwind_ending) static_cast<VarHolder *>(x)->release(); });
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    kh->release();
+                    vh_u.end();
+                    vh->release();
+                } else {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (kh) kh->release();
+                    if (vh) vh->release();
+                }
+            }
+            retry.end();
+        }
+        delete self;
     }
 
     std::list<Entry>::iterator find_locked(const DictKeyNorm &kn)
@@ -2519,7 +2587,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -6011,8 +6079,21 @@ class WshShortcutObj final : public IWshShortcut_ {
 
     ~WshShortcutObj()
     {
-        if (sl_) sl_->Release();
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WshShortcutObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IShellLinkW_ *sl = self->sl_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->sl_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            sl->Release();
+            retry.end();
+        }
+        delete self;
     }
 
     IShellLinkW_ *acquire_sl()
@@ -6064,7 +6145,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
     {
@@ -9710,7 +9791,7 @@ static std::string number_to_radix(double d, int radix)
 }
 
 static bool script_sa_is_variant(SAFEARRAY *psa, UINT want_dims);
-static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth = 0);
+static bool script_to_number(const VARIANT &v, double *out, bool vbs);
 static LONG script_double_to_long(double d);
 static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIANT *this_val,
                                      const std::vector<VARIANT> &args, VARIANT *out, IServiceProvider_ *sp);
@@ -13313,34 +13394,82 @@ static bool script_is_numeric_vt(VARTYPE vt)
     }
 }
 
-static bool script_to_primitive(const VARIANT &v, VARIANT *out, int depth = 0, bool vbs = false)
+struct ScriptPrimFrame {
+    IDispatch *disp;
+    ScriptPrimFrame *prev;
+    tt::UnwindUndo undo;
+    static inline thread_local ScriptPrimFrame *head = nullptr;
+    __attribute__((always_inline)) explicit ScriptPrimFrame(IDispatch *d)
+        : disp(d), prev(head),
+          undo(static_cast<void *>(prev), [](void *p) { head = static_cast<ScriptPrimFrame *>(p); })
+    {
+        head = this;
+    }
+    __attribute__((always_inline)) ~ScriptPrimFrame() { undo.back(); head = prev; }
+    static bool active(IDispatch *d)
+    {
+        for (ScriptPrimFrame *f = head; f; f = f->prev) if (f->disp == d) return true;
+        return false;
+    }
+    ScriptPrimFrame(const ScriptPrimFrame &) = delete;
+    ScriptPrimFrame &operator=(const ScriptPrimFrame &) = delete;
+};
+
+static bool script_to_primitive(const VARIANT &v, VARIANT *out, bool vbs = false)
 {
     tt_VariantInit(out);
-    if (v.vt != VT_DISPATCH || !v.pdispVal || depth > 4) {
+    if (v.vt != VT_DISPATCH || !v.pdispVal) {
         return tt_VariantCopy(out, &v) >= 0;
     }
-    if (!probe_com_vtable(v.pdispVal, 7)) return false;
-    VARIANT res; tt_VariantInit(&res);
-    HRESULT hr = E_FAIL;
-    void *raw = nullptr;
-    if ((raw = try_acquire_script_dispatch(v.pdispVal)) != nullptr) {
-        auto *sd = static_cast<ScriptDispatchObj *>(raw);
-        hr = sd->default_value(&res, 0, nullptr, false);
-        sd->Release();
-    } else {
-        DISPPARAMS dp = {};
-        EXCEPINFO ei = {};
-        WORD pf = vbs ? (DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_) : DISPATCH_PROPERTYGET_;
-        hr = guest_invoke_ex_or_disp(v.pdispVal, {}, 0, 0, pf, &dp, &res, &ei, nullptr, true);
-        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
-        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
-        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+    VARIANT owned; tt_VariantInit(&owned);
+    tt::UnwindUndo owned_u(&owned, [](void *p) { if (!tt_unwind_ending) tt_VariantClear(static_cast<VARIANT *>(p)); });
+    std::vector<IDispatch *> chain_seen;
+    const VARIANT *cur = &v;
+    for (;;) {
+        IDispatch *disp = cur->pdispVal;
+        if (!disp || tt_stack_ends(SCRIPT_STACK_KEEP) || ScriptPrimFrame::active(disp)) break;
+        bool cyc = false;
+        for (IDispatch *s : chain_seen) if (s == disp) { cyc = true; break; }
+        if (cyc) break;
+        if (!probe_com_vtable(disp, 7)) break;
+        VARIANT res; tt_VariantInit(&res);
+        HRESULT hr = E_FAIL;
+        {
+            ScriptPrimFrame pf(disp);
+            void *raw = nullptr;
+            if ((raw = try_acquire_script_dispatch(disp)) != nullptr) {
+                auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                hr = sd->default_value(&res, 0, nullptr, false);
+                sd->Release();
+            } else {
+                DISPPARAMS dp = {};
+                EXCEPINFO ei = {};
+                WORD pf_flags = vbs ? (DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_) : DISPATCH_PROPERTYGET_;
+                hr = guest_invoke_ex_or_disp(disp, {}, 0, 0, pf_flags, &dp, &res, &ei, nullptr, true);
+                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+            }
+        }
+        if (FAILED(hr)) { tt_VariantClear(&res); break; }
+        if (res.vt != VT_DISPATCH) {
+            *out = res;
+            owned_u.end();
+            tt_VariantClear(&owned);
+            return true;
+        }
+        if (!vbs || !res.pdispVal || !tt::try_vec_grow(chain_seen, chain_seen.size() + 1)) {
+            tt_VariantClear(&res);
+            break;
+        }
+        chain_seen.push_back(disp);
+        VARIANT prev = owned;
+        owned = res;
+        cur = &owned;
+        tt_VariantClear(&prev);
     }
-    if (SUCCEEDED(hr) && res.vt != VT_DISPATCH) {
-        *out = res;
-        return true;
-    }
-    tt_VariantClear(&res);
+    owned_u.end();
+    tt_VariantClear(&owned);
     return false;
 }
 
@@ -13379,9 +13508,8 @@ static bool script_bstr_view(const VARIANT &v, std::u16string_view *out)
     *out = std::u16string_view(reinterpret_cast<const char16_t *>(v.bstrVal), blen);
     return true;
 }
-static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0)
+static std::u16string script_to_string(const VARIANT &v, bool vbs)
 {
-    if (depth > 4) return u"";
     switch (v.vt) {
     case VT_EMPTY: return vbs ? u"" : u"undefined";
     case VT_NULL:  return vbs ? u"" : u"null";
@@ -13440,8 +13568,8 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
     case VT_DISPATCH: {
         if (!v.pdispVal) return vbs ? u"" : u"null";
         VARIANT pr;
-        if (script_to_primitive(v, &pr, depth + 1, vbs)) {
-            std::u16string r = script_to_string(pr, vbs, depth + 1);
+        if (script_to_primitive(v, &pr, vbs)) {
+            std::u16string r = script_to_string(pr, vbs);
             tt_VariantClear(&pr);
             return r;
         }
@@ -13451,9 +13579,8 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
     }
 }
 
-static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth)
+static bool script_to_number(const VARIANT &v, double *out, bool vbs)
 {
-    if (depth > 4) { *out = NAN; return false; }
     switch (v.vt) {
     case VT_EMPTY: *out = vbs ? 0.0 : NAN; return true;
     case VT_NULL:  *out = 0.0; return true;
@@ -13514,8 +13641,8 @@ static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth)
             }
         }
         VARIANT pr;
-        if (script_to_primitive(v, &pr, depth + 1, vbs)) {
-            bool ok = script_to_number(pr, out, vbs, depth + 1);
+        if (script_to_primitive(v, &pr, vbs)) {
+            bool ok = script_to_number(pr, out, vbs);
             tt_VariantClear(&pr);
             return ok;
         }
@@ -30150,6 +30277,7 @@ class ScriptProcedureCollectionObj final : public IScriptProcedureCollection_ {
     bool have_count_ = false;
     LONG cached_count_ = 0;
     ~ScriptProcedureCollectionObj();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
     bool is_mod_valid() const;
     ITypeInfo *get_type_info();
     HRESULT get_type_comp(ITypeInfo *ti, ITypeComp **out);
@@ -30199,7 +30327,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -30427,9 +30555,27 @@ class ScriptProcEnum final : public IEnumVARIANT_ {
     UINT pos_ = 0;
     ~ScriptProcEnum()
     {
-        if (ti_) guest_release(ti_);
-        if (col_) col_->Release();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptProcEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->ti_ || self->col_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (ITypeInfo *ti = self->ti_) {
+                self->ti_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                guest_release(ti);
+            }
+            if (ScriptProcedureCollectionObj *c = self->col_) {
+                self->col_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 public:
     ScriptProcEnum(ScriptProcedureCollectionObj *col, ITypeInfo *ti, UINT count, UINT pos = 0)
@@ -30448,7 +30594,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
         if (!rgVar) return E_POINTER;
@@ -30803,11 +30949,21 @@ class ScriptModuleObj final : public IScriptModule_ {
     ScriptProcedureCollectionObj *weak_procs_ = nullptr;
     ~ScriptModuleObj()
     {
-        if (cached_tc_) cached_tc_->drop();
-        if (cached_ti_) cached_ti_->drop();
-        if (cached_disp_) cached_disp_->drop();
         pthread_mutex_destroy(&mod_mu_);
-        if (host_) host_->release_engine();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptModuleObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->cached_tc_ || self->cached_ti_ || self->cached_disp_ || self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *g = self->cached_tc_) { self->cached_tc_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->drop(); }
+            if (auto *g = self->cached_ti_) { self->cached_ti_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->drop(); }
+            if (auto *g = self->cached_disp_) { self->cached_disp_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->drop(); }
+            if (ScriptHostState *h = self->host_) { self->host_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); h->release_engine(); }
+            retry.end();
+        }
+        delete self;
     }
 public:
     explicit ScriptModuleObj(std::u16string nm = u"Global", ScriptHostState *host = nullptr)
@@ -31032,7 +31188,7 @@ public:
     }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -31381,11 +31537,28 @@ ScriptProcedureCollectionObj::ScriptProcedureCollectionObj(std::shared_ptr<Scrip
 ScriptProcedureCollectionObj::~ScriptProcedureCollectionObj()
 {
     pthread_mutex_destroy(&ti_mu_);
-    if (mod_) {
-        mod_->detach_procs_collection(this);
-        mod_->Release();
+}
+
+[[gnu::noinline, gnu::cold]] void ScriptProcedureCollectionObj::destroy(void *p)
+{
+    auto *self = static_cast<ScriptProcedureCollectionObj *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (self->mod_ || self->host_) {
+        tt::UnwindUndo retry(self, destroy);
+        if (ScriptModuleObj *m = self->mod_) {
+            self->mod_ = nullptr;
+            m->detach_procs_collection(self);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            m->Release();
+        }
+        if (ScriptHostState *h = self->host_) {
+            self->host_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            h->release_engine();
+        }
+        retry.end();
     }
-    if (host_) host_->release_engine();
+    delete self;
 }
 
 ScriptProcedureObj *ScriptProcedureCollectionObj::find_cached(const std::u16string &nm)
@@ -31556,9 +31729,28 @@ class ScriptModuleCollectionObj final : public IScriptModuleCollection_ {
     std::vector<ScriptModuleObj *> mods_;
     ~ScriptModuleCollectionObj()
     {
-        for (ScriptModuleObj *m : mods_) m->Release();
-        if (host_) host_->release_engine();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptModuleCollectionObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->mods_.empty() || self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->mods_.empty()) {
+                ScriptModuleObj *m = self->mods_.back();
+                self->mods_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (m) m->Release();
+            }
+            if (ScriptHostState *h = self->host_) {
+                self->host_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->release_engine();
+            }
+            retry.end();
+        }
+        delete self;
     }
 public:
     explicit ScriptModuleCollectionObj(ScriptHostState *host = nullptr) : host_(host)
@@ -31578,7 +31770,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -31761,8 +31953,20 @@ class ScriptModuleEnum final : public IEnumVARIANT_ {
 
     ~ScriptModuleEnum()
     {
-        if (coll_) coll_->Release();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptModuleEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (ScriptModuleCollectionObj *c = self->coll_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->coll_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            c->Release();
+            retry.end();
+        }
+        delete self;
     }
 public:
     ScriptModuleEnum(ScriptModuleCollectionObj *coll, size_t start_pos)
@@ -31788,7 +31992,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
@@ -31990,8 +32194,20 @@ class ScriptErrorObj final : public IScriptError_ {
     }
     ~ScriptErrorObj()
     {
-        if (ase_) ase_->drop();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptErrorObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *g = self->ase_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->ase_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            g->drop();
+            retry.end();
+        }
+        delete self;
     }
 public:
     WINAPI void set_active_error(IActiveScriptError_ *ase)
@@ -32028,7 +32244,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -32228,7 +32444,23 @@ class ScriptConnPointObj final : public IConnectionPoint_SC_ {
         std::vector<ConnEntry> items_;
         size_t pos_ = 0;
         EnumConnsObj(std::vector<ConnEntry> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
-        ~EnumConnsObj() { for (auto &e : items_) if (e.sink) e.sink->drop(); }
+        ~EnumConnsObj() = default;
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<EnumConnsObj *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (!self->items_.empty()) {
+                tt::UnwindUndo retry(self, destroy);
+                while (!self->items_.empty()) {
+                    auto *g = self->items_.back().sink;
+                    self->items_.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (g) g->drop();
+                }
+                retry.end();
+            }
+            delete self;
+        }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             HRESULT hr = S_OK;
@@ -32239,7 +32471,7 @@ class ScriptConnPointObj final : public IConnectionPoint_SC_ {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
         virtual HRESULT WINAPI Next(ULONG celt, CONNECTDATA_SC_ *rg, ULONG *fetched)
         {
             if (celt > 1 && !fetched) return E_INVALIDARG;
@@ -32299,9 +32531,28 @@ class ScriptConnPointObj final : public IConnectionPoint_SC_ {
     std::vector<ConnEntry> conns_;
     ~ScriptConnPointObj()
     {
-        for (auto &e : conns_) if (e.sink) e.sink->drop();
-        if (cpc_) cpc_->Release();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptConnPointObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->conns_.empty() || self->cpc_) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->conns_.empty()) {
+                auto *g = self->conns_.back().sink;
+                self->conns_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (g) g->drop();
+            }
+            if (IConnectionPointContainer_SC_ *c = self->cpc_) {
+                self->cpc_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                c->Release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 public:
     ScriptConnPointObj(const GUID &iid, IConnectionPointContainer_SC_ *cpc) : iid_(iid), cpc_(cpc)
@@ -32319,7 +32570,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetConnectionInterface(GUID *pIID) override
     {
         if (!pIID || !tt_mem_writable(pIID, sizeof(GUID))) return E_POINTER;
@@ -32558,7 +32809,7 @@ class ScriptControlObj final : public IScriptControl_ {
             virtual HRESULT WINAPI EnumAdvise(void **) = 0;
         };
         IOleAdvHolder_sc *adv_holder_ = nullptr;
-        ~OleObjTearOff() { if (adv_holder_) adv_holder_->Release(); }
+        ~OleObjTearOff() = default;
         IOleAdvHolder_sc *ensure_adv()
         {
             IOleAdvHolder_sc *h = __atomic_load_n(&adv_holder_, __ATOMIC_ACQUIRE);
@@ -32801,7 +33052,20 @@ class ScriptControlObj final : public IScriptControl_ {
             IConnectionPointContainer_SC_ *cpc_;
             size_t pos_ = 0;
             explicit EnumCP(IConnectionPointContainer_SC_ *c, size_t p = 0) : cpc_(c), pos_(p) { cpc_->AddRef(); }
-            ~EnumCP() { cpc_->Release(); }
+            ~EnumCP() = default;
+            [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+            {
+                auto *self = static_cast<EnumCP *>(p);
+                if (!self || tt_unwind_ending) return;
+                if (IConnectionPointContainer_SC_ *c = self->cpc_) {
+                    tt::UnwindUndo retry(self, destroy);
+                    self->cpc_ = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    c->Release();
+                    retry.end();
+                }
+                delete self;
+            }
             HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
             {
                 HRESULT hr = S_OK;
@@ -32812,7 +33076,7 @@ class ScriptControlObj final : public IScriptControl_ {
                 return E_NOINTERFACE;
             }
             ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-            ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+            ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
             virtual HRESULT WINAPI Next(ULONG celt, IConnectionPoint_SC_ **rg, ULONG *fetched)
             {
                 if (celt > 1 && !fetched) return E_INVALIDARG;
@@ -33052,10 +33316,26 @@ class ScriptControlObj final : public IScriptControl_ {
         ScriptErrorObj *err_ = nullptr;
         ServiceProviderTearOff sp_to_{ this };
         SiteWindowTearOff win_to_{ this };
-        ~ScriptControlSiteObj()
+        ~ScriptControlSiteObj() = default;
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
         {
-            if (err_) err_->Release();
-            if (host_) host_->release();
+            auto *self = static_cast<ScriptControlSiteObj *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (self->err_ || self->host_) {
+                tt::UnwindUndo retry(self, destroy);
+                if (ScriptErrorObj *e = self->err_) {
+                    self->err_ = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    e->Release();
+                }
+                if (ScriptHostState *h = self->host_) {
+                    self->host_ = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    h->release();
+                }
+                retry.end();
+            }
+            delete self;
         }
     public:
         explicit ScriptControlSiteObj(HWND hwnd, bool allow_ui, ScriptHostState *host = nullptr, ScriptErrorObj *err = nullptr)
@@ -33083,7 +33363,7 @@ class ScriptControlObj final : public IScriptControl_ {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
         HRESULT WINAPI GetLCID(LCID *plcid) override
         {
             if (!plcid || !tt_mem_writable(plcid, sizeof(LCID))) return E_POINTER;
@@ -33175,18 +33455,26 @@ class ScriptControlObj final : public IScriptControl_ {
 
     ~ScriptControlObj()
     {
-        ScriptControlSiteObj *old_site = nullptr;
-        pthread_mutex_lock(&mu_);
-        old_site = site_; site_ = nullptr;
-        pthread_mutex_unlock(&mu_);
-        if (old_site) old_site->Release();
-        if (client_site_) client_site_->drop();
-        if (moniker_) moniker_->drop();
-        if (adv_sink_) adv_sink_->drop();
-        if (mods_) mods_->Release();
-        if (err_) err_->Release();
-        if (host_) host_->release_engine();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptControlObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->site_ || self->client_site_ || self->moniker_ || self->adv_sink_ ||
+            self->ole_to_.adv_holder_ || self->mods_ || self->err_ || self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (ScriptControlSiteObj *s = self->site_) { self->site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->Release(); }
+            if (auto *g = self->client_site_) { self->client_site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->drop(); }
+            if (auto *g = self->moniker_) { self->moniker_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->drop(); }
+            if (auto *g = self->adv_sink_) { self->adv_sink_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); g->drop(); }
+            if (auto *a = self->ole_to_.adv_holder_) { self->ole_to_.adv_holder_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); a->Release(); }
+            if (ScriptModuleCollectionObj *m = self->mods_) { self->mods_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->Release(); }
+            if (ScriptErrorObj *e = self->err_) { self->err_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); e->Release(); }
+            if (ScriptHostState *h = self->host_) { self->host_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); h->release_engine(); }
+            retry.end();
+        }
+        delete self;
     }
 public:
     ScriptControlObj()
@@ -33235,7 +33523,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -34788,22 +35076,42 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
     ~SAXXMLReaderObj()
     {
-        ComBox<SAXAttributesObj> ra; ra.swap(reader_attrs_);
-        ComBox<ISAXContentHandler_> c; c.swap(content_);
-        ComBox<ISAXErrorHandler_> e; e.swap(error_);
-        ComBox<IUnknown> d; d.swap(dtd_);
-        ComBox<IUnknown> r; r.swap(resolver_);
-        ComBox<IUnknown> vc; vc.swap(vb_content_);
-        ComBox<IUnknown> ve; ve.swap(vb_error_);
-        ComBox<IUnknown> vd; vd.swap(vb_dtd_);
-        ComBox<IUnknown> vr; vr.swap(vb_resolver_);
-        ComBox<IUnknown> sl; sl.swap(sax_lexical_);
-        ComBox<IUnknown> vl; vl.swap(vb_lexical_);
-        ComBox<IUnknown> sd; sd.swap(sax_decl_);
-        ComBox<IUnknown> vdc; vdc.swap(vb_decl_);
-        ComBox<IUnknown> sfp; sfp.swap(sax_filter_parent_);
-        ComBox<IUnknown> vfp; vfp.swap(vb_filter_parent_);
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SAXXMLReaderObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        auto drop_box = [](auto &box) {
+            if (auto *n = box.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+        };
+        if (self->reader_attrs_ || self->content_ || self->error_ || self->dtd_ || self->resolver_ ||
+            self->vb_content_ || self->vb_error_ || self->vb_dtd_ || self->vb_resolver_ ||
+            self->sax_lexical_ || self->vb_lexical_ || self->sax_decl_ || self->vb_decl_ ||
+            self->sax_filter_parent_ || self->vb_filter_parent_) {
+            tt::UnwindUndo retry(self, destroy);
+            drop_box(self->reader_attrs_);
+            drop_box(self->content_);
+            drop_box(self->error_);
+            drop_box(self->dtd_);
+            drop_box(self->resolver_);
+            drop_box(self->vb_content_);
+            drop_box(self->vb_error_);
+            drop_box(self->vb_dtd_);
+            drop_box(self->vb_resolver_);
+            drop_box(self->sax_lexical_);
+            drop_box(self->vb_lexical_);
+            drop_box(self->sax_decl_);
+            drop_box(self->vb_decl_);
+            drop_box(self->sax_filter_parent_);
+            drop_box(self->vb_filter_parent_);
+            retry.end();
+        }
+        delete self;
     }
 
     struct SaxParseCtx {
@@ -35872,7 +36180,7 @@ public:
         return tt_p2_web_sax_reader_qi(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
 
     HRESULT WINAPI getFeature(const WCHAR *pFeature, VARIANT_BOOL *pValue) override
     {
@@ -38467,10 +38775,27 @@ class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
 
     ~FreeThreadedXMLHTTP60Obj()
     {
-        ComBox<IUnknown> cb; cb.swap(callback_);
-        ComBox<ISequentialStream_> cs; cs.swap(custom_stream_);
         if (share_) { tt_http_share_free(share_); share_ = nullptr; }
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<FreeThreadedXMLHTTP60Obj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->callback_ || self->custom_stream_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->callback_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *n = self->custom_stream_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
     static DWORD WINAPI send_worker(void *arg)
@@ -38624,7 +38949,7 @@ public:
         return tt_p2_web_xhr_callback_qi(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
 
     HRESULT WINAPI Open(const WCHAR *method, const WCHAR *url, IUnknown *callback,
                         const WCHAR *user, const WCHAR *pass, const WCHAR *proxy_user, const WCHAR *proxy_pass) override
@@ -39965,7 +40290,7 @@ class HHCtrlObj final : public IHHCtrl_ {
         IOleAdvHolder_hh *adv_holder_ = nullptr;
         LONG ext_cx_ = 1000, ext_cy_ = 1000;
         explicit OleObjTearOff(HHCtrlObj *p) : p_(p) {}
-        ~OleObjTearOff() { if (site_) site_->unpin(); if (moniker_) moniker_->unpin(); if (adv_holder_) adv_holder_->Release(); pthread_mutex_destroy(&site_mu_); }
+        ~OleObjTearOff() { pthread_mutex_destroy(&site_mu_); }
         IOleAdvHolder_hh *ensure_adv()
         {
             IOleAdvHolder_hh *h = __atomic_load_n(&adv_holder_, __ATOMIC_ACQUIRE);
@@ -40134,6 +40459,19 @@ class HHCtrlObj final : public IHHCtrl_ {
     PersistTearOff persist_to_{ this };
     OleObjTearOff ole_to_{ this };
     ~HHCtrlObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HHCtrlObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->ole_to_.site_ || self->ole_to_.moniker_ || self->ole_to_.adv_holder_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *s = self->ole_to_.site_) { self->ole_to_.site_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); s->unpin(); }
+            if (auto *m = self->ole_to_.moniker_) { self->ole_to_.moniker_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->unpin(); }
+            if (auto *a = self->ole_to_.adv_holder_) { self->ole_to_.adv_holder_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); a->Release(); }
+            retry.end();
+        }
+        delete self;
+    }
 public:
     explicit HHCtrlObj(const GUID &c = CLSID_HHCtrl_) : clsid_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -40156,7 +40494,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -41094,13 +41432,30 @@ class ScriptletClassFactory final : public IClassFactory_P2_ {
 
     ~ScriptletClassFactory()
     {
-        for (IActiveScript_ *eng : templates_) {
-            if (eng) scrobj_close_release_eng(eng);
-        }
-        for (ScrobjScriptSite *st : template_sites_) {
-            if (st) st->Release();
-        }
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptletClassFactory *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->templates_.empty() || !self->template_sites_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->templates_.empty()) {
+                IActiveScript_ *eng = self->templates_.back();
+                self->templates_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (eng) scrobj_close_release_eng(eng);
+            }
+            while (!self->template_sites_.empty()) {
+                ScrobjScriptSite *st = self->template_sites_.back();
+                self->template_sites_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (st) st->Release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
     HRESULT ensure_templates()
@@ -41172,7 +41527,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;

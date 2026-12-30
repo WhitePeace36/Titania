@@ -6,6 +6,7 @@
 #include "mshtml_internal.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1609,10 +1610,31 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
 
     ~HtmlXhrObj()
     {
-        onreadystatechange_ = nullptr;
-        ontimeout_ = nullptr;
-        if (host_) host_->host_release();
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HtmlXhrObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->onreadystatechange_ || self->ontimeout_ || self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->onreadystatechange_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *n = self->ontimeout_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (IMshtmlDocumentHost *h = self->host_) {
+                self->host_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->host_release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -1683,20 +1705,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
-            tt::CallRefs refs;
-            auto hold_box = [&](tt::ComBox<IDispatch> &box) {
-                if (auto *n = box.detach())
-                    refs.hold(n, [](void *p) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<IDispatch> *>(p)->release(); });
-            };
-            if (IMshtmlDocumentHost *h = host_) {
-                host_ = nullptr;
-                refs.hold(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
-            }
-            hold_box(ontimeout_);
-            hold_box(onreadystatechange_);
-            delete this;
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -2391,7 +2400,20 @@ static void detach_xhr_req_locked(void *p, unsigned gen) { static_cast<HtmlXhrOb
 class HtmlXhrFactoryObj final : public IHTMLXMLHttpRequestFactory_x {
     LONG refs_ = 1;
     IMshtmlDocumentHost *host_;
-    ~HtmlXhrFactoryObj() { if (host_) host_->host_release(); }
+    ~HtmlXhrFactoryObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HtmlXhrFactoryObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IMshtmlDocumentHost *h = self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->host_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            h->host_release();
+            retry.end();
+        }
+        delete self;
+    }
 public:
     explicit HtmlXhrFactoryObj(IMshtmlDocumentHost *host) : host_(host)
     {
@@ -2411,7 +2433,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
@@ -2580,12 +2602,39 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
 
     ~HtmlXdrObj()
     {
-        onprogress_ = nullptr;
-        onerror_ = nullptr;
-        ontimeout_ = nullptr;
-        onload_ = nullptr;
-        if (host_) host_->host_release();
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HtmlXdrObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->onprogress_ || self->onerror_ || self->ontimeout_ || self->onload_ || self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->onprogress_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *n = self->onerror_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *n = self->ontimeout_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (auto *n = self->onload_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (IMshtmlDocumentHost *h = self->host_) {
+                self->host_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->host_release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -2704,22 +2753,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
-            tt::CallRefs refs;
-            auto hold_box = [&](tt::ComBox<IDispatch> &box) {
-                if (auto *n = box.detach())
-                    refs.hold(n, [](void *p) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<IDispatch> *>(p)->release(); });
-            };
-            if (IMshtmlDocumentHost *h = host_) {
-                host_ = nullptr;
-                refs.hold(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
-            }
-            hold_box(onload_);
-            hold_box(ontimeout_);
-            hold_box(onerror_);
-            hold_box(onprogress_);
-            delete this;
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -2955,7 +2989,20 @@ static void detach_xdr_req_locked(void *p, unsigned gen) { static_cast<HtmlXdrOb
 class HtmlXdrFactoryObj final : public IHTMLXDomainRequestFactory_x {
     LONG refs_ = 1;
     IMshtmlDocumentHost *host_;
-    ~HtmlXdrFactoryObj() { if (host_) host_->host_release(); }
+    ~HtmlXdrFactoryObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HtmlXdrFactoryObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IMshtmlDocumentHost *h = self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->host_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            h->host_release();
+            retry.end();
+        }
+        delete self;
+    }
 public:
     explicit HtmlXdrFactoryObj(IMshtmlDocumentHost *host) : host_(host)
     {
@@ -2975,7 +3022,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }

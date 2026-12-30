@@ -659,8 +659,25 @@ class AxEventSink final : public IDispatch {
 
     ~AxEventSink()
     {
-        handlers_.clear();
         pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AxEventSink *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->handlers_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->handlers_.empty()) {
+                auto it = self->handlers_.begin();
+                tt::ComBoxNode<IDispatch> *n = it->second.detach();
+                self->handlers_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -698,7 +715,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *p) override { if (!p || !tt_mem_writable(p, sizeof(UINT))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown_ax; }

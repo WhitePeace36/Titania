@@ -20,6 +20,7 @@
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
 #include "util/readdir.h"
+#include "util/readlink_str.h"
 #include "util/trash.h"
 
 #include <ctype.h>
@@ -463,8 +464,13 @@ public:
         snprintf(buf, sizeof(buf), "clsid:%s:", g);
         wstr w;
         for (char *ch = buf; *ch; ch++) w.push_back((WCHAR)(unsigned char)*ch);
-        *ppsz = co_dup_w(w);
-        return *ppsz ? S_OK : E_OUTOFMEMORY;
+        WCHAR *s = co_dup_w(w);
+        if (!s) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppsz, &s, sizeof(s))) {
+            tt_CoTaskMemFree(s);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(void *pbc, IMoniker_fs *pmkToLeft, WCHAR *pszDisplayName, ULONG *pchEaten, IMoniker_fs **pp) override
     {
@@ -606,22 +612,19 @@ bool read_trashinfo_orig_path(const std::string &info_path, const std::string &t
     }
     FILE *f = fdopen(fd, "rb");
     if (!f) { close(fd); return false; }
-    char *line = nullptr;
-    size_t cap = 0;
+    std::string line;
     bool found = false;
-    while (getline(&line, &cap, f) >= 0) {
-        if (strncmp(line, "Path=", 5) == 0) {
-            size_t n = strlen(line);
-            while (n > 5 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    while (tt_getline_str(f, line)) {
+        if (line.size() >= 5 && memcmp(line.data(), "Path=", 5) == 0) {
+            while (line.size() > 5 && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
             std::string decoded;
-            if (url_decode_safe(std::string(line + 5), decoded)) {
+            if (url_decode_safe(line.substr(5), decoded)) {
                 if (!top.empty() && decoded[0] != '/') decoded = top + "/" + decoded;
                 found = canonicalize_abs_unix_lexical(decoded, orig_path);
             }
             break;
         }
     }
-    free(line);
     fclose(f);
     return found;
 }

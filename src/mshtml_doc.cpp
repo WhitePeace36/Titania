@@ -10,6 +10,7 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -2135,7 +2136,19 @@ public:
         tt::ComBox<tt::IUnknown> elem_;
         BOOL primary_ = FALSE;
         explicit SegmentObj(tt::ComBox<tt::IUnknown> el) : elem_(std::move(el)) {}
-        ~SegmentObj() { elem_.reset(); pthread_mutex_destroy(&mu_); }
+        ~SegmentObj() { pthread_mutex_destroy(&mu_); }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<SegmentObj *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (auto *n = self->elem_.detach()) {
+                tt::UnwindUndo retry(self, destroy);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+                retry.end();
+            }
+            delete self;
+        }
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
             static constexpr GUID kIID_ISeg = { 0x3050F683, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
@@ -2148,7 +2161,7 @@ public:
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
         HRESULT WINAPI GetPointers(void *, void *) override { return S_OK; }
         HRESULT WINAPI GetElement(void **pp) override
         {
@@ -2192,7 +2205,26 @@ public:
         DWORD sel_type_ = 0;
         tt::ComBox<tt::IUnknown> listener_;
         explicit SelectionServicesObj(IMshtmlDocumentHost *h) : host_(h) { if (host_) host_->host_addref(); }
-        ~SelectionServicesObj() { listener_.reset(); if (host_) host_->host_release(); pthread_mutex_destroy(&mu_); }
+        ~SelectionServicesObj() { pthread_mutex_destroy(&mu_); }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<SelectionServicesObj *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (self->listener_ || self->host_) {
+                tt::UnwindUndo retry(self, destroy);
+                if (auto *n = self->listener_.detach()) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    n->release();
+                }
+                if (IMshtmlDocumentHost *h = self->host_) {
+                    self->host_ = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    h->host_release();
+                }
+                retry.end();
+            }
+            delete self;
+        }
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
             static constexpr GUID kIID_ISelSvc = { 0x3050F684, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
@@ -2202,7 +2234,7 @@ public:
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
         HRESULT WINAPI SetSelectionType(DWORD eType, void *pListener) override
         {
             tt::SelfPin<SelectionServicesObj> self_pin(this);
@@ -2633,7 +2665,20 @@ class MarkupPointerObj final : public IMarkupPointer2_dc {
     BOOL cling_ = FALSE;
     BOOL positioned_ = FALSE;
     LONG pos_ = 0;
-    ~MarkupPointerObj() { if (host_) host_->host_release(); }
+    ~MarkupPointerObj() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MarkupPointerObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IMshtmlDocumentHost *h = self->host_) {
+            tt::UnwindUndo retry(self, destroy);
+            self->host_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            h->host_release();
+            retry.end();
+        }
+        delete self;
+    }
 public:
     explicit MarkupPointerObj(IMshtmlDocumentHost *host) : host_(host) { if (host_) host_->host_addref(); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -2646,7 +2691,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI OwningDoc(void **ppDoc) override
     {
         if (!ppDoc || !tt_mem_writable(ppDoc, sizeof(void *))) return E_POINTER;

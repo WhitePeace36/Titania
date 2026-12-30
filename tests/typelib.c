@@ -1176,7 +1176,7 @@ static void test_hostile(void)
         }
         wr32(g, orig_len + (order ? ptr1 : ptr0) + 4, (LONG)(td_len + 10 * 8));   /* the middle: 10 levels */
         wr32(g, orig_len + (order ? ptr0 : ptr1) + 4, (LONG)td_len);              /* the head: 20 */
-        if (try_bytes(g, len)) { printf("FAIL: a %u-level type description chain loaded (order %d)\n", (unsigned)chain, order); fails++; }
+        if (!try_bytes(g, len)) { printf("FAIL: a %u-level acyclic type description chain failed to load (order %d)\n", (unsigned)chain, order); fails++; }
         free(g);
     }
     /* review 164 F7: TestOvl { LONG n; LONG m; BSTR s; } with a field moved: two integers may share bytes, a BSTR over an

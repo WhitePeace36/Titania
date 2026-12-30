@@ -27,6 +27,7 @@
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/box_vec.h"
 #include "util/stack_room.h"
 #include "util/call_refs.h"
@@ -76,7 +77,6 @@ constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYA
     DISP_E_EXCEPTION = (HRESULT)0x80020009, DISP_E_UNKNOWNINTERFACE = (HRESULT)0x80020001, TYPE_E_DLLFUNCTIONNOTFOUND = (HRESULT)0x8002802F,
     STG_E_SEEKERROR_TLB = (HRESULT)0x80030019, STG_E_READFAULT_TLB = (HRESULT)0x8003001E;
 constexpr DWORD REGKIND_DEFAULT = 0, REGKIND_REGISTER = 1, REGKIND_NONE = 2;
-constexpr int MAX_DEPTH = 16;   /* aliases, pointers, imports */
 constexpr USHORT MAX_DIMS = 64;  /* of a C array */
 TT_GUID(IID_ITypeInfo, 0x00020401, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_ITypeInfo2, 0x00020412, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
@@ -141,9 +141,8 @@ struct Reader {
     bool bad = false;
     bool oom = false;
     HRESULT err = TYPE_E_CANTLOADLIBRARY;
-    /* parsed type descriptions by offset / 8 (review 110-2 F7: one lookup each, not a scan): the copy, how many
-     * levels it has below it (counted against MAX_DEPTH wherever it is reused), 0 unseen / 1 being read / 2 read */
-    struct Memo { TYPEDESC *td; uint8_t state, height; };
+    /* parsed type descriptions by offset / 8: the copy and visit state (0 unseen / 1 active / 2 done) */
+    struct Memo { TYPEDESC *td; uint8_t state; };
     std::unique_ptr<Memo[]> memo;
     size_t memo_len = 0;
     explicit Reader(Lib &l) : L(l) {}
@@ -203,70 +202,92 @@ struct Reader {
     }
     TYPEDESC *keep_td(const TYPEDESC &t) { L.tds.push_back(t); return &L.tds.back(); }
     /* a type description: negative = a base type inline, else an offset into the type description table */
-    bool td(int32_t v, TYPEDESC &out, int depth, int *height = nullptr)
+    bool td(int32_t v, TYPEDESC &out)
     {
         memset(&out, 0, sizeof out);
-        if (height) *height = -1;   /* an inline description: no level of the segment */
         if (v < 0) {
             out.vt = (VARTYPE)(v & VT_TYPEMASK);
             if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY || out.vt == VT_CARRAY || out.vt == VT_USERDEFINED) return false;
             return true;
         }
-        if (depth > MAX_DEPTH || v % 8 || !seg(S_TYPEDESC, v, 8)) return false;
         if (!memo) {
             size_t cnt = (size_t)L.seg_len[S_TYPEDESC] / 8 + 1;
             memo.reset(new (std::nothrow) Memo[cnt]());
             if (!memo) { oom = true; return false; }
             memo_len = cnt;
         }
-        size_t mi = (size_t)v / 8, at = (size_t)L.seg_off[S_TYPEDESC] + (size_t)v;
-        if (mi >= memo_len) return false;
-        if (memo[mi].state == 1) return false;   /* a cycle: broken */
-        if (memo[mi].state == 2) {
-            /* too deep where it is used again: height is how far below it its deepest description lies, exactly
-             * what the first use checked (review 110 N7: the reuse was one level stricter, so a description that
-             * loaded used once failed the whole library used twice) */
-            if (depth + memo[mi].height > MAX_DEPTH) return false;
-            out = *memo[mi].td;
-            if (height) *height = memo[mi].height;
-            return true;
+        struct Frame { size_t mi; VARTYPE vt; USHORT dims; size_t arr_off; };
+        std::vector<Frame> stack;
+        auto clear_active = [&]() {
+            for (const Frame &f : stack) memo[f.mi].state = 0;
+        };
+        TYPEDESC cur{};
+        int32_t cur_v = v;
+        for (;;) {
+            if (cur_v < 0) {
+                cur.vt = (VARTYPE)(cur_v & VT_TYPEMASK);
+                if (cur.vt == VT_PTR || cur.vt == VT_SAFEARRAY || cur.vt == VT_CARRAY || cur.vt == VT_USERDEFINED) {
+                    clear_active();
+                    return false;
+                }
+                break;
+            }
+            if (cur_v % 8 || !seg(S_TYPEDESC, cur_v, 8)) { clear_active(); return false; }
+            size_t mi = (size_t)cur_v / 8, at = (size_t)L.seg_off[S_TYPEDESC] + (size_t)cur_v;
+            if (mi >= memo_len || memo[mi].state == 1) { clear_active(); return false; }
+            if (memo[mi].state == 2) { cur = *memo[mi].td; break; }
+            memo[mi].state = 1;
+            VARTYPE vt = (VARTYPE)(u16(at) & VT_TYPEMASK);
+            int32_t ref = i32(at + 4);
+            if (vt == VT_PTR || vt == VT_SAFEARRAY) {
+                if (!tt::try_vec_grow(stack, stack.size() + 1)) { memo[mi].state = 0; clear_active(); oom = true; return false; }
+                stack.push_back(Frame{ mi, vt, 0, 0 });
+                cur_v = ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref;
+            } else if (vt == VT_CARRAY) {
+                if (!seg(S_ARRAYDESC, ref, 8)) { memo[mi].state = 0; clear_active(); return false; }
+                size_t a = (size_t)L.seg_off[S_ARRAYDESC] + (size_t)ref;
+                USHORT dims = u16(a + 4);
+                /* at most 64 dimensions (review 110-2 F1: 65535 of them, nested, made descriptions of megabytes) */
+                if (!dims || dims > MAX_DIMS || !seg(S_ARRAYDESC, (int64_t)ref + 8, (int64_t)dims * 8)) {
+                    memo[mi].state = 0; clear_active(); return false;
+                }
+                if (!tt::try_vec_grow(stack, stack.size() + 1)) { memo[mi].state = 0; clear_active(); oom = true; return false; }
+                stack.push_back(Frame{ mi, vt, dims, a });
+                cur_v = i32(a);
+            } else {
+                memset(&cur, 0, sizeof cur);
+                cur.vt = vt;
+                if (vt == VT_USERDEFINED) cur.hreftype = (HREFTYPE)ref;
+                memo[mi].td = keep_td(cur);
+                memo[mi].state = 2;
+                break;
+            }
         }
-        memo[mi].state = 1;
-        int below = -1;
-        out.vt = (VARTYPE)(u16(at) & VT_TYPEMASK);
-        int32_t ref = i32(at + 4);
-        bool ok = true;
-        switch (out.vt) {
-        case VT_PTR: case VT_SAFEARRAY: {
-            TYPEDESC inner;
-            ok = td(ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref, inner, depth + 1, &below);
-            if (ok) out.lptdesc = keep_td(inner);
-            break;
+        for (size_t i = stack.size(); i-- > 0;) {
+            const Frame &f = stack[i];
+            TYPEDESC next{};
+            next.vt = f.vt;
+            if (f.vt == VT_PTR || f.vt == VT_SAFEARRAY) {
+                next.lptdesc = keep_td(cur);
+            } else {
+                size_t bsz = sizeof(ARRAYDESC) + (size_t)f.dims * sizeof(SAFEARRAYBOUND);
+                std::vector<uint8_t> b;
+                if (!tt::try_vec_grow(b, bsz)) { clear_active(); oom = true; return false; }
+                b.resize(bsz);
+                ARRAYDESC *ad = (ARRAYDESC *)b.data();
+                ad->tdescElem = cur; ad->cDims = f.dims;
+                for (USHORT k = 0; k < f.dims; k++) {
+                    ad->rgbounds[k].cElements = (ULONG)i32(f.arr_off + 8 + k * 8u);
+                    ad->rgbounds[k].lLbound = i32(f.arr_off + 12 + k * 8u);
+                }
+                L.blobs.push_back(std::move(b));
+                next.lpadesc = (ARRAYDESC *)L.blobs.back().data();
+            }
+            memo[f.mi].td = keep_td(next);
+            memo[f.mi].state = 2;
+            cur = next;
         }
-        case VT_CARRAY: {
-            if (!seg(S_ARRAYDESC, ref, 8)) { ok = false; break; }
-            size_t a = (size_t)L.seg_off[S_ARRAYDESC] + (size_t)ref;
-            USHORT dims = u16(a + 4);
-            /* at most 64 dimensions (review 110-2 F1: 65535 of them, nested, made descriptions of megabytes) */
-            if (!dims || dims > MAX_DIMS || !seg(S_ARRAYDESC, (int64_t)ref + 8, (int64_t)dims * 8)) { ok = false; break; }
-            TYPEDESC el;
-            if (!(ok = td(i32(a), el, depth + 1, &below))) break;
-            std::vector<uint8_t> b(sizeof(ARRAYDESC) + (size_t)dims * sizeof(SAFEARRAYBOUND));
-            ARRAYDESC *ad = (ARRAYDESC *)b.data();
-            ad->tdescElem = el; ad->cDims = dims;
-            for (USHORT k = 0; k < dims; k++) { ad->rgbounds[k].cElements = (ULONG)i32(a + 8 + k * 8u); ad->rgbounds[k].lLbound = i32(a + 12 + k * 8u); }
-            L.blobs.push_back(std::move(b));
-            out.lpadesc = (ARRAYDESC *)L.blobs.back().data();
-            break;
-        }
-        case VT_USERDEFINED: out.hreftype = (HREFTYPE)ref; break;
-        }
-        if (!ok) return false;
-        int span = below + 1;   /* the levels of the segment below this one */
-        memo[mi].td = keep_td(out);
-        memo[mi].height = (uint8_t)span;
-        memo[mi].state = 2;
-        if (height) *height = span;
+        out = cur;
         return true;
     }
     /* a constant: negative = vt and a 26-bit value inline, else vt and data in the custom data segment */
@@ -341,7 +362,7 @@ bool Reader::type(int idx, Type &t)
     t.size = (ULONG)i32(ti + 0x50);
     int32_t dt1 = i32(ti + 0x54);
     if (bad || !t.name) return false;
-    if (t.kind == TKIND_ALIAS && !td(dt1, t.alias, 0)) return false;
+    if (t.kind == TKIND_ALIAS && !td(dt1, t.alias)) return false;
     if (t.kind == TKIND_MODULE && dt1 != -1) t.dllname = string(dt1);
     if (t.kind == TKIND_COCLASS) {   /* implemented interfaces: a chain of reference records */
         int32_t r = dt1;
@@ -388,7 +409,7 @@ bool Reader::type(int idx, Type &t)
             int64_t fixed = 24 + (int64_t)nargs * 12 + (defaults ? (int64_t)nargs * 4 : 0);
             if (fixed > len || f.nopt > nargs || f.funckind > FUNC_DISPATCH ||
                 !(f.invkind == 1 || f.invkind == 2 || f.invkind == 4 || f.invkind == 8)) return false;
-            if (!td(i32(r + 4), f.ret, 0)) return false;
+            if (!td(i32(r + 4), f.ret)) return false;
             int nopt = (int)((len - fixed) / 4);   /* the optional fields present */
             f.helpctx = nopt > 0 ? (DWORD)i32(r + 24) : 0;
             f.doc = nopt > 1 ? string(i32(r + 28)) : nullptr;
@@ -402,7 +423,7 @@ bool Reader::type(int idx, Type &t)
             size_t pi = r + (size_t)len - (size_t)nargs * 12, di = pi - (size_t)nargs * 4;
             for (int a = 0; a < nargs; a++) {
                 Param p{};
-                if (!td(i32(pi + a * 12u), p.td, 0)) return false;
+                if (!td(i32(pi + a * 12u), p.td)) return false;
                 p.name = name(i32(pi + a * 12u + 4)); p.hash = last_hash;
                 p.flags = (USHORT)i32(pi + a * 12u + 8);
                 p.cust = nopt > 7 + a ? i32(r + 52 + 4u * a) : -1;   /* field 7 + a (review 110 N8) */
@@ -421,7 +442,7 @@ bool Reader::type(int idx, Type &t)
             v.memid = memid; v.name = nm; v.hash = nh;
             v.flags = (WORD)i32(r + 8);
             v.varkind = u16(r + 12);
-            if (v.varkind > VAR_DISPATCH || !td(i32(r + 4), v.td, 0)) return false;
+            if (v.varkind > VAR_DISPATCH || !td(i32(r + 4), v.td)) return false;
             int32_t ov = i32(r + 16);
             tt_VariantInit(&v.value);
             if (v.varkind == VAR_CONST) { if (!value(ov, &v.value)) return false; }
@@ -620,12 +641,14 @@ public:
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override;
     HRESULT WINAPI GetMops(MEMBERID, BSTR *m) override
     {
-        if (!m || !tt_mem_writable(m, sizeof(BSTR))) return E_INVALIDARG;
+        if (!m) return E_INVALIDARG;
+        BSTR nil = nullptr;
+        if (!tt_probe_poke_copy(m, &nil, sizeof(nil))) return E_INVALIDARG;
         if (!t->mops.empty()) {
-            *m = tt_alloc_bstr(t->mops);
-            return *m ? S_OK : E_OUTOFMEMORY;
+            BSTR b = tt_alloc_bstr(t->mops);
+            if (!b) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(m, &b, sizeof(b))) { tt_SysFreeString(b); return E_INVALIDARG; }
         }
-        *m = nullptr;
         return S_OK;
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **tl, UINT *idx) override;
@@ -671,11 +694,50 @@ public:
     {
         for (TypeInfoImpl *i : infos) delete i;
         for (TypeInfoImpl *i : ifaces) delete i;
-        for (Type &t : L.types) {
-            for (Func &f : t.funcs) for (Param &p : f.params) tt_VariantClear(&p.def);
-            for (Var &v : t.vars) tt_VariantClear(&v.value);
-        }
         pthread_mutex_destroy(&lock);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TypeLibImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::UnwindUndo retry(self, destroy);
+            auto drain_infos = [](std::vector<TypeInfoImpl *> &vec) {
+                for (TypeInfoImpl *ti : vec) {
+                    if (!ti) continue;
+                    while (!ti->held.empty()) {
+                        ITypeInfo *h = ti->held.back();
+                        ti->held.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (h) h->Release();
+                    }
+                }
+            };
+            drain_infos(self->infos);
+            drain_infos(self->ifaces);
+            for (Type &t : self->L.types) {
+                for (Func &f : t.funcs) {
+                    for (Param &pm : f.params) {
+                        if (pm.def.vt != VT_EMPTY) {
+                            VARIANT tmp = pm.def;
+                            pm.def.vt = VT_EMPTY;
+                            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                            tt_VariantClear(&tmp);
+                        }
+                    }
+                }
+                for (Var &v : t.vars) {
+                    if (v.value.vt != VT_EMPTY) {
+                        VARIANT tmp = v.value;
+                        v.value.vt = VT_EMPTY;
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt_VariantClear(&tmp);
+                    }
+                }
+            }
+            retry.end();
+        }
+        delete self;
     }
     bool finish()
     {
@@ -716,7 +778,7 @@ public:
             tt::ScopedLock l(cache_lock);
             for (TypeLibImpl **p = &cache_head; *p; p = &(*p)->next) if (*p == this) { *p = next; break; }
         }
-        delete this;
+        TT_COM_COLD(destroy(this));
         return 0;
     }
     UINT WINAPI GetTypeInfoCount() override { return (UINT)infos.size(); }
@@ -786,7 +848,7 @@ public:
     }
     HRESULT WINAPI GetAllCustData(CUSTDATA *c) override;
     /* the type behind an hreftype of this library */
-    HRESULT ref_info(HREFTYPE h, ITypeInfo **out, int depth);
+    HRESULT ref_info(HREFTYPE h, ITypeInfo **out);
 };
 
 /* ------------------------------------------------------------------ custom data */
@@ -856,10 +918,9 @@ TypeInfoImpl *our_info(ITypeInfo *ti)
 
 /* hreftypes: an offset into the type table (a multiple of 0x64), that | 2 for the interface view of a dual
  * (GetRefTypeOfImplType(-1)), or an offset into the import table | 1 (a type of another library) */
-HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out, int depth)
+HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out)
 {
     *out = nullptr;
-    if (depth > MAX_DEPTH) return TYPE_E_ELEMENTNOTFOUND;
     if (h == (HREFTYPE)-1) return TYPE_E_ELEMENTNOTFOUND;
     if (!(h & 1)) {
         bool view = h & 2;
@@ -937,11 +998,8 @@ TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), i
 }
 TypeInfoImpl::~TypeInfoImpl()
 {
-    {
-        tt::ScopedLock lk(g_live_typeinfos_lock);
-        g_live_typeinfos.erase(this);
-    }
-    for (ITypeInfo *h : held) h->Release();
+    tt::ScopedLock lk(g_live_typeinfos_lock);
+    g_live_typeinfos.erase(this);
 }
 HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
 {
@@ -998,22 +1056,27 @@ void TypeInfoImpl::build_disp()
         HREFTYPE href = t->impls[0].href;
         if (lib->L.dispatch_href == -1 || href != (HREFTYPE)lib->L.dispatch_href) {
             is_syntax2 = true;
-            if (lib->ref_info(href, &cur, 0) < 0) cur = nullptr;
+            if (lib->ref_info(href, &cur) < 0) cur = nullptr;
         }
     }
-    for (int depth = 0; cur && depth < MAX_DEPTH; depth++) {
+    std::unordered_set<TypeInfoImpl *> seen;
+    for (bool first = true; cur; first = false) {
         TypeInfoImpl *o = our_info(cur);
         cur->Release();
         cur = nullptr;
         if (!o) break;
-        if (is_syntax2 && depth == 0 && o->t->guid == IID_IDispatch_) { o->Release(); break; }
+        if (is_syntax2 && first && o->t->guid == IID_IDispatch_) { o->Release(); break; }
+        TypeInfoImpl *iv = o->iface();
+        if (seen.count(iv)) { o->Release(); break; }
+        if (!tt::try_hash_insert_probe(seen)) { o->Release(); break; }
+        seen.insert(iv);
         if (o->lib == lib) o->Release();   /* (a reference to our own library would keep it alive for ever) */
         else local_held.push_back(o);      /* keeps the other library alive */
-        o = o->iface();
+        o = iv;
         chain.push_back(o);
         HREFTYPE h;
         ITypeInfo *b = nullptr;
-        if (!o->t->impls.empty() && o->GetRefTypeOfImplType(0, &h) >= 0 && o->lib->ref_info(h, &b, 0) >= 0) cur = b;
+        if (!o->t->impls.empty() && o->GetRefTypeOfImplType(0, &h) >= 0 && o->lib->ref_info(h, &b) >= 0) cur = b;
     }
     if (cur) cur->Release();
     {
@@ -1033,27 +1096,50 @@ void TypeInfoImpl::build_disp()
 
 /* ------------------------------------------------------------------ descriptions (one heap block each) */
 namespace {
-size_t td_extra(const TYPEDESC &t, int depth = 0)
+bool td_extra(const TYPEDESC &t, size_t *out)
 {
-    if (depth > MAX_DEPTH) return 0;
-    if (t.vt == VT_PTR || t.vt == VT_SAFEARRAY) return sizeof(TYPEDESC) + td_extra(*t.lptdesc, depth + 1);
-    if (t.vt == VT_CARRAY) return sizeof(ARRAYDESC) + t.lpadesc->cDims * sizeof(SAFEARRAYBOUND) + td_extra(t.lpadesc->tdescElem, depth + 1);
-    return 0;
+    size_t total = 0;
+    const TYPEDESC *cur = &t;
+    for (;;) {
+        if (cur->vt == VT_PTR || cur->vt == VT_SAFEARRAY) {
+            if (!cur->lptdesc) break;
+            if (__builtin_add_overflow(total, sizeof(TYPEDESC), &total)) return false;
+            cur = cur->lptdesc;
+        } else if (cur->vt == VT_CARRAY) {
+            if (!cur->lpadesc) break;
+            size_t sz = sizeof(ARRAYDESC) + cur->lpadesc->cDims * sizeof(SAFEARRAYBOUND);
+            if (__builtin_add_overflow(total, sz, &total)) return false;
+            cur = &cur->lpadesc->tdescElem;
+        } else {
+            break;
+        }
+    }
+    *out = total;
+    return true;
 }
-void td_copy(TYPEDESC &dst, const TYPEDESC &src, uint8_t *&p, int depth = 0)
+void td_copy(TYPEDESC &dst, const TYPEDESC &src, uint8_t *&p)
 {
-    dst = src;
-    if (depth > MAX_DEPTH) return;
-    if (src.vt == VT_PTR || src.vt == VT_SAFEARRAY) {
-        TYPEDESC *n = (TYPEDESC *)p; p += sizeof(TYPEDESC);
-        td_copy(*n, *src.lptdesc, p, depth + 1);
-        dst.lptdesc = n;
-    } else if (src.vt == VT_CARRAY) {
-        size_t sz = sizeof(ARRAYDESC) + src.lpadesc->cDims * sizeof(SAFEARRAYBOUND);
-        ARRAYDESC *a = (ARRAYDESC *)p; p += sz;
-        memcpy(a, src.lpadesc, sz);
-        td_copy(a->tdescElem, src.lpadesc->tdescElem, p, depth + 1);
-        dst.lpadesc = a;
+    TYPEDESC *d = &dst;
+    const TYPEDESC *s = &src;
+    for (;;) {
+        *d = *s;
+        if (s->vt == VT_PTR || s->vt == VT_SAFEARRAY) {
+            if (!s->lptdesc) break;
+            TYPEDESC *n = (TYPEDESC *)p; p += sizeof(TYPEDESC);
+            d->lptdesc = n;
+            d = n;
+            s = s->lptdesc;
+        } else if (s->vt == VT_CARRAY) {
+            if (!s->lpadesc) break;
+            size_t sz = sizeof(ARRAYDESC) + s->lpadesc->cDims * sizeof(SAFEARRAYBOUND);
+            ARRAYDESC *a = (ARRAYDESC *)p; p += sz;
+            memcpy(a, s->lpadesc, sz);
+            d->lpadesc = a;
+            d = &a->tdescElem;
+            s = &s->lpadesc->tdescElem;
+        } else {
+            break;
+        }
     }
 }
 constexpr size_t al(size_t n) { return (n + 15) & ~(size_t)15; }
@@ -1064,7 +1150,8 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     if (!out) return E_INVALIDARG;
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    size_t n = al(sizeof(TYPEATTR)) + td_extra(t->alias);
+    size_t extra = 0, n = al(sizeof(TYPEATTR));
+    if (!td_extra(t->alias, &extra) || __builtin_add_overflow(n, extra, &n)) return E_OUTOFMEMORY;
     TYPEATTR *a = (TYPEATTR *)xalloc(n);
     if (!a) return E_OUTOFMEMORY;
     tt::SelfPin<TypeInfoImpl> self_pin(this);
@@ -1156,19 +1243,33 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
         for (size_t k = 0; k < disp_owners.size(); k++)
             if (disp_owners[k] == owner) { href_tag = (HREFTYPE)((k + 1) << 26); break; }
     }
-    auto tag_td = [&](auto &self, TYPEDESC &td, int depth) -> void {
-        if (depth > MAX_DEPTH || !href_tag) return;
-        if (td.vt == VT_USERDEFINED) td.hreftype = (td.hreftype & 0x03FFFFFFu) | href_tag;
-        else if ((td.vt == VT_PTR || td.vt == VT_SAFEARRAY) && td.lptdesc) self(self, *td.lptdesc, depth + 1);
-        else if (td.vt == VT_CARRAY && td.lpadesc) self(self, td.lpadesc->tdescElem, depth + 1);
+    auto tag_td = [&](TYPEDESC &td) -> void {
+        if (!href_tag) return;
+        TYPEDESC *cur = &td;
+        for (;;) {
+            if (cur->vt == VT_USERDEFINED) {
+                cur->hreftype = (cur->hreftype & 0x03FFFFFFu) | href_tag;
+                break;
+            } else if ((cur->vt == VT_PTR || cur->vt == VT_SAFEARRAY) && cur->lptdesc) {
+                cur = cur->lptdesc;
+            } else if (cur->vt == VT_CARRAY && cur->lpadesc) {
+                cur = &cur->lpadesc->tdescElem;
+            } else {
+                break;
+            }
+        }
     };
-    /* checked sums (review 110-2 F1); the parser bounds each description (MAX_DIMS, MAX_DEPTH) */
+    /* checked sums (review 110-2 F1) */
     std::vector<const Param *> shown;
     for (size_t k = 0; k < f->params.size(); k++) if (!hidden_param(*f, k)) shown.push_back(&f->params[k]);
     const TYPEDESC ret = disp_ret(*f);
-    size_t np = shown.size(), n = al(sizeof(FUNCDESC)) + al(np * sizeof(ELEMDESC)) + td_extra(ret);
-    for (const Param *p : shown)
-        if (__builtin_add_overflow(n, td_extra(p->td) + (p->def.vt != VT_EMPTY ? al(sizeof(PARAMDESCEX)) + 16 : 0), &n)) return E_OUTOFMEMORY;
+    size_t np = shown.size(), ret_extra = 0, n = al(sizeof(FUNCDESC)) + al(np * sizeof(ELEMDESC));
+    if (!td_extra(ret, &ret_extra) || __builtin_add_overflow(n, ret_extra, &n)) return E_OUTOFMEMORY;
+    for (const Param *p : shown) {
+        size_t pe = 0, pd = (p->def.vt != VT_EMPTY ? al(sizeof(PARAMDESCEX)) + 16 : 0);
+        if (!td_extra(p->td, &pe) || __builtin_add_overflow(pe, pd, &pe) || __builtin_add_overflow(n, pe, &n))
+            return E_OUTOFMEMORY;
+    }
     if (__builtin_add_overflow(n, (size_t)16, &n)) return E_OUTOFMEMORY;
     FUNCDESC *d = (FUNCDESC *)xalloc(n);
     if (!d) return E_OUTOFMEMORY;
@@ -1183,12 +1284,12 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
     d->lprgelemdescParam = np ? (ELEMDESC *)p : nullptr;
     p += al(np * sizeof(ELEMDESC));
     td_copy(d->elemdescFunc.tdesc, ret, p);
-    tag_td(tag_td, d->elemdescFunc.tdesc, 0);
+    tag_td(d->elemdescFunc.tdesc);
     for (size_t k = 0; k < np; k++) {
         const Param &pa = *shown[k];
         ELEMDESC &e = d->lprgelemdescParam[k];
         td_copy(e.tdesc, pa.td, p);
-        tag_td(tag_td, e.tdesc, 0);
+        tag_td(e.tdesc);
         e.paramdesc.wParamFlags = pa.flags;
         if (pa.def.vt != VT_EMPTY) {
             p = (uint8_t *)(((uintptr_t)p + 15) & ~(uintptr_t)15);
@@ -1233,7 +1334,9 @@ HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
     *out = nullptr;
     if (i >= t->vars.size()) return TYPE_E_ELEMENTNOTFOUND;
     const Var &v = t->vars[i];
-    VARDESC *d = (VARDESC *)xalloc(al(sizeof(VARDESC)) + al(sizeof(VARIANT)) + td_extra(v.td));
+    size_t extra = 0, n = al(sizeof(VARDESC)) + al(sizeof(VARIANT));
+    if (!td_extra(v.td, &extra) || __builtin_add_overflow(n, extra, &n)) return E_OUTOFMEMORY;
+    VARDESC *d = (VARDESC *)xalloc(n);
     if (!d) return E_OUTOFMEMORY;
     uint8_t *p = (uint8_t *)d + al(sizeof(VARDESC));
     d->memid = v.memid; d->wVarFlags = v.flags; d->varkind = v.varkind;
@@ -1265,23 +1368,28 @@ void WINAPI TypeInfoImpl::ReleaseVarDesc(VARDESC *d)
 
 /* ------------------------------------------------------------------ names and documentation */
 /* calls on a base type info: a damaged library may make a type its own base (directly or through others) */
-static thread_local int base_depth;
+struct BaseCall;
+static thread_local BaseCall *base_call_head;
 struct BaseCall {
     struct Drain { __attribute__((always_inline)) Drain() { tt_undo_left(); } } drain_;
-    int saved = 0;
+    const TypeInfoImpl *node;
+    BaseCall *prev;
     tt::UnwindUndo undo;
     bool ok;
-    __attribute__((always_inline)) BaseCall()
-        : undo([&] { return (void *)(uintptr_t)(saved = base_depth); },
-               [](void *p) { base_depth = (int)(uintptr_t)p; }),
-          ok(saved < MAX_DEPTH)
+    __attribute__((always_inline)) explicit BaseCall(const TypeInfoImpl *ti)
+        : node(ti),
+          prev(base_call_head),
+          undo(static_cast<void *>(prev), [](void *p) { base_call_head = static_cast<BaseCall *>(p); }),
+          ok(!tt_stack_ends(65536))
     {
-        if (ok) base_depth = saved + 1;
+        for (BaseCall *c = prev; ok && c; c = c->prev)
+            if (c->node == ti) ok = false;
+        if (ok) base_call_head = this;
         else undo.end();
     }
     __attribute__((always_inline)) ~BaseCall()
     {
-        if (ok) { undo.back(); base_depth = saved; }
+        if (ok) { undo.back(); base_call_head = prev; }
     }
     BaseCall(const BaseCall &) = delete;
     BaseCall &operator=(const BaseCall &) = delete;
@@ -1305,7 +1413,7 @@ HRESULT WINAPI TypeInfoImpl::GetNames(MEMBERID id, BSTR *names, UINT max, UINT *
     }
     for (const Var &v : t->vars)
         if (v.memid == id) { if (max) names[(*got)++] = bstr(v.name); return S_OK; }
-    BaseCall bc;
+    BaseCall bc(this);
     if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {   /* inherited */
         HREFTYPE h; ITypeInfo *b = nullptr;
         if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0 && b) {
@@ -1339,7 +1447,7 @@ HRESULT WINAPI TypeInfoImpl::GetIDsOfNames(WCHAR **names, UINT n, MEMBERID *ids)
     }
     for (const Var &v : t->vars)
         if (v.name && wieq(v.name, names[0])) { ids[0] = v.memid; return n > 1 ? DISP_E_UNKNOWNNAME : S_OK; }
-    BaseCall bc;
+    BaseCall bc(this);
     if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {
         HREFTYPE h; ITypeInfo *b = nullptr;
         if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0 && b) {
@@ -1363,7 +1471,7 @@ HRESULT WINAPI TypeInfoImpl::GetDocumentation(MEMBERID id, BSTR *name, BSTR *doc
     }
     for (const Var &v : t->vars) if (!found && v.memid == id) { nm = v.name; dc = v.doc; c = v.helpctx; found = true; }
     if (!found) {
-        BaseCall bc;
+        BaseCall bc(this);
         if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {
             HREFTYPE h; ITypeInfo *b = nullptr;
             if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0 && b) {
@@ -1466,7 +1574,7 @@ HRESULT WINAPI TypeInfoImpl::GetRefTypeInfo(HREFTYPE h, ITypeInfo **out)
         size_t oidx = (size_t)((h >> 26) - 1);
         if (oidx < disp_owners.size()) return disp_owners[oidx]->GetRefTypeInfo(h & 0x03FFFFFFu, out);
     }
-    return lib->ref_info(h, out, 0);
+    return lib->ref_info(h, out);
 }
 HRESULT WINAPI TypeInfoImpl::CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out)
 {
@@ -1615,7 +1723,7 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG h, WORD flags, ITypeInfo **
             return S_OK;
         }
     if (name_seen) return TYPE_E_TYPEMISMATCH;   /* the name, not with that invoke kind */
-    BaseCall bc;
+    BaseCall bc(ti);
     if (bc.ok && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
         HREFTYPE href; ITypeInfo *b = nullptr; ITypeComp *c = nullptr;
         if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &b) >= 0 && b) {
@@ -1792,14 +1900,27 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
 namespace {
 /* what a type is passed as: a base vt (aliases followed, enums VT_I4), or an interface with its IID */
 struct RType { VARTYPE vt; GUID iid; bool iface; };
-HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, ITypeInfo **rec = nullptr)
+struct ResolveFrame {
+    ITypeInfo *owner;
+    HREFTYPE href;
+    bool has_href;
+    const TYPEDESC *td;
+    const ResolveFrame *prev;
+};
+HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec = nullptr, const ResolveFrame *seen = nullptr)
 {
     r.iface = false; r.iid = IID_IUnknown;
-    if (depth > MAX_DEPTH) return TYPE_E_ELEMENTNOTFOUND;
+    if (tt_stack_ends(65536)) return TYPE_E_ELEMENTNOTFOUND;
+    for (const ResolveFrame *f = seen; f; f = f->prev) {
+        if (f->td == &td) return TYPE_E_ELEMENTNOTFOUND;
+        if (td.vt == VT_USERDEFINED && f->has_href && f->owner == owner && f->href == td.hreftype)
+            return TYPE_E_ELEMENTNOTFOUND;
+    }
+    ResolveFrame frame{ owner, td.vt == VT_USERDEFINED ? td.hreftype : 0u, td.vt == VT_USERDEFINED, &td, seen };
     if (td.vt == VT_PTR) {
         if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC))) return DISP_E_BADVARTYPE;
         if (td.lptdesc->vt == VT_USERDEFINED) {   /* IFoo *: the interface */
-            HRESULT hr = resolve(owner, *td.lptdesc, r, depth + 1);
+            HRESULT hr = resolve(owner, *td.lptdesc, r, nullptr, &frame);
             if (hr < 0 || r.iface) return hr;
             r.vt = VT_PTR; r.iface = false;
             return S_OK;
@@ -1808,7 +1929,7 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
     if (td.vt == VT_SAFEARRAY) {   /* SAFEARRAY(T): VT_ARRAY | T, as a VARIANT carries it (review 110-2 F3) */
         if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC))) return DISP_E_BADVARTYPE;
         RType e;
-        HRESULT hr = resolve(owner, *td.lptdesc, e, depth + 1);
+        HRESULT hr = resolve(owner, *td.lptdesc, e, nullptr, &frame);
         if (hr < 0) return hr;
         if (e.vt & (VT_ARRAY | VT_BYREF) || e.vt == VT_PTR || e.vt == VT_CARRAY || e.vt == VT_VOID) return DISP_E_BADVARTYPE;
         r.vt = (VARTYPE)(VT_ARRAY | e.vt);
@@ -1856,7 +1977,7 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
         return E_POINTER;
     }
     switch (a->typekind) {
-    case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, depth + 1, rec); break;
+    case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, rec, &frame); break;
     case TKIND_ENUM: r.vt = VT_I4; break;
     case TKIND_INTERFACE: r.vt = (a->wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; r.iface = true; r.iid = a->guid; break;
     case TKIND_DISPATCH: r.vt = VT_DISPATCH; r.iface = true; r.iid = a->guid; break;
@@ -1962,7 +2083,7 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
     HRESULT hr;
     if (td.vt == VT_PTR) {
         ITypeInfo *rti = nullptr;
-        hr = resolve(owner, *td.lptdesc, r, 0, &rti);
+        hr = resolve(owner, *td.lptdesc, r, &rti);
         struct SafeTiRel { ITypeInfo *&p; ~SafeTiRel() { tt::com_release_safe(p); } } rti_ref{rti};
         if (hr < 0) return hr;
         if (!(r.iface && td.lptdesc->vt == VT_USERDEFINED)) {   /* (IFoo * is the interface itself, below) */
@@ -2188,7 +2309,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                 if (!(p.flags & (PARAMFLAG_FRETVAL | PARAMFLAG_FLCID))) gnin++;
             if ((gnin == 0 && dpl.cArgs <= 1) || (gnin > 0 && dpl.cArgs == gnin + 1)) return DISP_E_BADPARAMCOUNT;
         }
-        BaseCall bc;
+        BaseCall bc(ti);
         if (bc.ok && !seen && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
             HREFTYPE h; ITypeInfo *b = nullptr;
             if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0 && b) {
@@ -2424,7 +2545,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             RType r;
             if (p.td.vt != VT_PTR) { hr = DISP_E_BADVARTYPE; break; }
             ITypeInfo *rti = nullptr;
-            hr = resolve(ti, *p.td.lptdesc, r, 0, &rti);
+            hr = resolve(ti, *p.td.lptdesc, r, &rti);
             if (hr >= 0 && r.vt == VT_RECORD) {   /* a UDT: the callee fills a record of the type's size (review 110-2 F3) */
                 hr = rti ? tt_GetRecordInfoFromTypeInfo(rti, &ist->rv_rec) : DISP_E_BADVARTYPE;   /* (a union has none) */
                 if (hr >= 0) {
@@ -2738,9 +2859,9 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
             hr = rd.oom ? E_OUTOFMEMORY : rd.err;
             if (!rd.oom) TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full.c_str()).c_str());
         }
-        if (hr < 0) { delete tl; return hr; }
+        if (hr < 0) { TypeLibImpl::destroy(tl); return hr; }
         tl->L.flags |= 0x8 /* LIBFLAG_FHASDISKIMAGE */;
-        if (!tl->finish()) { delete tl; return E_OUTOFMEMORY; }
+        if (!tl->finish()) { TypeLibImpl::destroy(tl); return E_OUTOFMEMORY; }
         tl->key = key;
         tt::ScopedLock l(cache_lock);
         tl->next = cache_head;
@@ -3036,8 +3157,10 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
             std::basic_string<WCHAR> val;
             bool oom = false;
             if (reg_get_sz(hk, tt::U16(sub).c_str(), 2u /* RRF_RT_REG_SZ */, val, &oom) && !val.empty()) {
-                *path = tt_SysAllocString(val.c_str());
-                hr = *path ? S_OK : E_OUTOFMEMORY;
+                BSTR b = tt_SysAllocString(val.c_str());
+                if (!b) { hr = E_OUTOFMEMORY; break; }
+                if (!tt_poke(path, b)) { tt_SysFreeString(b); hr = E_POINTER; break; }
+                hr = S_OK;
             } else if (oom) {
                 hr = E_OUTOFMEMORY;
                 break;
@@ -4482,6 +4605,7 @@ public:
     struct ItfSub { void *const *vtbl; PSOAProxyBuffer *owner; };
     ItfSub itf_sub = { nullptr, this }; /* interface pointer handed to caller is &itf_sub */
 private:
+    LONG own_refs_ = 1;
     PsoaIfaceInfo info_;
     std::vector<void *> vtbl_;
     tt::IUnknown *outer_ = nullptr;
@@ -4724,8 +4848,32 @@ public:
     }
     ~PSOAProxyBuffer()
     {
-        Disconnect();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PSOAProxyBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::ComBoxNode<IRpcChannelBuffer_oa> *old = nullptr;
+        {
+            tt::ScopedLock l(self->mu_);
+            old = self->chan_;
+            self->chan_ = nullptr;
+        }
+        if (old) {
+            tt::UnwindUndo retry(self, destroy);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            old->release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4888,6 +5036,7 @@ __attribute__((cdecl, used)) uint32_t tt_psoa_proxy_call32(uint32_t slot, uint8_
 
 namespace {
 class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
+    LONG own_refs_ = 1;
     GUID iid_;
     PsoaIfaceInfo info_;
     tt::ComBoxNode<tt::IUnknown> *server_ = nullptr;
@@ -5230,8 +5379,32 @@ public:
     explicit PSOAStubBuffer(const GUID &iid, PsoaIfaceInfo &&info) : iid_(iid), info_(std::move(info)) {}
     ~PSOAStubBuffer()
     {
-        Disconnect();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PSOAStubBuffer *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
+        {
+            tt::ScopedLock l(self->mu_);
+            old = self->server_;
+            self->server_ = nullptr;
+        }
+        if (old) {
+            tt::UnwindUndo retry(self, destroy);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            old->release();
+            retry.end();
+        }
+        delete self;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

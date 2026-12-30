@@ -16,6 +16,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/readlink_str.h"
 #include "util/sized_read.h"
 #include <string>
 #include <vector>
@@ -785,21 +786,21 @@ int netsh_main()
             if (!f) { say("The system cannot find the file specified.\n\n"); flush_out(); return 1; }
             a.clear();
             /* a script: one command per line */
-            char *line = nullptr; size_t lcap = 0;
+            std::string line;
             int rc = 0;
-            while (getline(&line, &lcap, f) >= 0) {
+            while (tt_getline_str(f, line)) {
                 std::vector<str> words; str cur; bool q = false;
-                for (char *p = line; *p && *p != '\r' && *p != '\n'; p++) {
-                    if (*p == '"') q = !q;
-                    else if ((*p == ' ' || *p == '\t') && !q) { if (!cur.empty()) words.push_back(cur); cur.clear(); }
-                    else cur += *p;
+                for (char ch : line) {
+                    if (ch == '\r' || ch == '\n') break;
+                    if (ch == '"') q = !q;
+                    else if ((ch == ' ' || ch == '\t') && !q) { if (!cur.empty()) words.push_back(cur); cur.clear(); }
+                    else cur += ch;
                 }
                 if (!cur.empty()) words.push_back(cur);
                 if (words.empty() || words[0][0] == '#') continue;
                 std::vector<str> full = prefix; full.insert(full.end(), words.begin(), words.end());
                 rc = run(full);
             }
-            free(line);
             fclose(f);
             flush_out();
             return rc;

@@ -1425,11 +1425,56 @@ struct EventTargetStore {
     std::vector<DomListenerEntry> listeners_;
     std::vector<CpSinkEntry> cp_sinks_;
     DWORD next_cookie_ = 0;
+
+    ~EventTargetStore() { pthread_mutex_destroy(&mu_); }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<EventTargetStore *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->on_handlers_.empty() || !self->attached_.empty() ||
+            !self->listeners_.empty() || !self->cp_sinks_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->on_handlers_.empty()) {
+                auto it = self->on_handlers_.begin();
+                std::shared_ptr<VariantBox> vb = std::move(it->second);
+                self->on_handlers_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                vb.reset();
+            }
+            while (!self->attached_.empty()) {
+                tt::ComBoxNode<IDispatch> *n = self->attached_.back().disp.detach();
+                self->attached_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!self->listeners_.empty()) {
+                tt::ComBoxNode<IDispatch> *n = self->listeners_.back().disp.detach();
+                self->listeners_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            while (!self->cp_sinks_.empty()) {
+                tt::ComBoxNode<IDispatch> *n = self->cp_sinks_.back().disp.detach();
+                self->cp_sinks_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
 };
 
 std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store()
 {
-    return tt::try_make_shared<EventTargetStore>();
+    auto *raw = new (std::nothrow) EventTargetStore();
+    if (!raw) return nullptr;
+    if (!tt::try_alloc_probe(sizeof(void *) * 8)) {
+        delete raw;
+        return nullptr;
+    }
+    return std::shared_ptr<EventTargetStore>(raw, [](EventTargetStore *p) { EventTargetStore::destroy(p); });
 }
 
 /* Drop only script-engine handlers from an EventTargetStore, keeping all program-owned handlers intact. */
@@ -1799,19 +1844,29 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<StoreConnPointObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->owner_ || self->st_) {
+            tt::UnwindUndo retry(self, destroy);
+            if (auto *n = self->owner_.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+            if (self->st_) {
+                std::shared_ptr<EventTargetStore> sp = std::move(self->st_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                sp.reset();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) TT_COM_COLD({
-            tt::CallRefs refs;
-            if (st_) {
-                if (auto *p = new (std::nothrow) std::shared_ptr<EventTargetStore>(std::move(st_)))
-                    refs.hold(p, ev_drop_sp_box<EventTargetStore>);
-            }
-            if (auto *n = owner_.detach())
-                refs.hold(n, [](void *x) { if (!tt_unwind_ending) static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release(); });
-            delete this;
-        });
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetConnectionInterface(GUID *pIID) override
