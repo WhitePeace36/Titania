@@ -3750,8 +3750,21 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
     DWORD err = tt_get_last_error();   /* (a success leaves it: CreateEventW and the timers' deletes set it) */
-    HANDLE ev = wait ? k32<CreateEventW_fn>("CreateEventW")(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    if (wait && !ev) { tq_unref(q); return FALSE; }   /* (CreateEventW's error; review 246 L3: TRUE without waiting) */
+    tt::UnwindUndo tq_undo(nullptr, tq_wait_undo, /*at_end=*/true);
+    HANDLE ev = nullptr;
+    tq_wait_retire *tr = nullptr;
+    tt::Ref ev_pin;
+    if (wait) {
+        tt::NoSuspend ns;
+        ev = k32<CreateEventW_fn>("CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) { tq_unref(q); return FALSE; }   /* (CreateEventW's error; review 246 L3: TRUE without waiting) */
+        ev_pin = tt::handle(ev, TT_OBJ_EVENT);
+        tr = new (std::nothrow) tq_wait_retire{ q, ev, nullptr, nullptr };
+        if (tr) {
+            tr->ev_obj = ev_pin.release();
+            tq_undo.held(tr);
+        }
+    }
     pthread_mutex_lock(&q->lock);
     /* blocking, from the callback of one of its timers (review 242 M1): this timer cannot go before its callback
      * returns, so the call waits for the others only and deletes this one as its own blocking delete does; the queue
@@ -3763,8 +3776,20 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     /* a queue being deleted already (a second DeleteTimerQueueEx; review 246 L2: it replaced the first one's event,
      * which then waited for ever), or self's other callback waits for this one (review 246 L1): fails at once */
     if (q->deleting || self_dropping) {
-        pthread_mutex_unlock(&q->lock); if (ev) ch(ev);
-        tq_unref(q);
+        pthread_mutex_unlock(&q->lock);
+        if (tr) {
+            tt::NoSuspend ns;
+            tq_undo.end();
+            tt_object *ev_obj = tr->ev_obj;
+            delete tr;
+            if (ev) tt_handle_close_if(ev, ev_obj);
+            if (ev_obj) tt_object_release(ev_obj);
+            tq_unref(q);
+        } else {
+            ev_pin = tt::Ref();
+            if (ev) ch(ev);
+            tq_unref(q);
+        }
         tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
     }
     /* the timers this call deletes: those no DeleteTimerQueueTimer claimed (review 246 M1); the others are already
@@ -3779,41 +3804,54 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     if (!live) {
         tp_unreg(q, TP_KIND_TQUEUE);
         tq_unref(q);   /* live ref */
-        tq_unref(q);   /* our pin ref */
-        if (wait) ch(ev);
-        else if (completion) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+        if (tr) {
+            tt::NoSuspend ns;
+            tq_undo.end();
+            tt_object *ev_obj = tr->ev_obj;
+            delete tr;
+            if (ev) tt_handle_close_if(ev, ev_obj);
+            if (ev_obj) tt_object_release(ev_obj);
+            tq_unref(q);   /* our pin ref */
+        } else {
+            tq_unref(q);   /* our pin ref */
+            ev_pin = tt::Ref();
+            if (wait) ch(ev);
+            else if (completion) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+        }
         tt_set_last_error(err);
         return TRUE;
     }
     if (wait) {
-        tt::Ref ev_pin = tt::handle(ev, TT_OBJ_EVENT);
-        tq_wait_retire *tr = new (std::nothrow) tq_wait_retire{ q, ev, nullptr, nullptr };
-        if (tr) tr->ev_obj = ev_pin.release();
-        tt::UnwindUndo tq_undo(tr, tq_wait_undo, /*at_end=*/true);
         bool others = !self || live > 1;
         for (legacy_timer *l : ts) delete_timer(l, nullptr, true);   /* (the last one drops q's live ref, without self) */
         if (others) wmo(1, &ev, FALSE, INFINITE);   /* the last one gone (self: all but this one) */
-        tt_object *ev_obj = nullptr;
         if (tr) {
             tt::NoSuspend ns;
+            HANDLE ev_close = tr->ev;
+            tt_object *ev_obj = tr->ev_obj;
             tr->ev = nullptr;
-            ev_obj = tr->ev_obj;
             tr->ev_obj = nullptr;
+            if (ev_close) tt_handle_close_if(ev_close, ev_obj);
+            if (ev_obj) tt_object_release(ev_obj);
+        } else {
+            ev_pin = tt::Ref();
+            ch(ev);
         }
-        if (ev_obj) tt_object_release(ev_obj);
-        else ev_pin = tt::Ref();
-        ch(ev);
         /* self: q and self go when this callback returns. FALSE: another callback of it began its own blocking
          * delete meanwhile and waits for this one, so something of it can still run (review 246 L1) */
         if (self && !delete_timer(self, completion, false)) {
+            tt::NoSuspend ns;
             tq_undo.end();
             delete tr;
             tq_unref(q);
             return FALSE;
         }
-        tq_undo.end();
-        delete tr;
-        tq_unref(q);
+        {
+            tt::NoSuspend ns;
+            tq_undo.end();
+            delete tr;
+            tq_unref(q);
+        }
         tt_set_last_error(err);
         return TRUE;
     }

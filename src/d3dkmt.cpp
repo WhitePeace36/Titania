@@ -1715,8 +1715,11 @@ struct alignas(64) KmtFastRwLock {
         if (__builtin_expect((prev & RD_MASK) == 1u && (prev & BIT_WR_WAIT) != 0, 0))
             wake_writer();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending != 0, 0))
-            tt_unwind_leave_ms();
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0))
+                tt_unwind_leave_ms();
+        }
     }
     void wrlock()
     {
@@ -4062,15 +4065,17 @@ static WINAPI __attribute__((noinline)) bool kmt_stats_lookup_ms(DWORD lo, LONG 
 
 static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTSTATUS tt_D3DKMTQueryStatistics(void *p)
 {
-    NTSTATUS pst = 0;
-    if (__builtin_expect(!p || !tt_probe_read_range(p, offsetof(KMT_QUERYSTATISTICS, QueryResult), &pst), 0))
+    if (__builtin_expect(!p, 0))
+        return KMT_STATUS_INVALID_PARAMETER;
+    uint8_t hdr[offsetof(KMT_QUERYSTATISTICS, QueryResult)];
+    if (__builtin_expect(!tt_peek_copy(hdr, p, sizeof hdr), 0))
         return KMT_STATUS_INVALID_PARAMETER;
     UINT type = 0;
     KMT_LUID luid = {};
     HANDLE hProcess = nullptr;
-    memcpy(&type, p, sizeof type);
-    memcpy(&luid, (const char *)p + offsetof(KMT_QUERYSTATISTICS, AdapterLuid), sizeof luid);
-    memcpy(&hProcess, (const char *)p + offsetof(KMT_QUERYSTATISTICS, hProcess), sizeof hProcess);
+    memcpy(&type, hdr, sizeof type);
+    memcpy(&luid, hdr + offsetof(KMT_QUERYSTATISTICS, AdapterLuid), sizeof luid);
+    memcpy(&hProcess, hdr + offsetof(KMT_QUERYSTATISTICS, hProcess), sizeof hProcess);
 
     kmt_stats_ad ad;
     if (__builtin_expect(!kmt_stats_lookup_ms(luid.LowPart, luid.HighPart, &ad), 0))
@@ -4083,9 +4088,8 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
 
     ULONG sub_id = 0;
     if (type >= 3 && type <= 8) {
-        if (__builtin_expect(!tt_probe_read_range((const char *)p + offsetof(KMT_QUERYSTATISTICS, QuerySegment), sizeof sub_id, &pst), 0))
+        if (__builtin_expect(!tt_peek_copy(&sub_id, (const char *)p + offsetof(KMT_QUERYSTATISTICS, QuerySegment), sizeof sub_id), 0))
             return KMT_STATUS_INVALID_PARAMETER;
-        memcpy(&sub_id, (const char *)p + offsetof(KMT_QUERYSTATISTICS, QuerySegment), sizeof sub_id);
     }
 
     KMT_QS_RESULT res;
@@ -4140,11 +4144,7 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
     }
 
     char *out_res = (char *)p + offsetof(KMT_QUERYSTATISTICS, QueryResult);
-    if (__builtin_expect(!tt_probe_write_range(out_res, sizeof res, &pst), 0)) return KMT_STATUS_INVALID_PARAMETER;
-    for (size_t i = 0; i < sizeof(res.Raw) / sizeof(res.Raw[0]); i++) {
-        uint64_t w = res.Raw[i];
-        memcpy(out_res + i * sizeof(uint64_t), &w, sizeof w);
-    }
+    if (__builtin_expect(!tt_poke_copy(out_res, &res, sizeof res), 0)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 
@@ -4475,6 +4475,7 @@ struct kmt_multi_waiter {
     kmt_state *st = nullptr;
     std::vector<std::shared_ptr<kmt_sync_obj>> objs;
     uint32_t seq = 0; /* per-waiter futex word: +2 per wake, bit 0 = waiter sleeping */
+    bool registered = false;
     kmt_multi_waiter *next_retired = nullptr;
 };
 
@@ -4487,6 +4488,8 @@ static inline void kmt_wake_multi_locked(kmt_sync_obj *o)
 
 static void kmt_multi_waiter_unregister_locked(kmt_multi_waiter *mw)
 {
+    if (!mw->registered) return;
+    mw->registered = false;
     for (const auto &o : mw->objs) {
         auto &v = o->multi_waiter_list;
         for (size_t i = 0; i < v.size(); i++) {
@@ -4507,11 +4510,22 @@ static void kmt_multi_waiter_unregister_locked(kmt_multi_waiter *mw)
     __atomic_sub_fetch(&mw->st->sync_waiters, 1u, __ATOMIC_SEQ_CST);
 }
 
+static void kmt_multi_waiter_drain_retired(kmt_state *st);
+static void kmt_multi_waiter_drain_hook_fn(void)
+{
+    kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
+    if (st) kmt_multi_waiter_drain_retired(st);
+}
+TT_RETIRE_DRAIN_HOOK(g_kmt_mw_drain_hook, kmt_multi_waiter_drain_hook_fn)
+
 static void kmt_multi_waiter_drain_retired(kmt_state *st)
 {
     if (!st || __builtin_expect(__atomic_load_n(&st->retired_multi_waiters, __ATOMIC_RELAXED) == nullptr, 1))
         return;
-    if (tt_unwind_ending || tt_nosuspend) return;
+    if (tt_unwind_ending || tt_nosuspend) {
+        tt_retire_drain_mark(&g_kmt_mw_drain_hook);
+        return;
+    }
     kmt_multi_waiter *list = __atomic_exchange_n(&st->retired_multi_waiters, (kmt_multi_waiter *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         kmt_multi_waiter *n = list->next_retired;
@@ -4519,13 +4533,6 @@ static void kmt_multi_waiter_drain_retired(kmt_state *st)
         list = n;
     }
 }
-
-static void kmt_multi_waiter_drain_hook_fn(void)
-{
-    kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
-    if (st) kmt_multi_waiter_drain_retired(st);
-}
-TT_RETIRE_DRAIN_HOOK(g_kmt_mw_drain_hook, kmt_multi_waiter_drain_hook_fn)
 
 static void kmt_multi_waiter_drop(void *p)
 {
@@ -4592,6 +4599,7 @@ static bool kmt_multi_waiter_register_locked(kmt_multi_waiter *mw)
     }
     st->multi_waiters_all.push_back(mw);
     __atomic_add_fetch(&st->sync_waiters, 1u, __ATOMIC_SEQ_CST);
+    mw->registered = true;
     return true;
 }
 
@@ -5656,23 +5664,28 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
     }
 
     bool has_shm = false;
-    kmt_multi_waiter *mw = kmt_multi_waiter_alloc(st, objs, count, &has_shm);
-    if (!mw) return KMT_STATUS_NO_MEMORY;
+    kmt_multi_waiter_drain_retired(st);
     tt::UnwindUndo mw_undo(nullptr, kmt_multi_waiter_drop, /*at_end=*/true);
+    kmt_multi_waiter *mw = nullptr;
+    {
+        tt::NoStop ns;
+        mw = kmt_multi_waiter_alloc(st, objs, count, &has_shm);
+        if (mw) mw_undo.held(mw);
+    }
+    if (!mw) return KMT_STATUS_NO_MEMORY;
     bool reg_ok = false;
     {
         tt::ScopedLock l(st->sync_lock);
         reg_ok = kmt_multi_waiter_register_locked(mw);
         if (reg_ok) {
-            mw_undo.held(mw);
             if (has_shm) kmt_fence_watch_need_locked(st, objs, count);
+        } else {
+            mw_undo.end();
+            delete mw;
+            mw = nullptr;
         }
     }
-    if (!reg_ok) {
-        mw_undo.end();
-        delete mw;
-        return KMT_STATUS_NO_MEMORY;
-    }
+    if (!reg_ok) return KMT_STATUS_NO_MEMORY;
     NTSTATUS ret = KMT_STATUS_SUCCESS;
     for (;;) {
         if (kmt_sync_condition_met(objs, targets, count, wait_any)) { ret = KMT_STATUS_SUCCESS; break; }
@@ -5694,8 +5707,8 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
         tt::ScopedLock l(st->sync_lock);
         kmt_multi_waiter_unregister_locked(mw);
         mw_undo.end();
+        delete mw;
     }
-    delete mw;
     return ret;
 }
 
@@ -8201,23 +8214,28 @@ int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t 
     }
 
     bool has_shm = false;
-    kmt_multi_waiter *mw = kmt_multi_waiter_alloc(st, syncs, count, &has_shm);
-    if (!mw) return -1;
+    kmt_multi_waiter_drain_retired(st);
     tt::UnwindUndo mw_undo(nullptr, kmt_multi_waiter_drop, /*at_end=*/true);
+    kmt_multi_waiter *mw = nullptr;
+    {
+        tt::NoStop ns;
+        mw = kmt_multi_waiter_alloc(st, syncs, count, &has_shm);
+        if (mw) mw_undo.held(mw);
+    }
+    if (!mw) return -1;
     bool reg_ok = false;
     {
         tt::ScopedLock l(st->sync_lock);
         reg_ok = kmt_multi_waiter_register_locked(mw);
         if (reg_ok) {
-            mw_undo.held(mw);
             if (has_shm) kmt_fence_watch_need_locked(st, syncs, count);
+        } else {
+            mw_undo.end();
+            delete mw;
+            mw = nullptr;
         }
     }
-    if (!reg_ok) {
-        mw_undo.end();
-        delete mw;
-        return -1;
-    }
+    if (!reg_ok) return -1;
     int ret = 0;
     for (;;) {
         if (try_meet()) { ret = 0; break; }
@@ -8241,8 +8259,8 @@ int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t 
         tt::ScopedLock l(st->sync_lock);
         kmt_multi_waiter_unregister_locked(mw);
         mw_undo.end();
+        delete mw;
     }
-    delete mw;
     return ret;
 }
 
@@ -9498,23 +9516,28 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_ctx_impl(UI
     };
     if (all_ready()) return KMT_STATUS_SUCCESS;
     bool has_shm = false;
-    kmt_multi_waiter *mw = kmt_multi_waiter_alloc(st, objs, count, &has_shm);
-    if (!mw) return KMT_STATUS_NO_MEMORY;
+    kmt_multi_waiter_drain_retired(st);
     tt::UnwindUndo mw_undo(nullptr, kmt_multi_waiter_drop, /*at_end=*/true);
+    kmt_multi_waiter *mw = nullptr;
+    {
+        tt::NoStop ns;
+        mw = kmt_multi_waiter_alloc(st, objs, count, &has_shm);
+        if (mw) mw_undo.held(mw);
+    }
+    if (!mw) return KMT_STATUS_NO_MEMORY;
     bool reg_ok = false;
     {
         tt::ScopedLock l(st->sync_lock);
         reg_ok = kmt_multi_waiter_register_locked(mw);
         if (reg_ok) {
-            mw_undo.held(mw);
             if (has_shm) kmt_fence_watch_need_locked(st, objs, count);
+        } else {
+            mw_undo.end();
+            delete mw;
+            mw = nullptr;
         }
     }
-    if (!reg_ok) {
-        mw_undo.end();
-        delete mw;
-        return KMT_STATUS_NO_MEMORY;
-    }
+    if (!reg_ok) return KMT_STATUS_NO_MEMORY;
     NTSTATUS ret = KMT_STATUS_SUCCESS;
     while (!all_ready()) {
         bool dead = false;
@@ -9542,8 +9565,8 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_ctx_impl(UI
         tt::ScopedLock l(st->sync_lock);
         kmt_multi_waiter_unregister_locked(mw);
         mw_undo.end();
+        delete mw;
     }
-    delete mw;
     return ret;
 }
 static inline __attribute__((always_inline)) NTSTATUS kmt_wait_sync_ctx_fast(UINT count, const UINT *handles, bool is_v2, UINT64 fence_val)

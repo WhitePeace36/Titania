@@ -30,6 +30,8 @@
 #include "util/poll_eintr.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
+#include "util/retire_obj.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <errno.h>
@@ -159,6 +161,44 @@ void comm_op_retire_async(comm_op *op)
     do { op->next_free = head; }
     while (!__atomic_compare_exchange_n(&g_comm_op_retire, &head, op, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
+void comm_op_pre_unwind(void *p) { if (p) comm_op_retire_async((comm_op *)p); }
+/* Atomic at_end=true pin for tt_object* across blocking comm calls (no pre-arm/post-disarm window). */
+struct CommObjPin {
+    tt_object *o_ = nullptr;
+    tt_retire_obj_node *n_ = nullptr;
+    tt::UnwindUndo u_;
+    __attribute__((always_inline)) CommObjPin() : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
+    __attribute__((always_inline)) ~CommObjPin() { reset(); }
+    __attribute__((always_inline)) void take_locked(tt_object *o) {
+        if (!o) return;
+        o_ = o;
+        if ((n_ = tt_retire_obj_alloc(o))) u_.held(n_);
+    }
+    __attribute__((always_inline)) tt_object *get() const { return o_; }
+    __attribute__((always_inline)) void reset() {
+        if (!o_) return;
+        bool last = false;
+        {
+            tt::NoStop ns;
+            int r = __atomic_load_n(&o_->refs, __ATOMIC_RELAXED);
+            while (r > 1 && !__atomic_compare_exchange_n(&o_->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            u_.end();
+            if (r > 1) {
+                if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
+                o_ = nullptr;
+            } else if (n_) {
+                tt_retire_obj_at_end(n_);
+                n_ = nullptr;
+                o_ = nullptr;
+                last = true;
+            }
+        }
+        if (o_) { tt_object *drop = o_; o_ = nullptr; tt_object_release(drop); }
+        else if (last) tt_retire_obj_drain();
+    }
+    CommObjPin(const CommObjPin &) = delete;
+    CommObjPin &operator=(const CommObjPin &) = delete;
+};
 void comm_op_reap()
 {
     comm_op *list = __atomic_exchange_n(&g_comm_op_retire, (comm_op *)nullptr, __ATOMIC_ACQ_REL);
@@ -595,29 +635,45 @@ void set_lines(tt_comm *c, int set, int clear)
 }
 
 /* the queued operation: completes now, pends (overlapped handles) or waits (synchronous ones) */
-BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
+BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped, tt::UnwindUndo *op_u = nullptr)
 {
     tt::KeepErrno keep_errno;
     tt_object *o = c->obj;
     if (__atomic_load_n(&g_comm_op_retire, __ATOMIC_ACQUIRE)) comm_op_reap();
     tt_test_until_closed(o);
+    auto sync_op_unwind = [](void *p) {
+        comm_op *uop = (comm_op *)p;
+        if (!uop) return;
+        tt_comm *uc = uop->comm;
+        tt_mutex_lock_plain(&uc->m);
+        if (uc->wait == uop) { uc->wait = nullptr; uop->finished = true; }
+        uop->abandoned = true;
+        bool retire_now = uop->finished;
+        tt_mutex_unlock_plain(&uc->m);
+        if (retire_now) comm_op_retire_async(uop);
+        else wake_engine(uc);
+    };
+    tt::UnwindUndo sync_u(nullptr, sync_op_unwind, true);
     pthread_mutex_lock(&c->m);
     if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
-        pthread_mutex_unlock(&c->m);
+        if (op_u) op_u->end();
         delete op;
+        pthread_mutex_unlock(&c->m);
         tt_set_last_error(ERROR_OPERATION_ABORTED_);
         return FALSE;
     }
     if (op->kind == OP_WAIT && (!c->mask || c->wait)) {   /* re-checked under the lock: two threads waiting at once */
-        pthread_mutex_unlock(&c->m);
+        if (op_u) op_u->end();
         delete op;
+        pthread_mutex_unlock(&c->m);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if ((op->kind == OP_READ && !tt::try_deque_push_ok(c->reads)) ||
         (op->kind == OP_WRITE && !tt::try_deque_push_ok(c->writes))) {
-        pthread_mutex_unlock(&c->m);
+        if (op_u) op_u->end();
         delete op;
+        pthread_mutex_unlock(&c->m);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -627,8 +683,9 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         if (tt_is_nt_req(ov)) {
             hev = ov->hEvent;
         } else if (!tt_peek_ptr(&ov->hEvent, &hev)) {
-            pthread_mutex_unlock(&c->m);
+            if (op_u) op_u->end();
             delete op;
+            pthread_mutex_unlock(&c->m);
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
@@ -661,8 +718,9 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
                 else if (op->kind == OP_WRITE) erase_op(c->writes);
                 else if (c->wait == op) c->wait = nullptr;
                 if (!c->done_ovl.empty()) complete_overlapped(c);
-                pthread_mutex_unlock(&c->m);
+                if (op_u) op_u->end();
                 delete op;
+                pthread_mutex_unlock(&c->m);
                 tt_set_last_error(ERROR_NOACCESS);
                 return FALSE;
             }
@@ -680,19 +738,22 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
             }
         }
         if (!c->done_ovl.empty()) complete_overlapped(c);
-        pthread_mutex_unlock(&c->m);
         if (!fin) {
+            if (op_u) op_u->end();
+            pthread_mutex_unlock(&c->m);
             wake_engine(c);
             if (is_ex) return TRUE;
             if (out) (void)tt_poke(out, (DWORD)0);
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
-        if (rearm_watch) wake_engine(c);
         DWORD st = op->status, n = op->done;
         comm_apc_t apc = op->apc;
         tt_thread *apc_th = op->apc_th;
+        if (op_u) op_u->end();
         delete op;
+        pthread_mutex_unlock(&c->m);
+        if (rearm_watch) wake_engine(c);
         if (st >= 0xC0000000) {
             if (out && !tt_poke(out, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS :
@@ -706,18 +767,8 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     }
     op->issuer_tid = tt_thread_has_teb() ? tt_current()->tid : 0;
     op->comm = c;
-    auto sync_op_unwind = [](void *p) {
-        comm_op *uop = (comm_op *)p;
-        tt_comm *uc = uop->comm;
-        tt_mutex_lock_plain(&uc->m);
-        if (uc->wait == uop) { uc->wait = nullptr; uop->finished = true; }
-        uop->abandoned = true;
-        bool retire_now = uop->finished;
-        tt_mutex_unlock_plain(&uc->m);
-        if (retire_now) comm_op_retire_async(uop);
-        else wake_engine(uc);
-    };
-    tt::UnwindUndo sync_u(op, sync_op_unwind, true);
+    sync_u.held(op);
+    if (op_u) op_u->end();
     if (!op->finished || rearm_watch) wake_engine(c);
     while (!op->finished && !tt_process_only_exiter()) tt_cond_wait_look(&c->c, &c->m);
     if (!op->finished) {
@@ -733,12 +784,12 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
     }
     if (!c->done_ovl.empty()) complete_overlapped(c);
-    pthread_mutex_unlock(&c->m);
-    sync_u.end();
     DWORD st = op->status, n = op->done;
     comm_apc_t apc = op->apc;
     tt_thread *apc_th = op->apc_th;
+    sync_u.end();
     delete op;
+    pthread_mutex_unlock(&c->m);
     if (st >= 0xC0000000) {
         if (out && !tt_poke(out, (DWORD)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS :
@@ -975,12 +1026,20 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
         }
         return TRUE;
     }
-    comm_op *op = new (std::nothrow) comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
+    tt::UnwindUndo op_u(nullptr, comm_op_pre_unwind, true);
+    comm_op *op = nullptr;
+    {
+        tt::NoStop ns;
+        op = new (std::nothrow) comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
+        if (op) {
+            op->issuer = tt_issuer();
+            op->track_issuer();
+            op->apc = apc;
+            op->apc_th = apc_th;
+            op_u.held(op);
+        }
+    }
     if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    op->issuer = tt_issuer();
-    op->track_issuer();
-    op->apc = apc;
-    op->apc_th = apc_th;
     pthread_mutex_lock(&c->m);
     COMMTIMEOUTS_ to = c->to;
     pthread_mutex_unlock(&c->m);
@@ -1001,7 +1060,7 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
             op->deadline = comm_add_deadline(now, to.ReadTotalTimeoutMultiplier, n, to.ReadTotalTimeoutConstant);
         if (to.ReadIntervalTimeout != 0xFFFFFFFF) op->interval = to.ReadIntervalTimeout;
     }
-    return submit(c, op, done, ov, o->u.file.overlapped);
+    return submit(c, op, done, ov, o->u.file.overlapped, &op_u);
 }
 BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov,
                   void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
@@ -1278,7 +1337,16 @@ static WINAPI BOOL tt_SetCommMask(HANDLE h, DWORD mask)
 
 static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
 {
-    tt::Ref r; tt_comm *c = comm_of(h, r);
+    CommObjPin r;
+    tt_comm *c = nullptr;
+    {
+        tt::Ref tmp;
+        {
+            tt::NoStop ns;
+            c = comm_of(h, tmp);
+            if (c) r.take_locked(tmp.release());
+        }
+    }
     if (!c) return FALSE;
     tt_object *o = r.get();
     if (o->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1289,19 +1357,36 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
         /* no events asked for, or another wait still pending: STATUS_INVALID_PARAMETER */
         if (!c->mask || c->wait) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    *mask = 0;
-    comm_op *op = new (std::nothrow) comm_op{ OP_WAIT, nullptr, nullptr, 0 };
+    if (!tt_poke(mask, (DWORD)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt::UnwindUndo op_u(nullptr, comm_op_pre_unwind, true);
+    comm_op *op = nullptr;
+    {
+        tt::NoStop ns;
+        op = new (std::nothrow) comm_op{ OP_WAIT, nullptr, nullptr, 0 };
+        if (op) {
+            op->mask_out = mask;
+            op->issuer = tt_issuer();
+            op->track_issuer();
+            op_u.held(op);
+        }
+    }
     if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    op->mask_out = mask;
-    op->issuer = tt_issuer();
-    op->track_issuer();
     DWORD n;
-    return submit(c, op, &n, ov, o->u.file.overlapped);
+    return submit(c, op, &n, ov, o->u.file.overlapped, &op_u);
 }
 
 static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
 {
-    tt::Ref r; tt_comm *c = comm_of(h, r);
+    CommObjPin r;
+    tt_comm *c = nullptr;
+    {
+        tt::Ref tmp;
+        {
+            tt::NoStop ns;
+            c = comm_of(h, tmp);
+            if (c) r.take_locked(tmp.release());
+        }
+    }
     if (!c) return FALSE;
     tt::KeepErrno keep_errno;
     uint64_t end = now_ms() + 1000;

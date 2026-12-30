@@ -29,6 +29,8 @@
 #include "util/peek_len.h"
 #include "util/plain_lock.h"
 #include "util/reg_list.h"
+#include "util/retire_drain.h"
+#include "util/retire_obj.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/tls_certs.h"
@@ -1540,10 +1542,55 @@ void flush_async_done(AsyncDoneList &done)
 }
 
 static PendingOp *g_retired_sync_ops = nullptr;
+static void drain_retired_sync_ops();
+TT_RETIRE_DRAIN_HOOK(g_http_sync_ops_drain_hook, drain_retired_sync_ops)
 
-void drain_retired_sync_ops()
+/* Atomic at_end=true pin for HTTP queue tt_object* across blocking calls (no pre-arm/post-disarm window). */
+struct HttpObjPin {
+    tt_object *o_ = nullptr;
+    tt_retire_obj_node *n_ = nullptr;
+    tt::UnwindUndo u_;
+    __attribute__((always_inline)) HttpObjPin() : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
+    __attribute__((always_inline)) ~HttpObjPin() { reset(); }
+    __attribute__((always_inline)) void take_locked(tt_object *o) {
+        if (!o) return;
+        o_ = o;
+        if ((n_ = tt_retire_obj_alloc(o))) u_.held(n_);
+    }
+    __attribute__((always_inline)) tt_object *get() const { return o_; }
+    __attribute__((always_inline)) explicit operator bool() const { return o_ != nullptr; }
+    __attribute__((always_inline)) void reset() {
+        if (!o_) return;
+        bool last = false;
+        {
+            tt::NoStop ns;
+            int r = __atomic_load_n(&o_->refs, __ATOMIC_RELAXED);
+            while (r > 1 && !__atomic_compare_exchange_n(&o_->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            u_.end();
+            if (r > 1) {
+                if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
+                o_ = nullptr;
+            } else if (n_) {
+                tt_retire_obj_at_end(n_);
+                n_ = nullptr;
+                o_ = nullptr;
+                last = true;
+            }
+        }
+        if (o_) { tt_object *drop = o_; o_ = nullptr; tt_object_release(drop); }
+        else if (last) tt_retire_obj_drain();
+    }
+    HttpObjPin(const HttpObjPin &) = delete;
+    HttpObjPin &operator=(const HttpObjPin &) = delete;
+};
+
+static void drain_retired_sync_ops()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_sync_ops, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_http_sync_ops_drain_hook);
+        return;
+    }
     PendingOp *list;
     {
         tt::ScopedLock l(g_mu);
@@ -1610,6 +1657,7 @@ void sync_op_drop_locked(PendingOp *op)
         if (tt_unwind_ending || tt_nosuspend) {
             op->next_retired = g_retired_sync_ops;
             __atomic_store_n(&g_retired_sync_ops, op, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_http_sync_ops_drain_hook);
         } else {
             delete op;
         }
@@ -5903,7 +5951,11 @@ static WINAPI ULONG tt_HttpQueryRequestQueueProperty(HANDLE queue, ULONG prop, v
 static WINAPI ULONG tt_HttpCancelHttpRequest(HANDLE queue, uint64_t req_id, void *ov)
 {
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (!qobj) return ERR_INVALID_HANDLE;
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
 
@@ -5933,7 +5985,11 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
                                               void *req_buf, ULONG req_buf_len,
                                               ULONG *bytes_returned, void *ov)
 {
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (queue && !qobj) return ERR_INVALID_HANDLE;
     if (!queue && !req_buf && !req_buf_len && !flags) { tt_set_last_error(0); return ERR_INVALID_HANDLE; }
     if (flags & ~(HTTP_RECV_REQ_COPY_BODY | HTTP_RECV_REQ_FLUSH_BODY)) return ERR_INVALID_PARAMETER;
@@ -6048,7 +6104,11 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
                                                     void *buf, ULONG buf_len,
                                                     ULONG *bytes_returned, void *ov)
 {
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (!qobj) {
         if (!queue && !buf && !buf_len && !flags) tt_set_last_error(0);
         return ERR_INVALID_HANDLE;
@@ -6063,8 +6123,6 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     if (bytes_returned && !tt_mem_writable(bytes_returned, sizeof *bytes_returned)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
-    std::unique_ptr<PendingOp> pending_op(new (std::nothrow) PendingOp());
-    if (!pending_op) return ERR_OUTOFMEMORY;
     tt::UnwindUndo sync_undo(nullptr, sync_op_undo, true);
 
     AsyncDoneList done;
@@ -6158,19 +6216,21 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
-        if (!tt::try_deque_push_ok(conn->body_ops)) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op || !tt::try_deque_push_ok(conn->body_ops)) {
+            delete op;
             restore_consumed();
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_OUTOFMEMORY;
         }
         if (!init_pending_ov_locked(ov)) {
+            delete op;
             restore_consumed();
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_NOACCESS;
         }
-        PendingOp *op = pending_op.release();
         op->kind = OpKind::RecvBody;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -6188,7 +6248,13 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
         return ERR_IO_PENDING;
     }
 
-    PendingOp *op = pending_op.release();
+    auto *op = new (std::nothrow) PendingOp();
+    if (!op) {
+        restore_consumed();
+        wake_io_locked();
+        unlock_and_flush_done(*lk, done);
+        return ERR_OUTOFMEMORY;
+    }
     op->kind = OpKind::RecvBody;
     op->queue_obj = qobj.get();
     op->queue = q;
@@ -6230,7 +6296,11 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
 
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (!qobj) return ERR_INVALID_HANDLE;
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
 
@@ -6365,8 +6435,6 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         return ERR_NOT_ENOUGH_MEMORY;
     ULONG total_wire = (ULONG)std::min<uint64_t>(total_wire64, UINT32_MAX);
 
-    std::unique_ptr<PendingOp> pending_op(new (std::nothrow) PendingOp());
-    if (!pending_op) return ERR_OUTOFMEMORY;
     tt::UnwindUndo sync_undo(nullptr, sync_op_undo, true);
 
     AsyncDoneList done;
@@ -6426,17 +6494,19 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Remaining bytes queued for POLLOUT on I/O thread */
     if (ov) {
-        if (!tt::try_deque_push_ok(conn->tx_ops)) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op || !tt::try_deque_push_ok(conn->tx_ops)) {
+            delete op;
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_OUTOFMEMORY;
         }
         if (!init_pending_ov_locked(ov)) {
+            delete op;
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_NOACCESS;
         }
-        PendingOp *op = pending_op.release();
         op->kind = OpKind::SendTx;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -6452,7 +6522,12 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         return ERR_IO_PENDING;
     }
 
-    PendingOp *op = pending_op.release();
+    auto *op = new (std::nothrow) PendingOp();
+    if (!op) {
+        wake_io_locked();
+        unlock_and_flush_done(*lk, done);
+        return ERR_OUTOFMEMORY;
+    }
     op->kind = OpKind::SendTx;
     op->queue_obj = qobj.get();
     op->queue = q;
@@ -6489,7 +6564,11 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (flags & ~(HTTP_SEND_FLAG_DISCONNECT | HTTP_SEND_FLAG_MORE_DATA | HTTP_SEND_FLAG_BUFFER_DATA |
                   HTTP_SEND_FLAG_ENABLE_NAGLING | HTTP_SEND_FLAG_PROCESS_RANGES | HTTP_SEND_FLAG_OPAQUE))
         return ERR_INVALID_PARAMETER;
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (!qobj) {
         if (!queue && !req_id && !flags && !chunk_count && !chunks_raw) tt_set_last_error(0);
         return ERR_INVALID_HANDLE;
@@ -6510,8 +6589,6 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     bool more_data = (flags & HTTP_SEND_FLAG_MORE_DATA) != 0;
     bool disconnect = (flags & HTTP_SEND_FLAG_DISCONNECT) != 0;
 
-    std::unique_ptr<PendingOp> pending_op(new (std::nothrow) PendingOp());
-    if (!pending_op) return ERR_OUTOFMEMORY;
     tt::UnwindUndo sync_undo(nullptr, sync_op_undo, true);
 
     AsyncDoneList done;
@@ -6550,17 +6627,19 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     }
 
     if (ov) {
-        if (!tt::try_deque_push_ok(conn->tx_ops)) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op || !tt::try_deque_push_ok(conn->tx_ops)) {
+            delete op;
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_OUTOFMEMORY;
         }
         if (!init_pending_ov_locked(ov)) {
+            delete op;
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             return ERR_NOACCESS;
         }
-        PendingOp *op = pending_op.release();
         op->kind = OpKind::SendTx;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -6576,7 +6655,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
         return ERR_IO_PENDING;
     }
 
-    PendingOp *op = pending_op.release();
+    auto *op = new (std::nothrow) PendingOp();
+    if (!op) {
+        wake_io_locked();
+        unlock_and_flush_done(*lk, done);
+        return ERR_OUTOFMEMORY;
+    }
     op->kind = OpKind::SendTx;
     op->queue_obj = qobj.get();
     op->queue = q;
@@ -6844,7 +6928,11 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
 
 static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
 {
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (!qobj) return ERR_INVALID_HANDLE;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
@@ -6900,7 +6988,11 @@ static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
 static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, ULONG reserved, void *ov)
 {
     if (reserved) return ERR_INVALID_PARAMETER;
-    tt::Ref qobj = get_queue_obj(queue);
+    HttpObjPin qobj;
+    {
+        tt::NoStop ns;
+        qobj.take_locked(get_queue_obj(queue).release());
+    }
     if (!qobj) return ERR_INVALID_HANDLE;
     if (conn_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;

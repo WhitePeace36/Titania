@@ -20,7 +20,9 @@
 #include "util/fd_io.h"
 #include "util/io_threads.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1419,8 +1421,14 @@ public:
         if (dev_) safe_guest_addref(dev_);
     }
 
+    static void cleanup_unwind(void *p)
+    {
+        if (p && !tt_unwind_ending) static_cast<DsD3D12Uploader *>(p)->cleanup();
+    }
+
     void cleanup()
     {
+        tt::UnwindUndo cont(this, cleanup_unwind, /*at_end=*/false);
         if (staging_) { tt::IUnknown *p = staging_; staging_ = nullptr; staging_cap_ = 0; safe_guest_release(p); }
         if (fence_)   { tt::IUnknown *p = fence_;   fence_   = nullptr; safe_guest_release(p); }
         if (cl_)      { tt::IUnknown *p = cl_;      cl_      = nullptr; safe_guest_release(p); }
@@ -1431,6 +1439,7 @@ public:
         fence_val_ = 0;
         completed_val_ = 0;
         inited_ = false;
+        cont.end();
     }
 
     HRESULT upload_buffer(tt::IUnknown *dst_res, uint64_t dst_off, const uint8_t *data, uint32_t size)
@@ -1640,6 +1649,11 @@ public:
 class DsQueue final : public IDStorageQueue2 {
     LONG com_refs_ = 1;
     LONG alive_refs_ = 1;
+
+    DsQueue *next_retired_ = nullptr;
+    bool cleanup_pending_ = false;
+    static inline DsQueue *g_retired_queues_ = nullptr;
+    static void retire_queue_host(DsQueue *q);
 
     void drop_alive_ref()
     {
@@ -1913,46 +1927,67 @@ class DsQueue final : public IDStorageQueue2 {
             ws->q->uploader_.cleanup();
             cont.end();
         }
-        tt_nosuspend_enter();
-        for (auto *e = tt_undos.top; e-- != tt_undos.e;)
-            if (e->obj == ws && e->undo == worker_state_unwind_end) { e->obj = nullptr; break; }
-        tt_nosuspend_leave();
-        delete ws;
+        {
+            tt::NoStop ns;
+            for (auto *e = tt_undos.top; e-- != tt_undos.e;)
+                if (e->obj == ws && e->undo == worker_state_unwind_end) { e->obj = nullptr; break; }
+            delete ws;
+        }
     }
 
     static void worker_entry_unwind_end(void *p)
     {
         DsQueue *q = static_cast<DsQueue *>(p);
         if (!q) return;
-        tt::PlainLock l(q->lock_);
-        q->worker_done_ = true;
-        q->worker_tid_ = 0;
-        pthread_cond_broadcast(&q->cv_);
+        {
+            tt::PlainLock l(q->lock_);
+            q->worker_done_ = true;
+            q->worker_tid_ = 0;
+            pthread_cond_broadcast(&q->cv_);
+        }
+        if (__atomic_sub_fetch(&q->alive_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_queue_host(q);
     }
 
     static void worker_entry_unwind_seh(void *p)
     {
         DsQueue *q = static_cast<DsQueue *>(p);
         if (!q) return;
+        bool last = false;
         {
-            tt::ScopedLock l(q->lock_);
-            q->worker_done_ = true;
-            q->worker_tid_ = 0;
-            pthread_cond_broadcast(&q->cv_);
-            for (auto *e = tt_undos.top; e-- != tt_undos.e;)
-                if (e->obj == q && e->undo == worker_entry_unwind_end) { e->obj = nullptr; break; }
+            tt::NoStop ns;
+            {
+                tt::ScopedLock l(q->lock_);
+                q->worker_done_ = true;
+                q->worker_tid_ = 0;
+                pthread_cond_broadcast(&q->cv_);
+                for (auto *e = tt_undos.top; e-- != tt_undos.e;)
+                    if (e->obj == q && e->undo == worker_entry_unwind_end) { e->obj = nullptr; break; }
+            }
+            if (__atomic_sub_fetch(&q->alive_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                retire_queue_host(q);
+                last = true;
+            }
         }
-        if (!tt_unwind_ending) q->drop_alive_ref();
+        if (last && !tt_unwind_ending) drain_retired_queues();
     }
 
     void worker_loop()
     {
-        auto *ws = new (std::nothrow) WorkerState();
+        tt::UnwindUndo ws_end(nullptr, worker_state_unwind_end, /*at_end=*/true);
+        tt::UnwindUndo ws_seh(nullptr, worker_state_unwind_seh, /*at_end=*/false);
+        WorkerState *ws = nullptr;
+        {
+            tt::NoStop ns;
+            ws = new (std::nothrow) WorkerState();
+            if (ws) {
+                ws->q = this;
+                ws->ring.init(128);
+                ws_end.held(ws);
+                ws_seh.held(ws);
+            }
+        }
         if (!ws) return;
-        ws->q = this;
-        ws->ring.init(128);
-        tt::UnwindUndo ws_end(ws, worker_state_unwind_end, /*at_end=*/true);
-        tt::UnwindUndo ws_seh(ws, worker_state_unwind_seh, /*at_end=*/false);
 
         HRESULT batch_first_err = S_OK;
 
@@ -2146,39 +2181,47 @@ class DsQueue final : public IDStorageQueue2 {
 
         ring.destroy();
         uploader_.cleanup();
-        tt_nosuspend_enter();
-        ws_seh.end();
-        ws_end.end();
-        tt_nosuspend_leave();
-        delete ws;
+        {
+            tt::NoStop ns;
+            ws_seh.end();
+            ws_end.end();
+            delete ws;
+        }
     }
 
     static DWORD WINAPI worker_entry(void *arg)
     {
         DsQueue *q = static_cast<DsQueue *>(arg);
+        tt::UnwindUndo entry_end(q, worker_entry_unwind_end, /*at_end=*/true);
+        tt::UnwindUndo entry_seh(q, worker_entry_unwind_seh, /*at_end=*/false);
         const pid_t tid = (pid_t)syscall(SYS_gettid);
-        tt::UnwindUndo entry_end((void *)nullptr, worker_entry_unwind_end, /*at_end=*/true);
-        tt::UnwindUndo entry_seh((void *)nullptr, worker_entry_unwind_seh, /*at_end=*/false);
         {
             tt::ScopedLock l(q->lock_);
             q->worker_tid_ = tid;
-            entry_end.held(q);
-            entry_seh.held(q);
         }
         q->worker_loop();
+        bool need_drain = false;
         {
-            tt::ScopedLock l(q->lock_);
-            q->worker_done_ = true;
-            q->worker_tid_ = 0;
-            pthread_cond_broadcast(&q->cv_);
+            tt::NoStop ns;
+            {
+                tt::ScopedLock l(q->lock_);
+                q->worker_done_ = true;
+                q->worker_tid_ = 0;
+                pthread_cond_broadcast(&q->cv_);
+            }
             entry_seh.end();
             entry_end.end();
+            if (__atomic_sub_fetch(&q->alive_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                retire_queue_host(q);
+                need_drain = true;
+            }
         }
-        q->drop_alive_ref();
+        if (need_drain) drain_retired_queues();
         return 0;
     }
 
 public:
+    static void drain_retired_queues();
     DsQueue(const DSTORAGE_QUEUE_DESC &desc, std::string name, DsCustomDecompQueue *cq, tt::IUnknown *factory_ref)
         : desc_(desc), name_copy_(std::move(name)), custom_q_(cq), factory_ref_(factory_ref)
     {
@@ -2475,8 +2518,8 @@ public:
             if (cs->idx < cs->leftover.size()) {
                 tt::UnwindUndo cont(cs, close_state_drain);
                 while (cs->idx < cs->leftover.size()) {
-                    size_t i = cs->idx++;
-                    release_cmd_refs(cs->leftover[i]);
+                    release_cmd_refs(cs->leftover[cs->idx]);
+                    cs->idx++;
                 }
                 cont.end();
             }
@@ -2490,6 +2533,35 @@ public:
         delete cs;
     }
 
+    static void drain_staged_oom(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *q = static_cast<DsQueue *>(p);
+        tt::UnwindUndo cont(q, drain_staged_oom, /*at_end=*/false);
+        for (;;) {
+            Cmd *back = nullptr;
+            {
+                tt::ScopedLock l(q->lock_);
+                if (!q->staged_.empty()) back = &q->staged_.back();
+            }
+            if (!back) break;
+            release_cmd_refs(*back);
+            {
+                tt::ScopedLock l(q->lock_);
+                if (!q->staged_.empty()) q->staged_.pop_back();
+            }
+        }
+        q->join_worker();
+        bool do_cleanup = false;
+        {
+            tt::ScopedLock l(q->lock_);
+            do_cleanup = q->cleanup_pending_;
+            q->cleanup_pending_ = false;
+        }
+        if (do_cleanup) q->uploader_.cleanup();
+        cont.end();
+    }
+
     [[gnu::noinline]] void WINAPI close_impl(bool pin_self)
     {
         if (pin_self) __atomic_add_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
@@ -2498,16 +2570,15 @@ public:
         });
 
         auto *cs = new (std::nothrow) CloseState{ this, {}, 0, false };
-        std::vector<Cmd> fallback_leftover;
-        bool fallback_cleanup = false;
+        bool first_close = false;
         bool dec_global = false;
         {
             tt::ScopedLock l(lock_);
             if (!closed_) {
+                first_close = true;
                 __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
                 __atomic_store_n(&abort_flag_, true, __ATOMIC_RELEASE);
                 if (cs) cs->leftover.swap(staged_);
-                else fallback_leftover.swap(staged_);
                 __atomic_store_n(&staged_count_, 0u, __ATOMIC_RELEASE);
                 dec_global = counted_;
                 counted_ = false;
@@ -2515,7 +2586,7 @@ public:
             }
             if (!worker_started_ && dec_global) {
                 if (cs) cs->cleanup_here = true;
-                else fallback_cleanup = true;
+                else cleanup_pending_ = true;
             }
         }
         if (custom_q_) custom_q_->wake_waiters();
@@ -2528,8 +2599,8 @@ public:
             {
                 tt::UnwindUndo cs_undo(cs, close_state_drain);
                 while (cs->idx < cs->leftover.size()) {
-                    size_t i = cs->idx++;
-                    release_cmd_refs(cs->leftover[i]);
+                    release_cmd_refs(cs->leftover[cs->idx]);
+                    cs->idx++;
                 }
                 cleanup = cs->cleanup_here;
                 cs_undo.end();
@@ -2538,10 +2609,8 @@ public:
             join_worker();
             if (cleanup) uploader_.cleanup();
         } else {
-            for (auto &c : fallback_leftover) release_cmd_refs(c);
-            fallback_leftover.clear();
-            join_worker();
-            if (fallback_cleanup) uploader_.cleanup();
+            if (first_close) drain_staged_oom(this);
+            else join_worker();
         }
         if (pin_self) {
             self_pin.end();
@@ -2581,6 +2650,35 @@ public:
         return DS_COMP_SUPPORT_NONE;
     }
 };
+
+static void ds_drain_retired_queues_cb();
+TT_RETIRE_DRAIN_HOOK(g_ds_queue_drain_hook, ds_drain_retired_queues_cb)
+
+void DsQueue::retire_queue_host(DsQueue *q)
+{
+    DsQueue *h = __atomic_load_n(&g_retired_queues_, __ATOMIC_RELAXED);
+    do { q->next_retired_ = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_queues_, &h, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ds_queue_drain_hook);
+}
+
+void DsQueue::drain_retired_queues()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_queues_, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_ds_queue_drain_hook);
+        return;
+    }
+    DsQueue *list = __atomic_exchange_n(&g_retired_queues_, (DsQueue *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        DsQueue *nx = list->next_retired_;
+        list->next_retired_ = nullptr;
+        delete list;
+        list = nx;
+    }
+}
+
+static void ds_drain_retired_queues_cb() { DsQueue::drain_retired_queues(); }
 
 /* ---- IDStorageFactory ---- */
 

@@ -23,6 +23,7 @@
 #include "util/kernel_callback.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
@@ -100,6 +101,7 @@ bool menu_has_retired = false;           /* atomic fast-path flag for menu_reap_
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */
 std::vector<uint32_t> menu_free_slots;
 void menu_reap_retired();
+TT_RETIRE_DRAIN_HOOK(g_menu_retire_drain_hook, menu_reap_retired)
 alignas(64) uint64_t win_menus_bloom = 0;
 inline uint64_t menu_hwnd_bloom_bits(HWND h)
 {
@@ -1312,8 +1314,48 @@ void menu_ref_unwind(void *p)
         m->next_retired = menu_retired_head;
         menu_retired_head = m;
         __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_menu_retire_drain_hook);
     }
 }
+/* Atomic at_end=true MenuRef guard: acquires+arms under NoSuspend and releases+disarms under menu_lock (zero pre-arm/post-disarm window). */
+struct MenuRefGuard {
+    menu *m = nullptr;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) MenuRefGuard() : u(nullptr, menu_ref_unwind, /*at_end=*/true) {}
+    __attribute__((always_inline)) ~MenuRefGuard() { reset(); }
+    __attribute__((always_inline)) void acquire_handle(HMENU h) {
+        tt::NoSuspend ns;
+        MenuRef r = get_menu(h);
+        if (r) { m = r.m; r.m = nullptr; u.held(m); }
+    }
+    __attribute__((always_inline)) void acquire_win(HWND h, HMENU hm) {
+        tt::NoSuspend ns;
+        MenuRef r = win_menu_get(h, hm);
+        if (r) { m = r.m; r.m = nullptr; u.held(m); }
+    }
+    __attribute__((always_inline)) void reset() {
+        if (!m) return;
+        bool need_reap = false;
+        {
+            tt::ScopedLock l(menu_lock);
+            if (m->lock_refs > 0 && --m->lock_refs == 0 && m->destroyed) {
+                m->next_retired = menu_retired_head;
+                menu_retired_head = m;
+                __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_menu_retire_drain_hook);
+                need_reap = true;
+            }
+            m = nullptr;
+            u.end();
+        }
+        if (need_reap) menu_reap_retired();
+    }
+    __attribute__((always_inline)) menu *get() const { return m; }
+    __attribute__((always_inline)) menu *operator->() const { return m; }
+    __attribute__((always_inline)) explicit operator bool() const { return m != nullptr; }
+    MenuRefGuard(const MenuRefGuard &) = delete;
+    MenuRefGuard &operator=(const MenuRefGuard &) = delete;
+};
 void menu_aborted_unwind(void *p);
 HANDLE bold_font()
 {
@@ -1674,8 +1716,10 @@ static void menu_hold_release(void *p)
     if (!p) return;
     tt::PlainLock l(menu_lock);
     if (menu_trackers > 0) menu_trackers--;
-    if (!menu_graveyard.empty() || menu_retired_head || tracker_retired_head)
+    if (!menu_graveyard.empty() || menu_retired_head || tracker_retired_head) {
         __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_menu_retire_drain_hook);
+    }
 }
 struct menu_hold {   /* menus destroyed while one exists stay allocated until it goes */
     tt::UnwindUndo undo;
@@ -1722,6 +1766,10 @@ struct tracker {
 void menu_reap_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&menu_has_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_menu_retire_drain_hook);
+        return;
+    }
     for (;;) {
         tracker *tr = nullptr;
         menu *mr = nullptr;
@@ -1866,6 +1914,7 @@ static void menu_tracker_end_undo(void *p)
     t->next_retired = tracker_retired_head;
     tracker_retired_head = t;
     __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_menu_retire_drain_hook);
 }
 struct menu_mode_guard {
     tracker *t;
@@ -2538,9 +2587,9 @@ int tt_menu_bar_height(HWND h, int width)
     tt_window *w = tt_window_get(h);
     if (!w || !w->menu) return 0;
     menu_hold hold;   /* a WM_MEASUREITEM handler may destroy the window and so its menu */
-    MenuRef m = win_menu_get(h, w->menu);
+    MenuRefGuard m;
+    m.acquire_win(h, w->menu);
     if (!m) return 0;
-    tt::UnwindUndo m_undo(m.get(), menu_ref_unwind, true);
     bool prev = false;
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted = false;
@@ -2553,9 +2602,9 @@ void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r)
     gdi(dc).fill(r, sysbrush(COLOR_MENU));
     tt_window *w = tt_window_get(h);
     menu_hold hold;   /* (as above, WM_DRAWITEM too) */
-    MenuRef m = w ? win_menu_get(h, w->menu) : MenuRef{};
+    MenuRefGuard m;
+    if (w) m.acquire_win(h, w->menu);
     if (!m) return;
-    tt::UnwindUndo m_undo(m.get(), menu_ref_unwind, true);
     bool prev = false;
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted = false;
@@ -2786,11 +2835,11 @@ static bool item_screen_rect(HWND h, menu *m, int pos, RECT *r)
 static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
 {
     menu_hold hold;
-    MenuRef m = get_menu(hm);
+    MenuRefGuard m;
+    m.acquire_handle(hm);
     if (!m) { tt_set_last_error(1401); return FALSE; }
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h && !tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::UnwindUndo m_undo(m.get(), menu_ref_unwind, true);
     bool prev = false;
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted = false;
@@ -2804,9 +2853,9 @@ static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
 static WINAPI int tt_MenuItemFromPoint(HWND h, HMENU hm, POINT pt)
 {
     menu_hold hold;
-    MenuRef m = get_menu(hm);
+    MenuRefGuard m;
+    m.acquire_handle(hm);
     if (!m) { tt_set_last_error(1401); return -1; }
-    tt::UnwindUndo m_undo(m.get(), menu_ref_unwind, true);
     bool prev = false;
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted = false;
@@ -2829,16 +2878,14 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
     if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || !tt_peek_u32(&mbi->cbSize, &cb) || cb != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (id < 0) return FALSE;
     menu_hold hold;
-    MenuRef m; HWND mwnd = nullptr;
-    tt::UnwindUndo m_undo(nullptr, menu_ref_unwind, true);
+    MenuRefGuard m; HWND mwnd = nullptr;
     bool prev = false;
     tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
     menu_aborted = false;
     BOOL ret = FALSE;
-    if (obj == -3 /* OBJID_MENU */) m = (w->style & 0x40000000) ? MenuRef{} : get_menu(w->menu);
-    else if (obj == -4 /* OBJID_CLIENT */) { m = get_menu((HMENU)guarded_send(h, 0x01E1 /* MN_GETHMENU */, 0, 0)); }
+    if (obj == -3 /* OBJID_MENU */) { if (!(w->style & 0x40000000)) m.acquire_handle(w->menu); }
+    else if (obj == -4 /* OBJID_CLIENT */) { m.acquire_handle((HMENU)guarded_send(h, 0x01E1 /* MN_GETHMENU */, 0, 0)); }
     else if (obj != -1 /* OBJID_SYSMENU */) goto out;
-    if (m) m_undo.held(m.get());
     if (menu_aborted) goto out;
     if (!m) { if (obj == -4) tt_set_last_error(1401); goto out; }
     {
@@ -2893,7 +2940,8 @@ out:
 }
 static WINAPI BOOL tt_HiliteMenuItem(HWND h, HMENU hm, UINT pos, UINT flags)
 {
-    MenuRef m = get_menu(hm);
+    MenuRefGuard m;
+    m.acquire_handle(hm);
     if (!m) { tt_set_last_error(1401); return FALSE; }
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -2905,7 +2953,6 @@ static WINAPI BOOL tt_HiliteMenuItem(HWND h, HMENU hm, UINT pos, UINT flags)
     }
     if (get_menu(w->menu).get() == m.get()) {
         menu_hold hold;
-        tt::UnwindUndo m_undo(m.get(), menu_ref_unwind, true);
         bool prev = false;
         tt::UnwindUndo ab_undo([&]() -> void * { prev = menu_aborted; return (void *)(uintptr_t)prev; }, menu_aborted_unwind);
         menu_aborted = false;

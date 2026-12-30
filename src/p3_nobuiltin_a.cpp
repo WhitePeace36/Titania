@@ -17,6 +17,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/read_once.h"
+#include "util/retire_drain.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -3275,10 +3276,16 @@ struct FeRawCallState {
     FeRawCallState *next_retired = nullptr;
 };
 static FeRawCallState *g_fe_retired = nullptr;
+static void fe_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_fe_raw_drain_hook, fe_drain_retired)
 
 static void fe_drain_retired()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_fe_retired, __ATOMIC_RELAXED), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&g_fe_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_fe_raw_drain_hook);
+        return;
+    }
     FeRawCallState *list = __atomic_exchange_n(&g_fe_retired, (FeRawCallState *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         FeRawCallState *n = list->next_retired;
@@ -3315,16 +3322,10 @@ static void fe_raw_cleanup_host(void *p)
         FeRawCallState *h = __atomic_load_n(&g_fe_retired, __ATOMIC_RELAXED);
         do { st->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_fe_retired, &h, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_fe_raw_drain_hook);
     } else {
         delete st;
     }
-}
-
-static void fe_raw_cleanup(FeRawCallState *st)
-{
-    if (!st) return;
-    fe_raw_free_buf(st);
-    fe_raw_cleanup_host(st);
 }
 
 static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCbCtx, void *pvCtx)
@@ -3332,30 +3333,48 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
     fe_drain_retired();
     if (!pfnExport || !tt_code_callable(reinterpret_cast<const void *>(pfnExport)) || !pvCtx)
         return kErrInvalidParameter;
-    int fd = -1;
+    tt::UnwindUndo undo_host(nullptr, fe_raw_cleanup_host, true);
+    FeRawCallState *st = nullptr;
     bool wrong_mode = false;
     bool is_dir = false;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_fe_lock);
         if (g_fe_raw_ctxs.count(pvCtx)) {
             auto *c = static_cast<FeRawCtx *>(pvCtx);
             if (c->flags & 0x01u) wrong_mode = true;
             else if (c->fd >= 0) {
-                fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
-                is_dir = c->is_dir;
+                st = new (std::nothrow) FeRawCallState();
+                if (!st) {
+                    oom = true;
+                } else {
+                    int fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+                    if (fd >= 0) {
+                        st->fd = fd;
+                        is_dir = c->is_dir;
+                        undo_host.held(st);
+                    } else {
+                        delete st;
+                        st = nullptr;
+                    }
+                }
             }
         }
     }
     if (wrong_mode) return kErrInvalidParameter;
-    if (fd < 0) return kErrInvalidHandle;
-    auto *st = new (std::nothrow) FeRawCallState();
-    if (!st) { close(fd); return kErrNotEnoughMemory; }
-    st->fd = fd;
+    if (oom) return kErrNotEnoughMemory;
+    if (!st) return kErrInvalidHandle;
+    auto drop_host_atomic = [&]() __attribute__((always_inline)) {
+        tt::NoStop ns;
+        undo_host.end();
+        if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+        delete st;
+        st = nullptr;
+    };
     st->buf = static_cast<BYTE *>(tt_heap_alloc(65536, true));
-    if (!st->buf) { fe_raw_cleanup(st); return kErrNotEnoughMemory; }
+    if (!st->buf) { drop_host_atomic(); return kErrNotEnoughMemory; }
     st->buf_sz = 65536;
     DWORD res = kErrSuccess;
-    tt::UnwindUndo undo_host(st, fe_raw_cleanup_host, true);
     tt::UnwindUndo undo_buf(st, fe_raw_free_buf);
     if (is_dir) {
         tt::AppCall ac;
@@ -3375,8 +3394,8 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
         }
     }
     undo_buf.end();
-    undo_host.end();
-    fe_raw_cleanup(st);
+    fe_raw_free_buf(st);
+    drop_host_atomic();
     return res;
 }
 
@@ -3388,23 +3407,44 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         return kErrInvalidParameter;
     if (cbHdr > 0 && (!pvHdr || !tt_mem_readable(pvHdr, cbHdr)))
         return kErrInvalidParameter;
-    auto *st = new (std::nothrow) FeRawCallState();
-    if (!st) return kErrNotEnoughMemory;
+    tt::UnwindUndo undo_host(nullptr, fe_raw_cleanup_host, true);
+    FeRawCallState *st = nullptr;
     bool wrong_mode = false;
     bool is_dir = false;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_fe_lock);
         if (g_fe_raw_ctxs.count(pvCtx)) {
             auto *c = static_cast<FeRawCtx *>(pvCtx);
             if ((c->flags & 0x01u) == 0) wrong_mode = true;
             else if (c->fd >= 0) {
-                st->fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
-                is_dir = c->is_dir;
+                st = new (std::nothrow) FeRawCallState();
+                if (!st) {
+                    oom = true;
+                } else {
+                    int fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+                    if (fd >= 0) {
+                        st->fd = fd;
+                        is_dir = c->is_dir;
+                        undo_host.held(st);
+                    } else {
+                        delete st;
+                        st = nullptr;
+                    }
+                }
             }
         }
     }
-    if (wrong_mode) { fe_raw_cleanup(st); return kErrInvalidParameter; }
-    if (st->fd < 0) { fe_raw_cleanup(st); return kErrInvalidHandle; }
+    if (wrong_mode) return kErrInvalidParameter;
+    if (oom) return kErrNotEnoughMemory;
+    if (!st) return kErrInvalidHandle;
+    auto drop_host_atomic = [&]() __attribute__((always_inline)) {
+        tt::NoStop ns;
+        undo_host.end();
+        if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+        delete st;
+        st = nullptr;
+    };
     if (cbHdr > 0 && !is_dir) {
         BYTE chunk[4096];
         ULONG off = 0;
@@ -3414,21 +3454,20 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
             if (n > sizeof(chunk)) n = sizeof(chunk);
             if (!tt_peek_copy(chunk, static_cast<const BYTE *>(pvHdr) + off, n)) {
                 explicit_bzero(chunk, sizeof(chunk));
-                fe_raw_cleanup(st);
+                drop_host_atomic();
                 return kErrInvalidParameter;
             }
             if (!tt_write_all_fd(st->fd, chunk, n)) { ok = false; break; }
             off += n;
         }
         explicit_bzero(chunk, sizeof(chunk));
-        if (!ok) { fe_raw_cleanup(st); return kErrWriteFault; }
+        if (!ok) { drop_host_atomic(); return kErrWriteFault; }
     }
     st->buf = static_cast<BYTE *>(tt_heap_alloc(65536 + sizeof(ULONG), true));
-    if (!st->buf) { fe_raw_cleanup(st); return kErrNotEnoughMemory; }
+    if (!st->buf) { drop_host_atomic(); return kErrNotEnoughMemory; }
     st->buf_sz = 65536;
     ULONG *len_p = reinterpret_cast<ULONG *>(st->buf + 65536);
     DWORD res = kErrSuccess;
-    tt::UnwindUndo undo_host(st, fe_raw_cleanup_host, true);
     tt::UnwindUndo undo_buf(st, fe_raw_free_buf);
     for (;;) {
         *len_p = (ULONG)st->buf_sz;
@@ -3444,8 +3483,8 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         if (!is_dir && !tt_write_all_fd(st->fd, st->buf, len)) { res = kErrWriteFault; break; }
     }
     undo_buf.end();
-    undo_host.end();
-    fe_raw_cleanup(st);
+    fe_raw_free_buf(st);
+    drop_host_atomic();
     return res;
 }
 
@@ -3634,7 +3673,14 @@ static WINAPI HRESULT tt_EdpCredentialCreate(DWORD dwType, const WCHAR *pwszAcco
         return E_INVALIDARG;
     EdpCredKey k{ dwType, to_lower_w(acct), to_lower_w(id) };
     tt::ScopedLock lk(g_fe_lock);
-    g_edp_creds[std::move(k)] = std::move(cname);
+    auto it = g_edp_creds.find(k);
+    if (it != g_edp_creds.end()) {
+        it->second = std::move(cname);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_edp_creds)::value_type) + 96u))
+            return E_OUTOFMEMORY;
+        g_edp_creds.emplace(std::move(k), std::move(cname));
+    }
     return S_OK;
 }
 
@@ -3712,7 +3758,14 @@ static WINAPI HRESULT tt_EdpContainerizeFile(const WCHAR *pwszFile, const WCHAR 
     DWORD exists = check_win_path_exists(path, &upath);
     if (exists != kErrSuccess) return hr_from_win32(exists);
     tt::ScopedLock lk(g_fe_lock);
-    g_edp_containers[std::move(upath)] = std::move(id);
+    auto it = g_edp_containers.find(upath);
+    if (it != g_edp_containers.end()) {
+        it->second = std::move(id);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_edp_containers)::value_type) + 96u))
+            return E_OUTOFMEMORY;
+        g_edp_containers.emplace(std::move(upath), std::move(id));
+    }
     return S_OK;
 }
 
@@ -3788,7 +3841,8 @@ static WINAPI HRESULT tt_EdpAllowFileAccessForProcess(const WCHAR *pwszFile, DWO
             g_edp_grants_fifo.erase(lit);
         }
     } else {
-        if (!tt::try_alloc_probe(sizeof(decltype(g_edp_grants)::value_type) + 128u))
+        if (!tt::try_alloc_probe(sizeof(decltype(g_edp_grants)::value_type) +
+                                 sizeof(decltype(g_edp_grants_fifo)::value_type) + 192u))
             return E_OUTOFMEMORY;
         auto ins = g_edp_grants.emplace(std::move(gkey), std::move(id));
         if (ins.second) g_edp_grants_fifo.push_back(ins.first);
@@ -4185,7 +4239,8 @@ static bool drm_put_license_locked(std::string kid, DrmLicenseRec rec)
         }
         return true;
     }
-    if (!tt::try_alloc_probe(sizeof(decltype(g_drm_licenses)::value_type) + 128u))
+    if (!tt::try_alloc_probe(sizeof(decltype(g_drm_licenses)::value_type) +
+                             sizeof(decltype(g_drm_licenses_fifo)::value_type) + 192u))
         return false;
     auto ins = g_drm_licenses.emplace(std::move(kid), std::move(rec));
     if (ins.second) g_drm_licenses_fifo.push_back(ins.first);

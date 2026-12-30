@@ -39,6 +39,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/handle_rights.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
 #include "util/apc_hold.h"
@@ -2938,9 +2939,16 @@ static void mailslot_core_release(mailslot_core *c, bool plain = false)
     if (last) delete c;
 }
 
+static void mailslot_drain_retired_sw(void);
+TT_RETIRE_DRAIN_HOOK(g_mailslot_sw_drain_hook, mailslot_drain_retired_sw)
+
 static void mailslot_drain_retired_sw(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_mailslot_retired_sw, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
+        return;
+    }
     mailslot_sync_wait *list = nullptr;
     {
         tt::ScopedLock lk(g_mailslot_lock);
@@ -3996,6 +4004,7 @@ static void mailslot_sync_undo(void *p)
     tt::PlainLock lk(g_mailslot_lock);
     sw->next_retired = g_mailslot_retired_sw;
     __atomic_store_n(&g_mailslot_retired_sw, sw, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
 }
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
@@ -4085,7 +4094,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     int64_t to = c->hdr->read_timeout;
     bool was_cancelled = false;
     bool have_msg = false;
-    mailslot_core *drop_core = nullptr;
+    mailslot_sync_wait *retire_sw = nullptr;
     if (to != 0 && alive) {
         auto *sw = new (std::nothrow) mailslot_sync_wait{ c, tt_issuer(), o, false, true, 2 };
         if (!sw) {
@@ -4162,16 +4171,43 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
             sw->linked = false;
             sw->refs--;
         }
-        sw_undo.end();
         if (--sw->refs == 0) {
-            drop_core = sw->core;
-            delete sw;
+            mailslot_core *dc = sw->core;
+            LONG cur = __atomic_load_n(&dc->refs, __ATOMIC_ACQUIRE);
+            while (cur > 1 && !__atomic_compare_exchange_n(&dc->refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (cur > 1) {
+                sw_undo.end();
+                delete sw;
+            } else {
+                /* Last ref on dc: defer unlock+retire atomically under NoStop so g_mailslot_lock stays outside c->mu. */
+                retire_sw = sw;
+            }
+        } else {
+            sw_undo.end();
         }
     }
+    auto finish_unlock = [&]() {
+        if (retire_sw) {
+            {
+                tt::NoStop ns;
+                mailslot_file_unlock(c);
+                pthread_mutex_unlock(&c->mu);
+                {
+                    tt::PlainLock lk(g_mailslot_lock);
+                    retire_sw->next_retired = g_mailslot_retired_sw;
+                    __atomic_store_n(&g_mailslot_retired_sw, retire_sw, __ATOMIC_RELEASE);
+                    tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
+                }
+                sw_undo.end();
+            }
+            mailslot_drain_retired_sw();
+        } else {
+            mailslot_file_unlock(c);
+            pthread_mutex_unlock(&c->mu);
+        }
+    };
     if (have_msg) {
-        mailslot_file_unlock(c);
-        pthread_mutex_unlock(&c->mu);
-        if (drop_core) mailslot_core_release(drop_core);
+        finish_unlock();
         if (pop_st != 0) return pop_st;
         if (!msg.empty() && !tt_poke_copy(buf, msg.data(), msg.size())) return (NTSTATUS)0xC0000005;
         if (done) *done = (DWORD)msg.size();
@@ -4179,15 +4215,11 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         return 0;
     }
     if (was_cancelled || !alive) {
-        mailslot_file_unlock(c);
-        pthread_mutex_unlock(&c->mu);
-        if (drop_core) mailslot_core_release(drop_core);
+        finish_unlock();
         return (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
     }
     int64_t final_to = c->hdr->read_timeout;
-    mailslot_file_unlock(c);
-    pthread_mutex_unlock(&c->mu);
-    if (drop_core) mailslot_core_release(drop_core);
+    finish_unlock();
     /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
      * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
     if (win32_ov && !apc) {
@@ -6062,6 +6094,7 @@ struct UMS_SCHEDULER_STARTUP_INFO_K32 {
 static void undo_ums_list(void *p)
 {
     auto *lst = static_cast<UmsCompletionList *>(p);
+    if (!lst) return;
     tt::PlainLock lk(g_ums_lock);
     if (lst->refs > 0) lst->refs--;
 }
@@ -6078,15 +6111,23 @@ static WINAPI BOOL tt_EnterUmsSchedulingMode(UMS_SCHEDULER_STARTUP_INFO_K32 *inf
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    UmsCompletionList *lst = ums_list_acquire(si.CompletionList);
+    tt::UnwindUndo undo(nullptr, undo_ums_list, true);
+    UmsCompletionList *lst = nullptr;
+    {
+        tt::NoStop ns;
+        lst = ums_list_acquire(si.CompletionList);
+        if (lst) undo.held(lst);
+    }
     if (!lst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::UnwindUndo undo(lst, undo_ums_list, true);
     {
         tt::AppCall app;
         si.SchedulerProc(0 /* UmsSchedulerStartup */, 0, si.SchedulerParam);
     }
-    undo.end();
-    ums_list_release(lst);
+    {
+        tt::NoStop ns;
+        undo.end();
+        ums_list_release(lst);
+    }
     return TRUE;
 }
 

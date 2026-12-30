@@ -20,6 +20,7 @@
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
+#include "util/retire_obj.h"
 #include "util/sig_entry.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -1259,18 +1260,61 @@ struct EventRead : Read {                      /* ReadConsoleInput */
         return true;
     }
 };
+/* Atomic at_end=true pin for console input tt_object* across blocking reads (no pre-arm/post-disarm window). */
+struct ConObjPin {
+    tt_object *o_ = nullptr;
+    tt_retire_obj_node *n_ = nullptr;
+    tt::UnwindUndo u_;
+    __attribute__((always_inline)) ConObjPin() : u_(nullptr, tt_retire_obj_at_end, /*at_end=*/true) {}
+    __attribute__((always_inline)) ~ConObjPin() { reset(); }
+    __attribute__((always_inline)) void take_locked(tt_object *o) {
+        if (!o) return;
+        o_ = o;
+        if ((n_ = tt_retire_obj_alloc(o))) u_.held(n_);
+    }
+    __attribute__((always_inline)) tt_object *get() const { return o_; }
+    __attribute__((always_inline)) void reset() {
+        if (!o_) return;
+        bool last = false;
+        {
+            tt::NoStop ns;
+            int r = __atomic_load_n(&o_->refs, __ATOMIC_RELAXED);
+            while (r > 1 && !__atomic_compare_exchange_n(&o_->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            u_.end();
+            if (r > 1) {
+                if (n_) { tt_retire_obj_free(n_); n_ = nullptr; }
+                o_ = nullptr;
+            } else if (n_) {
+                tt_retire_obj_at_end(n_);
+                n_ = nullptr;
+                o_ = nullptr;
+                last = true;
+            }
+        }
+        if (o_) { tt_object *drop = o_; o_ = nullptr; tt_object_release(drop); }
+        else if (last) tt_retire_obj_drain();
+    }
+    ConObjPin(const ConObjPin &) = delete;
+    ConObjPin &operator=(const ConObjPin &) = delete;
+};
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
     tt_object *obj = nullptr;
     const bool bad = n && ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf));
-    if (!input_handle(h, remove, remove ? &obj : nullptr)) {
+    ConObjPin o;
+    bool ok = false;
+    {
+        tt::NoStop ns;
+        ok = input_handle(h, remove, remove ? &obj : nullptr);
+        if (ok && obj) o.take_locked(obj);
+    }
+    if (!ok) {
         if (!remove && !h && bad) tt_set_last_error(ERROR_NOACCESS);   /* (sweep148 con3.PeekConsoleInputW.null_handle.*; ReadConsoleInputW: 6) */
         return tt_console_report(got, 0, FALSE);
     }
     Records out;
     DWORD err = 0;
     {
-        tt::Ref o(obj);                        /* (gone before a bad pointer raises) */
         if (!n) {}                             /* (success with a null buffer too: sweep118 296-302) */
         else if (bad) err = ERROR_NOACCESS;
         else {
@@ -1291,6 +1335,7 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
                 take_events(out, n, false, ansi);
             }
         }
+        o.reset();                             /* (gone before a bad pointer raises) */
     }
     if (err) { tt_set_last_error(err); return tt_console_report(got, 0, FALSE); }
     if (out.n && !tt_poke_copy(buf, out.data(), out.n * sizeof *buf)) {
@@ -1899,8 +1944,14 @@ HANDLE tt_console_open_conin(void)
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
     tt_object *obj = nullptr;
-    if (!input_handle(h, true, &obj)) return FALSE;
-    tt::Ref o(obj);
+    ConObjPin o;
+    bool ok = false;
+    {
+        tt::NoStop ns;
+        ok = input_handle(h, true, &obj);
+        if (ok && obj) o.take_locked(obj);
+    }
+    if (!ok) return FALSE;
     if (n) {
         size_t bytes = 0;
         if (!buf || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
@@ -1973,8 +2024,14 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
 static WINAPI BOOL tt_ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *nread, void *)
 {
     tt_object *obj = nullptr;
-    if (!input_handle(h, true, &obj)) return FALSE;
-    tt::Ref o(obj);
+    ConObjPin o;
+    bool ok = false;
+    {
+        tt::NoStop ns;
+        ok = input_handle(h, true, &obj);
+        if (ok && obj) o.take_locked(obj);
+    }
+    if (!ok) return FALSE;
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (nread) {
         if (!tt_mem_writable(nread, sizeof *nread)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

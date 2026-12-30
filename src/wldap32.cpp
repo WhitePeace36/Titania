@@ -1068,6 +1068,7 @@ struct LdapSecBufferDesc { ULONG ulVersion; ULONG cBuffers; LdapSecBuffer *pBuff
 struct LdapSession {
     LDAP_ pub;
     std::atomic<int> refs{1};
+    LdapSession *next_retired = nullptr;
     pthread_mutex_t lock;
     /* Requests share the connection, whose socket never blocks: one of the waiting threads reads and hands the others their
      * replies, one at a time sends, and nobody holds the lock while it waits for the server. (Bug: the lock was held while
@@ -1353,23 +1354,107 @@ struct SessionRef {
     LdapSession *get() const { return s; }
 };
 
+struct StartTlsPending {
+    int fd = -1;
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    StartTlsPending *next_retired = nullptr;
+};
+static LdapSession *g_retired_sessions = nullptr;
+static StartTlsPending *g_retired_tls_pending = nullptr;
+static void ldap_drain_retired_sessions();
+TT_RETIRE_DRAIN_HOOK(g_ldap_sess_drain_hook, ldap_drain_retired_sessions)
+
+static void ldap_drain_retired_sessions()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_sessions, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_tls_pending, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+        return;
+    }
+    StartTlsPending *tp = __atomic_exchange_n(&g_retired_tls_pending, (StartTlsPending *)nullptr, __ATOMIC_ACQ_REL);
+    while (tp) {
+        StartTlsPending *nx = tp->next_retired;
+        if (tp->fd >= 0) close(tp->fd);
+        if (tp->ssl) SSL_free(tp->ssl);
+        if (tp->ctx) SSL_CTX_free(tp->ctx);
+        delete tp;
+        tp = nx;
+    }
+    LdapSession *ls = __atomic_exchange_n(&g_retired_sessions, (LdapSession *)nullptr, __ATOMIC_ACQ_REL);
+    while (ls) {
+        LdapSession *nx = ls->next_retired;
+        session_destroy_final(ls, /*flush_tls=*/false);
+        ls = nx;
+    }
+}
+
+static void session_unref_at_end(void *p)
+{
+    if (!p) return;
+    auto *ls = (LdapSession *)p;
+    if (ls->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (tt_unwind_ending || tt_nosuspend) {
+            LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
+            do { ls->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, ls, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+        } else {
+            session_destroy_final(ls, /*flush_tls=*/false);
+        }
+    }
+}
+
+static void start_tls_pending_unwind(void *p)
+{
+    auto *tp = (StartTlsPending *)p;
+    if (!tp) return;
+    if (tp->fd >= 0) {
+        close(tp->fd);
+        tp->fd = -1;
+    }
+    StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
+    do { tp->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, tp, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+}
+
+static SessionRef session_acquire(LDAP_ *ld);
+
 struct UnwindSessionRef {
     SessionRef s;
     tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit UnwindSessionRef(SessionRef &&r)
-        : s(std::move(r)), undo(s.get(), [](void *p) {
-            if (p) {
-                auto *ls = (LdapSession *)p;
-                if (ls->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                    session_destroy_final(ls, /*flush_tls=*/false);
-            }
-        }, false) {}
+    __attribute__((always_inline)) explicit UnwindSessionRef(LDAP_ *ld)
+        : s(), undo(nullptr, session_unref_at_end, true)
+    {
+        tt::NoStop ns;
+        s = session_acquire(ld);
+        if (s) undo.held(s.get());
+    }
     __attribute__((always_inline)) ~UnwindSessionRef()
     {
-        if (s) {
+        if (!s) return;
+        LdapSession *drop = nullptr;
+        {
+            tt::NoStop ns;
             undo.end();
-            s.reset();
+            LdapSession *p = s.s;
+            s.s = nullptr;
+            int r = p->refs.load(std::memory_order_relaxed);
+            while (r > 1 && !p->refs.compare_exchange_weak(r, r - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+            if (r == 1) {
+                if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
+                    do { p->next_retired = h; }
+                    while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+                    tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+                    drop = p;
+                }
+            }
         }
+        if (drop) ldap_drain_retired_sessions();
     }
     UnwindSessionRef(const UnwindSessionRef &) = delete;
     UnwindSessionRef &operator=(const UnwindSessionRef &) = delete;
@@ -3182,7 +3267,7 @@ static ULONG do_bind(LDAP_ *ld, const std::string &dn, const std::string &cred, 
 {
     if (out_srv_cred && !probe_write(out_srv_cred, sizeof(*out_srv_cred))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : (out_msgid ? LDAP_PARAM_ERROR : ~0u); }
     if (method != LDAP_AUTH_SIMPLE_ && method != LDAP_AUTH_SASL_) {
         set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
@@ -3241,7 +3326,7 @@ static ULONG do_search(LDAP_ *ld, const std::string &base, ULONG scope, const st
         set_ldap_err(nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     std::vector<uint8_t> fber;
     if (!encode_ldap_filter(filter, fber)) {
@@ -3378,7 +3463,7 @@ static ULONG do_add(LDAP_ *ld, const std::string &dn, const std::vector<ModItem>
 {
     tt_set_last_error(0);
     if ((!sync && is_ext && !out_msgid) || (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid)))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     ULONG msgid = session_new_id(s.get());
 
@@ -3403,7 +3488,7 @@ static ULONG do_modify(LDAP_ *ld, const std::string &dn, const std::vector<ModIt
                        const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if ((!sync && is_ext && !out_msgid) || (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid)))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     ULONG msgid = session_new_id(s.get());
 
@@ -3428,7 +3513,7 @@ static ULONG do_delete(LDAP_ *ld, const std::string &dn, const std::vector<Parse
                        bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if ((!sync && is_ext && !out_msgid) || (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid)))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     ULONG msgid = session_new_id(s.get());
 
@@ -3446,7 +3531,7 @@ static ULONG do_rename(LDAP_ *ld, const std::string &dn, const std::string &newr
                        bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if ((!sync && is_ext && !out_msgid) || (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid)))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     ULONG msgid = session_new_id(s.get());
 
@@ -3468,7 +3553,7 @@ static ULONG do_compare(LDAP_ *ld, const std::string &dn, const std::string &att
                         bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if ((!sync && is_ext && !out_msgid) || (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid)))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     ULONG msgid = session_new_id(s.get());
 
@@ -3492,7 +3577,7 @@ static ULONG do_extended_op(LDAP_ *ld, const std::string &oid, const BERVAL_ *da
 {
     if ((!sync && !out_msgid) || (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid)))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (out_resp_val && !probe_write(out_resp_val, sizeof(*out_resp_val))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s || oid.empty()) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     ULONG msgid = session_new_id(s.get());
 
@@ -4413,7 +4498,7 @@ static CDECL ULONG tt_ldap_connect(LDAP_ *ld, LDAP_TIMEVAL_ *timeout)
 {
     LDAP_TIMEVAL_ limit;
     if (timeout && !tt_probe_read_val(timeout, &limit)) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     tt::ScopedLock l(s->lock);
     return session_connect_locked(s.get(), timeout ? &limit : nullptr, Op::Connect);
@@ -5043,7 +5128,7 @@ static ULONG bind_unsupported_method(LdapSession *s, bool sync)
 static CDECL ULONG tt_ldap_bindA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
     tt_set_last_error(0);
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, false);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, false);
@@ -5052,7 +5137,7 @@ static CDECL ULONG tt_ldap_bindA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 static CDECL ULONG tt_ldap_bindW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
     tt_set_last_error(0);
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, false);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, false);
@@ -5061,7 +5146,7 @@ static CDECL ULONG tt_ldap_bindW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method
 static CDECL ULONG tt_ldap_bind_sA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
     tt_set_last_error(0);
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, true);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, true);
@@ -5070,7 +5155,7 @@ static CDECL ULONG tt_ldap_bind_sA(LDAP_ *ld, char *dn, char *cred, ULONG method
 static CDECL ULONG tt_ldap_bind_sW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
     tt_set_last_error(0);
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, true);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, true);
@@ -5437,14 +5522,6 @@ static CDECL ULONG tt_ldap_extended_operation_sW(LDAP_ *ld, WCHAR *oid, BERVAL_ 
     return rc;
 }
 
-static void session_exclusive_release(LdapSession *s)
-{
-    if (!s) return;
-    tt::ScopedLock l(s->lock);
-    session_release_locked(s);
-    if (s->connected && !s->writer && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
-}
-
 /* Host-only at_end=true unwind release: plain lock, no network/TLS/SSPI/heap cleanup under tt_nosuspend >= 1 / TerminateThread. */
 static void session_exclusive_unwind(LdapSession *s)
 {
@@ -5473,8 +5550,9 @@ static void session_exclusive_unwind(LdapSession *s)
 /* The connection for one thread alone (StartTLS, StopTLS); what comes later waits. */
 struct SessionExclusive {
     LdapSession *s = nullptr;
+    tt::UnwindUndo *undo = nullptr;
     /* StartTLS: not beside a request that is on its way, nor one whose reply ldap_result has not fetched yet */
-    bool try_claim_locked(LdapSession *session)
+    __attribute__((always_inline)) bool try_claim_locked(LdapSession *session, tt::UnwindUndo *u = nullptr)
     {
         session_drop_ended_locked(session);
         if (session->exclusive || session->writer) return false;
@@ -5482,6 +5560,8 @@ struct SessionExclusive {
             if (w.done || w.gen == session->sock_gen) return false;
         s = session;
         s->exclusive = tt_current()->tid;
+        undo = u;
+        if (undo) undo->held(s);
         return true;
     }
     /* StopTLS: what is on its way ends first */
@@ -5497,11 +5577,21 @@ struct SessionExclusive {
         };
         while (!s->unbound && busy()) session_wait_others_locked(s, -1);
     }
-    ~SessionExclusive() { session_exclusive_release(s); }
+    __attribute__((always_inline)) ~SessionExclusive()
+    {
+        if (!s) return;
+        LdapSession *p = s;
+        s = nullptr;
+        tt::ScopedLock l(p->lock);
+        session_release_locked(p);
+        if (undo) { undo->end(); undo = nullptr; }
+        if (p->connected && !p->writer && session_flush_out_locked(p) < 0) session_close_transport_locked(p);
+    }
 };
 
 static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, const std::vector<ParsedControl> &ctrls)
 {
+    ldap_drain_retired_sessions();
     if (srv_ret) {
         if (!probe_write(srv_ret, sizeof(*srv_ret))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
         *srv_ret = LDAP_SUCCESS;
@@ -5510,11 +5600,11 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         if (!probe_write(result, sizeof(*result))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
         *result = nullptr;
     }
-    UnwindSessionRef s(session_acquire(ld));
+    UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     using StartTls = LdapSession::StartTls;
-    SessionExclusive exclusive;   /* (whatever fails from here on: its end closes a connection whose StartTLS is open) */
     tt::UnwindUndo excl_undo(nullptr, [](void *p) { session_exclusive_unwind((LdapSession *)p); }, true);
+    SessionExclusive exclusive;   /* (destroyed before excl_undo; ends excl_undo atomically under s->lock) */
     bool was_bound;
     {
         tt::ScopedLock l(s->lock);
@@ -5522,11 +5612,8 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         was_bound = s->bound;
         if (s->start_tls == StartTls::On) rc = LDAP_UNWILLING_TO_PERFORM;   /* RECORDED: .StartTLS_twice.agreed_both, .lost.StartTLS.StartTLS */
         else if (s->unbound || s->ssl || s->exclusive == tt_current()->tid) rc = LDAP_LOCAL_ERROR;   /* (the last: its own certificate callback) */
-        else if (!exclusive.try_claim_locked(s.get())) rc = LDAP_UNWILLING_TO_PERFORM;
-        else {
-            excl_undo.held(s.get());
-            if (s->dead) rc = LDAP_SERVER_DOWN;
-        }
+        else if (!exclusive.try_claim_locked(s.get(), &excl_undo)) rc = LDAP_UNWILLING_TO_PERFORM;
+        else if (s->dead) rc = LDAP_SERVER_DOWN;
         if (rc != LDAP_SUCCESS) { set_ldap_err(&s->pub, rc); return rc; }
     }
     LDAPMessage_ *msg = nullptr;
@@ -5548,47 +5635,63 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     struct StrOwner { std::string *p; ~StrOwner() { delete p; } } sni_owner{ sni };
     void *cert_cb = nullptr;
     void *cli_cb = nullptr;
-    int dup_fd = -1;
     uint64_t orig_gen = 0;
+    tt::UnwindUndo fd_undo(nullptr, start_tls_pending_unwind, true);
+    StartTlsPending *tp = nullptr;
     {
         tt::ScopedLock l(s->lock);
+        int dup_fd = -1;
         /* (plain bytes behind the answer must not pass for TLS data) */
         if (!s->unbound && !s->ssl && s->sock >= 0 && s->in_pos == s->in.size()) dup_fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
+        tp = new (std::nothrow) StartTlsPending();
+        if (!tp) { close(dup_fd); set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
+        tp->fd = dup_fd;
+        fd_undo.held(tp);
         *sni = s->connected_host.empty() ? s->host : s->connected_host;
         cert_cb = s->server_cert_cb;
         cli_cb = s->client_cert_cb;
         orig_gen = s->sock_gen;
         s->handshake = true;
     }
-    SSL_CTX *new_ctx = nullptr;
-    SSL *new_ssl = nullptr;
     {
         tt::UnwindUndo sni_undo(sni, [](void *p) { delete (std::string *)p; });
         tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p); }, false);
-        tt::UnwindUndo fd_undo((void *)(intptr_t)(dup_fd + 1), [](void *p) {
-            int f = (int)(intptr_t)p - 1;
-            if (f >= 0) close(f);
-        }, true);
-        rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, cli_cb, *sni, 5000, &new_ctx, &new_ssl);
+        rc = session_tls_handshake_fd(tp->fd, s.get(), cert_cb, cli_cb, *sni, 5000, &tp->ctx, &tp->ssl);
     }
+    bool need_drain_tp = false;
     {
         tt::ScopedLock l(s->lock);
+        SSL_CTX *new_ctx = tp->ctx;
+        SSL *new_ssl = tp->ssl;
+        int dup_fd = tp->fd;
+        tp->fd = -1;
+        if (dup_fd >= 0) close(dup_fd);
         if (rc == LDAP_SUCCESS && !s->unbound && !s->ssl && s->sock >= 0 &&
             s->sock_gen == orig_gen && SSL_set_rfd(new_ssl, s->sock) == 1) {
+            tp->ctx = nullptr;
+            tp->ssl = nullptr;
+            fd_undo.end();
+            delete tp;
+            tp = nullptr;
             s->ssl_ctx = new_ctx;
             s->ssl = new_ssl;
             s->use_ssl = true;
             s->start_tls = StartTls::On;
             s->tls_ended = false;
         } else {
-            if (new_ssl) SSL_free(new_ssl);
-            if (new_ctx) SSL_CTX_free(new_ctx);
+            fd_undo.end();
+            StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
+            do { tp->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, tp, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+            tp = nullptr;
+            need_drain_tp = true;
             rc = LDAP_LOCAL_ERROR;
         }
         set_ldap_err(&s->pub, rc);
     }
-    close(dup_fd);
+    if (need_drain_tp) ldap_drain_retired_sessions();
     if (rc == LDAP_SUCCESS && result) { *result = msg; msg = nullptr; }
     return rc;
 }
@@ -6558,8 +6661,13 @@ static CDECL ULONG tt_ldap_create_sort_controlA(LDAP_ *ld, LDAPSortKeyA_ **keys,
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    *ctrl = make_control_a(OID_SORT_REQ, val, is_crit);
-    if (!*ctrl) return LDAP_NO_MEMORY;
+    LDAPControlA_ *out_ctrl = make_control_a(OID_SORT_REQ, val, is_crit);
+    if (!out_ctrl) return LDAP_NO_MEMORY;
+    if (!tt_poke(ctrl, out_ctrl)) {
+        tt_ldap_control_freeA(out_ctrl);
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
     { tt::ScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
     return LDAP_SUCCESS;
 }
@@ -6572,8 +6680,13 @@ static CDECL ULONG tt_ldap_create_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    *ctrl = make_control_w(OID_SORT_REQ, val, is_crit);
-    if (!*ctrl) return LDAP_NO_MEMORY;
+    LDAPControlW_ *out_ctrl = make_control_w(OID_SORT_REQ, val, is_crit);
+    if (!out_ctrl) return LDAP_NO_MEMORY;
+    if (!tt_poke(ctrl, out_ctrl)) {
+        tt_ldap_control_freeW(out_ctrl);
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
     { tt::ScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
     return LDAP_SUCCESS;
 }
