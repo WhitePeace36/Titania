@@ -1221,8 +1221,9 @@ static void free_var_box_safe(void *p)
 {
     auto *vp = static_cast<VARIANT *>(p);
     if (!vp) return;
-    { tt::AppCall app; tt_VariantClear(vp); }
+    VARIANT v = *vp;
     delete vp;
+    if (!tt_unwind_ending) { tt::AppCall app; tt_VariantClear(&v); }
 }
 static void destroy_sa_safe(void *p)
 {
@@ -8477,8 +8478,20 @@ static void xslt_ext_args_free(void *p)
     auto *b = static_cast<XsltExtArgsBox *>(p);
     if (!b) return;
     if (b->v) {
-        for (int i = 0; i < b->n; i++) tt_VariantClear(&b->v[i]);
-        tt_heap_free(b->v);
+        if (!tt_unwind_ending && b->n > 0) {
+            tt::UnwindUndo retry(b, xslt_ext_args_free);
+            while (b->n > 0) {
+                VARIANT tmp = b->v[--b->n];
+                tt_VariantInit(&b->v[b->n]);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                { tt::AppCall app; tt_VariantClear(&tmp); }
+            }
+            retry.end();
+        }
+        VARIANT *v = b->v;
+        b->v = nullptr;
+        b->n = 0;
+        tt_heap_free(v);
     }
     delete b;
 }

@@ -65,7 +65,7 @@ namespace {
 
 void *sh_alloc_mem(size_t n) { return tt_CoTaskMemAlloc(n); }
 void sh_free_mem(void *p) { if (p) tt_CoTaskMemFree(p); }
-void rel_com_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+void rel_com_safe(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool sh_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 WCHAR *co_dup_wstr(const wstr &s)
@@ -3460,19 +3460,20 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
                 { tt::AppCall app; hr = fv->GetFolder(iid_pf, (void **)&fpf); }
                 undo_fv.end();
             }
+            tt::UnwindUndo undo_fpf((hr >= 0 && fpf) ? fpf : nullptr, rel_com_safe);
             tt::com_release_safe(fv);
             if (hr >= 0 && fpf) {
                 if (tt_probe_com_iface(fpf, 6, true)) {
-                    {
-                        tt::UnwindUndo undo_fpf(fpf, rel_com_safe);
-                        { tt::AppCall app; hr = fpf->GetCurFolder(ppidl); }
-                        undo_fpf.end();
-                    }
+                    { tt::AppCall app; hr = fpf->GetCurFolder(ppidl); }
+                    undo_fpf.end();
                     tt::com_release_safe(fpf);
                     if (hr >= 0) return hr;
                 } else {
+                    undo_fpf.end();
                     tt::com_release_safe(fpf);
                 }
+            } else {
+                undo_fpf.end();
             }
         } else {
             tt::com_release_safe(fv);

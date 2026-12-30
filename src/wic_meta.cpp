@@ -2102,11 +2102,28 @@ public:
         tt::ScopedLock l(wic_qr_live_lock);
         live_wic_qrs.erase(static_cast<IWICMetadataQueryReader_ *>(this));
     }
-    ~QueryReader()
+    ~QueryReader() { unreg(); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        unreg();
-        if (block_reader) tt::com_release_safe(block_reader);
-        for (auto *b : blocks) tt::com_release_safe(b);
+        auto *q = static_cast<QueryReader *>(p);
+        if (!q) return;
+        q->unreg();
+        if (!tt_unwind_ending && (q->block_reader || !q->blocks.empty())) {
+            tt::UnwindUndo retry(q, destroy);
+            if (auto *br = q->block_reader) {
+                q->block_reader = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(br);
+            }
+            while (!q->blocks.empty()) {
+                auto *b = q->blocks.back();
+                q->blocks.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(b);
+            }
+            retry.end();
+        }
+        delete q;
     }
     bool try_addref()
     {
@@ -2121,7 +2138,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     static QueryReader *acquire_own(IWICMetadataQueryReader_ *r)
@@ -2616,9 +2633,34 @@ public:
     ~QueryWriter()
     {
         unreg();
-        if (block_writer) tt::com_release_safe(block_writer);
-        if (nested_reader) tt::com_release_safe(nested_reader);
-        for (auto *i : items) i->release();
+        pthread_mutex_destroy(&mu);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *q = static_cast<QueryWriter *>(p);
+        if (!q) return;
+        q->unreg();
+        if (!tt_unwind_ending && (q->block_writer || q->nested_reader || !q->items.empty())) {
+            tt::UnwindUndo retry(q, destroy);
+            if (auto *bw = q->block_writer) {
+                q->block_writer = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(bw);
+            }
+            if (auto *nr = q->nested_reader) {
+                q->nested_reader = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(nr);
+            }
+            while (!q->items.empty()) {
+                QwItem *it = q->items.back();
+                q->items.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                it->release();
+            }
+            retry.end();
+        }
+        delete q;
     }
     bool try_addref()
     {
@@ -2633,7 +2675,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) destroy(this);
         return (ULONG)r;
     }
     static QueryWriter *acquire_own(IWICMetadataQueryReader_ *r)

@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 
 static inline bool rpc_probe_slot(const void *obj, size_t slot)
@@ -969,6 +970,7 @@ static bool rpc_hash_insert_oom_ok(const C &c) noexcept
 static void free_unregistered_proxy(void *arg)
 {
     auto *sp = static_cast<StdProxy *>(arg);
+    if (!sp) return;
     {
         tt::ScopedLock l(stdproxy_live_lock);
         auto it = live_stdproxies.find(&sp->PVtbl);
@@ -979,7 +981,14 @@ static void free_unregistered_proxy(void *arg)
     void *bp = sp->base_proxy;
     free(sp->owned_vtbl);
     free(sp);
-    if (bo) { tt::AppCall app; tt_com_safe_release(bo); }
+    if (tt_unwind_ending) return;
+    if (bo) {
+        tt::UnwindUndo bp_u(bp, [](void *x) {
+            if (x && !tt_unwind_ending) { tt::AppCall app; tt_com_safe_release(x); }
+        });
+        { tt::AppCall app; tt_com_safe_release(bo); }
+        bp_u.end();
+    }
     if (bp) { tt::AppCall app; tt_com_safe_release(bp); }
 }
 

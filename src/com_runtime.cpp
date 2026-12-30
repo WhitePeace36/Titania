@@ -2013,6 +2013,7 @@ void now_filetime(FILETIME *t)
 void safe_rel_unk(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
 class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
+    LONG own_refs_ = 1;
     std::vector<IMoniker *> items_; size_t pos_ = 0;
     explicit MonikerEnum(std::vector<IMoniker *> v, size_t pos) : items_(static_cast<std::vector<IMoniker *> &&>(v)), pos_(pos) {}
 public:
@@ -2033,9 +2034,29 @@ public:
         for (IMoniker *m : e->items_) refs.give(m);
         return e;
     }
-    ~MonikerEnum()
+    ~MonikerEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (IMoniker *m : items_) if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); }
+        auto *e = static_cast<MonikerEnum *>(p);
+        if (!e) return;
+        if (!tt_unwind_ending && !e->items_.empty()) {
+            tt::UnwindUndo retry(e, destroy);
+            while (!e->items_.empty()) {
+                IMoniker *m = e->items_.back();
+                e->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(m);
+            }
+            retry.end();
+        }
+        delete e;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumMoniker }); }
     HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) override
@@ -3186,6 +3207,7 @@ static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::
 
 namespace {
 class StringEnum final : public tt::Com<StringEnum, IEnumString> {
+    LONG own_refs_ = 1;
     std::vector<WCHAR *> items_; size_t pos_ = 0;
     StringEnum(std::vector<WCHAR *> &&items, size_t pos) : items_(std::move(items)), pos_(pos) {}
 public:
@@ -3208,7 +3230,30 @@ public:
         }
         return e;
     }
-    ~StringEnum() { for (WCHAR *s : items_) tt_CoTaskMemFree(s); }
+    ~StringEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *e = static_cast<StringEnum *>(p);
+        if (!e) return;
+        if (!tt_unwind_ending && !e->items_.empty()) {
+            tt::UnwindUndo retry(e, destroy);
+            while (!e->items_.empty()) {
+                WCHAR *s = e->items_.back();
+                e->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_CoTaskMemFree(s);
+            }
+            retry.end();
+        }
+        delete e;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumString }); }
     HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) override
     {
@@ -3244,6 +3289,7 @@ public:
 };
 
 class BindCtx final : public tt::Com<BindCtx, IBindCtx> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt::IUnknown *> bound_;
     struct param { WCHAR *key; tt::IUnknown *obj; uint64_t id; int in_use = 0; bool revoked = false; };
@@ -3261,9 +3307,47 @@ public:
     }
     ~BindCtx()
     {
-        ReleaseBoundObjects();
-        for (param &p : params_) { tt_heap_free(p.key); tt::com_release_safe(p.obj); }
+        for (param &p : params_) tt_heap_free(p.key);
         pthread_mutex_destroy(&lock_);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *b = static_cast<BindCtx *>(p);
+        if (!b) return;
+        if (!tt_unwind_ending && (!b->bound_.empty() || !b->params_.empty())) {
+            tt::UnwindUndo retry(b, destroy);
+            while (!b->bound_.empty()) {
+                tt::IUnknown *o = b->bound_.back();
+                b->bound_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(o);
+            }
+            while (!b->params_.empty()) {
+                param pr = b->params_.back();
+                b->params_.pop_back();
+                tt_heap_free(pr.key);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(pr.obj);
+            }
+            retry.end();
+        }
+        delete b;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     struct SelfPin {
         BindCtx *self_;
@@ -3308,7 +3392,25 @@ public:
     }
     HRESULT WINAPI ReleaseBoundObjects() override
     {
-        struct Batch { std::vector<tt::IUnknown *> v; size_t next = 0; };
+        struct Batch {
+            std::vector<tt::IUnknown *> v;
+            size_t next = 0;
+            static void cleanup(void *p)
+            {
+                auto *bp = static_cast<Batch *>(p);
+                if (!bp) return;
+                if (!tt_unwind_ending && bp->next < bp->v.size()) {
+                    tt::UnwindUndo retry(bp, cleanup);
+                    while (bp->next < bp->v.size()) {
+                        tt::IUnknown *o = bp->v[bp->next++];
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt::com_release_safe(o);
+                    }
+                    retry.end();
+                }
+                delete bp;
+            }
+        };
         auto *b = new (std::nothrow) Batch();
         if (!b) {
             SelfPin pin(this);
@@ -3328,16 +3430,10 @@ public:
             b->v.swap(bound_);
         }
         if (b->v.empty()) { delete b; return S_OK; }
-        tt::UnwindUndo b_u(b, [](void *p) {
-            auto *bp = static_cast<Batch *>(p);
-            while (bp->next < bp->v.size()) {
-                tt::IUnknown *o = bp->v[bp->next++];
-                tt::com_release_safe(o);
-            }
-            delete bp;
-        });
+        tt::UnwindUndo b_u(b, Batch::cleanup);
         while (b->next < b->v.size()) {
             tt::IUnknown *o = b->v[b->next++];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt::com_release_safe(o);
         }
         b_u.end();

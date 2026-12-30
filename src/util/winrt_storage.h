@@ -187,12 +187,15 @@ static inline bool tt_winrt_probe_zero(void *dst, size_t n)
 static inline void tt_winrt_drain_inspectables(void *p)
 {
     auto *v = static_cast<std::vector<tt::IInspectable *> *>(p);
-    if (!v) return;
+    if (!v || tt_unwind_ending || v->empty()) return;
+    tt::UnwindUndo retry(v, tt_winrt_drain_inspectables, false, true);
     while (!v->empty()) {
         tt::IInspectable *el = v->back();
         v->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (el) tt::com_release_safe(el);
     }
+    retry.end();
 }
 
 static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
@@ -274,8 +277,7 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
     }
     if (wrote_out) tt_winrt_probe_zero(out, copy_bytes);
     refs.undo(rb);
-    tt_winrt_drain_inspectables(staged.v);
-    refs.give(staged.v);
+    refs.undo(staged.v);
     return E_POINTER;
 }
 
@@ -331,7 +333,6 @@ static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *
         return S_OK;
     }
     if (wrote_out) tt_winrt_probe_zero(out, copy_bytes);
-    tt_winrt_drain_inspectables(staged.v);
-    refs.give(staged.v);
+    refs.undo(staged.v);
     return E_POINTER;
 }

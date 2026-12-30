@@ -8,6 +8,7 @@
 #include "com.h"
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <cstring>
 #include <new>
@@ -378,6 +379,7 @@ struct AsyncWorkItem {
     IServiceCall_      *svc_call;
     IMTSCall_          *mts_call;
     bool                domain_pushed;
+    bool                busy_counted = false;
 };
 
 struct MtsActivityTearOff final : IMTSActivity_ {
@@ -454,15 +456,34 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
 }
 
 struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_> {
+    LONG               own_refs_ = 1;
     MtsActivityTearOff mts_iface_{ this };
     tt::IUnknown      *config_ = nullptr;
     DWORD              bound_tid_ = 0;
 
     explicit ServiceActivityObj(tt::IUnknown *cfg) : config_(cfg) {} /* adopts caller's ref */
 
-    ~ServiceActivityObj()
+    ~ServiceActivityObj() = default;
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (config_ && tt_probe_com_slots(config_, {2}, false)) { tt::AppCall app; config_->Release(); }
+        auto *a = static_cast<ServiceActivityObj *>(p);
+        if (!a) return;
+        tt::IUnknown *cfg = a->config_;
+        a->config_ = nullptr;
+        delete a;
+        if (!tt_unwind_ending && cfg && tt_probe_com_slots(cfg, {2}, false)) {
+            tt::AppCall app;
+            cfg->Release();
+        }
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -487,16 +508,36 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     static void cleanup_async_item(void *p)
     {
         auto *item = static_cast<AsyncWorkItem *>(p);
-        bool pushed = item->domain_pushed;
-        IServiceCall_ *sc = item->svc_call;
-        IMTSCall_ *mc = item->mts_call;
-        ServiceActivityObj *act = item->activity;
+        if (!item) return;
+        if (item->busy_counted) {
+            item->busy_counted = false;
+            __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
+        }
+        if (!tt_unwind_ending && (item->domain_pushed || item->svc_call || item->mts_call || item->activity)) {
+            tt::UnwindUndo retry(item, cleanup_async_item);
+            if (item->domain_pushed) {
+                item->domain_pushed = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                pop_service_domain(nullptr);
+            }
+            if (IServiceCall_ *sc = item->svc_call) {
+                item->svc_call = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (tt_probe_com_slots(sc, {2}, false)) { tt::AppCall app; sc->Release(); }
+            }
+            if (IMTSCall_ *mc = item->mts_call) {
+                item->mts_call = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (tt_probe_com_slots(mc, {2}, false)) { tt::AppCall app; mc->Release(); }
+            }
+            if (ServiceActivityObj *act = item->activity) {
+                item->activity = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                act->Release();
+            }
+            retry.end();
+        }
         delete item;
-        __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
-        if (pushed) pop_service_domain(nullptr);
-        if (sc && tt_probe_com_slots(sc, {2}, false)) { tt::AppCall app; sc->Release(); }
-        if (mc && tt_probe_com_slots(mc, {2}, false)) { tt::AppCall app; mc->Release(); }
-        if (act) act->Release();
     }
 
     static DWORD WINAPI async_worker(void *param)
@@ -504,6 +545,7 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         auto *item = (AsyncWorkItem *)param;
         __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
+        item->busy_counted = true;
         {
             tt::UnwindUndo undo_item(item, cleanup_async_item);
             if (push_service_domain(item->activity->config_) == S_OK) {

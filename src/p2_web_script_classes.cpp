@@ -410,8 +410,9 @@ static void free_var_box_safe(void *p)
 {
     auto *vp = static_cast<VARIANT *>(p);
     if (!vp) return;
-    { tt::AppCall app; tt_VariantClear(vp); }
+    VARIANT v = *vp;
     tt_heap_free(vp);
+    if (!tt_unwind_ending) { tt::AppCall app; tt_VariantClear(&v); }
 }
 
 static VARIANT *alloc_guest_var_box(tt::CallRefs &refs)

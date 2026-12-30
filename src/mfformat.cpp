@@ -2848,23 +2848,31 @@ public:
         IMFMediaBuffer_ *buf = nullptr;
         { tt::AppCall app; hr = sample->GetBufferByIndex(0, &buf); }
         if (hr < 0 || !buf) return nullptr;
+        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+        tt::CallRefs refs;
+        refs.hold(buf, rel_unk);
         IMFGetService_ *gs = nullptr;
         IDirect3DSurface9_evr *surf = nullptr;
         if (tt_probe_com_iface(buf, 3, true)) {
             { tt::AppCall app; hr = buf->QueryInterface(StackGuid(IID_IMFGetService), (void **)&gs); }
             if (hr >= 0 && gs) {
+                refs.hold(gs, rel_unk);
                 if (tt_probe_com_iface(gs, 4, true)) {
                     { tt::AppCall app; hr = gs->GetService(StackGuid(MR_BUFFER_SERVICE), StackGuid(IID_IDirect3DSurface9), (void **)&surf); }
                     if (hr < 0) surf = nullptr;
-                    if (surf && !tt_probe_com_iface(surf, 17, true)) {
-                        if (tt_probe_com_iface(surf, 3, true)) { tt::AppCall app; surf->Release(); }
-                        surf = nullptr;
+                    if (surf) {
+                        refs.hold(surf, rel_unk);
+                        if (!tt_probe_com_iface(surf, 17, true)) {
+                            refs.undo(surf);
+                            surf = nullptr;
+                        }
                     }
                 }
-                if (tt_probe_com_iface(gs, 3, true)) { tt::AppCall app; gs->Release(); }
+                refs.undo(gs);
             }
-            { tt::AppCall app; buf->Release(); }
         }
+        refs.undo(buf);
+        if (surf) refs.give(surf);
         return surf;
     }
     static inline BYTE clamp_u8(int v) { return (BYTE)(v < 0 ? 0 : (v > 255 ? 255 : v)); }

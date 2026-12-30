@@ -730,14 +730,26 @@ public:
         if (dh->m && tt_probe_com_iface(dh->m, 10, true)) {
             struct CloseCtx { IMFDXGIDeviceManager_ *m; HANDLE h; };
             CloseCtx *cc = new (std::nothrow) CloseCtx{ dh->m, h };
-            if (cc) urefs.hold(cc, [](void *p) { auto *x = static_cast<CloseCtx *>(p); { tt::AppCall app; x->m->CloseDeviceHandle(x->h); } delete x; });
+            if (cc) urefs.hold(cc, [](void *p) {
+                auto *x = static_cast<CloseCtx *>(p);
+                IMFDXGIDeviceManager_ *m = x->m;
+                HANDLE ch = x->h;
+                delete x;
+                if (!tt_unwind_ending) { tt::AppCall app; m->CloseDeviceHandle(ch); }
+            });
             if (locked) { tt::AppCall app; dh->m->UnlockDevice(h, FALSE); }
             if (cc) urefs.undo(cc);
             else { tt::AppCall app; dh->m->CloseDeviceHandle(h); }
         } else if (dh->m9 && tt_probe_com_iface(dh->m9, 10, true)) {
             struct CloseCtx9 { IDirect3DDeviceManager9_buf *m9; HANDLE h; };
             CloseCtx9 *cc = new (std::nothrow) CloseCtx9{ dh->m9, h };
-            if (cc) urefs.hold(cc, [](void *p) { auto *x = static_cast<CloseCtx9 *>(p); { tt::AppCall app; x->m9->CloseDeviceHandle(x->h); } delete x; });
+            if (cc) urefs.hold(cc, [](void *p) {
+                auto *x = static_cast<CloseCtx9 *>(p);
+                IDirect3DDeviceManager9_buf *m9 = x->m9;
+                HANDLE ch = x->h;
+                delete x;
+                if (!tt_unwind_ending) { tt::AppCall app; m9->CloseDeviceHandle(ch); }
+            });
             if (locked) { tt::AppCall app; dh->m9->UnlockDevice(h, FALSE); }
             if (cc) urefs.undo(cc);
             else { tt::AppCall app; dh->m9->CloseDeviceHandle(h); }
@@ -1224,13 +1236,16 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     { tt::AppCall app; ohr = r->GetObject(&obj); }
     if (ohr < 0 || !obj) return E_UNEXPECTED_;
     if (!tt_probe_com_iface(obj, 3, true)) return E_UNEXPECTED_;
-    tt::UnwindUndo obj_undo(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    tt::UnwindUndo obj_undo(obj, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     IMFSample_ *s = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFSample), (void **)&s); }
+    tt::UnwindUndo s_undo((hr >= 0 && s) ? s : nullptr, [](void *p) {
+        if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IMFSample_ *>(p));
+    });
     obj_undo.end();
     tt::com_release_safe(obj);
-    if (hr < 0 || !s) return E_UNEXPECTED_;
+    if (hr < 0 || !s) { s_undo.end(); return E_UNEXPECTED_; }
     auto *nr = new (std::nothrow) tt::ComBox<IMFVideoSampleAllocatorNotify_>();
     bool recycled = false;
     {
@@ -1249,6 +1264,7 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
                 break;
             }
     }
+    s_undo.end();
     tt::UnwindUndo nr_undo(nr, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::ComBox<IMFVideoSampleAllocatorNotify_> *>(p); });
     if (!recycled) tt::com_release_safe(s);
     if (nr && *nr && tt_probe_com_iface(nr->get(), 4, true)) { tt::AppCall app; (*nr)->NotifyRelease(); }

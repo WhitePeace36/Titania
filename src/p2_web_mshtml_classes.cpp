@@ -373,7 +373,7 @@ inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
     if (!p) return {};
     void *cb = malloc(64);
     if (!cb) {
-        if (!addref) { tt::AppCall app; p->Release(); }
+        if (!addref && !tt_unwind_ending) tt::com_release_safe(p);
         return {};
     }
     if (addref) {
@@ -381,7 +381,7 @@ inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
         { tt::AppCall app; p->AddRef(); }
         cb_u.end();
     }
-    return std::shared_ptr<T>(p, [](T *q) { if (q) { tt::AppCall app; q->Release(); } }, MshPreallocAlloc<char>(cb));
+    return std::shared_ptr<T>(p, [](T *q) { if (q && !tt_unwind_ending) tt::com_release_safe(q); }, MshPreallocAlloc<char>(cb));
 }
 
 inline bool probe_com_obj(const void *p, size_t min_slots = 3)
@@ -2229,8 +2229,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 std::shared_ptr<ttcom::IMoniker> next;
                 std::u16string new_url;
                 std::string rendered_utf8;
+                static void drop(LoadState *s)
+                {
+                    if (!s || !s->next) return;
+                    auto rel = std::move(s->next);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    rel.reset();
+                }
             };
-            tt::Box<LoadState> st;
+            tt::Box<LoadState, LoadState::drop> st;
             if (!st) return E_OUTOFMEMORY;
             WCHAR *disp = nullptr;
             HRESULT ghr;

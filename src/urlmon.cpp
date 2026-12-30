@@ -7849,11 +7849,16 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     static void revoke_cbinding_ctx(void *p)
     {
         auto *bc = static_cast<ttcom::IBindCtx *>(p);
-        if (bc && tt_probe_com_slots(bc, { 12 }, false)) {
+        if (!bc || tt_unwind_ending) return;
+        tt::UnwindUndo rel_u(bc, [](void *x) {
+            if (!tt_unwind_ending) tt::com_release_safe(static_cast<ttcom::IBindCtx *>(x));
+        });
+        if (tt_probe_com_slots(bc, { 12 }, false)) {
             char16_t k[] = u"CBinding Context";
             tt::AppCall app;
             bc->RevokeObjectParam((WCHAR *)k);
         }
+        rel_u.end();
         tt::com_release_safe(bc);
     }
     bool began_ = false;
@@ -8927,11 +8932,16 @@ static void clear_sink_obj_ctx(void *p)
 static void revoke_cbinding_ctx_param(void *p)
 {
     auto *bc = static_cast<ttcom::IBindCtx *>(p);
-    if (bc && tt_probe_com_slots(bc, { 12 }, false)) {
+    if (!bc || tt_unwind_ending) return;
+    tt::UnwindUndo rel_u(bc, [](void *x) {
+        if (!tt_unwind_ending) tt::com_release_safe(static_cast<ttcom::IBindCtx *>(x));
+    });
+    if (tt_probe_com_slots(bc, { 12 }, false)) {
         char16_t k[] = u"CBinding Context";
         tt::AppCall app;
         bc->RevokeObjectParam((WCHAR *)k);
     }
+    rel_u.end();
     tt::com_release_safe(bc);
 }
 

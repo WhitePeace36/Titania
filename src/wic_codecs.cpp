@@ -93,6 +93,8 @@ struct FalliblePtrList {
     FalliblePtrList &operator=(const FalliblePtrList &) = delete;
     size_t size() const { return n_; }
     bool empty() const { return n_ == 0; }
+    T *back() const { return p_[n_ - 1]; }
+    void pop_back() { if (n_) n_--; }
     T *&operator[](size_t i) { return p_[i]; }
     T *const &operator[](size_t i) const { return p_[i]; }
     T **begin() { return p_; }
@@ -1781,7 +1783,38 @@ struct EncFrame {
     IWICMetadataQueryWriter_ *meta = nullptr;
     bool initialized = false, committed = false, unexpected_size = false;
     FalliblePtrList<IWICMetadataWriter_> meta_writers;
-    ~EncFrame() { for (auto *w : meta_writers) tt::com_release_safe(w); if (bag) tt::com_release_safe(bag); if (meta) meta->Release(); }
+    ~EncFrame() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *f = static_cast<EncFrame *>(p);
+        if (!f) return;
+        if (!tt_unwind_ending && (!f->meta_writers.empty() || f->bag || f->meta)) {
+            tt::UnwindUndo retry(f, destroy);
+            while (!f->meta_writers.empty()) {
+                auto *w = f->meta_writers.back();
+                f->meta_writers.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(w);
+            }
+            if (IPropertyBag2_ *b = f->bag) {
+                f->bag = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(b);
+            }
+            if (IWICMetadataQueryWriter_ *m = f->meta) {
+                f->meta = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(m);
+            }
+            retry.end();
+        }
+        delete f;
+    }
+    static std::shared_ptr<EncFrame> create() noexcept
+    {
+        auto *f = new (std::nothrow) EncFrame();
+        return tt::try_wrap_shared<EncFrame>(f, [](EncFrame *x) { EncFrame::destroy(x); });
+    }
 };
 
 static HRESULT wic_extract_icc_from_contexts(UINT count, IWICColorContext_ **ctx, std::vector<BYTE> &out)
@@ -2150,7 +2183,24 @@ public:
     WICDdsParameters dds_params = { 1, 1, 1, 1, 1, 77 /* DXGI_FORMAT_BC3_UNORM */, 1 /* WICDdsTexture2D */, 0 /* WICDdsAlphaModeUnknown */ };
     bool dds_bad_init = false;
     Encoder(const wic_codec *c, const EncKind *k) : codec(c), kind(k) {}
-    ~Encoder() { tt::com_release_safe(stream); }
+    ~Encoder()
+    {
+        if (!tt_unwind_ending && (stream || !frames.empty())) {
+            tt::UnwindUndo retry(this, [](void *p) { delete static_cast<Encoder *>(p); });
+            if (IStream_ *s = stream) {
+                stream = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            while (!frames.empty()) {
+                auto fr = std::move(frames.back());
+                frames.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                fr.reset();
+            }
+            retry.end();
+        }
+    }
     bool is_dds() const { return *codec->container == GUID_ContainerFormatDds; }
     static bool dds_valid_params(const WICDdsParameters &p, uint64_t *out_total_bytes = nullptr)
     {
@@ -2225,7 +2275,7 @@ public:
         if (!frames.empty() && !frames.back()->committed) return WINCODEC_ERR_WRONGSTATE;
         UINT a = 0, m = 0, s = 0;
         if (!dds_subresource_at(frames.size(), &a, &m, &s)) return WINCODEC_ERR_WRONGSTATE;
-        auto fr = tt::try_make_shared<EncFrame>();
+        auto fr = EncFrame::create();
         if (!fr || !tt::try_vec_grow(frames, frames.size() + 1)) return E_OUTOFMEMORY;
         frames.push_back(fr);
         auto *fe = new (std::nothrow) FrameEncode(this, fr);
@@ -2312,7 +2362,7 @@ public:
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (!codec->multiframe && !frames.empty()) return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* single-frame formats */
-        auto fr = tt::try_make_shared<EncFrame>();
+        auto fr = EncFrame::create();
         if (!fr || !tt::try_vec_grow(frames, frames.size() + 1)) return E_OUTOFMEMORY;
         if (has_global_pal) { fr->pal = global_pal; fr->has_pal = true; }
         frames.push_back(fr);

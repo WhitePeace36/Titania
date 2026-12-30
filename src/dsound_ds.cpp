@@ -4,6 +4,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <new>
@@ -537,16 +538,40 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         GUID *g_guid = nullptr;
         WCHAR *g_primary = nullptr;
         WCHAR *g_empty = nullptr;
+        void drain_list() {
+            while (!list.empty()) {
+                Dev &e = list.back();
+                if (WCHAR *nm = e.name) {
+                    e.name = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_CoTaskMemFree(nm);
+                }
+                if (WCHAR *id = e.id) {
+                    e.id = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_CoTaskMemFree(id);
+                }
+                list.pop_back();
+            }
+        }
         ~EnumState() {
-            for (Dev &e : list) { tt_CoTaskMemFree(e.name); tt_CoTaskMemFree(e.id); }
             tt_heap_free(g_guid);
             tt_heap_free(g_primary);
             tt_heap_free(g_empty);
         }
+        static void free_state(void *p) {
+            auto *s = static_cast<EnumState *>(p);
+            if (!s) return;
+            if (!tt_unwind_ending && !s->list.empty()) {
+                tt::UnwindUndo retry(s, free_state);
+                s->drain_list();
+                retry.end();
+            }
+            delete s;
+        }
     };
     auto *st = new (std::nothrow) EnumState();
     if (!st) { c->Release(); en->Release(); return DSERR_OUTOFMEMORY; }
-    auto free_state = [](void *p) { delete (EnumState *)p; };
     const WCHAR *primary_src = flow ? (const WCHAR *)u"Primary Sound Capture Driver" : (const WCHAR *)u"Primary Sound Driver";
     size_t primary_len = 0;
     while (primary_src[primary_len]) primary_len++;
@@ -574,7 +599,7 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
     if (def) def->Release();
     c->Release();
     en->Release();
-    tt::UnwindUndo undo(st, free_state);
+    tt::UnwindUndo undo(st, EnumState::free_state);
     bool is_internal = (cb == enum_a);
     BOOL go;
     if (is_internal) go = cb(nullptr, st->g_primary, st->g_empty, ctx);
@@ -585,8 +610,9 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         if (is_internal) go = cb(st->g_guid, e.name ? e.name : st->g_empty, e.id ? e.id : st->g_empty, ctx);
         else { tt::AppCall app; go = cb(st->g_guid, e.name ? e.name : st->g_empty, e.id ? e.id : st->g_empty, ctx); }
     }
+    st->drain_list();
     undo.end();
-    free_state(st);
+    delete st;
     return DS_OK_;
 }
 

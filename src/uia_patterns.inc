@@ -24,8 +24,9 @@ static void uia_free_var_box(void *p)
 {
     auto *v = static_cast<VARIANT *>(p);
     if (!v) return;
-    { tt::AppCall app; tt_VariantClear(v); }
+    VARIANT tmp = *v;
     tt_heap_free(v);
+    if (!tt_unwind_ending) { tt::AppCall app; tt_VariantClear(&tmp); }
 }
 
 static HRESULT uia_qi_safe(IUnknown *unk, const GUID &iid, void **out)

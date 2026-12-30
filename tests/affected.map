@@ -23289,3 +23289,26 @@ src/menu.cpp                          ^test_h48_p1_abi01_04_i386_1440\b
 src/msgbox.cpp                        ^test_h48_p1_abi01_04_i386_1440\b
 src/oledrag.cpp                       ^test_h48_p1_abi01_04_i386_1440\b
 tests/test_h48_p1_abi01_04_i386_1440.c ^test_h48_p1_abi01_04_i386_1440\b
+# test_h48_p1_com01_07_seh_1440: H48-COM-01..07 non-conflicting COM/SEH unwind wave
+src/util/winrt_storage.h              ^test_h48_p1_com01_07_seh_1440\b
+src/d3dcompiler.cpp                   ^test_h48_p1_com01_07_seh_1440\b
+src/msxml.cpp                         ^test_h48_p1_com01_07_seh_1440\b
+src/dsound_ds.cpp                     ^test_h48_p1_com01_07_seh_1440\b
+src/comsvcs.cpp                       ^test_h48_p1_com01_07_seh_1440\b
+src/urlmon.cpp                        ^test_h48_p1_com01_07_seh_1440\b
+src/rpcproxy.cpp                      ^test_h48_p1_com01_07_seh_1440\b
+src/p2_web_script_classes.cpp         ^test_h48_p1_com01_07_seh_1440\b
+src/uia_patterns.inc                  ^test_h48_p1_com01_07_seh_1440\b
+src/mfbuffer.cpp                      ^test_h48_p1_com01_07_seh_1440\b
+src/mfengine.cpp                      ^test_h48_p1_com01_07_seh_1440\b
+src/shell32_pidl.cpp                  ^test_h48_p1_com01_07_seh_1440\b
+src/mfformat.cpp                      ^test_h48_p1_com01_07_seh_1440\b
+src/oleaut32_typelib.cpp              ^test_h48_p1_com01_07_seh_1440\b
+src/directml.cpp                      ^test_h48_p1_com01_07_seh_1440\b
+src/com_runtime.cpp                   ^test_h48_p1_com01_07_seh_1440\b
+src/dsound_fx.cpp                     ^test_h48_p1_com01_07_seh_1440\b
+src/wic_codecs.cpp                    ^test_h48_p1_com01_07_seh_1440\b
+src/wic_meta.cpp                      ^test_h48_p1_com01_07_seh_1440\b
+src/util/box_vec.h                    ^test_h48_p1_com01_07_seh_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h48_p1_com01_07_seh_1440\b
+tests/test_h48_p1_com01_07_seh_1440.c ^test_h48_p1_com01_07_seh_1440\b

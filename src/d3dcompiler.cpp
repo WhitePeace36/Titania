@@ -23,6 +23,7 @@
 #include "util/close_error.h"
 #include "util/com_slots.h"
 #include "util/file_save.h"
+#include "util/unwind_lock.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
@@ -955,7 +956,8 @@ struct guest_include_state {
             files.pop_back();
             const void *gp = f->guest_ptr;
             delete f;
-            if (call_close && tt_probe_com_iface(inner, 2, true)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (call_close && inner && tt_probe_com_iface(inner, 2, true)) {
                 tt::AppCall app;
                 inner->Close(gp);
             }
@@ -974,9 +976,13 @@ void guest_inc_unwind(void *p)
 {
     auto *st = (guest_include_state *)p;
     if (!st) return;
-    if (st->loc_s) { st->loc_s->Release(); st->loc_s = nullptr; }
-    if (st->loc_e) { st->loc_e->Release(); st->loc_e = nullptr; }
-    st->drain(true);
+    if (st->loc_s) { ID3DBlob_ *b = st->loc_s; st->loc_s = nullptr; b->Release(); }
+    if (st->loc_e) { ID3DBlob_ *b = st->loc_e; st->loc_e = nullptr; b->Release(); }
+    if (!tt_unwind_ending && !st->files.empty()) {
+        tt::UnwindUndo retry(st, guest_inc_unwind);
+        st->drain(true);
+        retry.end();
+    }
     delete st;
 }
 

@@ -1289,7 +1289,7 @@ struct BaseCall {
     BaseCall(const BaseCall &) = delete;
     BaseCall &operator=(const BaseCall &) = delete;
 };
-static void tlb_com_rel(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void tlb_com_rel(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 HRESULT WINAPI TypeInfoImpl::GetNames(MEMBERID id, BSTR *names, UINT max, UINT *got)
 {
     if (!names || !got) return E_INVALIDARG;
@@ -1830,12 +1830,34 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
     HRESULT hr;
     { tt::AppCall app; hr = owner->GetRefTypeInfo(td.hreftype, &ref); }
     if (hr < 0 || !ref) return hr < 0 ? hr : TYPE_E_ELEMENTNOTFOUND;
-    if (!tt_probe_com_slots(ref, { 3, 19 })) { tt::com_release_safe(ref); return E_INVALIDARG; }
+    tt::UnwindUndo ref_undo(static_cast<void *>(ref), tlb_com_rel);
+    if (!tt_probe_com_slots(ref, { 3, 19 })) { ref_undo.end(); tt::com_release_safe(ref); return E_INVALIDARG; }
     TYPEATTR *a = nullptr;
     { tt::AppCall app; hr = ref->GetTypeAttr(&a); }
-    if (hr < 0 || !a) { tt::com_release_safe(ref); return hr < 0 ? hr : E_FAIL; }
+    if (hr < 0 || !a) { ref_undo.end(); tt::com_release_safe(ref); return hr < 0 ? hr : E_FAIL; }
+    struct TypeAttrHold {
+        ITypeInfo *ti;
+        TYPEATTR *a;
+        static void drop(void *p)
+        {
+            auto *h = static_cast<TypeAttrHold *>(p);
+            if (!h) return;
+            ITypeInfo *ti = h->ti;
+            TYPEATTR *attr = h->a;
+            delete h;
+            if (!tt_unwind_ending && ti && attr && tt_probe_com_slots(ti, { 19 }, false)) {
+                tt::AppCall app;
+                ti->ReleaseTypeAttr(attr);
+            }
+        }
+    };
+    auto *ah = new (std::nothrow) TypeAttrHold{ ref, a };
+    tt::UnwindUndo a_undo(ah, TypeAttrHold::drop);
     if (!tt_mem_readable(a, sizeof(TYPEATTR))) {
+        a_undo.end();
+        delete ah;
         { tt::AppCall app; ref->ReleaseTypeAttr(a); }
+        ref_undo.end();
         tt::com_release_safe(ref);
         return E_POINTER;
     }
@@ -1867,6 +1889,7 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
             HRESULT ihr;
             { tt::AppCall app; ihr = ref->GetRefTypeInfo(has_def ? def_hr : first_hr, &iti); }
             if (ihr >= 0 && iti) {
+                tt::UnwindUndo iti_undo(static_cast<void *>(iti), tlb_com_rel);
                 if (tt_probe_com_slots(iti, { 3, 19 })) {
                     TYPEATTR *ia = nullptr;
                     HRESULT ahr;
@@ -1879,6 +1902,7 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
                         { tt::AppCall app; iti->ReleaseTypeAttr(ia); }
                     }
                 }
+                iti_undo.end();
                 tt::com_release_safe(iti);
             }
         }
@@ -1890,7 +1914,10 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
         break;
     default: hr = DISP_E_BADVARTYPE; break;
     }
+    a_undo.end();
+    delete ah;
     { tt::AppCall app; ref->ReleaseTypeAttr(a); }
+    ref_undo.end();
     tt::com_release_safe(ref);
     return hr;
 }

@@ -1111,9 +1111,10 @@ public:
         if (!tt_probe_com_iface(unk, 3, true)) return E_NOINTERFACE;
         IMFMediaSource_ *src = nullptr;
         { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFMediaSource), (void **)&src); }
+        if (hr >= 0 && src)
+            refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSource_ *>(p)); });
         refs.undo(unk);
         if (hr < 0 || !src) return hr < 0 ? hr : E_NOINTERFACE;
-        refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSource_ *>(p)); });
         if (!tt_probe_com_slots(src, { 8, 12 })) return E_NOINTERFACE;
         IMFPresentationDescriptor_ *pd = nullptr;
         { tt::AppCall app; hr = src->CreatePresentationDescriptor(&pd); }
@@ -1129,9 +1130,9 @@ public:
         auto *src_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFMediaSource_>(src, false);
         auto *pd_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFPresentationDescriptor_>(pd, false);
         if (!src_ref || !pd_ref) {
-            if (src_ref) { refs.give(src); { tt::AppCall app; src_ref->ptr->Shutdown(); } src_ref->drop(); }
-            else { tt::AppCall app; src->Shutdown(); }
-            if (pd_ref) { refs.give(pd); pd_ref->drop(); }
+            delete src_ref;
+            delete pd_ref;
+            { tt::AppCall app; src->Shutdown(); }
             return E_OUTOFMEMORY;
         }
         refs.give(src);

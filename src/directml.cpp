@@ -1326,13 +1326,32 @@ struct DmlStaging {
 
     ~DmlStaging()
     {
-        if (ev) { tt_handle_close(ev); ev = nullptr; }
-        tt::com_release_safe(upload);
-        tt::com_release_safe(readback);
-        tt::com_release_safe(fence);
-        tt::com_release_safe(list);
-        tt::com_release_safe(alloc);
-        tt::com_release_safe(queue);
+        if (HANDLE h = ev) { ev = nullptr; tt_handle_close(h); }
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *s = static_cast<DmlStaging *>(p);
+        if (!s) return;
+        if (HANDLE h = s->ev) { s->ev = nullptr; tt_handle_close(h); }
+        if (!tt_unwind_ending && (s->upload || s->readback || s->fence || s->list || s->alloc || s->queue)) {
+            tt::UnwindUndo retry(s, destroy);
+            auto drop_one = [](tt::IUnknown *&u) {
+                if (tt::IUnknown *q = u) {
+                    u = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt::com_release_safe(q);
+                }
+            };
+            drop_one(s->upload);
+            drop_one(s->readback);
+            drop_one(s->fence);
+            drop_one(s->list);
+            drop_one(s->alloc);
+            drop_one(s->queue);
+            retry.end();
+        }
+        delete s;
     }
 
     bool init(tt::IUnknown *dev)
@@ -2234,11 +2253,21 @@ public:
 
     ~DmlDevice()
     {
-        DmlStaging *s = nullptr;
-        { tt::ScopedLock l(staging_lock_); s = staging_; staging_ = nullptr; }
-        delete s;
+        if (!tt_unwind_ending && (staging_ || d3d12_dev_)) {
+            tt::UnwindUndo retry(this, [](void *p) { delete static_cast<DmlDevice *>(p); });
+            if (DmlStaging *s = staging_) {
+                staging_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                DmlStaging::destroy(s);
+            }
+            if (d3d12_dev_) {
+                d3d12_dev_.reset();
+            }
+            retry.end();
+        }
+        if (DmlStaging *s = staging_) { staging_ = nullptr; DmlStaging::destroy(s); }
+        if (tt_unwind_ending && d3d12_dev_) (void)d3d12_dev_.detach();
         pthread_mutex_destroy(&staging_lock_);
-        d3d12_dev_.reset();
     }
 
     const tt::ComBox<tt::IUnknown> &d3d12_device() const { return d3d12_dev_; }
@@ -2260,7 +2289,7 @@ public:
             if (!staging_) staging_ = s;
             else drop = s;
         }
-        delete drop;
+        DmlStaging::destroy(drop);
     }
 
     void set_mute_debug(BOOL m) { __atomic_store_n(&mute_debug_, m ? TRUE : FALSE, __ATOMIC_RELEASE); }
@@ -2793,7 +2822,7 @@ void DmlCommandRecorder::dispatch_cleanup(void *p)
         DmlStaging *s = st->stg;
         st->stg = nullptr;
         if (st->dev && !st->stg_dirty) st->dev->checkin_staging(s);
-        else delete s;
+        else DmlStaging::destroy(s);
     }
     if (st->dev) {
         DmlDevice *d = st->dev;
@@ -2983,7 +3012,7 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
                     st->stg_dirty = false;
                 } else {
                     st->stg = nullptr;
-                    delete fresh;
+                    DmlStaging::destroy(fresh);
                 }
             }
         }

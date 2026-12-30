@@ -640,12 +640,21 @@ struct DmoState {
     DWORD held_pos = 0;
     uint64_t held_gen = 0, next_held_gen = 0;
     std::vector<HeldPin> held_pins;
-    ~DmoState()
+    void drain_guest()
     {
-        if (held && tt_probe_com_slots(held, { 2 }, false)) { tt::AppCall a; held->Release(); }
-        for (const HeldPin &p : held_pins)
-            if (p.drop && p.buf && tt_probe_com_slots(p.buf, { 2 }, false)) { tt::AppCall a; p.buf->Release(); }
+        if (IMediaBuffer *h = held) {
+            held = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(h);
+        }
+        while (!held_pins.empty()) {
+            HeldPin p = held_pins.back();
+            held_pins.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (p.drop && p.buf) tt::com_release_safe(p.buf);
+        }
     }
+    ~DmoState() { pthread_mutex_destroy(&m); }
     void pin_held_locked()   /* m held, held != nullptr */
     {
         for (HeldPin &p : held_pins) if (p.gen == held_gen) { p.pins++; return; }
@@ -1358,6 +1367,14 @@ public:
             return hr;
         };
     }
+    ~FxObj()
+    {
+        if (!tt_unwind_ending && (dmo.st.held || !dmo.st.held_pins.empty())) {
+            tt::UnwindUndo retry(this, [](void *p) { delete static_cast<FxObj *>(p); });
+            dmo.st.drain_guest();
+            retry.end();
+        }
+    }
     HRESULT inner_qi(const GUID &id, void **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -1433,6 +1450,14 @@ public:
             *out = n;
             return S_OK;
         };
+    }
+    ~I3DL2Obj()
+    {
+        if (!tt_unwind_ending && (dmo.st.held || !dmo.st.held_pins.empty())) {
+            tt::UnwindUndo retry(this, [](void *p) { delete static_cast<I3DL2Obj *>(p); });
+            dmo.st.drain_guest();
+            retry.end();
+        }
     }
     HRESULT inner_qi(const GUID &id, void **out)
     {
