@@ -912,7 +912,6 @@ static WINAPI GpStatus tt_GdipGetRegionScansI(GpRegion *r, GpRect *out, INT *n, 
 namespace {
 enum : DWORD { RGN_VERSION = 0xdbc01002, RGNDATA_RECT = 0x10000000, RGNDATA_PATH = 0x10000001, RGNDATA_EMPTY = 0x10000002,
                RGNDATA_INFINITE = 0x10000003, PATH_COMPRESSED = 0x4000, PATH_WINDING = 0x2000, PATH_RELATIVE = 0x0800 };
-const size_t RGNDATA_NODES = 1 << 24;   /* expanded nodes (shared subtrees count each time): a bound on size and work */
 bool int16_path(const GpPath &p)
 {
     for (const GpPointF &q : p.pts)
@@ -924,19 +923,17 @@ uint64_t path_data_size(const GpPath &p)
     uint64_t n = p.pts.size();
     return (12 + n * (int16_path(p) ? 4 : 8) + n + 3) & ~(uint64_t)3;
 }
-/* the nodes of t in prefix order, iteratively; false: more than RGNDATA_NODES */
+/* the nodes of t in prefix order, iteratively; false on OOM or early callback stop */
 template<class F> bool prefix_walk(const RTree &t, F f)
 {
     if (!t) return false;
     std::vector<const RNode *> st;
     if (!tt::try_vec_grow(st, 1)) return false;
     st.push_back(t.get());
-    size_t budget = RGNDATA_NODES;
     while (!st.empty()) {
         const RNode *n = st.back();
         st.pop_back();
-        if (!budget--) return false;
-        f(n);
+        if (!f(n)) return false;
         if (n->kind == RN_COMBINE) {   /* the operands in the order of the call that combined them */
             const RNode *first = n->swapped ? n->b.get() : n->a.get(), *second = n->swapped ? n->a.get() : n->b.get();
             if (!tt::try_vec_grow(st, st.size() + 2)) return false;
@@ -949,17 +946,18 @@ template<class F> bool prefix_walk(const RTree &t, F f)
 uint64_t region_data_size(const RTree &t, DWORD *children)
 {
     uint64_t sz = 16;
-    DWORD ch = 0;
-    bool ok = prefix_walk(t, [&](const RNode *n) {
+    uint64_t ch = 0;
+    bool ok = prefix_walk(t, [&](const RNode *n) -> bool {
         switch (n->kind) {
         case RN_COMBINE: sz += 4; ch += 2; break;
         case RN_RECT: sz += 20; break;
         case RN_PATH: sz += 8 + path_data_size(n->path); break;
         default: sz += 4; break;
         }
+        return sz <= 0x7fffffff && ch <= UINT32_MAX;
     });
-    if (!ok || sz > 0x7fffffff) return 0;
-    if (children) *children = ch;
+    if (!ok) return 0;
+    if (children) *children = (DWORD)ch;
     return sz;
 }
 struct RgnWriter {
@@ -1021,8 +1019,8 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
     if (!chunk) return OutOfMemory;
     auto emit_body = [&](RgnWriter &w) -> bool {
         w.u32(RGN_VERSION); w.u32(children);
-        bool walked = prefix_walk(r->t, [&](const RNode *n) {
-            if (!w.ok) return;
+        bool walked = prefix_walk(r->t, [&](const RNode *n) -> bool {
+            if (!w.ok) return false;
             switch (n->kind) {
             case RN_COMBINE: w.u32((DWORD)(!n->swapped ? n->op : n->op == CombineModeExclude ? CombineModeComplement :
                                            n->op == CombineModeComplement ? CombineModeExclude : n->op)); break;
@@ -1046,8 +1044,9 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
                 break;
             }
             }
+            return w.ok;
         });
-        if (!walked) return false;
+        if (!walked && w.ok) return false;
         if (w.emit || w.hash) w.flush();
         return true;
     };
@@ -1091,7 +1090,6 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
         if (!get32(type)) return InvalidParameter;
         RTree leaf;
         if (type >= CombineModeIntersect && type <= CombineModeComplement) {
-            if (st.size() >= RGNDATA_NODES) return InvalidParameter;
             if (!tt::try_vec_grow(st, st.size() + 1)) return OutOfMemory;
             st.push_back({ (int)type, nullptr, false });
             continue;

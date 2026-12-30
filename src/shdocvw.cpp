@@ -2387,21 +2387,40 @@ static WINAPI HRESULT tt_shdocvw_DllCanUnloadNow(void)
 }
 
 /* FolderShortcut / Shell Instance Object (CLSID_FolderShortcut) */
-static size_t pidl_byte_len(const void *pidl)
+static HRESULT copy_guest_pidl(const void *pidl, std::vector<BYTE> &out)
 {
-    if (!pidl) return 0;
-    const BYTE *p = (const BYTE *)pidl;
+    out.clear();
+    if (!pidl) return E_INVALIDARG;
+    const BYTE *p = static_cast<const BYTE *>(pidl);
     size_t off = 0;
-    for (int guard = 0; guard < 256 && off + 2 <= 65536; guard++) {
-        if (!tt_mem_readable(p + off, 2)) return 0;
+    for (;;) {
         WORD cb = 0;
-        memcpy(&cb, p + off, 2);
-        off += 2;
-        if (cb == 0) return off;
-        if (cb < 2 || off + (size_t)(cb - 2) > 65536 || !tt_mem_readable(p + off, cb - 2)) return 0;
-        off += (size_t)(cb - 2);
+        if (off > (size_t)UINT32_MAX - 2u || !tt_peek_copy(&cb, p + off, 2u)) {
+            out.clear();
+            return E_INVALIDARG;
+        }
+        if (cb == 0) {
+            if (!tt::try_vec_grow(out, off + 2u)) { out.clear(); return E_OUTOFMEMORY; }
+            out.push_back(0);
+            out.push_back(0);
+            return S_OK;
+        }
+        if (cb < 2u || (size_t)cb > (size_t)UINT32_MAX - 2u - off) {
+            out.clear();
+            return E_INVALIDARG;
+        }
+        if (!tt::try_vec_grow(out, off + (size_t)cb)) {
+            out.clear();
+            return E_OUTOFMEMORY;
+        }
+        out.resize(off + (size_t)cb);
+        memcpy(out.data() + off, &cb, 2u);
+        if (cb > 2u && !tt_peek_copy(out.data() + off + 2u, p + off + 2u, (size_t)(cb - 2u))) {
+            out.clear();
+            return E_INVALIDARG;
+        }
+        off += (size_t)cb;
     }
-    return 0;
 }
 
 class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com::IShellFolder_sd> {
@@ -2421,9 +2440,8 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
         {
             std::vector<BYTE> copy;
             if (pidl) {
-                size_t len = pidl_byte_len(pidl);
-                if (!len) return E_INVALIDARG;
-                copy.assign((const BYTE *)pidl, (const BYTE *)pidl + len);
+                HRESULT hr = copy_guest_pidl(pidl, copy);
+                if (hr < 0) return hr;
             }
             tt::ScopedLock lk(o_->mu_);
             o_->pidl_ = std::move(copy);
@@ -2436,22 +2454,24 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             std::vector<BYTE> copy;
             {
                 tt::ScopedLock lk(o_->mu_);
-                copy = o_->pidl_;
+                if (!o_->pidl_.empty()) {
+                    if (!tt::try_vec_grow(copy, o_->pidl_.size())) return E_OUTOFMEMORY;
+                    copy = o_->pidl_;
+                }
             }
             if (copy.empty()) return S_FALSE;
             void *buf = tt_CoTaskMemAlloc(copy.size());
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, copy.data(), copy.size());
-            *ppidl = buf;
+            if (!tt_probe_poke_copy(ppidl, &buf, sizeof(buf))) { tt_CoTaskMemFree(buf); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *ppfti) override
         {
             std::vector<BYTE> root_copy;
             if (pidlRoot) {
-                size_t len = pidl_byte_len(pidlRoot);
-                if (!len) return E_INVALIDARG;
-                root_copy.assign((const BYTE *)pidlRoot, (const BYTE *)pidlRoot + len);
+                HRESULT hr = copy_guest_pidl(pidlRoot, root_copy);
+                if (hr < 0) return hr;
             }
             bool has_ti = false;
             std::vector<BYTE> tpidl;
@@ -2459,13 +2479,11 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             DWORD tattrs = 0;
             int tcsidl = -1;
             if (ppfti) {
-                if (!tt_mem_readable(ppfti, sizeof(tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd))) return E_INVALIDARG;
                 tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd ti{};
-                memcpy(&ti, ppfti, sizeof(ti));
+                if (!tt_probe_peek_copy(&ti, ppfti, sizeof(ti))) return E_INVALIDARG;
                 if (ti.pidlTargetFolder) {
-                    size_t len = pidl_byte_len(ti.pidlTargetFolder);
-                    if (!len) return E_INVALIDARG;
-                    tpidl.assign((const BYTE *)ti.pidlTargetFolder, (const BYTE *)ti.pidlTargetFolder + len);
+                    HRESULT hr = copy_guest_pidl(ti.pidlTargetFolder, tpidl);
+                    if (hr < 0) return hr;
                 }
                 size_t pn_len = 0, np_len = 0;
                 while (pn_len < 260 && ti.szTargetParsingName[pn_len]) ++pn_len;
@@ -2495,9 +2513,18 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             std::u16string pn, np;
             {
                 tt::ScopedLock lk(o_->mu_);
-                tpidl = o_->target_pidl_;
-                pn = o_->target_parsing_name_;
-                np = o_->network_provider_;
+                if (!o_->target_pidl_.empty()) {
+                    if (!tt::try_vec_grow(tpidl, o_->target_pidl_.size())) return E_OUTOFMEMORY;
+                    tpidl = o_->target_pidl_;
+                }
+                if (!o_->target_parsing_name_.empty()) {
+                    if (!tt::try_str_reserve(pn, o_->target_parsing_name_.size())) return E_OUTOFMEMORY;
+                    pn = o_->target_parsing_name_;
+                }
+                if (!o_->network_provider_.empty()) {
+                    if (!tt::try_str_reserve(np, o_->network_provider_.size())) return E_OUTOFMEMORY;
+                    np = o_->network_provider_;
+                }
                 out.dwAttributes = o_->target_attrs_;
                 out.csidl = o_->target_csidl_;
             }
@@ -2511,7 +2538,10 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             if (pn_copy) memcpy(out.szTargetParsingName, pn.data(), pn_copy * sizeof(WCHAR));
             size_t np_copy = np.size() < 259 ? np.size() : 259;
             if (np_copy) memcpy(out.szNetworkProvider, np.data(), np_copy * sizeof(WCHAR));
-            memcpy(ppfti, &out, sizeof(out));
+            if (!tt_probe_poke_copy(ppfti, &out, sizeof(out))) {
+                if (out.pidlTargetFolder) tt_CoTaskMemFree(out.pidlTargetFolder);
+                return E_POINTER;
+            }
             return S_OK;
         }
     };

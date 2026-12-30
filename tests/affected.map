@@ -23461,3 +23461,17 @@ src/menu.cpp                          ^test_h48_p1_ter08_p345_w4_1440\b
 src/dstorage.cpp                      ^test_h48_p1_ter08_p345_w4_1440\b
 src/p3_nobuiltin_a.cpp                ^test_h48_p1_ter08_p345_w4_1440\b
 tests/test_h48_p1_ter08_p345_w4_1440.c ^test_h48_p1_ter08_p345_w4_1440\b
+
+# test_h48_p1_com5_uni7_10_1440: Bug Hunt 48 P1/P2 H48-COM-05/08, H48-AV-07, H48-UNI-04/07/09/10
+src/uiautomation.cpp                   ^test_h48_p1_com5_uni7_10_1440\b
+src/msctf.cpp                          ^test_h48_p1_com5_uni7_10_1440\b
+src/advapi32_lsa_efs_safer.cpp         ^test_h48_p1_com5_uni7_10_1440\b
+src/shdocvw.cpp                        ^test_h48_p1_com5_uni7_10_1440\b
+src/gdiplus_region.cpp                 ^test_h48_p1_com5_uni7_10_1440\b
+src/avicap32.cpp                       ^test_h48_p1_com5_uni7_10_1440\b
+src/snmp_net_ext.cpp                   ^test_h48_p1_com5_uni7_10_1440\b
+src/fusion.cpp                         ^test_h48_p1_com5_uni7_10_1440\b
+src/avifil32.cpp                       ^test_h48_p1_com5_uni7_10_1440\b
+src/imagehlp.cpp                       ^test_h48_p1_com5_uni7_10_1440\b
+src/taskschd_model.cpp                 ^test_h48_p1_com5_uni7_10_1440\b
+tests/test_h48_p1_com5_uni7_10_1440.c  ^test_h48_p1_com5_uni7_10_1440\b

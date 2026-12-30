@@ -1983,12 +1983,19 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         return fd;
     }
 
+    static void undo_close_fd(void *p) {
+        int fd = (int)(intptr_t)p - 1;
+        if (fd >= 0) close(fd);
+    }
+
     static WINAPI DWORD listener_entry(void *arg) {
         auto *a = static_cast<ListenerStartArgs *>(arg);
         WsdDiscoveryPublisherImpl *self = a->self;
         int wake_fd = a->wake_fd;
         int fd = a->listen_fd;
         delete a;
+        /* Guard multicast fd with at_end=true host-only close so guest SEH unwind or thread exit never leaks fd. */
+        tt::UnwindUndo fd_undo((void *)(intptr_t)(fd >= 0 ? fd + 1 : 0), undo_close_fd, true);
         self->listen_tid_.store((pid_t)syscall(SYS_gettid), std::memory_order_release);
         tt::BoxVec<char> buf;
         if (!buf.v || !tt::try_vec_grow(*buf.v, 65536)) goto done;
@@ -2003,8 +2010,12 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) break;
             if (nf > 1 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
                 if (pfds[1].revents & POLLNVAL) {
-                    close(fd);
+                    tt_nosuspend_enter();
+                    int cfd = fd;
                     fd = -1;
+                    fd_undo.held(nullptr);
+                    close(cfd);
+                    tt_nosuspend_leave();
                     continue;
                 }
                 if (pfds[1].revents & POLLERR) {
@@ -2033,7 +2044,10 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             }
         }
     done:
-        if (fd >= 0) close(fd);
+        tt_nosuspend_enter();
+        fd_undo.end();
+        if (fd >= 0) { close(fd); fd = -1; }
+        tt_nosuspend_leave();
         return 0;
     }
 

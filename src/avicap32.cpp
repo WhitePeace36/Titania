@@ -19,6 +19,7 @@
 #include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -41,7 +42,6 @@
 namespace {
 
 constexpr UINT MAX_VFW_DRIVERS = 10;
-constexpr int  MAX_V4L_SCAN    = 64;
 
 constexpr UINT WM_USER_          = 0x0400;
 constexpr UINT WM_NCDESTROY_     = 0x0082;
@@ -219,12 +219,51 @@ static bool query_v4l_driver(UINT index, V4lDriverInfo &out)
 {
     if (index >= MAX_VFW_DRIVERS) return false;
 
+    DIR *dir = opendir("/dev");
+    if (!dir) return false;
+
+    struct VideoEntry {
+        uint64_t idx;
+        std::string name;
+    };
+    std::vector<VideoEntry> entries;
+    while (struct dirent *de = readdir(dir)) {
+        const char *nm = de->d_name;
+        if (strncmp(nm, "video", 5) != 0 || !nm[5]) continue;
+        const char *p = nm + 5;
+        if (p[0] == '0' && p[1] != '\0') continue;
+        uint64_t v = 0;
+        bool ok = true;
+        for (; *p; ++p) {
+            if (*p < '0' || *p > '9') { ok = false; break; }
+            uint64_t d = (uint64_t)(*p - '0');
+            if (v > (UINT64_MAX - d) / 10u) { ok = false; break; }
+            v = v * 10u + d;
+        }
+        if (!ok) continue;
+        std::string name;
+        size_t nlen = strlen(nm);
+        if (!tt::try_str_reserve(name, nlen) || !tt::try_vec_grow(entries, entries.size() + 1u)) {
+            closedir(dir);
+            return false;
+        }
+        name.assign(nm, nlen);
+        entries.push_back({ v, std::move(name) });
+    }
+    closedir(dir);
+
+    std::sort(entries.begin(), entries.end(), [](const VideoEntry &a, const VideoEntry &b) {
+        return a.idx != b.idx ? a.idx < b.idx : a.name < b.name;
+    });
+
     UINT found = 0;
-    for (int i = 0; i < MAX_V4L_SCAN; i++) {
-        char path[32];
-        snprintf(path, sizeof path, "/dev/video%d", i);
+    for (const auto &ent : entries) {
+        std::string path;
+        if (!tt::try_str_reserve(path, 5u + ent.name.size())) return false;
+        path = "/dev/";
+        path += ent.name;
         int fd;
-        do { fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+        do { fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
         if (fd < 0) continue;
 
         struct stat st {};

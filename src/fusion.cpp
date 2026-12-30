@@ -410,36 +410,6 @@ static bool is_safe_path_component(const std::string &s, bool allow_underscore =
     return true;
 }
 
-static bool read_all_fd(int fd, uint8_t *dst, size_t len)
-{
-    size_t got = 0;
-    while (got < len) {
-        ssize_t r = read(fd, dst + got, len - got);
-        if (r == 0) return false;
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        got += (size_t)r;
-    }
-    return true;
-}
-
-static bool write_all_fd(int fd, const uint8_t *src, size_t len)
-{
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, src + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (w == 0) return false;
-        off += (size_t)w;
-    }
-    return true;
-}
-
 /* Case-insensitive single-directory lookup confined to dir_fd. */
 static bool find_entry_ci(int dir_fd, const std::string &want, std::string &actual)
 {
@@ -513,7 +483,7 @@ static bool files_equal_fd(int fd1, int fd2)
     off_t rem = st1.st_size;
     while (rem > 0) {
         size_t chunk = (size_t)std::min<off_t>(rem, (off_t)sizeof b1);
-        if (!read_all_fd(fd1, b1, chunk) || !read_all_fd(fd2, b2, chunk)) return false;
+        if (!tt_read_all_fd(fd1, b1, chunk) || !tt_read_all_fd(fd2, b2, chunk)) return false;
         if (memcmp(b1, b2, chunk) != 0) return false;
         rem -= (off_t)chunk;
     }
@@ -2992,7 +2962,7 @@ static bool copy_fd_to_temp_in_dir(int in_fd, int dst_dir_fd, const std::string 
         ssize_t n = read(in_fd, buf, sizeof buf);
         if (n == 0) break;
         if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
-        if (!write_all_fd(out_fd, buf, (size_t)n)) { ok = false; break; }
+        if (!tt_write_all_fd(out_fd, buf, (size_t)n)) { ok = false; break; }
     }
     if (ok && tt_fd_sync(out_fd, false) != 0) ok = false;
     if (close(out_fd) != 0) ok = false;

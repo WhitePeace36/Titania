@@ -975,10 +975,57 @@ template <typename T> static ComBox<T> retain_com(T *p, size_t min_slots = 3)
     return ComBox<T>::retain(p);
 }
 
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
+template <class D>
+static inline bool ctf_deque_can_push(const D &d, size_t add = 1u) noexcept
+{
+    using T = typename D::value_type;
+    if (!add) return true;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t new_chunks = (add - 1u) / per_chunk + 1u;
+    size_t chunks = 0, map_slots = 0, chunk_total = 0, map_bytes = 0, need = 0;
+    if (__builtin_add_overflow(d.size() / per_chunk, new_chunks, &chunks) ||
+        __builtin_add_overflow(chunks, (size_t)9u, &map_slots) ||
+        __builtin_mul_overflow(new_chunks, chunk_bytes, &chunk_total) ||
+        __builtin_mul_overflow(map_slots, (size_t)(4u * sizeof(void *)), &map_bytes) ||
+        __builtin_add_overflow(chunk_total, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
+template <class M>
+static inline bool ctf_hash_can_insert(const M &m, size_t extra = 0u) noexcept
+{
+    size_t need = sizeof(typename M::value_type) + 64u;
+    if (__builtin_add_overflow(need, extra, &need)) return false;
+    size_t next_sz = 0;
+    if (__builtin_add_overflow(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? (size_t)16u : m.bucket_count();
+        size_t bbytes = 0;
+        if (__builtin_mul_overflow(bc, (size_t)(3u * sizeof(void *)), &bbytes) ||
+            __builtin_add_overflow(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+template <class M>
+static inline bool ctf_map_can_insert(const M &) noexcept
+{
+    return tt::try_alloc_probe(sizeof(typename M::value_type) + 64u);
+}
+
 static inline HRESULT ctf_qi_local(IUnknown *obj, const GUID &iid, void **out)
 {
     *out = nullptr;
-    GUID g = iid;
+    StackGuid g(iid);
     void *res = nullptr;
     HRESULT hr;
     {
@@ -1062,16 +1109,16 @@ public:
         if (!read_refguid(riid, &iid)) return E_INVALIDARG;
 
         void *queried = nullptr;
-        HRESULT hr = E_NOINTERFACE;
-        {
-            tt::AppCall app;
-            hr = punk->QueryInterface(iid, &queried);
-        }
+        HRESULT hr = ctf_qi_local(punk, iid, &queried);
         if (hr != S_OK || !queried || !tt_probe_com_iface(queried, 3, true)) return CONNECT_E_NOCONNECTION_;
 
         ComBox<IUnknown> box = adopt_com((IUnknown *)queried);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(sinks_, sinks_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
         sinks_.push_back({ c, iid, std::move(box) });
@@ -1130,11 +1177,21 @@ public:
         auto *sg = new (std::nothrow) SnapGuard();
         if (!sg) return {};
         pthread_mutex_lock(&lock_);
+        size_t match_n = 0;
+        for (auto &e : sinks_) if (e.iid == iid && e.unk) match_n++;
+        if (match_n && !tt::try_vec_grow(sg->boxes, match_n)) {
+            pthread_mutex_unlock(&lock_);
+            delete sg;
+            return {};
+        }
         for (auto &e : sinks_) {
             if (e.iid == iid && e.unk) sg->boxes.push_back(e.unk);
         }
         pthread_mutex_unlock(&lock_);
-        sg->out.reserve(sg->boxes.size());
+        if (!sg->boxes.empty() && !tt::try_vec_grow(sg->out, sg->boxes.size())) {
+            delete sg;
+            return {};
+        }
         tt::UnwindUndo guard(sg, SnapGuard::cleanup);
         for (auto &b : sg->boxes) {
             IUnknown *p = b.get();
@@ -1678,6 +1735,10 @@ public:
             ComBox<CompartmentImpl> cand = adopt_com(fresh);
             if (!cand) return E_OUTOFMEMORY;
             pthread_mutex_lock(&lock_);
+            if (comps_.find(g) == comps_.end() && !ctf_map_can_insert(comps_)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY;
+            }
             auto res = comps_.emplace(g, cand);
             box = res.first->second;
             pthread_mutex_unlock(&lock_);
@@ -1713,6 +1774,10 @@ public:
         *ppEnum = nullptr;
         std::vector<GUID> guids;
         pthread_mutex_lock(&lock_);
+        if (!comps_.empty() && !tt::try_vec_grow(guids, comps_.size())) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &kv : comps_) guids.push_back(kv.first);
         pthread_mutex_unlock(&lock_);
         EnumGuidImpl *e = new (std::nothrow) EnumGuidImpl(std::move(guids));
@@ -1778,6 +1843,10 @@ static TfGuidAtom tf_register_guid_atom(const GUID &g)
     if (it != g_guid_to_atom.end()) {
         a = it->second;
     } else {
+        if (!ctf_hash_can_insert(g_atom_to_guid, sizeof(decltype(g_guid_to_atom)::value_type) + 64u)) {
+            pthread_mutex_unlock(&g_cat_lock);
+            return 0; /* TF_INVALID_GUIDATOM */
+        }
         a = g_next_guid_atom++;
         g_guid_to_atom[g] = a;
         g_atom_to_guid[a] = g;
@@ -2476,8 +2545,13 @@ public:
             }
             pthread_mutex_unlock(&c->lock_);
             delete u;
+            tt::UnwindUndo ctx_u(c, [](void *x) { if (x && !tt_unwind_ending) static_cast<ContextImpl *>(x)->Release(); });
+            auto *acp_h = drop_acp.detach();
+            tt::UnwindUndo acp_u(acp_h, [](void *x) { if (x && !tt_unwind_ending) unref_com_holder<ITextStoreACP_>(x); });
             leftover.reset();
-            drop_acp.reset();
+            acp_u.end();
+            unref_com_holder<ITextStoreACP_>(acp_h);
+            ctx_u.end();
             c->Release();
         }
     };
@@ -2663,6 +2737,16 @@ public:
 
             DWORD lock_flags = (dwFlags & 0x6u) | ((dwFlags & 0x1u) ? TS_LF_SYNC_ : 0u);
             pthread_mutex_lock(&lock_);
+            if (!ctf_deque_can_push(pending_sessions_)) {
+                pending_guard.held(pu);
+                pthread_mutex_unlock(&lock_);
+                pes_box.reset();
+                pending_guard.end();
+                PendingUndo::run(pu);
+                HRESULT ef = E_FAIL;
+                ctf_poke(phrSession, ef);
+                return E_OUTOFMEMORY;
+            }
             pu->seq = ++pending_seq_;
             pending_sessions_.push_back(PendingSessionEntry{ pu->seq, tid, lock_flags, std::move(pes_box) });
             pending_guard.held(pu);
@@ -3003,7 +3087,11 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override;
 
-    void register_ctx_locked(ContextImpl *c) { owned_ctxs_.push_back(c); }
+    void register_ctx_locked(ContextImpl *c)
+    {
+        if (tt::try_vec_grow(owned_ctxs_, owned_ctxs_.size() + 1u))
+            owned_ctxs_.push_back(c);
+    }
     void unregister_ctx_locked(ContextImpl *c)
     {
         owned_ctxs_.erase(std::remove(owned_ctxs_.begin(), owned_ctxs_.end(), c), owned_ctxs_.end());
@@ -3387,11 +3475,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
             CtfSelfPin<ThreadMgrImpl> self_pin(o_);
             void *q = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            {
-                tt::AppCall app;
-                qhr = punk->QueryInterface(iid, &q);
-            }
+            HRESULT qhr = ctf_qi_local(punk, iid, &q);
             if (qhr != S_OK || !q || !tt_probe_com_iface(q, 3, true)) return CONNECT_E_NOCONNECTION_;
             IUnknown *old = nullptr;
             pthread_mutex_lock(&o_->lock_);
@@ -3403,6 +3487,11 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                     com_safe_release(old);
                     return S_OK;
                 }
+            }
+            if (!tt::try_vec_grow(o_->single_sinks_, o_->single_sinks_.size() + 1u)) {
+                pthread_mutex_unlock(&o_->lock_);
+                com_safe_release((IUnknown *)q);
+                return E_OUTOFMEMORY;
             }
             o_->single_sinks_.push_back({ { tid, iid }, (IUnknown *)q });
             pthread_mutex_unlock(&o_->lock_);
@@ -3496,6 +3585,10 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                     pthread_mutex_unlock(&o_->lock_);
                     return CONNECT_E_ADVISELIMIT_;
                 }
+            }
+            if (!tt::try_vec_grow(o_->key_sinks_, o_->key_sinks_.size() + 1u)) {
+                pthread_mutex_unlock(&o_->lock_);
+                return E_OUTOFMEMORY;
             }
             o_->key_sinks_.push_back({ tid, box });
             if (fForeground || o_->fg_key_tid_ == 0) {
@@ -3600,6 +3693,10 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                     pthread_mutex_unlock(&o_->lock_);
                     return TF_E_ALREADY_EXISTS_;
                 }
+            }
+            if (!tt::try_vec_grow(o_->preserved_keys_, o_->preserved_keys_.size() + 1u)) {
+                pthread_mutex_unlock(&o_->lock_);
+                return E_OUTOFMEMORY;
             }
             o_->preserved_keys_.push_back({ tid, g, pk, std::move(desc) });
             pthread_mutex_unlock(&o_->lock_);
@@ -3796,9 +3893,9 @@ public:
     void detach_thread_state()
     {
         ComBox<ITfDocumentMgr_> old_focus;
-        std::vector<ComBox<ITfDocumentMgr_>> old_hwnds;
         std::vector<KeyEventSinkEntry> old_ksinks;
-        std::vector<IUnknown *> old_ssinks;
+        decltype(single_sinks_) old_ssinks;
+        decltype(hwnd_focus_) old_hwnd_map;
         std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> old_tips;
         HANDLE old_hook = nullptr;
         pthread_mutex_lock(&lock_);
@@ -3808,13 +3905,11 @@ public:
         old_hook = cbt_hook_;
         cbt_hook_ = nullptr;
         fg_key_tid_ = 0;
-        for (auto &e : single_sinks_) if (e.second) old_ssinks.push_back(e.second);
-        single_sinks_.clear();
+        old_ssinks.swap(single_sinks_);
         pthread_mutex_unlock(&lock_);
 
         pthread_mutex_lock(&g_dm_ctx_lock);
-        for (auto &kv : hwnd_focus_) if (kv.second.second) old_hwnds.push_back(std::move(kv.second.second));
-        hwnd_focus_.clear();
+        old_hwnd_map.swap(hwnd_focus_);
         pthread_mutex_unlock(&g_dm_ctx_lock);
 
         if (old_hook) {
@@ -3823,9 +3918,9 @@ public:
         }
         old_tips.clear();
         old_focus.reset();
-        old_hwnds.clear();
+        old_hwnd_map.clear();
         old_ksinks.clear();
-        for (auto *ss : old_ssinks) com_safe_release(ss);
+        for (auto &e : old_ssinks) if (e.second) com_safe_release(e.second);
     }
 
     void ensure_cbt_hook()
@@ -3963,7 +4058,8 @@ public:
     void add_active_tip(const GUID &clsid, ComBox<ITfTextInputProcessor_> tip)
     {
         pthread_mutex_lock(&lock_);
-        active_tips_.push_back({ clsid, std::move(tip) });
+        if (tt::try_vec_grow(active_tips_, active_tips_.size() + 1u))
+            active_tips_.push_back({ clsid, std::move(tip) });
         pthread_mutex_unlock(&lock_);
     }
     void release_active_tip(const GUID &clsid)
@@ -3971,12 +4067,16 @@ public:
         CtfSelfPin<ThreadMgrImpl> self_pin(this);
         std::vector<ComBox<ITfTextInputProcessor_>> drop;
         pthread_mutex_lock(&lock_);
-        for (auto it = active_tips_.begin(); it != active_tips_.end(); ) {
-            if (it->first == clsid) {
-                drop.push_back(std::move(it->second));
-                it = active_tips_.erase(it);
-            } else {
-                ++it;
+        size_t cnt = 0;
+        for (const auto &e : active_tips_) if (e.first == clsid) cnt++;
+        if (cnt && tt::try_vec_grow(drop, cnt)) {
+            for (auto it = active_tips_.begin(); it != active_tips_.end(); ) {
+                if (it->first == clsid) {
+                    drop.push_back(std::move(it->second));
+                    it = active_tips_.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         pthread_mutex_unlock(&lock_);
@@ -4029,7 +4129,11 @@ public:
         return f;
     }
 
-    void add_doc_locked(DocumentMgrImpl *dm) { docs_.push_back(dm); }
+    void add_doc_locked(DocumentMgrImpl *dm)
+    {
+        if (tt::try_vec_grow(docs_, docs_.size() + 1u))
+            docs_.push_back(dm);
+    }
     void remove_doc_locked(DocumentMgrImpl *dm)
     {
         docs_.erase(std::remove(docs_.begin(), docs_.end(), dm), docs_.end());
@@ -4266,6 +4370,11 @@ public:
             if (pdimNew) it->second = { pdimNew, new_is_own ? ComBox<ITfDocumentMgr_>{} : std::move(new_box) };
             else hwnd_focus_.erase(it);
         } else if (pdimNew) {
+            if (!ctf_hash_can_insert(hwnd_focus_)) {
+                pthread_mutex_unlock(&g_dm_ctx_lock);
+                new_box.reset();
+                return E_OUTOFMEMORY;
+            }
             hwnd_focus_[hwnd] = { pdimNew, new_is_own ? ComBox<ITfDocumentMgr_>{} : std::move(new_box) };
         }
         pthread_mutex_unlock(&g_dm_ctx_lock);
@@ -4481,6 +4590,10 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
     if (it != g_thread_mgrs.end() && it->second->try_addref()) {
         tm = it->second;
     } else if (create) {
+        if (!ctf_hash_can_insert(g_thread_mgrs)) {
+            pthread_mutex_unlock(&g_tm_lock);
+            return E_OUTOFMEMORY;
+        }
         tm = new (std::nothrow) ThreadMgrImpl(tid);
         if (!tm) {
             pthread_mutex_unlock(&g_tm_lock);
@@ -4533,6 +4646,11 @@ HRESULT WINAPI ThreadMgrImpl::EnumDocumentMgrs(IEnumTfDocumentMgrs_ **ppEnum)
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
     std::vector<ITfDocumentMgr_ *> list;
     pthread_mutex_lock(&g_dm_ctx_lock);
+    if (!docs_.empty() && !tt::try_vec_grow(list, docs_.size())) {
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        *ppEnum = nullptr;
+        return E_OUTOFMEMORY;
+    }
     for (DocumentMgrImpl *dm : docs_) {
         if (dm->try_addref()) list.push_back(dm);
     }
@@ -4672,7 +4790,8 @@ public:
         ctx_ = nullptr;
         pthread_mutex_lock(&lock_);
         ended_ = true;
-        if (sink_) drop_sinks->push_back(std::move(sink_));
+        if (sink_ && drop_sinks && tt::try_vec_grow(*drop_sinks, drop_sinks->size() + 1u))
+            drop_sinks->push_back(std::move(sink_));
         pthread_mutex_unlock(&lock_);
     }
 
@@ -5027,6 +5146,14 @@ public:
         PropSpan sp;
         sp.start = s; sp.end = e; sp.val = PropVarRef(vb);
         pthread_mutex_lock(&lock_);
+        size_t ov = 0;
+        for (const auto &cur : spans_) if (prop_spans_overlap(cur.start, cur.end, s, e)) ov++;
+        if ((ov > 0 && !tt::try_vec_grow(*drop, ov)) ||
+            (ov == 0 && !tt::try_vec_grow(spans_, spans_.size() + 1u))) {
+            pthread_mutex_unlock(&lock_);
+            delete drop;
+            return E_OUTOFMEMORY;
+        }
         for (auto it = spans_.begin(); it != spans_.end(); ) {
             if (prop_spans_overlap(it->start, it->end, s, e)) {
                 drop->push_back(std::move(*it));
@@ -5080,6 +5207,13 @@ public:
         }
         std::vector<std::pair<LONG, LONG>> bounds;
         pthread_mutex_lock(&lock_);
+        size_t cnt = 0;
+        for (const auto &sp : spans_) if (!(sp.end < ts || te < sp.start)) cnt++;
+        if (cnt && !tt::try_vec_grow(bounds, cnt)) {
+            pthread_mutex_unlock(&lock_);
+            c->Release();
+            return E_OUTOFMEMORY;
+        }
         for (const auto &sp : spans_) {
             if (!(sp.end < ts || te < sp.start))
                 bounds.push_back({ sp.start, sp.end });
@@ -5219,6 +5353,14 @@ public:
         PropSpan sp;
         sp.start = s; sp.end = e; sp.store = std::move(box);
         pthread_mutex_lock(&lock_);
+        size_t ov = 0;
+        for (const auto &cur : spans_) if (prop_spans_overlap(cur.start, cur.end, s, e)) ov++;
+        if ((ov > 0 && !tt::try_vec_grow(*drop, ov)) ||
+            (ov == 0 && !tt::try_vec_grow(spans_, spans_.size() + 1u))) {
+            pthread_mutex_unlock(&lock_);
+            delete drop;
+            return E_OUTOFMEMORY;
+        }
         for (auto it = spans_.begin(); it != spans_.end(); ) {
             if (prop_spans_overlap(it->start, it->end, s, e)) {
                 drop->push_back(std::move(*it));
@@ -5264,6 +5406,13 @@ public:
         if (all) {
             drop->swap(spans_);
         } else {
+            size_t ov = 0;
+            for (const auto &cur : spans_) if (prop_spans_overlap(cur.start, cur.end, s, e)) ov++;
+            if (ov && !tt::try_vec_grow(*drop, ov)) {
+                pthread_mutex_unlock(&lock_);
+                delete drop;
+                return E_OUTOFMEMORY;
+            }
             for (auto it = spans_.begin(); it != spans_.end(); ) {
                 if (prop_spans_overlap(it->start, it->end, s, e)) {
                     drop->push_back(std::move(*it));
@@ -5670,6 +5819,7 @@ ContextImpl::~ContextImpl()
 
     std::vector<ComBox<ITfCompositionSink_>> drop_sinks;
     pthread_mutex_lock(&g_ctx_sub_lock);
+    if (!compositions_.empty()) (void)tt::try_vec_grow(drop_sinks, compositions_.size());
     for (auto *c : compositions_) if (c) c->detach_ctx_locked(&drop_sinks);
     compositions_.clear();
     for (auto &kv : props_) if (kv.second) kv.second->detach_ctx_locked();
@@ -5728,6 +5878,11 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::StartComposition(
         return S_OK;
     }
     pthread_mutex_lock(&g_ctx_sub_lock);
+    if (!tt::try_vec_grow(o_->compositions_, o_->compositions_.size() + 1u)) {
+        pthread_mutex_unlock(&g_ctx_sub_lock);
+        comp->Release();
+        return E_OUTOFMEMORY;
+    }
     o_->compositions_.push_back(comp);
     pthread_mutex_unlock(&g_ctx_sub_lock);
     ITfComposition_ *out_c = comp;
@@ -5747,6 +5902,10 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::EnumCompositions(IEnumITf
     *ppEnum = nullptr;
     std::vector<CompositionImpl *> alive;
     pthread_mutex_lock(&g_ctx_sub_lock);
+    if (!o_->compositions_.empty() && !tt::try_vec_grow(alive, o_->compositions_.size())) {
+        pthread_mutex_unlock(&g_ctx_sub_lock);
+        return E_OUTOFMEMORY;
+    }
     for (auto *c : o_->compositions_) {
         if (c && c->try_addref()) alive.push_back(c);
     }
@@ -5773,6 +5932,10 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::FindComposition(
     if (!range_get_acp_bounds(pTestRange, &s, &e)) return E_INVALIDARG;
     std::vector<CompositionImpl *> alive;
     pthread_mutex_lock(&g_ctx_sub_lock);
+    if (!o_->compositions_.empty() && !tt::try_vec_grow(alive, o_->compositions_.size())) {
+        pthread_mutex_unlock(&g_ctx_sub_lock);
+        return E_OUTOFMEMORY;
+    }
     for (auto *c : o_->compositions_) {
         if (c && c->try_addref()) alive.push_back(c);
     }
@@ -5847,6 +6010,11 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TerminateComposition(ITfC
     if (!tg) return E_OUTOFMEMORY;
     TfEditCookie ec = o_->current_active_cookie();
     pthread_mutex_lock(&g_ctx_sub_lock);
+    if (!o_->compositions_.empty() && !tt::try_vec_grow(tg->v, o_->compositions_.size())) {
+        pthread_mutex_unlock(&g_ctx_sub_lock);
+        delete tg;
+        return E_OUTOFMEMORY;
+    }
     for (auto *c : o_->compositions_) {
         if (c && (!pComposition || c->view_iface() == pComposition) && c->try_addref())
             tg->v.push_back(c);
@@ -5896,6 +6064,12 @@ HRESULT WINAPI ContextImpl::GetProperty(const GUID &guidProp, ITfProperty_ **ppP
         found = it2->second;
         cand->detach_ctx_locked();
     } else {
+        if (it2 == props_.end() && !ctf_map_can_insert(props_)) {
+            cand->detach_ctx_locked();
+            pthread_mutex_unlock(&g_ctx_sub_lock);
+            cand->Release();
+            return E_OUTOFMEMORY;
+        }
         props_[g] = cand;
         found = cand;
     }
@@ -5925,6 +6099,12 @@ HRESULT WINAPI ContextImpl::GetAppProperty(const GUID &guidProp, ITfReadOnlyProp
         found = it2->second;
         cand->detach_ctx_locked();
     } else {
+        if (it2 == app_props_.end() && !ctf_map_can_insert(app_props_)) {
+            cand->detach_ctx_locked();
+            pthread_mutex_unlock(&g_ctx_sub_lock);
+            cand->Release();
+            return E_OUTOFMEMORY;
+        }
         app_props_[g] = cand;
         found = cand;
     }
@@ -5973,6 +6153,10 @@ HRESULT WINAPI ContextImpl::EnumProperties(IEnumTfProperties_ **ppEnum)
     *ppEnum = nullptr;
     std::vector<ITfProperty_ *> alive;
     pthread_mutex_lock(&g_ctx_sub_lock);
+    if (!props_.empty() && !tt::try_vec_grow(alive, props_.size())) {
+        pthread_mutex_unlock(&g_ctx_sub_lock);
+        return E_OUTOFMEMORY;
+    }
     for (auto &kv : props_) {
         if (kv.second && kv.second->try_addref()) alive.push_back(kv.second);
     }
@@ -6028,11 +6212,7 @@ static bool range_bounds_of(ITfRange_ *pRange, LONG *out_start, LONG *out_end)
 {
     if (!pRange || !tt_probe_com_iface(pRange, 3, true)) return false;
     void *pv = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    {
-        tt::AppCall app;
-        hr = pRange->QueryInterface(IID_ITfRangeACP_, &pv);
-    }
+    HRESULT hr = ctf_qi_local(pRange, IID_ITfRangeACP_, &pv);
     if (hr < 0 || !pv) return false;
     auto *acp = static_cast<ITfRangeACP_ *>(pv);
     LONG s = 0, len = 0;
@@ -7414,6 +7594,10 @@ bool ContextImpl::enqueue_wayland_ime_edit(PendingImeEdit ev)
         pthread_mutex_unlock(&lock_);
         return true;
     }
+    if (!ctf_deque_can_push(ime_queue_)) {
+        pthread_mutex_unlock(&lock_);
+        return false;
+    }
     ime_queue_.push_back(std::move(ev));
     if (!ime_sess_pending_) {
         ime_sess_pending_ = true;
@@ -7571,6 +7755,13 @@ static void activate_tips_for_thread(ThreadMgrImpl *tm)
     auto *active = new (std::nothrow) std::vector<StoredProfile>();
     if (!active) return;
     pthread_mutex_lock(&g_ipp_lock);
+    size_t act_n = 0;
+    for (const auto &p : g_profiles) if (p.active && p.enabled) act_n++;
+    if (act_n && !tt::try_vec_grow(*active, act_n)) {
+        pthread_mutex_unlock(&g_ipp_lock);
+        delete active;
+        return;
+    }
     for (const auto &p : g_profiles) {
         if (p.active && p.enabled) active->push_back(p);
     }
@@ -7717,6 +7908,13 @@ class InputProcessorProfilesImpl final : public tt::Com<InputProcessorProfilesIm
                 items.push_back(p);
             }
             pthread_mutex_lock(&g_ipp_lock);
+            size_t add_n = 0;
+            for (const auto &sp : g_profiles) if (langid == 0 || sp.langid == langid) add_n++;
+            if (add_n && !tt::try_vec_grow(items, items.size() + add_n)) {
+                pthread_mutex_unlock(&g_ipp_lock);
+                *ppEnum = nullptr;
+                return E_OUTOFMEMORY;
+            }
             for (const auto &sp : g_profiles) {
                 if (langid != 0 && sp.langid != langid) continue;
                 TF_INPUTPROCESSORPROFILE_ p {};
@@ -7849,8 +8047,13 @@ public:
         GUID c;
         if (!SinkTable::read_refguid(rclsid, &c)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
-        if (std::find(g_registered_tips.begin(), g_registered_tips.end(), c) == g_registered_tips.end())
+        if (std::find(g_registered_tips.begin(), g_registered_tips.end(), c) == g_registered_tips.end()) {
+            if (!tt::try_vec_grow(g_registered_tips, g_registered_tips.size() + 1u)) {
+                pthread_mutex_unlock(&g_ipp_lock);
+                return E_OUTOFMEMORY;
+            }
             g_registered_tips.push_back(c);
+        }
         pthread_mutex_unlock(&g_ipp_lock);
         return S_OK;
     }
@@ -7895,6 +8098,10 @@ public:
                 pthread_mutex_unlock(&g_ipp_lock);
                 return S_OK;
             }
+        }
+        if (!tt::try_vec_grow(g_profiles, g_profiles.size() + 1u)) {
+            pthread_mutex_unlock(&g_ipp_lock);
+            return E_OUTOFMEMORY;
         }
         g_profiles.push_back(std::move(sp));
         pthread_mutex_unlock(&g_ipp_lock);
@@ -8110,6 +8317,13 @@ public:
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         std::vector<TF_LANGUAGEPROFILE_> items;
         pthread_mutex_lock(&g_ipp_lock);
+        size_t match_n = 0;
+        for (const auto &p : g_profiles) if (langid == 0 || p.langid == langid) match_n++;
+        if (match_n && !tt::try_vec_grow(items, match_n)) {
+            pthread_mutex_unlock(&g_ipp_lock);
+            *ppEnum = nullptr;
+            return E_OUTOFMEMORY;
+        }
         for (const auto &p : g_profiles) {
             if (langid != 0 && p.langid != langid) continue;
             TF_LANGUAGEPROFILE_ lp {};
@@ -8243,6 +8457,10 @@ public:
                 return S_OK;
             }
         }
+        if (!tt::try_vec_grow(g_cat_triples, g_cat_triples.size() + 1u)) {
+            pthread_mutex_unlock(&g_cat_lock);
+            return E_OUTOFMEMORY;
+        }
         g_cat_triples.push_back({ c, cat, g });
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
@@ -8269,8 +8487,14 @@ public:
         std::vector<GUID> res;
         pthread_mutex_lock(&g_cat_lock);
         for (const auto &t : g_cat_triples) {
-            if (t.item == g && std::find(res.begin(), res.end(), t.catid) == res.end())
+            if (t.item == g && std::find(res.begin(), res.end(), t.catid) == res.end()) {
+                if (!tt::try_vec_grow(res, res.size() + 1u)) {
+                    pthread_mutex_unlock(&g_cat_lock);
+                    *ppEnum = nullptr;
+                    return E_OUTOFMEMORY;
+                }
                 res.push_back(t.catid);
+            }
         }
         pthread_mutex_unlock(&g_cat_lock);
         EnumGuidImpl *e = new (std::nothrow) EnumGuidImpl(std::move(res));
@@ -8287,8 +8511,14 @@ public:
         std::vector<GUID> res;
         pthread_mutex_lock(&g_cat_lock);
         for (const auto &t : g_cat_triples) {
-            if (t.catid == cat && std::find(res.begin(), res.end(), t.item) == res.end())
+            if (t.catid == cat && std::find(res.begin(), res.end(), t.item) == res.end()) {
+                if (!tt::try_vec_grow(res, res.size() + 1u)) {
+                    pthread_mutex_unlock(&g_cat_lock);
+                    *ppEnum = nullptr;
+                    return E_OUTOFMEMORY;
+                }
                 res.push_back(t.item);
+            }
         }
         pthread_mutex_unlock(&g_cat_lock);
         EnumGuidImpl *e = new (std::nothrow) EnumGuidImpl(std::move(res));
@@ -8357,6 +8587,10 @@ public:
             if (chr < 0) return chr;
         }
         pthread_mutex_lock(&g_cat_lock);
+        if (g_guid_descs.find(g) == g_guid_descs.end() && !ctf_map_can_insert(g_guid_descs)) {
+            pthread_mutex_unlock(&g_cat_lock);
+            return E_OUTOFMEMORY;
+        }
         g_guid_descs[g] = std::move(s);
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
@@ -8396,6 +8630,10 @@ public:
         GUID g;
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         pthread_mutex_lock(&g_cat_lock);
+        if (g_guid_dwords.find(g) == g_guid_dwords.end() && !ctf_map_can_insert(g_guid_dwords)) {
+            pthread_mutex_unlock(&g_cat_lock);
+            return E_OUTOFMEMORY;
+        }
         g_guid_dwords[g] = dw;
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
@@ -8513,7 +8751,8 @@ public:
     {
         obj_inc();
         pthread_mutex_lock(&g_langbar_mgrs_lock);
-        g_langbar_mgrs.push_back(this);
+        if (tt::try_vec_grow(g_langbar_mgrs, g_langbar_mgrs.size() + 1u))
+            g_langbar_mgrs.push_back(this);
         pthread_mutex_unlock(&g_langbar_mgrs_lock);
     }
     ~LangBarItemMgrImpl()
@@ -8599,6 +8838,7 @@ public:
                 for (auto *target : *to_remove) {
                     for (auto it = items_.begin(); it != items_.end(); ) {
                         if (*it && it->get() == target) {
+                            if (!tt::try_vec_grow(*dropped, dropped->size() + 1u)) break;
                             dropped->push_back(std::move(*it));
                             it = items_.erase(it);
                         } else {
@@ -8709,6 +8949,10 @@ public:
         ComBox<ITfLangBarItem_> box = retain_com(punk, 3);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         items_.push_back(std::move(box));
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -8737,6 +8981,10 @@ public:
         ComBox<ITfLangBarItemSink_> box = retain_com(punk, 3);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(item_sinks_, item_sinks_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
         item_sinks_.push_back({ c, g, std::move(box) });
@@ -9033,6 +9281,10 @@ public:
         ComBox<ITfLangBarEventSink_> box = retain_com(pSink, 3);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(sinks_, sinks_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
         sinks_.push_back({ c, std::move(box) });
@@ -9172,8 +9424,10 @@ extern "C" void tt_msctf_window_destroyed(HWND h)
     if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<ThreadMgrImpl *> tms;
     pthread_mutex_lock(&g_tm_lock);
-    for (auto &kv : g_thread_mgrs)
-        if (kv.second && kv.second->try_addref()) tms.push_back(kv.second);
+    if (!g_thread_mgrs.empty() && tt::try_vec_grow(tms, g_thread_mgrs.size())) {
+        for (auto &kv : g_thread_mgrs)
+            if (kv.second && kv.second->try_addref()) tms.push_back(kv.second);
+    }
     pthread_mutex_unlock(&g_tm_lock);
 
     for (ThreadMgrImpl *tm : tms) {
@@ -9503,6 +9757,10 @@ static HRESULT WINAPI tt_SetInputScope(HWND hwnd, DWORD inputscope)
     auto d = tt::try_make_shared<InputScopeData>();
     if (!d || !d->scopes.append(&inputscope, sizeof inputscope)) return E_OUTOFMEMORY;
     pthread_mutex_lock(&g_scope_lock);
+    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !ctf_hash_can_insert(g_hwnd_scopes)) {
+        pthread_mutex_unlock(&g_scope_lock);
+        return E_OUTOFMEMORY;
+    }
     g_hwnd_scopes[hwnd] = std::move(d);
     __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_scope_lock);
@@ -9561,6 +9819,10 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
     }
 
     pthread_mutex_lock(&g_scope_lock);
+    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !ctf_hash_can_insert(g_hwnd_scopes)) {
+        pthread_mutex_unlock(&g_scope_lock);
+        return E_OUTOFMEMORY;
+    }
     g_hwnd_scopes[hwnd] = std::move(d);
     __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_scope_lock);
@@ -9581,6 +9843,10 @@ static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
         d->has_xml = true;
     }
     pthread_mutex_lock(&g_scope_lock);
+    if (g_hwnd_scopes.find(hwnd) == g_hwnd_scopes.end() && !ctf_hash_can_insert(g_hwnd_scopes)) {
+        pthread_mutex_unlock(&g_scope_lock);
+        return E_OUTOFMEMORY;
+    }
     g_hwnd_scopes[hwnd] = std::move(d);
     __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_scope_lock);
@@ -9769,6 +10035,11 @@ static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid)
     auto *mg = new (std::nothrow) MgrGuard();
     if (!mg) return E_OUTOFMEMORY;
     pthread_mutex_lock(&g_langbar_mgrs_lock);
+    if (!g_langbar_mgrs.empty() && !tt::try_vec_grow(mg->v, g_langbar_mgrs.size())) {
+        pthread_mutex_unlock(&g_langbar_mgrs_lock);
+        delete mg;
+        return E_OUTOFMEMORY;
+    }
     for (auto *m : g_langbar_mgrs) {
         if (m && m->try_addref()) mg->v.push_back(m);
     }

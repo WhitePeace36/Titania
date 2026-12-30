@@ -2646,11 +2646,12 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
     /* Remote/child process: install primary token via tt_sec_set_process_token using a fresh primary duplicate so primary_in_use never collides. */
     token *pdup = token_copy(tok.t, KIND_PRIMARY);
     if (!pdup) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
-    HANDLE ph = token_handle(pdup, 0x0001u /* TOKEN_ASSIGN_PRIMARY */);
+    tt::Ref ph_ref;
+    HANDLE ph = token_handle(pdup, 0x0001u /* TOKEN_ASSIGN_PRIMARY */, &ph_ref);
     token_unref(pdup);
     if (!ph) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
     NTSTATUS st = tt_sec_set_process_token(proc_h, ph);
-    tt_handle_close(ph);
+    if (ph_ref) tt_handle_close_if(ph, ph_ref.get());
     if (st != 0) {
         DWORD we = (st == (NTSTATUS)0xC0000022u) ? ERR_ACCESS_DENIED_ :
                    (st == (NTSTATUS)0xC0000061u) ? ERROR_PRIVILEGE_NOT_HELD :

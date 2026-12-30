@@ -950,15 +950,6 @@ std::string host_path(std::vector<std::string> &parts, bool *is_dir)
     }
     return p;
 }
-/* a regular file, not through a symlink (H5; a FIFO would block) */
-static bool read_all(const std::string &p, std::vector<uint8_t> *out)
-{
-    return tt_read_regular_file(p.c_str(), *out, SIZE_MAX, true);
-}
-static bool write_atomic(const std::string &path, const void *data, size_t n)
-{
-    return tt_write_file_atomic(path.c_str(), data, n, 0644, true);
-}
 /* a task file of the store: its tree once it is a valid task (H5: a file dropped by hand without the task namespace or
  * with bad values never runs); a bad file is logged once per process */
 /* a hash of a task file: FNV-1a 64 over its bytes and its length (tamper detection as Windows' SHA-256 task hash; the
@@ -985,7 +976,7 @@ HRESULT load_task(const std::string &host, Node **out)
     struct stat st;
     if (lstat(host.c_str(), &st)) return TS_HR_WIN32(2);
     HRESULT hr = !S_ISREG(st.st_mode) ? SCHED_E_MALFORMEDXML : S_OK;
-    if (!hr && !read_all(host, &b)) return errno == ENOMEM ? E_OUTOFMEMORY : TS_HR_WIN32(2);
+    if (!hr && !tt_read_regular_file(host.c_str(), b, SIZE_MAX, true)) return errno == ENOMEM ? E_OUTOFMEMORY : TS_HR_WIN32(2);
     /* as Windows: a task whose file was changed outside the scheduler (its hash is not the one recorded when it was
      * registered or changed) is refused, SCHED_E_INVALID_TASK_HASH, and never runs (nor elevated) */
     if (!hr) {
@@ -1040,7 +1031,7 @@ bool save_task(const std::string &host, Node *task)
     TaskState st = load_state(tp);
     st.hash_prev = st.hash; st.hash = hash_bytes(b);
     if (!save_state(tp, st)) return false;
-    if (!write_atomic(host, b.data(), b.size())) { st.hash = st.hash_prev; st.hash_prev.clear(); save_state(tp, st); return false; }
+    if (!tt_write_file_atomic(host.c_str(), b.data(), b.size(), 0644, true)) { st.hash = st.hash_prev; st.hash_prev.clear(); save_state(tp, st); return false; }
     st.hash_prev.clear();
     return save_state(tp, st);
 }
@@ -1114,7 +1105,7 @@ bool save_state(const std::string &path, const TaskState &s)
     snprintf(b, sizeof b, "lastrun=%lld\nresult=%08x\nmissed=%ld\nelevated=%d\nregistered=%lld\n", (long long)s.last_run, (unsigned)s.result, (long)s.missed,
              s.elevated ? 1 : 0, (long long)s.registered);
     std::string d = std::string(b) + "sd=" + s.sd + "\n" + (s.hash.empty() ? "" : "hash=" + s.hash + "\n") + (s.hash_prev.empty() ? "" : "hashprev=" + s.hash_prev + "\n");
-    return write_atomic(state_dir("state") + "/" + key(path), d.data(), d.size());
+    return tt_write_file_atomic((state_dir("state") + "/" + key(path)).c_str(), d.data(), d.size(), 0644, true);
 }
 StateLock::StateLock() : fd(tt_open_eintr((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
 {
@@ -1125,7 +1116,7 @@ void drop_state(const std::string &path) { unlink((state_dir("state") + "/" + ke
 std::string folder_sd(const std::string &path)
 {
     std::vector<uint8_t> b;
-    if (!read_all(state_dir("folders") + "/" + key(path), &b)) return "";
+    if (!tt_read_regular_file((state_dir("folders") + "/" + key(path)).c_str(), b, SIZE_MAX, true)) return "";
     std::string s(b.begin(), b.end());
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     return s;
@@ -1135,7 +1126,7 @@ bool set_folder_sd(const std::string &path, const std::string &sddl)
     if (sddl.find('\n') != std::string::npos || sddl.find('\r') != std::string::npos || sddl.find('\0') != std::string::npos) return false;
     std::string f = state_dir("folders") + "/" + key(path);
     if (sddl.empty()) { unlink(f.c_str()); return true; }
-    return write_atomic(f, sddl.data(), sddl.size());
+    return tt_write_file_atomic(f.c_str(), sddl.data(), sddl.size(), 0644, true);
 }
 
 std::vector<Instance> instances(const std::string &path)

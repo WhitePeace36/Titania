@@ -525,15 +525,6 @@ static bool acquire_file_fd(HANDLE hFile, bool need_write, tt::Ref &ref_out, int
     return true;
 }
 
-static bool pread_exact(int fd, uint64_t off, void *buf, size_t n)
-{
-    return tt_pread_all(fd, buf, n, off);
-}
-
-static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t n)
-{
-    return tt_pwrite_all(fd, buf, n, off);
-}
 
 static bool copy_range_fd(int fd, uint64_t src_off, uint64_t dst_off, uint64_t len)
 {
@@ -543,8 +534,8 @@ static bool copy_range_fd(int fd, uint64_t src_off, uint64_t dst_off, uint64_t l
     uint64_t pos = 0;
     while (rem > 0) {
         size_t chunk = (size_t)std::min<uint64_t>(rem, buf.size());
-        if (!pread_exact(fd, src_off + pos, buf.data(), chunk)) return false;
-        if (!pwrite_exact(fd, dst_off + pos, buf.data(), chunk)) return false;
+        if (!tt_pread_all(fd, buf.data(), chunk, src_off + pos)) return false;
+        if (!tt_pwrite_all(fd, buf.data(), chunk, dst_off + pos)) return false;
         pos += chunk;
         rem -= chunk;
     }
@@ -659,7 +650,7 @@ static bool parse_pe_from(uint64_t file_size, ReadFn &&read_at, PeInfo &pe, bool
 static bool parse_pe_fd(int fd, uint64_t file_size, PeInfo &pe, bool load_sections = false)
 {
     return parse_pe_from(file_size, [&](uint64_t off, void *dst, size_t n) {
-        return pread_exact(fd, off, dst, n);
+        return tt_pread_all(fd, dst, n, off);
     }, pe, load_sections);
 }
 
@@ -700,14 +691,14 @@ static bool update_pe_checksum_fd(int fd, uint64_t file_size, uint32_t cks_off)
     uint64_t pos = 0;
     while (pos < file_size) {
         size_t chunk = (size_t)std::min<uint64_t>(file_size - pos, buf.size());
-        if (!pread_exact(fd, pos, buf.data(), chunk)) return false;
+        if (!tt_pread_all(fd, buf.data(), chunk, pos)) return false;
         sum = tt_pe_checksum_update_skip(sum, (size_t)pos, buf.data(), chunk, cks_off, 4u);
         pos += chunk;
     }
     uint32_t cks = tt_pe_checksum_finalize(sum, (size_t)file_size);
     uint8_t raw[4];
     wr32(raw, cks);
-    return pwrite_exact(fd, cks_off, raw, 4);
+    return tt_pwrite_all(fd, raw, 4, cks_off);
 }
 
 static bool compute_pe_checksum_mem(const uint8_t *base, uint64_t file_size, uint32_t cks_off, uint32_t &out_cks)
@@ -752,7 +743,7 @@ static bool walk_certs_fd(int fd, const PeInfo &pe, std::vector<CertEntry> &cert
 
         uint8_t hdr[8];
         uint64_t entry_off = (uint64_t)pe.sec_table_off + rel;
-        if (!pread_exact(fd, entry_off, hdr, 8)) return false;
+        if (!tt_pread_all(fd, hdr, 8, entry_off)) return false;
 
         uint32_t len = rd32(hdr);
         uint16_t rev = rd16(hdr + 4);
@@ -880,7 +871,7 @@ static WINAPI BOOL tt_ImageGetCertificateData(HANDLE FileHandle, DWORD Certifica
     uint64_t pos = 0;
     while (pos < need) {
         size_t n = (size_t)std::min<uint64_t>(need - pos, chunk_sz);
-        if (!pread_exact(fd, c.file_off + pos, chunk_buf.get(), n)) return fail(ERROR_INVALID_DATA);
+        if (!tt_pread_all(fd, chunk_buf.get(), n, c.file_off + pos)) return fail(ERROR_INVALID_DATA);
         memcpy(dst + pos, chunk_buf.get(), n);
         pos += n;
     }
@@ -945,9 +936,9 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             padded_len > UINT32_MAX - write_off)
             return fail(ERROR_INVALID_DATA);
         if (!reserve(write_off + padded_len)) return FALSE;
-        if (pad_pre && !pwrite_exact(fd, fsize, zeros, (size_t)pad_pre))
+        if (pad_pre && !tt_pwrite_all(fd, zeros, (size_t)pad_pre, fsize))
             return fail(ERROR_ACCESS_DENIED);
-        if (!pwrite_exact(fd, write_off, entry.get(), padded_len))
+        if (!tt_pwrite_all(fd, entry.get(), padded_len, write_off))
             return fail(ERROR_ACCESS_DENIED);
         new_sec_off = (uint32_t)write_off;
         new_sec_size = padded_len;
@@ -964,9 +955,9 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             total_sec > UINT32_MAX)
             return fail(ERROR_INVALID_DATA);
         if (!reserve(write_off + padded_len)) return FALSE;
-        if (pad_mid && !pwrite_exact(fd, fsize, zeros, (size_t)pad_mid))
+        if (pad_mid && !tt_pwrite_all(fd, zeros, (size_t)pad_mid, fsize))
             return fail(ERROR_ACCESS_DENIED);
-        if (!pwrite_exact(fd, write_off, entry.get(), padded_len))
+        if (!tt_pwrite_all(fd, entry.get(), padded_len, write_off))
             return fail(ERROR_ACCESS_DENIED);
         new_sec_off = pe.sec_table_off;
         new_sec_size = (uint32_t)total_sec;
@@ -984,13 +975,13 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             append_off > UINT32_MAX || padded_len > UINT32_MAX - append_off)
             return fail(ERROR_INVALID_DATA);
         if (!reserve(append_off + padded_len)) return FALSE;
-        if (pad_pre && !pwrite_exact(fd, fsize, zeros, (size_t)pad_pre))
+        if (pad_pre && !tt_pwrite_all(fd, zeros, (size_t)pad_pre, fsize))
             return fail(ERROR_ACCESS_DENIED);
         if (!copy_range_fd(fd, pe.sec_table_off, reloc_off, pe.sec_table_size))
             return fail(ERROR_ACCESS_DENIED);
-        if (pad_mid && !pwrite_exact(fd, reloc_off + pe.sec_table_size, zeros, (size_t)pad_mid))
+        if (pad_mid && !tt_pwrite_all(fd, zeros, (size_t)pad_mid, reloc_off + pe.sec_table_size))
             return fail(ERROR_ACCESS_DENIED);
-        if (!pwrite_exact(fd, append_off, entry.get(), padded_len))
+        if (!tt_pwrite_all(fd, entry.get(), padded_len, append_off))
             return fail(ERROR_ACCESS_DENIED);
         new_sec_off = (uint32_t)reloc_off;
         new_sec_size = (uint32_t)total_sec;
@@ -1000,7 +991,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     uint8_t dir_raw[8];
     wr32(dir_raw, new_sec_off);
     wr32(dir_raw + 4, new_sec_size);
-    if (!pwrite_exact(fd, pe.sec_dir_off, dir_raw, 8))
+    if (!tt_pwrite_all(fd, dir_raw, 8, pe.sec_dir_off))
         return fail(ERROR_ACCESS_DENIED);
 
     if (!update_pe_checksum_fd(fd, new_fsize, pe.checksum_off))
@@ -1060,7 +1051,7 @@ static WINAPI BOOL tt_ImageRemoveCertificate(HANDLE FileHandle, DWORD Index)
     uint8_t dir_raw[8];
     wr32(dir_raw, new_sec_off);
     wr32(dir_raw + 4, new_sec_size);
-    if (!pwrite_exact(fd, pe.sec_dir_off, dir_raw, 8))
+    if (!tt_pwrite_all(fd, dir_raw, 8, pe.sec_dir_off))
         return fail(ERROR_ACCESS_DENIED);
 
     if (!update_pe_checksum_fd(fd, new_fsize, pe.checksum_off))
@@ -1102,7 +1093,7 @@ static bool stream_fd_range(int fd, uint64_t start, uint64_t end,
     uint64_t pos = start;
     while (pos < end) {
         size_t chunk = (size_t)std::min<uint64_t>(end - pos, scratch_sz);
-        if (!pread_exact(fd, pos, scratch, chunk)) {
+        if (!tt_pread_all(fd, scratch, chunk, pos)) {
             tt_set_last_error(ERROR_INVALID_DATA);
             return false;
         }
@@ -1152,7 +1143,7 @@ static void collect_import_exclusions(int fd, const PeInfo &pe, std::vector<File
     for (uint64_t i = 0; i < max_descs; i++) {
         uint64_t desc_off = imp_off + i * sizeof(IMAGE_IMPORT_DESCRIPTOR_);
         IMAGE_IMPORT_DESCRIPTOR_ d;
-        if (!pread_exact(fd, desc_off, &d, sizeof d)) break;
+        if (!tt_pread_all(fd, &d, sizeof d, desc_off)) break;
         if (!d.OriginalFirstThunk && !d.TimeDateStamp && !d.ForwarderChain && !d.Name && !d.FirstThunk)
             break;
 
@@ -1167,7 +1158,7 @@ static void collect_import_exclusions(int fd, const PeInfo &pe, std::vector<File
                 uint64_t limit = iat_sec_end;
                 while (cur + thunk_size <= limit) {
                     uint8_t raw[8] = {};
-                    if (!pread_exact(fd, cur, raw, thunk_size)) break;
+                    if (!tt_pread_all(fd, raw, thunk_size, cur)) break;
                     uint64_t val = pe.is_pe64 ? rd64(raw) : (uint64_t)rd32(raw);
                     cur += thunk_size;
                     if (val == 0) break;
@@ -1192,7 +1183,7 @@ static void collect_debug_exclusions(int fd, const PeInfo &pe, std::vector<FileR
 
     for (uint64_t i = 0; i < count; i++) {
         IMAGE_DEBUG_DIRECTORY_ d;
-        if (!pread_exact(fd, dbg_off + i * sizeof(IMAGE_DEBUG_DIRECTORY_), &d, sizeof d)) break;
+        if (!tt_pread_all(fd, &d, sizeof d, dbg_off + i * sizeof(IMAGE_DEBUG_DIRECTORY_))) break;
         if (d.PointerToRawData && d.SizeOfData &&
             (uint64_t)d.PointerToRawData <= pe.file_size &&
             (uint64_t)d.SizeOfData <= pe.file_size - d.PointerToRawData) {
@@ -1282,7 +1273,7 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
         st->nt_buf = (uint8_t *)tt_heap_alloc(nt_len ? nt_len : 1, false);
         if (!st->nt_buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
         uint8_t *nt_buf = st->nt_buf;
-        if (!pread_exact(fd, pe.e_lfanew, nt_buf, nt_len))
+        if (!tt_pread_all(fd, nt_buf, nt_len, pe.e_lfanew))
             return fail(ERROR_INVALID_DATA);
 
         auto zero_nt_field = [&](uint32_t file_off, uint32_t len) {
