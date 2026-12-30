@@ -7,6 +7,7 @@
  */
 #include "d2d1_internal.h"
 #include "util/box_vec.h"
+#include "util/com_box.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -900,16 +901,6 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
 }
 
 namespace {
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 static HRESULT emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
 {
     Mat m = xf ? *xf : IDENTITY;
@@ -1131,7 +1122,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (rel_ok) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!rel_ok) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         Filled a, b;
         HRESULT hr = other_area(g, xf, tol, b);
         if (FAILED(hr)) return hr;
@@ -1144,7 +1135,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         Mat m;
         if (!sink || option > 1 || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         return emit_path(core.path, &m, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
     }
     HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1TessellationSink *sink) override
@@ -1153,7 +1144,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         Mat m;
         if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         D2D1_TRIANGLE *gt = nullptr;
         size_t nt = 0;
         {
@@ -1185,7 +1176,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         tt::BoxVec<Poly> loops;
         if (!loops.v) return E_OUTOFMEMORY;
         {
@@ -1205,7 +1196,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         Mat m;
         if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         tt::BoxVec<Poly> loops;
         if (!loops.v) return E_OUTOFMEMORY;
         {
@@ -1292,7 +1283,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI Widen(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         tt::BoxVec<Poly> polys;
         if (!polys.v) return E_OUTOFMEMORY;
         HRESULT hr = widened(width, style, xf, tol, *polys.v);
@@ -1609,7 +1600,7 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
         emit_path(core.path, nullptr, false, 0, sink);
         return S_OK;
     }

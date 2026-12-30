@@ -295,22 +295,6 @@ static WINAPI HRESULT tt_OleRegGetMiscStatus(const GUID *clsid, DWORD aspect, DW
     return hr;
 }
 namespace {
-struct OleSelfPin {
-    tt::IUnknown *self_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit OleSelfPin(tt::IUnknown *s)
-        : self_(s), undo_(s, [](void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); })
-    {
-        if (self_) self_->AddRef();
-    }
-    __attribute__((always_inline)) ~OleSelfPin()
-    {
-        undo_.end();
-        if (self_) self_->Release();
-    }
-    OleSelfPin(const OleSelfPin &) = delete;
-    OleSelfPin &operator=(const OleSelfPin &) = delete;
-};
 class VerbEnum final : public tt::Com<VerbEnum, IEnumOLEVERB_> {
     struct verb { LONG id; std::u16string name; DWORD flags, attribs; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -354,7 +338,7 @@ public:
             if (fetched && !tt_poke(fetched, (ULONG)0)) return E_POINTER_;
             return S_OK;
         }
-        OleSelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         size_t start = 0;
         {
             tt::ScopedLock l(lock_);
@@ -991,7 +975,7 @@ public:
             if (fetched && !tt_poke(fetched, (ULONG)0)) return E_POINTER_;
             return S_OK;
         }
-        OleSelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         size_t start = 0;
         {
             tt::ScopedLock l(lock_);
@@ -1065,7 +1049,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER_;
         if (!tt_poke(out, (IEnumSTATDATA_ *)nullptr)) return E_POINTER_;
-        OleSelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         size_t pos;
         {
             tt::ScopedLock l(lock_);
@@ -1129,7 +1113,7 @@ public:
         if (!f || !sink) return E_INVALIDARG_;
         FORMATETC_ f_snap = {};
         if (!tt_peek_copy(&f_snap, f, sizeof f_snap) || !tt_probe_com_iface(sink, 8, true)) return E_INVALIDARG_;
-        OleSelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         STATDATA_ sd = { f_snap, advf, sink, 0 };
         sd.formatetc.ptd = nullptr;
         { tt::AppCall app; sink->AddRef(); }
@@ -1234,7 +1218,7 @@ class OleAdviseHolder final : public tt::Com<OleAdviseHolder, IOleAdviseHolder_>
     std::vector<SinkBox *> s_; DWORD next_ = 1;
     template <class F> void each(F f)
     {
-        OleSelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         tt::BoxVec<SinkBox *> v;   /* lives across the sinks' OnRename/OnSave/OnClose */
         if (!v.v) return;
         bool ok_snap = false;
@@ -1261,7 +1245,7 @@ public:
         DWORD z = 0;
         if (!tt_poke_copy(conn, &z, sizeof z)) return E_POINTER_;
         if (!sink || !tt_probe_com_iface(sink, 8, true)) return E_INVALIDARG_;
-        OleSelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         STATDATA_ sd = { { 0, nullptr, 1, -1, 0 }, 0, sink, 0 };
         { tt::AppCall app; sink->AddRef(); }
         SinkBox *b = new (std::nothrow) SinkBox(sd);

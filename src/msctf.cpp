@@ -863,25 +863,6 @@ static inline bool ctf_poke(T *dst, const T &val)
     return tt_poke_copy(dst, &val, sizeof(T));
 }
 
-template <class T>
-struct CtfSelfPin {
-    T *p;
-    tt::UnwindUndo guard;
-    __attribute__((always_inline)) explicit CtfSelfPin(T *x)
-        : p(x), guard(nullptr, [](void *v) { static_cast<T *>(v)->Release(); })
-    {
-        p->AddRef();
-        guard.held(p);
-    }
-    __attribute__((always_inline)) ~CtfSelfPin()
-    {
-        guard.end();
-        p->Release();
-    }
-    CtfSelfPin(const CtfSelfPin &) = delete;
-    CtfSelfPin &operator=(const CtfSelfPin &) = delete;
-};
-
 /* Safe sink container: QI and Release and callbacks ALWAYS happen outside the lock. */
 static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 {
@@ -1268,7 +1249,7 @@ public:
     ULONG WINAPI Release() override { return owner_->Release(); }
     HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
     {
-        CtfSelfPin<Owner> self_pin(owner_);
+        tt::SelfPin<Owner> self_pin(owner_);
         return table_->advise(riid, punk, pdwCookie);
     }
     HRESULT WINAPI UnadviseSink(DWORD dwCookie) override { return table_->unadvise(dwCookie); }
@@ -1400,7 +1381,7 @@ public:
             if (__builtin_mul_overflow((size_t)ulCount, sizeof(ElemIface *), &bytes) || !tt_mem_writable(rgOut, bytes))
                 return E_POINTER;
         }
-        CtfSelfPin<TfObjEnum> self_pin(this);
+        tt::SelfPin<TfObjEnum> self_pin(this);
         struct NextGuard {
             ElemIface **out;
             std::vector<ElemIface *> added;
@@ -1604,7 +1585,7 @@ public:
             in.vt != VT_UNKNOWN && in.vt != VT_EMPTY)
             return E_INVALIDARG;
 
-        CtfSelfPin<CompartmentImpl> self_pin(this);
+        tt::SelfPin<CompartmentImpl> self_pin(this);
         VARIANT copy {};
         tt_VariantInit(&copy);
         bool new_has_unk = false;
@@ -2149,7 +2130,7 @@ class ContextImpl final : public ITfContext_ {
                 return E_INVALIDARG;
             }
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
-            CtfSelfPin<ContextImpl> self_pin(o_);
+            tt::SelfPin<ContextImpl> self_pin(o_);
             ULONG ucch = 0;
             if (cch == -1) {
                 if (!pchText) return E_INVALIDARG;
@@ -2205,7 +2186,7 @@ class ContextImpl final : public ITfContext_ {
             }
             if (!pDataObject || !tt_probe_com_iface(pDataObject, 3, true)) return E_INVALIDARG;
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
-            CtfSelfPin<ContextImpl> self_pin(o_);
+            tt::SelfPin<ContextImpl> self_pin(o_);
             ComBox<ITextStoreACP_> acp = o_->retain_text_store();
             if (!acp || !tt_probe_com_iface(acp.get(), 18, true)) return E_FAIL;
             auto *ah = acp.detach();
@@ -2686,7 +2667,7 @@ public:
             *phrSession = E_FAIL;
             return E_INVALIDARG;
         }
-        CtfSelfPin<ContextImpl> self_pin(this);
+        tt::SelfPin<ContextImpl> self_pin(this);
         bool write = (dwFlags & 0x6u) == 0x6u;
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (acp) {
@@ -2822,7 +2803,7 @@ public:
         if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
             !tt_mem_writable(pSelection, bytes))
             return E_INVALIDARG;
-        CtfSelfPin<ContextImpl> self_pin(this);
+        tt::SelfPin<ContextImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         auto *ah = acp.detach();
@@ -2903,7 +2884,7 @@ public:
             free(sel_snap);
             return E_INVALIDARG;
         }
-        CtfSelfPin<ContextImpl> self_pin(this);
+        tt::SelfPin<ContextImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) { snap_guard.end(); free(sel_snap); return S_OK; }
         auto *raw_st = static_cast<uint8_t *>(tt_heap_alloc(stage_bytes, true));
@@ -2981,7 +2962,7 @@ public:
         if (!ppEnd || !tt_mem_writable(ppEnd, sizeof(void *))) return E_INVALIDARG;
         *ppEnd = nullptr;
         if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
-        CtfSelfPin<ContextImpl> self_pin(this);
+        tt::SelfPin<ContextImpl> self_pin(this);
         LONG end_pos = 0;
         ComBox<ITextStoreACP_> acp = retain_text_store();
         if (acp) {
@@ -3153,7 +3134,7 @@ public:
         if (!pecTextStore || !tt_mem_writable(pecTextStore, sizeof(TfEditCookie))) return E_INVALIDARG;
         *pecTextStore = 0;
 
-        CtfSelfPin<DocumentMgrImpl> self_pin(this);
+        tt::SelfPin<DocumentMgrImpl> self_pin(this);
         ComBox<ITextStoreACP_> acp_box;
         if (punk) {
             if (!tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
@@ -3437,7 +3418,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
         {
-            CtfSelfPin<ThreadMgrImpl> self_pin(owner_);
+            tt::SelfPin<ThreadMgrImpl> self_pin(owner_);
             GUID iid{};
             if (SinkTable::read_refguid(riid, &iid) && iid == IID_ITfUIElementSink_) {
                 typedef HRESULT (WINAPI *cgat_t)(int *, int *);
@@ -3466,7 +3447,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
             GUID iid;
             if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
-            CtfSelfPin<ThreadMgrImpl> self_pin(o_);
+            tt::SelfPin<ThreadMgrImpl> self_pin(o_);
             void *q = nullptr;
             HRESULT qhr = ctf_qi_local(punk, iid, &q);
             if (qhr != S_OK || !q || !tt_probe_com_iface(q, 3, true)) return CONNECT_E_NOCONNECTION_;
@@ -3564,7 +3545,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         HRESULT WINAPI AdviseKeyEventSink(TfClientId tid, ITfKeyEventSink_ *pSink, BOOL fForeground) override
         {
             if (!pSink || tid == 0 || !tt_probe_com_iface(pSink, 4, true)) return E_INVALIDARG;
-            CtfSelfPin<ThreadMgrImpl> self_pin(o_);
+            tt::SelfPin<ThreadMgrImpl> self_pin(o_);
             ComBox<ITfKeyEventSink_> box = retain_com(pSink, 4);
             if (!box) return E_OUTOFMEMORY;
             bool fire_fg = false;
@@ -4057,7 +4038,7 @@ public:
     }
     void release_active_tip(const GUID &clsid)
     {
-        CtfSelfPin<ThreadMgrImpl> self_pin(this);
+        tt::SelfPin<ThreadMgrImpl> self_pin(this);
         std::vector<ComBox<ITfTextInputProcessor_>> drop;
         pthread_mutex_lock(&lock_);
         size_t cnt = 0;
@@ -4240,7 +4221,7 @@ public:
 
     HRESULT WINAPI Deactivate() override
     {
-        CtfSelfPin<ThreadMgrImpl> self_pin(this);
+        tt::SelfPin<ThreadMgrImpl> self_pin(this);
         bool deactivated = false;
         std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> tips;
         ComBox<ITfDocumentMgr_> prev_focus;
@@ -4307,7 +4288,7 @@ public:
     HRESULT WINAPI SetFocus(ITfDocumentMgr_ *pdimFocus) override
     {
         if (pdimFocus && !tt_probe_com_iface(pdimFocus, 3, true)) return E_INVALIDARG;
-        CtfSelfPin<ThreadMgrImpl> self_pin(this);
+        tt::SelfPin<ThreadMgrImpl> self_pin(this);
         ComBox<ITfDocumentMgr_> next = retain_com(pdimFocus);
         if (pdimFocus && !next) return E_OUTOFMEMORY;
         ComBox<ITfDocumentMgr_> prev;
@@ -4339,7 +4320,7 @@ public:
         if (!ppdimPrev || !tt_mem_writable(ppdimPrev, sizeof(void *))) return E_INVALIDARG;
         *ppdimPrev = nullptr;
         if (pdimNew && !tt_probe_com_iface(pdimNew, 3, true)) return E_INVALIDARG;
-        CtfSelfPin<ThreadMgrImpl> self_pin(this);
+        tt::SelfPin<ThreadMgrImpl> self_pin(this);
         ComBox<ITfDocumentMgr_> new_box = retain_com(pdimNew);
         if (pdimNew && !new_box) return E_OUTOFMEMORY;
 
@@ -4927,7 +4908,7 @@ public:
         bool ok = c->is_valid_cookie(ecWrite);
         if (!ok) { c->Release(); return TF_E_NOLOCK_; }
         tt::UnwindUndo ctx_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
-        CtfSelfPin<CompositionImpl> self_pin(this);
+        tt::SelfPin<CompositionImpl> self_pin(this);
         LONG ns = 0, ne = 0;
         if (!range_get_acp_bounds(pNewStart, &ns, &ne)) { ctx_guard.end(); c->Release(); return E_INVALIDARG; }
         LONG cur_s = 0, cur_e = 0;
@@ -4952,7 +4933,7 @@ public:
         bool ok = c->is_valid_cookie(ecWrite);
         if (!ok) { c->Release(); return TF_E_NOLOCK_; }
         tt::UnwindUndo ctx_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
-        CtfSelfPin<CompositionImpl> self_pin(this);
+        tt::SelfPin<CompositionImpl> self_pin(this);
         LONG ns = 0, ne = 0;
         if (!range_get_acp_bounds(pNewEnd, &ns, &ne)) { ctx_guard.end(); c->Release(); return E_INVALIDARG; }
         LONG cur_s = 0, cur_e = 0;
@@ -5125,7 +5106,7 @@ public:
 
     HRESULT set_span_value_internal(LONG s, LONG e, const VARIANT *v)
     {
-        CtfSelfPin<PropertyImpl> self_pin(this);
+        tt::SelfPin<PropertyImpl> self_pin(this);
         auto *vb = new (std::nothrow) PropVarBox();
         if (!vb) return E_OUTOFMEMORY;
         if (v) {
@@ -5238,7 +5219,7 @@ public:
         if (!c) return E_FAIL;
         if (!c->is_valid_cookie(ec)) { c->Release(); return TF_E_NOLOCK_; }
         c->Release();
-        CtfSelfPin<PropertyImpl> self_pin(this);
+        tt::SelfPin<PropertyImpl> self_pin(this);
         LONG s = 0, e = 0;
         if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
         PropVarRef vbox;
@@ -5304,7 +5285,7 @@ public:
         ContextImpl *c = lock_ctx();
         if (!c) return E_FAIL;
         if (!c->is_valid_cookie(ec)) { c->Release(); return TF_E_NOLOCK_; }
-        CtfSelfPin<PropertyImpl> self_pin(this);
+        tt::SelfPin<PropertyImpl> self_pin(this);
         tt::UnwindUndo c_guard(c, [](void *p) { static_cast<ContextImpl *>(p)->Release(); });
         LONG s = 0, e = 0;
         if (!range_get_acp_bounds(pRange, &s, &e)) { c_guard.end(); c->Release(); return E_INVALIDARG; }
@@ -5336,7 +5317,7 @@ public:
         bool ok = c->is_valid_cookie(ec);
         c->Release();
         if (!ok) return TF_E_NOLOCK_;
-        CtfSelfPin<PropertyImpl> self_pin(this);
+        tt::SelfPin<PropertyImpl> self_pin(this);
         LONG s = 0, e = 0;
         if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
         ComBox<ITfPropertyStore_> box = retain_com(pPropStore, 6);
@@ -5376,7 +5357,7 @@ public:
         bool ok = c->is_valid_cookie(ec);
         c->Release();
         if (!ok) return TF_E_NOLOCK_;
-        CtfSelfPin<PropertyImpl> self_pin(this);
+        tt::SelfPin<PropertyImpl> self_pin(this);
         LONG s = 0, e = 0;
         if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
         return set_span_value_internal(s, e, pvarValue);
@@ -5389,7 +5370,7 @@ public:
         bool ok = c->is_valid_cookie(ec);
         c->Release();
         if (!ok) return TF_E_NOLOCK_;
-        CtfSelfPin<PropertyImpl> self_pin(this);
+        tt::SelfPin<PropertyImpl> self_pin(this);
         LONG s = 0, e = 0;
         bool all = (pRange == nullptr);
         if (!all && !range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
@@ -5855,7 +5836,7 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::StartComposition(
     *ppComposition = nullptr;
     if (!pCompositionRange) return E_INVALIDARG;
     if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
-    CtfSelfPin<ContextImpl> self_pin(o_);
+    tt::SelfPin<ContextImpl> self_pin(o_);
     LONG s = 0, e = 0;
     if (!range_get_acp_bounds(pCompositionRange, &s, &e)) return E_INVALIDARG;
     ComBox<ITfCompositionSink_> sink_box;
@@ -5920,7 +5901,7 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::FindComposition(
     *ppEnum = nullptr;
     if (!o_->is_valid_cookie(ecRead)) return TF_E_NOLOCK_;
     if (!pTestRange) return EnumCompositions(ppEnum);
-    CtfSelfPin<ContextImpl> self_pin(o_);
+    tt::SelfPin<ContextImpl> self_pin(o_);
     LONG s = 0, e = 0;
     if (!range_get_acp_bounds(pTestRange, &s, &e)) return E_INVALIDARG;
     std::vector<CompositionImpl *> alive;
@@ -5953,7 +5934,7 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TakeOwnership(
     *ppComposition = nullptr;
     if (!pComposition || !tt_probe_com_iface(pComposition, 5, true)) return E_INVALIDARG;
     if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
-    CtfSelfPin<ContextImpl> self_pin(o_);
+    tt::SelfPin<ContextImpl> self_pin(o_);
     ComBox<ITfCompositionSink_> sink_box;
     if (pSink) {
         sink_box = retain_com(pSink, 4);
@@ -6490,7 +6471,7 @@ HRESULT WINAPI RangeImpl::ShiftStart(TfEditCookie ec, LONG cchReq, LONG *pcch, c
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(LONG))) return E_INVALIDARG;
     *pcch = 0;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG ns = start_, shifted = 0;
     HRESULT hr = range_shift_acp(ctx_, ec, start_, cchReq, pHalt, &ns, &shifted);
     if (hr < 0) return hr;
@@ -6503,7 +6484,7 @@ HRESULT WINAPI RangeImpl::ShiftEnd(TfEditCookie ec, LONG cchReq, LONG *pcch, con
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(LONG))) return E_INVALIDARG;
     *pcch = 0;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG ne = end_, shifted = 0;
     HRESULT hr = range_shift_acp(ctx_, ec, end_, cchReq, pHalt, &ne, &shifted);
     if (hr < 0) return hr;
@@ -6515,7 +6496,7 @@ HRESULT WINAPI RangeImpl::ShiftEnd(TfEditCookie ec, LONG cchReq, LONG *pcch, con
 HRESULT WINAPI RangeImpl::ShiftStartToRange(TfEditCookie ec, ITfRange_ *pRange, int aPos)
 {
     (void)ec;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG rs = 0, re = 0;
     if (!range_bounds_of(pRange, &rs, &re)) return E_INVALIDARG;
     start_ = (aPos == 0) ? rs : re;
@@ -6526,7 +6507,7 @@ HRESULT WINAPI RangeImpl::ShiftStartToRange(TfEditCookie ec, ITfRange_ *pRange, 
 HRESULT WINAPI RangeImpl::ShiftEndToRange(TfEditCookie ec, ITfRange_ *pRange, int aPos)
 {
     (void)ec;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG rs = 0, re = 0;
     if (!range_bounds_of(pRange, &rs, &re)) return E_INVALIDARG;
     end_ = (aPos == 0) ? rs : re;
@@ -6538,7 +6519,7 @@ HRESULT WINAPI RangeImpl::IsEqualStart(TfEditCookie ec, ITfRange_ *pWith, int aP
 {
     (void)ec;
     if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_INVALIDARG;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG rs = 0, re = 0;
     if (!range_bounds_of(pWith, &rs, &re)) return E_INVALIDARG;
     BOOL eq = (start_ == ((aPos == 0) ? rs : re)) ? TRUE : FALSE;
@@ -6549,7 +6530,7 @@ HRESULT WINAPI RangeImpl::IsEqualEnd(TfEditCookie ec, ITfRange_ *pWith, int aPos
 {
     (void)ec;
     if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_INVALIDARG;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG rs = 0, re = 0;
     if (!range_bounds_of(pWith, &rs, &re)) return E_INVALIDARG;
     BOOL eq = (end_ == ((aPos == 0) ? rs : re)) ? TRUE : FALSE;
@@ -6560,7 +6541,7 @@ HRESULT WINAPI RangeImpl::CompareStart(TfEditCookie ec, ITfRange_ *pWith, int aP
 {
     (void)ec;
     if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG rs = 0, re = 0;
     if (!range_bounds_of(pWith, &rs, &re)) return E_INVALIDARG;
     LONG other = (aPos == 0) ? rs : re;
@@ -6572,7 +6553,7 @@ HRESULT WINAPI RangeImpl::CompareEnd(TfEditCookie ec, ITfRange_ *pWith, int aPos
 {
     (void)ec;
     if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
-    CtfSelfPin<RangeImpl> self_pin(this);
+    tt::SelfPin<RangeImpl> self_pin(this);
     LONG rs = 0, re = 0;
     if (!range_bounds_of(pWith, &rs, &re)) return E_INVALIDARG;
     LONG other = (aPos == 0) ? rs : re;
@@ -6812,7 +6793,7 @@ DocumentMgrImpl::~DocumentMgrImpl()
 HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
 {
     if (!pic || !tt_probe_com_iface(pic, 3, true)) return E_INVALIDARG;
-    CtfSelfPin<DocumentMgrImpl> self_pin(this);
+    tt::SelfPin<DocumentMgrImpl> self_pin(this);
     void *q = nullptr;
     HRESULT qhr = ctf_qi_local(pic, IID_ITfContext_, &q);
     if (qhr != S_OK || !q || !tt_probe_com_iface(q, 3, true)) return E_INVALIDARG;
@@ -6869,7 +6850,7 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
 HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
 {
     if (dwFlags != 0 && dwFlags != TF_POPF_ALL_) return E_INVALIDARG;
-    CtfSelfPin<DocumentMgrImpl> self_pin(this);
+    tt::SelfPin<DocumentMgrImpl> self_pin(this);
 
     if (dwFlags == TF_POPF_ALL_) {
         bool had_any = false;
@@ -7303,7 +7284,7 @@ public:
 
 HRESULT ContextImpl::run_wayland_ime_edits(TfEditCookie ec)
 {
-    CtfSelfPin<ContextImpl> self_pin(this);
+    tt::SelfPin<ContextImpl> self_pin(this);
     auto reset_ime_pending = [](void *p) {
         auto *c = static_cast<ContextImpl *>(p);
         pthread_mutex_lock(&c->lock_);
@@ -8938,7 +8919,7 @@ public:
     HRESULT WINAPI AddItem(ITfLangBarItem_ *punk) override
     {
         if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
-        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarItemMgrImpl> self_pin(this);
         ComBox<ITfLangBarItem_> box = retain_com(punk, 3);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
@@ -8970,7 +8951,7 @@ public:
         if (!tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
         GUID g;
         if (!SinkTable::read_refguid(rguidItem, &g)) return E_INVALIDARG;
-        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarItemMgrImpl> self_pin(this);
         ComBox<ITfLangBarItemSink_> box = retain_com(punk, 3);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
@@ -9005,7 +8986,7 @@ public:
     {
         (void)dwThreadId;
         if (!prc || !tt_mem_writable(prc, sizeof(RECT_))) return E_INVALIDARG;
-        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarItemMgrImpl> self_pin(this);
         GUID g{};
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         /* Language bar is not floating: Win11 26100 returns zero rect + S_FALSE even for added items. */
@@ -9153,7 +9134,7 @@ public:
             __builtin_mul_overflow((size_t)ulCount, sizeof(DWORD), &b3) ||
             !tt_mem_readable(ppunk, b1) || !tt_mem_readable(pguidItem, b2) || !tt_mem_writable(pdwCookie, b3))
             return E_INVALIDARG;
-        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarItemMgrImpl> self_pin(this);
         struct AdviseBatch {
             LangBarItemMgrImpl *self;
             std::vector<ITfLangBarItemSink_ *> sinks;
@@ -9225,7 +9206,7 @@ public:
         size_t b = 0;
         if (!pdwCookie || __builtin_mul_overflow((size_t)ulCount, sizeof(DWORD), &b) || !tt_mem_readable(pdwCookie, b))
             return E_INVALIDARG;
-        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarItemMgrImpl> self_pin(this);
         tt::BoxVec<DWORD> cookies;
         if (!cookies.v || !tt::try_vec_grow(*cookies.v, (size_t)ulCount)) return E_OUTOFMEMORY;
         cookies.v->resize((size_t)ulCount);
@@ -9270,7 +9251,7 @@ public:
         (void)hwnd; (void)dwflags;
         if (!pSink || !pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_INVALIDARG;
         if (!tt_probe_com_iface(pSink, 3, true)) return E_INVALIDARG;
-        CtfSelfPin<LangBarMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarMgrImpl> self_pin(this);
         ComBox<ITfLangBarEventSink_> box = retain_com(pSink, 3);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
@@ -9351,7 +9332,7 @@ public:
     HRESULT WINAPI SetModalInput(ITfLangBarEventSink_ *pSink, DWORD dwThreadId, DWORD dwFlags) override
     {
         if (pSink && !tt_probe_com_iface(pSink, 3, true)) return E_INVALIDARG;
-        CtfSelfPin<LangBarMgrImpl> self_pin(this);
+        tt::SelfPin<LangBarMgrImpl> self_pin(this);
         ComBox<ITfLangBarEventSink_> box;
         if (pSink) {
             box = retain_com(pSink, 3);

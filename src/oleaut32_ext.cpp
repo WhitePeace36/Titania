@@ -17,6 +17,8 @@
 #include "util/str_conv.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
+#include "util/oleaut_decl.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -49,8 +51,6 @@
 #include <vector>
 
 extern "C" {
-WINAPI BSTR tt_SysAllocStringByteLen(const char *s, UINT bytes);
-WINAPI UINT tt_SysStringByteLen(BSTR s);
 WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt);
 }
 
@@ -100,7 +100,7 @@ std::u16string get_locale_str(LCID lcid, DWORD lctype, const char16_t *fallback)
 
 BSTR u16_to_bstr(const std::u16string &s)
 {
-    return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+    return tt_alloc_bstr(s);
 }
 
 std::u16string utf8_to_u16(const char *s)
@@ -2706,11 +2706,11 @@ struct OlePictureImpl final : IPicture_ {
             if (buf) tt_heap_free(buf);
             return S_OK;
         }
-        ULONG written = 0;
+        size_t written = 0;
         HRESULT hr;
         {
             tt::UnwindUndo buf_undo(buf, tt_heap_free);
-            { tt::AppCall app; hr = pStream->Write(buf, (ULONG)buf_sz, &written); }
+            hr = tt_istream_write_exact(pStream, buf, buf_sz, &written, E_FAIL, false, true);
             buf_undo.end();
         }
         tt_heap_free(buf);
@@ -2818,24 +2818,14 @@ ULONG WINAPI OlePicPersistTearOff::Release() { return o->Release(); }
 static HRESULT stream_read_exact(IStream_ *stm, uint8_t *dst, ULONG len)
 {
     if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
-    ULONG total = 0;
-    while (total < len) {
-        ULONG want = len - total;
-        ULONG got = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = stm->Read(dst + total, want, &got); }
-        if (hr < 0 || got == 0 || got > want) return E_FAIL;
-        total += got;
-    }
-    return S_OK;
+    if (!len) return S_OK;
+    return tt_istream_read_exact(stm, dst, len, nullptr, E_FAIL, false, true);
 }
 
 static HRESULT stream_write_exact(IStream_ *stm, const void *src, ULONG len)
 {
-    ULONG put = 0;
-    HRESULT hr;
-    { tt::AppCall app; hr = stm->Write(src, len, &put); }
-    return hr < 0 ? hr : put == len ? S_OK : E_FAIL;
+    if (!len) return (!stm || !tt_probe_com_slots(stm, { 4 }, true)) ? E_POINTER : S_OK;
+    return tt_istream_write_exact(stm, src, len, nullptr, E_FAIL, false, true);
 }
 
 /* A font in a stream ([MS-OFORMS] StdFont; VB6, MFC and Delphi store it in the middle of a form's stream): version 1,
@@ -3004,23 +2994,6 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
 {
     *out = nullptr; *total = 0;
     if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
-    static constexpr size_t STAGE_SZ = 64u * 1024u;
-    uint8_t *stage = static_cast<uint8_t *>(tt_heap_alloc(STAGE_SZ, false));
-    if (!stage) return E_OUTOFMEMORY;
-    tt::UnwindUndo stage_undo(stage, tt_heap_free);
-    auto read_stm = [stm, stage](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
-        for (*done = 0; *done < len; ) {
-            ULONG want = (ULONG)std::min<size_t>(len - *done, STAGE_SZ);
-            ULONG got = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = stm->Read(stage, want, &got); }
-            if (got > want) return E_FAIL;
-            if (got) memcpy(dst + *done, stage, got);
-            if (hr < 0 || got == 0) break;
-            *done += got;
-        }
-        return S_OK;
-    };
     bool has_limit = lSize > 0;
     uint64_t limit = has_limit ? (uint64_t)lSize : 0;
     uint8_t first[8];
@@ -3028,48 +3001,29 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
     for (;;) {
         /* never past the size the caller named: the stream may hold more objects behind a tiny picture */
         size_t peek = (has_limit && limit < sizeof first) ? (size_t)limit : sizeof first;
-        if (read_stm(first, peek, &nfirst) < 0) { stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
+        if (peek == 0) { nfirst = 0; break; }
+        HRESULT hr = tt_istream_read_exact(stm, first, peek, &nfirst, S_OK, false, true);
+        if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+        if (hr < 0) return E_FAIL;
         if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
         uint32_t n = 0;
         memcpy(&n, first + 4, 4);
-        if (!n) { stage_undo.end(); tt_heap_free(stage); return S_OK; }
+        if (!n) return S_OK;
         has_limit = true;
         limit = n;
     }
-    size_t cap = (has_limit && limit < 16384u) ? (size_t)limit : 16384u;
-    if (cap < nfirst) cap = nfirst;
-    if (cap == 0) cap = 16;
-    size_t n = nfirst;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) { stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
-    tt::UnwindUndo buf_undo(buf, free);
-    if (nfirst) memcpy(buf, first, nfirst);
-    for (;;) {
-        size_t want = cap - n;
-        if (has_limit && (uint64_t)want > limit - n) want = (size_t)(limit - n);
-        if (want == 0) break;
-        size_t got = 0;
-        if (read_stm(buf + n, want, &got) < 0) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_FAIL; }
-        n += got;
-        if (got < want || (has_limit && (uint64_t)n >= limit)) break;
-        size_t ncap = 0;
-        if (__builtin_mul_overflow(cap, (size_t)2, &ncap)) {
-            if (!has_limit || limit > SIZE_MAX || (size_t)limit <= cap) {
-                buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY;
-            }
-            ncap = (size_t)limit;
-        }
-        if (has_limit && (uint64_t)ncap > limit) ncap = (size_t)limit;
-        uint8_t *nb = (uint8_t *)realloc(buf, ncap);
-        if (!nb) { buf_undo.end(); free(buf); stage_undo.end(); tt_heap_free(stage); return E_OUTOFMEMORY; }
-        buf = nb; cap = ncap;
-        buf_undo.held(buf);
+    tt::TryBuf acc;
+    if (nfirst && !acc.append(first, nfirst)) return E_OUTOFMEMORY;
+    if (!has_limit || limit > nfirst) {
+        HRESULT hr = tt_istream_read_all(stm, acc, has_limit ? (limit - nfirst) : ~0ull, true);
+        if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+        if (hr < 0) return E_FAIL;
     }
-    buf_undo.end();
-    stage_undo.end();
-    tt_heap_free(stage);
-    if (!n) { free(buf); return E_FAIL; }
-    *out = buf; *total = n;
+    if (acc.empty()) return E_FAIL;
+    uint8_t *buf = (uint8_t *)malloc(acc.size());
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, acc.data(), acc.size());
+    *out = buf; *total = acc.size();
     return S_OK;
 }
 
@@ -3109,7 +3063,7 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
     uint32_t hdr[2] = { 0x0000746Cu, (uint32_t)sz };
     hr = stream_write_exact(pStm, hdr, 8);
     if (hr >= 0 && sz > 0) {
-        mem->Seek(0, 0, nullptr);
+        tt_istream_seek(mem, 0, 0, nullptr, true);
         constexpr ULONG CHUNK = 64u * 1024u;
         ULONG stage_sz = (ULONG)std::min<uint64_t>((uint64_t)sz, CHUNK);
         uint8_t *buf = static_cast<uint8_t *>(tt_heap_alloc(stage_sz, false));
@@ -3362,28 +3316,16 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
     if (hr < 0) { stm_u.end(); stm->Release(); return hr; }
     if (sz < 0) { stm_u.end(); stm->Release(); return E_FAIL; }
 
-    uint8_t *buf = nullptr;
-    ULONG got = 0;
+    tt::TryBuf raw;
     if (sz > 0) {
-        buf = (uint8_t *)malloc((size_t)sz);
-        if (!buf) { stm_u.end(); stm->Release(); return E_OUTOFMEMORY; }
-        stm->Seek(0, 0, nullptr);
-        ULONG total = 0;
-        while (total < (ULONG)sz) {
-            ULONG want = (ULONG)sz - total;
-            ULONG n = 0;
-            HRESULT rhr = stm->Read(buf + total, want, &n);
-            if (n > want) { free(buf); stm_u.end(); stm->Release(); return E_FAIL; }
-            if (rhr < 0 || n == 0) break;
-            total += n;
-        }
-        got = total;
+        tt_istream_seek(stm, 0, 0, nullptr, true);
+        HRESULT rhr = tt_istream_read_all(stm, raw, (uint64_t)sz);
+        if (rhr < 0) { stm_u.end(); stm->Release(); return rhr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL; }
     }
     stm_u.end();
     stm->Release();
 
-    DWORD e = tt_save_file(bstrFileName, buf, got);
-    free(buf);
+    DWORD e = tt_save_file(bstrFileName, raw.data(), (ULONG)raw.size());
     return e ? E_FAIL : S_OK;   /* (inferred) */
 }
 
@@ -4540,23 +4482,6 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
     return S_OK;
 }
 
-template <class T> struct CtlSelfPin {
-    T *p_;
-    tt::UnwindUndo undo_;
-    [[gnu::always_inline]] explicit CtlSelfPin(T *p)
-        : p_(p), undo_(static_cast<void *>(p), [](void *x) { static_cast<T *>(x)->Release(); })
-    {
-        p_->pin_ref();
-    }
-    [[gnu::always_inline]] ~CtlSelfPin()
-    {
-        undo_.end();
-        p_->Release();
-    }
-    CtlSelfPin(const CtlSelfPin &) = delete;
-    CtlSelfPin &operator=(const CtlSelfPin &) = delete;
-};
-
 struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     static constexpr uint32_t TI_OWNED_BIT = 0x80000000u;
     static constexpr uint32_t TI_REF_MASK  = 0x7FFFFFFFu;
@@ -4999,7 +4924,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI SetTypeIdldesc(IDLDESC *) override { return S_OK; }
     HRESULT WINAPI LayOut() override
     {
-        CtlSelfPin<CreateTypeInfo2Impl> self_pin(this);
+        tt::SelfPin<CreateTypeInfo2Impl> self_pin(this);
         ensure_layout();
         return S_OK;
     }
@@ -5264,7 +5189,7 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
     if (!out) return E_INVALIDARG;
     if (!tt_probe_write_obj(out)) return E_POINTER;
     *out = nullptr;
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
     TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
     if (!ta) return E_OUTOFMEMORY;
@@ -5372,7 +5297,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
     if (!out) return E_INVALIDARG;
     if (!tt_probe_write_obj(out)) return E_POINTER;
     *out = nullptr;
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
     struct SnapParam { CtlTypeDesc td; USHORT flags; bool has_default; std::shared_ptr<CtlOwnedVar> defval; };
     tt::Box<CtlTypeDesc> ret_td_b;
@@ -5495,7 +5420,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
     if (!out) return E_INVALIDARG;
     if (!tt_probe_write_obj(out)) return E_POINTER;
     *out = nullptr;
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
     tt::Box<CtlTypeDesc> td_b;
     tt::Box<std::shared_ptr<CtlOwnedVar>, ctl_drop_owned_var_box> val_b;
@@ -5817,7 +5742,7 @@ HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, U
     UINT zero = 0;
     if (!tt_probe_poke_copy(pcNames, &zero, sizeof(zero))) return E_POINTER;
     if (cMaxNames && !tt_probe_write_array(rgBstrNames, cMaxNames, sizeof(BSTR))) return E_POINTER;
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
     std::vector<std::basic_string<WCHAR>> names;
     bool found = false;
@@ -5872,7 +5797,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncIndexOfMemId(MEMBERID memid, int invKi
 {
     if (!pFuncIndex) return E_INVALIDARG;
     if (!tt_probe_write_obj(pFuncIndex)) return E_POINTER;
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
     UINT idx = 0;
     bool found = false;
@@ -5951,7 +5876,7 @@ HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD
     if ((pVarResult && !tt_probe_write_obj(pVarResult)) || (puArgErr && !tt_probe_write_obj(puArgErr)))
         return E_POINTER;
 
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
 
     USHORT fn_oVft = 0;
@@ -6799,7 +6724,7 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
     static __thread int layout_depth = 0;
     if (rec_depth >= 16 || layout_depth >= 16) return;
     tt_undo_left();
-    CtlSelfPin<CreateTypeInfo2Impl> self_pin(this);
+    tt::SelfPin<CreateTypeInfo2Impl> self_pin(this);
     tt::BoxVec<std::pair<int, CtlTypeDesc>> var_snap_b;
     if (!var_snap_b.v) return;
     int my_kind = 0;

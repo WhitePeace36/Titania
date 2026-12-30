@@ -254,7 +254,7 @@ public:
     HRESULT WINAPI Load(void *pStm) override
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 3 }, false)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         struct { GUID clsid; DWORD cb; } hdr{};
         static_assert(sizeof(hdr) == 20);
         size_t got = 0;
@@ -288,7 +288,7 @@ public:
     HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) override
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 4 }, false)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         GUID cur_clsid{};
         tt::BoxVec<uint8_t> box;   /* lives across the stream's Write */
         if (!box.v) return E_OUTOFMEMORY;
@@ -320,14 +320,6 @@ public:
         *pcb = (ULONGLONG)(sizeof(GUID) + sizeof(DWORD)) + (ULONGLONG)esz;
         return S_OK;
     }
-    struct SelfPin {
-        static ClassMonikerImpl *pin_add(ClassMonikerImpl *p) { p->AddRef(); return p; }
-        ClassMonikerImpl *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(ClassMonikerImpl *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ClassMonikerImpl *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
     HRESULT WINAPI BindToObject(void *pbc, IMoniker_fs *pmkToLeft, const GUID &riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
@@ -336,7 +328,7 @@ public:
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         GUID clsid;
         { tt::ScopedLock lk(mu_); clsid = clsid_; }
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         if (pmkToLeft) {
             if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
             IClassActivator_fs *act = nullptr;
@@ -391,7 +383,7 @@ public:
     {
         if (!other) return E_INVALIDARG;
         if (!tt_probe_com_slots(other, { 3, 20 }, false)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         GUID g = {};
         HRESULT hr;
         { tt::AppCall app; hr = other->GetClassID(&g); }
@@ -436,7 +428,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         if (IsEqual(other) == S_OK) { AddRef(); *pp = this; return (HRESULT)0x000401E6 /* MK_S_US */; }
         return (HRESULT)0x800401EE /* MK_E_NOPREFIX */;
     }
@@ -445,7 +437,7 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
         if (!other || !tt_probe_com_slots(other, { 1, 2 }, false)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         auto fn = TT_BUILTIN_FN("ole32", MonikerRelativePathTo, HRESULT, IMoniker_fs *, IMoniker_fs *, IMoniker_fs **, BOOL);
         if (fn) return fn(this, other, pp, TRUE);
         if (!tt::com_addref_safe(other)) return E_INVALIDARG;
@@ -473,7 +465,7 @@ public:
         if (!pchEaten || !tt_mem_writable(pchEaten, sizeof(*pchEaten))) return E_POINTER;
         *pchEaten = 0;
         if (!pszDisplayName || !tt_mem_readable(pszDisplayName, sizeof(WCHAR))) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<ClassMonikerImpl> pin(this);
         IParseDisplayName_fs *pdn = nullptr;
         GUID pdn_iid = IID_IParseDisplayName_fs;
         HRESULT hr = BindToObject(pbc, pmkToLeft, pdn_iid, (void **)&pdn);

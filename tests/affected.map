@@ -23996,3 +23996,25 @@ src/dplay.cpp                         ^test_h50_p1_abi2_rem_1440\b
 src/com_runtime.cpp                   ^test_h50_p1_abi2_rem_1440\b
 src/richedit.cpp                      ^test_h50_p1_abi2_rem_1440\b
 tests/test_h50_p1_abi2_rem_1440.c     ^test_h50_p1_abi2_rem_1440\b
+# test_h50_p1_uni3_selfpin_1440: Bug Hunt 50 P1 H50-UNI-03 SelfPin+ComBoxNode, H50-UNI-04 IStream staging, H50-UNI-08 BSTR
+src/audio.cpp                         ^test_h50_p1_uni3_selfpin_1440\b
+src/coremessaging.cpp                 ^test_h50_p1_uni3_selfpin_1440\b
+src/d2d1_geom.cpp                     ^test_h50_p1_uni3_selfpin_1440\b
+src/dcomp.cpp                         ^test_h50_p1_uni3_selfpin_1440\b
+src/marshal.cpp                       ^test_h50_p1_uni3_selfpin_1440\b
+src/mfbuffer.cpp                      ^test_h50_p1_uni3_selfpin_1440\b
+src/msctf.cpp                         ^test_h50_p1_uni3_selfpin_1440\b
+src/mshtml_events.cpp                 ^test_h50_p1_uni3_selfpin_1440\b
+src/msxml.cpp                         ^test_h50_p1_uni3_selfpin_1440\b
+src/ole32_ext.cpp                     ^test_h50_p1_uni3_selfpin_1440\b
+src/ole32_ole.cpp                     ^test_h50_p1_uni3_selfpin_1440\b
+src/ole32_propset.cpp                 ^test_h50_p1_uni3_selfpin_1440\b
+src/oleaut32_ext.cpp                  ^test_h50_p1_uni3_selfpin_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h50_p1_uni3_selfpin_1440\b
+src/p2_web_ifaces.cpp                 ^test_h50_p1_uni3_selfpin_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h50_p1_uni3_selfpin_1440\b
+src/propsys.cpp                       ^test_h50_p1_uni3_selfpin_1440\b
+src/rpcproxy.cpp                      ^test_h50_p1_uni3_selfpin_1440\b
+src/shell32_fs.cpp                    ^test_h50_p1_uni3_selfpin_1440\b
+src/shell32_menu.cpp                  ^test_h50_p1_uni3_selfpin_1440\b
+tests/test_h50_p1_uni3_selfpin_1440.c ^test_h50_p1_uni3_selfpin_1440\b

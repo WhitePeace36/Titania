@@ -20,6 +20,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include "util/try_shared.h"
@@ -1065,8 +1066,7 @@ public:
     {
         if (!stm || !tt_probe_com_slots(stm, {12}, false)) return true;
         STATSTG st = {};
-        HRESULT hr;
-        { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
+        HRESULT hr = tt_istream_stat(stm, &st, sizeof(st), STATFLAG_NONAME, false);
         if (st_out && hr >= 0) *st_out = st;
         return hr == cfb::STG_E_REVERTED;
     }
@@ -1088,33 +1088,16 @@ public:
         if (!clear(defer)) return E_OUTOFMEMORY;
         if (!stm || !tt_probe_com_slots(stm, {3, 5, 12}, false)) return E_POINTER;
         STATSTG st = {};
-        HRESULT hr;
-        { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
+        HRESULT hr = tt_istream_stat(stm, &st, sizeof(st), STATFLAG_NONAME, false);
         if (hr < 0) return hr;
         if (st.cbSize > (uint64_t)SIZE_MAX) return cfb::STG_E_INSUFFICIENTMEMORY;
-        size_t cap = (size_t)st.cbSize;
-        uint8_t *d = cap ? (uint8_t *)tt_heap_alloc(cap, false) : nullptr;
-        if (cap && !d) return cfb::STG_E_INSUFFICIENTMEMORY;
-        tt::UnwindUndo d_u(d, tt_heap_free, false);
-        size_t got = 0;
-        {
-            tt::CallOut app;
-            hr = stm->Seek(0, 0, nullptr);
-            while (hr >= 0 && got < cap) {
-                size_t rem = cap - got;
-                ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
-                ULONG chunk = 0;
-                hr = stm->Read(d + got, want, &chunk);
-                if (hr < 0 || !chunk) break;
-                if (chunk > want) chunk = want;
-                got += chunk;
-            }
-        }
-        if (hr < 0) { d_u.end(); tt_heap_free(d); return hr; }
+        hr = tt_istream_seek(stm, 0, 0, nullptr, false);
+        if (hr < 0) return hr;
+        tt::TryBuf raw;
+        hr = tt_istream_read_all(stm, raw, st.cbSize);
+        if (hr < 0) return hr == E_OUTOFMEMORY ? cfb::STG_E_INSUFFICIENTMEMORY : hr;
         std::vector<Section> secs;
-        hr = parse_stream(d, got, secs, &clsid, &osver);
-        d_u.end();
-        tt_heap_free(d);
+        hr = parse_stream(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), secs, &clsid, &osver);
         if (hr < 0) return hr;
         size_t mine = secs.size();
         for (size_t i = 0; i < secs.size(); i++) if (secs[i].fmtid == fmtid) { mine = i; break; }
@@ -1244,81 +1227,54 @@ public:
         for (auto &s : secs) { o.raw(&s.fmtid, 16); o.u32((uint32_t)off); off += s.raw.size(); }
         for (auto &s : secs) o.raw(s.raw.data(), s.raw.size());
         if (!stm || !tt_probe_com_slots(stm, {3, 4, 5, 6, 8, 12}, false)) return E_POINTER;
-        size_t out_sz = o.b.size();
-        uint8_t *out_buf = out_sz ? (uint8_t *)tt_heap_alloc(out_sz, false) : nullptr;
-        if (out_sz && !out_buf) return cfb::STG_E_INSUFFICIENTMEMORY;
-        if (out_sz) memcpy(out_buf, o.b.data(), out_sz);
-        tt::UnwindUndo out_u(out_buf, tt_heap_free, false);
+        tt::Box<std::vector<uint8_t>> out_box;
+        if (!out_box) return cfb::STG_E_INSUFFICIENTMEMORY;
+        out_box->swap(o.b);
+        size_t out_sz = out_box->size();
         /* nothing of ours on the heap across the stream's calls: one that raises would leak it */
         std::vector<Section>().swap(secs);
         std::vector<uint8_t>().swap(me.raw);
-        std::vector<uint8_t>().swap(o.b);
-        HRESULT hr;
-        {
-            tt::CallOut app;
-            STATSTG st = {};
-            uint8_t *was = nullptr;
-            size_t was_sz = 0;
-            tt::UnwindUndo was_u(nullptr, tt_heap_free, false);
-            bool have_stat = stm->Stat(&st, STATFLAG_NONAME) >= 0;
-            bool grow = have_stat && st.cbSize < out_sz;
-            bool have_was = false;
-            hr = stm->Seek(0, 0, nullptr);
-            if (hr >= 0 && have_stat && st.cbSize <= (uint64_t)SIZE_MAX) {
-                if (st.cbSize == 0) {
-                    have_was = true;
-                } else {
-                    was_sz = (size_t)st.cbSize;
-                    was = (uint8_t *)tt_heap_alloc(was_sz, false);
-                    if (was) {
-                        was_u.held(was);
-                        size_t got = 0;
-                        while (got < was_sz) {
-                            size_t rem = was_sz - got;
-                            ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
-                            ULONG chunk = 0;
-                            HRESULT rhr = stm->Read(was + got, want, &chunk);
-                            if (rhr < 0 || !chunk || chunk > want) break;
-                            got += chunk;
-                        }
-                        have_was = (got == was_sz);
-                    }
-                    hr = stm->Seek(0, 0, nullptr);
-                }
+        STATSTG st = {};
+        bool have_stat = tt_istream_stat(stm, &st, sizeof(st), STATFLAG_NONAME, false) >= 0;
+        bool grow = have_stat && st.cbSize < out_sz;
+        bool have_was = false;
+        size_t was_sz = 0;
+        tt::Box<tt::TryBuf> was_box;
+        HRESULT hr = tt_istream_seek(stm, 0, 0, nullptr, false);
+        if (hr >= 0 && have_stat && st.cbSize <= (uint64_t)SIZE_MAX) {
+            if (st.cbSize == 0) {
+                have_was = true;
+            } else if (was_box) {
+                was_sz = (size_t)st.cbSize;
+                HRESULT rhr = tt_istream_read_all(stm, *was_box, st.cbSize);
+                have_was = (rhr >= 0 && was_box->size() == was_sz);
+                hr = tt_istream_seek(stm, 0, 0, nullptr, false);
             }
-            if (hr >= 0 && grow) {
-                hr = stm->SetSize(out_sz);
-                if (hr >= 0) hr = stm->Seek(0, 0, nullptr);
-            }
-            if (hr >= 0) hr = put(out_buf, out_sz);
-            if (hr >= 0 && !grow) hr = stm->SetSize(out_sz);
-            if (hr < 0 && have_was && stm->SetSize(was_sz) >= 0 && stm->Seek(0, 0, nullptr) >= 0)
-                (void)put(was, was_sz);
-            if (hr >= 0) {
-                HRESULT c = stm->Commit(0);
-                if (c < 0 && c != E_NOTIMPL) hr = c;
-            }
-            was_u.end();
-            tt_heap_free(was);
         }
-        out_u.end();
-        tt_heap_free(out_buf);
+        if (hr >= 0 && grow) {
+            { tt::CallOut app; hr = stm->SetSize(out_sz); }
+            if (hr >= 0) hr = tt_istream_seek(stm, 0, 0, nullptr, false);
+        }
+        if (hr >= 0) hr = put(out_box->data(), out_sz);
+        if (hr >= 0 && !grow) { tt::CallOut app; hr = stm->SetSize(out_sz); }
+        if (hr < 0 && have_was) {
+            HRESULT rhr;
+            { tt::CallOut app; rhr = stm->SetSize(was_sz); }
+            if (rhr >= 0 && tt_istream_seek(stm, 0, 0, nullptr, false) >= 0 && was_sz)
+                (void)put(reinterpret_cast<const uint8_t *>(was_box->data()), was_sz);
+        }
+        if (hr >= 0) {
+            HRESULT c;
+            { tt::CallOut app; c = stm->Commit(0); }
+            if (c < 0 && c != E_NOTIMPL) hr = c;
+        }
         if (hr >= 0) dirty = false;
         return hr;
     }
     HRESULT put(const uint8_t *p, size_t n)
     {
-        size_t off = 0;
-        while (off < n) {
-            size_t rem = n - off;
-            ULONG want = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
-            ULONG w = 0;
-            HRESULT hr = stm->Write(p + off, want, &w);
-            if (hr < 0) return hr;
-            if (w < want) return cfb::STG_E_MEDIUMFULL;
-            off += want;
-        }
-        return S_OK;
+        if (!n) return S_OK;
+        return tt_istream_write_exact(stm, p, n, nullptr, cfb::STG_E_MEDIUMFULL, false, false);
     }
     HRESULT changed()
     {
@@ -1907,10 +1863,15 @@ public:
             local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
             local.dwOSVersion = osver;
             if (holder && tt_probe_com_slots(holder, {17}, false)) {
-                STATSTG hst = {};
-                HRESULT hhr;
-                { tt::CallOut app; hhr = holder->Stat(&hst, STATFLAG_NONAME); }
-                if (hhr >= 0) { local.ctime = hst.ctime; local.atime = hst.atime; local.mtime = hst.mtime; }
+                auto *hst = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+                if (hst) {
+                    tt::UnwindUndo hst_u(hst, tt_heap_free);
+                    HRESULT hhr;
+                    { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
+                    if (hhr >= 0) { local.ctime = hst->ctime; local.atime = hst->atime; local.mtime = hst->mtime; }
+                    hst_u.end();
+                    tt_heap_free(hst);
+                }
             } else {
                 local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
             }
@@ -1994,23 +1955,7 @@ public:
 };
 
 class PropSetStg final : public IPropertySetStorage_ {
-    struct SelfPin {
-        PropSetStg *s;
-        bool pinned = false;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(PropSetStg *x)
-            : s(x), undo(nullptr, [](void *p) { if (p) static_cast<PropSetStg *>(p)->Release(); })
-        {
-            if (s && s->stg && tt_probe_com_slots(s->stg, {1, 2}, false)) {
-                s->AddRef();
-                pinned = true;
-                undo.held(s);
-            }
-        }
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); if (pinned) s->Release(); }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
+    PropSetStg *pin_target() { return (stg && tt_probe_com_slots(stg, {1, 2}, false)) ? this : nullptr; }
 public:
     IStorage *stg;
     explicit PropSetStg(IStorage *s) : stg(s) {}
@@ -2055,7 +2000,7 @@ public:
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) != STGM_READWRITE || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
         if (!stg) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<PropSetStg> self_pin(pin_target());
         WCHAR *gname = nullptr;
         {
             ustr name = fmtid_name(fmtid);
@@ -2190,7 +2135,7 @@ public:
         if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & ~(0x73u | STGM_TRANSACTED | STGM_DIRECT))) return cfb::STG_E_INVALIDFLAG;
         if (!stg || !tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<PropSetStg> self_pin(pin_target());
         WCHAR *gname = nullptr;
         {
             ustr name = fmtid_name(fmtid);
@@ -2266,7 +2211,7 @@ public:
         GUID fmtid{};
         if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
         if (!stg) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<PropSetStg> self_pin(pin_target());
         WCHAR *gname = nullptr;
         {
             ustr name = fmtid_name(fmtid);
@@ -2316,7 +2261,7 @@ public:
         if (!out) return E_INVALIDARG;
         if (!tt_poke(out, (IEnumSTATPROPSETSTG_ *)nullptr)) return E_POINTER;
         if (!stg || !tt_probe_com_slots(stg, {11}, false)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<PropSetStg> self_pin(pin_target());
         IEnumSTATSTG *e = nullptr;
         HRESULT hr;
         { tt::CallOut app; hr = stg->EnumElements(0, nullptr, 0, &e); }

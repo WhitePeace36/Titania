@@ -2363,22 +2363,6 @@ struct InprocProxyManager {
             return hr;
         }
     } cf;
-    struct ProxySelfPin {
-        InprocProxyManager *m_;
-        tt::UnwindUndo u_;
-        static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<InprocProxyManager *>(p)->release(); }
-        __attribute__((always_inline)) explicit ProxySelfPin(InprocProxyManager *m) : m_(m), u_(nullptr, drop)
-        {
-            if (m_) { m_->addref(); u_.held(m_); }
-        }
-        __attribute__((always_inline)) ~ProxySelfPin()
-        {
-            u_.end();
-            if (m_) m_->release();
-        }
-        ProxySelfPin(const ProxySelfPin &) = delete;
-        ProxySelfPin &operator=(const ProxySelfPin &) = delete;
-    };
     struct Marshal final : IMarshal_ {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
@@ -2400,7 +2384,7 @@ struct InprocProxyManager {
         {
             if (m->rpc_disconnected || __atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
                 return CO_E_OBJNOTCONNECTED;
-            ProxySelfPin pin(m);
+            tt::SelfPin<Unk> pin(&m->unk);
             tt::IUnknown *id = m->stub_identity_ref();
             if (!id && m->stub) return CO_E_OBJNOTCONNECTED;
             tt::UnwindUndo id_undo(id, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
@@ -2424,7 +2408,7 @@ struct InprocProxyManager {
         }
         HRESULT WINAPI DisconnectObject(DWORD r) override
         {
-            ProxySelfPin pin(m);
+            tt::SelfPin<Unk> pin(&m->unk);
             tt::IUnknown *id = m->stub_identity_ref();
             tt::UnwindUndo id_undo(id, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
             StdMarshal sm(id, m->src_apt);
@@ -2515,7 +2499,7 @@ struct InprocProxyManager {
             if (!pProxy) return E_INVALIDARG;
             if (m->is_local(pProxy)) return E_NOINTERFACE;
             if (!m->is_proxy_iface(pProxy)) return E_INVALIDARG;
-            ProxySelfPin pin(m);
+            tt::SelfPin<Unk> pin(&m->unk);
             if (!m->stub || !stub_add_strong(m->stub)) return CO_E_OBJNOTCONNECTED;
             auto *copy = new (std::nothrow) InprocProxyManager(m->stub, m->src_apt, tt_com_apartment(), true, false);
             if (!copy) {
@@ -2557,7 +2541,7 @@ struct InprocProxyManager {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)cMQIs, sizeof(MULTI_QI_m), &bytes) || !tt_mem_writable(pMQIs, bytes))
                 return E_INVALIDARG;
-            ProxySelfPin pin(m);
+            tt::SelfPin<Unk> pin(&m->unk);
             struct MqiStage {
                 std::vector<MULTI_QI_m> items;
                 std::vector<GUID> iids;

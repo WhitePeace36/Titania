@@ -552,16 +552,6 @@ public:
     AudioComBox<T> *operator->() const { return b_; }
 };
 
-template <class T> struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel) { self->AddRef(); undo.held(self); }
-    __attribute__((always_inline)) ~SelfPin() { undo.back(); undo.end(); self->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 template <class T> void delete_audio_boxes(void *p)
 {
     delete static_cast<std::vector<AudioComBox<T> *> *>(p);
@@ -4016,7 +4006,7 @@ public:
     HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents *cb) override
     {
         if (!cb || !tt_probe_com_slots(cb, { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, false)) return E_POINTER;
-        SelfPin<SessionControl> pin(this);
+        tt::SelfPin<SessionControl> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
         if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionEvents>(cb);
@@ -4513,7 +4503,7 @@ public:
     HRESULT WINAPI RegisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) override
     {
         if (!cb || !tt_probe_com_slots(cb, { 1, 2, 3 }, false)) return E_POINTER;
-        SelfPin<EndpointVolume> pin(this);
+        tt::SelfPin<EndpointVolume> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
         if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioEndpointVolumeCallback>(cb);
@@ -4745,7 +4735,7 @@ public:
     HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) override
     {
         if (!cb || !tt_probe_com_slots(cb, { 1, 2, 3 }, false)) return E_POINTER;
-        SelfPin<SessionManager> pin(this);
+        tt::SelfPin<SessionManager> pin(this);
         if (!notify_start()) return E_OUTOFMEMORY;
         if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionNotification>(cb);
@@ -4764,7 +4754,7 @@ public:
     HRESULT WINAPI UnregisterSessionNotification(IAudioSessionNotification *cb) override
     {
         if (!cb) return E_POINTER;
-        SelfPin<SessionManager> pin(this);
+        tt::SelfPin<SessionManager> pin(this);
         AudioComBox<IAudioSessionNotification> *found = nullptr;
         {
             tt::ScopedLock sl(sess_lock);
@@ -5695,7 +5685,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
         HRESULT WINAPI ConnectTo(IConnector *to) override
         {
             if (!to || !tt_probe_com_slots(to, { 0 }, false)) return E_POINTER;
-            SelfPin<EndpointTopology> pin(t_);
+            tt::SelfPin<EndpointTopology> pin(t_);
             IConnector *c = nullptr;
             StackGuid iid_con(IID_IConnector);
             HRESULT qhr;

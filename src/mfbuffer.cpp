@@ -125,26 +125,6 @@ namespace {
 constexpr DWORD fcc(char a, char b, char c, char d) { return (DWORD)(BYTE)a | (DWORD)(BYTE)b << 8 | (DWORD)(BYTE)c << 16 | (DWORD)(BYTE)d << 24; }
 enum : DWORD { LOCK_READ = 1, LOCK_WRITE = 2, LOCK_READWRITE = 3 };   /* MF2DBuffer_LockFlags */
 
-template <class T>
-struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
-    {
-        self->AddRef();
-        undo.held(self);
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.back();
-        undo.end();
-        self->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 /* ================================================================== 2D buffers in system memory */
 
 class Buffer2D;
@@ -375,7 +355,7 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (!dst) return E_POINTER;
     if (dst == this) return S_OK;
     if (!tt_probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
-    SelfPin<Buffer2D> pin(b);
+    tt::SelfPin<Buffer2D> pin(b);
     DWORD dlen = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = dst->GetContiguousLength(&dlen); }
@@ -867,7 +847,7 @@ public:
     {
         if (!tt_probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
         if (attrs && !tt_probe_com_slots(attrs, { 7 })) return E_INVALIDARG;
-        SelfPin<Allocator> pin(this);
+        tt::SelfPin<Allocator> pin(this);
         GUID major, sub;
         ULONGLONG size = 0;
         HRESULT hr;
@@ -1036,7 +1016,7 @@ public:
     }
     HRESULT WINAPI SetDirectXManager(tt::IUnknown *manager) override
     {
-        SelfPin<Allocator> pin(this);
+        tt::SelfPin<Allocator> pin(this);
         IMFDXGIDeviceManager_ *m = nullptr;
         IDirect3DDeviceManager9_buf *m9 = nullptr;
         if (manager) {
@@ -1236,7 +1216,7 @@ ULONG WINAPI AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
 {
     if (notify && !tt_mf_ifaces::probe_vtable(notify, 4)) return E_INVALIDARG;
-    SelfPin<Allocator> pin(a);
+    tt::SelfPin<Allocator> pin(a);
     tt::ComBox<IMFVideoSampleAllocatorNotify_> nr = tt::ComBox<IMFVideoSampleAllocatorNotify_>::retain(notify);
     if (notify && !nr) return E_OUTOFMEMORY;
     tt::ComBox<IMFVideoSampleAllocatorNotify_> old;
@@ -1271,7 +1251,7 @@ ULONG WINAPI Tracking::Release() { return a->Release(); }
 HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
 {
     if (!r || !tt_probe_com_slots(r, { 6 })) return E_INVALIDARG;
-    SelfPin<Allocator> pin(a);
+    tt::SelfPin<Allocator> pin(a);
     tt::IUnknown *obj = nullptr;
     HRESULT ohr;
     { tt::AppCall app; ohr = r->GetObject(&obj); }
@@ -1764,7 +1744,7 @@ HRESULT WINAPI D3D9TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     if (!dst) return E_POINTER;
     if (len < b->plane_size_) return E_INVALIDARG;
     if (b->plane_size_ && !tt_mem_writable(dst, b->plane_size_)) return E_POINTER;
-    SelfPin<D3D9SurfaceBuffer> pin(b);
+    tt::SelfPin<D3D9SurfaceBuffer> pin(b);
     BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<D3D9SurfaceBuffer *>(o)->unlock2d(); });
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
@@ -1781,7 +1761,7 @@ HRESULT WINAPI D3D9TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     if (!src) return E_POINTER;
     if (len < b->plane_size_) return E_INVALIDARG;
     if (b->plane_size_ && !tt_mem_readable(src, b->plane_size_)) return E_POINTER;
-    SelfPin<D3D9SurfaceBuffer> pin(b);
+    tt::SelfPin<D3D9SurfaceBuffer> pin(b);
     BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<D3D9SurfaceBuffer *>(o)->unlock2d(); });
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
@@ -1804,7 +1784,7 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (!dst) return E_POINTER;
     if (dst == this) return S_OK;
     if (!tt_probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
-    SelfPin<D3D9SurfaceBuffer> pin(b);
+    tt::SelfPin<D3D9SurfaceBuffer> pin(b);
     DWORD dlen = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = dst->GetContiguousLength(&dlen); }

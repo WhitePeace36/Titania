@@ -883,15 +883,6 @@ void *sc_texture(void *dev, UINT w, UINT h, UINT fmt, UINT usage)
     if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(dev, DEV_CreateTexture2D, &d, nullptr, &t) < 0) return NULL;
     return t;
 }
-template <class T> struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, drop) { self->AddRef(); undo.held(self); }
-    __attribute__((always_inline)) ~SelfPin() { undo.back(); undo.end(); self->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 struct SwapChain final : IDXGISwapChain4_ {
     LONG refs = 1;
     ComNode *dev = NULL;
@@ -1006,7 +997,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         GUID gid;
         if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
-        SelfPin<SwapChain> pin(this);
+        tt::SelfPin<SwapChain> pin(this);
         PrivBox *nb = NULL;
         if (u) {
             if (!dcomp_vtable_ok(u)) return E_INVALIDARG;
@@ -1182,7 +1173,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (d12) { dirty_heap.reset(); return d12_present(this, sync, flags); }
         bool nowait = flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */;
         if (nowait && shown_busy(this)) return DXGI_ERROR_WAS_STILL_DRAWING_;   /* a window it is shown in is being presented by another thread: it would wait */
-        SelfPin<SwapChain> pin(this);
+        tt::SelfPin<SwapChain> pin(this);
         ComNode *b = NULL, *f = NULL;
         UINT w = 0, h = 0;
         bool has_prev = false;
@@ -1287,7 +1278,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         if (count == 1 || count > 16 || (fmt && !fmt_composable(fmt)) || w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL_;
         if (d12) return d12_resize(this, count, w, h, fmt, flags);
-        SelfPin<SwapChain> pin(this);
+        tt::SelfPin<SwapChain> pin(this);
         for (;;) {
             UINT nw, nh, nf, usage;
             ComNode *probe = NULL;
@@ -1396,7 +1387,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI GetRestrictToOutput(void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
-        SelfPin<SwapChain> pin(this);
+        tt::SelfPin<SwapChain> pin(this);
         void *o = output;
         if (o) {
             ref(o);
@@ -2637,7 +2628,7 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
     if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
     RECT ur{};
     if (r && !dcomp_read(r, &ur)) return E_INVALIDARG;
-    SelfPin<Surface> pin(this);
+    tt::SelfPin<Surface> pin(this);
     ComNode *t = NULL;
     RECT u{};
     UINT cur_fmt = 0;
@@ -2738,7 +2729,7 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
 }
 HRESULT WINAPI Surface::EndDraw()
 {
-    SelfPin<Surface> pin(this);
+    tt::SelfPin<Surface> pin(this);
     void *dt = NULL;
     RECT rc{};
     UINT cur_fmt = 0;
@@ -2859,7 +2850,7 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     RECT sr{}, cr{};
     if (scroll && !dcomp_read(scroll, &sr)) return E_INVALIDARG;
     if (clip && !dcomp_read(clip, &cr)) return E_INVALIDARG;
-    SelfPin<Surface> pin(this);
+    tt::SelfPin<Surface> pin(this);
     Ctx c(com_ptr(d3d));
     void *ctx = c.ctx;
     void *t = NULL;
@@ -3026,7 +3017,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
 {
     if (!virt) return E_NOTIMPL;
     if (nw > MAX_VIRT_SURFACE || nh > MAX_VIRT_SURFACE) return E_INVALIDARG;
-    SelfPin<Surface> pin(this);
+    tt::SelfPin<Surface> pin(this);
     bool want_sparse = nw > MAX_D3D11_TEX || nh > MAX_D3D11_TEX;
     if (!nw || !nh) {
         ComNode *drop_tex = NULL;

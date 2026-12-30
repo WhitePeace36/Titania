@@ -441,24 +441,6 @@ static void set_ev_dispatch_depth(int d)
     if (g_ev_depth_key_ok) pthread_setspecific(g_ev_depth_key, (void *)(uintptr_t)d);
 }
 
-template <class Obj>
-struct EvSelfPin {
-    Obj *p_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit EvSelfPin(Obj *p)
-        : p_(p), undo_(p, [](void *x) { static_cast<Obj *>(x)->Release(); })
-    {
-        p_->AddRef();
-    }
-    __attribute__((always_inline)) ~EvSelfPin()
-    {
-        undo_.end();
-        p_->Release();
-    }
-    EvSelfPin(const EvSelfPin &) = delete;
-    EvSelfPin &operator=(const EvSelfPin &) = delete;
-};
-
 static HRESULT qi_com_box(tt::IUnknown *raw, const GUID &iid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
@@ -578,7 +560,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI setAttribute(BSTR name, VARIANT val, LONG) override
         {
-            EvSelfPin<HtmlEventObj> self_pin(o_);
+            tt::SelfPin<HtmlEventObj> self_pin(o_);
             tt::Box<std::u16string> key;
             if (!key) return E_OUTOFMEMORY;
             {
@@ -639,19 +621,19 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         }
         HRESULT WINAPI put_propertyName(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->property_name = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_propertyName(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->property_name; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
-        HRESULT WINAPI putref_bookmarks(void *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bookmarks); o_->d_->bookmarks = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_bookmarks(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bookmarks); o_->d_->bookmarks = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_bookmarks(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->bookmarks, IID_IUnknown, p); }
-        HRESULT WINAPI putref_recordset(IDispatch *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->recordset); o_->d_->recordset = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_recordset(IDispatch *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->recordset); o_->d_->recordset = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_recordset(IDispatch **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->recordset, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
         HRESULT WINAPI put_dataFld(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->data_fld = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_dataFld(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->data_fld; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
-        HRESULT WINAPI putref_boundElements(void *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bound_elements); o_->d_->bound_elements = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_boundElements(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bound_elements); o_->d_->bound_elements = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_boundElements(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->bound_elements, IID_IUnknown, p); }
         HRESULT WINAPI put_repeat(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->repeat = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_srcUrn(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->src_urn = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_srcUrn(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->src_urn; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
-        HRESULT WINAPI putref_srcElement(void *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_elem); o_->d_->src_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_srcElement(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_elem); o_->d_->src_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_srcElement(void **p) override { return o_->get_srcElement(p); }
         HRESULT WINAPI put_altKey(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->alt_key = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { return o_->get_altKey(p); }
@@ -659,9 +641,9 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { return o_->get_ctrlKey(p); }
         HRESULT WINAPI put_shiftKey(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->shift_key = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { return o_->get_shiftKey(p); }
-        HRESULT WINAPI putref_fromElement(void *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->from_elem); o_->d_->from_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_fromElement(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->from_elem); o_->d_->from_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_fromElement(void **p) override { return o_->get_fromElement(p); }
-        HRESULT WINAPI putref_toElement(void *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->to_elem); o_->d_->to_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_toElement(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->to_elem); o_->d_->to_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_toElement(void **p) override { return o_->get_toElement(p); }
         HRESULT WINAPI put_button(LONG v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->button = v; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_button(LONG *p) override { return o_->get_button(p); }
@@ -687,7 +669,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI get_screenX(LONG *p) override { return o_->get_screenX(p); }
         HRESULT WINAPI put_screenY(LONG v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->screen_y = v; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_screenY(LONG *p) override { return o_->get_screenY(p); }
-        HRESULT WINAPI putref_srcFilter(IDispatch *v) override { EvSelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_filter); o_->d_->src_filter = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI putref_srcFilter(IDispatch *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_filter); o_->d_->src_filter = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_srcFilter(IDispatch **p) override { return o_->get_srcFilter(p); }
         HRESULT WINAPI get_dataTransfer(void **p) override
         {
@@ -871,7 +853,7 @@ public:
     HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI put_returnValue(VARIANT v) override
     {
-        EvSelfPin<HtmlEventObj> self_pin(this);
+        tt::SelfPin<HtmlEventObj> self_pin(this);
         auto box = VariantBox::copy_from(v);
         if (!box) return E_OUTOFMEMORY;
         std::shared_ptr<VariantBox> old;
@@ -987,7 +969,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI get_detail(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->detail); return S_OK; }
         HRESULT WINAPI initUIEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable, void *view, LONG detail) override
         {
-            EvSelfPin<DomEventObj> self_pin(o_);
+            tt::SelfPin<DomEventObj> self_pin(o_);
             HRESULT hr = o_->initEvent(evType, canBubble, cancelable);
             if (hr < 0) return hr;
             auto nb = box_from_guest(view);
@@ -1025,7 +1007,7 @@ class DomEventObj final : public IDOMEvent_ev {
                                       VARIANT_BOOL ctrl, VARIANT_BOOL alt, VARIANT_BOOL shift, VARIANT_BOOL meta,
                                       USHORT btn, void *relTarget) override
         {
-            EvSelfPin<DomEventObj> self_pin(o_);
+            tt::SelfPin<DomEventObj> self_pin(o_);
             HRESULT hr = o_->ui_.initUIEvent(evType, canBubble, cancelable, viewArg, detailArg);
             if (hr < 0) return hr;
             auto nr = box_from_guest(relTarget);
@@ -1092,7 +1074,7 @@ class DomEventObj final : public IDOMEvent_ev {
                                          void *viewArg, BSTR keyArg, ULONG locArg, BSTR mods,
                                          VARIANT_BOOL rep, BSTR loc) override
         {
-            EvSelfPin<DomEventObj> self_pin(o_);
+            tt::SelfPin<DomEventObj> self_pin(o_);
             HRESULT hr = o_->ui_.initUIEvent(evType, canBubble, cancelable, viewArg, 0);
             if (hr < 0) return hr;
             std::u16string ks, ms, ls;
@@ -1140,7 +1122,7 @@ class DomEventObj final : public IDOMEvent_ev {
         }
         HRESULT WINAPI initCustomEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable, VARIANT *detail) override
         {
-            EvSelfPin<DomEventObj> self_pin(o_);
+            tt::SelfPin<DomEventObj> self_pin(o_);
             HRESULT hr = o_->initEvent(evType, canBubble, cancelable);
             if (hr < 0) return hr;
             std::shared_ptr<VariantBox> nb, ob;
@@ -1173,7 +1155,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI initMessageEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                         BSTR data, BSTR origin, BSTR lastId, void *source) override
         {
-            EvSelfPin<DomEventObj> self_pin(o_);
+            tt::SelfPin<DomEventObj> self_pin(o_);
             HRESULT hr = o_->initEvent(evType, canBubble, cancelable);
             if (hr < 0) return hr;
             bool nd = false, no = false, nl = false;
@@ -1209,7 +1191,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI initStorageEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                         BSTR keyArg, BSTR oldArg, BSTR newArg, BSTR urlArg, void *area) override
         {
-            EvSelfPin<DomEventObj> self_pin(o_);
+            tt::SelfPin<DomEventObj> self_pin(o_);
             HRESULT hr = o_->initEvent(evType, canBubble, cancelable);
             if (hr < 0) return hr;
             bool nk = false, no = false, nn = false, nu = false;
@@ -1872,17 +1854,17 @@ public:
     }
     HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) override
     {
-        EvSelfPin<StoreConnPointObj> self_pin(this);
+        tt::SelfPin<StoreConnPointObj> self_pin(this);
         return qi_com_box(owner_, IID_IConnectionPointCont_ev, ppCPC);
     }
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *cookie) override
     {
-        EvSelfPin<StoreConnPointObj> self_pin(this);
+        tt::SelfPin<StoreConnPointObj> self_pin(this);
         return tt_mshtml_ev_cp_advise(st_, diid_, takes_ev_, sink, cookie);
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
-        EvSelfPin<StoreConnPointObj> self_pin(this);
+        tt::SelfPin<StoreConnPointObj> self_pin(this);
         return tt_mshtml_ev_cp_unadvise(st_, cookie);
     }
     HRESULT WINAPI EnumConnections(void **ppEnum) override

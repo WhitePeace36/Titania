@@ -765,21 +765,6 @@ static bool parse_nonneg_index(const WCHAR *s, LONG *out)
 std::string utf8(const WCHAR *w);
 static bool safe_utf8(const WCHAR *w, std::string *out);
 static void release_com_safe(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
-struct SelfPin {
-    IUnknown *p = nullptr;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(IUnknown *u) : undo(nullptr, release_com_safe)
-    {
-        if (u) { u->AddRef(); p = u; undo.held(u); }
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.end();
-        if (p) p->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 
 template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     static constexpr DISPID COLL_BASE = 0x000f4240;
@@ -799,7 +784,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
         if (id == 0 /* DISPID_VALUE */) {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1) return (HRESULT)0x8002000Eu /* DISP_E_BADPARAMCOUNT */;
             if (!p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
-            SelfPin self_pin(owner);
+            tt::SelfPin<IUnknown> self_pin(owner);
             VARIANT iv; tt_VariantInit(&iv);
             if (tt_VariantChangeType(&iv, &p->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
             IXMLDOMNode *n = nullptr;
@@ -911,8 +896,8 @@ static Document *unwrap_pin_entry(const void *p, NodeUnk **out_unk);
 /* every call also starts with no external loads allowed; parse, validate and transform set their own policy */
 #define LOCK auto lock_ = this->msx_acquire_lock()
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
-BSTR bstr8(const xmlChar *s) { if (!s) return tt_SysAllocStringLen(NULL, 0); WCHAR *w = tt_u2w((const char *)s, -1); if (!w) return NULL; BSTR b = tt_SysAllocString(w); free(w); return b; }
-BSTR bstr8n(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); if (!w) return NULL; BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
+BSTR bstr8(const xmlChar *s) { return tt_alloc_bstr_utf8_len((const char *)s, s ? strlen((const char *)s) : 0); }
+BSTR bstr8n(const std::string &s) { return tt_alloc_bstr_utf8_len(s.data(), s.size()); }
 
 static void msx_collect_disp_members(const tt::DispTable *tbl, std::vector<std::tuple<DISPID, std::string, DWORD>> &out)
 {
@@ -1811,7 +1796,7 @@ template <class I> struct NodeImpl : I {
     }
     HRESULT WINAPI put_nodeValue(VARIANT v) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         int ty;
         bool xml_decl, is_xmlns;
         {
@@ -1867,7 +1852,7 @@ template <class I> struct NodeImpl : I {
         if (!child) return E_INVALIDARG;   /* Windows: NULL child leaves *out untouched */
         IXMLDOMNode *z = nullptr;
         if (out && !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER; /* Windows: NULL on subsequent failure */
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         bool has_ref = (ref.vt == VT_UNKNOWN || ref.vt == VT_DISPATCH) && ref.punkVal != NULL;
         NodeProbe rp(has_ref ? ref.punkVal : NULL);
         if (has_ref && !rp.ptr) return E_INVALIDARG;
@@ -1893,7 +1878,7 @@ template <class I> struct NodeImpl : I {
         if (!nw || !old) return E_INVALIDARG;   /* Windows: NULL arg leaves *out untouched */
         IXMLDOMNode *z = nullptr;
         if (out && !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe np(nw), op(old);
         {
             DocMultiLock lock_(unk, doc_self_, np.ptr, op.ptr);
@@ -1914,7 +1899,7 @@ template <class I> struct NodeImpl : I {
         if (!child) return E_INVALIDARG;   /* Windows: NULL child leaves *out untouched */
         IXMLDOMNode *z = nullptr;
         if (out && !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe cp(child);
         {
             DocMultiLock lock_(unk, doc_self_, cp.ptr);
@@ -1934,7 +1919,7 @@ template <class I> struct NodeImpl : I {
         if (!child) return E_INVALIDARG;
         IXMLDOMNode *z = nullptr;
         if (out && !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe cp(child);
         HRESULT hr;
         { DocMultiLock lock_(unk, doc_self_, cp.ptr); hr = insert_locked(cp.ptr, NULL); }
@@ -2272,7 +2257,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
             *pdwCookie = 0;
             if (!pUnkSink || !probe_com_slots3(pUnkSink)) return E_POINTER;
-            SelfPin self_pin(this);
+            tt::SelfPin<IUnknown> self_pin(this);
             tt::CallRefs refs;
             IUnknown *sink = nullptr;
             HRESULT qhr = qi_guest_local(pUnkSink, iid, (void **)&sink);
@@ -2348,7 +2333,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             {
                 if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
                 if (celt && (!rgcd || !tt_probe_write_array(rgcd, celt, sizeof(CONNECTDATA_)))) return E_POINTER;
-                SelfPin self_pin(this);
+                tt::SelfPin<IUnknown> self_pin(this);
                 tt::CallRefs refs;
                 tt::BoxVec<IUnknown *> added_b;
                 if (!added_b.v) return E_OUTOFMEMORY;
@@ -2762,7 +2747,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (pcbRead) *pcbRead = 0;
             if (pcbWritten) *pcbWritten = 0;
             if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return (HRESULT)0x80030009L; /* STG_E_INVALIDPOINTER */
-            SelfPin self_pin(this);
+            tt::SelfPin<IUnknown> self_pin(this);
             constexpr size_t CHUNK = 4096;
             char tmp[CHUNK];
             uint64_t total_rd = 0, total_wr = 0;
@@ -2906,7 +2891,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
         HRESULT WINAPI SaveCompleted(IUnknown *pimk, IUnknown *) override
         {
-            SelfPin self_pin(owner);
+            tt::SelfPin<IUnknown> self_pin(owner);
             if (pimk && probe_com_slots3(pimk)) set_moniker(pimk);
             return S_OK;
         }
@@ -2914,7 +2899,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            SelfPin self_pin(owner);
+            tt::SelfPin<IUnknown> self_pin(owner);
             SiteBox *held = nullptr;
             { LOCK; held = owner->cur_moniker; if (held) held->pin(); }
             if (!held || !held->p) { if (held) held->unpin(); return E_FAIL; }
@@ -3141,7 +3126,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT WINAPI putref_documentElement(IXMLDOMElement *e) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe ep(e);
         DocMultiLock lock_(nullptr, this, ep.ptr);
         xmlNodePtr n = unwrap_locked(ep.ptr);
@@ -3296,7 +3281,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI createNode(VARIANT type, BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         /* VariantChangeType / variant_string outside msx_lock */
         VARIANT t; tt_VariantInit(&t);
         if (tt_VariantChangeType(&t, &type, 0, VT_I4) < 0) {
@@ -3390,7 +3375,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT set_event_cb(VARIANT v, IUnknown *Document::*slot)
     {
         if (v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         IUnknown *next = nullptr;
         if (v.punkVal) {
@@ -3433,7 +3418,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT WINAPI setProperty(BSTR name, VARIANT v) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         /* VariantChangeType outside msx_lock (may invoke guest IDispatch on VT_DISPATCH) */
         std::string n = utf8(name);
         VARIANT c; tt_VariantInit(&c);
@@ -3502,7 +3487,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI importNode(IXMLDOMNode *n, VARIANT_BOOL deep, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe np(n);
         DocMultiLock lock_(nullptr, this, np.ptr);
         xmlNodePtr x = unwrap_locked(np.ptr);
@@ -4024,7 +4009,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
     }
     HRESULT WINAPI setAttribute(BSTR name, VARIANT val) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         std::string n = utf8(name), v = variant_string(val);   /* outside msx_lock */
         if (n.empty()) return E_INVALIDARG;
         if (xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name ("1x") */
@@ -4158,7 +4143,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
     }
     HRESULT WINAPI setAttributeNode(IXMLDOMAttribute *attr, IXMLDOMAttribute **out) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe ap(attr);
         std::vector<Document *> old_docs;
         {
@@ -4203,7 +4188,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
     }
     HRESULT WINAPI removeAttributeNode(IXMLDOMAttribute *attr, IXMLDOMAttribute **out) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe ap(attr);
         {
             DocMultiLock lock_(unk, doc_self_, ap.ptr);
@@ -5167,7 +5152,7 @@ struct NodeList final : IXMLDOMSelection {
     }
     HRESULT WINAPI setProperty(BSTR name, VARIANT v) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         std::string nm;
         if (!name || !safe_utf8(name, &nm)) return E_INVALIDARG;
         VARIANT sv; tt_VariantInit(&sv);
@@ -5843,7 +5828,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
             if (!tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
             *out = NULL;
         }
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe np(item);
         DocMultiLock lock_(owner_unk, nullptr, np.ptr);
         xmlNodePtr a = unwrap_locked(np.ptr);
@@ -7209,7 +7194,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::put_nodeTypedValue(VARIANT v)
 {
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     std::string dt;
     { LOCK; dt = datatype(); }
     if ((dt == "bin.base64" || dt == "bin.hex") && v.vt == (VT_ARRAY | VT_UI1) && v.parray) {
@@ -8141,7 +8126,7 @@ HRESULT WINAPI NodeList::putref_context(IXMLDOMNode *node)
         for (NodeUnk *u : drop) u->Release();
         return hr;
     }
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe np(node);
     {
         LOCK;
@@ -8161,7 +8146,7 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     *out = NULL;
     if (!node) return E_INVALIDARG;
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe np(node);
     LOCK;
     xmlNodePtr target = unwrap_locked(np.ptr);
@@ -8831,7 +8816,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNode(IXMLDOMNode *sheet,
 {
     if (!sheet || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe sp(sheet);
     BSTR res = NULL;
     HRESULT hr;
@@ -8854,7 +8839,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNodeToObject(IXMLDOMNode
     if (!sheet) return E_INVALIDARG;
     if (dst.vt != VT_UNKNOWN && dst.vt != VT_DISPATCH) return E_INVALIDARG;
     if (!dst.punkVal) return E_INVALIDARG;
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe sp(sheet);
     if (Document *out_doc = our_document_pinned(dst.punkVal)) {   /* one of our documents: load the result into it */
         BSTR s = NULL;
@@ -9485,7 +9470,7 @@ HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
 HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool allow_doc)
 {
     if (out && !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     NodeProbe np(n && n != this ? n : NULL);
     DocMultiLock lock_(nullptr, this, np.ptr);
     if (out) *out = NULL;
@@ -9557,7 +9542,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
 {
     VARIANT_BOOL vf = VARIANT_FALSE;
     if (ok && !tt_probe_poke_copy(ok, &vf, sizeof(vf))) return E_INVALIDARG;
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     /* extract input (file I/O, SAFEARRAY, guest IStream/IXMLDOMNode COM calls) completely OUTSIDE msx_lock */
     std::string bytes, new_url;
     tt::TryBuf sa_bytes;
@@ -9677,7 +9662,7 @@ bool Document::save_bytes(std::string *crlf_out)
 HRESULT WINAPI Document::save(VARIANT dst_in)
 {
     if ((dst_in.vt & VT_BYREF) && !dst_in.byref) return E_INVALIDARG;
-    SelfPin self_pin(this);
+    tt::SelfPin<IUnknown> self_pin(this);
     tt::CallRefs var_refs;
     auto *dstp = new (std::nothrow) VARIANT;
     if (!dstp) return E_OUTOFMEMORY;
@@ -9733,7 +9718,7 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
 HRESULT WINAPI Document::PersistTearOff::Load(IUnknown *st)
 {
     if (!st || !probe_com_slots3(st)) return E_INVALIDARG;
-    SelfPin self_pin(owner);
+    tt::SelfPin<IUnknown> self_pin(owner);
     std::string bytes;
     HRESULT hr = tt_msxml_read_stream(st, &bytes);
     if (hr < 0) return hr;
@@ -9747,7 +9732,7 @@ HRESULT WINAPI Document::PersistTearOff::Load(IUnknown *st)
 HRESULT WINAPI Document::PersistTearOff::Save(IUnknown *st, BOOL clear_dirty)
 {
     if (!st || !probe_com_slots3(st)) return E_INVALIDARG;
-    SelfPin self_pin(owner);
+    tt::SelfPin<IUnknown> self_pin(owner);
     tt::CallRefs refs;
     ISequentialStream_ *ss = NULL;
     HRESULT qhr = qi_guest_local(st, IID_IStream_, (void **)&ss);
@@ -9873,7 +9858,7 @@ struct XslTemplate final : IXSLTemplate {
             if (old) old->Release();
             return S_OK;
         }
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe np(n);
         IXMLDOMNode *old = NULL;
         HRESULT hr = S_OK;
@@ -10004,7 +9989,7 @@ struct XslProcessor final : IXSLProcessor {
     {
         drain_retired_io_pins();
         *out_obj = NULL;
-        SelfPin spin(this);
+        tt::SelfPin<IUnknown> spin(this);
         IoPinRec *rec = nullptr;
         IUnknown *obj = nullptr;
         pthread_t self = pthread_self();
@@ -10086,7 +10071,7 @@ struct XslProcessor final : IXSLProcessor {
     XSL_DISPATCH(IXSLProcessor)
     HRESULT WINAPI put_input(VARIANT v) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         auto *sv = new (std::nothrow) VARIANT;
         if (!sv) return E_OUTOFMEMORY;
@@ -10177,7 +10162,7 @@ struct XslProcessor final : IXSLProcessor {
     }
     HRESULT WINAPI put_output(VARIANT v) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         IUnknown *o = NULL;
         IUnknown *o_extra = NULL;
@@ -10275,7 +10260,7 @@ struct XslProcessor final : IXSLProcessor {
     {
         if (!ok || !tt_mem_writable(ok, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
         *ok = VARIANT_FALSE;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         IUnknown *in_raw = NULL;
         HRESULT phr = pin_and_addref_io(false, &in_raw);
@@ -10451,7 +10436,7 @@ struct XslProcessor final : IXSLProcessor {
         std::string n, u;
         if (!safe_utf8(name, &n) || !safe_utf8(uri, &u)) return E_INVALIDARG;
         if (n.empty()) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         auto *sp = new (std::nothrow) VARIANT;
         if (!sp) return E_OUTOFMEMORY;
@@ -10558,7 +10543,7 @@ struct XslProcessor final : IXSLProcessor {
     {
         std::string u;
         if (!safe_utf8(uri, &u) || u.empty()) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         if (obj) {
             if (!tt_probe_com_iface(obj, 7, true)) return E_INVALIDARG;
@@ -10670,7 +10655,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         std::string u;
         if (!safe_utf8(uri, &u)) return E_INVALIDARG;
         if ((var.vt & VT_BYREF) && !var.byref) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         tt::CallRefs refs;
         auto *vp = new (std::nothrow) VARIANT;
         if (!vp) return E_OUTOFMEMORY;
@@ -10948,7 +10933,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
         if (!n) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<IUnknown> self_pin(this);
         NodeProbe np(n);
         std::string xname, ns;
         bool is_attr = false;

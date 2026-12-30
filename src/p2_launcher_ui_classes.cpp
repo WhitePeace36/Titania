@@ -244,23 +244,6 @@ using ComBox = tt::ComBoxNode<tt::IUnknown>;
 
 static void com_release_cb(void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); }
 
-struct SelfPin {
-    tt::IUnknown *obj_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *o)
-        : obj_(o), undo_(o, com_release_cb)
-    {
-        if (obj_) obj_->AddRef();
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo_.end();
-        if (obj_) obj_->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 template <class T>
 struct UnwindBox {
     T *p_;
@@ -286,7 +269,7 @@ struct GuestBufPin {
 
 static inline HRESULT replace_com_slot(tt::IUnknown *owner, pthread_mutex_t *mu, tt::IUnknown **slot, tt::IUnknown *val, size_t min_slots = 3)
 {
-    SelfPin self_pin(owner);
+    tt::SelfPin<tt::IUnknown> self_pin(owner);
     if (val) {
         if (!guest_com_ok(val, min_slots)) return E_POINTER;
         guest_addref(val);
@@ -301,7 +284,7 @@ static inline HRESULT replace_com_slot(tt::IUnknown *owner, pthread_mutex_t *mu,
 
 static inline HRESULT replace_com_box(tt::IUnknown *owner, pthread_mutex_t *mu, ComBox **slot, tt::IUnknown *val, size_t min_slots = 3)
 {
-    SelfPin self_pin(owner);
+    tt::SelfPin<tt::IUnknown> self_pin(owner);
     ComBox *nb = nullptr;
     if (val) {
         if (!guest_com_ok(val, min_slots)) return E_POINTER;
@@ -1554,7 +1537,7 @@ public:
     }
     HRESULT WINAPI SetTag(tt::IUnknown *object, UINT id) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         ComBox *nb = nullptr;
         if (object) {
             if (!guest_com_ok(object, 3)) return E_POINTER;
@@ -1698,7 +1681,7 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
         {
             if (!tt_probe_write_obj(keyframe)) return E_POINTER;
             if (!guest_com_ok(transition, 10)) return E_POINTER;
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
             double dur = 0.0;
             { tt::AppCall app; transition->GetDuration(&dur); }
             if (!std::isfinite(dur) || dur < 0.0) dur = 0.0;
@@ -1873,7 +1856,7 @@ public:
     {
         if (!tt_probe_write_obj(keyframe)) return E_POINTER;
         if (!guest_com_ok(transition, 7)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         double dur = 0.0;
         { tt::AppCall app; transition->GetDuration(&dur); }
         if (!std::isfinite(dur) || dur < 0.0) dur = 0.0;
@@ -1976,7 +1959,7 @@ public:
     }
     HRESULT WINAPI SetTag(tt::IUnknown *object, UINT id) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         ComBox *nb = nullptr;
         if (object) {
             if (!guest_com_ok(object, 3)) return E_POINTER;
@@ -2966,7 +2949,7 @@ public:
     }
     HRESULT WINAPI SetTag(tt::IUnknown *object, UINT32 id) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         ComBox *nb = nullptr;
         if (object) {
             if (!guest_com_ok(object, 3)) return E_POINTER;
@@ -3100,7 +3083,7 @@ public:
     }
     HRESULT WINAPI SetTag(tt::IUnknown *object, UINT32 id) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         ComBox *nb = nullptr;
         if (object) {
             if (!guest_com_ok(object, 3)) return E_POINTER;
@@ -3167,7 +3150,7 @@ public:
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         *cookie = 0;
         if (!guest_com_ok(eventHandler, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(eventHandler);
         pthread_mutex_lock(&mu_);
         DWORD c = next_cookie_++;
@@ -3256,7 +3239,7 @@ public:
         *cookie = 0;
         if (!handle || !handler) return E_INVALIDARG;
         if (!guest_com_ok(handler, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(handler);
         pthread_mutex_lock(&mu_);
         DWORD c = next_cookie_++;
@@ -3400,7 +3383,7 @@ public:
     }
     HRESULT WINAPI SetUpdateManager(IDirectManipulationUpdateManager_ *manager) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         if (manager) {
             if (!guest_com_ok(manager, 3)) return E_POINTER;
             guest_addref(manager);
@@ -4234,7 +4217,7 @@ class AccPropServicesImpl final : public IAccPropServices_ {
 
     HRESULT store_value(const std::string &id_str, const GUID &idProp, const VARIANT &var)
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         VARIANT copy;
         tt_VariantInit(&copy);
         HRESULT hr;
@@ -4263,7 +4246,7 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         if (!guest_com_ok(pServer, 3)) return E_POINTER;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cProps, sizeof(GUID), &bytes) || !tt_mem_readable(paProps, bytes)) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         auto *gids = new (std::nothrow) std::vector<GUID>();
         if (!gids) return E_OUTOFMEMORY;
         tt::UnwindUndo gids_undo(gids, [](void *p) { delete static_cast<std::vector<GUID> *>(p); });
@@ -4312,7 +4295,7 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         if (cProps <= 0 || !paProps) return E_INVALIDARG;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cProps, sizeof(GUID), &bytes) || !tt_mem_readable(paProps, bytes)) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         tt::CallRefs refs;
         {
             std::vector<GUID> gids;
@@ -4913,7 +4896,7 @@ class ACLMultiImpl final : public IACList_ {
         {
             if (!punk) return E_FAIL;
             if (!guest_com_ok(punk, 3)) return E_POINTER;
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
             guest_addref(punk);
             ComBox *b = new (std::nothrow) ComBox(punk);
             if (!b) { guest_release(punk); return E_OUTOFMEMORY; }
@@ -4954,7 +4937,7 @@ class ACLMultiImpl final : public IACList_ {
                 return E_POINTER;
             if (pceltFetched) *pceltFetched = 0;
             if (celt == 0) return S_OK;
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
 
             /* Windows ACLMulti::Next fetches at most 1 string per call (even when celt > 1)
              * and never touches unfetched slots of rgelt. */
@@ -5007,7 +4990,7 @@ class ACLMultiImpl final : public IACList_ {
         }
         HRESULT WINAPI Reset() override
         {
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
             tt::CallRefs refs;
             ComBox **snap = nullptr;
             size_t count = 0;
@@ -5102,7 +5085,7 @@ public:
             size_t elen = 0;
             if (!p2_peek_wlen(pszExpand, &elen)) return E_INVALIDARG;
         }
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         tt::CallRefs refs;
         ComBox **snap = nullptr;
         size_t count = 0;
@@ -5687,7 +5670,7 @@ public:
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(IShellItem_ *), &bytes) || !tt_mem_writable(rgelt, bytes))
                     return E_POINTER;
             }
-            SelfPin self_pin(this);
+            tt::SelfPin<tt::IUnknown> self_pin(this);
             size_t start = 0, take = 0;
             pthread_mutex_lock(&mu_);
             start = pos_;
@@ -5741,7 +5724,7 @@ public:
         virtual HRESULT WINAPI Clone(void **ppenum)
         {
             if (!tt_probe_out_ptr(ppenum)) return E_POINTER;
-            SelfPin self_pin(this);
+            tt::SelfPin<tt::IUnknown> self_pin(this);
             pthread_mutex_lock(&mu_);
             size_t p = pos_;
             pthread_mutex_unlock(&mu_);
@@ -5759,7 +5742,7 @@ public:
         static constexpr GUID kBHID_EnumItems = { 0x94f60519, 0x2850, 0x4924, { 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39 } };
         static constexpr GUID kBHID_PropertyStore = { 0x0384e1a4, 0x1523, 0x439c, { 0xa4, 0xc8, 0xab, 0x91, 0x10, 0x52, 0xf5, 0x86 } };
         if (bid == kBHID_EnumItems) {
-            SelfPin self_pin(this);
+            tt::SelfPin<tt::IUnknown> self_pin(this);
             auto *en = EnumShellItemsImpl::create(items_);
             if (!en) return E_OUTOFMEMORY;
             HRESULT hr = en->QueryInterface(rid, ppv);
@@ -5798,7 +5781,7 @@ public:
         if (i >= items_.size()) return E_INVALIDARG;
         IShellItem_ *it = items_[i];
         if (!guest_com_ok(it, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(it);
         if (!p2_poke(out, it)) {
             guest_release(it);
@@ -5809,7 +5792,7 @@ public:
     HRESULT WINAPI EnumItems(void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         auto *en = EnumShellItemsImpl::create(items_);
         if (!en) return E_OUTOFMEMORY;
         if (!p2_poke(out, static_cast<void *>(en))) {
@@ -6587,7 +6570,7 @@ public:
         if (!tt_probe_write_obj(pdwCookie)) return E_POINTER;
         *pdwCookie = 0;
         if (!guest_com_ok(punk, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         pthread_mutex_lock(&mu_);
         bool already = (events_box_ != nullptr);
         pthread_mutex_unlock(&mu_);
@@ -6641,7 +6624,7 @@ public:
     {
         if (!guest_com_ok(psiRoot, 6)) return E_POINTER;
         if (!get_tv_hwnd()) return E_FAIL;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(psiRoot);
         ComBox *cb = new (std::nothrow) ComBox(psiRoot);
         if (!cb) { guest_release(psiRoot); return E_OUTOFMEMORY; }
@@ -6724,7 +6707,7 @@ public:
     HRESULT WINAPI RemoveRoot(IShellItem_ *psiRoot) override
     {
         if (!psiRoot) return E_NOINTERFACE;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         int idx = find_node_index(psiRoot);
         if (idx < 0) return E_FAIL;
         tt::BoxVec<ComBox *> drop;
@@ -6796,7 +6779,7 @@ public:
     HRESULT WINAPI RemoveAllRoots() override
     {
         if (!get_tv_hwnd()) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         tt::BoxVec<TreeNode> drop;
         if (!drop.v) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
@@ -6848,7 +6831,7 @@ public:
     HRESULT WINAPI SetItemState(IShellItem_ *psi, DWORD mask, DWORD flags) override
     {
         if (!psi) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         int idx = find_node_index(psi);
         if (idx < 0) {
             /* If psi is a descendant of an unexpanded root, populate that ancestor first. */
@@ -6977,7 +6960,7 @@ public:
     HRESULT WINAPI GetItemState(IShellItem_ *psi, DWORD mask, DWORD *pFlags) override
     {
         if (!psi || !tt_probe_write_obj(pFlags)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         int idx = find_node_index(psi);
         if (idx < 0) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
@@ -7049,7 +7032,7 @@ public:
     HRESULT WINAPI GetNextItem(IShellItem_ *psi, int32_t nstcgi, IShellItem_ **ppsiNext) override
     {
         if (!tt_probe_out_ptr((void **)ppsiNext)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         int idx = psi ? find_node_index(psi) : -1;
         if (psi && idx < 0) return E_INVALIDARG;
         ComBox *found = nullptr;
@@ -7116,7 +7099,7 @@ public:
     HRESULT WINAPI GetItemRect(IShellItem_ *psi, RECT_ *prect) override
     {
         if (!psi || !tt_probe_write_obj(prect)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         int idx = find_node_index(psi);
         if (idx < 0) return E_INVALIDARG;
         HANDLE hti = nullptr;
@@ -7405,7 +7388,7 @@ public:
         if (pThumbnailID && !tt_probe_write_obj(pThumbnailID)) return E_POINTER;
         if (!pShellItem) return E_INVALIDARG;
         if (!guest_com_ok(pShellItem, 6)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
 
         std::u16string path;
         WCHAR *raw = nullptr;
@@ -8010,7 +7993,7 @@ public:
         auto *kp = new (std::nothrow) std::u16string();
         if (!kp) return E_OUTOFMEMORY;
         if (!tt_read_guest_wstr(prop, *kp)) { delete kp; return E_INVALIDARG; }
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         tt::UnwindUndo kp_undo(kp, [](void *p) { delete static_cast<std::u16string *>(p); });
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr;
@@ -8176,7 +8159,7 @@ public:
     }
     HRESULT WINAPI put_Root(VARIANT v) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr;
         { tt::AppCall app; hr = tt_VariantCopy(&copy, &v); }
@@ -8545,7 +8528,7 @@ public:
     {
         if (!punk) return E_INVALIDARG;
         if (!guest_com_ok(punk, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(punk);
         ComBox *b = new (std::nothrow) ComBox(punk);
         if (!b) { guest_release(punk); return E_OUTOFMEMORY; }
@@ -8558,7 +8541,7 @@ public:
     {
         if (!poaSource) return E_INVALIDARG;
         if (!guest_com_ok(poaSource, 5)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         UINT cnt = 0;
         HRESULT hr;
         { tt::AppCall app; hr = poaSource->GetCount(&cnt); }
@@ -9719,7 +9702,7 @@ public:
     {
         if (!hwndEdit || !punkACL) return E_INVALIDARG;
         if (!guest_com_ok(punkACL, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string rp, qc;
         if (regPath && !tt_read_guest_wstr(regPath, rp)) return E_INVALIDARG;
         if (quick && !tt_read_guest_wstr(quick, qc)) return E_INVALIDARG;
@@ -10215,7 +10198,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         {
             if (!punkSrc) return E_INVALIDARG;
             if (!guest_com_ok(punkSrc, 3)) return E_POINTER;
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
             std::u16string nm;
             if (!pwszItem || !tt_read_guest_wstr(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
             guest_addref(punkSrc);
@@ -10718,7 +10701,7 @@ public:
         *pdwCookie = 0;
         if (!psbe) return E_INVALIDARG;
         if (!guest_com_ok(psbe, 7)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(psbe);
         ComBox *box = new (std::nothrow) ComBox(psbe);
         if (!box) { guest_release(psbe); return E_OUTOFMEMORY; }
@@ -10745,7 +10728,7 @@ public:
     HRESULT WINAPI GetOptions(int32_t *pdwFlag) override { if (!tt_probe_write_obj(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); int32_t o = opts_; pthread_mutex_unlock(&mu_); *pdwFlag = o; return S_OK; }
     HRESULT WINAPI BrowseToIDList(const void *pidl, UINT uFlags) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         pthread_mutex_lock(&mu_);
         bool dead = destroyed_;
         bool browsed = has_browsed_;
@@ -10869,7 +10852,7 @@ public:
     }
     HRESULT WINAPI BrowseToObject(tt::IUnknown *punk, UINT uFlags) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<tt::IUnknown> pin(this);
         if (!punk) return BrowseToIDList(nullptr, uFlags);
         if (!guest_com_ok(punk, 3)) return E_POINTER;
         static const GUID kIID_PF2 = { 0x1ac3d9f0, 0x175c, 0x11d1, { 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f } };
@@ -11363,7 +11346,7 @@ public:
         *pdwCookie = 0;
         if (!pfops) return E_INVALIDARG;
         if (!guest_com_ok(pfops, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         IFileOperationProgressSink_ *s = qi_sink(pfops);
         if (!s) return E_NOINTERFACE;
         ComBox *box = new (std::nothrow) ComBox(s);
@@ -11412,7 +11395,7 @@ public:
     {
         if (!psiItem) return E_INVALIDARG;
         if (pfopsItem && !guest_com_ok(pfopsItem, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string sp, nm;
         if (!extract_item_path(psiItem, sp)) return E_INVALIDARG;
         if (!tt_read_guest_wstr(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
@@ -11427,7 +11410,7 @@ public:
     {
         std::u16string nm;
         if (!tt_read_guest_wstr(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(pUnkItems, items);
         if (hr < 0) return hr;
@@ -11447,7 +11430,7 @@ public:
     {
         if (!psiItem || !psiDest) return E_INVALIDARG;
         if (pfopsItem && !guest_com_ok(pfopsItem, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string sp, dp, nm;
         if (!extract_item_path(psiItem, sp) || !extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (pszNewName) {
@@ -11466,7 +11449,7 @@ public:
     HRESULT WINAPI MoveItems(tt::IUnknown *punkItems, IShellItem_ *psiDest) override
     {
         if (!psiDest) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string dp;
         if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
         std::vector<IShellItem_ *> items;
@@ -11493,7 +11476,7 @@ public:
     {
         if (!psiItem || !psiDest) return E_INVALIDARG;
         if (pfopsItem && !guest_com_ok(pfopsItem, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string sp, dp, nm;
         if (!extract_item_path(psiItem, sp) || !extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (pszCopyName) {
@@ -11512,7 +11495,7 @@ public:
     HRESULT WINAPI CopyItems(tt::IUnknown *punkItems, IShellItem_ *psiDest) override
     {
         if (!psiDest) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string dp;
         if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
         std::vector<IShellItem_ *> items;
@@ -11539,7 +11522,7 @@ public:
     {
         if (!psiItem) return E_INVALIDARG;
         if (pfopsItem && !guest_com_ok(pfopsItem, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string sp;
         if (!extract_item_path(psiItem, sp)) return E_INVALIDARG;
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
@@ -11551,7 +11534,7 @@ public:
     }
     HRESULT WINAPI DeleteItems(tt::IUnknown *punkItems) override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
@@ -11571,7 +11554,7 @@ public:
     {
         if (!psiDest) return E_INVALIDARG;
         if (pfopsItem && !guest_com_ok(pfopsItem, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         std::u16string dp, nm;
         if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (!tt_read_guest_wstr(pszName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
@@ -11587,7 +11570,7 @@ public:
     }
     HRESULT WINAPI PerformOperations() override
     {
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         struct PerformState {
             std::vector<QueuedOp> ops;
             std::vector<ComBox *> global_sink_boxes;
@@ -12132,7 +12115,7 @@ class TxtPreviewHandlerImpl final : public IPreviewHandler {
         {
             if (!pstream) return E_INVALIDARG;
             if (!guest_com_ok(pstream, 3)) return E_POINTER;
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
             guest_addref(pstream);
             ComBox *nb = new (std::nothrow) ComBox(pstream);
             if (!nb) { guest_release(pstream); return E_OUTOFMEMORY; }
@@ -15313,7 +15296,7 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
         {
             if (!pPropBag) return E_INVALIDARG;
             if (!guest_com_ok(pPropBag, 4)) return E_POINTER;
-            SelfPin self_pin(owner_);
+            tt::SelfPin<tt::IUnknown> self_pin(owner_);
             struct LoadStage {
                 VARIANT v;
                 WCHAR target[7];
@@ -16104,7 +16087,7 @@ public:
         tok->value = 0;
         if (!h) return E_INVALIDARG;
         if (!guest_com_ok(h, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(h);
         pthread_mutex_lock(&mu_);
         int64_t t = next_tok_++;
@@ -16236,7 +16219,7 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         tok->value = 0;
         if (!h) return E_INVALIDARG;
         if (!guest_com_ok(h, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(h);
         pthread_mutex_lock(&mu_);
         int64_t t = next_tok_++;
@@ -16315,7 +16298,7 @@ class DataTransferManagerImpl final : public IDataTransferManager_ {
         tok->value = 0;
         if (!h) return E_INVALIDARG;
         if (!guest_com_ok(h, 3)) return E_POINTER;
-        SelfPin self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(h);
         pthread_mutex_lock(&mu_);
         int64_t t = next_tok_++;

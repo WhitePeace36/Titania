@@ -803,29 +803,13 @@ public:
     }
     HRESULT WINAPI Start() override;
     HRESULT WINAPI Stop() override;
-    struct SelfPin {
-        DispatcherQueueTimerImpl *self_;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit SelfPin(DispatcherQueueTimerImpl *s)
-            : self_(s), undo_(s, [](void *p) { if (p && !tt_unwind_ending) static_cast<DispatcherQueueTimerImpl *>(p)->Release(); })
-        {
-            if (self_) self_->AddRef();
-        }
-        __attribute__((always_inline)) ~SelfPin()
-        {
-            undo_.end();
-            if (self_) self_->Release();
-        }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
     HRESULT WINAPI add_Tick(ITypedEventHandler_CM_ *handler, EventRegistrationToken *token) override
     {
         if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
         EventRegistrationToken zero = { 0 };
         tt_poke_copy(token, &zero, sizeof(zero));
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<DispatcherQueueTimerImpl> pin(this);
         { tt::AppCall app; handler->AddRef(); }
         HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1, 0 };
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
@@ -1613,22 +1597,6 @@ public:
         return TryEnqueueWithPriority(DQPRIO_NORMAL_, callback, result);
     }
 
-    struct SelfPin {
-        DispatcherQueueImpl *self_;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit SelfPin(DispatcherQueueImpl *s)
-            : self_(s), undo_(s, [](void *p) { if (p && !tt_unwind_ending) static_cast<DispatcherQueueImpl *>(p)->Release(); })
-        {
-            if (self_) self_->AddRef();
-        }
-        __attribute__((always_inline)) ~SelfPin()
-        {
-            undo_.end();
-            if (self_) self_->Release();
-        }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
     HRESULT WINAPI TryEnqueueWithPriority(int32_t priority, IDispatcherQueueHandler_ *callback, BYTE *result) override
     {
         if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
@@ -1636,7 +1604,7 @@ public:
         tt_poke_copy(result, &z, sizeof z);
         if (!callback || !tt_probe_com_iface(callback, 4, true)) return E_INVALIDARG;
 
-        SelfPin pin(this);
+        tt::SelfPin<DispatcherQueueImpl> pin(this);
         { tt::AppCall app; callback->AddRef(); }
         HWND h = nullptr;
         bool ok = false, oom = false;
@@ -1675,7 +1643,7 @@ public:
         EventRegistrationToken zero = { 0 };
         tt_poke_copy(token, &zero, sizeof(zero));
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<DispatcherQueueImpl> pin(this);
         { tt::AppCall app; handler->AddRef(); }
         HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1, 0 };
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
@@ -1717,7 +1685,7 @@ public:
         EventRegistrationToken zero = { 0 };
         tt_poke_copy(token, &zero, sizeof(zero));
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin<DispatcherQueueImpl> pin(this);
         { tt::AppCall app; handler->AddRef(); }
         HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1, 0 };
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }

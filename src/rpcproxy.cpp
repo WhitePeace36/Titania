@@ -12,6 +12,7 @@
 #include "ndr.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include <climits>
 #include <new>
@@ -65,7 +66,11 @@ struct IRpcStubBufferVtbl_ {
     HRESULT (WINAPI *DebugServerQueryInterface)(IRpcStubBuffer_ *, void **);
     void (WINAPI *DebugServerRelease)(IRpcStubBuffer_ *, void *);
 };
-struct IRpcStubBuffer_ { const IRpcStubBufferVtbl_ *lpVtbl; };
+struct IRpcStubBuffer_ {
+    const IRpcStubBufferVtbl_ *lpVtbl;
+    void AddRef();
+    void Release();
+};
 struct CInterfaceStubHeader_ { const GUID *piid; const void *pServerInfo; ULONG DispatchTableCount; const stub_fn *pDispatchTable; };
 struct CInterfaceStubVtbl_ { CInterfaceStubHeader_ header; IRpcStubBufferVtbl_ Vtbl; };
 struct CStdStubBuffer_ { const IRpcStubBufferVtbl_ *lpVtbl; LONG RefCount; tt::IUnknown *pvServerObject; const void *pCallFactoryVtbl; const GUID *pAsyncIID;
@@ -183,22 +188,11 @@ static void stub_self_release(void *p)
     if (rpc_probe_slot(sb, 2)) { tt::AppCall app; sb->lpVtbl->Release(sb); }
     else __atomic_sub_fetch(&((CStdStubBuffer_ *)sb)->RefCount, 1, __ATOMIC_ACQ_REL);
 }
-struct StubSelfPin {
-    IRpcStubBuffer_ *self_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit StubSelfPin(IRpcStubBuffer_ *s)
-        : self_(s), undo_(s, stub_self_release)
-    {
-        if (self_) __atomic_add_fetch(&((CStdStubBuffer_ *)self_)->RefCount, 1, __ATOMIC_ACQ_REL);
-    }
-    __attribute__((always_inline)) ~StubSelfPin()
-    {
-        undo_.end();
-        stub_self_release(self_);
-    }
-    StubSelfPin(const StubSelfPin &) = delete;
-    StubSelfPin &operator=(const StubSelfPin &) = delete;
-};
+inline void IRpcStubBuffer_::AddRef()
+{
+    __atomic_add_fetch(&((CStdStubBuffer_ *)this)->RefCount, 1, __ATOMIC_ACQ_REL);
+}
+inline void IRpcStubBuffer_::Release() { stub_self_release(this); }
 
 static void rpc_release_factory(void *p)
 {
@@ -232,7 +226,7 @@ WINAPI HRESULT tt_rpc_cstd_buf_Connect(IRpcStubBuffer_ *This, tt::IUnknown *serv
     if (!This) return E_INVALIDARG;
     if (!server) return E_INVALIDARG;
     if (!tt::com_outer_slot_ok(server, 0)) return E_FAIL;
-    StubSelfPin pin(This);
+    tt::SelfPin<IRpcStubBuffer_> pin(This);
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
     tt::IUnknown *obj = nullptr;
     HRESULT hr = S_OK;
@@ -376,7 +370,7 @@ WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel
 static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 {
     if (!This) return E_INVALIDARG;
-    StubSelfPin pin(This);
+    tt::SelfPin<IRpcStubBuffer_> pin(This);
     HRESULT hr = tt_rpc_cstd_buf_Connect(This, server);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     if (hr >= 0 && base) {
@@ -389,7 +383,7 @@ static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 {
     if (!This) return;
-    StubSelfPin pin(This);
+    tt::SelfPin<IRpcStubBuffer_> pin(This);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     if (base) {
         tt::AppCall app;
@@ -400,7 +394,7 @@ static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)
 {
     if (!This) return 0;
-    StubSelfPin pin(This);
+    tt::SelfPin<IRpcStubBuffer_> pin(This);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     ULONG extra = 0;
     if (base && rpc_probe_slot(base, 7)) { tt::AppCall app; extra = base->lpVtbl->CountRefs(base); }
@@ -635,12 +629,16 @@ struct StdProxy {
     const GUID *lazy_base;                /* a base without a MIDL factory: base_object is the outer's (Connect) */
     bool base_weak;                       /* base_object is the outer unknown's, not referenced (it owns this proxy) */
     void **owned_vtbl;                    /* heap copy from stubless_vtable, freed on proxy_release */
+    void AddRef();
+    void Release();
 };
 static_assert(offsetof(StdProxy, base_object) - offsetof(StdProxy, PVtbl) == (TT_64 ? 56 : 28), "tt_ndr_fwd_entry");
 StdProxy *proxy_of_itf(void *itf) { return (StdProxy *)((char *)itf - offsetof(StdProxy, PVtbl)); }
 WINAPI HRESULT proxy_qi(void *This, const GUID &iid, void **out);
 WINAPI ULONG proxy_addref(void *This);
 WINAPI ULONG proxy_release(void *This);
+inline void StdProxy::AddRef() { proxy_addref(this); }
+inline void StdProxy::Release() { proxy_release(this); }
 static bool proxy_is_agg(const StdProxy *p) { return p->outer && p->outer != (tt::IUnknown *)p; }
 static HRESULT proxy_outer_qi(StdProxy *p, const GUID &iid, void **out)
 {
@@ -749,28 +747,12 @@ WINAPI ULONG proxy_release(void *This)
     }
     return (ULONG)r;
 }
-struct ProxySelfPin {
-    StdProxy *self_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit ProxySelfPin(StdProxy *p)
-        : self_(p), undo_(p, [](void *x) { if (x) proxy_release(x); })
-    {
-        if (self_) proxy_addref(self_);
-    }
-    __attribute__((always_inline)) ~ProxySelfPin()
-    {
-        undo_.end();
-        if (self_) proxy_release(self_);
-    }
-    ProxySelfPin(const ProxySelfPin &) = delete;
-    ProxySelfPin &operator=(const ProxySelfPin &) = delete;
-};
 WINAPI HRESULT proxy_connect(void *This, tt::IUnknown *channel)
 {
     StdProxy *p = (StdProxy *)This;
     if (!channel) return E_INVALIDARG;
     if (!tt_probe_com_slots(channel, {1, 2}, false)) return E_FAIL;
-    ProxySelfPin pin(p);
+    tt::SelfPin<StdProxy> pin(p);
     ChannelBox *nb = new (std::nothrow) ChannelBox{ 1, channel };
     if (!nb) return E_OUTOFMEMORY;
     tt::UnwindUndo nb_undo(nb, [](void *b) { delete static_cast<ChannelBox *>(b); });
@@ -804,7 +786,7 @@ WINAPI HRESULT proxy_connect(void *This, tt::IUnknown *channel)
 WINAPI void proxy_disconnect(void *This)
 {
     StdProxy *p = (StdProxy *)This;
-    ProxySelfPin pin(p);
+    tt::SelfPin<StdProxy> pin(p);
     if (p->base_proxy && rpc_probe_slot(p->base_proxy, 4)) {
         tt::AppCall app;
         ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Disconnect(p->base_proxy);

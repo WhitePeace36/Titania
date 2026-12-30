@@ -202,15 +202,6 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         return out;
     }
 
-    struct SelfPin {
-        static ContextMenu *pin_add(ContextMenu *p) { p->AddRef(); return p; }
-        ContextMenu *s;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) explicit SelfPin(ContextMenu *p)
-            : s(pin_add(p)), undo(s, [](void *x) { static_cast<ContextMenu *>(x)->Release(); }) {}
-        __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-    };
-
     struct ExtInit final : IShellExtInit_ {
         ContextMenu *o;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
@@ -218,7 +209,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI Initialize(const void *pidlFolder, IDataObject_s32 *data, HANDLE) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<ContextMenu> pin(o);
             Pidl dir;
             if (pidlFolder) {
                 dir = tt_shell::pidl_copy(pidlFolder);
@@ -266,7 +257,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI SetSite(tt::IUnknown *site) override
         {
-            SelfPin pin(o);
+            tt::SelfPin<ContextMenu> pin(o);
             tt::ComBoxNode<tt::IUnknown> *next = nullptr, *old = nullptr;
             if (site) {
                 if (!tt_probe_com_iface(site, 3, true)) return E_INVALIDARG;
@@ -286,7 +277,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
             if (!tt_probe_out_ptr(out)) return E_POINTER;
             GUID giid{};
             if (!tt_probe_guid_ref(riid, &giid)) return E_POINTER;
-            SelfPin pin(o);
+            tt::SelfPin<ContextMenu> pin(o);
             tt::ComBoxNode<tt::IUnknown> *cur = nullptr;
             {
                 tt::ScopedLock l(o->site_mu_);
@@ -316,7 +307,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         {
             if (!o->cb_obj_) return E_NOTIMPL;
             if (!tt_probe_com_slots(o->cb_obj_, { 3 }, false)) return E_INVALIDARG;
-            SelfPin pin(o);
+            tt::SelfPin<ContextMenu> pin(o);
             tt::AppCall app;
             return o->cb_obj_->CallBack(psf, hwnd, data, msg, w, l);
         }
@@ -361,7 +352,7 @@ public:
 
     HRESULT WINAPI QueryContextMenu(HANDLE menu, UINT index, UINT first, UINT last, UINT flags) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<ContextMenu> pin(this);
         auto insert = TT_BUILTIN_FN("user32", InsertMenuW, BOOL, HANDLE, UINT, UINT, UINT_PTR, const WCHAR *);
         auto set_default = TT_BUILTIN_FN("user32", SetMenuDefaultItem, BOOL, HANDLE, UINT, UINT);
         if (!menu || !insert) return E_INVALIDARG;
@@ -410,7 +401,7 @@ public:
 
     HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_ *ci) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<ContextMenu> pin(this);
         CMINVOKECOMMANDINFO_ snap = {};
         if (!ci || !tt_peek_copy(&snap, ci, sizeof snap) || snap.cbSize < sizeof snap) return E_INVALIDARG;
         CMINVOKECOMMANDINFOEX_ snapex = {};
@@ -483,7 +474,7 @@ public:
             cb_cnt = cb_count_;
         }
         if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_cnt) {
-            SelfPin pin(this);
+            tt::SelfPin<ContextMenu> pin(this);
             UINT dfm_msg = 0;
             if (base_type == 1 /* GCS_HELPTEXT */) dfm_msg = wide ? 11u /* DFM_GETHELPTEXTW */ : 5u /* DFM_GETHELPTEXT */;
             else if (base_type == 0 /* GCS_VERB */) dfm_msg = wide ? 14u /* DFM_GETVERBW */ : 15u /* DFM_GETVERBA */;
@@ -530,7 +521,7 @@ public:
             msg != 0x002Cu /* WM_MEASUREITEM */ && msg != 0x0120u /* WM_MENUCHAR */)
             return E_NOTIMPL;
         if (cb()) {
-            SelfPin pin(this);
+            tt::SelfPin<ContextMenu> pin(this);
             HRESULT hr = ask(msg, wp, lp);
             if (hr != E_NOTIMPL) return hr;
         }

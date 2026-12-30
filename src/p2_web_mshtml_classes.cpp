@@ -416,33 +416,6 @@ static inline T *pin_sp(tt::CallRefs &refs, std::shared_ptr<T> &sp)
     return p;
 }
 
-template <class T>
-struct SelfPinM {
-    T *p_;
-    tt::UnwindUndo undo_;
-    static void addref_obj(T *p)
-    {
-        if constexpr (requires { p->inner_addref(); }) p->inner_addref();
-        else p->AddRef();
-    }
-    static void release_obj(T *p)
-    {
-        if constexpr (requires { p->inner_release(); }) p->inner_release();
-        else p->Release();
-    }
-    __attribute__((always_inline)) explicit SelfPinM(T *p)
-        : p_(p), undo_(p, [](void *x) { if (x) release_obj(static_cast<T *>(x)); })
-    {
-        if (p_) addref_obj(p_);
-    }
-    __attribute__((always_inline)) ~SelfPinM()
-    {
-        undo_.end();
-        if (p_) release_obj(p_);
-    }
-    SelfPinM(const SelfPinM &) = delete;
-    SelfPinM &operator=(const SelfPinM &) = delete;
-};
 
 static void free_guest_heap_m(void *p)
 {
@@ -3187,7 +3160,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (pcFetched) { if (!tt_mem_writable(pcFetched, sizeof(ULONG))) return E_POINTER; *pcFetched = 0; }
             if (celt == 0) return S_OK;
             if (!rgcd || !tt_probe_write_array(rgcd, celt, sizeof(CONNECTDATA_m))) return E_POINTER;
-            SelfPinM<EnumConnectionsObj> pin(this);
+            tt::SelfPin<EnumConnectionsObj> pin(this);
             tt::CallRefs refs;
             tt::BoxVec<CONNECTDATA_m> out_box;
             if (!out_box.v) return E_OUTOFMEMORY;
@@ -5447,7 +5420,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
         HRESULT WINAPI SetSite(tt::IUnknown *s) override
         {
             if (s && !probe_com_obj(s)) return E_INVALIDARG;
-            SelfPinM<HtmlPopupObj> pin(o_);
+            tt::SelfPin<HtmlPopupObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
             tt::ScopedLock lk2(o_->mu_);
@@ -5852,7 +5825,7 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
-            SelfPinM<CUriObj> pin(o_);
+            tt::SelfPin<CUriObj> pin(o_);
             auto read_exact = [&](void *dst, ULONG n, HRESULT &hr_out) -> bool {
                 hr_out = tt_istream_read_exact(pStm, dst, n, nullptr, E_FAIL);
                 return ok_hr(hr_out);
@@ -5958,7 +5931,7 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
             if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
-            SelfPinM<CUriObj> pin(o_);
+            tt::SelfPin<CUriObj> pin(o_);
             tt::CallRefs refs;
             auto u = o_->acquire_inner();
             if (auto *up = pin_sp(refs, u)) {
@@ -5979,7 +5952,7 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
         {
             if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
-            SelfPinM<CUriObj> pin(o_);
+            tt::SelfPin<CUriObj> pin(o_);
             tt::CallRefs refs;
             auto u = o_->acquire_inner();
             if (auto *up = pin_sp(refs, u)) {
@@ -6021,7 +5994,7 @@ class CUriObj final : public IUri_m {
         {
             if (!pSize || !tt_mem_writable(pSize, sizeof(DWORD))) return E_POINTER;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
-            SelfPinM<CUriObj> pin(o_);
+            tt::SelfPin<CUriObj> pin(o_);
             tt::CallRefs refs;
             auto u = o_->acquire_inner();
             if (auto *up = pin_sp(refs, u)) {
@@ -6047,7 +6020,7 @@ class CUriObj final : public IUri_m {
         {
             if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
-            SelfPinM<CUriObj> pin(o_);
+            tt::SelfPin<CUriObj> pin(o_);
             tt::CallRefs refs;
             auto u = o_->acquire_inner();
             if (auto *up = pin_sp(refs, u)) {
@@ -6075,7 +6048,7 @@ class CUriObj final : public IUri_m {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
-            SelfPinM<CUriObj> pin(o_);
+            tt::SelfPin<CUriObj> pin(o_);
             DWORD mhdr[2] = {};
             HRESULT hr = tt_istream_read_exact(pStm, mhdr, sizeof mhdr, nullptr, E_FAIL);
             if (err_hr(hr)) return hr;
@@ -7378,7 +7351,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     HRESULT http_continue(PROTOCOLDATA_m *pd)
     {
         if (!pd || !tt_mem_readable(pd, sizeof(PROTOCOLDATA_m))) return E_POINTER;
-        SelfPinM<ProtocolObj> self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this->inner_unknown());
         tt::CallRefs refs;
         PROTOCOLDATA_m local_pd{};
         memcpy(&local_pd, pd, sizeof(local_pd));
@@ -7556,7 +7529,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                        IInternetBindInfo_m *pOIBindInfo, DWORD grfPI)
     {
         if (pOIProtSink && !probe_com_obj(pOIProtSink, 7)) return E_INVALIDARG;
-        SelfPinM<ProtocolObj> self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this->inner_unknown());
         tt::CallRefs refs;
         {
             std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
@@ -7978,7 +7951,7 @@ public:
     {
         if (!szUrl) return E_INVALIDARG;
         if (pOIProtSink && !tt_probe_com_slots(pOIProtSink, {4, 5, 6})) return E_INVALIDARG;
-        SelfPinM<ProtocolObj> self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this->inner_unknown());
         struct StartStrings {
             std::u16string url, p, rest, cache_name, parse_name, expected;
         };
@@ -8545,7 +8518,7 @@ public:
                            IInternetBindInfo_m *pOIBindInfo, DWORD grfPI, ULONG_PTR dwReserved) override
     {
         if (!pUri || !tt_probe_com_slots(pUri, {7, 18})) return E_INVALIDARG;
-        SelfPinM<ProtocolObj> self_pin(this);
+        tt::SelfPin<tt::IUnknown> self_pin(this->inner_unknown());
         BSTR raw = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = pUri->GetRawUri(&raw); }
@@ -8973,7 +8946,7 @@ public:
     HRESULT WINAPI SetPageSite(tt::IUnknown *pPageSite) override
     {
         if (pPageSite && !probe_com_obj(pPageSite)) return E_INVALIDARG;
-        SelfPinM<PropertyPageObj> pin(this);
+        tt::SelfPin<PropertyPageObj> pin(this);
         auto next = make_com_ref(pPageSite, true);
         std::shared_ptr<tt::IUnknown> old;
         tt::ScopedLock lk2(mu_);
@@ -9012,7 +8985,7 @@ public:
             (!ppUnk || !tt::checked_mul((size_t)cObjects, sizeof(tt::IUnknown *), &bytes) ||
              !tt_mem_readable(ppUnk, bytes)))
             return E_POINTER;
-        SelfPinM<PropertyPageObj> pin(this);
+        tt::SelfPin<PropertyPageObj> pin(this);
         tt::BoxVec<std::shared_ptr<tt::IUnknown>> next_box;
         if (!next_box.v) return E_OUTOFMEMORY;
         auto *next = next_box.v;
@@ -9082,7 +9055,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
         HRESULT WINAPI SetSite(tt::IUnknown *s) override
         {
             if (s && !probe_com_obj(s)) return E_INVALIDARG;
-            SelfPinM<DwnBindInfoObj> pin(o_);
+            tt::SelfPin<DwnBindInfoObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
             tt::ScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
@@ -9191,7 +9164,7 @@ class GenericWebObj final : public IDispatch {
         HRESULT WINAPI SetSite(tt::IUnknown *s) override
         {
             if (s && !probe_com_obj(s)) return E_INVALIDARG;
-            SelfPinM<GenericWebObj> pin(o_);
+            tt::SelfPin<GenericWebObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
             tt::ScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();

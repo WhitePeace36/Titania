@@ -282,28 +282,6 @@ public:
     ScopedCom &operator=(const ScopedCom &) = delete;
 };
 
-template <class T>
-class SelfPinI {
-    T *p_;
-    tt::UnwindUndo undo_;
-    static void drop(void *x) { if (x) static_cast<T *>(x)->Release(); }
-public:
-    __attribute__((always_inline)) explicit SelfPinI(T *p) : p_(p), undo_(nullptr, drop)
-    {
-        if (p_) {
-            p_->AddRef();
-            undo_.held(p_);
-        }
-    }
-    __attribute__((always_inline)) ~SelfPinI()
-    {
-        undo_.end();
-        if (p_) p_->Release();
-    }
-    SelfPinI(const SelfPinI &) = delete;
-    SelfPinI &operator=(const SelfPinI &) = delete;
-};
-
 static void free_guest_heap_i(void *p)
 {
     if (p) tt_heap_free(p);
@@ -2537,7 +2515,7 @@ class MXXMLFilterObj final : public IMXXMLFilter {
 
     HRESULT get_handler_slot(tt::ComBoxNode<IUnknown> *&slot, IUnknown **o)
     {
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         tt::ComBoxNode<IUnknown> *keep = nullptr;
         pthread_mutex_lock(&mu_); keep = slot; if (keep) keep->pin(); pthread_mutex_unlock(&mu_);
         tt::UnwindUndo keep_u(keep, release_com_box_node);
@@ -2609,7 +2587,7 @@ public:
         if (!fValue || !tt_mem_writable(fValue, sizeof(VARIANT_BOOL))) return E_POINTER_;
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->getFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
@@ -2624,7 +2602,7 @@ public:
     {
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->putFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
@@ -2638,7 +2616,7 @@ public:
         if (!varValue || !tt_mem_writable(varValue, sizeof(VARIANT))) return E_POINTER_;
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->getProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
         }
@@ -2651,7 +2629,7 @@ public:
     {
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->putProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
         }
@@ -2660,7 +2638,7 @@ public:
     HRESULT WINAPI get_entityResolver(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXEntityResolver *er = nullptr;
             HRESULT hr = r->getEntityResolver(&er);
@@ -2675,7 +2653,7 @@ public:
     HRESULT WINAPI putref_entityResolver(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putEntityResolver(nullptr);
@@ -2706,7 +2684,7 @@ public:
     HRESULT WINAPI get_contentHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXContentHandler *ch = nullptr;
             HRESULT hr = r->getContentHandler(&ch);
@@ -2721,7 +2699,7 @@ public:
     HRESULT WINAPI putref_contentHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putContentHandler(nullptr);
@@ -2752,7 +2730,7 @@ public:
     HRESULT WINAPI get_dtdHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXDTDHandler *dh = nullptr;
             HRESULT hr = r->getDTDHandler(&dh);
@@ -2767,7 +2745,7 @@ public:
     HRESULT WINAPI putref_dtdHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putDTDHandler(nullptr);
@@ -2798,7 +2776,7 @@ public:
     HRESULT WINAPI get_errorHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXErrorHandler *eh = nullptr;
             HRESULT hr = r->getErrorHandler(&eh);
@@ -2813,7 +2791,7 @@ public:
     HRESULT WINAPI putref_errorHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
-        SelfPinI<MXXMLFilterObj> self_pin(this);
+        tt::SelfPin<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putErrorHandler(nullptr);
@@ -3370,7 +3348,7 @@ public:
             if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(res);
         }
-        SelfPinI<VBSAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<VBSAXXMLReaderObj> self_pin(this);
         bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
         bool is_get = (flags & 2u /* DISPATCH_PROPERTYGET */) != 0;
         auto get_arg_unk = [&](IUnknown **out_u) -> HRESULT {
@@ -3443,7 +3421,7 @@ public:
         std::u16string p;
         if (!safe_read_wstr(pProp, &p, false) || p.empty()) return E_INVALIDARG_;
         tt_VariantInit(pValue);
-        SelfPinI<VBSAXXMLReaderObj> self_pin(this);
+        tt::SelfPin<VBSAXXMLReaderObj> self_pin(this);
         VARIANT v;
         tt_VariantInit(&v);
         HRESULT hr = sax_->getProperty(reinterpret_cast<const WCHAR *>(p.c_str()), &v);
@@ -5426,7 +5404,7 @@ public:
     HRESULT WINAPI get__newEnum(IUnknown **ppunk) override
     {
         if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
-        SelfPinI<ParseErrorCollectionObj> self_pin(this);
+        tt::SelfPin<ParseErrorCollectionObj> self_pin(this);
         tt::CallRefs refs;
         auto *raw = new (std::nothrow) std::vector<IUnknown *>();
         auto *raw_disp = new (std::nothrow) std::vector<IDispatch *>();

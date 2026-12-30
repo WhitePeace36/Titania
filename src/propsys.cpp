@@ -23,6 +23,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/keep_errno.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
@@ -1696,7 +1697,6 @@ public:
     HRESULT save_to_stream(void *pStm, BOOL fClearDirty)
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 4 }, true)) return E_INVALIDARG_;
-        auto *stm = static_cast<ISeqStream_ps *>(pStm);
         tt::BoxVec<BYTE> box;   /* lives across the stream's Write */
         if (!box.v) return E_OUTOFMEMORY_;
         std::vector<BYTE> &data = *box.v;
@@ -1709,102 +1709,53 @@ public:
             data.resize(4);
             memcpy(data.data(), &zero, 4);
         }
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
-        constexpr size_t kChunk = 65536;
-        size_t stage_sz = data.size() < kChunk ? data.size() : kChunk;
-        BYTE *stage = (BYTE *)tt_heap_alloc(stage_sz, false);
-        if (!stage) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
-        tt::CallRefs refs;
-        refs.hold(stage, tt_heap_free);
-        size_t off = 0;
-        while (off < data.size()) {
-            ULONG want = (ULONG)std::min(stage_sz, data.size() - off);
-            memcpy(stage, data.data() + off, want);
-            ULONG wrote = 0;
-            { tt::AppCall app; hr = stm->Write(stage, want, &wrote); }
-            if (hr < 0) { self_undo.end(); Release(); return hr; }
-            if (wrote == 0) { self_undo.end(); Release(); return (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */; }
-            if (wrote > want) wrote = want;
-            off += wrote;
-        }
+        tt::SelfPin<MemoryPropertyStore> self_pin(this);
+        hr = tt_istream_write_exact(pStm, data.data(), data.size(), nullptr,
+                                    (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */, false, true);
+        if (hr < 0) return hr;
         if (fClearDirty) {
             tt::ScopedLock lk(lock_);
             dirty_ = false;
         }
-        self_undo.end();
-        Release();
         return S_OK;
     }
 
     HRESULT load_from_stream(void *pStm)
     {
         if (!pStm || !tt_probe_com_slots(pStm, { 3 }, true)) return E_INVALIDARG_;
-        auto *stm = static_cast<ISeqStream_ps *>(pStm);
-        AddRef();
-        tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
-        constexpr size_t kChunk = 65536;
-        BYTE *stage = (BYTE *)tt_heap_alloc(kChunk, false);
-        if (!stage) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
-        tt::CallRefs refs;
-        refs.hold(stage, tt_heap_free);
-
-        auto read_exact = [&](void *dst, size_t n, size_t *got_out) -> HRESULT {
-            size_t done = 0;
-            while (done < n) {
-                ULONG want = (ULONG)std::min(kChunk, n - done);
-                ULONG got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = stm->Read(stage, want, &got); }
-                if (rhr < 0) { if (got_out) *got_out = done; return rhr; }
-                if (got > want) got = want;
-                if (got > 0) memcpy((BYTE *)dst + done, stage, got);
-                done += got;
-                if (got == 0) break;
-            }
-            if (got_out) *got_out = done;
-            return S_OK;
-        };
-
+        tt::SelfPin<MemoryPropertyStore> self_pin(this);
         /* Read [MS-PROPSTORE] 1SPS storage blocks until the 4-byte 0 terminator */
         tt::Box<tt::TryBuf> buf_box;
-        if (!buf_box) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
+        if (!buf_box) return E_OUTOFMEMORY_;
         tt::TryBuf &buf = *buf_box;
         for (;;) {
             DWORD blk_sz = 0;
             size_t got = 0;
-            HRESULT rhr = read_exact(&blk_sz, 4, &got);
-            if (rhr < 0) { self_undo.end(); Release(); return rhr; }
+            HRESULT rhr = tt_istream_read_exact(pStm, &blk_sz, 4, &got, S_OK, false, true);
+            if (rhr < 0) return rhr;
             if (got == 0) break;
-            if (got < 4) { self_undo.end(); Release(); return (HRESULT)0x8003001Eu /* STG_E_READFAULT */; }
-            if (!buf.append(&blk_sz, 4)) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
+            if (got < 4) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+            if (!buf.append(&blk_sz, 4)) return E_OUTOFMEMORY_;
             if (blk_sz == 0) break;
-            if (blk_sz < 24) { self_undo.end(); Release(); return E_INVALIDARG_; }
+            if (blk_sz < 24) return E_INVALIDARG_;
             size_t rem = blk_sz - 4;
-            while (rem > 0) {
-                ULONG want = (ULONG)std::min(kChunk, rem);
-                ULONG rg = 0;
-                { tt::AppCall app; rhr = stm->Read(stage, want, &rg); }
-                if (rhr < 0) { self_undo.end(); Release(); return rhr; }
-                if (rg > want) rg = want;
-                if (rg == 0) { self_undo.end(); Release(); return (HRESULT)0x8003001Eu; }
-                if (!buf.append(stage, rg)) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
-                rem -= rg;
-            }
+            size_t expect = 0;
+            if (!tt::checked_add(buf.size(), rem, &expect)) return E_OUTOFMEMORY_;
+            rhr = tt_istream_read_all(pStm, buf, rem, true);
+            if (rhr < 0) return rhr;
+            if (buf.size() < expect) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
         }
         HRESULT hr = S_OK;
         if (buf.size() <= 4) {
             hr = set_property_storage(nullptr, 0);
         } else {
-            if (buf.size() > 0xFFFFFFFFu) { self_undo.end(); Release(); return E_OUTOFMEMORY_; }
+            if (buf.size() > 0xFFFFFFFFu) return E_OUTOFMEMORY_;
             hr = set_property_storage(buf.data(), (DWORD)buf.size());
         }
         if (hr >= 0) {
             tt::ScopedLock lk(lock_);
             dirty_ = false;
         }
-        self_undo.end();
-        Release();
         return hr;
     }
 
@@ -5198,23 +5149,6 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
     static void release_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
     static void delete_trybuf(void *p) { delete static_cast<tt::TryBuf *>(p); }
 
-    struct SelfPin {
-        PropSetStoreAdapter *self_;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit SelfPin(PropSetStoreAdapter *s)
-            : self_(s), undo_(s, [](void *p) { if (p) static_cast<PropSetStoreAdapter *>(p)->Release(); })
-        {
-            if (self_) self_->AddRef();
-        }
-        __attribute__((always_inline)) ~SelfPin()
-        {
-            undo_.end();
-            if (self_) self_->Release();
-        }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
-
     ~PropSetStoreAdapter()
     {
         release_safe(pss_);
@@ -5327,7 +5261,7 @@ public:
     HRESULT WINAPI GetCount(DWORD *cProps) override
     {
         if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER_;
-        SelfPin pin(this);
+        tt::SelfPin<PropSetStoreAdapter> pin(this);
         tt::TryBuf *keys = nullptr;
         HRESULT hr = collect_keys(&keys);
         if (hr < 0) return hr;
@@ -5339,7 +5273,7 @@ public:
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
         if (!pkey || !tt_mem_writable(pkey, sizeof(*pkey))) return E_POINTER_;
-        SelfPin pin(this);
+        tt::SelfPin<PropSetStoreAdapter> pin(this);
         tt::TryBuf *keys = nullptr;
         HRESULT hr = collect_keys(&keys);
         if (hr < 0) return hr;
@@ -5361,7 +5295,7 @@ public:
         write_pv(pv, empty);
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_POINTER_;
         if (!tt_probe_com_iface(pss_, 7, true)) return E_FAIL_;
-        SelfPin pin(this);
+        tt::SelfPin<PropSetStoreAdapter> pin(this);
         PROPERTYKEY k = read_pkey(key);
         IPropertyStorage_ps *pstg = nullptr;
         HRESULT hr;
@@ -5385,7 +5319,7 @@ public:
         if (!try_read_pkey(key, &k) || !try_read_pv(pv, &v)) return E_POINTER_;
         if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED_;
         if (!tt_probe_com_iface(pss_, 7, true)) return E_FAIL_;
-        SelfPin pin(this);
+        tt::SelfPin<PropSetStoreAdapter> pin(this);
         PROPVARIANT pv_snap = {};
         write_pv(&pv_snap, v);
         DWORD open_mode = 0x12; /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
