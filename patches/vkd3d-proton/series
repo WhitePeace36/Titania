@@ -1,0 +1,10 @@
+# Titania vkd3d-proton patch queue (applied in order with zero-fuzz `git apply`).
+# Pinned upstream commit: f5210c14b390d2d8000f5d234a3e4d97b3e6d415 (vkd3d-proton 3.2)
+#
+# Band convention:
+#   0001-0009: Titania native-host integration patches
+#   0010-0049: Isolated upstreamable per-optimization patches
+#   0050-0099: Temporary upstream backports / bugfixes (drop on release bump)
+
+0010-opt-queue-direct-submit-fastpath.patch
+0011-opt-cmdlist-hot-cold-layout.patch
