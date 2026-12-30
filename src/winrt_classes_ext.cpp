@@ -8730,26 +8730,18 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         tt::UnwindUndo core_undo(core, [](void *p) {
             auto *c = static_cast<Core *>(p);
             if (!c) return;
-            if (tt_unwind_ending) {
-                {
-                    tt::PlainLock l(c->mu);
-                    if (c->status == 1 || c->status == 2 || c->status == 3) c->status = 4; /* Stopped */
-                    pthread_cond_broadcast(&c->cv);
-                }
-                c->release_deferred();
-                tt_retire_drain_mark(&start_drain_hook_);
-            } else {
-                c->release();
+            {
+                tt::PlainLock l(c->mu);
+                if (c->status == 1 || c->status == 2 || c->status == 3) c->status = 4; /* Stopped */
+                pthread_cond_broadcast(&c->cv);
             }
+            c->release_deferred();
+            tt_retire_drain_mark(&start_drain_hook_);
         }, /*at_end=*/true);
         tt::UnwindUndo mta_undo(nullptr, [](void *p) {
             if (!p) return;
-            if (tt_unwind_ending) {
-                __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
-                tt_retire_drain_mark(&start_drain_hook_);
-            } else {
-                tt_com_mta_usage(-1);
-            }
+            __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&start_drain_hook_);
         }, /*at_end=*/true);
         {
             tt::NoStop ns;

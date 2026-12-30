@@ -1980,7 +1980,7 @@ public:
     }
 };
 
-class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIAutomationProxyFactoryMapping_> {
+class ComProxyFactoryMapping final : public UiaCom<ComProxyFactoryMapping, IUIAutomationProxyFactoryMapping_> {
     struct EntrySlot {
         LONG refs = 1;
         IUIAutomationProxyFactoryEntry_ *e = nullptr;
@@ -1998,7 +1998,17 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
     static void drop_slot_vec(void *p)
     {
         auto *v = static_cast<std::vector<EntrySlot *> *>(p);
-        for (auto *s : *v) if (s) s->dec();
+        if (!v || tt_unwind_ending) return;
+        if (!v->empty()) {
+            tt::UnwindUndo retry(v, drop_slot_vec);
+            while (!v->empty()) {
+                EntrySlot *s = v->back();
+                v->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (s) s->dec();
+            }
+            retry.end();
+        }
         delete v;
     }
     static void drop_slot_one(void *p) { if (p) static_cast<EntrySlot *>(p)->dec(); }
@@ -2055,9 +2065,24 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
         return S_OK;
     }
 public:
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ComProxyFactoryMapping *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->entries_.empty()) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->entries_.empty()) {
+                EntrySlot *s = self->entries_.back();
+                self->entries_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (s) s->dec();
+            }
+            retry.end();
+        }
+        delete self;
+    }
     ~ComProxyFactoryMapping()
     {
-        for (auto *s : entries_) if (s) s->dec();
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

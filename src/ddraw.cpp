@@ -1521,13 +1521,8 @@ void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
 static void apply_mode_undo_cb(void *p)
 {
     if (!p) return;
-    if (tt_unwind_ending) {
-        PlainDdLock g(&g_lock);
-        if (g_applying_mode > 0) g_applying_mode--;
-    } else {
-        Guard g;
-        if (g_applying_mode > 0) g_applying_mode--;
-    }
+    PlainDdLock g(&g_lock);
+    if (g_applying_mode > 0) g_applying_mode--;
 }
 bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: the native mode); call OUTSIDE g_lock */
 {
@@ -1604,13 +1599,8 @@ static void subclass_scrub_dd_locked(DirectDraw *d)
 static void clear_focus_change_cb(void *vh)
 {
     if (!vh) return;
-    if (tt_unwind_ending) {
-        PlainDdLock g(&g_lock);
-        if (SubclassEntry *e = find_subclass_locked((HWND)vh)) e->in_focus_change = false;
-    } else {
-        Guard g;
-        if (SubclassEntry *e = find_subclass_locked((HWND)vh)) e->in_focus_change = false;
-    }
+    PlainDdLock g(&g_lock);
+    if (SubclassEntry *e = find_subclass_locked((HWND)vh)) e->in_focus_change = false;
 }
 
 static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)

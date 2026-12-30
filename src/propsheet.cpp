@@ -461,17 +461,11 @@ void undo_sheet_busy(void *p)
     sheet *s = (sheet *)p;
     if (!s) return;
     bool gone = false;
-    if (tt_unwind_ending) {
+    {
         tt::PlainLock l(g_sheet_busy_lock);
         gone = !--s->busy && s->dead && s->modeless;
-    } else {
-        tt::ScopedLock l(g_sheet_busy_lock);
-        gone = !--s->busy && s->dead && s->modeless;
     }
-    if (gone) {
-        if (tt_unwind_ending) retire_sheet(s);
-        else delete s;
-    }
+    if (gone) retire_sheet(s);
 }
 void undo_creating(void *p)
 {
