@@ -464,7 +464,7 @@ static void kick(void)   /* the updater looks at the state and the periods again
     syscall(SYS_futex, &period_wake, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 /* The program runs (again): a slow clock's page is brought up to date first. false: nobody keeps the page's clocks */
-static __attribute__((noinline, cold)) bool resume_clock(void)
+static WINAPI __attribute__((noinline, cold)) bool resume_clock(void)
 {
     const int e = errno;
     bool was_slow, kept;

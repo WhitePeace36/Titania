@@ -1455,7 +1455,7 @@ inline __attribute__((always_inline)) bool filter_env_stale()
 }
 WINAPI __attribute__((noinline, cold)) void refresh_filter_slow() { refresh_filter(false); }
 
-void prepare_xinput()
+WINAPI void prepare_xinput()
 {
     pthread_once(&xi.once, start);
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
@@ -2231,7 +2231,7 @@ int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
         return rc < 0 ? -errno : (int)e->id;
     });
 }
-int tt_joy_ff_play(uint32_t id, int effect, int count)
+int WINAPI tt_joy_ff_play(uint32_t id, int effect, int count)
 {
     return ff_call(id, [&](Pad &p) {
         if (!p.synthetic) return FF_OUTSIDE;

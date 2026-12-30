@@ -632,7 +632,7 @@ struct Registry {
         std::vector<PendingSet> pending_sets;   /* large OP_SET values streamed in 64 KiB chunks by flush_pending */
         bool pending_folds = false;      /* one of them is for the snapshot (folds_in) */
     } hv[2];
-    char boot_id[40] = "";
+    std::string boot_id;
 } reg;
 uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so caches invalidate immediately */
 bool have_links;   /* some key is a link: lookups have to watch for them */
@@ -1996,8 +1996,8 @@ bool parse_log_header(const char *s, uint64_t *epoch, bool *this_boot)
     char *e;
     *epoch = strtoull(s + 17, &e, 10);
     while (*e == ' ') e++;
-    size_t n = strlen(reg.boot_id);
-    *this_boot = n && !strncmp(e, reg.boot_id, n) && (e[n] == '\n' || !e[n]);
+    size_t n = reg.boot_id.size();
+    *this_boot = n && !strncmp(e, reg.boot_id.c_str(), n) && (e[n] == '\n' || !e[n]);
     return true;
 }
 /* the complete lines in buf[0, len) as records (header lines skipped); the bytes consumed */
@@ -2132,7 +2132,7 @@ int load_hive(Key *root, int hive, LogFile &l, bool lazy = false)
     l.boot = boot; l.base = log_base(s);
     size_t head = s.find('\n') + 1;
     l.off = (off_t)(head + apply_records(root, s.data() + head, s.size() - head, false));
-    if (!boot && reg.boot_id[0]) prune_volatile(root);   /* (an unknown boot id is no other boot) */
+    if (!boot && !reg.boot_id.empty()) prune_volatile(root);   /* (an unknown boot id is no other boot) */
     return 0;
 }
 /* the epoch of a log file, UINT64_MAX: none, or no log; 0 or errno */
@@ -2737,7 +2737,7 @@ int ensure_log(int hive)
         ssize_t n = TEMP_FAILURE_RETRY(pread(h.log_fd, head, sizeof head - 1, 0));
         if (n < 0) return errno;
         head[n] = 0;
-        bool ok = n > 0 && parse_log_header(head, &le, &boot), boot_ok = boot || !reg.boot_id[0];
+        bool ok = n > 0 && parse_log_header(head, &le, &boot), boot_ok = boot || reg.boot_id.empty();
         if (h.log_ino == h.checked_ino && ok && boot_ok) return 0;
         if (int e = snapshot_epoch(hive, &epoch)) return e;
         if (ok && le == epoch) {
@@ -3440,8 +3440,8 @@ void seed_volatile(Key *m)
         auto read_sys = [](const std::string &p) -> std::string {
             FILE *f = fopen(p.c_str(), "re");
             if (!f) return "";
-            char b[128] = {};
-            std::string s = fgets(b, sizeof b, f) ? b : "";
+            std::string s;
+            if (!tt_getline_str(f, s)) s.clear();
             fclose(f);
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
             return s;
@@ -4467,8 +4467,14 @@ void ensure_loaded()
     __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     reg.loading = false;
     if (FILE *b = fopen("/proc/sys/kernel/random/boot_id", "re")) {
-        if (!fgets(reg.boot_id, sizeof reg.boot_id, b)) reg.boot_id[0] = 0;
-        reg.boot_id[strcspn(reg.boot_id, "\n")] = 0;
+        std::string bid;
+        if (tt_getline_str(b, bid)) {
+            size_t nl = bid.find('\n');
+            if (nl != std::string::npos) bid.resize(nl);
+            reg.boot_id = std::move(bid);
+        } else {
+            reg.boot_id.clear();
+        }
         fclose(b);
     }
     /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
@@ -9254,7 +9260,7 @@ tt_reg_hklm_snap *tt_reg_hklm_open(const std::string &prefix)
         if (!lerr && header && lf.epoch == epoch) {
             size_t head = body.find('\n');
             if (head != std::string::npos) apply_records(&s->root, body.data() + head + 1, body.size() - (head + 1), false);
-            if (!boot && reg.boot_id[0]) prune_volatile(&s->root);
+            if (!boot && !reg.boot_id.empty()) prune_volatile(&s->root);
         }
     }
     return s;

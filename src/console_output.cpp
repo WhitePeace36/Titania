@@ -2525,7 +2525,7 @@ bool tt_console_input_mode_io(DWORD *get, const DWORD *set)
     tt_console_sess_release(s);
     return true;
 }
-bool tt_console_cp_io(bool output, UINT *get, const UINT *set)
+bool WINAPI tt_console_cp_io(bool output, UINT *get, const UINT *set)
 {
     if (!set) {
         pthread_mutex_lock(&sess_cnt_lock);

@@ -195,7 +195,7 @@ void record_server_list_ip(const void *servers)
     }
 }
 
-void *dns_heap_alloc(size_t n)
+void *WINAPI dns_heap_alloc(size_t n)
 {
     if (n > 0x7FFFFFFFu) return nullptr;
     size_t sz = n ? n : 1;

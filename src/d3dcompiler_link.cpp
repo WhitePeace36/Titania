@@ -2321,7 +2321,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         }
         return S_OK;
     }
-    HRESULT bind_range(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_src_slots, UINT max_dst_slots,
+    HRESULT WINAPI bind_range(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_src_slots, UINT max_dst_slots,
                        UINT src_slot, UINT dst_slot, UINT count)
     {
         if (count == 0 || src_slot >= max_src_slots || count > max_src_slots - src_slot ||

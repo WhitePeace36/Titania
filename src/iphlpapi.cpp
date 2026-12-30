@@ -4164,7 +4164,7 @@ static icmp_h *icmp_acquire(HANDLE h, int fam)
     __atomic_add_fetch(&i->refs, 1, __ATOMIC_RELAXED);
     return i;
 }
-static HANDLE icmp_create(int fam)
+static WINAPI HANDLE icmp_create(int fam)
 {
     icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, fam };
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
@@ -5206,7 +5206,7 @@ DWORD lookup_port_res(const std::vector<port_reservation> &tbl, USHORT start_net
     return tok ? NO_ERROR_ : ERR_NOT_FOUND;
 }
 
-DWORD delete_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHORT count)
+WINAPI DWORD delete_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHORT count)
 {
     uint32_t start = ntohs(start_net);
     if (start == 0 || count == 0 || start + (uint32_t)count > 65536u) return ERR_INVALID_PARAMETER;

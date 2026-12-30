@@ -101,7 +101,7 @@ void tt_console_sess_set_input_count(uint32_t n);
 DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n);
 bool tt_console_sess_has_window(void);
 bool tt_console_input_mode_io(DWORD *get, const DWORD *set);
-bool tt_console_cp_io(bool output, UINT *get, const UINT *set);
+bool WINAPI tt_console_cp_io(bool output, UINT *get, const UINT *set);
 
 /* console_tty.cpp */
 void tt_tty_bind(int fd);

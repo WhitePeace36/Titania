@@ -5993,13 +5993,13 @@ struct FontResource final : tt::Com<FontResource, IDWriteFontResource> {
 
 } // namespace tt_dwrite
 
-HANDLE dwrite_create_event(BOOL manual_reset, BOOL initial_state)
+HANDLE WINAPI dwrite_create_event(BOOL manual_reset, BOOL initial_state)
 {
     typedef HANDLE (WINAPI *create_ev_t)(void *, BOOL, BOOL, const WCHAR *);
     static const auto fn = (create_ev_t)tt_builtin_lookup("kernel32", "CreateEventW");
     return fn ? fn(NULL, manual_reset, initial_state, NULL) : NULL;
 }
-void dwrite_close_event(HANDLE h)
+void WINAPI dwrite_close_event(HANDLE h)
 {
     if (!h) return;
     typedef BOOL (WINAPI *close_h_t)(HANDLE);

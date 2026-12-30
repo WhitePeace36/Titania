@@ -160,7 +160,7 @@ int32_t tt_winrt_delegate_apt(tt::IUnknown *handler)
     return apt;
 }
 
-void tt_winrt_release_on_apt(int32_t apt, tt::IUnknown *handler)
+void WINAPI tt_winrt_release_on_apt(int32_t apt, tt::IUnknown *handler)
 {
     if (!handler || tt_unwind_ending) return;
     if (apt > 0 && apt != (int32_t)tt_com_apartment()) {

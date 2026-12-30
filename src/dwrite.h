@@ -1093,8 +1093,8 @@ HRESULT dwrite_create_font_resource(IDWriteFontFile *file, const std::string &un
 HRESULT dwrite_create_in_memory_loader(IDWriteInMemoryFontFileLoader **out);
 HRESULT dwrite_create_http_loader(const WCHAR *referrer_url, const WCHAR *extra_headers, IDWriteRemoteFontFileLoader **out);
 HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const void *data, UINT32 data_size, IDWriteFontFileStream **out);
-HANDLE dwrite_create_event(BOOL manual_reset, BOOL initial_state);
-void dwrite_close_event(HANDLE h);
+HANDLE WINAPI dwrite_create_event(BOOL manual_reset, BOOL initial_state);
+void WINAPI dwrite_close_event(HANDLE h);
 
 /* src/dwrite_fontset.cpp */
 HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out, tt::IUnknown *owner_factory = nullptr);

@@ -15,7 +15,7 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
         }
         return c.get();
     }
-    HRESULT add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
+    HRESULT WINAPI add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
     {
         if (!isfinite(at) || !isfinite(a) || !isfinite(b) || !isfinite(d) || !isfinite(e) || at < 0) return E_INVALIDARG;
         Lock l;

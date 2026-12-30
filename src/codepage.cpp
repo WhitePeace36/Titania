@@ -1412,7 +1412,7 @@ static WINAPI void tt_SetFileApisToOEM(void) { tt_file_apis_oem = true; }
 /* the console's code pages start as the OEM code page; only valid code pages can be set. A process without a console
  * (DETACHED_PROCESS, a GUI program that allocated none) has none: 0, and setting one fails with ERROR_INVALID_HANDLE */
 bool tt_console_attached(void);   /* kernel32.cpp */
-bool tt_console_cp_io(bool output, UINT *get, const UINT *set);   /* console_output.cpp */
+bool WINAPI tt_console_cp_io(bool output, UINT *get, const UINT *set);   /* console_output.cpp */
 static WINAPI UINT tt_GetConsoleCP(void)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }

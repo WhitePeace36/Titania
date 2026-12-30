@@ -57,7 +57,7 @@ HRESULT tt_winrt_get_class_factory(const char16_t *name, const GUID &iid, void *
  * - tt_winrt_invoke_event / tt_winrt_invoke_async: fast-path direct Invoke when agile/MTA/same STA; otherwise retains
  *   box + AddRefs sender/args and dispatches asynchronously onto STA apt via orpc::apartment_run_async. */
 int32_t tt_winrt_delegate_apt(tt::IUnknown *handler);
-void tt_winrt_release_on_apt(int32_t apt, tt::IUnknown *handler);
+void WINAPI tt_winrt_release_on_apt(int32_t apt, tt::IUnknown *handler);
 void tt_winrt_invoke_event(int32_t apt, tt::IUnknown *handler,
                            void *box, void (*box_retain)(void *), void (*box_release)(void *),
                            tt::IUnknown *sender, tt::IUnknown *args);
