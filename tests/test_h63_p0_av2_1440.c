@@ -243,6 +243,28 @@ static void test_av02_ntdll_core(void)
         CHECK(pP2v(g_na_page, 1252, pv, NULL) == FALSE, "RtlConvertPropertyToVariant NA prop");
         CHECK(pP2v(prop, 1252, pv, NULL) == TRUE && *(USHORT *)pv == 3 && *(DWORD *)(pv + 8) == 0xCAFEBABEu,
               "RtlConvertPropertyToVariant valid VT_I4");
+
+        /* VT_LPSTR with pma == NULL raced against RO pvar (verifies fallback tt_heap_free rollback) */
+        BYTE sprop[32];
+        memset(sprop, 0, sizeof(sprop));
+        *(DWORD *)(sprop + 0) = 30; /* VT_LPSTR */
+        *(DWORD *)(sprop + 4) = 6;
+        memcpy(sprop + 8, "hello", 6);
+        void *pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        FlipArg fa = { pg, PAGE_READONLY, 0 };
+        HANDLE th = CreateThread(NULL, 0, flip_prot_thread, &fa, 0, NULL);
+        for (int i = 0; i < 150; i++) {
+            if (pP2v(sprop, 1252, pg, NULL)) {
+                DWORD oldp = 0;
+                VirtualProtect(pg, 4096, PAGE_READWRITE, &oldp);
+                char *out_s = *(char **)((BYTE *)pg + 8);
+                if (out_s) HeapFree(GetProcessHeap(), 0, out_s);
+            }
+        }
+        InterlockedExchange(&fa.stop, 1);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        VirtualFree(pg, 0, MEM_RELEASE);
     }
 
     /* 6. NtAllocateVirtualMemoryEx ext_params race (src/ntdll_vm.cpp) */
@@ -408,8 +430,13 @@ static void test_av02_shlwapi_mf_oleaut(void)
         if (pPfeaW && pPfeaA) {
             CHECK(pPfeaW(L"C:\\", (DWORD *)g_ro_page) == FALSE, "PathFileExistsAndAttributesW RO attr");
             CHECK(pPfeaW(L"C:\\", (DWORD *)g_na_page) == FALSE, "PathFileExistsAndAttributesW NA attr");
+            DWORD na_attr = 0;
+            CHECK(pPfeaW((const WCHAR *)g_na_page, &na_attr) == FALSE && na_attr == INVALID_FILE_ATTRIBUTES,
+                  "PathFileExistsAndAttributesW NA path");
             CHECK(pPfeaA("C:\\", (DWORD *)g_ro_page) == FALSE, "PathFileExistsAndAttributesA RO attr");
-            CHECK(pPfeaA((const char *)g_na_page, NULL) == FALSE, "PathFileExistsAndAttributesA NA path");
+            na_attr = 0;
+            CHECK(pPfeaA((const char *)g_na_page, &na_attr) == FALSE && na_attr == INVALID_FILE_ATTRIBUTES,
+                  "PathFileExistsAndAttributesA NA path");
             DWORD attr = 0;
             CHECK(pPfeaW(L"C:\\", &attr) == TRUE && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0, "PathFileExistsAndAttributesW C:\\");
             attr = 0;
@@ -478,6 +505,19 @@ static void test_av02_shlwapi_mf_oleaut(void)
               "SysReAllocString NA src preserves *old");
         CHECK(SysReAllocStringLen(&b, b + 1, 3) == TRUE && wcscmp(b, L"ell") == 0, "SysReAllocStringLen self-slice");
         CHECK(SysReAllocString(&b, NULL) == TRUE && b == NULL, "SysReAllocString NULL frees");
+
+        /* In-place SysReAllocStringLen(&big, NULL, smaller) on RO dedicated-page BSTR must return FALSE without SIGSEGV */
+        BSTR big = SysAllocStringLen(NULL, 131072);
+        CHECK(big != NULL, "SysAllocStringLen 256 KiB");
+        if (big) {
+            DWORD oldp = 0;
+            if (VirtualProtect((BYTE *)big - sizeof(void *), 4096, PAGE_READONLY, &oldp)) {
+                CHECK(SysReAllocStringLen(&big, NULL, 100) == FALSE, "SysReAllocStringLen in-place RO returns FALSE");
+                VirtualProtect((BYTE *)big - sizeof(void *), 4096, oldp, &oldp);
+                CHECK(SysStringLen(big) == 131072, "SysReAllocStringLen in-place RO preserves len");
+            }
+            SysFreeString(big);
+        }
 
         SYSTEMTIME st = { 2025, 6, 0, 15, 12, 30, 0, 0 }, st2;
         double dt = 0.0;

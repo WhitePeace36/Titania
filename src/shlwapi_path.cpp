@@ -954,7 +954,9 @@ static WINAPI BOOL tt_PathFileExistsAndAttributesW(const WCHAR *p, DWORD *attr)
     DWORD inv = INVALID_ATTR;
     if (attr && !tt_poke_copy(attr, &inv, sizeof inv)) return FALSE;
     if (!p) return FALSE;
-    DWORD a = file_attr(p);
+    std::u16string wp;
+    if (!tt_peek_guest_wstr(p, wp)) return FALSE;
+    DWORD a = file_attr((const WCHAR *)wp.c_str());
     if (attr && !tt_poke_copy(attr, &a, sizeof a)) return FALSE;
     return a != INVALID_ATTR;
 }

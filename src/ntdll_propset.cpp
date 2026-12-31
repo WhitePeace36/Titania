@@ -641,9 +641,14 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         GUID tmp = {};
         if (!tt_probe_read_range(d, sizeof(GUID), &pst) || !tt_peek_copy(&tmp, d, sizeof(GUID))) return FALSE;
         auto *g = static_cast<GUID *>(pma_alloc(pma, sizeof(GUID)));
-        if (!g || !tt_mem_writable(g, sizeof(GUID)) || !tt_poke_copy(g, &tmp, sizeof(GUID))) return FALSE;
+        if (!g) return FALSE;
         local.puuid = g;
-        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
+        if (!tt_mem_writable(g, sizeof(GUID)) || !tt_poke_copy(g, &tmp, sizeof(GUID)) ||
+            !tt_poke_copy(pvar, &local, sizeof(local))) {
+            if (!pma) tt_heap_free(g);
+            return FALSE;
+        }
+        return TRUE;
     }
     case VT_LPSTR_: {
         DWORD n = 0;
@@ -651,11 +656,16 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (n && !tt_probe_read_range(d + 4, n, &pst)) return FALSE;
         ULONG alloc_sz = n ? n : 1u;
         auto *s = static_cast<char *>(pma_alloc(pma, alloc_sz));
-        if (!s || !tt_mem_writable(s, alloc_sz) || !propset_guest_memmove(s, d + 4, n)) return FALSE;
+        if (!s) return FALSE;
         char nul = '\0';
-        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul))) return FALSE;
         local.pszVal = s;
-        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
+        if (!tt_mem_writable(s, alloc_sz) || !propset_guest_memmove(s, d + 4, n) ||
+            !tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul)) ||
+            !tt_poke_copy(pvar, &local, sizeof(local))) {
+            if (!pma) tt_heap_free(s);
+            return FALSE;
+        }
+        return TRUE;
     }
     case VT_LPWSTR_: {
         DWORD n = 0;
@@ -667,22 +677,31 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             return FALSE;
         ULONG alloc_bytes = (ULONG)alloc_b64;
         auto *s = static_cast<WCHAR *>(pma_alloc(pma, alloc_bytes));
-        if (!s || !tt_mem_writable(s, alloc_bytes) || !propset_guest_memmove(s, d + 4, total_b)) return FALSE;
+        if (!s) return FALSE;
         WCHAR nul = 0;
-        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul))) return FALSE;
         local.pwszVal = s;
-        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
+        if (!tt_mem_writable(s, alloc_bytes) || !propset_guest_memmove(s, d + 4, total_b) ||
+            !tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul)) ||
+            !tt_poke_copy(pvar, &local, sizeof(local))) {
+            if (!pma) tt_heap_free(s);
+            return FALSE;
+        }
+        return TRUE;
     }
     case VT_BLOB_: {
         DWORD n = 0;
         if (!tt_probe_read_range(d, 4, &pst) || !tt_peek_copy(&n, d, 4)) return FALSE;
         if (n && !tt_probe_read_range(d + 4, n, &pst)) return FALSE;
         BYTE *b = n ? static_cast<BYTE *>(pma_alloc(pma, n)) : nullptr;
-        if (n && (!b || !tt_mem_writable(b, n))) return FALSE;
-        if (!propset_guest_memmove(b, d + 4, n)) return FALSE;
+        if (n && !b) return FALSE;
         local.blob.cb = n;
         local.blob.p = b;
-        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
+        if ((n && !tt_mem_writable(b, n)) || !propset_guest_memmove(b, d + 4, n) ||
+            !tt_poke_copy(pvar, &local, sizeof(local))) {
+            if (!pma && b) tt_heap_free(b);
+            return FALSE;
+        }
+        return TRUE;
     }
     case VT_BSTR_: {
         DWORD n = 0;

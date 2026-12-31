@@ -214,8 +214,16 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
         size_t need = (size_t)n * 2 + BSTR_HDR + 2;
         size_t hsz = tt_heap_size((uint8_t *)cur - BSTR_HDR);
         if (hsz != (size_t)-1 && need <= hsz) {
-            *(DWORD *)((uint8_t *)cur - 4) = n * 2;
-            cur[n] = 0;
+            DWORD old_blen = 0, blen = n * 2;
+            WCHAR nul = 0;
+            if (!tt_mem_writable((uint8_t *)cur - 4, (size_t)n * 2 + 6) ||
+                !tt_peek_copy(&old_blen, (uint8_t *)cur - 4, sizeof old_blen) ||
+                !tt_poke_copy((uint8_t *)cur - 4, &blen, sizeof blen))
+                return FALSE;
+            if (!tt_poke_copy(cur + n, &nul, sizeof nul)) {
+                (void)tt_poke_copy((uint8_t *)cur - 4, &old_blen, sizeof old_blen);
+                return FALSE;
+            }
             return TRUE;
         }
     }
