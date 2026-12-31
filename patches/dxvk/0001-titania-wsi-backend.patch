@@ -359,10 +359,10 @@ index 00000000..6389709c
 +#endif
 diff --git a/src/wsi/titania/wsi_window_titania.cpp b/src/wsi/titania/wsi_window_titania.cpp
 new file mode 100644
-index 00000000..6a0c5387
+index 00000000..a489a6a8
 --- /dev/null
 +++ b/src/wsi/titania/wsi_window_titania.cpp
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +#if defined(DXVK_WSI_TITANIA)
 +
 +#include "wsi_platform_titania.h"
@@ -447,15 +447,16 @@ index 00000000..6a0c5387
 +    if (!api || !api->set_fullscreen || !hWindow)
 +      return false;
 +
++    HMONITOR mon = hMonitor ? hMonitor : getWindowMonitor(hWindow);
++
 +    WsiMode mode = pState ? pState->titania.fullscreenMode : WsiMode{ };
 +    if (!mode.width || !mode.height) {
-+      HMONITOR mon = hMonitor ? hMonitor : getWindowMonitor(hWindow);
 +      if (mon)
 +        getCurrentDisplayMode(mon, &mode);
 +    }
 +
 +    bool ok = api->set_fullscreen(
-+      hWindow, hMonitor, true,
++      hWindow, mon, true,
 +      mode.width, mode.height,
 +      mode.refreshRate.numerator, mode.refreshRate.denominator);
 +

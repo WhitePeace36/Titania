@@ -54,7 +54,7 @@ index 141dc725..01758442 100644
      if (!ret) {
        Logger::warn("D3D11Device::OpenSharedResourceGeneric: Failed to get shared resource info for a texture");
 diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
-index 47dc0b3d..70a3bce8 100644
+index 4e7fcc69..f90457d7 100644
 --- a/src/d3d11/d3d11_main.cpp
 +++ b/src/d3d11/d3d11_main.cpp
 @@ -7,6 +7,9 @@
@@ -67,21 +67,21 @@ index 47dc0b3d..70a3bce8 100644
  
  #ifndef DXVK_TITANIA_NATIVE
  namespace dxvk {
-@@ -155,7 +158,14 @@ extern "C" {
-       }
-       
-       // We'll use the first adapter returned by a DXGI factory
+@@ -156,7 +159,14 @@ extern "C" {
+         }
+ 
+         // We'll use the first adapter returned by a DXGI factory
 +#ifdef DXVK_TITANIA_NATIVE
 +      const GUID iidFactory = __uuidof(IDXGIFactory);
 +      hr = titania::createDxgiFactory1(&iidFactory, reinterpret_cast<void**>(&dxgiFactory));
 +      if (hr == E_NOTIMPL)
-+        hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
+         hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
 +#else
-       hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
++      hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
 +#endif
  
-       if (FAILED(hr)) {
-         Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
+         if (FAILED(hr)) {
+           Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
 diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 index 2da6f5c5..683e3316 100644
 --- a/src/d3d11/d3d11_texture.cpp
@@ -124,6 +124,51 @@ index 2da6f5c5..683e3316 100644
    }
    
    
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index bfaaa222..e687a65d 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -72,8 +72,13 @@ namespace dxvk {
+       }
+ 
+       if (pSharedHandle && *pSharedHandle == nullptr) {
++#ifdef DXVK_TITANIA_NATIVE
++        ExportImageInfo();
++        *pSharedHandle = m_image->sharedHandle();
++#else
+         *pSharedHandle = m_image->sharedHandle();
+         ExportImageInfo();
++#endif
+       }
+ 
+       if ((m_image->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0)
+@@ -730,8 +735,6 @@ namespace dxvk {
+ 
+     if (m_desc.Depth == 1 && m_desc.MipLevels == 1 && m_desc.MultiSample == D3DMULTISAMPLE_NONE &&
+         m_desc.Usage & D3DUSAGE_RENDERTARGET && dxgiFormat != DXGI_FORMAT_UNKNOWN) {
+-      HANDLE ntHandle = openKmtHandle(m_image->sharedHandle());
+-
+       DxvkSharedTextureMetadata metadata;
+ 
+       metadata.Width              = m_desc.Width;
+@@ -747,11 +750,17 @@ namespace dxvk {
+       metadata.MiscFlags          = D3D11_RESOURCE_MISC_SHARED;
+       metadata.TextureLayout      = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+ 
++#ifdef DXVK_TITANIA_NATIVE
++      m_image->setTitaniaSharedMeta(&metadata, sizeof(metadata));
++#else
++      HANDLE ntHandle = openKmtHandle(m_image->sharedHandle());
++
+       if (ntHandle == INVALID_HANDLE_VALUE || !setSharedMetadata(ntHandle, &metadata, sizeof(metadata)))
+         Logger::warn("D3D9: Failed to write shared resource info for a texture");
+ 
+       if (ntHandle != INVALID_HANDLE_VALUE)
+         ::CloseHandle(ntHandle);
++#endif
+     }
+   }
+ 
 diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
 index 4c126725..069da31a 100644
 --- a/src/dxgi/dxgi_factory.cpp
@@ -395,7 +440,7 @@ index 5b285bda..2f4167e3 100644
      std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<>> m_queue;
  
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
-index b3d92546..0992ab03 100644
+index b3d92546..35d89a84 100644
 --- a/src/dxvk/dxvk_image.cpp
 +++ b/src/dxvk/dxvk_image.cpp
 @@ -2,6 +2,11 @@
@@ -502,7 +547,7 @@ index b3d92546..0992ab03 100644
      VkExportMemoryAllocateInfo sharedExport = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
 +#ifdef DXVK_TITANIA_NATIVE
 +    VkImportMemoryFdInfoKHR sharedImportFd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
-+    int importedFd = -1;
++    sharedImportFd.fd = -1;
 +#else
      VkImportMemoryWin32HandleInfoKHR sharedImportWin32 = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
 +#endif
@@ -518,7 +563,7 @@ index b3d92546..0992ab03 100644
  
      if (m_shared && m_info.sharing.mode == DxvkSharedHandleMode::Import) {
 +#ifdef DXVK_TITANIA_NATIVE
-+      importedFd = titania::d3dkmtOpenFd(m_info.sharing.handle, nullptr, nullptr);
++      int importedFd = titania::d3dkmtOpenFd(m_info.sharing.handle, nullptr, nullptr);
 +      if (importedFd < 0)
 +        throw DxvkError("DxvkImage: Failed to open shared D3DKMT memory fd");
 +      sharedImportFd.pNext = std::exchange(sharedMemoryInfo, &sharedImportFd);
@@ -532,7 +577,7 @@ index b3d92546..0992ab03 100644
      }
  
      DxvkAllocationInfo allocationInfo = { };
-@@ -339,13 +420,27 @@ namespace dxvk {
+@@ -339,13 +420,31 @@ namespace dxvk {
      allocationInfo.mode = mode;
  
      if (m_shared)
@@ -547,10 +592,14 @@ index b3d92546..0992ab03 100644
  
 +#ifdef DXVK_TITANIA_NATIVE
 +    try {
-+      return m_allocator->createImageResource(imageInfo, allocationInfo, sharedMemoryInfo);
++      Rc<DxvkResourceAllocation> res = m_allocator->createImageResource(
++        imageInfo, allocationInfo, sharedMemoryInfo);
++      if (sharedImportFd.fd >= 0)
++        ::close(sharedImportFd.fd);
++      return res;
 +    } catch (...) {
-+      if (importedFd >= 0)
-+        ::close(importedFd);
++      if (sharedImportFd.fd >= 0)
++        ::close(sharedImportFd.fd);
 +      throw;
 +    }
 +#else
@@ -560,7 +609,7 @@ index b3d92546..0992ab03 100644
    }
  
  
-@@ -619,10 +714,17 @@ namespace dxvk {
+@@ -619,10 +718,17 @@ namespace dxvk {
      if (sharingInfo.mode == DxvkSharedHandleMode::None)
        return false;
  
@@ -607,7 +656,7 @@ index 5dac215c..d9aab692 100644
  
      std::string createDebugName(const char* name) const;
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
-index 31c1164f..70a3df0c 100644
+index 31c1164f..8ffdf2f4 100644
 --- a/src/dxvk/dxvk_memory.cpp
 +++ b/src/dxvk/dxvk_memory.cpp
 @@ -408,7 +408,7 @@ namespace dxvk {
@@ -619,6 +668,21 @@ index 31c1164f..70a3df0c 100644
      Logger::warn("DxvkResourceAllocation::initKmtHandles: Not implemented on this platform");
  #endif
    }
+@@ -1457,6 +1457,14 @@ namespace dxvk {
+         return DxvkDeviceMemory();
+     }
+ 
++#ifdef DXVK_TITANIA_NATIVE
++    /* Vulkan assumes ownership of an imported opaque FD on vkAllocateMemory success. */
++    for (auto* p = reinterpret_cast<VkBaseOutStructure*>(const_cast<void*>(next)); p; p = p->pNext) {
++      if (p->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR)
++        reinterpret_cast<VkImportMemoryFdInfoKHR*>(p)->fd = -1;
++    }
++#endif
++
+     // Technically redundant if EXT_memory_priority is also supported, but this shouldn't hurt
+     if (m_device->features().extPageableDeviceLocalMemory.pageableDeviceLocalMemory)
+       vk->vkSetDeviceMemoryPriorityEXT(vk->device(), result.memory, priorityInfo.priority);
 diff --git a/src/titania/meson.build b/src/titania/meson.build
 index 85880c4a..52c6f7c1 100644
 --- a/src/titania/meson.build
@@ -632,17 +696,16 @@ index 85880c4a..52c6f7c1 100644
  titania_all_src = titania_src
 diff --git a/src/titania/titania_host_bridge.cpp b/src/titania/titania_host_bridge.cpp
 new file mode 100644
-index 00000000..5b99c653
+index 00000000..91ad268a
 --- /dev/null
 +++ b/src/titania/titania_host_bridge.cpp
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,161 @@
 +#if defined(DXVK_TITANIA_NATIVE)
 +
 +#include "titania_host_bridge.h"
 +
 +#include <atomic>
 +#include <cstring>
-+#include <type_traits>
 +#include <vector>
 +
 +namespace dxvk::titania {
@@ -726,26 +789,11 @@ index 00000000..5b99c653
 +    return TRUE;
 +  }
 +
-+  template<typename T, typename = void>
-+  struct HasDuplicateHandle : std::false_type { };
-+  template<typename T>
-+  struct HasDuplicateHandle<T, std::void_t<decltype(std::declval<const T&>().duplicate_handle)>> : std::true_type { };
-+
-+  template<typename Api>
-+  static HANDLE callDuplicateHandle(const Api* api, HANDLE h, DWORD access) {
-+    if constexpr (HasDuplicateHandle<Api>::value) {
-+      if (api->duplicate_handle)
-+        return reinterpret_cast<HANDLE>(api->duplicate_handle(h, access ? access : 0x00100000u));
-+    }
-+    /* shortcut: fallback when host header/table omits duplicate_handle. */
-+    return h;
-+  }
-+
 +  HANDLE duplicateHandle(HANDLE h, DWORD access) {
 +    const auto* api = getHostApi();
-+    if (!api || !h || h == INVALID_HANDLE_VALUE)
++    if (!api || !api->duplicate_handle || !h || h == INVALID_HANDLE_VALUE)
 +      return nullptr;
-+    return callDuplicateHandle(api, h, access);
++    return reinterpret_cast<HANDLE>(api->duplicate_handle(h, access));
 +  }
 +
 +  BOOL closeHandle(HANDLE h) {
@@ -971,7 +1019,7 @@ index 7d92e8b8..f54b0aed 100644
    struct high_resolution_clock {
      static constexpr bool is_steady = true;
 diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
-index b706dca6..0105a634 100644
+index b706dca6..e816512d 100644
 --- a/src/util/util_win32_compat.h
 +++ b/src/util/util_win32_compat.h
 @@ -6,6 +6,9 @@
@@ -1020,13 +1068,14 @@ index b706dca6..0105a634 100644
  }
  
  inline BOOL DuplicateHandle(
-@@ -53,13 +69,28 @@ inline BOOL DuplicateHandle(
+@@ -53,13 +69,29 @@ inline BOOL DuplicateHandle(
          DWORD dwDesiredAccess,
          BOOL bInheritHandle,
          DWORD dwOptions) {
 +#ifdef DXVK_TITANIA_NATIVE
 +  if (hSourceHandle && lpTargetHandle) {
-+    HANDLE dup = dxvk::titania::duplicateHandle(hSourceHandle, dwDesiredAccess ? dwDesiredAccess : 0x00100000u);
++    DWORD access = (dwOptions & DUPLICATE_SAME_ACCESS) ? 0u : dwDesiredAccess;
++    HANDLE dup = dxvk::titania::duplicateHandle(hSourceHandle, access);
 +    if (dup) {
 +      *lpTargetHandle = dup;
 +      return TRUE;

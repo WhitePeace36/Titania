@@ -121,7 +121,7 @@ index 261d2953..7e67a393 100644
  #define STDMETHOD(name) HRESULT (STDMETHODCALLTYPE *name)
  #define STDMETHOD_(type, name) type (STDMETHODCALLTYPE *name)
 diff --git a/meson.build b/meson.build
-index 27e7098a..fc2fcf81 100644
+index 27e7098a..53c7b91b 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -48,9 +48,16 @@ elif not cpp.check_header('spirv/unified1/spirv.hpp')
@@ -144,10 +144,27 @@ index 27e7098a..fc2fcf81 100644
  
  if platform == 'windows'
    dxvk_so_version = {'name_prefix': ''}
-@@ -173,6 +180,14 @@ else
-   if get_option('native_wayland').allowed()
-     compiler_args += ['-DDXVK_WSI_WAYLAND']
-   endif
+@@ -155,23 +162,32 @@ else
+     './include/native/directx'
+   ]
+ 
+-  lib_sdl3 = dependency('sdl3', required: get_option('native_sdl3'))
+-  lib_sdl2 = dependency('sdl2', required: get_option('native_sdl2'))
+-  lib_glfw = dependency('glfw3', required: get_option('native_glfw'))
+-  if lib_sdl3.found()
+-    compiler_args += ['-DDXVK_WSI_SDL3']
+-  endif
+-  if lib_sdl2.found()
+-    compiler_args += ['-DDXVK_WSI_SDL2']
+-  endif
+-  if lib_glfw.found()
+-    compiler_args += ['-DDXVK_WSI_GLFW']
+-  endif
+-  if get_option('native_xcb').allowed()
+-    compiler_args += ['-DDXVK_WSI_XCB']
+-  endif
+-  if get_option('native_wayland').allowed()
+-    compiler_args += ['-DDXVK_WSI_WAYLAND']
 +  if titania_native
 +    titania_host_inc = get_option('titania_host_inc')
 +    if titania_host_inc != ''
@@ -155,10 +172,28 @@ index 27e7098a..fc2fcf81 100644
 +    endif
 +    compiler_args += ['-DDXVK_TITANIA_NATIVE', '-DDXVK_WSI_TITANIA']
 +    link_args += ['-Wl,--exclude-libs,ALL']
-+  endif
++  else
++    lib_sdl3 = dependency('sdl3', required: get_option('native_sdl3'))
++    lib_sdl2 = dependency('sdl2', required: get_option('native_sdl2'))
++    lib_glfw = dependency('glfw3', required: get_option('native_glfw'))
++    if lib_sdl3.found()
++      compiler_args += ['-DDXVK_WSI_SDL3']
++    endif
++    if lib_sdl2.found()
++      compiler_args += ['-DDXVK_WSI_SDL2']
++    endif
++    if lib_glfw.found()
++      compiler_args += ['-DDXVK_WSI_GLFW']
++    endif
++    if get_option('native_xcb').allowed()
++      compiler_args += ['-DDXVK_WSI_XCB']
++    endif
++    if get_option('native_wayland').allowed()
++      compiler_args += ['-DDXVK_WSI_WAYLAND']
++    endif
+   endif
    
    dxvk_name_prefix = 'dxvk_'
-   dxvk_pkg_prefix = 'dxvk-'
 diff --git a/meson_options.txt b/meson_options.txt
 index a87bed37..01b44b65 100644
 --- a/meson_options.txt
@@ -307,7 +342,7 @@ index 1ae07f77..0f6cd698 100644
  
      D3DKMT_HANDLE local = m_fence->kmtLocal();
 diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
-index 9e3a1263..47dc0b3d 100644
+index 9e3a1263..4e7fcc69 100644
 --- a/src/d3d11/d3d11_main.cpp
 +++ b/src/d3d11/d3d11_main.cpp
 @@ -8,9 +8,11 @@
@@ -409,7 +444,201 @@ index 9e3a1263..47dc0b3d 100644
      }
    }
    
-@@ -450,6 +456,10 @@ extern "C" {
+@@ -120,101 +126,110 @@ extern "C" {
+           ID3D11Device**        ppDevice,
+           D3D_FEATURE_LEVEL*    pFeatureLevel,
+           ID3D11DeviceContext** ppImmediateContext) {
+-    InitReturnPtr(ppDevice);
+-    InitReturnPtr(ppSwapChain);
+-    InitReturnPtr(ppImmediateContext);
++    try {
++      InitReturnPtr(ppDevice);
++      InitReturnPtr(ppSwapChain);
++      InitReturnPtr(ppImmediateContext);
+ 
+-    if (pFeatureLevel)
+-      *pFeatureLevel = D3D_FEATURE_LEVEL(0);
++      if (pFeatureLevel)
++        *pFeatureLevel = D3D_FEATURE_LEVEL(0);
+ 
+-    HRESULT hr;
++      HRESULT hr;
+ 
+-    Com<IDXGIFactory> dxgiFactory = nullptr;
+-    Com<IDXGIAdapter> dxgiAdapter = pAdapter;
+-    Com<ID3D11Device> device      = nullptr;
+-    
+-    if (ppSwapChain && !pSwapChainDesc)
+-      return E_INVALIDARG;
+-    
+-    if (!pAdapter) {
+-      // We'll treat everything as hardware, even if the
+-      // Vulkan device is actually a software device.
+-      if (DriverType != D3D_DRIVER_TYPE_HARDWARE)
+-      {
+-        Logger::warn(str::format("D3D11CreateDevice: Unsupported driver type ", DriverType, ", Flags ", Flags));
+-        if (DriverType == D3D_DRIVER_TYPE_UNKNOWN || DriverType == D3D_DRIVER_TYPE_SOFTWARE)
++      Com<IDXGIFactory> dxgiFactory = nullptr;
++      Com<IDXGIAdapter> dxgiAdapter = pAdapter;
++      Com<ID3D11Device> device      = nullptr;
++
++      if (ppSwapChain && !pSwapChainDesc)
++        return E_INVALIDARG;
++
++      if (!pAdapter) {
++        // We'll treat everything as hardware, even if the
++        // Vulkan device is actually a software device.
++        if (DriverType != D3D_DRIVER_TYPE_HARDWARE)
++        {
++          Logger::warn(str::format("D3D11CreateDevice: Unsupported driver type ", DriverType, ", Flags ", Flags));
++          if (DriverType == D3D_DRIVER_TYPE_UNKNOWN || DriverType == D3D_DRIVER_TYPE_SOFTWARE)
++            return E_INVALIDARG;
++          if (Flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
++            return DXGI_ERROR_UNSUPPORTED;
++        }
++
++        // We'll use the first adapter returned by a DXGI factory
++        hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
++
++        if (FAILED(hr)) {
++          Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
++          return hr;
++        }
++
++        hr = dxgiFactory->EnumAdapters(0, &dxgiAdapter);
++
++        if (FAILED(hr)) {
++          Logger::err("D3D11CreateDevice: No default adapter available");
++          return hr;
++        }
++      } else {
++        // We should be able to query the DXGI factory from the adapter
++        if (FAILED(dxgiAdapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory)))) {
++          Logger::err("D3D11CreateDevice: Failed to query DXGI factory from DXGI adapter");
+           return E_INVALIDARG;
+-        if (Flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+-          return DXGI_ERROR_UNSUPPORTED;
+-      }
+-      
+-      // We'll use the first adapter returned by a DXGI factory
+-      hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
++        }
+ 
+-      if (FAILED(hr)) {
+-        Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
+-        return hr;
++        // In theory we could ignore these, but the Microsoft docs explicitly
++        // state that we need to return E_INVALIDARG in case the arguments are
++        // invalid. Both the driver type and software parameter can only be
++        // set if the adapter itself is unspecified.
++        // See: https://msdn.microsoft.com/en-us/library/windows/desktop/ff476082(v=vs.85).aspx
++        if (DriverType != D3D_DRIVER_TYPE_UNKNOWN || Software)
++          return E_INVALIDARG;
+       }
+ 
+-      hr = dxgiFactory->EnumAdapters(0, &dxgiAdapter);
++      // Create the actual device
++      hr = D3D11InternalCreateDevice(
++        dxgiFactory.ptr(), dxgiAdapter.ptr(),
++        Flags, pFeatureLevels, FeatureLevels,
++        &device);
+ 
+-      if (FAILED(hr)) {
+-        Logger::err("D3D11CreateDevice: No default adapter available");
++      if (FAILED(hr))
+         return hr;
+-      }
+-    } else {
+-      // We should be able to query the DXGI factory from the adapter
+-      if (FAILED(dxgiAdapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory)))) {
+-        Logger::err("D3D11CreateDevice: Failed to query DXGI factory from DXGI adapter");
+-        return E_INVALIDARG;
+-      }
+-      
+-      // In theory we could ignore these, but the Microsoft docs explicitly
+-      // state that we need to return E_INVALIDARG in case the arguments are
+-      // invalid. Both the driver type and software parameter can only be
+-      // set if the adapter itself is unspecified.
+-      // See: https://msdn.microsoft.com/en-us/library/windows/desktop/ff476082(v=vs.85).aspx
+-      if (DriverType != D3D_DRIVER_TYPE_UNKNOWN || Software)
+-        return E_INVALIDARG;
+-    }
+-    
+-    // Create the actual device
+-    hr = D3D11InternalCreateDevice(
+-      dxgiFactory.ptr(), dxgiAdapter.ptr(),
+-      Flags, pFeatureLevels, FeatureLevels,
+-      &device);
+-    
+-    if (FAILED(hr))
+-      return hr;
+-    
+-    // Create the swap chain, if requested
+-    if (ppSwapChain) {
+-      DXGI_SWAP_CHAIN_DESC desc = *pSwapChainDesc;
+-      hr = dxgiFactory->CreateSwapChain(device.ptr(), &desc, ppSwapChain);
+ 
+-      if (FAILED(hr)) {
+-        Logger::err("D3D11CreateDevice: Failed to create swap chain");
+-        return hr;
++      // Create the swap chain, if requested
++      if (ppSwapChain) {
++        DXGI_SWAP_CHAIN_DESC desc = *pSwapChainDesc;
++        hr = dxgiFactory->CreateSwapChain(device.ptr(), &desc, ppSwapChain);
++
++        if (FAILED(hr)) {
++          Logger::err("D3D11CreateDevice: Failed to create swap chain");
++          return hr;
++        }
+       }
++
++      // Write back whatever info the application requested
++      if (pFeatureLevel)
++        *pFeatureLevel = device->GetFeatureLevel();
++
++      if (ppDevice)
++        *ppDevice = device.ref();
++
++      if (ppImmediateContext)
++        device->GetImmediateContext(ppImmediateContext);
++
++      // If we were unable to write back the device and the
++      // swap chain, the application has no way of working
++      // with the device so we should report S_FALSE here.
++      if (!ppDevice && !ppImmediateContext && !ppSwapChain)
++        return S_FALSE;
++
++      return S_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return E_FAIL;
++    } catch (const std::bad_alloc&) {
++      return E_OUTOFMEMORY;
++    } catch (...) {
++      return E_FAIL;
+     }
+-    
+-    // Write back whatever info the application requested
+-    if (pFeatureLevel)
+-      *pFeatureLevel = device->GetFeatureLevel();
+-    
+-    if (ppDevice)
+-      *ppDevice = device.ref();
+-    
+-    if (ppImmediateContext)
+-      device->GetImmediateContext(ppImmediateContext);
+-
+-    // If we were unable to write back the device and the
+-    // swap chain, the application has no way of working
+-    // with the device so we should report S_FALSE here.
+-    if (!ppDevice && !ppImmediateContext && !ppSwapChain)
+-      return S_FALSE;
+-    
+-    return S_OK;
+   }
+   
+ 
+@@ -450,6 +465,10 @@ extern "C" {
      } catch (const DxvkError& e) {
        Logger::err("D3D11On12CreateDevice: Failed to create D3D11 device");
        return E_FAIL;
@@ -455,6 +684,42 @@ index 8f2bc998..758e1eea 100644
      }
  
      D3DKMT_HANDLE local = texture->GetImage()->storage()->kmtLocal();
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 279cfcf1..8c27cab8 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -180,15 +180,24 @@ namespace dxvk {
+     const DXGI_SWAP_CHAIN_DESC1*    pDesc,
+     const UINT*                     pNodeMasks,
+           IUnknown* const*          ppPresentQueues) {
+-    if (m_desc.Format != pDesc->Format)
+-      m_presenter->setSurfaceFormat(GetSurfaceFormat(pDesc->Format));
++    try {
++      if (m_desc.Format != pDesc->Format)
++        m_presenter->setSurfaceFormat(GetSurfaceFormat(pDesc->Format));
+ 
+-    if (m_desc.Width != pDesc->Width || m_desc.Height != pDesc->Height)
+-      m_presenter->setSurfaceExtent({ pDesc->Width, pDesc->Height });
++      if (m_desc.Width != pDesc->Width || m_desc.Height != pDesc->Height)
++        m_presenter->setSurfaceExtent({ pDesc->Width, pDesc->Height });
+ 
+-    m_desc = *pDesc;
+-    CreateBackBuffers();
+-    return S_OK;
++      m_desc = *pDesc;
++      CreateBackBuffers();
++      return S_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return E_FAIL;
++    } catch (const std::bad_alloc&) {
++      return E_OUTOFMEMORY;
++    } catch (...) {
++      return E_FAIL;
++    }
+   }
+ 
+ 
 diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
 index af2b7b27..813e17a6 100644
 --- a/src/d3d11/meson.build
@@ -1038,3 +1303,16 @@ index 00000000..5d68190a
 +}
 +
 +#endif
+diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+index 47ca4684..ae20874b 100644
+--- a/src/wsi/meson.build
++++ b/src/wsi/meson.build
+@@ -25,7 +25,7 @@ wsi_deps = [ dep_displayinfo ]
+ if platform == 'windows'
+   lib_setupapi = cpp.find_library('setupapi')
+   wsi_deps += [ lib_setupapi ]
+-else
++elif not titania_native
+   wsi_deps += [
+     lib_sdl3.partial_dependency(compile_args: true, includes: true),
+     lib_sdl2.partial_dependency(compile_args: true, includes: true),
