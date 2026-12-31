@@ -8848,16 +8848,11 @@ static WINAPI TT_NOSP void tt_WakeByAddressSingle(void *addr)
 typedef union { void *Ptr; } INIT_ONCE;
 TT_COLD_FN static uintptr_t init_once_wait(uintptr_t p, uintptr_t v) { return (uintptr_t)tt_WaitOnAddress((void *)p, &v, sizeof v, INFINITE); }
 
-TT_COLD_FN TT_NOSP static uintptr_t init_once_bad_pending(uintptr_t p, uintptr_t st)
+TT_COLD_FN TT_NOSP static uintptr_t init_once_bad_fault(uintptr_t write, uintptr_t)
 {
-    ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
-    tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);
-    return FALSE;
-}
-TT_COLD_FN TT_NOSP static uintptr_t init_once_bad_read(uintptr_t p, uintptr_t st)
-{
-    ULONG_PTR info[2] = { 0, (ULONG_PTR)p };
-    tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);
+    const bool gp = tt_peek_fault_vm < 0;
+    ULONG_PTR info[2] = { !gp && write, gp ? ~(ULONG_PTR)0 : (ULONG_PTR)tt_peek_fault_addr };
+    tt_RaiseException(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u, 0, 2, info);
     return FALSE;
 }
 
@@ -8907,10 +8902,10 @@ static inline BOOL init_once_store_pending(BOOL *pending, BOOL val, bool probe_p
 {
     if (probe_pending) {
         NTSTATUS st = 0;
-        if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+        if (__builtin_expect(!tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
         if (__builtin_expect(!tt_poke(pending, val), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
         return TRUE;
     }
     *pending = val;
@@ -8924,41 +8919,44 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
     if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
         void *vp = NULL;
         if (__builtin_expect(!tt_peek_ptr(p, &vp), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_read, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 0, 0);
         __atomic_signal_fence(__ATOMIC_ACQUIRE);
         uintptr_t v = (uintptr_t)vp;
         if ((v & 3) != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL */); return FALSE; }
         if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_pending, ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
         return init_once_store_pending(pending, FALSE, probe_pending);
     }
     for (;;) {
         void *vp = NULL;
         if (__builtin_expect(!tt_peek_ptr(p, &vp), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_read, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 0, 0);
         __atomic_signal_fence(__ATOMIC_ACQUIRE);
         uintptr_t v = (uintptr_t)vp;
         switch (v & 3) {
         case 0:
             if (probe_pending) {
                 NTSTATUS st = 0;
-                if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
-                    return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+                if (__builtin_expect(!tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
+                    return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
             }
             {
                 int cr = init_once_try_cas(p, &v, (flags & 2) ? 3 : 1);
                 if (__builtin_expect(cr < 0, 0))
-                    return (BOOL)TT_COLD_CALL(init_once_bad_pending, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+                    return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
                 if (cr == 1) {
                     if (probe_pending) {
                         if (__builtin_expect(!tt_poke(pending, (BOOL)TRUE), 0)) {
-                            uintptr_t st = (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
+                            const int fvm = tt_peek_fault_vm;
+                            const uintptr_t fa = tt_peek_fault_addr;
                             if (!(flags & 2)) {
                                 uintptr_t exp = 1;
                                 if (init_once_try_cas(p, &exp, 0) == 1)
                                     tt_WakeByAddressAll(p);
                             }
-                            return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, st);
+                            tt_peek_fault_vm = fvm;
+                            tt_peek_fault_addr = fa;
+                            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
                         }
                         return TRUE;
                     }
@@ -8973,7 +8971,7 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
             continue;
         case 2:
             if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
-                return (BOOL)TT_COLD_CALL(init_once_bad_pending, ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+                return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
             return init_once_store_pending(pending, FALSE, probe_pending);
         default:  /* an asynchronous one: only async callers may join */
             if (!(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -8998,7 +8996,7 @@ static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
     for (;;) {
         void *vp = NULL;
         if (__builtin_expect(!tt_peek_ptr(p, &vp), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_read, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 0, 0);
         __atomic_signal_fence(__ATOMIC_ACQUIRE);
         uintptr_t v = (uintptr_t)vp;
         if ((v & 3) == 1 || (v & 3) == 3) {
@@ -9008,7 +9006,7 @@ static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
             }
             int cr = init_once_try_cas(p, &v, nv);
             if (__builtin_expect(cr < 0, 0))
-                return (BOOL)TT_COLD_CALL(init_once_bad_pending, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+                return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
             if (cr == 0) continue;
             tt_WakeByAddressAll(p);
             return TRUE;
@@ -9036,9 +9034,12 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
     }
     void *v = NULL;
     if (ctx && __builtin_expect(!tt_peek_ptr(ctx, &v), 0)) {
-        uintptr_t st = (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
+        const int fvm = tt_peek_fault_vm;
+        const uintptr_t fa = tt_peek_fault_addr;
         init_once_complete_safe(once, 4, NULL);
-        return TT_COLD_CALL(init_once_bad_read, (uintptr_t)ctx, st);
+        tt_peek_fault_vm = fvm;
+        tt_peek_fault_addr = fa;
+        return TT_COLD_CALL(init_once_bad_fault, 0, 0);
     }
     BOOL ok;
     /* Win11 26100 parity (callback_exceptions_1440 NEVER_BACK): no SEH/thread-end unwind cleanup;
@@ -9054,9 +9055,9 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
         }
         int r = init_once_complete_safe(once, 0, v);
         if (__builtin_expect(r < 0, 0))
-            return TT_COLD_CALL(init_once_bad_pending, (uintptr_t)once, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return TT_COLD_CALL(init_once_bad_fault, 1, 0);
         if (ctx && __builtin_expect(!tt_poke(ctx, v), 0))
-            return TT_COLD_CALL(init_once_bad_pending, (uintptr_t)ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return TT_COLD_CALL(init_once_bad_fault, 1, 0);
         return TRUE;
     }
     init_once_complete_safe(once, 4, NULL);
@@ -9068,12 +9069,12 @@ __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(IN
     if (__builtin_expect(!once, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     void *vp = NULL;
     if (__builtin_expect(!tt_peek_ptr(&once->Ptr, &vp), 0))
-        return (BOOL)TT_COLD_CALL(init_once_bad_read, once, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+        return (BOOL)TT_COLD_CALL(init_once_bad_fault, 0, 0);
     __atomic_signal_fence(__ATOMIC_ACQUIRE);
     uintptr_t v = (uintptr_t)vp;
     if ((v & 3) == 2) {   /* done: the common case, a leaf (TT_COLD_CALL) */
         if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
-            return (BOOL)TT_COLD_CALL(init_once_bad_pending, ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            return (BOOL)TT_COLD_CALL(init_once_bad_fault, 1, 0);
         return TRUE;
     }
     if (__builtin_expect(!fn, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

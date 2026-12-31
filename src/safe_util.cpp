@@ -226,8 +226,10 @@ extern "C" WINAPI __attribute__((noinline, no_stack_protector)) void *tt_com_out
 WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
 bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
 {
-    tt_peek_fault_vm = 0;
-    if (!p || (unit != 1 && unit != 2)) return false;
+    if (__builtin_expect(!p || (unit != 1 && unit != 2), 0)) {
+        tt_set_probe_fault(reinterpret_cast<uintptr_t>(p));
+        return false;
+    }
     if (max == 0) {
         if (len) *len = 0;
         return true;
@@ -237,7 +239,10 @@ bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
     uintptr_t a = reinterpret_cast<uintptr_t>(p);
     size_t n = 0;
     while (n < max) {
-        if (a > UINTPTR_MAX - (unit - 1)) return false;
+        if (__builtin_expect(a > UINTPTR_MAX - (unit - 1), 0)) {
+            tt_set_probe_fault(a);
+            return false;
+        }
         size_t rem_units = max - n;
         size_t chunk = 1;
         if (unit == 1 || (a & 4095u) <= 4094u) {
@@ -275,7 +280,10 @@ bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
             return true;
         }
         size_t adv = chunk * unit;
-        if (adv > UINTPTR_MAX - a) return false;
+        if (__builtin_expect(adv > UINTPTR_MAX - a, 0)) {
+            tt_set_probe_fault(a);
+            return false;
+        }
         a += adv;
     }
     if (len) *len = n;
@@ -287,19 +295,18 @@ static inline __attribute__((always_inline)) tt_probe_str_status
 peek_cstr_impl(const void *p, StrT &out, size_t max_units, bool clamp_user)
 {
     constexpr size_t unit = sizeof(typename StrT::value_type);
-    tt_peek_fault_vm = 0;
     out.clear();
-    if (!p) return TT_PROBE_STR_NULL;
+    if (__builtin_expect(!p, 0)) { tt_set_probe_fault(0); return TT_PROBE_STR_NULL; }
     if (!max_units) return TT_PROBE_STR_TOO_LONG;
     uintptr_t a = reinterpret_cast<uintptr_t>(p);
     size_t scan = max_units;
     bool clamped = false;
     if (clamp_user) {
         uintptr_t umax = tt_probe_user_max();
-        if (a > umax) return TT_PROBE_STR_FAULT;
+        if (__builtin_expect(a > umax, 0)) { tt_set_probe_fault(a); return TT_PROBE_STR_FAULT; }
         uintptr_t rem = umax - a;
         size_t user_units = (rem < UINTPTR_MAX) ? static_cast<size_t>((rem + 1) / unit) : static_cast<size_t>(rem / unit);
-        if (!user_units) return TT_PROBE_STR_FAULT;
+        if (__builtin_expect(!user_units, 0)) { tt_set_probe_fault(a); return TT_PROBE_STR_FAULT; }
         if (user_units < scan) {
             scan = user_units;
             clamped = true;
@@ -309,7 +316,8 @@ peek_cstr_impl(const void *p, StrT &out, size_t max_units, bool clamp_user)
     const uint8_t *cbuf = reinterpret_cast<const uint8_t *>(wbuf);
     size_t n = 0;
     while (n < scan) {
-        if (a > UINTPTR_MAX - (unit - 1)) {
+        if (__builtin_expect(a > UINTPTR_MAX - (unit - 1), 0)) {
+            tt_set_probe_fault(a);
             out.clear();
             return TT_PROBE_STR_FAULT;
         }
@@ -361,17 +369,20 @@ peek_cstr_impl(const void *p, StrT &out, size_t max_units, bool clamp_user)
         n += chunk;
         if (n == scan) {
             out.clear();
-            return clamped ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
+            if (clamped) { tt_set_probe_fault(a + chunk * unit); return TT_PROBE_STR_FAULT; }
+            return TT_PROBE_STR_TOO_LONG;
         }
         size_t adv = chunk * unit;
-        if (adv > UINTPTR_MAX - a) {
+        if (__builtin_expect(adv > UINTPTR_MAX - a, 0)) {
+            tt_set_probe_fault(a);
             out.clear();
             return TT_PROBE_STR_FAULT;
         }
         a += adv;
     }
     out.clear();
-    return clamped ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
+    if (clamped) { tt_set_probe_fault(a); return TT_PROBE_STR_FAULT; }
+    return TT_PROBE_STR_TOO_LONG;
 }
 
 WINAPI tt_probe_str_status tt_peek_cstr_u8(const char *p, std::string &out, size_t max_units, bool clamp_user)

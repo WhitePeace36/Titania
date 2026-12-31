@@ -28,6 +28,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/guid.h"
 #include "util/host_io.h"
 #include "util/mb_tail.h"
@@ -10512,7 +10513,7 @@ static BOOL pnp_drp_query_false(const WCHAR *path, BOOL *out)
     if (bad_path) { tt_raise_av(false, path); return FALSE; }
     if (out) {
         BOOL v = FALSE;
-        if (!tt_mem_writable(out, sizeof(BOOL)) || !tt_poke_copy(out, &v, sizeof(v))) { tt_raise_av(true, out); return FALSE; }
+        if (!tt_mem_writable(out, sizeof(BOOL)) || !tt_poke_copy(out, &v, sizeof(v))) { tt_raise_guest_fault(true); return FALSE; }
     }
     set_error(0);
     return TRUE;

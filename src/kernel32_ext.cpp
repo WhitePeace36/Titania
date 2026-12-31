@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -229,17 +230,14 @@ static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 |
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus_ms() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }   /* = RelationGroup (bug: the CPUs Linux could have) */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp: 0-XMM rdtscp/sched_getcpu */
-extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
 static WINAPI TT_NOSP __attribute__((noinline, cold)) bool proc_num_fault_ms(void *p, NTSTATUS st)
 {
     /* x86 asks the system and drops its status: no exception, nothing written (q1440.procnum.*.null and .100, own-tests
      * test_hunt5_vm_sync:244/269 for a guard page). A read-only page is not recorded there: it raises as before */
     if (!TT_64 && (st != (NTSTATUS)0xC0000005 || !tt_mem_readable(p, sizeof(PROCESSOR_NUMBER_)))) return false;
     for (;;) {
-        uintptr_t base = (uintptr_t)p;
-        uintptr_t fa = base && tt_peek_fault_addr >= base && tt_peek_fault_addr < base + sizeof(PROCESSOR_NUMBER_)
-                       ? tt_peek_fault_addr : base;
-        ULONG_PTR info[2] = { 1, (ULONG_PTR)fa };
+        const bool gp = tt_peek_fault_vm < 0;
+        ULONG_PTR info[2] = { !gp, gp ? ~(ULONG_PTR)0 : (ULONG_PTR)tt_peek_fault_addr };
         tt_RaiseException((DWORD)st, 0, 2, info);
         if (st != (NTSTATUS)0x80000001) return false;
         st = (NTSTATUS)0xC0000005;
@@ -249,7 +247,7 @@ static WINAPI TT_NOSP __attribute__((noinline, cold)) bool proc_num_fault_ms(voi
 static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p)
 {
     NTSTATUS pst = (NTSTATUS)0xC0000005;
-    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0))
+    if (__builtin_expect(!tt_probe_write_range(p, sizeof *p, &pst), 0))
         if (!proc_num_fault_ms(p, pst)) return;
     DWORD cpu = tt_current_cpu_rdtscp_ms();
     p->Group = 0;
@@ -6613,9 +6611,8 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 WINAPI __attribute__((no_stack_protector)) bool tt_mem_readable(const void *p, size_t n)
 {
     if (!n) return true;
-    if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;   /* wraps around */
+    if (__builtin_expect(!a || last < a, 0)) { tt_set_probe_fault(a); return false; }   /* NULL or wraps around */
     for (;;) {
         uint8_t b;
         if (!tt_peek_u8((const void *)a, &b)) return false;
@@ -6626,9 +6623,8 @@ WINAPI __attribute__((no_stack_protector)) bool tt_mem_readable(const void *p, s
 WINAPI __attribute__((no_stack_protector)) bool tt_mem_writable(void *p, size_t n)
 {
     if (!n) return true;
-    if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;   /* wraps around */
+    if (__builtin_expect(!a || last < a, 0)) { tt_set_probe_fault(a); return false; }   /* NULL or wraps around */
     for (;;) {
         if (!tt_touch_write_byte((void *)a)) return false;
         if ((a | 4095u) >= last) return true;
@@ -6758,11 +6754,6 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
             extern bool tt_spawn_obj_ended(tt_object *o);
             if (!tt_process_is_self(o.get())) pid = tt_spawn_obj_ended(o.get()) ? 0x7FFFFFFF : o->u.process.pid;
         }
-        if (!info || !tt_mem_writable(info, sizeof(APP_MEMORY_INFORMATION_))) {
-            ULONG_PTR ei[2] = { 1, (ULONG_PTR)info };
-            tt_RaiseException(0xC0000005u, 0, 2, ei);
-            return FALSE;
-        }
         if (!pid) { extern bool tt_vm_away_drain_sync(void); tt_vm_away_drain_sync(); }
         static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "RssShmem:", "VmSwap:" };
         SIZE_T v[5];
@@ -6773,8 +6764,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         uint64_t avail = !sysinfo(&si) ? (uint64_t)si.freeram * (uint64_t)si.mem_unit : (1ull << 30);
         APP_MEMORY_INFORMATION_ ami = { avail, priv, peak, tot };
         if (!tt_poke_copy(info, &ami, sizeof ami)) {
-            ULONG_PTR ei[2] = { 1, (ULONG_PTR)info };
-            tt_RaiseException(0xC0000005u, 0, 2, ei);
+            tt_raise_guest_fault(true);
             return FALSE;
         }
         return TRUE;

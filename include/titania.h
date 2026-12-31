@@ -838,7 +838,19 @@ static inline __attribute__((always_inline)) bool tt_peek_ptr(const void *a, voi
 fault:
     return false;
 }
-extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_peek_fault_vm;   /* kernel32_heap.cpp / seh*.cpp: 1 if tt_peek_* consumed a PAGE_GUARD */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_peek_fault_vm;   /* kernel32_heap.cpp / seh*.cpp: 1 if tt_peek_* consumed a PAGE_GUARD, -1 on x64 #GP */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_peek_fault_addr; /* kernel32_heap.cpp / seh*.cpp */
+static inline void tt_set_probe_fault(uintptr_t a)
+{
+#ifdef __x86_64__
+    const bool nc = ((int64_t)(a << 16) >> 16) != (int64_t)a;
+    tt_peek_fault_vm = nc ? -1 : 0;
+    tt_peek_fault_addr = nc ? ~(uintptr_t)0 : a;
+#else
+    tt_peek_fault_vm = 0;
+    tt_peek_fault_addr = a;
+#endif
+}
 uintptr_t tt_max_app_address(void);     /* kernel32_vm.cpp */
 void tt_vm_seal_above_user_limit(void); /* kernel32_vm.cpp: reserve unmapped gaps above user_limit (32-bit non-LAA) */
 void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off); /* kernel32_vm.cpp: mmap guaranteed <= tt_max_app_address() */
@@ -858,12 +870,14 @@ static inline __attribute__((always_inline)) uintptr_t tt_probe_user_max(void)
 static inline __attribute__((always_inline)) bool tt_probe_read_i64(const LONGLONG *p, int64_t *out, NTSTATUS *status)
 {
     uintptr_t a = (uintptr_t)p;
-    if ((a & 3u) != 0) {
+    if (__builtin_expect((a & 3u) != 0, 0)) {
+        tt_set_probe_fault(a);
         if (status) *status = (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
         return false;
     }
     uintptr_t max = tt_probe_user_max();
-    if (!a || a > max || a + sizeof(int64_t) - 1 < a || a + sizeof(int64_t) - 1 > max) {
+    if (__builtin_expect(!a || a > max || a + sizeof(int64_t) - 1 < a || a + sizeof(int64_t) - 1 > max, 0)) {
+        tt_set_probe_fault(a);
         *status = STATUS_ACCESS_VIOLATION;
         return false;
     }
@@ -893,7 +907,8 @@ static inline __attribute__((always_inline)) bool tt_probe_write_range(void *p, 
     uintptr_t a = (uintptr_t)p;
     uintptr_t max = tt_probe_user_max();
     uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
+    if (__builtin_expect(!a || a > max || last < a || last > max, 0)) {
+        tt_set_probe_fault(a);
         *status = STATUS_ACCESS_VIOLATION;
         return false;
     }
@@ -928,7 +943,8 @@ static inline __attribute__((always_inline)) bool tt_probe_read_range(const void
     uintptr_t a = (uintptr_t)p;
     uintptr_t max = tt_probe_user_max();
     uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
+    if (__builtin_expect(!a || a > max || last < a || last > max, 0)) {
+        tt_set_probe_fault(a);
         *status = STATUS_ACCESS_VIOLATION;
         return false;
     }
@@ -950,7 +966,8 @@ static inline __attribute__((always_inline)) bool tt_probe_read_range(const void
 static inline __attribute__((always_inline)) bool tt_probe_read_aligned(const void *p, size_t len, size_t align, NTSTATUS *status)
 {
     if (!len) return true;
-    if (align > 1 && (((uintptr_t)p) & (align - 1)) != 0) {
+    if (__builtin_expect(align > 1 && (((uintptr_t)p) & (align - 1)) != 0, 0)) {
+        tt_set_probe_fault((uintptr_t)p);
         if (status) *status = (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
         return false;
     }
@@ -959,7 +976,8 @@ static inline __attribute__((always_inline)) bool tt_probe_read_aligned(const vo
 static inline __attribute__((always_inline)) bool tt_probe_write_aligned(void *p, size_t len, size_t align, NTSTATUS *status)
 {
     if (!len) return true;
-    if (align > 1 && (((uintptr_t)p) & (align - 1)) != 0) {
+    if (__builtin_expect(align > 1 && (((uintptr_t)p) & (align - 1)) != 0, 0)) {
+        tt_set_probe_fault((uintptr_t)p);
         if (status) *status = (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
         return false;
     }
@@ -986,11 +1004,11 @@ static inline bool tt_probe_read_val(const T *p, T *out, NTSTATUS *status)
     uintptr_t a = (uintptr_t)p;
     uintptr_t max = tt_probe_user_max();
     uintptr_t last = a + sizeof(T) - 1u;
-    if (!a || a > max || last < a || last > max) {
+    if (__builtin_expect(!a || a > max || last < a || last > max, 0)) {
+        tt_set_probe_fault(a);
         if (status) *status = STATUS_ACCESS_VIOLATION;
         return false;
     }
-    tt_peek_fault_vm = 0;
     if (!tt_probe_peek_copy(out, p, sizeof(T))) {
         if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
         return false;
@@ -1003,11 +1021,11 @@ static inline __attribute__((always_inline)) bool tt_probe_write_val(T *p, const
     uintptr_t a = (uintptr_t)p;
     uintptr_t max = tt_probe_user_max();
     uintptr_t last = a + sizeof(T) - 1u;
-    if (!a || a > max || last < a || last > max) {
+    if (__builtin_expect(!a || a > max || last < a || last > max, 0)) {
+        tt_set_probe_fault(a);
         if (status) *status = STATUS_ACCESS_VIOLATION;
         return false;
     }
-    tt_peek_fault_vm = 0;
     bool ok;
     if constexpr (std::is_trivially_copyable_v<T> && sizeof(T) == 1) {
         uint8_t raw;
@@ -1043,16 +1061,17 @@ static inline bool tt_probe_unicode_string(const UNICODE_STRING *us, std::u16str
     uintptr_t a = (uintptr_t)u.Buffer;
     uintptr_t max = tt_probe_user_max();
     uintptr_t last = a + (size_t)u.Length - 1u;
-    if (!a || a > max || last < a || last > max) {
+    if (__builtin_expect(!a || a > max || last < a || last > max, 0)) {
+        tt_set_probe_fault(a);
         if (status) *status = STATUS_ACCESS_VIOLATION;
         return false;
     }
     size_t n = (size_t)u.Length / 2u;
     if (n && !tt::try_str_reset_resize(out, n)) {
+        tt_set_probe_fault(0);
         if (status) *status = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
         return false;
     }
-    tt_peek_fault_vm = 0;
     if (n && !tt_probe_peek_copy(&out[0], u.Buffer, n * 2u)) {
         out.clear();
         if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
@@ -1060,7 +1079,6 @@ static inline bool tt_probe_unicode_string(const UNICODE_STRING *us, std::u16str
     }
     if (u.Length & 1u) {
         uint8_t tail = 0;
-        tt_peek_fault_vm = 0;
         if (!tt_probe_peek_copy(&tail, (const uint8_t *)u.Buffer + n * 2u, 1u)) {
             out.clear();
             if (status) *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;

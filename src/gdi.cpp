@@ -1814,11 +1814,11 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
     WORD core[4];
     BIH hdr;
     bool readable = tt_peek_copy(&bsz, bih, sizeof bsz) && (bsz == 12 ? tt_peek_copy(core, (const uint8_t *)bih + 4, sizeof core) : (bsz && bsz < 40) || tt_peek_copy(&hdr, bih, sizeof hdr));
-    if (!readable) { tt_raise_av(false, bih); return nullptr; }
+    if (!readable) { tt_raise_guest_fault(false); return nullptr; }
     if (bi && usage > 2 && bsz <= 124) return nullptr;
     dib_header info;
     bool fill = (init & 4 /* CBM_INIT */) && bits && bi;
-    if (fill && !dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return nullptr; }
+    if (fill && !dib_fetch(bi, usage, &info)) { tt_raise_guest_fault(false); return nullptr; }
     LONG w, h;
     if (bsz == 12) { w = core[0]; h = core[1]; }
     else if (bsz >= 40 || !bsz) {
@@ -2034,10 +2034,10 @@ static WINAPI __attribute__((noinline)) int get_dibits_impl(HDC hdc, HGDIOBJ hb,
     DWORD bsz = 0;
     WORD cw16[4] = {};
     BIH hdr = {};
-    if (!tt_peek_copy(&bsz, bi, sizeof bsz)) { tt_raise_av(false, bi); return 0; }
+    if (!tt_peek_copy(&bsz, bi, sizeof bsz)) { tt_raise_guest_fault(false); return 0; }
     if (bsz != 12 && !valid_bih_size(bsz)) return 0;
     bool core = bsz == 12;
-    if (!(core ? tt_peek_copy(cw16, (const uint8_t *)bi + 4, sizeof cw16) : tt_peek_copy(&hdr, bi, sizeof hdr))) { tt_raise_av(false, bi); return 0; }
+    if (!(core ? tt_peek_copy(cw16, (const uint8_t *)bi + 4, sizeof cw16) : tt_peek_copy(&hdr, bi, sizeof hdr))) { tt_raise_guest_fault(false); return 0; }
     hdr.biSize = bsz;
     {
         gdi_shared_guard_ms sg;
@@ -2128,7 +2128,7 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     std::unique_ptr<SetDibScratch> sc(new (std::nothrow) SetDibScratch());
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     dib_header &info = sc->info;
-    if (!dib_fetch(bi, usage, &info)) { sc.reset(); tt_raise_av(false, bi); return 0; }
+    if (!dib_fetch(bi, usage, &info)) { sc.reset(); tt_raise_guest_fault(false); return 0; }
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
     dib_info &d = sc->d;

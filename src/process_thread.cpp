@@ -807,16 +807,8 @@ static BOOL write_proc_affinity_out(DWORD_PTR *pm, DWORD_PTR *sm, DWORD_PTR proc
 {
     if (!pm || !sm) { tt_raise_av(true, nullptr); return FALSE; }
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(pm, sizeof *pm, &pst)) {
-        if (pst == (NTSTATUS)0x80000001) tt_raise_guest_fault(true);
-        else tt_raise_av(true, pm);
-        return FALSE;
-    }
-    if (!tt_probe_write_range(sm, sizeof *sm, &pst)) {
-        if (pst == (NTSTATUS)0x80000001) tt_raise_guest_fault(true);
-        else tt_raise_av(true, sm);
-        return FALSE;
-    }
+    if (!tt_probe_write_range(pm, sizeof *pm, &pst)) { tt_raise_guest_fault(true); return FALSE; }
+    if (!tt_probe_write_range(sm, sizeof *sm, &pst)) { tt_raise_guest_fault(true); return FALSE; }
     if (!tt_poke_copy(pm, &proc, sizeof proc)) { tt_raise_guest_fault(true); return FALSE; }
     if (!tt_poke_copy(sm, &sys, sizeof sys)) { tt_raise_guest_fault(true); return FALSE; }
     return TRUE;

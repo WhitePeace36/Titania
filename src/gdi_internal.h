@@ -6,6 +6,7 @@
 #include "xwindow.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -13,7 +14,7 @@
 static inline RECT rect_arg(const RECT *r)
 {
     RECT rc;
-    while (!tt_copy_short(&rc, r, sizeof rc)) tt_raise_av(false, r);
+    while (!tt_copy_short(&rc, r, sizeof rc)) tt_raise_guest_fault(false);
     return rc;
 }
 #include <math.h>

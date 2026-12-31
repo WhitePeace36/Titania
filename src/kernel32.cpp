@@ -23,6 +23,7 @@
 #include "timezones.h"
 #include "nt_io.h"   /* tt_poke */
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
 #include "util/keep_errno.h"
 #include <algorithm>
 #include <memory>
@@ -2309,20 +2310,13 @@ static WINAPI TT_NOSP BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *
         }
         own = tt_process_is_self(o.get());
     }
-    /* Windows writes both outputs directly without a NULL guard, faulting with STATUS_ACCESS_VIOLATION (Win11 26100) */
-    if (!flags || !tt_mem_writable(flags, sizeof *flags)) {
-        ULONG_PTR info[2] = { 1, (ULONG_PTR)flags };
-        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-    }
-    if (!permanent || !tt_mem_writable(permanent, sizeof *permanent)) {
-        ULONG_PTR info[2] = { 1, (ULONG_PTR)permanent };
-        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-    }
     /* PROCESS_DEP_ENABLE, with DISABLE_ATL_THUNK_EMULATION for a 32-bit program linked with /NXCOMPAT (recorded: q1440.table.*, "dep=3,1"). 1
      * for a 64-bit program and for another process: not recorded */
     const DWORD set = __atomic_load_n(&dep_flags, __ATOMIC_ACQUIRE);
-    *flags = TT_64 || !own ? 1 : set ? set : tt_program_nx ? 3 : 1;
-    *permanent = TRUE;
+    const DWORD fv = TT_64 || !own ? 1 : set ? set : tt_program_nx ? 3 : 1;
+    /* Windows writes both outputs directly without a NULL guard, faulting with STATUS_ACCESS_VIOLATION (Win11 26100) */
+    if (__builtin_expect(!tt_poke(flags, fv), 0)) { tt_raise_guest_fault(true); return FALSE; }
+    if (__builtin_expect(!tt_poke(permanent, (BOOL)TRUE), 0)) { tt_raise_guest_fault(true); return FALSE; }
     return TRUE;
 }
 static WINAPI int tt_GetSystemDEPPolicy(void) { TT_LEAF(); return 1; }       /* AlwaysOn */

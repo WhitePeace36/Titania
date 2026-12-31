@@ -14,6 +14,7 @@
 #include "nls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include <string>
 #include <vector>
 
@@ -148,7 +149,7 @@ static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
     WCHAR *prev = NULL;
     if (!tt_env_adopt_peb_block(env, old ? &prev : NULL)) return ST_NO_MEMORY;
     /* the block is the current one also when old cannot be written (Win11 26100, sweep130 env2.RtlSetCurrentEnvironment.old_*) */
-    if (old && !tt_poke(old, prev)) tt_raise_av(true, old);
+    if (old && !tt_poke(old, prev)) tt_raise_guest_fault(true);
     return ST_SUCCESS;
 }
 

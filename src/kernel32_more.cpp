@@ -15,6 +15,7 @@
 #include "console_session.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
 #include "util/handle_rights.h"
@@ -1637,7 +1638,7 @@ static WINAPI BOOL tt_GetCurrentConsoleFont(HANDLE h, BOOL max, CONSOLE_FONT_INF
 {
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!info || !tt_mem_writable(info, sizeof *info)) { tt_raise_av(true, info); return FALSE; }   /* (sweep125) */
+    if (!tt_mem_writable(info, sizeof *info)) { tt_raise_guest_fault(true); return FALSE; }   /* (sweep125) */
     info->nFont = 0;
     if (max) {
         extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);

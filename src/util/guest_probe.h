@@ -29,7 +29,6 @@ static inline void tt_raise_av(bool is_write = false, const void *addr = nullptr
 static inline __attribute__((always_inline)) bool tt_probe_read(const void *p, size_t n)
 {
     if (!n) return true;
-    if (!p) return false;
     NTSTATUS st = 0;
     return tt_probe_read_range(p, n, &st);
 }
@@ -37,7 +36,6 @@ static inline __attribute__((always_inline)) bool tt_probe_read(const void *p, s
 static inline __attribute__((always_inline)) bool tt_probe_write(void *p, size_t n)
 {
     if (!n) return true;
-    if (!p) return false;
     NTSTATUS st = 0;
     return tt_probe_write_range(p, n, &st);
 }
@@ -45,7 +43,6 @@ static inline __attribute__((always_inline)) bool tt_probe_write(void *p, size_t
 template <typename T>
 static inline __attribute__((always_inline)) bool tt_probe_read_val(const T *p, T *out)
 {
-    if (!p) return false;
     NTSTATUS st = 0;
     return tt_probe_read_val(p, out, &st);
 }
@@ -53,7 +50,6 @@ static inline __attribute__((always_inline)) bool tt_probe_read_val(const T *p, 
 template <typename T>
 static inline __attribute__((always_inline)) bool tt_probe_write_val(T *p, const T &val)
 {
-    if (!p) return false;
     NTSTATUS st = 0;
     return tt_probe_write_val(p, val, &st);
 }
@@ -70,14 +66,14 @@ enum tt_probe_str_status {
 
 static inline WINAPI tt_probe_str_status tt_probe_user_strnlen(const void *p, size_t unit, size_t max_units, size_t *len_out)
 {
-    if (!p) return TT_PROBE_STR_NULL;
+    if (!p) { tt_set_probe_fault(0); return TT_PROBE_STR_NULL; }
     if (!max_units) return TT_PROBE_STR_TOO_LONG;
     uintptr_t a = (uintptr_t)p;
     uintptr_t umax = tt_probe_user_max();
-    if (a > umax) return TT_PROBE_STR_FAULT;
+    if (a > umax) { tt_set_probe_fault(a); return TT_PROBE_STR_FAULT; }
     uintptr_t rem = umax - a;
     size_t user_units = (rem < UINTPTR_MAX) ? (size_t)((rem + 1) / unit) : (size_t)(rem / unit);
-    if (!user_units) return TT_PROBE_STR_FAULT;
+    if (!user_units) { tt_set_probe_fault(a); return TT_PROBE_STR_FAULT; }
     size_t scan = max_units < user_units ? max_units : user_units;
     size_t len = 0;
     if (!tt_safe_strnlen(p, unit, scan, &len)) return TT_PROBE_STR_FAULT;
@@ -85,7 +81,8 @@ static inline WINAPI tt_probe_str_status tt_probe_user_strnlen(const void *p, si
         if (len_out) *len_out = len;
         return TT_PROBE_STR_OK;
     }
-    return scan < max_units ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
+    if (scan < max_units) { tt_set_probe_fault(a + scan * unit); return TT_PROBE_STR_FAULT; }
+    return TT_PROBE_STR_TOO_LONG;
 }
 
 /* Out-of-line WINAPI helpers (defined in src/ntdll_rtl_ext.cpp) so tt_peek_table entries stay in a single

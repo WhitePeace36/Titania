@@ -10,6 +10,7 @@
 #include "thread_times.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/readlink_str.h"
 #include "util/try_alloc.h"
@@ -189,7 +190,7 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
     }
     /* Windows writes the handle last: with NULL or another bad pointer the call raises (recorded), and the thread stays profiled (recorded for NULL) */
     if (tt_poke(out, h)) return 0;
-    tt_raise_av(true, out);
+    tt_raise_guest_fault(true);
     return ST_ACCESS_VIOLATION;
 }
 
@@ -242,7 +243,7 @@ WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, PERF_DATA *
     if (flags & ~3u) return ST_INVALID_PARAMETER_2;
     if (!d) return ST_INVALID_PARAMETER_3;
     uint32_t head;   /* Size, Version, HwCountersCount */
-    if (!tt_peek_u32((const uint32_t *)d, &head)) { tt_raise_av(false, d); return ST_ACCESS_VIOLATION; }
+    if (!tt_peek_u32((const uint32_t *)d, &head)) { tt_raise_guest_fault(false); return ST_ACCESS_VIOLATION; }
     if ((uint16_t)head != sizeof *d) return ST_INVALID_BUFFER_SIZE;
     if ((uint8_t)(head >> 16) != 1) return ST_INVALID_PARAMETER_3;
     if (!h) {   /* Windows' handle is an address, read after the first store */

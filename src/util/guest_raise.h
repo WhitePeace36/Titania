@@ -9,7 +9,6 @@
 
 #include "guest_copy.h"
 
-extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* raises the fault that the tt_peek_*, tt_poke_* or tt_mem_* just before met */

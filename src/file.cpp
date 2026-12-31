@@ -19,6 +19,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/host_clock.h"
 #include "util/host_move.h"
 #include "util/host_stat.h"
@@ -5448,7 +5449,7 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
         BY_HANDLE_FILE_INFORMATION out{};
         out.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
         out.nNumberOfLinks = 1;
-        if (!fi || !tt_poke_copy(fi, &out, sizeof out)) { o = tt::Ref(); tt_raise_av(true, fi); return FALSE; }
+        if (!tt_poke_copy(fi, &out, sizeof out)) { o = tt::Ref(); tt_raise_guest_fault(true); return FALSE; }
         return TRUE;
     }
     if (fd < 0) {

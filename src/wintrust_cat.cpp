@@ -12,6 +12,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/host_io.h"
@@ -1528,7 +1529,7 @@ struct SIP_DISPATCH_LOCAL_ {
 static WINAPI LONG tt_SoftpubInitialize(PROV_DATA *pd)
 {
     PROV_DATA pds{};
-    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     DWORD step_err = 0;
     if (!pds.padwTrustStepErrors ||
         !tt_mem_readable(pds.padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_WVTINIT_ + 1) * sizeof(DWORD)) ||
@@ -1540,12 +1541,11 @@ static WINAPI LONG tt_SoftpubInitialize(PROV_DATA *pd)
 static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
 {
     PROV_DATA pds{};
-    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (!pds.pWintrustData) { tt_raise_av(0, nullptr); return 1; }
     DWORD *step_errs = pds.padwTrustStepErrors;
-    if (!step_errs ||
-        !tt_mem_writable(step_errs, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD))) {
-        tt_raise_av(1, step_errs);
+    if (!tt_mem_writable(step_errs, (TRUSTERROR_STEP_FINAL_OBJPROV_ + 1) * sizeof(DWORD))) {
+        tt_raise_guest_fault(true);
         return 1; /* S_FALSE */
     }
     auto set_err = [&](DWORD err) -> LONG {
@@ -1637,19 +1637,18 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
 }
 static WINAPI LONG tt_SoftpubLoadSignature(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof *pd)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     return 0;
 }
 static WINAPI LONG tt_WintrustCertificateTrust(PROV_DATA *pd)
 {
     PROV_DATA pds{};
-    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (pds.csSigners == 0 || !pds.pasSigners) {
         DWORD err = TRUST_E_NOSIGNATURE_;
-        if (!pds.padwTrustStepErrors ||
-            !tt_mem_writable(pds.padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_CERTPROV_ + 1) * sizeof(DWORD)) ||
+        if (!tt_mem_writable(pds.padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_CERTPROV_ + 1) * sizeof(DWORD)) ||
             !tt_poke_copy(pds.padwTrustStepErrors + TRUSTERROR_STEP_FINAL_CERTPROV_, &err, sizeof err)) {
-            tt_raise_av(1, pds.padwTrustStepErrors);
+            tt_raise_guest_fault(true);
             return 1;
         }
         return 1; /* S_FALSE */
@@ -1659,8 +1658,8 @@ static WINAPI LONG tt_WintrustCertificateTrust(PROV_DATA *pd)
 static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cidx)
 {
     PROV_DATA pds{};
-    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) {
-        tt_raise_av(0, pd);
+    if (!tt_peek_copy(&pds, pd, sizeof pds)) {
+        tt_raise_guest_fault(false);
         return fail(ERROR_INVALID_PARAMETER);
     }
     if (pds.cbStruct < sizeof pds || pds.cbStruct > sizeof pds + 256)
@@ -1690,14 +1689,14 @@ static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, D
 }
 static WINAPI LONG tt_SoftpubDefCertInit(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof *pd)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) return 1; /* S_FALSE */
     return 0;
 }
 static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
 {
     PROV_DATA pds{};
-    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (pds.cbStruct < sizeof pds || pds.cbStruct > sizeof pds + 256) return 1; /* S_FALSE */
     if (pds.pPDSip && pds.psPfns && tt_mem_writable(pds.pPDSip, sizeof(PROVDATA_SIP_)) &&
         tt_mem_readable(pds.psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree) + sizeof(void *))) {
@@ -1719,12 +1718,12 @@ static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
 }
 static WINAPI LONG tt_SoftpubAuthenticode(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof *pd)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     return (LONG)pd->dwFinalError;
 }
 static WINAPI LONG tt_SoftpubDumpStructure(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof *pd)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     return 0;
 }
 static WINAPI LONG tt_HTTPSCertificateTrust(PROV_DATA *pd) { return tt_WintrustCertificateTrust(pd); }
@@ -1734,7 +1733,7 @@ static WINAPI LONG tt_GenericChainFinalProv(PROV_DATA *pd) { return tt_SoftpubAu
 static WINAPI LONG tt_DriverInitializePolicy(PROV_DATA *pd) { return tt_SoftpubInitialize(pd); }
 static WINAPI LONG tt_DriverFinalPolicy(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof *pd)) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
@@ -1744,14 +1743,14 @@ static WINAPI LONG tt_DriverFinalPolicy(PROV_DATA *pd)
 static WINAPI LONG tt_DriverCleanupPolicy(PROV_DATA *pd) { return tt_SoftpubCleanup(pd); }
 static WINAPI LONG tt_OfficeInitializePolicy(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof(DWORD))) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof(DWORD))
         return (LONG)E_INVALIDARG_;
     return tt_SoftpubInitialize(pd);
 }
 static WINAPI LONG tt_OfficeCleanupPolicy(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (!tt_mem_readable(pd, sizeof(DWORD))) { tt_raise_guest_fault(false); return (LONG)E_INVALIDARG_; }
     if (pd->cbStruct < sizeof(DWORD))
         return (LONG)E_INVALIDARG_;
     return tt_SoftpubCleanup(pd);

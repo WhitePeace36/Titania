@@ -23,6 +23,7 @@
 #include "util/host_io.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/keep_errno.h"
 #include "util/sa_copy.h"
 #include "util/mb_tail.h"
@@ -1369,12 +1370,12 @@ void destroy(void *p)
  * the console answered (sweep125 conbuf, sweep119 concount). No lock held */
 template <class T> bool put(T *p, const T &v)
 {
-    if (!p || !tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) { tt_raise_av(true, p); return false; }
+    if (!tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) { tt_raise_guest_fault(true); return false; }
     return true;
 }
 template <class T> bool take(const T *p, T *v)
 {
-    if (!p || !tt_mem_readable(p, sizeof *v) || !tt_peek_copy(v, p, sizeof *v)) { tt_raise_av(false, p); return false; }
+    if (!tt_mem_readable(p, sizeof *v) || !tt_peek_copy(v, p, sizeof *v)) { tt_raise_guest_fault(false); return false; }
     return true;
 }
 /* a console A function's text, or bytes written to the terminal: the console output code page */
@@ -2033,7 +2034,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     for (size_t dy = 0; dy < (whole ? 1 : rh); dy++) {
         CHAR_INFO_ *row = ci ? ci + (size_t)(at.Y + dy) * (size_t)size.X + (size_t)at.X : nullptr;
         size_t bytes = whole ? total_bytes : row_bytes;
-        if (!row || !(write ? tt_mem_readable(row, bytes) : tt_mem_writable(row, bytes))) { tt_raise_av(!write, row); return FALSE; }
+        if (!(write ? tt_mem_readable(row, bytes) : tt_mem_writable(row, bytes))) { tt_raise_guest_fault(!write); return FALSE; }
     }
     CHAR_INFO_ *host = (CHAR_INFO_ *)malloc(total_bytes);
     if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -2042,7 +2043,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
             CHAR_INFO_ *row = ci + (size_t)(at.Y + dy) * (size_t)size.X + (size_t)at.X;
             if (!tt_peek_copy(host + dy * rw, row, row_bytes)) {
                 free(host);
-                tt_raise_av(false, row);
+                tt_raise_guest_fault(false);
                 return FALSE;
             }
         }
@@ -2087,7 +2088,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
             CHAR_INFO_ *row = ci + (size_t)(at.Y + dy) * (size_t)size.X + (size_t)at.X;
             if (!tt_poke_copy(row, host + dy * rw, copy_bytes)) {
                 free(host);
-                tt_raise_av(true, row);
+                tt_raise_guest_fault(true);
                 return FALSE;
             }
         }
