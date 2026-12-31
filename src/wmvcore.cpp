@@ -3530,11 +3530,13 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
     {
         if (periodic) {
             typedef BOOL (WINAPI *rs_t)(HANDLE, LONG, LONG *);
-            static const rs_t fn = (rs_t)tt_builtin_lookup("kernel32", "ReleaseSemaphore");
+            static void *fn_s;
+            const rs_t fn = (rs_t)tt_cached_builtin(&fn_s, "kernel32", "ReleaseSemaphore");
             if (fn) fn(h, 1, nullptr);
         } else {
             typedef BOOL (WINAPI *se_t)(HANDLE);
-            static const se_t fn = (se_t)tt_builtin_lookup("kernel32", "SetEvent");
+            static void *fn_s;
+            const se_t fn = (se_t)tt_cached_builtin(&fn_s, "kernel32", "SetEvent");
             if (fn) fn(h);
         }
     }

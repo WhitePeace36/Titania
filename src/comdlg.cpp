@@ -1187,15 +1187,25 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
     typedef HRESULT (WINAPI *oi_t)(void *);
     typedef void (WINAPI *ou_t)(void);
     const WCHAR *cls = (const WCHAR *)u"TitaniaOfnHost";
-    static bool regged = [&]() {
-        tt_load_library("comdlg32.dll", nullptr);
-        struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
-        wc.proc = (void *)ofn_headless_wndproc;
-        wc.name = cls;
-        if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
-        return true;
-    }();
-    (void)regged;
+    static uint8_t regged = 0;
+    if (!__atomic_load_n(&regged, __ATOMIC_ACQUIRE)) {
+        struct Init {
+            static WINAPI __attribute__((noinline, cold)) void run(const WCHAR *c)
+            {
+                static bool done = [&]() {
+                    tt_load_library("comdlg32.dll", nullptr);
+                    struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
+                    wc.proc = (void *)ofn_headless_wndproc;
+                    wc.name = c;
+                    if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
+                    return true;
+                }();
+                (void)done;
+                __atomic_store_n(&regged, 1, __ATOMIC_RELEASE);
+            }
+        };
+        Init::run(cls);
+    }
     auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
     auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
     auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
@@ -2418,16 +2428,26 @@ protected:
             if (tt_load_library("comdlg32.dll", nullptr))
                 __atomic_store_n(&comdlg32_loaded, true, __ATOMIC_RELEASE);
         }
-        static const bool regged = [&]() {
-            if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) {
-                struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
-                wc.proc = (void *)headless_dlg_wndproc; wc.name = cls; rfn(&wc);
-                wc.proc = (void *)float_sink_wndproc; wc.name = cls_sink; rfn(&wc);
-                wc.proc = (void *)float_sink_wndproc; wc.name = cls_radio; rfn(&wc);
-            }
-            return true;
-        }();
-        (void)regged;
+        static uint8_t regged = 0;
+        if (!__atomic_load_n(&regged, __ATOMIC_ACQUIRE)) {
+            struct Init {
+                static WINAPI __attribute__((noinline, cold)) void run(const WCHAR *c1, const WCHAR *c2, const WCHAR *c3)
+                {
+                    static const bool done = [&]() {
+                        if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) {
+                            struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
+                            wc.proc = (void *)headless_dlg_wndproc; wc.name = c1; rfn(&wc);
+                            wc.proc = (void *)float_sink_wndproc; wc.name = c2; rfn(&wc);
+                            wc.proc = (void *)float_sink_wndproc; wc.name = c3; rfn(&wc);
+                        }
+                        return true;
+                    }();
+                    (void)done;
+                    __atomic_store_n(&regged, 1, __ATOMIC_RELEASE);
+                }
+            };
+            Init::run(cls, cls_sink, cls_radio);
+        }
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
         auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
         auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");

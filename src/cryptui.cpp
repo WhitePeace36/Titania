@@ -399,7 +399,19 @@ struct SignCtxTracker {
     uint64_t next_gen = 0;
     std::unordered_map<CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *, SignCtxEntry> live;
 };
-static SignCtxTracker &sign_ctx_tracker() { static SignCtxTracker s; return s; }
+static SignCtxTracker *g_sign_ctx_tracker = nullptr;
+static WINAPI __attribute__((noinline, cold)) SignCtxTracker *sign_ctx_tracker_init_slow()
+{
+    alignas(SignCtxTracker) static unsigned char buf[sizeof(SignCtxTracker)];
+    static SignCtxTracker *s = new (buf) SignCtxTracker();
+    __atomic_store_n(&g_sign_ctx_tracker, s, __ATOMIC_RELEASE);
+    return s;
+}
+static SignCtxTracker &sign_ctx_tracker()
+{
+    SignCtxTracker *p = __atomic_load_n(&g_sign_ctx_tracker, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *sign_ctx_tracker_init_slow();
+}
 
 static int open_host_file_ro(const WCHAR *win_path)
 {
@@ -1977,7 +1989,19 @@ struct NoDsTracker {
     uint64_t next_gen = 0;
     std::unordered_map<void *, NoDsCertReq *> live;
 };
-static NoDsTracker &nods_tracker() { static NoDsTracker t; return t; }
+static NoDsTracker *g_nods_tracker = nullptr;
+static WINAPI __attribute__((noinline, cold)) NoDsTracker *nods_tracker_init_slow()
+{
+    alignas(NoDsTracker) static unsigned char buf[sizeof(NoDsTracker)];
+    static NoDsTracker *s = new (buf) NoDsTracker();
+    __atomic_store_n(&g_nods_tracker, s, __ATOMIC_RELEASE);
+    return s;
+}
+static NoDsTracker &nods_tracker()
+{
+    NoDsTracker *p = __atomic_load_n(&g_nods_tracker, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *nods_tracker_init_slow();
+}
 
 static const cr::CERT_CONTEXT *create_local_self_signed_cert(const WCHAR *friendly_cn)
 {

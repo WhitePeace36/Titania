@@ -594,10 +594,24 @@ HRESULT pv_copy(PV *d, const PV *s, int depth)
 
 typedef int (WINAPI *mbwc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
 typedef int (WINAPI *wcmb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-UINT acp() { static const UINT cp = api<UINT (WINAPI *)()>("kernel32", "GetACP")(); return cp; }
+static UINT g_acp = 0;
+static WINAPI __attribute__((noinline, cold)) UINT acp_init_slow()
+{
+    static void *s;
+    auto fn = (UINT (WINAPI *)())tt_cached_builtin(&s, "kernel32", "GetACP");
+    UINT cp = fn ? fn() : 1252u;
+    __atomic_store_n(&g_acp, cp, __ATOMIC_RELAXED);
+    return cp;
+}
+UINT acp()
+{
+    UINT cp = __atomic_load_n(&g_acp, __ATOMIC_RELAXED);
+    return __builtin_expect(cp != 0, 1) ? cp : acp_init_slow();
+}
 ustr mb_to_u(const char *s, size_t n, UINT cp)
 {
-    static const mbwc_t f = api<mbwc_t>("kernel32", "MultiByteToWideChar");
+    static void *f_s;
+    const mbwc_t f = (mbwc_t)tt_cached_builtin(&f_s, "kernel32", "MultiByteToWideChar");
     if (!n) return ustr();
     int k = f(cp, 0, s, (int)n, nullptr, 0);
     if (k <= 0) { ustr r; for (size_t i = 0; i < n; i++) r += (char16_t)(uint8_t)s[i]; return r; }
@@ -607,7 +621,8 @@ ustr mb_to_u(const char *s, size_t n, UINT cp)
 }
 std::string u_to_mb(const ustr &s, UINT cp)
 {
-    static const wcmb_t f = api<wcmb_t>("kernel32", "WideCharToMultiByte");
+    static void *f_s;
+    const wcmb_t f = (wcmb_t)tt_cached_builtin(&f_s, "kernel32", "WideCharToMultiByte");
     if (s.empty()) return std::string();
     int k = f(cp, 0, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
     if (k <= 0) return std::string();
@@ -992,7 +1007,8 @@ public:
     static ustr fold_name(const ustr &n)
     {
         typedef WCHAR (WINAPI *upcase_t)(WCHAR);
-        static const upcase_t upf = api<upcase_t>("ntdll", "RtlUpcaseUnicodeChar");
+        static void *upf_s;
+        const upcase_t upf = (upcase_t)tt_cached_builtin(&upf_s, "ntdll", "RtlUpcaseUnicodeChar");
         ustr r;
         r.resize(n.size());
         for (size_t i = 0; i < n.size(); i++) {

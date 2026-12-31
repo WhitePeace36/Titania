@@ -274,12 +274,19 @@ struct AptWorkerSlot {
 };
 
 static pthread_mutex_t g_apt_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<HWND, std::vector<AptWorkerSlot *>> &apt_worker_map()
+using AptWorkerMap = std::unordered_map<HWND, std::vector<AptWorkerSlot *>>;
+static AptWorkerMap *g_apt_worker_map = nullptr;
+static WINAPI __attribute__((noinline, cold)) AptWorkerMap *apt_worker_map_init_slow()
 {
-    using M = std::unordered_map<HWND, std::vector<AptWorkerSlot *>>;
-    alignas(M) static unsigned char buf[sizeof(M)];
-    static M *m = new (buf) M();
-    return *m;
+    alignas(AptWorkerMap) static unsigned char buf[sizeof(AptWorkerMap)];
+    static AptWorkerMap *m = new (buf) AptWorkerMap();
+    __atomic_store_n(&g_apt_worker_map, m, __ATOMIC_RELEASE);
+    return m;
+}
+static AptWorkerMap &apt_worker_map()
+{
+    AptWorkerMap *p = __atomic_load_n(&g_apt_worker_map, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *apt_worker_map_init_slow();
 }
 
 static void apt_worker_register(HWND h, AptWorkerSlot *s)
@@ -395,12 +402,19 @@ static bool           g_mshtml_wnd_key_ok = false;
 /* Weak-token registry for WM_MSHTML_DOC_READY so queued async notifications never pin HtmlDocumentObj alive. */
 static pthread_mutex_t g_doc_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t g_doc_next_token = 1;
-static std::unordered_map<uintptr_t, IMshtmlDocumentHost *> &doc_host_registry()
+using DocHostRegMap = std::unordered_map<uintptr_t, IMshtmlDocumentHost *>;
+static DocHostRegMap *g_doc_host_registry = nullptr;
+static WINAPI __attribute__((noinline, cold)) DocHostRegMap *doc_host_registry_init_slow()
 {
-    using M = std::unordered_map<uintptr_t, IMshtmlDocumentHost *>;
-    alignas(M) static unsigned char buf[sizeof(M)];
-    static M *m = new (buf) M();
-    return *m;
+    alignas(DocHostRegMap) static unsigned char buf[sizeof(DocHostRegMap)];
+    static DocHostRegMap *m = new (buf) DocHostRegMap();
+    __atomic_store_n(&g_doc_host_registry, m, __ATOMIC_RELEASE);
+    return m;
+}
+static DocHostRegMap &doc_host_registry()
+{
+    DocHostRegMap *p = __atomic_load_n(&g_doc_host_registry, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *doc_host_registry_init_slow();
 }
 
 uintptr_t tt_mshtml_register_doc_host(IMshtmlDocumentHost *host)
@@ -1344,18 +1358,23 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
     return S_OK;
 }
 
+static size_t g_xhr_max_body = 0;
+static WINAPI __attribute__((noinline, cold)) size_t mshtml_xhr_max_body_init_slow()
+{
+    size_t cap = SIZE_MAX;
+    if (getenv("TITANIA_TEST_HOOKS")) {
+        if (const char *s = getenv("TITANIA_TEST_XHR_MAX_BODY")) {
+            unsigned long long v = strtoull(s, nullptr, 10);
+            if (v > 0 && v < (unsigned long long)SIZE_MAX) cap = (size_t)v;
+        }
+    }
+    __atomic_store_n(&g_xhr_max_body, cap, __ATOMIC_RELAXED);
+    return cap;
+}
 static size_t mshtml_xhr_max_body()
 {
-    static const size_t cap = []() -> size_t {
-        if (getenv("TITANIA_TEST_HOOKS")) {
-            if (const char *s = getenv("TITANIA_TEST_XHR_MAX_BODY")) {
-                unsigned long long v = strtoull(s, nullptr, 10);
-                if (v > 0 && v < (unsigned long long)SIZE_MAX) return (size_t)v;
-            }
-        }
-        return SIZE_MAX;
-    }();
-    return cap;
+    size_t cap = __atomic_load_n(&g_xhr_max_body, __ATOMIC_RELAXED);
+    return __builtin_expect(cap != 0, 1) ? cap : mshtml_xhr_max_body_init_slow();
 }
 
 static HRESULT read_http_body_all(tt_http_req *r, tt::TryBuf &out)

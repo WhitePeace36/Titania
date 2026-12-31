@@ -829,7 +829,8 @@ static WINAPI DWORD tt_NetValidateName(LPCWSTR server, LPCWSTR name, LPCWSTR acc
     auto dns_validate = [&](int fmt) -> DWORD {
         if (nm.empty()) return ERROR_INVALID_NAME;
         typedef LONG (WINAPI *dns_val_t)(const WCHAR *, int);
-        static dns_val_t fn = (dns_val_t)tt_builtin_lookup("dnsapi", "DnsValidateName_W");
+        static void *fn_s;
+        dns_val_t fn = (dns_val_t)tt_cached_builtin(&fn_s, "dnsapi", "DnsValidateName_W");
         if (fn) return (DWORD)fn((const WCHAR *)nm.c_str(), fmt);
         return valid_dns_hostname(nm) ? (DWORD)NERR_Success_ : (DWORD)ERROR_INVALID_NAME;
     };
@@ -1044,10 +1045,18 @@ struct NetExtState {
     }
 };
 
+static NetExtState *g_ext_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) NetExtState *ext_state_init_slow()
+{
+    alignas(NetExtState) static unsigned char buf[sizeof(NetExtState)];
+    static NetExtState *s = new (buf) NetExtState();
+    __atomic_store_n(&g_ext_state, s, __ATOMIC_RELEASE);
+    return s;
+}
 static NetExtState &ext_state()
 {
-    static NetExtState *s = new NetExtState();
-    return *s;
+    NetExtState *p = __atomic_load_n(&g_ext_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *ext_state_init_slow();
 }
 
 struct NET_GUID_ { BYTE b[16]; };

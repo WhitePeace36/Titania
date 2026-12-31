@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <string>
+#include <new>
 
 /* Shared /sys/class/tpm/tpm0 inspection used by WMI Win32_Tpm and tbs.dll so TPM presence/version always agree. */
 struct tt_tpm_info {
@@ -67,8 +68,19 @@ static inline tt_tpm_info tt_probe_host_tpm(void)
     return r;
 }
 
+struct tt_tpm_cache {
+    static inline const tt_tpm_info *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) const tt_tpm_info *init_slow()
+    {
+        alignas(tt_tpm_info) static unsigned char storage[sizeof(tt_tpm_info)];
+        static const tt_tpm_info *s = new (storage) tt_tpm_info(tt_probe_host_tpm());
+        __atomic_store_n(&ptr, s, __ATOMIC_RELEASE);
+        return s;
+    }
+};
+
 inline const tt_tpm_info &tt_host_tpm(void)
 {
-    static const tt_tpm_info cached = tt_probe_host_tpm();
-    return cached;
+    const tt_tpm_info *p = __atomic_load_n(&tt_tpm_cache::ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *tt_tpm_cache::init_slow();
 }

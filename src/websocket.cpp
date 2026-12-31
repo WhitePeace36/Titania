@@ -609,18 +609,23 @@ bool build_wire_frame(int op, bool fin, bool mask, const BYTE *payload, size_t l
     return true;
 }
 
+static size_t g_ws_max_rx_raw = 0;
+static WINAPI __attribute__((noinline, cold)) size_t ws_max_rx_raw_init_slow()
+{
+    size_t cap = SIZE_MAX;
+    if (getenv("TITANIA_TEST_HOOKS")) {
+        if (const char *s = getenv("TITANIA_TEST_WS_RX_MAX")) {
+            unsigned long long v = strtoull(s, nullptr, 10);
+            if (v > 0 && v < SIZE_MAX) cap = (size_t)v;
+        }
+    }
+    __atomic_store_n(&g_ws_max_rx_raw, cap, __ATOMIC_RELAXED);
+    return cap;
+}
 size_t ws_max_rx_raw()
 {
-    static const size_t cap = []() -> size_t {
-        if (getenv("TITANIA_TEST_HOOKS")) {
-            if (const char *s = getenv("TITANIA_TEST_WS_RX_MAX")) {
-                unsigned long long v = strtoull(s, nullptr, 10);
-                if (v > 0 && v < SIZE_MAX) return (size_t)v;
-            }
-        }
-        return SIZE_MAX;
-    }();
-    return cap;
+    size_t cap = __atomic_load_n(&g_ws_max_rx_raw, __ATOMIC_RELAXED);
+    return __builtin_expect(cap != 0, 1) ? cap : ws_max_rx_raw_init_slow();
 }
 
 void compact_rx_raw(WsHandle *h)

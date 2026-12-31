@@ -1589,11 +1589,18 @@ struct FwState {
     }
 };
 
-WINAPI FwState &fw_state()
+static FwState *g_fw_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) FwState *fw_state_init_slow()
 {
     alignas(FwState) static unsigned char buf[sizeof(FwState)];
     static FwState *s = new (buf) FwState();
-    return *s;
+    __atomic_store_n(&g_fw_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+WINAPI FwState &fw_state()
+{
+    FwState *p = __atomic_load_n(&g_fw_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *fw_state_init_slow();
 }
 
 /* runs fn under m and returns its result (the lock is released before the caller stores it anywhere) */

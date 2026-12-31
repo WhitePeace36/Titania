@@ -1237,9 +1237,10 @@ static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *dioc_t)(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    static dioc_t pDIOC = (dioc_t)tt_builtin_lookup("kernel32", "DeviceIoControl");
-    static ch_t pCH = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *pCFW_s, *pDIOC_s, *pCH_s;
+    cfw_t pCFW = (cfw_t)tt_cached_builtin(&pCFW_s, "kernel32", "CreateFileW");
+    dioc_t pDIOC = (dioc_t)tt_cached_builtin(&pDIOC_s, "kernel32", "DeviceIoControl");
+    ch_t pCH = (ch_t)tt_cached_builtin(&pCH_s, "kernel32", "CloseHandle");
     if (pCFW && pDIOC && pCH) {
         std::u16string dir_w = mp_w;
         if (dir_w.size() > 3 && dir_w.back() == u'\\') dir_w.pop_back();
@@ -1303,9 +1304,10 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *dioc_t)(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    static dioc_t pDIOC = (dioc_t)tt_builtin_lookup("kernel32", "DeviceIoControl");
-    static ch_t pCH = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *pCFW_s, *pDIOC_s, *pCH_s;
+    cfw_t pCFW = (cfw_t)tt_cached_builtin(&pCFW_s, "kernel32", "CreateFileW");
+    dioc_t pDIOC = (dioc_t)tt_cached_builtin(&pDIOC_s, "kernel32", "DeviceIoControl");
+    ch_t pCH = (ch_t)tt_cached_builtin(&pCH_s, "kernel32", "CloseHandle");
     {
         tt::ScopedWrLock lk(g_dosdev_lock);
         auto it = g_vol_mounts.find(to_lower_ascii(ms));
@@ -3386,15 +3388,21 @@ static void *mailslot_async_watcher(void *arg)
     return nullptr;
 }
 
+static int8_t g_mailslot_fail_watcher = -1;
+static WINAPI __attribute__((noinline, cold)) int8_t mailslot_fail_watcher_init_slow()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *f = getenv("TITANIA_TEST_MAILSLOT_WATCHER_FAIL");
+    int8_t v = (h && h[0] == '1' && f && f[0] == '1') ? 1 : 0;
+    __atomic_store_n(&g_mailslot_fail_watcher, v, __ATOMIC_RELAXED);
+    return v;
+}
 static bool mailslot_ensure_watcher_locked(mailslot_core *c)
 {
     if (c->watcher_running) return true;
     if (!c->hdr) return false;
-    static const bool fail_watcher = [] {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *f = getenv("TITANIA_TEST_MAILSLOT_WATCHER_FAIL");
-        return h && h[0] == '1' && f && f[0] == '1';
-    }();
-    if (__builtin_expect(fail_watcher, 0)) return false;
+    int8_t fw = __atomic_load_n(&g_mailslot_fail_watcher, __ATOMIC_RELAXED);
+    if (__builtin_expect(fw < 0, 0)) fw = mailslot_fail_watcher_init_slow();
+    if (__builtin_expect(fw != 0, 0)) return false;
     mailslot_core_ref(c);
     pthread_t t;
     pthread_attr_t a;

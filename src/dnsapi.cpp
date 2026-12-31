@@ -1309,7 +1309,8 @@ typedef BOOL (WINAPI *QueueUserWorkItem_t)(DWORD (WINAPI *)(void *), void *, ULO
 bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
 {
     if (!tt_thread_has_teb()) return tt_tp_queue_work_internal(fn, arg);
-    static const QueueUserWorkItem_t quwi = (QueueUserWorkItem_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
+    static void *quwi_s;
+    const QueueUserWorkItem_t quwi = (QueueUserWorkItem_t)tt_cached_builtin(&quwi_s, "kernel32", "QueueUserWorkItem");
     if (!quwi) return tt_tp_queue_work_internal(fn, arg);
     DWORD saved = tt_get_last_error();
     BOOL ok = quwi(fn, arg, 0x10 /* WT_EXECUTELONGFUNCTION */);
@@ -8087,7 +8088,7 @@ WINAPI DWORD raw_job_thread(void *p)
     tt::BoxVec<BYTE> reply;
     if (!reply.v) {
         if (finish_claim(j)) {
-            static const std::vector<BYTE> empty;
+            const std::vector<BYTE> empty;
             raw_deliver(j, (LONG)ERROR_NOT_ENOUGH_MEMORY, empty, 0, nullptr);
         }
         rel_undo.end();

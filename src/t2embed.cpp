@@ -833,12 +833,15 @@ struct service_status_fc {
 struct fntcache_ctx {
     std::atomic<HANDLE> hstat { nullptr };
 };
+static fntcache_ctx g_fntcache_ctx;
 WINAPI DWORD fntcache_ctrl_handler(DWORD ctrl, DWORD ev_type, void *ev_data, void *ctx_p)
 {
     (void)ev_type; (void)ev_data;
     fntcache_ctx *ctx = (fntcache_ctx *)ctx_p;
     HANDLE hstat = ctx ? ctx->hstat.load(std::memory_order_acquire) : nullptr;
-    UI("advapi32", SetServiceStatus, BOOL (WINAPI *)(HANDLE, service_status_fc *));
+    typedef BOOL (WINAPI *sss_t)(HANDLE, service_status_fc *);
+    static void *sss_s;
+    sss_t SetServiceStatus_ = (sss_t)tt_cached_builtin(&sss_s, "advapi32", "SetServiceStatus");
     if (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
         if (hstat && SetServiceStatus_) {
             service_status_fc ss = { 0x20 /* SERVICE_WIN32_SHARE_PROCESS */, 1 /* SERVICE_STOPPED */, 0, 0, 0, 0, 0 };
@@ -853,14 +856,15 @@ WINAPI DWORD fntcache_ctrl_handler(DWORD ctrl, DWORD ev_type, void *ev_data, voi
 static WINAPI void tt_ServiceMain(DWORD argc, LPWSTR *argv)
 {
     (void)argc; (void)argv;
-    UI("advapi32", RegisterServiceCtrlHandlerExW, HANDLE (WINAPI *)(const WCHAR *, void *, void *));
-    UI("advapi32", SetServiceStatus, BOOL (WINAPI *)(HANDLE, service_status_fc *));
+    typedef HANDLE (WINAPI *rsch_t)(const WCHAR *, void *, void *);
+    typedef BOOL (WINAPI *sss_t)(HANDLE, service_status_fc *);
+    static void *rsch_s, *sss_s;
+    rsch_t RegisterServiceCtrlHandlerExW_ = (rsch_t)tt_cached_builtin(&rsch_s, "advapi32", "RegisterServiceCtrlHandlerExW");
+    sss_t SetServiceStatus_ = (sss_t)tt_cached_builtin(&sss_s, "advapi32", "SetServiceStatus");
     if (!RegisterServiceCtrlHandlerExW_ || !SetServiceStatus_) return;
-    static fntcache_ctx *ctx = new (std::nothrow) fntcache_ctx();
-    if (!ctx) return;
-    HANDLE hstat = RegisterServiceCtrlHandlerExW_((const WCHAR *)u"FontCache", (void *)fntcache_ctrl_handler, ctx);
+    HANDLE hstat = RegisterServiceCtrlHandlerExW_((const WCHAR *)u"FontCache", (void *)fntcache_ctrl_handler, &g_fntcache_ctx);
     if (!hstat) return;
-    ctx->hstat.store(hstat, std::memory_order_release);
+    g_fntcache_ctx.hstat.store(hstat, std::memory_order_release);
     service_status_fc ss = { 0x20, 4 /* SERVICE_RUNNING */, 1 /* SERVICE_ACCEPT_STOP */, 0, 0, 0, 0 };
     SetServiceStatus_(hstat, &ss);
 }

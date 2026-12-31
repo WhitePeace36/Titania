@@ -1623,13 +1623,18 @@ static int64_t now_ms(void)
 constexpr int REPLY_WAIT_MS = 5000;
 /* RECORDED: StartTLS takes a yes after 7 s, and without one has not come back after 20 s, whatever LDAP_OPT_TIMELIMIT says
  * (q1440.ldap.StartTLS_then_bind.yes_after_7_s, .no_answer, .TIMELIMIT_2). shortcut: 300 s, like ldap_result */
+static int g_start_tls_wait_ms = -1;
+static WINAPI __attribute__((noinline, cold)) int start_tls_wait_ms_init_slow(void)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_LDAP_STARTTLS_MS");
+    int ms = h && !strcmp(h, "1") && v && atoi(v) > 0 ? atoi(v) : 300000;
+    __atomic_store_n(&g_start_tls_wait_ms, ms, __ATOMIC_RELAXED);
+    return ms;
+}
 static int start_tls_wait_ms(void)
 {
-    static const int ms = [] {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_LDAP_STARTTLS_MS");
-        return h && !strcmp(h, "1") && v && atoi(v) > 0 ? atoi(v) : 300000;
-    }();
-    return ms;
+    int ms = __atomic_load_n(&g_start_tls_wait_ms, __ATOMIC_RELAXED);
+    return __builtin_expect(ms >= 0, 1) ? ms : start_tls_wait_ms_init_slow();
 }
 /* tv: our copy */
 static int timeout_to_ms(const LDAP_TIMEVAL_ *tv, int def_ms)
@@ -4289,10 +4294,20 @@ static CDECL INT tt_LdapUnicodeToUTF8(LPCWSTR src, INT cch_src, LPSTR dst, INT c
 
 static CDECL char *tt_ldap_err2stringA(ULONG err) { return (char *)ldap_err_text_a(err); }
 
+using LdapErrWCache = std::unordered_map<const char *, WCHAR *>;
+static LdapErrWCache *g_ldap_err_w_cache = nullptr;
+static WINAPI __attribute__((noinline, cold)) LdapErrWCache *ldap_err_w_cache_init_slow()
+{
+    alignas(LdapErrWCache) static unsigned char buf[sizeof(LdapErrWCache)];
+    static LdapErrWCache *c = new (buf) LdapErrWCache();
+    __atomic_store_n(&g_ldap_err_w_cache, c, __ATOMIC_RELEASE);
+    return c;
+}
 static CDECL WCHAR *tt_ldap_err2stringW(ULONG err)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static std::unordered_map<const char *, WCHAR *> cache;
+    LdapErrWCache *cp = __atomic_load_n(&g_ldap_err_w_cache, __ATOMIC_ACQUIRE);
+    LdapErrWCache &cache = __builtin_expect(cp != nullptr, 1) ? *cp : *ldap_err_w_cache_init_slow();
     const char *s = ldap_err_text_a(err);
     tt::ScopedLock l(lock);
     auto it = cache.find(s);

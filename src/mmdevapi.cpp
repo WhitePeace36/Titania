@@ -343,8 +343,9 @@ DWORD WINAPI activate_work(void *ctx)
      * with RPC_E_CHANGED_MODE), and the pool thread is left without an apartment afterwards */
     typedef HRESULT (WINAPI *coinit_fn)(void *, DWORD);
     typedef void (WINAPI *couninit_fn)(void);
-    static coinit_fn coinit = api<coinit_fn>("ole32", "CoInitializeEx");
-    static couninit_fn couninit = api<couninit_fn>("ole32", "CoUninitialize");
+    static void *coinit_s, *couninit_s;
+    coinit_fn coinit = (coinit_fn)tt_cached_builtin(&coinit_s, "ole32", "CoInitializeEx");
+    couninit_fn couninit = (couninit_fn)tt_cached_builtin(&couninit_s, "ole32", "CoUninitialize");
     struct WorkState { AsyncOp *op; couninit_fn couninit; bool inited; };
     WorkState *st = new (std::nothrow) WorkState{ op, couninit, false };
     if (!st) {
@@ -996,13 +997,20 @@ public:
     HRESULT WINAPI OnPropertyValueChanged(const WCHAR *, const PROPERTYKEY) override { return S_OK; }
 } listener;
 
-void listen_once()
+static uint8_t g_listen_once = 0;
+static WINAPI __attribute__((noinline, cold)) void listen_once_slow()
 {
     static bool registered = [] {
         IMMDeviceEnumerator_ *en = enumerator();   /* kept: the registration lives as long as the process */
         return en && en->RegisterEndpointNotificationCallback(&listener) == S_OK;
     }();
     (void)registered;
+    __atomic_store_n(&g_listen_once, 1, __ATOMIC_RELEASE);
+}
+void listen_once()
+{
+    if (__builtin_expect(__atomic_load_n(&g_listen_once, __ATOMIC_ACQUIRE) == 0, 0))
+        listen_once_slow();
 }
 
 HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)

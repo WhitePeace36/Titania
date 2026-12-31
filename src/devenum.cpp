@@ -5298,14 +5298,23 @@ static WINAPI BOOL tt_SetupDiGetClassImageIndex(SP_CLASSIMAGELIST_DATA *data, co
 }
 
 /* ---- install params & driver lists ---- */
+static const InstallParams *g_empty_install_params = nullptr;
+static WINAPI __attribute__((noinline, cold)) const InstallParams *empty_install_params_init_slow()
+{
+    alignas(InstallParams) static unsigned char buf[sizeof(InstallParams)];
+    static const InstallParams *s = new (buf) InstallParams{};
+    __atomic_store_n(&g_empty_install_params, s, __ATOMIC_RELEASE);
+    return s;
+}
 static const InstallParams *find_install_params(const DevSet *s, SP_DEVINFO_DATA *dev)
 {
     if (!dev) return &s->set_params;
     int ni = devinfo_node(s, dev);
     if (ni < 0) return nullptr;
     auto it = s->dev_params.find(ni);
-    static const InstallParams empty{};
-    return it == s->dev_params.end() ? &empty : &it->second;
+    if (it != s->dev_params.end()) return &it->second;
+    const InstallParams *e = __atomic_load_n(&g_empty_install_params, __ATOMIC_ACQUIRE);
+    return __builtin_expect(e != nullptr, 1) ? e : empty_install_params_init_slow();
 }
 static InstallParams *get_install_params_slot(DevSet *s, SP_DEVINFO_DATA *dev)
 {
@@ -5427,14 +5436,14 @@ static WINAPI BOOL tt_SetupDiSetDeviceInstallParamsA(HANDLE h, SP_DEVINFO_DATA *
     ip->DriverPath = std::move(drv_path);
     return TRUE;
 }
-static const std::vector<uint8_t> *find_cls_params(const DevSet *s, SP_DEVINFO_DATA *dev)
+static bool find_cls_params(const DevSet *s, SP_DEVINFO_DATA *dev, const std::vector<uint8_t> **out)
 {
-    if (!dev) return &s->set_cls_params;
+    if (!dev) { *out = &s->set_cls_params; return true; }
     int ni = devinfo_node(s, dev);
-    if (ni < 0) return nullptr;
+    if (ni < 0) return false;
     auto it = s->dev_cls_params.find(ni);
-    static const std::vector<uint8_t> empty{};
-    return it == s->dev_cls_params.end() ? &empty : &it->second;
+    *out = it == s->dev_cls_params.end() ? nullptr : &it->second;
+    return true;
 }
 static WINAPI BOOL tt_SetupDiGetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *dev, SP_CLASSINSTALL_HEADER *out, DWORD size, DWORD *req)
 {
@@ -5446,9 +5455,9 @@ static WINAPI BOOL tt_SetupDiGetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *d
     {
         SetRef ref(h);
         if (!ref) return FALSE;
-        const std::vector<uint8_t> *slot = find_cls_params(ref.get(), dev);
-        if (!slot) return FALSE;
-        if (slot->empty()) { tt_set_last_error(ERROR_NO_CLASSINSTALL_PARAMS); return FALSE; }
+        const std::vector<uint8_t> *slot = nullptr;
+        if (!find_cls_params(ref.get(), dev, &slot)) return FALSE;
+        if (!slot || slot->empty()) { tt_set_last_error(ERROR_NO_CLASSINSTALL_PARAMS); return FALSE; }
         if (!out && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         if (out && (!out_hdr_ok || out_cb != sizeof(SP_CLASSINSTALL_HEADER))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         if (!req_ok) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
@@ -5520,14 +5529,23 @@ static WINAPI BOOL tt_SetupDiSetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *d
 static WINAPI BOOL tt_SetupDiSetClassInstallParamsA(HANDLE h, SP_DEVINFO_DATA *dev, const SP_CLASSINSTALL_HEADER *in, DWORD size)
 { return tt_SetupDiSetClassInstallParamsW(h, dev, in, size); }
 
+static const DriverState *g_empty_driver_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) const DriverState *empty_driver_state_init_slow()
+{
+    alignas(DriverState) static unsigned char buf[sizeof(DriverState)];
+    static const DriverState *s = new (buf) DriverState{};
+    __atomic_store_n(&g_empty_driver_state, s, __ATOMIC_RELEASE);
+    return s;
+}
 static const DriverState *find_driver_state(const DevSet *s, SP_DEVINFO_DATA *dev)
 {
     if (!dev) return &s->set_drivers;
     int ni = devinfo_node(s, dev);
     if (ni < 0) return nullptr;
     auto it = s->dev_drivers.find(ni);
-    static const DriverState empty{};
-    return it == s->dev_drivers.end() ? &empty : &it->second;
+    if (it != s->dev_drivers.end()) return &it->second;
+    const DriverState *e = __atomic_load_n(&g_empty_driver_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(e != nullptr, 1) ? e : empty_driver_state_init_slow();
 }
 static DriverState *get_driver_state(DevSet *s, SP_DEVINFO_DATA *dev)
 {
@@ -8359,9 +8377,10 @@ std::vector<HWND> own_windows()
     typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef DWORD (WINAPI *wtp_t)(HWND, DWORD *);
     typedef DWORD (WINAPI *gcp_t)(void);
-    static const ew_t ew = (ew_t)tt_builtin_lookup("user32", "EnumWindows");
-    static const wtp_t wtp = (wtp_t)tt_builtin_lookup("user32", "GetWindowThreadProcessId");
-    static const gcp_t gcp = (gcp_t)tt_builtin_lookup("kernel32", "GetCurrentProcessId");
+    static void *ew_s, *wtp_s, *gcp_s;
+    const ew_t ew = (ew_t)tt_cached_builtin(&ew_s, "user32", "EnumWindows");
+    const wtp_t wtp = (wtp_t)tt_cached_builtin(&wtp_s, "user32", "GetWindowThreadProcessId");
+    const gcp_t gcp = (gcp_t)tt_cached_builtin(&gcp_s, "kernel32", "GetCurrentProcessId");
     struct EnumLocalCtx { std::vector<HWND> wins; wtp_t wtp; DWORD pid; } ectx{ {}, wtp, gcp ? gcp() : 0 };
     if (ew) ew([](HWND h, LPARAM lp) WINAPI -> BOOL {
         auto *c = (EnumLocalCtx *)lp;
@@ -8379,7 +8398,8 @@ std::vector<HWND> own_windows()
 void send_devnodes_changed(HWND hwnd)
 {
     typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
-    static const snm_t snm = (snm_t)tt_builtin_lookup("user32", "SendNotifyMessageW");
+    static void *snm_s;
+    const snm_t snm = (snm_t)tt_cached_builtin(&snm_s, "user32", "SendNotifyMessageW");
     if (snm) snm(hwnd, 0x0219 /* WM_DEVICECHANGE */, 0x0007 /* DBT_DEVNODES_CHANGED */, 0);
 }
 
@@ -8399,7 +8419,8 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
         }
     }
     typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-    static const smto_t smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
+    static void *smto_s;
+    const smto_t smto = (smto_t)tt_cached_builtin(&smto_s, "user32", "SendMessageTimeoutW");
 
     std::vector<std::pair<HWND, DWORD>> targets;
     std::map<uintptr_t, size_t> target_idx;
@@ -8626,8 +8647,9 @@ void deliver(const Node &n, bool arrival)
                 memcpy(data.data(), hdr, 12);
                 memcpy(data.data() + 12, ic, 16);
                 typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-                static const smto_t smto_w = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
-                static const smto_t smto_a = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutA");
+                static void *smto_w_s, *smto_a_s;
+                const smto_t smto_w = (smto_t)tt_cached_builtin(&smto_w_s, "user32", "SendMessageTimeoutW");
+                const smto_t smto_a = (smto_t)tt_cached_builtin(&smto_a_s, "user32", "SendMessageTimeoutA");
                 smto_t fn = is_wide ? smto_w : smto_a;
                 if (fn && !data.empty()) {
                     void *guest_buf = tt_heap_alloc(data.size(), false);
@@ -9122,7 +9144,8 @@ static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD
         if (!recipient || recipient == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     } else {
         typedef BOOL (WINAPI *iw_t)(HWND);
-        static const iw_t is_win = (iw_t)tt_builtin_lookup("user32", "IsWindow");
+        static void *is_win_s;
+        const iw_t is_win = (iw_t)tt_cached_builtin(&is_win_s, "user32", "IsWindow");
         if (!recipient || (is_win && !is_win((HWND)recipient))) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return NULL;

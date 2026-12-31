@@ -317,7 +317,7 @@ enum : DWORD {
     AR_PAP = 0x8, AR_SPAP = 0x10, AR_CHAP = 0x20, AR_MSCHAP = 0x40, AR_EAP = 0x80, AR_MSCHAP2 = 0x200, AR_W95MSCHAP = 0x400,
     AR_MS = AR_MSCHAP | AR_MSCHAP2 | AR_W95MSCHAP, AR_PLAIN = AR_PAP | AR_SPAP,
 };
-const struct { DWORD eo, ar; } auth_bits[] = {
+constexpr struct { DWORD eo, ar; } auth_bits[] = {
     { EO_PAP, AR_PAP }, { EO_SPAP, AR_SPAP }, { EO_CHAP, AR_CHAP }, { EO_MsCHAP, AR_MSCHAP }, { EO_EAP, AR_EAP },
     { EO_MsCHAP2, AR_MSCHAP2 }, { EO_W95MsCHAP, AR_W95MSCHAP },
 };
@@ -417,8 +417,13 @@ enum special : uint8_t {
     SP_TYPE, SP_UID, SP_BASEPROTO, SP_EXCLUDED, SP_ENCRYPTION, SP_SHARED, SP_PREFDEVICE, SP_AUTH, SP_DNSFLAGS, SP_MORE, SP_MORE2,
 };
 struct field { const char *key; fkind kind; uint32_t off, arg; uint8_t on, off_v; };
-template <typename C> const std::vector<field> &fields()
-{
+struct field_span {
+    const field *p;
+    size_t n;
+    constexpr const field *begin() const { return p; }
+    constexpr const field *end() const { return p + n; }
+};
+template <typename C> struct fields_table {
     using T = rasentry<C>;
 #define DW_(k, m) { k, F_DW, (uint32_t)offsetof(T, m), 0, 0, 0 }
 #define STR_(k, m) { k, F_STR, (uint32_t)offsetof(T, m), (uint32_t)(sizeof(((T *)nullptr)->m) / sizeof(C)), 0, 0 }
@@ -427,7 +432,7 @@ template <typename C> const std::vector<field> &fields()
 #define FL_(k, bit, on, off) { k, F_FLAG, (uint32_t)offsetof(T, dwfOptions), bit, on, off }
 #define FL2_(k, bit, on, off) { k, F_FLAG2, (uint32_t)offsetof(T, dwfOptions2), bit, on, off }
 #define SP_(k, id) { k, F_SPECIAL, 0, id, 0, 0 }
-    static const std::vector<field> t = {
+    static constexpr field t[] = {
         SP_("Type", SP_TYPE), FL_("AutoLogon", EO_LogonCredentials, 1, 0), FL2_("UseRasCredentials", EO2_NoRasCredentials, 0, 1),
         SP_("DialParamsUID", SP_UID), { "Guid", F_GUID, (uint32_t)offsetof(T, guidId), 0, 0, 0 }, SP_("BaseProtocol", SP_BASEPROTO),
         DW_("VpnStrategy", dwVpnStrategy), SP_("ExcludedProtocols", SP_EXCLUDED), FL_("LcpExtensions", EO_DisableLcp, 0, 1),
@@ -468,7 +473,10 @@ template <typename C> const std::vector<field> &fields()
 #undef FL_
 #undef FL2_
 #undef SP_
-    return t;
+};
+template <typename C> constexpr field_span fields()
+{
+    return { fields_table<C>::t, sizeof(fields_table<C>::t) / sizeof(fields_table<C>::t[0]) };
 }
 size_t field_size(const field &f, size_t c)
 {
@@ -480,18 +488,19 @@ size_t field_size(const field &f, size_t c)
 }
 
 /* the option bits the keys above hold (the others go to TitaniaOptions, TitaniaOptions2) */
+template <typename C> constexpr DWORD mapped_options_calc(bool second)
+{
+    DWORD m = second ? EO2_SharePhone | EO2_RegisterDns | EO2_DnsSuffixRegistration
+                     : EO_CountryCodes | EO_DataEncryption | EO_SharedPhone | EO_TerminalAfter | EO_CustomScript |
+                       EO_PromoteAlternates | EO_EncryptedPw | EO_MsEncryptedPw;
+    for (const field &f : fields<C>())
+        if (f.kind == (second ? F_FLAG2 : F_FLAG)) m |= f.arg;
+    if (!second) for (const auto &a : auth_bits) m |= a.eo;
+    return m;
+}
 template <typename C> DWORD mapped_options(bool two)
 {
-    auto scan = [](bool second) {
-        DWORD m = second ? EO2_SharePhone | EO2_RegisterDns | EO2_DnsSuffixRegistration
-                         : EO_CountryCodes | EO_DataEncryption | EO_SharedPhone | EO_TerminalAfter | EO_CustomScript |
-                           EO_PromoteAlternates | EO_EncryptedPw | EO_MsEncryptedPw;
-        for (const field &f : fields<C>())
-            if (f.kind == (second ? F_FLAG2 : F_FLAG)) m |= f.arg;
-        if (!second) for (const auto &a : auth_bits) m |= a.eo;
-        return m;
-    };
-    static const DWORD m[2] = { scan(false), scan(true) };
+    static constexpr DWORD m[2] = { mapped_options_calc<C>(false), mapped_options_calc<C>(true) };
     return m[two];
 }
 /* strings a program gives for the phonebook: no control characters (a line break would start a key or an entry) */

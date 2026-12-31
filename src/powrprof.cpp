@@ -497,11 +497,18 @@ struct PwrExtState {
     uintptr_t next_handle = 0x50570002u;
     std::map<HANDLE, uint32_t> handles; /* kind: 1=envmon, 2=limitspolicy, 3=limitsmit, 4=notifyex */
 };
-static PwrExtState &pwr_ext()
+static PwrExtState *g_pwr_ext = nullptr;
+static WINAPI __attribute__((noinline, cold)) PwrExtState *pwr_ext_init_slow()
 {
     alignas(PwrExtState) static unsigned char buf[sizeof(PwrExtState)];
     static PwrExtState *s = new (buf) PwrExtState();
-    return *s;
+    __atomic_store_n(&g_pwr_ext, s, __ATOMIC_RELEASE);
+    return s;
+}
+static PwrExtState &pwr_ext()
+{
+    PwrExtState *p = __atomic_load_n(&g_pwr_ext, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *pwr_ext_init_slow();
 }
 static inline bool pwr_peek_guid(const GUID *g, GUID *out)
 {

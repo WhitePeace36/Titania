@@ -122,11 +122,20 @@ static OwnQi make_own_qi()
 /* S_OK for the ole32 objects that hold a file open (file monikers, docfile storages) and so must be released
  * when their owner goes away, S_FALSE for anything else. Windows tells them by their QueryInterface; the
  * monikers here share one, so the class is told by its vtable. */
+static const OwnQi *g_own_qi = nullptr;
+static WINAPI __attribute__((noinline, cold)) const OwnQi *own_qi_init_slow()
+{
+    alignas(OwnQi) static unsigned char buf[sizeof(OwnQi)];
+    static const OwnQi *s = new (buf) OwnQi(make_own_qi());
+    __atomic_store_n(&g_own_qi, s, __ATOMIC_RELEASE);
+    return s;
+}
 static WINAPI HRESULT tt_CoQueryReleaseObject(tt::IUnknown *u)
 {
     void *cls = class_of(u);
     if (!cls) return S_FALSE;   /* NULL and unreadable objects too (Windows 11, ole_wave1:183/185/187) */
-    static const OwnQi own = make_own_qi();
+    const OwnQi *p = __atomic_load_n(&g_own_qi, __ATOMIC_ACQUIRE);
+    const OwnQi &own = __builtin_expect(p != nullptr, 1) ? *p : *own_qi_init_slow();
     return cls == own.file_moniker || cls == own.docfile || cls == own.substorage ? S_OK : S_FALSE;
 }
 

@@ -162,13 +162,21 @@ constexpr DWORD THROTTLE = 4;   /* samples a stream may have queued before Write
 
 /* avcodec_get_supported_config (FFmpeg 7.1+); older ones list the formats in AVCodec */
 typedef int (*supported_config_t)(const AVCodecContext *, const AVCodec *, int, unsigned, const void **, int *);
+static uint8_t g_supported_config_init = 0;
+static supported_config_t g_supported_config_fn = nullptr;
+static WINAPI __attribute__((noinline, cold)) supported_config_t supported_config_init_slow()
+{
+    void *const *l = tt_av_libs(TT_AV_NLIBS);
+    supported_config_t fn = l ? (supported_config_t)dlsym(l[TT_AVC], "avcodec_get_supported_config") : nullptr;
+    __atomic_store_n(&g_supported_config_fn, fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_supported_config_init, 1, __ATOMIC_RELEASE);
+    return fn;
+}
 supported_config_t supported_config()
 {
-    static supported_config_t fn = [] {
-        void *const *l = tt_av_libs(TT_AV_NLIBS);
-        return l ? (supported_config_t)dlsym(l[TT_AVC], "avcodec_get_supported_config") : nullptr;
-    }();
-    return fn;
+    if (__builtin_expect(__atomic_load_n(&g_supported_config_init, __ATOMIC_ACQUIRE) != 0, 1))
+        return __atomic_load_n(&g_supported_config_fn, __ATOMIC_RELAXED);
+    return supported_config_init_slow();
 }
 template <class T> bool config_has(AVCodecContext *c, int what, T v, T end, T *first)
 {

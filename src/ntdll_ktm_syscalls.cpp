@@ -117,10 +117,19 @@ struct KtmProtoBlob {
     tt::TryBuf info;
     ULONG opts = 0;
 };
-std::unordered_map<const tt_ktm::rm_state *, std::vector<KtmProtoBlob>> &rm_protos()
+using RmProtoMap = std::unordered_map<const tt_ktm::rm_state *, std::vector<KtmProtoBlob>>;
+static RmProtoMap *g_rm_protos = nullptr;
+static WINAPI __attribute__((noinline, cold)) RmProtoMap *rm_protos_init_slow()
 {
-    static auto *m = new std::unordered_map<const tt_ktm::rm_state *, std::vector<KtmProtoBlob>>();
-    return *m;
+    alignas(RmProtoMap) static unsigned char buf[sizeof(RmProtoMap)];
+    static RmProtoMap *m = new (buf) RmProtoMap();
+    __atomic_store_n(&g_rm_protos, m, __ATOMIC_RELEASE);
+    return m;
+}
+RmProtoMap &rm_protos()
+{
+    RmProtoMap *p = __atomic_load_n(&g_rm_protos, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *rm_protos_init_slow();
 }
 
 constexpr bool IS64 = sizeof(void *) == 8;
@@ -608,10 +617,18 @@ bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out)
 
 namespace tt_ktm {
 
+static KtmRegistry *g_ktm_reg = nullptr;
+static WINAPI __attribute__((noinline, cold)) KtmRegistry *ktm_reg_init_slow()
+{
+    alignas(KtmRegistry) static unsigned char buf[sizeof(KtmRegistry)];
+    static KtmRegistry *r = new (buf) KtmRegistry();
+    __atomic_store_n(&g_ktm_reg, r, __ATOMIC_RELEASE);
+    return r;
+}
 WINAPI __attribute__((noinline)) KtmRegistry &ktm_reg()
 {
-    static KtmRegistry r;
-    return r;
+    KtmRegistry *p = __atomic_load_n(&g_ktm_reg, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *ktm_reg_init_slow();
 }
 
 KtmGuid make_guid()

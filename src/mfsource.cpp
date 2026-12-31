@@ -1655,7 +1655,8 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
         return MF_E_SHUTDOWN;
     }
     typedef DWORD (WINAPI *tmp_t)(DWORD, WCHAR *);
-    static tmp_t get_temp = (tmp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
+    static void *get_temp_s;
+    tmp_t get_temp = (tmp_t)tt_cached_builtin(&get_temp_s, "kernel32", "GetTempPathW");
     if (!get_temp) return E_FAIL;
     std::vector<WCHAR> dir;
     DWORD cap = 260, n = 0;

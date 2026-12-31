@@ -390,10 +390,20 @@ static inline HRESULT with_sg(const GUID &src, Fn &&fn)
     return fn(static_cast<const GUID &>(sg));
 }
 
-static inline locale_t sc_c_locale() noexcept
+static uint8_t g_sc_c_locale_init = 0;
+static locale_t g_sc_c_locale = (locale_t)0;
+static WINAPI __attribute__((noinline, cold)) locale_t sc_c_locale_init_slow() noexcept
 {
     static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    __atomic_store_n(&g_sc_c_locale, loc, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sc_c_locale_init, 1, __ATOMIC_RELEASE);
     return loc;
+}
+static inline locale_t sc_c_locale() noexcept
+{
+    if (__builtin_expect(__atomic_load_n(&g_sc_c_locale_init, __ATOMIC_ACQUIRE) != 0, 1))
+        return __atomic_load_n(&g_sc_c_locale, __ATOMIC_RELAXED);
+    return sc_c_locale_init_slow();
 }
 
 static inline double sc_c_strtod(const char *s, char **end) noexcept

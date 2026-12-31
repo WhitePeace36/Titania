@@ -1215,7 +1215,8 @@ HRESULT type_specific_from_media_type(IMFMediaType_ *t, GUID *stream_type, std::
     t->GetGUID(MF_MT_SUBTYPE, &sub);
     data->clear();
     if (guid_eq(major, MFMediaType_Audio)) {
-        static const wfx_from_type_t to_wfx = (wfx_from_type_t)tt_mfx_fn("mfplat", "MFCreateWaveFormatExFromMFMediaType");
+        static void *to_wfx_s;
+        const wfx_from_type_t to_wfx = (wfx_from_type_t)tt_cached_builtin(&to_wfx_s, "mfplat", "MFCreateWaveFormatExFromMFMediaType");
         if (!to_wfx) return E_FAIL;
         void *wfx = nullptr;
         UINT size = 0;
@@ -1278,7 +1279,8 @@ HRESULT media_type_from_type_specific(const GUID &stream_type, const uint8_t *p,
     if (hr < 0) return hr;
     tt::ByteReader r(p, n);
     if (guid_eq(stream_type, ASF_Audio_Media)) {
-        static const type_from_wfx_t from_wfx = (type_from_wfx_t)tt_mfx_fn("mfplat", "MFInitMediaTypeFromWaveFormatEx");
+        static void *from_wfx_s;
+        const type_from_wfx_t from_wfx = (type_from_wfx_t)tt_cached_builtin(&from_wfx_s, "mfplat", "MFInitMediaTypeFromWaveFormatEx");
         uint16_t cb_size = 0;
         if (n < 18 || !from_wfx) hr = MF_E_ASF_INVALIDDATA_;
         else {

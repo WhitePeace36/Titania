@@ -1121,7 +1121,8 @@ static_assert(sizeof(WAVEFORMATEX_hdr) == 18, "WAVEFORMATEX_hdr size");
 static HRESULT init_from_wfx(IMFMediaType_ *t, const void *f, UINT n)
 {
     typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
-    static const init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
+    static void *init_s;
+    const init_t init = (init_t)tt_cached_builtin(&init_s, "mfplat", "MFInitMediaTypeFromWaveFormatEx");
     if (!init) return E_FAIL;
     WAVEFORMATEX_hdr h = {};
     if (n >= sizeof h) {
@@ -1738,7 +1739,8 @@ static WINAPI HRESULT tt_MFInitAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GUID
         static const GUID null_guid = {};
         if (!(format == null_guid) && !(format == FORMAT_WaveFormatEx)) return E_INVALIDARG;
         typedef HRESULT (WINAPI *wfx_t)(IMFMediaType_ *, void **, UINT *, UINT);
-        static const wfx_t to_wfx = (wfx_t)tt_builtin_lookup("mfplat", "MFCreateWaveFormatExFromMFMediaType");
+        static void *to_wfx_s;
+        const wfx_t to_wfx = (wfx_t)tt_cached_builtin(&to_wfx_s, "mfplat", "MFCreateWaveFormatExFromMFMediaType");
         void *wfx = nullptr; UINT cb = 0;
         hr = to_wfx ? to_wfx(t, &wfx, &cb, 0) : E_FAIL;
         if (hr >= 0) {

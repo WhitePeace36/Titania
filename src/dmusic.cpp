@@ -4681,10 +4681,19 @@ class DirectMusicAudioPathObj final : public DMComBase<DirectMusicAudioPathObj, 
     bool active_ = false;
     bool is_config_ = false;
 public:
+    static inline tt::LiveSet<DirectMusicAudioPathObj, IDirectMusicAudioPath_> *s_live_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) tt::LiveSet<DirectMusicAudioPathObj, IDirectMusicAudioPath_> *live_init_slow()
+    {
+        using LS = tt::LiveSet<DirectMusicAudioPathObj, IDirectMusicAudioPath_>;
+        alignas(LS) static unsigned char storage[sizeof(LS)];
+        static LS *s = new (storage) LS();
+        __atomic_store_n(&s_live_, s, __ATOMIC_RELEASE);
+        return s;
+    }
     static tt::LiveSet<DirectMusicAudioPathObj, IDirectMusicAudioPath_> &live()
     {
-        static auto *s = new tt::LiveSet<DirectMusicAudioPathObj, IDirectMusicAudioPath_>();
-        return *s;
+        auto *p = __atomic_load_n(&s_live_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_init_slow();
     }
     void publish() { live().add(this); }
     void unreg() { live().remove(this); }

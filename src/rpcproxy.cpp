@@ -185,7 +185,8 @@ asm(".text\n.p2align 4\n.globl tt_stub_fwd_thunks\ntt_stub_fwd_thunks:\n"
 static WINAPI HRESULT stub_fwd_qi(tt::IUnknown *This, const GUID &, void **out) { if (!out) return E_POINTER; *out = This; return S_OK; }
 static WINAPI ULONG stub_fwd_addref(tt::IUnknown *) { return 1; }
 static WINAPI ULONG stub_fwd_release(tt::IUnknown *) { return 0; }
-static const void *const *get_stub_fwd_vtbl()
+static const void *const *g_stub_fwd_vtbl = nullptr;
+static WINAPI __attribute__((noinline, cold)) const void *const *stub_fwd_vtbl_init_slow()
 {
     static const struct StubFwdVtbl {
         const void *slots[1024];
@@ -197,7 +198,14 @@ static const void *const *get_stub_fwd_vtbl()
             for (unsigned i = 3; i < 1024; i++) slots[i] = tt_stub_fwd_thunks + 16 * i;
         }
     } vtbl;
-    return vtbl.slots;
+    const void *const *p = vtbl.slots;
+    __atomic_store_n(&g_stub_fwd_vtbl, p, __ATOMIC_RELEASE);
+    return p;
+}
+static const void *const *get_stub_fwd_vtbl()
+{
+    const void *const *p = __atomic_load_n(&g_stub_fwd_vtbl, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? p : stub_fwd_vtbl_init_slow();
 }
 
 static void stub_self_release(void *p)

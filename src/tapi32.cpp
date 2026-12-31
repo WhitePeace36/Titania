@@ -281,7 +281,19 @@ struct TapiState {
     std::atomic<bool> line_ever_inited { false };
     std::atomic<bool> phone_ever_inited { false };
 };
-WINAPI TapiState &tapi_st() { static TapiState s; return s; }
+static TapiState *g_tapi_st = nullptr;
+static WINAPI __attribute__((noinline, cold)) TapiState *tapi_st_init_slow()
+{
+    alignas(TapiState) static unsigned char buf[sizeof(TapiState)];
+    static TapiState *s = new (buf) TapiState();
+    __atomic_store_n(&g_tapi_st, s, __ATOMIC_RELEASE);
+    return s;
+}
+WINAPI TapiState &tapi_st()
+{
+    TapiState *p = __atomic_load_n(&g_tapi_st, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *tapi_st_init_slow();
+}
 
 /* TAPI RPC dispatch clears GLE and returns *ERR_UNINITIALIZED before first init. */
 WINAPI LONG line_dispatch_err(LONG err)

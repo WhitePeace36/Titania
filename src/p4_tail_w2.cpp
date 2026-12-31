@@ -1082,11 +1082,11 @@ static WINAPI DWORD tt_PSetupGetPathToSearch(HWND hwnd, LPCWSTR pszTitle, LPCWST
     if (!probe_read_opt_wstr(pszTitle, 512, t) || !probe_read_opt_wstr(pszDiskName, 512, d) || !probe_read_opt_wstr(pszFileName, 512, f))
         return ERR_INVALID_PARAMETER_;
     if (!pszPath || cchPath == 0) return ERR_INVALID_PARAMETER_;
-    static const std::u16string kInfDir = u"C:\\Windows\\INF";
-    DWORD need = (DWORD)(kInfDir.size() + 1);
+    static constexpr char16_t kInfDir[] = u"C:\\Windows\\INF";
+    DWORD need = (DWORD)(sizeof(kInfDir) / sizeof(kInfDir[0]));
     if (cchPath < need) return ERR_INSUFFICIENT_BUF_;
-    if (!tt_mem_writable(pszPath, (size_t)need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER_;
-    memcpy(pszPath, kInfDir.c_str(), (size_t)need * sizeof(WCHAR));
+    if (!tt_mem_writable(pszPath, sizeof(kInfDir))) return ERR_INVALID_PARAMETER_;
+    memcpy(pszPath, kInfDir, sizeof(kInfDir));
     return ERR_SUCCESS_;
 }
 

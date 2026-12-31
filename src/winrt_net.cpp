@@ -2042,10 +2042,18 @@ pthread_mutex_t status_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_once_t status_listen_once = PTHREAD_ONCE_INIT;
 int64_t next_status_token = 1;
 
+static std::vector<status_sink> *g_status_sinks = nullptr;
+static WINAPI __attribute__((noinline, cold)) std::vector<status_sink> *status_sinks_init_slow()
+{
+    alignas(std::vector<status_sink>) static unsigned char buf[sizeof(std::vector<status_sink>)];
+    static auto *v = new (buf) std::vector<status_sink>();
+    __atomic_store_n(&g_status_sinks, v, __ATOMIC_RELEASE);
+    return v;
+}
 std::vector<status_sink> &status_sinks()
 {
-    static auto *v = new std::vector<status_sink>();
-    return *v;
+    auto *p = __atomic_load_n(&g_status_sinks, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *status_sinks_init_slow();
 }
 
 bool status_registered(int64_t token)

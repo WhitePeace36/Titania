@@ -486,18 +486,23 @@ struct RepHdr { uint32_t len, type, status, pad; };
 static_assert(sizeof(ReqHdr) % 8 == 0 && sizeof(RepHdr) % 8 == 0, "8-aligned payloads");
 constexpr uint32_t MAX_MSG = 0x7FFFFFFFu;   /* Win11 RPC/NDR 2 GiB wire message limit */
 
+static int g_rpc_srv_snd_timeout_ms = -1;
+static WINAPI __attribute__((noinline, cold)) int rpc_srv_snd_timeout_init_slow()
+{
+    int ms = 30000;
+    if (getenv("TITANIA_TEST_HOOKS")) {
+        if (const char *s = getenv("TITANIA_TEST_RPC_SNDTIMEO_MS")) {
+            int v = atoi(s);
+            if (v > 0 && v < 30000) ms = v;
+        }
+    }
+    __atomic_store_n(&g_rpc_srv_snd_timeout_ms, ms, __ATOMIC_RELAXED);
+    return ms;
+}
 int rpc_srv_snd_timeout_ms()
 {
-    static const int ms = []() -> int {
-        if (getenv("TITANIA_TEST_HOOKS")) {
-            if (const char *s = getenv("TITANIA_TEST_RPC_SNDTIMEO_MS")) {
-                int v = atoi(s);
-                if (v > 0 && v < 30000) return v;
-            }
-        }
-        return 30000;
-    }();
-    return ms;
+    int ms = __atomic_load_n(&g_rpc_srv_snd_timeout_ms, __ATOMIC_RELAXED);
+    return __builtin_expect(ms >= 0, 1) ? ms : rpc_srv_snd_timeout_init_slow();
 }
 bool write_all(int fd, const void *p, size_t n, int timeout_ms = -1)
 {
@@ -1131,7 +1136,21 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     uint32_t rlen = (!st && reply) ? call->msg.BufferLength : 0;
     RepHdr r = { (uint32_t)sizeof(RepHdr) + rlen, st ? T_FAULT : T_REPLY, st, 0 };
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
-    static const int reply_delay = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RPC_REPLY_DELAY") ? atoi(getenv("TITANIA_TEST_RPC_REPLY_DELAY")) : 0;
+    static int g_reply_delay = -1;
+    int reply_delay = __atomic_load_n(&g_reply_delay, __ATOMIC_RELAXED);
+    if (__builtin_expect(reply_delay < 0, 0)) {
+        struct Init {
+            static WINAPI __attribute__((noinline, cold)) int run()
+            {
+                const char *v = getenv("TITANIA_TEST_HOOKS") ? getenv("TITANIA_TEST_RPC_REPLY_DELAY") : nullptr;
+                int d = v ? atoi(v) : 0;
+                if (d < 0) d = 0;
+                __atomic_store_n(&g_reply_delay, d, __ATOMIC_RELAXED);
+                return d;
+            }
+        };
+        reply_delay = Init::run();
+    }
     if (__builtin_expect(reply_delay > 0, 0)) usleep((useconds_t)reply_delay * 1000);
     const int snd_ms = rpc_srv_snd_timeout_ms();
     bool ok = write_all(fd, &r, sizeof r, snd_ms);

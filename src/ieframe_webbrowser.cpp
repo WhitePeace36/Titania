@@ -5389,7 +5389,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         const bool need_http = (flags & NAV_FL_HTTP) != 0;
         const bool need_file = !need_http && !is_script && url.size() > drive + 1 && url[drive + 1] == u':';
 
-        static const std::u16string kEmpty;
+        const std::u16string kEmpty;
         if ((need_http || need_file) && h) {
             tt::Box<std::shared_ptr<NavFetchJob>> job_box;
             auto *raw_job = job_box ? new (std::nothrow) NavFetchJob() : nullptr;

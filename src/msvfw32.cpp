@@ -2012,26 +2012,34 @@ static void drain_retired_hics()
     }
 }
 
-static const std::vector<BuiltinCodec> &builtin_codecs()
+static const std::vector<BuiltinCodec> *g_builtin_codecs = nullptr;
+static WINAPI __attribute__((noinline, cold)) const std::vector<BuiltinCodec> *builtin_codecs_init_slow()
 {
-    static const std::vector<BuiltinCodec> list = [] {
-        std::vector<BuiltinCodec> v;
-        v.push_back({ ICTYPE_VIDEO_, FCC_MRLE, mrle_driver_proc, "MRLE", "Microsoft RLE", "msrle32.dll",
-                      VIDCF_QUALITY_ | VIDCF_CRUNCH_ | VIDCF_TEMPORAL_, false });
-        v.push_back({ ICTYPE_VIDEO_, FCC_DIB, dib_driver_proc, "DIB ", "Full Frames (Uncompressed)", "msvfw32.dll",
-                      0, false });
-        v.push_back({ ICTYPE_VIDEO_, FCC_I420, yuv_driver_proc, "I420", "YUV 4:2:0 Planar", "msvfw32.dll", 0, false });
-        v.push_back({ ICTYPE_VIDEO_, FCC_IYUV, yuv_driver_proc, "IYUV", "YUV 4:2:0 Planar", "msvfw32.dll", 0, false });
-        v.push_back({ ICTYPE_VIDEO_, FCC_YV12, yuv_driver_proc, "YV12", "YUV 4:2:0 Planar (YV12)", "msvfw32.dll", 0, false });
-        v.push_back({ ICTYPE_VIDEO_, FCC_YUY2, yuv_driver_proc, "YUY2", "YUV 4:2:2 Packed (YUY2)", "msvfw32.dll", 0, false });
+    alignas(std::vector<BuiltinCodec>) static unsigned char storage[sizeof(std::vector<BuiltinCodec>)];
+    static const std::vector<BuiltinCodec> *s = [&] {
+        auto *v = new (storage) std::vector<BuiltinCodec>();
+        v->push_back({ ICTYPE_VIDEO_, FCC_MRLE, mrle_driver_proc, "MRLE", "Microsoft RLE", "msrle32.dll",
+                       VIDCF_QUALITY_ | VIDCF_CRUNCH_ | VIDCF_TEMPORAL_, false });
+        v->push_back({ ICTYPE_VIDEO_, FCC_DIB, dib_driver_proc, "DIB ", "Full Frames (Uncompressed)", "msvfw32.dll",
+                       0, false });
+        v->push_back({ ICTYPE_VIDEO_, FCC_I420, yuv_driver_proc, "I420", "YUV 4:2:0 Planar", "msvfw32.dll", 0, false });
+        v->push_back({ ICTYPE_VIDEO_, FCC_IYUV, yuv_driver_proc, "IYUV", "YUV 4:2:0 Planar", "msvfw32.dll", 0, false });
+        v->push_back({ ICTYPE_VIDEO_, FCC_YV12, yuv_driver_proc, "YV12", "YUV 4:2:0 Planar (YV12)", "msvfw32.dll", 0, false });
+        v->push_back({ ICTYPE_VIDEO_, FCC_YUY2, yuv_driver_proc, "YUY2", "YUV 4:2:2 Packed (YUY2)", "msvfw32.dll", 0, false });
 #ifdef TT_HAVE_FFMPEG
         for (const auto &c : k_ffmpeg_codecs) {
-            v.push_back({ ICTYPE_VIDEO_, c.fcc, ffmpeg_driver_proc, c.name, c.desc, "msvfw32.dll", 0, true });
+            v->push_back({ ICTYPE_VIDEO_, c.fcc, ffmpeg_driver_proc, c.name, c.desc, "msvfw32.dll", 0, true });
         }
 #endif
         return v;
     }();
-    return list;
+    __atomic_store_n(&g_builtin_codecs, s, __ATOMIC_RELEASE);
+    return s;
+}
+static const std::vector<BuiltinCodec> &builtin_codecs()
+{
+    const std::vector<BuiltinCodec> *p = __atomic_load_n(&g_builtin_codecs, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *builtin_codecs_init_slow();
 }
 
 static bool builtin_available(const BuiltinCodec &b)
