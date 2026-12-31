@@ -57,8 +57,7 @@ extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 using namespace tt_stg;
 using cfb::ustr;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define K32(name, ...) using name##_t = __VA_ARGS__; static const name##_t name##_ = api<name##_t>("kernel32", #name)
+#define K32(name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_; const name##_t name##_ = (name##_t)tt_cached_builtin(&name##_slot_, "kernel32", #name)
 
 namespace {
 
@@ -1526,7 +1525,7 @@ public:
         return gas;
     }
     HRESULT copy_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t root_from, uint32_t root_gen,
-                         IStorage *root_dst, bool no_stg, bool no_stm, const std::vector<ustr> &skip_names)
+                         IStorage *root_dst, bool no_stg, bool no_stm, const std::vector<ustr> *skip_names)
     {
         struct ChildSnap { uint32_t node, gen; cfb::Info info; };
         struct Frame {
@@ -1621,9 +1620,9 @@ public:
                                     cfb::Info ci;
                                     if ((hr = t->info(n, ci)) < 0) break;
                                     if ((ci.type == cfb::T_STORAGE && no_stg) || (ci.type == cfb::T_STREAM && no_stm)) continue;
-                                    if (is_root) {
+                                    if (is_root && skip_names) {
                                         bool skip = false;
-                                        for (const ustr &sn : skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
+                                        for (const ustr &sn : *skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
                                         if (skip) continue;
                                     }
                                     if (!tt::try_vec_grow(fr.children, fr.children.size() + 1)) {
@@ -1778,7 +1777,7 @@ public:
                 Copied *c = copying(fc->src);
                 if (!c) { hr = cfb::STG_E_INSUFFICIENTMEMORY; }
                 else {
-                    { tt_unwind_entry u(c, copied); c->in(copy_owner_token(), tt_current()->tid); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
+                    { tt_unwind_entry u(c, copied); c->in(copy_owner_token(), tt_current()->tid); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, &fc->skip); left(c); }
                     copied(c);
                 }
             }
@@ -1900,8 +1899,7 @@ public:
             if (made) { tt::AppCall app; dst->DestroyElement(gas); }
             return cfb::STG_E_INVALIDPOINTER;
         }
-        static const std::vector<ustr> no_skip;
-        hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip);
+        hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, nullptr);
         refs.undo(sub);
         if (hr < 0 && made) { tt::AppCall app; dst->DestroyElement(gas); }
         return hr;
@@ -2373,15 +2371,22 @@ DWORD file_share(DWORD m)
     }
 }
 
+static int8_t g_stg_hooks_on = -1;
+static WINAPI __attribute__((noinline, cold)) bool stg_hooks_init_cold()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    int8_t v = (h && h[0] == '1') ? 1 : 0;
+    __atomic_store_n(&g_stg_hooks_on, v, __ATOMIC_RELAXED);
+    return v != 0;
+}
+
 IStorage *make_root(Doc *doc, DWORD mode)
 {
     ElemRef r;
     r.tree = &doc->file; r.node = 0; r.gen = doc->file.gen(0);
     doc->simple = (mode & STGM_SIMPLE) != 0;
-    static const bool hooks_on = [] {
-        const char *h = getenv("TITANIA_TEST_HOOKS");
-        return h && h[0] == '1';
-    }();
+    int8_t hv = __atomic_load_n(&g_stg_hooks_on, __ATOMIC_RELAXED);
+    bool hooks_on = __builtin_expect(hv >= 0, 1) ? (hv != 0) : stg_hooks_init_cold();
     bool test_oom = false;
     if (__builtin_expect(hooks_on, 0)) {
         K32(GetEnvironmentVariableA, DWORD (WINAPI *)(const char *, char *, DWORD));

@@ -188,7 +188,8 @@ static UINT32 calc_vp_image_size(const GUID &sub, UINT32 w, UINT32 h)
     if (tt_guid_eq(sub, MFVideoFormat_P208_) || tt_guid_eq(sub, MFVideoFormat_Y41T_) || tt_guid_eq(sub, MFVideoFormat_Y42T_))
         return 0;
     typedef HRESULT (WINAPI *calc_t)(const GUID *, UINT, UINT, UINT *);
-    static const calc_t pCalc = (calc_t)tt_builtin_lookup("mfplat", "MFCalculateImageSize");
+    static void *calc_s;
+    const calc_t pCalc = (calc_t)tt_cached_builtin(&calc_s, "mfplat", "MFCalculateImageSize");
     UINT sz = 0;
     if (pCalc && pCalc(&sub, w, h, &sz) >= 0) return sz;
     return 0;
@@ -4051,7 +4052,8 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
             static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
             bool prefer_wfx = mt->GetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, &pref) >= 0 && pref != 0;
             typedef HRESULT (WINAPI *to_wfx_t)(IMFMediaType_ *, BYTE **, UINT *, UINT);
-            auto pToWfx = (to_wfx_t)tt_builtin_lookup("mfplat", "MFCreateWaveFormatExFromMFMediaType");
+            static void *to_wfx_s;
+            auto pToWfx = (to_wfx_t)tt_cached_builtin(&to_wfx_s, "mfplat", "MFCreateWaveFormatExFromMFMediaType");
             if (pToWfx) {
                 BYTE *w = nullptr; UINT sz = 0;
                 UINT flags = (has_mask && !prefer_wfx) ? 1u /* ForceExtensible */ : 0u;
@@ -4065,7 +4067,8 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
     } else if (tt_guid_eq(local.majortype, MFMediaType_Video)) {
         static constexpr GUID FORMAT_MFVideoFormat_mft = { 0xaed4ab2d, 0x7326, 0x43cb, { 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d } };
         typedef HRESULT (WINAPI *init_am_t)(IMFMediaType_ *, GUID, DMO_MEDIA_TYPE_ *);
-        if (auto pInitAm = (init_am_t)tt_builtin_lookup("mfplat", "MFInitAMMediaTypeFromMFMediaType"))
+        static void *init_am_s;
+        if (auto pInitAm = (init_am_t)tt_cached_builtin(&init_am_s, "mfplat", "MFInitAMMediaTypeFromMFMediaType"))
             (void)pInitAm(mt, FORMAT_MFVideoFormat_mft, &local);
         local.subtype = mf_sub_to_ds_sub(local.subtype);
     }
@@ -4088,7 +4091,8 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt_in, IMFMediaType_ **out)
     if ((tt_guid_eq(dmt.majortype, MFMediaType_Video) || tt_guid_eq(dmt.majortype, MFMediaType_Audio)) && dmt.pbFormat && dmt.cbFormat) {
         static constexpr GUID AM_MT_REPR_ = { 0xe2e42ad2, 0x132c, 0x491e, { 0xa2, 0x68, 0x3c, 0x7c, 0x2d, 0xca, 0x18, 0x1f } };
         typedef HRESULT (WINAPI *from_repr_t)(GUID, void *, IMFMediaType_ **);
-        if (auto pFromRepr = (from_repr_t)tt_builtin_lookup("mfplat", "MFCreateMediaTypeFromRepresentation")) {
+        static void *from_repr_s;
+        if (auto pFromRepr = (from_repr_t)tt_cached_builtin(&from_repr_s, "mfplat", "MFCreateMediaTypeFromRepresentation")) {
             if (pFromRepr(AM_MT_REPR_, (void *)&dmt, out) >= 0 && *out) {
                 if (tt_guid_eq(dmt.majortype, MFMediaType_Video))
                     (*out)->SetGUID(MF_MT_SUBTYPE, ds_sub_to_mf_sub(dmt.subtype));
@@ -4996,7 +5000,8 @@ class Transform::PropStoreTearOff final : public IPropertyStore_mft {
         if (cur) { cur->AddRef(); return cur; }
         static constexpr GUID IID_PS = { 0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
         typedef HRESULT (WINAPI *ps_t)(const GUID *, void **);
-        static const ps_t fn = (ps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+        static void *ps_s;
+        const ps_t fn = (ps_t)tt_cached_builtin(&ps_s, "propsys", "PSCreateMemoryPropertyStore");
         if (!fn) return nullptr;
         IPropertyStore_mft *made = nullptr;
         if (fn(&IID_PS, (void **)&made) < 0 || !made) return nullptr;
@@ -5539,9 +5544,10 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    open_t open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    query_t query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    static void *open_s, *query_s, *closek_s;
+    open_t open = (open_t)tt_cached_builtin(&open_s, "advapi32", "RegOpenKeyExW");
+    query_t query = (query_t)tt_cached_builtin(&query_s, "advapi32", "RegQueryValueExW");
+    close_t closek = (close_t)tt_cached_builtin(&closek_s, "advapi32", "RegCloseKey");
     if (!open || !query || !closek) return;
     char path[256], cg[40];
     tt_guid_format_a(category, cg, sizeof cg, true, true);
@@ -5791,9 +5797,10 @@ static bool registry_mft_by_clsid(const GUID &clsid, Candidate *out)
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    open_t open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    query_t query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    static void *open_s, *query_s, *closek_s;
+    open_t open = (open_t)tt_cached_builtin(&open_s, "advapi32", "RegOpenKeyExW");
+    query_t query = (query_t)tt_cached_builtin(&query_s, "advapi32", "RegQueryValueExW");
+    close_t closek = (close_t)tt_cached_builtin(&closek_s, "advapi32", "RegCloseKey");
     if (!open || !query || !closek) return false;
     char tpath[160], g[40];
     tt_guid_format_a(clsid, g, sizeof g, true, true);

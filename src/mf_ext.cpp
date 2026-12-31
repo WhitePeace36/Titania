@@ -94,8 +94,8 @@ constexpr HRESULT E_INVALIDDATA_ = (HRESULT)0x8007000D, DISP_E_BADVARTYPE_ = (HR
 
 
 typedef HRESULT (WINAPI *ser_attr_t)(IMFAttributes_ *, DWORD, IStream_ *);
-ser_attr_t ser_attrs() { static const ser_attr_t f = (ser_attr_t)tt_mfx_fn("mfplat", "MFSerializeAttributesToStream"); return f; }
-ser_attr_t deser_attrs() { static const ser_attr_t f = (ser_attr_t)tt_mfx_fn("mfplat", "MFDeserializeAttributesFromStream"); return f; }
+ser_attr_t ser_attrs() { return (ser_attr_t)tt_mfx_fn("mfplat", "MFSerializeAttributesToStream"); }
+ser_attr_t deser_attrs() { return (ser_attr_t)tt_mfx_fn("mfplat", "MFDeserializeAttributesFromStream"); }
 
 HRESULT stm_write(IStream_ *s, const void *buf, size_t cb)
 {
@@ -153,7 +153,7 @@ HRESULT hand_out(const tt::TryBuf &v, DWORD *cb, BYTE **data)
 HRESULT tt_mfx_create_property_store(IPropertyStore_mfx **out)
 {
     typedef HRESULT (WINAPI *ps_t)(const GUID *, void **);
-    static const ps_t create = (ps_t)tt_mfx_fn("propsys", "PSCreateMemoryPropertyStore");
+    const ps_t create = (ps_t)tt_mfx_fn("propsys", "PSCreateMemoryPropertyStore");
     *out = nullptr;
     return create ? create(&IID_IPropertyStore_mf, (void **)out) : E_FAIL;
 }
@@ -1058,7 +1058,7 @@ static WINAPI HRESULT tt_MFCreateURLFromPath(const WCHAR *path, WCHAR **url)
     size_t len = 0;
     if (!tt_safe_wcsnlen(path, 32767, &len) || len >= 32767) return E_INVALIDARG;
     typedef HRESULT (WINAPI *ucfp_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
-    static const ucfp_t ucfp = (ucfp_t)tt_mfx_fn("shlwapi", "UrlCreateFromPathW");
+    const ucfp_t ucfp = (ucfp_t)tt_mfx_fn("shlwapi", "UrlCreateFromPathW");
     if (!ucfp) return E_FAIL;
     std::vector<WCHAR> buf;
     size_t init_n = len * 3 + 16;
@@ -1121,21 +1121,32 @@ static WINAPI HRESULT tt_MFGetPrivateWorkqueues(DWORD *count)
 
 /* MF's I/O completion port (MFGetIoPortHandle) and MFJoinIoPort(handle) associating a handle with it */
 namespace {
+static HANDLE g_mf_io_port = nullptr;
+static WINAPI __attribute__((noinline, cold)) HANDLE io_port_init_cold()
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock l(mu);
+    HANDLE p = __atomic_load_n(&g_mf_io_port, __ATOMIC_RELAXED);
+    if (p) return p;
+    typedef HANDLE (WINAPI *ciocp_t)(HANDLE, HANDLE, ULONG_PTR, DWORD);
+    const ciocp_t ciocp = (ciocp_t)tt_mfx_fn("kernel32", "CreateIoCompletionPort");
+    p = ciocp ? ciocp((HANDLE)(intptr_t)-1, nullptr, 0, 0) : nullptr;
+    if (p) __atomic_store_n(&g_mf_io_port, p, __ATOMIC_RELEASE);
+    return p;
+}
 HANDLE io_port()
 {
-    typedef HANDLE (WINAPI *ciocp_t)(HANDLE, HANDLE, ULONG_PTR, DWORD);
-    static const ciocp_t ciocp = (ciocp_t)tt_mfx_fn("kernel32", "CreateIoCompletionPort");
-    static const HANDLE port = ciocp ? ciocp((HANDLE)(intptr_t)-1, nullptr, 0, 0) : nullptr;
-    return port;
+    HANDLE p = __atomic_load_n(&g_mf_io_port, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? p : io_port_init_cold();
 }
 }
-static WINAPI HANDLE tt_MFGetIoPortHandle(void) { return io_port(); }
-static WINAPI HRESULT tt_MFJoinIoPort(HANDLE h)
+static WINAPI __attribute__((no_stack_protector)) HANDLE tt_MFGetIoPortHandle(void) { return io_port(); }
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_MFJoinIoPort(HANDLE h)
 {
     typedef HANDLE (WINAPI *ciocp_t)(HANDLE, HANDLE, ULONG_PTR, DWORD);
     typedef DWORD (WINAPI *gle_t)(void);
-    static const ciocp_t ciocp = (ciocp_t)tt_mfx_fn("kernel32", "CreateIoCompletionPort");
-    static const gle_t gle = (gle_t)tt_mfx_fn("kernel32", "GetLastError");
+    const ciocp_t ciocp = (ciocp_t)tt_mfx_fn("kernel32", "CreateIoCompletionPort");
+    const gle_t gle = (gle_t)tt_mfx_fn("kernel32", "GetLastError");
     if (!h || h == (HANDLE)(intptr_t)-1) return E_INVALIDARG;
     HANDLE port = io_port();
     if (!port || !ciocp) return E_FAIL;
@@ -1151,7 +1162,7 @@ static WINAPI HRESULT tt_MFCreateSystemUnderlyingClock(IMFClock_ **out)
     if (!tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = nullptr;
     typedef HRESULT (WINAPI *ts_t)(IMFPresentationTimeSource_ **);
-    static const ts_t create_ts = (ts_t)tt_mfx_fn("mfplat", "MFCreateSystemTimeSource");
+    const ts_t create_ts = (ts_t)tt_mfx_fn("mfplat", "MFCreateSystemTimeSource");
     if (!create_ts) return E_FAIL;
     IMFPresentationTimeSource_ *ts = nullptr;
     HRESULT hr = create_ts(&ts);
@@ -1214,7 +1225,7 @@ const HKEY_mfx HKCU_ = (HKEY_mfx)(ULONG_PTR)0x80000001u, HKLM_ = (HKEY_mfx)(ULON
 const WCHAR *const mf_key = (const WCHAR *)u"Software\\Microsoft\\Windows Media Foundation";
 const WCHAR *const mf_policy_key = (const WCHAR *)u"Software\\Policies\\Microsoft\\Windows Media Foundation";
 typedef LONG (WINAPI *rgv_t)(HKEY_mfx, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-rgv_t reg_get_value() { static const rgv_t f = (rgv_t)tt_mfx_fn("advapi32", "RegGetValueW"); return f; }
+rgv_t reg_get_value() { return (rgv_t)tt_mfx_fn("advapi32", "RegGetValueW"); }
 constexpr DWORD RRF_RT_REG_SZ_ = 0x2, RRF_RT_REG_DWORD_ = 0x10, RRF_RT_ANY_ = 0xFFFF;
 
 bool valid_name(const WCHAR *name, bool *oom = nullptr)
@@ -1358,28 +1369,36 @@ struct Ws2 {
     void (WINAPI *FreeAddrInfoW)(ADDRINFOW_mfx *);
     bool ok;
 };
+static Ws2 g_ws2 = {};
+static uint8_t g_ws2_ready = 0;
+static WINAPI __attribute__((noinline, cold)) const Ws2 *ws2_init_cold()
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock l(mu);
+    if (__atomic_load_n(&g_ws2_ready, __ATOMIC_RELAXED)) return &g_ws2;
+    Ws2 r = {
+        (decltype(Ws2::WSAStartup))tt_mfx_fn("ws2_32", "WSAStartup"),
+        (decltype(Ws2::WSASocketW))tt_mfx_fn("ws2_32", "WSASocketW"),
+        (decltype(Ws2::bind))tt_mfx_fn("ws2_32", "bind"),
+        (decltype(Ws2::listen))tt_mfx_fn("ws2_32", "listen"),
+        (decltype(Ws2::getsockname))tt_mfx_fn("ws2_32", "getsockname"),
+        (decltype(Ws2::closesocket))tt_mfx_fn("ws2_32", "closesocket"),
+        (decltype(Ws2::WSAGetLastError))tt_mfx_fn("ws2_32", "WSAGetLastError"),
+        (decltype(Ws2::GetAddrInfoW))tt_mfx_fn("ws2_32", "GetAddrInfoW"),
+        (decltype(Ws2::FreeAddrInfoW))tt_mfx_fn("ws2_32", "FreeAddrInfoW"),
+        false,
+    };
+    r.ok = r.WSAStartup && r.WSASocketW && r.bind && r.listen && r.getsockname && r.closesocket && r.WSAGetLastError &&
+           r.GetAddrInfoW && r.FreeAddrInfoW;
+    /* MFStartup initialises Winsock on Windows (unless MFSTARTUP_NOSOCKET): one reference for MF's sockets */
+    if (r.ok) { alignas(8) uint8_t wsadata[512]; r.ok = r.WSAStartup(0x0202, wsadata) == 0; }
+    g_ws2 = r;
+    __atomic_store_n(&g_ws2_ready, 1, __ATOMIC_RELEASE);
+    return &g_ws2;
+}
 const Ws2 &ws2()
 {
-    static const Ws2 w = [] {
-        Ws2 r = {
-            (decltype(Ws2::WSAStartup))tt_mfx_fn("ws2_32", "WSAStartup"),
-            (decltype(Ws2::WSASocketW))tt_mfx_fn("ws2_32", "WSASocketW"),
-            (decltype(Ws2::bind))tt_mfx_fn("ws2_32", "bind"),
-            (decltype(Ws2::listen))tt_mfx_fn("ws2_32", "listen"),
-            (decltype(Ws2::getsockname))tt_mfx_fn("ws2_32", "getsockname"),
-            (decltype(Ws2::closesocket))tt_mfx_fn("ws2_32", "closesocket"),
-            (decltype(Ws2::WSAGetLastError))tt_mfx_fn("ws2_32", "WSAGetLastError"),
-            (decltype(Ws2::GetAddrInfoW))tt_mfx_fn("ws2_32", "GetAddrInfoW"),
-            (decltype(Ws2::FreeAddrInfoW))tt_mfx_fn("ws2_32", "FreeAddrInfoW"),
-            false,
-        };
-        r.ok = r.WSAStartup && r.WSASocketW && r.bind && r.listen && r.getsockname && r.closesocket && r.WSAGetLastError &&
-               r.GetAddrInfoW && r.FreeAddrInfoW;
-        /* MFStartup initialises Winsock on Windows (unless MFSTARTUP_NOSOCKET): one reference for MF's sockets */
-        if (r.ok) { alignas(8) uint8_t wsadata[512]; r.ok = r.WSAStartup(0x0202, wsadata) == 0; }
-        return r;
-    }();
-    return w;
+    return __builtin_expect(__atomic_load_n(&g_ws2_ready, __ATOMIC_ACQUIRE) != 0, 1) ? g_ws2 : *ws2_init_cold();
 }
 HRESULT wsa_error() { int e = ws2().WSAGetLastError(); return e ? hresult_from_win32((DWORD)e) : E_FAIL; }
 
@@ -1775,7 +1794,7 @@ static WINAPI HRESULT tt_MFGetAdaptersAddresses(ULONG family, void **out)
     void *zero = nullptr;
     if (!tt_poke_copy(out, &zero, sizeof zero)) return E_INVALIDARG;
     typedef ULONG (WINAPI *gaa_t)(ULONG, ULONG, void *, void *, ULONG *);
-    static const gaa_t gaa = (gaa_t)tt_mfx_fn("iphlpapi", "GetAdaptersAddresses");
+    const gaa_t gaa = (gaa_t)tt_mfx_fn("iphlpapi", "GetAdaptersAddresses");
     if (!gaa) return E_FAIL;
     ULONG size = 16384;
     for (int tries = 0; tries < 4; tries++) {
@@ -1968,7 +1987,7 @@ static WINAPI HRESULT tt_ConvertPropVariant(PROPVARIANT *var, USHORT vt)
     if (!var) return E_POINTER;
     if (!tt_mem_writable(var, sizeof *var)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *pvct_t)(PROPVARIANT *, const PROPVARIANT *, int, USHORT);
-    static const pvct_t change = (pvct_t)tt_mfx_fn("propsys", "PropVariantChangeType");
+    const pvct_t change = (pvct_t)tt_mfx_fn("propsys", "PropVariantChangeType");
     if (!change) return E_FAIL;
     PROPVARIANT snap, out = {};
     memcpy(&snap, var, sizeof snap);
@@ -2219,21 +2238,21 @@ HRESULT create_container_sink(const TranscodeTargets &t, IMFByteStream_ *bs, IMF
 {
     typedef HRESULT (WINAPI *a_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaSink_ **);
     typedef HRESULT (WINAPI *mp3_t)(IMFByteStream_ *, IMFMediaSink_ **);
-    struct AvSink { GUID container; ArchiveKind kind; const char *dll, *fn; /* the audio sinks */ };
-    static const AvSink sinks[] = {
-        { { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } }, ARCHIVE_MPEG4, nullptr, nullptr },
-        { { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } }, ARCHIVE_FMPEG4, nullptr, nullptr },
-        { { 0x34c50167, 0x4472, 0x4f34, { 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d } }, ARCHIVE_3GP, nullptr, nullptr },
-        { { 0x6d8d91c3, 0x8c91, 0x4ed1, { 0x87, 0x42, 0x8c, 0x34, 0x7d, 0x5b, 0x44, 0xd0 } }, ARCHIVE_AC3, "mf", "MFCreateAC3MediaSink" },
-        { { 0x132fd27d, 0x0f02, 0x43de, { 0xa3, 0x01, 0x38, 0xfb, 0xbb, 0xb3, 0x83, 0x4e } }, ARCHIVE_ADTS, "mf", "MFCreateADTSMediaSink" },
-        { { 0x64c3453c, 0x0f26, 0x4741, { 0xbe, 0x63, 0x87, 0xbd, 0xf8, 0xbb, 0x93, 0x5b } }, ARCHIVE_WAVE, "mfsrcsnk", "MFCreateWAVEMediaSink" },
-        { { 0xe438b912, 0x83f1, 0x4de6, { 0x9e, 0x3a, 0x9f, 0xfb, 0xc6, 0xdd, 0x24, 0xd1 } }, ARCHIVE_MP3, "mf", "MFCreateMP3MediaSink" },
+    struct AvSink { GUID container; ArchiveKind kind; const char *dll, *fn; void *slot; /* the audio sinks */ };
+    static AvSink sinks[] = {
+        { { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } }, ARCHIVE_MPEG4, nullptr, nullptr, nullptr },
+        { { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } }, ARCHIVE_FMPEG4, nullptr, nullptr, nullptr },
+        { { 0x34c50167, 0x4472, 0x4f34, { 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d } }, ARCHIVE_3GP, nullptr, nullptr, nullptr },
+        { { 0x6d8d91c3, 0x8c91, 0x4ed1, { 0x87, 0x42, 0x8c, 0x34, 0x7d, 0x5b, 0x44, 0xd0 } }, ARCHIVE_AC3, "mf", "MFCreateAC3MediaSink", nullptr },
+        { { 0x132fd27d, 0x0f02, 0x43de, { 0xa3, 0x01, 0x38, 0xfb, 0xbb, 0xb3, 0x83, 0x4e } }, ARCHIVE_ADTS, "mf", "MFCreateADTSMediaSink", nullptr },
+        { { 0x64c3453c, 0x0f26, 0x4741, { 0xbe, 0x63, 0x87, 0xbd, 0xf8, 0xbb, 0x93, 0x5b } }, ARCHIVE_WAVE, "mfsrcsnk", "MFCreateWAVEMediaSink", nullptr },
+        { { 0xe438b912, 0x83f1, 0x4de6, { 0x9e, 0x3a, 0x9f, 0xfb, 0xc6, 0xdd, 0x24, 0xd1 } }, ARCHIVE_MP3, "mf", "MFCreateMP3MediaSink", nullptr },
     };
     if (t.is_asf()) return tt_mfx_create_asf_sink_for_types(bs, t.video, t.audio, out);
-    for (const AvSink &s : sinks) {
+    for (AvSink &s : sinks) {
         if (!guid_eq(s.container, t.container)) continue;
         if (!s.fn) return tt_mfx_create_av_sink(s.kind, bs, t.video, t.audio, false, out);
-        void *fn = tt_mfx_fn(s.dll, s.fn);
+        void *fn = tt_cached_builtin(&s.slot, s.dll, s.fn);
         if (!fn) return E_FAIL;
         if (t.video) return MF_E_TRANSCODE_PROFILE_NO_MATCHING_STREAMS_;   /* an audio-only container */
         return s.kind == ARCHIVE_MP3 ? ((mp3_t)fn)(bs, out) : ((a_t)fn)(bs, t.audio, out);
@@ -2437,7 +2456,7 @@ public:
         HRESULT ghr = with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type_->GetGUID(g, &info.sub); });
         if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
         typedef HRESULT (WINAPI *enum_t)(GUID, UINT, const TypeInfo *, const TypeInfo *, IMFActivate_ ***, UINT *);
-        static const enum_t mft_enum = (enum_t)tt_mfx_fn("mfplat", "MFTEnumEx");
+        const enum_t mft_enum = (enum_t)tt_mfx_fn("mfplat", "MFTEnumEx");
         if (!mft_enum) return E_FAIL;
         tt::CallRefs out_ref;
         IMFTransform_ *mft = nullptr;
@@ -2487,7 +2506,7 @@ public:
     HRESULT create(tt::IUnknown **out)
     {
         typedef HRESULT (WINAPI *ds_t)(IMFAttributes_ *, IMFMediaSource_ **);
-        static const ds_t create_ds = (ds_t)tt_mfx_fn("mf", "MFCreateDeviceSource");
+        const ds_t create_ds = (ds_t)tt_mfx_fn("mf", "MFCreateDeviceSource");
         if (!create_ds) return E_FAIL;
         IMFMediaSource_ *src = nullptr;
         HRESULT hr = create_ds(this, &src);
@@ -2564,8 +2583,8 @@ static HRESULT build_transcode_topology(IMFMediaSource_ *src, TranscodeSinkActiv
 {
     typedef HRESULT (WINAPI *topo_t)(IMFTopology_ **);
     typedef HRESULT (WINAPI *node_t)(DWORD, IMFTopologyNode_ **);
-    static const topo_t create_topo = (topo_t)tt_mfx_fn("mf", "MFCreateTopology");
-    static const node_t create_node = (node_t)tt_mfx_fn("mf", "MFCreateTopologyNode");
+    const topo_t create_topo = (topo_t)tt_mfx_fn("mf", "MFCreateTopology");
+    const node_t create_node = (node_t)tt_mfx_fn("mf", "MFCreateTopologyNode");
     if (!create_topo || !create_node) return E_FAIL;
     tt::CallRefs refs;
     auto hold_c = [&](void *q) { if (q) refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
@@ -3496,7 +3515,7 @@ static WINAPI HRESULT tt_MFCreatePMPMediaSession(DWORD flags, IMFAttributes_ *co
     if (enabler && (!tt_mem_writable(enabler, sizeof *enabler) || !tt_poke(enabler, (IMFActivate_ *)nullptr))) return E_POINTER;
     if (!session || !tt_mem_writable(session, sizeof *session) || !tt_poke(session, (IMFMediaSession_ *)nullptr)) return E_POINTER;
     typedef HRESULT (WINAPI *ms_t)(IMFAttributes_ *, IMFMediaSession_ **);
-    static const ms_t create_session = (ms_t)tt_mfx_fn("mf", "MFCreateMediaSession");
+    const ms_t create_session = (ms_t)tt_mfx_fn("mf", "MFCreateMediaSession");
     return create_session ? create_session(config, session) : E_FAIL;
 }
 /* MFCreatePMPServer (documented) */

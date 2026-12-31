@@ -27602,3 +27602,11 @@ src/ws2_32_ext.cpp                     ^test_sib_cxa_core_nt_1440\b
 src/file.cpp                           ^test_sib_cxa_core_nt_1440\b
 src/util/sent_messages.h               ^test_sib_cxa_core_nt_1440\b
 tests/test_sib_cxa_core_nt_1440.c      ^test_sib_cxa_core_nt_1440\b
+src/mf_ext.h                           ^test_sib_cxa_mf_ole_1440\b
+src/mf_ext.cpp                         ^test_sib_cxa_mf_ole_1440\b
+src/ole32_moniker.cpp                  ^test_sib_cxa_mf_ole_1440\b
+src/xmllite.cpp                        ^test_sib_cxa_mf_ole_1440\b
+src/mftransform.cpp                    ^test_sib_cxa_mf_ole_1440\b
+src/mfsession.cpp                      ^test_sib_cxa_mf_ole_1440\b
+src/ole32_storage.cpp                  ^test_sib_cxa_mf_ole_1440\b
+tests/test_sib_cxa_mf_ole_1440.c       ^test_sib_cxa_mf_ole_1440\b

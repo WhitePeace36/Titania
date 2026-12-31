@@ -36,7 +36,7 @@ using tt_stg::IStream;
 using tt_stg::IStorage;
 typedef std::u16string ustr;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define api_raw(dll, n) ({ static void *tt_api_slot_; tt_cached_builtin(&tt_api_slot_, "" dll, "" n); })
 
 namespace {
 
@@ -102,7 +102,7 @@ WCHAR *co_wstr(const ustr &s)
     r[s.size()] = 0;
     return r;
 }
-char16_t up(char16_t c) { typedef WCHAR (WINAPI *f_t)(WCHAR); static const f_t f = api<f_t>("ntdll", "RtlUpcaseUnicodeChar"); return f ? (char16_t)f(c) : c; }
+char16_t up(char16_t c) { typedef WCHAR (WINAPI *f_t)(WCHAR); const f_t f = (f_t)api_raw("ntdll", "RtlUpcaseUnicodeChar"); return f ? (char16_t)f(c) : c; }
 bool ieq(const ustr &a, const ustr &b)
 {
     if (a.size() != b.size()) return false;
@@ -113,7 +113,7 @@ DWORD hash_of(const ustr &s) { DWORD h = 0; for (char16_t c : s) h = h * 3 ^ up(
 std::string to_ansi(const ustr &s, bool *lossy)
 {
     typedef int (WINAPI *f_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    static const f_t f = api<f_t>("kernel32", "WideCharToMultiByte");
+    const f_t f = (f_t)api_raw("kernel32", "WideCharToMultiByte");
     BOOL def = FALSE;
     std::string r;
     if (!s.empty()) {
@@ -126,7 +126,7 @@ std::string to_ansi(const ustr &s, bool *lossy)
 bool try_from_ansi(const char *s, size_t n, ustr &out)
 {
     typedef int (WINAPI *f_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    static const f_t f = api<f_t>("kernel32", "MultiByteToWideChar");
+    const f_t f = (f_t)api_raw("kernel32", "MultiByteToWideChar");
     out.clear();
     if (!n) return true;
     if (n > (size_t)INT_MAX) return false;
@@ -187,7 +187,7 @@ HRESULT peek_guest_ustr(const WCHAR *s, ustr &out)
 IRunningObjectTable *rot()
 {
     IRunningObjectTable *r = nullptr;
-    api<HRESULT (WINAPI *)(DWORD, IRunningObjectTable **)>("ole32", "GetRunningObjectTable")(0, &r);
+    ((HRESULT (WINAPI *)(DWORD, IRunningObjectTable **))api_raw("ole32", "GetRunningObjectTable"))(0, &r);
     return r;
 }
 DWORD bind_mode(IBindCtx *bc)
@@ -210,7 +210,19 @@ template <class M>
 struct MonikerLiveMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, M *> map;
-    static MonikerLiveMap &instance() { static MonikerLiveMap *m = new MonikerLiveMap(); return *m; }
+    static inline MonikerLiveMap *s_inst_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) MonikerLiveMap *init_slow()
+    {
+        alignas(MonikerLiveMap) static unsigned char buf[sizeof(MonikerLiveMap)];
+        static auto *m = new (buf) MonikerLiveMap();
+        __atomic_store_n(&s_inst_, m, __ATOMIC_RELEASE);
+        return m;
+    }
+    static MonikerLiveMap &instance()
+    {
+        MonikerLiveMap *p = __atomic_load_n(&s_inst_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
+    }
     bool add(const void *k, M *o)
     {
         tt::ScopedLock l(mu);
@@ -591,13 +603,13 @@ public:
             }
         }
         GUID clsid;
-        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "GetClassFile")((const WCHAR *)path.c_str(), &clsid);
+        HRESULT hr = ((HRESULT (WINAPI *)(const WCHAR *, GUID *))api_raw("ole32", "GetClassFile"))((const WCHAR *)path.c_str(), &clsid);
         if (hr < 0) return hr;
         BIND_OPTS3 o = {};
         o.cbStruct = sizeof o;
         { tt::AppCall app; bc->GetBindOptions(&o); }
         IPersistFile *pf = nullptr;
-        hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
+        hr = ((HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **))api_raw("ole32", "CoCreateInstance"))(
             &clsid, nullptr, o.dwClassContext ? o.dwClassContext : 0x15, &IID_IPersistFile, (void **)&pf);
         if (hr < 0) return hr;
         if (pf) refs.hold(pf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -625,7 +637,7 @@ public:
         refs.hold(static_cast<IMoniker *>(this));
         if (giid == tt_stg::IID_IStorage) {
             DWORD m = bind_mode(bc);
-            return api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage")(
+            return ((HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **))api_raw("ole32", "StgOpenStorage"))(
                 (const WCHAR *)path.c_str(), nullptr, m, nullptr, 0, out);
         }
         if (giid == tt_stg::IID_IStream || giid == tt_stg::IID_ILockBytes) return E_FAIL;
@@ -644,7 +656,7 @@ public:
         if (!tt_probe_com_iface(other, 21, true)) return E_INVALIDARG;
         WCHAR *n = nullptr;
         IBindCtx *bc = nullptr;
-        api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
+        ((HRESULT (WINAPI *)(DWORD, IBindCtx **))api_raw("ole32", "CreateBindCtx"))(0, &bc);
         if (bc) refs.hold(bc);
         HRESULT dhr = E_FAIL;
         if (bc) { tt::AppCall app; dhr = other->GetDisplayName(bc, nullptr, &n); }
@@ -661,7 +673,7 @@ public:
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         auto o = ours<FileMoniker>(other);
-        if (!o) return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "MonikerCommonPrefixWith")(static_cast<IMoniker *>(this), other, out);
+        if (!o) return ((HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **))api_raw("ole32", "MonikerCommonPrefixWith"))(static_cast<IMoniker *>(this), other, out);
         if (IsEqual(other) == S_OK) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
         auto split = [](const ustr &p) {
             std::vector<ustr> v;
@@ -691,7 +703,7 @@ public:
             !a[k].empty() && !b[k].empty() && up(a[k][0]) == up(b[k][0]) &&
             tt_win_path_root_len(common.c_str(), common.size()) != (ptrdiff_t)common.size())
             common.pop_back();
-        return api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")((const WCHAR *)common.c_str(), out);
+        return ((HRESULT (WINAPI *)(const WCHAR *, IMoniker **))api_raw("ole32", "CreateFileMoniker"))((const WCHAR *)common.c_str(), out);
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
@@ -774,7 +786,7 @@ public:
         if (MonikerBase<FileMoniker>::GetTimeOfLastChange(bc, left, t) >= 0) return S_OK;
         /* not running: the file's time */
         struct WFAD { DWORD attr; FILETIME c, a, w; DWORD hi, lo; } d;
-        if (!api<BOOL (WINAPI *)(const WCHAR *, int, WFAD *)>("kernel32", "GetFileAttributesExW")((const WCHAR *)path.c_str(), 0, &d))
+        if (!((BOOL (WINAPI *)(const WCHAR *, int, WFAD *))api_raw("kernel32", "GetFileAttributesExW"))((const WCHAR *)path.c_str(), 0, &d))
             return MK_E_NOOBJECT;
         return tt_probe_poke_copy(t, &d.w, sizeof d.w) ? S_OK : E_POINTER;
     }
@@ -1378,7 +1390,7 @@ public:
         if (hr < 0) return hr;
         if (n < 2) return E_INVALIDARG;   /* a composite has two parts or more */
         typedef HRESULT (WINAPI *lfs_t)(IStream *, const GUID *, void **);
-        static const lfs_t lfs = api<lfs_t>("ole32", "OleLoadFromStream");
+        const lfs_t lfs = (lfs_t)api_raw("ole32", "OleLoadFromStream");
         auto *old_parts = new (std::nothrow) std::vector<IMoniker *>();
         if (!old_parts) return E_OUTOFMEMORY;
         old_parts->swap(parts);
@@ -1420,7 +1432,7 @@ public:
         IStream *s = (IStream *)stm;
         HRESULT hr = put32(s, (DWORD)parts.size());
         typedef HRESULT (WINAPI *ost_t)(tt::IUnknown *, IStream *);
-        static const ost_t ost = api<ost_t>("ole32", "OleSaveToStream");
+        const ost_t ost = (ost_t)api_raw("ole32", "OleSaveToStream");
         (void)clear;
         for (IMoniker *m : parts) if (hr >= 0) hr = ost(m, s);
         return hr;
@@ -1452,7 +1464,7 @@ public:
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
         typedef HRESULT (WINAPI *cgmsm_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
-        cgmsm_t cgmsm = api<cgmsm_t>("ole32", "CoGetMarshalSizeMax");
+        cgmsm_t cgmsm = (cgmsm_t)api_raw("ole32", "CoGetMarshalSizeMax");
         IMoniker *left = rest();
         if (!left) return E_OUTOFMEMORY;
         refs.hold(left, rel_moniker_safe);
@@ -1474,7 +1486,7 @@ public:
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
         typedef HRESULT (WINAPI *cmi_t)(void *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
-        cmi_t cmi = api<cmi_t>("ole32", "CoMarshalInterface");
+        cmi_t cmi = (cmi_t)api_raw("ole32", "CoMarshalInterface");
         IMoniker *left = rest();
         if (!left) return E_OUTOFMEMORY;
         refs.hold(left, rel_moniker_safe);
@@ -1490,7 +1502,7 @@ public:
         bool bumped = comp_unm_depth.inc();
         tt::UnwindUndo depth_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) comp_unm_depth.dec(); }, false);
         typedef HRESULT (WINAPI *crmd_t)(void *);
-        crmd_t crmd = api<crmd_t>("ole32", "CoReleaseMarshalData");
+        crmd_t crmd = (crmd_t)api_raw("ole32", "CoReleaseMarshalData");
         HRESULT hr1 = crmd(pstm);
         HRESULT hr2 = (hr1 >= 0) ? crmd(pstm) : hr1;
         depth_u.end();
@@ -1506,7 +1518,7 @@ public:
         tt::UnwindUndo depth_u(bumped ? (void *)1 : nullptr, [](void *p) { if (p) comp_unm_depth.dec(); }, false);
         tt::CallRefs refs;
         typedef HRESULT (WINAPI *cui_t)(void *, const GUID *, void **);
-        cui_t cui = api<cui_t>("ole32", "CoUnmarshalInterface");
+        cui_t cui = (cui_t)api_raw("ole32", "CoUnmarshalInterface");
         IMoniker *m1 = nullptr, *m2 = nullptr;
         HRESULT hr = cui(pstm, &IID_IMoniker, (void **)&m1);
         if (hr < 0 || !m1) { depth_u.end(); if (bumped) comp_unm_depth.dec(); return hr < 0 ? hr : E_FAIL; }
@@ -2252,7 +2264,7 @@ class PointerMoniker final : public IMoniker {
             self.hold(static_cast<IMoniker *>(owner));
             typedef HRESULT (WINAPI *f_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
             ULONG s = 64;
-            HRESULT hr = api<f_t>("ole32", "CoGetMarshalSizeMax")(&s, &IID_IUnknown, owner->obj_, ctx, pvctx, flags);
+            HRESULT hr = ((f_t)api_raw("ole32", "CoGetMarshalSizeMax"))(&s, &IID_IUnknown, owner->obj_, ctx, pvctx, flags);
             if (!pm_poke(sz, (DWORD)s)) return E_POINTER;
             return hr;
         }
@@ -2260,7 +2272,7 @@ class PointerMoniker final : public IMoniker {
         {
             if (!pstm || !owner->obj_) return E_INVALIDARG;
             typedef HRESULT (WINAPI *f_t)(void *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
-            return api<f_t>("ole32", "CoMarshalInterface")(pstm, &IID_IUnknown, owner->obj_, ctx, pvctx, flags);
+            return ((f_t)api_raw("ole32", "CoMarshalInterface"))(pstm, &IID_IUnknown, owner->obj_, ctx, pvctx, flags);
         }
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
@@ -2274,7 +2286,7 @@ class PointerMoniker final : public IMoniker {
             self.hold(static_cast<IMoniker *>(owner));
             typedef HRESULT (WINAPI *f_t)(void *, const GUID *, void **);
             tt::IUnknown *u = nullptr;
-            HRESULT hr = api<f_t>("ole32", "CoUnmarshalInterface")(pstm, &IID_IUnknown, (void **)&u);
+            HRESULT hr = ((f_t)api_raw("ole32", "CoUnmarshalInterface"))(pstm, &IID_IUnknown, (void **)&u);
             if (hr < 0) return hr;
             tt::IUnknown *old = owner->obj_;
             owner->obj_ = (u && tt_probe_com_iface(u, 3, true)) ? u : nullptr;
@@ -2288,7 +2300,7 @@ class PointerMoniker final : public IMoniker {
         HRESULT WINAPI ReleaseMarshalData(void *pstm) override
         {
             typedef HRESULT (WINAPI *f_t)(void *);
-            return pstm ? api<f_t>("ole32", "CoReleaseMarshalData")(pstm) : S_OK;
+            return pstm ? ((f_t)api_raw("ole32", "CoReleaseMarshalData"))(pstm) : S_OK;
         }
         HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
     };
@@ -2566,7 +2578,7 @@ static WINAPI HRESULT tt_BindMoniker(IMoniker *mk, DWORD opt, const GUID *iid, v
     GUID want = {};
     memcpy(&want, iid, sizeof(want));
     IBindCtx *bc = nullptr;
-    HRESULT hr = api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
+    HRESULT hr = ((HRESULT (WINAPI *)(DWORD, IBindCtx **))api_raw("ole32", "CreateBindCtx"))(0, &bc);
     if (hr < 0) return hr;
     tt::CallRefs refs;
     refs.hold(bc);
@@ -2584,13 +2596,13 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
     size_t plen = 0;
     if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_POINTER;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    if (api<gfa_t>("kernel32", "GetFileAttributesW")(path) == 0xFFFFFFFFu) return MK_E_CANTOPENFILE;
+    if (((gfa_t)api_raw("kernel32", "GetFileAttributesW"))(path) == 0xFFFFFFFFu) return MK_E_CANTOPENFILE;
     typedef HRESULT (WINAPI *isf_t)(const WCHAR *);
-    if (api<isf_t>("ole32", "StgIsStorageFile")(path) == S_OK) {
+    if (((isf_t)api_raw("ole32", "StgIsStorageFile"))(path) == S_OK) {
         IStorage *s = nullptr;
         typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
         /* priority mode reads past any share mode of other opens */
-        HRESULT hr = api<oss_t>("ole32", "StgOpenStorage")(path, nullptr, 0x40000 /* STGM_PRIORITY */, nullptr, 0, &s);
+        HRESULT hr = ((oss_t)api_raw("ole32", "StgOpenStorage"))(path, nullptr, 0x40000 /* STGM_PRIORITY */, nullptr, 0, &s);
         if (hr >= 0 && s) {
             tt::CallRefs srefs;
             srefs.hold(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -2615,7 +2627,7 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
     if (dot == ustr::npos || (slash != ustr::npos && dot < slash)) return MK_E_INVALIDEXTENSION;
     ustr ext = p.substr(dot);
     typedef LONG (WINAPI *rqv_t)(void *, const WCHAR *, WCHAR *, LONG *);
-    static const rqv_t rqv = api<rqv_t>("advapi32", "RegQueryValueW");
+    const rqv_t rqv = (rqv_t)api_raw("advapi32", "RegQueryValueW");
     void *HKCR = (void *)(intptr_t)(int)0x80000000;
     WCHAR progid[256]; LONG n = sizeof progid;
     if (rqv(HKCR, (const WCHAR *)ext.c_str(), progid, &n) || !progid[0]) return MK_E_INVALIDEXTENSION;
@@ -2623,7 +2635,7 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
     WCHAR cls[64]; n = sizeof cls;
     if (rqv(HKCR, (const WCHAR *)key.c_str(), cls, &n)) return MK_E_INVALIDEXTENSION;
     typedef HRESULT (WINAPI *cfs_t)(const WCHAR *, GUID *);
-    return api<cfs_t>("ole32", "CLSIDFromString")(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
+    return ((cfs_t)api_raw("ole32", "CLSIDFromString"))(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
 }
 
 HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMoniker **out);   /* ole32_ext.cpp */
@@ -2661,13 +2673,13 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
             mb->prefix = s.substr(pstart, pend - pstart);
             GUID clsid = {};
             typedef HRESULT (WINAPI *cfp_t)(const WCHAR *, GUID *);
-            if (api<cfp_t>("ole32", "CLSIDFromProgID")((const WCHAR *)mb->prefix.c_str(), &clsid) == S_OK) {
+            if (((cfp_t)api_raw("ole32", "CLSIDFromProgID"))((const WCHAR *)mb->prefix.c_str(), &clsid) == S_OK) {
                 IParseDisplayName *pdn = nullptr;
                 typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
                 typedef HRESULT (WINAPI *cci_t)(const GUID *, void *, DWORD, const GUID *, void **);
-                HRESULT hr = api<cgco_t>("ole32", "CoGetClassObject")(&clsid, 0x17, nullptr, &IID_IParseDisplayName, (void **)&pdn);
+                HRESULT hr = ((cgco_t)api_raw("ole32", "CoGetClassObject"))(&clsid, 0x17, nullptr, &IID_IParseDisplayName, (void **)&pdn);
                 if (hr < 0 || !pdn)
-                    hr = api<cci_t>("ole32", "CoCreateInstance")(&clsid, nullptr, 0x17, &IID_IParseDisplayName, (void **)&pdn);
+                    hr = ((cci_t)api_raw("ole32", "CoCreateInstance"))(&clsid, nullptr, 0x17, &IID_IParseDisplayName, (void **)&pdn);
                 if (hr >= 0 && pdn) {
                     tt::CallRefs refs;
                     refs.hold(pdn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -2707,7 +2719,7 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     }
     if (!exists) {
         typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-        auto gfa = api<gfa_t>("kernel32", "GetFileAttributesW");
+        auto gfa = (gfa_t)api_raw("kernel32", "GetFileAttributesW");
         if (gfa && gfa((const WCHAR *)path.c_str()) != 0xFFFFFFFFu /* INVALID_FILE_ATTRIBUTES */) exists = true;
     }
     if (!exists) return path.find(u'\\') != ustr::npos ? (HRESULT)0x800401EA /* MK_E_CANTOPENFILE */ : MK_E_SYNTAX;

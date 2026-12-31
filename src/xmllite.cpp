@@ -293,11 +293,7 @@ constexpr HRESULT WR_E_INVALIDXMLSPACE_        = (HRESULT)0xC00CEF0A;
 constexpr HRESULT WR_E_INVALIDACTION_          = (HRESULT)0xC00CEF0B;
 constexpr HRESULT WR_E_INVALIDSURROGATE_       = (HRESULT)0xC00CEF0C;
 
-template <class Fn>
-Fn api_xl(const char *dll, const char *name)
-{
-    return (Fn)tt_builtin_lookup(dll, name);
-}
+#define api_xl_raw(dll, name) ({ static void *tt_xl_slot_; tt_cached_builtin(&tt_xl_slot_, "" dll, "" name); })
 
 bool read_guest_wstr_xl(const WCHAR *p, std::u16string &out)
 {
@@ -413,7 +409,7 @@ HRESULT decode_bytes_to_u16(const uint8_t *data, size_t len, UINT cp, tt::TryBuf
         return S_OK;
     }
 
-    auto mb2wc = api_xl<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    auto mb2wc = (int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int))api_xl_raw("kernel32", "MultiByteToWideChar");
     if (!mb2wc) return MX_E_ENCODING_;
     size_t off = 0;
     while (off < len) {
@@ -475,7 +471,7 @@ HRESULT encode_u16_to_bytes(const std::u16string &in, UINT cp, tt::TryBuf &out)
         return S_OK;
     }
 
-    auto wc2mb = api_xl<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
+    auto wc2mb = (int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *))api_xl_raw("kernel32", "WideCharToMultiByte");
     if (!wc2mb) return E_FAIL_;
     size_t off = 0;
     while (off < in.size()) {
@@ -569,11 +565,18 @@ class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> 
         static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         return m;
     }
-    static std::unordered_set<const void *> &live_set()
+    static inline std::unordered_set<const void *> *s_live_set_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) std::unordered_set<const void *> *live_set_init_slow()
     {
         alignas(std::unordered_set<const void *>) static unsigned char buf[sizeof(std::unordered_set<const void *>)];
         static auto *s = new (buf) std::unordered_set<const void *>();
-        return *s;
+        __atomic_store_n(&s_live_set_, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static std::unordered_set<const void *> &live_set()
+    {
+        auto *p = __atomic_load_n(&s_live_set_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_set_init_slow();
     }
 
     LONG live_refs_ = 1;
@@ -694,11 +697,18 @@ class XmlWriterOutputObj final : public tt::Com<XmlWriterOutputObj, tt::IUnknown
         static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         return m;
     }
-    static std::unordered_map<const void *, XmlWriterOutputObj *> &live_map()
+    static inline std::unordered_map<const void *, XmlWriterOutputObj *> *s_live_map_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) std::unordered_map<const void *, XmlWriterOutputObj *> *live_map_init_slow()
     {
         alignas(std::unordered_map<const void *, XmlWriterOutputObj *>) static unsigned char buf[sizeof(std::unordered_map<const void *, XmlWriterOutputObj *>)];
         static auto *m = new (buf) std::unordered_map<const void *, XmlWriterOutputObj *>();
-        return *m;
+        __atomic_store_n(&s_live_map_, m, __ATOMIC_RELEASE);
+        return m;
+    }
+    static std::unordered_map<const void *, XmlWriterOutputObj *> &live_map()
+    {
+        auto *p = __atomic_load_n(&s_live_map_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_map_init_slow();
     }
 
     LONG live_refs_ = 1;
@@ -2536,7 +2546,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
     {
         if (cp == 65001 || cp == 1200 || cp == 1201) return true;
         if (cp == 0) return false;
-        auto wc2mb = api_xl<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(
+        auto wc2mb = (int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *))api_xl_raw(
             "kernel32", "WideCharToMultiByte");
         if (!wc2mb) return false;
         WCHAR sample = 'a';
@@ -3409,8 +3419,8 @@ public:
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!start_tag_open_) return fail_action();
 
-        static const std::u16string kXmlnsUri = u"http://www.w3.org/2000/xmlns/";
-        static const std::u16string kXmlUri   = u"http://www.w3.org/XML/1998/namespace";
+        static constexpr char16_t kXmlnsUri[] = u"http://www.w3.org/2000/xmlns/";
+        static constexpr char16_t kXmlUri[]   = u"http://www.w3.org/XML/1998/namespace";
 
         if (pref == u"xmlns") {
             if (!ns.empty() && ns != kXmlnsUri) return WR_E_XMLNSPREFIXDECLARATION_;

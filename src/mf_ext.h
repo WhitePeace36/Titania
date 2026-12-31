@@ -33,8 +33,8 @@ constexpr HRESULT MF_E_TRANSCODE_NO_CONTAINERTYPE_ = (HRESULT)0xC00DA410,
     MF_E_ASF_NOINDEX_ = (HRESULT)0xC00D3A9C, MF_E_ASF_OUTOFRANGE_ = (HRESULT)0xC00D3A9D,
     MF_E_ASF_UNSUPPORTED_STREAM_TYPE_ = (HRESULT)0xC00D3AA0, E_NOT_VALID_STATE_ = (HRESULT)0x8007139F;
 
-/* a builtin export by name (nullptr when the builtin is missing) */
-inline void *tt_mfx_fn(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
+/* a builtin export by literal name, cached per call site (nullptr when the builtin is missing) */
+#define tt_mfx_fn(dll, name) ({ static void *tt_mfx_slot_; tt_cached_builtin(&tt_mfx_slot_, "" dll, "" name); })
 enum ArchiveKind { ARCHIVE_MPEG4, ARCHIVE_FMPEG4, ARCHIVE_3GP, ARCHIVE_MP3, ARCHIVE_AC3, ARCHIVE_ADTS, ARCHIVE_WAVE };
 /* an MPEG-4, fragmented MPEG-4 or 3GP sink; types_required: the mf.dll exports refuse a call without a type, a mux sink and
  * the sink class factory start without streams (AddStreamSink) */

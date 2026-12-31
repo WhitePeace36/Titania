@@ -6056,15 +6056,22 @@ void EventListener::end_rearm_undo(void *p)
     pthread_cond_broadcast(&self->anchor->rearm_cond);
     tt_mutex_unlock_plain(&self->anchor->lock);
 }
+static int g_mf_rearm_gap_ms = -1;
+static WINAPI __attribute__((noinline, cold)) int mf_rearm_gap_init_cold()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    int ms = 0;
+    if (h && strcmp(h, "1") == 0) {
+        const char *g = getenv("TITANIA_TEST_MF_REARM_GAP");
+        if (g && g[0] && g[0] != '0') ms = 60;
+    }
+    __atomic_store_n(&g_mf_rearm_gap_ms, ms, __ATOMIC_RELAXED);
+    return ms;
+}
 static int mf_rearm_gap_ms()
 {
-    static const int ms = [] {
-        const char *h = getenv("TITANIA_TEST_HOOKS");
-        if (!h || strcmp(h, "1") != 0) return 0;
-        const char *g = getenv("TITANIA_TEST_MF_REARM_GAP");
-        return (g && g[0] && g[0] != '0') ? 60 : 0;
-    }();
-    return ms;
+    int v = __atomic_load_n(&g_mf_rearm_gap_ms, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : mf_rearm_gap_init_cold();
 }
 EventListener::EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k) : anchor(a), gen(g), kind(k)
 {
@@ -6967,7 +6974,8 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
 
     /* Enumerate active capture endpoints via mmdevapi so MF matches WASAPI 1:1. */
     typedef HRESULT (WINAPI *gco_t)(const GUID *, const GUID *, void **);
-    static const gco_t mm_gco = (gco_t)tt_builtin_lookup("mmdevapi", "DllGetClassObject");
+    static void *mm_gco_s;
+    const gco_t mm_gco = (gco_t)tt_cached_builtin(&mm_gco_s, "mmdevapi", "DllGetClassObject");
 
     *sources = nullptr;
     *count = 0;
@@ -7174,7 +7182,8 @@ class SampleCopierMFT final : public tt::Com<SampleCopierMFT, IMFTransform_> {
             hr = mfs_get_u64(t, MF_MT_FRAME_SIZE, &fs);
             if (hr < 0) return hr;
             typedef HRESULT (WINAPI *img_t)(const GUID *, UINT, UINT, UINT *);
-            static const img_t calc = (img_t)tt_builtin_lookup("mfplat", "MFCalculateImageSize");
+            static void *calc_s;
+            const img_t calc = (img_t)tt_cached_builtin(&calc_s, "mfplat", "MFCalculateImageSize");
             hr = calc ? calc(&sub, (UINT)(fs >> 32), (UINT)fs, size) : E_FAIL;
             if (hr < 0) {
                 UINT ssz = 0;
@@ -7937,9 +7946,10 @@ void mf_collect_registry_keys(const char *subkey, bool require_slash, std::vecto
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    static const open_t open_k = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    static const enum_t enum_k = (enum_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    static const close_t close_k = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    static void *open_s, *enum_s, *close_s;
+    const open_t open_k = (open_t)tt_cached_builtin(&open_s, "advapi32", "RegOpenKeyExW");
+    const enum_t enum_k = (enum_t)tt_cached_builtin(&enum_s, "advapi32", "RegEnumKeyExW");
+    const close_t close_k = (close_t)tt_cached_builtin(&close_s, "advapi32", "RegCloseKey");
     if (!open_k || !enum_k || !close_k) return;
     WCHAR *wpath = tt_u2w(subkey, -1);
     if (!wpath) return;
@@ -8112,7 +8122,8 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
     /* Query registered MFT_CATEGORY_AUDIO_ENCODER transforms first (matches Windows & Wine). */
     struct MFT_REG_TYPE_ { GUID major, sub; };
     typedef HRESULT (WINAPI *enum_t)(GUID, UINT32, const MFT_REG_TYPE_ *, const MFT_REG_TYPE_ *, IMFActivate_ ***, UINT32 *);
-    static const enum_t mft_enum_ex = (enum_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
+    static void *mft_enum_s;
+    const enum_t mft_enum_ex = (enum_t)tt_cached_builtin(&mft_enum_s, "mfplat", "MFTEnumEx");
     if (mft_enum_ex) {
         MFT_REG_TYPE_ out_info = { MFMediaType_Audio, sub };
         IMFActivate_ **acts = nullptr; UINT32 count = 0;
