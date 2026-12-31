@@ -4304,6 +4304,7 @@ static bool conn_has_pending_writes(tt_object *o, tt_pipe *p, uint32_t *broken_o
     if (!has && xpw_write_busy(p)) has = true;
     return has;
 }
+extern "C" { extern volatile int tt_process_exiting; }
 namespace {
 enum xpw_phase : uint8_t { XPW_PH_INIT, XPW_PH_SIDECAR, XPW_PH_WAIT_PEER, XPW_PH_DRAIN, XPW_PH_DONE };
 struct xpw_op {
@@ -4327,7 +4328,6 @@ struct xpw_op {
     bool side_watching = false;
     bool peer_gone = false;
     bool drain_inited = false;
-    bool ep_fallback = false;
     int side_looks = 0;
     int ep_pin_fd = -1;
     uint32_t ep_pin_ev = 0;
@@ -4384,7 +4384,7 @@ struct xpw_reactor_ctx {
     int wake_fd = -1;
     bool side_ino_added = false;
 };
-void xpw_ep_set_pin(xpw_reactor_ctx &ctx, xpw_op *op, int fd, uint32_t events)
+bool xpw_ep_set_pin(xpw_reactor_ctx &ctx, xpw_op *op, int fd, uint32_t events)
 {
     if (fd < 0) {
         if (op->ep_pin_fd >= 0) {
@@ -4392,9 +4392,9 @@ void xpw_ep_set_pin(xpw_reactor_ctx &ctx, xpw_op *op, int fd, uint32_t events)
             op->ep_pin_fd = -1;
             op->ep_pin_ev = 0;
         }
-        return;
+        return true;
     }
-    if (op->ep_pin_fd == fd && op->ep_pin_ev == events && !op->ep_fallback) return;
+    if (op->ep_pin_fd == fd && op->ep_pin_ev == events) return true;
     if (op->ep_pin_fd >= 0 && op->ep_pin_fd != fd) {
         epoll_ctl(ctx.epfd, EPOLL_CTL_DEL, op->ep_pin_fd, nullptr);
         op->ep_pin_fd = -1;
@@ -4406,27 +4406,25 @@ void xpw_ep_set_pin(xpw_reactor_ctx &ctx, xpw_op *op, int fd, uint32_t events)
     if (op->ep_pin_fd == fd) {
         if (epoll_ctl(ctx.epfd, EPOLL_CTL_MOD, fd, &ev) == 0) {
             op->ep_pin_ev = events;
-            op->ep_fallback = false;
-            return;
+            return true;
         }
     } else if (epoll_ctl(ctx.epfd, EPOLL_CTL_ADD, fd, &ev) == 0) {
         op->ep_pin_fd = fd;
         op->ep_pin_ev = events;
-        op->ep_fallback = false;
-        return;
+        return true;
     }
-    op->ep_fallback = true;
+    return false;
 }
-void xpw_ep_set_told(xpw_reactor_ctx &ctx, xpw_op *op, int fd)
+bool xpw_ep_set_told(xpw_reactor_ctx &ctx, xpw_op *op, int fd)
 {
     if (fd < 0) {
         if (op->ep_told_fd >= 0) {
             epoll_ctl(ctx.epfd, EPOLL_CTL_DEL, op->ep_told_fd, nullptr);
             op->ep_told_fd = -1;
         }
-        return;
+        return true;
     }
-    if (op->ep_told_fd == fd && !op->ep_fallback) return;
+    if (op->ep_told_fd == fd) return true;
     if (op->ep_told_fd >= 0 && op->ep_told_fd != fd) {
         epoll_ctl(ctx.epfd, EPOLL_CTL_DEL, op->ep_told_fd, nullptr);
         op->ep_told_fd = -1;
@@ -4436,10 +4434,9 @@ void xpw_ep_set_told(xpw_reactor_ctx &ctx, xpw_op *op, int fd)
     ev.data.u64 = (uint64_t)(uintptr_t)op | 3u;
     if (epoll_ctl(ctx.epfd, EPOLL_CTL_ADD, fd, &ev) == 0) {
         op->ep_told_fd = fd;
-        op->ep_fallback = false;
-        return;
+        return true;
     }
-    op->ep_fallback = true;
+    return false;
 }
 void xpw_leave_side_watch(xpw_op *op)
 {
@@ -4453,18 +4450,18 @@ bool xpw_ensure_side_watch(xpw_reactor_ctx &ctx, xpw_op *op, const tt_pipe *p)
 {
     if (op->side_watching) return true;
     if (!xpw_side_watch_add(p)) return false;
-    op->side_watching = true;
-    __atomic_add_fetch(&xpw_side_waiters, 1u, __ATOMIC_SEQ_CST);
     if (!ctx.side_ino_added) {
         int ino = __atomic_load_n(&side_ino, __ATOMIC_ACQUIRE);
-        if (ino >= 0) {
-            struct epoll_event ev = {};
-            ev.events = EPOLLIN;
-            ev.data.u64 = 2u;
-            if (epoll_ctl(ctx.epfd, EPOLL_CTL_ADD, ino, &ev) == 0 || errno == EEXIST)
-                ctx.side_ino_added = true;
-        }
+        if (ino < 0) return false;
+        struct epoll_event ev = {};
+        ev.events = EPOLLIN;
+        ev.data.u64 = 2u;
+        if (epoll_ctl(ctx.epfd, EPOLL_CTL_ADD, ino, &ev) != 0 && errno != EEXIST)
+            return false;
+        ctx.side_ino_added = true;
     }
+    op->side_watching = true;
+    __atomic_add_fetch(&xpw_side_waiters, 1u, __ATOMIC_SEQ_CST);
     return true;
 }
 int xpw_side_ms(xpw_reactor_ctx &ctx, xpw_op *op, tt_pipe *p, ns_slot *sl)
@@ -4535,8 +4532,8 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
                 int ms = xpw_side_ms(ctx, op, p, sl);
                 if (ms == 0) continue;
                 uint32_t want_ev = __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ? 0u : (uint32_t)EPOLLRDHUP;
-                xpw_ep_set_pin(ctx, op, op->pin.fd, want_ev);
-                if (op->ep_fallback && (ms < 0 || ms > 5)) ms = 5;
+                bool ok = xpw_ep_set_pin(ctx, op, op->pin.fd, want_ev);
+                if (!ok && (ms < 0 || ms > 5)) ms = 5;
                 op->next_check_100ns = xpw_deadline_ms(now_100ns, ms);
                 return;
             }
@@ -4650,10 +4647,10 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
             if (sst != ST_PENDING) { finish_d(sst); continue; }
             uint32_t close_ev = __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ? 0u : (uint32_t)EPOLLRDHUP;
             if (op->drain_m.sent) {
-                xpw_ep_set_told(ctx, op, op->drain_m.told);
-                xpw_ep_set_pin(ctx, op, op->pin.fd, close_ev);
+                bool ok = xpw_ep_set_told(ctx, op, op->drain_m.told);
+                ok = xpw_ep_set_pin(ctx, op, op->pin.fd, close_ev) && ok;
                 int ms = d->ov ? -1 : 50;
-                if (op->ep_fallback && (ms < 0 || ms > 5)) ms = 5;
+                if (!ok && (ms < 0 || ms > 5)) ms = 5;
                 op->next_check_100ns = xpw_deadline_ms(now_100ns, ms);
                 return;
             }
@@ -4664,8 +4661,8 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
                 if (sl) __atomic_or_fetch(&sl->c_sqos, end_bit(QUOTA_WAIT, p->server), __ATOMIC_SEQ_CST);
                 bool watched = xpw_ensure_side_watch(ctx, op, p);
                 if (!quota_needs_wait(p, left_rem)) continue;
-                xpw_ep_set_pin(ctx, op, op->pin.fd, close_ev);
-                op->next_check_100ns = xpw_deadline_ms(now_100ns, watched ? 50 : 5);
+                bool ok = xpw_ep_set_pin(ctx, op, op->pin.fd, close_ev);
+                op->next_check_100ns = xpw_deadline_ms(now_100ns, (watched && ok) ? 50 : 5);
                 return;
             }
             /* Avoid busy-spinning on level-triggered EPOLLOUT when blocked on wr_lock rather than socket space. */
@@ -4674,8 +4671,8 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
                 op->next_check_100ns = xpw_deadline_ms(now_100ns, 2);
                 return;
             }
-            xpw_ep_set_pin(ctx, op, op->pin.fd, (uint32_t)EPOLLOUT | close_ev);
-            op->next_check_100ns = xpw_deadline_ms(now_100ns, op->ep_fallback ? 5 : 50);
+            bool ok = xpw_ep_set_pin(ctx, op, op->pin.fd, (uint32_t)EPOLLOUT | close_ev);
+            op->next_check_100ns = xpw_deadline_ms(now_100ns, ok ? 50 : 5);
             return;
         }
         return;
@@ -4693,6 +4690,7 @@ void *xpw_reactor_thread(void *arg)
     xpw_op *active_head = nullptr, *active_tail = nullptr;
     struct epoll_event evs[64];
     for (;;) {
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
         uint64_t now_100ns = tt_monotonic_100ns();
         uint64_t min_100ns = UINT64_MAX;
         for (xpw_op *op = active_head; op; op = op->rx_next) {
@@ -4709,6 +4707,7 @@ void *xpw_reactor_thread(void *arg)
         }
         int n;
         do { n = epoll_wait(ctx.epfd, evs, 64, timeout_ms); } while (n < 0 && errno == EINTR);
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
         if (n < 0) {
             if (errno == EBADF) break;
             continue;
@@ -4780,6 +4779,8 @@ void *xpw_reactor_thread(void *arg)
 
 bool xpw_reactor_submit(xpw_op *op)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
+        return false;
     if (__builtin_expect(__atomic_load_n(&g_xpw_state, __ATOMIC_ACQUIRE) != 2, 0)) {
         pthread_once(&g_xpw_atfork_once, xpw_atfork_reg);
         bool need_spawn = false;

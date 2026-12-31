@@ -482,6 +482,28 @@ static int run_child(const char *mode, const char *base_name)
         CloseHandle(h);
         return 0;
     }
+    if (strcmp(mode, "exit_pending") == 0) {
+        snprintf(pname, sizeof(pname), "\\\\.\\pipe\\%s_exitpend", base_name);
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int tries = 0; tries < 200 && h == INVALID_HANDLE_VALUE; tries++) {
+            h = CreateFileA(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+            if (h == INVALID_HANDLE_VALUE) Sleep(10);
+        }
+        if (h == INVALID_HANDLE_VALUE) return 95;
+        char *big = (char *)malloc(16384);
+        if (!big) { CloseHandle(h); return 96; }
+        memset(big, 0xEE, 16384);
+        OVERLAPPED ov1, ov2;
+        memset(&ov1, 0, sizeof(ov1)); ov1.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        memset(&ov2, 0, sizeof(ov2)); ov2.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        DWORD nw = 0;
+        /* Pend an oversized sidecar write + deferred write in this child's xpw reactor, then exit immediately. */
+        BOOL w1 = WriteFile(h, big, 16384, &nw, &ov1);
+        if (w1 || GetLastError() != ERROR_IO_PENDING) { free(big); CloseHandle(h); return 97; }
+        BOOL w2 = WriteFile(h, big, 1024, &nw, &ov2);
+        if (w2 || GetLastError() != ERROR_IO_PENDING) { free(big); CloseHandle(h); return 98; }
+        ExitProcess(0);
+    }
     return 99;
 }
 
@@ -773,6 +795,44 @@ static void test_xpw_reactor_xproc(void)
             CHECK(code == 0, "longmsg child code=%lu", code);
             CloseHandle(ch);
         }
+        CloseHandle(srv);
+    }
+
+    /* 4f: Clean child ExitProcess(0) while oversized + deferred xpw writes are pending in child's reactor. */
+    {
+        snprintf(pname, sizeof(pname), "\\\\.\\pipe\\%s_exitpend", base_name);
+        HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                      1, 4096, 4096, 0, NULL);
+        CHECK(srv != INVALID_HANDLE_VALUE, "CreateNamedPipe exitpend");
+        HANDLE ch = spawn_child("exit_pending", base_name);
+        CHECK(ch != NULL, "spawn exit_pending child");
+        OVERLAPPED cov;
+        memset(&cov, 0, sizeof(cov)); cov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (!ConnectNamedPipe(srv, &cov) && GetLastError() == ERROR_IO_PENDING)
+            CHECK(WaitForSingleObject(cov.hEvent, 5000) == WAIT_OBJECT_0, "connect exitpend");
+        CloseHandle(cov.hEvent);
+        if (ch) {
+            CHECK(WaitForSingleObject(ch, 5000) == WAIT_OBJECT_0, "exit_pending child exited cleanly");
+            DWORD code = 999;
+            GetExitCodeProcess(ch, &code);
+            CHECK(code == 0, "exit_pending child code=%lu", code);
+            CloseHandle(ch);
+        }
+        /* After writer process exits, server ReadFile must not hang and must see ERROR_BROKEN_PIPE. */
+        char tmp[64];
+        DWORD got = 0;
+        OVERLAPPED rov;
+        memset(&rov, 0, sizeof(rov)); rov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        BOOL rok = ReadFile(srv, tmp, sizeof(tmp), &got, &rov);
+        DWORD rerr = rok ? 0 : GetLastError();
+        if (!rok && rerr == ERROR_IO_PENDING) {
+            CHECK(WaitForSingleObject(rov.hEvent, 5000) == WAIT_OBJECT_0, "exitpend server read woke");
+            rok = GetOverlappedResult(srv, &rov, &got, FALSE);
+            rerr = rok ? 0 : GetLastError();
+        }
+        CHECK(!rok && rerr == ERROR_BROKEN_PIPE, "exitpend server sees ERROR_BROKEN_PIPE rok=%d err=%lu", rok, rerr);
+        CloseHandle(rov.hEvent);
         CloseHandle(srv);
     }
 }
