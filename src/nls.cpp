@@ -484,11 +484,16 @@ static inline const tt_nls_locale *nls_user_fast(void)
 const tt_nls_locale *tt_nls_user(void) { return nls_user_fast(); }
 /* the display (UI) language: TITANIA_UI_LANGUAGE, then LC_ALL, LC_MESSAGES and LANG, as a Linux desktop
  * picks its message language (an English desktop with German formats: en-US UI, de-AT user locale) */
-WINAPI const tt_nls_locale *tt_nls_ui(void)
+static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_ui_slow(void)
+{
+    const tt_nls_locale *l = env_locale({ "TITANIA_UI_LANGUAGE", "TITANIA_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG" });
+    ui_loc.store(l, std::memory_order_release);
+    return l;
+}
+WINAPI __attribute__((no_stack_protector)) const tt_nls_locale *tt_nls_ui(void)
 {
     const tt_nls_locale *l = ui_loc.load(std::memory_order_acquire);
-    if (!l) { l = env_locale({ "TITANIA_UI_LANGUAGE", "TITANIA_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG" }); ui_loc.store(l, std::memory_order_release); }
-    return l;
+    return __builtin_expect(l != nullptr, 1) ? l : nls_ui_slow();
 }
 static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_invariant_slow(void)
 {

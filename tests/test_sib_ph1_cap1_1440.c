@@ -256,7 +256,51 @@ static void test_cap04_security_dir_cache(void)
     RemoveDirectoryW(root);
 }
 
-/* ------------------------------------------------------------------ 5. SIB-PH1-CAP-07: NLS lcid_cache[8] & 4-slot fast_loc */
+/* ------------------------------------------------------------------ 5. SIB-PH1-CAP-07: NLS lcid_cache[8], 4-slot fast_loc & tt_nls_ui */
+#ifdef __x86_64__
+static __attribute__((noinline)) int cap07_check_xmm(void (*fn)(void *), void *ctx, uint64_t tag)
+{
+    uint64_t want[2] = { tag, ~tag ^ 0xA5A55A5AF00DFACEULL };
+    uint64_t got[20];
+    uint64_t *gp = got;
+    const uint64_t *wp = want;
+    void (*fp)(void *) = fn;
+    void *cp = ctx;
+    __asm__ volatile(
+        "movdqu (%2), %%xmm6\n\t"  "movdqu (%2), %%xmm7\n\t"
+        "movdqu (%2), %%xmm8\n\t"  "movdqu (%2), %%xmm9\n\t"
+        "movdqu (%2), %%xmm10\n\t" "movdqu (%2), %%xmm11\n\t"
+        "movdqu (%2), %%xmm12\n\t" "movdqu (%2), %%xmm13\n\t"
+        "movdqu (%2), %%xmm14\n\t" "movdqu (%2), %%xmm15\n\t"
+        "sub $32, %%rsp\n\t" "mov %1, %%rcx\n\t" "call *%0\n\t" "add $32, %%rsp\n\t"
+        "movdqu %%xmm6,   0(%3)\n\t" "movdqu %%xmm7,  16(%3)\n\t"
+        "movdqu %%xmm8,  32(%3)\n\t" "movdqu %%xmm9,  48(%3)\n\t"
+        "movdqu %%xmm10, 64(%3)\n\t" "movdqu %%xmm11, 80(%3)\n\t"
+        "movdqu %%xmm12, 96(%3)\n\t" "movdqu %%xmm13,112(%3)\n\t"
+        "movdqu %%xmm14,128(%3)\n\t" "movdqu %%xmm15,144(%3)\n\t"
+        : "+r"(fp), "+r"(cp), "+r"(wp), "+r"(gp)
+        :
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "memory",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+          "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    for (int i = 0; i < 10; i++)
+        if (got[2 * i] != want[0] || got[2 * i + 1] != want[1]) return 0;
+    return 1;
+}
+#else
+static int cap07_check_xmm(void (*fn)(void *), void *ctx, uint64_t tag) { (void)tag; fn(ctx); return 1; }
+#endif
+
+typedef struct { LANGID u; LANGID s; LCID lcid; const WCHAR *name; WCHAR buf[64]; int n_w; int n_ex; } Cap07UiCtx;
+static void cap07_ui_and_fast_cb(void *p)
+{
+    Cap07UiCtx *c = (Cap07UiCtx *)p;
+    c->u = GetUserDefaultUILanguage();
+    c->s = GetSystemDefaultUILanguage();
+    c->n_w = GetLocaleInfoW(c->lcid, LOCALE_SNAME, c->buf, 64);
+    c->n_ex = GetLocaleInfoEx(c->name, LOCALE_SNAME, c->buf, 64);
+}
+
 static void test_cap07_nls_caches(void)
 {
     static const struct { LCID lcid; const WCHAR *name; const WCHAR *mixed; } locs[8] = {
@@ -271,6 +315,11 @@ static void test_cap07_nls_caches(void)
     };
     LCID orig = GetThreadLocale();
     WCHAR buf[64];
+
+    /* Cold + warm tt_nls_ui() via GetUserDefaultUILanguage / GetSystemDefaultUILanguage + XMM6-15 preservation */
+    Cap07UiCtx ui_cold = { 0, 0, locs[7].lcid, locs[0].name, {0}, 0, 0 };
+    CHECK(cap07_check_xmm(cap07_ui_and_fast_cb, &ui_cold, 0xC01D0001ULL), "XMM6-15 clobbered on cold tt_nls_ui/NLS call");
+    CHECK(ui_cold.u != 0 && ui_cold.u == ui_cold.s, "UI language mismatch: user=0x%04x sys=0x%04x", ui_cold.u, ui_cold.s);
 
     /* Prime all 8 slots of lcid_cache[8] */
     for (int i = 0; i < 8; i++) {
@@ -304,6 +353,12 @@ static void test_cap07_nls_caches(void)
                   "GetLocaleInfoEx('%ls') got '%ls'", q, buf);
         }
     }
+    /* Warm fast-path XMM6-15 preservation check across tt_nls_ui + slot 7 lcid_cache + slot 3 fast_loc */
+    Cap07UiCtx ui_warm = { 0, 0, locs[0].lcid, locs[3].mixed, {0}, 0, 0 };
+    CHECK(cap07_check_xmm(cap07_ui_and_fast_cb, &ui_warm, 0xCAFE0007ULL), "XMM6-15 clobbered on warm tt_nls_ui/NLS fast paths");
+    CHECK(ui_warm.u == ui_cold.u && ui_warm.s == ui_cold.s && ui_warm.n_w > 0 && ui_warm.n_ex > 0,
+          "warm tt_nls_ui/NLS fast path failed: u=0x%04x s=0x%04x n_w=%d n_ex=%d",
+          ui_warm.u, ui_warm.s, ui_warm.n_w, ui_warm.n_ex);
     memset(buf, 0, sizeof buf);
     CHECK(GetLocaleInfoEx(L"", LOCALE_SNAME, buf, 64) == 1 && buf[0] == 0, "invariant locale GetLocaleInfoEx failed");
     CHECK(GetLocaleInfoEx(L"zz-INVALID-999", LOCALE_SNAME, buf, 64) == 0, "invalid locale must fail");
