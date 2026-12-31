@@ -451,7 +451,7 @@ constexpr HRESULT E_ADS_BAD_PATHNAME = (HRESULT)0x80005000;
 constexpr HRESULT E_ADS_BAD_PARAMETER = (HRESULT)0x80005008;
 constexpr DWORD ADS_SECURE_AUTHENTICATION = 1;
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 typedef WCHAR *BSTR_;
 struct VARIANT_ { USHORT vt, r1, r2, r3; union { LONG lVal; ULONG ulVal; SHORT iVal; USHORT uiVal; BYTE bVal; SHORT boolVal; double dblVal; int64_t llVal; uint64_t ullVal; BSTR_ bstrVal; void *parray; void *byref; struct { void *a, *b; } rec; }; };
@@ -753,7 +753,7 @@ static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
         v.llVal = av.LargeInteger;
         return S_OK;
     case ADSTYPE_UTC_TIME_: {
-        auto st2vt = api<INT (WINAPI *)(const SYSTEMTIME_ *, double *)>("oleaut32", "SystemTimeToVariantTime");
+        auto st2vt = TT_API("oleaut32", "SystemTimeToVariantTime", INT (WINAPI *)(const SYSTEMTIME_ *, double *));
         double dt = 0.0;
         if (st2vt && st2vt(&av.UTCTime, &dt)) {
             v.vt = VT_DATE;
@@ -767,10 +767,10 @@ static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
     case ADSTYPE_OCTET_STRING_:
     case ADSTYPE_PROV_SPECIFIC_:
     case ADSTYPE_NT_SECURITY_DESCRIPTOR_: {
-        auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-        auto access = api<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayAccessData");
-        auto unaccess = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
-        auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+        auto create = TT_API("oleaut32", "SafeArrayCreateVector", void *(WINAPI *)(USHORT, LONG, ULONG));
+        auto access = TT_API("oleaut32", "SafeArrayAccessData", HRESULT (WINAPI *)(void *, void **));
+        auto unaccess = TT_API("oleaut32", "SafeArrayUnaccessData", HRESULT (WINAPI *)(void *));
+        auto destroy = TT_API("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(void *));
         if (!create || !access || !unaccess || !destroy) return E_FAIL;
         DWORD n = av.OctetString.dwLength;
         if (n && (!av.OctetString.lpValue || !tt_mem_readable(av.OctetString.lpValue, n))) return E_ADS_BAD_PARAMETER;
@@ -845,16 +845,16 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
             break;
         case VT_DATE: {
             arr[i].dwType = ADSTYPE_UTC_TIME_;
-            auto vt2st = api<INT (WINAPI *)(double, SYSTEMTIME_ *)>("oleaut32", "VariantTimeToSystemTime");
+            auto vt2st = TT_API("oleaut32", "VariantTimeToSystemTime", INT (WINAPI *)(double, SYSTEMTIME_ *));
             if (vt2st) vt2st(v.dblVal, &arr[i].UTCTime);
             break;
         }
         case (VT_ARRAY | VT_UI1): {
             if (!v.parray) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER; }
-            auto lbound = api<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-            auto ubound = api<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
-            auto access = api<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayAccessData");
-            auto unaccess = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
+            auto lbound = TT_API("oleaut32", "SafeArrayGetLBound", HRESULT (WINAPI *)(void *, UINT, LONG *));
+            auto ubound = TT_API("oleaut32", "SafeArrayGetUBound", HRESULT (WINAPI *)(void *, UINT, LONG *));
+            auto access = TT_API("oleaut32", "SafeArrayAccessData", HRESULT (WINAPI *)(void *, void **));
+            auto unaccess = TT_API("oleaut32", "SafeArrayUnaccessData", HRESULT (WINAPI *)(void *));
             if (!lbound || !ubound || !access || !unaccess) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_FAIL; }
             LONG lb = 0, ub = -1;
             if (lbound(v.parray, 1, &lb) != S_OK || ubound(v.parray, 1, &ub) != S_OK) {
@@ -908,9 +908,9 @@ static WINAPI HRESULT tt_AdsTypeToPropVariant(ADSVALUE_ *vals, DWORD count, VARI
         return E_ADS_BAD_PARAMETER;
     if (count == 1) return single_ads_to_variant(vals[0], *out_var);
 
-    auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-    auto put = api<HRESULT (WINAPI *)(void *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-    auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+    auto create = TT_API("oleaut32", "SafeArrayCreateVector", void *(WINAPI *)(USHORT, LONG, ULONG));
+    auto put = TT_API("oleaut32", "SafeArrayPutElement", HRESULT (WINAPI *)(void *, LONG *, void *));
+    auto destroy = TT_API("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(void *));
     if (!create || !put || !destroy) return E_FAIL;
     void *sa = create(VT_VARIANT, 0, count);
     if (!sa) return E_OUTOFMEMORY;
@@ -1011,9 +1011,9 @@ template <class F> static HRESULT var_array(DWORD count, VARIANT_ *var, F item)
 {
     if (!var || !tt_mem_writable(var, sizeof(*var))) return E_ADS_BAD_PARAMETER;
     memset(var, 0, sizeof *var);
-    auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
-    auto put = api<HRESULT (WINAPI *)(void *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-    auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+    auto create = TT_API("oleaut32", "SafeArrayCreateVector", void *(WINAPI *)(USHORT, LONG, ULONG));
+    auto put = TT_API("oleaut32", "SafeArrayPutElement", HRESULT (WINAPI *)(void *, LONG *, void *));
+    auto destroy = TT_API("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(void *));
     void *sa = create(VT_VARIANT, 0, count);
     if (!sa) { tt_set_last_error(ERROR_SUCCESS); return E_FAIL; }
     for (LONG i = 0; i < (LONG)count; i++) {
@@ -1118,9 +1118,9 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     if (!tt::try_str_reserve(key, (sizeof(kAdsPre) / sizeof(char16_t) - 1u) + colon)) return E_OUTOFMEMORY;
     key.append(kAdsPre);
     key.append(wpath.data(), colon);
-    auto open = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
-    auto query = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
-    auto close = api<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey");
+    auto open = TT_API("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **));
+    auto query = TT_API("advapi32", "RegQueryValueExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
+    auto close = TT_API("advapi32", "RegCloseKey", LONG (WINAPI *)(void *));
     std::vector<WCHAR> progid_buf;
     WCHAR progid_sbo[128] = {};
     const WCHAR *progid = progid_sbo;
@@ -1154,7 +1154,7 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     }
     GUID clsid;
     /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
-    if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID")(progid, &clsid) != S_OK) return E_FAIL;
+    if (TT_API("ole32", "CLSIDFromProgID", HRESULT (WINAPI *)(const WCHAR *, GUID *))(progid, &clsid) != S_OK) return E_FAIL;
     void *disp = nullptr;
     HRESULT hr = S_OK;
     {
@@ -1175,7 +1175,7 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         std::u16string().swap(wpass);
         if (!bp || (user && !bu) || (password && !bw)) return E_OUTOFMEMORY;
         void *opener = nullptr;
-        hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
+        hr = TT_API("ole32", "CoCreateInstance", HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **))(
             &clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IADsOpenDSObject, &opener);
         if (hr != S_OK) return hr;
         open_refs.hold(opener, [](void *p) { com_release(p); });

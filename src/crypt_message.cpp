@@ -17,7 +17,8 @@ using namespace cr;
 
 namespace {
 constexpr DWORD E_NOT_FOUND_ = 0x80092004, E_NO_SIGNER_ = 0x8009200E, E_UNEXPECTED_MSG_TYPE_ = 0x8009200A;
-template <class T> T api(const char *fn) { return (T)tt_builtin_lookup("crypt32", fn); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define TT_CRYPT32(name, ...) TT_API("crypt32", name, __VA_ARGS__)
 typedef void *(WINAPI *open_dec_t)(DWORD, DWORD, DWORD, ULONG_PTR, void *, void *);
 typedef void *(WINAPI *open_enc_t)(DWORD, DWORD, DWORD, const void *, const char *, void *);
 typedef BOOL (WINAPI *update_t)(void *, const BYTE *, DWORD, BOOL);
@@ -28,11 +29,11 @@ typedef void *(WINAPI *open_store_t)(const char *, DWORD, ULONG_PTR, DWORD, cons
 typedef BOOL (WINAPI *close_store_t)(void *, DWORD);
 typedef const CERT_CONTEXT *(WINAPI *get_signer_t)(void *, DWORD, CERT_INFO *, void *);
 
-void *dec_open(DWORD enc, DWORD flags, ULONG_PTR prov) { return api<open_dec_t>("CryptMsgOpenToDecode")(enc, flags, 0, prov, nullptr, nullptr); }
-BOOL upd(void *h, const BYTE *d, DWORD n, BOOL final) { return api<update_t>("CryptMsgUpdate")(h, d, n, final); }
-BOOL param(void *h, DWORD t, DWORD i, void *b, DWORD *l) { return api<param_t>("CryptMsgGetParam")(h, t, i, b, l); }
-BOOL control(void *h, DWORD c, const void *p) { return api<control_t>("CryptMsgControl")(h, 0, c, p); }
-void close_keep_error(void *h) { DWORD e = tt_get_last_error(); api<close_t>("CryptMsgClose")(h); tt_set_last_error(e); }
+void *dec_open(DWORD enc, DWORD flags, ULONG_PTR prov) { return TT_CRYPT32("CryptMsgOpenToDecode", open_dec_t)(enc, flags, 0, prov, nullptr, nullptr); }
+BOOL upd(void *h, const BYTE *d, DWORD n, BOOL final) { return TT_CRYPT32("CryptMsgUpdate", update_t)(h, d, n, final); }
+BOOL param(void *h, DWORD t, DWORD i, void *b, DWORD *l) { return TT_CRYPT32("CryptMsgGetParam", param_t)(h, t, i, b, l); }
+BOOL control(void *h, DWORD c, const void *p) { return TT_CRYPT32("CryptMsgControl", control_t)(h, 0, c, p); }
+void close_keep_error(void *h) { DWORD e = tt_get_last_error(); TT_CRYPT32("CryptMsgClose", close_t)(h); tt_set_last_error(e); }
 /* snapshot guest items/sizes arrays into host buffers once to avoid post-probe TOCTOU */
 bool snapshot_pieces(DWORD count, const BYTE **items, const DWORD *sizes, tt::TryBuf &items_tb, tt::TryBuf &sizes_tb)
 {
@@ -90,14 +91,14 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     if (!ci) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
     tt::UnwindUndo ci_undo(ci, tt_heap_free);
     if (!param(h, 7, index, ci, &l)) { ci_undo.end(); tt_heap_free(ci); return FALSE; }
-    void *store = api<open_store_t>("CertOpenStore")((const char *)1 /* CERT_STORE_PROV_MSG */, para->dwMsgAndCertEncodingType, para->hCryptProv, 0, h);
+    void *store = TT_CRYPT32("CertOpenStore", open_store_t)((const char *)1 /* CERT_STORE_PROV_MSG */, para->dwMsgAndCertEncodingType, para->hCryptProv, 0, h);
     if (!store) { ci_undo.end(); tt_heap_free(ci); return FALSE; }
-    tt::UnwindUndo store_undo(store, [](void *s) { api<close_store_t>("CertCloseStore")(s, 0); });
+    tt::UnwindUndo store_undo(store, [](void *s) { TT_CRYPT32("CertCloseStore", close_store_t)(s, 0); });
     const CERT_CONTEXT *c = nullptr;
     if (para->pfnGetSignerCertificate) {
         if (!tt_code_callable((const void *)para->pfnGetSignerCertificate)) {
             store_undo.end();
-            api<close_store_t>("CertCloseStore")(store, 0);
+            TT_CRYPT32("CertCloseStore", close_store_t)(store, 0);
             ci_undo.end();
             tt_heap_free(ci);
             return fail(E_INVALIDARG_);
@@ -105,10 +106,10 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
         tt::AppCall app;
         c = para->pfnGetSignerCertificate(para->pvGetArg, para->dwMsgAndCertEncodingType, (CERT_INFO *)ci, store);
     } else {
-        c = api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("CertGetSubjectCertificateFromStore")(store, 0x10001, ci);   /* any encoding type (as on Windows) */
+        c = TT_CRYPT32("CertGetSubjectCertificateFromStore", const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *))(store, 0x10001, ci);   /* any encoding type (as on Windows) */
     }
     store_undo.end();
-    api<close_store_t>("CertCloseStore")(store, 0);
+    TT_CRYPT32("CertCloseStore", close_store_t)(store, 0);
     ci_undo.end();
     tt_heap_free(ci);
     if (!c) return fail(E_NOT_FOUND_);
@@ -200,7 +201,7 @@ static WINAPI void *tt_CryptGetMessageCertificates(DWORD enc, ULONG_PTR prov, DW
     if (!n) { tt_set_last_error(E_ASN1_EOD); return nullptr; }
     if (!blob || !tt_mem_readable(blob, n)) { tt_set_last_error(E_ACCESS_VIOLATION); return nullptr; }
     BLOB b = { n, (BYTE *)blob };
-    return api<open_store_t>("CertOpenStore")((const char *)5 /* CERT_STORE_PROV_PKCS7 */, enc, prov, flags, &b);
+    return TT_CRYPT32("CertOpenStore", open_store_t)((const char *)5 /* CERT_STORE_PROV_PKCS7 */, enc, prov, flags, &b);
 }
 
 /* CryptSignMessage: the signing certificate's private key (CryptAcquireCertificatePrivateKey) signs
@@ -276,7 +277,7 @@ static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, 
     SIGNER_ENCODE_INFO_ se; memset(&se, 0, sizeof se);
     if (sp.pSigningCert) {
         typedef BOOL (WINAPI *acq_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
-        if (!api<acq_t>("CryptAcquireCertificatePrivateKey")(sp.pSigningCert, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &free_prov)) return FALSE;
+        if (!TT_CRYPT32("CryptAcquireCertificatePrivateKey", acq_t)(sp.pSigningCert, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &free_prov)) return FALSE;
         se.cbSize = (DWORD)offsetof(SIGNER_ENCODE_INFO_, SignerId);   /* without the CMS fields */
         se.pCertInfo = sign_cc.pCertInfo; se.hCryptProv = prov; se.dwKeySpec = spec;
         se.HashAlgorithm = sp.HashAlgorithm; se.pvHashAuxInfo = sp.pvHashAuxInfo;
@@ -300,8 +301,8 @@ static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, 
     if (h) close_keep_error(h);
     if (free_prov) {
         DWORD e = tt_get_last_error();
-        if (spec == 0xFFFFFFFF) ((LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject"))(prov);
-        else ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
+        if (spec == 0xFFFFFFFF) TT_API("ncrypt", "NCryptFreeObject", LONG (WINAPI *)(ULONG_PTR))(prov);
+        else TT_API("advapi32", "CryptReleaseContext", BOOL (WINAPI *)(ULONG_PTR, DWORD))(prov, 0);
         tt_set_last_error(e);
     }
     return ok;
@@ -329,13 +330,13 @@ static WINAPI BOOL tt_CryptHashMessage(HASH_MESSAGE_PARA_ *para, BOOL detached, 
     if (!out && !hash_len) {
         DWORD total = 0;
         for (DWORD i = 0; i < count; i++) { if (total + sizes_p[i] < total) return fail(534 /* ERROR_ARITHMETIC_OVERFLOW */); total += sizes_p[i]; }
-        DWORD l = ((DWORD (WINAPI *)(DWORD, DWORD, DWORD, const void *, const char *, DWORD))tt_builtin_lookup("crypt32", "CryptMsgCalculateEncodedLength"))(
+        DWORD l = TT_CRYPT32("CryptMsgCalculateEncodedLength", DWORD (WINAPI *)(DWORD, DWORD, DWORD, const void *, const char *, DWORD))(
             hp.dwMsgEncodingType, flags, 5 /* CMSG_HASHED */, &hi, nullptr, total);
         if (!l) return FALSE;
         if (!tt_poke_copy(len, &l, sizeof l)) return fail(E_ACCESS_VIOLATION);
         return TRUE;
     }
-    void *h = api<open_enc_t>("CryptMsgOpenToEncode")(hp.dwMsgEncodingType, flags, 5, &hi, nullptr, nullptr);
+    void *h = TT_CRYPT32("CryptMsgOpenToEncode", open_enc_t)(hp.dwMsgEncodingType, flags, 5, &hi, nullptr, nullptr);
     if (!h) return FALSE;
     BOOL ok = update_pieces_snap(h, count, items_p, sizes_p) && param(h, 2 /* CMSG_CONTENT_PARAM */, 0, out, len);
     if (ok && hash_len) ok = param(h, 22 /* CMSG_COMPUTED_HASH_PARAM */, 0, hash, hash_len);
@@ -437,7 +438,7 @@ BOOL encrypt_message(const ENCRYPT_MESSAGE_PARA_ *para, DWORD n, const CERT_CONT
     ENVELOPED_ENCODE_INFO_ ei = { sizeof ei, ep.hCryptProv, ep.ContentEncryptionAlgorithm, ep.pvEncryptionAuxInfo, n, n ? (CERT_INFO **)ci_tb.data() : nullptr };
     DWORD flags = cb == sizeof ep && (ep.dwFlags & 1 /* CRYPT_MESSAGE_BARE_CONTENT_OUT_FLAG */) ? 1 : 0;
     if (inner_from_para) inner = (cb == sizeof ep) ? inner_oid(ep.dwInnerContentType) : nullptr;
-    void *h = api<open_enc_t>("CryptMsgOpenToEncode")(ep.dwMsgEncodingType, flags, 3 /* CMSG_ENVELOPED */, &ei, inner, nullptr);
+    void *h = TT_CRYPT32("CryptMsgOpenToEncode", open_enc_t)(ep.dwMsgEncodingType, flags, 3 /* CMSG_ENVELOPED */, &ei, inner, nullptr);
     BOOL ok = h && upd(h, data, dl, TRUE) && param(h, flags ? 3 : 2, 0, out, len);
     if (h) close_keep_error(h);
     if (!ok && tt_get_last_error() != ERROR_MORE_DATA) tt_poke_copy(len, &zero, sizeof zero);
@@ -481,7 +482,7 @@ BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD 
         ci.resize(l);
         if (!param(h, 19, r, ci.data(), &l)) continue;
         for (DWORD s = 0; !found && s < dp.cCertStore; s++) {
-            const CERT_CONTEXT *c = api<subj_t>("CertGetSubjectCertificateFromStore")(stores_p[s], 0x10001, ci.data());
+            const CERT_CONTEXT *c = TT_CRYPT32("CertGetSubjectCertificateFromStore", subj_t)(stores_p[s], 0x10001, ci.data());
             if (!c) continue;
             std::vector<BYTE> pi;
             if (cert_get_prop(c, 2 /* KEY_PROV_INFO */, pi) || cert_get_prop(c, 5 /* KEY_CONTEXT */, pi) || cert_get_prop(c, 78 /* NCRYPT_KEY_HANDLE */, pi)) { found = c; at = r; }
@@ -492,19 +493,19 @@ BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD 
     if (ok) {
         typedef BOOL (WINAPI *acq_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
         ULONG_PTR prov = 0; DWORD spec = 0; BOOL fr = FALSE;
-        ok = api<acq_t>("CryptAcquireCertificatePrivateKey")(found, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &fr);
+        ok = TT_CRYPT32("CryptAcquireCertificatePrivateKey", acq_t)(found, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &fr);
         if (ok) {
             /* Legacy CAPI AT_SIGNATURE keys cannot unwrap enveloped session keys (Win11 26100). */
             if (spec == 2 /* AT_SIGNATURE */) {
-                if (fr) ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
+                if (fr) TT_API("advapi32", "CryptReleaseContext", BOOL (WINAPI *)(ULONG_PTR, DWORD))(prov, 0);
                 ok = fail(0x80090003u /* NTE_BAD_KEY */);
             } else {
                 struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwKeySpec, dwRecipientIndex; } dpx = { sizeof dpx, prov, spec, at };
                 ok = control(h, 2 /* CMSG_CTRL_DECRYPT */, &dpx);
                 if (fr) {
                     DWORD e = tt_get_last_error();
-                    if (spec == 0xFFFFFFFF) ((LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject"))(prov);
-                    else ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
+                    if (spec == 0xFFFFFFFF) TT_API("ncrypt", "NCryptFreeObject", LONG (WINAPI *)(ULONG_PTR))(prov);
+                    else TT_API("advapi32", "CryptReleaseContext", BOOL (WINAPI *)(ULONG_PTR, DWORD))(prov, 0);
                     tt_set_last_error(e);
                 }
             }

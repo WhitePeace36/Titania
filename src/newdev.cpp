@@ -62,7 +62,7 @@ static_assert(sizeof(SP_DEVINFO_DATA_) == 32, "SP_DEVINFO_DATA x64");
 static_assert(sizeof(SP_DEVINFO_DATA_) == 28, "SP_DEVINFO_DATA i386");
 #endif
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 const WCHAR *wc(const ustr &s) { return (const WCHAR *)s.c_str(); }
 
@@ -80,7 +80,7 @@ ustr ansi_to_u16(const std::string &a)
 {
     if (a.empty()) return ustr();
     typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    auto fn = api<mb_t>("kernel32", "MultiByteToWideChar");
+    auto fn = TT_API("kernel32", "MultiByteToWideChar", mb_t);
     if (!fn) {
         ustr out;
         if (!tt::try_str_reset_resize(out, a.size())) return ustr();
@@ -100,7 +100,7 @@ bool is_admin_token()
 {
     struct { BYTE rev, count, auth[6]; DWORD sub[2]; } sid = { 1, 2, { 0, 0, 0, 0, 0, 5 }, { 32, 544 } };
     BOOL member = FALSE;
-    auto fn = api<BOOL (WINAPI *)(HANDLE, const void *, BOOL *)>("advapi32", "CheckTokenMembership");
+    auto fn = TT_API("advapi32", "CheckTokenMembership", BOOL (WINAPI *)(HANDLE, const void *, BOOL *));
     if (!fn) return true;
     return fn(nullptr, &sid, &member) && member;
 }
@@ -184,8 +184,8 @@ bool verify_inf_file(const ustr &inf_w)
 
     typedef void *(WINAPI *open_inf_t)(const WCHAR *, const WCHAR *, UINT, UINT *);
     typedef void (WINAPI *close_inf_t)(void *);
-    auto open_inf = api<open_inf_t>("setupapi", "SetupOpenInfFileW");
-    auto close_inf = api<close_inf_t>("setupapi", "SetupCloseInfFile");
+    auto open_inf = TT_API("setupapi", "SetupOpenInfFileW", open_inf_t);
+    auto close_inf = TT_API("setupapi", "SetupCloseInfFile", close_inf_t);
     if (open_inf && close_inf) {
         UINT err_line = 0;
         void *hinf = open_inf(wc(inf_w), nullptr, 2 /* INF_STYLE_WIN4 */, &err_line);

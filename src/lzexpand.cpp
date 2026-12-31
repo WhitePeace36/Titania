@@ -51,13 +51,13 @@ constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2, ERROR_FILENAME_EXCED_RANGE_ = 206, ER
 struct OFSTRUCT_ { BYTE cBytes, fFixedDisk; WORD nErrCode, Reserved1, Reserved2; char szPathName[128]; };
 static_assert(sizeof(OFSTRUCT_) == 136, "OFSTRUCT");
 typedef struct { DWORD lo, hi; } FT;
-template <class F> F api(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define TT_K32(name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "kernel32", "" name); })
 HANDLE H(int f) { return (HANDLE)(LONG_PTR)f; }
 
 HANDLE create(const WCHAR *path, DWORD access, DWORD share, DWORD disp)
 {
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    return api<cf_t>("CreateFileW")(path, access, share, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    return TT_K32("CreateFileW", cf_t)(path, access, share, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
 }
 DWORD share_of(UINT mode)
 {
@@ -71,12 +71,12 @@ DWORD share_of(UINT mode)
 bool read_all(HANDLE h, void *buf, DWORD n, DWORD *got)
 {
     typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    return api<rf_t>("ReadFile")(h, buf, n, got, nullptr) != 0;
+    return TT_K32("ReadFile", rf_t)(h, buf, n, got, nullptr) != 0;
 }
 LONG seek(HANDLE h, LONG off, DWORD origin)
 {
     typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
-    return (LONG)api<sfp_t>("SetFilePointer")(h, off, nullptr, origin);
+    return (LONG)TT_K32("SetFilePointer", sfp_t)(h, off, nullptr, origin);
 }
 
 /* ---- the expander */
@@ -191,7 +191,7 @@ const WCHAR *W(const std::u16string &s) { return (const WCHAR *)s.c_str(); }
 std::u16string full_path(const std::u16string &name)
 {
     typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    auto gfp = api<gfp_t>("GetFullPathNameW");
+    auto gfp = TT_K32("GetFullPathNameW", gfp_t);
     std::u16string b;
     for (int tries = 0; tries < 4; tries++) {
         DWORD cap = (DWORD)b.size();
@@ -217,7 +217,7 @@ void dos_time(HANDLE h, WORD *date, WORD *time)
     typedef BOOL (WINAPI *ft2dos_t)(const FT *, WORD *, WORD *);
     FT ft = {};
     *date = *time = 0;
-    if (api<gft_t>("GetFileTime")(h, nullptr, nullptr, &ft)) api<ft2dos_t>("FileTimeToDosDateTime")(&ft, date, time);
+    if (TT_K32("GetFileTime", gft_t)(h, nullptr, nullptr, &ft)) TT_K32("FileTimeToDosDateTime", ft2dos_t)(&ft, date, time);
 }
 }
 
@@ -252,7 +252,7 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode, tt::Ref *ou
         code = tt_get_last_error();
     } else {
         typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-        auto sp = api<sp_t>("SearchPathW");
+        auto sp = TT_K32("SearchPathW", sp_t);
         std::u16string found;
         DWORD n = 0;
         bool fit = false;
@@ -272,7 +272,7 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode, tt::Ref *ou
         if (!fit || !report(found, ofs->szPathName)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
         if (mode & OF_DELETE) {
             typedef BOOL (WINAPI *df_t)(const WCHAR *);
-            if (!api<df_t>("DeleteFileW")(W(found))) goto fail;
+            if (!TT_K32("DeleteFileW", df_t)(W(found))) goto fail;
             ofs->cBytes = sizeof *ofs; ofs->fFixedDisk = 1; ofs->nErrCode = 0;
             tt_set_last_error(0);
             return 1;
@@ -369,7 +369,7 @@ static void lz_free(int h, bool close)   /* slots_lock held */
     int i = slot_of(h);
     lzstate *s = slots[i];
     slots[i] = nullptr;
-    if (close) api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(s->fd));
+    if (close) TT_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(H(s->fd));
     free(s);
 }
 static WINAPI void tt_LZClose(int h)
@@ -379,7 +379,7 @@ static WINAPI void tt_LZClose(int h)
     else {
         if (h < 0) return;
         DWORD prev = tt_get_last_error();
-        if (!api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(h)) && h >= 0x400 && tt_get_last_error() == 6)
+        if (!TT_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(H(h)) && h >= 0x400 && tt_get_last_error() == 6)
             tt_set_last_error(prev);
     }
 }
@@ -468,7 +468,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         if (n < 0) { err = LZERROR_READ; break; }
         if (!n) break;
         DWORD put = 0;
-        if (!api<wf_t>("WriteFile")(H(dst), buf, (DWORD)n, &put, nullptr)) { err = tt_get_last_error() == 6 ? LZERROR_BADOUTHANDLE : LZERROR_WRITE; break; }
+        if (!TT_K32("WriteFile", wf_t)(H(dst), buf, (DWORD)n, &put, nullptr)) { err = tt_get_last_error() == 6 ? LZERROR_BADOUTHANDLE : LZERROR_WRITE; break; }
         if (put != (DWORD)n) { err = LZERROR_WRITE; break; }
         total += (uint64_t)n;
     }
@@ -477,7 +477,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         typedef BOOL (WINAPI *gft_t)(HANDLE, FT *, FT *, FT *);
         typedef BOOL (WINAPI *sft_t)(HANDLE, const FT *, const FT *, const FT *);
         FT ft;
-        if (api<gft_t>("GetFileTime")(H(time_fd), nullptr, nullptr, &ft)) api<sft_t>("SetFileTime")(H(dst), nullptr, nullptr, &ft);
+        if (TT_K32("GetFileTime", gft_t)(H(time_fd), nullptr, nullptr, &ft)) TT_K32("SetFileTime", sft_t)(H(dst), nullptr, nullptr, &ft);
     }
     if (made) {
         LZLock g;
@@ -573,7 +573,7 @@ static int expanded_name(std::u16string &name)
     if (fd == HFILE_ERROR_) return LZERROR_BADVALUE;
     char last = 0; DWORD len = 0;
     int r = read_header(fd, &last, &len);
-    api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
+    TT_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(H(fd));
     if (r > 0) apply_expanded_char(name, last);
     return 1;
 }
@@ -642,7 +642,7 @@ static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share,
     if (access & 0x80000001u /* GENERIC_READ | FILE_READ_DATA */) {
         lz = tt_LZInit(fd);
         if (lz < 0) {
-            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+            TT_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
             return lz;
         }
         if (lz != fd) {

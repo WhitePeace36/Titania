@@ -71,7 +71,7 @@ constexpr DWORD KEY_ALL_64 = 0xF003F | 0x100;
 
 static pthread_mutex_t perflib_lock = PTHREAD_MUTEX_INITIALIZER;
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 HKEY_ hklm() { return (HKEY_)(intptr_t)(int)0x80000002u; }
 
@@ -312,62 +312,62 @@ typedef LONG (WINAPI *reg_enumkey_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, WC
 bool reg_key_exists(const ustr &path)
 {
     HKEY_ h = nullptr;
-    if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(hklm(), wc(path), 0, KEY_READ_64, &h)) return false;
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    if (TT_API("advapi32", "RegOpenKeyExW", reg_open_t)(hklm(), wc(path), 0, KEY_READ_64, &h)) return false;
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     return true;
 }
 
 bool reg_get_dword(const ustr &path, const ustr &name, DWORD &val)
 {
     HKEY_ h = nullptr;
-    if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(hklm(), wc(path), 0, KEY_READ_64, &h)) return false;
+    if (TT_API("advapi32", "RegOpenKeyExW", reg_open_t)(hklm(), wc(path), 0, KEY_READ_64, &h)) return false;
     DWORD type = 0, sz = sizeof(DWORD);
-    LONG e = api<reg_query_t>("advapi32", "RegQueryValueExW")(h, wc(name), nullptr, &type, (BYTE *)&val, &sz);
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    LONG e = TT_API("advapi32", "RegQueryValueExW", reg_query_t)(h, wc(name), nullptr, &type, (BYTE *)&val, &sz);
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     return e == 0 && type == REG_DWORD_T && sz == sizeof(DWORD);
 }
 
 bool reg_set_dword(const ustr &path, const ustr &name, DWORD val)
 {
     HKEY_ h = nullptr;
-    if (api<reg_create_t>("advapi32", "RegCreateKeyExW")(hklm(), wc(path), 0, nullptr, 0, KEY_ALL_64, nullptr, &h, nullptr))
+    if (TT_API("advapi32", "RegCreateKeyExW", reg_create_t)(hklm(), wc(path), 0, nullptr, 0, KEY_ALL_64, nullptr, &h, nullptr))
         return false;
-    LONG e = api<reg_set_t>("advapi32", "RegSetValueExW")(h, wc(name), 0, REG_DWORD_T, &val, sizeof(DWORD));
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    LONG e = TT_API("advapi32", "RegSetValueExW", reg_set_t)(h, wc(name), 0, REG_DWORD_T, &val, sizeof(DWORD));
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     return e == 0;
 }
 
 bool reg_set_sz(const ustr &path, const ustr &name, const ustr &val)
 {
     HKEY_ h = nullptr;
-    if (api<reg_create_t>("advapi32", "RegCreateKeyExW")(hklm(), wc(path), 0, nullptr, 0, KEY_ALL_64, nullptr, &h, nullptr))
+    if (TT_API("advapi32", "RegCreateKeyExW", reg_create_t)(hklm(), wc(path), 0, nullptr, 0, KEY_ALL_64, nullptr, &h, nullptr))
         return false;
-    LONG e = api<reg_set_t>("advapi32", "RegSetValueExW")(h, wc(name), 0, REG_SZ_T, val.c_str(), (DWORD)((val.size() + 1) * sizeof(WCHAR)));
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    LONG e = TT_API("advapi32", "RegSetValueExW", reg_set_t)(h, wc(name), 0, REG_SZ_T, val.c_str(), (DWORD)((val.size() + 1) * sizeof(WCHAR)));
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     return e == 0;
 }
 
 void reg_delete_value(const ustr &path, const ustr &name)
 {
     HKEY_ h = nullptr;
-    if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(hklm(), wc(path), 0, KEY_ALL_64, &h)) return;
-    api<reg_delval_t>("advapi32", "RegDeleteValueW")(h, wc(name));
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    if (TT_API("advapi32", "RegOpenKeyExW", reg_open_t)(hklm(), wc(path), 0, KEY_ALL_64, &h)) return;
+    TT_API("advapi32", "RegDeleteValueW", reg_delval_t)(h, wc(name));
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
 }
 
 std::vector<ustr> reg_enum_subkeys(const ustr &path)
 {
     std::vector<ustr> out;
     HKEY_ h = nullptr;
-    if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(hklm(), wc(path), 0, KEY_READ_64, &h)) return out;
-    auto fn = api<reg_enumkey_t>("advapi32", "RegEnumKeyExW");
+    if (TT_API("advapi32", "RegOpenKeyExW", reg_open_t)(hklm(), wc(path), 0, KEY_READ_64, &h)) return out;
+    auto fn = TT_API("advapi32", "RegEnumKeyExW", reg_enumkey_t);
     for (DWORD i = 0;; i++) {
         WCHAR buf[256];
         DWORD n = 256;
         if (fn(h, i, buf, &n, nullptr, nullptr, nullptr, nullptr) != 0) break;
         out.push_back(ustr((const char16_t *)buf, n));
     }
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     return out;
 }
 
@@ -376,17 +376,17 @@ std::vector<std::pair<DWORD, ustr>> reg_get_perf_pairs(const ustr &path, const u
 {
     std::vector<std::pair<DWORD, ustr>> out;
     HKEY_ h = nullptr;
-    if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(hklm(), wc(path), 0, KEY_READ_64, &h)) return out;
+    if (TT_API("advapi32", "RegOpenKeyExW", reg_open_t)(hklm(), wc(path), 0, KEY_READ_64, &h)) return out;
     DWORD type = 0, sz = 0;
-    auto q = api<reg_query_t>("advapi32", "RegQueryValueExW");
+    auto q = TT_API("advapi32", "RegQueryValueExW", reg_query_t);
     LONG e = q(h, wc(val_name), nullptr, &type, nullptr, &sz);
     if (e != 0 || sz < 2 || (type != REG_MULTI_SZ_T && type != REG_SZ_T)) {
-        api<reg_close_t>("advapi32", "RegCloseKey")(h);
+        TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
         return out;
     }
     std::vector<uint8_t> buf(sz + 4, 0);
     e = q(h, wc(val_name), nullptr, &type, buf.data(), &sz);
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     if (e != 0) return out;
     const char16_t *p = (const char16_t *)buf.data();
     size_t nchars = sz / 2;
@@ -422,10 +422,10 @@ bool reg_set_perf_pairs(const ustr &path, const ustr &val_name, const std::vecto
     multi.push_back(0);
     if (multi.size() > (size_t)(UINT32_MAX / sizeof(char16_t))) return false;
     HKEY_ h = nullptr;
-    if (api<reg_create_t>("advapi32", "RegCreateKeyExW")(hklm(), wc(path), 0, nullptr, 0, KEY_ALL_64, nullptr, &h, nullptr))
+    if (TT_API("advapi32", "RegCreateKeyExW", reg_create_t)(hklm(), wc(path), 0, nullptr, 0, KEY_ALL_64, nullptr, &h, nullptr))
         return false;
-    LONG e = api<reg_set_t>("advapi32", "RegSetValueExW")(h, wc(val_name), 0, REG_MULTI_SZ_T, multi.data(), (DWORD)(multi.size() * sizeof(char16_t)));
-    api<reg_close_t>("advapi32", "RegCloseKey")(h);
+    LONG e = TT_API("advapi32", "RegSetValueExW", reg_set_t)(h, wc(val_name), 0, REG_MULTI_SZ_T, multi.data(), (DWORD)(multi.size() * sizeof(char16_t)));
+    TT_API("advapi32", "RegCloseKey", reg_close_t)(h);
     return e == 0;
 }
 

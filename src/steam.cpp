@@ -74,7 +74,8 @@ typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *close_t)(HANDLE);
-template <class F> F api(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define TT_ADV(name, ...) TT_API("advapi32", name, __VA_ARGS__)
 const HANDLE HKCU_ = (HANDLE)(LONG_PTR)(LONG)0x80000001;
 const HANDLE HKLM_ = (HANDLE)(LONG_PTR)(LONG)0x80000002;
 const DWORD KEY_WOW64_64KEY_ = 0x0100;
@@ -146,8 +147,8 @@ bool set_if(HANDLE k, const char *name, DWORD type, const void *data, DWORD size
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     tt::U16 n(name);
     BYTE cur[1024]; DWORD ct = 0, cs = sizeof cur;
-    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, cur, &cs) && ct == type && cs == size && !memcmp(cur, data, size)) return false;
-    return !api<set_t>("RegSetValueExW")(k, n, 0, type, (const BYTE *)data, size);
+    if (!TT_ADV("RegQueryValueExW", query_t)(k, n, NULL, &ct, cur, &cs) && ct == type && cs == size && !memcmp(cur, data, size)) return false;
+    return !TT_ADV("RegSetValueExW", set_t)(k, n, 0, type, (const BYTE *)data, size);
 }
 void set_sz(HANDLE k, const char *name, const char *v)
 {
@@ -159,17 +160,17 @@ void set_sz_if_missing(HANDLE k, const char *name, const char *v)
     tt_reg_system reg_sys_;
     tt::U16 n(name);
     DWORD ct = 0, cs = 0;
-    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, NULL, &cs) && ct == 1 /* REG_SZ */ && cs > 2) return;
+    if (!TT_ADV("RegQueryValueExW", query_t)(k, n, NULL, &ct, NULL, &cs) && ct == 1 /* REG_SZ */ && cs > 2) return;
     tt::U16 w(v);
-    api<set_t>("RegSetValueExW")(k, n, 0, 1 /* REG_SZ */, (const BYTE *)(const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
+    TT_ADV("RegSetValueExW", set_t)(k, n, 0, 1 /* REG_SZ */, (const BYTE *)(const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
 }
 void set_dword_if_missing(HANDLE k, const char *name, DWORD v)
 {
     tt_reg_system reg_sys_;
     tt::U16 n(name);
     DWORD ct = 0, cs = 0;
-    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, NULL, &cs) && ct == 4 /* REG_DWORD */ && cs == sizeof(DWORD)) return;
-    api<set_t>("RegSetValueExW")(k, n, 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof v);
+    if (!TT_ADV("RegQueryValueExW", query_t)(k, n, NULL, &ct, NULL, &cs) && ct == 4 /* REG_DWORD */ && cs == sizeof(DWORD)) return;
+    TT_ADV("RegSetValueExW", set_t)(k, n, 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof v);
 }
 DWORD parse_steam_appid(void)
 {
@@ -216,7 +217,7 @@ HANDLE create_key(HANDLE root, const char *path, DWORD extra_sam = 0)
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     HANDLE k = NULL;
     tt::U16 p(path);
-    return api<create_t>("RegCreateKeyExW")(root, p, 0, NULL, 0, 0xF003F /* KEY_ALL_ACCESS */ | extra_sam, NULL, &k, NULL) ? NULL : k;
+    return TT_ADV("RegCreateKeyExW", create_t)(root, p, 0, NULL, 0, 0xF003F /* KEY_ALL_ACCESS */ | extra_sam, NULL, &k, NULL) ? NULL : k;
 }
 
 /* a Windows Steam client installed in this prefix (HKCU\Software\Valve\Steam\SteamExe names an existing regular file,
@@ -225,8 +226,8 @@ bool has_windows_steam(void)
 {
     tt_reg_system reg_sys_;
     HANDLE k = NULL;
-    if (api<open_t>("RegOpenKeyExW")(HKCU_, (const WCHAR *)u"Software\\Valve\\Steam", 0, 0x20019 /* KEY_READ */, &k)) return false;
-    auto rq = api<query_t>("RegQueryValueExW");
+    if (TT_ADV("RegOpenKeyExW", open_t)(HKCU_, (const WCHAR *)u"Software\\Valve\\Steam", 0, 0x20019 /* KEY_READ */, &k)) return false;
+    auto rq = TT_ADV("RegQueryValueExW", query_t);
     WCHAR sbuf[512];
     std::vector<WCHAR> hbuf;
     WCHAR *buf = sbuf;
@@ -266,14 +267,14 @@ bool has_windows_steam(void)
         }
         free(u);
     }
-    api<close_t>("RegCloseKey")(k);
+    TT_ADV("RegCloseKey", close_t)(k);
     return found;
 }
 bool active_steam_launcher_alive(HANDLE k)
 {
     tt_reg_system reg_sys_;
     DWORD pid = 0, t = 0, sz = sizeof pid;
-    if (api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&pid, &sz) || t != 4 /* REG_DWORD */ || sz != sizeof pid)
+    if (TT_ADV("RegQueryValueExW", query_t)(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&pid, &sz) || t != 4 /* REG_DWORD */ || sz != sizeof pid)
         return false;
     pid = tt_linux_id(pid);
     if (pid <= 1) return false;
@@ -299,9 +300,9 @@ constexpr uint64_t PRESENTED_TTL_100NS = 10'000'000ull;   /* 1 s */
 DWORD reg_active_pid(void)
 {
     if (!tt_prefix) return 0;
-    auto reg_open = api<open_t>("RegOpenKeyExW");
-    auto reg_query = api<query_t>("RegQueryValueExW");
-    auto reg_close = api<close_t>("RegCloseKey");
+    auto reg_open = TT_ADV("RegOpenKeyExW", open_t);
+    auto reg_query = TT_ADV("RegQueryValueExW", query_t);
+    auto reg_close = TT_ADV("RegCloseKey", close_t);
     if (!reg_open || !reg_query || !reg_close) return 0;
     tt_reg_system reg_sys_;
     HANDLE k = NULL;
@@ -382,7 +383,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         }
         set_sz_if_missing(k, "Language", steam_language());
         if (appid) set_if(k, "RunningAppID", 4 /* REG_DWORD */, &appid, sizeof appid);
-        api<close_t>("RegCloseKey")(k);
+        TT_ADV("RegCloseKey", close_t)(k);
     }
     if (appid) {
         char sub[64];
@@ -392,7 +393,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
             set_if(k, "Installed", 4 /* REG_DWORD */, &one, sizeof one);
             set_if(k, "Running", 4 /* REG_DWORD */, &one, sizeof one);
             set_if(k, "Updating", 4 /* REG_DWORD */, &zero, sizeof zero);
-            api<close_t>("RegCloseKey")(k);
+            TT_ADV("RegCloseKey", close_t)(k);
         }
     }
     /* SteamService / iscriptevaluator look up HKLM\SOFTWARE\Valve\Steam\InstallPath in both 64-bit and 32-bit
@@ -401,7 +402,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         if (win_steam) break;
         if (HANDLE k = create_key(HKLM_, "Software\\Valve\\Steam", view)) {
             set_sz(k, "InstallPath", wdir);
-            api<close_t>("RegCloseKey")(k);
+            TT_ADV("RegCloseKey", close_t)(k);
         }
     }
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
@@ -419,7 +420,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         } else {
             cache_presented_steam(0, 0, tt_monotonic_100ns(), reg_gen);
         }
-        api<close_t>("RegCloseKey")(k);
+        TT_ADV("RegCloseKey", close_t)(k);
     }
 }
 
@@ -677,37 +678,37 @@ int tt_steam_launcher_main(int argc, char **argv)
     const DWORD self_pid = tt_win_id(getpid());
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
         set_if(k, "pid", 4 /* REG_DWORD */, &self_pid, sizeof self_pid);
-        api<close_t>("RegCloseKey")(k);
+        TT_ADV("RegCloseKey", close_t)(k);
     }
     const DWORD appid = parse_steam_appid();
     auto clear_pid = [&]() {
         if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
             tt_reg_system reg_sys_;
             DWORD cur = 0, t = 0, sz = sizeof cur;
-            if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&cur, &sz) &&
+            if (!TT_ADV("RegQueryValueExW", query_t)(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&cur, &sz) &&
                 t == 4 && sz == sizeof cur && cur == self_pid) {
                 DWORD zero = 0;
-                api<set_t>("RegSetValueExW")(k, (const WCHAR *)u"pid", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
+                TT_ADV("RegSetValueExW", set_t)(k, (const WCHAR *)u"pid", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
             }
-            api<close_t>("RegCloseKey")(k);
+            TT_ADV("RegCloseKey", close_t)(k);
         }
         if (appid) {
             if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam")) {
                 tt_reg_system reg_sys_;
                 DWORD cur = 0, t = 0, sz = sizeof cur;
-                if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"RunningAppID", NULL, &t, (BYTE *)&cur, &sz) &&
+                if (!TT_ADV("RegQueryValueExW", query_t)(k, (const WCHAR *)u"RunningAppID", NULL, &t, (BYTE *)&cur, &sz) &&
                     t == 4 && sz == sizeof cur && cur == appid) {
                     DWORD zero = 0;
-                    api<set_t>("RegSetValueExW")(k, (const WCHAR *)u"RunningAppID", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
+                    TT_ADV("RegSetValueExW", set_t)(k, (const WCHAR *)u"RunningAppID", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
                 }
-                api<close_t>("RegCloseKey")(k);
+                TT_ADV("RegCloseKey", close_t)(k);
             }
             char sub[64];
             snprintf(sub, sizeof sub, "Software\\Valve\\Steam\\Apps\\%u", (unsigned)appid);
             if (HANDLE k = create_key(HKCU_, sub)) {
                 DWORD zero = 0;
                 set_if(k, "Running", 4 /* REG_DWORD */, &zero, sizeof zero);
-                api<close_t>("RegCloseKey")(k);
+                TT_ADV("RegCloseKey", close_t)(k);
             }
         }
     };
@@ -716,10 +717,10 @@ int tt_steam_launcher_main(int argc, char **argv)
     typedef BOOL (WINAPI *gecp_t)(HANDLE, DWORD *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     typedef DWORD (WINAPI *gle_t)(void);
-    auto wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
-    auto gecp = (gecp_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+    auto wfso = TT_API("kernel32", "WaitForSingleObject", wfso_t);
+    auto gecp = TT_API("kernel32", "GetExitCodeProcess", gecp_t);
+    auto ch = TT_API("kernel32", "CloseHandle", ch_t);
+    auto gle = TT_API("kernel32", "GetLastError", gle_t);
 
     /* Adopt orphaned descendants of multi-stage launchers (e.g. bootstrapper -> game.exe,
      * or URL protocol handler Link2EA.exe -> EADesktop.exe -> game) so steam.exe stays alive
@@ -754,8 +755,8 @@ int tt_steam_launcher_main(int argc, char **argv)
         static_assert(TT_64 || sizeof(steam_shellexec) == 60, "SHELLEXECUTEINFOW x86 layout");
         typedef BOOL (WINAPI *seew_t)(void *);
         typedef DWORD (WINAPI *gpid_t)(HANDLE);
-        auto seew = (seew_t)tt_builtin_lookup("shell32", "ShellExecuteExW");
-        auto gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+        auto seew = TT_API("shell32", "ShellExecuteExW", seew_t);
+        auto gpid = TT_API("kernel32", "GetProcessId", gpid_t);
         steam_shellexec se = {};
         se.cbSize = sizeof se;
         se.fMask = 0x40u /* SEE_MASK_NOCLOSEPROCESS */ | 0x400u /* SEE_MASK_FLAG_NO_UI */;
@@ -805,7 +806,7 @@ int tt_steam_launcher_main(int argc, char **argv)
         };
         struct steam_procinfo { HANDLE process, thread; DWORD pid, tid; };
         typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-        auto cpw = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+        auto cpw = TT_API("kernel32", "CreateProcessW", cpw_t);
 
         steam_startup si = {};
         si.cb = sizeof si;

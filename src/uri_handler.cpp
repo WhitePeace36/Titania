@@ -43,7 +43,7 @@ typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *)
 typedef LONG (WINAPI *rgv_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
 typedef LONG (WINAPI *rck_t)(HANDLE);
 
-template <class F> F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
+#define TT_ADV(name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "advapi32", "" name); })
 
 static inline HANDLE hkcr_handle() { return (HANDLE)(ULONG_PTR)0x80000000u; }
 #define HKCR_ hkcr_handle()
@@ -295,7 +295,7 @@ void update_mimeapps(const std::string &desktop_id, const std::vector<std::strin
 
 bool reg_has_url_protocol(HANDLE hkey)
 {
-    auto rqv = adv<rqv_t>("RegQueryValueExW");
+    auto rqv = TT_ADV("RegQueryValueExW", rqv_t);
     if (!rqv) return false;
     DWORD type = 0, cb = 0;
     LONG r = rqv(hkey, (LPCWSTR)u"URL Protocol", nullptr, &type, nullptr, &cb);
@@ -304,7 +304,7 @@ bool reg_has_url_protocol(HANDLE hkey)
 
 bool reg_read_command(HANDLE hkey, std::u16string *cmd_out)
 {
-    auto rgv = adv<rgv_t>("RegGetValueW");
+    auto rgv = TT_ADV("RegGetValueW", rgv_t);
     if (!rgv) return false;
     std::vector<WCHAR> buf(512);
     for (int tries = 0; tries < 4; tries++) {
@@ -325,9 +325,9 @@ bool reg_read_command(HANDLE hkey, std::u16string *cmd_out)
 std::vector<std::string> collect_live_custom_schemes()
 {
     std::set<std::string> found;
-    auto rok = adv<rok_t>("RegOpenKeyExW");
-    auto rek = adv<rek_t>("RegEnumKeyExW");
-    auto rck = adv<rck_t>("RegCloseKey");
+    auto rok = TT_ADV("RegOpenKeyExW", rok_t);
+    auto rek = TT_ADV("RegEnumKeyExW", rek_t);
+    auto rck = TT_ADV("RegCloseKey", rck_t);
     if (!rok || !rek || !rck) return {};
 
     tt_reg_system reg_sys_;

@@ -51,23 +51,23 @@ str u(const u16 &s) { tt::U8 x((const WCHAR *)s.c_str(), (int)s.size()); return 
 
 /* ------------------------------------------------------------------ registry through advapi32 */
 
-template <typename F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #define HKLM ((HANDLE)(ULONG_PTR)0x80000002)
 
 HANDLE reg_open(const char *path, bool create)
 {
     HANDLE k = nullptr; u16 p = w(path);
-    if (create) api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW")(HKLM, (LPCWSTR)p.c_str(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
-    else api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW")(HKLM, (LPCWSTR)p.c_str(), 0, 0x20019, &k);
+    if (create) TT_API("advapi32", "RegCreateKeyExW", LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *))(HKLM, (LPCWSTR)p.c_str(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+    else TT_API("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *))(HKLM, (LPCWSTR)p.c_str(), 0, 0x20019, &k);
     return k;
 }
-void reg_close(HANDLE k) { if (k) api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(k); }
+void reg_close(HANDLE k) { if (k) TT_API("advapi32", "RegCloseKey", LONG (WINAPI *)(HANDLE))(k); }
 struct RegValue { str name, data; DWORD type; };
 std::vector<RegValue> reg_values(HANDLE k)
 {
     std::vector<RegValue> r;
     if (!k) return r;
-    auto enum_value = api<LONG (WINAPI *)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegEnumValueW");
+    auto enum_value = TT_API("advapi32", "RegEnumValueW", LONG (WINAPI *)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *));
     for (DWORD i = 0; ; i++) {
         WCHAR name[512]; DWORD nl = 512, type = 0, dl = 0;
         if (enum_value(k, i, name, &nl, nullptr, &type, nullptr, &dl)) break;
@@ -84,14 +84,14 @@ std::vector<RegValue> reg_values(HANDLE k)
 void reg_set_sz(HANDLE k, const str &name, const str &val)
 {
     u16 n = w(name), v = w(val);
-    api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW")(k, (LPCWSTR)n.c_str(), 0, 1, (const BYTE *)v.c_str(), (DWORD)(v.size() + 1) * 2);
+    TT_API("advapi32", "RegSetValueExW", LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD))(k, (LPCWSTR)n.c_str(), 0, 1, (const BYTE *)v.c_str(), (DWORD)(v.size() + 1) * 2);
 }
 void reg_set_dword(HANDLE k, const str &name, DWORD val)
 {
     u16 n = w(name);
-    api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW")(k, (LPCWSTR)n.c_str(), 0, 4, (const BYTE *)&val, 4);
+    TT_API("advapi32", "RegSetValueExW", LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD))(k, (LPCWSTR)n.c_str(), 0, 4, (const BYTE *)&val, 4);
 }
-void reg_delete(HANDLE k, const str &name) { u16 n = w(name); api<LONG (WINAPI *)(HANDLE, LPCWSTR)>("advapi32", "RegDeleteValueW")(k, (LPCWSTR)n.c_str()); }
+void reg_delete(HANDLE k, const str &name) { u16 n = w(name); TT_API("advapi32", "RegDeleteValueW", LONG (WINAPI *)(HANDLE, LPCWSTR))(k, (LPCWSTR)n.c_str()); }
 
 /* ------------------------------------------------------------------ arguments */
 
@@ -606,7 +606,7 @@ struct IP_ADAPTER_ADDRESSES_ {   /* the fields used, Windows layout (pointers ar
 int interface_cmd(const std::vector<str> &a, size_t i)
 {
     typedef ULONG (WINAPI *gaa_t)(ULONG, ULONG, void *, void *, ULONG *);
-    gaa_t gaa = api<gaa_t>("iphlpapi", "GetAdaptersAddresses");
+    gaa_t gaa = TT_API("iphlpapi", "GetAdaptersAddresses", gaa_t);
     ULONG len = 0;
     std::vector<uint8_t> buf;
     if (gaa) { gaa(0, 0, nullptr, nullptr, &len); if (tt_sized_read(len, 111 /* ERROR_BUFFER_OVERFLOW */, [&](ULONG &n) { buf.resize(n ? n : 1); return gaa(0, 0, nullptr, buf.data(), &n); })) buf.clear(); }

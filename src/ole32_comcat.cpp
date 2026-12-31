@@ -57,6 +57,8 @@ constexpr HRESULT CAT_E_CATIDNOEXIST = (HRESULT)0x80040160, CAT_E_NODESCRIPTION 
 typedef std::u16string ustr;
 
 template <class F> F adv(const char *name) { return (F)tt_builtin_lookup("advapi32", name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define TT_ADV(name, ...) TT_API("advapi32", name, __VA_ARGS__)
 /* a registry key under HKEY_CLASSES_ROOT, closed on destruction */
 struct Key {
     HANDLE k = nullptr;
@@ -64,10 +66,10 @@ struct Key {
     Key(const ustr &path, bool create)
     {
         HANDLE hkcr = (HANDLE)(LONG_PTR)(int)0x80000000;
-        if (create) err = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("RegCreateKeyExW")(hkcr, (const WCHAR *)path.c_str(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
-        else err = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("RegOpenKeyExW")(hkcr, (const WCHAR *)path.c_str(), 0, 0x20019 /* KEY_READ */, &k);
+        if (create) err = TT_ADV("RegCreateKeyExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))(hkcr, (const WCHAR *)path.c_str(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
+        else err = TT_ADV("RegOpenKeyExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))(hkcr, (const WCHAR *)path.c_str(), 0, 0x20019 /* KEY_READ */, &k);
     }
-    ~Key() { if (k) adv<LONG (WINAPI *)(HANDLE)>("RegCloseKey")(k); }
+    ~Key() { if (k) TT_ADV("RegCloseKey", LONG (WINAPI *)(HANDLE))(k); }
     Key(const Key &) = delete;
     /* the subkeys whose name is a GUID; none of a key that may not be read (Win11 26100 for Component Categories; for the
      * others, also Required Categories, not recorded) */
@@ -76,7 +78,7 @@ struct Key {
         std::vector<GUID> v;
         std::vector<ustr> names;
         if (k) tt_reg_list_keys(k, names);
-        auto parse = (HRESULT (WINAPI *)(const WCHAR *, GUID *))tt_builtin_lookup("ole32", "IIDFromString");
+        auto parse = TT_API("ole32", "IIDFromString", HRESULT (WINAPI *)(const WCHAR *, GUID *));
         GUID g;
         for (const ustr &n : names) if (n.size() == 38 && parse((const WCHAR *)n.c_str(), &g) >= 0) v.push_back(g);
         return v;
@@ -86,7 +88,7 @@ LONG delete_tree(const ustr &path) { return tt_reg_delete_tree((HANDLE)(LONG_PTR
 ustr str(const GUID &g)
 {
     WCHAR b[40] = {};
-    ((int (WINAPI *)(const GUID *, WCHAR *, int))tt_builtin_lookup("ole32", "StringFromGUID2"))(&g, b, 40);
+    TT_API("ole32", "StringFromGUID2", int (WINAPI *)(const GUID *, WCHAR *, int))(&g, b, 40);
     return (const char16_t *)b;
 }
 ustr category_path(const GUID &id) { return u"Component Categories\\" + str(id); }
@@ -105,7 +107,7 @@ bool among(const GUID &g, const GUID *list, ULONG n)
 /* the description for lcid, else for its language (default or neutral sublanguage) */
 HRESULT description(const Key &k, DWORD lcid, WCHAR *buf, DWORD bytes)
 {
-    auto query = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, void *, DWORD *)>("RegQueryValueExW");
+    auto query = TT_ADV("RegQueryValueExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, void *, DWORD *));
     const DWORD tries[] = { lcid, (lcid & 0x3FF) | 0x400, lcid & 0x3FF };
     for (DWORD t : tries) {
         char name[12];
@@ -284,10 +286,9 @@ HRESULT create_category_mgr(const GUID &iid, void **out)
 class ResetEvent final : public ISynchronize, public ISynchronizeHandle {
     LONG refs_ = 1;
     HANDLE h_;
-    BOOL call(const char *fn) { return ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", fn))(h_); }
 public:
-    ResetEvent() : h_(((HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr)) {}
-    ~ResetEvent() { if (h_) call("CloseHandle"); }
+    ResetEvent() : h_(TT_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, TRUE, FALSE, nullptr)) {}
+    ~ResetEvent() { if (h_) TT_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h_); }
     bool valid() const { return h_ != nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -312,10 +313,10 @@ public:
         tt::SelfPin<ISynchronize> self_pin(this);
         HANDLE h = h_;
         DWORD index;
-        return ((HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *))tt_builtin_lookup("ole32", "CoWaitForMultipleHandles"))(flags, ms, 1, &h, &index);
+        return TT_API("ole32", "CoWaitForMultipleHandles", HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *))(flags, ms, 1, &h, &index);
     }
-    HRESULT WINAPI Signal() override { return call("SetEvent") ? S_OK : E_FAIL; }
-    HRESULT WINAPI Reset() override { return call("ResetEvent") ? S_OK : E_FAIL; }
+    HRESULT WINAPI Signal() override { return TT_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(h_) ? S_OK : E_FAIL; }
+    HRESULT WINAPI Reset() override { return TT_API("kernel32", "ResetEvent", BOOL (WINAPI *)(HANDLE))(h_) ? S_OK : E_FAIL; }
     HRESULT WINAPI GetHandle(HANDLE *h) override { if (!h) return E_POINTER; HANDLE hv = h_; return tt_probe_poke_copy(h, &hv, sizeof hv) ? S_OK : E_POINTER; }
 };
 HRESULT create_reset_event(const GUID &iid, void **out)

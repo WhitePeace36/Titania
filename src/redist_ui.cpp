@@ -39,7 +39,7 @@ bool tt_wl_available(void);   /* wayland.cpp: false: no compositor, windows are 
 
 namespace {
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 /* ------------------------------------------------------------------ the model: events in, texts out */
 
@@ -239,15 +239,16 @@ struct Ui {
         typedef HANDLE (WINAPI *stock_t)(int);
         typedef int (WINAPI *getobj_t)(HANDLE, int, void *);
         typedef HANDLE (WINAPI *mkfont_t)(const LOGFONTW_ *);
-        font = api<stock_t>("gdi32", "GetStockObject")(17 /* DEFAULT_GUI_FONT */);
+        font = TT_API("gdi32", "GetStockObject", stock_t)(17 /* DEFAULT_GUI_FONT */);
         LOGFONTW_ lf = {};
-        if (font && api<getobj_t>("gdi32", "GetObjectW")(font, sizeof lf, &lf)) { lf.weight = 700; bold = api<mkfont_t>("gdi32", "CreateFontIndirectW")(&lf); }
+        if (font && TT_API("gdi32", "GetObjectW", getobj_t)(font, sizeof lf, &lf)) { lf.weight = 700; bold = TT_API("gdi32", "CreateFontIndirectW", mkfont_t)(&lf); }
         if (!bold) bold = font;
         int n = (int)model.items.size();
         st_h.assign(n, ST_MIN);
         int ww, wh;
         frame(&ww, &wh);
-        int sw = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(0), sh = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(1);
+        auto gsm = TT_API("user32", "GetSystemMetrics", int (WINAPI *)(int));
+        int sw = gsm(0), sh = gsm(1);
         wnd = w.create(0, tt::U16("RedistSetupWindow"), tt::U16("Titania: installing Microsoft components"), STYLE,
                        sw > ww ? (sw - ww) / 2 : 0, sh > wh ? (sh - wh) / 3 : 0, ww, wh, nullptr, nullptr, nullptr, nullptr);
         if (!wnd) return;
@@ -272,7 +273,7 @@ struct Ui {
         w.show(retry, 0);
         layout(false);
         w.show(wnd, 1 /* SW_SHOWNORMAL */);
-        api<BOOL (WINAPI *)(HWND)>("user32", "SetForegroundWindow")(wnd);
+        TT_API("user32", "SetForegroundWindow", BOOL (WINAPI *)(HWND))(wnd);
     }
     /* the window's size for the current rows (client height: the rows, the two bars, the buttons) */
     int client_h() const
@@ -284,13 +285,13 @@ struct Ui {
     void frame(int *ww, int *wh) const
     {
         RECT r = { 0, 0, W, client_h() };
-        api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx")(&r, STYLE, FALSE, 0);
+        TT_API("user32", "AdjustWindowRectEx", BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD))(&r, STYLE, FALSE, 0);
         *ww = r.right - r.left; *wh = r.bottom - r.top;
     }
     void layout(bool resize)
     {
         typedef BOOL (WINAPI *move_t)(HWND, int, int, int, int, BOOL);
-        move_t mv = api<move_t>("user32", "MoveWindow");
+        move_t mv = TT_API("user32", "MoveWindow", move_t);
         int y = 74;
         for (size_t i = 0; i < st.size(); i++) {
             mv(lbl[i], M, y, W - 2 * M, 18, TRUE);
@@ -307,7 +308,7 @@ struct Ui {
         if (resize) {
             int ww, wh;
             frame(&ww, &wh);
-            api<BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT)>("user32", "SetWindowPos")(wnd, nullptr, 0, 0, ww, wh, 0x16 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
+            TT_API("user32", "SetWindowPos", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))(wnd, nullptr, 0, 0, ww, wh, 0x16 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
         }
         if (trace) {
             std::string t = "ui: layout:";
@@ -320,14 +321,15 @@ struct Ui {
     {
         typedef HANDLE (WINAPI *getdc_t)(HWND);
         typedef HANDLE (WINAPI *select_t)(HANDLE, HANDLE);
-        HANDLE dc = api<getdc_t>("user32", "GetDC")(st[i]);
+        HANDLE dc = TT_API("user32", "GetDC", getdc_t)(st[i]);
         if (!dc) return st_h[i];
-        HANDLE old = api<select_t>("gdi32", "SelectObject")(dc, font);
+        auto sel = TT_API("gdi32", "SelectObject", select_t);
+        HANDLE old = sel(dc, font);
         RECT r = { 0, 0, W - 2 * M - 14, 0 };
-        int h = api<int (WINAPI *)(HANDLE, const WCHAR *, int, RECT *, UINT)>("user32", "DrawTextW")(dc, tt::U16(s.c_str()), -1, &r,
+        int h = TT_API("user32", "DrawTextW", int (WINAPI *)(HANDLE, const WCHAR *, int, RECT *, UINT))(dc, tt::U16(s.c_str()), -1, &r,
                     0x10 | 0x40 | 0x400 | 0x800 | 0x2000 /* DT_WORDBREAK|DT_EXPANDTABS|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL */);
-        api<select_t>("gdi32", "SelectObject")(dc, old);
-        api<int (WINAPI *)(HWND, HANDLE)>("user32", "ReleaseDC")(st[i], dc);
+        sel(dc, old);
+        TT_API("user32", "ReleaseDC", int (WINAPI *)(HWND, HANDLE))(st[i], dc);
         return h > 0 && r.bottom + 2 > ST_MIN ? r.bottom + 2 : ST_MIN;
     }
     void set_marquee(bool on)
@@ -336,8 +338,8 @@ struct Ui {
         marquee = on;
         typedef LONG_PTR (WINAPI *setlong_t)(HWND, int, LONG_PTR);
         typedef LONG_PTR (WINAPI *getlong_t)(HWND, int);
-        LONG_PTR s = api<getlong_t>("user32", "GetWindowLongPtrW")(bar_cur, -16);
-        api<setlong_t>("user32", "SetWindowLongPtrW")(bar_cur, -16, on ? (s | PBS_MARQUEE) : (s & ~(LONG_PTR)PBS_MARQUEE));
+        LONG_PTR s = TT_API("user32", "GetWindowLongPtrW", getlong_t)(bar_cur, -16);
+        TT_API("user32", "SetWindowLongPtrW", setlong_t)(bar_cur, -16, on ? (s | PBS_MARQUEE) : (s & ~(LONG_PTR)PBS_MARQUEE));
         w.send(bar_cur, PBM_SETMARQUEE, on, 40);
     }
     void refresh()
@@ -423,7 +425,7 @@ struct Ui {
         if (!answers.empty()) {
             std::string a = std::move(answers.front());
             answers.pop_front();
-            api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(wnd, WM_COMMAND, a == "retry" ? ID_RETRY : ID_CANCEL, 0);
+            TT_API("user32", "PostMessageW", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(wnd, WM_COMMAND, a == "retry" ? ID_RETRY : ID_CANCEL, 0);
         }
     }
     void finish_run(int status)
@@ -556,8 +558,8 @@ int redist_ui_main()
             s = c + 1;
         }
     int argc = 0;
-    WCHAR **argv = api<WCHAR **(WINAPI *)(const WCHAR *, int *)>("shell32", "CommandLineToArgvW")(
-        api<const WCHAR *(WINAPI *)(void)>("kernel32", "GetCommandLineW")(), &argc);
+    WCHAR **argv = TT_API("shell32", "CommandLineToArgvW", WCHAR **(WINAPI *)(const WCHAR *, int *))(
+        TT_API("kernel32", "GetCommandLineW", const WCHAR *(WINAPI *)(void))(), &argc);
     if (!argv) return 1;
     std::vector<std::pair<std::string, std::string>> failed;
     std::string idlist;
@@ -597,26 +599,26 @@ int redist_ui_main()
         u.model.items.push_back(it);
     }
 
-    w.send = api<send_t>("user32", "SendMessageW");
-    w.create = api<create_t>("user32", "CreateWindowExW");
-    w.set_text = api<decltype(w.set_text)>("user32", "SetWindowTextW");
-    w.show = api<decltype(w.show)>("user32", "ShowWindow");
-    w.enable = api<decltype(w.enable)>("user32", "EnableWindow");
-    w.defproc = api<decltype(w.defproc)>("user32", "DefWindowProcW");
-    w.destroy = api<decltype(w.destroy)>("user32", "DestroyWindow");
-    w.quit = api<decltype(w.quit)>("user32", "PostQuitMessage");
-    w.set_timer = api<decltype(w.set_timer)>("user32", "SetTimer");
-    w.kill_timer = api<decltype(w.kill_timer)>("user32", "KillTimer");
-    w.beep = api<decltype(w.beep)>("user32", "MessageBeep");
+    w.send = TT_API("user32", "SendMessageW", send_t);
+    w.create = TT_API("user32", "CreateWindowExW", create_t);
+    w.set_text = TT_API("user32", "SetWindowTextW", decltype(w.set_text));
+    w.show = TT_API("user32", "ShowWindow", decltype(w.show));
+    w.enable = TT_API("user32", "EnableWindow", decltype(w.enable));
+    w.defproc = TT_API("user32", "DefWindowProcW", decltype(w.defproc));
+    w.destroy = TT_API("user32", "DestroyWindow", decltype(w.destroy));
+    w.quit = TT_API("user32", "PostQuitMessage", decltype(w.quit));
+    w.set_timer = TT_API("user32", "SetTimer", decltype(w.set_timer));
+    w.kill_timer = TT_API("user32", "KillTimer", decltype(w.kill_timer));
+    w.beep = TT_API("user32", "MessageBeep", decltype(w.beep));
     DWORD icc[2] = { 8, 0x20 /* ICC_PROGRESS_CLASS */ };
-    api<BOOL (WINAPI *)(const DWORD *)>("comctl32", "InitCommonControlsEx")(icc);
+    TT_API("comctl32", "InitCommonControlsEx", BOOL (WINAPI *)(const DWORD *))(icc);
     WNDCLASSEXW_ wc = {};
     wc.cbSize = sizeof wc;
     wc.proc = wndproc;
     wc.name = (const WCHAR *)u"RedistSetupWindow";
-    wc.cursor = api<HCURSOR (WINAPI *)(HINSTANCE, const WCHAR *)>("user32", "LoadCursorW")(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDC_ARROW */);
-    wc.bg = api<HBRUSH (WINAPI *)(int)>("user32", "GetSysColorBrush")(15 /* COLOR_BTNFACE */);
-    api<ATOM (WINAPI *)(const WNDCLASSEXW_ *)>("user32", "RegisterClassExW")(&wc);
+    wc.cursor = TT_API("user32", "LoadCursorW", HCURSOR (WINAPI *)(HINSTANCE, const WCHAR *))(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDC_ARROW */);
+    wc.bg = TT_API("user32", "GetSysColorBrush", HBRUSH (WINAPI *)(int))(15 /* COLOR_BTNFACE */);
+    TT_API("user32", "RegisterClassExW", ATOM (WINAPI *)(const WNDCLASSEXW_ *))(&wc);
     /* no window anyone sees (the compositor refused the connection: windows are headless; TITANIA_REDIST_UI=1 asks for
      * one regardless) or none at all: 3, the program's process installs on stderr instead (review 120 M1) */
     const char *force = getenv("TITANIA_REDIST_UI");
@@ -639,10 +641,10 @@ int redist_ui_main()
     if (msg) {
         tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         typedef BOOL (WINAPI *getmsg_t)(MSG *, HWND, UINT, UINT);
-        getmsg_t getmsg = api<getmsg_t>("user32", "GetMessageW");
-        auto isdlg = api<BOOL (WINAPI *)(HWND, MSG *)>("user32", "IsDialogMessageW");
-        auto translate = api<BOOL (WINAPI *)(const MSG *)>("user32", "TranslateMessage");
-        auto dispatch = api<LRESULT (WINAPI *)(const MSG *)>("user32", "DispatchMessageW");
+        getmsg_t getmsg = TT_API("user32", "GetMessageW", getmsg_t);
+        auto isdlg = TT_API("user32", "IsDialogMessageW", BOOL (WINAPI *)(HWND, MSG *));
+        auto translate = TT_API("user32", "TranslateMessage", BOOL (WINAPI *)(const MSG *));
+        auto dispatch = TT_API("user32", "DispatchMessageW", LRESULT (WINAPI *)(const MSG *));
         while (getmsg(msg.get(), nullptr, 0, 0) > 0) {
             if (u.wnd && isdlg && isdlg(u.wnd, msg.get())) continue;   /* Tab, Enter, Esc between the buttons */
             translate(msg.get());

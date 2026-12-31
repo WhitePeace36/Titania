@@ -79,7 +79,7 @@ constexpr HRESULT CONVERT10_E_OLESTREAM_GET_ = (HRESULT)0x800401C0, CONVERT10_E_
 constexpr HRESULT STG_E_FILEALREADYEXISTS_ = (HRESULT)0x80030050, STG_E_READFAULT_ = (HRESULT)0x8003001E, STG_E_WRITEFAULT_ = (HRESULT)0x8003001D, STG_E_MEDIUMFULL_ = (HRESULT)0x80030070;
 constexpr DWORD STGM_SALL = 0x12;   /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 static void release_com(void *p) { tt::com_release_safe((tt::IUnknown *)p); }
 
 /* ================================================================== validation helpers (ole2sp.h) */
@@ -101,14 +101,14 @@ static OwnQi make_own_qi()
     OwnQi r;
     IMoniker *mk = nullptr;
     static const WCHAR name[] = { 'a', 0 };
-    if (api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")(name, &mk) >= 0 && mk) {
+    if (TT_API("ole32", "CreateFileMoniker", HRESULT (WINAPI *)(const WCHAR *, IMoniker **))(name, &mk) >= 0 && mk) {
         r.file_moniker = class_of(mk);
         mk->Release();
     }
     ILockBytes *lb = nullptr;
     IStorage *stg = nullptr;
-    if (api<HRESULT (WINAPI *)(void *, BOOL, ILockBytes **)>("ole32", "CreateILockBytesOnHGlobal")(nullptr, TRUE, &lb) >= 0 && lb) {
-        if (api<HRESULT (WINAPI *)(ILockBytes *, DWORD, DWORD, IStorage **)>("ole32", "StgCreateDocfileOnILockBytes")(
+    if (TT_API("ole32", "CreateILockBytesOnHGlobal", HRESULT (WINAPI *)(void *, BOOL, ILockBytes **))(nullptr, TRUE, &lb) >= 0 && lb) {
+        if (TT_API("ole32", "StgCreateDocfileOnILockBytes", HRESULT (WINAPI *)(ILockBytes *, DWORD, DWORD, IStorage **))(
                 lb, 0x1012 /* CREATE | READWRITE | SHARE_EXCLUSIVE */, 0, &stg) >= 0 && stg) {
             r.docfile = class_of(stg);
             IStorage *sub = nullptr;
@@ -174,7 +174,7 @@ static HRESULT split_first(IMoniker *dst, IMoniker **first, IMoniker **rest)
     { tt::AppCall app; nhr = e->Next(1, first, nullptr); }
     if (nhr != S_OK || !*first) { *first = nullptr; return E_UNEXPECTED_; }
     refs.hold(*first, release_com);
-    auto compose = api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite");
+    auto compose = TT_API("ole32", "CreateGenericComposite", HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **));
     IMoniker *piece = nullptr;
     hr = S_OK;
     while (hr >= 0) {
@@ -242,7 +242,7 @@ static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMo
         refs.give(rel);
         return S_OK;
     }
-    return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(rel, rest, out);
+    return TT_API("ole32", "CreateGenericComposite", HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **))(rel, rest, out);
 }
 
 /* ================================================================== OleCreate*Ex */
@@ -388,28 +388,28 @@ static WINAPI HRESULT tt_OleCreateEx(const GUID *clsid, const GUID *iid, DWORD f
                                      FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns, tt::IUnknown *site, IStorage *stg, void **out)
 {
     typedef HRESULT (WINAPI *fn_t)(const GUID *, const GUID *, DWORD, FORMATETC_ *, tt::IUnknown *, IStorage *, void **);
-    return create_ex([&](DWORD r) { return clsid ? api<fn_t>("ole32", "OleCreate")(clsid, iid, r, nullptr, site, stg, out) : E_INVALIDARG; },
+    return create_ex([&](DWORD r) { return clsid ? TT_API("ole32", "OleCreate", fn_t)(clsid, iid, r, nullptr, site, stg, out) : E_INVALIDARG; },
                      iid, flags, render, n, advf, fmts, sink, conns, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateLinkEx(IMoniker *mk, const GUID *iid, DWORD flags, DWORD render, ULONG n, DWORD *advf,
                                          FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns, tt::IUnknown *site, IStorage *stg, void **out)
 {
     typedef HRESULT (WINAPI *fn_t)(IMoniker *, const GUID *, DWORD, FORMATETC_ *, tt::IUnknown *, IStorage *, void **);
-    return create_ex([&](DWORD r) { return api<fn_t>("ole32", "OleCreateLink")(mk, iid, r, nullptr, site, stg, out); },
+    return create_ex([&](DWORD r) { return TT_API("ole32", "OleCreateLink", fn_t)(mk, iid, r, nullptr, site, stg, out); },
                      iid, flags, render, n, advf, fmts, sink, conns, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateLinkFromDataEx(tt::IUnknown *src, const GUID *iid, DWORD flags, DWORD render, ULONG n, DWORD *advf,
                                                  FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns, tt::IUnknown *site, IStorage *stg, void **out)
 {
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, DWORD, FORMATETC_ *, tt::IUnknown *, IStorage *, void **);
-    return create_ex([&](DWORD r) { return api<fn_t>("ole32", "OleCreateLinkFromData")(src, iid, r, nullptr, site, stg, out); },
+    return create_ex([&](DWORD r) { return TT_API("ole32", "OleCreateLinkFromData", fn_t)(src, iid, r, nullptr, site, stg, out); },
                      iid, flags, render, n, advf, fmts, sink, conns, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateLinkToFileEx(const WCHAR *file, const GUID *iid, DWORD flags, DWORD render, ULONG n, DWORD *advf,
                                                FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns, tt::IUnknown *site, IStorage *stg, void **out)
 {
     typedef HRESULT (WINAPI *fn_t)(const WCHAR *, const GUID *, DWORD, FORMATETC_ *, tt::IUnknown *, IStorage *, void **);
-    return create_ex([&](DWORD r) { return api<fn_t>("ole32", "OleCreateLinkToFile")(file, iid, r, nullptr, site, stg, out); },
+    return create_ex([&](DWORD r) { return TT_API("ole32", "OleCreateLinkToFile", fn_t)(file, iid, r, nullptr, site, stg, out); },
                      iid, flags, render, n, advf, fmts, sink, conns, stg, out);
 }
 
@@ -509,7 +509,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
     if (in_med.tymed == TYMED_ISTREAM_ && !tt_probe_com_slots(in_med.u.pstm, {4}, false)) return E_POINTER;
     if (!tt_probe_com_iface(stg, 3, false)) return E_POINTER;
     *cf = 0; *width = *height = 0; *size = 0;
-    HRESULT hr = api<HRESULT (WINAPI *)(OLESTREAM_ *, IStorage *, const void *)>("ole32", "OleConvertOLESTREAMToIStorage")(os, stg, nullptr);
+    HRESULT hr = TT_API("ole32", "OleConvertOLESTREAMToIStorage", HRESULT (WINAPI *)(OLESTREAM_ *, IStorage *, const void *))(os, stg, nullptr);
     if (hr < 0) return hr;
     DWORD ver = 0, format_id = 0;
     if (!os_u32(os, &ver) || !os_u32(os, &format_id)) return CONVERT10_E_OLESTREAM_GET_;
@@ -527,7 +527,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         if (!fmt) {
             char name[256];
             if ((hr = os_str(os, name, sizeof name)) < 0) return hr;
-            fmt = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA")(name);
+            fmt = TT_API("user32", "RegisterClipboardFormatA", UINT (WINAPI *)(const char *))(name);
         }
         if (!fmt || fmt > 0xFFFF) return CONVERT10_E_OLESTREAM_FMT_;
     }
@@ -675,7 +675,7 @@ static WINAPI HRESULT tt_ReadOleStg(IStorage *stg, DWORD *flags, DWORD *update_o
     if ((hr = read_all(s, &h, sizeof h)) >= 0) hr = read_all(s, &mk_size, 4);
     IMoniker *m = nullptr;
     if (hr >= 0 && mk_size)   /* the size only says whether a moniker follows; its own Load knows its length */
-        hr = api<HRESULT (WINAPI *)(IStream *, const GUID *, void **)>("ole32", "OleLoadFromStream")(s, &IID_IMoniker_, (void **)&m);
+        hr = TT_API("ole32", "OleLoadFromStream", HRESULT (WINAPI *)(IStream *, const GUID *, void **))(s, &IID_IMoniker_, (void **)&m);
     if (hr < 0) return hr;
     if (m) refs.hold(m, release_com);
     if (flags && !tt_poke_copy(flags, &h.flags, sizeof h.flags)) return E_POINTER;
@@ -700,7 +700,7 @@ static HRESULT write_moniker(IStream *s, IMoniker *mk)
     if (hr >= 0) hr = write_all(s, &size, 4);
     if (hr < 0 || !mk) return hr;
     if (!tt_probe_com_slots(mk, {0}, false)) return E_POINTER;
-    hr = api<HRESULT (WINAPI *)(IMoniker *, IStream *)>("ole32", "OleSaveToStream")(mk, s);
+    hr = TT_API("ole32", "OleSaveToStream", HRESULT (WINAPI *)(IMoniker *, IStream *))(mk, s);
     if (hr >= 0) hr = tt_istream_seek(s, 0, 1, &end);
     if (hr < 0) return hr;
     if (end < at + 4 || end - at - 4 > 0xFFFFFFFFu) return STG_E_MEDIUMFULL_;

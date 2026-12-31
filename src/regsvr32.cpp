@@ -20,7 +20,7 @@ bool tt_run_in_syswow64(const char16_t *exe, const WCHAR *args, DWORD *code);   
 
 namespace {
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 typedef std::basic_string<char16_t> ustr;
 
 bool opt_eq(const WCHAR *a, const char *b)
@@ -36,7 +36,7 @@ void message(bool silent, UINT icon, const char *fmt, const char *dll, DWORD cod
     if (silent) { TT_TRACE("regsvr32: %s\n", b); return; }
     WCHAR *w = tt_u2w(b, -1);
     static const char16_t cap[] = u"RegSvr32";
-    api<int (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, UINT)>("user32", "MessageBoxW")(nullptr, w, (const WCHAR *)cap, icon);
+    TT_API("user32", "MessageBoxW", int (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, UINT))(nullptr, w, (const WCHAR *)cap, icon);
     free(w);
 }
 
@@ -55,8 +55,8 @@ bool wow64_child(int argc, WCHAR **argv, const WCHAR *dll, DWORD *code)
 int regsvr32_main()
 {
     int argc = 0;
-    WCHAR **argv = api<WCHAR **(WINAPI *)(const WCHAR *, int *)>("shell32", "CommandLineToArgvW")(
-        api<const WCHAR *(WINAPI *)(void)>("kernel32", "GetCommandLineW")(), &argc);
+    WCHAR **argv = TT_API("shell32", "CommandLineToArgvW", WCHAR **(WINAPI *)(const WCHAR *, int *))(
+        TT_API("kernel32", "GetCommandLineW", const WCHAR *(WINAPI *)(void))(), &argc);
     if (!argv) return 1;
     bool silent = false, unreg = false, install = false, noreg = false;
     tt::GuestScratch<WCHAR> empty_cmd;
@@ -79,20 +79,20 @@ int regsvr32_main()
         return 1;
     }
     typedef LONG (WINAPI *olei_t)(void *);
-    if (api<olei_t>("ole32", "OleInitialize")(nullptr) < 0) { message(silent, 0x10, "OleInitialize failed%s", ""); return 2; }
+    if (TT_API("ole32", "OleInitialize", olei_t)(nullptr) < 0) { message(silent, 0x10, "OleInitialize failed%s", ""); return 2; }
     int rc = 0;
     for (WCHAR *d : dlls) {
         tt::U8 name(d);
-        HANDLE m = api<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW")(d, nullptr, 0x8);
+        HANDLE m = TT_API("kernel32", "LoadLibraryExW", HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD))(d, nullptr, 0x8);
         if (!m) {
-            DWORD e = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")(), code = 3;
+            DWORD e = TT_API("kernel32", "GetLastError", DWORD (WINAPI *)(void))(), code = 3;
             if (e == 193 /* ERROR_BAD_EXE_FORMAT */ && wow64_child(argc, argv, d, &code)) { if (code) rc = (int)code; continue; }
             message(silent, 0x10, "The module \"%s\" failed to load (error %u).", name.c_str(), e);
             rc = 3;
             continue;
         }
         auto proc = [&](const char *n) -> void * {
-            void *p = api<void *(WINAPI *)(HANDLE, const char *)>("kernel32", "GetProcAddress")(m, n);
+            void *p = TT_API("kernel32", "GetProcAddress", void *(WINAPI *)(HANDLE, const char *))(m, n);
             return (p && tt_code_callable(p)) ? p : nullptr;
         };
         typedef LONG (WINAPI *reg_t)(void);
@@ -123,9 +123,9 @@ int regsvr32_main()
             else if (LONG hr = call_inst(f, TRUE, cmdline); hr < 0) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok) message(silent, 0x40, unreg ? "DllUnregisterServer in %s succeeded." : "DllRegisterServer in %s succeeded.", name.c_str());
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FreeLibrary")(m);
+        TT_API("kernel32", "FreeLibrary", BOOL (WINAPI *)(HANDLE))(m);
     }
-    api<void (WINAPI *)(void)>("ole32", "OleUninitialize")();
+    TT_API("ole32", "OleUninitialize", void (WINAPI *)(void))();
     empty_undo.end();
     tt_LocalFree(argv);
     return rc;

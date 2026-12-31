@@ -57,7 +57,7 @@ const DWORD LFLE = 0x654c664c;   /* "LfLe" */
 enum { SEQUENTIAL = 1, SEEK = 2, FORWARDS = 4, BACKWARDS = 8 };
 enum { ERROR_HANDLE_EOF_ = 38, ERROR_ALREADY_EXISTS_ = 183, ERROR_FILE_EXISTS_ = 80, RPC_S_SERVER_UNAVAILABLE_ = 1722 };
 
-template <class F> F lookup(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 std::u16string lower(std::u16string s) { for (auto &c : s) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32); return s; }
 
 /* ------------------------------------------------------------------ which log */
@@ -92,7 +92,7 @@ bool local_server(const char16_t *s)
     while (*s == '\\') s++;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
     WCHAR me[64]; DWORD n = 64;
-    auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW");
+    auto gcn = TT_API("kernel32", "GetComputerNameW", gcn_t);
     if (!gcn || !gcn(me, &n)) return false;
     return lower(s) == lower(std::u16string((const char16_t *)me, n));
 }
@@ -222,7 +222,7 @@ struct LogFile {
                     /* Seed initial Windows startup records (System: incl. EVENT_EventlogStarted 0x80001775; Application: 1 startup record). */
                     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
                     WCHAR comp[64] = { 0 }; DWORD cn = 64;
-                    if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
+                    if (auto gcn = TT_API("kernel32", "GetComputerNameW", gcn_t)) gcn(comp, &cn);
                     uint8_t zeros[24] = {};
                     std::vector<std::u16string> empty_strs;
                     DWORD now = (DWORD)(uint64_t)tt_host_clock(CLOCK_REALTIME).sec;
@@ -617,7 +617,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     }
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
     WCHAR comp[64] = { 0 }; DWORD cn = 64;
-    if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
+    if (auto gcn = TT_API("kernel32", "GetComputerNameW", gcn_t)) gcn(comp, &cn);
     EVREC r = {};
     r.TimeGenerated = r.TimeWritten = (DWORD)(uint64_t)tt_host_clock(CLOCK_REALTIME).sec;
     r.EventID = id; r.EventType = type; r.EventCategory = cat;
@@ -847,7 +847,7 @@ static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
 {
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cf = lookup<cf_t>("kernel32", "CreateFileW"); auto ch = lookup<ch_t>("kernel32", "CloseHandle");
+    auto cf = TT_API("kernel32", "CreateFileW", cf_t); auto ch = TT_API("kernel32", "CloseHandle", ch_t);
     if (!cf || !ch) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     HANDLE b = cf((const WCHAR *)backup, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */, 0x80, NULL);
     if (b == (HANDLE)(intptr_t)-1) { if (tt_get_last_error() == ERROR_FILE_EXISTS_) tt_set_last_error(ERROR_ALREADY_EXISTS_); return FALSE; }
