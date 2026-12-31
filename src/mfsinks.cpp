@@ -13,6 +13,7 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_ext.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com.h"
 #include "util/audio_keep.h"
 #include "util/clock_sync.h"
@@ -2518,10 +2519,10 @@ public:
         f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)channels_; f.Format.nSamplesPerSec = rate_; f.Format.wBitsPerSample = 32;
         f.Format.nBlockAlign = (WORD)(4 * channels_); f.Format.nAvgBytesPerSec = rate_ * 4 * channels_; f.Format.cbSize = 22;
         f.wValidBitsPerSample = 32; f.dwChannelMask = mask_; f.SubFormat = MFAudioFormat_Float;
-        auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
-        fn_set_ev_ = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
-        fn_wait_ev_ = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
-        fn_close_ev_ = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+        auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))TT_BUILTIN_CACHED("kernel32", "CreateEventW");
+        fn_set_ev_ = (BOOL (WINAPI *)(HANDLE))TT_BUILTIN_CACHED("kernel32", "SetEvent");
+        fn_wait_ev_ = (DWORD (WINAPI *)(HANDLE, DWORD))TT_BUILTIN_CACHED("kernel32", "WaitForSingleObject");
+        fn_close_ev_ = (BOOL (WINAPI *)(HANDLE))TT_BUILTIN_CACHED("kernel32", "CloseHandle");
         if (fn_ce && fn_set_ev_ && fn_wait_ev_ && fn_close_ev_)
             wasapi_ev_ = fn_ce(nullptr, FALSE, FALSE, nullptr);
         tt::AudioSpec &spec = keep_.spec;
@@ -3317,13 +3318,13 @@ struct Gdi {
     BOOL (WINAPI *PatBlt)(HDC, int, int, int, int, DWORD);
     void load()
     {
-        GetDC = (decltype(GetDC))tt_builtin_lookup("user32", "GetDC");
-        ReleaseDC = (decltype(ReleaseDC))tt_builtin_lookup("user32", "ReleaseDC");
-        GetClientRect = (decltype(GetClientRect))tt_builtin_lookup("user32", "GetClientRect");
-        IsWindow = (decltype(IsWindow))tt_builtin_lookup("user32", "IsWindow");
-        StretchDIBits = (decltype(StretchDIBits))tt_builtin_lookup("gdi32", "StretchDIBits");
-        SetStretchBltMode = (decltype(SetStretchBltMode))tt_builtin_lookup("gdi32", "SetStretchBltMode");
-        PatBlt = (decltype(PatBlt))tt_builtin_lookup("gdi32", "PatBlt");
+        GetDC = (decltype(GetDC))TT_BUILTIN_CACHED("user32", "GetDC");
+        ReleaseDC = (decltype(ReleaseDC))TT_BUILTIN_CACHED("user32", "ReleaseDC");
+        GetClientRect = (decltype(GetClientRect))TT_BUILTIN_CACHED("user32", "GetClientRect");
+        IsWindow = (decltype(IsWindow))TT_BUILTIN_CACHED("user32", "IsWindow");
+        StretchDIBits = (decltype(StretchDIBits))TT_BUILTIN_CACHED("gdi32", "StretchDIBits");
+        SetStretchBltMode = (decltype(SetStretchBltMode))TT_BUILTIN_CACHED("gdi32", "SetStretchBltMode");
+        PatBlt = (decltype(PatBlt))TT_BUILTIN_CACHED("gdi32", "PatBlt");
     }
 };
 

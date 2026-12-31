@@ -28165,3 +28165,15 @@ src/opcservices.cpp                    ^test_sib_cxa_api_direct3_1440\b
 src/tdh.cpp                            ^test_sib_cxa_api_direct3_1440\b
 src/usp10.cpp                          ^test_sib_cxa_api_direct3_1440\b
 tests/test_sib_cxa_api_direct3_1440.c  ^test_sib_cxa_api_direct3_1440\b
+src/kernel32_ext.cpp                   ^test_sib_cxa_api_direct4_1440\b
+src/winhttp.cpp                        ^test_sib_cxa_api_direct4_1440\b
+src/process_env.cpp                    ^test_sib_cxa_api_direct4_1440\b
+src/misc.cpp                           ^test_sib_cxa_api_direct4_1440\b
+src/mftransform.cpp                    ^test_sib_cxa_api_direct4_1440\b
+src/mfsinks.cpp                        ^test_sib_cxa_api_direct4_1440\b
+src/debugapi.cpp                       ^test_sib_cxa_api_direct4_1440\b
+src/ws2_32_ws1.cpp                     ^test_sib_cxa_api_direct4_1440\b
+src/winmm_mci.cpp                      ^test_sib_cxa_api_direct4_1440\b
+src/user32_events.cpp                  ^test_sib_cxa_api_direct4_1440\b
+src/quartz.cpp                         ^test_sib_cxa_api_direct4_1440\b
+tests/test_sib_cxa_api_direct4_1440.c  ^test_sib_cxa_api_direct4_1440\b

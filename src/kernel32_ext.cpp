@@ -97,11 +97,8 @@ struct TIME_ZONE_INFORMATION_ { LONG Bias; WCHAR StandardName[32]; SYSTEMTIME_ S
                                 WCHAR DaylightName[32]; SYSTEMTIME_ DaylightDate; LONG DaylightBias; };
 
 /* other builtin exports, called through their ms_abi entry points */
-template <class F> F k32(const char *name)
-{
-    return (F)tt_builtin_lookup("kernel32", name);
-}
-#define K32(var, type, name) static void *var##_slot_; type const var = (type)tt_cached_builtin(&var##_slot_, "kernel32", name)
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+#define K32(var, type, name) static void *var##_slot_ = nullptr; type const var = (type)tt_cached_builtin(&var##_slot_, "kernel32", "" name)
 
 DWORD set_error_ret(DWORD e, DWORD ret) { tt_set_last_error(e); return ret; }
 
@@ -5818,7 +5815,7 @@ static BOOL ui_nt_result(NTSTATUS st)
 static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
 {
     typedef NTSTATUS (WINAPI *fn_t)(DWORD, ULONG *, WCHAR *, ULONG *);
-    fn_t fn = (fn_t)tt_builtin_lookup("ntdll", "RtlGetProcessPreferredUILanguages");
+    fn_t fn = (fn_t)TT_BUILTIN_CACHED("ntdll", "RtlGetProcessPreferredUILanguages");
     return fn ? ui_nt_result(fn(f, num, buf, size)) : FALSE;
 }
 static WINAPI NTSTATUS tt_RtlGetSystemPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1); }
@@ -5949,7 +5946,7 @@ static WINAPI NTSTATUS tt_RtlRestoreThreadPreferredUILanguages(void *snap) { res
 static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num)
 {
     typedef NTSTATUS (WINAPI *fn_t)(DWORD, const WCHAR *, ULONG *);
-    fn_t fn = (fn_t)tt_builtin_lookup("ntdll", "RtlSetProcessPreferredUILanguages");
+    fn_t fn = (fn_t)TT_BUILTIN_CACHED("ntdll", "RtlSetProcessPreferredUILanguages");
     return fn ? ui_nt_result(fn(f, l, num)) : FALSE;
 }
 
@@ -6739,8 +6736,8 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
         st = set ? (LONG)tt_hooked_nt(fn, p, nt, info, (ULONG)size)
                  : (LONG)tt_hooked_nt(fn, p, nt, info, (ULONG)size, (ULONG *)NULL);
     } else {
-        st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
-                 : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
+        st = set ? ((sip_t)TT_BUILTIN_CACHED("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
+                 : ((qip_t)TT_BUILTIN_CACHED("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
     }
     if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
     return TRUE;
@@ -7181,7 +7178,7 @@ static __attribute__((noinline)) WINAPI void *resolve_nt_create_thread_ex(void *
             return p;
         }
     }
-    return tt_builtin_lookup("ntdll", "NtCreateThreadEx");
+    return TT_BUILTIN_CACHED("ntdll", "NtCreateThreadEx");
 }
 /* Current or another same-architecture Titania process (via NtCreateThreadEx -> hbroker). */
 static WINAPI TT_NOSP HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
@@ -7301,10 +7298,10 @@ static WINAPI TT_NOSP HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T 
     if (has_gaff && gaff.Mask) {
         typedef BOOL (WINAPI *stga_t)(HANDLE, const GROUP_AFFINITY_ *, GROUP_AFFINITY_ *);
         typedef DWORD (WINAPI *res_t)(HANDLE);
-        auto stga = (stga_t)tt_builtin_lookup("kernel32", "SetThreadGroupAffinity");
+        auto stga = (stga_t)TT_BUILTIN_CACHED("kernel32", "SetThreadGroupAffinity");
         if (stga) stga(h, &gaff, NULL);
         if (need_resume) {
-            auto res = (res_t)tt_builtin_lookup("kernel32", "ResumeThread");
+            auto res = (res_t)TT_BUILTIN_CACHED("kernel32", "ResumeThread");
             if (res) res(h);
         }
     }
@@ -8458,7 +8455,7 @@ static WINAPI LONG tt_GetAppContainerRegistryLocation(DWORD desiredAccess, HANDL
     if (!phAppContainerKey || !tt_mem_writable(phAppContainerKey, sizeof(HANDLE))) return (LONG)0x80070057u;
     *phAppContainerKey = nullptr;
     auto rc = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))
-        tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+        TT_BUILTIN_CACHED("advapi32", "RegCreateKeyExW");
     if (!rc) return (LONG)0x80004001u;
     static const char16_t kPath[] = u"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage";
     LONG err = rc((HANDLE)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)kPath, 0, nullptr, 0, desiredAccess ? desiredAccess : 0x20019u, nullptr, phAppContainerKey, nullptr);
@@ -8781,10 +8778,10 @@ static WINAPI BOOL tt_Beep(DWORD freq, DWORD duration)
     typedef UINT (WINAPI *open_t)(HANDLE *, UINT, const WAVEFORMATEX_ *, DWORD_PTR, DWORD_PTR, DWORD);
     typedef UINT (WINAPI *hdr_t)(HANDLE, WAVEHDR_ *, UINT);
     typedef UINT (WINAPI *h_t)(HANDLE);
-    open_t wopen = (open_t)tt_builtin_lookup("winmm", "waveOutOpen");
-    hdr_t prep = (hdr_t)tt_builtin_lookup("winmm", "waveOutPrepareHeader"), write = (hdr_t)tt_builtin_lookup("winmm", "waveOutWrite"),
-          unprep = (hdr_t)tt_builtin_lookup("winmm", "waveOutUnprepareHeader");
-    h_t reset = (h_t)tt_builtin_lookup("winmm", "waveOutReset"), wclose = (h_t)tt_builtin_lookup("winmm", "waveOutClose");
+    open_t wopen = (open_t)TT_BUILTIN_CACHED("winmm", "waveOutOpen");
+    hdr_t prep = (hdr_t)TT_BUILTIN_CACHED("winmm", "waveOutPrepareHeader"), write = (hdr_t)TT_BUILTIN_CACHED("winmm", "waveOutWrite"),
+          unprep = (hdr_t)TT_BUILTIN_CACHED("winmm", "waveOutUnprepareHeader");
+    h_t reset = (h_t)TT_BUILTIN_CACHED("winmm", "waveOutReset"), wclose = (h_t)TT_BUILTIN_CACHED("winmm", "waveOutClose");
     const DWORD rate = 44100;
     uint64_t frames = (uint64_t)rate * duration / 1000;
     HANDLE wo = nullptr;

@@ -1,5 +1,6 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "prefix_tools.h"
 #include "nls.h"
 #include "nt_io.h"   /* tt_poke */
@@ -1487,7 +1488,7 @@ static void cwd_publish_impl(bool force_reopen)
             TT_TRACE("current directory of %zu characters: no PEB buffer for it\n", n);
         else if (force_reopen || !cwd_peb_names(pp, buf, w, n, slash)) {
             typedef WINAPI HANDLE (*create_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-            create_fn create = (create_fn)tt_builtin_lookup("kernel32", "CreateFileW");
+            create_fn create = (create_fn)TT_BUILTIN_CACHED("kernel32", "CreateFileW");
             DWORD keep = tt_get_last_error();
             /* FILE_TRAVERSE | SYNCHRONIZE, shared for reading and writing but not for deletion, as Windows holds it */
             HANDLE h = create ? create(w, 0x00100020, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
@@ -4554,12 +4555,12 @@ static void pfr_execute_all_locked(void)
     typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *delv_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto reg_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto reg_setv = (setv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto reg_delv = (delv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-    auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    auto reg_flush = (close_t)tt_builtin_lookup("advapi32", "RegFlushKey");
+    auto reg_open = (open_t)TT_BUILTIN_CACHED("advapi32", "RegOpenKeyExW");
+    auto reg_query = (query_t)TT_BUILTIN_CACHED("advapi32", "RegQueryValueExW");
+    auto reg_setv = (setv_t)TT_BUILTIN_CACHED("advapi32", "RegSetValueExW");
+    auto reg_delv = (delv_t)TT_BUILTIN_CACHED("advapi32", "RegDeleteValueW");
+    auto reg_close = (close_t)TT_BUILTIN_CACHED("advapi32", "RegCloseKey");
+    auto reg_flush = (close_t)TT_BUILTIN_CACHED("advapi32", "RegFlushKey");
     if (!reg_open || !reg_query || !reg_setv || !reg_delv || !reg_close || !reg_flush) return;
 
     DWORD saved_gle = tt_get_last_error();
@@ -4657,10 +4658,10 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto reg_create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto reg_setv = (setv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto reg_create = (create_t)TT_BUILTIN_CACHED("advapi32", "RegCreateKeyExW");
+    auto reg_query = (query_t)TT_BUILTIN_CACHED("advapi32", "RegQueryValueExW");
+    auto reg_setv = (setv_t)TT_BUILTIN_CACHED("advapi32", "RegSetValueExW");
+    auto reg_close = (close_t)TT_BUILTIN_CACHED("advapi32", "RegCloseKey");
     if (!reg_create || !reg_query || !reg_setv || !reg_close) return false;
 
     tt::ScopedLock sl(pfr_reg_mu);

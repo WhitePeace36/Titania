@@ -1,5 +1,6 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/apc_hold.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
@@ -30,10 +31,10 @@ static WINAPI BOOL tt_default_blocking_hook(void)
     tt::GuestScratch<MsgBuf> m;
     if (!m) return FALSE;
     tt::UnwindUndo m_undo(m.heap ? m.get() : nullptr, tt_heap_free);
-    auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageA");
+    auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))TT_BUILTIN_CACHED("user32", "PeekMessageA");
     if (!peek(m.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) return FALSE;
-    ((BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage"))(m.get());
-    ((LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageA"))(m.get());
+    ((BOOL (WINAPI *)(const void *))TT_BUILTIN_CACHED("user32", "TranslateMessage"))(m.get());
+    ((LRESULT (WINAPI *)(const void *))TT_BUILTIN_CACHED("user32", "DispatchMessageA"))(m.get());
     return TRUE;
 }
 static WINAPI FARPROC tt_WSASetBlockingHook(FARPROC f)
@@ -109,9 +110,9 @@ static WINAPI int tt_WSApSetPostRoutine(void *routine)
     if (routine) {
         tt::ScopedLock lk(post_lock);
         if (!post_thread_up) {
-            HANDLE t = k32<HANDLE (WINAPI *)(void *, SIZE_T, void *, void *, DWORD, DWORD *)>("CreateThread")(nullptr, 64 << 10, (void *)post_thread_main, nullptr, 0, nullptr);
+            HANDLE t = ((HANDLE (WINAPI *)(void *, SIZE_T, void *, void *, DWORD, DWORD *))TT_BUILTIN_CACHED("kernel32", "CreateThread"))(nullptr, 64 << 10, (void *)post_thread_main, nullptr, 0, nullptr);
             if (!t) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
-            k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
+            ((BOOL (WINAPI *)(HANDLE))TT_BUILTIN_CACHED("kernel32", "CloseHandle"))(t);
             post_thread_up = true;
         }
     }
@@ -1451,7 +1452,7 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         memcpy(&comp, c, sizeof comp);
     }
     if (ret) *ret = 0;
-    auto notify = (DWORD (WINAPI *)(HANDLE *, WSAOV *))tt_builtin_lookup("iphlpapi", "NotifyAddrChange");
+    auto notify = (DWORD (WINAPI *)(HANDLE *, WSAOV *))TT_BUILTIN_CACHED("iphlpapi", "NotifyAddrChange");
     if (!c || comp.Type == 0 /* NSP_NOTIFY_IMMEDIATELY */) {   /* blocks until a change */
         DWORD r = notify(nullptr, nullptr);
         if (r) { set_wsa((int)r); return SOCKET_ERROR; }
@@ -1734,7 +1735,7 @@ static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_
         __atomic_store_n(&wsp_target[i], f, __ATOMIC_RELAXED);
     }
     alignas(8) char wd[408];   /* WSADATA */
-    int r = ((int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup"))(0x0202, wd);
+    int r = ((int (WINAPI *)(WORD, void *))TT_BUILTIN_CACHED("ws2_32", "WSAStartup"))(0x0202, wd);
     if (r) return r;
     WS_WSPDATA local_data{};
     local_data.wVersion = local_data.wHighVersion = 0x0202;
@@ -1746,7 +1747,7 @@ static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_
         (void *)wsp_recvfrom, (void *)wsp_select, (void *)wsp_send, (void *)wsp_send_disconnect, (void *)wsp_sendto, (void *)wsp_setsockopt,
         (void *)wsp_shutdown, (void *)wsp_socket, (void *)wsp_string_to_address };
     if (!tt_probe_poke_copy(data, &local_data, sizeof local_data) || !tt_probe_poke_copy(table, fn, sizeof fn)) {
-        if (auto cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup")) cleanup();
+        if (auto cleanup = (int (WINAPI *)(void))TT_BUILTIN_CACHED("ws2_32", "WSACleanup")) cleanup();
         return WSAEFAULT;
     }
     return 0;
@@ -1915,7 +1916,7 @@ static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
         pthread_mutex_unlock(&s->m);
         set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
     }
-    k32<DWORD (WINAPI *)(HANDLE, DWORD, BOOL)>("WaitForSingleObjectEx")(cur, 0xFFFFFFFF, TRUE);   /* alertable: an APC ends it */
+    ((DWORD (WINAPI *)(HANDLE, DWORD, BOOL))TT_BUILTIN_CACHED("kernel32", "WaitForSingleObjectEx"))(cur, 0xFFFFFFFF, TRUE);   /* alertable: an APC ends it */
     set_wsa(WSAEINTR);
     return SOCKET_ERROR;
 }
@@ -1986,11 +1987,11 @@ static WINAPI SOCKET tt_WSAJoinLeaf(SOCKET h, const void *name, int len, void *c
 #define ERROR_NOT_ENOUGH_MEMORY_ 8
 namespace {
 struct tdi_id { ULONG entity, instance, cls, type, id; };   /* TDIObjectID */
-template <class F> F iphlp(const char *n) { return (F)tt_builtin_lookup("iphlpapi", n); }
+using ip_tbl_fn = DWORD (WINAPI *)(void *, ULONG *, BOOL);
 /* an iphlpapi table getter's whole result (DWORD count first), or empty */
-std::vector<char> ip_table(const char *fn, bool order = false)
+std::vector<char> ip_table(ip_tbl_fn get, bool order = false)
 {
-    auto get = iphlp<DWORD (WINAPI *)(void *, ULONG *, BOOL)>(fn);
+    if (!get) return {};
     std::vector<char> t;
     ULONG size = 0;
     for (int tries = 0; tries < 4; tries++) {
@@ -2022,7 +2023,7 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
     switch (q->id) {
     case 0: {   /* ENTITY_LIST_ID: IF and CL_NL per interface; TCP, UDP, ARP and ICMP echo once */
         if (!generic) return ERROR_BAD_ENVIRONMENT_;
-        std::vector<char> t = ip_table("GetIfTable");
+        std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIfTable"));
         if (t.empty()) return ERROR_NOT_ENOUGH_MEMORY_;
         DWORD n = *(DWORD *)t.data();
         std::vector<ULONG> e;
@@ -2039,13 +2040,13 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
         case IF: {
             if (generic) { ULONG v = 0x202 /* IF_MIB */; return put(&v, 4); }
             char row[860] = {}; memcpy(row + 512, &q->instance, 4);
-            if (iphlp<DWORD (WINAPI *)(void *)>("GetIfEntry")(row)) return ERROR_INVALID_PARAMETER_;
+            if (((DWORD (WINAPI *)(void *))TT_BUILTIN_CACHED("iphlpapi", "GetIfEntry"))(row)) return ERROR_INVALID_PARAMETER_;
             DWORD dl; memcpy(&dl, row + 600, 4);   /* the IFEntry: MIB_IFROW from dwIndex, with dwDescrLen bytes of description */
             return put(row + 512, 92 + dl);
         }
         case AT: {
             if (generic) { ULONG v = 0x280 /* AT_ARP */; return put(&v, 4); }
-            std::vector<char> t = ip_table("GetIpNetTable");
+            std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpNetTable"));
             ULONG v[2] = { t.empty() ? 0 : *(ULONG *)t.data(), 0 };
             if (!t.empty() && v[0]) memcpy(&v[1], t.data() + 4, 4);   /* the first entry's interface */
             return put(v, sizeof v);
@@ -2053,19 +2054,19 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
         case CL_NL: {
             if (generic) { ULONG v = 0x303 /* CL_NL_IP */; return put(&v, 4); }
             DWORD st[23];
-            iphlp<DWORD (WINAPI *)(void *)>("GetIpStatistics")(st);
+            ((DWORD (WINAPI *)(void *))TT_BUILTIN_CACHED("iphlpapi", "GetIpStatistics"))(st);
             return put(st, sizeof st);
         }
         case CL_TL: {
             if (generic) { ULONG v = 0x403 /* CL_TL_UDP */; return put(&v, 4); }
             DWORD st[5];
-            iphlp<DWORD (WINAPI *)(void *)>("GetUdpStatistics")(st);
+            ((DWORD (WINAPI *)(void *))TT_BUILTIN_CACHED("iphlpapi", "GetUdpStatistics"))(st);
             return put(st, sizeof st);
         }
         case CO_TL: {
             if (generic) { ULONG v = 0x404 /* CO_TL_TCP */; return put(&v, 4); }
             DWORD st[15];
-            iphlp<DWORD (WINAPI *)(void *)>("GetTcpStatistics")(st);
+            ((DWORD (WINAPI *)(void *))TT_BUILTIN_CACHED("iphlpapi", "GetTcpStatistics"))(st);
             return put(st, sizeof st);
         }
         case ER: { if (generic) { ULONG v = 0x380 /* ER_ICMP */; return put(&v, 4); } return ERROR_BAD_ENVIRONMENT_; }
@@ -2073,7 +2074,7 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
         return ERROR_BAD_ENVIRONMENT_;
     case 0x101: {   /* IP_MIB_TABLE_ENTRY_ID: route table (IPRouteEntry), ARP table, TCP connections (host-order ports) */
         if (q->entity == CL_NL) {
-            std::vector<char> t = ip_table("GetIpForwardTable");
+            std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpForwardTable"));
             DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
             std::vector<ULONG> out(n * 12, 0);
             for (DWORD i = 0; i < n; i++) {
@@ -2084,12 +2085,12 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
             return put(out.data(), out.size() * sizeof(ULONG));
         }
         if (q->entity == AT) {
-            std::vector<char> t = ip_table("GetIpNetTable");
+            std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpNetTable"));
             DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
             return put(t.empty() ? "" : t.data() + 4, n * 24);
         }
         if (q->entity == CO_TL) {
-            std::vector<char> t = ip_table("GetTcpTable");
+            std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetTcpTable"));
             DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
             DWORD *r = t.empty() ? nullptr : (DWORD *)(t.data() + 4);
             for (DWORD i = 0; i < n; i++) { r[i * 5 + 2] = ntohs((uint16_t)r[i * 5 + 2]); r[i * 5 + 4] = ntohs((uint16_t)r[i * 5 + 4]); }
@@ -2098,7 +2099,7 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
         return ERROR_BAD_ENVIRONMENT_;
     }
     case 0x102: {   /* IP_MIB_ADDRTABLE_ENTRY_ID: the addresses (MIB_IPADDRROW) */
-        std::vector<char> t = ip_table("GetIpAddrTable");
+        std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpAddrTable"));
         DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
         if (*resplen < 24) return ERROR_LOCK_VIOLATION_;
         if (*resplen < n * 24) n = *resplen / 24;   /* what fits */

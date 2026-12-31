@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "nt_due.h"
@@ -935,6 +936,15 @@ void *tt_ntdll_export(const char *name)
     }
     return tt_builtin_lookup("ntdll", name);
 }
+static void *ntdll_export_cached(void **fb_slot, const char *name)
+{
+    tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
+    if (nt) {
+        if (void *p = tt_get_proc_address(nt, name, 0)) return p;
+    }
+    return tt_cached_builtin(fb_slot, "ntdll", name);
+}
+#define TT_NTDLL_EXPORT_CACHED(name) __extension__ ({ static void *tt_slot_ = nullptr; ntdll_export_cached(&tt_slot_, "" name); })
 namespace {
 /* a single step of the calling thread, here: as the trap would come (the debugger, then the program's handlers), then it returns */
 __attribute__((noinline, cold)) void event_step(void)
@@ -977,7 +987,7 @@ void report_breakpoint(bool initial = false)
     alignas(16) CONTEXT c;
     capture(&c);
     if (initial) __atomic_store_n(&loader_bp, &c, __ATOMIC_RELEASE);
-    uintptr_t bp = (uintptr_t)tt_ntdll_export(initial ? "DbgUserBreakPoint" : "DbgBreakPoint");
+    uintptr_t bp = (uintptr_t)(initial ? TT_NTDLL_EXPORT_CACHED("DbgUserBreakPoint") : TT_NTDLL_EXPORT_CACHED("DbgBreakPoint"));
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = 0x80000003; rec.ExceptionAddress = (void *)bp; rec.NumberParameters = 1;
     set_pc(&c, bp + 1);
@@ -991,7 +1001,7 @@ void report_breakpoint(bool initial = false)
 DWORD breakin(void)
 {
     if (!tt_dbg_on) return 0;
-    void *start = tt_ntdll_export("DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
+    void *start = TT_NTDLL_EXPORT_CACHED("DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
     DWORD err = ERROR_PROC_NOT_FOUND;
     HANDLE h = start ? tt_thread_create_native(start, NULL, &err) : NULL;
     if (!h) return err;
@@ -2123,7 +2133,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                     q.m = m;
                     q.m.exc_code = 0x4000001Fu;   /* STATUS_WX86_BREAKPOINT */
                     q.fd = -1;
-                    m.exc_addr = (uint64_t)(uintptr_t)tt_ntdll_export("DbgBreakPoint");   /* the first one is the 64-bit ntdll's (at the base its LOAD_DLL told) */
+                    m.exc_addr = (uint64_t)(uintptr_t)TT_NTDLL_EXPORT_CACHED("DbgBreakPoint");   /* the first one is the 64-bit ntdll's (at the base its LOAD_DLL told) */
                 }
             }
 #endif
@@ -3520,16 +3530,16 @@ bool tt_dbg_aedebug_launch(void)
     struct ClearGuard { LONG *p; DWORD err; ~ClearGuard() { tt_set_last_error(err); __atomic_store_n(p, 0, __ATOMIC_RELEASE); } } cg{ &in_ae, saved_err };
 
     typedef UINT (WINAPI *gem_t)(void);
-    if (auto gem = (gem_t)tt_builtin_lookup("kernel32", "GetErrorMode")) {
+    if (auto gem = (gem_t)TT_BUILTIN_CACHED("kernel32", "GetErrorMode")) {
         if (gem() & 0x0002u /* SEM_NOGPFAULTERRORBOX */) return false;
     }
 
     typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rquery_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rclose_t)(HANDLE);
-    auto ropen = (ropen_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (rquery_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (ropen_t)TT_BUILTIN_CACHED("advapi32", "RegOpenKeyExW");
+    auto rquery = (rquery_t)TT_BUILTIN_CACHED("advapi32", "RegQueryValueExW");
+    auto rclose = (rclose_t)TT_BUILTIN_CACHED("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return false;
 
     static const char16_t k_key[] = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug";
@@ -3582,7 +3592,7 @@ bool tt_dbg_aedebug_launch(void)
     std::vector<WCHAR> tpl;
     if (dbg_type == 2 /* REG_EXPAND_SZ */) {
         typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
-        if (auto exp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW")) {
+        if (auto exp = (exp_t)TT_BUILTIN_CACHED("kernel32", "ExpandEnvironmentStringsW")) {
             DWORD cap = exp(dbg_buf.data(), NULL, 0);
             bool exp_ok = false;
             for (int attempt = 0; attempt < 4 && cap > 0; attempt++) {
@@ -3617,11 +3627,11 @@ bool tt_dbg_aedebug_launch(void)
     typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cev = (cev_t)tt_builtin_lookup("kernel32", "CreateEventW");
-    auto gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetCurrentProcessId");
-    auto cpw = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
-    auto wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjects");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto cev = (cev_t)TT_BUILTIN_CACHED("kernel32", "CreateEventW");
+    auto gpid = (gpid_t)TT_BUILTIN_CACHED("kernel32", "GetCurrentProcessId");
+    auto cpw = (cpw_t)TT_BUILTIN_CACHED("kernel32", "CreateProcessW");
+    auto wfmo = (wfmo_t)TT_BUILTIN_CACHED("kernel32", "WaitForMultipleObjects");
+    auto ch = (ch_t)TT_BUILTIN_CACHED("kernel32", "CloseHandle");
     if (!cev || !gpid || !cpw || !wfmo || !ch) return false;
 
     AE_SEC_ATTR sa = { sizeof(sa), NULL, TRUE };

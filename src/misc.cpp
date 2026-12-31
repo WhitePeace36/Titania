@@ -3,6 +3,7 @@
  * dbghelp, and a few kernel32/advapi32/msvcrt functions DXVK imports.
  */
 #include "user.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/fiber_tls.h"
@@ -2572,9 +2573,9 @@ HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
-    HANDLE h = ((op_t)tt_builtin_lookup("kernel32", "OpenProcess"))(access, FALSE, tt_win_id(outer->pid));
+    HANDLE h = ((op_t)TT_BUILTIN_CACHED("kernel32", "OpenProcess"))(access, FALSE, tt_win_id(outer->pid));
     if (!h) {
-        DWORD e = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
+        DWORD e = ((DWORD (WINAPI *)(void))TT_BUILTIN_CACHED("kernel32", "GetLastError"))();
         return (HRESULT)(0x80070000u | (e & 0xFFFF));
     }
     *out = h;
@@ -2626,7 +2627,7 @@ static WINAPI ULONG tt_CoReleaseServerProcess(void)
     if (tt_com_apartment() < 0) return 0;   /* and nothing is counted, while CoAddRefServerProcess counts without COM */
     /* Win11: plain InterlockedDecrement without clamping at 0; suspends class objects when reaching 0 */
     LONG n = __atomic_sub_fetch(&server_refs, 1, __ATOMIC_ACQ_REL);
-    if (n == 0) ((LONG (WINAPI *)(void))tt_builtin_lookup("ole32", "CoSuspendClassObjects"))();
+    if (n == 0) ((LONG (WINAPI *)(void))TT_BUILTIN_CACHED("ole32", "CoSuspendClassObjects"))();
     return (ULONG)n;
 }
 /* streams of a CLSID (WriteClassStm/ReadClassStm, OleSaveToStream) */
@@ -2758,8 +2759,8 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     }
     typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
     typedef HRESULT (WINAPI *mpdn_t)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **);
-    auto cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx");
-    auto mpdn = (mpdn_t)tt_builtin_lookup("ole32", "MkParseDisplayName");
+    auto cbc = (cbc_t)TT_BUILTIN_CACHED("ole32", "CreateBindCtx");
+    auto mpdn = (mpdn_t)TT_BUILTIN_CACHED("ole32", "MkParseDisplayName");
     if (!cbc || !mpdn) return (LONG)0x800401E4;
     auto *nbuf = new (std::nothrow) std::u16string(std::move(n));
     std::u16string().swap(n);

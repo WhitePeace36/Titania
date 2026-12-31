@@ -19,6 +19,7 @@
  * reaches the application once every renderer has finished, EC_REPAINT/EC_ACTIVATE/... are handled here.
  */
 #include "dshow.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1083,7 +1084,7 @@ public:
         tt::IUnknown *m = __atomic_load_n(&mapper_unk_, __ATOMIC_ACQUIRE);
         if (m) return m;
         typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
-        cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+        cci_t cci = (cci_t)TT_BUILTIN_CACHED("ole32", "CoCreateInstance");
         if (!cci) return nullptr;
         tt::IUnknown *ctrl = outer() ? outer() : static_cast<IFilterGraph2_ *>(this);
         tt::IUnknown *created = nullptr;
@@ -1868,7 +1869,7 @@ public:
         if (major == MEDIATYPE_Stream && existing.v && !existing.v->empty()) {
             static const GUID kCLSID_MPEG1Splitter = { 0x336475d0, 0x942a, 0x11ce, { 0xa8, 0x70, 0x00, 0xaa, 0x00, 0x2f, 0xea, 0xb5 } };
             typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-            auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+            auto cci = (cci_t)TT_BUILTIN_CACHED("ole32", "CoCreateInstance");
             IBaseFilter_ *ms = nullptr;
             if (cci && cci(&kCLSID_MPEG1Splitter, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&ms) >= 0 && ms) {
                 tt::UnwindUndo ms_u(ms, [](void *p) {
@@ -2244,11 +2245,11 @@ public:
         typedef LONG (WINAPI *enumv_t)(HKEY_q, DWORD, char *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
         typedef LONG (WINAPI *querya_t)(HKEY_q, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
         typedef LONG (WINAPI *close_t)(HKEY_q);
-        auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-        auto fn_enumk = (enumk_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-        auto fn_enumv = (enumv_t)tt_builtin_lookup("advapi32", "RegEnumValueA");
-        auto fn_querya = (querya_t)tt_builtin_lookup("advapi32", "RegQueryValueExA");
-        auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto fn_open = (open_t)TT_BUILTIN_CACHED("advapi32", "RegOpenKeyExW");
+        auto fn_enumk = (enumk_t)TT_BUILTIN_CACHED("advapi32", "RegEnumKeyExW");
+        auto fn_enumv = (enumv_t)TT_BUILTIN_CACHED("advapi32", "RegEnumValueA");
+        auto fn_querya = (querya_t)TT_BUILTIN_CACHED("advapi32", "RegQueryValueExA");
+        auto fn_close = (close_t)TT_BUILTIN_CACHED("advapi32", "RegCloseKey");
         static const GUID kMEDIASUBTYPE_MPEG1Audio = { 0xe436eb87, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
         static const GUID kMEDIATYPE_Midi = { 0x7364696d, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
         if (dot) {
@@ -2381,7 +2382,7 @@ public:
         static const GUID kCLSID_AsyncReader = { 0xe436ebb5, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
         if (!(src_clsid == GUID_NULL_) && !(src_clsid == kCLSID_AsyncReader)) {
             typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-            auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+            auto cci = (cci_t)TT_BUILTIN_CACHED("ole32", "CoCreateInstance");
             if (cci) { tt::AppCall app; hr = cci(&src_clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&f); }
             else hr = E_FAIL;
             if (hr < 0 || !f) return hr < 0 ? hr : E_FAIL;
@@ -4325,8 +4326,8 @@ HRESULT VideoWindow::put_FullScreenMode(LONG v)
         typedef HANDLE (WINAPI *mfw_t)(HWND, DWORD);
         struct MIW { DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags; };
         typedef BOOL (WINAPI *gmi_t)(HANDLE, MIW *);
-        auto fn_mfw = (mfw_t)tt_builtin_lookup("user32", "MonitorFromWindow");
-        auto fn_gmi = (gmi_t)tt_builtin_lookup("user32", "GetMonitorInfoW");
+        auto fn_mfw = (mfw_t)TT_BUILTIN_CACHED("user32", "MonitorFromWindow");
+        auto fn_gmi = (gmi_t)TT_BUILTIN_CACHED("user32", "GetMonitorInfoW");
         tt::GuestScratch<MIW> mi;
         if (mi.get()) {
             memset(mi.get(), 0, sizeof(MIW));

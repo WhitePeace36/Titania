@@ -15,6 +15,7 @@
  */
 #include "http.h"
 #include "util/vm_probe.h"
+#define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 void tt_http_set_resp_timeout(tt_http_req *r, long ms);                                            /* src/http.cpp */
 void tt_http_set_http_protocols(tt_http_req *r, DWORD flags);                                      /* src/http.cpp */
@@ -1369,7 +1370,7 @@ static WINAPI BOOL tt_WinHttpCheckPlatform(void) { return TRUE; }
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock lk(mu);
     if (__atomic_load_n(&started, __ATOMIC_RELAXED)) return;
-    if (auto fn = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup")) {
+    if (auto fn = (int (WINAPI *)(WORD, void *))TT_BUILTIN_CACHED("ws2_32", "WSAStartup")) {
         alignas(8) uint8_t wd[512];
         if (fn(0x0202, wd) == 0) __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
     }
@@ -3991,7 +3992,7 @@ static bool detect_wpad_dns_a(std::string &url_out, tt::TryBuf *body_out)
         const char *wp = getenv("TITANIA_TEST_WPAD_PORT");
         if (!wp || !*wp) {
             typedef DWORD (WINAPI *geva_t)(const char *, char *, DWORD);
-            auto geva = (geva_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+            auto geva = (geva_t)TT_BUILTIN_CACHED("kernel32", "GetEnvironmentVariableA");
             DWORD saved_err = tt_get_last_error();
             DWORD n = geva ? geva("TITANIA_TEST_WPAD_PORT", wp_buf, sizeof wp_buf) : 0;
             tt_set_last_error(saved_err);
@@ -4115,9 +4116,9 @@ DWORD tt_http_set_client_cert_ctx(tt_http_req *r, const void *buf, DWORD len)
     typedef BOOL (WINAPI *acpk_t)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
     typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
     typedef LONG (WINAPI *nfo_t)(ULONG_PTR);
-    auto acpk = (acpk_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
-    auto crc = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
-    auto nfo = (nfo_t)tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+    auto acpk = (acpk_t)TT_BUILTIN_CACHED("crypt32", "CryptAcquireCertificatePrivateKey");
+    auto crc = (crc_t)TT_BUILTIN_CACHED("advapi32", "CryptReleaseContext");
+    auto nfo = (nfo_t)TT_BUILTIN_CACHED("ncrypt", "NCryptFreeObject");
     if (!acpk) return ERROR_INVALID_PARAMETER;
 
     ULONG_PTR hkey = 0;
