@@ -56,6 +56,7 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 #include "util/unwind_lock.h"
 #include "util/com_cold.h"
 #include "util/unwind_undo.h"
+#include "util/retire_obj.h"
 #include "util/v4l2_cam.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
@@ -5411,20 +5412,83 @@ public:
     struct RecThreadCtx {
         std::shared_ptr<IMemAllocator_> alloc;
         std::shared_ptr<IMemInputPin_> input;
-        HANDLE stop_ev;
+        HANDLE stop_ev = nullptr;
+        tt_object *stop_ev_obj = nullptr;
+        tt_retire_obj_node *ev_node = nullptr;
         std::atomic<int> ref{ 2 };
+        RecThreadCtx *next_retired_com = nullptr;
     };
+    static inline RecThreadCtx *rec_retired_com_head_ = nullptr;
+    static void rec_retire_com(RecThreadCtx *ctx)
+    {
+        RecThreadCtx *h = __atomic_load_n(&rec_retired_com_head_, __ATOMIC_RELAXED);
+        do { ctx->next_retired_com = h; }
+        while (!__atomic_compare_exchange_n(&rec_retired_com_head_, &h, ctx, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void rec_drain_retired_com()
+    {
+        if (__builtin_expect(!__atomic_load_n(&rec_retired_com_head_, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+        tt::UnwindUndo repush(nullptr, [](void *p) {
+            auto *rem = static_cast<RecThreadCtx *>(p);
+            if (!rem) return;
+            RecThreadCtx *tail = rem;
+            while (tail->next_retired_com) tail = tail->next_retired_com;
+            RecThreadCtx *h = __atomic_load_n(&rec_retired_com_head_, __ATOMIC_RELAXED);
+            do { tail->next_retired_com = h; }
+            while (!__atomic_compare_exchange_n(&rec_retired_com_head_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }, /*at_end=*/true);
+        RecThreadCtx *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&rec_retired_com_head_, (RecThreadCtx *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            RecThreadCtx *n = list->next_retired_com;
+            {
+                tt::NoStop ns;
+                repush.held(n);
+                list->next_retired_com = nullptr;
+            }
+            delete list;
+            list = n;
+        }
+        repush.end();
+    }
     RecThreadCtx *rec_ctx_ = nullptr;
     static void rec_ctx_release(RecThreadCtx *ctx)
     {
         if (ctx->ref.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-        ds::w32.CloseHandle(ctx->stop_ev);
+        if (ctx->ev_node) { tt_retire_obj_free(ctx->ev_node); ctx->ev_node = nullptr; }
+        if (ctx->stop_ev) {
+            if (ctx->stop_ev_obj) tt_handle_close_if(ctx->stop_ev, ctx->stop_ev_obj);
+            else ds::w32.CloseHandle(ctx->stop_ev);
+            ctx->stop_ev = nullptr;
+        }
+        if (ctx->stop_ev_obj) { tt_object_release(ctx->stop_ev_obj); ctx->stop_ev_obj = nullptr; }
         delete ctx;
     }
     static void rec_thread_proc(void *arg)
     {
         auto *ctx = (RecThreadCtx *)arg;
-        tt::UnwindUndo ctx_undo(ctx, [](void *x) { rec_ctx_release(static_cast<RecThreadCtx *>(x)); }, /*at_end=*/false);
+        tt::UnwindUndo ctx_undo(ctx, [](void *x) {
+            auto *c = static_cast<RecThreadCtx *>(x);
+            if (!c) return;
+            if (!tt_unwind_ending && tt_nosuspend == 0) {
+                rec_ctx_release(c);
+                return;
+            }
+            if (c->ref.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+            if (c->ev_node) {
+                tt_retire_obj_node *n = c->ev_node;
+                c->ev_node = nullptr;
+                c->stop_ev = nullptr;
+                c->stop_ev_obj = nullptr;
+                tt_retire_obj_push(n);
+            }
+            rec_retire_com(c);
+        }, /*at_end=*/true);
         REFERENCE_TIME t = 0;
         constexpr REFERENCE_TIME kStep = 200000; /* 20ms */
         for (;;) {
@@ -5453,12 +5517,26 @@ public:
             srefs.undo(s);
             if (hr != S_OK) break;
         }
-        ctx_undo.end();
-        rec_ctx_release(ctx);
+        {
+            tt::NoStop ns;
+            ctx_undo.end();
+            if (ctx->ref.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+            if (ctx->ev_node) {
+                tt_retire_obj_node *n = ctx->ev_node;
+                ctx->ev_node = nullptr;
+                ctx->stop_ev = nullptr;
+                ctx->stop_ev_obj = nullptr;
+                tt_retire_obj_push(n);
+            }
+            rec_retire_com(ctx);
+        }
+        tt_retire_obj_drain();
+        rec_drain_retired_com();
     }
     /* decommit (Stop, destroy): decommit the allocator and wait for all workers (including any detached by Pause) */
     void rec_stop_worker(bool decommit)
     {
+        rec_drain_retired_com();
         HANDLE th = nullptr;
         RecThreadCtx *ctx = nullptr;
         std::shared_ptr<IMemAllocator_> a;
@@ -5624,9 +5702,12 @@ public:
                 }
             }
             if (!already && a && inp) {
+                rec_drain_retired_com();
                 ds::w32_load();
                 HANDLE ev = ds::w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                auto *ctx = ev ? new (std::nothrow) RecThreadCtx{ std::move(a), std::move(inp), ev } : nullptr;
+                tt_object *ev_obj = ev ? tt_handle_get(ev, 0) : nullptr;
+                tt_retire_obj_node *ev_node = ev_obj ? tt_retire_obj_alloc(ev_obj, ev) : nullptr;
+                auto *ctx = (ev && (!ev_obj || ev_node)) ? new (std::nothrow) RecThreadCtx{ std::move(a), std::move(inp), ev, ev_obj, ev_node } : nullptr;
                 HANDLE th = ctx ? ds::thread_start(rec_thread_proc, ctx) : nullptr;
                 if (th) {
                     bool keep = false, detached = false;
@@ -5647,7 +5728,14 @@ public:
                         rec_ctx_release(ctx);
                     }
                 } else {
-                    delete ctx;
+                    if (ctx) {
+                        if (ctx->ev_node) tt_retire_obj_free(ctx->ev_node);
+                        if (ctx->stop_ev_obj) tt_object_release(ctx->stop_ev_obj);
+                        delete ctx;
+                    } else {
+                        if (ev_node) tt_retire_obj_free(ev_node);
+                        if (ev_obj) tt_object_release(ev_obj);
+                    }
                     if (ev) ds::w32.CloseHandle(ev);
                 }
             }

@@ -55,6 +55,9 @@ static bool p2m_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
+#include "util/retire_obj.h"
+#include "util/fiber_tls.h"
+#include "util/win_id.h"
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
@@ -6566,36 +6569,92 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
     struct StartToken {
         ProtocolObj *self = nullptr;
         bool ref_held = false;
+        bool use_outer = false;
+        uint64_t gen = 0;
         HANDLE th = nullptr;
         tt_object *th_obj = nullptr;
         StartToken *next_retired = nullptr;
         static inline StartToken *retired_plain_head = nullptr;
         static inline StartToken *retired_ref_head = nullptr;
+        static void repush_plain(void *p)
+        {
+            auto *rem = static_cast<StartToken *>(p);
+            if (!rem) return;
+            StartToken *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            StartToken *h = __atomic_load_n(&retired_plain_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_plain_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&proto_drain_hook_);
+        }
+        static void repush_refs(void *p)
+        {
+            auto *rem = static_cast<StartToken *>(p);
+            if (!rem) return;
+            StartToken *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            StartToken *h = __atomic_load_n(&retired_ref_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_ref_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
         static void drain_plain()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_plain_head, __ATOMIC_ACQUIRE), 1)) return;
-            StartToken *list = __atomic_exchange_n(&retired_plain_head, (StartToken *)nullptr, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&proto_drain_hook_);
+                return;
+            }
+            tt::UnwindUndo repush(nullptr, repush_plain, /*at_end=*/true);
+            StartToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_plain_head, (StartToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
             while (list) {
                 StartToken *n = list->next_retired;
+                {
+                    tt::NoStop ns;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
                 if (list->th) tt_handle_close_if(list->th, list->th_obj);
                 if (list->th_obj) tt_object_release(list->th_obj);
                 delete list;
                 list = n;
             }
+            repush.end();
         }
         static void drain_refs()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_ref_head, __ATOMIC_ACQUIRE), 1)) return;
-            StartToken *list = __atomic_exchange_n(&retired_ref_head, (StartToken *)nullptr, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+            tt::UnwindUndo repush(nullptr, repush_refs, /*at_end=*/true);
+            StartToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_ref_head, (StartToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
             while (list) {
                 StartToken *n = list->next_retired;
+                {
+                    tt::NoStop ns;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
                 ProtocolObj *s = list->self;
+                bool use_outer = list->use_outer;
                 if (list->th) tt_handle_close_if(list->th, list->th_obj);
                 if (list->th_obj) tt_object_release(list->th_obj);
                 delete list;
-                if (s) s->inner_release();
+                if (s) {
+                    if (use_outer) s->Release();
+                    else s->inner_release();
+                }
                 list = n;
             }
+            repush.end();
         }
         static void retire(StartToken *tok, bool with_ref)
         {
@@ -6654,8 +6713,12 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
     };
     HttpHandles *http_handles_ = nullptr;
     HANDLE worker_thread_ = nullptr;
-    DWORD worker_tid_ = 0;
+    tt_object *worker_th_obj_ = nullptr;
+    uint64_t worker_fid_ = 0;
+    uint64_t worker_gen_ = 0;
+    pid_t worker_tid_ = 0;
     bool worker_ready_ = false;
+    bool worker_done_ = true;
     bool worker_owns_ref_ = false;
     std::shared_ptr<IInternetProtocolSink_m> http_sink_;
     std::shared_ptr<IHttpNegotiate_m> http_neg_;
@@ -7009,28 +7072,84 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         tt_retire_drain_mark(&proto_mta_drain_hook_);
     }
 
-    static DWORD WINAPI http_worker_entry(void *param)
+    [[gnu::noinline]] static DWORD WINAPI http_worker_entry(void *param)
     {
         auto *self = static_cast<ProtocolObj *>(param);
         tt_undo_left();
         tt_retire_drain_register(&proto_mta_drain_hook_);
+        tt_retire_drain_register(&proto_drain_hook_);
         tt::UnwindUndo mta_u(nullptr, proto_mta_defer_drop, /*at_end=*/true);
         {
             tt::NoStop ns;
             tt_com_mta_usage(1);
             mta_u.held((void *)1);
         }
+        tt::UnwindUndo worker_ref_u(nullptr, [](void *x) {
+            if (x) static_cast<ProtocolObj *>(x)->Release();
+        }, /*at_end=*/false);
+        tt::UnwindUndo worker_done_u(nullptr, [](void *x) {
+            auto *t = static_cast<StartToken *>(x);
+            if (!t) return;
+            ProtocolObj *s = t->self;
+            {
+                tt::PlainLock lk(s->mu_);
+                if (s->worker_gen_ == t->gen) {
+                    s->worker_done_ = true;
+                    s->worker_fid_ = 0;
+                    s->worker_tid_ = 0;
+                }
+                pthread_cond_broadcast(&s->cv_);
+            }
+            bool with_ref = (tt_unwind_ending != 0) && t->ref_held;
+            StartToken::retire(t, with_ref);
+            if (!with_ref) tt_retire_drain_mark(&proto_drain_hook_);
+        }, /*at_end=*/true);
+        StartToken *wtok = new (std::nothrow) StartToken{};
+        if (wtok) wtok->self = self;
         bool aborted = false, drop_ref = false;
+        uint64_t my_gen = 0;
         {
             tt::ScopedLock lk(self->mu_);
+            my_gen = self->worker_gen_;
+            if (wtok) {
+                wtok->gen = my_gen;
+                worker_done_u.held(wtok);
+            }
+            self->worker_fid_ = tt_fiber_id();
+            self->worker_tid_ = tt_current() ? tt_current()->tid : 0;
+            pthread_cond_broadcast(&self->cv_);
             while (!self->worker_ready_ && !self->aborted_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&self->cv_, &self->mu_);
-            aborted = self->aborted_ || tt_process_only_exiter();
+            aborted = !wtok || self->aborted_ || tt_process_only_exiter();
             drop_ref = self->worker_owns_ref_;
             self->worker_owns_ref_ = false;
+            if (drop_ref) {
+                if (wtok) {
+                    wtok->ref_held = true;
+                    wtok->use_outer = (self->outer() != nullptr);
+                }
+                worker_ref_u.held(self);
+            }
         }
         if (!aborted) self->http_worker_main(false);
-        if (drop_ref) self->Release();
+        {
+            tt::ScopedLock lk(self->mu_);
+            if (self->worker_gen_ == my_gen) {
+                self->worker_done_ = true;
+                self->worker_fid_ = 0;
+                self->worker_tid_ = 0;
+            }
+            pthread_cond_broadcast(&self->cv_);
+            if (wtok) {
+                wtok->ref_held = false;
+                worker_done_u.end();
+            }
+        }
+        delete wtok;
+        if (drop_ref) {
+            worker_ref_u.end();
+            self->Release();
+        }
         {
             tt::NoStop ns;
             mta_u.end();
@@ -7055,34 +7174,45 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
 
     void http_stop_worker()
     {
-        HANDLE hTh = nullptr;
-        DWORD wtid = 0;
+        tt::RetireObjPin th_pin;
+        HANDLE raw_h = nullptr;
         HttpHandles *old_h = nullptr;
         std::shared_ptr<IInternetProtocolSink_m> old_sink;
         std::shared_ptr<IHttpNegotiate_m> old_neg;
         std::shared_ptr<IStream_m> old_stm;
-        tt::ScopedLock lk2(mu_);
-        aborted_ = true;
-        http_active_ = false;
-        http_result_reported_ = false;
-        data_ = tt::TryBuf{};
-        post_body_ = tt::TryBuf{};
-        pos_ = 0;
-        hTh = worker_thread_; worker_thread_ = nullptr;
-        wtid = worker_tid_; worker_tid_ = 0;
-        old_h = http_handles_; http_handles_ = nullptr;
-        old_sink = std::move(http_sink_);
-        old_neg = std::move(http_neg_);
-        old_stm = std::move(post_stream_);
-        pthread_cond_broadcast(&cv_);
-        lk2.unlock();
+        uint64_t self_fid = tt_fiber_id();
+        {
+            tt::ScopedLock lk2(mu_);
+            aborted_ = true;
+            if (worker_thread_) {
+                HANDLE h = worker_thread_; worker_thread_ = nullptr;
+                tt_object *o = worker_th_obj_; worker_th_obj_ = nullptr;
+                if (o) th_pin.take_locked(o, h);
+                else raw_h = h;
+            }
+            old_h = http_handles_; http_handles_ = nullptr;
+            pthread_cond_broadcast(&cv_);
+        }
         if (old_h) { old_h->close_now(); old_h->drop(); }
-        if (hTh) {
-            auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-            auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-            auto ch    = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            if (!tt_process_only_exiter() && wfso && (!gctid || gctid() != wtid)) wfso(hTh, 0xFFFFFFFFu /* INFINITE */);
-            if (ch) ch(hTh);
+        {
+            tt::ScopedLock lk2(mu_);
+            while (!worker_done_ && !tt_process_only_exiter()) {
+                if (worker_fid_ && worker_fid_ == self_fid) break;
+                if (worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
+                tt_cond_wait_look(&cv_, &mu_);
+            }
+            http_active_ = false;
+            http_result_reported_ = false;
+            data_ = tt::TryBuf{};
+            post_body_ = tt::TryBuf{};
+            pos_ = 0;
+            old_sink = std::move(http_sink_);
+            old_neg = std::move(http_neg_);
+            old_stm = std::move(post_stream_);
+        }
+        th_pin.reset();
+        if (raw_h) {
+            if (auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")) ch(raw_h);
         }
         old_sink.reset();
         old_neg.reset();
@@ -7958,6 +8088,8 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         aborted_ = false;
         worker_ready_ = false;
         worker_owns_ref_ = false;
+        worker_fid_ = 0;
+        worker_tid_ = 0;
         terminated_ = false;
         http_active_ = true;
         http_eof_ = false;
@@ -8027,18 +8159,23 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             StartToken::retire(tok, with_ref);
             if (!with_ref) tt_retire_drain_mark(&proto_drain_hook_);
         }, /*at_end=*/true);
-        StartToken *tok = new (std::nothrow) StartToken{ this, false, nullptr, nullptr, nullptr };
+        StartToken *tok = new (std::nothrow) StartToken{};
         if (!tok) {
             http_stop_worker();
             return E_OUTOFMEMORY;
         }
+        tok->self = this;
         {
-            tt::NoStop ns;
+            tt::ScopedLock lk(mu_);
+            worker_done_ = false;
+            worker_gen_++;
             start_undo.held(tok);
         }
         if (outer()) {
             AddRef();
             tt::NoStop ns;
+            tok->ref_held = true;
+            tok->use_outer = true;
             start_ref_u.held(this);
         } else {
             tt::NoStop ns;
@@ -8064,52 +8201,46 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 tt::ScopedLock lk(mu_);
                 aborted_ = true;
                 worker_ready_ = true;
+                worker_done_ = true;
                 pthread_cond_broadcast(&cv_);
             }
             tt::NoStop ns;
             start_undo.end();
-            if (outer()) {
-                StartToken::retire(tok, false);
-                tt_retire_drain_mark(&proto_drain_hook_);
-            } else {
-                start_ref_u.end();
-                StartToken::retire(tok, true);
-            }
+            start_ref_u.end();
+            StartToken::retire(tok, true);
         }
         if (!hTh) {
-            if (outer()) {
-                StartToken::drain_plain();
-                start_ref_u.end();
-                Release();
-                http_stop_worker();
-            } else {
-                http_stop_worker();
-                StartToken::drain_refs();
-            }
+            http_stop_worker();
+            StartToken::drain_refs();
             return E_OUTOFMEMORY;
         }
         auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
-        DWORD tid = gtid ? gtid(hTh) : 0;
-        HANDLE stale_h = nullptr;
+        pid_t wtid = gtid ? tt_linux_id(gtid(hTh)) : 0;
+        bool stale = false;
+        uint64_t self_fid = tt_fiber_id();
         {
             tt::ScopedLock lk3(mu_);
             worker_ready_ = true;
+            if (!worker_tid_ && wtid) worker_tid_ = wtid;
+            pthread_cond_broadcast(&cv_);
             if (aborted_) {
-                stale_h = hTh;
+                stale = true;
+                while (!worker_done_ && !tt_process_only_exiter()) {
+                    if (worker_fid_ && worker_fid_ == self_fid) break;
+                    if (worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
+                    tt_cond_wait_look(&cv_, &mu_);
+                }
             } else {
                 worker_thread_ = hTh;
-                worker_tid_ = tid;
+                worker_th_obj_ = tok->th_obj;
                 tok->th = nullptr;
+                tok->th_obj = nullptr;
                 start_undo.end();
                 StartToken::retire(tok, false);
                 tt_retire_drain_mark(&proto_drain_hook_);
             }
-            pthread_cond_broadcast(&cv_);
         }
-        if (stale_h) {
-            auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-            auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-            if (!tt_process_only_exiter() && wfso && (!gctid || gctid() != tid)) wfso(stale_h, 0xFFFFFFFFu /* INFINITE */);
+        if (stale) {
             {
                 tt::NoStop ns;
                 start_undo.end();
@@ -8580,6 +8711,7 @@ public:
     }
     HRESULT WINAPI Abort(HRESULT hrReason, DWORD) override
     {
+        StartToken::drain_refs();
         if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
             tt::CallRefs refs;
             IInternetProtocolSink_m *sp = nullptr;
@@ -8617,6 +8749,7 @@ public:
     }
     HRESULT WINAPI Terminate(DWORD) override
     {
+        StartToken::drain_refs();
         if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
             http_stop_worker();
             tt::ScopedLock lk2(mu_);

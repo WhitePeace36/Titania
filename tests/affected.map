@@ -27150,3 +27150,9 @@ src/crypt_sip.cpp                      ^test_h67_p1_av3_1440\b
 src/p2_inst_ext.cpp                    ^test_h67_p1_av3_1440\b
 src/shlwapi_ext.cpp                    ^test_h67_p1_av3_1440\b
 tests/test_h67_p1_av3_1440.c           ^test_h67_p1_av3_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h67_p0_dlk1_1440\b
+src/user32_hooks.cpp                   ^test_h67_p0_dlk1_1440\b
+src/kernel32_p3_ext.cpp                ^test_h67_p0_dlk1_1440\b
+src/dshow_classes.cpp                  ^test_h67_p0_dlk1_1440\b
+src/qmgr.cpp                           ^test_h67_p0_dlk1_1440\b
+tests/test_h67_p0_dlk1_1440.c          ^test_h67_p0_dlk1_1440\b

@@ -51,6 +51,9 @@
 #include <string_view>
 #include <vector>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
+extern void tt_com_mta_usage(int d);             /* misc.cpp */
+extern void tt_com_mta_retire_drop(bool drain_now);
+extern void tt_com_mta_drain_retired(void);
 
 namespace tt_qmgr {
 
@@ -392,6 +395,8 @@ static bool bits_unpersist_job(const GUID &id)
     if (unlink(final_p.c_str()) == 0) { bits_sync_dir(dir); return true; }
     return errno == ENOENT;
 }
+
+static void cb_call_drain_retired();
 
 struct NotifyRef {
     IUnknown *p = nullptr;
@@ -1373,6 +1378,7 @@ public:
     HRESULT WINAPI Complete() override { return end_job(BG_JOB_STATE_ACKNOWLEDGED_); }
     HRESULT end_job(DWORD state)
     {
+        cb_call_drain_retired();
         bits_sync_job_from_disk(*data_);
         GUID id{};
         std::shared_ptr<NotifyRef> old_notify;
@@ -2771,6 +2777,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
 }
 
 /* ---- the end of a job is told to the program: its interface, or if that fails the command line ---- */
+static void cb_call_drain_retired();
 struct CallbackCall {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<NotifyRef> iface;
@@ -2778,7 +2785,14 @@ struct CallbackCall {
     std::shared_ptr<FileData> file;
     TransferError error;
     std::u16string prog, params;
-    ~CallbackCall() { pthread_mutex_destroy(&mu); }
+    IContextCallback_ *home_pin = nullptr;
+    int active_call = 0;
+    CallbackCall *next_retired = nullptr;
+    ~CallbackCall()
+    {
+        if (home_pin) home_pin->Release();
+        pthread_mutex_destroy(&mu);
+    }
     std::shared_ptr<NotifyRef> take_iface()
     {
         tt::ScopedLock l(mu);
@@ -2787,19 +2801,142 @@ struct CallbackCall {
 };
 struct IfacePin {
     std::shared_ptr<NotifyRef> iface;
+    IBackgroundCopyCallback_ *cb = nullptr;
+    BackgroundCopyJobImpl *job = nullptr;
+    BackgroundCopyErrorImpl *err = nullptr;
+    IfacePin *next_retired = nullptr;
 };
+static CallbackCall *g_retired_cb_calls = nullptr;
+static IfacePin *g_retired_iface_pins = nullptr;
+static void cb_call_retire(CallbackCall *cc)
+{
+    if (!cc) return;
+    CallbackCall *h = __atomic_load_n(&g_retired_cb_calls, __ATOMIC_RELAXED);
+    do { cc->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_cb_calls, &h, cc, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void iface_pin_retire(IfacePin *pin)
+{
+    if (!pin) return;
+    IfacePin *h = __atomic_load_n(&g_retired_iface_pins, __ATOMIC_RELAXED);
+    do { pin->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_iface_pins, &h, pin, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void drop_iface_pin_now(IfacePin *box)
+{
+    if (!box) return;
+    IBackgroundCopyCallback_ *cb = box->cb; box->cb = nullptr;
+    BackgroundCopyJobImpl *job = box->job; box->job = nullptr;
+    BackgroundCopyErrorImpl *err = box->err; box->err = nullptr;
+    std::shared_ptr<NotifyRef> hold = std::move(box->iface);
+    delete box;
+    if (err) err->Release();
+    if (job) job->Release();
+    if (cb) tt::com_release_safe(cb);
+    hold.reset();
+}
+static void drop_cb_call_now(CallbackCall *cc)
+{
+    if (!cc) return;
+    std::shared_ptr<NotifyRef> hold = cc->take_iface();
+    IContextCallback_ *hp = cc->home_pin;
+    cc->home_pin = nullptr;
+    delete cc;
+    if (hp) hp->Release();
+    hold.reset();
+}
+/* Drained ONLY from normal COM/worker entrypoints (never from TT_RETIRE_DRAIN_HOOK) because ~NotifyRef calls guest COM Release(). */
+static void cb_call_drain_retired()
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__atomic_load_n(&g_retired_iface_pins, __ATOMIC_ACQUIRE)) {
+        tt::UnwindUndo repush_p(nullptr, [](void *p) {
+            auto *rem = static_cast<IfacePin *>(p);
+            if (!rem) return;
+            IfacePin *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            IfacePin *h = __atomic_load_n(&g_retired_iface_pins, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_iface_pins, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }, /*at_end=*/true);
+        IfacePin *plist = nullptr;
+        {
+            tt::NoStop ns;
+            plist = __atomic_exchange_n(&g_retired_iface_pins, (IfacePin *)nullptr, __ATOMIC_ACQ_REL);
+            repush_p.held(plist);
+        }
+        while (plist) {
+            IfacePin *n = plist->next_retired;
+            {
+                tt::NoStop ns;
+                repush_p.held(n);
+                plist->next_retired = nullptr;
+            }
+            drop_iface_pin_now(plist);
+            plist = n;
+        }
+        repush_p.end();
+    }
+    if (__atomic_load_n(&g_retired_cb_calls, __ATOMIC_ACQUIRE)) {
+        tt::UnwindUndo repush_c(nullptr, [](void *p) {
+            auto *rem = static_cast<CallbackCall *>(p);
+            if (!rem) return;
+            CallbackCall *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            CallbackCall *h = __atomic_load_n(&g_retired_cb_calls, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_cb_calls, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }, /*at_end=*/true);
+        CallbackCall *clist = nullptr;
+        {
+            tt::NoStop ns;
+            clist = __atomic_exchange_n(&g_retired_cb_calls, (CallbackCall *)nullptr, __ATOMIC_ACQ_REL);
+            repush_c.held(clist);
+        }
+        while (clist) {
+            CallbackCall *n = clist->next_retired;
+            {
+                tt::NoStop ns;
+                repush_c.held(n);
+                clist->next_retired = nullptr;
+            }
+            if (__atomic_load_n(&clist->active_call, __ATOMIC_ACQUIRE) != 0)
+                cb_call_retire(clist);
+            else
+                drop_cb_call_now(clist);
+            clist = n;
+        }
+        repush_c.end();
+    }
+}
 static HRESULT WINAPI call_interface(void *p)
 {
     CallbackCall &c = *(CallbackCall *)p;
+    tt::UnwindUndo active_undo(nullptr, [](void *x) {
+        if (x) __atomic_sub_fetch(&static_cast<CallbackCall *>(x)->active_call, 1, __ATOMIC_ACQ_REL);
+    }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&c.active_call, 1, __ATOMIC_ACQ_REL);
+        active_undo.held(&c);
+    }
     IfacePin *pin = new (std::nothrow) IfacePin{ c.take_iface() };
-    if (!pin) return E_OUTOFMEMORY;
+    if (!pin) {
+        tt::NoStop ns;
+        active_undo.end();
+        __atomic_sub_fetch(&c.active_call, 1, __ATOMIC_ACQ_REL);
+        return E_OUTOFMEMORY;
+    }
     auto drop_pin = [](void *x) {
-        if (!x || tt_unwind_ending) return;
+        if (!x) return;
         auto *box = static_cast<IfacePin *>(x);
-        std::shared_ptr<NotifyRef> hold = std::move(box->iface);
-        delete box;
+        if (tt_unwind_ending || tt_nosuspend != 0) {
+            iface_pin_retire(box);
+            return;
+        }
+        drop_iface_pin_now(box);
     };
-    tt::UnwindUndo pin_undo(pin, drop_pin);
+    tt::UnwindUndo pin_undo(pin, drop_pin, /*at_end=*/true);
     IBackgroundCopyCallback_ *cb = nullptr;
     HRESULT hr = E_NOINTERFACE;
     if (pin->iface && tt_probe_com_slots(pin->iface->p, { 0 }, false)) {
@@ -2809,43 +2946,59 @@ static HRESULT WINAPI call_interface(void *p)
     }
     if (hr >= 0 && !tt_probe_com_iface(cb, 6, true)) hr = E_NOINTERFACE;
     if (hr >= 0) {
-        tt::CallRefs refs;
-        refs.hold(cb, [](void *x) { tt::com_release_safe(static_cast<IBackgroundCopyCallback_ *>(x)); });
+        { tt::NoStop ns; pin->cb = cb; }
         auto *job = new (std::nothrow) BackgroundCopyJobImpl(c.job);
-        if (job) refs.hold(job, [](void *x) { static_cast<BackgroundCopyJobImpl *>(x)->Release(); });
+        if (job) { tt::NoStop ns; pin->job = job; }
         auto *err = new (std::nothrow) BackgroundCopyErrorImpl(c.job, c.file, c.error);
-        if (err) refs.hold(err, [](void *x) { static_cast<BackgroundCopyErrorImpl *>(x)->Release(); });
+        if (err) { tt::NoStop ns; pin->err = err; }
         hr = E_OUTOFMEMORY;
         if (job && err) {
             tt::AppCall app;
             hr = c.error.code == S_OK ? cb->JobTransferred(job) : cb->JobError(job, err);
         }
     }
-    pin_undo.end();
-    drop_pin(pin);   /* its last Release belongs on this thread too */
+    {
+        tt::NoStop ns;
+        pin_undo.end();
+        iface_pin_retire(pin);
+        active_undo.end();
+        __atomic_sub_fetch(&c.active_call, 1, __ATOMIC_ACQ_REL);
+    }
+    cb_call_drain_retired();   /* its last Release belongs on this thread too */
     return hr;
 }
 static uint32_t second_ms();
 static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
 {
+    cb_call_drain_retired();
     CallbackCall *c = new (std::nothrow) CallbackCall();
     if (!c) return;
-    auto drop_cb_call = [](void *x) {
-        if (!x || tt_unwind_ending) return;
+    auto unwind_cb_call = [](void *x) {
+        if (!x) return;
         auto *cc = static_cast<CallbackCall *>(x);
-        std::shared_ptr<NotifyRef> hold = cc->take_iface();
-        delete cc;
-        hold.reset();
+        if (tt_unwind_ending || tt_nosuspend != 0) {
+            cb_call_retire(cc);
+            return;
+        }
+        drop_cb_call_now(cc);
     };
-    tt::UnwindUndo c_undo(c, drop_cb_call);
+    tt::UnwindUndo c_undo(c, unwind_cb_call, /*at_end=*/true);
+    auto finish_cb_call = [&]() {
+        {
+            tt::NoStop ns;
+            c_undo.end();
+            cb_call_retire(c);
+        }
+        cb_call_drain_retired();
+    };
     DWORD expected_state = BG_JOB_STATE_TRANSFERRED_;
     {
         tt::ScopedLock l(job->mu);
-        if (job->run != run) { c_undo.end(); delete c; return; }
+        if (job->run != run) { finish_cb_call(); return; }
         const bool ok = job->state == BG_JOB_STATE_TRANSFERRED_;
         expected_state = job->state;
         if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) {
-            c_undo.end(); delete c; return;
+            finish_cb_call(); return;
         }
         c->iface = job->notify_iface;
         c->job = job;
@@ -2854,37 +3007,47 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
         c->params = job->notify_params;
     }
     if (c->iface) {
-        /* in the apartment the program gave it in, as COM would; the apartment's thread has to dispatch messages for that */
-        HRESULT in = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
-        tt::UnwindUndo uninit_undo(in >= 0 ? (void *)1 : nullptr, [](void *) {
-            api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
-        });
+        /* in the apartment the program gave it in, as COM would; hold MTA via tt_com_mta_usage so DeleteFiber/TerminateThread never leaks com_init */
+        tt::UnwindUndo mta_undo((void *)nullptr, [](void *p) {
+            if (p) tt_com_mta_retire_drop(false);
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            tt_com_mta_usage(1);
+            mta_undo.held((void *)1);
+        }
+        /* SEH/longjmp only (at_end=false): drop iface while MTA is still held; TerminateThread/DeleteFiber retires c via c_undo (at_end=true). */
         tt::UnwindUndo iface_undo(c, [](void *x) {
             if (!x || tt_unwind_ending) return;
             static_cast<CallbackCall *>(x)->take_iface();
         });
-        HRESULT hr;
-        {
-            tt::CallRefs home_refs;
-            IContextCallback_ *home = c->iface->home;
-            if (home) {
-                home->AddRef();
-                home_refs.hold(home, [](void *x) { static_cast<IContextCallback_ *>(x)->Release(); });
-            }
-            hr = home ? home->ContextCallback(call_interface, c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(c);
+        IContextCallback_ *home = c->iface->home;
+        if (home) {
+            home->AddRef();
+            tt::NoStop ns;
+            c->home_pin = home;
         }
+        HRESULT hr = home ? home->ContextCallback(call_interface, c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(c);
         c->take_iface();
         iface_undo.end();
-        if (in >= 0) {
-            uninit_undo.end();
-            api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        if (home) {
+            {
+                tt::NoStop ns;
+                c->home_pin = nullptr;
+            }
+            home->Release();
         }
-        if (hr >= 0) { c_undo.end(); drop_cb_call(c); return; }
+        {
+            tt::NoStop ns;
+            mta_undo.end();
+            tt_com_mta_retire_drop(false);
+        }
+        tt_com_mta_drain_retired();
+        if (hr >= 0) { finish_cb_call(); return; }
     }
     std::u16string prog = std::move(c->prog);
     std::u16string params = std::move(c->params);
-    c_undo.end();
-    drop_cb_call(c);
+    finish_cb_call();
     if (prog.empty()) return;
 
     auto create_proc = api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW");
@@ -3036,6 +3199,7 @@ static DWORD WINAPI job_thread(void *p)
 
 static HRESULT start_job(const std::shared_ptr<JobData> &job)
 {
+    cb_call_drain_retired();
     bits_sync_job_from_disk(*job);
     bool now, fresh;
     void *request;
@@ -3334,6 +3498,7 @@ public:
     }
     HRESULT WINAPI CreateJob(LPCWSTR DisplayName, DWORD Type, GUID *pJobId, IBackgroundCopyJob_ **ppJob) override
     {
+        cb_call_drain_retired();
         if (!DisplayName || !pJobId || !ppJob)
             return (HRESULT)0x800706F4u; /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER) */
         if (!tt_mem_writable(pJobId, sizeof(*pJobId))) return E_POINTER;

@@ -6161,26 +6161,39 @@ static WINAPI BOOL tt_GetUmsCompletionListEvent(void *list_ptr, HANDLE *ev_out)
     return TRUE;
 }
 
+static void undo_ums_list(void *p);
+
 static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeout_ms, void **item_out)
 {
     if (!item_out || !tt_probe_write(item_out, sizeof(*item_out))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    UmsCompletionList *lst = ums_list_acquire(list_ptr);
+    tt::UnwindUndo undo(nullptr, undo_ums_list, /*at_end=*/true);
+    UmsCompletionList *lst = nullptr;
+    {
+        tt::NoStop ns;
+        lst = ums_list_acquire(list_ptr);
+        if (lst) undo.held(lst);
+    }
     if (!lst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 
     void *res = nullptr;
+    HANDLE wait_ev = nullptr;
     {
         tt::ScopedLock lk(lst->lock);
-        if (!lst->head && timeout_ms > 0) {
-            HANDLE ev = lst->event;
-            pthread_mutex_unlock(&lst->lock);
-            static void *s_wfso;
-            auto pWait = k32_fn<DWORD (WINAPI *)(HANDLE, DWORD)>(&s_wfso, "WaitForSingleObject");
-            if (pWait && ev) pWait(ev, timeout_ms);
-            pthread_mutex_lock(&lst->lock);
+        if (lst->head || timeout_ms == 0) {
+            res = lst->head;
+            lst->head = nullptr;
+        } else {
+            wait_ev = lst->event;
         }
+    }
+    if (wait_ev) {
+        static void *s_wfso;
+        auto pWait = k32_fn<DWORD (WINAPI *)(HANDLE, DWORD)>(&s_wfso, "WaitForSingleObject");
+        if (pWait) pWait(wait_ev, timeout_ms);
+        tt::ScopedLock lk(lst->lock);
         res = lst->head;
         lst->head = nullptr;
     }
@@ -6192,11 +6205,19 @@ static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeou
             tail->next = lst->head;
             lst->head = static_cast<UmsThreadCtx *>(res);
         }
-        ums_list_release(lst);
+        {
+            tt::NoStop ns;
+            undo.end();
+            ums_list_release(lst);
+        }
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    ums_list_release(lst);
+    {
+        tt::NoStop ns;
+        undo.end();
+        ums_list_release(lst);
+    }
     if (!res) {
         if (timeout_ms == 0) return TRUE;
         if (timeout_ms != 0xFFFFFFFFu) {
