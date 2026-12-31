@@ -70,6 +70,7 @@ struct tt_wl_child {
     int px, py, pw, ph;   /* last sent position and viewport destination in surface coordinates */
     uint32_t z;           /* stacking order among sibling child subsurfaces */
     int opaque_state;     /* opaque region last declared: 1 whole surface, 0 none, -1 not yet */
+    bool tearing_async;   /* wp_tearing_control_v1 hint currently ASYNC */
     bool visible;
     bool wsi;             /* Vulkan WSI owns tearing/fifo/commit_timer/syncobj and commits on s */
     bool dead;            /* window/ancestor destroyed under live WSI surface; s is kept in wsi_dead */
@@ -96,6 +97,7 @@ struct tt_wl_window {
     struct wl_subsurface *vk_sub;
     struct wp_viewport *vk_viewport;
     struct wp_tearing_control_v1 *tearing;
+    bool tearing_async = false;   /* wp_tearing_control_v1 hint currently ASYNC on vk_surface */
     struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
     int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
     int wsi_surfaces = 0;       /* Vulkan surfaces on vk_surface: their WSI (Mesa) owns its fifo, commit timer and tearing objects */
@@ -103,7 +105,7 @@ struct tt_wl_window {
     /* further Vulkan surfaces while one holds vk_surface (a second D3D swapchain, bug 282): sibling content
      * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
-    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; uint32_t z; int opaque_state; bool presented; bool wsi; struct vk_extra *next; } *vk_extras;
+    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; struct wp_tearing_control_v1 *tearing; uint32_t z; int opaque_state; bool presented; bool wsi; bool tearing_async; struct vk_extra *next; } *vk_extras;
     struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
@@ -119,6 +121,8 @@ struct tt_wl_window {
     double scale;
     uint32_t scale120;      /* exact 120ths preferred_scale from wp_fractional_scale_v1 (0: unset) */
     bool configured, shown, want_show, fullscreen, maximized, minimized, cfg_fullscreen, cfg_maximized, cfg_tiled, pending_suspended, cfg_suspended, activated, deactivated, resizable, decorated;
+    uint8_t shown_state;        /* atomic mirror: 0 hidden/no surface, 1 shown !configured, 2 shown & configured */
+    uint8_t vsync_paused;       /* atomic mirror: 1 when minimized or cfg_suspended (EGL interval-1 would stall) */
     /* the title bar (deco_send): `decorated` is the mode wanted, deco_sent the one asked for last */
     bool deco_sent, deco_wait;   /* deco_wait: that one is not answered yet */
     bool deco_answer;            /* the decoration's configure came, the xdg_surface's is next */
@@ -526,6 +530,13 @@ extern uint32_t clip_await_serial;
 using namespace tt_wl;
 
 /* hot helpers, inline in every file */
+static inline void sync_shown_state_locked(struct tt_wl_window *ww)
+{
+    uint8_t st = (ww->shown && ww->surface) ? (ww->configured ? 2 : 1) : 0;
+    __atomic_store_n(&ww->shown_state, st, __ATOMIC_RELEASE);
+    uint8_t paused = (ww->minimized || ww->cfg_suspended) ? 1 : 0;
+    __atomic_store_n(&ww->vsync_paused, paused, __ATOMIC_RELEASE);
+}
 static inline void wl_mark_flush(void)
 {
     if (!__atomic_load_n(&wl.flush_needed, __ATOMIC_RELAXED))

@@ -7686,10 +7686,12 @@ static inline uint64_t vk_ns_bias_to_qpc(uint64_t ns, int64_t bias)
     int64_t total = (int64_t)ns + bias;
     return total > 0 ? (uint64_t)total / 100ull : 0;
 }
-static int64_t vk_boottime_minus_mono_raw_measure(void)
+static int64_t (*vk_raw_measure_hook)(int64_t *span_out) = NULL;
+static int64_t vk_boottime_minus_mono_raw_measure(int64_t *span_out)
 {
+    if (__builtin_expect(vk_raw_measure_hook != NULL, 0)) return vk_raw_measure_hook(span_out);
     int64_t best_span = INT64_MAX, best_off = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 8; k++) {
         struct timespec r0, bt, r1;
         clock_gettime(CLOCK_MONOTONIC_RAW, &r0);
         clock_gettime(CLOCK_BOOTTIME, &bt);
@@ -7701,8 +7703,10 @@ static int64_t vk_boottime_minus_mono_raw_measure(void)
         if (span >= 0 && span < best_span) {
             best_span = span;
             best_off = tb - (t0 + (span >> 1));
+            if (best_span <= 2000LL) break;
         }
     }
+    if (span_out) *span_out = best_span;
     return best_off;
 }
 struct vk_raw_bias_cache_t {
@@ -7713,6 +7717,7 @@ struct vk_raw_bias_cache_t {
 };
 static vk_raw_bias_cache_t vk_raw_bias_cache;
 static pthread_mutex_t vk_raw_bias_mu = PTHREAD_MUTEX_INITIALIZER;
+static constexpr int64_t VK_RAW_MAX_BRACKET_NS = 20000LL;   /* 20 us: reject preempted bracket reads */
 static __attribute__((noinline, cold)) int64_t vk_boottime_minus_mono_raw_refresh(void)
 {
     tt::ScopedLock lk(vk_raw_bias_mu);
@@ -7724,17 +7729,21 @@ static __attribute__((noinline, cold)) int64_t vk_boottime_minus_mono_raw_refres
     if (s && vk_raw_bias_cache.sbias_ns == sbias &&
         now_mono >= vk_raw_bias_cache.mono_ns && (now_mono - vk_raw_bias_cache.mono_ns) < 50000000LL)
         return vk_raw_bias_cache.off_ns;
-    int64_t off = 0, sbias2 = sbias;
+    int64_t off = 0, span = INT64_MAX, sbias2 = sbias;
     bool stable = false;
     for (int tries = 0; tries < 4; tries++) {
         int64_t sbias1 = tt_suspend_bias_ns();
-        off = vk_boottime_minus_mono_raw_measure();
+        off = vk_boottime_minus_mono_raw_measure(&span);
         clock_gettime(CLOCK_MONOTONIC, &mt);
         now_mono = (int64_t)mt.tv_sec * 1000000000LL + mt.tv_nsec;
         sbias2 = tt_suspend_bias_ns_at(now_mono);
         if (sbias1 == sbias2) { stable = true; break; }
     }
-    if (!stable) return off;
+    if (!stable || span > VK_RAW_MAX_BRACKET_NS) {
+        if (s && vk_raw_bias_cache.sbias_ns == sbias2)
+            return vk_raw_bias_cache.off_ns;
+        return off;
+    }
     __atomic_store_n(&vk_raw_bias_cache.seq, s + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&vk_raw_bias_cache.off_ns, off, __ATOMIC_RELAXED);
@@ -11003,13 +11012,14 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDev
         { vk_nosuspend ns; raw = real_fn(dev, s, props, counter); }
         VkResult res = wsi_result("vkGetSwapchainTimingPropertiesEXT", raw);
         if (res == VK_SUCCESS) {
-            uint64_t ref_ns = 0;
-            if (!tt_peek_copy(&ref_ns, &props->refreshDuration, sizeof ref_ns))
+            uint64_t ref_ns = 0, ref_iv = 0;
+            if (!tt_peek_copy(&ref_ns, &props->refreshDuration, sizeof ref_ns) ||
+                !tt_peek_copy(&ref_iv, &props->refreshInterval, sizeof ref_iv))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (ref_ns == 0) {
                 tt_vblank_info vb = {};
                 tt_vblank_query(vk_window_monitor(wsi_swapchain_hwnd(s, dev)), tt_vblank_now(), &vb);
-                if (vb.period_ns > 0) {
+                if (vb.period_ns > 0 && (ref_iv == UINT64_MAX || vb.anchored)) {
                     uint64_t fb = (uint64_t)vb.period_ns;
                     if (!tt_poke_copy(&props->refreshDuration, &fb, sizeof fb))
                         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -13364,7 +13374,8 @@ static VkResult vk_host_get_swapchain_timing_properties(VkDevice dev, VkSwapchai
     if (res == VK_SUCCESS && props->refreshDuration == 0) {
         tt_vblank_info vb = {};
         tt_vblank_query(vk_window_monitor(wsi_swapchain_hwnd(s, dev)), tt_vblank_now(), &vb);
-        if (vb.period_ns > 0) props->refreshDuration = (uint64_t)vb.period_ns;
+        if (vb.period_ns > 0 && (props->refreshInterval == UINT64_MAX || vb.anchored))
+            props->refreshDuration = (uint64_t)vb.period_ns;
     }
     return res;
 }
@@ -13687,5 +13698,122 @@ int tt_vk_test_h67_wsi(HWND hwnd, void *wls, bool (*step_fn)(void *ctx, int step
     __atomic_store_n(&tt_real_vkCreateSwapchainKHR, saved_cs, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_real_vkDestroySwapchainKHR, saved_dsc, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_real_vkQueuePresentKHR, saved_pres, __ATOMIC_RELEASE);
+    return bits;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): SJ-WSI-06 (vkGetSwapchainTimingPropertiesEXT VRR fallback guard)
+ * and T-6 (vk_boottime_minus_mono_raw_ns max-span bracket rejection). */
+int tt_vk_test_sj_wsi(HWND hwnd)
+{
+    int bits = 0;
+    /* ---- SJ-WSI-06: test both tt_vk_special_vkGetSwapchainTimingPropertiesEXT and vk_host_get_swapchain_timing_properties */
+    static uint64_t mock_dur, mock_iv;
+    auto mock_gstp = +[](VkDevice, VkSwapchainKHR, VkSwapchainTimingPropertiesEXT *p, uint64_t *c) -> VkResult {
+        p->refreshDuration = mock_dur;
+        p->refreshInterval = mock_iv;
+        if (c) *c = 7;
+        return VK_SUCCESS;
+    };
+    auto saved_gstp = __atomic_exchange_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, mock_gstp, __ATOMIC_ACQ_REL);
+    const VkDevice d = (VkDevice)(uintptr_t)0x56D1u;
+    const VkSwapchainKHR sc = (VkSwapchainKHR)0x56C1ull;
+    (void)hwnd;
+
+    /* Monitor 0 starts unanchored in headless tests (!vb.anchored): */
+    tt_vblank_info vb0 = {};
+    tt_vblank_query(0, tt_vblank_now(), &vb0);
+    if (!vb0.anchored) {
+        /* Case A: 0/0 + !anchored -> MUST NOT overwrite refreshDuration (prevents VRR misclassification) */
+        mock_dur = 0; mock_iv = 0;
+        VkSwapchainTimingPropertiesEXT p1 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        VkSwapchainTimingPropertiesEXT p2 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        uint64_t c1 = 0, c2 = 0;
+        if (tt_vk_special_vkGetSwapchainTimingPropertiesEXT(d, sc, &p1, &c1) == VK_SUCCESS &&
+            p1.refreshDuration == 0 && p1.refreshInterval == 0 &&
+            vk_host_get_swapchain_timing_properties(d, sc, &p2, &c2) == VK_SUCCESS &&
+            p2.refreshDuration == 0 && p2.refreshInterval == 0)
+            bits |= 0x01;
+
+        /* Case B: 0/UINT64_MAX + !anchored -> explicit VRR minimum refreshDuration populated */
+        mock_dur = 0; mock_iv = UINT64_MAX;
+        p1 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        p2 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        if (tt_vk_special_vkGetSwapchainTimingPropertiesEXT(d, sc, &p1, &c1) == VK_SUCCESS &&
+            p1.refreshDuration == (uint64_t)vb0.period_ns && p1.refreshInterval == UINT64_MAX &&
+            vk_host_get_swapchain_timing_properties(d, sc, &p2, &c2) == VK_SUCCESS &&
+            p2.refreshDuration == (uint64_t)vb0.period_ns && p2.refreshInterval == UINT64_MAX)
+            bits |= 0x02;
+
+        /* Case C: driver returns non-zero refreshDuration -> untouched */
+        mock_dur = 6060606ull; mock_iv = 0;
+        p1 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        p2 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        if (tt_vk_special_vkGetSwapchainTimingPropertiesEXT(d, sc, &p1, &c1) == VK_SUCCESS &&
+            p1.refreshDuration == 6060606ull &&
+            vk_host_get_swapchain_timing_properties(d, sc, &p2, &c2) == VK_SUCCESS &&
+            p2.refreshDuration == 6060606ull)
+            bits |= 0x04;
+
+        /* Case D: anchor monitor 0 via wp_presentation feedback (constant refresh), then 0/0 MUST populate period_ns */
+        tt_monitor *m0 = tt_wl_monitor(0);
+        if (m0) {
+            tt_vblank_feedback(m0->output, tt_vblank_now(), 8333333LL, 1, true);
+            tt_vblank_info vb1 = {};
+            tt_vblank_query(0, tt_vblank_now(), &vb1);
+            mock_dur = 0; mock_iv = 0;
+            p1 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+            p2 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+            if (vb1.anchored &&
+                tt_vk_special_vkGetSwapchainTimingPropertiesEXT(d, sc, &p1, &c1) == VK_SUCCESS &&
+                p1.refreshDuration == (uint64_t)vb1.period_ns &&
+                vk_host_get_swapchain_timing_properties(d, sc, &p2, &c2) == VK_SUCCESS &&
+                p2.refreshDuration == (uint64_t)vb1.period_ns)
+                bits |= 0x08;
+        }
+    }
+    __atomic_store_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, saved_gstp, __ATOMIC_RELEASE);
+
+    /* ---- T-6: vk_boottime_minus_mono_raw_ns max-span bracket rejection ---- */
+    static int64_t mock_off, mock_span;
+    auto mock_meas = +[](int64_t *sp) -> int64_t { if (sp) *sp = mock_span; return mock_off; };
+    vk_raw_bias_cache_t saved_cache = {};
+    int64_t (*saved_hook)(int64_t *) = NULL;
+    {
+        tt::ScopedLock lk(vk_raw_bias_mu);
+        saved_cache = vk_raw_bias_cache;
+        vk_raw_bias_cache = {};
+        saved_hook = vk_raw_measure_hook;
+        vk_raw_measure_hook = mock_meas;
+    }
+
+    /* Bit 4 (0x10): cold cache + preempted >20us bracket returns best-effort without poisoning cache */
+    mock_off = 55555555LL; mock_span = 80000LL;
+    int64_t r0 = vk_boottime_minus_mono_raw_ns();
+    if (r0 == 55555555LL && __atomic_load_n(&vk_raw_bias_cache.seq, __ATOMIC_ACQUIRE) == 0) bits |= 0x10;
+
+    /* Bit 5 (0x20): clean bracket (<=20us) populates cache */
+    mock_off = 12345678LL; mock_span = 500LL;
+    int64_t r1 = vk_boottime_minus_mono_raw_ns();
+    if (r1 == 12345678LL && __atomic_load_n(&vk_raw_bias_cache.seq, __ATOMIC_ACQUIRE) != 0) bits |= 0x20;
+
+    /* Bit 6 (0x40): expire cache (>50ms), inject preempted bracket (>20us / >50us) -> rejects & keeps previous 12345678 */
+    {
+        tt::ScopedLock lk2(vk_raw_bias_mu);
+        vk_raw_bias_cache.mono_ns -= 60000000LL;
+    }
+    mock_off = 99999999LL; mock_span = 120000LL;
+    int64_t r2 = vk_boottime_minus_mono_raw_ns();
+    if (r2 == 12345678LL) bits |= 0x40;
+
+    /* Bit 7 (0x80): next clean bracket immediately updates cache to 12346000 */
+    mock_off = 12346000LL; mock_span = 800LL;
+    int64_t r3 = vk_boottime_minus_mono_raw_ns();
+    if (r3 == 12346000LL) bits |= 0x80;
+
+    {
+        tt::ScopedLock lk3(vk_raw_bias_mu);
+        vk_raw_measure_hook = saved_hook;
+        vk_raw_bias_cache = saved_cache;
+    }
     return bits;
 }

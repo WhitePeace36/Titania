@@ -2110,6 +2110,7 @@ wayland_tests() {  # compositor-label
     run "test_h14a_vkwl_1440 on Wayland (Hunt-14 P1A: H14A-7 probe_x/opaque_state defaults, H14A-8 present_surface alpha/pend_seq, H14A-9 Wayland proxy & before_attach)" "TEST_H14A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14a_vkwl_1440.exe --weston
     run "test_h15a_vkwl_1440 on Wayland (Hunt-15 P1A: H15A-2 fix_extent race, H15A-3 embed remote_frame OOM, H15A-7 Wayland NULL proxy guards)" "TEST_H15A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15a_vkwl_1440.exe --weston
     run "test_h16a_vk_1440 on Wayland (Hunt-16 P1A: H16A-4 vk10 device_modifiers KHR/NULL, H16A-3 drain_nonblock <4KiB stack, H16A-1 mixed remote+local present, H16A-5 present_timing fault-safe)" "TEST_H16A_VK_WESTON_1440 OK" env TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16a_vk_1440.exe --weston
+    run "test_sj_p1_wsi_gl_vk_1440 on Wayland (SJ-WSI-02 live OpenGL opaque + pre/post-swap presented + child GL opaque)" "TEST_SJ_P1_WSI_GL_VK_WAYLAND_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_sj_p1_wsi_gl_vk_1440.exe --wayland
 }
 #@ wayland
 
@@ -10584,6 +10585,7 @@ run "test_bdo_vm_reaper_1440 (BDO async background vm_away reaper + sub-4MiB mad
 run "test_sj_p1_time_kuser_1440 (Strafe-judder P1/P2 T-1/T-2/T-3/T-7/T-8: 0.5ms tt-kuser & smooth SystemTime, TSC QPC calibration/skew, sub-ms IOCP/WorkerFactory & AFD epoll_pwait2)" "TEST_SJ_P1_TIME_KUSER_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sj_p1_time_kuser_1440.exe
 run "test_sj_p1_sync_spin_1440 (Strafe-judder P1 sync/futex/spin/named-object: T-3 short QPC spin, SJ-SCHED-3 TLS spin cache, SJ-SCHED-4 tm_pad>1 gate & relay self-wake, SJ-SCHED-6 TLS sync_multi_refs)" "TEST_SJ_P1_SYNC_SPIN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sj_p1_sync_spin_1440.exe
 run "test_h67_p1_wsi_1440 (Hunt 67 WSI/D3DKMT/DInput: H67-WSI-01 pre-present & post-destroy GDI flush + 0-commit active Vulkan, H67-WSI-02 d3dkmt_open_fd lock, H67-WSI-03 GetDeviceInfo lock)" "TEST_H67_P1_WSI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h67_p1_wsi_1440.exe
+run "test_sj_p1_wsi_gl_vk_1440 (Strafe-judder WSI/GL/VK: SJ-WSI-02 GL opaque+presented, SJ-WSI-03 eglSwapInterval+tearing sync, SJ-WSI-05 lock-free shown_state, SJ-WSI-06 VRR timing guard, SJ-WSI-07 fractional-scale 1:1 snap, SJ-WSI-09 remote dmabuf opaque, T-6 mono_raw max-span reject)" "TEST_SJ_P1_WSI_GL_VK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_sj_p1_wsi_gl_vk_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

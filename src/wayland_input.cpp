@@ -1934,7 +1934,7 @@ int tt_wl_h15a_input_test(HWND h)
     int pend_before = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE);
     wl.pointer_focus = ww;
     wl.pointer_serial = 1;
-    ww->shown = true; ww->configured = true;
+    ww->shown = true; ww->configured = true; sync_shown_state_locked(ww);
     bool ws = warp_send(ww, 10, 10);
     if (ws || pw.fifo.size() != fifo_before || __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) != pend_before)
         ok = 0;
@@ -1942,7 +1942,7 @@ int tt_wl_h15a_input_test(HWND h)
     wl.pointer = saved_ptr;
     wl.pointer_focus = saved_pf;
     wl.pointer_serial = saved_ps;
-    ww->shown = saved_shown; ww->configured = saved_cfg;
+    ww->shown = saved_shown; ww->configured = saved_cfg; sync_shown_state_locked(ww);
     tt_wl_h15a_fail_proxy = false;
     /* update_constraint with NULL wl.compositor + has_rgn must not crash */
     if (wl.constraints && wl.pointer) {

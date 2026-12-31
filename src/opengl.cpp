@@ -1385,7 +1385,9 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     uint64_t swap_count = 0;
     bool preconfig_swapped = false;
     int interval = 1;
-    bool interval_applied = false;
+    int egl_interval = -1;         /* last eglSwapInterval sent for this surface (-1: unset) */
+    int8_t tearing_applied = -1;   /* last wp_tearing_control_v1 hint sent (-1: unset, 0: vsync, 1: async) */
+    bool presented = false;        /* true once at least one swap succeeded on s->wls */
     uint8_t *front_px = nullptr;   /* offscreen/unmapped double-buffer PFD_SWAP_EXCHANGE front buffer */
     size_t front_bytes = 0;
     int front_w = 0, front_h = 0;
@@ -2795,7 +2797,7 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
     const pixfmt &f = fmts[wf->second - 1];
     glsurf *s = (it != surfaces.end()) ? it->second : new (std::nothrow) glsurf();
     if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
-    s->hwnd = hwnd; s->fmt = wf->second; s->interval_applied = false;
+    s->hwnd = hwnd; s->fmt = wf->second; s->egl_interval = -1; s->tearing_applied = -1; s->presented = false;
     client_size(hwnd, &s->w, &s->h);
     tt_window *w = tt_window_get(hwnd);
     tt_window *top = top_level(w);
@@ -2824,6 +2826,7 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
                 }
             } else {
                 s->wayland = true; s->edpy = dpy;
+                tt_wl_vulkan_set_opaque(ww, wls, true);
                 if (!f.dbl && h_eglSurfaceAttrib && h_eglQuerySurface) {
                     h_eglSurfaceAttrib(dpy, s->surf, EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED);
                     EGLint sb = 0;
@@ -2879,8 +2882,36 @@ static bool track_size(glsurf *s)
     s->w = w; s->h = h;
     return true;
 }
+extern void tt_wl_vulkan_set_presented(struct tt_wl_window *ww, void *wls, bool presented);
+extern void tt_wl_content_set_tearing(struct tt_wl_window *ww, void *wls, bool async);
+extern bool tt_wl_can_egl_vsync(struct tt_wl_window *ww);
 static EGLSurface egl_surf(glsurf *s) { return s ? s->surf : EGL_NO_SURFACE; }
-static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw);
+static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv = 0);
+static inline void apply_egl_interval(glsurf *s, EGLDisplay edpy, int want_iv)
+{
+    if (__builtin_expect(__atomic_load_n(&s->egl_interval, __ATOMIC_ACQUIRE) != want_iv, 0)) {
+        if (h_eglSwapInterval(edpy, want_iv))
+            __atomic_store_n(&s->egl_interval, want_iv, __ATOMIC_RELEASE);
+    }
+}
+static inline void mark_gl_presented_locked(glsurf *s)
+{
+    if (__builtin_expect(!s->presented, 0) && !s->dead && s->ww && s->wls) {
+        s->presented = true;
+        tt_wl_vulkan_set_presented(s->ww, s->wls, true);
+    }
+}
+static inline void sync_gl_tearing_locked(glsurf *s, struct tt_wl_window *ww, bool want_async)
+{
+    int8_t want = want_async ? 1 : 0;
+    if (__builtin_expect(s->tearing_applied != want, 0) && ww) {
+        void *twls = s->wl_child ? tt_wl_child_surface(s->wl_child) : s->wls;
+        if (twls) {
+            s->tearing_applied = want;
+            tt_wl_content_set_tearing(ww, twls, want_async);
+        }
+    }
+}
 static void gl_present_single_buf()
 {
     if (!cur_ctx || cur_ctx->is_peer || !cur_draw || !cur_draw->wayland) return;
@@ -2906,10 +2937,12 @@ static void gl_present_single_buf()
     const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
     gl_rgba_buf saved;
     bool restore = (!preserved || gamma_on) && w > 0 && h > 0 && gl_read_back_rgba(w, h, &saved);
-    BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw) : h_eglSwapBuffers(cur_ctx->edpy, surf);
+    if (!gamma_on) apply_egl_interval(s, cur_ctx->edpy, 0);
+    BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw, 0) : h_eglSwapBuffers(cur_ctx->edpy, surf);
     if (swapped) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     if (restore && saved.p) gl_upload_rgba_buffer(w, h, saved.p);
     pthread_mutex_lock(&gl_lock);
+    if (swapped) mark_gl_presented_locked(s);
     finish_swap_locked(s);
     track_size(s);
     glsurf_unref_locked(s);
@@ -2937,9 +2970,11 @@ static void gl_drain_cross_swap(glsurf *s)
     s->in_swap++;
     pthread_mutex_unlock(&gl_lock);
     const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
-    BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw) : h_eglSwapBuffers(cur_ctx->edpy, surf);
+    if (!gamma_on) apply_egl_interval(s, cur_ctx->edpy, 0);
+    BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw, 0) : h_eglSwapBuffers(cur_ctx->edpy, surf);
     if (swapped) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     pthread_mutex_lock(&gl_lock);
+    if (swapped) mark_gl_presented_locked(s);
     finish_swap_locked(s);
     track_size(s);
     glsurf_unref_locked(s);
@@ -2970,8 +3005,10 @@ static void gl_claim_late_swap_locked(glsurf *s, glsurf **out_s, EGLSurface *out
 static void gl_finish_late_swap(glsurf *s, EGLSurface surf, HWND hw)
 {
     if (!s) return;
-    if (egl_swap_surface(s, surf, hw)) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+    BOOL ok = egl_swap_surface(s, surf, hw, 0);
+    if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     pthread_mutex_lock(&gl_lock);
+    if (ok) mark_gl_presented_locked(s);
     finish_swap_locked(s);
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
@@ -3108,7 +3145,6 @@ static void drop_current(void)
     EGLSurface dsurf = EGL_NO_SURFACE, rsurf = EGL_NO_SURFACE;
     EGLDisplay old_mig_edpy = EGL_NO_DISPLAY;
     EGLContext old_mig_ctx = EGL_NO_CONTEXT;
-    bool need_interval = false;
     if (c->is_bitmap) {
         if (c->bmp_surf == EGL_NO_SURFACE) {
             const pixfmt &pf = fmts[dfmt - 1];
@@ -3154,7 +3190,6 @@ static void drop_current(void)
             glsurf_ref_locked(ds);
             glsurf_ref_locked(rs);
             dsurf = rsurf = c->peer_surf;
-            need_interval = false;
         } else {
             if (ds->edpy != rs->edpy) {
                 pthread_mutex_unlock(&gl_lock);
@@ -3188,7 +3223,6 @@ static void drop_current(void)
             glsurf_ref_locked(rs);
             dsurf = egl_surf(ds);
             rsurf = egl_surf(rs);
-            need_interval = ds->wayland && !ds->interval_applied;
         }
     }
     /* Pin surfaces and reserve context ownership under gl_lock, then run eglMakeCurrent outside gl_lock. */
@@ -3240,7 +3274,6 @@ static void drop_current(void)
             c->peer_surf = ps;
             c->peer_w = ds->w; c->peer_h = ds->h;
             edpy = pbuf_dpy; ectx = pc; dsurf = rsurf = ps;
-            need_interval = false;
             pthread_mutex_unlock(&gl_lock);
             destroy_ectx(c->group.get(), old_edpy, old_ctx);
             h_eglBindAPI(api);
@@ -3252,7 +3285,6 @@ static void drop_current(void)
             pthread_mutex_unlock(&gl_lock);
         }
     }
-    if (ok && need_interval) h_eglSwapInterval(edpy, 0);
     if (!ok && unbound_prev && prev_ectx != EGL_NO_CONTEXT) {
         h_eglBindAPI(prev_api);
         h_eglMakeCurrent(prev_edpy, prev_ds, prev_rs, prev_ectx);
@@ -3260,7 +3292,6 @@ static void drop_current(void)
 
     pthread_mutex_lock(&gl_lock);
     if (ok) {
-        if (need_interval && ds) ds->interval_applied = true;
         glsurf *od = cur_draw, *or_ = cur_read;
         glsurf *late_swap = nullptr;
         EGLSurface late_surf = EGL_NO_SURFACE;
@@ -3297,9 +3328,16 @@ static void drop_current(void)
 }
 
 static int (*gl_shown_state_hook)(struct tt_wl_window *) = nullptr;
+static bool (*gl_can_vsync_hook)(struct tt_wl_window *) = nullptr;
 static inline int gl_wl_shown_state(struct tt_wl_window *ww)
 {
     return __builtin_expect(gl_shown_state_hook != nullptr, 0) ? gl_shown_state_hook(ww) : tt_wl_shown_state(ww);
+}
+static inline bool gl_wl_can_egl_vsync(struct tt_wl_window *ww)
+{
+    if (__builtin_expect(gl_can_vsync_hook != nullptr, 0)) return gl_can_vsync_hook(ww);
+    if (__builtin_expect(gl_shown_state_hook != nullptr, 0)) return false;
+    return tt_wl_can_egl_vsync(ww);
 }
 
 static void wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
@@ -3370,11 +3408,12 @@ static void arm_pacing_locked(glsurf *s, int pace)
  * Slow path: temporarily bind a lazy per-surface helper context, swap, and restore the thread's
  * previous EGL binding without touching WGL TLS state. Lock order: swap_bind_lock -> gl_lock. */
 static void *gl_gamma_proc(const char *name) { return (void *)h_eglGetProcAddress(name); }
-static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
+static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
 {
     if (cur_ctx && cur_ctx->is_peer && cur_draw == s) gl_flush_peer_to_surf();
     const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
     if (!gamma_on && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
+        if (s->wayland) apply_egl_interval(s, dpy, want_iv);
         __atomic_store_n(&s->cross_swap_pending, 0, __ATOMIC_RELEASE);
         BOOL ok = h_eglSwapBuffers(dpy, surf);
         if (!ok && __builtin_expect(tt_debug, 0)) {
@@ -3399,7 +3438,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
     }
     EGLContext sctx = s->dead ? EGL_NO_CONTEXT : s->swap_ctx;
-    bool need_iv = s->wayland && !s->interval_applied;
+    bool is_wl = s->wayland;
     EGLDisplay pedpy = cur_ctx ? cur_ctx->edpy : EGL_NO_DISPLAY;
     EGLSurface pds = ctx_cur_surf(cur_ctx, cur_draw);
     EGLSurface prs = ctx_cur_surf(cur_ctx, cur_read);
@@ -3419,12 +3458,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         if (switch_unbind || prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
         auto do_temp_swap = [&]() -> bool {
             if (!h_eglMakeCurrent(dpy, surf, surf, sctx)) return false;
-            if (need_iv) {
-                h_eglSwapInterval(dpy, 0);
-                pthread_mutex_lock(&gl_lock);
-                s->interval_applied = true;
-                pthread_mutex_unlock(&gl_lock);
-            }
+            if (is_wl) apply_egl_interval(s, dpy, want_iv);
             if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) {
                 EGLint sw = 0, sh = 0;
                 if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh)) {
@@ -3572,16 +3606,18 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         s->frame_pending = s->no_frames = false;
         if (!s->preconfig_swapped) {
             s->preconfig_swapped = true;
+            sync_gl_tearing_locked(s, ww, interval == 0);
             s->in_swap++;
             int ew = s->w, eh = s->h;
             bool is_dbl = s->fmt > 0 && (size_t)s->fmt <= fmts.size() && fmts[s->fmt - 1].dbl;
             pthread_mutex_unlock(&gl_lock);
             gl_rgba_buf back_px;
             bool sw_exch = gl_sw_exch_begin(s, ew, eh, is_dbl, &back_px);
-            BOOL ok = egl_swap_surface(s, surf, hw);
+            BOOL ok = egl_swap_surface(s, surf, hw, 0);
             if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
             if (ok && sw_exch) gl_sw_exch_finish(s, ew, eh, &back_px);
             pthread_mutex_lock(&gl_lock);
+            if (ok) mark_gl_presented_locked(s);
             finish_swap_locked(s);
             track_size(s);
             glsurf_unref_locked(s);
@@ -3603,14 +3639,21 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     uint32_t wait_seq = s->frame_wait_seq;
     s->frame_pending = false;
     int pace = interval < 0 ? -std::max(interval, -60) : std::min(interval, 60);
+    bool use_egl_vsync = (interval == 1 && !s->no_frames &&
+                          __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) > 0 &&
+                          __atomic_load_n(&gl_swrast_state, __ATOMIC_ACQUIRE) == 0 &&
+                          gl_wl_can_egl_vsync(ww));
     bool vblanks = (pace >= 2 || (pace && s->no_frames)) && s->swap_mon >= 0;
     bool need_wait = vblanks || (do_wait && __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
+    int want_egl_iv = use_egl_vsync ? 1 : 0;
     int ew = 0, eh = 0;
     bool is_dbl = false;
     if (!need_wait) {
-        /* Fast path (interval == 0, first frame, or interval == +/-1 whose vblank already fired):
-         * arm next frame callback and mark in_swap in this same lock hold -> 2 gl_lock holds total. */
-        if (pace) arm_pacing_locked(s, pace);
+        /* Fast path (interval == 0, first frame, native wp_fifo_v1 VSync, or interval == +/-1 whose
+         * vblank already fired): arm next frame callback only when not using Mesa wp_fifo_v1 VSync. */
+        bool want_async = (interval == 0) || (interval == -1 && do_wait);
+        sync_gl_tearing_locked(s, ww, want_async);
+        if (pace && !use_egl_vsync) arm_pacing_locked(s, pace);
         s->in_swap++;
         ew = s->w; eh = s->h;
         is_dbl = s->fmt > 0 && (size_t)s->fmt <= fmts.size() && fmts[s->fmt - 1].dbl;
@@ -3659,7 +3702,13 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             pthread_mutex_unlock(&gl_lock);
             return TRUE;
         }
-        if (pace) arm_pacing_locked(s, pace);
+        use_egl_vsync = (post_st == 2 && interval == 1 && !s->no_frames &&
+                         __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) > 0 &&
+                         __atomic_load_n(&gl_swrast_state, __ATOMIC_ACQUIRE) == 0 &&
+                         gl_wl_can_egl_vsync(ww));
+        want_egl_iv = use_egl_vsync ? 1 : 0;
+        sync_gl_tearing_locked(s, ww, interval == 0);
+        if (pace && post_st == 2 && !use_egl_vsync) arm_pacing_locked(s, pace);
         s->in_swap++;
         ew = s->w; eh = s->h;
         is_dbl = s->fmt > 0 && (size_t)s->fmt <= fmts.size() && fmts[s->fmt - 1].dbl;
@@ -3667,10 +3716,11 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     }
     gl_rgba_buf back_px;
     bool sw_exch = gl_sw_exch_begin(s, ew, eh, is_dbl, &back_px);
-    BOOL ok = egl_swap_surface(s, surf, hw);
+    BOOL ok = egl_swap_surface(s, surf, hw, want_egl_iv);
     if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     if (ok && sw_exch) gl_sw_exch_finish(s, ew, eh, &back_px);
     pthread_mutex_lock(&gl_lock);
+    if (ok) mark_gl_presented_locked(s);
     finish_swap_locked(s);
     track_size(s);   /* the next frame gets the new size */
     glsurf_unref_locked(s);
@@ -3722,6 +3772,106 @@ int tt_gl_h25_postwait_test(HDC dc)
     }
     delete tmp;
     return res;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): SJ-WSI-02/03 OpenGL swap_buffers interval & presented checks. */
+int tt_gl_test_sj_wsi(HDC dc)
+{
+    if (!dc || !gl_ready()) return -1;
+    HWND hw = tt_gdi_dc_window(dc);
+    if (!hw) return -2;
+    static int s_shown, s_last_iv, s_iv_calls, s_swaps;
+    static bool s_can_vsync;
+    s_shown = 2; s_last_iv = -99; s_iv_calls = 0; s_swaps = 0; s_can_vsync = true;
+    auto mock_shown = +[](struct tt_wl_window *) -> int { return s_shown; };
+    auto mock_can = +[](struct tt_wl_window *) -> bool { return s_can_vsync; };
+    auto mock_iv = +[](EGLDisplay, EGLint iv) -> EGLBoolean { s_last_iv = iv; s_iv_calls++; return EGL_TRUE; };
+    auto mock_swap = +[](EGLDisplay, EGLSurface) -> EGLBoolean { s_swaps++; return EGL_TRUE; };
+    glsurf *tmp = new (std::nothrow) glsurf();
+    if (!tmp) return -3;
+    glctx fake_ctx = {};
+    fake_ctx.edpy = dpy;
+    fake_ctx.is_peer = false;
+    tmp->hwnd = hw;
+    tmp->wayland = true;
+    tmp->ww = (struct tt_wl_window *)(uintptr_t)0x1;
+    tmp->wls = nullptr;   /* fake ww: avoid deref in tt_wl_vulkan_set_presented / tt_wl_content_set_tearing */
+    tmp->surf = (EGLSurface)(uintptr_t)0x1;
+    tmp->edpy = dpy;
+    tmp->interval = 1;
+    tmp->frame_seq = 1;   /* compositor confirmed delivering frames */
+    glsurf *prev = nullptr;
+    glctx *sv_ctx = cur_ctx;
+    glsurf *sv_draw = cur_draw;
+    auto sv_swap = h_eglSwapBuffers;
+    auto sv_iv = h_eglSwapInterval;
+    int sv_swrast = __atomic_exchange_n(&gl_swrast_state, 0, __ATOMIC_ACQ_REL);
+    {
+        pthread_mutex_lock(&gl_lock);
+        auto it = surfaces.find(hw);
+        if (it != surfaces.end()) prev = it->second;
+        surfaces[hw] = tmp;
+        gl_shown_state_hook = mock_shown;
+        gl_can_vsync_hook = mock_can;
+        h_eglSwapBuffers = mock_swap;
+        h_eglSwapInterval = mock_iv;
+        cur_ctx = &fake_ctx;
+        cur_draw = tmp;
+        pthread_mutex_unlock(&gl_lock);
+    }
+    int bits = 0;
+    /* bit 0: mapped+hw+fifo+frame_seq>0+interval=1 -> eglSwapInterval(1), no frame_pending */
+    BOOL r1 = swap_buffers(dc);
+    if (r1 && s_last_iv == 1 && s_iv_calls == 1 && s_swaps == 1 && !tmp->frame_pending) bits |= 0x01;
+    /* bit 1: second steady-state frame at interval=1 -> zero redundant eglSwapInterval calls */
+    BOOL r2 = swap_buffers(dc);
+    if (r2 && s_last_iv == 1 && s_iv_calls == 1 && s_swaps == 2 && !tmp->frame_pending) bits |= 0x02;
+    /* bit 2: switch to interval=0 -> eglSwapInterval(0) */
+    tmp->interval = 0;
+    BOOL r3 = swap_buffers(dc);
+    if (r3 && s_last_iv == 0 && s_iv_calls == 2 && s_swaps == 3) bits |= 0x04;
+    /* bit 3: switch back to interval=1 -> eglSwapInterval(1) */
+    tmp->interval = 1;
+    BOOL r4 = swap_buffers(dc);
+    if (r4 && s_last_iv == 1 && s_iv_calls == 3 && s_swaps == 4 && !tmp->frame_pending) bits |= 0x08;
+    /* bit 4: paused/non-fifo (can_vsync=false) at interval=1 -> falls back to eglSwapInterval(0) */
+    s_can_vsync = false;
+    tmp->no_frames = true;
+    tmp->swap_mon = -1;
+    BOOL r5 = swap_buffers(dc);
+    if (r5 && s_last_iv == 0 && s_iv_calls == 4 && s_swaps == 5) bits |= 0x10;
+    /* bit 5: swrast (llvmpipe) at interval=1 -> stays at eglSwapInterval(0) */
+    s_can_vsync = true;
+    tmp->no_frames = false;
+    tmp->egl_interval = -1;
+    __atomic_store_n(&gl_swrast_state, 1, __ATOMIC_RELEASE);
+    tmp->no_frames = true;
+    tmp->swap_mon = -1;
+    BOOL r6 = swap_buffers(dc);
+    if (r6 && s_last_iv == 0 && s_iv_calls == 5 && s_swaps == 6) bits |= 0x20;
+    /* bit 6: shown_st==1 (unconfigured) at interval=1 -> eglSwapInterval(0) */
+    __atomic_store_n(&gl_swrast_state, 0, __ATOMIC_RELEASE);
+    tmp->no_frames = false;
+    tmp->egl_interval = 1;
+    tmp->preconfig_swapped = false;
+    s_shown = 1;
+    BOOL r7 = swap_buffers(dc);
+    if (r7 && s_last_iv == 0 && s_iv_calls == 6 && s_swaps == 7) bits |= 0x40;
+    {
+        pthread_mutex_lock(&gl_lock);
+        cur_ctx = sv_ctx;
+        cur_draw = sv_draw;
+        gl_shown_state_hook = nullptr;
+        gl_can_vsync_hook = nullptr;
+        h_eglSwapBuffers = sv_swap;
+        h_eglSwapInterval = sv_iv;
+        if (prev) surfaces[hw] = prev;
+        else surfaces.erase(hw);
+        pthread_mutex_unlock(&gl_lock);
+    }
+    __atomic_store_n(&gl_swrast_state, sv_swrast, __ATOMIC_RELEASE);
+    delete tmp;
+    return bits;
 }
 
 /* user32 DestroyWindow; keep_format: the window lives on without its Wayland surface (re-parented into another

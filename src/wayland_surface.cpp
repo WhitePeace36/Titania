@@ -788,14 +788,14 @@ static void gdi_mark_committed_locked(struct tt_wl_window *ww, int slot, uint32_
 }
 bool tt_wl::content_covers_parent_opaque(const struct tt_wl_window *ww)
 {
-    if (!ww || !ww->attached_buf || ww->vk_stale || ww->local_presenters <= 0) return false;
+    if (!ww || !ww->attached_buf || ww->vk_stale || (ww->local_presenters <= 0 && !ww->remote_content)) return false;
     if (ww->probe_x >= 0) return false;
     if (ww->surf_w <= 0 || ww->surf_h <= 0) return false;
     if (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h) return false;
     if (ww->vk_x != 0 || ww->vk_y != 0 || ww->vk_w != ww->surf_w || ww->vk_h != ww->surf_h) return false;
     struct wl_surface *top = top_content((struct tt_wl_window *)ww);
     if (!top) return false;
-    if (top == ww->vk_surface) return ww->vk_opaque_state == 1 && ww->vk_presented;
+    if (top == ww->vk_surface) return ww->vk_opaque_state == 1 && (ww->vk_presented || (!ww->local_presenters && ww->remote_content));
     for (auto *x = ww->vk_extras; x; x = x->next)
         if (x->s == top) return x->opaque_state == 1 && x->presented;
     return false;
@@ -1688,6 +1688,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     if (old_pend) pend_free(old_pend, old_pend_bytes);
 }
 
+static double output_scale_locked(struct tt_wl_window *ww);
 /* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ
  * (mode emulation / DPI-unaware scaling). */
 static void compute_placement(struct tt_wl_window *ww)
@@ -1703,10 +1704,10 @@ static void compute_placement(struct tt_wl_window *ww)
         __atomic_store_n(&scaling_mode, sm, __ATOMIC_RELEASE);
     }
     int fit_x = 0, fit_y = 0, fit_w = ww->surf_w, fit_h = ww->surf_h;
-    double ds = dpi_scale_locked(ww);
+    double ds = output_scale_locked(ww);
     /* Native physical resolution on a fractional-scaled output: logical axes can round
      * in opposite directions (+/-1 px), so map 1:1 to surf_w x surf_h to keep crisp pixels
-     * and Wayland direct scanout instead of shrinking by 1-2 logical px. */
+     * and Wayland direct scanout instead of shrinking by 1-2 logical px (also when !proc_dpi_aware()). */
     bool native_scaled = ds > 1.0 &&
         abs(std::max(1, (int)lround(ww->app_w / ds)) - ww->surf_w) <= 1 &&
         abs(std::max(1, (int)lround(ww->app_h / ds)) - ww->surf_h) <= 1;
@@ -2837,10 +2838,10 @@ static void fscale_out_set_locked(struct tt_wl_window *ww, struct wl_output *out
         fscale_outs.push_back({ ww, ww->surf_serial, out });
 }
 
-/* under tt_wl_lock: DPI-aware processes work in physical pixels while Wayland surfaces use logical units */
-double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
+/* under tt_wl_lock: output scale regardless of process DPI awareness (used for 1:1 native fullscreen snapping) */
+static double output_scale_locked(struct tt_wl_window *ww)
 {
-    if (!ww || !tt_user32::proc_dpi_aware()) return 1.0;
+    if (!ww) return 1.0;
     double mon_scale = 1.0;
     tt_monitor *m = NULL;
     if (ww->out_last) {
@@ -2865,6 +2866,12 @@ double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
     }
     return ww->scale > 0.0 ? (ww->scale > 1.0 ? ww->scale : 1.0) : mon_scale;
 }
+/* under tt_wl_lock: DPI-aware processes work in physical pixels while Wayland surfaces use logical units */
+double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
+{
+    if (!ww || !tt_user32::proc_dpi_aware()) return 1.0;
+    return output_scale_locked(ww);
+}
 
 /* under the lock: true if child popups changed. Shadow subsurfaces stay: the compositor minimizes (and previews)
  * them with the window; a window minimized in Win32 keeps its xdg_popups down when the compositor un-suspends it */
@@ -2872,6 +2879,7 @@ static bool apply_suspended_locked(struct tt_wl_window *ww, bool suspended, int 
 {
     bool was = ww->cfg_suspended;
     ww->cfg_suspended = suspended;
+    sync_shown_state_locked(ww);
     if (suspended == was) return false;
     return suspended ? unmap_child_popups(ww, true, true, lost_out) : map_child_popups(ww);
 }
@@ -2997,11 +3005,12 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         suspended_changed = reposition_child_popups_locked(ww, false);
     wl_surface_commit(ww->surface);
     ww->configured = true;
+    if (mapped_now) ww->cfg_suspended = ww->pending_suspended;
+    sync_shown_state_locked(ww);
     if (ww->deco_answer) ww->deco_wait = ww->deco_answer = false;
     deco_send(ww);   /* a title bar mode wanted since the last one was asked for */
     state_on_configure(ww, ww->pending_fs, ww->pending_max, settled != 0, m_settled);
     if (mapped_now) {
-        ww->cfg_suspended = ww->pending_suspended;
         ww->deactivated = !ww->activated && wl.focus_away;
         owner_mapped(ww);
         activated_now = activate_mapped(ww);
@@ -3221,6 +3230,7 @@ void tt_wl::create_bare_surface(struct tt_wl_window *ww, bool with_pace)
     if (!wl.ok || !wl.compositor) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
     if (!ww->surface) return;
+    sync_shown_state_locked(ww);
     static uint64_t serials;   /* under tt_wl_lock */
     ww->surf_serial = ++serials;
     ww->surf_role = 0;

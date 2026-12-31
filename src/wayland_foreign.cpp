@@ -401,7 +401,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                     on = false;
                 } else {
                     bool next_opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
-                    bool clear_opaque = before_attach_commit(ww->vk_surface, ww->remote_opaque, next_opaque);
+                    bool clear_opaque = before_attach_commit(ww->vk_surface, ww->remote_opaque && ww->vk_opaque_state != 1, next_opaque);
                     struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
                     if (frame_done && !cb) {
                         delete remote_frame_retire_locked(rf);
@@ -413,7 +413,20 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                         on = false;
                     } else {
                         ww->remote_opaque = next_opaque;
-                        if (clear_opaque) wl_surface_set_opaque_region(ww->vk_surface, NULL);
+                        if (next_opaque) {
+                            if (ww->vk_opaque_state != 1 && wl.compositor) {
+                                if (struct wl_region *r = wl_compositor_create_region(wl.compositor)) {
+                                    wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+                                    wl_surface_set_opaque_region(ww->vk_surface, r);
+                                    wl_region_destroy(r);
+                                    ww->vk_opaque_state = 1;
+                                }
+                            }
+                        } else if (clear_opaque || ww->vk_opaque_state != 0) {
+                            wl_surface_set_opaque_region(ww->vk_surface, NULL);
+                            ww->vk_opaque_state = 0;
+                            gdi_flush_deferred_locked(ww);
+                        }
                         own_tearing(ww, true);
                         if (sync) {
                             wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);

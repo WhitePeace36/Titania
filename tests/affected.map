@@ -26528,3 +26528,12 @@ src/d3dkmt.cpp                         ^test_h67_p1_wsi_1440\b
 src/dinput.cpp                         ^test_h67_p1_wsi_1440\b
 src/wlhints.cpp                        ^test_h67_p1_wsi_1440\b
 tests/test_h67_p1_wsi_1440.c           ^test_h67_p1_wsi_1440\b
+src/wayland_internal.h                 ^test_sj_p1_wsi_gl_vk_1440\b
+src/wayland_surface.cpp                ^test_sj_p1_wsi_gl_vk_1440\b
+src/wayland_popup.cpp                  ^test_sj_p1_wsi_gl_vk_1440\b
+src/wayland_foreign.cpp                ^test_sj_p1_wsi_gl_vk_1440\b
+src/wayland_input.cpp                  ^test_sj_p1_wsi_gl_vk_1440\b
+src/opengl.cpp                         ^test_sj_p1_wsi_gl_vk_1440\b
+src/vulkan.cpp                         ^test_sj_p1_wsi_gl_vk_1440\b
+src/wlhints.cpp                        ^test_sj_p1_wsi_gl_vk_1440\b
+tests/test_sj_p1_wsi_gl_vk_1440.c      ^test_sj_p1_wsi_gl_vk_1440\b

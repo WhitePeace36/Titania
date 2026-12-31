@@ -66,6 +66,10 @@ extern int tt_wl_test_h18a_input(tt_window *w);    /* wayland_input.cpp */
 extern int tt_wl_test_h18a_monitors(void);         /* wayland.cpp */
 extern int tt_wl_test_h24_input(tt_window *w);     /* wayland_input.cpp */
 extern int tt_wl_test_h24_foreign(HWND h);         /* wayland_foreign.cpp */
+extern int tt_wl_test_sj_wsi(tt_window *w);        /* wayland_popup.cpp */
+extern int tt_wl_test_sj_inspect_window(tt_window *w); /* wayland_popup.cpp */
+extern int tt_gl_test_sj_wsi(HDC dc);              /* opengl.cpp */
+extern int tt_vk_test_sj_wsi(HWND h);              /* vulkan.cpp */
 
 std::vector<tt_wl_icon_image> tt_wlhints_icon_scale(const std::vector<tt_wl_icon_image> &native_in, const std::vector<int> &sizes)
 {
@@ -365,6 +369,10 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
         tt_d3dkmt_host_release_kmt((void *)h);
         return 1;
     }
+    if (what == 0x6D) return hooks_on() && w ? tt_wl_test_sj_wsi(w) : -1;
+    if (what == 0x6E) return hooks_on() && h ? tt_gl_test_sj_wsi((HDC)h) : -1;
+    if (what == 0x6F) return hooks_on() ? tt_vk_test_sj_wsi(h) : -1;
+    if (what == 0x70) return hooks_on() && w ? tt_wl_test_sj_inspect_window(w) : -1;
     if (what == 0x60 && w) return (int)icon_images(w).size();
     if (what >= 0x1000 && what <= 0x1400 && w) {
         int want = what - 0x1000;
