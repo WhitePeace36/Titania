@@ -3840,7 +3840,8 @@ bool read_guest_cstr(const char *p, std::string &out)
     std::string raw;
     if (!p || !tt_peek_guest_astr(p, raw)) return false;
     tt::AU u(raw.c_str(), tt_file_cp());
-    const char *s = u.c_str() ? u.c_str() : "";
+    const char *s = u.c_str();
+    if (!s) return false;
     size_t len = strlen(s);
     if (!tt::try_str_reserve(out, len)) return false;
     out.assign(s, len);

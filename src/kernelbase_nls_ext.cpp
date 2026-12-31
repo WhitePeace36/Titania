@@ -1237,13 +1237,19 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
 
     ULONG need = (ULONG)resolved.size() + 1u;
     if (!Buffer || cchBuffer == 0) {
-        if (pcchBufferOut) *pcchBufferOut = need;
+        if (pcchBufferOut && !tt_poke_copy(pcchBufferOut, &need, sizeof(need))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         if (!Buffer && cchBuffer == 0 && pcchBufferOut) return TRUE;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     if (cchBuffer < need) {
-        if (pcchBufferOut) *pcchBufferOut = need;
+        if (pcchBufferOut && !tt_poke_copy(pcchBufferOut, &need, sizeof(need))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -2345,11 +2351,10 @@ static WINAPI int tt_GetStringTableEntry(UINT uID, WCHAR *lpBuffer, int cchBuffe
     int slen = 0;
     const WCHAR *s = find_string_resource_in_module(hMod, uID, 0, &slen);
     if (cchBuffer == 0) {
-        if (!tt_probe_write(lpBuffer, sizeof(void *))) {
+        if (!tt_probe_write(lpBuffer, sizeof(void *)) || !tt_poke_copy(lpBuffer, &s, sizeof(s))) {
             tt_set_last_error(ERROR_NOACCESS);
             return 0;
         }
-        *(const WCHAR **)lpBuffer = s;
         return s ? slen : 0;
     }
     if (!tt_probe_write(lpBuffer, (size_t)cchBuffer * sizeof(WCHAR))) {
@@ -2572,11 +2577,10 @@ static WINAPI int tt_LoadStringBaseExW(HMODULE hModule, UINT uID, WCHAR *lpBuffe
     int slen = 0;
     const WCHAR *s = find_string_resource_in_module(hModule, uID, wLanguageId, &slen);
     if (cchBufferMax == 0) {
-        if (!tt_probe_write(lpBuffer, sizeof(void *))) {
+        if (!tt_probe_write(lpBuffer, sizeof(void *)) || !tt_poke_copy(lpBuffer, &s, sizeof(s))) {
             tt_set_last_error(ERROR_NOACCESS);
             return 0;
         }
-        *(const WCHAR **)lpBuffer = s;
         if (!s || slen == 0) {
             tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_KB4);
             return 0;
@@ -2613,8 +2617,8 @@ static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WC
     if ((size_t)cchOutBuf > SIZE_MAX / sizeof(WCHAR)) return E_INVALIDARG;
     if (!tt_probe_write(pszOutBuf, (size_t)cchOutBuf * sizeof(WCHAR))) return hr_from_win32_kb4(ERROR_NOACCESS);
     if (ppvReserved) {
-        if (!tt_probe_write(ppvReserved, sizeof(void *))) return hr_from_win32_kb4(ERROR_NOACCESS);
-        *ppvReserved = nullptr;
+        if (!tt_probe_write(ppvReserved, sizeof(void *)) || !tt_poke(ppvReserved, (void *)nullptr))
+            return hr_from_win32_kb4(ERROR_NOACCESS);
     }
 
     DWORD perr = 0;
@@ -2697,11 +2701,11 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(pcchOut, sizeof(DWORD))) {
+    DWORD have = 0;
+    if (!tt_probe_write(pcchOut, sizeof(DWORD)) || !tt_peek_copy(&have, pcchOut, sizeof(have))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    DWORD have = *pcchOut;
     if (!pszOut && have > 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2730,7 +2734,10 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
 
     DWORD need = (DWORD)val.size() + 1u;
     if (!pszOut || have < need) {
-        *pcchOut = need;
+        if (!tt_poke_copy(pcchOut, &need, sizeof(need))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
