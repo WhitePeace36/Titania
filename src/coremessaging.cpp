@@ -3233,8 +3233,7 @@ CoreUIEndpointImpl *coreui_ref_endpoint(void *p)
 
 HRESULT coreui_create_impl(DWORD flags, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     if (flags & ~0x0000FFFFu) return E_INVALIDARG;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
@@ -3464,8 +3463,7 @@ static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a
 }
 static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     DWORD tid = cm_current_tid();
     CoreUISessionImpl *s = nullptr;
     tt::ScopedLock lk2(g_coreui_lock);
@@ -3531,8 +3529,7 @@ static WINAPI HRESULT tt_MsgBlobCreateStack(void *buf, DWORD buf_sz, const void 
 
 static WINAPI HRESULT tt_MsgBufferShare(void *msg, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     if (!msg) return E_INVALIDARG;
     tt::ScopedLock lk2(g_msg_lock);
     bool found = false;

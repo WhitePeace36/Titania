@@ -1408,12 +1408,12 @@ static WINAPI HRESULT tt_PvkGetCryptProv(
     DWORD *pdwKeySpec, WCHAR **ppwszTmpContainer, ULONG_PTR *phCryptProv)
 {
     (void)hwnd;
-    if (!phCryptProv || !tt_mem_writable(phCryptProv, sizeof *phCryptProv)) return (HRESULT)E_INVALIDARG_;
-    if (pdwKeySpec && !tt_mem_writable(pdwKeySpec, sizeof *pdwKeySpec)) return (HRESULT)E_INVALIDARG_;
-    if (ppwszTmpContainer && !tt_mem_writable(ppwszTmpContainer, sizeof *ppwszTmpContainer))
+    if (!phCryptProv || !tt_mem_writable(phCryptProv, sizeof *phCryptProv) || !tt_poke(phCryptProv, (ULONG_PTR)0))
         return (HRESULT)E_INVALIDARG_;
-    *phCryptProv = 0;
-    if (ppwszTmpContainer) *ppwszTmpContainer = nullptr;
+    if (pdwKeySpec && !tt_mem_writable(pdwKeySpec, sizeof *pdwKeySpec)) return (HRESULT)E_INVALIDARG_;
+    if (ppwszTmpContainer && (!tt_mem_writable(ppwszTmpContainer, sizeof *ppwszTmpContainer) ||
+                              !tt_poke(ppwszTmpContainer, (WCHAR *)nullptr)))
+        return (HRESULT)E_INVALIDARG_;
 
     std::vector<WCHAR> wprov;
     if (pwszCapiProvider && !read_safe_wstr(pwszCapiProvider, wprov)) return (HRESULT)E_INVALIDARG_;
@@ -1473,12 +1473,13 @@ static WINAPI BOOL tt_GetCryptProvFromCert(
     if (pdwProviderType && !tt_mem_writable(pdwProviderType, sizeof *pdwProviderType))
         return fail(ERROR_INVALID_PARAMETER);
 
-    *phCryptProv = 0;
-    *pdwKeySpec = 0;
-    *pfDidCryptAcquire = FALSE;
-    if (ppwszTmpContainer) *ppwszTmpContainer = nullptr;
-    if (ppwszProviderName) *ppwszProviderName = nullptr;
-    if (pdwProviderType) *pdwProviderType = PROV_RSA_FULL_;
+    if (!tt_poke(phCryptProv, (ULONG_PTR)0) ||
+        !tt_poke(pdwKeySpec, (DWORD)0) ||
+        !tt_poke(pfDidCryptAcquire, (BOOL)FALSE) ||
+        (ppwszTmpContainer && !tt_poke(ppwszTmpContainer, (WCHAR *)nullptr)) ||
+        (ppwszProviderName && !tt_poke(ppwszProviderName, (WCHAR *)nullptr)) ||
+        (pdwProviderType && !tt_poke(pdwProviderType, (DWORD)PROV_RSA_FULL_)))
+        return fail(ERROR_INVALID_PARAMETER);
 
     typedef BOOL (WINAPI *acqcert_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
     auto acqcert = (acqcert_t)TT_CACHED_BUILTIN("crypt32", "CryptAcquireCertificatePrivateKey");
@@ -1596,8 +1597,9 @@ static WINAPI HRESULT tt_SignerSignEx(
         !pSignatureInfo || !tt_mem_readable(pSignatureInfo, sizeof *pSignatureInfo))
         return (HRESULT)E_INVALIDARG_;
     if (ppSignerContext) {
-        if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext)) return (HRESULT)E_INVALIDARG_;
-        *ppSignerContext = nullptr;
+        if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext) ||
+            !tt_poke(ppSignerContext, (SIGNER_CONTEXT_ *)nullptr))
+            return (HRESULT)E_INVALIDARG_;
     }
 
     /* 1. Acquire signing certificate & extra store certificates */
@@ -2104,8 +2106,9 @@ static WINAPI HRESULT tt_SignerAddTimeStampResponseEx(
         if (cbTimeStampResponse > 0x7FFFFFFFu) return (HRESULT)E_INVALIDARG_;
     }
     if (ppSignerContext) {
-        if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext)) return (HRESULT)E_INVALIDARG_;
-        *ppSignerContext = nullptr;
+        if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext) ||
+            !tt_poke(ppSignerContext, (SIGNER_CONTEXT_ *)nullptr))
+            return (HRESULT)E_INVALIDARG_;
     }
     const unsigned char *p = pbTimeStampResponse;
     PKCS7 *ts = d2i_PKCS7(nullptr, &p, (long)cbTimeStampResponse);
@@ -2138,8 +2141,9 @@ static WINAPI HRESULT tt_SignerTimeStampEx(
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) || !pwszHttpTimeStamp)
         return (HRESULT)E_INVALIDARG_;
     if (ppSignerContext) {
-        if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext)) return (HRESULT)E_INVALIDARG_;
-        *ppSignerContext = nullptr;
+        if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext) ||
+            !tt_poke(ppSignerContext, (SIGNER_CONTEXT_ *)nullptr))
+            return (HRESULT)E_INVALIDARG_;
     }
     std::vector<WCHAR> url;
     if (!read_safe_wstr(pwszHttpTimeStamp, url) || url.size() <= 1) return (HRESULT)E_INVALIDARG_;

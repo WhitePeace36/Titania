@@ -39,6 +39,8 @@ static volatile LONG g_fails = 0;
 struct FlipCtx {
     void *page;
     volatile LONG stop;
+    volatile LONG pause;
+    volatile LONG paused;
     volatile LONG flips;
 };
 
@@ -47,6 +49,15 @@ static DWORD WINAPI flip_thread(void *arg)
     struct FlipCtx *fc = (struct FlipCtx *)arg;
     DWORD oldp = 0;
     while (!InterlockedCompareExchange(&fc->stop, 0, 0)) {
+        if (InterlockedCompareExchange(&fc->pause, 0, 0)) {
+            VirtualProtect(fc->page, 4096, PAGE_READWRITE, &oldp);
+            InterlockedExchange(&fc->paused, 1);
+            while (InterlockedCompareExchange(&fc->pause, 0, 0) &&
+                   !InterlockedCompareExchange(&fc->stop, 0, 0))
+                SwitchToThread();
+            InterlockedExchange(&fc->paused, 0);
+            continue;
+        }
         VirtualProtect(fc->page, 4096, PAGE_READONLY, &oldp);
         SwitchToThread();
         VirtualProtect(fc->page, 4096, PAGE_READWRITE, &oldp);
@@ -60,8 +71,24 @@ static void flip_start(struct FlipCtx *fc, HANDLE *th)
 {
     fc->page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     fc->stop = 0;
+    fc->pause = 0;
+    fc->paused = 0;
     fc->flips = 0;
     *th = CreateThread(NULL, 0, flip_thread, fc, 0, NULL);
+}
+
+static void flip_pause(struct FlipCtx *fc)
+{
+    InterlockedExchange(&fc->pause, 1);
+    while (!InterlockedCompareExchange(&fc->paused, 0, 0))
+        SwitchToThread();
+}
+
+static void flip_resume(struct FlipCtx *fc)
+{
+    InterlockedExchange(&fc->pause, 0);
+    while (InterlockedCompareExchange(&fc->paused, 0, 0))
+        SwitchToThread();
 }
 
 static void flip_stop(struct FlipCtx *fc, HANDLE th)
@@ -490,10 +517,10 @@ static void test_ntdll_hashtable(void)
         TT_HT_TABLE **pslot = (TT_HT_TABLE **)fc.page;
         TT_HT_TABLE *hslot = (TT_HT_TABLE *)((BYTE *)fc.page + 64);
         for (int i = 0; i < 400; i++) {
-            /* Owned */
-            DWORD oldp = 0;
-            VirtualProtect(fc.page, 4096, PAGE_READWRITE, &oldp);
+            /* Owned: pause flipper only while test resets *pslot = NULL */
+            flip_pause(&fc);
             *pslot = NULL;
+            flip_resume(&fc);
             BOOLEAN ok = pCreate(pslot, 128, 0, 0);
             if (ok) {
                 TT_HT_TABLE *ht = *pslot;
@@ -504,7 +531,6 @@ static void test_ntdll_hashtable(void)
             TT_HT_TABLE *caller_ht = hslot;
             ok = pCreate(&caller_ht, 128, 0, 0);
             if (ok) {
-                VirtualProtect(fc.page, 4096, PAGE_READWRITE, &oldp);
                 pDelete(caller_ht);
             }
         }

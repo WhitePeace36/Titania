@@ -192,14 +192,16 @@ static void sync_tests(HINTERNET s)
 }
 
 /* async: completions arrive as INTERNET_STATUS_REQUEST_COMPLETE */
-static HANDLE done_ev;
+static HANDLE done_ev, closed_ev;
 static INTERNET_ASYNC_RESULT result;
 static volatile LONG created, closing;
 static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
 {
     (void)h; (void)len;
     if (status == INTERNET_STATUS_HANDLE_CREATED) InterlockedIncrement(&created);
-    if (status == INTERNET_STATUS_HANDLE_CLOSING) InterlockedIncrement(&closing);
+    if (status == INTERNET_STATUS_HANDLE_CLOSING) {
+        if (InterlockedIncrement(&closing) >= 2 && closed_ev) SetEvent(closed_ev);
+    }
     if (status == INTERNET_STATUS_REQUEST_COMPLETE && ctx == 2) { result = *(INTERNET_ASYNC_RESULT *)info; SetEvent(done_ev); }
 }
 static volatile LONG close_cb_created, close_cb_closing;
@@ -224,6 +226,7 @@ static BOOL wait_op(BOOL ok)
 static void async_tests(void)
 {
     done_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    closed_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     HINTERNET s = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, INTERNET_FLAG_ASYNC);
     CHECK(InternetSetStatusCallbackA(s, status_cb) == NULL, "set callback");
     HINTERNET c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 1);
@@ -245,6 +248,7 @@ static void async_tests(void)
     InternetCloseHandle(r);
     InternetCloseHandle(c);
     InternetCloseHandle(s);
+    WaitForSingleObject(closed_ev, 5000);
     CHECK(closing >= 2, "HANDLE_CLOSING callbacks %ld", closing);
     /* Audit High #14: stale closed handle returns ERROR_INVALID_HANDLE cleanly, and InternetOpenUrl closes cleanly */
     SetLastError(0);

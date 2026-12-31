@@ -1134,8 +1134,8 @@ static WINAPI LSERR tt_LsCreateSubline(void *plsc, LSCP cpFirst, LONG urColumnMa
 
 static WINAPI LSERR tt_LsFinishCurrentSubline(void *plsc, void **pplssubl)
 {
-    if (!pplssubl || !tt_mem_writable(pplssubl, sizeof(*pplssubl))) return lserrNullOutputParameter;
-    *pplssubl = nullptr;
+    if (!pplssubl || !tt_mem_writable(pplssubl, sizeof(*pplssubl)) || !tt_poke(pplssubl, (void *)nullptr))
+        return lserrNullOutputParameter;
     LsSubline *finished = nullptr;
     {
         tt::ScopedLock lk(g_msls_lock);

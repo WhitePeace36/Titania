@@ -941,12 +941,12 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
         !cuid.ClientUID || !tt_mem_readable(cuid.ClientUID, cuid.ClientUIDLength) ||
         !tt_peek_copy(uid_buf, cuid.ClientUID, cuid.ClientUIDLength))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (!lease_out || !tt_mem_writable(lease_out, sizeof *lease_out))
+    if (!lease_out || !tt_mem_writable(lease_out, sizeof *lease_out) ||
+        !tt_poke(lease_out, (DHCP_LEASE_INFO_ *)nullptr))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (opt_out && !tt_mem_writable(opt_out, sizeof *opt_out))
+    if (opt_out && (!tt_mem_writable(opt_out, sizeof *opt_out) ||
+                    !tt_poke(opt_out, (DHCP_OPTION_INFO_ *)nullptr)))
         return DHCP_ERR_INVALID_PARAMETER;
-    *lease_out = nullptr;
-    if (opt_out) *opt_out = nullptr;
 
     std::vector<tt_net::ifc> list = tt_net::interfaces();
     const tt_net::ifc *ifc = find_adapter_by_ipv4(list, adapter_ip);
@@ -991,10 +991,11 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
     DHCP_OPTION_INFO_ *oi = nullptr;
     if (opt_out && opt_list && tt_mem_readable(opt_list, sizeof *opt_list)) {
         DHCP_OPTION_LIST_ olist_snap;
-        memcpy(&olist_snap, opt_list, sizeof olist_snap);
-        if (olist_snap.NumOptions > 0 && olist_snap.NumOptions <= 256 &&
+        if (tt_peek_copy(&olist_snap, opt_list, sizeof olist_snap) &&
+            olist_snap.NumOptions > 0 && olist_snap.NumOptions <= 256 &&
             olist_snap.OptionIDArray && tt_mem_readable(olist_snap.OptionIDArray, olist_snap.NumOptions)) {
-            std::vector<BYTE> opt_ids(olist_snap.OptionIDArray, olist_snap.OptionIDArray + olist_snap.NumOptions);
+            std::vector<BYTE> opt_ids(olist_snap.NumOptions);
+            if (!tt_peek_copy(opt_ids.data(), olist_snap.OptionIDArray, olist_snap.NumOptions)) opt_ids.clear();
             resolv_info res = parse_resolv_conf();
             std::vector<BYTE> tlv;
             for (BYTE id : opt_ids) {
@@ -1078,8 +1079,9 @@ DWORD do_dhcp4_renew_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info,
     if (!lease_info || !tt_mem_writable(lease_info, sizeof *lease_info))
         return DHCP_ERR_INVALID_PARAMETER;
     if (opt_out) {
-        if (!tt_mem_writable(opt_out, sizeof *opt_out)) return DHCP_ERR_INVALID_PARAMETER;
-        *opt_out = nullptr;
+        if (!tt_mem_writable(opt_out, sizeof *opt_out) ||
+            !tt_poke(opt_out, (DHCP_OPTION_INFO_ *)nullptr))
+            return DHCP_ERR_INVALID_PARAMETER;
     }
     DWORD uid_len = lease_info->ClientUID.ClientUIDLength;
     BYTE *uid_ptr = lease_info->ClientUID.ClientUID;
@@ -1398,8 +1400,8 @@ bool populate_v6_lease_entry(const tt_net::ifc &ifc, DHCPV6_LEASE_INFO_ *dst, st
 static WINAPI DWORD tt_DhcpCApiInitialize(DWORD *Version)
 {
     if (Version) {
-        if (!tt_mem_writable(Version, sizeof(DWORD))) return DHCP_ERR_INVALID_PARAMETER;
-        *Version = 2;
+        if (!tt_mem_writable(Version, sizeof(DWORD)) || !tt_poke(Version, (DWORD)2))
+            return DHCP_ERR_INVALID_PARAMETER;
     }
     tt::ScopedLock l(g_state_lock);
     g_dhcp4_init_ref++;
@@ -1574,7 +1576,7 @@ static WINAPI DWORD tt_DhcpEnumClasses(
     }
     if (ClassInfoArray && !tt_mem_writable(ClassInfoArray, sizeof(DWORD)))
         return DHCP_ERR_INVALID_PARAMETER;
-    *PreferredMaximum = 0;
+    if (!tt_poke(PreferredMaximum, (DWORD)0)) return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 
@@ -1954,8 +1956,8 @@ static WINAPI DWORD tt_DhcpRequestOptions(
     if (OptionListSize > 0 && (!OptionList || !tt_mem_readable(OptionList, OptionListSize)))
         return DHCP_ERR_INVALID_PARAMETER;
 
-    *ReturnBuffer = nullptr;
-    *ReturnBufferSize = 0;
+    if (!tt_poke(ReturnBuffer, (BYTE *)nullptr) || !tt_poke(ReturnBufferSize, (DWORD)0))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     std::string a_utf8;
     if (!safe_read_wstr(AdapterName, a_utf8) || a_utf8.empty())
@@ -2151,8 +2153,8 @@ static WINAPI DWORD tt_DhcpGetDhcpServicedConnctions(
         !tt_mem_writable(Count, sizeof(DWORD)))
         return DHCP_ERR_INVALID_PARAMETER;
 
-    *ConnectionNames = nullptr;
-    *Count = 0;
+    if (!tt_poke(ConnectionNames, (WCHAR **)nullptr) || !tt_poke(Count, (DWORD)0))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     std::vector<tt_net::ifc> list = tt_net::interfaces();
     std::vector<std::u16string> names;
