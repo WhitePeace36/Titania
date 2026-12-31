@@ -960,7 +960,10 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
 BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
 {
     if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if constexpr (!TT_64) *t = NULL;   /* what a failed call leaves: 0 for a 32-bit program, what was there for a 64-bit one (Win11 26100) */
+    if constexpr (!TT_64) {   /* what a failed call leaves: 0 for a 32-bit program, what was there for a 64-bit one (Win11 26100) */
+        HANDLE zero = NULL;
+        if (!tt_poke_copy(t, &zero, sizeof zero)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    }
     token *tk = process_token();
     bool owned = false, remote = false;
     if (p != (HANDLE)(LONG_PTR)-1) {
@@ -1050,10 +1053,15 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
             }
         }
     }
-    HANDLE h = token_handle_sa(tk, access, nullptr, inherit);
+    tt::Ref hold;
+    HANDLE h = token_handle_sa(tk, access, nullptr, inherit, &hold);
     if (owned) token_unref(tk);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *t = h;
+    if (!tt_poke_copy(t, &h, sizeof h)) {
+        if (hold) tt_handle_close_if(h, hold.get());
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t) { return tt_open_process_token_ex(p, access, false, t); }
@@ -1072,7 +1080,10 @@ BOOL tt_open_thread_token_ex(HANDLE th, DWORD access, BOOL self, bool inherit, H
 {
     (void)self;
     if (!t || !tt_mem_writable(t, sizeof *t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if constexpr (!TT_64) *t = NULL;   /* as OpenProcessToken */
+    if constexpr (!TT_64) {   /* as OpenProcessToken */
+        HANDLE zero = NULL;
+        if (!tt_poke_copy(t, &zero, sizeof zero)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    }
     tt::Ref href; DWORD rights = 0;
     tt_thread *thr = thread_of(th, href, &rights);
     tt_object *rthr = (!thr && href && href->u.thread.proc) ? href.get() : nullptr;

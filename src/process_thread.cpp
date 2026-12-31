@@ -1053,30 +1053,34 @@ static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h,
     if (!out) { tt_raise_av(true, out); return (LONG)0x80070057; }   /* (sweep161 Get.NULL_pointer) */
     WCHAR *zero = NULL;
     if (!tt_poke_copy(out, &zero, sizeof zero)) { tt_raise_guest_fault(true); return (LONG)0x80070057; }
-    tt::GuestScratch<ULONG> ret_len;
-    if (!ret_len) return (LONG)0x8007000E;
-    tt::UnwindUndo ret_undo(ret_len.heap ? (void *)ret_len.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 256u;
-    uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
-    if (!qbuf) return (LONG)0x8007000E;
-    tt::UnwindUndo qbuf_undo(qbuf, tt_heap_free);
-    *ret_len.get() = 0;
-    NTSTATUS st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
-    while (st == (NTSTATUS)0xC0000023 || st == (NTSTATUS)0xC0000004) {
-        ULONG need = *ret_len.get();
-        if (need <= cap) break;
-        if (!tt::can_alloc_hw(need)) { qbuf_undo.end(); tt_heap_free(qbuf); ret_undo.end(); return (LONG)0x8007000E; }
-        qbuf_undo.held(nullptr);
-        tt_heap_free(qbuf);
-        cap = need;
+    uint8_t *qbuf = nullptr;
+    NTSTATUS st = 0;
+    {
+        tt::GuestScratch<ULONG> ret_len;
+        if (!ret_len) return (LONG)0x8007000E;
+        tt::UnwindUndo ret_undo(ret_len.heap ? (void *)ret_len.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         qbuf = (uint8_t *)tt_heap_alloc(cap, true);
-        if (!qbuf) { qbuf_undo.end(); ret_undo.end(); return (LONG)0x8007000E; }
-        qbuf_undo.held(qbuf);
+        if (!qbuf) return (LONG)0x8007000E;
+        tt::UnwindUndo qbuf_undo(qbuf, tt_heap_free);
         *ret_len.get() = 0;
         st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
+        while (st == (NTSTATUS)0xC0000023 || st == (NTSTATUS)0xC0000004) {
+            ULONG need = *ret_len.get();
+            if (need <= cap) break;
+            if (!tt::can_alloc_hw(need)) { qbuf_undo.end(); tt_heap_free(qbuf); ret_undo.end(); return (LONG)0x8007000E; }
+            qbuf_undo.held(nullptr);
+            tt_heap_free(qbuf);
+            cap = need;
+            qbuf = (uint8_t *)tt_heap_alloc(cap, true);
+            if (!qbuf) { qbuf_undo.end(); ret_undo.end(); return (LONG)0x8007000E; }
+            qbuf_undo.held(qbuf);
+            *ret_len.get() = 0;
+            st = tt_hooked_nt(fn, h, 38 /* ThreadNameInformation */, qbuf, cap, ret_len.get());
+        }
+        qbuf_undo.end();
+        ret_undo.end();
     }
-    qbuf_undo.end();
-    ret_undo.end();
     if (st < 0) { tt_heap_free(qbuf); return (LONG)((ULONG)st | 0x10000000u); }
     UNICODE_STRING us = {};
     memcpy(&us, qbuf, sizeof us);
@@ -1100,12 +1104,16 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
     tt_thread *t = desc_thread(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */, o, &hr);
     if (hr) return hr;
     if (!t) {
-        std::string s;
-        if (LONG st = tt_rthread_value(o.get(), false, TT_RT_NAME, s)) return st | S_OK_NT;
-        size_t n = s.size() / 2;
-        WCHAR *r = desc_alloc(n);
-        if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
-        memcpy(r, s.data(), n * 2); r[n] = 0;
+        WCHAR *r = nullptr;
+        {
+            std::string s;
+            if (LONG st = tt_rthread_value(o.get(), false, TT_RT_NAME, s)) return st | S_OK_NT;
+            size_t n = s.size() / 2;
+            r = desc_alloc(n);
+            if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+            memcpy(r, s.data(), n * 2); r[n] = 0;
+        }
+        o = tt::Ref();
         if (!tt_poke_copy(out, &r, sizeof r)) { tt_heap_free(r); tt_raise_guest_fault(true); return (LONG)0x80070057; }
         return S_OK_NT;
     }
@@ -1119,6 +1127,7 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
             if (n) memcpy(r, desc_chars(d), n * 2);
             r[n] = 0;
             pthread_mutex_unlock(&desc_lock);
+            o = tt::Ref();
             if (!tt_poke_copy(out, &r, sizeof r)) { tt_heap_free(r); tt_raise_guest_fault(true); return (LONG)0x80070057; }
             return S_OK_NT;
         }

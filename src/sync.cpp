@@ -561,13 +561,14 @@ static inline bool is_user_object_handle_val(uintptr_t v)
     return (v - 0x4E00u < 64u) || (v >= 0x4E000000u && v < 0x50000000u);
 }
 extern NTSTATUS tt_user_object_close_handle(HANDLE h);
+extern NTSTATUS tt_user_object_close_handle_force(HANDLE h);
 extern bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts, pid_t *dead_pid_out);
 extern bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out);
 extern bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value);
 
-static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_user_object_close_handle(HANDLE h)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_user_object_close_handle(HANDLE h, bool force_unprotect)
 {
-    return tt_user_object_close_handle(h);
+    return force_unprotect ? tt_user_object_close_handle_force(h) : tt_user_object_close_handle(h);
 }
 static WINAPI __attribute__((noinline, cold)) void ms_handle_last_close_cleanup(tt_object *o);
 static WINAPI __attribute__((noinline, cold)) void ms_handle_count_drop_named(tt_object *o)
@@ -584,7 +585,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, 
     const uintptr_t i = v / 4;
     const HandleSlot e = slot_at(i);
     if (!e.obj) {
-        if (!expect && v >= 0x4E000000u && v < 0x50000000u) return ms_user_object_close_handle((HANDLE)v);
+        if (!expect && v >= 0x4E000000u && v < 0x50000000u) return ms_user_object_close_handle((HANDLE)v, force_unprotect);
         return (NTSTATUS)0xC0000008;
     }
     const uint32_t idx = (uint32_t)i, s = hstripe_of(idx);
@@ -618,7 +619,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS handle_close_impl(HAN
     tt_object *o = handles[idx];
     if (__builtin_expect(!o || (expect && o != expect), 0)) {
         hstripe_unlock(s);
-        if (!expect && !o && v - 0x4E00u < 64u) return ms_user_object_close_handle(h);
+        if (!expect && !o && v - 0x4E00u < 64u) return ms_user_object_close_handle(h, force_unprotect);
         return (NTSTATUS)0xC0000008;
     }
     if (__builtin_expect((handle_flags[idx] & 2) && !force_unprotect, 0)) {   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */

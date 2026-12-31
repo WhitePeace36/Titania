@@ -6256,15 +6256,18 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             if (chars && chars <= avail && !tt_poke_copy(dst_chars, s.data(), chars * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
         } else {
             WCHAR sbuf[256];
-            std::vector<WCHAR> hbuf;
-            WCHAR *tmp = avail <= 256 ? sbuf : nullptr;
-            if (avail > 256) {
-                if (!tt::try_vec_grow(hbuf, avail)) return ST_NO_MEMORY;
-                hbuf.resize(avail);
-                tmp = hbuf.data();
+            size_t cap = avail < 256 ? avail : 256;
+            chars = tt_thread_copy_description(t, cap ? sbuf : nullptr, cap);
+            if (chars <= cap) {
+                if (chars && !tt_poke_copy(dst_chars, sbuf, chars * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+            } else if (chars <= avail) {
+                size_t hcap = avail < 0x7FFFu ? avail : 0x7FFFu;
+                std::vector<WCHAR> hbuf;
+                if (!tt::try_vec_grow(hbuf, hcap)) return ST_NO_MEMORY;
+                hbuf.resize(hcap);
+                chars = tt_thread_copy_description(t, hbuf.data(), hcap);
+                if (chars && chars <= hcap && !tt_poke_copy(dst_chars, hbuf.data(), chars * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
             }
-            chars = tt_thread_copy_description(t, tmp, avail);
-            if (chars && chars <= avail && !tt_poke_copy(dst_chars, tmp, chars * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
         }
         ULONG byte_len = (ULONG)(chars * sizeof(WCHAR));
         ULONG need = (ULONG)sizeof(UNICODE_STRING) + byte_len;

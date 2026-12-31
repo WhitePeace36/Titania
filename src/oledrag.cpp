@@ -160,35 +160,37 @@ HWND find_target_hwnd(HWND h)
 /* the registered target of a window or its nearest ancestor (a reference for the caller) */
 IDropTarget_ *target_of(HWND h, HWND *found)
 {
-    HWND seen_sbo[64];
-    size_t seen_n = 0;
-    std::vector<HWND> seen_ov;
-    auto visit = [&](HWND x) -> bool {
-        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
-        for (HWND s : seen_ov) if (s == x) return false;
-        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
-        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
-        seen_ov.push_back(x);
-        return true;
-    };
-    while (h && visit(h)) {
-        DropBox *box = nullptr;
-        {
-            tt::ScopedLock l(drop_lock);
-            for (auto &d : drop_targets) if (d.first == h) { box = d.second; box->pin(); break; }
+    DropBox *box = nullptr;
+    HWND hit = nullptr;
+    {
+        HWND seen_sbo[64];
+        size_t seen_n = 0;
+        std::vector<HWND> seen_ov;
+        auto visit = [&](HWND x) -> bool {
+            for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+            for (HWND s : seen_ov) if (s == x) return false;
+            if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+            if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+            seen_ov.push_back(x);
+            return true;
+        };
+        while (h && visit(h)) {
+            {
+                tt::ScopedLock l(drop_lock);
+                for (auto &d : drop_targets) if (d.first == h) { box = d.second; box->pin(); hit = h; break; }
+            }
+            if (box) break;
+            tt_window *w = tt_window_get(h);
+            if (!w || !(w->style & 0x40000000 /* WS_CHILD */)) break;
+            h = w->parent;
         }
-        if (box) {
-            DropRef ref(box);
-            IDropTarget_ *t = box->p;
-            if (!tt::com_addref_safe(t)) return nullptr;
-            if (found) *found = h;
-            return t;
-        }
-        tt_window *w = tt_window_get(h);
-        if (!w || !(w->style & 0x40000000 /* WS_CHILD */)) break;
-        h = w->parent;
     }
-    return nullptr;
+    if (!box) return nullptr;
+    DropRef ref(box);
+    IDropTarget_ *t = box->p;
+    if (!tt::com_addref_safe(t)) return nullptr;
+    if (found) *found = hit;
+    return t;
 }
 DWORD key_state()
 {

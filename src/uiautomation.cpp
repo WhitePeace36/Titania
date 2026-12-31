@@ -3834,27 +3834,29 @@ bool hwnd_in_com_sub_scope(HWND hwnd, const UiaEventSub *sub, HWND desk)
     if (sub->root_hwnd == hwnd && (sub->scope & Scope_Element)) return true;
     if (!(sub->scope & (Scope_Children | Scope_Descendants))) return false;
     bool is_anc = false;
-    HWND seen_sbo[64];
-    size_t seen_n = 0;
-    std::vector<HWND> seen_ov;
-    auto visit = [&](HWND x) -> bool {
-        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
-        for (HWND s : seen_ov) if (s == x) return false;
-        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
-        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
-        seen_ov.push_back(x);
-        return true;
-    };
-    HWND walk = get_parent_hwnd(hwnd);
-    bool first = true;
-    while (walk && visit(walk)) {
-        if (walk == sub->root_hwnd) {
-            is_anc = first ? ((sub->scope & (Scope_Children | Scope_Descendants)) != 0)
-                           : ((sub->scope & Scope_Descendants) != 0);
-            break;
+    {
+        HWND seen_sbo[64];
+        size_t seen_n = 0;
+        std::vector<HWND> seen_ov;
+        auto visit = [&](HWND x) -> bool {
+            for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+            for (HWND s : seen_ov) if (s == x) return false;
+            if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+            if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+            seen_ov.push_back(x);
+            return true;
+        };
+        HWND walk = get_parent_hwnd(hwnd);
+        bool first = true;
+        while (walk && visit(walk)) {
+            if (walk == sub->root_hwnd) {
+                is_anc = first ? ((sub->scope & (Scope_Children | Scope_Descendants)) != 0)
+                               : ((sub->scope & Scope_Descendants) != 0);
+                break;
+            }
+            first = false;
+            walk = get_parent_hwnd(walk);
         }
-        first = false;
-        walk = get_parent_hwnd(walk);
     }
     if (!is_anc) return false;
     /* Verify BaseHwnd fragment parent navigation isn't broken (Wine uiautomation.c:15471) */

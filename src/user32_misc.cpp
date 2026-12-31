@@ -1498,11 +1498,21 @@ NTSTATUS tt_user_object_close_handle(HANDLE h)
     if (r == 2) return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     return r == 0 ? 0 : (NTSTATUS)0xC0000008;
 }
+NTSTATUS tt_user_object_close_handle_force(HANDLE h)
+{
+    if (tt_thread_has_teb()) ensure_user_objects_init();
+    tt::ScopedWrLock l(user_objects_lock);
+    user_handle *uh = user_handle_locked(h);
+    if (!uh) return (NTSTATUS)0xC0000008;
+    int r = release_user_handle_locked(h, uh, false);
+    return r == 0 ? 0 : (NTSTATUS)0xC0000008;
+}
 extern bool tt_hbroker_userobj_put(pid_t pid, uint32_t access, uint32_t hflags, const void *wire, size_t wire_len,
                                    int sd_fd, uint32_t *out_handle, DWORD *err);
 extern bool tt_hbroker_userobj_get(pid_t pid, uint32_t handle, bool close_source, void *wire_out, size_t wire_cap,
                                    int *sd_fd_out, uint32_t *out_access, uint32_t *out_hflags, DWORD *err);
 extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
+extern bool tt_hbroker_close_force(pid_t pid, uint32_t handle, DWORD *err);
 
 namespace {
 struct userobj_wire {
@@ -1969,8 +1979,10 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
         int r = (uh && uh->gen == src_gen) ? release_user_handle_locked(src, uh, true) : -1;
         if (r != 0) {
             l.unlock();
+            bool saved_dead = tt_hb_peer_dead;
             DWORD cerr = 0;
-            tt_hbroker_close(tpid, out_h, &cerr);
+            tt_hbroker_close_force(tpid, out_h, &cerr);
+            tt_hb_peer_dead = saved_dead;
             if (r == 2) tt_set_last_nt_error((NTSTATUS)0xC0000235);
             else tt_set_last_error(ERROR_INVALID_HANDLE);
             return false;
@@ -1979,8 +1991,10 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
     if (dst) {
         HANDLE nh = (HANDLE)(uintptr_t)out_h;
         if (!tt_poke_copy(dst, &nh, sizeof nh)) {
+            bool saved_dead = tt_hb_peer_dead;
             DWORD cerr = 0;
-            tt_hbroker_close(tpid, out_h, &cerr);
+            tt_hbroker_close_force(tpid, out_h, &cerr);
+            tt_hb_peer_dead = saved_dead;
             tt_set_last_error(ERROR_NOACCESS);
             return false;
         }

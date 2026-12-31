@@ -16,7 +16,6 @@
 #include "frame_trace.h"
 #include "util/handle_rights.h"
 #include "util/named_object.h"
-#include "util/iosb_store.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/readlink_str.h"
@@ -1729,7 +1728,13 @@ static WINAPI NTSTATUS nt_flush_virtual_memory_impl(HANDLE process, void **base,
     /* Windows starts writing the dirty pages and does not wait for the disk (durability is FlushFileBuffers'
      * job); MS_SYNC waited for the writeback, ~3 ms per dirty page on btrfs */
     if (m.Type == MEM_MAPPED_ && m.State == MEM_COMMIT_) msync((void *)a, n, MS_ASYNC);
-    if (iosb) tt_iosb_store(iosb, 0, 0);
+    if (iosb) {
+        NTSTATUS zst = 0;
+        ULONG_PTR zinfo = 0;
+        if (!tt_poke_copy(iosb, &zst, sizeof zst) ||
+            !tt_poke_copy((uint8_t *)iosb + sizeof(ULONG_PTR), &zinfo, sizeof zinfo))
+            return ST_ACCESS_VIOLATION;
+    }
     void *ab = (void *)a;
     if (!tt_poke_copy(base, &ab, sizeof ab) || !tt_poke_copy(size, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
