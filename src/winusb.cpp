@@ -942,6 +942,7 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
     }
     ui->dev_obj = o.get();
     void *key = ui.get();
+    uint64_t my_id = ui->id;
     bool inserted = false;
     {
         tt::ScopedLock lk(g_winusb_lock);
@@ -959,7 +960,26 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    *iface = key;
+    if (!tt_probe_poke_copy(iface, &key, sizeof key)) {
+        std::unique_ptr<WinUsbInterface> doomed;
+        {
+            tt::ScopedLock lk(g_winusb_lock);
+            auto it = g_winusb_ifaces.find(key);
+            if (it != g_winusb_ifaces.end() && it->second && it->second->id == my_id) {
+                doomed = std::move(it->second);
+                g_winusb_ifaces.erase(it);
+            }
+        }
+        if (doomed) {
+            if (doomed->claimed && doomed->fd >= 0) {
+                unsigned int ifnum = doomed->iface_number;
+                (void)usbfs_ioctl(doomed->fd, USBDEVFS_RELEASEINTERFACE, &ifnum);
+            }
+            if (doomed->dev_obj) tt_object_release(doomed->dev_obj);
+        }
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

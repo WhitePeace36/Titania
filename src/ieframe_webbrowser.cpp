@@ -1580,9 +1580,22 @@ public:
         ta->cbAlignment = (WORD)sizeof(void *);
         {
             tt::ScopedLock lk(attr_mu_);
+            if (!tt::try_hash_insert_probe(live_attrs_)) {
+                lk.unlock();
+                delete ta;
+                return E_OUTOFMEMORY;
+            }
             live_attrs_.insert(ta);
         }
-        *ppTypeAttr = ta;
+        if (!tt_probe_poke_copy(ppTypeAttr, &ta, sizeof ta)) {
+            bool owned = false;
+            {
+                tt::ScopedLock lk(attr_mu_);
+                owned = live_attrs_.erase(ta) != 0;
+            }
+            if (owned) delete ta;
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }

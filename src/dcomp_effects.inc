@@ -437,8 +437,8 @@ template <class T> IDCompFilterEffect *make_filter(Core *c)
 
 HRESULT WINAPI core_filter_effect(Core *c, FilterKind kind, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    void *z = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &z, sizeof z)) return E_INVALIDARG;
     IDCompFilterEffect *fx = NULL;
     switch (kind) {
     case F_GAUSSIAN_BLUR:       fx = make_filter<GaussianBlurEffect>(c); break;
@@ -456,6 +456,7 @@ HRESULT WINAPI core_filter_effect(Core *c, FilterKind kind, void **out)
     case F_AFFINE_TRANSFORM_2D: fx = make_filter<AffineTransform2DEffect>(c); break;
     }
     if (!fx) return E_OUTOFMEMORY;
-    *out = fx;
+    void *pub = fx;
+    if (!tt_probe_poke_copy(out, &pub, sizeof pub)) { fx->Release(); return E_INVALIDARG; }
     return S_OK;
 }

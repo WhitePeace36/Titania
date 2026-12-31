@@ -7504,16 +7504,29 @@ static HRESULT WINAPI tt_DSoundHelp(HWND hwnd, void *wndproc, DWORD pid)
 static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
 {
     /* Win11 x86 d3dim/d3dim700 return DDERR_OUTOFMEMORY (0x8007000E) for NULL out-pointer. */
-    if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_OUTOFMEMORY;
-    *p_return = nullptr;
+    void *z = nullptr;
+    if (!p_return || !tt_probe_poke_copy(p_return, &z, sizeof z)) return DDERR_OUTOFMEMORY;
     size_t alloc_sz = size ? size : 1;
     void *p = tt_heap_alloc(alloc_sz, true);
     if (!p) return DDERR_OUTOFMEMORY;
     {
         tt::ScopedLock l(g_d3dim_alloc_mu);
+        if (!tt::try_hash_insert_probe(g_d3dim_allocs)) {
+            l.unlock();
+            tt_heap_free(p);
+            return DDERR_OUTOFMEMORY;
+        }
         g_d3dim_allocs[p] = alloc_sz;
     }
-    *p_return = p;
+    if (!tt_probe_poke_copy(p_return, &p, sizeof p)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_d3dim_alloc_mu);
+            owned = g_d3dim_allocs.erase(p) > 0;
+        }
+        if (owned) tt_heap_free(p);
+        return DDERR_OUTOFMEMORY;
+    }
     return DD_OK;
 }
 
@@ -7530,12 +7543,16 @@ static void WINAPI tt_D3DFree(void *p)
 
 static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
 {
-    if (!p_return || !tt_mem_writable(p_return, sizeof(void *))) return DDERR_INVALIDPARAMS;
-    void *old_p = *p_return;
+    if (!p_return) return DDERR_INVALIDPARAMS;
+    void *old_p = nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_peek_copy(&old_p, p_return, sizeof old_p) || !tt_probe_write_range(p_return, sizeof *p_return, &pst))
+        return DDERR_INVALIDPARAMS;
     if (!old_p) return tt_D3DMalloc(p_return, size);
     if (size == 0) {
+        void *z = nullptr;
+        if (!tt_probe_poke_copy(p_return, &z, sizeof z)) return DDERR_INVALIDPARAMS;
         tt_D3DFree(old_p);
-        *p_return = nullptr;
         return DD_OK;
     }
     void *np = nullptr;
@@ -7557,7 +7574,15 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
             it->second = size;
         }
     }
-    *p_return = np;
+    if (!tt_probe_poke_copy(p_return, &np, sizeof np)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_d3dim_alloc_mu);
+            owned = g_d3dim_allocs.erase(np) > 0;
+        }
+        if (owned) tt_heap_free(np);
+        return DDERR_INVALIDPARAMS;
+    }
     return DD_OK;
 }
 

@@ -125,10 +125,19 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetThreadErrorMode(vo
 static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 {
     if (m & ~0x8003u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX */
+    NTSTATUS pst = 0;
+    if (old && !tt_probe_write_range(old, sizeof *old, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     DWORD prev_r = 0;
     NTSTATUS st = tt_rtl_set_thread_error_mode(win32_err_to_rtl(m), &prev_r);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    if (old) *old = rtl_err_to_win32(prev_r);
+    if (old) {
+        DWORD prev = rtl_err_to_win32(prev_r);
+        if (!tt_probe_write_val(old, prev, &pst)) {
+            tt_rtl_set_thread_error_mode(prev_r, nullptr);
+            tt_set_last_nt_error(pst);
+            return FALSE;
+        }
+    }
     return TRUE;
 }
 /* NTSTATUS -> Win32 error with Windows' table; ERROR_MR_MID_NOT_FOUND (317) for unmapped codes */
@@ -2202,15 +2211,18 @@ static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { return cycle
 static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb)
 {
     if (!kb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *kb = tt_phys_total() / 1024;
+    ULONGLONG v = tt_phys_total() / 1024;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_val(kb, v, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     return TRUE;
 }
 /* not booted from a VHD; Wine's version reports failure instead */
 static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
 {
-    TT_LEAF();
     if (!native) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *native = FALSE;
+    BOOL v = FALSE;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_val(native, v, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     return TRUE;
 }
 /* DEP is always on (data pages are never executable: Titania has no switch that would make them so), and it is

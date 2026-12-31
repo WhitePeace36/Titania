@@ -247,7 +247,12 @@ static WINAPI HRESULT tt_SysAddRefString(BSTR s)
 {
     if (!s) return E_INVALIDARG;
     tt::ScopedLock l(g_bstr_pin_lock);
-    BstrPin &p = g_bstr_pins[s];
+    auto it = g_bstr_pins.find(s);
+    if (it == g_bstr_pins.end()) {
+        if (!tt::try_hash_insert_probe(g_bstr_pins)) return E_OUTOFMEMORY;
+        it = g_bstr_pins.emplace(s, BstrPin{}).first;
+    }
+    BstrPin &p = it->second;
     if (p.refs == UINT32_MAX) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
     if (!p.refs++) __atomic_add_fetch(&g_bstr_pinned, 1, __ATOMIC_RELEASE);
     return S_OK;
@@ -311,13 +316,19 @@ static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
 static WINAPI HRESULT tt_VarBstrCat(BSTR a, BSTR b, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
-    UINT ba = tt_SysStringByteLen(a), bb = tt_SysStringByteLen(b);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return E_POINTER;
+    UINT ba = 0, bb = 0;
+    if (a && ((uintptr_t)a < 4 || !tt_probe_peek_copy(&ba, (const uint8_t *)a - 4, sizeof ba)))
+        return E_POINTER;
+    if (b && ((uintptr_t)b < 4 || !tt_probe_peek_copy(&bb, (const uint8_t *)b - 4, sizeof bb)))
+        return E_POINTER;
     if (ba > 0xFFFFFFF0u || bb > 0xFFFFFFF0u - ba) return E_OUTOFMEMORY;
     BSTR r = tt_SysAllocStringByteLen(NULL, ba + bb);
     if (!r) return E_OUTOFMEMORY;
-    if (ba) memcpy(r, a, ba);
-    if (bb) memcpy((uint8_t *)r + ba, b, bb);
-    *out = r;
+    if (ba && !tt_probe_peek_copy(r, a, ba)) { tt_SysFreeString(r); return E_POINTER; }
+    if (bb && !tt_probe_peek_copy((uint8_t *)r + ba, b, bb)) { tt_SysFreeString(r); return E_POINTER; }
+    if (!tt_probe_poke_copy(out, &r, sizeof r)) { tt_SysFreeString(r); return E_POINTER; }
     return S_OK;
 }
 

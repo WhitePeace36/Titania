@@ -7000,14 +7000,22 @@ public:
         bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            if (!tt::try_alloc_probe(64)) oom = true;
+            if (!tt::try_alloc_probe(sizeof(decltype(live_pmsgs_)::value_type) + sizeof(void *) * 4u + 64u)) oom = true;
             else live_pmsgs_[mem] = { cb, false };
         }
         if (oom) {
             tt_heap_free(mem);
             return E_OUTOFMEMORY;
         }
-        *ppPMSG = m;
+        if (!tt_probe_poke_copy(ppPMSG, &m, sizeof m)) {
+            bool owned = false;
+            {
+                tt::ScopedLock l(mtx_);
+                owned = live_pmsgs_.erase(mem) != 0;
+            }
+            if (owned) tt_heap_free(mem);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI FreePMsg(DMUS_PMSG_ *pPMSG) override

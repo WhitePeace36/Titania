@@ -5463,8 +5463,23 @@ static std::unordered_map<void *, KrbCtxPtr> g_krb_ctxs;
 static NTSTATUS krb_ctx_new(KrbCtxPtr c, void **ctx)
 {
     void *p = c.get();
-    { tt::ScopedLock l(g_krb_ctx_lock); g_krb_ctxs[p] = std::move(c); }
-    *ctx = p;
+    {
+        tt::ScopedLock l(g_krb_ctx_lock);
+        if (!tt::try_hash_insert_probe(g_krb_ctxs)) return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        g_krb_ctxs[p] = std::move(c);
+    }
+    if (!tt_probe_poke_copy(ctx, &p, sizeof p)) {
+        KrbCtxPtr gone;
+        {
+            tt::ScopedLock l(g_krb_ctx_lock);
+            auto it = g_krb_ctxs.find(p);
+            if (it != g_krb_ctxs.end() && it->second.get() == p) {
+                gone = std::move(it->second);
+                g_krb_ctxs.erase(it);
+            }
+        }
+        return STATUS_ACCESS_VIOLATION;
+    }
     return STATUS_SUCCESS;
 }
 static KrbCtxPtr krb_ctx_get(void *p, KrbCtxKind k)

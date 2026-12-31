@@ -4625,10 +4625,11 @@ static bool is_local_server_name(const WCHAR *srv)
 static WINAPI DWORD tt_NetrJobAdd(const WCHAR *server, const AT_INFO_ *info, DWORD *job_id)
 {
     if (!is_local_server_name(server)) return ERROR_INVALID_PARAMETER;
-    if (!info || !job_id || !tt_mem_readable(info, sizeof(*info)) || !tt_mem_writable(job_id, sizeof(DWORD)))
+    if (!info || !job_id || !tt_mem_writable(job_id, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     AT_INFO_ ai{};
-    memcpy(&ai, info, sizeof(ai));
+    if (!tt_probe_peek_copy(&ai, info, sizeof(ai)))
+        return ERROR_INVALID_PARAMETER;
     u16str cmd;
     if (!probe_wstr(ai.Command, cmd) || cmd.empty())
         return ERROR_INVALID_PARAMETER;
@@ -4650,7 +4651,11 @@ static WINAPI DWORD tt_NetrJobAdd(const WCHAR *server, const AT_INFO_ *info, DWO
         rec.command = std::move(cmd);
         at_jobs[id] = std::move(rec);
     }
-    *job_id = id;
+    if (!tt_probe_poke_copy(job_id, &id, sizeof id)) {
+        tt::ScopedLock l(mstask_lock);
+        at_jobs.erase(id);
+        return ERROR_INVALID_PARAMETER;
+    }
     return NERR_Success_;
 }
 

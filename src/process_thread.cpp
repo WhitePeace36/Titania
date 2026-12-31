@@ -1411,22 +1411,37 @@ int tt_process_is_32bit(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     return tt_process_obj_is_32bit(o.get());
 }
+static BOOL write_wow64_out(BOOL *w, BOOL v)
+{
+    for (;;) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(w, sizeof *w, &pst)) {
+            if (pst == (NTSTATUS)0x80000001) { tt_raise_guest_fault(true); continue; }
+            tt_raise_av(true, w);
+            return FALSE;
+        }
+        if (tt_poke_copy(w, &v, sizeof v)) return TRUE;
+        tt_raise_guest_fault(true);
+    }
+}
 static __attribute__((noinline)) BOOL is_wow64_proc_via_nt(void *fn, HANDLE h, BOOL *w)
 {
-    tt::GuestScratch<ULONG_PTR> peb32;
-    if (!peb32) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = tt_hooked_nt(fn, h, 26 /* ProcessWow64Information */, peb32.get(), (ULONG)sizeof(ULONG_PTR), (ULONG *)NULL);
-    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    *w = *peb32.get() ? TRUE : FALSE;
-    return TRUE;
+    ULONG_PTR peb = 0;
+    {
+        tt::GuestScratch<ULONG_PTR> peb32;
+        if (!peb32) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tt::UnwindUndo sc_undo(peb32.heap ? (void *)peb32.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        NTSTATUS st = tt_hooked_nt(fn, h, 26 /* ProcessWow64Information */, peb32.get(), (ULONG)sizeof(ULONG_PTR), (ULONG *)NULL);
+        sc_undo.end();
+        if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+        peb = *peb32.get();
+    }
+    return write_wow64_out(w, peb ? TRUE : FALSE);
 }
 static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 {
     if (!h) {
-        if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-        *w = FALSE;   /* Win11 26100 (S129-WO-08): NULL handle succeeds with FALSE on both x64 and x86 */
-        return TRUE;
+        return write_wow64_out(w, FALSE);   /* Win11 26100 (S129-WO-08): NULL handle succeeds with FALSE on both x64 and x86 */
     }
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return is_wow64_proc_via_nt(fn, h, w);
@@ -1441,9 +1456,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
         r = tt_process_obj_is_32bit(o.get());
         if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     }
-    if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    *w = r;
-    return TRUE;
+    return write_wow64_out(w, r ? TRUE : FALSE);
 }
 
 int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */

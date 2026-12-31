@@ -850,28 +850,48 @@ void dispatch_outputs_and_release(InteractionContext *ctx, INTERACTION_CONTEXT_O
 
 static WINAPI HRESULT tt_CreateInteractionContext(HANDLE *interactionContext)
 {
-    if (!interactionContext || !tt_mem_writable(interactionContext, sizeof *interactionContext))
+    HANDLE zh = nullptr;
+    if (!interactionContext || !tt_probe_poke_copy(interactionContext, &zh, sizeof zh))
         return E_POINTER_;
-    *interactionContext = nullptr;
 
     InteractionContext *ctx = new (std::nothrow) InteractionContext();
     if (!ctx) return E_OUTOFMEMORY_;
 
     HANDLE h = nullptr;
+    bool oom = false;
     pthread_mutex_lock(&g_ctx_table_lock);
-    for (;;) {
-        uintptr_t cand = g_next_ctx_handle;
-        g_next_ctx_handle += 2u;
-        if (g_next_ctx_handle < 0x1001u) g_next_ctx_handle = 0x1001u;
-        if (g_ctx_table.find(cand) == g_ctx_table.end()) {
-            g_ctx_table[cand] = ctx;
-            h = (HANDLE)cand;
-            break;
+    if (!tt::try_hash_insert_probe(g_ctx_table)) {
+        oom = true;
+    } else {
+        for (;;) {
+            uintptr_t cand = g_next_ctx_handle;
+            g_next_ctx_handle += 2u;
+            if (g_next_ctx_handle < 0x1001u) g_next_ctx_handle = 0x1001u;
+            if (g_ctx_table.find(cand) == g_ctx_table.end()) {
+                g_ctx_table[cand] = ctx;
+                h = (HANDLE)cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&g_ctx_table_lock);
+    if (oom) {
+        delete ctx;
+        return E_OUTOFMEMORY_;
+    }
 
-    *interactionContext = h;
+    if (!tt_probe_poke_copy(interactionContext, &h, sizeof h)) {
+        InteractionContext *doomed = nullptr;
+        pthread_mutex_lock(&g_ctx_table_lock);
+        auto it = g_ctx_table.find((uintptr_t)h);
+        if (it != g_ctx_table.end() && it->second == ctx) {
+            doomed = it->second;
+            g_ctx_table.erase(it);
+        }
+        pthread_mutex_unlock(&g_ctx_table_lock);
+        delete doomed;
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 

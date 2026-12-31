@@ -3620,7 +3620,8 @@ struct DispTypeInfoImpl final : ITypeInfo {
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_val(out, (TYPEATTR *)nullptr, &pst)) return E_POINTER;
         TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->lcid = lcid;
@@ -3636,21 +3637,22 @@ struct DispTypeInfoImpl final : ITypeInfo {
         }
         ta->memidConstructor = -1;
         ta->memidDestructor = -1;
-        *out = ta;
+        if (!tt_probe_poke_copy(out, &ta, sizeof ta)) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **out) override
     {
         /* Win11 26100 (p8s4): CreateDispTypeInfo does not support ITypeComp -> E_NOTIMPL. */
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_val(out, (ITypeComp *)nullptr, &pst)) return E_POINTER;
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetFuncDesc(UINT idx, FUNCDESC **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_val(out, (FUNCDESC *)nullptr, &pst)) return E_POINTER;
         if (iface) return E_FAIL;
         if (idx >= methods.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
         const auto &m = methods[idx];
@@ -3670,26 +3672,43 @@ struct DispTypeInfoImpl final : ITypeInfo {
                 fd->lprgelemdescParam[i].tdesc.vt = m.params[i].vt;
             }
         }
-        *out = fd;
+        if (!tt_probe_poke_copy(out, &fd, sizeof fd)) { tt_heap_free(fd); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetVarDesc(UINT, VARDESC **out) override { if (out) *out = nullptr; return (HRESULT)0x8002802B; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **out) override
+    {
+        if (out) {
+            VARDESC *z = nullptr;
+            if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+        }
+        return (HRESULT)0x8002802B;
+    }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgbstrNames, UINT cMaxNames, UINT *pcNames) override
     {
         if (iface) return iface->GetNames(memid, rgbstrNames, cMaxNames, pcNames);
         if (!rgbstrNames || !pcNames) return E_INVALIDARG;
-        *pcNames = 0;
+        UINT z = 0;
+        if (!tt_probe_poke_copy(pcNames, &z, sizeof z)) return E_POINTER;
         for (const auto &m : methods) {
             if (m.dispid == memid) {
-                UINT n = 0;
-                for (size_t k = 0; k <= m.params.size() && n < cMaxNames; k++) {
-                    if (!(rgbstrNames[n] = tt_SysAllocString(k ? m.params[k - 1].name.c_str() : m.name.c_str()))) {
-                        while (n) { tt_SysFreeString(rgbstrNames[--n]); rgbstrNames[n] = NULL; }   /* no silent hole on OOM */
+                size_t want = m.params.size() + 1;
+                if (want > cMaxNames) want = cMaxNames;
+                std::vector<BSTR> got;
+                if (want && !tt::try_vec_grow(got, want)) return E_OUTOFMEMORY;
+                for (size_t k = 0; k < want; k++) {
+                    BSTR b = tt_SysAllocString(k ? m.params[k - 1].name.c_str() : m.name.c_str());
+                    if (!b) {
+                        for (BSTR s : got) tt_SysFreeString(s);
                         return E_OUTOFMEMORY;
                     }
-                    n++;
+                    got.push_back(b);
                 }
-                *pcNames = n;
+                UINT n = (UINT)got.size();
+                if ((n && !tt_probe_poke_copy(rgbstrNames, got.data(), n * sizeof(BSTR))) ||
+                    !tt_probe_poke_copy(pcNames, &n, sizeof n)) {
+                    for (BSTR s : got) tt_SysFreeString(s);
+                    return E_POINTER;
+                }
                 return S_OK;
             }
         }
@@ -3699,13 +3718,14 @@ struct DispTypeInfoImpl final : ITypeInfo {
     {
         if (!ref) return E_INVALIDARG;
         if (!iface || idx) return (HRESULT)0x8002802B;
-        *ref = 0;
-        return S_OK;
+        HREFTYPE z = 0;
+        return tt_probe_poke_copy(ref, &z, sizeof z) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetImplTypeFlags(UINT idx, INT *flags) override
     {
         if (!flags) return E_INVALIDARG;
-        *flags = 0;
+        INT z = 0;
+        if (!tt_probe_poke_copy(flags, &z, sizeof z)) return E_POINTER;
         return iface && !idx ? S_OK : (HRESULT)0x8002802B;
     }
     HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, MEMBERID *pMemId) override
@@ -3850,14 +3870,15 @@ struct DispTypeInfoImpl final : ITypeInfo {
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pBstrName, BSTR *pBstrDoc, DWORD *pdwHelp, BSTR *pBstrHelp) override
     {
         if (iface && memid != -1) return iface->GetDocumentation(memid, pBstrName, pBstrDoc, pdwHelp, pBstrHelp);
-        if (pBstrName) *pBstrName = nullptr;
-        if (pBstrDoc) *pBstrDoc = nullptr;
-        if (pdwHelp) *pdwHelp = 0;
-        if (pBstrHelp) *pBstrHelp = nullptr;
+        BSTR zb = nullptr; DWORD zd = 0;
+        if (pBstrName && !tt_probe_poke_copy(pBstrName, &zb, sizeof zb)) return E_POINTER;
+        if (pBstrDoc && !tt_probe_poke_copy(pBstrDoc, &zb, sizeof zb)) return E_POINTER;
+        if (pdwHelp && !tt_probe_poke_copy(pdwHelp, &zd, sizeof zd)) return E_POINTER;
+        if (pBstrHelp && !tt_probe_poke_copy(pBstrHelp, &zb, sizeof zb)) return E_POINTER;
         if (memid == -1) return S_OK;
         for (const auto &m : methods) {
             if (m.dispid == memid) {
-                if (pBstrName) *pBstrName = tt_SysAllocString(m.name.c_str());
+                if (pBstrName) return oa_poke_bstr(pBstrName, tt_SysAllocString(m.name.c_str()), E_POINTER);
                 return S_OK;
             }
         }
@@ -3867,27 +3888,33 @@ struct DispTypeInfoImpl final : ITypeInfo {
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE ref, ITypeInfo **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_val(out, (ITypeInfo *)nullptr, &pst)) return E_POINTER;
         if (!iface || ref) return (HRESULT)0x8002802B;
         iface->AddRef();
-        *out = iface;
+        ITypeInfo *ti = iface;
+        if (!tt_probe_poke_copy(out, &ti, sizeof ti)) { iface->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI GetMops(MEMBERID memid, BSTR *out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        if (!out) return E_INVALIDARG;
+        BSTR z = nullptr;
+        if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_INVALIDARG;
         if (iface) return iface->GetMops(memid, out);
         if (!mops.empty())
             return oa_poke_bstr(out, tt_alloc_bstr(mops.data(), mops.size()), E_POINTER);
-        *out = nullptr;
         return S_OK;
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override
     {
         /* Win11 26100: standalone CreateDispTypeInfo has no containing ITypeLib -> E_NOTIMPL. */
-        if (out) *out = nullptr;
+        if (out) {
+            ITypeLib *z = nullptr;
+            if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+        }
         return E_NOTIMPL;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }

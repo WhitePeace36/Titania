@@ -1160,7 +1160,7 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         copy.resize(size);
         if (!tt_peek_copy(copy.data(), data, size)) return false;
     }
-    bd_head *n = nullptr;
+    bd_head *old_h = nullptr;
     {
         tt::ScopedLock l(g_bd_lock);
         bd_head *h = (bd_head *)cur;
@@ -1184,21 +1184,25 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
                 p += sizeof(bd_entry) + (size_t)epad;
             }
         }
-        n = (bd_head *)realloc(h, (size_t)new_total);
+        bd_head *n = (bd_head *)malloc((size_t)new_total);
         if (!n) return false;
-        uintptr_t n_key = (uintptr_t)n;
-        if (n_key != h_key) {
-            auto node = g_bds.extract(h_key);
-            if (node) { node.value() = n_key; g_bds.insert(std::move(node)); }
-        }
+        memcpy(n, h, cur_total);
         bd_entry *e = (bd_entry *)((uint8_t *)n + cur_total);
         e->type = type; e->size = size;
         if (padded) memset(e + 1, 0, (size_t)padded);
         if (size) memcpy(e + 1, copy.data(), size);
         n->total = (uint32_t)new_total;
         n->items++;
+        void *np = n;
+        if (!tt_probe_poke_copy(bd, &np, sizeof np)) {
+            free(n);
+            return false;
+        }
+        auto node = g_bds.extract(h_key);
+        if (node) { node.value() = (uintptr_t)n; g_bds.insert(std::move(node)); }
+        old_h = h;
     }
-    *bd = n;
+    free(old_h);
     return true;
 }
 /* the boundary's key: the name, then the SIDs in order of their bytes (the same set in another order is the same

@@ -5688,6 +5688,7 @@ static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **repl
     auto *obj = (FwpLayerReplicaObj *)tt_heap_alloc(sizeof(FwpLayerReplicaObj), true);
     if (!obj) return 14u /* ERROR_OUTOFMEMORY */;
     bool ok = false;
+    bool oom = false;
     {
         tt::ScopedLock g(eng.lock);
         GUID layer_key = {};
@@ -5695,22 +5696,43 @@ static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **repl
             if (l.layer_id == layerId) { ok = true; layer_key = l.key; break; }
         }
         if (ok) {
-            obj->magic = FWP_REPLICA_MAGIC_;
-            obj->layer_id = layerId;
-            obj->flags = 0;
-            UINT32 cnt = 0;
-            for (const auto &f : eng.db.filters) {
-                if (memcmp(&f.layer_key, &layer_key, sizeof(GUID)) == 0) cnt++;
+            if (!tt::try_hash_insert_probe(g_layer_replicas)) {
+                oom = true;
+            } else {
+                obj->magic = FWP_REPLICA_MAGIC_;
+                obj->layer_id = layerId;
+                obj->flags = 0;
+                UINT32 cnt = 0;
+                for (const auto &f : eng.db.filters) {
+                    if (memcmp(&f.layer_key, &layer_key, sizeof(GUID)) == 0) cnt++;
+                }
+                obj->filter_count = cnt;
+                g_layer_replicas[obj] = layerId;
             }
-            obj->filter_count = cnt;
-            g_layer_replicas[obj] = layerId;
         }
+    }
+    if (oom) {
+        tt_heap_free(obj);
+        return 14u /* ERROR_OUTOFMEMORY */;
     }
     if (!ok) {
         tt_heap_free(obj);
         return FWP_E_LAYER_NOT_FOUND_;
     }
-    *replica = obj;
+    void *pub = obj;
+    if (!tt_probe_poke_copy(replica, &pub, sizeof pub)) {
+        bool owned = false;
+        {
+            tt::ScopedLock g(eng.lock);
+            auto it = g_layer_replicas.find(obj);
+            if (it != g_layer_replicas.end() && it->second == layerId) {
+                g_layer_replicas.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) tt_heap_free(obj);
+        return FWP_E_INVALID_PARAMETER_;
+    }
     return 0;
 }
 

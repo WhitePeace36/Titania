@@ -2355,7 +2355,7 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
         timed_items.push_back(it);
         tp().set_timer(it->tp, &due, 10, 0);
     }
-    if (key) *key = seq;   /* a bad pointer raises, and the callback runs all the same (Win11 26100) */
+    if (key) tt_guest_write(key, &seq, sizeof(seq));   /* a bad pointer raises, and the callback runs all the same (Win11 26100) */
     return S_OK;
 }
 

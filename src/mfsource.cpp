@@ -1706,8 +1706,8 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
 {
     if (!tt_mf_started()) return MF_E_SHUTDOWN;
     if (cancel) {
-        if (!tt_mem_writable(cancel, sizeof(*cancel))) return E_POINTER;
-        *cancel = nullptr;
+        tt::IUnknown *z = nullptr;
+        if (!tt_probe_poke_copy(cancel, &z, sizeof z)) return E_POINTER;
     }
     if (!url || !tt_probe_com_iface(cb, 5, true) || (state && !tt_probe_com_iface(state, 3, true))) return E_INVALIDARG;
     size_t ulen = 0;
@@ -1718,14 +1718,45 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
     size_t n = ulen + 1;
     WCHAR *path = (WCHAR *)malloc(n * 2);
     if (!path) { r->Release(); return E_OUTOFMEMORY; }
+    if (ulen && !tt_probe_peek_copy(path, url, ulen * 2)) { free(path); r->Release(); return E_POINTER; }
+    path[ulen] = 0;
     CreateFileJob *j = new (std::nothrow) CreateFileJob{ r, nullptr, access, mode, flags, path, false, false };
     if (!j) { free(path); r->Release(); return E_OUTOFMEMORY; }
-    memcpy(j->path, url, n * 2);
     {
         tt::ScopedLock l(create_lock);
+        if (!tt::try_vec_grow(create_jobs, create_jobs.size() + 1)) {
+            l.unlock();
+            free(j->path);
+            r->Release();
+            delete j;
+            return E_OUTOFMEMORY;
+        }
         create_jobs.push_back(j);
     }
-    if (cancel) { *cancel = r; r->AddRef(); }
+    if (cancel) {
+        r->AddRef();
+        tt::IUnknown *cptr = r;
+        if (!tt_probe_poke_copy(cancel, &cptr, sizeof cptr)) {
+            r->Release();
+            bool owned = false;
+            {
+                tt::ScopedLock l(create_lock);
+                for (size_t i = 0; i < create_jobs.size(); i++) {
+                    if (create_jobs[i] == j) {
+                        create_jobs.erase(create_jobs.begin() + (long)i);
+                        owned = true;
+                        break;
+                    }
+                }
+            }
+            if (owned) {
+                free(j->path);
+                r->Release();
+                delete j;
+            }
+            return E_POINTER;
+        }
+    }
     tt_mf_queue_work(create_file_job, j);
     return S_OK;
 }
@@ -1748,13 +1779,18 @@ static void free_job(CreateFileJob *j) { if (j->stream) j->stream->Release(); j-
 static WINAPI HRESULT tt_MFEndCreateFile(IMFAsyncResult_ *result, IMFByteStream_ **out)
 {
     if (!result || !out) return E_INVALIDARG;
-    *out = nullptr;
+    IMFByteStream_ *z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
     CreateFileJob *j = take_job(result);
     if (!j) return MF_E_UNEXPECTED_;
     HRESULT hr = j->r->GetStatus();
-    *out = j->stream;
+    IMFByteStream_ *st = j->stream;
     j->stream = nullptr;
     free_job(j);
+    if (!tt_probe_poke_copy(out, &st, sizeof st)) {
+        if (st) st->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 

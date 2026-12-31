@@ -862,11 +862,11 @@ static WINAPI void tt_RouterAssert(LPSTR pszFailedAssertion, LPSTR pszFileName, 
 
 static WINAPI DWORD tt_MprSetupProtocolEnum(DWORD dwTransportId, BYTE **lplpBuffer, DWORD *lpdwEntriesRead)
 {
-    if (!lplpBuffer || !tt_mem_writable(lplpBuffer, sizeof(BYTE *)) ||
-        !lpdwEntriesRead || !tt_mem_writable(lpdwEntriesRead, sizeof(DWORD)))
+    BYTE *zb = nullptr; DWORD zc = 0;
+    if (!lplpBuffer || !lpdwEntriesRead ||
+        !tt_probe_poke_copy(lplpBuffer, &zb, sizeof zb) ||
+        !tt_probe_poke_copy(lpdwEntriesRead, &zc, sizeof zc))
         return ERROR_INVALID_PARAMETER;
-    *lplpBuffer = nullptr;
-    *lpdwEntriesRead = 0;
     if (dwTransportId != 0x21u /* PID_IP */) return 0u;
     MPR_PROTOCOL_0_ *arr = (MPR_PROTOCOL_0_ *)tt_LocalAlloc(0x0040u /* LPTR */, 2u * sizeof(MPR_PROTOCOL_0_));
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
@@ -882,10 +882,24 @@ static WINAPI DWORD tt_MprSetupProtocolEnum(DWORD dwTransportId, BYTE **lplpBuff
     memcpy(arr[1].wszDLLName, d1, 12u * sizeof(WCHAR));
     {
         tt::ScopedLock lk(g_rt_mu);
+        if (!tt::try_hash_insert_probe(g_mpr_proto_allocs)) {
+            lk.unlock();
+            tt_LocalFree(arr);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         g_mpr_proto_allocs.insert(arr);
     }
-    *lplpBuffer = (BYTE *)arr;
-    *lpdwEntriesRead = 2u;
+    BYTE *pub = (BYTE *)arr;
+    DWORD cnt = 2u;
+    if (!tt_probe_poke_copy(lplpBuffer, &pub, sizeof pub) || !tt_probe_poke_copy(lpdwEntriesRead, &cnt, sizeof cnt)) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_rt_mu);
+            owned = g_mpr_proto_allocs.erase(arr) > 0;
+        }
+        if (owned) tt_LocalFree(arr);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0u;
 }
 

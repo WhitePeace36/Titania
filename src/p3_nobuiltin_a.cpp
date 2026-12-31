@@ -2519,10 +2519,9 @@ static WINAPI DWORD tt_WaitForTSConnectionsPolicyChanges(HANDLE hEvent)
 static WINAPI DWORD tt_RegQueryUtilityCommandList(DWORD *pdwCount, WCHAR ***pppList)
 {
     if (!pdwCount || !pppList) { tt_raise_av(true); return kErrInvalidParameter; }
-    if (!tt_mem_writable(pppList, sizeof(void *))) return kErrInvalidParameter;
-    *pppList = nullptr;
-    if (!tt_mem_writable(pdwCount, sizeof(DWORD))) return kErrInvalidParameter;
-    *pdwCount = 0;
+    WCHAR **zl = nullptr; DWORD zc = 0;
+    if (!tt_probe_poke_copy(pppList, &zl, sizeof zl) || !tt_probe_poke_copy(pdwCount, &zc, sizeof zc))
+        return kErrInvalidParameter;
     WCHAR **arr = static_cast<WCHAR **>(tt_heap_alloc(2 * sizeof(WCHAR *), true));
     if (!arr) return kErrNotEnoughMemory;
     WCHAR *cmd = static_cast<WCHAR *>(tt_heap_alloc(8 * sizeof(WCHAR), true));
@@ -2532,10 +2531,33 @@ static WINAPI DWORD tt_RegQueryUtilityCommandList(DWORD *pdwCount, WCHAR ***pppL
     arr[0] = cmd;
     {
         tt::ScopedLock lk(g_regapi_lock);
+        if (!tt::try_hash_insert_probe(g_regapi_cmdlists)) {
+            lk.unlock();
+            tt_heap_free(cmd);
+            tt_heap_free(arr);
+            return kErrNotEnoughMemory;
+        }
         g_regapi_cmdlists[arr] = cmd;
     }
-    *pppList = arr;
-    *pdwCount = 1;
+    DWORD cnt = 1;
+    if (!tt_probe_poke_copy(pppList, &arr, sizeof arr) || !tt_probe_poke_copy(pdwCount, &cnt, sizeof cnt)) {
+        void *saved_cmd = nullptr;
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_regapi_lock);
+            auto it = g_regapi_cmdlists.find(arr);
+            if (it != g_regapi_cmdlists.end()) {
+                saved_cmd = it->second;
+                g_regapi_cmdlists.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            if (saved_cmd) tt_heap_free(saved_cmd);
+            tt_heap_free(arr);
+        }
+        return kErrInvalidParameter;
+    }
     return kErrSuccess;
 }
 

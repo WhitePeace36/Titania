@@ -5061,8 +5061,8 @@ static WINAPI DWORD tt_NetScheduleJobAdd(LPCWSTR server, LPBYTE bufptr, LPDWORD 
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
 
-    AT_INFO_ in;
-    memcpy(&in, bufptr, sizeof in);
+    AT_INFO_ in{};
+    if (!tt_probe_peek_copy(&in, bufptr, sizeof in)) return ERROR_NOACCESS;
     SchedJobRec rec;
     rec.job_time      = in.JobTime;
     rec.days_of_month = in.DaysOfMonth;
@@ -5076,10 +5076,18 @@ static WINAPI DWORD tt_NetScheduleJobAdd(LPCWSTR server, LPBYTE bufptr, LPDWORD 
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
         st.ensure_init_locked();
+        if (!tt::try_vec_grow(st.jobs, st.jobs.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
         id = rec.job_id = st.next_job_id++;
         st.jobs.push_back(std::move(rec));
     }
-    *jobid = id;
+    if (!tt_probe_poke_copy(jobid, &id, sizeof id)) {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        for (auto it = st.jobs.begin(); it != st.jobs.end(); ++it) {
+            if (it->job_id == id) { st.jobs.erase(it); break; }
+        }
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 

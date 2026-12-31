@@ -462,9 +462,23 @@ static WINAPI CONFIGRET tt_CM_Create_Range_List(RANGE_LIST *prlh, ULONG ulFlags)
     if (!id) return CR_OUT_OF_MEMORY;
     RangeListObj *obj = new (std::nothrow) RangeListObj;
     if (!obj) return CR_OUT_OF_MEMORY;
+    if (!tt::try_hash_insert_probe(g_ranges)) { l.unlock(); delete obj; return CR_OUT_OF_MEMORY; }
     g_ranges[id] = obj;
     l.unlock();
-    *prlh = (RANGE_LIST)id;
+    RANGE_LIST out_rlh = (RANGE_LIST)id;
+    if (!tt_probe_poke_copy(prlh, &out_rlh, sizeof out_rlh)) {
+        RangeListObj *doomed = nullptr;
+        {
+            tt::ScopedLock gl(g_range_lock);
+            auto it = g_ranges.find(id);
+            if (it != g_ranges.end() && it->second == obj) {
+                doomed = it->second;
+                g_ranges.erase(it);
+            }
+        }
+        delete doomed;
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 
@@ -3657,8 +3671,11 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
     hr = copy_filters_from_guest(filters_len, filters, owned_filters);
     if (hr != S_OK) return hr;
 
-    *objs_len = 0;
-    *objs = nullptr;
+    {
+        ULONG zlen = 0; const DEV_OBJECT_ *zarr = nullptr;
+        if (!tt_probe_poke_copy(objs_len, &zlen, sizeof zlen) || !tt_probe_poke_copy(objs, &zarr, sizeof zarr))
+            return E_INVALIDARG;
+    }
     if (type == 0 || type > 12) return S_OK;
 
     std::vector<OwnedDevObject> found;
@@ -3695,10 +3712,34 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
     }
     {
         tt::ScopedLock l(g_dq_lock);
+        if (!tt::try_hash_insert_probe(g_dq_alloc_objs)) {
+            l.unlock();
+            for (size_t j = 0; j < found.size(); j++) { tt_heap_free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
+            tt_heap_free(arr);
+            return E_OUTOFMEMORY;
+        }
         g_dq_alloc_objs[arr] = (ULONG)found.size();
     }
-    *objs_len = (ULONG)found.size();
-    *objs = arr;
+    ULONG out_len = (ULONG)found.size();
+    const DEV_OBJECT_ *out_arr = arr;
+    if (!tt_probe_poke_copy(objs_len, &out_len, sizeof out_len) || !tt_probe_poke_copy(objs, &out_arr, sizeof out_arr)) {
+        ULONG owned_len = 0;
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_dq_lock);
+            auto it = g_dq_alloc_objs.find(arr);
+            if (it != g_dq_alloc_objs.end()) {
+                owned_len = it->second;
+                g_dq_alloc_objs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) {
+            for (ULONG j = 0; j < owned_len; j++) { tt_heap_free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
+            tt_heap_free(arr);
+        }
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -3756,11 +3797,12 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
     for (const auto &cand : ids) if (u16_lower_ascii(cand) == id_low) { exists = true; break; }
     if (!exists) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
 
-    if (!buf_len || !tt_mem_writable(buf_len, sizeof(*buf_len)) ||
-        !buf || !tt_mem_writable(buf, sizeof(*buf)))
-        return E_INVALIDARG;
-    *buf_len = 0;
-    *buf = nullptr;
+    if (!buf_len || !buf) return E_INVALIDARG;
+    {
+        ULONG zlen = 0; const DEVPROPERTY_ *zbuf = nullptr;
+        if (!tt_probe_poke_copy(buf_len, &zlen, sizeof zlen) || !tt_probe_poke_copy(buf, &zbuf, sizeof zbuf))
+            return E_INVALIDARG;
+    }
 
     std::vector<OwnedDevProp> out_props;
     fetch_object_props(type, id_str, (flags & DQ_FLAG_ALL_PROPERTIES) != 0, req_keys, out_props);
@@ -3769,10 +3811,30 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
     if (!materialize_props(out_props, &local_buf, &local_len)) return E_OUTOFMEMORY;
     if (local_buf) {
         tt::ScopedLock l(g_dq_lock);
+        if (!tt::try_hash_insert_probe(g_dq_alloc_props)) {
+            l.unlock();
+            free_materialized_props(local_len, local_buf);
+            return E_OUTOFMEMORY;
+        }
         g_dq_alloc_props[local_buf] = local_len;
     }
-    *buf = local_buf;
-    *buf_len = local_len;
+    if (!tt_probe_poke_copy(buf, &local_buf, sizeof local_buf) || !tt_probe_poke_copy(buf_len, &local_len, sizeof local_len)) {
+        if (local_buf) {
+            ULONG owned_len = 0;
+            bool owned = false;
+            {
+                tt::ScopedLock l(g_dq_lock);
+                auto it = g_dq_alloc_props.find(local_buf);
+                if (it != g_dq_alloc_props.end()) {
+                    owned_len = it->second;
+                    g_dq_alloc_props.erase(it);
+                    owned = true;
+                }
+            }
+            if (owned) free_materialized_props(owned_len, local_buf);
+        }
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -4093,8 +4155,11 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
                                         PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
     dq_drain_retired();
-    if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
-    *devquery = nullptr;
+    if (!devquery) return E_INVALIDARG;
+    {
+        HANDLE zh = nullptr;
+        if (!tt_probe_poke_copy(devquery, &zh, sizeof zh)) return E_INVALIDARG;
+    }
     if (!callback || !tt_code_callable((const void *)callback) || (flags & ~DQ_FLAG_VALID_QUERY) || (!!props_len != !!props) ||
         (!!filters_len != !!filters) || (!!params_len != !!params) ||
         (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
@@ -4125,7 +4190,16 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
         }
         g_dq_handles.insert(ctx);
     }
-    *devquery = (HANDLE)ctx;
+    HANDLE out_h = (HANDLE)ctx;
+    if (!tt_probe_poke_copy(devquery, &out_h, sizeof out_h)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_dq_handles_lock);
+            owned = g_dq_handles.erase(ctx) != 0;
+        }
+        if (owned) delete ctx;
+        return E_INVALIDARG;
+    }
 
     typedef BOOL (WINAPI *submit_t)(void (WINAPI *)(void *, void *), void *, const void *);
     auto pSubmit = lookup_fn<submit_t>("kernel32", "TrySubmitThreadpoolCallback");
@@ -4162,8 +4236,11 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdEx(DWORD type, const WCHAR *i
                                                       PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
     dq_drain_retired();
-    if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
-    *devquery = nullptr;
+    if (!devquery) return E_INVALIDARG;
+    {
+        HANDLE zh = nullptr;
+        if (!tt_probe_poke_copy(devquery, &zh, sizeof zh)) return E_INVALIDARG;
+    }
     std::u16string s;
     if (!id || !probe_read_wstr(id, s) || s.empty()) return E_INVALIDARG;
     std::vector<std::u16string> ids = { std::move(s) };
@@ -4187,8 +4264,11 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdsEx(DWORD type, const WCHAR *
                                                        PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
     dq_drain_retired();
-    if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
-    *devquery = nullptr;
+    if (!devquery) return E_INVALIDARG;
+    {
+        HANDLE zh = nullptr;
+        if (!tt_probe_poke_copy(devquery, &zh, sizeof zh)) return E_INVALIDARG;
+    }
     if (!id_sz) return E_INVALIDARG;
     std::vector<std::u16string> ids;
     const WCHAR *p = id_sz;

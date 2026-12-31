@@ -2602,8 +2602,8 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType
 {
     if (!out_handle) return HRESULT_RPC_X_NULL_REF_POINTER_;
     if (consumerType > 2u) return HRESULT_RPC_X_ENUM_VALUE_OUT_OF_RANGE_;
-    if (!tt_mem_writable(out_handle, sizeof(*out_handle))) return E_POINTER;
-    *out_handle = nullptr;
+    HANDLE zh = nullptr;
+    if (!tt_probe_poke_copy(out_handle, &zh, sizeof zh)) return E_POINTER;
     uintptr_t h = 0;
     {
         tt::ScopedLock l(teredo_lock);
@@ -2612,7 +2612,14 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType
         if (!h) { h = 0x54455201u; next_teredo_handle = 0x54455202u; }
         teredo_handles.push_back(h);
     }
-    *out_handle = (HANDLE)h;
+    HANDLE pub = (HANDLE)h;
+    if (!tt_probe_poke_copy(out_handle, &pub, sizeof pub)) {
+        tt::ScopedLock l(teredo_lock);
+        for (auto it = teredo_handles.begin(); it != teredo_handles.end(); ++it) {
+            if (*it == h) { teredo_handles.erase(it); break; }
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 

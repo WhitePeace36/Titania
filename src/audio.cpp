@@ -5661,8 +5661,9 @@ public:
     }
     HRESULT WINAPI ActivateSpatialAudioObject(UINT32 type, ISpatialAudioObject **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!out) return E_POINTER;
+        ISpatialAudioObject *z = nullptr;
+        if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
         SpatialAudioObject *obj;
         {
             ClientGuard l(st_->lock);
@@ -5682,7 +5683,11 @@ public:
             else st_->active_static_mask |= type;
             st_->objects.push_back(obj);
         }
-        *out = obj;
+        ISpatialAudioObject *pub = obj;
+        if (!tt_probe_poke_copy(out, &pub, sizeof pub)) {
+            obj->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };

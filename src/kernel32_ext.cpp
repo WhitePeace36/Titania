@@ -158,15 +158,33 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentThreadStackL
     get_thread_stack_limits_slow(low, high);
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
+static __attribute__((noinline, cold)) void k32_raise_fault(bool write, const void *p, NTSTATUS pst)
+{
+    const bool gp = tt_peek_fault_vm < 0;
+    const ULONG_PTR fa = gp ? ~(ULONG_PTR)0 : (pst == (NTSTATUS)0x80000001 ? (ULONG_PTR)tt_peek_fault_addr : (ULONG_PTR)p);
+    const ULONG_PTR info[2] = { !gp && write, fa };
+    tt_RaiseException(pst == (NTSTATUS)0x80000001 ? 0x80000001u : 0xC0000005u, 0, 2, info);
+}
 /* the stack kept for the handlers of an overflow (kernel32_vm.cpp stack_room): it only grows */
 static WINAPI TT_NOSP BOOL tt_SetThreadStackGuarantee(ULONG *size)
 {
-    if (!size) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    ULONG req = *size;
+    ULONG req = 0;
+    for (;;) {
+        NTSTATUS pst = 0;
+        if (tt_probe_read_val(size, &req, &pst)) break;
+        k32_raise_fault(false, size, pst);
+        if (pst != (NTSTATUS)0x80000001) return FALSE;
+    }
     ULONG *guarantee = (ULONG *)(tt_teb() + TEB_GuaranteedStackBytes), old = *guarantee;
     uint64_t want = ((uint64_t)req + 0xFFF) & ~(uint64_t)0xFFF;
     if (TT_64 && want == 0x1000) want = 0x2000;   /* two pages at least */
-    *size = old;
+    for (;;) {
+        NTSTATUS pst = 0;
+        if (tt_probe_write_val(size, old, &pst)) break;
+        k32_raise_fault(true, size, pst);
+        if (pst != (NTSTATUS)0x80000001) return FALSE;
+    }
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     uintptr_t span = hi > lo ? hi - lo : 0;
     if (want && (want >= span || want > 0xFFFFFFFFu))
@@ -180,14 +198,23 @@ struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
 static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *groups)
 {
     if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    USHORT cap = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(count, &cap, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
     USHORT g[1] = {};
     ULONG got = 0;
-    NTSTATUS st = tt_nt_query_info_process_internal(h, 47 /* ProcessGroupInformation */, g, *count ? sizeof g : 0, &got);
-    if (st == (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) { *count = (USHORT)(got / 2); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    NTSTATUS st = tt_nt_query_info_process_internal(h, 47 /* ProcessGroupInformation */, g, cap ? sizeof g : 0, &got);
+    if (st == (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) {
+        USHORT need = (USHORT)(got / 2);
+        if (!tt_probe_write_val(count, need, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    }
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     if (!groups) return set_error_ret(ERROR_NOACCESS, FALSE);
-    *count = (USHORT)(got / 2);
-    memcpy(groups, g, got);
+    USHORT n = (USHORT)(got / 2);
+    if (!tt_probe_write_range(groups, got, &pst) || !tt_probe_write_val(count, n, &pst) ||
+        (got && !tt_probe_poke_copy(groups, g, got)))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }
@@ -232,9 +259,18 @@ static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD coun
 {
     if (flags || !size || count > (SIZE_MAX - offsetof(attr_list, a)) / sizeof(proc_thread_attr_))
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    SIZE_T cap = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(size, &cap, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
     SIZE_T need = offsetof(attr_list, a) + (SIZE_T)count * sizeof(proc_thread_attr_);
-    if (!l || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    l->mask = 0; l->size = count; l->count = 0; l->unk = 0;
+    if (!l || cap < need) {
+        if (!tt_probe_write_val(size, need, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    }
+    attr_list hdr{};
+    hdr.size = count;
+    if (!tt_probe_write_range(l, need, &pst) || !tt_probe_poke_copy(l, &hdr, offsetof(attr_list, a)))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD_PTR attr, void *value, SIZE_T size, void *prev, SIZE_T *ret)
@@ -2858,9 +2894,14 @@ static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (pe->dwSize != sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* (Windows: 24, exact size) */
+    DWORD sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&pe->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz != sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* (Windows: 24, exact size) */
     if (s->pi >= s->nprocs) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    *pe = s->procs[s->pi++];
+    if (!tt_probe_write_range(pe, sizeof *pe, &pst) || !tt_probe_poke_copy(pe, &s->procs[s->pi], sizeof *pe))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    s->pi++;
     return TRUE;
 }
 static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
@@ -2869,11 +2910,19 @@ static WINAPI TT_NOSP BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!pe) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (pe->dwSize != sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
-    PROCESSENTRY32W_ w; w.dwSize = sizeof w;
-    if (!tt_Process32NextW(h, &w)) return FALSE;
-    memcpy(pe, &w, offsetof(PROCESSENTRY32W_, szExeFile)); pe->dwSize = sizeof *pe;
-    tt_utf16_to_acp_cut(w.szExeFile, tt_wcslen(w.szExeFile), pe->szExeFile, sizeof pe->szExeFile);
+    DWORD sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&pe->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz != sizeof *pe) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (s->pi >= s->nprocs) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+    PROCESSENTRY32_ out = {};
+    const PROCESSENTRY32W_ &w = s->procs[s->pi];
+    memcpy(&out, &w, offsetof(PROCESSENTRY32W_, szExeFile));
+    out.dwSize = sizeof out;
+    tt_utf16_to_acp_cut(w.szExeFile, tt_wcslen(w.szExeFile), out.szExeFile, sizeof out.szExeFile);
+    if (!tt_probe_write_range(pe, sizeof *pe, &pst) || !tt_probe_poke_copy(pe, &out, sizeof out))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    s->pi++;
     return TRUE;
 }
 static WINAPI BOOL tt_Process32First(HANDLE h, PROCESSENTRY32_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32Next(h, pe); }
@@ -2882,9 +2931,14 @@ static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (me->dwSize != sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    DWORD sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&me->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz != sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->mi >= s->nmods) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    *me = s->mods[s->mi++];
+    if (!tt_probe_write_range(me, sizeof *me, &pst) || !tt_probe_poke_copy(me, &s->mods[s->mi], sizeof *me))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    s->mi++;
     return TRUE;
 }
 static WINAPI BOOL tt_Module32FirstW(HANDLE h, MODULEENTRY32W_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32NextW(h, me); }
@@ -2893,12 +2947,20 @@ static WINAPI TT_NOSP BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!me) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (me->dwSize != sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
-    MODULEENTRY32W_ w; w.dwSize = sizeof w;
-    if (!tt_Module32NextW(h, &w)) return FALSE;
-    memcpy(me, &w, offsetof(MODULEENTRY32W_, szModule)); me->dwSize = sizeof *me;
-    tt_utf16_to_acp_cut(w.szModule, tt_wcslen(w.szModule), me->szModule, sizeof me->szModule);
-    tt_utf16_to_acp_cut(w.szExePath, tt_wcslen(w.szExePath), me->szExePath, sizeof me->szExePath);
+    DWORD sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&me->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz != sizeof *me) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (s->mi >= s->nmods) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+    MODULEENTRY32_ out = {};
+    const MODULEENTRY32W_ &w = s->mods[s->mi];
+    memcpy(&out, &w, offsetof(MODULEENTRY32W_, szModule));
+    out.dwSize = sizeof out;
+    tt_utf16_to_acp_cut(w.szModule, tt_wcslen(w.szModule), out.szModule, sizeof out.szModule);
+    tt_utf16_to_acp_cut(w.szExePath, tt_wcslen(w.szExePath), out.szExePath, sizeof out.szExePath);
+    if (!tt_probe_write_range(me, sizeof *me, &pst) || !tt_probe_poke_copy(me, &out, sizeof out))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    s->mi++;
     return TRUE;
 }
 static WINAPI BOOL tt_Module32First(HANDLE h, MODULEENTRY32_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32Next(h, me); }
@@ -2907,9 +2969,14 @@ static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!te) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (te->dwSize != sizeof *te) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    DWORD sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&te->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz != sizeof *te) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->ti >= s->nthreads) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    *te = s->threads[s->ti++];
+    if (!tt_probe_write_range(te, sizeof *te, &pst) || !tt_probe_poke_copy(te, &s->threads[s->ti], sizeof *te))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    s->ti++;
     return TRUE;
 }
 static WINAPI BOOL tt_Thread32First(HANDLE h, THREADENTRY32_ *te) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->ti = 0; return tt_Thread32Next(h, te); }
@@ -2919,9 +2986,14 @@ static WINAPI BOOL tt_Heap32ListNext(HANDLE h, HEAPLIST32_ *hl)
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!hl) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (hl->dwSize != sizeof *hl) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    SIZE_T sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&hl->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz != sizeof *hl) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
     if (s->hi >= s->nheaps) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    *hl = s->heaps[s->hi++];
+    if (!tt_probe_write_range(hl, sizeof *hl, &pst) || !tt_probe_poke_copy(hl, &s->heaps[s->hi], sizeof *hl))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    s->hi++;
     return TRUE;
 }
 static WINAPI BOOL tt_Heap32ListFirst(HANDLE h, HEAPLIST32_ *hl)
@@ -2937,26 +3009,35 @@ struct TH32_PHE_ {
 extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e);   /* kernel32_heap.cpp */
 static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool first)
 {
-    if (!he || he->dwSize < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    SIZE_T sz = 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&he->dwSize, &sz, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (sz < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    HEAPENTRY32_ in = {};
+    if (!first && !tt_probe_read_val(he, &in, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
     pid = tt_linux_id(pid);
     if (pid && pid != (DWORD)getpid()) return set_error_ret(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER, FALSE);
     TH32_PHE_ pe = {};
     if (!first) {
-        if (!he->dwAddress) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-        pe.lpData = (void *)he->dwAddress;
-        pe.wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
+        if (!in.dwAddress) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
+        pe.lpData = (void *)in.dwAddress;
+        pe.wFlags = in.dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
     }
     while (tt_heap_walk_internal((HANDLE)heap_id, &pe)) {
         if (pe.wFlags & (1 /* PROCESS_HEAP_REGION */ | 2 /* PROCESS_HEAP_UNCOMMITTED_RANGE */)) continue;
-        he->dwSize = sizeof *he;
-        he->hHandle = (HANDLE)pe.lpData;
-        he->dwAddress = (ULONG_PTR)pe.lpData;
-        he->dwBlockSize = pe.cbData;
-        he->dwFlags = (pe.wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
-        he->dwLockCount = 0;
-        he->dwResvd = 0;
-        he->th32ProcessID = tt_win_id(getpid());
-        he->th32HeapID = heap_id;
+        HEAPENTRY32_ out = {};
+        out.dwSize = sizeof out;
+        out.hHandle = (HANDLE)pe.lpData;
+        out.dwAddress = (ULONG_PTR)pe.lpData;
+        out.dwBlockSize = pe.cbData;
+        out.dwFlags = (pe.wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
+        out.dwLockCount = 0;
+        out.dwResvd = 0;
+        out.th32ProcessID = tt_win_id(getpid());
+        out.th32HeapID = heap_id;
+        if (!tt_probe_write_range(he, sizeof *he, &pst) || !tt_probe_poke_copy(he, &out, sizeof out))
+            return set_error_ret(ERROR_NOACCESS, FALSE);
         return TRUE;
     }
     if (tt_get_last_error() == ERROR_NO_MORE_ITEMS) tt_set_last_error(ERROR_NO_MORE_FILES);
@@ -2968,8 +3049,12 @@ static WINAPI BOOL tt_Heap32First(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id
 }
 static WINAPI BOOL tt_Heap32Next(HEAPENTRY32_ *he)
 {
-    if (!he || he->dwSize < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    return heap32_step(he, he->th32ProcessID, he->th32HeapID, false);
+    if (!he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    HEAPENTRY32_ in = {};
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(he, &in, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (in.dwSize < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    return heap32_step(he, in.th32ProcessID, in.th32HeapID, false);
 }
 static WINAPI BOOL tt_Toolhelp32ReadProcessMemory(DWORD pid, const void *base, void *buf, SIZE_T size, SIZE_T *nread)
 {
@@ -5757,25 +5842,44 @@ static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWOR
     *type = major >= 6 ? 0x30 /* PRODUCT_PROFESSIONAL */ : 0 /* PRODUCT_UNDEFINED */;
     return major >= 6;
 }
+static BOOL write_wow64_proc2_out(USHORT *proc_machine, USHORT *native_machine, USHORT pm)
+{
+    for (;;) {
+        NTSTATUS pst = 0;
+        if (tt_probe_write_val(proc_machine, pm, &pst)) break;
+        k32_raise_fault(true, proc_machine, pst);
+        if (pst != (NTSTATUS)0x80000001) return FALSE;
+    }
+    if (native_machine) {
+        USHORT nm = 0x8664;
+        for (;;) {
+            NTSTATUS pst = 0;
+            if (tt_probe_write_val(native_machine, nm, &pst)) break;
+            k32_raise_fault(true, native_machine, pst);
+            if (pst != (NTSTATUS)0x80000001) return FALSE;
+        }
+    }
+    return TRUE;
+}
 /* the host is AMD64; a process of the 32-bit runtime is a WOW64 (i386) one, a 64-bit one has IMAGE_FILE_MACHINE_UNKNOWN */
 static __attribute__((noinline)) BOOL is_wow64_proc2_via_nt(void *fn, HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
-    tt::GuestScratch<ULONG_PTR> peb32;
-    if (!peb32) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    NTSTATUS st = tt_hooked_nt(fn, p, 26 /* ProcessWow64Information */, peb32.get(), (ULONG)sizeof(ULONG_PTR), (ULONG *)NULL);
-    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    *proc_machine = *peb32.get() ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0;
-    if (native_machine) *native_machine = 0x8664;
-    return TRUE;
+    ULONG_PTR peb = 0;
+    {
+        tt::GuestScratch<ULONG_PTR> peb32;
+        if (!peb32) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        tt::UnwindUndo sc_undo(peb32.heap ? (void *)peb32.get() : nullptr, [](void *x) { if (x) tt_heap_free(x); });
+        NTSTATUS st = tt_hooked_nt(fn, p, 26 /* ProcessWow64Information */, peb32.get(), (ULONG)sizeof(ULONG_PTR), (ULONG *)NULL);
+        sc_undo.end();
+        if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+        peb = *peb32.get();
+    }
+    return write_wow64_proc2_out(proc_machine, native_machine, peb ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0);
 }
 static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
     if (!p) {
-        if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-        *proc_machine = 0;   /* Win11 26100 (S129-WO-08): NULL handle succeeds with IMAGE_FILE_MACHINE_UNKNOWN */
-        if (native_machine) *native_machine = 0x8664;
-        return TRUE;
+        return write_wow64_proc2_out(proc_machine, native_machine, 0);   /* Win11 26100 (S129-WO-08): NULL handle succeeds with IMAGE_FILE_MACHINE_UNKNOWN */
     }
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
@@ -5792,10 +5896,7 @@ static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *na
         r = tt_process_obj_is_32bit(o.get());
         if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     }
-    if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    *proc_machine = r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */;
-    if (native_machine) *native_machine = 0x8664;
-    return TRUE;
+    return write_wow64_proc2_out(proc_machine, native_machine, r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */);
 }
 /* i386 is the one WOW64 guest: its programs run when the 32-bit runtime is there (process.cpp hands them over to it);
  * a 32-bit process is one itself. Looked up once. */

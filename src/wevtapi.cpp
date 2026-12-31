@@ -3888,11 +3888,11 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!tt_mem_writable(returned, sizeof(DWORD))) {
+    DWORD zero_ret = 0;
+    if (!tt_probe_poke_copy(returned, &zero_ret, sizeof zero_ret)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    *returned = 0;
     if (flags != 0 || event_array_size == 0 || !event_array) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -3908,6 +3908,7 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
 
     std::vector<EvtEventData> batch;
     size_t start_pos = 0;
+    bool oom = false;
     pthread_mutex_lock(&obj->lock);
     if (obj->cancelled) {
         pthread_mutex_unlock(&obj->lock);
@@ -3915,10 +3916,18 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
         return FALSE;
     }
     start_pos = obj->event_pos;
-    while (batch.size() < event_array_size && obj->event_pos < obj->events.size()) {
-        batch.push_back(obj->events[obj->event_pos++]);
+    size_t avail = obj->events.size() - obj->event_pos;
+    size_t want = avail < (size_t)event_array_size ? avail : (size_t)event_array_size;
+    if (want && !tt::try_vec_grow(batch, want)) {
+        oom = true;
+    } else {
+        while (batch.size() < want) batch.push_back(obj->events[obj->event_pos++]);
     }
     pthread_mutex_unlock(&obj->lock);
+    if (oom) {
+        tt_set_last_error(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
 
     if (batch.empty()) {
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
@@ -3926,7 +3935,13 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
     }
 
     std::vector<HANDLE> out_handles;
-    out_handles.reserve(batch.size());
+    if (!tt::try_vec_grow(out_handles, batch.size())) {
+        pthread_mutex_lock(&obj->lock);
+        if (obj->event_pos == start_pos + batch.size()) obj->event_pos = start_pos;
+        pthread_mutex_unlock(&obj->lock);
+        tt_set_last_error(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
     for (auto &ev : batch) {
         auto eo = make_evt_obj(EvtKind::Event);
         HANDLE eh = nullptr;
@@ -3944,8 +3959,16 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
         }
         out_handles.push_back(eh);
     }
-    memcpy(event_array, out_handles.data(), out_handles.size() * sizeof(HANDLE));
-    *returned = (DWORD)out_handles.size();
+    DWORD got = (DWORD)out_handles.size();
+    if (!tt_probe_poke_copy(event_array, out_handles.data(), out_handles.size() * sizeof(HANDLE)) ||
+        !tt_probe_poke_copy(returned, &got, sizeof got)) {
+        for (HANDLE ch : out_handles) close_handle(ch);
+        pthread_mutex_lock(&obj->lock);
+        if (obj->event_pos == start_pos + batch.size()) obj->event_pos = start_pos;
+        pthread_mutex_unlock(&obj->lock);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

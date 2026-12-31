@@ -1366,18 +1366,28 @@ public:
     }
     HRESULT WINAPI RegisterPending(LONG lThreadId, VAR *pvarloc, VAR *, int swClass, LONG *c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = 0;
+        LONG z = 0;
+        if (!c || !tt_probe_poke_copy(c, &z, sizeof z)) return E_POINTER;
         std::vector<uint8_t> loc;
         if (pvarloc && tt_mem_readable(pvarloc, sizeof *pvarloc)) extract_pidl_bytes(pvarloc, &loc);
         LONG cookie;
         {
             tt::ScopedLock l(g_sw_lock);
+            if (!tt::try_vec_grow(g_sw_entries, g_sw_entries.size() + 1u)) return E_OUTOFMEMORY;
             cookie = g_sw_next_cookie++;
             if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
             g_sw_entries.push_back({ cookie, lThreadId, swClass, nullptr, std::move(loc) });
         }
-        *c = cookie;
+        if (!tt_probe_poke_copy(c, &cookie, sizeof cookie)) {
+            tt::ScopedLock l(g_sw_lock);
+            for (auto it = g_sw_entries.begin(); it != g_sw_entries.end(); ++it) {
+                if (it->cookie == cookie && it->disp == nullptr) {
+                    g_sw_entries.erase(it);
+                    break;
+                }
+            }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Revoke(LONG cookie) override

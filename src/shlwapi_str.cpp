@@ -496,19 +496,32 @@ static WINAPI int tt_StrFromTimeIntervalA(char *buf, UINT cch, DWORD ms, int dig
 static WINAPI HRESULT tt_StrRetToBufW(STRRET_ *sr, const void *pidl, WCHAR *buf, UINT cch)
 {
     if (!sr || !buf || !cch) return E_INVALIDARG;
+    WCHAR z = 0;
+    if (!tt_probe_poke_copy(buf, &z, sizeof z)) return E_POINTER;
     wstr t; bool wide;
-    if (!strret_text(sr, pidl, t, wide)) { *buf = 0; return E_FAIL; }
-    put(buf, t.c_str(), t.size(), cch);
-    if (wide && t.size() >= cch) { *buf = 0; return E_NOT_SUFFICIENT_BUFFER_; }
+    if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
+    size_t n = t.size() < (size_t)cch - 1 ? t.size() : (size_t)cch - 1;
+    if ((n && !tt_probe_poke_copy(buf, t.c_str(), n * sizeof(WCHAR))) ||
+        !tt_probe_poke_copy(buf + n, &z, sizeof z))
+        return E_POINTER;
+    if (wide && t.size() >= cch) {
+        if (!tt_probe_poke_copy(buf, &z, sizeof z)) return E_POINTER;
+        return E_NOT_SUFFICIENT_BUFFER_;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_StrRetToBufA(STRRET_ *sr, const void *pidl, char *buf, UINT cch)
 {
     if (!sr || !buf || !cch) return E_INVALIDARG;
+    char z = 0;
+    if (!tt_probe_poke_copy(buf, &z, sizeof z)) return E_POINTER;
     wstr t; bool wide;
-    if (!strret_text(sr, pidl, t, wide)) { *buf = 0; return E_FAIL; }
+    if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
     std::string a = to_a(t.c_str());
-    put(buf, a.c_str(), a.size(), cch);
+    size_t n = a.size() < (size_t)cch - 1 ? a.size() : (size_t)cch - 1;
+    if ((n && !tt_probe_poke_copy(buf, a.c_str(), n)) ||
+        !tt_probe_poke_copy(buf + n, &z, sizeof z))
+        return E_POINTER;
     return a.size() >= cch ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
 }
 static WINAPI HRESULT tt_StrRetToStrW(STRRET_ *sr, const void *pidl, WCHAR **out)

@@ -2696,7 +2696,16 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
     vs->apt_qualifier = apt_qual;
     vs->service_domain_depth = sd_depth;
     vs->cancel_depth = cancel_depth;
-    *ppvState = vs;
+    void *pub = vs;
+    if (!tt_probe_poke_copy(ppvState, &pub, sizeof pub)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_state_lock);
+            owned = g_live_vrf_states.erase(vs) != 0;
+        }
+        if (owned) tt_heap_free(vs);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

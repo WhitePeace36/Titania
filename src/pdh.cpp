@@ -2214,8 +2214,8 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void 
 
 static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_PTR user, void **out, bool check_syntax_first = false)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
-    *out = nullptr;
+    void *z = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &z, sizeof z)) return PDH_INVALID_ARGUMENT_;
     if (path_str.empty()) return PDH_INVALID_ARGUMENT_;
     if (check_syntax_first) {
         parsed_path tmp_pp;
@@ -2235,6 +2235,13 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
 
         c = new (std::nothrow) counter();
         if (!c) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+        if (!tt::try_str_reserve(c->full_path, path_str.size()) ||
+            !tt::try_vec_grow(q->counters, q->counters.size() + 1u) ||
+            !tt::try_hash_insert_probe(live_counters)) {
+            l.unlock();
+            delete c;
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+        }
         c->magic = CMAGIC;
         c->id = ++next_counter_id;
         c->q = q;
@@ -2246,8 +2253,18 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         c->is_wildcard_inst = c->path.has_instance &&
             (c->path.instance.find('*') != std::string::npos || c->path.instance.find('?') != std::string::npos);
         if (!c->is_wildcard_inst) {
+            if (!tt::try_vec_grow(c->instances, 1u)) {
+                l.unlock();
+                delete c;
+                return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+            }
             inst_sample is;
             if (c->path.has_instance) {
+                if (!tt::try_str_reserve(is.name, c->path.instance.size() + 16u)) {
+                    l.unlock();
+                    delete c;
+                    return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+                }
                 is.name = c->path.instance;
                 if (c->path.instance_index > 0) {
                     is.name += "#";
@@ -2261,7 +2278,26 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         q->counters.push_back(c);
         live_counters.insert(c);
     }
-    *out = c;
+    void *pub = c;
+    if (!tt_probe_poke_copy(out, &pub, sizeof pub)) {
+        counter *doomed = nullptr;
+        {
+            tt::ScopedLock l(pdh_lock);
+            auto it = live_counters.find(c);
+            if (it != live_counters.end()) {
+                doomed = *it;
+                live_counters.erase(it);
+                if (doomed->q) {
+                    auto &vc = doomed->q->counters;
+                    for (size_t i = 0; i < vc.size(); i++) {
+                        if (vc[i] == doomed) { vc.erase(vc.begin() + (ptrdiff_t)i); break; }
+                    }
+                }
+            }
+        }
+        delete doomed;
+        return PDH_INVALID_ARGUMENT_;
+    }
     return PDH_CSTATUS_VALID_DATA_;
 }
 

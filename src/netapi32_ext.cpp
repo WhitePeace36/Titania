@@ -3045,21 +3045,29 @@ static WINAPI DWORD tt_NetpOpenConfigData(LPVOID *config_handle, LPCWSTR unc_ser
 {
     (void)read_only;
     if (!config_handle || !section_name) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(config_handle, sizeof(LPVOID))) return ERROR_NOACCESS;
-    *config_handle = nullptr;
+    LPVOID zh = nullptr;
+    if (!tt_probe_poke_copy(config_handle, &zh, sizeof zh)) return ERROR_NOACCESS;
     DWORD err = 0;
     if (!is_local_server(unc_server, &err)) return err;
     std::u16string sec;
     if (!read_guest_wstr(section_name, sec, 256)) return ERROR_NOACCESS;
     if (sec.empty()) return ERROR_INVALID_PARAMETER;
+    std::u16string sec_up = upper_u16(sec);
     uintptr_t h = 0;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
+        if (!tt::try_alloc_probe(sizeof(decltype(es.cfg_handles)::value_type) + sizeof(void *) * 4u + 64u)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (uintptr_t)(0x4E430000u + es.next_cfg_handle++);
-        es.cfg_handles[h] = upper_u16(sec);
+        es.cfg_handles.emplace(h, std::move(sec_up));
     }
-    *config_handle = (LPVOID)h;
+    LPVOID out_h = (LPVOID)h;
+    if (!tt_probe_poke_copy(config_handle, &out_h, sizeof out_h)) {
+        auto &es = ext_state();
+        tt::ScopedLock lk(es.mu);
+        es.cfg_handles.erase(h);
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 

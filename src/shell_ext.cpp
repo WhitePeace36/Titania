@@ -2732,10 +2732,14 @@ static void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
 {
     if (!g || !out) return E_INVALIDARG_;
+    GUID gv;
+    if (!tt_probe_peek_copy(&gv, g, sizeof gv)) return E_POINTER;
+    WCHAR *z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
     WCHAR *s = (WCHAR *)co_alloc(39 * 2);
     if (!s) return (HRESULT)0x8007000E;
-    ((int (WINAPI *)(const GUID *, WCHAR *, int))tt_builtin_lookup("ole32", "StringFromGUID2"))(g, s, 39);
-    *out = s;
+    ((int (WINAPI *)(const GUID *, WCHAR *, int))tt_builtin_lookup("ole32", "StringFromGUID2"))(&gv, s, 39);
+    if (!tt_probe_poke_copy(out, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
     return 0;
 }
 struct IForegroundTransfer_ : tt::IUnknown {

@@ -1689,7 +1689,12 @@ static CDECL int tt_pcap_list_datalinks(PcapHandle *p, int **dlt_buf)
             }
             g_pcap_datalinks.insert(copy);
         }
-        *dlt_buf = copy;
+        if (!tt_probe_poke_copy(dlt_buf, &copy, sizeof copy)) {
+            bool owned = false;
+            { tt::ScopedLock l(g_pcap_lock); owned = g_pcap_datalinks.erase(copy) != 0; }
+            if (owned) tt_heap_free(copy);
+            return PCAP_ERROR;
+        }
         return n;
     }
     int *copy = (int *)tt_heap_alloc(sizeof(int), false);
@@ -1704,7 +1709,12 @@ static CDECL int tt_pcap_list_datalinks(PcapHandle *p, int **dlt_buf)
         }
         g_pcap_datalinks.insert(copy);
     }
-    *dlt_buf = copy;
+    if (!tt_probe_poke_copy(dlt_buf, &copy, sizeof copy)) {
+        bool owned = false;
+        { tt::ScopedLock l(g_pcap_lock); owned = g_pcap_datalinks.erase(copy) != 0; }
+        if (owned) tt_heap_free(copy);
+        return PCAP_ERROR;
+    }
     return 1;
 }
 
@@ -1736,7 +1746,12 @@ static CDECL int tt_pcap_list_tstamp_types(PcapHandle *p, int **tstamp_typesp)
             }
             g_pcap_tstamptypes.insert(copy);
         }
-        *tstamp_typesp = copy;
+        if (!tt_probe_poke_copy(tstamp_typesp, &copy, sizeof copy)) {
+            bool owned = false;
+            { tt::ScopedLock l(g_pcap_lock); owned = g_pcap_tstamptypes.erase(copy) != 0; }
+            if (owned) tt_heap_free(copy);
+            return PCAP_ERROR;
+        }
         return n;
     }
     int *copy = (int *)tt_heap_alloc(sizeof(int), false);
@@ -1751,7 +1766,12 @@ static CDECL int tt_pcap_list_tstamp_types(PcapHandle *p, int **tstamp_typesp)
         }
         g_pcap_tstamptypes.insert(copy);
     }
-    *tstamp_typesp = copy;
+    if (!tt_probe_poke_copy(tstamp_typesp, &copy, sizeof copy)) {
+        bool owned = false;
+        { tt::ScopedLock l(g_pcap_lock); owned = g_pcap_tstamptypes.erase(copy) != 0; }
+        if (owned) tt_heap_free(copy);
+        return PCAP_ERROR;
+    }
     return 1;
 }
 

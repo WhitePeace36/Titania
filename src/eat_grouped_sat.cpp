@@ -533,11 +533,11 @@ static WINAPI DWORD tt_SfpDeleteCatalog(const char *cat_name)
 
 static WINAPI BOOL tt_BeginFileMapEnumeration(DWORD flags, const BYTE *file_map, DWORD map_size, HANDLE *enum_out)
 {
-    if (!enum_out || !tt_mem_writable(enum_out, sizeof(*enum_out))) {
+    HANDLE zh = nullptr;
+    if (!enum_out || !tt_probe_poke_copy(enum_out, &zh, sizeof zh)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *enum_out = nullptr;
     if (map_size > 0 && (!file_map || !tt_mem_readable(file_map, map_size))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -546,9 +546,25 @@ static WINAPI BOOL tt_BeginFileMapEnumeration(DWORD flags, const BYTE *file_map,
     if (!e) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     {
         tt::ScopedLock g(g_sfc_mu);
+        if (!tt::try_alloc_probe(sizeof(decltype(g_sfc_enums)::value_type) + sizeof(void *) * 4u + 64u)) {
+            g.unlock();
+            delete e;
+            tt_set_last_error(ERR_OUTOFMEMORY_);
+            return FALSE;
+        }
         g_sfc_enums.insert(e);
     }
-    *enum_out = (HANDLE)e;
+    HANDLE out_h = (HANDLE)e;
+    if (!tt_probe_poke_copy(enum_out, &out_h, sizeof out_h)) {
+        bool owned = false;
+        {
+            tt::ScopedLock g(g_sfc_mu);
+            owned = g_sfc_enums.erase(e) != 0;
+        }
+        if (owned) delete e;
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3526,15 +3542,29 @@ static WINAPI HANDLE tt_CreateServiceEx(HANDLE scm, const WCHAR *svc_name, const
 static WINAPI DWORD tt_SubscribeServiceChangeNotifications(HANDLE svc, DWORD ev_type, void *cb, void *ctx, void **sub_out)
 {
     if (!svc) return ERR_INVALID_HANDLE_;
-    if (!cb || !sub_out || !tt_mem_writable(sub_out, sizeof(*sub_out))) return ERR_INVALID_PARAM_;
-    *sub_out = nullptr;
+    void *z = nullptr;
+    if (!cb || !sub_out || !tt_probe_poke_copy(sub_out, &z, sizeof z)) return ERR_INVALID_PARAM_;
     auto *s = new (std::nothrow) svc_change_sub{ svc, ev_type, cb, ctx };
     if (!s) return ERR_OUTOFMEMORY_;
     {
         tt::ScopedLock g(g_svc_sub_mu);
+        if (!tt::try_alloc_probe(sizeof(decltype(g_svc_subs)::value_type) + sizeof(void *) * 4u + 64u)) {
+            g.unlock();
+            delete s;
+            return ERR_OUTOFMEMORY_;
+        }
         g_svc_subs.insert(s);
     }
-    *sub_out = s;
+    void *pub = s;
+    if (!tt_probe_poke_copy(sub_out, &pub, sizeof pub)) {
+        bool owned = false;
+        {
+            tt::ScopedLock g(g_svc_sub_mu);
+            owned = g_svc_subs.erase(s) != 0;
+        }
+        if (owned) delete s;
+        return ERR_INVALID_PARAM_;
+    }
     return ERR_OK_;
 }
 
@@ -3949,32 +3979,54 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
                                                 void **sid_out)
 {
     if (sid_out) {
-        if (!tt_mem_writable(sid_out, sizeof *sid_out)) return ERR_INVALID_PARAM_;
-        *sid_out = nullptr;
+        void *z = nullptr;
+        if (!tt_probe_poke_copy(sid_out, &z, sizeof z)) return ERR_INVALID_PARAM_;
     }
     std::u16string nm, dp, ds;
     if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
     if (display && !read_wstr(display, 512, dp)) return ERR_INVALID_PARAM_;
     if (desc && !read_wstr(desc, 1024, ds)) return ERR_INVALID_PARAM_;
     DWORD rid = 0;
+    bool inserted = false;
     {
         tt::ScopedLock lk(g_iso_mu);
         auto it = g_iso_containers.find(nm);
         if (it != g_iso_containers.end()) rid = it->second.rid;
         else {
+            std::u16string nm_val;
+            if (!tt::try_str_reserve(nm_val, nm.size()) || !tt::try_hash_insert_probe(g_iso_containers))
+                return ERR_OUTOFMEMORY_;
+            nm_val = nm;
             rid = g_iso_next_rid++;
-            g_iso_containers[nm] = IsoContainerEntry{ nm, dp, ds, rid };
+            g_iso_containers.emplace(nm, IsoContainerEntry{ std::move(nm_val), std::move(dp), std::move(ds), rid });
+            inserted = true;
         }
     }
     if (sid_out) {
         /* S-1-15-2-<rid> AppContainer/Isolation SID (2 subauthorities) */
         BYTE *sid = (BYTE *)sechost_local_alloc(16);
-        if (!sid) return ERR_OUTOFMEMORY_;
+        if (!sid) {
+            if (inserted) {
+                tt::ScopedLock lk(g_iso_mu);
+                auto it = g_iso_containers.find(nm);
+                if (it != g_iso_containers.end() && it->second.rid == rid) g_iso_containers.erase(it);
+            }
+            return ERR_OUTOFMEMORY_;
+        }
         sid[0] = 1; sid[1] = 2; sid[7] = 15;
         DWORD sa0 = 2u;
         memcpy(sid + 8, &sa0, 4);
         memcpy(sid + 12, &rid, 4);
-        *sid_out = sid;
+        void *pub = sid;
+        if (!tt_probe_poke_copy(sid_out, &pub, sizeof pub)) {
+            sechost_local_free(sid);
+            if (inserted) {
+                tt::ScopedLock lk(g_iso_mu);
+                auto it = g_iso_containers.find(nm);
+                if (it != g_iso_containers.end() && it->second.rid == rid) g_iso_containers.erase(it);
+            }
+            return ERR_INVALID_PARAM_;
+        }
     }
     return ERR_OK_;
 }

@@ -5989,8 +5989,8 @@ static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provid
 
 static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_path, DWORD wim_type, DWORD wim_index, ULONGLONG *data_source_id)
 {
-    if (!data_source_id || !tt_mem_writable(data_source_id, sizeof(ULONGLONG))) return E_POINTER;
-    *data_source_id = 0;
+    ULONGLONG z = 0;
+    if (!data_source_id || !tt_probe_poke_copy(data_source_id, &z, sizeof z)) return E_POINTER;
     std::u16string vol, wim;
     if (!tt_read_guest_wstr(volume, vol) || vol.empty() || !tt_read_guest_wstr(wim_path, wim) || wim.empty())
         return E_INVALIDARG;
@@ -6004,10 +6004,15 @@ static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_pa
     ULONGLONG id = 0;
     {
         tt::ScopedLock lk(g_wof_lock);
+        if (!tt::try_alloc_probe(sizeof(decltype(g_wof_wims)::value_type) + sizeof(void *) * 4u + 64u)) return E_OUTOFMEMORY;
         id = g_wof_next_id++;
         g_wof_wims[id] = WofWimEntry{ id, std::move(vol), std::move(wim), wim_type, wim_index, false };
     }
-    *data_source_id = id;
+    if (!tt_probe_poke_copy(data_source_id, &id, sizeof id)) {
+        tt::ScopedLock lk(g_wof_lock);
+        g_wof_wims.erase(id);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

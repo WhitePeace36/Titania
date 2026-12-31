@@ -3313,6 +3313,7 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
         return (HRESULT_W705)0x8007000E;
     }
     id_val = id;
+    std::u16string id_key = id;
     {
         tt::ScopedLock lk(g_pkgdep_lock);
         if (!tt::try_hash_insert_probe(g_pkgdeps)) {
@@ -3322,7 +3323,14 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
         }
         g_pkgdeps.emplace(std::move(id), PkgDepEntry{ std::move(id_val), std::move(fam), std::move(full), {} });
     }
-    *depIdOut = dup;
+    if (!tt_probe_poke_copy(depIdOut, &dup, sizeof dup)) {
+        {
+            tt::ScopedLock lk(g_pkgdep_lock);
+            g_pkgdeps.erase(id_key);
+        }
+        tt_heap_free(dup);
+        return (HRESULT_W705)0x80070057;
+    }
     return 0;
 }
 
@@ -3347,11 +3355,11 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
                                                    HANDLE *ctxOut, WCHAR **pkgFullNameOut)
 {
     (void)options;
-    if (!ctxOut || !tt_mem_writable(ctxOut, sizeof(HANDLE))) return (HRESULT_W705)0x80070057;
-    *ctxOut = nullptr;
+    HANDLE zh = nullptr;
+    if (!ctxOut || !tt_probe_poke_copy(ctxOut, &zh, sizeof zh)) return (HRESULT_W705)0x80070057;
     if (pkgFullNameOut) {
-        if (!tt_mem_writable(pkgFullNameOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
-        *pkgFullNameOut = nullptr;
+        WCHAR *zw = nullptr;
+        if (!tt_probe_poke_copy(pkgFullNameOut, &zw, sizeof zw)) return (HRESULT_W705)0x80070057;
     }
     std::u16string id;
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
@@ -3380,9 +3388,21 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
             return (HRESULT_W705)0x8007000E;
         }
     }
+    HANDLE out_ctx = (HANDLE)k;
+    if ((pkgFullNameOut && !tt_probe_poke_copy(pkgFullNameOut, &dup, sizeof dup)) ||
+        !tt_probe_poke_copy(ctxOut, &out_ctx, sizeof out_ctx)) {
+        if (pkgFullNameOut) {
+            WCHAR *zw = nullptr;
+            (void)tt_probe_poke_copy(pkgFullNameOut, &zw, sizeof zw);
+        }
+        if (dup) tt_heap_free(dup);
+        {
+            tt::ScopedLock lk(g_pkgdep_lock);
+            g_pkgdep_ctxs.erase(k);
+        }
+        return (HRESULT_W705)0x80070057;
+    }
     g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
-    *ctxOut = (HANDLE)k;
-    if (pkgFullNameOut) *pkgFullNameOut = dup;
     return 0;
 }
 

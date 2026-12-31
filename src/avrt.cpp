@@ -213,7 +213,20 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
         next_handle += 4;
         handles.emplace(h, e);
     }
-    if (fresh) *index = idx;
+    if (fresh && !tt_probe_poke_copy(index, &idx, sizeof idx)) {
+        Entry *doomed = nullptr;
+        {
+            tt::ScopedLock sl(mm_lock);
+            auto it = handles.find(h);
+            if (it != handles.end() && it->second == e) {
+                doomed = it->second;
+                handles.erase(it);
+            }
+        }
+        delete doomed;
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
     return (HANDLE)h;
 }
 
@@ -546,6 +559,7 @@ int64_t advance(OrderGroup *g)
     return sat_add(deadline, 1);
 }
 
+void to_close(uintptr_t h, OrderCtx *c);
 BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, const WCHAR *task)
 {
     if (!ctx || !period || !id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -565,13 +579,18 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
         if (!read_task((const WCHAR *)safe_task.c_str(), &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return FALSE; }
     }
     /* the ranges MSDN gives; out of them: ERROR_INVALID_PARAMETER rather than a silent clamp */
-    int64_t p = *period;
+    int64_t p = 0;
+    if (!tt_probe_peek_copy(&p, period, sizeof p)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (p < TO_MIN || p > TO_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    int64_t t = !timeout || !*timeout ? (p > TO_MAX / 5 ? TO_MAX : 5 * p) : *timeout;
+    int64_t tv = 0;
+    if (timeout && !tt_probe_peek_copy(&tv, timeout, sizeof tv)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    int64_t t = !timeout || !tv ? (p > TO_MAX / 5 ? TO_MAX : 5 * p) : tv;
     if (t != TO_INFINITE && (t < TO_MIN || t > TO_MAX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     static const GUID null_guid{};
-    GUID g_id = *id;
+    GUID g_id{};
+    if (!tt_probe_peek_copy(&g_id, id, sizeof g_id)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     uintptr_t h = 0;
+    OrderCtx *my_c = nullptr;
     {
         tt::ScopedLock l(to_lock);
         to_reap_retired();
@@ -594,7 +613,7 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
         c->since = g->start;
         if (!tt::try_vec_grow(g->members, g->members.size() + 1u) ||
             !tt::try_vec_grow(to_groups, to_groups.size() + 1u) ||
-            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + 64u)) {
+            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
             l.unlock();
             delete c; delete g;
             tt_set_last_error(ERR_OUTOFMEMORY);
@@ -603,10 +622,21 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
         g->members.push_back(c);
         to_groups.push_back(g);
         h = to_new_handle();
+        my_c = c;
         to_handles.emplace(h, c);
     }
-    *id = g_id;
-    *ctx = (HANDLE)h;
+    HANDLE out_h = (HANDLE)h;
+    if (!tt_probe_poke_copy(id, &g_id, sizeof g_id) || !tt_probe_poke_copy(ctx, &out_h, sizeof out_h)) {
+        tt::ScopedLock l(to_lock);
+        auto it = to_handles.find(h);
+        if (it != to_handles.end() && it->second == my_c) {
+            my_c->g->dead = true;
+            my_c->g->listed = false;
+            to_close(h, my_c);
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -651,8 +681,13 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    GUID g_id = *id;
+    GUID g_id{};
+    if (!tt_probe_peek_copy(&g_id, id, sizeof g_id)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     uintptr_t h = 0;
+    OrderCtx *my_c = nullptr;
     {
         tt::ScopedLock l(to_lock);
         to_reap_retired();
@@ -667,7 +702,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
         c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
         c->since = mono_ns();
         if (!tt::try_vec_grow(g->members, g->members.size() + 1u) ||
-            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + 64u)) {
+            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
             l.unlock();
             delete c;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -676,9 +711,17 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
         g->members.push_back(c);
         g->refs++;
         h = to_new_handle();
+        my_c = c;
         to_handles.emplace(h, c);
     }
-    *ctx = (HANDLE)h;
+    HANDLE out_h = (HANDLE)h;
+    if (!tt_probe_poke_copy(ctx, &out_h, sizeof out_h)) {
+        tt::ScopedLock l(to_lock);
+        auto it = to_handles.find(h);
+        if (it != to_handles.end() && it->second == my_c) to_close(h, my_c);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_AvRtLeaveThreadOrderingGroup(HANDLE ctx)

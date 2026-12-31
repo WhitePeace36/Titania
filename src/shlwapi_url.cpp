@@ -1094,38 +1094,51 @@ static WINAPI HRESULT tt_UrlCanonicalizeA(const char *url, char *out, DWORD *len
 /* UrlCombine: out may be NULL to ask for the size (E_POINTER) */
 /* no buffer counts as zero units: E_POINTER and the size (bug: a zero-length buffer was bumped to
  * one unit and got a NUL; a NULL buffer with a count "succeeded" with nothing written) */
-static HRESULT combine_out(const wstr &pre, DWORD flags, wstr &r, DWORD *len, bool have_out)
-{
-    canonicalize(pre.c_str(), flags & ~F_FILE_USE_PATHURL, r);
-    DWORD cap = have_out ? *len : 0;
-    if (r.size() >= cap) { *len = (DWORD)r.size() + 1; return E_POINTER; }
-    *len = (DWORD)r.size();
-    return S_OK;
-}
 static WINAPI HRESULT tt_UrlCombineW(const WCHAR *base, const WCHAR *rel, WCHAR *out, DWORD *len, DWORD flags)
 {
     if (!base || !rel || !len) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    std::u16string b_in, r_in;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(base, b_in, false, &oom) || !tt_peek_guest_wstr(rel, r_in, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr pre, r;
-    combine(base, rel, flags, pre);
-    HRESULT hr = combine_out(pre, flags, r, len, out != nullptr);
-    if (hr == S_OK) put(out, r.c_str(), r.size(), r.size() + 1);
-    return hr;
+    combine((const WCHAR *)b_in.c_str(), (const WCHAR *)r_in.c_str(), flags, pre);
+    canonicalize(pre.c_str(), flags & ~F_FILE_USE_PATHURL, r);
+    if (!out || r.size() >= cap) {
+        DWORD need = (DWORD)r.size() + 1;
+        (void)tt_probe_poke_copy(len, &need, sizeof need);
+        return E_POINTER;
+    }
+    if (!tt_probe_poke_copy(out, r.c_str(), (r.size() + 1) * sizeof(WCHAR))) return E_POINTER;
+    DWORD written = (DWORD)r.size();
+    return tt_probe_poke_copy(len, &written, sizeof written) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_UrlCombineA(const char *base, const char *rel, char *out, DWORD *len, DWORD flags)
 {
     if (!base || !rel || !len) return E_INVALIDARG;
-    if (out && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return E_POINTER;
+    if (out && cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    std::string b_in, r_in;
+    bool oom = false;
+    if (!tt_peek_guest_astr(base, b_in, false, &oom) || !tt_peek_guest_astr(rel, r_in, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr pre, r;
     const bool dbcs = tt_acp_dbcs();
-    combine((dbcs ? to_w(base) : bytes_to_w(base)).c_str(),
-            (dbcs ? to_w(rel) : bytes_to_w(rel)).c_str(), flags, pre);
+    combine((dbcs ? to_w(b_in.c_str()) : bytes_to_w(b_in.c_str())).c_str(),
+            (dbcs ? to_w(r_in.c_str()) : bytes_to_w(r_in.c_str())).c_str(), flags, pre);
     canonicalize(pre.c_str(), flags & ~F_FILE_USE_PATHURL, r);
     std::string a = dbcs ? to_a(r.c_str()) : w_to_bytes(r);
-    DWORD cap = out ? *len : 0;
-    if (a.size() >= cap) { *len = (DWORD)a.size() + 1; return E_POINTER; }
-    *len = (DWORD)a.size();
-    put(out, a.c_str(), a.size(), a.size() + 1);
-    return S_OK;
+    if (!out || a.size() >= cap) {
+        DWORD need = (DWORD)a.size() + 1;
+        (void)tt_probe_poke_copy(len, &need, sizeof need);
+        return E_POINTER;
+    }
+    if (!tt_probe_poke_copy(out, a.c_str(), a.size() + 1)) return E_POINTER;
+    DWORD written = (DWORD)a.size();
+    return tt_probe_poke_copy(len, &written, sizeof written) ? S_OK : E_POINTER;
 }
 
 /* HashData / UrlHash: the buffers are not checked beyond NULL */
