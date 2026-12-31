@@ -7139,8 +7139,25 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
             SIZE_T k = 1;
             while (k < sizeof vec && i + k < n && ((uintptr_t)e[i + k].va & ~(uintptr_t)4095) == at + k * 4096 && at + k * 4096 - rlo < rsize) k++;
             vlo = at; vsize = k * 4096;
-            if (mincore(page, vsize, vec))   /* (one page without memory fails all) */
-                for (SIZE_T j = 0; j < k; j++) if (mincore((char *)page + j * 4096, 4096, &vec[j])) vec[j] = 0;
+            if (mincore(page, vsize, vec)) {   /* (one page without memory fails all) */
+                if (errno != ENOMEM || k <= 1) {
+                    memset(vec, 0, k);
+                } else {
+                    for (SIZE_T off = 0; off < k; ) {
+                        SIZE_T sub = k - off < 16 ? k - off : 16;
+                        char *a = (char *)page + off * 4096;
+                        if (mincore(a, sub * 4096, &vec[off])) {
+                            if (errno != ENOMEM || sub <= 1) {
+                                memset(&vec[off], 0, sub);
+                            } else {
+                                for (SIZE_T j = 0; j < sub; j++)
+                                    if (mincore(a + j * 4096, 4096, &vec[off + j])) vec[off + j] = 0;
+                            }
+                        }
+                        off += sub;
+                    }
+                }
+            }
         }
         const bool resident = (vec[(at - vlo) / 4096] & 1) && !tt_vm_page_ws_evicted(page);
         const bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);

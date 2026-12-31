@@ -5328,7 +5328,6 @@ int open_setup_log_fd(const char *u, bool erase)
 
 WINAPI BOOL tt_SetupOpenLog(BOOL erase)
 {
-    tt::ScopedLock l(setup_log_lock);
     ustr logp = windows_dir() + u"\\setupapi.log";
     if (!in_drive_c(logp)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
     make_dirs(windows_dir());
@@ -5339,7 +5338,10 @@ WINAPI BOOL tt_SetupOpenLog(BOOL erase)
     free(u);
     if (fd < 0) return FALSE;
     close(fd);
-    g_setup_log_refs++;
+    {
+        tt::ScopedLock l(setup_log_lock);
+        g_setup_log_refs++;
+    }
     set_error(0);
     return TRUE;
 }
@@ -5347,8 +5349,10 @@ WINAPI BOOL tt_SetupOpenLog(BOOL erase)
 BOOL setup_log_error_impl(const ustr *msg, DWORD severity)
 {
     if (severity >= LogSevMaximum) return FALSE;   /* Windows preserves LastError */
-    tt::ScopedLock l(setup_log_lock);
-    if (g_setup_log_refs <= 0) { set_error(1006 /* ERROR_FILE_INVALID */); return FALSE; }
+    {
+        tt::ScopedLock l(setup_log_lock);
+        if (g_setup_log_refs <= 0) { set_error(1006 /* ERROR_FILE_INVALID */); return FALSE; }
+    }
     if (!msg) return TRUE;
     ustr logp = windows_dir() + u"\\setupapi.log";
     if (!in_drive_c(logp)) { set_error(ERR_ACCESS_DENIED); return FALSE; }

@@ -62,10 +62,14 @@
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
+#include "util/plain_lock.h"
 #include "util/readdir.h"
 #include "util/readlink_str.h"
 #include "util/stale_temp.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/vdf.h"
 #include <algorithm>
 #include <dirent.h>
@@ -349,21 +353,65 @@ struct StageRec {
 };
 struct StageLock {
     static pthread_mutex_t mu;
+    static pthread_cond_t cv;
+    static bool busy;
+    static void release_gate(void *p) {
+        if (!p) return;
+        tt::PlainLock l(mu);
+        busy = false;
+        pthread_cond_signal(&cv);
+    }
+    static void close_fd_undo(void *p) {
+        if (!p) return;
+        tt::KeepErrno ke;
+        int f = (int)(intptr_t)p - 1;
+        flock(f, LOCK_UN);
+        close(f);
+    }
+    tt::UnwindUndo gate_undo_;
+    tt::UnwindUndo fd_undo_;
     int fd = -1;
-    explicit StageLock(const char *prefix) {
-        pthread_mutex_lock(&mu);
+    explicit StageLock(const char *prefix)
+        : gate_undo_((void *)nullptr, release_gate, true),
+          fd_undo_((void *)nullptr, close_fd_undo, true) {
+        /* Single-flight in-process gate: keeps tt_nosuspend == 0 across blocking flock, copy, and fsync. */
+        {
+            tt::ScopedLock l(mu);
+            while (busy) pthread_cond_wait(&cv, &mu);
+            busy = true;
+            gate_undo_.held((void *)&busy);
+        }
         if (prefix && *prefix) {
             std::string lp = std::string(prefix) + "/.titania-stage.lock";
-            fd = tt_open_eintr(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+            {
+                tt::NoStop ns;
+                fd = tt_open_eintr(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+                if (fd >= 0) fd_undo_.held((void *)(intptr_t)(fd + 1));
+            }
             if (fd >= 0) tt_flock_eintr_blocked(fd, LOCK_EX);
         }
     }
     ~StageLock() {
-        if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
-        pthread_mutex_unlock(&mu);
+        if (fd >= 0) {
+            tt::NoStop ns;
+            fd_undo_.end();
+            flock(fd, LOCK_UN);
+            close(fd);
+            fd = -1;
+        }
+        {
+            tt::ScopedLock l(mu);
+            busy = false;
+            gate_undo_.end();
+            pthread_cond_signal(&cv);
+        }
     }
+    StageLock(const StageLock &) = delete;
+    StageLock &operator=(const StageLock &) = delete;
 };
 pthread_mutex_t StageLock::mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t StageLock::cv = PTHREAD_COND_INITIALIZER;
+bool StageLock::busy = false;
 
 /* src copied into dirfd under a temporary name, tmp */
 static bool stage_copy_at(int dirfd, const char *src, char (&tmp)[128], struct stat *src_st_out, struct stat *dst_st_out)

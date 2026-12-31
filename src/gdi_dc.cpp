@@ -265,7 +265,7 @@ gdi_dc *tt_gdi::new_dc(int kind)
     if (kind == 1) {
         dc->win_dc_next = win_dc_head;
         if (win_dc_head) win_dc_head->win_dc_prev = dc;
-        win_dc_head = dc;
+        __atomic_store_n(&win_dc_head, dc, __ATOMIC_RELEASE);
         dc->in_win_dcs = true;
     }
     return dc;
@@ -627,7 +627,7 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn =
     auto late_slot = [&]() -> gdi_late_bits * { return multi ? multi->slot() : late; };
     if (dc->in_win_dcs) {
         if (dc->win_dc_prev) dc->win_dc_prev->win_dc_next = dc->win_dc_next;
-        else win_dc_head = dc->win_dc_next;
+        else __atomic_store_n(&win_dc_head, dc->win_dc_next, __ATOMIC_RELEASE);
         if (dc->win_dc_next) dc->win_dc_next->win_dc_prev = dc->win_dc_prev;
         dc->win_dc_prev = dc->win_dc_next = nullptr;
         dc->in_win_dcs = false;
@@ -1948,15 +1948,44 @@ static WINAPI TT_NOSP BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD
     if (__builtin_expect(dc->mf && dc->type == G_ENHMETADC, 0)) dc_mf_xform_cold(dc, f, mode, true);
     return TRUE;
 }
+static WINAPI __attribute__((noinline)) TT_NOSP BOOL combine_transform_scale(XFORM_ *out, const XFORM_ *sa, const XFORM_ *sb)
+{
+    XFORM_ r;
+    double bm11 = (double)sb->eM11;
+    r.eM11 = (float)((double)sa->eM11 * bm11);
+    r.eM12 = 0.0f;
+    r.eM21 = 0.0f;
+    r.eDx = (float)(off_term(sa->eDx, bm11) + (double)sb->eDx);
+    double bm22 = (double)sb->eM22;
+    r.eM22 = (float)((double)sa->eM22 * bm22);
+    r.eDy = (float)(off_term(sa->eDy, bm22) + (double)sb->eDy);
+    memcpy(out, &r, sizeof r);
+    return TRUE;
+}
+static WINAPI __attribute__((noinline)) BOOL combine_transform_slow(XFORM_ *out, const XFORM_ *sa, const XFORM_ *sb)
+{
+    gdi_xform r = mul({ sa->eM11, sa->eM12, sa->eM21, sa->eM22, sa->eDx, sa->eDy },
+                      { sb->eM11, sb->eM12, sb->eM21, sb->eM22, sb->eDx, sb->eDy });
+    XFORM_ res = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
+    memcpy(out, &res, sizeof res);
+    return TRUE;
+}
 static WINAPI TT_NOSP BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
 {
     if (!out || !a || !b || !tt_mem_writable(out, sizeof *out) || !tt_mem_readable(a, sizeof *a) || !tt_mem_readable(b, sizeof *b)) return FALSE;
-    XFORM_ sa = *a, sb = *b;
-    /* Win11 (x64 and WOW64) fails a first offset of 2^32 or more; the second one and the matrix are not limited */
-    if (std::fabs((double)sa.eDx) >= 4294967296.0 || std::fabs((double)sa.eDy) >= 4294967296.0) return FALSE;
-    gdi_xform r = mul({ sa.eM11, sa.eM12, sa.eM21, sa.eM22, sa.eDx, sa.eDy }, { sb.eM11, sb.eM12, sb.eM21, sb.eM22, sb.eDx, sb.eDy });
-    *out = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
-    return TRUE;
+    uint32_t sa[6], sb[6];
+    memcpy(sa, a, sizeof sa);
+    memcpy(sb, b, sizeof sb);
+    /* Win11 (x64 and WOW64) fails a first offset of 2^32 or more (including +/-Inf, excluding NaN). */
+    uint32_t dx_abs = sa[4] & 0x7FFFFFFFu, dy_abs = sa[5] & 0x7FFFFFFFu;
+    if ((dx_abs >= 0x4F800000u && dx_abs <= 0x7F800000u) ||
+        (dy_abs >= 0x4F800000u && dy_abs <= 0x7F800000u)) return FALSE;
+    XFORM_ xa, xb;
+    memcpy(&xa, sa, sizeof xa);
+    memcpy(&xb, sb, sizeof xb);
+    if (((sa[1] | sa[2] | sb[1] | sb[2]) & 0x7FFFFFFFu) != 0)
+        return combine_transform_slow(out, &xa, &xb);
+    return combine_transform_scale(out, &xa, &xb);
 }
 
 /* ---- device capabilities */

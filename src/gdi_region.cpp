@@ -2266,7 +2266,7 @@ static WINAPI __attribute__((noinline)) BOOL end_paint_impl(HWND h, const PAINTS
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps) { return end_paint_impl(h, ps); }
-static WINAPI BOOL tt_GdiFlush(void)
+static WINAPI __attribute__((noinline)) BOOL gdi_flush_slow(void)
 {
     std::vector<pending_present> jobs;
     {
@@ -2276,6 +2276,13 @@ static WINAPI BOOL tt_GdiFlush(void)
     }
     dispatch_presents(jobs);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GdiFlush(void)
+{
+    if (!__atomic_load_n(&win_dc_head, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_ACQUIRE))
+        return TRUE;
+    return gdi_flush_slow();
 }
 static void refresh_held_dirty_locked(void)
 {

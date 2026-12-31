@@ -27568,3 +27568,9 @@ src/file_map.cpp                       ^test_ph1_ion_p3_scale_1440\b
 src/registry.cpp                       ^test_ph1_ion_p3_scale_1440\b
 src/dnsapi.cpp                         ^test_ph1_ion_p3_scale_1440\b
 tests/test_ph1_ion_p3_scale_1440.c     ^test_ph1_ion_p3_scale_1440\b
+src/setupapi_inf.cpp                   ^test_sib_ph1_lck_p3_1440\b
+src/proton.cpp                         ^test_sib_ph1_lck_p3_1440\b
+src/kernel32_ext.cpp                   ^test_sib_ph1_lck_p3_1440\b
+src/gdi_dc.cpp                         ^test_sib_ph1_lck_p3_1440\b
+src/gdi_region.cpp                     ^test_sib_ph1_lck_p3_1440\b
+tests/test_sib_ph1_lck_p3_1440.c       ^test_sib_ph1_lck_p3_1440\b
