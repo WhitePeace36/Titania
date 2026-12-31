@@ -48,6 +48,9 @@ WINAPI void *tt_sync_fls_get(DWORD i);
 WINAPI BOOL tt_sync_fls_set(DWORD i, void *v);
 WINAPI HANDLE tt_sync_create_sem(void *sa, LONG init, LONG max, const WCHAR *name);
 WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev);
+#if TT_64
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+#endif
 }
 
 namespace {
@@ -311,9 +314,20 @@ static WINAPI __attribute__((noinline, cold)) void ms_futex_wait(uint32_t *w, ui
 {
     tt_wait_syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
 }
-static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w)
+#if TT_64
+static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all_trace(uint32_t *w)
 {
-    syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+    tt_wake_syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+}
+#endif
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w)
+{
+#if TT_64
+    if (__builtin_expect(tt_frame_trace != 0, 0)) { ms_futex_wake_all_trace(w); return; }
+    tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)w, FUTEX_WAKE_PRIVATE, INT32_MAX, 0, 0, 0);
+#else
+    tt_wake_syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+#endif
 }
 #if !TT_64
 /* i386: Windows aligns a barrier to 4 only, so state may straddle a cache line, where lock cmpxchg8b is a split

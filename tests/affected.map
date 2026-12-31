@@ -27454,3 +27454,10 @@ src/bcryptprimitives.cpp               ^test_ph1_abi_rng_ddraw_rtwq_1440\b
 src/ddraw.cpp                          ^test_ph1_abi_rng_ddraw_rtwq_1440\b
 src/rtworkq.cpp                        ^test_ph1_abi_rng_ddraw_rtwq_1440\b
 tests/test_ph1_abi_rng_ddraw_rtwq_1440.c ^test_ph1_abi_rng_ddraw_rtwq_1440\b
+src/d2d1_internal.h                    ^test_h68_p1_perf1_1440\b
+src/d2d1.cpp                           ^test_h68_p1_perf1_1440\b
+src/rtl_sync.cpp                       ^test_h68_p1_perf1_1440\b
+src/kernel32_vm.cpp                    ^test_h68_p1_perf1_1440\b
+src/ntdll_thread.cpp                   ^test_h68_p1_perf1_1440\b
+src/user32_misc.cpp                    ^test_h68_p1_perf1_1440\b
+tests/test_h68_p1_perf1_1440.c         ^test_h68_p1_perf1_1440\b

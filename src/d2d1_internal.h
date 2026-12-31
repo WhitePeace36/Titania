@@ -818,108 +818,12 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src);
-/* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 and returns `at` by value in EAX so callers never take
- * a local stack address (&at), avoiding -fstack-protector-strong __stack_chk_fail@PLT and 10 BB0 XMM6-15 spills.
+void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src);
+/* Out-of-line WINAPI TT_NOSP helpers (src/d2d1.cpp): ms_abi preserves XMM6-15, returns `at` by value in EAX so callers
+ * never take a local stack address (&at), and avoids 6-TU duplication + BB0 XMM spills/canaries.
  * Lock acquisition/release and tt_unwind_locks push/pop run atomically under tt::NoStop (no mutex leak on TerminateThread). */
-static unsigned WINAPI __attribute__((noinline)) flock_enter_ms(Factory *f, uintptr_t fp)
-{
-    unsigned at_out = 0xFFFFFFFFu;
-    auto publish = [&]() {
-        Factory *prev = t_flock_factory.get();
-        if (f->flock_depth == 0) {
-            f->prev_flock = prev;
-            if (!f->nested_prev.empty()) f->nested_prev.clear();
-        } else if (__builtin_expect(prev != f, 0)) {
-            if (tt::try_vec_grow(f->nested_prev, f->nested_prev.size() + 1))
-                f->nested_prev.push_back({ f->flock_depth, prev });
-        }
-        f->flock_depth++;
-        t_flock_factory.set(f);
-        unsigned n = tt_unwind_locks.n;
-        at_out = n;
-        if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-            tt_unwind_locks.e[n] = { fp, f,
-                [](void *p) {
-                    if (p) {
-                        Factory *ff = (Factory *)p;
-                        std::vector<tt::IUnknown *> v;
-                        if (!--ff->flock_depth) {
-                            if (t_flock_factory.get() == ff) t_flock_factory.set(ff->prev_flock);
-                            ff->prev_flock = nullptr;
-                            if (!tt_unwind_ending && !ff->nested_prev.empty()) ff->nested_prev.clear();
-                            if (!tt_unwind_ending && !ff->dropped_faces.empty()) v.swap(ff->dropped_faces);
-                        } else if (!tt_unwind_ending && !ff->nested_prev.empty() && ff->nested_prev.back().first == ff->flock_depth) {
-                            t_flock_factory.set(ff->nested_prev.back().second);
-                            ff->nested_prev.pop_back();
-                        }
-                        ff->lock.unlock();
-                        if (!v.empty()) release_dropped_faces(v);
-                    }
-                }, ++tt_unwind_seq };
-            tt_unwind_locks.n = n + 1;
-        }
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    };
-    {
-        tt::NoStop ns;
-        if (f->lock.try_lock()) { publish(); return at_out; }
-    }
-    tt::may_end();
-    for (;;) {
-        tt::NoStop ns;
-        if (f->lock.wait()) { publish(); return at_out; }
-    }
-}
-/* Release drained guest font-face refs under UnwindUndo so an SEH unwind neither leaks the vector nor drops remaining refs. */
-struct FaceDrain {
-    std::vector<tt::IUnknown *> v;
-    size_t i = 0;
-};
-static void face_drain_run(void *p)
-{
-    auto *dr = static_cast<FaceDrain *>(p);
-    if (dr->i < dr->v.size()) {
-        tt::UnwindUndo u(dr, face_drain_run);
-        while (dr->i < dr->v.size()) {
-            tt::IUnknown *f = dr->v[dr->i++];
-            tt::com_release_safe(f);
-        }
-        u.end();
-    }
-    delete dr;
-}
-static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src)
-{
-    auto *d = new (std::nothrow) FaceDrain();
-    if (!d) {
-        for (size_t i = 0; i < src.size(); i++) tt::com_release_safe(src[i]);
-        std::vector<tt::IUnknown *>().swap(src);
-        return;
-    }
-    d->v.swap(src);
-    face_drain_run(d);
-}
-static void WINAPI __attribute__((noinline)) flock_leave_ms(Factory *f, unsigned at)
-{
-    std::vector<tt::IUnknown *> v;
-    {
-        tt::NoStop ns;
-        if (!--f->flock_depth) {
-            t_flock_factory.set(f->prev_flock);
-            f->prev_flock = nullptr;
-            if (!f->nested_prev.empty()) f->nested_prev.clear();
-            if (!f->dropped_faces.empty()) v.swap(f->dropped_faces);
-        } else if (__builtin_expect(!f->nested_prev.empty() && f->nested_prev.back().first == f->flock_depth, 0)) {
-            t_flock_factory.set(f->nested_prev.back().second);
-            f->nested_prev.pop_back();
-        }
-        f->lock.unlock();
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-    }
-    if (__builtin_expect(!v.empty(), 0)) release_dropped_faces(v);
-}
+unsigned WINAPI TT_NOSP flock_enter_ms(Factory *f, uintptr_t fp);
+void WINAPI TT_NOSP flock_leave_ms(Factory *f, unsigned at);
 /* the factory lock (multi-threaded factories) around everything that touches shared state;
  * re-entrant FLock on the same factory is a zero-cost inline no-op since the outer FLock owns the mutex & unwind slot */
 struct FLock {

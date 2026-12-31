@@ -41,6 +41,7 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 
 /* ------------------------------------------------------------------ misc user32 */
 
@@ -651,7 +652,7 @@ HANDLE alloc_user_handle_locked(int obj_idx, uint8_t flags, DWORD access, uint64
 uint64_t find_live_thread_serial_desk(DWORD tid)
 {
     if (tid == 0) return 0;
-    if (tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (tt_thread *me = tt_thread_has_teb_ms() ? tt_current() : nullptr;
         me && me->tid == tt_linux_id(tid) && !me->finished)
         return me->serial;
     uint64_t ser = 0;
@@ -945,6 +946,11 @@ bool tt_user32::is_interactive_winsta(void)
     ensure_user_objects_init();
     return __atomic_load_n(&process_winsta_interactive, __ATOMIC_ACQUIRE);
 }
+static WINAPI __attribute__((noinline, cold)) HANDLE get_thread_desktop_slow_ms(uint64_t ser)
+{
+    tt::ScopedFastRdLock l(user_objects_lock);
+    return thread_desktop_locked(ser);
+}
 static WINAPI TT_NOSP HANDLE tt_GetThreadDesktop(DWORD t)
 {
     ensure_user_objects_init();
@@ -952,8 +958,7 @@ static WINAPI TT_NOSP HANDLE tt_GetThreadDesktop(DWORD t)
     if (!ser) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (__builtin_expect(__atomic_load_n(&thread_desktop_count, __ATOMIC_ACQUIRE) == 0, 1))
         return (HANDLE)(uintptr_t)0x4E01;
-    tt::ScopedFastRdLock l(user_objects_lock);
-    return thread_desktop_locked(ser);
+    return get_thread_desktop_slow_ms(ser);
 }
 void tt_user32::desktop_thread_exit(tt_thread *t)
 {

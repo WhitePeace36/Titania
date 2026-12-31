@@ -189,24 +189,152 @@ bool WINAPI TT_NOSP live_contains(const void *iface)
     return s->map.count(iface) != 0;
 }
 
+/* Release drained guest font-face refs under UnwindUndo so an SEH unwind neither leaks the vector nor drops remaining refs. */
+struct FaceDrain {
+    std::vector<tt::IUnknown *> v;
+    size_t i = 0;
+};
+static void face_drain_run(void *p)
+{
+    auto *dr = static_cast<FaceDrain *>(p);
+    if (dr->i < dr->v.size()) {
+        tt::UnwindUndo u(dr, face_drain_run);
+        while (dr->i < dr->v.size()) {
+            tt::IUnknown *f = dr->v[dr->i++];
+            tt::com_release_safe(f);
+        }
+        u.end();
+    }
+    delete dr;
+}
+void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src)
+{
+    auto *d = new (std::nothrow) FaceDrain();
+    if (!d) {
+        for (size_t i = 0; i < src.size(); i++) tt::com_release_safe(src[i]);
+        std::vector<tt::IUnknown *>().swap(src);
+        return;
+    }
+    d->v.swap(src);
+    face_drain_run(d);
+}
+static void WINAPI __attribute__((noinline, cold)) flock_push_nested_ms(Factory *f, Factory *prev)
+{
+    if (tt::try_vec_grow(f->nested_prev, f->nested_prev.size() + 1))
+        f->nested_prev.push_back({ f->flock_depth, prev });
+}
+static void flock_unwind_drop(void *p)
+{
+    if (p) {
+        Factory *ff = (Factory *)p;
+        std::vector<tt::IUnknown *> v;
+        if (!--ff->flock_depth) {
+            if (t_flock_factory.get() == ff) t_flock_factory.set(ff->prev_flock);
+            ff->prev_flock = nullptr;
+            if (!tt_unwind_ending && !ff->nested_prev.empty()) ff->nested_prev.clear();
+            if (!tt_unwind_ending && !ff->dropped_faces.empty()) v.swap(ff->dropped_faces);
+        } else if (!tt_unwind_ending && !ff->nested_prev.empty() && ff->nested_prev.back().first == ff->flock_depth) {
+            t_flock_factory.set(ff->nested_prev.back().second);
+            ff->nested_prev.pop_back();
+        }
+        ff->lock.unlock();
+        if (!v.empty()) release_dropped_faces(v);
+    }
+}
+static inline __attribute__((always_inline)) unsigned flock_publish(Factory *f, uintptr_t fp)
+{
+    Factory *prev = t_flock_factory.get();
+    if (f->flock_depth == 0) {
+        f->prev_flock = prev;
+        if (__builtin_expect(!f->nested_prev.empty(), 0)) f->nested_prev.clear();
+    } else if (__builtin_expect(prev != f, 0)) {
+        flock_push_nested_ms(f, prev);
+    }
+    f->flock_depth++;
+    t_flock_factory.set(f);
+    unsigned n = tt_unwind_locks.n;
+    if (__builtin_expect(n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e, 1)) {
+        tt_unwind_locks.e[n] = { fp, f, flock_unwind_drop, ++tt_unwind_seq };
+        tt_unwind_locks.n = n + 1;
+    }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    return n;
+}
+unsigned WINAPI TT_NOSP __attribute__((noinline)) flock_enter_ms(Factory *f, uintptr_t fp)
+{
+    {
+        tt::NoStop ns;
+        if (__builtin_expect(f->lock.try_lock(), 1)) return flock_publish(f, fp);
+    }
+    tt::may_end();
+    for (;;) {
+        tt::NoStop ns;
+        if (f->lock.wait()) return flock_publish(f, fp);
+    }
+}
+static void WINAPI __attribute__((noinline, cold)) flock_leave_drain_ms(Factory *f, unsigned at)
+{
+    std::vector<tt::IUnknown *> v;
+    {
+        tt::NoStop ns;
+        if (!--f->flock_depth) {
+            t_flock_factory.set(f->prev_flock);
+            f->prev_flock = nullptr;
+            if (!f->nested_prev.empty()) f->nested_prev.clear();
+            v.swap(f->dropped_faces);
+        }
+        f->lock.unlock();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+    }
+    if (!v.empty()) release_dropped_faces(v);
+}
+static void WINAPI __attribute__((noinline, cold)) flock_pop_nested_ms(Factory *f)
+{
+    if (!f->nested_prev.empty() && f->nested_prev.back().first == f->flock_depth) {
+        t_flock_factory.set(f->nested_prev.back().second);
+        f->nested_prev.pop_back();
+    }
+}
+void WINAPI TT_NOSP __attribute__((noinline)) flock_leave_ms(Factory *f, unsigned at)
+{
+    if (__builtin_expect(f->flock_depth == 1 && !f->dropped_faces.empty(), 0)) {
+        flock_leave_drain_ms(f, at);
+        return;
+    }
+    tt::NoStop ns;
+    if (!--f->flock_depth) {
+        t_flock_factory.set(f->prev_flock);
+        f->prev_flock = nullptr;
+        if (__builtin_expect(!f->nested_prev.empty(), 0)) f->nested_prev.clear();
+    } else if (__builtin_expect(!f->nested_prev.empty(), 0)) {
+        flock_pop_nested_ms(f);
+    }
+    f->lock.unlock();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+}
 /* ---- the factory ---- */
 void factory_addref(Factory *f) { f->AddRef(); }
 void factory_release(Factory *f) { f->Release(); }
 ID2D1Factory *factory_iface(Factory *f) { return f; }
 
+static HRESULT WINAPI __attribute__((noinline, cold)) factory_qi_multithread_ms(Factory *f, void **out)
+{
+    auto *mt = new (std::nothrow) Multithread(f);
+    if (!mt) return E_OUTOFMEMORY;
+    void *p = static_cast<ID2D1Multithread *>(mt);
+    if (!d2d_poke_ptr_ms(out, p)) { mt->Release(); return E_POINTER; }
+    return S_OK;
+}
 HRESULT WINAPI TT_NOSP Factory::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!d2d_poke_ptr_ms(out, nullptr)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     GUID g;
     if (!piid || !tt_peek_copy(&g, piid, sizeof g)) return E_POINTER;
-    if (g == IID_ID2D1Multithread) {
-        auto *mt = new (std::nothrow) Multithread(this);
-        if (!mt) return E_OUTOFMEMORY;
-        void *p = static_cast<ID2D1Multithread *>(mt);
-        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, p)) { mt->Release(); return E_POINTER; }
-        return S_OK;
-    }
+    if (__builtin_expect(g == IID_ID2D1Multithread, 0))
+        return factory_qi_multithread_ms(this, out);
     static constexpr const GUID *const k_iids[] = {
         &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2, &IID_ID2D1Factory3, &IID_ID2D1Factory4,
         &IID_ID2D1Factory5, &IID_ID2D1Factory6, &IID_ID2D1Factory7, &IID_ID2D1Factory8

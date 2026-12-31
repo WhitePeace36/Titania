@@ -1411,17 +1411,9 @@ static WINAPI TT_NOSP NTSTATUS tt_NtFlushWriteBuffer(void) { __sync_synchronize(
 
 /* ================================================================== tokens */
 
-static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_open_process_token_inner(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
-#if !TT_64
-    { HANDLE zero = NULL; if (!tt_poke_copy(token, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
-#endif
-    if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (process != (HANDLE)(LONG_PTR)-1) {
-        LONG_PTR v = (LONG_PTR)process;
-        if (v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref any = tt::handle(process, 0);
         if (!any) return ST_INVALID_HANDLE;
         if (any->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
@@ -1437,8 +1429,7 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
     }
     return ST_SUCCESS;
 }
-static WINAPI TT_NOSP NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
-static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
+static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
@@ -1446,9 +1437,16 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
     { HANDLE zero = NULL; if (!tt_poke_copy(token, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
 #endif
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
+    if (process != (HANDLE)(LONG_PTR)-1) {
+        LONG_PTR v = (LONG_PTR)process;
+        if (v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
+    }
+    return nt_open_process_token_inner(process, access, attrs, token);
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
+static WINAPI __attribute__((noinline)) NTSTATUS nt_open_thread_token_inner(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
+{
     if (thread != (HANDLE)(LONG_PTR)-2) {
-        LONG_PTR v = (LONG_PTR)thread;
-        if (v == -1 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref any = tt::handle(thread, 0);
         if (!any) return ST_INVALID_HANDLE;
         if (any->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
@@ -1463,6 +1461,20 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
         return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
+}
+static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
+#if !TT_64
+    { HANDLE zero = NULL; if (!tt_poke_copy(token, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
+#endif
+    if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
+    if (thread != (HANDLE)(LONG_PTR)-2) {
+        LONG_PTR v = (LONG_PTR)thread;
+        if (v == -1 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
+    }
+    return nt_open_thread_token_inner(thread, access, as_self, attrs, token);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }
 

@@ -157,11 +157,31 @@ static WINAPI __attribute__((noinline, cold)) void mem_lock_slow_ms(void)
     }
     errno = se;
 }
-static WINAPI __attribute__((noinline, cold)) void mem_lock_wake_ms(void)
+#if defined(__x86_64__)
+extern "C" {
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+}
+static WINAPI __attribute__((noinline, cold)) void mem_lock_wake_trace_ms(void)
 {
     int se = errno;
-    syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    tt_wake_syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     errno = se;
+}
+#endif
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void mem_lock_wake_ms(void)
+{
+#if defined(__x86_64__)
+    if (__builtin_expect(tt_frame_trace != 0 && !tt_in_fault_handler, 0)) { mem_lock_wake_trace_ms(); return; }
+    tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)&mem_lock, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+#else
+    int se = errno;
+    if (__builtin_expect(tt_in_fault_handler != 0, 0))
+        syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    else
+        tt_wake_syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    errno = se;
+#endif
 }
 static WINAPI __attribute__((noinline, cold)) void mem_nosuspend_slow_ms(void) { tt_nosuspend_leave_slow(); }
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void);
@@ -1485,12 +1505,6 @@ static WINAPI void region_set_single_locked(region_node *n, uint8_t *a, size_t l
     }
 }
 
-#if defined(__x86_64__)
-extern "C" {
-WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
-WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
-}
-#endif
 static inline __attribute__((always_inline)) long vm_mprotect_raw(void *a, size_t len, int prot)
 {
 #if defined(__x86_64__)
