@@ -1089,30 +1089,30 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     std::unordered_map<MaskKey, MaskSlot, BytesHash<MaskKey>> masks;
     std::list<MaskKey> lru;   /* least recently used first */
     size_t mask_bytes = 0;
-    void mask_erase(std::unordered_map<MaskKey, MaskSlot, BytesHash<MaskKey>>::iterator it)
+    bool mask_erase(std::unordered_map<MaskKey, MaskSlot, BytesHash<MaskKey>>::iterator it)
     {
-        mask_bytes -= it->second.bytes();
         void *srv = it->second.srv, *tex = it->second.tex;
-        lru.erase(it->second.pos);
-        masks.erase(it);
         bool defer = false;
-        {
+        if (srv || tex) {
             tt::ScopedLock ql(q_mu);
             if (has_cmds || active_submits > 0) {
                 size_t need = mask_retire.size() + (srv ? 1u : 0u) + (tex ? 1u : 0u);
-                if (tt::try_vec_grow(mask_retire, need)) {
-                    if (srv) mask_retire.push_back(srv);
-                    if (tex) mask_retire.push_back(tex);
-                    defer = true;
-                }
+                if (!tt::try_vec_grow(mask_retire, need)) return false;
+                if (srv) mask_retire.push_back(srv);
+                if (tex) mask_retire.push_back(tex);
+                defer = true;
             }
         }
-        if (!defer) {
+        mask_bytes -= it->second.bytes();
+        lru.erase(it->second.pos);
+        masks.erase(it);
+        if (!defer && (srv || tex)) {
             tt::UnwindUndo tex_u(tex, d3d::rel_unwind);
             d3d::release(srv);
             tex_u.end();
             d3d::release(tex);
         }
+        return true;
     }
     MaskSlot &mask_insert(const MaskKey &k, const MaskSlot &slot)
     {
@@ -1140,7 +1140,8 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     void masks_trim(size_t budget)
     {
         if (tiles) return;
-        while ((mask_bytes > budget || masks.size() >= MASK_CACHE_ENTRIES) && !lru.empty()) mask_erase(masks.find(lru.front()));
+        while ((mask_bytes > budget || masks.size() >= MASK_CACHE_ENTRIES) && !lru.empty())
+            if (!mask_erase(masks.find(lru.front()))) break;
     }
     UINT64 max_texture_memory = ~0ull;
     Device(Factory *f, bool own_) : factory(f), own(own_)

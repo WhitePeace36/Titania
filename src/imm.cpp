@@ -1553,6 +1553,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
                 continue;
             } else {
                 if (it == assoc.end() && !tt::try_hash_insert_probe(assoc)) {
+                    imm_sync_hwnd_state_locked();
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return 2;
                 }

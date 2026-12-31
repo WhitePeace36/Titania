@@ -1549,7 +1549,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             }
             FLock l(factory);
             if (!check_open()) return;
-            for (UINT32 i = 0; i < k; i++) add_bezier_locked(tmp.p[i]);
+            for (UINT32 i = 0; i < k; i++) if (!add_bezier_locked(tmp.p[i])) return;
             off += k;
         }
     }
@@ -1598,7 +1598,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
                 Pt p0 = fig().pts.back(), p1 = { tmp.p[i].point1.x, tmp.p[i].point1.y }, p2 = { tmp.p[i].point2.x, tmp.p[i].point2.y };
                 Pt c1 = p0 + (p1 - p0) * (2.0f / 3), c2 = p2 + (p1 - p2) * (2.0f / 3);
                 D2D1_BEZIER_SEGMENT b = { { c1.x, c1.y }, { c2.x, c2.y }, { p2.x, p2.y } };
-                add_bezier_locked(b);
+                if (!add_bezier_locked(b)) return;
             }
             off += k;
         }

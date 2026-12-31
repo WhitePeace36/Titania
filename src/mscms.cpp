@@ -2276,7 +2276,7 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR 
     }
     auto &vec = it->second;
     for (const auto &s : vec)
-        if (lower_ascii(s) == lbn) return TRUE;
+        if (s.size() == lbn.size() && !strncasecmp(s.c_str(), lbn.c_str(), s.size())) return TRUE;
     if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;

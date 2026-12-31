@@ -2337,18 +2337,19 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
             bool inserted[128] = {};
             for (UINT i = 0; i < count; i++) {
                 UINT k = src_slot + i;
-                auto it = map.find(k);
-                if (it == map.end()) {
+                if (map.find(k) == map.end()) {
                     if (!tt::try_hash_insert_probe(map)) {
                         for (UINT j = 0; j < i; j++)
                             if (j < 128u && inserted[j]) map.erase(src_slot + j);
                         return E_OUTOFMEMORY;
                     }
-                    map.emplace(k, slot_rebind{ dst_slot + i });
+                    map.emplace(k, slot_rebind{});
                     if (i < 128u) inserted[i] = true;
-                } else {
-                    it->second = { dst_slot + i };
                 }
+            }
+            for (UINT i = 0; i < count; i++) {
+                UINT k = src_slot + i;
+                map.find(k)->second = { dst_slot + i };
                 if (has_slot(k, kind)) any = true;
             }
         }
@@ -2368,19 +2369,18 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
             bool inserted[128] = {};
             for (UINT i = 0; i < count; i++) {
                 UINT k = src + i;
-                auto it = map.find(k);
-                if (it == map.end()) {
+                if (map.find(k) == map.end()) {
                     if (!tt::try_hash_insert_probe(map)) {
                         for (UINT j = 0; j < i; j++)
                             if (j < 128u && inserted[j]) map.erase(src + j);
                         return E_OUTOFMEMORY;
                     }
-                    map.emplace(k, slot_rebind{ dst_slot + i });
+                    map.emplace(k, slot_rebind{});
                     if (i < 128u) inserted[i] = true;
-                } else {
-                    it->second = { dst_slot + i };
                 }
             }
+            for (UINT i = 0; i < count; i++)
+                map.find(src + i)->second = { dst_slot + i };
         }
         return S_OK;
     }
@@ -4234,7 +4234,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                 has_calls = !call_nodes.empty();
                 has_out = !output_node->params.empty();
                 for (const auto &p : output_node->params) {
-                    if (to_lower_ascii(p.semantic) == "sv_position") {
+                    if (strcasecmp(p.semantic.c_str(), "sv_position") == 0) {
                         if (!tt::try_str_reserve(pos_field, p.name.size())) { oom = true; break; }
                         pos_field = p.name;
                         break;
