@@ -505,8 +505,10 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
         UINT vk = tt_kbd_map_vk(hkl, scan, 3 /* MAPVK_VSC_TO_VK_EX */);
         UINT ch = vk ? tt_kbd_map_vk(hkl, vk, 2 /* MAPVK_VK_TO_CHAR */) & 0xFFFF : 0;
         if (ch >= 0x20) {
-            static WCHAR *(WINAPI *upper)(WCHAR *) = (WCHAR *(WINAPI *)(WCHAR *))tt_builtin_lookup("user32", "CharUpperW");
-            out[0] = (WCHAR)(uintptr_t)upper((WCHAR *)(uintptr_t)ch); len = 1;   /* Unicode case mapping: ü -> Ü */
+            typedef WCHAR *(WINAPI *upper_t)(WCHAR *);
+            static void *upper_slot;
+            auto upper = (upper_t)tt_cached_builtin(&upper_slot, "user32", "CharUpperW");
+            out[0] = upper ? (WCHAR)(uintptr_t)upper((WCHAR *)(uintptr_t)ch) : (WCHAR)ch; len = 1;   /* Unicode case mapping: ü -> Ü */
         }
     }
     if (len < 0) len = 0;

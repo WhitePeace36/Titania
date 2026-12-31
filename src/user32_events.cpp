@@ -586,10 +586,11 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         typedef HANDLE (WINAPI *gscb_t)(int);
         typedef DWORD (WINAPI *stc_t)(HDC, DWORD);
         typedef DWORD (WINAPI *sbc_t)(HDC, DWORD);
-        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-        static gscb_t gscb = (gscb_t)tt_builtin_lookup("user32", "GetSysColorBrush");
-        static stc_t stc = (stc_t)tt_builtin_lookup("gdi32", "SetTextColor");
-        static sbc_t sbc = (sbc_t)tt_builtin_lookup("gdi32", "SetBkColor");
+        static void *gsc_slot, *gscb_slot, *stc_slot, *sbc_slot;
+        auto gsc = (gsc_t)tt_cached_builtin(&gsc_slot, "user32", "GetSysColor");
+        auto gscb = (gscb_t)tt_cached_builtin(&gscb_slot, "user32", "GetSysColorBrush");
+        auto stc = (stc_t)tt_cached_builtin(&stc_slot, "gdi32", "SetTextColor");
+        auto sbc = (sbc_t)tt_cached_builtin(&sbc_slot, "gdi32", "SetBkColor");
         int bg = (m == 0x0137) ? 0 /* COLOR_SCROLLBAR */
                : (m == 0x0135 || m == 0x0136 || m == 0x0138) ? 15 /* COLOR_3DFACE */
                : 5 /* COLOR_WINDOW */;
@@ -602,8 +603,10 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
         struct { HDC hdc; BOOL fErase; RECT rc; BOOL r1, r2; BYTE res[32]; } ps;
         typedef HDC (WINAPI *bp_t)(HWND, void *); typedef BOOL (WINAPI *ep_t)(HWND, const void *);
-        static bp_t bp = (bp_t)tt_builtin_lookup("user32", "BeginPaint"); static ep_t ep = (ep_t)tt_builtin_lookup("user32", "EndPaint");
-        if (w && bp && bp(h, &ps)) ep(h, &ps);
+        static void *bp_slot, *ep_slot;
+        auto bp = (bp_t)tt_cached_builtin(&bp_slot, "user32", "BeginPaint");
+        auto ep = (ep_t)tt_cached_builtin(&ep_slot, "user32", "EndPaint");
+        if (w && bp && bp(h, &ps) && ep) ep(h, &ps);
         return 0;
     }
     case WM_ERASEBKGND: { return tt_gdi_erase_background(h, (HDC)wp) ? 1 : 0; }
@@ -617,7 +620,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         switch (hit) {
         case -2: {   /* HTERROR: a press beeps */
             WORD m = HIWORD_(lp);
-            if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN) { typedef BOOL (WINAPI *mb_t)(UINT); static mb_t mb = (mb_t)tt_builtin_lookup("user32", "MessageBeep"); if (mb) mb(0); }
+            if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN) { typedef BOOL (WINAPI *mb_t)(UINT); static void *mb_slot; auto mb = (mb_t)tt_cached_builtin(&mb_slot, "user32", "MessageBeep"); if (mb) mb(0); }
             break;
         }
         case 1: {   /* HTCLIENT: the class cursor of the window under the pointer; Win11 returns FALSE */
@@ -632,7 +635,8 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         case 14: case 16: id = 32643; break;   /* HTTOPRIGHT, HTBOTTOMLEFT: IDC_SIZENESW */
         }
         typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
-        static lc_t lc = (lc_t)tt_builtin_lookup("user32", "LoadCursorW");
+        static void *lc_slot;
+        auto lc = (lc_t)tt_cached_builtin(&lc_slot, "user32", "LoadCursorW");
         HCURSOR c = lc ? lc(NULL, (LPCWSTR)(uintptr_t)id) : NULL;
         tt_set_cursor_internal(c ? c : (HCURSOR)(uintptr_t)id);
         return (hit >= 10 && hit <= 17) ? TRUE : FALSE;   /* Win11 26100: TRUE on sizing borders only */
@@ -855,13 +859,16 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_a_slow(HWND h, UINT 
     if (m == WM_GETTEXTLENGTH) return title_len_a(h);
     if (m == 0x010F && (lp & 0x800) && !tt_imm_is_ime_window(h)) {   /* WM_IME_COMPOSITION: an ANSI window gets DBCS WM_IME_CHARs */
         typedef void *(WINAPI *gc_t)(HWND); typedef LONG (WINAPI *gcs_t)(void *, DWORD, void *, DWORD);
-        void *imc = ((gc_t)tt_builtin_lookup("imm32", "ImmGetContext"))(h);
+        static void *gc_slot, *gcs_slot, *lead_slot;
+        auto gc = (gc_t)tt_cached_builtin(&gc_slot, "imm32", "ImmGetContext");
+        void *imc = gc ? gc(h) : NULL;
         if (imc) {
-            gcs_t gcs = (gcs_t)tt_builtin_lookup("imm32", "ImmGetCompositionStringA");
-            LONG n = gcs(imc, 0x800, NULL, 0);
+            auto gcs = (gcs_t)tt_cached_builtin(&gcs_slot, "imm32", "ImmGetCompositionStringA");
+            LONG n = gcs ? gcs(imc, 0x800, NULL, 0) : 0;
             std::vector<BYTE> buf((size_t)(n > 0 ? n : 0) + 1);
-            if (n > 0) gcs(imc, 0x800, buf.data(), (DWORD)n);
-            typedef BOOL (WINAPI *lead_t)(BYTE); lead_t lead = (lead_t)tt_builtin_lookup("kernel32", "IsDBCSLeadByte");
+            if (n > 0 && gcs) gcs(imc, 0x800, buf.data(), (DWORD)n);
+            typedef BOOL (WINAPI *lead_t)(BYTE);
+            auto lead = (lead_t)tt_cached_builtin(&lead_slot, "kernel32", "IsDBCSLeadByte");
             for (LONG i = 0; i < n; i++) {
                 WPARAM c = buf[(size_t)i];
                 if (lead && lead(buf[(size_t)i]) && i + 1 < n) { c = (c << 8) | buf[(size_t)i + 1]; i++; }

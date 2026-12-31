@@ -68,10 +68,11 @@ static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_pa
     gdi_end(dc, &ch);
     return TRUE;
 }
-static WINAPI __attribute__((noinline)) DWORD gdi_get_sys_color_ms(int idx)
+static WINAPI __attribute__((noinline)) TT_NOSP DWORD gdi_get_sys_color_ms(int idx)
 {
     typedef DWORD (WINAPI *gsc_t)(int);
-    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+    static void *gsc_slot;
+    auto gsc = (gsc_t)tt_cached_builtin(&gsc_slot, "user32", "GetSysColor");
     return gsc ? gsc(idx) : 0xFFFFFF;
 }
 static WINAPI __attribute__((noinline)) BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p, bool allow_unlock = false)

@@ -27579,3 +27579,14 @@ src/ntdll.cpp                          ^test_h66_p3_nt_k32_1440\b
 src/ntdll_proc_rtl.cpp                 ^test_h66_p3_nt_k32_1440\b
 src/seh.cpp                            ^test_h66_p3_nt_k32_1440\b
 tests/test_h66_p3_nt_k32_1440.c        ^test_h66_p3_nt_k32_1440\b
+src/vulkan.cpp                         ^test_sib_cxa_gfx_ui_1440\b
+src/dwrite.cpp                         ^test_sib_cxa_gfx_ui_1440\b
+src/gdi_blit.cpp                       ^test_sib_cxa_gfx_ui_1440\b
+src/gdi_region.cpp                     ^test_sib_cxa_gfx_ui_1440\b
+src/gdi_text.cpp                       ^test_sib_cxa_gfx_ui_1440\b
+src/user32_events.cpp                  ^test_sib_cxa_gfx_ui_1440\b
+src/user32_input.cpp                   ^test_sib_cxa_gfx_ui_1440\b
+src/user32_display.cpp                 ^test_sib_cxa_gfx_ui_1440\b
+src/user32_rawinput.cpp                ^test_sib_cxa_gfx_ui_1440\b
+src/dinput.cpp                         ^test_sib_cxa_gfx_ui_1440\b
+tests/test_sib_cxa_gfx_ui_1440.c       ^test_sib_cxa_gfx_ui_1440\b

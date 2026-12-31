@@ -2163,7 +2163,8 @@ static WINAPI __attribute__((noinline)) HDC begin_paint_impl(HWND h, PAINTSTRUCT
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-    static sm_t sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
+    static void *sm_slot;
+    auto sm = (sm_t)tt_cached_builtin(&sm_slot, "user32", "SendMessageW");
     if (tt_window_take_ncpaint(w)) {
         sm(h, 0x0085 /* WM_NCPAINT */, 1, 0);
         w = tt_window_get(h);

@@ -146,18 +146,31 @@ struct live_inst_entry {
     uint8_t d3d;   /* 1: DXVK, 2: VKD3D-Proton (flip-model only) */
     uint64_t gen;
 };
+template <typename T, typename Tag>
+struct vk_lazy_storage {
+    static inline T *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) T *init_cold(void)
+    {
+        alignas(T) static unsigned char buf[sizeof(T)];
+        static T *v = new (buf) T();
+        __atomic_store_n(&ptr, v, __ATOMIC_RELEASE);
+        return v;
+    }
+    static inline T *get(void)
+    {
+        T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? p : init_cold();
+    }
+};
 static std::vector<live_inst_entry> *live_instances(void)
 {
-    alignas(std::vector<live_inst_entry>) static unsigned char buf[sizeof(std::vector<live_inst_entry>)];
-    static auto *v = new (buf) std::vector<live_inst_entry>();
-    return v;
+    struct tag {};
+    return vk_lazy_storage<std::vector<live_inst_entry>, tag>::get();
 }
 static std::unordered_map<VkPhysicalDevice, VkInstance> *phys_dev_insts(void)
 {
-    using M = std::unordered_map<VkPhysicalDevice, VkInstance>;
-    alignas(M) static unsigned char buf[sizeof(M)];
-    static auto *m = new (buf) M();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<std::unordered_map<VkPhysicalDevice, VkInstance>, tag>::get();
 }
 /* Direct single-ICD device dispatch with automatic multi-ICD downgrade.
  * In single-ICD processes (the 99.9% case, including multiple VkDevices on the same ICD),
@@ -172,15 +185,13 @@ struct live_dev_entry { void *key; VkDevice dev; };
 struct dev_disp_cache { uint32_t seq; void *key[2]; void *fn[2]; };
 static std::vector<dev_fn_entry> *dev_fns(void)
 {
-    alignas(std::vector<dev_fn_entry>) static unsigned char buf[sizeof(std::vector<dev_fn_entry>)];
-    static auto *v = new (buf) std::vector<dev_fn_entry>();
-    return v;
+    struct tag {};
+    return vk_lazy_storage<std::vector<dev_fn_entry>, tag>::get();
 }
 static std::vector<live_dev_entry> *live_devs(void)
 {
-    alignas(std::vector<live_dev_entry>) static unsigned char buf[sizeof(std::vector<live_dev_entry>)];
-    static auto *v = new (buf) std::vector<live_dev_entry>();
-    return v;
+    struct tag {};
+    return vk_lazy_storage<std::vector<live_dev_entry>, tag>::get();
 }
 static uint8_t dev_state[TT_VK_NFUNCS];
 static void *dev_direct_fn[TT_VK_NFUNCS];
@@ -338,10 +349,8 @@ struct vk_handle_bloom {
 static vk_handle_bloom multiplanar_image_bloom;
 static std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash> *multiplanar_images(void)
 {
-    using M = std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash>;
-    alignas(M) static unsigned char buf[sizeof(M)];
-    static auto *m = new (buf) M();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash>, tag>::get();
 }
 static inline uint64_t vk_image_key(VkImage img)
 {
@@ -544,9 +553,8 @@ struct cpu_icd_dev_entry {
 static uint32_t cpu_icd_dev_count;
 static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
 {
-    alignas(std::vector<cpu_icd_dev_entry>) static unsigned char buf[sizeof(std::vector<cpu_icd_dev_entry>)];
-    static auto *v = new (buf) std::vector<cpu_icd_dev_entry>();
-    return v;
+    struct tag {};
+    return vk_lazy_storage<std::vector<cpu_icd_dev_entry>, tag>::get();
 }
 [[gnu::noinline, gnu::cold]] static bool cpu_icd_device_created(VkDevice dev, VkPhysicalDevice pd)
 {
@@ -1469,10 +1477,18 @@ static const tt_vk_func *const *sorted_funcs(void)
     for (int i = 1; i < TT_VK_NFUNCS; i++) { const tt_vk_func *k = sorted[i]; int j = i - 1; while (j >= 0 && strcmp(sorted[j]->name, k->name) > 0) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = k; }
     return sorted;
 }
+static const tt_vk_func *const *s_sorted_funcs = nullptr;
+static WINAPI __attribute__((noinline, cold)) const tt_vk_func *const *sorted_funcs_init_cold(void)
+{
+    static const tt_vk_func *const *const sorted = sorted_funcs();
+    __atomic_store_n(&s_sorted_funcs, sorted, __ATOMIC_RELEASE);
+    return sorted;
+}
 static const tt_vk_func *find_func(const char *name)
 {
     int lo = 0, hi = TT_VK_NFUNCS - 1;
-    static const tt_vk_func *const *const sorted = sorted_funcs();
+    const tt_vk_func *const *sorted = __atomic_load_n(&s_sorted_funcs, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!sorted, 0)) sorted = sorted_funcs_init_cold();
     while (lo <= hi) { int mid = (lo + hi) / 2, c = strcmp(name, sorted[mid]->name); if (!c) return sorted[mid]; if (c < 0) hi = mid - 1; else lo = mid + 1; }
     return NULL;
 }
@@ -2373,9 +2389,9 @@ struct cb_wrap { void *cb; void *user; cb_wrap *next; };
 struct dbg_utils_rec { VkInstance inst; VkDebugUtilsMessengerEXT handle; cb_wrap *w; uint64_t gen; };
 struct dbg_report_rec { VkInstance inst; VkDebugReportCallbackEXT handle; cb_wrap *w; uint64_t gen; };
 struct inst_dbg_rec { VkInstance inst; std::vector<cb_wrap *> wraps; uint64_t gen; };
-static std::vector<dbg_utils_rec> *dbg_utils_wraps(void) { alignas(std::vector<dbg_utils_rec>) static unsigned char b[sizeof(std::vector<dbg_utils_rec>)]; static auto *v = new (b) std::vector<dbg_utils_rec>(); return v; }
-static std::vector<dbg_report_rec> *dbg_report_wraps(void) { alignas(std::vector<dbg_report_rec>) static unsigned char b[sizeof(std::vector<dbg_report_rec>)]; static auto *v = new (b) std::vector<dbg_report_rec>(); return v; }
-static std::vector<inst_dbg_rec> *inst_dbg_wraps(void) { alignas(std::vector<inst_dbg_rec>) static unsigned char b[sizeof(std::vector<inst_dbg_rec>)]; static auto *v = new (b) std::vector<inst_dbg_rec>(); return v; }
+static std::vector<dbg_utils_rec> *dbg_utils_wraps(void) { struct tag {}; return vk_lazy_storage<std::vector<dbg_utils_rec>, tag>::get(); }
+static std::vector<dbg_report_rec> *dbg_report_wraps(void) { struct tag {}; return vk_lazy_storage<std::vector<dbg_report_rec>, tag>::get(); }
+static std::vector<inst_dbg_rec> *inst_dbg_wraps(void) { struct tag {}; return vk_lazy_storage<std::vector<inst_dbg_rec>, tag>::get(); }
 
 static VkBool32 VKAPI_PTR utils_tramp(VkDebugUtilsMessageSeverityFlagBitsEXT s, VkDebugUtilsMessageTypeFlagsEXT t, const VkDebugUtilsMessengerCallbackDataEXT *d, void *u)
 {
@@ -3337,50 +3353,40 @@ static HANDLE ext_alloc_dup_nt(tt_object *obj, DWORD access, bool inherit, tt_ob
 }
 static std::vector<ext_win32_dev> *ext_win32_devs(void)
 {
-    alignas(std::vector<ext_win32_dev>) static unsigned char b[sizeof(std::vector<ext_win32_dev>)];
-    static auto *v = new (b) std::vector<ext_win32_dev>();
-    return v;
+    struct tag {};
+    return vk_lazy_storage<std::vector<ext_win32_dev>, tag>::get();
 }
 static std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *ext_mem_exports(void)
 {
-    using M = std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash>;
-    alignas(M) static unsigned char b[sizeof(M)];
-    static auto *m = new (b) M();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash>, tag>::get();
 }
 static std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *ext_sem_exports(void)
 {
-    using M = std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash>;
-    alignas(M) static unsigned char b[sizeof(M)];
-    static auto *m = new (b) M();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash>, tag>::get();
 }
 static std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *ext_fence_exports(void)
 {
-    using M = std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash>;
-    alignas(M) static unsigned char b[sizeof(M)];
-    static auto *m = new (b) M();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash>, tag>::get();
 }
 static vk_handle_bloom ext_mem_bloom, ext_sem_bloom, ext_fence_bloom;
 using ext_imp_kmt_map = std::unordered_map<UINT, std::vector<ext_obj_key>>;
 static ext_imp_kmt_map *ext_mem_imp_kmts(void)
 {
-    alignas(ext_imp_kmt_map) static unsigned char b[sizeof(ext_imp_kmt_map)];
-    static auto *m = new (b) ext_imp_kmt_map();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<ext_imp_kmt_map, tag>::get();
 }
 static ext_imp_kmt_map *ext_sem_imp_kmts(void)
 {
-    alignas(ext_imp_kmt_map) static unsigned char b[sizeof(ext_imp_kmt_map)];
-    static auto *m = new (b) ext_imp_kmt_map();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<ext_imp_kmt_map, tag>::get();
 }
 static ext_imp_kmt_map *ext_fence_imp_kmts(void)
 {
-    alignas(ext_imp_kmt_map) static unsigned char b[sizeof(ext_imp_kmt_map)];
-    static auto *m = new (b) ext_imp_kmt_map();
-    return m;
+    struct tag {};
+    return vk_lazy_storage<ext_imp_kmt_map, tag>::get();
 }
 static void ext_imp_kmt_add_locked(ext_imp_kmt_map *idx, UINT kmt_h, ext_obj_key key)
 {
@@ -6446,9 +6452,8 @@ static void km_flush_undo(void *p)
 }
 static std::vector<km_queue *> *km_queues(void)
 {
-    alignas(std::vector<km_queue *>) static unsigned char b[sizeof(std::vector<km_queue *>)];
-    static auto *v = new (b) std::vector<km_queue *>();
-    return v;
+    struct tag {};
+    return vk_lazy_storage<std::vector<km_queue *>, tag>::get();
 }
 static void *km_releaser(void *p)
 {
@@ -7060,7 +7065,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
     VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
-    static const std::vector<submit_km_acq> kNoAcq;
+    const std::vector<submit_km_acq> kNoAcq;
     for (uint32_t i = 0; i < submitCount; i++) {
         const auto &acqs_i = per_acqs.empty() ? kNoAcq : per_acqs[i];
         std::vector<submit_km_rel> empty_rels;
@@ -7321,7 +7326,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
     VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
-    static const std::vector<submit_km_acq> kNoAcq;
+    const std::vector<submit_km_acq> kNoAcq;
     for (uint32_t i = 0; i < submitCount; i++) {
         const auto &acqs_i = per_acqs.empty() ? kNoAcq : per_acqs[i];
         std::vector<submit_km_rel> empty_rels;

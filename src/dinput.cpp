@@ -2339,8 +2339,9 @@ public:
         if ((flags & DISCL_NOWINKEY) && !(flags & DISCL_FOREGROUND)) return DIERR_INVALIDPARAM;
         if (h) {
             typedef HWND (WINAPI *anc_t)(HWND, UINT);
+            static void *anc_slot;
             if (!valid_hwnd(h)) return E_HANDLE_;
-            auto anc = (anc_t)tt_builtin_lookup("user32", "GetAncestor");
+            auto anc = (anc_t)tt_cached_builtin(&anc_slot, "user32", "GetAncestor");
             if (!anc || anc(h, 2 /* GA_ROOT */) != h) return E_HANDLE_;
         } else if (flags & (DISCL_FOREGROUND | DISCL_EXCLUSIVE)) return E_HANDLE_;
         if (dv->d.kind == KBD && dv->version == 0x500 && (flags & DISCL_EXCLUSIVE)) return DIERR_INVALIDPARAM;

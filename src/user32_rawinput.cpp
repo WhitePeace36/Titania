@@ -854,10 +854,11 @@ static bool raw_pnp_instance(const raw_guid &cls, char *out, size_t n)
     typedef BOOL (WINAPI *edi_t)(HANDLE, DWORD, devinfo *);
     typedef BOOL (WINAPI *gid_t)(HANDLE, devinfo *, char *, DWORD, DWORD *);
     typedef BOOL (WINAPI *dil_t)(HANDLE);
-    auto gcd = (gcd_t)tt_builtin_lookup("setupapi", "SetupDiGetClassDevsA");
-    auto edi = (edi_t)tt_builtin_lookup("setupapi", "SetupDiEnumDeviceInfo");
-    auto gid = (gid_t)tt_builtin_lookup("setupapi", "SetupDiGetDeviceInstanceIdA");
-    auto dil = (dil_t)tt_builtin_lookup("setupapi", "SetupDiDestroyDeviceInfoList");
+    static void *gcd_slot, *edi_slot, *gid_slot, *dil_slot;
+    auto gcd = (gcd_t)tt_cached_builtin(&gcd_slot, "setupapi", "SetupDiGetClassDevsA");
+    auto edi = (edi_t)tt_cached_builtin(&edi_slot, "setupapi", "SetupDiEnumDeviceInfo");
+    auto gid = (gid_t)tt_cached_builtin(&gid_slot, "setupapi", "SetupDiGetDeviceInstanceIdA");
+    auto dil = (dil_t)tt_cached_builtin(&dil_slot, "setupapi", "SetupDiDestroyDeviceInfoList");
     if (!gcd || !edi || !gid || !dil) { tt_set_last_error(saved_le); return false; }
     HANDLE h = gcd(&cls, nullptr, nullptr, 2 /* DIGCF_PRESENT */);
     if (h == INVALID_HANDLE_VALUE) { tt_set_last_error(saved_le); return false; }

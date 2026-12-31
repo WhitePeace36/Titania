@@ -1699,7 +1699,8 @@ void gdi_font_destroy(gdi_font *f)
 static WINAPI HGDIOBJ create_font(const LOGFONTW_ *lf, const WCHAR *names)
 {
     if (!lf) return nullptr;
-    tt_builtin_lookup("gdi32", "GetStockObject");
+    static void *gso_slot;
+    tt_cached_builtin(&gso_slot, "gdi32", "GetStockObject");
     gdi_font *f = new (std::nothrow) gdi_font();
     if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     f->type = G_FONT; f->lf = *lf;
@@ -6345,9 +6346,9 @@ typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
 typedef int (WINAPI *wc2mb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
 std::u16string acp_to_w(const char *s, int n)
 {
-    static mb2wc_t fn;
-    if (!fn) fn = (mb2wc_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
-    if (!s || !n) return {};
+    static void *fn_slot;
+    auto fn = (mb2wc_t)tt_cached_builtin(&fn_slot, "kernel32", "MultiByteToWideChar");
+    if (!s || !n || !fn) return {};
     int len = fn(0 /* CP_ACP */, 0, s, n, nullptr, 0);
     std::u16string w((size_t)std::max(len, 0), u'\0');
     if (len > 0) fn(0, 0, s, n, (WCHAR *)w.data(), len);
@@ -6355,9 +6356,9 @@ std::u16string acp_to_w(const char *s, int n)
 }
 std::string w_to_acp(const char16_t *w, int n)
 {
-    static wc2mb_t fn;
-    if (!fn) fn = (wc2mb_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
-    if (!w || !n) return {};
+    static void *fn_slot;
+    auto fn = (wc2mb_t)tt_cached_builtin(&fn_slot, "kernel32", "WideCharToMultiByte");
+    if (!w || !n || !fn) return {};
     int len = fn(0 /* CP_ACP */, 0, (const WCHAR *)w, n, nullptr, 0, nullptr, nullptr);
     std::string a((size_t)std::max(len, 0), '\0');
     if (len > 0) fn(0, 0, (const WCHAR *)w, n, a.data(), len, nullptr, nullptr);

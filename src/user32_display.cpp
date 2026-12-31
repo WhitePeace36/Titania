@@ -227,11 +227,12 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
     RECT dc_dev = {};
     POINT screen_org = { 0, 0 };
     if (dc) {
-        auto pGot = (DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "GetObjectType");
+        static void *got_slot, *gcb_slot, *lp2dp_slot;
+        auto pGot = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&got_slot, "gdi32", "GetObjectType");
         DWORD ot = pGot ? pGot(dc) : 0;
         if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */) return FALSE;
-        auto pGcb = (int (WINAPI *)(HDC, RECT *))tt_builtin_lookup("gdi32", "GetClipBox");
-        auto pLp2Dp = (BOOL (WINAPI *)(HDC, POINT *, int))tt_builtin_lookup("gdi32", "LPtoDP");
+        auto pGcb = (int (WINAPI *)(HDC, RECT *))tt_cached_builtin(&gcb_slot, "gdi32", "GetClipBox");
+        auto pLp2Dp = (BOOL (WINAPI *)(HDC, POINT *, int))tt_cached_builtin(&lp2dp_slot, "gdi32", "LPtoDP");
         if (!pGcb) return FALSE;
         RECT cbox = {};
         int ct = pGcb(dc, &cbox);
@@ -264,7 +265,8 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
                 RECT sr = {};
                 tt_window_surface_rect(top, &sr);
                 POINT org = { 0, 0 };
-                auto pGdo = (BOOL (WINAPI *)(HDC, POINT *))tt_builtin_lookup("gdi32", "GetDCOrgEx");
+                static void *gdo_slot;
+                auto pGdo = (BOOL (WINAPI *)(HDC, POINT *))tt_cached_builtin(&gdo_slot, "gdi32", "GetDCOrgEx");
                 if (pGdo && pGdo(dc, &org)) {
                     screen_org.x = sr.left + org.x;
                     screen_org.y = sr.top + org.y;
