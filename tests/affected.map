@@ -28471,3 +28471,8 @@ src/crypto_capi_rsa.inc                ^test_sib_cxa_api_direct13_1440\b
 src/dshow_base.cpp                     ^test_sib_cxa_api_direct13_1440\b
 src/ddraw.cpp                          ^test_sib_cxa_api_direct13_1440\b
 tests/test_sib_cxa_api_direct13_1440.c ^test_sib_cxa_api_direct13_1440\b
+src/crypto_ncrypt.inc                  ^test_h67_p3_hash_probe_1440\b
+src/snmp_net_ext.cpp                   ^test_h67_p3_hash_probe_1440\b
+src/dcomp_effects.inc                  ^test_h67_p3_hash_probe_1440\b
+src/p123_com_classes.cpp               ^test_h67_p3_hash_probe_1440\b
+tests/test_h67_p3_hash_probe_1440.c    ^test_h67_p3_hash_probe_1440\b

@@ -4221,10 +4221,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
     }
     auto &st = snmp_state();
     tt::ScopedLock lk(st.mu);
-    size_t map_b = 0, need = 0;
-    if (!tt::checked_mul(st.trap_queue.size() / 8u + 16u, sizeof(void *), &map_b) ||
-        __builtin_add_overflow(std::max<size_t>(512u, sizeof(SnmpTrapRecord)), map_b, &need) ||
-        !tt::try_alloc_probe(need))
+    if (!tt::try_deque_push_ok(st.trap_queue))
         return false;
     st.trap_queue.push_back(std::move(rec));
     return true;
@@ -6188,7 +6185,8 @@ static WINAPI DWORD tt_SnmpSendMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE c
     tt::ScopedLock lk(st.mu);
     auto sit = st.sessions.find(sess);
     if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
-    if (src && !st.entities.count(src)) { wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_); return SNMPAPI_FAILURE_; }
+    auto src_it = src ? st.entities.find(src) : st.entities.end();
+    if (src && src_it == st.entities.end()) { wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_); return SNMPAPI_FAILURE_; }
     auto dit = st.entities.find(dst);
     if (dit == st.entities.end()) { wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_); return SNMPAPI_FAILURE_; }
     auto cit = st.contexts.find(ctx);
@@ -6202,16 +6200,27 @@ static WINAPI DWORD tt_SnmpSendMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE c
         wsnmp_set_err_locked(st, sess, SNMPAPI_TL_UNDELIVERABLE_);
         return SNMPAPI_FAILURE_;
     }
-    size_t map_b = 0, need = 0;
-    if (!tt::checked_mul(sit->second.inbox.size() / 8u + 16u, sizeof(void *), &map_b) ||
-        __builtin_add_overflow(std::max<size_t>(512u, sizeof(WinSnmpQueuedMsg)), map_b, &need) ||
-        __builtin_add_overflow(need, cit->second.data.size(), &need) ||
-        !tt::try_alloc_probe(need)) {
+    size_t extra = 0, vb_b = 0;
+    const size_t src_len = src ? src_it->second.addr.size() : 9u;
+    bool ok = tt::checked_add(src_len + 1u, dit->second.addr.size() + 1u, &extra) &&
+              tt::checked_add(extra, cit->second.data.size(), &extra) &&
+              tt::checked_mul(pit->second.vbs.size(), sizeof(WinSnmpVb), &vb_b) &&
+              tt::checked_add(extra, vb_b, &extra);
+    for (const auto &v : pit->second.vbs) {
+        if (!ok) break;
+        size_t ob = 0, vob = 0;
+        ok = tt::checked_mul(v.oid.size(), sizeof(uint32_t), &ob) &&
+             tt::checked_mul(v.val_oid.size(), sizeof(uint32_t), &vob) &&
+             tt::checked_add(extra, ob, &extra) &&
+             tt::checked_add(extra, v.octets.size(), &extra) &&
+             tt::checked_add(extra, vob, &extra);
+    }
+    if (!ok || !tt::try_deque_push_ok(sit->second.inbox, extra)) {
         wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
         return SNMPAPI_FAILURE_;
     }
     WinSnmpQueuedMsg qm;
-    qm.src_addr = src ? st.entities[src].addr : std::string("127.0.0.1");
+    qm.src_addr = src ? src_it->second.addr : std::string("127.0.0.1");
     qm.dst_addr = dit->second.addr;
     qm.context = cit->second.data;
     qm.pdu = pit->second;

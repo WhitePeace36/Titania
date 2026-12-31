@@ -300,15 +300,7 @@ struct LiveComMap {
         tt::ScopedLock l(mu);
         auto it = map.find(k);
         if (it != map.end()) { it->second = o; return; }
-        size_t need = 64u, next_sz = 0;
-        if (!tt::checked_add(map.size(), (size_t)1u, &next_sz)) return;
-        if (next_sz >= map.bucket_count()) {
-            size_t rb = 0;
-            if (!tt::checked_mul(std::max<size_t>(map.bucket_count(), 16u), 3u * sizeof(void *), &rb) ||
-                !tt::checked_add(need, rb, &need))
-                return;
-        }
-        if (!tt::try_alloc_probe(need)) return;
+        if (!tt::try_hash_insert_probe(map)) return;
         map.emplace(k, o);
     }
     void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }

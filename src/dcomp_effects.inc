@@ -44,16 +44,7 @@ int filter_reaches_locked(const FilterBase *from, const FilterBase *target)
         stack.pop_back();
         if (cur == target) return 1;
         if (seen.find(cur) != seen.end()) continue;
-        size_t need = sizeof(const FilterBase *) + 64u, next_sz = 0;
-        if (!tt::checked_add(seen.size(), (size_t)1u, &next_sz)) return -1;
-        size_t bc = seen.bucket_count();
-        if (bc == 0 || next_sz >= bc) {
-            size_t rb = 0;
-            if (!tt::checked_mul(bc >= 16u ? bc : (size_t)16u, (size_t)3u * sizeof(void *), &rb) ||
-                !tt::checked_add(need, rb, &need))
-                return -1;
-        }
-        if (!tt::try_alloc_probe(need)) return -1;
+        if (!tt::try_hash_insert_probe(seen)) return -1;
         seen.insert(cur);
         for (const FilterBase *nx : cur->filter_inputs) {
             if (!nx) continue;

@@ -3975,19 +3975,7 @@ static WINAPI LONG tt_NCryptRegisterProtectionDescriptorName(const WCHAR *name, 
         it->second = std::move(desc_s);
         return 0;
     }
-    size_t need = sizeof(std::pair<const std::string, std::string>) + 128u, next_sz = 0;
-    if (!tt::checked_add(need, key.size(), &need) ||
-        !tt::checked_add(st.named_descs.size(), (size_t)1u, &next_sz))
-        return NTE_NO_MEMORY__;
-    size_t bc = st.named_descs.bucket_count();
-    if (bc == 0 || next_sz >= bc) {
-        size_t base = bc >= 16u ? bc : 16u;
-        size_t rb = 0;
-        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rb) ||
-            !tt::checked_add(need, rb, &need))
-            return NTE_NO_MEMORY__;
-    }
-    if (!tt::try_alloc_probe(need))
+    if (!tt::try_hash_insert_probe(st.named_descs))
         return NTE_NO_MEMORY__;
     st.named_descs.emplace(std::move(key), std::move(desc_s));
     return 0;
