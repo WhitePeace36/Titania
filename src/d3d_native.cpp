@@ -400,6 +400,18 @@ static void host_close_handle(void *h)
     if (fn) fn((HANDLE)h);
 }
 
+static void *host_duplicate_handle(void *h, uint32_t access)
+{
+    if (!h) return nullptr;
+    tt_ensure_thread();
+    HANDLE self = (HANDLE)(LONG_PTR)-1;
+    HANDLE dup = nullptr;
+    DWORD opts = access == 0 ? 2u /* DUPLICATE_SAME_ACCESS */ : 0u;
+    if (!tt_duplicate_handle_internal(self, (HANDLE)h, self, &dup, (DWORD)access, FALSE, opts))
+        return nullptr;
+    return (void *)dup;
+}
+
 static int32_t host_create_dxgi_factory1(const void *iid, void **out)
 {
     if (!iid || !out) return (int32_t)0x80070057u; /* E_INVALIDARG */
@@ -473,6 +485,7 @@ static tt_d3d_host_api make_host_api(void)
     api.create_semaphore     = host_create_semaphore;
     api.release_semaphore    = host_release_semaphore;
     api.close_handle         = host_close_handle;
+    api.duplicate_handle     = host_duplicate_handle;
     api.d3dkmt_share_fd      = tt_d3dkmt_host_share_fd;
     api.d3dkmt_open_fd       = tt_d3dkmt_host_open_fd;
     api.d3dkmt_release_kmt   = tt_d3dkmt_host_release_kmt;

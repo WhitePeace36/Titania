@@ -5,6 +5,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -68,8 +69,8 @@ MOCK_WINAPI int32_t D3D12CreateDevice(void *pAdapter, uint32_t minFeatureLevel, 
         return (int32_t)0x80000001u;
     if (!g_api.create_hwnd_surface || !g_api.get_exe_name || !g_api.get_env ||
         !g_api.set_event || !g_api.create_semaphore || !g_api.release_semaphore ||
-        !g_api.close_handle || !g_api.d3dkmt_share_fd || !g_api.d3dkmt_open_fd ||
-        !g_api.d3dkmt_release_kmt)
+        !g_api.close_handle || !g_api.duplicate_handle || !g_api.d3dkmt_share_fd ||
+        !g_api.d3dkmt_open_fd || !g_api.d3dkmt_release_kmt)
         return (int32_t)0x80000002u;
 
     /* 1. Verify get_exe_name returns Windows .exe basename. */
@@ -85,10 +86,36 @@ MOCK_WINAPI int32_t D3D12CreateDevice(void *pAdapter, uint32_t minFeatureLevel, 
     if (!g_api.get_env("TT_NATIVE_BRIDGE_HOST_ENV", ebuf, sizeof ebuf) || strcmp(ebuf, "host_ok_1440") != 0)
         return (int32_t)0x80000005u;
 
-    /* 3. Verify Win32 handle callbacks: signal caller's Event + create/release/close Semaphore. */
-    if (pAdapter) g_api.set_event(pAdapter);
+    /* 3. Verify Win32 handle callbacks: duplicate/close without invalidating original, signal Event, Semaphore. */
+    if (pAdapter) {
+        void *evDup = g_api.duplicate_handle(pAdapter, 0x00100000u);
+        if (!evDup || evDup == pAdapter) return (int32_t)0x80000010u;
+        g_api.close_handle(evDup);
+        g_api.set_event(pAdapter);
+    }
     void *hSem = g_api.create_semaphore(0, 4);
     if (!hSem) return (int32_t)0x80000006u;
+    void *hSemDup = g_api.duplicate_handle(hSem, 0x00100000u);
+    if (!hSemDup || hSemDup == hSem) {
+        g_api.close_handle(hSem);
+        return (int32_t)0x80000011u;
+    }
+    g_api.close_handle(hSemDup);
+    if (g_api.duplicate_handle(hSemDup, 0) != NULL) {
+        g_api.close_handle(hSem);
+        return (int32_t)0x80000012u;
+    }
+    void *hSemSame = g_api.duplicate_handle(hSem, 0);
+    if (!hSemSame || hSemSame == hSem) {
+        g_api.close_handle(hSem);
+        return (int32_t)0x80000013u;
+    }
+    g_api.close_handle(hSemSame);
+    if (g_api.duplicate_handle(NULL, 0) != NULL ||
+        g_api.duplicate_handle((void *)(uintptr_t)0xDEADBEE0u, 0) != NULL) {
+        g_api.close_handle(hSem);
+        return (int32_t)0x80000014u;
+    }
     g_api.release_semaphore(hSem, 2);
     g_api.close_handle(hSem);
 
@@ -144,6 +171,116 @@ MOCK_WINAPI int32_t D3D12CreateDevice(void *pAdapter, uint32_t minFeatureLevel, 
     if (after_rel >= 0) {
         close(after_rel);
         return (int32_t)0x8000000Fu;
+    }
+
+    /* 6. Verify host Vulkan calibrated-timestamp QPC intercepts (pure SysV) when host ICD supports them. */
+    PFN_vkCreateInstance pCreateInst = (PFN_vkCreateInstance)g_api.vk_host_gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    if (pCreateInst) {
+        VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "mock", 1, "vkd3d", 1, VK_API_VERSION_1_1 };
+        VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
+        VkInstance inst = VK_NULL_HANDLE;
+        if (pCreateInst(&ici, NULL, &inst) == VK_SUCCESS && inst) {
+            PFN_vkDestroyInstance pDestroyInst = (PFN_vkDestroyInstance)g_api.vk_host_gipa(inst, "vkDestroyInstance");
+            PFN_vkEnumeratePhysicalDevices pEnumPd = (PFN_vkEnumeratePhysicalDevices)g_api.vk_host_gipa(inst, "vkEnumeratePhysicalDevices");
+            PFN_vkEnumerateDeviceExtensionProperties pEnumExt = (PFN_vkEnumerateDeviceExtensionProperties)g_api.vk_host_gipa(inst, "vkEnumerateDeviceExtensionProperties");
+            PFN_vkCreateDevice pCreateDev = (PFN_vkCreateDevice)g_api.vk_host_gipa(inst, "vkCreateDevice");
+            PFN_vkDestroyDevice pDestroyDev = (PFN_vkDestroyDevice)g_api.vk_host_gipa(inst, "vkDestroyDevice");
+            uint32_t pd_n = 0;
+            VkPhysicalDevice pds[8];
+            if (pEnumPd && pEnumExt && pCreateDev && pDestroyDev &&
+                pEnumPd(inst, &pd_n, NULL) == VK_SUCCESS && pd_n > 0) {
+                if (pd_n > 8) pd_n = 8;
+                if (pEnumPd(inst, &pd_n, pds) >= 0 && pd_n > 0) {
+                    const char *cal_ext = NULL;
+                    VkPhysicalDevice chosen = VK_NULL_HANDLE;
+                    for (uint32_t i = 0; i < pd_n && !cal_ext; i++) {
+                        uint32_t en = 0;
+                        if (pEnumExt(pds[i], NULL, &en, NULL) != VK_SUCCESS || !en) continue;
+                        VkExtensionProperties *ep = (VkExtensionProperties *)calloc(en, sizeof(*ep));
+                        if (!ep) continue;
+                        if (pEnumExt(pds[i], NULL, &en, ep) >= 0) {
+                            for (uint32_t j = 0; j < en; j++) {
+                                if (strcmp(ep[j].extensionName, "VK_KHR_calibrated_timestamps") == 0) {
+                                    cal_ext = "VK_KHR_calibrated_timestamps";
+                                    chosen = pds[i];
+                                    break;
+                                }
+                                if (strcmp(ep[j].extensionName, "VK_EXT_calibrated_timestamps") == 0 && !cal_ext) {
+                                    cal_ext = "VK_EXT_calibrated_timestamps";
+                                    chosen = pds[i];
+                                }
+                            }
+                        }
+                        free(ep);
+                    }
+                    if (cal_ext && chosen) {
+                        int is_khr = (strcmp(cal_ext, "VK_KHR_calibrated_timestamps") == 0);
+                        PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR pDom =
+                            (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR)g_api.vk_host_gipa(
+                                inst, is_khr ? "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"
+                                             : "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+                        if (!pDom) {
+                            if (pDestroyInst) pDestroyInst(inst, NULL);
+                            return (int32_t)0x80000015u;
+                        }
+                        uint32_t dn = 0;
+                        VkTimeDomainKHR doms[16];
+                        if (pDom(chosen, &dn, NULL) != VK_SUCCESS || dn == 0 || dn > 16 ||
+                            pDom(chosen, &dn, doms) != VK_SUCCESS) {
+                            if (pDestroyInst) pDestroyInst(inst, NULL);
+                            return (int32_t)0x80000016u;
+                        }
+                        int has_qpc = 0, has_linux = 0;
+                        for (uint32_t i = 0; i < dn; i++) {
+                            if (doms[i] == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) has_qpc = 1;
+                            if (doms[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ||
+                                doms[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) has_linux = 1;
+                        }
+                        if (!has_qpc || has_linux) {
+                            if (pDestroyInst) pDestroyInst(inst, NULL);
+                            return (int32_t)0x80000017u;
+                        }
+                        float prio = 1.0f;
+                        VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+                        VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, &cal_ext, NULL };
+                        VkDevice vkdev = VK_NULL_HANDLE;
+                        if (pCreateDev(chosen, &dci, NULL, &vkdev) == VK_SUCCESS && vkdev) {
+                            PFN_vkGetCalibratedTimestampsKHR pCal =
+                                (PFN_vkGetCalibratedTimestampsKHR)g_api.vk_host_gdpa(
+                                    vkdev, is_khr ? "vkGetCalibratedTimestampsKHR"
+                                                  : "vkGetCalibratedTimestampsEXT");
+                            if (!pCal) {
+                                pDestroyDev(vkdev, NULL);
+                                if (pDestroyInst) pDestroyInst(inst, NULL);
+                                return (int32_t)0x80000018u;
+                            }
+                            VkCalibratedTimestampInfoKHR ti = {
+                                VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, NULL,
+                                VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR
+                            };
+                            uint64_t ts = 0, max_dev = 0;
+                            struct timespec bt_before = { 0, 0 }, bt_after = { 0, 0 };
+                            clock_gettime(CLOCK_BOOTTIME, &bt_before);
+                            VkResult cr = pCal(vkdev, 1, &ti, &ts, &max_dev);
+                            clock_gettime(CLOCK_BOOTTIME, &bt_after);
+                            pDestroyDev(vkdev, NULL);
+                            if (cr != VK_SUCCESS) {
+                                if (pDestroyInst) pDestroyInst(inst, NULL);
+                                return (int32_t)0x80000019u;
+                            }
+                            uint64_t qpc_lo = ((uint64_t)bt_before.tv_sec * 1000000000ull + (uint64_t)bt_before.tv_nsec) / 100ull;
+                            uint64_t qpc_hi = ((uint64_t)bt_after.tv_sec * 1000000000ull + (uint64_t)bt_after.tv_nsec) / 100ull;
+                            /* Allow +/- 1 second slack for driver/clock_gettime jitter while proving 10 MHz QPC scale. */
+                            if (ts + 10000000ull < qpc_lo || ts > qpc_hi + 10000000ull) {
+                                if (pDestroyInst) pDestroyInst(inst, NULL);
+                                return (int32_t)0x8000001Au;
+                            }
+                        }
+                    }
+                }
+            }
+            if (pDestroyInst) pDestroyInst(inst, NULL);
+        }
     }
 
     if (ppDevice) *ppDevice = &g_mock_obj;

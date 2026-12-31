@@ -82,6 +82,7 @@ struct tt_d3d_host_api {
     void    *(*create_semaphore)(int32_t init, int32_t max);
     void     (*release_semaphore)(void *hSem, int32_t count);
     void     (*close_handle)(void *h);
+    void    *(*duplicate_handle)(void *h, uint32_t access); /* access == 0 -> DUPLICATE_SAME_ACCESS; bInheritHandle = FALSE */
     int32_t  (*d3dkmt_share_fd)(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt); /* duplicates fd */
     int      (*d3dkmt_open_fd)(void *nt_or_kmt, void *meta_out, size_t *meta_sz); /* returns new FD_CLOEXEC fd or -1 */
     void     (*d3dkmt_release_kmt)(void *kmt); /* releases global KMT handle created by TT_D3D_SHARE_*_KMT */

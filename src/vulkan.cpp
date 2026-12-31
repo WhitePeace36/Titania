@@ -7412,15 +7412,22 @@ static __attribute__((cold)) VKT_WINAPI VkResult traced_vkWaitSemaphores(VkDevic
  * the driver's did), divided by 100. Present timing (VK_EXT_present_timing) reaches QPC the same way: its
  * swapchain and present-stage domains are calibrated against QPC in this call. The Linux clock domains are
  * not listed, as on Windows. */
-static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_t *, VkTimeDomainKHR *), VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+template <bool Host>
+static VkResult calibrateable_domains_impl(VkResult (*real)(VkPhysicalDevice, uint32_t *, VkTimeDomainKHR *), VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
 {
     uint32_t cap = 0;
-    if (!count || !vk_can_write(count, sizeof *count) || (out && !tt_peek_copy(&cap, count, sizeof cap)))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (out && cap && !vk_can_write_array(out, cap)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if constexpr (Host) {
+        if (!count) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (out) cap = *count;
+    } else {
+        if (!count || !vk_can_write(count, sizeof *count) || (out && !tt_peek_copy(&cap, count, sizeof cap)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (out && cap && !vk_can_write_array(out, cap)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     if (!real) return VK_ERROR_EXTENSION_NOT_PRESENT;
     uint32_t n = 0;
-    VkResult r = real(pd, &n, NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = real(pd, &n, NULL); }
     if (r < 0) return r;
     std::unique_ptr<VkTimeDomainKHR[]> host;
     if (n) {
@@ -7429,7 +7436,7 @@ static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_
         host.reset(new (std::nothrow) VkTimeDomainKHR[n]);
         if (!host) return VK_ERROR_OUT_OF_HOST_MEMORY;
         uint32_t hcap = n;
-        r = real(pd, &n, host.get());
+        { vk_nosuspend ns; r = real(pd, &n, host.get()); }
         if (r < 0) return r;
         if (n > hcap) n = hcap;
     }
@@ -7443,61 +7450,100 @@ static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_
     }
     if (!out) {
         uint32_t sz = (uint32_t)mine.size();
-        return tt_poke_copy(count, &sz, sizeof sz) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        if constexpr (Host) {
+            *count = sz;
+            return VK_SUCCESS;
+        } else {
+            return tt_poke_copy(count, &sz, sizeof sz) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     }
     uint32_t k = std::min(cap, (uint32_t)mine.size());
-    size_t obytes = 0;
-    if (k && (!tt::checked_mul((size_t)k, sizeof(VkTimeDomainKHR), &obytes) ||
-              !vk_can_write(out, obytes) || !tt_poke_copy(out, mine.data(), obytes)))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (!tt_poke_copy(count, &k, sizeof k)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if constexpr (Host) {
+        if (k) memcpy(out, mine.data(), (size_t)k * sizeof(VkTimeDomainKHR));
+        *count = k;
+    } else {
+        size_t obytes = 0;
+        if (k && (!tt::checked_mul((size_t)k, sizeof(VkTimeDomainKHR), &obytes) ||
+                  !vk_can_write(out, obytes) || !tt_poke_copy(out, mine.data(), obytes)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!tt_poke_copy(count, &k, sizeof k)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     return k < mine.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
+static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_t *, VkTimeDomainKHR *), VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+{ return calibrateable_domains_impl<false>(real, pd, count, out); }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
 { return calibrateable_domains(__atomic_load_n(&tt_real_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR, __ATOMIC_ACQUIRE), pd, count, out); }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
 { return calibrateable_domains(__atomic_load_n(&tt_real_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, __ATOMIC_ACQUIRE), pd, count, out); }
 
-static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const VkCalibratedTimestampInfoKHR *, uint64_t *, uint64_t *),
-                                      VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+template <bool Host>
+static VkResult calibrated_timestamps_impl(VkResult (*real)(VkDevice, uint32_t, const VkCalibratedTimestampInfoKHR *, uint64_t *, uint64_t *),
+                                           VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
 {
     size_t ibytes = 0, tbytes = 0;
-    if (n && (!info || !tt::checked_mul((size_t)n, sizeof(VkCalibratedTimestampInfoKHR), &ibytes) || !vk_can_read(info, ibytes)))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (n && (!ts || !tt::checked_mul((size_t)n, sizeof(uint64_t), &tbytes) || !vk_can_write(ts, tbytes)))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (dev_max && !vk_can_write(dev_max, sizeof(uint64_t)))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    uint64_t local_dev_max = 0;
-    if (!n) {
-        VkResult r = real(dev, 0, NULL, NULL, dev_max ? &local_dev_max : NULL);
-        if (r == VK_SUCCESS && dev_max && !tt_poke_copy(dev_max, &local_dev_max, sizeof local_dev_max))
+    if constexpr (Host) {
+        if (n && (!info || !ts || !tt::checked_mul((size_t)n, sizeof(VkCalibratedTimestampInfoKHR), &ibytes)))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
-        return r;
+        (void)tbytes;
+    } else {
+        if (n && (!info || !tt::checked_mul((size_t)n, sizeof(VkCalibratedTimestampInfoKHR), &ibytes) || !vk_can_read(info, ibytes)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (n && (!ts || !tt::checked_mul((size_t)n, sizeof(uint64_t), &tbytes) || !vk_can_write(ts, tbytes)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (dev_max && !vk_can_write(dev_max, sizeof(uint64_t)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (!real) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (!n) {
+        if constexpr (Host) {
+            vk_nosuspend ns;
+            return real(dev, 0, NULL, NULL, dev_max);
+        } else {
+            uint64_t local_dev_max = 0;
+            VkResult r;
+            { vk_nosuspend ns; r = real(dev, 0, NULL, NULL, dev_max ? &local_dev_max : NULL); }
+            if (r == VK_SUCCESS && dev_max && !tt_poke_copy(dev_max, &local_dev_max, sizeof local_dev_max))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return r;
+        }
     }
     VkCalibratedTimestampInfoKHR stack_host[16];
-    uint64_t stack_ts[16];
+    uint64_t stack_ts[Host ? 1 : 16];
     uint8_t stack_qpc[16];
     void *heap_buf = NULL;
     VkCalibratedTimestampInfoKHR *host = stack_host;
-    uint64_t *host_ts = stack_ts;
+    uint64_t *host_ts = Host ? ts : stack_ts;
     uint8_t *qpc_flags = stack_qpc;
     if (n > 16u) {
         size_t host_bytes = 0, total_bytes = 0;
         if (__builtin_add_overflow(ibytes, (size_t)7u, &host_bytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
         host_bytes &= ~(size_t)7u;
-        if (__builtin_add_overflow(host_bytes, tbytes, &total_bytes) ||
-            __builtin_add_overflow(total_bytes, (size_t)n, &total_bytes))
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        heap_buf = malloc(total_bytes);
-        if (!heap_buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        host = (VkCalibratedTimestampInfoKHR *)heap_buf;
-        host_ts = (uint64_t *)((uint8_t *)heap_buf + host_bytes);
-        qpc_flags = (uint8_t *)heap_buf + host_bytes + tbytes;
+        if constexpr (Host) {
+            if (__builtin_add_overflow(host_bytes, (size_t)n, &total_bytes))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            heap_buf = malloc(total_bytes);
+            if (!heap_buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            host = (VkCalibratedTimestampInfoKHR *)heap_buf;
+            qpc_flags = (uint8_t *)heap_buf + host_bytes;
+        } else {
+            if (__builtin_add_overflow(host_bytes, tbytes, &total_bytes) ||
+                __builtin_add_overflow(total_bytes, (size_t)n, &total_bytes))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            heap_buf = malloc(total_bytes);
+            if (!heap_buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            host = (VkCalibratedTimestampInfoKHR *)heap_buf;
+            host_ts = (uint64_t *)((uint8_t *)heap_buf + host_bytes);
+            qpc_flags = (uint8_t *)heap_buf + host_bytes + tbytes;
+        }
     }
     struct FreeBuf { void *p; ~FreeBuf() { free(p); } } guard{ heap_buf };
-    if (!tt_peek_copy(host, info, (size_t)n * sizeof(*host)))
-        return VK_ERROR_OUT_OF_HOST_MEMORY;   /* pNext chains (swapchain domains) stay as they are */
+    if constexpr (Host) {
+        memcpy(host, info, ibytes);
+    } else {
+        if (!tt_peek_copy(host, info, ibytes))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;   /* pNext chains (swapchain domains) stay as they are */
+    }
     bool any_qpc = false;
     for (uint32_t i = 0; i < n; i++) {
         if (host[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
@@ -7508,7 +7554,12 @@ static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const
             qpc_flags[i] = 0;
         }
     }
-    VkResult r = real(dev, n, host, host_ts, dev_max ? &local_dev_max : NULL);
+    uint64_t local_dev_max = 0;
+    VkResult r;
+    {
+        vk_nosuspend ns;
+        r = real(dev, n, host, host_ts, Host ? dev_max : (dev_max ? &local_dev_max : NULL));
+    }
     if (r == VK_SUCCESS) {
         if (any_qpc) {   /* maxDeviation stays in nanoseconds, as the spec defines it */
             /* bug: the driver's CLOCK_MONOTONIC went out as QPC unshifted: after a host suspend every calibration
@@ -7522,13 +7573,20 @@ static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const
                 host_ts[i] = (host_ts[i] + bias) / 100;
             }
         }
-        if (!tt_poke_copy(ts, host_ts, (size_t)n * sizeof(uint64_t)))
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        if (dev_max && !tt_poke_copy(dev_max, &local_dev_max, sizeof local_dev_max))
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if constexpr (!Host) {
+            if (!tt_poke_copy(ts, host_ts, tbytes))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (dev_max && !tt_poke_copy(dev_max, &local_dev_max, sizeof local_dev_max))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            (void)local_dev_max;
+        }
     }
     return r;
 }
+static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const VkCalibratedTimestampInfoKHR *, uint64_t *, uint64_t *),
+                                      VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+{ return calibrated_timestamps_impl<false>(real, dev, n, info, ts, dev_max); }
 static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsKHR(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
 { return calibrated_timestamps(__atomic_load_n(&tt_real_vkGetCalibratedTimestampsKHR, __ATOMIC_ACQUIRE), dev, n, info, ts, dev_max); }
 static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsEXT(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
@@ -13059,6 +13117,18 @@ static VkResult vk_host_get_pd_surface_support(VkPhysicalDevice pd, uint32_t qf,
     return r;
 }
 
+static VkResult vk_host_calibrateable_domains_khr(VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+{ return calibrateable_domains_impl<true>(__atomic_load_n(&tt_real_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR, __ATOMIC_ACQUIRE), pd, count, out); }
+
+static VkResult vk_host_calibrateable_domains_ext(VkPhysicalDevice pd, uint32_t *count, VkTimeDomainKHR *out)
+{ return calibrateable_domains_impl<true>(__atomic_load_n(&tt_real_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, __ATOMIC_ACQUIRE), pd, count, out); }
+
+static VkResult vk_host_calibrated_timestamps_khr(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+{ return calibrated_timestamps_impl<true>(__atomic_load_n(&tt_real_vkGetCalibratedTimestampsKHR, __ATOMIC_ACQUIRE), dev, n, info, ts, dev_max); }
+
+static VkResult vk_host_calibrated_timestamps_ext(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
+{ return calibrated_timestamps_impl<true>(__atomic_load_n(&tt_real_vkGetCalibratedTimestampsEXT, __ATOMIC_ACQUIRE), dev, n, info, ts, dev_max); }
+
 /* Record an intercepted device command pointer into tt_real_vk* / dev_fns (mirroring tt_vk_special_vkGetDeviceProcAddr)
  * so wrappers never observe a NULL/stale tt_real_vk* for newer device extensions or multi-ICD devices. */
 static void vk_host_record_dev_fn(VkDevice dev, const char *name, void *host)
@@ -13117,6 +13187,8 @@ static PFN_vkVoidFunction vk_host_dev_intercept(const char *name)
     if (!strcmp(name, "vkGetSwapchainTimeDomainPropertiesEXT")) return (PFN_vkVoidFunction)vk_host_get_swapchain_time_domains;
     if (!strcmp(name, "vkGetPastPresentationTimingEXT")) return (PFN_vkVoidFunction)vk_host_get_past_presentation_timing;
     if (!strcmp(name, "vkSetHdrMetadataEXT")) return (PFN_vkVoidFunction)vk_host_set_hdr_metadata;
+    if (!strcmp(name, "vkGetCalibratedTimestampsKHR")) return (PFN_vkVoidFunction)vk_host_calibrated_timestamps_khr;
+    if (!strcmp(name, "vkGetCalibratedTimestampsEXT")) return (PFN_vkVoidFunction)vk_host_calibrated_timestamps_ext;
     return NULL;
 }
 
@@ -13152,6 +13224,8 @@ extern "C" PFN_vkVoidFunction tt_vk_host_gipa(VkInstance inst, const char *name)
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceSupportKHR")) return (PFN_vkVoidFunction)vk_host_get_pd_surface_support;
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return (PFN_vkVoidFunction)vk_host_get_surface_caps;
     if (!strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR")) return (PFN_vkVoidFunction)vk_host_get_surface_caps2;
+    if (!strcmp(name, "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR")) return (PFN_vkVoidFunction)vk_host_calibrateable_domains_khr;
+    if (!strcmp(name, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT")) return (PFN_vkVoidFunction)vk_host_calibrateable_domains_ext;
     if (PFN_vkVoidFunction w = vk_host_dev_intercept(name)) return w;
     return host;
 }
