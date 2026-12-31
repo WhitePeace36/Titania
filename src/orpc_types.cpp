@@ -48,7 +48,7 @@
 using namespace orpc;
 
 namespace {
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define ORPC_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 constexpr HRESULT BAD_STUB_DATA = (HRESULT)0x800706F7, DISP_E_BADVARTYPE_ = (HRESULT)0x80020008;
 constexpr uint32_t PTR = sizeof(void *);
 
@@ -62,9 +62,9 @@ bool api_ok;
 const Api &A()
 {
     if (!__atomic_load_n(&api_ok, __ATOMIC_ACQUIRE)) {   /* idempotent: racing threads store the same values */
-        api_.sacreate = fn<void *(WINAPI *)(USHORT, UINT, void *)>("oleaut32", "SafeArrayCreate");
-        api_.savt = fn<HRESULT (WINAPI *)(void *, USHORT *)>("oleaut32", "SafeArrayGetVartype");
-        api_.sadestroy = fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+        api_.sacreate = ORPC_API("oleaut32", "SafeArrayCreate", void *(WINAPI *)(USHORT, UINT, void *));
+        api_.savt = ORPC_API("oleaut32", "SafeArrayGetVartype", HRESULT (WINAPI *)(void *, USHORT *));
+        api_.sadestroy = ORPC_API("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(void *));
         __atomic_store_n(&api_ok, true, __ATOMIC_RELEASE);
     }
     return api_;
@@ -1450,7 +1450,7 @@ bool tlb_iface(Tlb &t, int start_idx, Iface *f)
 }
 std::u16string full_win_path(const WCHAR *path)
 {
-    auto gfp = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+    auto gfp = ORPC_API("kernel32", "GetFullPathNameW", DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
     DWORD need = gfp ? gfp(path, 0, nullptr, nullptr) : 0;
     if (!need) return std::u16string();
     std::u16string out;
@@ -1501,19 +1501,19 @@ bool tlb_load(const WCHAR *spec, Tlb &t)
         typedef HMODULE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
         std::u16string full = full_win_path((const WCHAR *)path.c_str());
         if (full.empty()) return false;
-        HMODULE m = fn<ll_t>("kernel32", "LoadLibraryExW")((const WCHAR *)full.c_str(), nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
+        HMODULE m = ORPC_API("kernel32", "LoadLibraryExW", ll_t)((const WCHAR *)full.c_str(), nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
         t.d = tt::TryBuf();
         if (!m) return false;
         WCHAR type[] = { 'T', 'Y', 'P', 'E', 'L', 'I', 'B', 0 };
-        void *r = fn<void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW")(m, (const WCHAR *)(uintptr_t)res, type);
+        void *r = ORPC_API("kernel32", "FindResourceW", void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *))(m, (const WCHAR *)(uintptr_t)res, type);
         bool ok = true;
         if (r) {
-            DWORD sz = fn<DWORD (WINAPI *)(HMODULE, void *)>("kernel32", "SizeofResource")(m, r);
-            void *h = fn<void *(WINAPI *)(HMODULE, void *)>("kernel32", "LoadResource")(m, r);
-            const uint8_t *p = (const uint8_t *)fn<void *(WINAPI *)(void *)>("kernel32", "LockResource")(h);
+            DWORD sz = ORPC_API("kernel32", "SizeofResource", DWORD (WINAPI *)(HMODULE, void *))(m, r);
+            void *h = ORPC_API("kernel32", "LoadResource", void *(WINAPI *)(HMODULE, void *))(m, r);
+            const uint8_t *p = (const uint8_t *)ORPC_API("kernel32", "LockResource", void *(WINAPI *)(void *))(h);
             if (p && sz) ok = t.d.append(p, sz);
         }
-        fn<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
+        ORPC_API("kernel32", "FreeLibrary", BOOL (WINAPI *)(HMODULE))(m);
         if (!ok) return false;
     }
     return tlb_parse(t);
@@ -1523,7 +1523,7 @@ typedef LONG (WINAPI *reggetvalue_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD
 bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    reggetvalue_t rgv = fn<reggetvalue_t>("advapi32", "RegGetValueW");
+    reggetvalue_t rgv = ORPC_API("advapi32", "RegGetValueW", reggetvalue_t);
     WCHAR k[300]; tt_utf8_to_utf16(key, -1, k, 300);
     DWORD n = bytes;   /* HKCR: the merged view, per-user registrations first (src/registry.cpp) */
     HANDLE hkcr = (HANDLE)(ULONG_PTR)0x80000000;
@@ -1534,7 +1534,7 @@ bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
 bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out)
 {
     tt_reg_system reg_sys_;
-    reggetvalue_t rgv = fn<reggetvalue_t>("advapi32", "RegGetValueW");
+    reggetvalue_t rgv = ORPC_API("advapi32", "RegGetValueW", reggetvalue_t);
     WCHAR k[300]; tt_utf8_to_utf16(key, -1, k, 300);
     HANDLE hkcr = (HANDLE)(ULONG_PTR)0x80000000;
     const DWORD flags[2] = { 0x2u, 0x2u | (TT_64 ? 0x00020000u : 0x00010000u) };
@@ -1560,7 +1560,7 @@ bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out)
     return false;
 }
 void guid_str(const GUID &g, char *b) { tt_guid_format_a(g, b, 40, true, true); }
-bool parse_guid(const WCHAR *s, GUID *g) { return !fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString")(s, g); }
+bool parse_guid(const WCHAR *s, GUID *g) { return !ORPC_API("ole32", "CLSIDFromString", HRESULT (WINAPI *)(const WCHAR *, GUID *))(s, g); }
 
 Iface *from_typelib(const GUID &iid)
 {
@@ -1655,7 +1655,7 @@ const Iface *orpc::lookup(const GUID &iid)
         GUID ps{};
         bool have = false;
         typedef HRESULT (WINAPI *get_ps_t)(const GUID *, GUID *);
-        if (auto get_ps = fn<get_ps_t>("ole32", "CoGetPSClsid")) {
+        if (auto get_ps = ORPC_API("ole32", "CoGetPSClsid", get_ps_t)) {
             if (get_ps(&iid, &ps) >= 0) have = true;
         }
         if (!have) {

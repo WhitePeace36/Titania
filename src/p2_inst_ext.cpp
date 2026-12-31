@@ -271,7 +271,7 @@ extern DWORD tt_path_error(const char *unix_path, int e);
 
 namespace {
 
-template <class F> F lookup_api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define P2_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 constexpr DWORD ERROR_WRITE_FAULT_ = 29;
 constexpr DWORD ERROR_GEN_FAILURE_ = 31;
@@ -326,7 +326,7 @@ u16str ansi_to_u16(const std::string &s)
 {
     if (s.empty()) return u16str();
     typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    auto fn = lookup_api<mb2wc_t>("kernel32", "MultiByteToWideChar");
+    auto fn = P2_API("kernel32", "MultiByteToWideChar", mb2wc_t);
     if (!fn) return u8_to_u16(s);
     int n = fn(0 /* CP_ACP */, 0, s.c_str(), (int)s.size(), nullptr, 0);
     if (n <= 0) return u8_to_u16(s);
@@ -420,8 +420,8 @@ bool read_all_win_handle(HANDLE h, tt::TryBuf &out)
     if (!h || h == (HANDLE)(intptr_t)-1) return false;
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *sfpe_t)(HANDLE, int64_t, int64_t *, DWORD);
-    auto pSize = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
-    auto pSeek = lookup_api<sfpe_t>("kernel32", "SetFilePointerEx");
+    auto pSize = P2_API("kernel32", "GetFileSizeEx", gfs_t);
+    auto pSeek = P2_API("kernel32", "SetFilePointerEx", sfpe_t);
     if (!pSize || !pSeek) return false;
     int64_t fsz = 0;
     if (!pSize(h, &fsz) || fsz < 0 || (uint64_t)fsz > (uint64_t)UINT32_MAX || (uint64_t)fsz > (uint64_t)SIZE_MAX)
@@ -446,8 +446,8 @@ bool write_all_win_handle(HANDLE h, const uint8_t *data, size_t len)
     if (!h || h == (HANDLE)(intptr_t)-1) return false;
     typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
     typedef BOOL (WINAPI *eof_t)(HANDLE);
-    auto pSeek = lookup_api<sfp_t>("kernel32", "SetFilePointer");
-    auto pEof = lookup_api<eof_t>("kernel32", "SetEndOfFile");
+    auto pSeek = P2_API("kernel32", "SetFilePointer", sfp_t);
+    auto pEof = P2_API("kernel32", "SetEndOfFile", eof_t);
     if (!pSeek) return false;
     LONG hi = 0;
     pSeek(h, 0, &hi, 0 /* FILE_BEGIN */);
@@ -484,9 +484,9 @@ static WINAPI BOOL tt_AddERExcludedApplicationW(const WCHAR *app_name)
     typedef LONG (WINAPI *rck_t)(void *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, void **, DWORD *);
     typedef LONG (WINAPI *rsv_t)(void *, const WCHAR *, DWORD, DWORD, const void *, DWORD);
     typedef LONG (WINAPI *rck_close_t)(void *);
-    auto pCreate = lookup_api<rck_t>("advapi32", "RegCreateKeyExW");
-    auto pSet = lookup_api<rsv_t>("advapi32", "RegSetValueExW");
-    auto pClose = lookup_api<rck_close_t>("advapi32", "RegCloseKey");
+    auto pCreate = P2_API("advapi32", "RegCreateKeyExW", rck_t);
+    auto pSet = P2_API("advapi32", "RegSetValueExW", rsv_t);
+    auto pClose = P2_API("advapi32", "RegCloseKey", rck_close_t);
     if (!pCreate || !pSet || !pClose) {
         tt_set_last_error(ERROR_GEN_FAILURE_);
         return FALSE;
@@ -529,7 +529,7 @@ static WINAPI DWORD tt_ReportFault(void *pep, DWORD dwOpt)
     }
     /* Check if current executable is listed in ExclusionList */
     typedef DWORD (WINAPI *gmf_t)(void *, WCHAR *, DWORD);
-    auto pGmf = lookup_api<gmf_t>("kernel32", "GetModuleFileNameW");
+    auto pGmf = P2_API("kernel32", "GetModuleFileNameW", gmf_t);
     if (pGmf) {
         WCHAR exe[MAX_PATH] = {};
         DWORD n = pGmf(nullptr, exe, MAX_PATH);
@@ -540,9 +540,9 @@ static WINAPI DWORD tt_ReportFault(void *pep, DWORD dwOpt)
             typedef LONG (WINAPI *rok_t)(void *, const WCHAR *, DWORD, DWORD, void **);
             typedef LONG (WINAPI *rqv_t)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
             typedef LONG (WINAPI *rck_close_t)(void *);
-            auto pOpen = lookup_api<rok_t>("advapi32", "RegOpenKeyExW");
-            auto pQuery = lookup_api<rqv_t>("advapi32", "RegQueryValueExW");
-            auto pClose = lookup_api<rck_close_t>("advapi32", "RegCloseKey");
+            auto pOpen = P2_API("advapi32", "RegOpenKeyExW", rok_t);
+            auto pQuery = P2_API("advapi32", "RegQueryValueExW", rqv_t);
+            auto pClose = P2_API("advapi32", "RegCloseKey", rck_close_t);
             if (pOpen && pQuery && pClose) {
                 void *hk = nullptr;
                 if (pOpen((void *)(intptr_t)(int)0x80000002u, (const WCHAR *)FAULTREP_EXCL_KEY, 0, 0x20019, &hk) == 0) {
@@ -3988,7 +3988,7 @@ static u16str sxs_build_manifest_key(const SxsNameImpl &n)
 
 static u16str get_windows_dir_u16()
 {
-    auto pGwd = lookup_api<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
+    auto pGwd = P2_API("kernel32", "GetWindowsDirectoryW", UINT (WINAPI *)(WCHAR *, UINT));
     if (!pGwd) return u16str();
     WCHAR stack_buf[MAX_PATH];
     UINT n = pGwd(stack_buf, MAX_PATH);
@@ -4245,11 +4245,11 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
     typedef BOOL (WINAPI *find_t)(DWORD, const GUID *, ULONG, const GUID *, void *);
     typedef BOOL (WINAPI *query_t)(DWORD, HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
     typedef void (WINAPI *rel_t)(HANDLE);
-    auto pAct = lookup_api<act_t>("kernel32", "ActivateActCtx");
-    auto pDeact = lookup_api<deact_t>("kernel32", "DeactivateActCtx");
-    auto pFind = lookup_api<find_t>("kernel32", "FindActCtxSectionGuid");
-    auto pQuery = lookup_api<query_t>("kernel32", "QueryActCtxW");
-    auto pRel = lookup_api<rel_t>("kernel32", "ReleaseActCtx");
+    auto pAct = P2_API("kernel32", "ActivateActCtx", act_t);
+    auto pDeact = P2_API("kernel32", "DeactivateActCtx", deact_t);
+    auto pFind = P2_API("kernel32", "FindActCtxSectionGuid", find_t);
+    auto pQuery = P2_API("kernel32", "QueryActCtxW", query_t);
+    auto pRel = P2_API("kernel32", "ReleaseActCtx", rel_t);
 
     ULONG_PTR cookie = 0;
     bool activated = false;
@@ -4588,17 +4588,16 @@ static u16str mstask_job_path(const u16str &name)
 
 static bool mstask_file_exists(const u16str &path)
 {
-    auto pGfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto pGfa = P2_API("kernel32", "GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
     if (!pGfa || path.empty()) return false;
     return pGfa((const WCHAR *)path.c_str()) != 0xFFFFFFFFu /* INVALID_FILE_ATTRIBUTES */;
 }
 
 static bool mstask_write_job_file(const u16str &path)
 {
-    auto pMkdir = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
-    auto pCf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(
-        "kernel32", "CreateFileW");
-    auto pCh = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto pMkdir = P2_API("kernel32", "CreateDirectoryW", BOOL (WINAPI *)(const WCHAR *, void *));
+    auto pCf = P2_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto pCh = P2_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (!pCf || !pCh || path.empty()) return false;
     if (pMkdir) {
         u16str dir = mstask_tasks_dir();
@@ -4617,7 +4616,7 @@ static bool mstask_write_job_file(const u16str &path)
 
 static bool mstask_delete_job_file(const u16str &path)
 {
-    auto pDf = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    auto pDf = P2_API("kernel32", "DeleteFileW", BOOL (WINAPI *)(const WCHAR *));
     if (!pDf || path.empty()) return false;
     return pDf((const WCHAR *)path.c_str()) != 0;
 }
@@ -4632,7 +4631,7 @@ static bool is_local_server_name(const WCHAR *srv)
     if (ieq_u16(sw, u"localhost") || sw == u"127.0.0.1") return true;
     WCHAR comp[256] = {};
     DWORD clen = 256;
-    auto pGcn = lookup_api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
+    auto pGcn = P2_API("kernel32", "GetComputerNameW", BOOL (WINAPI *)(WCHAR *, DWORD *));
     if (pGcn && pGcn(comp, &clen) && ieq_u16(sw, u16str((const char16_t *)comp, clen)))
         return true;
     return false;
@@ -4816,7 +4815,7 @@ struct FILETIME_ { DWORD dwLowDateTime, dwHighDateTime; };
 
 static bool mstask_st_to_ft(const SYSTEMTIME_ &st, uint64_t *out)
 {
-    auto pSt2Ft = lookup_api<BOOL (WINAPI *)(const SYSTEMTIME_ *, FILETIME_ *)>("kernel32", "SystemTimeToFileTime");
+    auto pSt2Ft = P2_API("kernel32", "SystemTimeToFileTime", BOOL (WINAPI *)(const SYSTEMTIME_ *, FILETIME_ *));
     FILETIME_ ft = {};
     if (!pSt2Ft || !pSt2Ft(&st, &ft)) return false;
     *out = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
@@ -4825,7 +4824,7 @@ static bool mstask_st_to_ft(const SYSTEMTIME_ &st, uint64_t *out)
 
 static bool mstask_ft_to_st(uint64_t val, SYSTEMTIME_ *out)
 {
-    auto pFt2St = lookup_api<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>("kernel32", "FileTimeToSystemTime");
+    auto pFt2St = P2_API("kernel32", "FileTimeToSystemTime", BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *));
     FILETIME_ ft = { (DWORD)(val & 0xFFFFFFFFu), (DWORD)(val >> 32) };
     return pFt2St && pFt2St(&ft, out);
 }
@@ -5226,7 +5225,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         *pidx = 0;
         *pp = nullptr;
         SYSTEMTIME_ now = {};
-        if (auto pGlt = lookup_api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime"))
+        if (auto pGlt = P2_API("kernel32", "GetLocalTime", void (WINAPI *)(SYSTEMTIME_ *)))
             pGlt(&now);
         TASK_TRIGGER_ def = {};
         def.cbTriggerSize = sizeof(def);
@@ -5313,7 +5312,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         if (flags & 0x0004u /* TASK_FLAG_DISABLED */)
             return (HRESULT)0x00041302u /* SCHED_S_TASK_DISABLED */;
         SYSTEMTIME_ now_st = {};
-        if (auto pGlt = lookup_api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime"))
+        if (auto pGlt = P2_API("kernel32", "GetLocalTime", void (WINAPI *)(SYSTEMTIME_ *)))
             pGlt(&now_st);
         uint64_t now_ft = 0;
         if (!mstask_st_to_ft(now_st, &now_ft))
@@ -5468,7 +5467,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         u16str w;
         if (s && !probe_wstr(s, w)) return E_INVALIDARG;
         if (!w.empty()) {
-            auto pSp = lookup_api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+            auto pSp = P2_API("kernel32", "SearchPathW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **));
             if (pSp) {
                 WCHAR sbo[1024];
                 DWORD n = pSp(nullptr, (const WCHAR *)w.c_str(), (const WCHAR *)u".exe", 1024, sbo, nullptr);
@@ -5575,7 +5574,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         if (name.empty()) {
             WCHAR comp[256] = {};
             DWORD clen = 256;
-            auto pGcn = lookup_api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
+            auto pGcn = P2_API("kernel32", "GetComputerNameW", BOOL (WINAPI *)(WCHAR *, DWORD *));
             if (pGcn && pGcn(comp, &clen)) name = u"\\\\" + u16str((const char16_t *)comp, clen);
             else name = u"\\\\LOCALHOST";
         }
@@ -6123,7 +6122,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         bool alloced = false;
         if (!dst_buf) {
             typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
-            auto pVAlloc = lookup_api<valloc_t>("kernel32", "VirtualAlloc");
+            auto pVAlloc = P2_API("kernel32", "VirtualAlloc", valloc_t);
             dst_buf = pVAlloc ? (uint8_t *)pVAlloc(nullptr, src_sz ? src_sz : 1, 0x3000, 0x04) : nullptr;
             if (!dst_buf) return ERROR_NOT_ENOUGH_MEMORY;
             alloced = true;
@@ -6133,7 +6132,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         }
         auto fail_out = [&](DWORD err) -> DWORD {
             if (alloced) {
-                if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
+                if (auto pVf = P2_API("kernel32", "VirtualFree", BOOL (WINAPI *)(void *, SIZE_T, DWORD)))
                     pVf(dst_buf, 0, 0x8000);
             }
             return err;
@@ -6322,8 +6321,8 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
  * q1440.patch.ApplyPatchToFileW.*). It is only opened: Windows cuts it here, and it stays empty if the call fails later */
 static DWORD patch_target_error(const u16str &new_w, const u16str *old_w)
 {
-    auto open = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto close = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto open = P2_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto close = P2_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (!open || !close) return ERROR_NOT_ENOUGH_MEMORY;
     HANDLE h = open((const WCHAR *)new_w.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return tt_get_last_error() == ERROR_FILE_NOT_FOUND ? 0 : tt_get_last_error();
@@ -6377,7 +6376,7 @@ static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
     if (err != ERROR_SUCCESS) {
         /* the file to write is gone then (the same rows, and sweep191 for a damaged patch) */
         if (writes && (err == ERR_PATCH_WRONG_FILE_ || err == ERR_PATCH_CORRUPT_ || err == 487)) {
-            auto del = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+            auto del = P2_API("kernel32", "DeleteFileW", BOOL (WINAPI *)(const WCHAR *));
             if (del && !del((const WCHAR *)new_w->c_str()) && tt_get_last_error() != ERROR_FILE_NOT_FOUND) err = tt_get_last_error();
         }
         return finish(FALSE, err);
@@ -6385,14 +6384,14 @@ static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
     if (!test_only) {
         if (!writes) {
             if (out_ptr) {
-                if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
+                if (auto pVf = P2_API("kernel32", "VirtualFree", BOOL (WINAPI *)(void *, SIZE_T, DWORD)))
                     pVf(out_ptr, 0, 0x8000);
             }
             return finish(FALSE, ERROR_INVALID_PARAMETER);
         }
         DWORD werr = tt_save_replace(win_to_unix_u16(*new_w).c_str(), out_ptr, out_sz);
         if (out_ptr) {
-            if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
+            if (auto pVf = P2_API("kernel32", "VirtualFree", BOOL (WINAPI *)(void *, SIZE_T, DWORD)))
                 pVf(out_ptr, 0, 0x8000);
         }
         if (werr)
@@ -6431,7 +6430,7 @@ static BOOL apply_pa19_handles(HANDLE h_patch, HANDLE h_old, HANDLE h_new,
     if (!test_only) {
         bool ok = write_all_win_handle(h_new, out_ptr, out_sz);
         if (out_ptr) {
-            if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
+            if (auto pVf = P2_API("kernel32", "VirtualFree", BOOL (WINAPI *)(void *, SIZE_T, DWORD)))
                 pVf(out_ptr, 0, 0x8000);
         }
         if (!ok) return finish(FALSE, ERROR_WRITE_FAULT_);
@@ -6796,8 +6795,8 @@ static WINAPI BOOL tt_GetFilePatchSignatureByHandle(HANDLE h, ULONG flags, void 
     }
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *sfpe_t)(HANDLE, int64_t, int64_t *, DWORD);
-    auto pSize = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
-    auto pSeek = lookup_api<sfpe_t>("kernel32", "SetFilePointerEx");
+    auto pSize = P2_API("kernel32", "GetFileSizeEx", gfs_t);
+    auto pSeek = P2_API("kernel32", "SetFilePointerEx", sfpe_t);
     int64_t fsz = 0, orig_pos = 0;
     if (!pSize || !pSeek || !pSize(h, &fsz) || fsz < 0 || !pSeek(h, 0, &orig_pos, 1 /* FILE_CURRENT */)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);

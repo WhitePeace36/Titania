@@ -181,7 +181,8 @@ template <crt_dll D> static CDECL __attribute__((noinline, cold)) int controlfp_
 {
     if (cur) { unsigned v = tt__controlfp(0, 0); memcpy(cur, &v, sizeof v); }
     crt_invalid<D>();
-    *((int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"))() = 22;
+    static void *s_errno = nullptr;
+    *((int *(CDECL *)(void))tt_cached_builtin(&s_errno, "msvcrt", "_errno"))() = 22;
     return 22;
 }
 template <crt_dll D> static CDECL TT_NOSP int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)

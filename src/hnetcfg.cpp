@@ -686,15 +686,15 @@ bool read_bstr_u16(BSTR b, std::u16string &out)
     return tt_read_guest_wstr(b, out);
 }
 
-template <class F> F kapi(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define HNET_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 std::u16string normalize_image_path(const std::u16string &in)
 {
     if (in.empty()) return {};
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     typedef DWORD (WINAPI *glpn_t)(const WCHAR *, WCHAR *, DWORD);
-    auto gfpn = kapi<gfpn_t>("kernel32", "GetFullPathNameW");
-    auto glpn = kapi<glpn_t>("kernel32", "GetLongPathNameW");
+    auto gfpn = HNET_API("kernel32", "GetFullPathNameW", gfpn_t);
+    auto glpn = HNET_API("kernel32", "GetLongPathNameW", glpn_t);
     std::u16string cur = in;
     if (gfpn) {
         DWORD need = gfpn((const WCHAR *)in.c_str(), 0, nullptr, nullptr);
@@ -734,7 +734,7 @@ std::u16string normalize_image_path(const std::u16string &in)
 std::u16string current_exe_path()
 {
     typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
-    auto gmfn = kapi<gmfn_t>("kernel32", "GetModuleFileNameW");
+    auto gmfn = HNET_API("kernel32", "GetModuleFileNameW", gmfn_t);
     if (!gmfn) return {};
     WCHAR sbo[1024];
     DWORD n = gmfn(nullptr, sbo, (DWORD)(sizeof sbo / sizeof *sbo));
@@ -1349,9 +1349,9 @@ void reg_write_rule(const std::u16string &reg_id, const std::u16string &data)
 {
     if (reg_id.empty()) return;
     tt_reg_system reg_sys_;
-    auto create = kapi<RegCreateKeyExW_t>("advapi32", "RegCreateKeyExW");
-    auto setv   = kapi<RegSetValueExW_t>("advapi32", "RegSetValueExW");
-    auto close  = kapi<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto create = HNET_API("advapi32", "RegCreateKeyExW", RegCreateKeyExW_t);
+    auto setv   = HNET_API("advapi32", "RegSetValueExW", RegSetValueExW_t);
+    auto close  = HNET_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!create || !setv || !close) return;
     HANDLE k = nullptr;
     if (create(hklm_handle(), (const WCHAR *)REG_FW_RULES, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr)) return;
@@ -1363,9 +1363,9 @@ void reg_delete_rule(const std::u16string &reg_id)
 {
     if (reg_id.empty()) return;
     tt_reg_system reg_sys_;
-    auto open  = kapi<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto delv  = kapi<RegDeleteValueW_t>("advapi32", "RegDeleteValueW");
-    auto close = kapi<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open  = HNET_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto delv  = HNET_API("advapi32", "RegDeleteValueW", RegDeleteValueW_t);
+    auto close = HNET_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!open || !delv || !close) return;
     HANDLE k = nullptr;
     if (open(hklm_handle(), (const WCHAR *)REG_FW_RULES, 0, 0x20006, &k)) return;
@@ -1415,9 +1415,9 @@ void profile_apply_dword(ProfileData &p, int which, DWORD dw)
 void reg_write_profile(int idx, const DWORD vals[PROFILE_DWORDS])
 {
     tt_reg_system reg_sys_;
-    auto create = kapi<RegCreateKeyExW_t>("advapi32", "RegCreateKeyExW");
-    auto setv   = kapi<RegSetValueExW_t>("advapi32", "RegSetValueExW");
-    auto close  = kapi<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto create = HNET_API("advapi32", "RegCreateKeyExW", RegCreateKeyExW_t);
+    auto setv   = HNET_API("advapi32", "RegSetValueExW", RegSetValueExW_t);
+    auto close  = HNET_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!create || !setv || !close) return;
     HANDLE k = nullptr;
     if (create(hklm_handle(), (const WCHAR *)profile_reg_subkey(idx), 0, nullptr, 0, 0x20006, nullptr, &k, nullptr)) return;
@@ -1436,9 +1436,9 @@ struct LoadedFirewall {
 void reg_load_firewall(LoadedFirewall &out)
 {
     tt_reg_system reg_sys_;
-    auto open  = kapi<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto qv    = kapi<RegQueryValueExW_t>("advapi32", "RegQueryValueExW");
-    auto close = kapi<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open  = HNET_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto qv    = HNET_API("advapi32", "RegQueryValueExW", RegQueryValueExW_t);
+    auto close = HNET_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!open || !close) return;
 
     if (qv) {

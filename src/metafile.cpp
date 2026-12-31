@@ -36,8 +36,8 @@
 #include <math.h>
 #include <string.h>
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define G32(name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>("gdi32", #name)
+#define MF_GDI_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define G32(name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_ = nullptr; const name##_t name##_ = (name##_t)tt_cached_builtin(&name##_slot_, "gdi32", "" #name)
 
 namespace {
 typedef struct { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; } BIH_;
@@ -1293,13 +1293,11 @@ gdi_mf *new_recorder(bool emf, HDC ref)
     if (!m) return nullptr;
     m->emf = emf;
     G32(GetDeviceCaps, int (WINAPI *)(HDC, int));
-    G32(GetDC, HDC (WINAPI *)(HWND));
-    HDC r = ref ? ref : api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr);
-    (void)GetDC_;
+    HDC r = ref ? ref : MF_GDI_API("user32", "GetDC", HDC (WINAPI *)(HWND))(nullptr);
     if (r) {
         m->dev_px = { GetDeviceCaps_(r, 8 /* HORZRES */), GetDeviceCaps_(r, 10 /* VERTRES */) };
         m->dev_mm = { GetDeviceCaps_(r, 4 /* HORZSIZE */), GetDeviceCaps_(r, 6 /* VERTSIZE */) };
-        if (!ref) api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, r);
+        if (!ref) MF_GDI_API("user32", "ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, r);
     }
     if (m->dev_mm.cx <= 0) m->dev_mm.cx = 1;
     if (m->dev_mm.cy <= 0) m->dev_mm.cy = 1;
@@ -1327,7 +1325,7 @@ HDC make_dc(gdi_mf *m, HDC ref = nullptr)
             }
         }
     }
-    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
     return h;
 }
 bool write_file(const std::u16string &file, const bytes &d)
@@ -1379,7 +1377,7 @@ HGDIOBJ add_mf(int type, bytes d, HANDLE fh = (HANDLE)(intptr_t)-1)
 {
     mf_obj *o = new (std::nothrow) mf_obj();
     if (!o) {
-        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -1539,8 +1537,8 @@ HGDIOBJ close_recording(HDC h, bool emf)
     bool ok = true;
     HANDLE ro_fh = (HANDLE)(intptr_t)-1;
     if (!m->file.empty()) {
-        auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto cf = MF_GDI_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+        auto ch = MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
         if (m->fh != (HANDLE)(intptr_t)-1 && m->fh != nullptr) {
             DWORD written = 0;
             ok = tt_file_write_host(m->fh, d.data(), (DWORD)d.size(), &written, nullptr) && written == d.size() && !tt_handle_close_error(m->fh);
@@ -1553,7 +1551,7 @@ HGDIOBJ close_recording(HDC h, bool emf)
     }
     delete m;
     if (!ok) {
-        if (ro_fh != (HANDLE)(intptr_t)-1 && ro_fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(ro_fh);
+        if (ro_fh != (HANDLE)(intptr_t)-1 && ro_fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(ro_fh);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return nullptr;
     }
@@ -1582,7 +1580,7 @@ bool valid_emf(const uint8_t *p, size_t n)
 }
 HANDLE open_mf_write(const WCHAR *file)
 {
-    auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto cf = MF_GDI_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     return cf(file, 0xC0000000u /* GENERIC_READ|GENERIC_WRITE */, 0 /* exclusive */, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
 }
 }
@@ -1598,7 +1596,7 @@ static WINAPI HDC tt_CreateMetaFileW(const WCHAR *file)
     }
     gdi_mf *m = new_recorder(false, nullptr);
     if (!m) {
-        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -1628,7 +1626,7 @@ static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *
     }
     gdi_mf *m = new_recorder(true, ref);
     if (!m) {
-        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -1656,7 +1654,7 @@ static WINAPI BOOL tt_DeleteMetaFile(HGDIOBJ h)
         fh = o->fh; o->fh = (HANDLE)(intptr_t)-1;
         gdi_destroy_obj(o);
     }
-    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
     return TRUE;
 }
 static WINAPI BOOL tt_DeleteEnhMetaFile(HGDIOBJ h)
@@ -1669,7 +1667,7 @@ static WINAPI BOOL tt_DeleteEnhMetaFile(HGDIOBJ h)
         fh = o->fh; o->fh = (HANDLE)(intptr_t)-1;
         gdi_destroy_obj(o);
     }
-    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
     return TRUE;
 }
 static UINT get_bits(HGDIOBJ h, int type, UINT n, BYTE *out)
@@ -1873,7 +1871,7 @@ static WINAPI HGDIOBJ tt_GetEnhMetaFileA(const char *file)
 namespace {
 struct BLENDFUNCTION_ { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; };
 struct gdi_fns {
-#define F(name, ...) using name##_t = __VA_ARGS__; name##_t name = api<name##_t>("gdi32", #name)
+#define F(name, ...) using name##_t = __VA_ARGS__; name##_t name = ([]() -> name##_t { static void *slot_ = nullptr; return (name##_t)tt_cached_builtin(&slot_, "gdi32", "" #name); }())
     F(SetBkMode, int (WINAPI *)(HDC, int)); F(SetROP2, int (WINAPI *)(HDC, int)); F(SetPolyFillMode, int (WINAPI *)(HDC, int));
     F(SetStretchBltMode, int (WINAPI *)(HDC, int)); F(SetMapMode, int (WINAPI *)(HDC, int)); F(SetTextAlign, UINT (WINAPI *)(HDC, UINT));
     F(RestoreDC, BOOL (WINAPI *)(HDC, int)); F(SaveDC, int (WINAPI *)(HDC)); F(SetTextColor, COLORREF (WINAPI *)(HDC, COLORREF));
@@ -1913,17 +1911,20 @@ struct gdi_fns {
     F(DPtoLP, BOOL (WINAPI *)(HDC, POINT *, int));
 #undef F
 };
-static const gdi_fns *g_gdi_fns = nullptr;
-static WINAPI __attribute__((noinline, cold)) const gdi_fns *fns_init()
+alignas(gdi_fns) static unsigned char g_gdi_fns_raw_[sizeof(gdi_fns)];
+static pthread_once_t g_gdi_fns_once_ = PTHREAD_ONCE_INIT;
+static bool g_gdi_fns_ok_ = false;
+[[gnu::noinline]] static void init_gdi_fns_slow_()
 {
-    static const gdi_fns f;
-    __atomic_store_n(&g_gdi_fns, &f, __ATOMIC_RELEASE);
-    return &f;
+    pthread_once(&g_gdi_fns_once_, []() {
+        new (g_gdi_fns_raw_) gdi_fns();
+        __atomic_store_n(&g_gdi_fns_ok_, true, __ATOMIC_RELEASE);
+    });
 }
 const gdi_fns &fns()
 {
-    const gdi_fns *p = __atomic_load_n(&g_gdi_fns, __ATOMIC_ACQUIRE);
-    return __builtin_expect(p != nullptr, 1) ? *p : *fns_init();
+    if (__builtin_expect(!__atomic_load_n(&g_gdi_fns_ok_, __ATOMIC_ACQUIRE), 0)) init_gdi_fns_slow_();
+    return *reinterpret_cast<const gdi_fns *>(g_gdi_fns_raw_);
 }
 void store(HGDIOBJ *table, UINT n, HGDIOBJ obj)
 {
@@ -2936,12 +2937,12 @@ static WINAPI UINT tt_GetWinMetaFileBits(HGDIOBJ hemf, UINT n, BYTE *out, int ma
     const gdi_fns &gf = fns();
     HDC rdc = ref;
     bool own_rdc = false;
-    if (!rdc) { rdc = api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr); own_rdc = rdc != nullptr; }
+    if (!rdc) { rdc = MF_GDI_API("user32", "GetDC", HDC (WINAPI *)(HWND))(nullptr); own_rdc = rdc != nullptr; }
     int horz_res  = rdc ? gf.GetDeviceCaps(rdc, 8)  : 1920;
     int vert_res  = rdc ? gf.GetDeviceCaps(rdc, 10) : 1080;
     int horz_size = rdc ? gf.GetDeviceCaps(rdc, 4)  : 527;
     int vert_size = rdc ? gf.GetDeviceCaps(rdc, 6)  : 296;
-    if (own_rdc) api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, rdc);
+    if (own_rdc) MF_GDI_API("user32", "ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, rdc);
     if (horz_size <= 0) horz_size = 1;
     if (vert_size <= 0) vert_size = 1;
 
@@ -3069,7 +3070,7 @@ HANDLE tt_mf_detach_fh(gdi_obj *o)
 void tt_mf_close_fh(HANDLE fh)
 {
     if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr)
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        MF_GDI_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(fh);
 }
 
 /* DeleteDC on a recording DC throws the recording away (caller detaches & closes fh outside gdi_lock) */

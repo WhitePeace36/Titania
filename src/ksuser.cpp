@@ -31,7 +31,8 @@ DWORD ks_create(HANDLE parent, const void *params, HANDLE *out)
         return ERROR_INVALID_PARAMETER;
     }
     if (!out) return ERROR_INVALID_PARAMETER;
-    auto get_type = (DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetFileType");
+    static void *s_get_type = nullptr;
+    auto get_type = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&s_get_type, "kernel32", "GetFileType");
     if (!parent || parent == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     DWORD saved = tt_get_last_error();
     tt_set_last_error(0);

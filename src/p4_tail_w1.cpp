@@ -38,11 +38,7 @@ extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void 
 
 namespace tt_p4_tail_w1 {
 
-template <typename Fn>
-static inline Fn p4_api(const char *dll, const char *name)
-{
-    return (Fn)tt_builtin_lookup(dll, name);
-}
+#define P4_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 static LPWSTR alloc_local_wstr(const std::u16string &s)
 {
@@ -324,7 +320,7 @@ static DWORD rt_trace_get_console_impl(DWORD dwTraceID, HANDLE *lphConsole)
     }
     if (flags & RT_TRACE_USE_CONSOLE) {
         typedef HANDLE (WINAPI *get_std_t)(DWORD);
-        auto fn = p4_api<get_std_t>("kernel32", "GetStdHandle");
+        auto fn = P4_API("kernel32", "GetStdHandle", get_std_t);
         if (fn) {
             HANDLE h = fn((DWORD)-11 /* STD_OUTPUT_HANDLE */);
             if (h && h != INVALID_HANDLE_VALUE) *lphConsole = h;
@@ -949,7 +945,7 @@ static WINAPI DWORD tt_QueueWorkItem(RT_WORKERFUNCTION_ functionptr, PVOID conte
 {
     if (!functionptr || !tt_code_callable((const void *)functionptr)) return ERROR_INVALID_PARAMETER;
     typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(PVOID), PVOID, ULONG);
-    auto fn = p4_api<quwi_t>("kernel32", "QueueUserWorkItem");
+    auto fn = P4_API("kernel32", "QueueUserWorkItem", quwi_t);
     if (!fn) return ERROR_NOT_ENOUGH_MEMORY;
     RtWorkThunk_ *t = new (std::nothrow) RtWorkThunk_{ functionptr, context };
     if (!t) return ERROR_NOT_ENOUGH_MEMORY;
@@ -968,7 +964,7 @@ static WINAPI DWORD tt_SetIoCompletionProc(HANDLE FileHandle, RT_IO_COMPLETION_ 
         !tt_code_callable((const void *)CompletionProc))
         return ERROR_INVALID_PARAMETER;
     typedef BOOL (WINAPI *bind_io_t)(HANDLE, RT_IO_COMPLETION_, ULONG);
-    auto fn = p4_api<bind_io_t>("kernel32", "BindIoCompletionCallback");
+    auto fn = P4_API("kernel32", "BindIoCompletionCallback", bind_io_t);
     if (!fn) return ERROR_CALL_NOT_IMPLEMENTED;
     if (!fn(FileHandle, CompletionProc, 0)) {
         DWORD err = tt_get_last_error();
@@ -997,7 +993,7 @@ static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAt
     BOOL own_ev = FALSE;
     if (!hEv) {
         typedef HANDLE (WINAPI *cev_w_t)(void *, BOOL, BOOL, LPCWSTR);
-        auto cev = p4_api<cev_w_t>("kernel32", "CreateEventW");
+        auto cev = P4_API("kernel32", "CreateEventW", cev_w_t);
         if (!cev) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         hEv = cev(lpEventAttributes, bManualReset, bInitialState, lpName);
         if (!hEv) return nullptr;
@@ -1007,7 +1003,7 @@ static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAt
     if (!pee) {
         if (own_ev) {
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            if (auto ch = p4_api<ch_t>("kernel32", "CloseHandle")) ch(hEv);
+            if (auto ch = P4_API("kernel32", "CloseHandle", ch_t)) ch(hEv);
         }
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1029,7 +1025,7 @@ static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAt
             tt_LocalFree(pee);
             if (own_ev) {
                 typedef BOOL (WINAPI *ch_t)(HANDLE);
-                if (auto ch = p4_api<ch_t>("kernel32", "CloseHandle")) ch(hEv);
+                if (auto ch = P4_API("kernel32", "CloseHandle", ch_t)) ch(hEv);
             }
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
@@ -1045,7 +1041,7 @@ static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAt
                 tt_LocalFree(pee);
                 if (own_ev) {
                     typedef BOOL (WINAPI *ch_t)(HANDLE);
-                    if (auto ch = p4_api<ch_t>("kernel32", "CloseHandle")) ch(hEv);
+                    if (auto ch = P4_API("kernel32", "CloseHandle", ch_t)) ch(hEv);
                 }
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return nullptr;
@@ -1356,7 +1352,7 @@ static WINAPI void tt_WTFreeEvent(WT_EVENT_ENTRY_ *peeEvent)
     }
     if (owned_ev) {
         typedef BOOL (WINAPI *ch_t)(HANDLE);
-        if (auto ch = p4_api<ch_t>("kernel32", "CloseHandle")) ch(owned_ev);
+        if (auto ch = P4_API("kernel32", "CloseHandle", ch_t)) ch(owned_ev);
     }
     tt_LocalFree(peeEvent);
 }
@@ -1456,17 +1452,17 @@ static WINAPI HANDLE tt_BrandingLoadImage(LPCWSTR pszBrand, UINT uID, UINT type,
         int w = cx > 0 ? cx : 32;
         int h = cy > 0 ? cy : 32;
         typedef HANDLE (WINAPI *cbmp_t)(int, int, UINT, UINT, const void *);
-        auto fn = p4_api<cbmp_t>("gdi32", "CreateBitmap");
+        auto fn = P4_API("gdi32", "CreateBitmap", cbmp_t);
         return fn ? fn(w, h, 1, 32, nullptr) : nullptr;
     }
     if (type == 1u /* IMAGE_ICON */) {
         typedef HICON (WINAPI *licon_t)(HINSTANCE, LPCWSTR);
-        auto fn = p4_api<licon_t>("user32", "LoadIconW");
+        auto fn = P4_API("user32", "LoadIconW", licon_t);
         return fn ? (HANDLE)fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDI_APPLICATION */) : nullptr;
     }
     if (type == 2u /* IMAGE_CURSOR */) {
         typedef HCURSOR (WINAPI *lcur_t)(HINSTANCE, LPCWSTR);
-        auto fn = p4_api<lcur_t>("user32", "LoadCursorW");
+        auto fn = P4_API("user32", "LoadCursorW", lcur_t);
         return fn ? (HANDLE)fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDC_ARROW */) : nullptr;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1497,7 +1493,7 @@ static WINAPI HINSTANCE tt_GetHinstanceByNamespace(LPCWSTR pszNamespace)
         return nullptr;
     }
     typedef HMODULE (WINAPI *gmhw_t)(LPCWSTR);
-    auto fn = p4_api<gmhw_t>("kernel32", "GetModuleHandleW");
+    auto fn = P4_API("kernel32", "GetModuleHandleW", gmhw_t);
     return fn ? (HINSTANCE)fn((LPCWSTR)u"winbrand.dll") : nullptr;
 }
 
@@ -1647,7 +1643,7 @@ static WINAPI DWORD tt_VerifyPIDSequenceW(BOOL fOem, DWORD dwSeq, LPCWSTR pszSKU
 static WINAPI BOOL tt_ODBSetTryWaitValue(DWORD val)
 {
     typedef BOOL (WINAPI *set_tw_t)(DWORD);
-    auto fn = p4_api<set_tw_t>("odbc32", "ODBCSetTryWaitValue");
+    auto fn = P4_API("odbc32", "ODBCSetTryWaitValue", set_tw_t);
     return fn ? fn(val) : FALSE;
 }
 
@@ -1655,7 +1651,7 @@ static WINAPI short tt_ReleaseCLStmtResources(void *hstmt)
 {
     if (!hstmt) return -2 /* SQL_INVALID_HANDLE */;
     typedef short (WINAPI *free_stmt_t)(void *, unsigned short);
-    auto fn = p4_api<free_stmt_t>("odbccu32", "SQLFreeStmt");
+    auto fn = P4_API("odbccu32", "SQLFreeStmt", free_stmt_t);
     return fn ? fn(hstmt, 0 /* SQL_CLOSE */) : 0 /* SQL_SUCCESS */;
 }
 

@@ -1298,7 +1298,7 @@ static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOIN
 /* ------------------------------------------------------------------ PlaySound A / sndPlaySound */
 
 typedef BOOL (WINAPI *playsound_w_t)(LPCWSTR, HMODULE, DWORD);
-static playsound_w_t playsound_w(void) { static playsound_w_t f; if (!f) f = (playsound_w_t)tt_builtin_lookup("winmm", "PlaySoundW"); return f; }
+static playsound_w_t playsound_w(void) { static void *s_psw = nullptr; return (playsound_w_t)tt_cached_builtin(&s_psw, "winmm", "PlaySoundW"); }
 /* SND_MEMORY (0x4) passes a pointer; resource ids (SND_RESOURCE) and SND_ALIAS_ID may be integers.
  * SND_RESOURCE (0x40004) contains the SND_MEMORY bit, but its names are strings to convert. */
 static WINAPI BOOL tt_PlaySoundA(LPCSTR name, HMODULE mod, DWORD flags)

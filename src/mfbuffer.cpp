@@ -448,7 +448,8 @@ static HRESULT create_aligned_mem_buf(DWORD len, DWORD align, IMFMediaBuffer_ **
     if (len > 0xFFFFFFF0u) return E_INVALIDARG;
     IMFMediaBuffer_ *b = nullptr;
     typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
-    static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
+    static void *s_create = nullptr;
+    aligned_t create = (aligned_t)tt_cached_builtin(&s_create, "mfplat", "MFCreateAlignedMemoryBuffer");
     HRESULT hr = create ? create(len, align - 1, &b) : tt_mf_create_memory_buffer(len, &b);
     if (hr >= 0 && !tt_poke(out, b)) {
         if (b) b->Release();

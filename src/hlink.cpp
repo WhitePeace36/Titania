@@ -274,11 +274,7 @@ constexpr ULONG HLSR_HOME_          = 0;
 constexpr ULONG HLSR_SEARCHPAGE_    = 1;
 constexpr ULONG HLSR_HISTORYFOLDER_ = 2;
 
-template <class Fn>
-Fn api_hl(const char *dll, const char *name)
-{
-    return (Fn)tt_builtin_lookup(dll, name);
-}
+#define HL_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 template <class T>
 tt::ComBox<T> make_com_ref_hl(T *p, bool addref = true)
@@ -339,13 +335,13 @@ HRESULT create_moniker_from_string_hl(const std::u16string &target, ttcom::IMoni
     *ppmk = nullptr;
     if (target.empty()) return S_OK;
     if (has_url_scheme_hl(target)) {
-        auto cum = api_hl<HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **, DWORD)>("urlmon", "CreateURLMonikerEx");
+        auto cum = HL_API("urlmon", "CreateURLMonikerEx", HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **, DWORD));
         if (cum && SUCCEEDED(cum(nullptr, (const WCHAR *)target.c_str(), ppmk, 0)) && *ppmk)
             return S_OK;
     }
-    auto cfm = api_hl<HRESULT (WINAPI *)(const WCHAR *, ttcom::IMoniker **)>("ole32", "CreateFileMoniker");
+    auto cfm = HL_API("ole32", "CreateFileMoniker", HRESULT (WINAPI *)(const WCHAR *, ttcom::IMoniker **));
     if (cfm) return cfm((const WCHAR *)target.c_str(), ppmk);
-    auto cum = api_hl<HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **, DWORD)>("urlmon", "CreateURLMonikerEx");
+    auto cum = HL_API("urlmon", "CreateURLMonikerEx", HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **, DWORD));
     if (cum) return cum(nullptr, (const WCHAR *)target.c_str(), ppmk, 0);
     return E_FAIL_;
 }
@@ -373,7 +369,7 @@ static bool probe_moniker_absolute(ttcom::IMoniker *mk, bool reduce_and_enum)
 {
     if (!mk) return false;
     tt::CallRefs refs;
-    auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+    auto cbc = HL_API("ole32", "CreateBindCtx", HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **));
     ttcom::IBindCtx *bc = nullptr;
     if (cbc && SUCCEEDED(cbc(0, &bc)) && bc) hold_com_hl(refs, bc);
     if (reduce_and_enum) {
@@ -460,7 +456,7 @@ std::u16string moniker_display_name(ttcom::IMoniker *mk)
 {
     if (!mk || !tt_probe_com_slots(mk, {20})) return {};
     tt::CallRefs refs;
-    auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+    auto cbc = HL_API("ole32", "CreateBindCtx", HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **));
     ttcom::IBindCtx *bc = nullptr;
     if (cbc && SUCCEEDED(cbc(0, &bc)) && bc) hold_com_hl(refs, bc);
     WCHAR *dn = nullptr;
@@ -1197,7 +1193,7 @@ public:
                 memcpy(local_bi, p, sizeof local_bi);
                 free(p);
                 if (tt_unwind_ending) return;
-                auto rbi = api_hl<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo");
+                auto rbi = HL_API("urlmon", "ReleaseBindInfo", void (WINAPI *)(void *));
                 if (rbi) rbi(local_bi);
             });
             DWORD bf = 0;
@@ -1222,7 +1218,7 @@ public:
             /* Windows creates its own bind context with an internal IBindStatusCallback wrapper for BindToObject */
             ttcom::IBindCtx *bc = nullptr;
             bool own_bc = false;
-            auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+            auto cbc = HL_API("ole32", "CreateBindCtx", HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **));
             if (cbc && SUCCEEDED(cbc(0, &bc)) && bc) {
                 own_bc = true;
                 hold_com_hl(refs, bc);
@@ -1288,7 +1284,7 @@ public:
                         });
                         w->detach();
                         if (do_revoke) {
-                            auto revoke = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *)>("urlmon", "RevokeBindStatusCallback");
+                            auto revoke = HL_API("urlmon", "RevokeBindStatusCallback", HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *));
                             if (revoke) revoke(bc, w);
                         }
                         rel_u.end();
@@ -1307,7 +1303,7 @@ public:
                     return E_OUTOFMEMORY_;
                 }
                 refs.hold(wh, WrapperHold::cleanup);
-                auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
+                auto rbsc = HL_API("urlmon", "RegisterBindStatusCallback", HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD));
                 if (rbsc) rbsc(bc, wrapper, nullptr, 0);
 
                 if (tt_probe_com_slots(mk, {10})) {
@@ -1343,7 +1339,7 @@ public:
                             ttcom::IMoniker *umk = nullptr;
                             {
                                 std::u16string dn = moniker_display_name(mk);
-                                auto cum = api_hl<HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **, DWORD)>("urlmon", "CreateURLMonikerEx");
+                                auto cum = HL_API("urlmon", "CreateURLMonikerEx", HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **, DWORD));
                                 if (!dn.empty() && cum && FAILED(cum(nullptr, (const WCHAR *)dn.c_str(), &umk, 1 /* URL_MK_UNIFORM */)))
                                     umk = nullptr;
                             }
@@ -1375,7 +1371,7 @@ public:
                 bool start_done = false, obj_done = false;
                 wrapper->detach(&start_done, &obj_done, &stop_done);
                 if (!own_bc) {
-                    auto revoke = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *)>("urlmon", "RevokeBindStatusCallback");
+                    auto revoke = HL_API("urlmon", "RevokeBindStatusCallback", HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *));
                     if (revoke) revoke(bc, wrapper);
                 }
                 refs.give(wh);
@@ -1590,7 +1586,7 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
     }
     hold_node_hl(refs, mk);
 
-    auto save = api_hl<HRESULT (WINAPI *)(tt::IUnknown *, IStream_hl *)>("ole32", "OleSaveToStream");
+    auto save = HL_API("ole32", "OleSaveToStream", HRESULT (WINAPI *)(tt::IUnknown *, IStream_hl *));
     if (mk && !save) return E_FAIL_;
 
     DWORD ver = 2;
@@ -1631,7 +1627,7 @@ HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
     if (flags & 0x10) { hr = read_len_str(pStm, strs->fn); if (FAILED(hr)) return hr; hf = true; }
     if (flags & 0x80) { hr = read_len_str(pStm, strs->fr); if (FAILED(hr)) return hr; hfr = true; }
     if (flags & 0x01) {
-        auto load = api_hl<HRESULT (WINAPI *)(IStream_hl *, const GUID *, void **)>("ole32", "OleLoadFromStream");
+        auto load = HL_API("ole32", "OleLoadFromStream", HRESULT (WINAPI *)(IStream_hl *, const GUID *, void **));
         ttcom::IMoniker *raw = nullptr;
         if (!load) return E_FAIL_;
         hr = load(pStm, &IID_IMoniker_hl, (void **)&raw);
@@ -2624,7 +2620,7 @@ public:
 
 static bool hl_com_inited()
 {
-    auto get_apt = api_hl<HRESULT (WINAPI *)(int *, int *)>("ole32", "CoGetApartmentType");
+    auto get_apt = HL_API("ole32", "CoGetApartmentType", HRESULT (WINAPI *)(int *, int *));
     if (!get_apt) return true;
     int t = 0, q = 0;
     return get_apt(&t, &q) == S_OK;
@@ -2723,8 +2719,8 @@ static WINAPI HRESULT tt_HlinkCreateFromString(const WCHAR *pwzTarget, const WCH
 static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16string &url_out)
 {
     if (!pDataObj || !tt_probe_com_slots(pDataObj, {3})) return false;
-    auto regcf = api_hl<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
-    auto relstg = api_hl<void (WINAPI *)(STGMEDIUM_hl *)>("ole32", "ReleaseStgMedium");
+    auto regcf = HL_API("user32", "RegisterClipboardFormatA", UINT (WINAPI *)(const char *));
+    auto relstg = HL_API("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_hl *));
 
     WORD cf_urlw = regcf ? (WORD)regcf("UniformResourceLocatorW") : 0;
     WORD cf_urla = regcf ? (WORD)regcf("UniformResourceLocator") : 0;
@@ -2774,7 +2770,7 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
 static WINAPI HRESULT tt_HlinkQueryCreateFromData(IDataObject_hl *piDataObj)
 {
     if (!piDataObj || !tt_probe_com_slots(piDataObj, {5})) return E_INVALIDARG_;
-    auto regcf = api_hl<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
+    auto regcf = HL_API("user32", "RegisterClipboardFormatA", UINT (WINAPI *)(const char *));
     WORD cf_urlw = regcf ? (WORD)regcf("UniformResourceLocatorW") : 0;
     WORD cf_urla = regcf ? (WORD)regcf("UniformResourceLocator") : 0;
     WORD fmts[4] = { cf_urlw, 13 /* CF_UNICODETEXT */, cf_urla, 1 /* CF_TEXT */ };
@@ -2835,9 +2831,9 @@ static WINAPI HRESULT tt_HlinkClone(IHlink_hl *pihl, const GUID *riid, IHlinkSit
     if (loc) hold_co_hl(refs, loc);
 
     if (mk) {
-        auto csh = api_hl<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_hl **)>("ole32", "CreateStreamOnHGlobal");
-        auto save = api_hl<HRESULT (WINAPI *)(tt::IUnknown *, IStream_hl *)>("ole32", "OleSaveToStream");
-        auto load = api_hl<HRESULT (WINAPI *)(IStream_hl *, const GUID *, void **)>("ole32", "OleLoadFromStream");
+        auto csh = HL_API("ole32", "CreateStreamOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, IStream_hl **));
+        auto save = HL_API("ole32", "OleSaveToStream", HRESULT (WINAPI *)(tt::IUnknown *, IStream_hl *));
+        auto load = HL_API("ole32", "OleLoadFromStream", HRESULT (WINAPI *)(IStream_hl *, const GUID *, void **));
         HRESULT chr = E_FAIL_;
         if (csh && save && load && hl_valid_com(mk)) {
             IStream_hl *stm = nullptr;
@@ -2953,7 +2949,7 @@ static WINAPI HRESULT tt_HlinkResolveMonikerForData(ttcom::IMoniker *pimkReferen
     if ((pibsc && !hl_valid_com(pibsc)) || (pimkBase && !hl_valid_com(pimkBase))) return E_INVALIDARG_;
 
     if (pibsc) {
-        auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
+        auto rbsc = HL_API("urlmon", "RegisterBindStatusCallback", HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD));
         if (rbsc) {
             HRESULT hr = rbsc(pibc, pibsc, nullptr, 0);
             if (FAILED(hr)) return hr;
@@ -3008,7 +3004,7 @@ static WINAPI HRESULT tt_HlinkParseDisplayName(ttcom::IBindCtx *pibc, const WCHA
             size_t p = 5;
             while (p < name.size() && name[p] == '/') p++;
             std::u16string rest = name.substr(p);
-            auto cfm = api_hl<HRESULT (WINAPI *)(const WCHAR *, ttcom::IMoniker **)>("ole32", "CreateFileMoniker");
+            auto cfm = HL_API("ole32", "CreateFileMoniker", HRESULT (WINAPI *)(const WCHAR *, ttcom::IMoniker **));
             if (cfm) {
                 HRESULT hr = cfm((const WCHAR *)rest.c_str(), ppimk);
                 if (SUCCEEDED(hr)) {
@@ -3021,19 +3017,19 @@ static WINAPI HRESULT tt_HlinkParseDisplayName(ttcom::IBindCtx *pibc, const WCHA
     }
 
     if (pibc) {
-        auto mkex = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **)>("urlmon", "MkParseDisplayNameEx");
+        auto mkex = HL_API("urlmon", "MkParseDisplayNameEx", HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **));
         if (mkex) {
             HRESULT hr = mkex(pibc, (const WCHAR *)name.c_str(), pcchEaten, ppimk);
             if (SUCCEEDED(hr)) return hr;
         }
-        auto mkp = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **)>("ole32", "MkParseDisplayName");
+        auto mkp = HL_API("ole32", "MkParseDisplayName", HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **));
         if (mkp) {
             HRESULT hr = mkp(pibc, (const WCHAR *)name.c_str(), pcchEaten, ppimk);
             if (SUCCEEDED(hr)) return hr;
         }
     }
 
-    auto cfm = api_hl<HRESULT (WINAPI *)(const WCHAR *, ttcom::IMoniker **)>("ole32", "CreateFileMoniker");
+    auto cfm = HL_API("ole32", "CreateFileMoniker", HRESULT (WINAPI *)(const WCHAR *, ttcom::IMoniker **));
     if (!cfm) return E_FAIL_;
     HRESULT hr = cfm((const WCHAR *)name.c_str(), ppimk);
     if (SUCCEEDED(hr)) {
@@ -3056,7 +3052,7 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
     default:                  return E_INVALIDARG_;
     }
 
-    auto regget = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    auto regget = HL_API("advapi32", "RegGetValueW", LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     if (!regget) return E_FAIL_;
 
     const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
@@ -3170,10 +3166,10 @@ static WINAPI HRESULT tt_HlinkSetSpecialReference(ULONG uReference, const WCHAR 
     std::u16string ref;
     if (pwzReference && !read_guest_wstr_hl(pwzReference, ref)) return E_INVALIDARG_;
 
-    auto regcreate = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
-    auto regset = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
-    auto regdel = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteValueW");
-    auto regclose = api_hl<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    auto regcreate = HL_API("advapi32", "RegCreateKeyExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
+    auto regset = HL_API("advapi32", "RegSetValueExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD));
+    auto regdel = HL_API("advapi32", "RegDeleteValueW", LONG (WINAPI *)(HANDLE, const WCHAR *));
+    auto regclose = HL_API("advapi32", "RegCloseKey", LONG (WINAPI *)(HANDLE));
     if (!regcreate || !regset || !regclose) return E_FAIL_;
 
     const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
@@ -3219,7 +3215,7 @@ static WINAPI HRESULT tt_HlinkResolveStringForData(const WCHAR *pwzReference, DW
     ttcom::IBindCtx *local_bc = nullptr;
     ttcom::IBindCtx *bc = pibc;
     if (!bc) {
-        auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+        auto cbc = HL_API("ole32", "CreateBindCtx", HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **));
         if (cbc && SUCCEEDED(cbc(0, &local_bc)) && local_bc) hold_com_hl(refs, local_bc);
         bc = local_bc;
     }
@@ -3419,9 +3415,9 @@ static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFi
     if (!read_guest_wstr_hl(pwzShortcutFileName, fname) || fname.empty()) return E_INVALIDARG_;
     if (tt_HlinkIsShortcut((const WCHAR *)fname.c_str()) != S_OK) return E_FAIL_;
 
-    auto create_file = api_hl<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto read_file = api_hl<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-    auto close_handle = api_hl<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto create_file = HL_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto read_file = HL_API("kernel32", "ReadFile", BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
+    auto close_handle = HL_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (!create_file || !read_file || !close_handle) return E_FAIL_;
 
     HANDLE hf = create_file((const WCHAR *)fname.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,

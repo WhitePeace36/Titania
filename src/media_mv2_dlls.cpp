@@ -735,7 +735,8 @@ struct MfPerfEventDesc_ {
     if (!reg && !__atomic_load_n(&g_mfperf_tried, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock lk(g_mfperf_lock);
         if (!__atomic_load_n(&g_mfperf_tried, __ATOMIC_RELAXED)) {
-            auto pReg = (ULONG (WINAPI *)(const GUID *, void *, void *, ULONGLONG *))tt_builtin_lookup("advapi32", "EventRegister");
+            static void *s_ev_reg = nullptr;
+            auto pReg = (ULONG (WINAPI *)(const GUID *, void *, void *, ULONGLONG *))tt_cached_builtin(&s_ev_reg, "advapi32", "EventRegister");
             ULONGLONG h = 0;
             if (pReg && pReg(&kMFPerfProviderGuid, nullptr, nullptr, &h) == 0) {
                 __atomic_store_n(&g_mfperf_reg, h, __ATOMIC_RELEASE);

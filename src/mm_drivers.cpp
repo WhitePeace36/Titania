@@ -45,11 +45,7 @@ namespace {
 
 /* ================================================================== common helpers */
 
-template <class F>
-static inline F wmm_fn(const char *n)
-{
-    return (F)tt_builtin_lookup("winmm", n);
-}
+#define WMM_API(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "winmm", "" name); })
 
 static inline void copy_wstr_n(WCHAR *dst, size_t cap, const char *src)
 {
@@ -1340,7 +1336,7 @@ static LRESULT acm_driver_proc_common(AcmCodecKind k, DWORD_PTR dwDriverId, HAND
     case ACMDM_STREAM_UNPREPARE_:
         return MMSYSERR_NOERROR_;
     default: {
-        auto def_proc = wmm_fn<LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM)>("DefDriverProc");
+        auto def_proc = WMM_API("DefDriverProc", LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM));
         return def_proc ? def_proc(dwDriverId, hDriver, uMsg, lParam1, lParam2) : 0;
     }
     }
@@ -1431,7 +1427,7 @@ static void WINAPI tt_midimap_modmCallback(HANDLE hmo, UINT wMsg, DWORD_PTR dwIn
     DWORD dcb_type = (st.cb_flags & 0x00070000u) >> 16;
     if (dcb_type == 0) return;
     if (dcb_type == 3u /* DCB_FUNCTION */ && !tt_code_callable((const void *)st.client_cb)) return;
-    auto drv_cb = wmm_fn<BOOL (WINAPI *)(DWORD_PTR, DWORD, HANDLE, DWORD, DWORD_PTR, DWORD_PTR, DWORD_PTR)>("DriverCallback");
+    auto drv_cb = WMM_API("DriverCallback", BOOL (WINAPI *)(DWORD_PTR, DWORD, HANDLE, DWORD, DWORD_PTR, DWORD_PTR, DWORD_PTR));
     if (drv_cb)
         drv_cb(st.client_cb, dcb_type, st.hmidi_client ? st.hmidi_client : st.hmo,
                wMsg, st.client_inst, dwParam1, dwParam2);
@@ -1450,7 +1446,7 @@ static LRESULT WINAPI tt_midimap_DriverProc(DWORD_PTR dwDevID, HANDLE hDriv, UIN
     case DRV_INSTALL_: case DRV_REMOVE_:
         return DRVCNF_RESTART_;
     default: {
-        auto def_proc = wmm_fn<LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM)>("DefDriverProc");
+        auto def_proc = WMM_API("DefDriverProc", LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM));
         return def_proc ? def_proc(dwDevID, hDriv, wMsg, dwParam1, dwParam2) : 0;
     }
     }
@@ -1489,7 +1485,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             return MMSYSERR_INVALPARAM_;
         MIDIOPENDESC_ desc = {};
         memcpy(&desc, (const void *)dwParam1, sizeof(desc));
-        auto open_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("midiOutOpen");
+        auto open_fn = WMM_API("midiOutOpen", MMRESULT_ (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD));
         if (!open_fn) return MMSYSERR_NODRIVER_;
         HANDLE hmo = nullptr;
         MMRESULT_ r = open_fn(&hmo, 0, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2);
@@ -1505,7 +1501,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             }
         }
         if (!tracked) {
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+            auto close_fn = WMM_API("midiOutClose", MMRESULT_ (WINAPI *)(HANDLE));
             if (close_fn) close_fn(hmo);
             return MMSYSERR_NOMEM_;
         }
@@ -1520,7 +1516,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
                 }
             }
             if (owned) {
-                auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+                auto close_fn = WMM_API("midiOutClose", MMRESULT_ (WINAPI *)(HANDLE));
                 if (close_fn) close_fn(hmo);
             }
             return MMSYSERR_INVALPARAM_;
@@ -1536,50 +1532,50 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             hmo = it->second.hmo;
             g_midimap_handles.erase(it);
         }
-        auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+        auto close_fn = WMM_API("midiOutClose", MMRESULT_ (WINAPI *)(HANDLE));
         return close_fn ? close_fn(hmo) : MMSYSERR_NOERROR_;
     }
     case MODM_DATA_: {
         HANDLE hmo = midimap_lookup(dwUser);
         if (!hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, DWORD)>("midiOutShortMsg");
+        auto fn = WMM_API("midiOutShortMsg", MMRESULT_ (WINAPI *)(HANDLE, DWORD));
         return fn ? fn(hmo, (DWORD)dwParam1) : MMSYSERR_NOTSUPPORTED_;
     }
     case MODM_LONGDATA_: {
         HANDLE hmo = midimap_lookup(dwUser);
         if (!hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("midiOutLongMsg");
+        auto fn = WMM_API("midiOutLongMsg", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hmo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case MODM_PREPARE_: {
         HANDLE hmo = midimap_lookup(dwUser);
         if (!hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("midiOutPrepareHeader");
+        auto fn = WMM_API("midiOutPrepareHeader", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hmo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case MODM_UNPREPARE_: {
         HANDLE hmo = midimap_lookup(dwUser);
         if (!hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("midiOutUnprepareHeader");
+        auto fn = WMM_API("midiOutUnprepareHeader", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hmo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case MODM_RESET_: {
         HANDLE hmo = midimap_lookup(dwUser);
         if (!hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutReset");
+        auto fn = WMM_API("midiOutReset", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hmo) : MMSYSERR_NOTSUPPORTED_;
     }
     case MODM_GETVOLUME_: {
         if (!dwParam1 || !tt_mem_writable((void *)dwParam1, sizeof(DWORD))) return MMSYSERR_INVALPARAM_;
         HANDLE hmo = dwUser ? midimap_lookup(dwUser) : nullptr;
         if (dwUser && !hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, DWORD *)>("midiOutGetVolume");
+        auto fn = WMM_API("midiOutGetVolume", MMRESULT_ (WINAPI *)(HANDLE, DWORD *));
         return fn ? fn(hmo, (DWORD *)dwParam1) : MMSYSERR_NOTSUPPORTED_;
     }
     case MODM_SETVOLUME_: {
         HANDLE hmo = dwUser ? midimap_lookup(dwUser) : nullptr;
         if (dwUser && !hmo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, DWORD)>("midiOutSetVolume");
+        auto fn = WMM_API("midiOutSetVolume", MMRESULT_ (WINAPI *)(HANDLE, DWORD));
         return fn ? fn(hmo, (DWORD)dwParam1) : MMSYSERR_NOTSUPPORTED_;
     }
     default:
@@ -1676,7 +1672,7 @@ static LRESULT WINAPI tt_wavemap_DriverProc(DWORD_PTR dwDevID, HANDLE hDriv, UIN
     case DRV_INSTALL_: case DRV_REMOVE_:
         return DRVCNF_RESTART_;
     default: {
-        auto def_proc = wmm_fn<LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM)>("DefDriverProc");
+        auto def_proc = WMM_API("DefDriverProc", LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM));
         return def_proc ? def_proc(dwDevID, hDriv, wMsg, dwParam1, dwParam2) : 0;
     }
     }
@@ -1713,7 +1709,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         bool query = ((DWORD)dwParam2 & 0x0001u) != 0; /* WAVE_FORMAT_QUERY */
         if (!query && (!dwUser || !tt_mem_writable((void *)dwUser, sizeof(DWORD_PTR))))
             return MMSYSERR_INVALPARAM_;
-        auto open_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD)>("waveOutOpen");
+        auto open_fn = WMM_API("waveOutOpen", MMRESULT_ (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD));
         if (!open_fn) return MMSYSERR_NODRIVER_;
         HANDLE hwo = nullptr;
         MMRESULT_ r = open_fn(query ? nullptr : &hwo, WAVE_MAPPER_, desc.lpFormat, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2);
@@ -1729,7 +1725,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             }
         }
         if (!tracked) {
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutClose");
+            auto close_fn = WMM_API("waveOutClose", MMRESULT_ (WINAPI *)(HANDLE));
             if (close_fn) close_fn(hwo);
             return MMSYSERR_NOMEM_;
         }
@@ -1744,7 +1740,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
                 }
             }
             if (owned) {
-                auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutClose");
+                auto close_fn = WMM_API("waveOutClose", MMRESULT_ (WINAPI *)(HANDLE));
                 if (close_fn) close_fn(hwo);
             }
             return MMSYSERR_INVALPARAM_;
@@ -1760,68 +1756,68 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             hwo = it->second;
             g_wavemap_out.erase(it);
         }
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutClose");
+        auto fn = WMM_API("waveOutClose", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwo) : MMSYSERR_NOERROR_;
     }
     case WODM_PREPARE_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveOutPrepareHeader");
+        auto fn = WMM_API("waveOutPrepareHeader", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_UNPREPARE_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveOutUnprepareHeader");
+        auto fn = WMM_API("waveOutUnprepareHeader", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_WRITE_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveOutWrite");
+        auto fn = WMM_API("waveOutWrite", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_PAUSE_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutPause");
+        auto fn = WMM_API("waveOutPause", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwo) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_RESTART_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutRestart");
+        auto fn = WMM_API("waveOutRestart", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwo) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_RESET_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutReset");
+        auto fn = WMM_API("waveOutReset", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwo) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_BREAKLOOP_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveOutBreakLoop");
+        auto fn = WMM_API("waveOutBreakLoop", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwo) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_GETPOS_: {
         HANDLE hwo = wavemap_lookup(g_wavemap_out, dwUser);
         if (!hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveOutGetPosition");
+        auto fn = WMM_API("waveOutGetPosition", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwo, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_GETVOLUME_: {
         if (!dwParam1 || !tt_mem_writable((void *)dwParam1, sizeof(DWORD))) return MMSYSERR_INVALPARAM_;
         HANDLE hwo = dwUser ? wavemap_lookup(g_wavemap_out, dwUser) : nullptr;
         if (dwUser && !hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, DWORD *)>("waveOutGetVolume");
+        auto fn = WMM_API("waveOutGetVolume", MMRESULT_ (WINAPI *)(HANDLE, DWORD *));
         return fn ? fn(hwo, (DWORD *)dwParam1) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_SETVOLUME_: {
         HANDLE hwo = dwUser ? wavemap_lookup(g_wavemap_out, dwUser) : nullptr;
         if (dwUser && !hwo) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, DWORD)>("waveOutSetVolume");
+        auto fn = WMM_API("waveOutSetVolume", MMRESULT_ (WINAPI *)(HANDLE, DWORD));
         return fn ? fn(hwo, (DWORD)dwParam1) : MMSYSERR_NOTSUPPORTED_;
     }
     case WODM_MAPPER_STATUS_: {
@@ -1865,7 +1861,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         bool query = ((DWORD)dwParam2 & 0x0001u) != 0;
         if (!query && (!dwUser || !tt_mem_writable((void *)dwUser, sizeof(DWORD_PTR))))
             return MMSYSERR_INVALPARAM_;
-        auto open_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD)>("waveInOpen");
+        auto open_fn = WMM_API("waveInOpen", MMRESULT_ (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD));
         if (!open_fn) return MMSYSERR_NODRIVER_;
         HANDLE hwi = nullptr;
         MMRESULT_ r = open_fn(query ? nullptr : &hwi, WAVE_MAPPER_, desc.lpFormat, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2);
@@ -1881,7 +1877,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             }
         }
         if (!tracked) {
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInClose");
+            auto close_fn = WMM_API("waveInClose", MMRESULT_ (WINAPI *)(HANDLE));
             if (close_fn) close_fn(hwi);
             return MMSYSERR_NOMEM_;
         }
@@ -1896,7 +1892,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
                 }
             }
             if (owned) {
-                auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInClose");
+                auto close_fn = WMM_API("waveInClose", MMRESULT_ (WINAPI *)(HANDLE));
                 if (close_fn) close_fn(hwi);
             }
             return MMSYSERR_INVALPARAM_;
@@ -1912,49 +1908,49 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             hwi = it->second;
             g_wavemap_in.erase(it);
         }
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInClose");
+        auto fn = WMM_API("waveInClose", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwi) : MMSYSERR_NOERROR_;
     }
     case WIDM_PREPARE_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveInPrepareHeader");
+        auto fn = WMM_API("waveInPrepareHeader", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwi, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_UNPREPARE_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveInUnprepareHeader");
+        auto fn = WMM_API("waveInUnprepareHeader", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwi, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_ADDBUFFER_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveInAddBuffer");
+        auto fn = WMM_API("waveInAddBuffer", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwi, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_START_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInStart");
+        auto fn = WMM_API("waveInStart", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwi) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_STOP_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInStop");
+        auto fn = WMM_API("waveInStop", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwi) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_RESET_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("waveInReset");
+        auto fn = WMM_API("waveInReset", MMRESULT_ (WINAPI *)(HANDLE));
         return fn ? fn(hwi) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_GETPOS_: {
         HANDLE hwi = wavemap_lookup(g_wavemap_in, dwUser);
         if (!hwi) return MMSYSERR_INVALHANDLE_;
-        auto fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE, void *, UINT)>("waveInGetPosition");
+        auto fn = WMM_API("waveInGetPosition", MMRESULT_ (WINAPI *)(HANDLE, void *, UINT));
         return fn ? fn(hwi, (void *)dwParam1, (UINT)dwParam2) : MMSYSERR_NOTSUPPORTED_;
     }
     case WIDM_MAPPER_STATUS_: {
@@ -2228,7 +2224,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         return 0;
     }
     default: {
-        auto def_proc = wmm_fn<LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM)>("DefDriverProc");
+        auto def_proc = WMM_API("DefDriverProc", LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM));
         return def_proc ? def_proc(dwDriverId, hDriver, uMsg, lParam1, lParam2) : 0;
     }
     }
@@ -2359,7 +2355,7 @@ struct EmulatedDMusicPort {
         if (HANDLE h = self->hmo) {
             self->hmo = nullptr;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+            auto close_fn = WMM_API("midiOutClose", MMRESULT_ (WINAPI *)(HANDLE));
             if (close_fn) close_fn(h);
         }
         if (tt::IUnknown *b = self->dsbuf) {
@@ -2538,7 +2534,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
             dev_id = self->dev_id;
         }
         HANDLE opened = nullptr;
-        auto open_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("midiOutOpen");
+        auto open_fn = WMM_API("midiOutOpen", MMRESULT_ (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD));
         if (open_fn) open_fn(&opened, dev_id, 0, 0, 0);
         HANDLE dup_close = nullptr;
         {
@@ -2547,7 +2543,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
             else { dup_close = opened; self->active = TRUE; }
         }
         if (dup_close) {
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+            auto close_fn = WMM_API("midiOutClose", MMRESULT_ (WINAPI *)(HANDLE));
             if (close_fn) close_fn(dup_close);
         }
     } else {
@@ -2560,7 +2556,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
             self->active = FALSE;
         }
         if (to_close) {
-            auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
+            auto close_fn = WMM_API("midiOutClose", MMRESULT_ (WINAPI *)(HANDLE));
             if (close_fn) close_fn(to_close);
         }
     }
@@ -2655,8 +2651,8 @@ static HRESULT WINAPI tt_CreateCDirectMusicEmulatePort(void *pPortDesc, void *pD
     port->vtbl = k_dmport_vtbl;
     copy_wstr_n(port->desc, 128, "Microsoft GS Wavetable Synth");
 
-    auto get_caps = wmm_fn<MMRESULT_ (WINAPI *)(UINT_PTR, void *, UINT)>("midiOutGetDevCapsW");
-    auto num_devs = wmm_fn<UINT (WINAPI *)(void)>("midiOutGetNumDevs");
+    auto get_caps = WMM_API("midiOutGetDevCapsW", MMRESULT_ (WINAPI *)(UINT_PTR, void *, UINT));
+    auto num_devs = WMM_API("midiOutGetNumDevs", UINT (WINAPI *)(void));
     if (num_devs && get_caps && num_devs() > 0) {
         MIDIOUTCAPSW_ mc = {};
         if (get_caps(0, &mc, sizeof(mc)) == MMSYSERR_NOERROR_ && mc.szPname[0]) {
@@ -2674,8 +2670,8 @@ static HRESULT WINAPI tt_EnumLegacyDevices(void *pDirectMusic, void *pPortList)
     if (!tt_mem_readable(pDirectMusic, sizeof(void *)) || !tt_mem_readable(pPortList, sizeof(void *)))
         return E_POINTER;
     /* Probe real legacy winmm MIDI output & input devices so device list is live */
-    auto out_num = wmm_fn<UINT (WINAPI *)(void)>("midiOutGetNumDevs");
-    auto out_caps = wmm_fn<MMRESULT_ (WINAPI *)(UINT_PTR, void *, UINT)>("midiOutGetDevCapsW");
+    auto out_num = WMM_API("midiOutGetNumDevs", UINT (WINAPI *)(void));
+    auto out_caps = WMM_API("midiOutGetDevCapsW", MMRESULT_ (WINAPI *)(UINT_PTR, void *, UINT));
     if (out_num && out_caps) {
         UINT n = out_num();
         for (UINT i = 0; i < n; i++) {
@@ -2683,7 +2679,7 @@ static HRESULT WINAPI tt_EnumLegacyDevices(void *pDirectMusic, void *pPortList)
             out_caps(i, &mc, sizeof(mc));
         }
     }
-    auto in_num = wmm_fn<UINT (WINAPI *)(void)>("midiInGetNumDevs");
+    auto in_num = WMM_API("midiInGetNumDevs", UINT (WINAPI *)(void));
     if (in_num) (void)in_num();
     return S_OK;
 }

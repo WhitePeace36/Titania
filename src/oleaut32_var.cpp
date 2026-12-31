@@ -47,20 +47,7 @@
 #endif
 
 namespace {
-static TT_COLD_FN uintptr_t oa_var_resolve_cold(uintptr_t dll, uintptr_t name)
-{
-    if (!dll || !name) return 0;
-    return (uintptr_t)tt_builtin_lookup((const char *)dll, (const char *)name);
-}
-template <class F> static inline __attribute__((always_inline)) F oa_var_cached(void **slot, const char *dll, const char *name)
-{
-    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) {
-        p = (void *)TT_COLD_CALL(oa_var_resolve_cold, (uintptr_t)dll, (uintptr_t)name);
-        if (p) __atomic_store_n(slot, p, __ATOMIC_RELEASE);
-    }
-    return (F)p;
-}
+#define OA_VAR_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 static inline __attribute__((always_inline)) bool oa_vt_valid_inline(VARTYPE vt)
 {
     VARTYPE b = vt & VT_TYPEMASK;
@@ -195,8 +182,7 @@ WINAPI TT_NOSP WCHAR get_locale_char(LCID lcid, DWORD lctype, WCHAR fallback)
 {
     WCHAR buf[16];
     buf[0] = 0;
-    static void *s_gli;
-    auto gli = oa_var_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
+    auto gli = OA_VAR_API("kernel32", "GetLocaleInfoW", int (WINAPI *)(LCID, DWORD, WCHAR *, int));
     return (gli && gli(lcid, lctype, buf, 16) > 1) ? buf[0] : fallback;
 }
 
@@ -778,8 +764,7 @@ static WINAPI TT_NOSP HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID l
     DWORD no_override = (dwFlags & VARIANT_NOUSEROVERRIDE) ? 0x80000000u : 0u;
     /* flags Windows' locale lookup rejects leave the default characters: "123.45" is 123.45 even in German
      * (Win11 26100, the ERROR_INVALID_PARAMETER of tt_VarParseNumFromStr) */
-    static void *s_gli;
-    auto gli = (dwFlags & ~0xD00003FFu) ? nullptr : oa_var_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
+    auto gli = (dwFlags & ~0xD00003FFu) ? nullptr : OA_VAR_API("kernel32", "GetLocaleInfoW", int (WINAPI *)(LCID, DWORD, WCHAR *, int));
     auto loc_char = [&](DWORD lctype, WCHAR fallback) -> WCHAR {
         WCHAR b[16];
         b[0] = 0;
@@ -2391,8 +2376,7 @@ static WINAPI TT_NOSP HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, V
         br = tmp.bstrVal;
     }
     bl_undo.end();
-    static void *s_vbc;
-    auto vbc = oa_var_cached<HRESULT (WINAPI *)(BSTR, BSTR, BSTR *)>(&s_vbc, "oleaut32", "VarBstrCat");
+    auto vbc = OA_VAR_API("oleaut32", "VarBstrCat", HRESULT (WINAPI *)(BSTR, BSTR, BSTR *));
     BSTR out_bstr = nullptr;
     hr = vbc ? vbc(bl, br, &out_bstr) : E_FAIL;
     tt_SysFreeString(bl); tt_SysFreeString(br);
@@ -2453,8 +2437,7 @@ static WINAPI TT_NOSP HRESULT tt_VarAdd(VARIANT *pvarLeft, VARIANT *pvarRight, V
     if ((l.vt == VT_BSTR && r.vt == VT_BSTR) ||
         (l.vt == VT_BSTR && r.vt == VT_EMPTY) ||
         (l.vt == VT_EMPTY && r.vt == VT_BSTR)) {
-        static void *s_vbc;
-        auto vbc = oa_var_cached<HRESULT (WINAPI *)(BSTR, BSTR, BSTR *)>(&s_vbc, "oleaut32", "VarBstrCat");
+        auto vbc = OA_VAR_API("oleaut32", "VarBstrCat", HRESULT (WINAPI *)(BSTR, BSTR, BSTR *));
         BSTR out_bstr = nullptr;
         hr = vbc ? vbc(l.vt == VT_BSTR ? l.bstrVal : nullptr, r.vt == VT_BSTR ? r.bstrVal : nullptr, &out_bstr) : E_FAIL;
         if (hr < 0) return hr;
@@ -3396,8 +3379,7 @@ static WINAPI TT_NOSP HRESULT var_cmp_bstr_other(const VARIANT *bv, const VARIAN
         tt_VariantInit(&s);
         HRESULT hr = tt_VariantChangeTypeEx(&s, &o, lcid, 0, VT_BSTR);
         if (hr < 0) return hr;
-        static void *s_vbcmp;
-        auto vbcmp = oa_var_cached<HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG)>(&s_vbcmp, "oleaut32", "VarBstrCmp");
+        auto vbcmp = OA_VAR_API("oleaut32", "VarBstrCmp", HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG));
         hr = vbcmp ? vbcmp(b, s.bstrVal, lcid, flags) : VARCMP_EQ;
         tt_VariantClear(&s);
         return hr;
@@ -3433,8 +3415,7 @@ static WINAPI TT_NOSP HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, L
     if (lvt == VT_EMPTY && rvt == VT_EMPTY) {
         res = VARCMP_EQ;
     } else if (lvt == VT_BSTR && rvt == VT_BSTR) {
-        static void *s_vbcmp;
-        auto vbcmp = oa_var_cached<HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG)>(&s_vbcmp, "oleaut32", "VarBstrCmp");
+        auto vbcmp = OA_VAR_API("oleaut32", "VarBstrCmp", HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG));
         res = vbcmp ? vbcmp(l.bstrVal, r.bstrVal, lcid, dwFlags) : VARCMP_EQ;
     } else if (lvt == VT_BSTR || rvt == VT_BSTR) {
         bool swap = lvt != VT_BSTR;
@@ -3508,9 +3489,8 @@ static WINAPI TT_NOSP HRESULT tt_VectorFromBstr(BSTR bstr, SAFEARRAY **ppsa)
             return E_INVALIDARG;
         if (len && !tt_mem_readable(bstr, len)) return E_INVALIDARG;
     }
-    static void *s_sacv, *s_sad;
-    auto sacv = oa_var_cached<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>(&s_sacv, "oleaut32", "SafeArrayCreateVector");
-    auto sad = oa_var_cached<HRESULT (WINAPI *)(SAFEARRAY *)>(&s_sad, "oleaut32", "SafeArrayDestroy");
+    auto sacv = OA_VAR_API("oleaut32", "SafeArrayCreateVector", SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG));
+    auto sad = OA_VAR_API("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(SAFEARRAY *));
     if (!sacv) return E_FAIL;
     SAFEARRAY *psa = sacv(VT_UI1, 0, len);
     if (!psa) return E_OUTOFMEMORY;
@@ -3534,15 +3514,14 @@ static WINAPI TT_NOSP HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
     if (psa->cDims != 1) return DISP_E_TYPEMISMATCH;
     if (psa->cbElements != 1) return DISP_E_TYPEMISMATCH;
     VARTYPE vt = VT_EMPTY;
-    static void *s_sagvt, *s_saad, *s_sauad;
-    auto sagvt = oa_var_cached<HRESULT (WINAPI *)(SAFEARRAY *, VARTYPE *)>(&s_sagvt, "oleaut32", "SafeArrayGetVartype");
+    auto sagvt = OA_VAR_API("oleaut32", "SafeArrayGetVartype", HRESULT (WINAPI *)(SAFEARRAY *, VARTYPE *));
     if (sagvt && sagvt(psa, &vt) == S_OK) {
         if (vt != VT_UI1 && vt != VT_I1) return DISP_E_TYPEMISMATCH;
     }
     ULONG count = psa->rgsabound[0].cElements;
     if (count == 0) return S_OK;
-    auto saad = oa_var_cached<HRESULT (WINAPI *)(SAFEARRAY *, void **)>(&s_saad, "oleaut32", "SafeArrayAccessData");
-    auto sauad = oa_var_cached<HRESULT (WINAPI *)(SAFEARRAY *)>(&s_sauad, "oleaut32", "SafeArrayUnaccessData");
+    auto saad = OA_VAR_API("oleaut32", "SafeArrayAccessData", HRESULT (WINAPI *)(SAFEARRAY *, void **));
+    auto sauad = OA_VAR_API("oleaut32", "SafeArrayUnaccessData", HRESULT (WINAPI *)(SAFEARRAY *));
     if (!saad || !sauad) return E_FAIL;
     void *data = nullptr;
     HRESULT hr = saad(psa, &data);

@@ -557,7 +557,8 @@ static void __attribute__((noinline)) call_se_translator(EXCEPTION_RECORD *rec, 
  * imports the frame handlers from ucrtbase itself. */
 static void __attribute__((noreturn)) crt_terminate(void)
 {
-    void (CDECL *t)(void) = (void (CDECL *)(void))tt_builtin_lookup("msvcrt", "terminate");
+    static void *s_term = nullptr;
+    void (CDECL *t)(void) = (void (CDECL *)(void))tt_cached_builtin(&s_term, "msvcrt", "terminate");
     if (t) t();
     tt_exit_process(3);
 }

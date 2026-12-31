@@ -32,7 +32,7 @@ constexpr uint64_t SCANF_SECURECRT = 1, SCANF_LEGACY_WIDE = 2;
 constexpr uint64_t SCANF_MSVCRT = 1ull << 40;   /* Titania's: msvcrt.dll's own exports (hh is int, %p takes no 0x) */
 constexpr uint64_t SCANF_NO_FLOAT = 1ull << 41; /* Titania's: ntdll.dll's sscanf rejects floating-point specifiers */
 
-template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
+#define CRT_API(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "msvcrt", "" name); })
 
 struct args_cursor {
     const uint8_t *p;
@@ -49,23 +49,23 @@ template <class C> struct str_src {
 };
 struct file_src {
     void *f; size_t pos = 0;
-    int get() { static int (CDECL *g)(void *) = crt<int (CDECL *)(void *)>("_fgetc_nolock"); int c = g(f); pos++; return c; }
-    void unget(int c) { static int (CDECL *u)(int, void *) = crt<int (CDECL *)(int, void *)>("_ungetc_nolock"); pos--; if (c != EOF_) u(c, f); }
+    int get() { auto g = CRT_API("_fgetc_nolock", int (CDECL *)(void *)); int c = g(f); pos++; return c; }
+    void unget(int c) { auto u = CRT_API("_ungetc_nolock", int (CDECL *)(int, void *)); pos--; if (c != EOF_) u(c, f); }
 };
 struct wfile_src {
     void *f; size_t pos = 0;
-    int get() { static unsigned short (CDECL *g)(void *) = crt<unsigned short (CDECL *)(void *)>("_fgetwc_nolock"); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
-    void unget(int c) { static unsigned short (CDECL *u)(unsigned short, void *) = crt<unsigned short (CDECL *)(unsigned short, void *)>("_ungetwc_nolock"); pos--; if (c != EOF_) u((unsigned short)c, f); }
+    int get() { auto g = CRT_API("_fgetwc_nolock", unsigned short (CDECL *)(void *)); unsigned short c = g(f); pos++; return c == 0xFFFF ? EOF_ : c; }
+    void unget(int c) { auto u = CRT_API("_ungetwc_nolock", unsigned short (CDECL *)(unsigned short, void *)); pos--; if (c != EOF_) u((unsigned short)c, f); }
 };
 struct con_src {
     size_t pos = 0;
-    int get() { static int (CDECL *g)(void) = crt<int (CDECL *)(void)>("_getche"); int c = g(); pos++; return c; }
-    void unget(int c) { static int (CDECL *u)(int) = crt<int (CDECL *)(int)>("_ungetch"); pos--; if (c != EOF_) u(c); }
+    int get() { auto g = CRT_API("_getche", int (CDECL *)(void)); int c = g(); pos++; return c; }
+    void unget(int c) { auto u = CRT_API("_ungetch", int (CDECL *)(int)); pos--; if (c != EOF_) u(c); }
 };
 struct wcon_src {
     size_t pos = 0;
-    int get() { static unsigned short (CDECL *g)(void) = crt<unsigned short (CDECL *)(void)>("_getwche"); unsigned short c = g(); pos++; return c == 0xFFFF ? EOF_ : c; }
-    void unget(int c) { static unsigned short (CDECL *u)(unsigned short) = crt<unsigned short (CDECL *)(unsigned short)>("_ungetwch"); pos--; if (c != EOF_) u((unsigned short)c); }
+    int get() { auto g = CRT_API("_getwche", unsigned short (CDECL *)(void)); unsigned short c = g(); pos++; return c == 0xFFFF ? EOF_ : c; }
+    void unget(int c) { auto u = CRT_API("_ungetwch", unsigned short (CDECL *)(unsigned short)); pos--; if (c != EOF_) u((unsigned short)c); }
 };
 
 bool is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
@@ -426,7 +426,7 @@ static CDECL TT_NOSP int tt__fwscanf_l(void *f, const WCHAR *fmt, void *loc, ...
 static CDECL TT_NOSP int tt_fwscanf_s(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
 static CDECL TT_NOSP int tt__fwscanf_s_l(void *f, const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
 static CDECL TT_NOSP int tt_vfscanf(void *f, const char *fmt, const void *va) { return tt___stdio_common_vfscanf(0, f, fmt, nullptr, va); }
-static WINAPI __attribute__((noinline)) void *crt_stdin() { return crt<void *(CDECL *)(unsigned)>("__acrt_iob_func")(0); }
+static WINAPI __attribute__((noinline)) void *crt_stdin() { return CRT_API("__acrt_iob_func", void *(CDECL *)(unsigned))(0); }
 static CDECL TT_NOSP int tt_scanf(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
 static CDECL TT_NOSP int tt_scanf_s(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
 static CDECL TT_NOSP int tt__scanf_l(const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }

@@ -1617,7 +1617,8 @@ static WINAPI HRESULT tt_ResetInteractionContext(HANDLE interactionContext)
 static WINAPI LRESULT tt_DefaultInputHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (!hwnd) return 0;
-    auto def_proc = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    static void *s_def_proc = nullptr;
+    auto def_proc = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_cached_builtin(&s_def_proc, "user32", "DefWindowProcW");
     return def_proc ? def_proc(hwnd, msg, wParam, lParam) : 0;
 }
 

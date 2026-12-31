@@ -888,7 +888,8 @@ static int tx_apply_staged_commit_ex(tx_state *t, std::unordered_map<std::string
             done.push_back({ it, how, ino, old });
             if (__builtin_expect(tt_test_hooks, 0) && use_journal && i == 0) {
                 char hv[4] = {};
-                auto gev = (DWORD (WINAPI *)(const char *, char *, DWORD))tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+                static void *s_gev = nullptr;
+                auto gev = (DWORD (WINAPI *)(const char *, char *, DWORD))tt_cached_builtin(&s_gev, "kernel32", "GetEnvironmentVariableA");
                 if (getenv("TITANIA_TEST_KTM_KILL_MID") || (gev && gev("TITANIA_TEST_KTM_KILL_MID", hv, sizeof hv) && hv[0] == '1'))
                     _exit(99);
             }

@@ -259,7 +259,7 @@ struct IMFPMediaPlayer_ : tt::IUnknown {
     virtual HRESULT WINAPI Shutdown() = 0;
 };
 
-template <class F> static F mfapi(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define MF_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 namespace {
 
@@ -1060,7 +1060,7 @@ public:
         self->drain_worker_cb();
         if (self->mf_started_) {
             self->mf_started_ = false;
-            mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")();
+            MF_API("mfplat", "MFShutdown", HRESULT (WINAPI *)(void))();
         }
         cont.end();
         delete self;
@@ -1528,7 +1528,7 @@ public:
             tt::CallRefs refs;
             refs.hold(bs, [](void *p) { tt::com_release_safe(static_cast<IMFByteStream_ *>(p)); });
             IMFSourceResolver_ *res = nullptr;
-            HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFSourceResolver_ **)>("mfplat", "MFCreateSourceResolver")(&res);
+            HRESULT hr = MF_API("mfplat", "MFCreateSourceResolver", HRESULT (WINAPI *)(IMFSourceResolver_ **))(&res);
             if (hr >= 0 && res) {
                 refs.hold(res);
                 DWORD type = 0;
@@ -1559,7 +1559,7 @@ public:
 
         if (!url || !*url) return E_INVALIDARG;
         IMFSourceResolver_ *res = nullptr;
-        HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFSourceResolver_ **)>("mfplat", "MFCreateSourceResolver")(&res);
+        HRESULT hr = MF_API("mfplat", "MFCreateSourceResolver", HRESULT (WINAPI *)(IMFSourceResolver_ **))(&res);
         if (hr < 0 || !res) return hr < 0 ? hr : E_FAIL;
         tt::CallRefs refs;
         refs.hold(res);
@@ -1797,9 +1797,9 @@ public:
 
         tt::CallRefs refs;
         IMFTopology_ *topo = nullptr;
-        HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFTopology_ **)>("mf", "MFCreateTopology")(&topo);
+        HRESULT hr = MF_API("mf", "MFCreateTopology", HRESULT (WINAPI *)(IMFTopology_ **))(&topo);
         if (hr >= 0 && topo) refs.hold(topo);
-        auto create_node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
+        auto create_node = MF_API("mf", "MFCreateTopologyNode", HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **));
         DWORD n = 0;
         if (hr >= 0) { tt::AppCall app; pd.get()->GetStreamDescriptorCount(&n); }
         bool connected = false;
@@ -1840,13 +1840,13 @@ public:
                 if (!sink_obj) sink_obj = sit->second.export_ref();
             } else if (guid_eq(major, MFMediaType_Audio) && !got_audio) {
                 IMFActivate_ *act = nullptr;
-                if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0 && act) {
+                if (MF_API("mf", "MFCreateAudioRendererActivate", HRESULT (WINAPI *)(IMFActivate_ **))(&act) >= 0 && act) {
                     sink_obj = act;
                     got_audio = true;
                 }
             } else if (guid_eq(major, MFMediaType_Video) && !got_video) {
                 IMFActivate_ *act = nullptr;
-                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0 && act) {
+                if (MF_API("mf", "MFCreateVideoRendererActivate", HRESULT (WINAPI *)(HWND, IMFActivate_ **))(hwnd, &act) >= 0 && act) {
                     sink_obj = act;
                     got_video = true;
                 }
@@ -1878,7 +1878,7 @@ public:
         IMFMediaSession_ *s = nullptr;
         IMFPresentationClock_ *pc = nullptr;
         if (hr >= 0 && !connected) hr = MF_E_TOPO_UNSUPPORTED;
-        if (hr >= 0) hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
+        if (hr >= 0) hr = MF_API("mf", "MFCreateMediaSession", HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **))(nullptr, &s);
         if (hr >= 0 && s) {
             refs.hold(s, [](void *p) {
                 auto *ms = static_cast<IMFMediaSession_ *>(p);
@@ -2255,7 +2255,7 @@ public:
                 s = session_;
             }
             if (!s) break;
-            auto get_svc = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService");
+            auto get_svc = MF_API("mf", "MFGetService", HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **));
             IMFSimpleAudioVolume_ *v = nullptr;
             IMFAudioStreamVolume_ *sv = nullptr;
             IMFRateControl_ *rc = nullptr;
@@ -2387,7 +2387,7 @@ public:
         }
         if (snap) return snap.export_ref();
         using ps_create_t = HRESULT (WINAPI *)(const GUID *, void **);
-        auto create_ps = mfapi<ps_create_t>("propsys", "PSCreateMemoryPropertyStore");
+        auto create_ps = MF_API("propsys", "PSCreateMemoryPropertyStore", ps_create_t);
         if (!create_ps) return nullptr;
         IPropertyStore_mfp *ps = nullptr;
         if (create_ps(&IID_IPropertyStore_mf, (void **)&ps) < 0 || !ps) return nullptr;
@@ -3172,13 +3172,13 @@ TT_IMAGE_PROCS("mfplay", wndproc_mfplay, (void *)event_wndproc)
 HWND thread_event_window()
 {
     static __thread HWND wnd;
-    if (wnd && mfapi<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(wnd)) return wnd;
+    if (wnd && MF_API("user32", "IsWindow", BOOL (WINAPI *)(HWND))(wnd)) return wnd;
     static const WCHAR cls[] = { 'T', 'T', 'M', 'F', 'P', 'l', 'a', 'y', 0 };
     struct { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; } wc = {};
     wc.proc = (void *)event_wndproc;
     wc.name = cls;
-    mfapi<WORD (WINAPI *)(const void *)>("user32", "RegisterClassW")(&wc);   /* fails harmlessly once the class exists */
-    wnd = mfapi<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+    MF_API("user32", "RegisterClassW", WORD (WINAPI *)(const void *))(&wc);   /* fails harmlessly once the class exists */
+    wnd = MF_API("user32", "CreateWindowExW", HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *))(
         0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
     return wnd;
 }
@@ -3731,7 +3731,7 @@ HRESULT WINAPI MediaItem::GetMetadata(IPropertyStore_mfp **ppMetadataStore)
         return S_OK;
     }
     using ps_create_t = HRESULT (WINAPI *)(const GUID *, void **);
-    auto create_ps = mfapi<ps_create_t>("propsys", "PSCreateMemoryPropertyStore");
+    auto create_ps = MF_API("propsys", "PSCreateMemoryPropertyStore", ps_create_t);
     if (!create_ps) return E_NOTIMPL;
     IPropertyStore_mfp *store = nullptr;
     HRESULT hr = create_ps(&IID_IPropertyStore_mf, (void **)&store);
@@ -3765,7 +3765,7 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
         refs.hold(pCallback, [](void *p) { tt::com_release_safe(static_cast<IMFPMediaPlayerCallback_ *>(p)); });
     }
 
-    auto startup = mfapi<HRESULT (WINAPI *)(ULONG, DWORD)>("mfplat", "MFStartup");
+    auto startup = MF_API("mfplat", "MFStartup", HRESULT (WINAPI *)(ULONG, DWORD));
     HRESULT hr = startup ? startup(0x00020070u /* MF_VERSION */, 0) : S_OK;
     if (hr < 0) return hr;
 
@@ -3773,7 +3773,7 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
     if (player && pCallback) refs.give(pCallback);
     if (!player) {
         if (startup) {
-            if (auto sh = mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")) sh();
+            if (auto sh = MF_API("mfplat", "MFShutdown", HRESULT (WINAPI *)(void))) sh();
         }
         return E_OUTOFMEMORY;
     }

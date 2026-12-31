@@ -23,20 +23,7 @@
 #endif
 
 namespace {
-static TT_COLD_FN uintptr_t oa_num_resolve_cold(uintptr_t dll, uintptr_t name)
-{
-    if (!dll || !name) return 0;
-    return (uintptr_t)tt_builtin_lookup((const char *)dll, (const char *)name);
-}
-template <class F> static inline __attribute__((always_inline)) F oa_num_cached(void **slot, const char *dll, const char *name)
-{
-    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) {
-        p = (void *)TT_COLD_CALL(oa_num_resolve_cold, (uintptr_t)dll, (uintptr_t)name);
-        if (p) __atomic_store_n(slot, p, __ATOMIC_RELEASE);
-    }
-    return (F)p;
-}
+#define OA_NUM_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 static TT_COLD_FN uintptr_t oa_num_set_gle_cold(uintptr_t err, uintptr_t)
 {
     tt_set_last_error((DWORD)err);
@@ -101,8 +88,7 @@ WINAPI TT_NOSP WCHAR locale_char(LCID lcid, DWORD type, WCHAR dflt)
 {
     WCHAR b[8];
     b[0] = 0;
-    static void *s_gli;
-    auto gli = oa_num_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
+    auto gli = OA_NUM_API("kernel32", "GetLocaleInfoW", int (WINAPI *)(LCID, DWORD, WCHAR *, int));
     return gli && gli(lcid, type, b, 8) > 1 ? b[0] : dflt;
 }
 WINAPI TT_NOSP WCHAR dec_sep(LCID l) { return locale_char(l, 0x0E /* LOCALE_SDECIMAL */, '.'); }
@@ -282,8 +268,7 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
-    static void *s_gli, *s_glt;
-    auto gli = oa_num_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
+    auto gli = OA_NUM_API("kernel32", "GetLocaleInfoW", int (WINAPI *)(LCID, DWORD, WCHAR *, int));
     WCHAR names[24][64], am[16], pm[16];
     bool words_loaded = false;
     WCHAR date_sep = locale_char(lcid, 0x1D /* LOCALE_SDATE */, '/');
@@ -398,7 +383,7 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
     }
     SYSTEMTIME_ now_st = {};
     if ((month_name && ndate == 1) || (!month_name && ndate == 2)) {
-        if (auto glt = oa_num_cached<void (WINAPI *)(SYSTEMTIME_ *)>(&s_glt, "kernel32", "GetLocalTime")) glt(&now_st);
+        if (auto glt = OA_NUM_API("kernel32", "GetLocalTime", void (WINAPI *)(SYSTEMTIME_ *))) glt(&now_st);
     }
     if (month_name) {
         have_date = true; m = month_name;
@@ -464,8 +449,7 @@ static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags,
     BSTR z = nullptr;
     if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
     bool nz_int = !(v > -1.0 && v < 1.0);
-    static void *s_vtst, *s_gdf, *s_gtf;
-    auto vtst = oa_num_cached<INT (WINAPI *)(DATE, SYSTEMTIME_ *)>(&s_vtst, "oleaut32", "VariantTimeToSystemTime");
+    auto vtst = OA_NUM_API("oleaut32", "VariantTimeToSystemTime", INT (WINAPI *)(DATE, SYSTEMTIME_ *));
     SYSTEMTIME_ st;
     if (!vtst || !vtst(v, &st)) return E_INVALIDARG;
     bool use_nls = (flags & 0x80 /* VARIANT_USE_NLS */) != 0;
@@ -474,8 +458,8 @@ static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags,
         date = nz_int;
         time = st.wHour || st.wMinute || st.wSecond || !date;
     }
-    auto gdf = oa_num_cached<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>(&s_gdf, "kernel32", "GetDateFormatW");
-    auto gtf = oa_num_cached<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>(&s_gtf, "kernel32", "GetTimeFormatW");
+    auto gdf = OA_NUM_API("kernel32", "GetDateFormatW", int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int));
+    auto gtf = OA_NUM_API("kernel32", "GetTimeFormatW", int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int));
     WCHAR b[160]; int n = 0;
     if (date) {
         SYSTEMTIME_ fmt_st = st;
@@ -676,16 +660,14 @@ static WINAPI TT_NOSP HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD
         r = clr;
         if (!hpal) break;   /* no palette: the index is not checked */
         BYTE e[4];
-        static void *s_gpe;
-        auto gpe = oa_num_cached<UINT (WINAPI *)(HANDLE, UINT, UINT, BYTE *)>(&s_gpe, "gdi32", "GetPaletteEntries");
+        auto gpe = OA_NUM_API("gdi32", "GetPaletteEntries", UINT (WINAPI *)(HANDLE, UINT, UINT, BYTE *));
         if (!gpe || gpe(hpal, clr & 0xFFFF, 1, e) != 1) return E_INVALIDARG;
         break;
     }
     case 0x02: r = clr; break;
     case 0x80: {
         if ((clr & 0xFFFFFF) > 30) return E_INVALIDARG;     /* COLOR_* range */
-        static void *s_gsc;
-        auto gsc = oa_num_cached<DWORD (WINAPI *)(int)>(&s_gsc, "user32", "GetSysColor");
+        auto gsc = OA_NUM_API("user32", "GetSysColor", DWORD (WINAPI *)(int));
         r = gsc ? gsc((int)(clr & 0xFFFFFF)) : 0;
         break;
     }
