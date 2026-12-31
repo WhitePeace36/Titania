@@ -159,7 +159,18 @@ struct CredUiState {
     }
 };
 
-CredUiState &credui_state() { static CredUiState s; return s; }
+CredUiState *g_credui_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) CredUiState *credui_state_init_slow()
+{
+    static CredUiState s;
+    __atomic_store_n(&g_credui_state, &s, __ATOMIC_RELEASE);
+    return &s;
+}
+inline CredUiState &credui_state()
+{
+    CredUiState *s = __atomic_load_n(&g_credui_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *credui_state_init_slow();
+}
 
 static bool read_guest_wstr(const WCHAR *p, std::u16string &out)
 {
@@ -222,7 +233,8 @@ static DWORD save_to_credman(const std::u16string &target, const std::u16string 
                              const std::u16string &pass, bool generic, bool persist)
 {
     using cred_write_fn = BOOL (WINAPI *)(CREDENTIAL_W_MINI_ *, DWORD);
-    auto pCredWrite = (cred_write_fn)tt_builtin_lookup("advapi32", "CredWriteW");
+    static void *s_cred_write = nullptr;
+    auto pCredWrite = (cred_write_fn)tt_cached_builtin(&s_cred_write, "advapi32", "CredWriteW");
     if (!pCredWrite) return ERROR_SUCCESS;
 
     std::vector<WCHAR> tbuf(target.begin(), target.end()); tbuf.push_back(0);
@@ -1179,8 +1191,10 @@ static WINAPI ULONG tt_SspiGetCredUIContext(HANDLE ContextHandle, const void *Cr
     if (TokenHandle && tt_mem_writable(TokenHandle, sizeof(*TokenHandle))) {
         typedef HANDLE (WINAPI *gcp_t)(void);
         typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
-        auto gcp = (gcp_t)tt_builtin_lookup("kernel32", "GetCurrentProcess");
-        auto opt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
+        static void *s_gcp = nullptr;
+        static void *s_opt = nullptr;
+        auto gcp = (gcp_t)tt_cached_builtin(&s_gcp, "kernel32", "GetCurrentProcess");
+        auto opt = (opt_t)tt_cached_builtin(&s_opt, "advapi32", "OpenProcessToken");
         HANDLE tok = nullptr;
         if (gcp && opt && opt(gcp(), 0x0008u /* TOKEN_QUERY */, &tok))
             *TokenHandle = tok;

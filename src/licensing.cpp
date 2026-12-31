@@ -41,7 +41,8 @@ bool is_valid_file_handle(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return false;
     typedef DWORD (WINAPI *GetFileType_t)(HANDLE);
-    static const GetFileType_t get_type = (GetFileType_t)tt_builtin_lookup("kernel32", "GetFileType");
+    static void *s_get_type = nullptr;
+    auto get_type = (GetFileType_t)tt_cached_builtin(&s_get_type, "kernel32", "GetFileType");
     if (!get_type) return true;
     DWORD saved = tt_get_last_error();
     DWORD ft = get_type(h);
@@ -340,7 +341,8 @@ void sl_close_handle_unlocked(HANDLE h)
     pthread_mutex_lock(&sl_ev_lock);
     pthread_mutex_unlock(&sl_ev_lock);
     typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
-    static const CloseHandle_t close_handle = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *s_close_handle = nullptr;
+    auto close_handle = (CloseHandle_t)tt_cached_builtin(&s_close_handle, "kernel32", "CloseHandle");
     if (close_handle) {
         DWORD saved = tt_get_last_error();
         close_handle(h);
@@ -356,7 +358,8 @@ void sl_close_handles_unlocked(const std::vector<HANDLE> &handles)
     pthread_mutex_lock(&sl_ev_lock);
     pthread_mutex_unlock(&sl_ev_lock);
     typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
-    static const CloseHandle_t close_handle = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *s_close_handles = nullptr;
+    auto close_handle = (CloseHandle_t)tt_cached_builtin(&s_close_handles, "kernel32", "CloseHandle");
     if (close_handle) {
         DWORD saved = tt_get_last_error();
         for (HANDLE h : handles) {
@@ -1572,7 +1575,8 @@ static WINAPI HRESULT tt_SLGatherMigrationBlobEx(DWORD dwFlags, LPCWSTR pwszEncr
     if (!is_valid_file_handle(hFile)) return SL_HRESULT_INVALID_HANDLE;
 
     typedef BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    static const WriteFile_t write_file = (WriteFile_t)tt_builtin_lookup("kernel32", "WriteFile");
+    static void *s_write_file = nullptr;
+    auto write_file = (WriteFile_t)tt_cached_builtin(&s_write_file, "kernel32", "WriteFile");
     if (!write_file) return E_FAIL;
 
     BYTE blob[24] = {};
@@ -1600,7 +1604,8 @@ static WINAPI HRESULT tt_SLDepositMigrationBlob(HANDLE hFile)
     if (!is_valid_file_handle(hFile)) return SL_HRESULT_INVALID_HANDLE;
 
     typedef BOOL (WINAPI *ReadFile_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    static const ReadFile_t read_file = (ReadFile_t)tt_builtin_lookup("kernel32", "ReadFile");
+    static void *s_read_file = nullptr;
+    auto read_file = (ReadFile_t)tt_cached_builtin(&s_read_file, "kernel32", "ReadFile");
     if (!read_file) return E_FAIL;
 
     BYTE hdr[8] = {};
@@ -1758,7 +1763,8 @@ static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID 
     pthread_mutex_unlock(&sl_lock);
 
     typedef BOOL (WINAPI *SetEvent_t)(HANDLE);
-    static const SetEvent_t set_event = (SetEvent_t)tt_builtin_lookup("kernel32", "SetEvent");
+    static void *s_set_event = nullptr;
+    auto set_event = (SetEvent_t)tt_cached_builtin(&s_set_event, "kernel32", "SetEvent");
     if (set_event && !to_signal.empty()) {
         DWORD saved = tt_get_last_error();
         for (HANDLE h : to_signal) set_event(h);
@@ -2377,7 +2383,8 @@ static WINAPI HRESULT tt_SLpTriggerServiceWorker(DWORD dwFlags)
     }
     pthread_mutex_unlock(&sl_lock);
     typedef BOOL (WINAPI *SetEvent_t)(HANDLE);
-    auto set_ev = (SetEvent_t)tt_builtin_lookup("kernel32", "SetEvent");
+    static void *s_set_ev = nullptr;
+    auto set_ev = (SetEvent_t)tt_cached_builtin(&s_set_ev, "kernel32", "SetEvent");
     if (set_ev && !to_signal.empty()) {
         DWORD saved = tt_get_last_error();
         for (HANDLE h : to_signal) set_ev(h);

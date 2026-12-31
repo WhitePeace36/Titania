@@ -257,10 +257,18 @@ struct MlState {
     std::unordered_map<uintptr_t, uint32_t> refs;
 };
 
-MlState &ml_state()
+MlState *g_ml_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) MlState *ml_state_init_slow()
 {
-    static MlState *s = new MlState();
-    return *s;
+    alignas(MlState) static unsigned char storage[sizeof(MlState)];
+    static auto *s = new (storage) MlState();
+    __atomic_store_n(&g_ml_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+inline MlState &ml_state()
+{
+    MlState *s = __atomic_load_n(&g_ml_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *ml_state_init_slow();
 }
 
 void ml_record_add(HMODULE m)
@@ -1796,10 +1804,18 @@ struct StopWatchState {
     DWORD mode = 0;
     std::vector<StopWatchEntry> entries;
 };
-StopWatchState &sw_state()
+StopWatchState *g_sw_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) StopWatchState *sw_state_init_slow()
 {
-    static StopWatchState *s = new StopWatchState();
-    return *s;
+    alignas(StopWatchState) static unsigned char storage[sizeof(StopWatchState)];
+    static auto *s = new (storage) StopWatchState();
+    __atomic_store_n(&g_sw_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+inline StopWatchState &sw_state()
+{
+    StopWatchState *s = __atomic_load_n(&g_sw_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *sw_state_init_slow();
 }
 } // namespace
 

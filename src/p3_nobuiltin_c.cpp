@@ -375,10 +375,18 @@ struct JsState {
     ~JsState() { pthread_mutex_destroy(&mu); }
 };
 
-static JsState &js_state()
+static JsState *g_js_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) JsState *js_state_init_slow()
 {
-    static JsState *s = new JsState();
-    return *s;
+    alignas(JsState) static unsigned char storage[sizeof(JsState)];
+    static auto *s = new (storage) JsState();
+    __atomic_store_n(&g_js_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+static inline JsState &js_state()
+{
+    JsState *s = __atomic_load_n(&g_js_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *js_state_init_slow();
 }
 
 static thread_local JsContextObj *t_js_cur_ctx = nullptr;
@@ -4349,10 +4357,18 @@ struct MemProtectRegistry {
     ~MemProtectRegistry() { pthread_mutex_destroy(&mu); }
 };
 
-static MemProtectRegistry &mph_reg()
+static MemProtectRegistry *g_mph_reg = nullptr;
+static WINAPI __attribute__((noinline, cold)) MemProtectRegistry *mph_reg_init_slow()
 {
-    static MemProtectRegistry *r = new MemProtectRegistry();
-    return *r;
+    alignas(MemProtectRegistry) static unsigned char storage[sizeof(MemProtectRegistry)];
+    static auto *r = new (storage) MemProtectRegistry();
+    __atomic_store_n(&g_mph_reg, r, __ATOMIC_RELEASE);
+    return r;
+}
+static inline MemProtectRegistry &mph_reg()
+{
+    MemProtectRegistry *r = __atomic_load_n(&g_mph_reg, __ATOMIC_ACQUIRE);
+    return __builtin_expect(r != nullptr, 1) ? *r : *mph_reg_init_slow();
 }
 
 static MphPtr get_mph(HANDLE h)
@@ -4633,10 +4649,18 @@ struct RecyclerNativeState {
     ~RecyclerNativeState() { pthread_mutex_destroy(&mu); }
 };
 
-static RecyclerNativeState &rnh_state()
+static RecyclerNativeState *g_rnh_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) RecyclerNativeState *rnh_state_init_slow()
 {
-    static RecyclerNativeState *s = new RecyclerNativeState();
-    return *s;
+    alignas(RecyclerNativeState) static unsigned char storage[sizeof(RecyclerNativeState)];
+    static auto *s = new (storage) RecyclerNativeState();
+    __atomic_store_n(&g_rnh_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+static inline RecyclerNativeState &rnh_state()
+{
+    RecyclerNativeState *s = __atomic_load_n(&g_rnh_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *rnh_state_init_slow();
 }
 
 static void *rnh_alloc_impl(void *heap, size_t size, void (WINAPI *finalizer)(void *))
@@ -4988,10 +5012,18 @@ struct NppToolsState {
     ~NppToolsState() { pthread_mutex_destroy(&mu); }
 };
 
-static NppToolsState &npp_state()
+static NppToolsState *g_npp_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) NppToolsState *npp_state_init_slow()
 {
-    static NppToolsState *s = new NppToolsState();
-    return *s;
+    alignas(NppToolsState) static unsigned char storage[sizeof(NppToolsState)];
+    static auto *s = new (storage) NppToolsState();
+    __atomic_store_n(&g_npp_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+static inline NppToolsState &npp_state()
+{
+    NppToolsState *s = __atomic_load_n(&g_npp_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *npp_state_init_slow();
 }
 
 static bool npp_valid_blob_locked(NppToolsState &s, HBLOB h, NppBlobObj **out)

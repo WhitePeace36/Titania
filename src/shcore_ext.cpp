@@ -238,10 +238,18 @@ struct ScaleRegistry {
     std::unordered_map<DWORD, ScaleWndEntry> wnds;
 };
 
-ScaleRegistry &scale_reg()
+ScaleRegistry *g_scale_reg = nullptr;
+static WINAPI __attribute__((noinline, cold)) ScaleRegistry *scale_reg_init_slow()
 {
-    static ScaleRegistry *r = new ScaleRegistry();
-    return *r;
+    alignas(ScaleRegistry) static unsigned char storage[sizeof(ScaleRegistry)];
+    static auto *r = new (storage) ScaleRegistry();
+    __atomic_store_n(&g_scale_reg, r, __ATOMIC_RELEASE);
+    return r;
+}
+inline ScaleRegistry &scale_reg()
+{
+    ScaleRegistry *r = __atomic_load_n(&g_scale_reg, __ATOMIC_ACQUIRE);
+    return __builtin_expect(r != nullptr, 1) ? *r : *scale_reg_init_slow();
 }
 
 /* ------------------------------------------------------------------ Feature staging registry */
@@ -265,10 +273,18 @@ struct FeatureState {
     std::unordered_map<uintptr_t, FeatureSub *> subs;
 };
 
-FeatureState &feature_state()
+FeatureState *g_feature_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) FeatureState *feature_state_init_slow()
 {
-    static FeatureState *s = new FeatureState();
-    return *s;
+    alignas(FeatureState) static unsigned char storage[sizeof(FeatureState)];
+    static auto *s = new (storage) FeatureState();
+    __atomic_store_n(&g_feature_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+inline FeatureState &feature_state()
+{
+    FeatureState *s = __atomic_load_n(&g_feature_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *feature_state_init_slow();
 }
 
 /* ------------------------------------------------------------------ Completed WinRT async ops */
@@ -826,10 +842,19 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
 /* ------------------------------------------------------------------ RandomAccessStreamOverStream */
 struct RandomAccessStreamObj;
 pthread_mutex_t g_ras_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<const void *, RandomAccessStreamObj *> &ras_live_map()
+using RasLiveMap = std::unordered_map<const void *, RandomAccessStreamObj *>;
+RasLiveMap *g_ras_live_map = nullptr;
+static WINAPI __attribute__((noinline, cold)) RasLiveMap *ras_live_map_init_slow()
 {
-    static auto *m = new std::unordered_map<const void *, RandomAccessStreamObj *>();
-    return *m;
+    alignas(RasLiveMap) static unsigned char storage[sizeof(RasLiveMap)];
+    static auto *m = new (storage) RasLiveMap();
+    __atomic_store_n(&g_ras_live_map, m, __ATOMIC_RELEASE);
+    return m;
+}
+inline RasLiveMap &ras_live_map()
+{
+    RasLiveMap *m = __atomic_load_n(&g_ras_live_map, __ATOMIC_ACQUIRE);
+    return __builtin_expect(m != nullptr, 1) ? *m : *ras_live_map_init_slow();
 }
 
 struct SharedMutex {
@@ -1874,11 +1899,18 @@ struct StreamOverRas final : IStream_ {
     IRandomAccessStream_ *ras;
     const void *origin;   /* the ras of the first of these clones, all on the same bytes: only compared (a chance match costs seeks) */
 
-    static tt::LiveSet<StreamOverRas, IStream_> &live()
+    static inline tt::LiveSet<StreamOverRas, IStream_> *s_live_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) tt::LiveSet<StreamOverRas, IStream_> *live_init_slow()
     {
         alignas(tt::LiveSet<StreamOverRas, IStream_>) static unsigned char storage[sizeof(tt::LiveSet<StreamOverRas, IStream_>)];
         static auto *s = new (storage) tt::LiveSet<StreamOverRas, IStream_>();
-        return *s;
+        __atomic_store_n(&s_live_, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static tt::LiveSet<StreamOverRas, IStream_> &live()
+    {
+        auto *p = __atomic_load_n(&s_live_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_init_slow();
     }
     bool publish() { return live().add(this); }
     void unreg() { live().remove(this); }

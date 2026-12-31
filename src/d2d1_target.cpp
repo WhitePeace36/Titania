@@ -225,7 +225,8 @@ static tt::IUnknown *dwrite_factory()
     tt::IUnknown *f = __atomic_load_n(&shared, __ATOMIC_ACQUIRE);
     if (f) return f;
     typedef HRESULT (WINAPI *create_t)(UINT32, const GUID &, tt::IUnknown **);
-    auto create = (create_t)tt_builtin_lookup("dwrite", "DWriteCreateFactory");
+    static void *s_dw_create = nullptr;
+    auto create = (create_t)tt_cached_builtin(&s_dw_create, "dwrite", "DWriteCreateFactory");
     GUID iid_dw = IID_IDWriteFactory_;
     if (!create || FAILED(create(0 /* SHARED */, iid_dw, &f)) || !f) return nullptr;
     tt::IUnknown *expected = nullptr;
@@ -4283,11 +4284,24 @@ HRESULT WINAPI DCFront::CreateLookupTable3D(UINT32 precision, const UINT32 *exte
     std::vector<float> rgba;
     if (!tt::try_vec_grow(rgba, n_texels * 4u)) return E_OUTOFMEMORY;
     rgba.resize(n_texels * 4u);
-    static const std::array<float, 256> srgb8_lut = [] {
-        std::array<float, 256> t{};
-        for (int i = 0; i < 256; i++) t[i] = srgb_to_linear(i / 255.0f);
-        return t;
-    }();
+    static const float *g_srgb8_lut = nullptr;
+    struct Srgb8LutInit {
+        static WINAPI __attribute__((noinline, cold)) const float *init()
+        {
+            static const std::array<float, 256> t = [] {
+                std::array<float, 256> a{};
+                for (int i = 0; i < 256; i++) a[i] = srgb_to_linear(i / 255.0f);
+                return a;
+            }();
+            __atomic_store_n(&g_srgb8_lut, t.data(), __ATOMIC_RELEASE);
+            return t.data();
+        }
+    };
+    const float *srgb8_lut = nullptr;
+    if (precision == 2u) {
+        srgb8_lut = __atomic_load_n(&g_srgb8_lut, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!srgb8_lut, 0)) srgb8_lut = Srgb8LutInit::init();
+    }
     for (UINT32 z = 0; z < ext[2]; z++) {
         for (UINT32 y = 0; y < ext[1]; y++) {
             const BYTE *row = data + (size_t)z * str[1] + (size_t)y * str[0];
@@ -4700,7 +4714,8 @@ HRESULT WINAPI DCFront::GetColorBitmapGlyphImage(UINT32 format, D2D1_POINT_2F or
         hr = bitmap_create(r->dev, gdata.pixelSize, gdata.imageData, (UINT32)pitch, pf, 96.f, 96.f, 0, &bm);
     } else {
         typedef HRESULT (WINAPI *wic_fac_fn)(UINT, TargetWicFactory_ **);
-        auto create_wic = (wic_fac_fn)tt_builtin_lookup("windowscodecs", "WICCreateImagingFactory_Proxy");
+        static void *s_wic_fac = nullptr;
+        auto create_wic = (wic_fac_fn)tt_cached_builtin(&s_wic_fac, "windowscodecs", "WICCreateImagingFactory_Proxy");
         hr = E_FAIL;
         if (create_wic) {
             TargetWicFactory_ *wf = nullptr;
@@ -4768,7 +4783,8 @@ HRESULT WINAPI DCFront::GetSvgGlyphImage(D2D1_POINT_2F origin, IDWriteFontFace *
         return (HRESULT)0x8898500Eu; /* DWRITE_E_NOCOLOR */
     }
     typedef tt::IUnknown *(WINAPI *mem_stream_fn)(const BYTE *, UINT);
-    auto make_stream = (mem_stream_fn)tt_builtin_lookup("shlwapi", "SHCreateMemStream");
+    static void *s_mem_stream = nullptr;
+    auto make_stream = (mem_stream_fn)tt_cached_builtin(&s_mem_stream, "shlwapi", "SHCreateMemStream");
     if (!make_stream) { release_glyph_image_data(ff4, ctx); return E_FAIL; }
     tt::IUnknown *st = make_stream((const BYTE *)gdata.imageData, gdata.imageDataSize);
     float scale = gdata.pixelsPerEm ? (em / (float)gdata.pixelsPerEm) : 1.0f;

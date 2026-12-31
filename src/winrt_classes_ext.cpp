@@ -113,10 +113,17 @@ static constexpr HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_  = (HRESULT)0x80000018;
 static constexpr HRESULT E_CHANGED_STATE_                = (HRESULT)0x8000000C;
 static constexpr HRESULT DISP_E_OVERFLOW_                = (HRESULT)0x8002000A;
 
-template <class F>
-static inline F lookup_api(const char *dll, const char *name)
+template <size_t N>
+struct ApiLit {
+    char s[N];
+    constexpr ApiLit(const char (&a)[N]) noexcept { for (size_t i = 0; i < N; i++) s[i] = a[i]; }
+};
+
+template <class F, ApiLit Dll, ApiLit Name>
+static inline F lookup_api() noexcept
 {
-    return (F)tt_builtin_lookup(dll, name);
+    static void *slot = nullptr;
+    return (F)tt_cached_builtin(&slot, Dll.s, Name.s);
 }
 
 using SelfPin = tt::SelfPin<tt::IUnknown>;
@@ -310,7 +317,7 @@ static inline HRESULT make_hstring_u16_buf_out(const char16_t *ptr, size_t len, 
     *out = nullptr;
     if (!len) return S_OK;
     if (len > UINT32_MAX) return E_OUTOFMEMORY;
-    auto fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString");
+    auto fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *), "combase", "WindowsCreateString">();
     if (!fn) return E_UNEXPECTED_;
     return fn((const WCHAR *)ptr, (uint32_t)len, out);
 }
@@ -325,7 +332,7 @@ static inline HRESULT dup_hstring_out(HSTRING h, HSTRING *out)
     if (!out || !tt_mem_writable(out, sizeof(HSTRING))) return E_POINTER;
     *out = nullptr;
     if (!h) return S_OK;
-    auto fn = lookup_api<HRESULT (WINAPI *)(HSTRING, HSTRING *)>("combase", "WindowsDuplicateString");
+    auto fn = lookup_api<HRESULT (WINAPI *)(HSTRING, HSTRING *), "combase", "WindowsDuplicateString">();
     if (!fn) return E_UNEXPECTED_;
     return fn(h, out);
 }
@@ -1877,7 +1884,7 @@ static bool check_type_present_u16(const std::u16string &u16, HSTRING typeName)
     if (u8.empty()) return false;
     if (check_api_contract(u8, 0, 0) || has_explicit_member_meta(u8)) return true;
     /* Probe live activation factory registry first */
-    auto ro_get = lookup_api<HRESULT (WINAPI *)(HSTRING, const GUID *, void **)>("combase", "RoGetActivationFactory");
+    auto ro_get = lookup_api<HRESULT (WINAPI *)(HSTRING, const GUID *, void **), "combase", "RoGetActivationFactory">();
     if (ro_get && typeName) {
         void *f = nullptr;
         if (ro_get(typeName, &IID_IInspectable, &f) == S_OK && f) {
@@ -3879,7 +3886,7 @@ class LanguageFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             std::u16string s;
             if (!read_hstring_u16(tag, s) || !is_well_formed_bcp47(s)) return E_INVALIDARG;
-            auto get_loc = lookup_api<int (WINAPI *)(const WCHAR *, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoEx");
+            auto get_loc = lookup_api<int (WINAPI *)(const WCHAR *, DWORD, WCHAR *, int), "kernel32", "GetLocaleInfoEx">();
             if (get_loc) {
                 WCHAR norm[85] = {};
                 if (get_loc((const WCHAR *)s.c_str(), 0x0000005Cu /* LOCALE_SNAME */, norm, 85) <= 0)
@@ -4451,7 +4458,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
         HRESULT WINAPI get_ScreenWidthInRawPixels(uint32_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            auto sm = lookup_api<int (WINAPI *)(int)>("user32", "GetSystemMetrics");
+            auto sm = lookup_api<int (WINAPI *)(int), "user32", "GetSystemMetrics">();
             int cx = sm ? sm(0 /* SM_CXSCREEN */) : 0;
             *v = (cx > 0) ? (uint32_t)cx : 1920u;
             return S_OK;
@@ -4459,7 +4466,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
         HRESULT WINAPI get_ScreenHeightInRawPixels(uint32_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            auto sm = lookup_api<int (WINAPI *)(int)>("user32", "GetSystemMetrics");
+            auto sm = lookup_api<int (WINAPI *)(int), "user32", "GetSystemMetrics">();
             int cy = sm ? sm(1 /* SM_CYSCREEN */) : 0;
             *v = (cy > 0) ? (uint32_t)cy : 1080u;
             return S_OK;
@@ -4947,7 +4954,17 @@ static WINAPI DWORD tp_worker_proc(void *param)
     CompletedAsyncAction *action = ctx->action;
     IWorkItemHandler_ *handler = ctx->handler;
     delete ctx;
-    static tt_com_mta_hold mta;   /* Windows' thread pool threads are in the MTA, and keep it */
+    static bool s_tp_mta_held = false;
+    struct TpMtaInit {
+        static WINAPI __attribute__((noinline, cold)) void init()
+        {
+            static tt_com_mta_hold mta;   /* Windows' thread pool threads are in the MTA, and keep it */
+            (void)mta;
+            __atomic_store_n(&s_tp_mta_held, true, __ATOMIC_RELEASE);
+        }
+    };
+    if (__builtin_expect(!__atomic_load_n(&s_tp_mta_held, __ATOMIC_ACQUIRE), 0))
+        TpMtaInit::init();
     tt::UnwindUndo act_rel(action, [](void *p) { static_cast<CompletedAsyncAction *>(p)->Release(); });
     tt::UnwindUndo act_comp(action, [](void *p) { static_cast<CompletedAsyncAction *>(p)->Complete(E_FAIL); });
     tt::UnwindUndo h_rel(handler, [](void *p) { tt::com_release_safe(static_cast<IWorkItemHandler_ *>(p)); });
@@ -4983,8 +5000,8 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
             auto *ctx = new (std::nothrow) ThreadPoolWorkCtx{ act, handler };
             if (!ctx) { act->Release(); tt::com_release_safe(handler); return E_OUTOFMEMORY; }
             act->AddRef();
-            auto ct = lookup_api<HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
-            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto ct = lookup_api<HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "kernel32", "CreateThread">();
+            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle">();
             HANDLE h = ct ? ct(nullptr, 0, tp_worker_proc, ctx, 0, nullptr) : nullptr;
             if (h) {
                 if (ch) ch(h);
@@ -6553,9 +6570,9 @@ struct IUISettings3_ : tt::IInspectable {
 
 static bool ui_is_light_theme()
 {
-    auto reg_open = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto reg_qval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
-    auto reg_close = lookup_api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    auto reg_open = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *), "advapi32", "RegOpenKeyExW">();
+    auto reg_qval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *), "advapi32", "RegQueryValueExW">();
+    auto reg_close = lookup_api<LONG (WINAPI *)(HANDLE), "advapi32", "RegCloseKey">();
     if (!reg_open || !reg_qval || !reg_close) return true;
     HANDLE hk = nullptr;
     if (reg_open((HANDLE)(uintptr_t)0x80000001u, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, 0x0001 /* KEY_QUERY_VALUE */, &hk) != 0)
@@ -6573,11 +6590,11 @@ static void ui_get_accent_palette(uint32_t pal[8])
         0x00b06100u, 0x008a4c00u, 0x00643700u, 0x00888888u,
     };
     memcpy(pal, kDefaultPal, sizeof(kDefaultPal));
-    auto reg_open = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto reg_create = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
-    auto reg_qval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
-    auto reg_sval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
-    auto reg_close = lookup_api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    auto reg_open = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *), "advapi32", "RegOpenKeyExW">();
+    auto reg_create = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *), "advapi32", "RegCreateKeyExW">();
+    auto reg_qval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *), "advapi32", "RegQueryValueExW">();
+    auto reg_sval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD), "advapi32", "RegSetValueExW">();
+    auto reg_close = lookup_api<LONG (WINAPI *)(HANDLE), "advapi32", "RegCloseKey">();
     if (!reg_open || !reg_qval || !reg_close) return;
     const WCHAR *sub = (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
     const WCHAR *val_name = (const WCHAR *)u"AccentPalette";
@@ -6680,7 +6697,7 @@ public:
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
         BOOL enabled = 1;
-        auto spi = lookup_api<BOOL (WINAPI *)(UINT, UINT, void *, UINT)>("user32", "SystemParametersInfoW");
+        auto spi = lookup_api<BOOL (WINAPI *)(UINT, UINT, void *, UINT), "user32", "SystemParametersInfoW">();
         if (spi) spi(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &enabled, 0);
         *v = enabled ? 1 : 0;
         return S_OK;
@@ -6695,7 +6712,7 @@ public:
         if (!tt_probe_write_obj(v)) return E_POINTER;
         static const int kSysColorMap[13] = { 2, 1, 15, 18, 9, 17, 13, 14, 26, 3, 19, 5, 8 };
         if (et >= 0 && et < 13) {
-            auto gsc = lookup_api<DWORD (WINAPI *)(int)>("user32", "GetSysColor");
+            auto gsc = lookup_api<DWORD (WINAPI *)(int), "user32", "GetSysColor">();
             DWORD cr = gsc ? gsc(kSysColorMap[et]) : 0u;
             *v = { 255, (uint8_t)(cr & 0xFFu), (uint8_t)((cr >> 8) & 0xFFu), (uint8_t)((cr >> 16) & 0xFFu) };
             return S_OK;
@@ -7283,9 +7300,9 @@ class CoreDragDropManagerFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (!hwnd) return (HRESULT)0x80070578u; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
-            auto get_desktop = lookup_api<HWND (WINAPI *)(void)>("user32", "GetDesktopWindow");
+            auto get_desktop = lookup_api<HWND (WINAPI *)(void), "user32", "GetDesktopWindow">();
             if (get_desktop && hwnd == get_desktop()) return E_ACCESSDENIED_;
-            auto is_win = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+            auto is_win = lookup_api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
             if (is_win && !is_win(hwnd)) return (HRESULT)0x80070578u;
             auto *mgr = new (std::nothrow) CoreDragDropManagerImpl();
             if (!mgr) return E_OUTOFMEMORY;
@@ -7900,7 +7917,7 @@ enum class AqsPropType { Unknown, Bool, Guid, String };
 static bool dev_resolve_aqs_prop(const std::u16string &raw, DevPropKey_ &key, AqsPropType &ptype)
 {
     typedef HRESULT (WINAPI *pk_fn)(const WCHAR *, DevPropKey_ *);
-    auto pFromName = (pk_fn)tt_builtin_lookup("propsys", "PSGetPropertyKeyFromName");
+    auto pFromName = lookup_api<pk_fn, "propsys", "PSGetPropertyKeyFromName">();
     if (!pFromName) return false;
     static const struct { const char *ascii; const char16_t *canon; AqsPropType pt; } kKnown[] = {
         { "System.Devices.InterfaceEnabled",   u"System.Devices.InterfaceEnabled",   AqsPropType::Bool },
@@ -8276,9 +8293,9 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
     typedef HRESULT (WINAPI *pk_name_fn)(const WCHAR *, DevPropKey_ *);
     typedef HRESULT (WINAPI *pk_str_fn)(const WCHAR *, DevPropKey_ *);
     typedef HRESULT (WINAPI *name_pk_fn)(const DevPropKey_ *, WCHAR **);
-    auto pFromName = (pk_name_fn)tt_builtin_lookup("propsys", "PSGetPropertyKeyFromName");
-    auto pFromStr  = (pk_str_fn)tt_builtin_lookup("propsys", "PSPropertyKeyFromString");
-    auto pToName   = (name_pk_fn)tt_builtin_lookup("propsys", "PSGetNameFromPropertyKey");
+    auto pFromName = lookup_api<pk_name_fn, "propsys", "PSGetPropertyKeyFromName">();
+    auto pFromStr  = lookup_api<pk_str_fn, "propsys", "PSPropertyKeyFromString">();
+    auto pToName   = lookup_api<name_pk_fn, "propsys", "PSGetNameFromPropertyKey">();
 
     uint8_t has = 0;
     { tt::AppCall app; hr = it->get_HasCurrent(&has); }
@@ -8384,9 +8401,9 @@ static HRESULT enum_winrt_devices(int32_t kind, const AqsExpr *filter, const std
     typedef HRESULT (WINAPI *dgo_fn)(DWORD, ULONG, ULONG, const DevPropCompKey_ *, ULONG, const void *, ULONG *, const DevObject_ **);
     typedef void (WINAPI *dfo_fn)(ULONG, const DevObject_ *);
     typedef HRESULT (WINAPI *pk_fn)(const WCHAR *, DevPropKey_ *);
-    auto pGetObjs = (dgo_fn)tt_builtin_lookup("cfgmgr32", "DevGetObjects");
-    auto pFreeObjs = (dfo_fn)tt_builtin_lookup("cfgmgr32", "DevFreeObjects");
-    auto pFromName = (pk_fn)tt_builtin_lookup("propsys", "PSGetPropertyKeyFromName");
+    auto pGetObjs = lookup_api<dgo_fn, "cfgmgr32", "DevGetObjects">();
+    auto pFreeObjs = lookup_api<dfo_fn, "cfgmgr32", "DevFreeObjects">();
+    auto pFromName = lookup_api<pk_fn, "propsys", "PSGetPropertyKeyFromName">();
     if (!pGetObjs || !pFreeObjs || !pFromName) return S_OK;
 
     std::vector<DevReqProp> want;
@@ -8592,7 +8609,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (!h) return;
         tt_undo_left();
         typedef DWORD (WINAPI *wfso_fn)(HANDLE, DWORD);
-        auto pWFSO = (wfso_fn)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        auto pWFSO = lookup_api<wfso_fn, "kernel32", "WaitForSingleObject">();
         if (!tt_process_only_exiter() && pWFSO && (!c || !tt_pin_count(&c->worker_tid)))
             pWFSO(h, 0xFFFFFFFFu /* INFINITE */);
     }
@@ -9142,11 +9159,11 @@ public:
                 tt_retire_obj_drain();
             } else {
                 typedef BOOL (WINAPI *ch_fn)(HANDLE);
-                if (auto pCH = (ch_fn)tt_builtin_lookup("kernel32", "CloseHandle")) pCH(prev_h);
+                if (auto pCH = lookup_api<ch_fn, "kernel32", "CloseHandle">()) pCH(prev_h);
             }
         }
         typedef DWORD (WINAPI *gtid_fn)(HANDLE);
-        auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetThreadId");
+        auto pGTID = lookup_api<gtid_fn, "kernel32", "GetThreadId">();
         DWORD err = 0;
         core_->retain(); /* owned by worker_proc (released below on !th) */
         HANDLE th = tt_thread_create_native((void *)&worker_proc, core_, &err);
@@ -11129,7 +11146,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     {
         if (!th) return;
         tt_undo_left();
-        auto wfso = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+        auto wfso = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD), "kernel32", "WaitForSingleObject">();
         if (!tt_process_only_exiter() && wfso && (!self || !tt_pin_count(&self->dispatch_tid_)))
             wfso(th, INFINITE);
     }
@@ -11137,7 +11154,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     static void stop_dispatcher_off_lock(HANDLE th, const Direct3D11CaptureFramePoolImpl *self)
     {
         if (!th) return;
-        auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto ch = lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle">();
         wait_dispatcher_off_lock(th, self);
         if (ch) ch(th);
     }
@@ -11343,7 +11360,7 @@ public:
                 tok->th_obj = th_obj;
             }
         }
-        auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
+        auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE), "kernel32", "GetThreadId">();
         DWORD tid = (th && gtid) ? gtid(th) : 0;
         HANDLE stop_th = nullptr;
         bool defer_clear = false;
@@ -11982,8 +11999,8 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
         if (!hwnd) return E_INVALIDARG;
         typedef BOOL (WINAPI *get_rect_t)(HWND, WgcRect_ *);
         typedef int (WINAPI *get_text_t)(HWND, WCHAR *, int);
-        static const get_rect_t fn_rect = lookup_api<get_rect_t>("user32", "GetWindowRect");
-        static const get_text_t fn_text = lookup_api<get_text_t>("user32", "GetWindowTextW");
+        static const get_rect_t fn_rect = lookup_api<get_rect_t, "user32", "GetWindowRect">();
+        static const get_text_t fn_text = lookup_api<get_text_t, "user32", "GetWindowTextW">();
         WgcRect_ rc = { 0, 0, 1280, 720 };
         if (fn_rect) {
             if (!fn_rect(hwnd, &rc)) return E_INVALIDARG;
@@ -12007,7 +12024,7 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
         if (!hmon) return E_INVALIDARG;
         struct MonInfo_ { DWORD cbSize; WgcRect_ rcMonitor, rcWork; DWORD dwFlags; };
         typedef BOOL (WINAPI *gmi_t)(HMONITOR, MonInfo_ *);
-        static const gmi_t fn_gmi = lookup_api<gmi_t>("user32", "GetMonitorInfoW");
+        static const gmi_t fn_gmi = lookup_api<gmi_t, "user32", "GetMonitorInfoW">();
         tt::GuestScratch<MonInfo_> mi;
         if (!mi) return E_OUTOFMEMORY;
         *mi.get() = { sizeof(MonInfo_), { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, 0 };
@@ -12691,7 +12708,7 @@ struct PmFileAttrData_ {
 
 static bool pm_stat_path(const std::u16string &p, PmFileAttrData_ *out, HRESULT *err_hr = nullptr)
 {
-    auto get_ex = lookup_api<BOOL (WINAPI *)(const WCHAR *, int, void *)>("kernel32", "GetFileAttributesExW");
+    auto get_ex = lookup_api<BOOL (WINAPI *)(const WCHAR *, int, void *), "kernel32", "GetFileAttributesExW">();
     if (!get_ex || !get_ex((const WCHAR *)p.c_str(), 0, out)) {
         if (err_hr) {
             DWORD e = tt_get_last_error();
@@ -12722,7 +12739,7 @@ static HRESULT pm_rename_item_impl(pthread_mutex_t &mu, std::u16string &path_ref
     std::u16string new_path = (option == 0)
         ? tt_win_unique_sibling_path(parent, desired, is_folder)
         : pm_join_path(parent, desired);
-    auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+    auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD), "kernel32", "MoveFileExW">();
     HRESULT hr = E_FAIL;
     if (mv) {
         if (mv((const WCHAR *)old_path.c_str(), (const WCHAR *)new_path.c_str(), option == 1 ? 1u : 0u)) {
@@ -12830,7 +12847,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             if (opt < 0 || opt > 1) return E_INVALIDARG;
             std::u16string p;
             { tt::ScopedLock l(outer->mu_); p = outer->path_; }
-            auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+            auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *), "kernel32", "DeleteFileW">();
             HRESULT hr = (df && df((const WCHAR *)p.c_str())) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             return wr_publish(op, new (std::nothrow) CompletedAsyncAction(hr));
         }
@@ -12899,7 +12916,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             : pm_join_path(dst_dir, desired);
         HRESULT hr = E_FAIL;
         if (is_move) {
-            auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+            auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD), "kernel32", "MoveFileExW">();
             if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? 1u : 0u)) {
                 size_t sep = dst_path.find_last_of(u"\\/");
                 std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
@@ -12964,7 +12981,7 @@ public:
         std::u16string p; { tt::ScopedLock l(mu_); p = path_; }
         static constexpr GUID kRasIid = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda } };
         static constexpr GUID kAsyncOpRas = { 0x430ecece, 0x1418, 0x5d19, { 0x81,0xb2,0x5d,0xdb,0x38,0x16,0x03,0xcc } };
-        auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **)>("shcore", "CreateRandomAccessStreamOnFile");
+        auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **), "shcore", "CreateRandomAccessStreamOnFile">();
         tt::IInspectable *ras = nullptr;
         HRESULT hr = open_fn ? open_fn((const WCHAR *)p.c_str(), (DWORD)accessMode, &kRasIid, (void **)&ras) : E_FAIL;
         auto *pub_o = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(kAsyncOpRas, ras, hr, true);
@@ -12976,7 +12993,7 @@ public:
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string p; { tt::ScopedLock l(mu_); p = path_; }
         static constexpr GUID kRasIid = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda } };
-        auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **)>("shcore", "CreateRandomAccessStreamOnFile");
+        auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **), "shcore", "CreateRandomAccessStreamOnFile">();
         tt::IInspectable *ras = nullptr;
         HRESULT hr = open_fn ? open_fn((const WCHAR *)p.c_str(), 1u /* ReadWrite */, &kRasIid, (void **)&ras) : E_FAIL;
         StorageStreamTransactionImpl *tx = (hr >= 0 && ras) ? new (std::nothrow) StorageStreamTransactionImpl(ras) : nullptr;
@@ -13053,7 +13070,7 @@ public:
         if (hr < 0 || !dp || !read_hstring_u16(dp, dst_path) || dst_path.empty()) { if (dp) tt_hstring_delete(dp); return E_INVALIDARG; }
         tt_hstring_delete(dp);
         { tt::ScopedLock l(mu_); src_path = path_; }
-        auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
+        auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD), "kernel32", "MoveFileExW">();
         if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), 1u)) {
             size_t sep = dst_path.find_last_of(u"\\/");
             std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
@@ -13125,9 +13142,9 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
             WCHAR fileName[260];
             WCHAR altName[14];
         };
-        auto ff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
-        auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
-        auto fc = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+        auto ff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *), "kernel32", "FindFirstFileW">();
+        auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, void *), "kernel32", "FindNextFileW">();
+        auto fc = lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "FindClose">();
         std::vector<tt::IInspectable *> found;
         if (ff && fn && fc) {
             std::u16string pat = pm_join_path(dir, u"*");
@@ -13230,8 +13247,8 @@ public:
         DWORD disp = (opt == 1 /* ReplaceExisting */) ? 2u /* CREATE_ALWAYS */
                    : (opt == 3 /* OpenIfExists */)    ? 4u /* OPEN_ALWAYS */
                                                       : 1u /* CREATE_NEW */;
-        auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "kernel32", "CreateFileW">();
+        auto ch = lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle">();
         HANDLE h = cf ? cf((const WCHAR *)full.c_str(), 0xC0000000u /* GENERIC_READ|WRITE */, 7u, nullptr, disp, 0x80u, nullptr) : (HANDLE)(intptr_t)-1;
         if (!h || h == (HANDLE)(intptr_t)-1) {
             DWORD e = tt_get_last_error();
@@ -13258,7 +13275,7 @@ public:
         { tt::ScopedLock l(mu_); dir = path_; }
         std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, true) : pm_join_path(dir, child);
         if (opt == 1 /* ReplaceExisting */) tt_win_delete_dir_tree(full);
-        auto cd = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+        auto cd = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *), "kernel32", "CreateDirectoryW">();
         BOOL ok = cd ? cd((const WCHAR *)full.c_str(), nullptr) : FALSE;
         DWORD err = ok ? 0 : tt_get_last_error();
         bool open_existing_dir = false;
@@ -13347,10 +13364,17 @@ struct RegisteredPkgInfo {
 };
 
 static pthread_mutex_t g_reg_pkgs_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<RegisteredPkgInfo> &reg_pkgs()
+static std::vector<RegisteredPkgInfo> *g_reg_pkgs = nullptr;
+static WINAPI __attribute__((noinline, cold)) std::vector<RegisteredPkgInfo> *reg_pkgs_init_slow()
 {
     static std::vector<RegisteredPkgInfo> v;
-    return v;
+    __atomic_store_n(&g_reg_pkgs, &v, __ATOMIC_RELEASE);
+    return &v;
+}
+static inline std::vector<RegisteredPkgInfo> &reg_pkgs()
+{
+    auto *v = __atomic_load_n(&g_reg_pkgs, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *reg_pkgs_init_slow();
 }
 
 static std::string xml_attr_val(std::string_view xml, const char *tag, const char *attr)
@@ -13933,7 +13957,7 @@ public:
                     } else if (ok && !rs.empty()) {
                         std::u16string win_path;
                         if (tt_file_url_to_win_path(rs, &win_path) && !win_path.empty()) {
-                            auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+                            auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
                             if (gfa && gfa(reinterpret_cast<const WCHAR *>(win_path.c_str())) != 0xFFFFFFFFu)
                                 ext_hr = E_ACCESSDENIED_;
                         }
@@ -16689,8 +16713,8 @@ public:
             'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x80,0x3E,0,0, 0x00,0x7D,0,0, 2,0, 16,0,
             'd','a','t','a', 32,0,0,0
         };
-        auto mkstm  = (HRESULT (WINAPI *)(void *, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
-        auto mkras  = (HRESULT (WINAPI *)(tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
+        auto mkstm  = lookup_api<HRESULT (WINAPI *)(void *, BOOL, tt::IUnknown **), "ole32", "CreateStreamOnHGlobal">();
+        auto mkras  = lookup_api<HRESULT (WINAPI *)(tt::IUnknown *, DWORD, const GUID *, void **), "shcore", "CreateRandomAccessStreamOverStream">();
         if (!mkstm || !mkras) return nullptr;
         void *hg = tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, sizeof(kWav));
         if (!hg) return nullptr;
@@ -17099,8 +17123,8 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
             if (!tt_probe_guid_ref(iid, &id)) return E_INVALIDARG;
             /* the interface before the window (Win11 26100; Wine's perception.c 241 expects E_INVALIDARG) */
             if (!HolographicSpaceImpl::has(id)) return E_NOINTERFACE;
-            auto is_win = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
-            auto is_vis = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible");
+            auto is_win = lookup_api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
+            auto is_vis = lookup_api<BOOL (WINAPI *)(HWND), "user32", "IsWindowVisible">();
             if (!is_win || !is_win(window) || (is_vis && is_vis(window))) return E_INVALIDARG;
             struct WinSnap { std::vector<UsedWin> snap, dead; };
             WinSnap *ws = nullptr;
@@ -18557,7 +18581,7 @@ public:
         if (!u || !u->weak_ctrl_) { delete u; return E_OUTOFMEMORY; }
         if (!u->parse(s)) {
             u->Release();
-            if (auto orig = lookup_api<BOOL (WINAPI *)(HRESULT, uint32_t, const WCHAR *)>("combase", "RoOriginateErrorW")) {
+            if (auto orig = lookup_api<BOOL (WINAPI *)(HRESULT, uint32_t, const WCHAR *), "combase", "RoOriginateErrorW">()) {
                 std::u16string msg = s + u" is not a valid absolute URI.";
                 orig(E_INVALIDARG, (uint32_t)msg.size(), (const WCHAR *)msg.c_str());
             }
@@ -23959,7 +23983,7 @@ static_assert(sizeof(Win32FindDataW_) == 592, "WIN32_FIND_DATAW ABI size");
 static bool get_local_appdata_u16(std::u16string &out)
 {
     out.clear();
-    auto fn = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
+    auto fn = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD), "kernel32", "GetEnvironmentVariableW">();
     if (!fn) return false;
     WCHAR sbo[1024];
     DWORD n = fn((const WCHAR *)u"LOCALAPPDATA", sbo, 1024);
@@ -23989,13 +24013,13 @@ static bool get_local_appdata_u16(std::u16string &out)
 
 static void cleanup_dir_contents(const std::u16string &dir)
 {
-    auto attrs      = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    auto find_first = lookup_api<HANDLE (WINAPI *)(const WCHAR *, Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
-    auto find_next  = lookup_api<BOOL (WINAPI *)(HANDLE, Win32FindDataW_ *)>("kernel32", "FindNextFileW");
-    auto find_close = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
-    auto set_attrs  = lookup_api<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
-    auto del_file   = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-    auto rm_dir     = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
+    auto attrs      = lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
+    auto find_first = lookup_api<HANDLE (WINAPI *)(const WCHAR *, Win32FindDataW_ *), "kernel32", "FindFirstFileW">();
+    auto find_next  = lookup_api<BOOL (WINAPI *)(HANDLE, Win32FindDataW_ *), "kernel32", "FindNextFileW">();
+    auto find_close = lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "FindClose">();
+    auto set_attrs  = lookup_api<BOOL (WINAPI *)(const WCHAR *, DWORD), "kernel32", "SetFileAttributesW">();
+    auto del_file   = lookup_api<BOOL (WINAPI *)(const WCHAR *), "kernel32", "DeleteFileW">();
+    auto rm_dir     = lookup_api<BOOL (WINAPI *)(const WCHAR *), "kernel32", "RemoveDirectoryW">();
     if (!attrs || !find_first || !find_next || !find_close || !del_file || !rm_dir) return;
 
     DWORD da = attrs((const WCHAR *)dir.c_str());
@@ -24163,7 +24187,7 @@ static HRESULT bump_appx_counter(bool recovery)
 
 static bool lookup_kbase_pkg_path(const std::u16string &full, std::u16string &path_out)
 {
-    auto fn = lookup_api<LONG (WINAPI *)(const WCHAR *, uint32_t *, WCHAR *)>("kernelbase", "GetPackagePathByFullName");
+    auto fn = lookup_api<LONG (WINAPI *)(const WCHAR *, uint32_t *, WCHAR *), "kernelbase", "GetPackagePathByFullName">();
     if (!fn) return false;
     uint32_t len = 0;
     LONG r = fn((const WCHAR *)full.c_str(), &len, nullptr);
@@ -24180,7 +24204,7 @@ static bool lookup_kbase_pkg_path(const std::u16string &full, std::u16string &pa
 
 static bool lookup_kbase_family_first(const std::u16string &family, std::u16string &full_out)
 {
-    auto fn = lookup_api<LONG (WINAPI *)(const WCHAR *, uint32_t *, WCHAR **, uint32_t *, WCHAR *)>("kernelbase", "GetPackagesByPackageFamily");
+    auto fn = lookup_api<LONG (WINAPI *)(const WCHAR *, uint32_t *, WCHAR **, uint32_t *, WCHAR *), "kernelbase", "GetPackagesByPackageFamily">();
     if (!fn) return false;
     uint32_t count = 0, buflen = 0;
     LONG r = fn((const WCHAR *)family.c_str(), &count, nullptr, &buflen, nullptr);
@@ -24264,8 +24288,8 @@ static bool create_shared_local_dir(const std::u16string &family, bool *has_loca
     if (!get_local_appdata_u16(local_app)) return true;
     if (has_local_out) *has_local_out = true;
     if (has_dotdot_component(local_app)) { if (err_out) *err_out = 87u; return false; }
-    auto mk = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
-    auto attrs = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto mk = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *), "kernel32", "CreateDirectoryW">();
+    auto attrs = lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     if (!mk || !attrs) { if (err_out) *err_out = 5u; return false; }
     if (!is_non_reparse_dir(attrs, local_app)) { if (err_out) *err_out = 3u /* ERROR_PATH_NOT_FOUND */; return false; }
     std::u16string p1 = local_app + u"\\Packages";
@@ -24330,21 +24354,21 @@ static WINAPI HRESULT tt_xaml_CreateString(const WCHAR *sourceString, uint32_t l
         if (!tt::checked_mul((size_t)length, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
         if (!sourceString || !tt_mem_readable(sourceString, bytes)) return E_POINTER;
     }
-    auto fn = tt_winrt_ext::lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString");
+    auto fn = tt_winrt_ext::lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *), "combase", "WindowsCreateString">();
     return fn ? fn(sourceString, length, string) : tt_winrt_ext::E_UNEXPECTED_;
 }
 
 static WINAPI HRESULT tt_xaml_DeleteString(HSTRING string)
 {
     if (string && !tt_mem_readable(string, 16 + sizeof(void *))) return E_INVALIDARG;
-    auto fn = tt_winrt_ext::lookup_api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString");
+    auto fn = tt_winrt_ext::lookup_api<HRESULT (WINAPI *)(HSTRING), "combase", "WindowsDeleteString">();
     return fn ? fn(string) : tt_winrt_ext::E_UNEXPECTED_;
 }
 
 static WINAPI uint32_t tt_xaml_GetStringLen(HSTRING string)
 {
     if (!string || !tt_mem_readable(string, 16 + sizeof(void *))) return 0;
-    auto fn = tt_winrt_ext::lookup_api<uint32_t (WINAPI *)(HSTRING)>("combase", "WindowsGetStringLen");
+    auto fn = tt_winrt_ext::lookup_api<uint32_t (WINAPI *)(HSTRING), "combase", "WindowsGetStringLen">();
     return fn ? fn(string) : 0;
 }
 
@@ -24356,7 +24380,7 @@ static WINAPI const WCHAR *tt_xaml_GetStringRawBuffer(HSTRING string, uint32_t *
         *length = 0;
     }
     if (string && !tt_mem_readable(string, 16 + sizeof(void *))) return (const WCHAR *)kEmptyW;
-    auto fn = tt_winrt_ext::lookup_api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer");
+    auto fn = tt_winrt_ext::lookup_api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *), "combase", "WindowsGetStringRawBuffer">();
     return fn ? fn(string, length) : (const WCHAR *)kEmptyW;
 }
 
@@ -24372,10 +24396,10 @@ static WINAPI HRESULT tt_xaml_InitializeXamlDiagnosticsEx(
     if (!tt_read_guest_wstr(wszInitializationData, init_data, 32768, true)) return E_INVALIDARG;
     static constexpr GUID kZeroGuid{};
     if (memcmp(&tapClsid, &kZeroGuid, sizeof(GUID)) == 0) return E_INVALIDARG;
-    auto get_pid = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId");
+    auto get_pid = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void), "kernel32", "GetCurrentProcessId">();
     if (!get_pid || pid != get_pid()) {
-        auto open_proc = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
-        auto close_h   = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto open_proc = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD), "kernel32", "OpenProcess">();
+        auto close_h   = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle">();
         HANDLE hp = open_proc ? open_proc(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, pid) : nullptr;
         if (!hp) return E_INVALIDARG;
         if (close_h) close_h(hp);
@@ -24424,8 +24448,8 @@ static WINAPI uint32_t tt_xaml_GetErrorContextIndex(void)
 {
     uint32_t idx = __atomic_load_n(&tt_winrt_ext::g_xaml_error_context_tls, __ATOMIC_ACQUIRE);
     if (idx != 0xFFFFFFFFu) return idx;
-    auto tls_alloc = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void)>("kernel32", "TlsAlloc");
-    auto tls_free  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(DWORD)>("kernel32", "TlsFree");
+    auto tls_alloc = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void), "kernel32", "TlsAlloc">();
+    auto tls_free  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(DWORD), "kernel32", "TlsFree">();
     if (!tls_alloc) return 0xFFFFFFFFu;
     DWORD fresh = tls_alloc();
     if (fresh == 0xFFFFFFFFu) return 0xFFFFFFFFu;
@@ -24600,10 +24624,10 @@ static WINAPI HRESULT tt_appdata_CleanupTemporaryState(void)
     std::u16string local_app;
     if (!tt_winrt_ext::get_local_appdata_u16(local_app)) return S_OK;
     if (tt_winrt_ext::has_dotdot_component(local_app)) return E_INVALIDARG;
-    auto find_first = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(const WCHAR *, tt_winrt_ext::Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
-    auto find_next  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE, tt_winrt_ext::Win32FindDataW_ *)>("kernel32", "FindNextFileW");
-    auto find_close = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
-    auto attrs      = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto find_first = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(const WCHAR *, tt_winrt_ext::Win32FindDataW_ *), "kernel32", "FindFirstFileW">();
+    auto find_next  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE, tt_winrt_ext::Win32FindDataW_ *), "kernel32", "FindNextFileW">();
+    auto find_close = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE), "kernel32", "FindClose">();
+    auto attrs      = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     if (!find_first || !find_next || !find_close || !attrs) return S_OK;
 
     if (!tt_winrt_ext::is_non_reparse_dir(attrs, local_app)) return S_OK;
@@ -24826,7 +24850,7 @@ static WINAPI HRESULT tt_appx_IsSharedAppsEnabled(BOOL *isEnabled)
 {
     if (!tt_probe_write_obj(isEnabled)) return E_POINTER;
     *isEnabled = FALSE;
-    auto reg_get = tt_winrt_ext::lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    auto reg_get = tt_winrt_ext::lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *), "advapi32", "RegGetValueW">();
     if (reg_get) {
         DWORD val = 0, cb = sizeof(val);
         HANDLE hklm = (HANDLE)(ULONG_PTR)(LONG_PTR)(LONG)0x80000002;
@@ -24914,7 +24938,7 @@ static WINAPI HRESULT tt_appx_VerifyPackage(const WCHAR *packagePath, uint32_t f
                 return S_OK;
         }
     }
-    auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     if (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu) return S_OK;
     return tt_winrt_ext::HRESULT_FILE_NOT_FOUND_;
 }
@@ -25218,7 +25242,7 @@ static WINAPI HRESULT tt_appx_AppxDoesSharedLocalFolderExistForFamilyName(const 
     std::u16string local_app;
     if (tt_winrt_ext::get_local_appdata_u16(local_app)) {
         if (tt_winrt_ext::has_dotdot_component(local_app)) return E_INVALIDARG;
-        auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
         if (attrs && tt_winrt_ext::is_non_reparse_dir(attrs, local_app)) {
             std::u16string p1 = local_app + u"\\Packages";
             std::u16string p2 = p1 + u"\\" + fam;
@@ -25307,7 +25331,7 @@ static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePat
     if (!tt_poke_copy(count, &zc, sizeof zc)) return E_POINTER;
     std::u16string path;
     if (!tt_read_guest_wstr(bundlePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
-    auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     bool exists = (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu);
     if (!exists) {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
@@ -25685,7 +25709,7 @@ static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, c
     std::u16string root, out_path;
     if (!tt_read_guest_wstr(packageRoot, root, 4096, false) || root.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(outputPriPath, out_path, 4096, false) || out_path.empty()) return E_INVALIDARG;
-    auto attrs   = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto attrs   = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     if (!attrs) return tt_winrt_ext::E_UNEXPECTED_;
     DWORD ra = attrs((const WCHAR *)root.c_str());
     if (ra == 0xFFFFFFFFu || !(ra & 0x10u)) return tt_winrt_ext::HRESULT_PATH_NOT_FOUND_;

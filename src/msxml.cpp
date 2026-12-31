@@ -7320,7 +7320,7 @@ static void strip_blank_text_rec(xmlNodePtr root_parent, bool root_preserve, std
     }
 }
 
-static void collect_dom_text(xmlNodePtr root, bool root_preserve, const std::unordered_set<xmlNodePtr> &ws_after,
+static void collect_dom_text(xmlNodePtr root, bool root_preserve, const std::unordered_set<xmlNodePtr> *ws_after,
                              std::string &out, bool &lead_locked, bool &trail_locked)
 {
     struct Frame { xmlNodePtr node; xmlNodePtr next_child; bool preserve; int depth; size_t before_out; };
@@ -7341,7 +7341,7 @@ static void collect_dom_text(xmlNodePtr root, bool root_preserve, const std::uno
             size_t before = f.before_out;
             int d = f.depth;
             stk.pop_back();
-            if (d > 0 && done->type == XML_ELEMENT_NODE && done->next && ws_after.count(done) && out.size() > before) {
+            if (d > 0 && done->type == XML_ELEMENT_NODE && done->next && ws_after && ws_after->count(done) && out.size() > before) {
                 out += ' ';
                 trail_locked = false;
             }
@@ -7356,7 +7356,7 @@ static void collect_dom_text(xmlNodePtr root, bool root_preserve, const std::uno
                 out += cs;
                 trail_locked = true;
             }
-            if (c->next && ws_after.count(c)) {
+            if (c->next && ws_after && ws_after->count(c)) {
                 out += ' ';
                 trail_locked = false;
             }
@@ -7400,8 +7400,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_text(BSTR *out)
                 else if (sp == 0) pres = false;
             }
             bool lead_locked = false, trail_locked = false;
-            static const std::unordered_set<xmlNodePtr> empty_ws;
-            collect_dom_text(node, pres, d ? d->ws_after : empty_ws, s, lead_locked, trail_locked);
+            collect_dom_text(node, pres, d ? &d->ws_after : nullptr, s, lead_locked, trail_locked);
             if (!pres) {
                 size_t a = lead_locked ? 0 : s.find_first_not_of(" \t\r\n");
                 if (a == std::string::npos) {
