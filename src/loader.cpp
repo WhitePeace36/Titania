@@ -7022,7 +7022,7 @@ void tt_eos_log_pre_k32(void *teb)
 #ifdef __x86_64__
     extern bool tt_anticheat_eos_game(void);
     if (!tt_debug || !tt_anticheat_eos_game()) return;
-    unsigned long kuser_disp = 0, nt_sys = 0, nt_udisp = 0, nt_uh = 0, teb378 = 0;
+    unsigned long kuser_disp = 0, nt_sys = 0, nt_udisp = 0, nt_uh = 0, teb370 = 0, teb378 = 0;
     unsigned int nt_fa = 0, nt_lfa = 0, teb33c = 0;
     int ldr_n = 0;
     uint8_t *nt_base = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
@@ -7060,6 +7060,7 @@ void tt_eos_log_pre_k32(void *teb)
         }
     }
     if (teb) {
+        memcpy(&teb370, (const uint8_t *)teb + 0x370, sizeof teb370);
         memcpy(&teb378, (const uint8_t *)teb + 0x378, sizeof teb378);
         memcpy(&teb33c, (const uint8_t *)teb + 0x33c, sizeof teb33c);
     }
@@ -7118,8 +7119,8 @@ void tt_eos_log_pre_k32(void *teb)
     hex_n(ntmap_addr, 32, ntmap32);
     char line[768];
     int n = snprintf(line, sizeof line,
-        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb378=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
-        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb378, teb33c,
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb370=0x%lx teb378=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
+        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb370, teb378, teb33c,
         (unsigned long)f_rip, (unsigned)f_ins, (unsigned long)f_rsp, (unsigned long)f_ret,
         sys16, udisp16, ldr16, gpa16, ldrload16, ruts16);
     if (n > 0)

@@ -1545,12 +1545,9 @@ static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); }
 static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
-/* Trailing private slot on tt_thread stores host_blk (SYSSTACK+ALTSTACK) and x64 Wine syscall_frame scratch. */
+/* Trailing private slot on tt_thread stores host_blk (SYSSTACK+ALTSTACK). */
 struct thread_teb_host {
     uint8_t *host_blk;
-#if TT_64
-    uint8_t wine_syscall_frame[0x340];   /* 0x300-byte Wine syscall_frame, 64-byte aligned inside */
-#endif
 };
 static_assert(sizeof(tt_win_stack) % alignof(thread_teb_host) == 0);
 static inline thread_teb_host *thread_teb_host_of(tt_thread *t) { return (thread_teb_host *)(tt_win_stack_of(t) + 1); }
@@ -1863,9 +1860,15 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + (TT_64 ? 0x1260 : 0xBFC)) = t->teb + (TT_64 ? 0x1268 : 0xC00);
     *(tt_thread **)(t->teb + 0x1FF8) = t;
 #if TT_64
-    /* Wine/Proton amd64_thread_data fields: TEB+0x33c (mxcsr = 0x1f80), TEB+0x378 (64-byte aligned syscall_frame). */
+    /* Wine/Proton ntdll_thread_data/amd64_thread_data fields: TEB+0x33c (mxcsr = 0x1f80),
+     * TEB+0x340 (syscall_dispatch_selector = 1 BLOCK), TEB+0x370 (syscall_table),
+     * TEB+0x378 (64-byte aligned syscall_frame on SYSSTACK). */
+    extern void *tt_wine_syscall_table(void);
     *(uint32_t *)(t->teb + 0x33c) = 0x1f80u;
-    uint8_t *wframe = (uint8_t *)(((uintptr_t)thread_teb_host_of(t)->wine_syscall_frame + 63u) & ~(uintptr_t)63u);
+    *(uint8_t *)(t->teb + 0x340) = 1u;
+    *(void **)(t->teb + 0x370) = tt_wine_syscall_table();
+    uint8_t *wframe = blk + SYSSTACK_TOTAL - 0x400;
+    memset(wframe, 0, 0x300);
     *(uint64_t *)(wframe + 0x78) = 0x33ull;
     *(uint64_t *)(wframe + 0x80) = 0x202ull;
     *(uint64_t *)(wframe + 0x90) = 0x2bull;
@@ -2065,7 +2068,10 @@ static constexpr size_t TRAMPOLINE_STACK = 256u << 10, OWN_CODE_STACK = TT_64 ? 
 /* bind the calling host thread to t: GS, ids, stack bounds (thread_bind_stack). All of it is there when the id is (bug: a
  * creator that read the TEB of its suspended thread at once found StackBase 0) */
 #ifdef __x86_64__
-extern "C" { __attribute__((visibility("hidden"))) __thread uintptr_t tt_sig_teb_base __attribute__((tls_model("local-exec"))) = 0; }
+extern "C" {
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sig_teb_base __attribute__((tls_model("local-exec"))) = 0;
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;
+}
 #endif
 static void thread_bind(tt_thread *t, uintptr_t prog_sb)
 {
@@ -2090,9 +2096,10 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_start(top);   /* (else from the thread's first store at address 0 on) */
-    /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
-     * syscall / int 0x2e / instrumentation trampolines completely off the guest stack red zone */
-    tt_syscall_stack_init(hblk + SYSSTACK_GUARD, hblk + SYSSTACK_TOTAL);
+    /* dedicated per-thread host syscall stack (guard-bounded, below alt stack; top 16 KiB holds nested
+     * Wine syscall_frame slots starting at hblk + SYSSTACK_TOTAL - 0x400). */
+    tt_syscall_stack_init(hblk + SYSSTACK_GUARD, hblk + SYSSTACK_TOTAL - 0x4000);
+    tt_wine_frame_base = (uintptr_t)(hblk + SYSSTACK_TOTAL - 0x400);
 #endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
@@ -2264,6 +2271,7 @@ static void ensure_thread_dtor(void *p)
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     tt_syscall_stack_init(NULL, NULL);
+    tt_wine_frame_base = 0;
     syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0);
 #else
     unsigned short zero = 0;

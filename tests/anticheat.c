@@ -224,9 +224,9 @@ static void cmd_winever(int on)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll"), k32 = GetModuleHandleA("kernel32.dll");
     const char *(__cdecl *f)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_version");
-    CHECK(f && !strcmp(f(), "10.0"));
+    CHECK(f && !strcmp(f(), on ? "11.0" : "10.0"));
     const char *(__cdecl *bid)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_build_id");
-    CHECK(bid && !strcmp(bid(), "wine-10.0"));
+    CHECK(bid && !strcmp(bid(), on ? "wine-11.0" : "wine-10.0"));
     void (__cdecl *hv)(const char **, const char **) = (void (__cdecl *)(const char **, const char **))GetProcAddress(nt, "wine_get_host_version");
     const char *sys = NULL, *rel = NULL;
     CHECK(hv != NULL);

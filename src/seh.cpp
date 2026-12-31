@@ -2023,7 +2023,10 @@ static void unwind_locks_drop(uintptr_t sp)
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);                     /* unixlib.cpp */
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
-extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;        /* unixlib.cpp */
+extern "C" {
+__attribute__((visibility("hidden"))) extern __thread int tt_unix_call_depth;        /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;  /* unixlib.cpp */
+}
 extern "C" __attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;         /* unixlib.cpp */
 extern void tt_frame_thread_exit(void);                                                  /* frame_trace.cpp */
 /* Pop tt_ntb_bridge host frames left by unwinding to sp FIRST so tt_ntb_stack_cur reflects the exact
@@ -2180,7 +2183,7 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     veh_tramp_t tramp = (veh_tramp_t)tt_ntdll_veh_call_thunk();
     return call_veh_common(head, rec, ctx, handled_fn_out, [&](veh_fn fn, EXCEPTION_POINTERS *ep) -> LONG {
         uintptr_t ucall_slot[3];
-        bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
+        bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_base), 0);
         if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
         LONG rr = (tramp && kued_ret_slot)
             ? tt_veh_enter((const void *)fn, ep, kued_ret_slot, (const void *)tramp)
@@ -4872,10 +4875,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         /* Program zeroed GS_BASE (e.g. push/pop %gs) then read %gs: (TEB): retry with GS_BASE restored. */
         if (insn_has_prefix(pc, 0x65)) return;
     }
-    if (sig == SIGSEGV && si->si_code == SEGV_MAPERR && !(uc->uc_mcontext.gregs[REG_ERR] & 0x10)) {
-        extern uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, bool *fix_rcx);
+    if (sig == SIGSEGV) {
+        extern uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, uintptr_t rsp, int si_code, bool is_exec, bool *fix_rcx);
         bool fix_rcx = false;
-        if (uintptr_t fb = tt_unixlib_dispatcher_fallback((uintptr_t)pc, (uintptr_t)si->si_addr, &fix_rcx)) {
+        if (uintptr_t fb = tt_unixlib_dispatcher_fallback((uintptr_t)pc, (uintptr_t)si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], si->si_code, (uc->uc_mcontext.gregs[REG_ERR] & 0x10) != 0, &fix_rcx)) {
             if (fix_rcx) uc->uc_mcontext.gregs[REG_RCX] = uc->uc_mcontext.gregs[REG_R10];
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)fb;
             return;

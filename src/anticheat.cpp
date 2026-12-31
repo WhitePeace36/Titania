@@ -1030,7 +1030,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             uint8_t *frame = *(uint8_t **)(teb + 0x378);
             if (frame) {
                 extern uint8_t *tt_ntdll_stubs(void);
-                extern uintptr_t tt_ntdll_eat_addr(const char *sym);   /* loader.cpp */
+                extern void *tt_ntdll_call5_pc;   /* loader.cpp: NT_BODY_CALL5_OFF (+46: FF D0 call rax, +48: add rsp, 0x30) */
                 uint8_t *stubs = tt_ntdll_stubs();
                 int mv_ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtMapViewOfSection");
                 if (mv_ssn < 0) mv_ssn = 0x28;
@@ -1038,14 +1038,14 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 memset(frame, 0, sizeof saved_frame);
                 seeded_frame = frame;
                 uint64_t rip = stubs ? (uint64_t)(uintptr_t)(stubs + 32u * (unsigned)mv_ssn + 0x14u) : 0ull;
-                uintptr_t ldr_load = tt_ntdll_eat_addr("LdrLoadDll");
-                uint64_t ldr_ret = ldr_load ? (uint64_t)(ldr_load + 0x18u) : rip;
+                void *call5 = __atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE);
+                uint64_t ldr_ret = call5 ? (uint64_t)((uintptr_t)call5 + 48u) : rip;
                 /* dummy_ret_frame lives on this thread's stack inside [StackLimit, StackBase); slot [1] has
-                 * (rsp & 0xF) == 8 (Win64 ABI on syscall entry) with [rsp] = in-ntdll return PC. */
+                 * (rsp & 0xF) == 8 (Win64 ABI on syscall entry) with [rsp] = real post-call PC in ntdll.dll .text. */
                 uintptr_t sp_live = (uintptr_t)&dummy_ret_frame[1];
                 dummy_ret_frame[1] = ldr_ret;
                 dummy_ret_frame[8] = 0ull;
-                dummy_ret_frame[9] = ldr_ret;
+                dummy_ret_frame[9] = 0ull;
                 uint64_t rax = (uint64_t)(unsigned)mv_ssn, rcx = rip, rdx = ~0ull, r10 = 0x40ull;
                 uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull;
                 uint64_t rbp = (uint64_t)(uintptr_t)&dummy_ret_frame[8];

@@ -10798,6 +10798,50 @@ run "test_ph1_p3_vml_com_1440 (PerfHunt 1 P3 VML/COM: PH1-VML-17 sharded lookasi
 run "test_sib_cxa_api_direct1_1440 (per-call-site compile-time-literal tt_cached_builtin slots across 10 files)" "TEST_SIB_CXA_API_DIRECT1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_direct1_1440.exe
 run "test_h61_62_p3_misc_1440 (Hunt 61/62 P3: 5 retire-drain repush/mark/TEB hooks, msctf pend_guard generation guard, all_popups/dlg.owned/named_iocps/named_wcps O(1) swap-and-pop)" "TEST_H61_62_P3_MISC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h61_62_p3_misc_1440.exe
 run "test_sib_cxa_api_direct2_1440 (cached per-call-site tt_cached_builtin across 9 files: crypt_asn1/mshtml_location/crypt_sip/msvcrt_file/wininet/mssign32/mf_video_classes/crypt_msg/shell32_ui)" "TEST_SIB_CXA_API_DIRECT2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_direct2_1440.exe
+run "test_bodycam_p27_1440 (Bodycam Pass 27: >=24B hookable signal trampolines + live detour, Wine 11.23 syscall/unixcall dispatchers + __wine_syscall_dispatcher_return, TEB+0x370 SDT, post-call f_ret, EOS Wine 11.0 version)" "TEST_BODYCAM_P27_1440 OK" python3 -I -c '
+import os, re, shutil, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p27_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p27"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p27 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_BODYCAM_P27_1440 OK"); sys.exit(0)
+ntso = os.path.abspath("../ntdll.so")
+syms = set(line.split()[-1] for line in subprocess.check_output(["nm", "-D", "--defined-only", ntso], text=True).splitlines() if line.strip())
+if "__wine_syscall_dispatcher_return" not in syms:
+    fail("ntdll.so missing __wine_syscall_dispatcher_return")
+td = tempfile.mkdtemp(prefix="tt-p27-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    tlog = os.path.join(td, "tt.log")
+    ep27 = base_env.copy()
+    ep27.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "TITANIA_DEBUG": "1", "TITANIA_LOG": tlog,
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_LOG_P27": "1"})
+    rp27 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p27"],
+                          env=ep27, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    dtxt = open(tlog).read() if os.path.exists(tlog) else ""
+    if rp27.returncode != 0:
+        fail("--eos-p27 failed rc=%d out=%r err=%r log=%r" % (rp27.returncode, rp27.stdout, rp27.stderr, ltxt))
+    want = "V19_P27 kernel32.dll teb370_ok=1 ret_call_ok=1 sret_ok=1 sig_tramps_ok=1 sig_abrt_ok=1 sig_detour_ok=1"
+    if want not in ltxt:
+        fail("missing %r in P27 v19 log: %r" % (want, ltxt))
+    if not re.search(r"eos-diag\(pre-k32\):.*teb370=0x[1-9a-f][0-9a-f]* teb378=0x[0-9a-f]+", dtxt):
+        fail("missing non-null teb370 in eos-diag(pre-k32): %r" % dtxt[-1000:])
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P27_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

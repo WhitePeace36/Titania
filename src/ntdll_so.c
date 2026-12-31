@@ -70,6 +70,13 @@ long __tt_ntdll_arch_prctl(int code, unsigned long addr)
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+long __tt_ntdll_rt_sigaction(int sig, const void *act, void *old, size_t sigsetsize)
+{
+    long r = syscall(SYS_rt_sigaction, sig, act, old, sigsetsize);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
 #endif
 
 __attribute__((noinline, optimize("no-optimize-sibling-calls")))
@@ -133,19 +140,20 @@ void *PsGetCurrentThreadId(void)
 static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
 __attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
 __attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
-__attribute__((used, visibility("hidden"))) void *__tt_ucall_enter_fn = NULL;
-__attribute__((used, visibility("hidden"))) void *__tt_ucall_leave_fn = NULL;
 __attribute__((used, visibility("hidden"), section(".data"))) uint8_t __tt_diag_enabled = 0;
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_syscall_disp_hits;
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_unix_call_disp_hits;
+extern char __tt_ucall_call_site[], __tt_ucall_call_ret[], __tt_ucall_fallback[];
 void __tt_set_diag_enabled(int on)
 {
     __atomic_store_n(&__tt_diag_enabled, on ? (uint8_t)1 : (uint8_t)0, __ATOMIC_RELEASE);
 }
-void __tt_set_ucall_hooks(void *enter_fn, void *leave_fn)
+void __tt_get_ucall_sites(void *out[3])
 {
-    __atomic_store_n(&__tt_ucall_enter_fn, enter_fn, __ATOMIC_RELEASE);
-    __atomic_store_n(&__tt_ucall_leave_fn, leave_fn, __ATOMIC_RELEASE);
+    if (!out) return;
+    out[0] = (void *)__tt_ucall_call_site;
+    out[1] = (void *)__tt_ucall_call_ret;
+    out[2] = (void *)__tt_ucall_fallback;
 }
 void __tt_set_syscall_dispatcher(void *fn)
 {
@@ -153,6 +161,7 @@ void __tt_set_syscall_dispatcher(void *fn)
 }
 __asm__(
     ".pushsection .text\n"
+    ".p2align 4\n"
     ".globl __wine_syscall_dispatcher\n"
     ".type __wine_syscall_dispatcher,@function\n"
     "__wine_syscall_dispatcher:\n"
@@ -179,10 +188,25 @@ __asm__(
     "    movl %eax, 0xb0(%rcx)\n"
     "    subq $0xb, 0x70(%rcx)\n"
     "    movb $0, 0x340(%r13)\n"
+    "    stmxcsr 0xd8(%rcx)\n"
+    "    movdqa %xmm6,  0x1c0(%rcx)\n"
+    "    movdqa %xmm7,  0x1d0(%rcx)\n"
+    "    movdqa %xmm8,  0x1e0(%rcx)\n"
+    "    movdqa %xmm9,  0x1f0(%rcx)\n"
+    "    movdqa %xmm10, 0x200(%rcx)\n"
+    "    movdqa %xmm11, 0x210(%rcx)\n"
+    "    movdqa %xmm12, 0x220(%rcx)\n"
+    "    movdqa %xmm13, 0x230(%rcx)\n"
+    "    movdqa %xmm14, 0x240(%rcx)\n"
+    "    movdqa %xmm15, 0x250(%rcx)\n"
+    "    ldmxcsr 0x33c(%r13)\n"
+    "    movq %rcx, %rsp\n"
     "    cmpb $0, __tt_diag_enabled(%rip)\n"
     "    je 1f\n"
     "    lock addq $1, __tt_syscall_disp_hits(%rip)\n"
-    "1:  movb $1, 0x340(%r13)\n"
+    "1:  movq 0x88(%rcx), %rsp\n"
+    "    movb $1, 0x340(%r13)\n"
+    "    ldmxcsr 0xd8(%rcx)\n"
     "    movq 0x58(%rcx), %r13\n"
     "    pushq 0x80(%rcx)\n"
     "    popfq\n"
@@ -192,6 +216,39 @@ __asm__(
     "    jmpq *%r11\n"
     "    .cfi_endproc\n"
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
+    ".p2align 4\n"
+    ".globl __wine_syscall_dispatcher_return\n"
+    ".type __wine_syscall_dispatcher_return,@function\n"
+    "__wine_syscall_dispatcher_return:\n"
+    "    .cfi_startproc\n"
+    "    movq %rsp, %rcx\n"
+    "    movq %gs:0x30, %r13\n"
+    "    ldmxcsr 0xd8(%rcx)\n"
+    "    movdqa 0x1c0(%rcx), %xmm6\n"
+    "    movdqa 0x1d0(%rcx), %xmm7\n"
+    "    movdqa 0x1e0(%rcx), %xmm8\n"
+    "    movdqa 0x1f0(%rcx), %xmm9\n"
+    "    movdqa 0x200(%rcx), %xmm10\n"
+    "    movdqa 0x210(%rcx), %xmm11\n"
+    "    movdqa 0x220(%rcx), %xmm12\n"
+    "    movdqa 0x230(%rcx), %xmm13\n"
+    "    movdqa 0x240(%rcx), %xmm14\n"
+    "    movdqa 0x250(%rcx), %xmm15\n"
+    "    movq 0x08(%rcx), %rbx\n"
+    "    movq 0x20(%rcx), %rsi\n"
+    "    movq 0x28(%rcx), %rdi\n"
+    "    movq 0x50(%rcx), %r12\n"
+    "    movq 0x60(%rcx), %r14\n"
+    "    movq 0x68(%rcx), %r15\n"
+    "    movq 0x98(%rcx), %rbp\n"
+    "    movq 0x88(%rcx), %rsp\n"
+    "    movb $1, 0x340(%r13)\n"
+    "    movq 0x58(%rcx), %r13\n"
+    "    pushq 0x80(%rcx)\n"
+    "    popfq\n"
+    "    jmpq *0x70(%rcx)\n"
+    "    .cfi_endproc\n"
+    ".size __wine_syscall_dispatcher_return, . - __wine_syscall_dispatcher_return\n"
     ".popsection\n"
 );
 void __tt_set_unix_call_dispatcher(void *fn)
@@ -200,8 +257,12 @@ void __tt_set_unix_call_dispatcher(void *fn)
 }
 __asm__(
     ".pushsection .text\n"
+    ".p2align 4\n"
     ".globl __wine_unix_call_dispatcher\n"
     ".type __wine_unix_call_dispatcher,@function\n"
+    ".globl __tt_ucall_call_site\n.hidden __tt_ucall_call_site\n"
+    ".globl __tt_ucall_call_ret\n.hidden __tt_ucall_call_ret\n"
+    ".globl __tt_ucall_fallback\n.hidden __tt_ucall_fallback\n"
     "__wine_unix_call_dispatcher:\n"
     "    .cfi_startproc\n"
     "    movq %rcx, %r10\n"
@@ -229,85 +290,54 @@ __asm__(
     "    movdqa %xmm13, 0x230(%rcx)\n"
     "    movdqa %xmm14, 0x240(%rcx)\n"
     "    movdqa %xmm15, 0x250(%rcx)\n"
+    "    movb $0, 0x340(%r13)\n"
+    "    ldmxcsr 0x33c(%r13)\n"
+    "    movq %rcx, %r14\n"
+    "    subq $0x300, %rcx\n"
+    "    movq %rcx, 0x378(%r13)\n"
+    "    andq $-16, %rsp\n"
+    "    movl %edx, %edx\n"
+    "    movq %r8, %rdi\n"
+    "__tt_ucall_call_site:\n"
+    "    callq *(%r10,%rdx,8)\n"
+    "__tt_ucall_call_ret:\n"
+    "    movq %r14, 0x378(%r13)\n"
     "    cmpb $0, __tt_diag_enabled(%rip)\n"
     "    je 1f\n"
     "    lock addq $1, __tt_unix_call_disp_hits(%rip)\n"
-    "1:  movq __wine_unix_call_funcs@GOTPCREL(%rip), %rax\n"
-    "    cmpq %rax, %r10\n"
-    "    jne 9f\n"
-    "    movl %edx, %edx\n"
-    "    cmpq $14, %rdx\n"
-    "    jae 9f\n"
-    "    cmpq $0, (%r10,%rdx,8)\n"
-    "    je 9f\n"
-    "    pushq 0x70(%rcx)\n"
-    "    pushq %rbp\n"
-    "    movq %rsp, %rbp\n"
-    "    pushq 0x58(%rcx)\n"
-    "    pushq %rbx\n"
-    "    pushq %rsi\n"
-    "    pushq %rdi\n"
-    "    pushq %r12\n"
-    "    pushq %rcx\n"
-    "    subq $176, %rsp\n"
-    "    andq $-16, %rsp\n"
-    "    stmxcsr 160(%rsp)\n"
-    "    movdqa %xmm6,    0(%rsp)\n"
-    "    movdqa %xmm7,   16(%rsp)\n"
-    "    movdqa %xmm8,   32(%rsp)\n"
-    "    movdqa %xmm9,   48(%rsp)\n"
-    "    movdqa %xmm10,  64(%rsp)\n"
-    "    movdqa %xmm11,  80(%rsp)\n"
-    "    movdqa %xmm12,  96(%rsp)\n"
-    "    movdqa %xmm13, 112(%rsp)\n"
-    "    movdqa %xmm14, 128(%rsp)\n"
-    "    movdqa %xmm15, 144(%rsp)\n"
-    "    movb $0, 0x340(%r13)\n"
-    "    ldmxcsr 0x33c(%r13)\n"
-    "    movq __tt_ucall_enter_fn(%rip), %rax\n"
-    "    testq %rax, %rax\n"
-    "    jz 2f\n"
-    "    movq %r10, %rbx\n"
-    "    movq %rdx, %r12\n"
-    "    movq %r8, 168(%rsp)\n"
-    "    movq %rsp, %rdi\n"
-    "    movl %edx, %esi\n"
-    "    callq *%rax\n"
-    "    movq %rbx, %r10\n"
-    "    movq %r12, %rdx\n"
-    "    movq 168(%rsp), %r8\n"
-    "2:  movq %r8, %rdi\n"
-    "    callq *(%r10,%rdx,8)\n"
-    "    movl %eax, %ebx\n"
-    "    movq __tt_ucall_leave_fn(%rip), %rax\n"
-    "    testq %rax, %rax\n"
-    "    jz 3f\n"
-    "    movq %rsp, %rdi\n"
-    "    callq *%rax\n"
-    "3:  movl %ebx, %eax\n"
-    "    ldmxcsr 160(%rsp)\n"
-    "    movdqa   0(%rsp), %xmm6\n"
-    "    movdqa  16(%rsp), %xmm7\n"
-    "    movdqa  32(%rsp), %xmm8\n"
-    "    movdqa  48(%rsp), %xmm9\n"
-    "    movdqa  64(%rsp), %xmm10\n"
-    "    movdqa  80(%rsp), %xmm11\n"
-    "    movdqa  96(%rsp), %xmm12\n"
-    "    movdqa 112(%rsp), %xmm13\n"
-    "    movdqa 128(%rsp), %xmm14\n"
-    "    movdqa 144(%rsp), %xmm15\n"
+    "1:  ldmxcsr 0xd8(%r14)\n"
+    "    movdqa 0x1c0(%r14), %xmm6\n"
+    "    movdqa 0x1d0(%r14), %xmm7\n"
+    "    movdqa 0x1e0(%r14), %xmm8\n"
+    "    movdqa 0x1f0(%r14), %xmm9\n"
+    "    movdqa 0x200(%r14), %xmm10\n"
+    "    movdqa 0x210(%r14), %xmm11\n"
+    "    movdqa 0x220(%r14), %xmm12\n"
+    "    movdqa 0x230(%r14), %xmm13\n"
+    "    movdqa 0x240(%r14), %xmm14\n"
+    "    movdqa 0x250(%r14), %xmm15\n"
+    "    movq 0x08(%r14), %rbx\n"
+    "    movq 0x20(%r14), %rsi\n"
+    "    movq 0x28(%r14), %rdi\n"
+    "    movq 0x50(%r14), %r12\n"
+    "    movq 0x68(%r14), %r15\n"
+    "    movq 0x98(%r14), %rbp\n"
+    "    movq 0x88(%r14), %rsp\n"
     "    movb $1, 0x340(%r13)\n"
-    "    leaq -48(%rbp), %rsp\n"
-    "    popq %rcx\n"
-    "    popq %r12\n"
-    "    popq %rdi\n"
-    "    popq %rsi\n"
-    "    popq %rbx\n"
-    "    popq %r13\n"
-    "    popq %rbp\n"
-    "    ret\n"
-    "9:  movq 0x58(%rcx), %r13\n"
-    "    pushq 0x70(%rcx)\n"
+    "    movq 0x58(%r14), %r13\n"
+    "    movq %r14, %rcx\n"
+    "    movq 0x60(%rcx), %r14\n"
+    "    jmpq *0x70(%rcx)\n"
+    "__tt_ucall_fallback:\n"
+    "    movq %r14, 0x378(%r13)\n"
+    "    movb $1, 0x340(%r13)\n"
+    "    ldmxcsr 0xd8(%r14)\n"
+    "    movq 0x28(%r14), %rdi\n"
+    "    movq 0x88(%r14), %rsp\n"
+    "    movq 0x58(%r14), %r13\n"
+    "    pushq 0x70(%r14)\n"
+    "    movq %r14, %rax\n"
+    "    movq 0x60(%rax), %r14\n"
     "    movq %r10, %rcx\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
@@ -325,54 +355,45 @@ void __tt_set_sig_handler(int slot, void *fn)
     if (slot >= 0 && slot < 5 && fn) __atomic_store_n(&__tt_sig_targets[slot], fn, __ATOMIC_RELEASE);
 }
 void __tt_set_sigsys_handler(void *fn) { __tt_set_sig_handler(0, fn); }
+#define TT_SIG_TRAMP(sym, off) \
+    ".p2align 4\n" \
+    ".globl " #sym "\n" \
+    ".type " #sym ",@function\n" \
+    #sym ":\n" \
+    "    .cfi_startproc\n" \
+    "    pushq %rbp\n" \
+    "    .cfi_def_cfa_offset 16\n" \
+    "    .cfi_offset %rbp, -16\n" \
+    "    movq %rsp, %rbp\n" \
+    "    .cfi_def_cfa_register %rbp\n" \
+    "    subq $0x20, %rsp\n" \
+    "    movq %rdi, -0x08(%rbp)\n" \
+    "    movq %rsi, -0x10(%rbp)\n" \
+    "    movq %rdx, -0x18(%rbp)\n" \
+    "    movq -0x08(%rbp), %rdi\n" \
+    "    movq -0x10(%rbp), %rsi\n" \
+    "    movq -0x18(%rbp), %rdx\n" \
+    "    callq *__tt_sig_targets+" #off "(%rip)\n" \
+    "    leave\n" \
+    "    .cfi_def_cfa %rsp, 8\n" \
+    "    ret\n" \
+    "    .cfi_endproc\n" \
+    ".size " #sym ", . - " #sym "\n"
 __asm__(
     ".pushsection .text\n"
-    ".globl __tt_ntdll_sigsys_trampoline\n"
-    ".type __tt_ntdll_sigsys_trampoline,@function\n"
-    "__tt_ntdll_sigsys_trampoline:\n"
-    "    .cfi_startproc\n"
-    "    movq __tt_sig_targets+0(%rip), %r11\n"
-    "    jmpq *%r11\n"
-    "    .cfi_endproc\n"
-    ".size __tt_ntdll_sigsys_trampoline, . - __tt_ntdll_sigsys_trampoline\n"
-    ".globl __tt_ntdll_sigfault_trampoline\n"
-    ".type __tt_ntdll_sigfault_trampoline,@function\n"
-    "__tt_ntdll_sigfault_trampoline:\n"
-    "    .cfi_startproc\n"
-    "    movq __tt_sig_targets+8(%rip), %r11\n"
-    "    jmpq *%r11\n"
-    "    .cfi_endproc\n"
-    ".size __tt_ntdll_sigfault_trampoline, . - __tt_ntdll_sigfault_trampoline\n"
-    ".globl __tt_ntdll_sigtrap_trampoline\n"
-    ".type __tt_ntdll_sigtrap_trampoline,@function\n"
-    "__tt_ntdll_sigtrap_trampoline:\n"
-    "    .cfi_startproc\n"
-    "    movq __tt_sig_targets+16(%rip), %r11\n"
-    "    jmpq *%r11\n"
-    "    .cfi_endproc\n"
-    ".size __tt_ntdll_sigtrap_trampoline, . - __tt_ntdll_sigtrap_trampoline\n"
-    ".globl __tt_ntdll_sigctrl_trampoline\n"
-    ".type __tt_ntdll_sigctrl_trampoline,@function\n"
-    "__tt_ntdll_sigctrl_trampoline:\n"
-    "    .cfi_startproc\n"
-    "    movq __tt_sig_targets+24(%rip), %r11\n"
-    "    jmpq *%r11\n"
-    "    .cfi_endproc\n"
-    ".size __tt_ntdll_sigctrl_trampoline, . - __tt_ntdll_sigctrl_trampoline\n"
-    ".globl __tt_ntdll_sigusr1_trampoline\n"
-    ".type __tt_ntdll_sigusr1_trampoline,@function\n"
-    "__tt_ntdll_sigusr1_trampoline:\n"
-    "    .cfi_startproc\n"
-    "    movq __tt_sig_targets+32(%rip), %r11\n"
-    "    jmpq *%r11\n"
-    "    .cfi_endproc\n"
-    ".size __tt_ntdll_sigusr1_trampoline, . - __tt_ntdll_sigusr1_trampoline\n"
+    TT_SIG_TRAMP(__tt_ntdll_sigsys_trampoline, 0)
+    TT_SIG_TRAMP(__tt_ntdll_sigfault_trampoline, 8)
+    TT_SIG_TRAMP(__tt_ntdll_sigtrap_trampoline, 16)
+    TT_SIG_TRAMP(__tt_ntdll_sigctrl_trampoline, 24)
+    TT_SIG_TRAMP(__tt_ntdll_sigusr1_trampoline, 32)
     ".popsection\n"
 );
+#undef TT_SIG_TRAMP
 #else
 static uint64_t __tt_syscall_disp_hits;
 static uint64_t __tt_unix_call_disp_hits;
 void __wine_syscall_dispatcher(void) {}
+void __wine_syscall_dispatcher_return(void) {}
 void __wine_unix_call_dispatcher(void) {}
 #endif
 static void *__tt_ntdll_ucall_target;
@@ -449,6 +470,36 @@ static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
     return invoke_host_ucall(0xdu, args);
 }
 /* Proton 11 unix ntdll.so 14-slot non-aliased __wine_unix_call_funcs table (slots 0x2,0x7,0x8,0x9,0xa,0xd wired to host). */
+#ifdef __x86_64__
+static const struct {
+    const void *funcs[14];
+    const void *guard[4];
+} __tt_unix_call_funcs_blk __attribute__((used)) = {
+    {
+        (const void *)unixcall_load_so_dll,
+        (const void *)unixcall_unwind_builtin_dll,
+        (const void *)unixcall_wine_dbg_write,
+        (const void *)unixcall_wine_server_call,
+        (const void *)unixcall_fd_to_handle,
+        (const void *)unixcall_handle_to_fd,
+        (const void *)unixcall_spawnvp,
+        (const void *)unixcall_system_time_precise,
+        (const void *)unixcall_wine_get_unix_env,
+        (const void *)unixcall_wine_set_unix_env,
+        (const void *)unixcall_wine_dbg_ftrace,
+        (const void *)unixcall_steamclient_setup_trampolines,
+        (const void *)unixcall_debugstr_pc,
+        (const void *)unixcall_compat_wine_nt_to_unix_file_name,
+    },
+    { NULL, NULL, NULL, NULL }
+};
+__asm__(
+    ".globl __wine_unix_call_funcs\n"
+    ".set __wine_unix_call_funcs, __tt_unix_call_funcs_blk\n"
+    ".type __wine_unix_call_funcs,@object\n"
+    ".size __wine_unix_call_funcs, 112\n"
+);
+#else
 const void *const __wine_unix_call_funcs[14] = {
     (const void *)unixcall_load_so_dll,
     (const void *)unixcall_unwind_builtin_dll,
@@ -465,6 +516,7 @@ const void *const __wine_unix_call_funcs[14] = {
     (const void *)unixcall_debugstr_pc,
     (const void *)unixcall_compat_wine_nt_to_unix_file_name,
 };
+#endif
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {
     static void *slot_;

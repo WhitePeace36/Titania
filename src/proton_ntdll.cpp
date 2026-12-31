@@ -938,11 +938,21 @@ static const char *proton_guest_cstr(char **slot, const char *lit)
 }
 static CDECL const char *tt_wine_get_version(void)
 {
+    extern bool tt_anticheat_eos_process(void);
+    if (tt_anticheat_eos_process()) {
+        static char *s_ver_eos = nullptr;
+        return proton_guest_cstr(&s_ver_eos, "11.0");
+    }
     static char *s_ver = nullptr;
     return proton_guest_cstr(&s_ver, "10.0");
 }
 static CDECL const char *tt_wine_get_build_id(void)
 {
+    extern bool tt_anticheat_eos_process(void);
+    if (tt_anticheat_eos_process()) {
+        static char *s_build_eos = nullptr;
+        return proton_guest_cstr(&s_build_eos, "wine-11.0");
+    }
     static char *s_build = nullptr;
     return proton_guest_cstr(&s_build, "wine-10.0");
 }

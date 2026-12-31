@@ -725,7 +725,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
-                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26")) && hdr_ok && orig && p3 && gs_ok) {
+                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27")) && hdr_ok && orig && p3 && gs_ok) {
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
                     unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0, rbp = 0, rax = 0, rcx = 0, rdx = 0, r10 = 0;
                     unsigned int scid = 0;
@@ -757,7 +757,6 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         } else {
                             uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
                             uint8_t *nmv = nt ? find_export_named(nt, "NtMapViewOfSection") : NULL;
-                            uint8_t *lld = nt ? find_export_named(nt, "LdrLoadDll") : NULL;
                             uint32_t nt_soi = 0;
                             if (nt) {
                                 uint32_t lfa = 0;
@@ -768,10 +767,14 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                 memcpy(&ins, (const void *)(uintptr_t)(rip - 2u), 2);
                                 rip_ok = (ins == 0x050Fu && *(const uint8_t *)(uintptr_t)rip == 0xC3u) ? 1 : 0;
                             }
+                            uint16_t ret_prev = 0;
+                            if (nt && nt_soi && ret_pc >= (unsigned long long)(uintptr_t)nt + 2ull &&
+                                ret_pc < (unsigned long long)(uintptr_t)nt + (unsigned long long)nt_soi)
+                                memcpy(&ret_prev, (const void *)(uintptr_t)(ret_pc - 2u), 2);
                             ret_ok = (nt && nt_soi &&
-                                      ret_pc >= (unsigned long long)(uintptr_t)nt &&
+                                      ret_pc >= (unsigned long long)(uintptr_t)nt + 2ull &&
                                       ret_pc < (unsigned long long)(uintptr_t)nt + (unsigned long long)nt_soi &&
-                                      (!lld || ret_pc == (unsigned long long)(uintptr_t)(lld + 0x18u))) ? 1 : 0;
+                                      ret_prev == 0xD0FFu) ? 1 : 0;
                             rsp_ok = sp_range && ret_ok;
                         }
                         regs_ok = (rax == (unsigned long long)scid && rcx == rip &&
@@ -785,6 +788,93 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     if (getenv("TT_V19_LOG_P26")) {
                         snprintf(line, sizeof line, "V19_P26 %s frame=%d rip_ok=%d ins=0x%04x rsp_ok=%d ret_ok=%d regs_ok=%d scid=0x%x efl=0x%llx\n",
                                  dll, wf ? 1 : 0, rip_ok, (unsigned)ins, rsp_ok, ret_ok, regs_ok, scid, efl);
+                        v19_log_line(logp, line);
+                    }
+                    if (getenv("TT_V19_LOG_P27") && !strcmp(dll, "kernel32.dll")) {
+                        void *teb370 = *(void **)(gs + 0x370);
+                        uint32_t teb33c = *(const uint32_t *)(gs + 0x33c);
+                        int sdt_ok = 0;
+                        if (teb370 && teb33c == 0x1f80u) {
+                            void **sdt_nt = *(void ***)(teb370);
+                            uintptr_t sdt_lim = *(const uintptr_t *)((const uint8_t *)teb370 + 0x10);
+                            const uint8_t *sdt_arg = *(const uint8_t *const *)((const uint8_t *)teb370 + 0x18);
+                            sdt_ok = (sdt_nt != NULL && sdt_lim >= 0x1D0u && sdt_arg != NULL) ? 1 : 0;
+                        }
+                        static const char *const tnames[5] = {
+                            "__tt_ntdll_sigsys_trampoline", "__tt_ntdll_sigfault_trampoline",
+                            "__tt_ntdll_sigtrap_trampoline", "__tt_ntdll_sigctrl_trampoline",
+                            "__tt_ntdll_sigusr1_trampoline"
+                        };
+                        static const uint8_t want_p24[24] = {
+                            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20,
+                            0x48, 0x89, 0x7d, 0xf8, 0x48, 0x89, 0x75, 0xf0,
+                            0x48, 0x89, 0x55, 0xe8, 0x48, 0x8b, 0x7d, 0xf8
+                        };
+                        int sig_tramps_ok = 1, sig_abrt_ok = 0, sig_detour_ok = 0;
+                        void *tr_addrs[5] = {};
+                        for (int ti = 0; ti < 5; ti++) {
+                            tr_addrs[ti] = dlsym(RTLD_DEFAULT, tnames[ti]);
+                            if (!tr_addrs[ti]) {
+                                void *nh = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;
+                                if (nh) { tr_addrs[ti] = dlsym(nh, tnames[ti]); dlclose(nh); }
+                            }
+                            const uint8_t *tb = (const uint8_t *)tr_addrs[ti];
+                            if (!tb || ((uintptr_t)tb & 15u) != 0 || memcmp(tb, want_p24, 24) != 0)
+                                sig_tramps_ok = 0;
+                        }
+                        struct sigaction qsa;
+                        memset(&qsa, 0, sizeof qsa);
+                        if (sigaction(SIGABRT, NULL, &qsa) == 0 && (void *)qsa.sa_sigaction == tr_addrs[1] && tr_addrs[1])
+                            sig_abrt_ok = 1;
+                        void *sret = dlsym(RTLD_DEFAULT, "__wine_syscall_dispatcher_return");
+                        if (!sret) {
+                            void *nh = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;
+                            if (nh) { sret = dlsym(nh, "__wine_syscall_dispatcher_return"); dlclose(nh); }
+                        }
+                        /* Live 14-byte detour test on __tt_ntdll_sigusr1_trampoline (relocating 16B prologue). */
+                        if (sig_tramps_ok && tr_addrs[4]) {
+                            uint8_t *t4 = (uint8_t *)tr_addrs[4];
+                            uint8_t *tramp_mem = (uint8_t *)(v_real_mmap ? v_real_mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED);
+                            if (tramp_mem != MAP_FAILED) {
+                                uint8_t saved16[16];
+                                memcpy(saved16, t4, 16);
+                                /* Relocated original: 16B prologue + FF 25 00 00 00 00 <t4+16> */
+                                memcpy(tramp_mem, saved16, 16);
+                                tramp_mem[16] = 0xFF; tramp_mem[17] = 0x25;
+                                memset(tramp_mem + 18, 0, 4);
+                                uint64_t cont = (uint64_t)(uintptr_t)(t4 + 16);
+                                memcpy(tramp_mem + 22, &cont, 8);
+                                /* Detour stub at tramp_mem+64: inc qword [rip+...]; jmp tramp_mem (preserves rdi,rsi,rdx!) */
+                                volatile uint64_t *hit_slot = (volatile uint64_t *)(tramp_mem + 128);
+                                *hit_slot = 0;
+                                uint8_t *det = tramp_mem + 64;
+                                /* 48 ff 05 <disp32 to +128>: incq 57(%rip) -> offset 128 - (64 + 7) = 57 = 0x39 */
+                                det[0] = 0x48; det[1] = 0xFF; det[2] = 0x05;
+                                int32_t d_off = 57;
+                                memcpy(det + 3, &d_off, 4);
+                                /* e9 <disp32 to +0>: jmp tramp_mem -> 0 - (64 + 7 + 5) = -76 */
+                                det[7] = 0xE9;
+                                int32_t j_off = -76;
+                                memcpy(det + 8, &j_off, 4);
+                                uintptr_t pg = (uintptr_t)t4 & ~(uintptr_t)0xFFF;
+                                uintptr_t pge = ((uintptr_t)t4 + 16 + 0xFFF) & ~(uintptr_t)0xFFF;
+                                if (v_real_mprotect && v_real_mprotect((void *)pg, pge - pg, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                                    uint8_t patch[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+                                    uint64_t dst = (uint64_t)(uintptr_t)det;
+                                    memcpy(patch + 6, &dst, 8);
+                                    memcpy(t4, patch, 14);
+                                    siginfo_t dsi; memset(&dsi, 0, sizeof dsi);
+                                    ucontext_t duc; memset(&duc, 0, sizeof duc);
+                                    ((void (*)(int, siginfo_t *, void *))tr_addrs[4])(SIGUSR1, &dsi, &duc);
+                                    memcpy(t4, saved16, 16);
+                                    v_real_mprotect((void *)pg, pge - pg, PROT_READ | PROT_EXEC);
+                                    if (*hit_slot == 1) sig_detour_ok = 1;
+                                }
+                                if (v_real_munmap) v_real_munmap(tramp_mem, 4096);
+                            }
+                        }
+                        snprintf(line, sizeof line, "V19_P27 %s teb370_ok=%d ret_call_ok=%d sret_ok=%d sig_tramps_ok=%d sig_abrt_ok=%d sig_detour_ok=%d\n",
+                                 dll, sdt_ok, ret_ok, sret ? 1 : 0, sig_tramps_ok, sig_abrt_ok, sig_detour_ok);
                         v19_log_line(logp, line);
                     }
                 }

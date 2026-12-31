@@ -573,6 +573,30 @@ __attribute__((visibility("hidden"))) void *tt_nt_dispatch_table[NSYS];
 __attribute__((visibility("hidden"))) void *tt_w32_dispatch_table[NW32];
 extern char tt_syscall_fast_dispatch[];
 }
+struct wine_service_table {
+    void **service_table;
+    void *counter_table;
+    uintptr_t service_limit;
+    const uint8_t *arg_table;
+};
+static_assert(sizeof(wine_service_table) == 0x20, "Wine SYSTEM_SERVICE_TABLE size");
+template <size_t N, class T>
+static constexpr auto make_wine_arg_table(const T (&list)[N])
+{
+    struct { uint8_t b[N]; } r{};
+    for (size_t i = 0; i < N; i++)
+        r.b[i] = list[i].nargs > 0 ? (uint8_t)(list[i].nargs * 8) : 0u;
+    return r;
+}
+static constexpr auto nt_wine_args_init = make_wine_arg_table(sc_list);
+static constexpr auto w32_wine_args_init = make_wine_arg_table(w32_list);
+static wine_service_table wine_sdt[4] = {
+    { tt_nt_dispatch_table, nullptr, NSYS, nt_wine_args_init.b },
+    { tt_w32_dispatch_table, nullptr, NW32, w32_wine_args_init.b },
+    { nullptr, nullptr, 0, nullptr },
+    { nullptr, nullptr, 0, nullptr },
+};
+void *tt_wine_syscall_table(void) { return (void *)wine_sdt; }
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
         "tt_syscall_fast_dispatch:\n"
@@ -1934,10 +1958,14 @@ static __thread pe_img_cache_t pe_img_cache;
 {
     return in_pe_image_hit_only(pc) || in_pe_image_miss(pc);
 }
-extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;   /* unixlib.cpp */
+extern "C" {
+__attribute__((visibility("hidden"))) extern __thread int tt_unix_call_depth;   /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base; /* unixlib.cpp */
+}
 [[gnu::always_inline]] static inline bool is_guest_sud_pc(uintptr_t site)
 {
     if (__builtin_expect(tt_unix_call_depth > 0, 0)) return false;
+    if (__builtin_expect(tt_wine_frame_base && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_base, 0)) return false;
     if (__builtin_expect(eos_sud_passthrough, 0)) return in_pe_image_cached(site);
     if (in_pe_image_hit_only(site)) return true;
     if (__builtin_expect(tt_vm_is_guest_region_nowait((const void *)site), 1)) return true;
@@ -2267,10 +2295,12 @@ extern "C" bool tt_ctrl_signal_ignored(int sig);                           /* ke
 void tt_syscall_eos_register_sigsys(void)
 {
     extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *);
+    extern long (*tt_unixlib_ntdll_rt_sigaction(void))(int, const void *, void *, size_t);
     extern void (*tt_unixlib_set_sig_handler(void))(int, void *);
     extern void *tt_unixlib_sig_trampoline(int slot);
     extern void tt_seh_eos_set_proton_sigs(void **fault_fn, void **trap_fn);   /* seh.cpp */
     auto nt_sigact = tt_unixlib_ntdll_sigaction();
+    auto nt_rt_sigact = tt_unixlib_ntdll_rt_sigaction();
     auto set_sig = tt_unixlib_set_sig_handler();
     void *real_sa = real_ctx_fn(&real_sigact, "sigaction");
     auto do_sa = [&](int sig, const struct sigaction *act, struct sigaction *old = nullptr) {
@@ -2316,7 +2346,8 @@ void tt_syscall_eos_register_sigsys(void)
             void (*rest)(void) = sud_restorer ? (void (*)(void))sud_restorer : find_libc_restorer();
             ka.k_sa_restorer = rest ? rest : tt_raw_restore_rt;
             memcpy(&ka.k_sa_mask, &sa.sa_mask, sizeof ka.k_sa_mask);
-            syscall(SYS_rt_sigaction, SIGABRT, &ka, (void *)nullptr, (size_t)8);
+            if (nt_rt_sigact) nt_rt_sigact(SIGABRT, &ka, nullptr, (size_t)8);
+            else syscall(SYS_rt_sigaction, SIGABRT, &ka, (void *)nullptr, (size_t)8);
         } else {
             do_sa(e.sig, &sa);
         }

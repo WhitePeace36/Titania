@@ -250,6 +250,7 @@ using ntdll_mprotect_fn = int (*)(void *, size_t, int);
 using ntdll_sigprocmask_fn = int (*)(int, const sigset_t *, sigset_t *, void *);
 using ntdll_prctl_fn = int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 using ntdll_arch_prctl_fn = long (*)(int, unsigned long);
+using ntdll_rt_sigaction_fn = long (*)(int, const void *, void *, size_t);
 using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigaction *, void *);
 using ntdll_set_sigsys_fn = void (*)(void *);
 using ntdll_set_sig_fn = void (*)(int, void *);
@@ -261,6 +262,7 @@ ntdll_mprotect_fn shim_mprotect_fn;  /* __tt_ntdll_mprotect resolved from shim_h
 ntdll_sigprocmask_fn shim_sigprocmask_fn; /* __tt_ntdll_sigprocmask resolved from shim_handle */
 ntdll_prctl_fn shim_prctl_fn;        /* __tt_ntdll_prctl resolved from shim_handle */
 ntdll_arch_prctl_fn shim_arch_prctl_fn; /* __tt_ntdll_arch_prctl resolved from shim_handle */
+ntdll_rt_sigaction_fn shim_rt_sigaction_fn; /* __tt_ntdll_rt_sigaction resolved from shim_handle */
 ntdll_sigaction_fn shim_sigaction_fn;   /* __tt_ntdll_sigaction resolved from shim_handle */
 ntdll_set_sigsys_fn shim_set_sigsys_fn; /* __tt_set_sigsys_handler resolved from shim_handle */
 ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_handle */
@@ -270,12 +272,9 @@ void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.s
 #ifdef __x86_64__
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
 void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
+void *shim_ucall_sites[3];           /* 0:call_site 1:call_ret 2:fallback inside ntdll.so */
 #endif
 uint64_t g_ucall_disp_0xd_hits;
-#ifdef __x86_64__
-static void ucall_fast_enter(uintptr_t sp, unsigned int code);
-static void ucall_fast_leave(uintptr_t sp);
-#endif
 void record_shim(void *h)
 {
     shim_handle = h;
@@ -291,9 +290,13 @@ void record_shim(void *h)
     if (auto set_ucall = (void (*)(void *))dlsym(h, "__tt_set_ntdll_unix_call"))
         set_ucall((void *)tt_ntdll_unix_call);
 #ifdef __x86_64__
-    if (auto set_hooks = (void (*)(void *, void *))dlsym(h, "__tt_set_ucall_hooks"))
-        set_hooks((void *)ucall_fast_enter, (void *)ucall_fast_leave);
+    if (auto get_sites = (void (*)(void *[3]))dlsym(h, "__tt_get_ucall_sites")) {
+        void *s[3] = {};
+        get_sites(s);
+        for (int i = 0; i < 3; i++) __atomic_store_n(&shim_ucall_sites[i], s[i], __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&shim_arch_prctl_fn, (ntdll_arch_prctl_fn)dlsym(h, "__tt_ntdll_arch_prctl"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_rt_sigaction_fn, (ntdll_rt_sigaction_fn)dlsym(h, "__tt_ntdll_rt_sigaction"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sig_fn, (ntdll_set_sig_fn)dlsym(h, "__tt_set_sig_handler"), __ATOMIC_RELEASE);
     static const char *const tramp_names[5] = {
@@ -374,6 +377,10 @@ long (*tt_unixlib_ntdll_arch_prctl(void))(int, unsigned long)
 {
     return __atomic_load_n(&shim_arch_prctl_fn, __ATOMIC_ACQUIRE);
 }
+long (*tt_unixlib_ntdll_rt_sigaction(void))(int, const void *, void *, size_t)
+{
+    return __atomic_load_n(&shim_rt_sigaction_fn, __ATOMIC_ACQUIRE);
+}
 int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *)
 {
     return __atomic_load_n(&shim_sigaction_fn, __ATOMIC_ACQUIRE);
@@ -406,30 +413,47 @@ void *tt_unixlib_syscall_dispatcher(void)
     return __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
 }
 #ifdef __x86_64__
-/* Async-signal-safe fallback for seh.cpp when a non-TEB host thread (GS_BASE==0) or zeroed TEB+0x378
- * faults in ntdll.so's straight-line __wine_syscall_dispatcher / __wine_unix_call_dispatcher prologue. */
-uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, bool *fix_rcx)
+/* Async-signal-safe fallback for seh.cpp when a non-TEB host thread (GS_BASE==0), zeroed TEB+0x378,
+ * or invalid/NULL/OOB unixcall table/slot faults inside ntdll.so's straight-line dispatchers. */
+uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, uintptr_t rsp, int si_code, bool is_exec, bool *fix_rcx)
 {
-    uintptr_t sc = (uintptr_t)__atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
-    if (sc) {
-        if (pc == sc && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) {
-            *fix_rcx = false;
-            return (uintptr_t)tt_syscall_fast_dispatch;
+    if (!is_exec && si_code == SEGV_MAPERR) {
+        uintptr_t sc = (uintptr_t)__atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
+        if (sc) {
+            if (pc == sc && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) {
+                *fix_rcx = false;
+                return (uintptr_t)tt_syscall_fast_dispatch;
+            }
+            if (pc == sc + 9u && fault_addr == 0x70u && *(const uint8_t *)pc == 0x8Fu) {
+                *fix_rcx = true;
+                return (uintptr_t)tt_syscall_fast_dispatch;
+            }
         }
-        if (pc == sc + 9u && fault_addr == 0x70u && *(const uint8_t *)pc == 0x8Fu) {
-            *fix_rcx = true;
-            return (uintptr_t)tt_syscall_fast_dispatch;
+        uintptr_t uc = (uintptr_t)__atomic_load_n(&shim_unix_call_dispatcher, __ATOMIC_ACQUIRE);
+        if (uc) {
+            if (pc == uc + 3u && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) {
+                *fix_rcx = false;
+                return (uintptr_t)unix_call_dispatcher;
+            }
+            if (pc == uc + 12u && fault_addr == 0x70u && *(const uint8_t *)pc == 0x8Fu) {
+                *fix_rcx = true;
+                return (uintptr_t)unix_call_dispatcher;
+            }
         }
     }
-    uintptr_t uc = (uintptr_t)__atomic_load_n(&shim_unix_call_dispatcher, __ATOMIC_ACQUIRE);
-    if (uc) {
-        if (pc == uc + 3u && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) {
+    uintptr_t call_site = (uintptr_t)__atomic_load_n(&shim_ucall_sites[0], __ATOMIC_ACQUIRE);
+    uintptr_t call_ret  = (uintptr_t)__atomic_load_n(&shim_ucall_sites[1], __ATOMIC_ACQUIRE);
+    uintptr_t call_fb   = (uintptr_t)__atomic_load_n(&shim_ucall_sites[2], __ATOMIC_ACQUIRE);
+    if (call_fb) {
+        if (!is_exec && call_site && pc == call_site) {
             *fix_rcx = false;
-            return (uintptr_t)unix_call_dispatcher;
+            return call_fb;
         }
-        if (pc == uc + 12u && fault_addr == 0x70u && *(const uint8_t *)pc == 0x8Fu) {
-            *fix_rcx = true;
-            return (uintptr_t)unix_call_dispatcher;
+        if (is_exec && call_ret && pc == fault_addr &&
+            rsp >= 0x10000u && rsp < 0x00007FFFFFFF0000ull &&
+            *(const uintptr_t *)rsp == call_ret) {
+            *fix_rcx = false;
+            return call_fb;
         }
     }
     return 0;
@@ -590,6 +614,9 @@ cb_buf_tls *cb_buf_get(void) { return cb_buf.get(); }
 extern "C" {
 __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;
 __attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;
+#ifdef __x86_64__
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_wine_frame_base;
+#endif
 }
 
 static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
@@ -611,19 +638,6 @@ static inline void ucall_pop(uintptr_t sp)
     while (tt_unix_call_n && ucall_left_same_stack(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
-#ifdef __x86_64__
-namespace {
-void ucall_fast_enter(uintptr_t sp, unsigned int code)
-{
-    if (code == 0xd) __atomic_fetch_add(&g_ucall_disp_0xd_hits, 1, __ATOMIC_RELAXED);
-    ucall_push(sp, tt_unix_call_depth + 1);
-}
-void ucall_fast_leave(uintptr_t sp)
-{
-    ucall_pop(sp);
-}
-} // namespace
-#endif
 
 /* Wine 11 ntdll unixcall parameter structs (verified against Proton 11 ntdll.dll) */
 struct dbg_write_params { const char *str; unsigned int len; };
@@ -818,20 +832,30 @@ UINT64 tt_wine_ntdll_unixlib_handle(void)
     return d ? d->unixlib_handle_val : 0u;
 #endif
 }
-extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
+extern "C" {
+void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
 {
     slot[0] = sp;
     ucall_push(sp, 0);
+#ifdef __x86_64__
+    slot[1] = tt_wine_frame_base;
+    if (tt_wine_frame_base && tt_thread_has_teb())
+        tt_wine_frame_base = *(const uintptr_t *)(tt_teb() + 0x378);
+#endif
 }
-extern "C" void tt_unix_call_unpause(uintptr_t slot[3])
+void tt_unix_call_unpause(uintptr_t slot[3])
 {
+#ifdef __x86_64__
+    tt_wine_frame_base = slot[1];
+#endif
     ucall_pop(slot[0]);
 }
-extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t))
+void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t))
 {
     if (__builtin_expect(!tt_unix_call_n, 1)) return;
     while (tt_unix_call_n && left(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
+}
 }
 
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
@@ -1230,7 +1254,11 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     if (!cb_top.set(&f)) { top_unwind.end(); return ST_NO_MEMORY; }
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
+#ifdef __x86_64__
+    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_base), 0);
+#else
     bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
+#endif
     if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
     {
         tt::AppCall app_call;
