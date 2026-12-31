@@ -477,12 +477,26 @@ static HRESULT wic_backend_thumbnail(const std::shared_ptr<wic_bytes> &data, con
     return S_OK;
 }
 
+template <int Tag>
+struct WicLiveSet {
+    using Set = std::unordered_set<const void *>;
+    static inline Set *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) Set *init_slow()
+    {
+        alignas(Set) static unsigned char buf[sizeof(Set)];
+        static Set *s = new (buf) Set();
+        __atomic_store_n(&ptr, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static inline Set &get()
+    {
+        Set *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
+    }
+};
+
 static pthread_mutex_t g_wic_frame_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<const void *> &wic_live_frames()
-{
-    static auto *s = new std::unordered_set<const void *>();
-    return *s;
-}
+static inline std::unordered_set<const void *> &wic_live_frames() { return WicLiveSet<0>::get(); }
 
 class Decoder;
 
@@ -530,17 +544,9 @@ class FrameBlocks;
 class DdsFrame;
 
 static pthread_mutex_t g_wic_decoder_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<const void *> &wic_live_decoders()
-{
-    static auto *s = new std::unordered_set<const void *>();
-    return *s;
-}
+static inline std::unordered_set<const void *> &wic_live_decoders() { return WicLiveSet<1>::get(); }
 static pthread_mutex_t g_wic_frame_encode_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<const void *> &wic_live_frame_encodes()
-{
-    static auto *s = new std::unordered_set<const void *>();
-    return *s;
-}
+static inline std::unordered_set<const void *> &wic_live_frame_encodes() { return WicLiveSet<2>::get(); }
 
 class Decoder final : public PinComDestroy<Decoder, IWICBitmapDecoder_> {
 public:

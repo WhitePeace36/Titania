@@ -384,10 +384,18 @@ struct flt_state {
     uintptr_t next_handle = 0x464C0010u;   /* distinct non-zero 4-aligned pseudo-handle values */
 };
 
-flt_state &state()
+static flt_state *g_flt_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) flt_state *state_init_slow()
 {
-    static flt_state *s = new flt_state();
-    return *s;
+    alignas(flt_state) static unsigned char buf[sizeof(flt_state)];
+    static flt_state *s = new (buf) flt_state();
+    __atomic_store_n(&g_flt_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+static inline flt_state &state()
+{
+    flt_state *p = __atomic_load_n(&g_flt_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *state_init_slow();
 }
 
 HANDLE alloc_handle_locked(flt_state &s, std::unique_ptr<flt_handle> h)

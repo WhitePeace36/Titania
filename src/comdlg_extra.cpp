@@ -250,10 +250,19 @@ pthread_mutex_t &dlg_state_mu()
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     return m;
 }
-std::unordered_map<HWND, void *> &dlg_state_map()
+using DlgStateMap = std::unordered_map<HWND, void *>;
+DlgStateMap *g_dlg_state_map = nullptr;
+static WINAPI __attribute__((noinline, cold)) DlgStateMap *dlg_state_map_init_slow()
 {
-    static std::unordered_map<HWND, void *> *mp = new std::unordered_map<HWND, void *>();
-    return *mp;
+    alignas(DlgStateMap) static unsigned char buf[sizeof(DlgStateMap)];
+    static DlgStateMap *mp = new (buf) DlgStateMap();
+    __atomic_store_n(&g_dlg_state_map, mp, __ATOMIC_RELEASE);
+    return mp;
+}
+static inline DlgStateMap &dlg_state_map()
+{
+    DlgStateMap *p = __atomic_load_n(&g_dlg_state_map, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *dlg_state_map_init_slow();
 }
 void *get_dlg_state(HWND d)
 {

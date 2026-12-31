@@ -5144,10 +5144,19 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         return m;
     }
-    static std::unordered_set<void *> &live_set()
+    static inline std::unordered_set<void *> *s_live_set_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) std::unordered_set<void *> *live_set_init_slow()
     {
-        static std::unordered_set<void *> s;
+        using Set = std::unordered_set<void *>;
+        alignas(Set) static unsigned char buf[sizeof(Set)];
+        static Set *s = new (buf) Set();
+        __atomic_store_n(&s_live_set_, s, __ATOMIC_RELEASE);
         return s;
+    }
+    static inline std::unordered_set<void *> &live_set()
+    {
+        auto *p = __atomic_load_n(&s_live_set_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *live_set_init_slow();
     }
 
     LONG live_refs_ = 1;

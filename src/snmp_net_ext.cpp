@@ -2625,7 +2625,19 @@ struct LinkedPool {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<void *, LinkedNode> nodes;
 };
-static LinkedPool &wsd_pool() { static LinkedPool p; return p; }
+static LinkedPool *g_wsd_pool = nullptr;
+static WINAPI __attribute__((noinline, cold)) LinkedPool *wsd_pool_init_slow()
+{
+    alignas(LinkedPool) static unsigned char buf[sizeof(LinkedPool)];
+    static LinkedPool *p = new (buf) LinkedPool();
+    __atomic_store_n(&g_wsd_pool, p, __ATOMIC_RELEASE);
+    return p;
+}
+static inline LinkedPool &wsd_pool()
+{
+    LinkedPool *p = __atomic_load_n(&g_wsd_pool, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *wsd_pool_init_slow();
+}
 
 static void wsd_detach_locked(LinkedPool &pool, void *child)
 {
@@ -3612,7 +3624,24 @@ struct SnmpApiState {
     DWORD reported_events = 0;
     std::string last_debug_line;
 };
-SnmpApiState &snmp_state() { static SnmpApiState s; return s; }
+template <class T>
+struct LazySingleton {
+    static inline T *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) T *init_slow()
+    {
+        alignas(T) static unsigned char buf[sizeof(T)];
+        static T *s = new (buf) T();
+        __atomic_store_n(&ptr, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static inline T &get()
+    {
+        T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
+    }
+};
+
+static inline SnmpApiState &snmp_state() { return LazySingleton<SnmpApiState>::get(); }
 
 static const UINT g_ms_enterprise_ids[12] = { 1, 3, 6, 1, 4, 1, 311, 1, 1, 3, 1, 1 };
 struct EnterpriseOidSlab {
@@ -5018,7 +5047,7 @@ struct WsnmpState {
     std::unordered_map<HANDLE, WinSnmpVbl> vbls;
     std::unordered_map<HANDLE, WinSnmpPdu> pdus;
 };
-WINAPI __attribute__((noinline)) WsnmpState &wsnmp_state() { static WsnmpState s; return s; }
+static inline WsnmpState &wsnmp_state() { return LazySingleton<WsnmpState>::get(); }
 
 static void wsnmp_set_err_locked(WsnmpState &st, HANDLE sess, DWORD err)
 {
@@ -6625,7 +6654,7 @@ struct MgmtState {
     uintptr_t next_h = 0x4600001u;
     std::unordered_map<HANDLE, MgmtSession> sessions;
 };
-WINAPI __attribute__((noinline)) MgmtState &mgmt_state() { static MgmtState s; return s; }
+static inline MgmtState &mgmt_state() { return LazySingleton<MgmtState>::get(); }
 
 static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, INT timeout, INT retries)
 {
@@ -7937,7 +7966,7 @@ struct ClusState {
     std::unordered_map<HANDLE, ClusNotifyPort> notifies;
     std::unordered_map<HANDLE, ClusRegKey> regkeys;
 };
-static WINAPI __attribute__((noinline)) ClusState &clus_state() { static ClusState s; return s; }
+static inline ClusState &clus_state() { return LazySingleton<ClusState>::get(); }
 
 static DWORD clus_write_wstr(const std::u16string &src, WCHAR *buf, DWORD *pcch)
 {
@@ -9278,7 +9307,7 @@ struct NdfState {
     uintptr_t next_h = 0x2DF0001u;
     std::unordered_set<HANDLE> incidents;
 };
-NdfState &ndf_state() { static NdfState s; return s; }
+static inline NdfState &ndf_state() { return LazySingleton<NdfState>::get(); }
 
 constexpr HRESULT HR_NDF_NOHELPERCLASS_ = (HRESULT)0x8008F901u;
 constexpr HRESULT HR_NDF_BAD_PARAM_     = (HRESULT)0x8008F905u;
@@ -9467,7 +9496,7 @@ struct QueryState {
     std::unordered_map<uintptr_t, std::u16string> txs;
     std::unordered_map<std::u16string, QueryCatalogRec> catalogs;
 };
-static QueryState &query_state() { static QueryState s; return s; }
+static inline QueryState &query_state() { return LazySingleton<QueryState>::get(); }
 
 static DBCOMMANDTREE_ *query_alloc_node(WORD op, WORD kind)
 {
@@ -9973,7 +10002,7 @@ struct MprState {
     std::vector<MPR_IPINIP_INTERFACE_0_> ipinip_names;
     std::unordered_set<void *> bufs;
 };
-WINAPI __attribute__((noinline)) MprState &mprapi_state() { static MprState s; return s; }
+static inline MprState &mprapi_state() { return LazySingleton<MprState>::get(); }
 
 static void *mpr_alloc_buf(size_t sz)
 {
@@ -11672,7 +11701,7 @@ struct ComDbState {
     DWORD db_size = COMDB_MIN_PORTS_;
     std::vector<uint8_t> bits = std::vector<uint8_t>(COMDB_MIN_PORTS_ / 8u, 0u);
 };
-ComDbState &comdb_state() { static ComDbState s; return s; }
+static inline ComDbState &comdb_state() { return LazySingleton<ComDbState>::get(); }
 
 static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
 {
@@ -11939,7 +11968,7 @@ struct TcState {
     std::unordered_map<HANDLE, HANDLE> class_maps; /* cm_handle -> flow_handle */
     std::unordered_map<HANDLE, TcFlowEnumRec> enums;
 };
-TcState &tc_state() { static TcState s; return s; }
+static inline TcState &tc_state() { return LazySingleton<TcState>::get(); }
 
 static bool tc_is_loopback_name(const std::u16string &s)
 {

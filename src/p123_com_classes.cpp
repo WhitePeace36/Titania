@@ -282,11 +282,18 @@ template <class T>
 struct LiveComMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, T *> map;
-    static LiveComMap &instance()
+    static inline LiveComMap *s_inst_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) LiveComMap *init_slow()
     {
         alignas(LiveComMap) static unsigned char buf[sizeof(LiveComMap)];
         static LiveComMap *m = new (buf) LiveComMap();
-        return *m;
+        __atomic_store_n(&s_inst_, m, __ATOMIC_RELEASE);
+        return m;
+    }
+    static inline LiveComMap &instance()
+    {
+        LiveComMap *p = __atomic_load_n(&s_inst_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
     }
     void add(const void *k, T *o)
     {
@@ -2739,10 +2746,18 @@ struct DP8ThreadPoolState {
     uint64_t work_calls = 0;
 };
 
-static DP8ThreadPoolState &dp8_tp_state()
+static DP8ThreadPoolState *g_dp8_tp_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) DP8ThreadPoolState *dp8_tp_state_init_slow()
 {
-    static DP8ThreadPoolState s;
+    alignas(DP8ThreadPoolState) static unsigned char buf[sizeof(DP8ThreadPoolState)];
+    static DP8ThreadPoolState *s = new (buf) DP8ThreadPoolState();
+    __atomic_store_n(&g_dp8_tp_state, s, __ATOMIC_RELEASE);
     return s;
+}
+static inline DP8ThreadPoolState &dp8_tp_state()
+{
+    DP8ThreadPoolState *p = __atomic_load_n(&g_dp8_tp_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *dp8_tp_state_init_slow();
 }
 
 class DirectPlay8ThreadPoolObj final : public IDirectPlay8ThreadPool_ {
@@ -10124,11 +10139,19 @@ public:
 /* Process-wide shared property group registry */
 static pthread_mutex_t g_spm_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static std::map<std::u16string, SharedPropertyGroupObj *> &spm_map()
+using SpmMap = std::map<std::u16string, SharedPropertyGroupObj *>;
+static SpmMap *g_spm_map = nullptr;
+static WINAPI __attribute__((noinline, cold)) SpmMap *spm_map_init_slow()
 {
-    alignas(std::map<std::u16string, SharedPropertyGroupObj *>) static unsigned char buf[sizeof(std::map<std::u16string, SharedPropertyGroupObj *>)];
-    static auto *m = new (buf) std::map<std::u16string, SharedPropertyGroupObj *>();
-    return *m;
+    alignas(SpmMap) static unsigned char buf[sizeof(SpmMap)];
+    static SpmMap *m = new (buf) SpmMap();
+    __atomic_store_n(&g_spm_map, m, __ATOMIC_RELEASE);
+    return m;
+}
+static inline SpmMap &spm_map()
+{
+    SpmMap *p = __atomic_load_n(&g_spm_map, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *spm_map_init_slow();
 }
 
 class SharedPropertyGroupManagerObj;

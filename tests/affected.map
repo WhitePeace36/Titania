@@ -27610,3 +27610,14 @@ src/mftransform.cpp                    ^test_sib_cxa_mf_ole_1440\b
 src/mfsession.cpp                      ^test_sib_cxa_mf_ole_1440\b
 src/ole32_storage.cpp                  ^test_sib_cxa_mf_ole_1440\b
 tests/test_sib_cxa_mf_ole_1440.c       ^test_sib_cxa_mf_ole_1440\b
+src/snmp_net_ext.cpp                   ^test_sib_cxa_p2_hi_1440\b
+src/p2_security_ext.cpp                ^test_sib_cxa_p2_hi_1440\b
+src/fltlib.cpp                         ^test_sib_cxa_p2_hi_1440\b
+src/p123_com_classes.cpp               ^test_sib_cxa_p2_hi_1440\b
+src/shell32_ui.cpp                     ^test_sib_cxa_p2_hi_1440\b
+src/p2_inst_ext.cpp                    ^test_sib_cxa_p2_hi_1440\b
+src/wic_codecs.cpp                     ^test_sib_cxa_p2_hi_1440\b
+src/comdlg_extra.cpp                   ^test_sib_cxa_p2_hi_1440\b
+src/urlmon.cpp                         ^test_sib_cxa_p2_hi_1440\b
+src/webservices_channel.cpp            ^test_sib_cxa_p2_hi_1440\b
+tests/test_sib_cxa_p2_hi_1440.c        ^test_sib_cxa_p2_hi_1440\b

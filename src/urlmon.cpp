@@ -750,11 +750,18 @@ template <class T>
 struct LiveComMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, T *> map;
-    static LiveComMap &instance()
+    static inline LiveComMap *s_inst_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) LiveComMap *init_slow()
     {
         alignas(LiveComMap) static unsigned char buf[sizeof(LiveComMap)];
         static LiveComMap *m = new (buf) LiveComMap();
-        return *m;
+        __atomic_store_n(&s_inst_, m, __ATOMIC_RELEASE);
+        return m;
+    }
+    static inline LiveComMap &instance()
+    {
+        LiveComMap *p = __atomic_load_n(&s_inst_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
     }
     void add(const void *k, T *o) { tt::ScopedLock l(mu); map[k] = o; }
     void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }

@@ -22,6 +22,7 @@
 #include <arpa/inet.h>
 #include <sys/statvfs.h>
 #include <atomic>
+#include <new>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -191,7 +192,24 @@ struct AuthzState {
     uint64_t next_param_gen = 0;
 };
 
-AuthzState &authz_state() { static AuthzState s; return s; }
+template <class T>
+struct LazySingleton {
+    static inline T *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) T *init_slow()
+    {
+        alignas(T) static unsigned char buf[sizeof(T)];
+        static T *s = new (buf) T();
+        __atomic_store_n(&ptr, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static inline T &get()
+    {
+        T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_slow();
+    }
+};
+
+static inline AuthzState &authz_state() { return LazySingleton<AuthzState>::get(); }
 
 static bool probe_guest_sid_len(const void *sid, size_t *out_len)
 {
@@ -1735,7 +1753,7 @@ struct DsAllocState {
     std::unordered_set<void *> replica_info_allocs;
     std::unordered_map<void *, std::pair<size_t, uint64_t>> cred_allocs;
 };
-DsAllocState &ds_alloc_state() { static DsAllocState s; return s; }
+static inline DsAllocState &ds_alloc_state() { return LazySingleton<DsAllocState>::get(); }
 
 struct SEC_WINNT_AUTH_IDENTITY_W_DS_ {
     WCHAR *User;
@@ -3821,7 +3839,7 @@ struct DavState {
     uintptr_t next_enum = 0xDA70001u;
     std::unordered_set<HANDLE> enums;
 };
-DavState &dav_state() { static DavState s; return s; }
+static inline DavState &dav_state() { return LazySingleton<DavState>::get(); }
 
 static WINAPI DWORD tt_DavRegisterAuthCallback(void *cb, ULONG version)
 {

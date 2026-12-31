@@ -1638,7 +1638,8 @@ struct WsK32PipeApi {
     DWORD  (WINAPI *GetLastError)(void);
 };
 
-static const WsK32PipeApi &ws_k32() {
+static const WsK32PipeApi *g_ws_k32 = nullptr;
+static WINAPI __attribute__((noinline, cold)) const WsK32PipeApi *ws_k32_init_slow() {
     static const WsK32PipeApi api = {
         (decltype(api.CreateNamedPipeW))tt_builtin_lookup("kernel32", "CreateNamedPipeW"),
         (decltype(api.ConnectNamedPipe))tt_builtin_lookup("kernel32", "ConnectNamedPipe"),
@@ -1655,7 +1656,12 @@ static const WsK32PipeApi &ws_k32() {
         (decltype(api.CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
         (decltype(api.GetLastError))tt_builtin_lookup("kernel32", "GetLastError"),
     };
-    return api;
+    __atomic_store_n(&g_ws_k32, &api, __ATOMIC_RELEASE);
+    return &api;
+}
+static inline const WsK32PipeApi &ws_k32() {
+    const WsK32PipeApi *p = __atomic_load_n(&g_ws_k32, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *ws_k32_init_slow();
 }
 
 struct WsSspiApi {
@@ -1671,7 +1677,8 @@ struct WsSspiApi {
     LONG (WINAPI *FreeCredentialsHandle)(WsSecHandle *);
 };
 
-static const WsSspiApi &ws_sspi_api() {
+static const WsSspiApi *g_ws_sspi_api = nullptr;
+static WINAPI __attribute__((noinline, cold)) const WsSspiApi *ws_sspi_api_init_slow() {
     static const WsSspiApi api = {
         (decltype(api.AcquireCredentialsHandleW))tt_builtin_lookup("secur32", "AcquireCredentialsHandleW"),
         (decltype(api.InitializeSecurityContextW))tt_builtin_lookup("secur32", "InitializeSecurityContextW"),
@@ -1684,7 +1691,12 @@ static const WsSspiApi &ws_sspi_api() {
         (decltype(api.DeleteSecurityContext))tt_builtin_lookup("secur32", "DeleteSecurityContext"),
         (decltype(api.FreeCredentialsHandle))tt_builtin_lookup("secur32", "FreeCredentialsHandle"),
     };
-    return api;
+    __atomic_store_n(&g_ws_sspi_api, &api, __ATOMIC_RELEASE);
+    return &api;
+}
+static inline const WsSspiApi &ws_sspi_api() {
+    const WsSspiApi *p = __atomic_load_n(&g_ws_sspi_api, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *ws_sspi_api_init_slow();
 }
 
 struct WsSspi {
@@ -4451,9 +4463,20 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
 }
 
 /* test hook (test_ws_rows_1440.exe shutdown): time for another thread to send before the end record */
-static void ws_test_shutdown_pause() {
-    static const int ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_WS_SHUTDOWN_MS"); return h && h[0] == '1' && v ? atoi(v) : 0; }();
-    if (__builtin_expect(ms > 0, 0)) usleep(ms * 1000);
+static int g_ws_test_shutdown_ms = -1;
+static WINAPI __attribute__((noinline, cold)) void ws_test_shutdown_pause_slow() {
+    int ms = __atomic_load_n(&g_ws_test_shutdown_ms, __ATOMIC_RELAXED);
+    if (ms < 0) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_WS_SHUTDOWN_MS");
+        ms = (h && h[0] == '1' && v) ? atoi(v) : 0;
+        if (ms < 0) ms = 0;
+        __atomic_store_n(&g_ws_test_shutdown_ms, ms, __ATOMIC_RELAXED);
+    }
+    if (ms > 0) usleep(ms * 1000);
+}
+static inline void ws_test_shutdown_pause() {
+    int ms = __atomic_load_n(&g_ws_test_shutdown_ms, __ATOMIC_RELAXED);
+    if (__builtin_expect(ms != 0, 0)) ws_test_shutdown_pause_slow();
 }
 
 HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {

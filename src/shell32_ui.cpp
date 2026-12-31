@@ -27,6 +27,7 @@
 #include "util/file_save.h"
 
 #include <atomic>
+#include <new>
 #include <ctype.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -643,10 +644,19 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
         static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         return m;
     }
-    static std::unordered_map<const void *, ImageListComImpl *> &reg_map()
+    using RegMap = std::unordered_map<const void *, ImageListComImpl *>;
+    static inline RegMap *s_reg_map_ = nullptr;
+    static WINAPI __attribute__((noinline, cold)) RegMap *reg_map_init_slow()
     {
-        static std::unordered_map<const void *, ImageListComImpl *> m;
+        alignas(RegMap) static unsigned char buf[sizeof(RegMap)];
+        static RegMap *m = new (buf) RegMap();
+        __atomic_store_n(&s_reg_map_, m, __ATOMIC_RELEASE);
         return m;
+    }
+    static inline RegMap &reg_map()
+    {
+        RegMap *p = __atomic_load_n(&s_reg_map_, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *reg_map_init_slow();
     }
     static void *himl_from_unk(tt::IUnknown *u, HimlGuard &keep)
     {
@@ -1434,14 +1444,25 @@ public:
             tt_set_last_error(saved_gle);
         }
         static const WCHAR cls[] = { 'S','H','E','L','L','D','L','L','_','D','e','f','V','i','e','w',0 };
-        static const bool regged = [&]() {
-            struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
-            wc.proc = (void *)defview_wndproc;
-            wc.name = cls;
-            if (auto rfn = TT_BUILTIN_FN("user32", RegisterClassW, WORD, const void *)) rfn(&wc);
-            return true;
-        }();
-        (void)regged;
+        static uint8_t regged = 0;
+        if (__builtin_expect(!__atomic_load_n(&regged, __ATOMIC_ACQUIRE), 0)) {
+            struct DefViewReg {
+                static WINAPI __attribute__((noinline, cold)) void init(const WCHAR *c, uint8_t *done_flag)
+                {
+                    static const bool done = [c]() {
+                        struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
+                        wc.proc = (void *)defview_wndproc;
+                        wc.name = c;
+                        static void *s_reg = nullptr;
+                        if (auto rfn = (WORD (WINAPI *)(const void *))tt_cached_builtin(&s_reg, "user32", "RegisterClassW")) rfn(&wc);
+                        return true;
+                    }();
+                    (void)done;
+                    __atomic_store_n(done_flag, (uint8_t)1, __ATOMIC_RELEASE);
+                }
+            };
+            DefViewReg::init(cls, &regged);
+        }
         auto cw = TT_BUILTIN_FN("user32", CreateWindowExW, HWND, DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto swl = TT_BUILTIN_FN("user32", SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR);
         if (!cw || !swl) return E_FAIL;
