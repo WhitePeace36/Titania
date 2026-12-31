@@ -3407,7 +3407,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_UMDFILENAMEINFO)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_UMDFILENAMEINFO))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_UMDFILENAMEINFO info = {};
-        memcpy(&info.Version, d.pPrivateDriverData, sizeof info.Version);
+        if (!tt_peek_copy(&info.Version, d.pPrivateDriverData, sizeof info.Version)) return KMT_STATUS_INVALID_PARAMETER;
         if (info.Version >= 6 /* NUM_KMTUMDVERSIONS */) return KMT_STATUS_INVALID_PARAMETER;
         const char *dll = "C:\\Windows\\System32\\d3d12.dll";
         if (info.Version == 0) dll = "C:\\Windows\\System32\\d3d9.dll";
@@ -3415,8 +3415,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         else if (info.Version == 2) dll = "C:\\Windows\\System32\\d3d11.dll";
         else if (ad.ven == 0x1002) dll = TT_64 ? "C:\\Windows\\System32\\amdxc64.dll" : "C:\\Windows\\System32\\amdxc32.dll";
         kmt_utf8_to_wbuf(info.UmdFileName, MAX_PATH, dll);
-        memcpy(d.pPrivateDriverData, &info, sizeof info);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &info, sizeof info) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 2: /* KMTQAITYPE_UMOPENGLINFO */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_OPENGLINFO)) return KMT_STATUS_INVALID_PARAMETER;
@@ -3425,31 +3424,27 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         kmt_utf8_to_wbuf(info.UMOpenglICDFileName, MAX_PATH, "opengl32.dll");
         info.Version = 5;
         info.Flags = 0;
-        memcpy(d.pPrivateDriverData, &info, sizeof info);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &info, sizeof info) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 3: /* KMTQAITYPE_GETSEGMENTSIZE */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_SEGMENTSIZEINFO)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_SEGMENTSIZEINFO))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_SEGMENTSIZEINFO info = { ad.vram_total, 0, ad.shared_mem };
-        memcpy(d.pPrivateDriverData, &info, sizeof info);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &info, sizeof info) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 4:  /* KMTQAITYPE_ADAPTERGUID */
     case 52: /* KMTQAITYPE_ADAPTERGUID_RENDER */ {
         if (d.PrivateDriverDataSize < sizeof(GUID)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(GUID))) return KMT_STATUS_INVALID_PARAMETER;
         GUID g = kmt_adapter_guid(ad);
-        memcpy(d.pPrivateDriverData, &g, sizeof g);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &g, sizeof g) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 6:  /* KMTQAITYPE_ADAPTERADDRESS */
     case 53: /* KMTQAITYPE_ADAPTERADDRESS_RENDER */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_ADAPTERADDRESS)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_ADAPTERADDRESS))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_ADAPTERADDRESS addr = { ad.pci_bus, ad.pci_dev, ad.pci_func };
-        memcpy(d.pPrivateDriverData, &addr, sizeof addr);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &addr, sizeof addr) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 8:  /* KMTQAITYPE_ADAPTERREGISTRYINFO */
     case 54: /* KMTQAITYPE_ADAPTERREGISTRYINFO_RENDER */ {
@@ -3461,9 +3456,9 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         kmt_utf8_to_wbuf(reg->ChipType, MAX_PATH, ad.name);
         kmt_utf8_to_wbuf(reg->BiosString, MAX_PATH, ad.name);
         kmt_utf8_to_wbuf(reg->DacType, MAX_PATH, "Internal DAC(400MHz)");
-        memcpy(d.pPrivateDriverData, reg, sizeof *reg);
+        bool ok = tt_poke_copy(d.pPrivateDriverData, reg, sizeof *reg);
         free(reg);
-        return KMT_STATUS_SUCCESS;
+        return ok ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 9: /* KMTQAITYPE_CURRENTDISPLAYMODE */ {
         struct KMT_CURRENTDISPLAYMODE { UINT VidPnSourceId; KMT_DISPLAYMODE DisplayMode; };
@@ -3471,13 +3466,12 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_CURRENTDISPLAYMODE)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_CURRENTDISPLAYMODE))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_CURRENTDISPLAYMODE cur = {};
-        memcpy(&cur.VidPnSourceId, d.pPrivateDriverData, sizeof cur.VidPnSourceId);
+        if (!tt_peek_copy(&cur.VidPnSourceId, d.pPrivateDriverData, sizeof cur.VidPnSourceId)) return KMT_STATUS_INVALID_PARAMETER;
         std::vector<KMT_DISPLAYMODE> modes;
         kmt_build_display_modes(ad, cur.VidPnSourceId, modes);
         if (modes.empty()) return KMT_STATUS_INVALID_PARAMETER;
         cur.DisplayMode = modes[0];
-        memcpy(d.pPrivateDriverData, &cur, sizeof cur);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &cur, sizeof cur) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 10: /* KMTQAITYPE_MODELIST */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_DISPLAYMODE)) return KMT_STATUS_INVALID_PARAMETER;
@@ -3487,8 +3481,11 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (modes.empty()) return KMT_STATUS_INVALID_PARAMETER;
         size_t cap = d.PrivateDriverDataSize / sizeof(KMT_DISPLAYMODE);
         size_t n = std::min(cap, modes.size());
-        memset(d.pPrivateDriverData, 0, d.PrivateDriverDataSize);
-        memcpy(d.pPrivateDriverData, modes.data(), n * sizeof(KMT_DISPLAYMODE));
+        size_t copy_bytes = n * sizeof(KMT_DISPLAYMODE);
+        if (!tt_poke_copy(d.pPrivateDriverData, modes.data(), copy_bytes)) return KMT_STATUS_INVALID_PARAMETER;
+        if (d.PrivateDriverDataSize > copy_bytes &&
+            !tt_poke_zero((BYTE *)d.pPrivateDriverData + copy_bytes, d.PrivateDriverDataSize - copy_bytes))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 11: /* KMTQAITYPE_CHECKDRIVERUPDATESTATUS */
@@ -3496,16 +3493,14 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(BOOL)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(BOOL))) return KMT_STATUS_INVALID_PARAMETER;
         BOOL updating = FALSE;
-        memcpy(d.pPrivateDriverData, &updating, sizeof updating);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &updating, sizeof updating) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 13: /* KMTQAITYPE_DRIVERVERSION */
     case 56: /* KMTQAITYPE_DRIVERVERSION_RENDER */ {
         if (d.PrivateDriverDataSize < sizeof(UINT)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(UINT))) return KMT_STATUS_INVALID_PARAMETER;
         UINT ver = KMT_DRIVERVERSION_WDDM_3_1;
-        memcpy(d.pPrivateDriverData, &ver, sizeof ver);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &ver, sizeof ver) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 15: /* KMTQAITYPE_ADAPTERTYPE */
     case 57: /* KMTQAITYPE_ADAPTERTYPE_RENDER */ {
@@ -3517,24 +3512,21 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (ent.adapter_idx == 0) val |= (1u << 3) /* PostDevice */;
         if (ad.integrated) val |= (1u << 5) /* HybridIntegrated */;
         else if (ent.has_integrated_peer) val |= (1u << 4) /* HybridDiscrete */;
-        memcpy(d.pPrivateDriverData, &val, sizeof val);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &val, sizeof val) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 17: /* KMTQAITYPE_WDDM_1_2_CAPS */
     case 58: /* KMTQAITYPE_WDDM_1_2_CAPS_RENDER */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_WDDM_1_2_CAPS)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_WDDM_1_2_CAPS))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_WDDM_1_2_CAPS caps = { 100 /* DMA_BUFFER */, 100 /* DMA_BUFFER */, 0x1DFu };
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &caps, sizeof caps) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 18: /* KMTQAITYPE_UMD_DRIVER_VERSION */
     case 49: /* KMTQAITYPE_KMD_DRIVER_VERSION */ {
         if (d.PrivateDriverDataSize < sizeof(ULONGLONG)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(ULONGLONG))) return KMT_STATUS_INVALID_PARAMETER;
         ULONGLONG ver = TT_DISPLAY_DRIVER_VERSION;
-        memcpy(d.pPrivateDriverData, &ver, sizeof ver);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &ver, sizeof ver) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 22: /* KMTQAITYPE_WDDM_1_3_CAPS */
     case 59: /* KMTQAITYPE_WDDM_1_3_CAPS_RENDER */ {
@@ -3543,29 +3535,26 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         UINT caps = (1u << 4) /* SupportVirtualModes */;
         if (ad.integrated) caps |= (1u << 1) /* IsHybridIntegratedGPU */;
         else if (ent.has_integrated_peer) caps |= (1u << 2) /* IsHybridDiscreteGPU */;
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &caps, sizeof caps) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 24: /* KMTQAITYPE_WDDM_2_0_CAPS */ {
         if (d.PrivateDriverDataSize < sizeof(UINT)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(UINT))) return KMT_STATUS_INVALID_PARAMETER;
         /* Support64BitAtomics (0) | GpuMmuSupported (1) | SupportContextlessPresent (4) */
         UINT caps = 0x13u;
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &caps, sizeof caps) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 30: /* KMTQAITYPE_PHYSICALADAPTERCOUNT */ {
         if (d.PrivateDriverDataSize < sizeof(UINT)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(UINT))) return KMT_STATUS_INVALID_PARAMETER;
         UINT count = 1;
-        memcpy(d.pPrivateDriverData, &count, sizeof count);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &count, sizeof count) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 31: /* KMTQAITYPE_PHYSICALADAPTERDEVICEIDS */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_QUERY_DEVICE_IDS)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_QUERY_DEVICE_IDS))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_QUERY_DEVICE_IDS ids = {};
-        memcpy(&ids.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof ids.PhysicalAdapterIndex);
+        if (!tt_peek_copy(&ids.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof ids.PhysicalAdapterIndex)) return KMT_STATUS_INVALID_PARAMETER;
         if (ids.PhysicalAdapterIndex != 0) return KMT_STATUS_INVALID_PARAMETER;
         ids.VendorID = ad.ven;
         ids.DeviceID = ad.dev;
@@ -3573,8 +3562,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         ids.SubSystemID = ad.sdev;
         ids.RevisionID = ad.rev;
         ids.BusType = ad.pci ? 5u /* PCIe */ : 0u;
-        memcpy(d.pPrivateDriverData, &ids, sizeof ids);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &ids, sizeof ids) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 60: /* KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID */ {
         if (d.PrivateDriverDataSize < 40 * sizeof(WCHAR)) return KMT_STATUS_INVALID_PARAMETER;
@@ -3583,8 +3571,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         tt_display_video_guid_fmt(buf, sizeof buf, ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev);
         WCHAR wbuf[40] = {};
         kmt_utf8_to_wbuf(wbuf, 40, buf);
-        memcpy(d.pPrivateDriverData, wbuf, sizeof wbuf);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, wbuf, sizeof wbuf) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 48: /* KMTQAITYPE_QUERYREGISTRY */ {
         struct KMT_QUERYREGISTRY_INFO {
@@ -3603,7 +3590,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_QUERYREGISTRY_INFO)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, d.PrivateDriverDataSize)) return KMT_STATUS_INVALID_PARAMETER;
         KMT_QUERYREGISTRY_INFO info = {};
-        memcpy(&info, d.pPrivateDriverData, hdr_sz);
+        if (!tt_peek_copy(&info, d.pPrivateDriverData, hdr_sz)) return KMT_STATUS_INVALID_PARAMETER;
         if (info.PhysicalAdapterIndex != 0 || info.QueryType >= 4) return KMT_STATUS_INVALID_PARAMETER;
         ULONG avail = d.PrivateDriverDataSize - hdr_sz;
         auto finish_out = [&](ULONG vtype, const void *data, ULONG sz) -> NTSTATUS {
@@ -3611,13 +3598,12 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
             info.OutputValueSize = sz;
             if (sz > avail) {
                 info.Status = 1; /* D3DDDI_QUERYREGISTRY_STATUS_BUFFER_OVERFLOW */
-                memcpy(d.pPrivateDriverData, &info, hdr_sz);
-                return KMT_STATUS_SUCCESS;
+                return tt_poke_copy(d.pPrivateDriverData, &info, hdr_sz) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
             }
             info.Status = 0; /* D3DDDI_QUERYREGISTRY_STATUS_SUCCESS */
-            memcpy(d.pPrivateDriverData, &info, hdr_sz);
-            if (sz && data) memcpy((BYTE *)d.pPrivateDriverData + hdr_sz, data, sz);
-            return KMT_STATUS_SUCCESS;
+            if (sz && data && !tt_poke_copy((BYTE *)d.pPrivateDriverData + hdr_sz, data, sz))
+                return KMT_STATUS_INVALID_PARAMETER;
+            return tt_poke_copy(d.pPrivateDriverData, &info, hdr_sz) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
         };
         auto finish_wstr = [&](const char *utf8) -> NTSTATUS {
             WCHAR tmp[MAX_PATH];
@@ -3688,8 +3674,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         }
         info.Status = 2; /* D3DDDI_QUERYREGISTRY_STATUS_FAIL */
         info.OutputValueSize = 0;
-        memcpy(d.pPrivateDriverData, &info, hdr_sz);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &info, hdr_sz) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 61: /* KMTQAITYPE_NODEPERFDATA */ {
         struct KMT_NODE_PERFDATA {
@@ -3708,7 +3693,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_NODE_PERFDATA)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_NODE_PERFDATA))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_NODE_PERFDATA np = {};
-        memcpy(&np, d.pPrivateDriverData, 8);
+        if (!tt_peek_copy(&np, d.pPrivateDriverData, 8)) return KMT_STATUS_INVALID_PARAMETER;
         if (np.PhysicalAdapterIndex != 0) return KMT_STATUS_INVALID_PARAMETER;
         np.Frequency = 1200000000ULL;
         np.MaxFrequency = 2000000000ULL;
@@ -3717,8 +3702,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         np.VoltageMax = 1150u;
         np.VoltageMaxOC = 1150u;
         np.MaxTransitionLatency = 10000ULL;
-        memcpy(d.pPrivateDriverData, &np, sizeof np);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &np, sizeof np) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 62: /* KMTQAITYPE_ADAPTERPERFDATA */ {
         struct KMT_ADAPTER_PERFDATA {
@@ -3739,7 +3723,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_ADAPTER_PERFDATA)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_ADAPTER_PERFDATA))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_ADAPTER_PERFDATA ap = {};
-        memcpy(&ap.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof ap.PhysicalAdapterIndex);
+        if (!tt_peek_copy(&ap.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof ap.PhysicalAdapterIndex)) return KMT_STATUS_INVALID_PARAMETER;
         if (ap.PhysicalAdapterIndex != 0) return KMT_STATUS_INVALID_PARAMETER;
         ap.MemoryFrequency = 1000000000ULL;
         ap.MaxMemoryFrequency = 2000000000ULL;
@@ -3783,8 +3767,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
                 if (kmt_read_sysfs_u64(ent.hwmon_fan, &val) && val <= UINT32_MAX) ap.FanRPM = (UINT32)val;
             }
         }
-        memcpy(d.pPrivateDriverData, &ap, sizeof ap);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &ap, sizeof ap) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 63: /* KMTQAITYPE_ADAPTERPERFDATA_CAPS */ {
         struct KMT_ADAPTER_PERFDATACAPS {
@@ -3801,15 +3784,14 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_ADAPTER_PERFDATACAPS)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_ADAPTER_PERFDATACAPS))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_ADAPTER_PERFDATACAPS caps = {};
-        memcpy(&caps.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof caps.PhysicalAdapterIndex);
+        if (!tt_peek_copy(&caps.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof caps.PhysicalAdapterIndex)) return KMT_STATUS_INVALID_PARAMETER;
         if (caps.PhysicalAdapterIndex != 0) return KMT_STATUS_INVALID_PARAMETER;
         caps.MaxMemoryBandwidth = 256000000000ULL;
         caps.MaxPCIEBandwidth = 16000000000ULL;
         caps.MaxFanRPM = 3500u;
         caps.TemperatureMax = 1050u;     /* 105.0 C */
         caps.TemperatureWarning = 900u;  /* 90.0 C */
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &caps, sizeof caps) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 64: /* KMTQAITYPE_GPUVERSION */ {
         struct KMT_GPUVERSION {
@@ -3821,12 +3803,11 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(KMT_GPUVERSION)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_GPUVERSION))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_GPUVERSION gv = {};
-        memcpy(&gv.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof gv.PhysicalAdapterIndex);
+        if (!tt_peek_copy(&gv.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof gv.PhysicalAdapterIndex)) return KMT_STATUS_INVALID_PARAMETER;
         if (gv.PhysicalAdapterIndex != 0) return KMT_STATUS_INVALID_PARAMETER;
         kmt_utf8_to_wbuf(gv.BiosVersion, 32, "Titania-VBIOS-1.0");
         kmt_utf8_to_wbuf(gv.GpuArchitecture, 32, ad.name[0] ? ad.name : "WDDM-3.1");
-        memcpy(d.pPrivateDriverData, &gv, sizeof gv);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &gv, sizeof gv) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 65: /* KMTQAITYPE_DRIVER_DESCRIPTION */
     case 66: /* KMTQAITYPE_DRIVER_DESCRIPTION_RENDER */ {
@@ -3835,9 +3816,9 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         WCHAR *wbuf = (WCHAR *)calloc(4096, sizeof(WCHAR));
         if (!wbuf) return KMT_STATUS_NO_MEMORY;
         kmt_utf8_to_wbuf(wbuf, 4096, ad.name);
-        memcpy(d.pPrivateDriverData, wbuf, 4096 * sizeof(WCHAR));
+        bool ok = tt_poke_copy(d.pPrivateDriverData, wbuf, 4096 * sizeof(WCHAR));
         free(wbuf);
-        return KMT_STATUS_SUCCESS;
+        return ok ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 45: /* KMTQAITYPE_WDDM_2_4_CAPS */
     case 46: /* KMTQAITYPE_WDDM_2_5_CAPS */
@@ -3850,8 +3831,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (d.PrivateDriverDataSize < sizeof(UINT)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(UINT))) return KMT_STATUS_INVALID_PARAMETER;
         UINT caps = 0;
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(d.pPrivateDriverData, &caps, sizeof caps) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     default:
         if (__builtin_expect(tt_debug >= 2, 0))
@@ -3863,10 +3843,9 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
 {
     NTSTATUS pst = 0;
-    if (__builtin_expect(!p || !tt_probe_read_range(p, sizeof(KMT_QUERYADAPTERINFO), &pst), 0))
-        return KMT_STATUS_INVALID_PARAMETER;
     KMT_QUERYADAPTERINFO d;
-    memcpy(&d, p, sizeof d);
+    if (__builtin_expect(!p || !tt_probe_read_val((const KMT_QUERYADAPTERINFO *)p, &d, &pst), 0))
+        return KMT_STATUS_INVALID_PARAMETER;
     if (__builtin_expect(!d.pPrivateDriverData, 0)) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!st, 0)) return kmt_query_adapter_info_slow(&d);
@@ -3882,101 +3861,91 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
     if (__builtin_expect(!found, 0)) return kmt_query_adapter_info_slow(&d);
     switch (d.Type) {
     case 3: /* KMTQAITYPE_GETSEGMENTSIZE */ {
-        if (d.PrivateDriverDataSize < sizeof(KMT_SEGMENTSIZEINFO) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(KMT_SEGMENTSIZEINFO), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         KMT_SEGMENTSIZEINFO info = { fa.vram_total, 0, fa.shared_mem };
-        memcpy(d.pPrivateDriverData, &info, sizeof info);
+        if (d.PrivateDriverDataSize < sizeof(info) || !tt_probe_write_val((KMT_SEGMENTSIZEINFO *)d.pPrivateDriverData, info, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 4:  /* KMTQAITYPE_ADAPTERGUID */
     case 52: /* KMTQAITYPE_ADAPTERGUID_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(GUID) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(GUID), &pst))
+        if (d.PrivateDriverDataSize < sizeof(GUID) || !tt_probe_write_val((GUID *)d.pPrivateDriverData, fa.guid, &pst))
             return KMT_STATUS_INVALID_PARAMETER;
-        memcpy(d.pPrivateDriverData, &fa.guid, sizeof fa.guid);
         return KMT_STATUS_SUCCESS;
     }
     case 6:  /* KMTQAITYPE_ADAPTERADDRESS */
     case 53: /* KMTQAITYPE_ADAPTERADDRESS_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(KMT_ADAPTERADDRESS) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(KMT_ADAPTERADDRESS), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         KMT_ADAPTERADDRESS addr = { fa.pci_bus, fa.pci_dev, fa.pci_func };
-        memcpy(d.pPrivateDriverData, &addr, sizeof addr);
+        if (d.PrivateDriverDataSize < sizeof(addr) || !tt_probe_write_val((KMT_ADAPTERADDRESS *)d.pPrivateDriverData, addr, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 11: /* KMTQAITYPE_CHECKDRIVERUPDATESTATUS */
     case 55: /* KMTQAITYPE_CHECKDRIVERUPDATESTATUS_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(BOOL) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(BOOL), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         BOOL updating = FALSE;
-        memcpy(d.pPrivateDriverData, &updating, sizeof updating);
+        if (d.PrivateDriverDataSize < sizeof(updating) || !tt_probe_write_val((BOOL *)d.pPrivateDriverData, updating, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 13: /* KMTQAITYPE_DRIVERVERSION */
     case 56: /* KMTQAITYPE_DRIVERVERSION_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(UINT) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(UINT), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         UINT ver = KMT_DRIVERVERSION_WDDM_3_1;
-        memcpy(d.pPrivateDriverData, &ver, sizeof ver);
+        if (d.PrivateDriverDataSize < sizeof(ver) || !tt_probe_write_val((UINT *)d.pPrivateDriverData, ver, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 15: /* KMTQAITYPE_ADAPTERTYPE */
     case 57: /* KMTQAITYPE_ADAPTERTYPE_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(UINT) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(UINT), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         UINT val = 1u /* RenderSupported */ | (1u << 8) /* ACGSupported */;
         if (fa.num_sources > 0) val |= (1u << 1) /* DisplaySupported */;
         if (!fa.pci && fa.ven == TT_DISPLAY_FALLBACK_VEN) val |= (1u << 2) /* SoftwareDevice */;
         if (fa.adapter_idx == 0) val |= (1u << 3) /* PostDevice */;
         if (fa.integrated) val |= (1u << 5) /* HybridIntegrated */;
         else if (fa.has_integrated_peer) val |= (1u << 4) /* HybridDiscrete */;
-        memcpy(d.pPrivateDriverData, &val, sizeof val);
+        if (d.PrivateDriverDataSize < sizeof(val) || !tt_probe_write_val((UINT *)d.pPrivateDriverData, val, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 17: /* KMTQAITYPE_WDDM_1_2_CAPS */
     case 58: /* KMTQAITYPE_WDDM_1_2_CAPS_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(KMT_WDDM_1_2_CAPS) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(KMT_WDDM_1_2_CAPS), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         KMT_WDDM_1_2_CAPS caps = { 100 /* DMA_BUFFER */, 100 /* DMA_BUFFER */, 0x1DFu };
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
+        if (d.PrivateDriverDataSize < sizeof(caps) || !tt_probe_write_val((KMT_WDDM_1_2_CAPS *)d.pPrivateDriverData, caps, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 18: /* KMTQAITYPE_UMD_DRIVER_VERSION */
     case 49: /* KMTQAITYPE_KMD_DRIVER_VERSION */ {
-        if (d.PrivateDriverDataSize < sizeof(ULONGLONG) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(ULONGLONG), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         ULONGLONG ver = TT_DISPLAY_DRIVER_VERSION;
-        memcpy(d.pPrivateDriverData, &ver, sizeof ver);
+        if (d.PrivateDriverDataSize < sizeof(ver) || !tt_probe_write_val((ULONGLONG *)d.pPrivateDriverData, ver, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 22: /* KMTQAITYPE_WDDM_1_3_CAPS */
     case 59: /* KMTQAITYPE_WDDM_1_3_CAPS_RENDER */ {
-        if (d.PrivateDriverDataSize < sizeof(UINT) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(UINT), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         UINT caps = (1u << 4) /* SupportVirtualModes */;
         if (fa.integrated) caps |= (1u << 1) /* IsHybridIntegratedGPU */;
         else if (fa.has_integrated_peer) caps |= (1u << 2) /* IsHybridDiscreteGPU */;
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
+        if (d.PrivateDriverDataSize < sizeof(caps) || !tt_probe_write_val((UINT *)d.pPrivateDriverData, caps, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 24: /* KMTQAITYPE_WDDM_2_0_CAPS */ {
-        if (d.PrivateDriverDataSize < sizeof(UINT) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(UINT), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         UINT caps = 0x13u;
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
+        if (d.PrivateDriverDataSize < sizeof(caps) || !tt_probe_write_val((UINT *)d.pPrivateDriverData, caps, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 30: /* KMTQAITYPE_PHYSICALADAPTERCOUNT */ {
-        if (d.PrivateDriverDataSize < sizeof(UINT) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(UINT), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         UINT count = 1;
-        memcpy(d.pPrivateDriverData, &count, sizeof count);
+        if (d.PrivateDriverDataSize < sizeof(count) || !tt_probe_write_val((UINT *)d.pPrivateDriverData, count, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     case 31: /* KMTQAITYPE_PHYSICALADAPTERDEVICEIDS */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_QUERY_DEVICE_IDS) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(KMT_QUERY_DEVICE_IDS), &pst))
             return KMT_STATUS_INVALID_PARAMETER;
         KMT_QUERY_DEVICE_IDS ids = {};
-        memcpy(&ids.PhysicalAdapterIndex, d.pPrivateDriverData, sizeof ids.PhysicalAdapterIndex);
+        if (!tt_probe_read_val((const UINT *)d.pPrivateDriverData, &ids.PhysicalAdapterIndex, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         if (ids.PhysicalAdapterIndex != 0) return KMT_STATUS_INVALID_PARAMETER;
         ids.VendorID = fa.ven;
         ids.DeviceID = fa.dev;
@@ -3984,18 +3953,17 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
         ids.SubSystemID = fa.sdev;
         ids.RevisionID = fa.rev;
         ids.BusType = fa.pci ? 5u /* PCIe */ : 0u;
-        memcpy(d.pPrivateDriverData, &ids, sizeof ids);
-        return KMT_STATUS_SUCCESS;
+        return tt_probe_write_val((KMT_QUERY_DEVICE_IDS *)d.pPrivateDriverData, ids, &pst)
+            ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 70: /* KMTQAITYPE_WDDM_2_7_CAPS */
     case 75: /* KMTQAITYPE_WDDM_2_9_CAPS */
     case 77: /* KMTQAITYPE_WDDM_3_0_CAPS */
     case 80: /* KMTQAITYPE_WDDM_3_1_CAPS */
     case 85: /* KMTQAITYPE_WDDM_3_2_CAPS */ {
-        if (d.PrivateDriverDataSize < sizeof(UINT) || !tt_probe_write_range(d.pPrivateDriverData, sizeof(UINT), &pst))
-            return KMT_STATUS_INVALID_PARAMETER;
         UINT caps = 0;
-        memcpy(d.pPrivateDriverData, &caps, sizeof caps);
+        if (d.PrivateDriverDataSize < sizeof(caps) || !tt_probe_write_val((UINT *)d.pPrivateDriverData, caps, &pst))
+            return KMT_STATUS_INVALID_PARAMETER;
         return KMT_STATUS_SUCCESS;
     }
     default:

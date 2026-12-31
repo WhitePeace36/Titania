@@ -338,6 +338,11 @@ static bool u16_ieq_str(const std::u16string &a, const std::u16string &b) { retu
 
 enum class WriteStrRes { Ok, Truncated, BadPtr };
 
+template <typename T> static inline bool odbc_poke_val(T *p, T v)
+{
+    return p && tt_poke_copy(p, &v, sizeof(T));
+}
+
 /* Copy UTF-16 string to guest WCHAR buffer.
  * cap_chars is the signed buffer capacity in WCHARs (<= 0 means size query / no write).
  * out_total_chars receives total length in WCHARs (excluding NUL). */
@@ -351,8 +356,11 @@ static WriteStrRes write_u16_buf(SQLWCHAR *dst, SQLINTEGER cap_chars, const std:
         return WriteStrRes::BadPtr;
     }
     size_t copy = std::min<size_t>(total, cap - 1);
-    if (copy) memcpy(dst, src.data(), copy * sizeof(SQLWCHAR));
-    dst[copy] = 0;
+    SQLWCHAR nul = 0;
+    if ((copy && !tt_poke_copy(dst, src.data(), copy * sizeof(SQLWCHAR))) ||
+        !tt_poke_copy(dst + copy, &nul, sizeof(nul))) {
+        return WriteStrRes::BadPtr;
+    }
     return total >= cap ? WriteStrRes::Truncated : WriteStrRes::Ok;
 }
 
@@ -367,8 +375,11 @@ static WriteStrRes write_a_buf(SQLCHAR *dst, SQLINTEGER cap_bytes, const std::st
     size_t cap = static_cast<size_t>(cap_bytes);
     if (!tt_probe_write(dst, cap)) return WriteStrRes::BadPtr;
     size_t copy = std::min<size_t>(total, cap - 1);
-    if (copy) memcpy(dst, src.data(), copy);
-    dst[copy] = 0;
+    SQLCHAR nul = 0;
+    if ((copy && !tt_poke_copy(dst, src.data(), copy)) ||
+        !tt_poke_copy(dst + copy, &nul, 1)) {
+        return WriteStrRes::BadPtr;
+    }
     return total >= cap ? WriteStrRes::Truncated : WriteStrRes::Ok;
 }
 
@@ -378,7 +389,8 @@ static inline WriteStrRes write_u16_buf_s16(SQLWCHAR *dst, SQLINTEGER cap_chars,
     if (out_chars && !tt_probe_write(out_chars, sizeof(SQLSMALLINT))) return WriteStrRes::BadPtr;
     WriteStrRes res = write_u16_buf(dst, cap_chars, src, &total);
     if (res == WriteStrRes::BadPtr) return WriteStrRes::BadPtr;
-    if (out_chars) *out_chars = static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767));
+    if (out_chars && !odbc_poke_val(out_chars, static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767))))
+        return WriteStrRes::BadPtr;
     return res;
 }
 
@@ -388,7 +400,8 @@ static inline WriteStrRes write_a_buf_s16(SQLCHAR *dst, SQLINTEGER cap_bytes, co
     if (out_bytes && !tt_probe_write(out_bytes, sizeof(SQLSMALLINT))) return WriteStrRes::BadPtr;
     WriteStrRes res = write_a_buf(dst, cap_bytes, src, &total);
     if (res == WriteStrRes::BadPtr) return WriteStrRes::BadPtr;
-    if (out_bytes) *out_bytes = static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767));
+    if (out_bytes && !odbc_poke_val(out_bytes, static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767))))
+        return WriteStrRes::BadPtr;
     return res;
 }
 
@@ -401,7 +414,7 @@ static inline WriteStrRes write_u16_bytes_s16(SQLWCHAR *dst, SQLINTEGER cap_byte
     if (res == WriteStrRes::BadPtr) return WriteStrRes::BadPtr;
     if (out_bytes) {
         size_t bytes = std::min<size_t>(total, 16383) * sizeof(SQLWCHAR);
-        *out_bytes = static_cast<SQLSMALLINT>(bytes);
+        if (!odbc_poke_val(out_bytes, static_cast<SQLSMALLINT>(bytes))) return WriteStrRes::BadPtr;
     }
     return res;
 }
@@ -415,7 +428,7 @@ static inline WriteStrRes write_u16_bytes_i32(SQLWCHAR *dst, SQLINTEGER cap_byte
     if (res == WriteStrRes::BadPtr) return WriteStrRes::BadPtr;
     if (out_bytes) {
         size_t bytes = std::min<size_t>(total, static_cast<size_t>(INT32_MAX / sizeof(SQLWCHAR))) * sizeof(SQLWCHAR);
-        *out_bytes = static_cast<SQLINTEGER>(bytes);
+        if (!odbc_poke_val(out_bytes, static_cast<SQLINTEGER>(bytes))) return WriteStrRes::BadPtr;
     }
     return res;
 }
@@ -426,7 +439,8 @@ static inline WriteStrRes write_u16_chars_i32(SQLWCHAR *dst, SQLINTEGER cap_char
     if (out_chars && !tt_probe_write(out_chars, sizeof(SQLINTEGER))) return WriteStrRes::BadPtr;
     WriteStrRes res = write_u16_buf(dst, cap_chars, src, &total);
     if (res == WriteStrRes::BadPtr) return WriteStrRes::BadPtr;
-    if (out_chars) *out_chars = static_cast<SQLINTEGER>(std::min<size_t>(total, static_cast<size_t>(INT32_MAX)));
+    if (out_chars && !odbc_poke_val(out_chars, static_cast<SQLINTEGER>(std::min<size_t>(total, static_cast<size_t>(INT32_MAX)))))
+        return WriteStrRes::BadPtr;
     return res;
 }
 
@@ -436,7 +450,8 @@ static inline WriteStrRes write_a_bytes_i32(SQLCHAR *dst, SQLINTEGER cap_bytes, 
     if (out_bytes && !tt_probe_write(out_bytes, sizeof(SQLINTEGER))) return WriteStrRes::BadPtr;
     WriteStrRes res = write_a_buf(dst, cap_bytes, src, &total);
     if (res == WriteStrRes::BadPtr) return WriteStrRes::BadPtr;
-    if (out_bytes) *out_bytes = static_cast<SQLINTEGER>(std::min<size_t>(total, static_cast<size_t>(INT32_MAX)));
+    if (out_bytes && !odbc_poke_val(out_bytes, static_cast<SQLINTEGER>(std::min<size_t>(total, static_cast<size_t>(INT32_MAX)))))
+        return WriteStrRes::BadPtr;
     return res;
 }
 
@@ -1321,7 +1336,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                 drv_dbc = dbc->drv_handle;
             }
         }
-        *OutputHandlePtr = nullptr;
+        if (!odbc_poke_val(OutputHandlePtr, static_cast<SQLHANDLE>(nullptr))) return SQL_ERROR_;
         if (not_connected) return SQL_ERROR_;
         SQLHANDLE drv_stmt = nullptr;
         SQLHANDLE drv_descs[4] = {};
@@ -1403,11 +1418,10 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             return oom ? SQL_ERROR_ : SQL_INVALID_HANDLE_;
         }
         if (stmt_undo) { refs.give(stmt_undo); delete stmt_undo; }
-        if (!tt_probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+        if (!tt_probe_write(OutputHandlePtr, sizeof(SQLHANDLE)) || !odbc_poke_val(OutputHandlePtr, new_stmt)) {
             tt_SQLFreeHandle(SQL_HANDLE_STMT_, new_stmt);
             return SQL_ERROR_;
         }
-        *OutputHandlePtr = new_stmt;
         return SQL_SUCCESS_;
     }
     SQLHANDLE out_h = nullptr;
@@ -1482,7 +1496,10 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             return SQL_INVALID_HANDLE_;
         }
     }
-    if (write_out) *OutputHandlePtr = out_h;
+    if (write_out && !odbc_poke_val(OutputHandlePtr, out_h)) {
+        if (out_h) tt_SQLFreeHandle(HandleType, out_h);
+        return SQL_ERROR_;
+    }
     return rc;
 }
 
@@ -1668,10 +1685,9 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
             }
         }
     }
-    if (Value && !tt_probe_write(Value, sizeof(SQLUINTEGER))) {
+    if (Value && (!tt_probe_write(Value, sizeof(SQLUINTEGER)) || !tt_poke_copy(Value, &out, sizeof(out)))) {
         return no_handle ? SQL_ERROR_ : push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
-    if (Value) memcpy(Value, &out, sizeof(out));
     return SQL_SUCCESS_;
 }
 
@@ -1722,9 +1738,12 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
         pa.raw = reinterpret_cast<uintptr_t>(Value);
         pa.str_len = StringLength;
         if (Value && StringLength > 0 && tt_probe_read(Value, static_cast<size_t>(StringLength))) {
-            pa.is_buf = true;
-            pa.buf.resize(static_cast<size_t>(StringLength));
-            memcpy(pa.buf.data(), Value, static_cast<size_t>(StringLength));
+            size_t len = static_cast<size_t>(StringLength);
+            if (tt::try_vec_grow(pa.buf, len)) {
+                pa.buf.resize(len);
+                if (tt_peek_copy(pa.buf.data(), Value, len)) pa.is_buf = true;
+                else pa.buf.clear();
+            }
         }
     } else if (str_attr) {
         int chars = (StringLength == SQL_NTS_ || StringLength < 0) ? SQL_NTS_ : static_cast<int>(StringLength / sizeof(WCHAR));
@@ -1891,13 +1910,13 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
                         return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
                     }
                     if (alen >= static_cast<SQLINTEGER>(acap) && StringLength && tt_probe_write(StringLength, sizeof(SQLINTEGER)))
-                        *StringLength = clamped_alen * static_cast<SQLINTEGER>(sizeof(WCHAR));
+                        (void)odbc_poke_val(StringLength, clamped_alen * static_cast<SQLINTEGER>(sizeof(WCHAR)));
                     if ((wr == WriteStrRes::Truncated || alen >= static_cast<SQLINTEGER>(acap)) && rc == SQL_SUCCESS_) {
                         free(abuf);
                         return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
                     }
                 } else if (StringLength && tt_probe_write(StringLength, sizeof(SQLINTEGER))) {
-                    *StringLength = (clamped_alen > 0) ? clamped_alen * static_cast<SQLINTEGER>(sizeof(WCHAR)) : clamped_alen;
+                    (void)odbc_poke_val(StringLength, (clamped_alen > 0) ? clamped_alen * static_cast<SQLINTEGER>(sizeof(WCHAR)) : clamped_alen);
                 }
             }
             free(abuf);
@@ -1918,16 +1937,18 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
     size_t sz = is_ptr_attr ? sizeof(uintptr_t) : sizeof(SQLUINTEGER);
     if (Value) {
         if (!tt_probe_write(Value, sz)) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        bool ok = false;
         if (is_ptr_attr) {
-            memcpy(Value, &int_val, sizeof(uintptr_t));
+            ok = tt_poke_copy(Value, &int_val, sizeof(uintptr_t));
         } else {
             SQLUINTEGER u = static_cast<SQLUINTEGER>(int_val);
-            memcpy(Value, &u, sizeof(u));
+            ok = tt_poke_copy(Value, &u, sizeof(u));
         }
+        if (!ok) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     if (StringLength) {
-        if (!tt_probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        *StringLength = static_cast<SQLINTEGER>(sz);
+        if (!tt_probe_write(StringLength, sizeof(SQLINTEGER)) || !odbc_poke_val(StringLength, static_cast<SQLINTEGER>(sz)))
+            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     return SQL_SUCCESS_;
 }
@@ -2096,17 +2117,20 @@ static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
     size_t sz = is_ptr_attr ? sizeof(uintptr_t) : sizeof(SQLUINTEGER);
     if (Value) {
         if (!tt_probe_write(Value, sz)) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        if (is_ptr_attr) memcpy(Value, &v, sizeof(uintptr_t));
+        bool ok = false;
+        if (is_ptr_attr) ok = tt_poke_copy(Value, &v, sizeof(uintptr_t));
         else {
             SQLUINTEGER u = static_cast<SQLUINTEGER>(v);
-            memcpy(Value, &u, sizeof(u));
+            ok = tt_poke_copy(Value, &u, sizeof(u));
         }
+        if (!ok) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     if (StringLength) {
         if (!tt_probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         bool is_desc_attr = (Attribute == SQL_ATTR_APP_ROW_DESC_ || Attribute == SQL_ATTR_APP_PARAM_DESC_ ||
                              Attribute == SQL_ATTR_IMP_ROW_DESC_ || Attribute == SQL_ATTR_IMP_PARAM_DESC_);
-        if (!is_desc_attr || !has_drv) *StringLength = static_cast<SQLINTEGER>(sz);
+        if ((!is_desc_attr || !has_drv) && !odbc_poke_val(StringLength, static_cast<SQLINTEGER>(sz)))
+            return push_diag_handle(SQL_HANDLE_STMT_, StatementHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     return SQL_SUCCESS_;
 }
@@ -2144,13 +2168,13 @@ static WINAPI SQLRETURN tt_SQLGetDiagRecW(
     }
 
     if (SQLState) {
-        if (!tt_probe_write(SQLState, 6 * sizeof(SQLWCHAR))) return SQL_ERROR_;
-        for (int i = 0; i < 5; ++i) SQLState[i] = static_cast<SQLWCHAR>(r.sqlstate[i]);
-        SQLState[5] = 0;
+        SQLWCHAR stw[6];
+        for (int i = 0; i < 5; ++i) stw[i] = static_cast<SQLWCHAR>(r.sqlstate[i]);
+        stw[5] = 0;
+        if (!tt_probe_write(SQLState, sizeof(stw)) || !tt_poke_copy(SQLState, stw, sizeof(stw))) return SQL_ERROR_;
     }
     if (NativeErrorPtr) {
-        if (!tt_probe_write(NativeErrorPtr, sizeof(SQLINTEGER))) return SQL_ERROR_;
-        *NativeErrorPtr = r.native_error;
+        if (!tt_probe_write(NativeErrorPtr, sizeof(SQLINTEGER)) || !odbc_poke_val(NativeErrorPtr, r.native_error)) return SQL_ERROR_;
     }
     WriteStrRes wr = write_u16_buf_s16(MessageText, BufferLength, r.message, TextLengthPtr);
     if (wr == WriteStrRes::BadPtr) return SQL_ERROR_;
@@ -2174,12 +2198,10 @@ static WINAPI SQLRETURN tt_SQLGetDiagRec(
     }
 
     if (SQLState) {
-        if (!tt_probe_write(SQLState, 6)) return SQL_ERROR_;
-        memcpy(SQLState, r.sqlstate, 6);
+        if (!tt_probe_write(SQLState, 6) || !tt_poke_copy(SQLState, r.sqlstate, 6)) return SQL_ERROR_;
     }
     if (NativeErrorPtr) {
-        if (!tt_probe_write(NativeErrorPtr, sizeof(SQLINTEGER))) return SQL_ERROR_;
-        *NativeErrorPtr = r.native_error;
+        if (!tt_probe_write(NativeErrorPtr, sizeof(SQLINTEGER)) || !odbc_poke_val(NativeErrorPtr, r.native_error)) return SQL_ERROR_;
     }
     std::string msg_a = u16_to_a(r.message);
     WriteStrRes wr = write_a_buf_s16(MessageText, BufferLength, msg_a, TextLengthPtr);
@@ -2252,32 +2274,26 @@ static SQLRETURN get_diag_field_impl(
     switch (kind) {
     case DiagKind::I32:
         if (DiagInfoPtr) {
-            if (!tt_probe_write(DiagInfoPtr, sizeof(SQLINTEGER))) return SQL_ERROR_;
-            memcpy(DiagInfoPtr, &v_i32, sizeof(v_i32));
+            if (!tt_probe_write(DiagInfoPtr, sizeof(SQLINTEGER)) || !tt_poke_copy(DiagInfoPtr, &v_i32, sizeof(v_i32))) return SQL_ERROR_;
         }
         if (StringLengthPtr) {
-            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            *StringLengthPtr = sizeof(SQLINTEGER);
+            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT)) || !odbc_poke_val(StringLengthPtr, static_cast<SQLSMALLINT>(sizeof(SQLINTEGER)))) return SQL_ERROR_;
         }
         return SQL_SUCCESS_;
     case DiagKind::I16:
         if (DiagInfoPtr) {
-            if (!tt_probe_write(DiagInfoPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            memcpy(DiagInfoPtr, &v_i16, sizeof(v_i16));
+            if (!tt_probe_write(DiagInfoPtr, sizeof(SQLSMALLINT)) || !tt_poke_copy(DiagInfoPtr, &v_i16, sizeof(v_i16))) return SQL_ERROR_;
         }
         if (StringLengthPtr) {
-            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            *StringLengthPtr = sizeof(SQLSMALLINT);
+            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT)) || !odbc_poke_val(StringLengthPtr, static_cast<SQLSMALLINT>(sizeof(SQLSMALLINT)))) return SQL_ERROR_;
         }
         return SQL_SUCCESS_;
     case DiagKind::Len:
         if (DiagInfoPtr) {
-            if (!tt_probe_write(DiagInfoPtr, sizeof(SQLLEN))) return SQL_ERROR_;
-            memcpy(DiagInfoPtr, &v_len, sizeof(v_len));
+            if (!tt_probe_write(DiagInfoPtr, sizeof(SQLLEN)) || !tt_poke_copy(DiagInfoPtr, &v_len, sizeof(v_len))) return SQL_ERROR_;
         }
         if (StringLengthPtr) {
-            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            *StringLengthPtr = sizeof(SQLLEN);
+            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT)) || !odbc_poke_val(StringLengthPtr, static_cast<SQLSMALLINT>(sizeof(SQLLEN)))) return SQL_ERROR_;
         }
         return SQL_SUCCESS_;
     case DiagKind::Str: {
@@ -2523,17 +2539,27 @@ static WINAPI SQLRETURN tt_SQLDriversW(
     /* Multi-sz attributes copy (includes embedded NULs + trailing NUL) */
     size_t total = item.second.size();
     if (AttributesLengthPtr) {
-        if (!tt_probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT))) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        *AttributesLengthPtr = static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767));
+        if (!tt_probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT)) ||
+            !odbc_poke_val(AttributesLengthPtr, static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767))))
+            return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     bool t2 = false;
     if (DriverAttributes && BufferLength2 > 0) {
         size_t cap = static_cast<size_t>(BufferLength2);
         if (!tt_probe_write(DriverAttributes, cap * sizeof(SQLWCHAR))) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         size_t copy = std::min<size_t>(total, cap);
-        if (copy) memcpy(DriverAttributes, item.second.data(), copy * sizeof(SQLWCHAR));
-        if (cap >= 2 && total > cap) { DriverAttributes[cap - 2] = 0; DriverAttributes[cap - 1] = 0; t2 = true; }
-        else if (cap == 1 && total > 1) { DriverAttributes[0] = 0; t2 = true; }
+        if (copy && !tt_poke_copy(DriverAttributes, item.second.data(), copy * sizeof(SQLWCHAR)))
+            return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+        if (cap >= 2 && total > cap) {
+            SQLWCHAR z2[2] = { 0, 0 };
+            if (!tt_poke_copy(DriverAttributes + cap - 2, z2, sizeof(z2)))
+                return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+            t2 = true;
+        } else if (cap == 1 && total > 1) {
+            if (!odbc_poke_val(DriverAttributes, static_cast<SQLWCHAR>(0)))
+                return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
+            t2 = true;
+        }
     } else if (DriverAttributes && total > 0) {
         t2 = true;
     }
@@ -2603,18 +2629,22 @@ static WINAPI SQLRETURN tt_SQLDrivers(
 
     size_t total = attrs_a.size();
     if (AttributesLengthPtr) {
-        if (!tt_probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT))) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        *AttributesLengthPtr = static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767));
+        if (!tt_probe_write(AttributesLengthPtr, sizeof(SQLSMALLINT)) ||
+            !odbc_poke_val(AttributesLengthPtr, static_cast<SQLSMALLINT>(std::min<size_t>(total, 32767))))
+            return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     bool t2 = false;
     if (DriverAttributes && BufferLength2 > 0) {
         size_t cap = static_cast<size_t>(BufferLength2);
         if (!tt_probe_write(DriverAttributes, cap)) return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         size_t copy = std::min<size_t>(total, cap);
-        if (copy) memcpy(DriverAttributes, attrs_a.data(), copy);
+        if (copy && !tt_poke_copy(DriverAttributes, attrs_a.data(), copy))
+            return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         if (total > cap) {
-            if (cap >= 2) DriverAttributes[cap - 2] = 0;
-            DriverAttributes[cap - 1] = 0;
+            SQLCHAR z = 0;
+            if ((cap >= 2 && !tt_poke_copy(DriverAttributes + cap - 2, &z, 1)) ||
+                !tt_poke_copy(DriverAttributes + cap - 1, &z, 1))
+                return push_diag_handle(SQL_HANDLE_ENV_, EnvironmentHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
             t2 = true;
         }
     } else if (DriverAttributes && total > 0) {
@@ -2648,33 +2678,33 @@ static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLIN
     };
 
     if (FunctionId == SQL_API_ODBC3_ALL_FUNCTIONS_) {
-        if (!tt_probe_write(SupportedPtr, SQL_API_ODBC3_ALL_FUNCTIONS_SIZE_ * sizeof(SQLUSMALLINT))) {
-            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
-        }
-        memset(SupportedPtr, 0, SQL_API_ODBC3_ALL_FUNCTIONS_SIZE_ * sizeof(SQLUSMALLINT));
+        SQLUSMALLINT bits[SQL_API_ODBC3_ALL_FUNCTIONS_SIZE_] = {};
         for (SQLUSMALLINT fid : kSupported) {
             size_t word = fid >> 4;
             if (word < SQL_API_ODBC3_ALL_FUNCTIONS_SIZE_) {
-                SupportedPtr[word] |= static_cast<SQLUSMALLINT>(1u << (fid & 0xFu));
+                bits[word] |= static_cast<SQLUSMALLINT>(1u << (fid & 0xFu));
             }
+        }
+        if (!tt_probe_write(SupportedPtr, sizeof(bits)) || !tt_poke_copy(SupportedPtr, bits, sizeof(bits))) {
+            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
         }
         return SQL_SUCCESS_;
     }
     if (FunctionId == SQL_API_ALL_FUNCTIONS_) {
-        if (!tt_probe_write(SupportedPtr, 100 * sizeof(SQLUSMALLINT))) {
-            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
-        }
-        memset(SupportedPtr, 0, 100 * sizeof(SQLUSMALLINT));
+        SQLUSMALLINT tbl[100] = {};
         for (SQLUSMALLINT fid : kSupported) {
-            if (fid < 100) SupportedPtr[fid] = 1;
+            if (fid < 100) tbl[fid] = 1;
+        }
+        if (!tt_probe_write(SupportedPtr, sizeof(tbl)) || !tt_poke_copy(SupportedPtr, tbl, sizeof(tbl))) {
+            return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
         }
         return SQL_SUCCESS_;
     }
-    if (!tt_probe_write(SupportedPtr, sizeof(SQLUSMALLINT))) {
+    bool found = std::find(std::begin(kSupported), std::end(kSupported), FunctionId) != std::end(kSupported);
+    SQLUSMALLINT fv = found ? 1 : 0;
+    if (!tt_probe_write(SupportedPtr, sizeof(fv)) || !odbc_poke_val(SupportedPtr, fv)) {
         return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid output buffer");
     }
-    bool found = std::find(std::begin(kSupported), std::end(kSupported), FunctionId) != std::end(kSupported);
-    *SupportedPtr = found ? 1 : 0;
     return SQL_SUCCESS_;
 }
 
@@ -2713,12 +2743,12 @@ static SQLRETURN get_info_impl(
     }
     if (is_u16_val) {
         if (InfoValuePtr) {
-            if (!tt_probe_write(InfoValuePtr, sizeof(u16_val))) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-            memcpy(InfoValuePtr, &u16_val, sizeof(u16_val));
+            if (!tt_probe_write(InfoValuePtr, sizeof(u16_val)) || !tt_poke_copy(InfoValuePtr, &u16_val, sizeof(u16_val)))
+                return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         }
         if (StringLengthPtr) {
-            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-            *StringLengthPtr = sizeof(u16_val);
+            if (!tt_probe_write(StringLengthPtr, sizeof(SQLSMALLINT)) || !odbc_poke_val(StringLengthPtr, static_cast<SQLSMALLINT>(sizeof(u16_val))))
+                return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
         }
         return SQL_SUCCESS_;
     }
@@ -3041,10 +3071,10 @@ static WINAPI SQLRETURN tt_SQLDriverConnectW(
             std::u16string out_w = a_to_u16(std::string(out_buf, n));
             write_u16_buf_s16(szConnStrOut, cbConnStrOutMax, out_w, pcbConnStrOut);
             if (out_a_len >= static_cast<SQLSMALLINT>(ocap) && pcbConnStrOut && tt_probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
-                *pcbConnStrOut = out_a_len;
+                (void)odbc_poke_val(pcbConnStrOut, out_a_len);
             }
         } else if (pcbConnStrOut && tt_probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
-            *pcbConnStrOut = out_a_len;
+            (void)odbc_poke_val(pcbConnStrOut, out_a_len);
         }
     }
     if (out_buf) tt_heap_free(out_buf);
@@ -3165,10 +3195,10 @@ static WINAPI SQLRETURN tt_SQLBrowseConnectW(
             std::u16string out_w = a_to_u16(std::string(out_buf, n));
             write_u16_buf_s16(szConnStrOut, cbConnStrOutMax, out_w, pcbConnStrOut);
             if (out_a_len >= static_cast<SQLSMALLINT>(ocap) && pcbConnStrOut && tt_probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
-                *pcbConnStrOut = out_a_len;
+                (void)odbc_poke_val(pcbConnStrOut, out_a_len);
             }
         } else if (pcbConnStrOut && tt_probe_write(pcbConnStrOut, sizeof(SQLSMALLINT))) {
-            *pcbConnStrOut = out_a_len;
+            (void)odbc_poke_val(pcbConnStrOut, out_a_len);
         }
     }
     if (out_buf) tt_heap_free(out_buf);
@@ -3499,12 +3529,12 @@ static WINAPI SQLRETURN tt_SQLGetDescFieldW(
         return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
     }
     if (Value) {
-        if (!tt_probe_write(Value, raw_sz)) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        memcpy(Value, raw, raw_sz);
+        if (!tt_probe_write(Value, raw_sz) || !tt_poke_copy(Value, raw, raw_sz))
+            return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     if (StringLength) {
-        if (!tt_probe_write(StringLength, sizeof(SQLINTEGER))) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-        *StringLength = static_cast<SQLINTEGER>(raw_sz);
+        if (!tt_probe_write(StringLength, sizeof(SQLINTEGER)) || !odbc_poke_val(StringLength, static_cast<SQLINTEGER>(raw_sz)))
+            return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     }
     return SQL_SUCCESS_;
 }
@@ -3571,12 +3601,12 @@ static WINAPI SQLRETURN tt_SQLGetDescRecW(
     }
     WriteStrRes wr = write_u16_buf_s16(Name, BufferLength, r.name, StringLengthPtr);
     if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (TypePtr && tt_probe_write(TypePtr, sizeof(SQLSMALLINT))) *TypePtr = r.type;
-    if (SubTypePtr && tt_probe_write(SubTypePtr, sizeof(SQLSMALLINT))) *SubTypePtr = 0;
-    if (LengthPtr && tt_probe_write(LengthPtr, sizeof(SQLLEN))) *LengthPtr = r.octet_length;
-    if (PrecisionPtr && tt_probe_write(PrecisionPtr, sizeof(SQLSMALLINT))) *PrecisionPtr = r.precision;
-    if (ScalePtr && tt_probe_write(ScalePtr, sizeof(SQLSMALLINT))) *ScalePtr = r.scale;
-    if (NullablePtr && tt_probe_write(NullablePtr, sizeof(SQLSMALLINT))) *NullablePtr = r.nullable;
+    if (TypePtr && tt_probe_write(TypePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(TypePtr, r.type);
+    if (SubTypePtr && tt_probe_write(SubTypePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(SubTypePtr, static_cast<SQLSMALLINT>(0));
+    if (LengthPtr && tt_probe_write(LengthPtr, sizeof(SQLLEN))) (void)odbc_poke_val(LengthPtr, r.octet_length);
+    if (PrecisionPtr && tt_probe_write(PrecisionPtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(PrecisionPtr, r.precision);
+    if (ScalePtr && tt_probe_write(ScalePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(ScalePtr, r.scale);
+    if (NullablePtr && tt_probe_write(NullablePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(NullablePtr, r.nullable);
     return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
 }
 
@@ -3598,12 +3628,12 @@ static WINAPI SQLRETURN tt_SQLGetDescRec(
     }
     WriteStrRes wr = write_a_buf_s16(Name, BufferLength, u16_to_a(r.name), StringLengthPtr);
     if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (TypePtr && tt_probe_write(TypePtr, sizeof(SQLSMALLINT))) *TypePtr = r.type;
-    if (SubTypePtr && tt_probe_write(SubTypePtr, sizeof(SQLSMALLINT))) *SubTypePtr = 0;
-    if (LengthPtr && tt_probe_write(LengthPtr, sizeof(SQLLEN))) *LengthPtr = r.octet_length;
-    if (PrecisionPtr && tt_probe_write(PrecisionPtr, sizeof(SQLSMALLINT))) *PrecisionPtr = r.precision;
-    if (ScalePtr && tt_probe_write(ScalePtr, sizeof(SQLSMALLINT))) *ScalePtr = r.scale;
-    if (NullablePtr && tt_probe_write(NullablePtr, sizeof(SQLSMALLINT))) *NullablePtr = r.nullable;
+    if (TypePtr && tt_probe_write(TypePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(TypePtr, r.type);
+    if (SubTypePtr && tt_probe_write(SubTypePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(SubTypePtr, static_cast<SQLSMALLINT>(0));
+    if (LengthPtr && tt_probe_write(LengthPtr, sizeof(SQLLEN))) (void)odbc_poke_val(LengthPtr, r.octet_length);
+    if (PrecisionPtr && tt_probe_write(PrecisionPtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(PrecisionPtr, r.precision);
+    if (ScalePtr && tt_probe_write(ScalePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(ScalePtr, r.scale);
+    if (NullablePtr && tt_probe_write(NullablePtr, sizeof(SQLSMALLINT))) (void)odbc_poke_val(NullablePtr, r.nullable);
     return wr == WriteStrRes::Truncated ? push_diag_handle(SQL_HANDLE_DESC_, DescriptorHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"Truncated") : SQL_SUCCESS_;
 }
 
@@ -4010,7 +4040,7 @@ static WINAPI SQLRETURN tt_SQLNumResultCols(SQLHSTMT hstmt, SQLSMALLINT *pccol)
         drv_undo.end();
         return rc;
     }
-    if (pccol && tt_probe_write(pccol, sizeof(SQLSMALLINT))) *pccol = 0;
+    if (pccol && tt_probe_write(pccol, sizeof(SQLSMALLINT))) (void)odbc_poke_val(pccol, static_cast<SQLSMALLINT>(0));
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLRowCount(SQLHSTMT hstmt, SQLLEN *pcrow)
@@ -4022,7 +4052,7 @@ static WINAPI SQLRETURN tt_SQLRowCount(SQLHSTMT hstmt, SQLLEN *pcrow)
         drv_undo.end();
         return rc;
     }
-    if (pcrow && tt_probe_write(pcrow, sizeof(SQLLEN))) *pcrow = 0;
+    if (pcrow && tt_probe_write(pcrow, sizeof(SQLLEN))) (void)odbc_poke_val(pcrow, static_cast<SQLLEN>(0));
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLNumParams(SQLHSTMT hstmt, SQLSMALLINT *pcpar)
@@ -4035,7 +4065,7 @@ static WINAPI SQLRETURN tt_SQLNumParams(SQLHSTMT hstmt, SQLSMALLINT *pcpar)
         drv_undo.end();
         return rc;
     }
-    if (pcpar && tt_probe_write(pcpar, sizeof(SQLSMALLINT))) *pcpar = 0;
+    if (pcpar && tt_probe_write(pcpar, sizeof(SQLSMALLINT))) (void)odbc_poke_val(pcpar, static_cast<SQLSMALLINT>(0));
     return stmt_require_connected_or_err(hstmt, "HY010", u"[Microsoft][ODBC Driver Manager] Function sequence error");
 }
 static WINAPI SQLRETURN tt_SQLDescribeParam(SQLHSTMT hstmt, SQLUSMALLINT ipar, SQLSMALLINT *pfSqlType, SQLULEN *pcbColDef, SQLSMALLINT *pibScale, SQLSMALLINT *pfNullable)
@@ -4061,10 +4091,11 @@ static bool stmt_is_odbc2(SQLHSTMT hstmt)
 
 static void map_odbc2_sql_type(SQLHSTMT hstmt, SQLSMALLINT *pfSqlType)
 {
-    if (!pfSqlType || !tt_probe_write(pfSqlType, sizeof(SQLSMALLINT)) || !stmt_is_odbc2(hstmt)) return;
-    if (*pfSqlType == 91 /* SQL_TYPE_DATE */) *pfSqlType = 9 /* SQL_DATE */;
-    else if (*pfSqlType == 92 /* SQL_TYPE_TIME */) *pfSqlType = 10 /* SQL_TIME */;
-    else if (*pfSqlType == 93 /* SQL_TYPE_TIMESTAMP */) *pfSqlType = 11 /* SQL_TIMESTAMP */;
+    SQLSMALLINT t = 0;
+    if (!pfSqlType || !tt_probe_write(pfSqlType, sizeof(t)) || !tt_peek_copy(&t, pfSqlType, sizeof(t)) || !stmt_is_odbc2(hstmt)) return;
+    if (t == 91 /* SQL_TYPE_DATE */) (void)odbc_poke_val(pfSqlType, static_cast<SQLSMALLINT>(9 /* SQL_DATE */));
+    else if (t == 92 /* SQL_TYPE_TIME */) (void)odbc_poke_val(pfSqlType, static_cast<SQLSMALLINT>(10 /* SQL_TIME */));
+    else if (t == 93 /* SQL_TYPE_TIMESTAMP */) (void)odbc_poke_val(pfSqlType, static_cast<SQLSMALLINT>(11 /* SQL_TIMESTAMP */));
 }
 
 static WINAPI SQLRETURN tt_SQLDescribeColW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQLWCHAR *szColName, SQLSMALLINT cbColNameMax, SQLSMALLINT *pcbColName, SQLSMALLINT *pfSqlType, SQLULEN *pcbColDef, SQLSMALLINT *pibScale, SQLSMALLINT *pfNullable)
@@ -4091,10 +4122,10 @@ static WINAPI SQLRETURN tt_SQLDescribeColW(SQLHSTMT hstmt, SQLUSMALLINT icol, SQ
                 std::u16string w = a_to_u16(std::string(abuf, n));
                 write_u16_buf_s16(szColName, cbColNameMax, w, pcbColName);
                 if (alen >= static_cast<SQLSMALLINT>(acap) && pcbColName && tt_probe_write(pcbColName, sizeof(SQLSMALLINT))) {
-                    *pcbColName = alen;
+                    (void)odbc_poke_val(pcbColName, alen);
                 }
             } else if (pcbColName && tt_probe_write(pcbColName, sizeof(SQLSMALLINT))) {
-                *pcbColName = alen;
+                (void)odbc_poke_val(pcbColName, alen);
             }
         }
         free(abuf);
@@ -4151,10 +4182,10 @@ static WINAPI SQLRETURN tt_SQLColAttributeW(SQLHSTMT hstmt, SQLUSMALLINT icol, S
                 write_u16_buf_s16(static_cast<SQLWCHAR *>(charAttr), bufLen / 2, w, &out_chars);
                 if (strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT))) {
                     size_t req = (alen >= static_cast<SQLSMALLINT>(acap)) ? static_cast<size_t>(alen) : static_cast<size_t>(out_chars);
-                    *strLen = static_cast<SQLSMALLINT>(std::min<size_t>(req * 2, 32766));
+                    (void)odbc_poke_val(strLen, static_cast<SQLSMALLINT>(std::min<size_t>(req * 2, 32766)));
                 }
             } else if (strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT))) {
-                *strLen = static_cast<SQLSMALLINT>(std::min<size_t>(static_cast<size_t>(alen > 0 ? alen : 0) * 2, 32766));
+                (void)odbc_poke_val(strLen, static_cast<SQLSMALLINT>(std::min<size_t>(static_cast<size_t>(alen > 0 ? alen : 0) * 2, 32766)));
             }
         }
         return rc;
@@ -4195,9 +4226,9 @@ static WINAPI SQLRETURN tt_SQLColAttribute(SQLHSTMT hstmt, SQLUSMALLINT icol, SQ
                 std::string a = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf), n));
                 write_a_buf_s16(static_cast<SQLCHAR *>(charAttr), bufLen, a, strLen);
                 if (wbytes > 0 && static_cast<size_t>(wbytes) / 2 >= wchars && strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT)))
-                    *strLen = static_cast<SQLSMALLINT>(wbytes / 2);
+                    (void)odbc_poke_val(strLen, static_cast<SQLSMALLINT>(wbytes / 2));
             } else if (strLen && tt_probe_write(strLen, sizeof(SQLSMALLINT))) {
-                *strLen = static_cast<SQLSMALLINT>(wbytes > 0 ? wbytes / 2 : 0);
+                (void)odbc_poke_val(strLen, static_cast<SQLSMALLINT>(wbytes > 0 ? wbytes / 2 : 0));
             }
         }
         return rc;
@@ -4796,11 +4827,10 @@ static WINAPI BOOL tt_SQLGetConfigMode(UWORD *pwConfigMode)
 {
     inst_clear_errors();
     if (pwConfigMode) {
-        if (!tt_probe_write(pwConfigMode, sizeof(UWORD))) {
+        if (!tt_probe_write(pwConfigMode, sizeof(UWORD)) || !odbc_poke_val(pwConfigMode, inst_get_config_mode())) {
             inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid pointer");
             return FALSE;
         }
-        *pwConfigMode = inst_get_config_mode();
     }
     return TRUE;
 }
@@ -4830,22 +4860,24 @@ static WINAPI SQLRETURN tt_SQLInstallerErrorW(WORD iError, DWORD *pfErrorCode, L
         }
     }
     if (!found) {
-        if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) *pcbErrorMsg = 0;
-        if (lpszErrorMsg && cbErrorMsgMax > 0 && tt_probe_write(lpszErrorMsg, sizeof(WCHAR))) *lpszErrorMsg = 0;
+        if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) (void)odbc_poke_val(pcbErrorMsg, static_cast<WORD>(0));
+        if (lpszErrorMsg && cbErrorMsgMax > 0 && tt_probe_write(lpszErrorMsg, sizeof(WCHAR))) (void)odbc_poke_val(lpszErrorMsg, static_cast<WCHAR>(0));
         return SQL_NO_DATA_;
     }
-    if (pfErrorCode && tt_probe_write(pfErrorCode, sizeof(DWORD))) *pfErrorCode = rec.code;
+    if (pfErrorCode && tt_probe_write(pfErrorCode, sizeof(DWORD))) (void)odbc_poke_val(pfErrorCode, rec.code);
     WORD len = static_cast<WORD>(std::min<size_t>(rec.msg.size(), 65534));
-    if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) *pcbErrorMsg = len;
+    if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) (void)odbc_poke_val(pcbErrorMsg, len);
 
     bool truncated = false;
     if (!lpszErrorMsg || cbErrorMsgMax == 0) {
         truncated = true;
     } else if (tt_probe_write(lpszErrorMsg, static_cast<size_t>(cbErrorMsgMax) * sizeof(WCHAR))) {
         size_t copy = std::min<size_t>(len, static_cast<size_t>(cbErrorMsgMax - 1));
-        if (copy) memcpy(lpszErrorMsg, rec.msg.data(), copy * sizeof(WCHAR));
-        lpszErrorMsg[copy] = 0;
-        if (len >= cbErrorMsgMax) truncated = true;
+        WCHAR nul = 0;
+        if ((!copy || tt_poke_copy(lpszErrorMsg, rec.msg.data(), copy * sizeof(WCHAR))) &&
+            tt_poke_copy(lpszErrorMsg + copy, &nul, sizeof(nul))) {
+            if (len >= cbErrorMsgMax) truncated = true;
+        }
     }
     return truncated ? SQL_SUCCESS_WITH_INFO_ : SQL_SUCCESS_;
 }
@@ -4864,23 +4896,25 @@ static WINAPI SQLRETURN tt_SQLInstallerError(WORD iError, DWORD *pfErrorCode, LP
         }
     }
     if (!found) {
-        if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) *pcbErrorMsg = 0;
-        if (lpszErrorMsg && cbErrorMsgMax > 0 && tt_probe_write(lpszErrorMsg, 1)) *lpszErrorMsg = 0;
+        if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) (void)odbc_poke_val(pcbErrorMsg, static_cast<WORD>(0));
+        if (lpszErrorMsg && cbErrorMsgMax > 0 && tt_probe_write(lpszErrorMsg, 1)) (void)odbc_poke_val(lpszErrorMsg, static_cast<char>(0));
         return SQL_NO_DATA_;
     }
-    if (pfErrorCode && tt_probe_write(pfErrorCode, sizeof(DWORD))) *pfErrorCode = rec.code;
+    if (pfErrorCode && tt_probe_write(pfErrorCode, sizeof(DWORD))) (void)odbc_poke_val(pfErrorCode, rec.code);
     std::string a = u16_to_a(rec.msg);
     WORD len = static_cast<WORD>(std::min<size_t>(a.size(), 65534));
-    if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) *pcbErrorMsg = len;
+    if (pcbErrorMsg && tt_probe_write(pcbErrorMsg, sizeof(WORD))) (void)odbc_poke_val(pcbErrorMsg, len);
 
     bool truncated = false;
     if (!lpszErrorMsg || cbErrorMsgMax == 0) {
         truncated = true;
     } else if (tt_probe_write(lpszErrorMsg, cbErrorMsgMax)) {
         size_t copy = std::min<size_t>(len, static_cast<size_t>(cbErrorMsgMax - 1));
-        if (copy) memcpy(lpszErrorMsg, a.data(), copy);
-        lpszErrorMsg[copy] = 0;
-        if (len >= cbErrorMsgMax) truncated = true;
+        char nul = 0;
+        if ((!copy || tt_poke_copy(lpszErrorMsg, a.data(), copy)) &&
+            tt_poke_copy(lpszErrorMsg + copy, &nul, 1)) {
+            if (len >= cbErrorMsgMax) truncated = true;
+        }
     }
     return truncated ? SQL_SUCCESS_WITH_INFO_ : SQL_SUCCESS_;
 }
@@ -5193,8 +5227,8 @@ static WINAPI int tt_SQLGetPrivateProfileStringW(LPCWSTR lpszSection, LPCWSTR lp
 {
     inst_clear_errors();
     if (!lpszSection) return 0;
-    if (cbRetBuffer <= 0 || !lpszRetBuffer || !tt_probe_write(lpszRetBuffer, static_cast<size_t>(cbRetBuffer) * sizeof(WCHAR))) return 0;
-    lpszRetBuffer[0] = 0;
+    if (cbRetBuffer <= 0 || !lpszRetBuffer || !tt_probe_write(lpszRetBuffer, static_cast<size_t>(cbRetBuffer) * sizeof(WCHAR)) ||
+        !odbc_poke_val(lpszRetBuffer, static_cast<WCHAR>(0))) return 0;
 
     std::u16string sect, entry, defv, file;
     if (lpszSection && !read_guest_wstr(lpszSection, SQL_NTS_, sect)) return 0;
@@ -5212,8 +5246,8 @@ static WINAPI int tt_SQLGetPrivateProfileStringW(LPCWSTR lpszSection, LPCWSTR lp
 static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszEntry, LPCSTR lpszDefault, LPSTR lpszRetBuffer, int cbRetBuffer, LPCSTR lpszFilename)
 {
     inst_clear_errors();
-    if (cbRetBuffer <= 0 || !lpszRetBuffer || !tt_probe_write(lpszRetBuffer, static_cast<size_t>(cbRetBuffer))) return 0;
-    lpszRetBuffer[0] = 0;
+    if (cbRetBuffer <= 0 || !lpszRetBuffer || !tt_probe_write(lpszRetBuffer, static_cast<size_t>(cbRetBuffer)) ||
+        !odbc_poke_val(lpszRetBuffer, static_cast<char>(0))) return 0;
 
     std::string sect, entry, defv, file;
     if (lpszSection && !read_guest_astr(lpszSection, SQL_NTS_, sect)) return 0;
@@ -5238,27 +5272,29 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
 
     if (!lpszSection || !lpszEntry) {
         /* Multi-sz conversion */
-        int pos = 0;
+        std::string out_a;
         int wpos = 0;
         while (wpos < wn) {
             size_t len = tt_wcslen(wbuf.get() + wpos);
             if (len == 0) break;
             std::string item = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.get() + wpos), len));
             int need = static_cast<int>(item.size()) + 1;
-            if (pos + need + 1 > cbRetBuffer) break;
-            memcpy(lpszRetBuffer + pos, item.data(), item.size());
-            lpszRetBuffer[pos + item.size()] = '\0';
-            pos += need;
+            if (static_cast<int>(out_a.size()) + need + 1 > cbRetBuffer) break;
+            out_a.append(item.data(), item.size());
+            out_a.push_back('\0');
             wpos += static_cast<int>(len) + 1;
         }
-        if (pos < cbRetBuffer) lpszRetBuffer[pos] = '\0';
+        int pos = static_cast<int>(out_a.size());
+        if (pos < cbRetBuffer) out_a.push_back('\0');
+        if (!out_a.empty() && !tt_poke_copy(lpszRetBuffer, out_a.data(), out_a.size())) return 0;
         return pos;
     }
 
     std::string a = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.get()), static_cast<size_t>(wn)));
     size_t copy = std::min<size_t>(a.size(), static_cast<size_t>(cbRetBuffer - 1));
-    if (copy) memcpy(lpszRetBuffer, a.data(), copy);
-    lpszRetBuffer[copy] = '\0';
+    char nul = '\0';
+    if ((copy && !tt_poke_copy(lpszRetBuffer, a.data(), copy)) || !tt_poke_copy(lpszRetBuffer + copy, &nul, 1))
+        return 0;
     return static_cast<int>(copy);
 }
 
@@ -5271,13 +5307,18 @@ static BOOL sql_get_installed_drivers_impl(LPWSTR lpszBuf, WORD cbBufMax, WORD *
     }
     HKEY hk = nullptr;
     if (reg_open_w(HKEY_LOCAL_MACHINE_, u"SOFTWARE\\ODBC\\ODBCINST.INI\\ODBC Drivers", KEY_READ_, &hk) != ERROR_SUCCESS) {
-        if (probe_guest && !tt_probe_write(lpszBuf, 2 * sizeof(WCHAR))) {
-            inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
-            return FALSE;
+        WCHAR z2[2] = { 0, 0 };
+        if (probe_guest) {
+            if (!tt_probe_write(lpszBuf, sizeof(z2)) || !tt_poke_copy(lpszBuf, z2, sizeof(z2))) {
+                inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
+                return FALSE;
+            }
+            if (pcbBufOut && tt_probe_write(pcbBufOut, sizeof(WORD))) (void)odbc_poke_val(pcbBufOut, static_cast<WORD>(1));
+        } else {
+            lpszBuf[0] = 0;
+            lpszBuf[1] = 0;
+            if (pcbBufOut) *pcbBufOut = 1;
         }
-        lpszBuf[0] = 0;
-        lpszBuf[1] = 0;
-        if (pcbBufOut && (!probe_guest || tt_probe_write(pcbBufOut, sizeof(WORD)))) *pcbBufOut = 1;
         return TRUE;
     }
     std::vector<std::pair<std::u16string, std::u16string>> items;
@@ -5550,11 +5591,12 @@ static WINAPI BOOL tt_SQLInstallDriverManagerW(LPWSTR lpszPath, WORD cbPathMax, 
     }
     std::u16string path = get_sysdir_u16();
     WORD len = static_cast<WORD>(path.size());
-    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) (void)odbc_poke_val(pcbPathOut, len);
     if (lpszPath && cbPathMax > len && tt_probe_write(lpszPath, (len + 1) * sizeof(WCHAR))) {
-        memcpy(lpszPath, path.data(), len * sizeof(WCHAR));
-        lpszPath[len] = 0;
-        return TRUE;
+        WCHAR nul = 0;
+        if ((!len || tt_poke_copy(lpszPath, path.data(), len * sizeof(WCHAR))) &&
+            tt_poke_copy(lpszPath + len, &nul, sizeof(nul)))
+            return TRUE;
     }
     return FALSE;
 }
@@ -5568,11 +5610,12 @@ static WINAPI BOOL tt_SQLInstallDriverManager(LPSTR lpszPath, WORD cbPathMax, WO
     }
     std::string path = u16_to_a(get_sysdir_u16());
     WORD len = static_cast<WORD>(path.size());
-    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (pcbPathOut && tt_probe_write(pcbPathOut, sizeof(WORD))) (void)odbc_poke_val(pcbPathOut, len);
     if (lpszPath && cbPathMax > len && tt_probe_write(lpszPath, len + 1)) {
-        memcpy(lpszPath, path.data(), len);
-        lpszPath[len] = '\0';
-        return TRUE;
+        char nul = '\0';
+        if ((!len || tt_poke_copy(lpszPath, path.data(), len)) &&
+            tt_poke_copy(lpszPath + len, &nul, 1))
+            return TRUE;
     }
     return FALSE;
 }
@@ -5580,7 +5623,7 @@ static WINAPI BOOL tt_SQLInstallDriverManager(LPSTR lpszPath, WORD cbPathMax, WO
 static WINAPI BOOL tt_SQLRemoveDriverManager(DWORD *pdwUsageCount)
 {
     inst_clear_errors();
-    if (pdwUsageCount && tt_probe_write(pdwUsageCount, sizeof(DWORD))) *pdwUsageCount = 1;
+    if (pdwUsageCount && tt_probe_write(pdwUsageCount, sizeof(DWORD))) (void)odbc_poke_val(pdwUsageCount, static_cast<DWORD>(1));
     return TRUE;
 }
 
@@ -5903,7 +5946,7 @@ static WINAPI BOOL tt_SQLConfigDriverW(HWND hwndParent, WORD fRequest, LPCWSTR l
 {
     (void)lpszMsg; (void)cbMsgMax;
     inst_clear_errors();
-    if (pcbMsgOut && tt_probe_write(pcbMsgOut, sizeof(WORD))) *pcbMsgOut = 0;
+    if (pcbMsgOut && tt_probe_write(pcbMsgOut, sizeof(WORD))) (void)odbc_poke_val(pcbMsgOut, static_cast<WORD>(0));
     std::u16string drv;
     if (!lpszDriver || !read_guest_wstr(lpszDriver, SQL_NTS_, drv) || drv.empty()) {
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
@@ -5951,7 +5994,7 @@ static WINAPI BOOL tt_SQLConfigDriver(HWND hwndParent, WORD fRequest, LPCSTR lps
 {
     (void)lpszMsg; (void)cbMsgMax;
     inst_clear_errors();
-    if (pcbMsgOut && tt_probe_write(pcbMsgOut, sizeof(WORD))) *pcbMsgOut = 0;
+    if (pcbMsgOut && tt_probe_write(pcbMsgOut, sizeof(WORD))) (void)odbc_poke_val(pcbMsgOut, static_cast<WORD>(0));
     std::string drv, args;
     if (!lpszDriver || !read_guest_astr(lpszDriver, SQL_NTS_, drv) || drv.empty()) {
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
@@ -6252,11 +6295,10 @@ static WINAPI BOOL tt_SQLReadFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName,
 
     WORD len = static_cast<WORD>(std::min<size_t>(val.size(), 65534));
     if (pcbString) {
-        if (!tt_probe_write(pcbString, sizeof(WORD))) {
+        if (!tt_probe_write(pcbString, sizeof(WORD)) || !odbc_poke_val(pcbString, len)) {
             inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid output length pointer");
             return FALSE;
         }
-        *pcbString = len;
     }
     if (lpszString && cbString > 0) {
         if (!tt_probe_write(lpszString, static_cast<size_t>(cbString) * sizeof(WCHAR))) {
@@ -6264,8 +6306,12 @@ static WINAPI BOOL tt_SQLReadFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName,
             return FALSE;
         }
         size_t copy = std::min<size_t>(val.size(), static_cast<size_t>(cbString - 1));
-        if (copy) memcpy(lpszString, val.data(), copy * sizeof(WCHAR));
-        lpszString[copy] = 0;
+        WCHAR nul = 0;
+        if ((copy && !tt_poke_copy(lpszString, val.data(), copy * sizeof(WCHAR))) ||
+            !tt_poke_copy(lpszString + copy, &nul, sizeof(nul))) {
+            inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid output buffer");
+            return FALSE;
+        }
     }
     return TRUE;
 }
@@ -6286,11 +6332,10 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
     std::string val = u16_to_a(val_w);
     WORD len = static_cast<WORD>(std::min<size_t>(val.size(), 65534));
     if (pcbString) {
-        if (!tt_probe_write(pcbString, sizeof(WORD))) {
+        if (!tt_probe_write(pcbString, sizeof(WORD)) || !odbc_poke_val(pcbString, len)) {
             inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid output length pointer");
             return FALSE;
         }
-        *pcbString = len;
     }
     if (lpszString && cbString > 0) {
         if (!tt_probe_write(lpszString, static_cast<size_t>(cbString))) {
@@ -6298,8 +6343,12 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
             return FALSE;
         }
         size_t copy = std::min<size_t>(val.size(), static_cast<size_t>(cbString - 1));
-        if (copy) memcpy(lpszString, val.data(), copy);
-        lpszString[copy] = '\0';
+        char nul = '\0';
+        if ((copy && !tt_poke_copy(lpszString, val.data(), copy)) ||
+            !tt_poke_copy(lpszString + copy, &nul, 1)) {
+            inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid output buffer");
+            return FALSE;
+        }
     }
     return TRUE;
 }

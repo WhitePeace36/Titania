@@ -831,23 +831,24 @@ ustr subst(const Inf *f, const ustr &text)
 /* copy out with SetupAPI buffer semantics: sizes in characters including the terminator */
 BOOL out_w(const ustr &s, WCHAR *buf, DWORD size, DWORD *req)
 {
-    if (req && !tt_mem_writable(req, sizeof *req)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (req) *req = (DWORD)s.size() + 1;
+    DWORD need = (DWORD)s.size() + 1;
+    if (req && (!tt_mem_writable(req, sizeof *req) || !tt_poke(req, need))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!buf) return TRUE;
     if (size <= s.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(buf, (s.size() + 1) * sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    memcpy(buf, s.c_str(), (s.size() + 1) * 2);
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    if (!tt_mem_writable(buf, bytes) || !tt_poke_copy(buf, s.c_str(), bytes)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 BOOL out_a(const ustr &s, char *buf, DWORD size, DWORD *req)
 {
     if (req && !tt_mem_writable(req, sizeof *req)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     std::string a = u16_to_ansi(s);
-    if (req) *req = (DWORD)a.size() + 1;
+    DWORD need = (DWORD)a.size() + 1;
+    if (req && !tt_poke(req, need)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!buf) return TRUE;
     if (size <= a.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(buf, a.size() + 1)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    memcpy(buf, a.c_str(), a.size() + 1);
+    size_t bytes = a.size() + 1;
+    if (!tt_mem_writable(buf, bytes) || !tt_poke_copy(buf, a.c_str(), bytes)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 
@@ -9446,18 +9447,20 @@ WINAPI DWORD tt_RetrieveServiceConfig(HANDLE hsvc, void **cfg_out)
 WINAPI DWORD tt_MultiSzFromSearchControl(DWORD search_ctrl, WCHAR *msz, DWORD *len_out)
 {
     (void)search_ctrl;
-    if (!len_out || !tt_mem_writable(len_out, sizeof(*len_out))) return ERR_INVALID_PARAMETER;
+    DWORD cap = 0;
+    if (!len_out || !tt_mem_writable(len_out, sizeof(*len_out)) || !tt_peek_copy(&cap, len_out, sizeof(cap)))
+        return ERR_INVALID_PARAMETER;
     ustr dir = windows_dir() + u"\\inf";
     DWORD need = (DWORD)dir.size() + 2;
-    DWORD cap = *len_out;
-    *len_out = need;
+    if (!tt_poke(len_out, need)) return ERR_INVALID_PARAMETER;
     if (!msz || cap < need) return ERR_INSUFFICIENT_BUFFER;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt_mem_writable(msz, bytes))
         return ERR_INVALID_USER_BUFFER;
-    memcpy(msz, dir.c_str(), dir.size() * sizeof(WCHAR));
-    msz[dir.size()] = 0;
-    msz[dir.size() + 1] = 0;
+    WCHAR z2[2] = { 0, 0 };
+    if (!tt_poke_copy(msz, dir.c_str(), dir.size() * sizeof(WCHAR)) ||
+        !tt_poke_copy(msz + dir.size(), z2, sizeof(z2)))
+        return ERR_INVALID_USER_BUFFER;
     return 0;
 }
 
@@ -9477,12 +9480,12 @@ WINAPI DWORD tt_SearchForInfFile(const WCHAR *inf_name, const void *find_data, D
     }
     if (found.empty()) return ERR_FILE_NOT_FOUND;
     UINT need = (UINT)found.size() + 1;
-    if (req_size) *req_size = need;
+    if (req_size && !tt_poke(req_size, need)) return ERR_INVALID_USER_BUFFER;
     if (!full_path_out || out_size < need) return ERR_INSUFFICIENT_BUFFER;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)out_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(full_path_out, bytes))
+    if (!tt::checked_mul((size_t)out_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(full_path_out, bytes) ||
+        !tt_poke_copy(full_path_out, found.c_str(), (size_t)need * sizeof(WCHAR)))
         return ERR_INVALID_USER_BUFFER;
-    memcpy(full_path_out, found.c_str(), (size_t)need * sizeof(WCHAR));
     return 0;
 }
 
@@ -9606,14 +9609,14 @@ WINAPI const WCHAR *tt_pSetupDirectoryIdToPath(const WCHAR *subdir, UINT *id, co
     if (!dirid_path(nullptr, (int)*id, base)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     if (!sub.empty()) base = join(base, sub);
     DWORD need = (DWORD)base.size() + 1;
-    if (req) *req = need;
+    if (req && !tt_poke(req, need)) { set_error(ERR_INVALID_USER_BUFFER); return nullptr; }
     if (!buf || buf_size < need) { set_error(ERR_INSUFFICIENT_BUFFER); return nullptr; }
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
+    if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes) ||
+        !tt_poke_copy(buf, base.c_str(), (size_t)need * sizeof(WCHAR))) {
         set_error(ERR_INVALID_USER_BUFFER);
         return nullptr;
     }
-    memcpy(buf, base.c_str(), (size_t)need * sizeof(WCHAR));
     set_error(0);
     return buf;
 }
@@ -9624,12 +9627,12 @@ WINAPI DWORD tt_pSetupGetOsLoaderDriveAndPath(BOOL force_path, WCHAR *buf, DWORD
     if (req && !tt_mem_writable(req, sizeof(*req))) return ERR_INVALID_USER_BUFFER;
     const ustr root = u"C:\\";
     DWORD need = (DWORD)root.size() + 1;
-    if (req) *req = need;
+    if (req && !tt_poke(req, need)) return ERR_INVALID_USER_BUFFER;
     if (!buf || buf_size < need) return ERR_INSUFFICIENT_BUFFER;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+    if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes) ||
+        !tt_poke_copy(buf, root.c_str(), (size_t)need * sizeof(WCHAR)))
         return ERR_INVALID_USER_BUFFER;
-    memcpy(buf, root.c_str(), (size_t)need * sizeof(WCHAR));
     return 0;
 }
 
@@ -9807,21 +9810,23 @@ static WINAPI BOOL tt_SetupDiApplyPowerScheme(void)
 { set_error(0); return TRUE; }
 static bool resolve_models_section(void *ctx_p, const void *alt, ustr &actual_out)
 {
-    if (!ctx_p || !tt_mem_readable(ctx_p, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return false; }
     INFCONTEXT ctx{};
-    memcpy(&ctx, ctx_p, sizeof(ctx));
+    if (!ctx_p || !tt_mem_readable(ctx_p, sizeof(ctx)) || !tt_peek_copy(&ctx, ctx_p, sizeof(ctx))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return false;
+    }
     DWORD plat = 2 /* VER_PLATFORM_WIN32_NT */, maj = 10, min = 0;
     WORD arch = TT_64 ? 9 /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0 /* PROCESSOR_ARCHITECTURE_INTEL */;
     if (alt) {
-        if (!tt_mem_readable(alt, sizeof(SP_ALTPLATFORM_INFO_V1_))) { set_error(ERR_INVALID_USER_BUFFER); return false; }
-        DWORD cb = 0;
-        memcpy(&cb, alt, 4);
-        if (cb != sizeof(SP_ALTPLATFORM_INFO_V1_) && cb != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
+        SP_ALTPLATFORM_INFO_V1_ v1{};
+        if (!tt_mem_readable(alt, sizeof(v1)) || !tt_peek_copy(&v1, alt, sizeof(v1))) {
             set_error(ERR_INVALID_USER_BUFFER);
             return false;
         }
-        SP_ALTPLATFORM_INFO_V1_ v1{};
-        memcpy(&v1, alt, sizeof(v1));
+        if (v1.cbSize != sizeof(SP_ALTPLATFORM_INFO_V1_) && v1.cbSize != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return false;
+        }
         if (v1.Platform != 1 && v1.Platform != 2) { set_error(ERR_INVALID_PARAMETER); return false; }
         plat = v1.Platform; maj = v1.MajorVersion; min = v1.MinorVersion; arch = v1.ProcessorArchitecture;
     }
@@ -9902,16 +9907,16 @@ static WINAPI BOOL tt_SetupDiGetActualModelsSectionA(void *ctx, void *alt, char 
 static WINAPI BOOL tt_SetupDiLoadDeviceIcon(void *devinfo, void *devdata, UINT cx, UINT cy, DWORD flags, HICON *icon_out)
 {
     (void)flags;
-    if (!icon_out || !tt_mem_writable(icon_out, sizeof(HICON))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    *icon_out = nullptr;
+    if (!icon_out || !tt_mem_writable(icon_out, sizeof(HICON)) || !tt_poke(icon_out, (HICON)nullptr)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     /* Win11 26100 (S147-RP-09): invalid/NULL devinfo or NULL devdata falls back to the default class icon. */
     GUID cls = {};
     if (devinfo && devinfo != (void *)(intptr_t)-1 && devdata) {
-        if (!tt_mem_readable(devdata, 28)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        BYTE dd[28];
+        if (!tt_mem_readable(devdata, sizeof dd) || !tt_peek_copy(dd, devdata, sizeof dd)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         DWORD cb = 0;
-        memcpy(&cb, devdata, sizeof cb);
+        memcpy(&cb, dd, sizeof cb);
         if (cb < 28) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
-        memcpy(&cls, (const BYTE *)devdata + 4, sizeof cls);
+        memcpy(&cls, dd + 4, sizeof cls);
     }
     auto load_cls = (BOOL (WINAPI *)(const GUID *, HANDLE *, INT *))tt_builtin_lookup("setupapi", "SetupDiLoadClassIcon");
     if (!load_cls) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -9924,7 +9929,12 @@ static WINAPI BOOL tt_SetupDiLoadDeviceIcon(void *devinfo, void *devdata, UINT c
                 hico = resized;
         }
     }
-    *icon_out = (HICON)hico;
+    if (!tt_poke(icon_out, (HICON)hico)) {
+        if (auto destroy_icon = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("user32", "DestroyIcon"))
+            destroy_icon(hico);
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     set_error(0);
     return TRUE;
 }
@@ -10090,15 +10100,16 @@ static BOOL verify_inf(const ustr &name, void *signer_out, bool wide)
         constexpr DWORD kV1A = 4u + 3u * MAX_PATH_,      kV2A = kV1A + 4u;
         DWORD ok1 = wide ? kV1W : kV1A, ok2 = wide ? kV2W : kV2A;
         if ((cb != ok1 && cb != ok2) || !tt_mem_writable(signer_out, cb)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-        memset((uint8_t *)signer_out + 4, 0, cb - 4);
+        if (!tt_poke_zero((uint8_t *)signer_out + 4, cb - 4)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         if (wide) {
-            WCHAR *dst = (WCHAR *)((uint8_t *)signer_out + 4);
+            WCHAR tmp[MAX_PATH_] = {};
             size_t n = std::min<size_t>(resolved.size(), MAX_PATH_ - 1);
-            memcpy(dst, resolved.data(), n * sizeof(WCHAR));
-            dst[n] = 0;
+            memcpy(tmp, resolved.data(), n * sizeof(WCHAR));
+            if (!tt_poke_copy((uint8_t *)signer_out + 4, tmp, (n + 1) * sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         } else {
-            char *dst = (char *)((uint8_t *)signer_out + 4);
-            tt_utf16_to_acp_cut((const WCHAR *)resolved.c_str(), resolved.size(), dst, MAX_PATH_);
+            char tmp[MAX_PATH_] = {};
+            tt_utf16_to_acp_cut((const WCHAR *)resolved.c_str(), resolved.size(), tmp, MAX_PATH_);
+            if (!tt_poke_copy((uint8_t *)signer_out + 4, tmp, strlen(tmp) + 1)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         }
     }
     set_error(0);

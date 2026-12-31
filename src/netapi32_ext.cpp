@@ -2326,18 +2326,18 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
     LSA_FOREST_TRUST_INFORMATION_ **merged_fti)
 {
     if (!domain_name || !new_fti || !merged_fti) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(merged_fti, sizeof(LSA_FOREST_TRUST_INFORMATION_ *)))
+    if (!tt_mem_writable(merged_fti, sizeof(LSA_FOREST_TRUST_INFORMATION_ *)) ||
+        !tt_poke(merged_fti, (LSA_FOREST_TRUST_INFORMATION_ *)nullptr))
         return ERROR_NOACCESS;
-    *merged_fti = nullptr;
     std::u16string dom;
     if (!read_guest_wstr(domain_name, dom, 256)) return ERROR_NOACCESS;
     if (dom.empty()) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(new_fti, sizeof(LSA_FOREST_TRUST_INFORMATION_))) return ERROR_NOACCESS;
-    if (old_fti && !tt_mem_readable(old_fti, sizeof(LSA_FOREST_TRUST_INFORMATION_))) return ERROR_NOACCESS;
 
     LSA_FOREST_TRUST_INFORMATION_ new_hdr{}, old_hdr{};
-    memcpy(&new_hdr, new_fti, sizeof(new_hdr));
-    if (old_fti) memcpy(&old_hdr, old_fti, sizeof(old_hdr));
+    if (!tt_mem_readable(new_fti, sizeof(new_hdr)) || !tt_peek_copy(&new_hdr, new_fti, sizeof(new_hdr)))
+        return ERROR_NOACCESS;
+    if (old_fti && (!tt_mem_readable(old_fti, sizeof(old_hdr)) || !tt_peek_copy(&old_hdr, old_fti, sizeof(old_hdr))))
+        return ERROR_NOACCESS;
 
     ULONG ncount = new_hdr.RecordCount;
     ULONG ocount = old_fti ? old_hdr.RecordCount : 0;
@@ -2350,18 +2350,18 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
         if (!new_hdr.Entries || !tt::checked_mul((size_t)ncount, sizeof(LSA_FOREST_TRUST_RECORD_ *), &b) ||
             !tt_mem_readable(new_hdr.Entries, b))
             return new_hdr.Entries ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
-        if (!tt::try_alloc_probe(b)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt::try_vec_grow(new_ptrs, ncount)) return ERROR_NOT_ENOUGH_MEMORY;
         new_ptrs.resize(ncount);
-        memcpy(new_ptrs.data(), new_hdr.Entries, b);
+        if (!tt_peek_copy(new_ptrs.data(), new_hdr.Entries, b)) return ERROR_NOACCESS;
     }
     if (ocount > 0) {
         size_t b = 0;
         if (!old_hdr.Entries || !tt::checked_mul((size_t)ocount, sizeof(LSA_FOREST_TRUST_RECORD_ *), &b) ||
             !tt_mem_readable(old_hdr.Entries, b))
             return old_hdr.Entries ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
-        if (!tt::try_alloc_probe(b)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt::try_vec_grow(old_ptrs, ocount)) return ERROR_NOT_ENOUGH_MEMORY;
         old_ptrs.resize(ocount);
-        memcpy(old_ptrs.data(), old_hdr.Entries, b);
+        if (!tt_peek_copy(old_ptrs.data(), old_hdr.Entries, b)) return ERROR_NOACCESS;
     }
 
     struct RecCopy {
@@ -2389,16 +2389,18 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
         if (!us.Buffer) return ERROR_INVALID_PARAMETER;
         if (!tt_mem_readable(us.Buffer, us.Length)) return ERROR_NOACCESS;
         if (!charge_payload(us.Length)) return ERROR_NOT_ENOUGH_MEMORY;
-        out.assign(reinterpret_cast<const char16_t *>(us.Buffer), us.Length / sizeof(WCHAR));
+        size_t wlen = us.Length / sizeof(WCHAR);
+        if (!tt::try_str_reset_resize(out, wlen)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_peek_copy(&out[0], us.Buffer, us.Length)) { out.clear(); return ERROR_NOACCESS; }
         return NERR_Success_;
     };
     std::vector<RecCopy> recs;
     auto collect = [&](const std::vector<LSA_FOREST_TRUST_RECORD_ *> &ptrs) -> DWORD {
         for (LSA_FOREST_TRUST_RECORD_ *r : ptrs) {
-            if (!r || !tt_mem_readable(r, sizeof(LSA_FOREST_TRUST_RECORD_)))
-                return r ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+            if (!r) return ERROR_INVALID_PARAMETER;
             LSA_FOREST_TRUST_RECORD_ rec{};
-            memcpy(&rec, r, sizeof(rec));
+            if (!tt_mem_readable(r, sizeof(rec)) || !tt_peek_copy(&rec, r, sizeof(rec)))
+                return ERROR_NOACCESS;
             RecCopy c;
             c.flags = rec.Flags;
             c.type  = rec.ForestTrustType;
@@ -2409,15 +2411,15 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
             } else if (c.type == 2) {
                 const auto &di = rec.ForestTrustData.DomainInfo;
                 if (di.Sid) {
-                    if (!tt_mem_readable(di.Sid, 8)) return ERROR_NOACCESS;
                     BYTE sid_hdr[8];
-                    memcpy(sid_hdr, di.Sid, 8);
+                    if (!tt_mem_readable(di.Sid, 8) || !tt_peek_copy(sid_hdr, di.Sid, 8)) return ERROR_NOACCESS;
                     if (sid_hdr[0] != 1 || sid_hdr[1] > 15) return ERROR_INVALID_PARAMETER;
                     size_t slen = 8u + 4u * (size_t)sid_hdr[1];
                     if (!tt_mem_readable(di.Sid, slen)) return ERROR_NOACCESS;
-                    if (!charge_payload(slen)) return ERROR_NOT_ENOUGH_MEMORY;
+                    if (!charge_payload(slen) || !tt::try_vec_grow(c.sid, slen)) return ERROR_NOT_ENOUGH_MEMORY;
                     c.sid.resize(slen);
-                    memcpy(c.sid.data(), di.Sid, slen);
+                    if (!tt_peek_copy(c.sid.data(), di.Sid, slen)) return ERROR_NOACCESS;
+                    if (c.sid[0] != 1 || c.sid[1] != sid_hdr[1]) return ERROR_INVALID_PARAMETER;
                 }
                 DWORD sr = read_lsa_ustr(di.DnsName, c.dns_name);
                 if (sr != NERR_Success_) return sr;
@@ -2428,8 +2430,9 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
                 if (bd.Length > 0) {
                     if (!bd.Buffer) return ERROR_INVALID_PARAMETER;
                     if (!tt_mem_readable(bd.Buffer, bd.Length)) return ERROR_NOACCESS;
-                    if (!charge_payload(bd.Length) || !tt::try_alloc_probe(bd.Length)) return ERROR_NOT_ENOUGH_MEMORY;
-                    c.bin_data.assign(bd.Buffer, bd.Buffer + bd.Length);
+                    if (!charge_payload(bd.Length) || !tt::try_vec_grow(c.bin_data, bd.Length)) return ERROR_NOT_ENOUGH_MEMORY;
+                    c.bin_data.resize(bd.Length);
+                    if (!tt_peek_copy(c.bin_data.data(), bd.Buffer, bd.Length)) return ERROR_NOACCESS;
                 }
             }
             bool dup = false;
@@ -2445,7 +2448,10 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
                     if (e.bin_data == c.bin_data) { dup = true; break; }
                 }
             }
-            if (!dup) recs.push_back(std::move(c));
+            if (!dup) {
+                if (!tt::try_vec_grow(recs, recs.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+                recs.push_back(std::move(c));
+            }
         }
         return NERR_Success_;
     };
@@ -2507,7 +2513,10 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
             }
         }
     }
-    *merged_fti = out;
+    if (!tt_poke(merged_fti, out)) {
+        tt_heap_free(out);
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 

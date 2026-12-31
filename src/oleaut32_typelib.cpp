@@ -1921,29 +1921,34 @@ struct ResolveFrame {
     const TYPEDESC *td;
     const ResolveFrame *prev;
 };
-HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec = nullptr, const ResolveFrame *seen = nullptr)
+HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec = nullptr, const ResolveFrame *seen = nullptr, const TYPEDESC *td_key = nullptr)
 {
     r.iface = false; r.iid = IID_IUnknown;
     if (tt_stack_ends(65536)) return TYPE_E_ELEMENTNOTFOUND;
+    const TYPEDESC *key = td_key ? td_key : &td;
     for (const ResolveFrame *f = seen; f; f = f->prev) {
-        if (f->td == &td) return TYPE_E_ELEMENTNOTFOUND;
+        if (f->td == key) return TYPE_E_ELEMENTNOTFOUND;
         if (td.vt == VT_USERDEFINED && f->has_href && f->owner == owner && f->href == td.hreftype)
             return TYPE_E_ELEMENTNOTFOUND;
     }
-    ResolveFrame frame{ owner, td.vt == VT_USERDEFINED ? td.hreftype : 0u, td.vt == VT_USERDEFINED, &td, seen };
+    ResolveFrame frame{ owner, td.vt == VT_USERDEFINED ? td.hreftype : 0u, td.vt == VT_USERDEFINED, key, seen };
     if (td.vt == VT_PTR) {
-        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC))) return DISP_E_BADVARTYPE;
-        if (td.lptdesc->vt == VT_USERDEFINED) {   /* IFoo *: the interface */
-            HRESULT hr = resolve(owner, *td.lptdesc, r, nullptr, &frame);
+        TYPEDESC sub{};
+        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC)) || !tt_peek_copy(&sub, td.lptdesc, sizeof(TYPEDESC)))
+            return DISP_E_BADVARTYPE;
+        if (sub.vt == VT_USERDEFINED) {   /* IFoo *: the interface */
+            HRESULT hr = resolve(owner, sub, r, nullptr, &frame, td.lptdesc);
             if (hr < 0 || r.iface) return hr;
             r.vt = VT_PTR; r.iface = false;
             return S_OK;
         }
     }
     if (td.vt == VT_SAFEARRAY) {   /* SAFEARRAY(T): VT_ARRAY | T, as a VARIANT carries it (review 110-2 F3) */
-        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC))) return DISP_E_BADVARTYPE;
+        TYPEDESC sub{};
+        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC)) || !tt_peek_copy(&sub, td.lptdesc, sizeof(TYPEDESC)))
+            return DISP_E_BADVARTYPE;
         RType e;
-        HRESULT hr = resolve(owner, *td.lptdesc, e, nullptr, &frame);
+        HRESULT hr = resolve(owner, sub, e, nullptr, &frame, td.lptdesc);
         if (hr < 0) return hr;
         if (e.vt & (VT_ARRAY | VT_BYREF) || e.vt == VT_PTR || e.vt == VT_CARRAY || e.vt == VT_VOID) return DISP_E_BADVARTYPE;
         r.vt = (VARTYPE)(VT_ARRAY | e.vt);
@@ -1982,7 +1987,8 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec 
     };
     auto *ah = new (std::nothrow) TypeAttrHold{ ref, a };
     tt::UnwindUndo a_undo(ah, TypeAttrHold::drop);
-    if (!tt_mem_readable(a, sizeof(TYPEATTR))) {
+    TYPEATTR attr{};
+    if (!tt_mem_readable(a, sizeof(TYPEATTR)) || !tt_peek_copy(&attr, a, sizeof(TYPEATTR))) {
         a_undo.end();
         delete ah;
         { tt::AppCall app; ref->ReleaseTypeAttr(a); }
@@ -1990,17 +1996,17 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec 
         tt::com_release_safe(ref);
         return E_POINTER;
     }
-    switch (a->typekind) {
-    case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, rec, &frame); break;
+    switch (attr.typekind) {
+    case TKIND_ALIAS: hr = resolve(ref, attr.tdescAlias, r, rec, &frame, &a->tdescAlias); break;
     case TKIND_ENUM: r.vt = VT_I4; break;
-    case TKIND_INTERFACE: r.vt = (a->wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; r.iface = true; r.iid = a->guid; break;
-    case TKIND_DISPATCH: r.vt = VT_DISPATCH; r.iface = true; r.iid = a->guid; break;
+    case TKIND_INTERFACE: r.vt = (attr.wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; r.iface = true; r.iid = attr.guid; break;
+    case TKIND_DISPATCH: r.vt = VT_DISPATCH; r.iface = true; r.iid = attr.guid; break;
     case TKIND_COCLASS: {
         r.vt = VT_UNKNOWN; r.iface = true;
         HREFTYPE def_hr = 0, first_hr = 0;
         bool has_def = false, has_first = false;
-        if (a->cImplTypes && tt_probe_com_slots(ref, { 8, 9 }, false)) {
-            for (UINT i = 0; i < a->cImplTypes; i++) {
+        if (attr.cImplTypes && tt_probe_com_slots(ref, { 8, 9 }, false)) {
+            for (UINT i = 0; i < attr.cImplTypes; i++) {
                 INT fl = 0;
                 HRESULT fhr;
                 { tt::AppCall app; fhr = ref->GetImplTypeFlags(i, &fl); }
@@ -2024,9 +2030,10 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec 
                     HRESULT ahr;
                     { tt::AppCall app; ahr = iti->GetTypeAttr(&ia); }
                     if (ahr >= 0 && ia) {
-                        if (tt_mem_readable(ia, sizeof(TYPEATTR))) {
-                            r.iid = ia->guid;
-                            r.vt = (ia->typekind == TKIND_DISPATCH || (ia->wTypeFlags & TYPEFLAG_FDISPATCHABLE)) ? VT_DISPATCH : VT_UNKNOWN;
+                        TYPEATTR iattr{};
+                        if (tt_mem_readable(ia, sizeof(TYPEATTR)) && tt_peek_copy(&iattr, ia, sizeof(TYPEATTR))) {
+                            r.iid = iattr.guid;
+                            r.vt = (iattr.typekind == TKIND_DISPATCH || (iattr.wTypeFlags & TYPEFLAG_FDISPATCHABLE)) ? VT_DISPATCH : VT_UNKNOWN;
                         }
                         { tt::AppCall app; iti->ReleaseTypeAttr(ia); }
                     }
@@ -2039,7 +2046,7 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, ITypeInfo **rec 
     }
     case TKIND_RECORD: case TKIND_UNION:
         r.vt = VT_RECORD;
-        if (rec && a->typekind == TKIND_RECORD && !*rec && tt::com_addref_safe(ref)) *rec = ref;   /* the record's type, for IRecordInfo */
+        if (rec && attr.typekind == TKIND_RECORD && !*rec && tt::com_addref_safe(ref)) *rec = ref;   /* the record's type, for IRecordInfo */
         break;
     default: hr = DISP_E_BADVARTYPE; break;
     }
@@ -2096,11 +2103,14 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
     RType r;
     HRESULT hr;
     if (td.vt == VT_PTR) {
+        TYPEDESC sub{};
+        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC)) || !tt_peek_copy(&sub, td.lptdesc, sizeof(TYPEDESC)))
+            return DISP_E_BADVARTYPE;
         ITypeInfo *rti = nullptr;
-        hr = resolve(owner, *td.lptdesc, r, &rti);
+        hr = resolve(owner, sub, r, &rti, nullptr, td.lptdesc);
         struct SafeTiRel { ITypeInfo *&p; ~SafeTiRel() { tt::com_release_safe(p); } } rti_ref{rti};
         if (hr < 0) return hr;
-        if (!(r.iface && td.lptdesc->vt == VT_USERDEFINED)) {   /* (IFoo * is the interface itself, below) */
+        if (!(r.iface && sub.vt == VT_USERDEFINED)) {   /* (IFoo * is the interface itself, below) */
             VARTYPE want = r.vt;
             vt = (VARTYPE)(VT_BYREF | want);
             if (want == VT_VARIANT) {
@@ -2557,9 +2567,11 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         }
         if (p.flags & PARAMFLAG_FRETVAL) {
             RType r;
-            if (p.td.vt != VT_PTR) { hr = DISP_E_BADVARTYPE; break; }
+            TYPEDESC sub{};
+            if (p.td.vt != VT_PTR || !p.td.lptdesc || !tt_mem_readable(p.td.lptdesc, sizeof(TYPEDESC)) ||
+                !tt_peek_copy(&sub, p.td.lptdesc, sizeof(TYPEDESC))) { hr = DISP_E_BADVARTYPE; break; }
             ITypeInfo *rti = nullptr;
-            hr = resolve(ti, *p.td.lptdesc, r, &rti);
+            hr = resolve(ti, sub, r, &rti, nullptr, p.td.lptdesc);
             if (hr >= 0 && r.vt == VT_RECORD) {   /* a UDT: the callee fills a record of the type's size (review 110-2 F3) */
                 hr = rti ? tt_GetRecordInfoFromTypeInfo(rti, &ist->rv_rec) : DISP_E_BADVARTYPE;   /* (a union has none) */
                 if (hr >= 0) {
@@ -4719,7 +4731,12 @@ private:
         if (hr < 0) return hr;
         if (msg.cbBuffer) {
             if (!msg.Buffer || !tt_mem_readable(msg.Buffer, msg.cbBuffer)) return E_UNEXPECTED_OA;
-            if (!rep.append(msg.Buffer, msg.cbBuffer)) return E_OUTOFMEMORY;
+            size_t old_sz = rep.size(), new_sz = 0;
+            if (__builtin_add_overflow(old_sz, (size_t)msg.cbBuffer, &new_sz) || !rep.resize(new_sz)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(rep.data() + old_sz, msg.Buffer, msg.cbBuffer)) {
+                rep.resize(old_sz);
+                return E_UNEXPECTED_OA;
+            }
         }
         return S_OK;
     }
