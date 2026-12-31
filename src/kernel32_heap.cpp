@@ -4518,7 +4518,7 @@ static WINAPI TT_NOSP HANDLE tt_GetProcessHeap(void)
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f | 0x1000u /* HEAP_CLASS_1 */, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed
  * before, too) fails with ERROR_INVALID_HANDLE. Bug: TRUE for anything */
-static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val);
+static bool __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val);
 
 static WINAPI BOOL tt_HeapDestroy(HANDLE h)
 {
@@ -4829,7 +4829,7 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         if (val != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
         if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed || x->external_base) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         xheap_request_lfh(x);
-        heap_compat_set(h, 2u);
+        if (!heap_compat_set(h, 2u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         return TRUE;
     }
     case 1: __atomic_store_n(&g_heap_term_on_corrupt, true, __ATOMIC_RELAXED); return TRUE;
@@ -5599,10 +5599,19 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE 
         if (add_ui) memset((uint8_t *)p + n + tail_sz, 0, 2 * sizeof(void *));
     }
     if (!has_user_flags) return p;
+    bool inserted = false;
     pthread_mutex_lock(&g_heap_meta_lock);
-    g_heap_user_info[p] = heap_user_info_{ h, NULL, flags & 0xE00u, add_ui, n + tail_sz };
-    heap_user_info_bloom_add_locked(p);
+    if (g_heap_user_info.count(p) || tt::try_hash_insert_probe(g_heap_user_info)) {
+        g_heap_user_info[p] = heap_user_info_{ h, NULL, flags & 0xE00u, add_ui, n + tail_sz };
+        heap_user_info_bloom_add_locked(p);
+        inserted = true;
+    }
     pthread_mutex_unlock(&g_heap_meta_lock);
+    if (!inserted) {
+        tt_HeapFree(h, flags & 1u, p);
+        heap_no_memory(h, flags);
+        return NULL;
+    }
     return p;
 }
 
@@ -5707,11 +5716,16 @@ static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::
     tt_ntdll_heap_destroy_hook(h, to_free);
 }
 
-static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
+static bool __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
 {
+    bool ok = false;
     pthread_mutex_lock(&g_heap_meta_lock);
-    g_heap_compat[h] = val;
+    if (g_heap_compat.count(h) || tt::try_hash_insert_probe(g_heap_compat)) {
+        g_heap_compat[h] = val;
+        ok = true;
+    }
     pthread_mutex_unlock(&g_heap_meta_lock);
+    return ok;
 }
 
 struct RTL_HEAP_PARAMETERS_ {
@@ -5908,7 +5922,7 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         if (val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
         if ((x->flags & 1) || x->fixed || x->external_base) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
         xheap_request_lfh(x);
-        heap_compat_set(h, 2u);
+        if (!heap_compat_set(h, 2u)) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
         return 0;
     }
     if (cls == 1 /* HeapEnableTerminationOnCorruption */) { __atomic_store_n(&g_heap_term_on_corrupt, true, __ATOMIC_RELAXED); return 0; }

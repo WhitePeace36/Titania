@@ -2113,17 +2113,21 @@ static DWORD g_rna_ip_info = 0;
 static DWORD g_ras_nqm_state = 0;
 
 struct DdmPbkContext {
+    uint64_t seq = 0;
     std::u16string book;
     std::u16string entry;
 };
 static std::unordered_map<void *, DdmPbkContext> g_ddm_ctxs;
+static uint64_t g_next_ddm_ctx_seq = 1u;
 
 struct RasScriptSession {
+    uint64_t seq = 0;
     HANDLE conn = nullptr;
     std::vector<BYTE> tx;
 };
 static std::unordered_map<void *, RasScriptSession> g_ras_scripts;
 static uintptr_t g_next_ras_script = 0x52530001u;
+static uint64_t g_next_ras_script_seq = 1u;
 struct RasNotifCtx {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<uint32_t> refs{1};
@@ -2595,9 +2599,8 @@ static WINAPI DWORD tt_DDMGetEapInfo(void *a1, void *a2, void *a3)
 static WINAPI DWORD tt_DDMGetEapUserIdentityW(const WCHAR *b, const WCHAR *e, DWORD f, HWND h, void **id) { return tt_RasGetEapUserIdentityW(b, e, f, h, id); }
 static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3)
 {
-    if (!a2 || !a3 || !tt_mem_writable(a3, sizeof(void *))) return ERROR_INVALID_PARAMETER;
     void *nullp = nullptr;
-    memcpy(a3, &nullp, sizeof(nullp));
+    if (!a2 || !a3 || !tt_probe_poke_copy(a3, &nullp, sizeof nullp)) return ERROR_INVALID_PARAMETER;
     const WCHAR *book = (const WCHAR *)a1;
     const WCHAR *entry = (const WCHAR *)a2;
     std::u16string book_s, entry_s;
@@ -2610,11 +2613,30 @@ static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3)
     if (DWORD r = find_entry(bptr, eptr, &f)) return r;
     void *ctx = tt_heap_alloc(sizeof(DWORD), true);
     if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
+    uint64_t seq = 0;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        g_ddm_ctxs[ctx] = DdmPbkContext{ std::move(book_s), std::move(entry_s) };
+        if (!tt::try_hash_insert_probe(g_ddm_ctxs)) {
+            lk.unlock();
+            tt_heap_free(ctx);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        seq = g_next_ddm_ctx_seq++;
+        g_ddm_ctxs.emplace(ctx, DdmPbkContext{ seq, std::move(book_s), std::move(entry_s) });
     }
-    memcpy(a3, &ctx, sizeof(ctx));
+    if (!tt_probe_poke_copy(a3, &ctx, sizeof ctx)) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(ras_conn_lock);
+            auto it = g_ddm_ctxs.find(ctx);
+            if (it != g_ddm_ctxs.end() && it->second.seq == seq) {
+                g_ddm_ctxs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) tt_heap_free(ctx);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_DDMGetProtocolStartParams(void *a1, void *a2, void *a3)
@@ -3028,19 +3050,30 @@ static WINAPI DWORD tt_RasScriptGetIpAddress(void *h, char *ip)
 static WINAPI DWORD tt_RasScriptInit(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
-    if (!a6 || !tt_mem_writable(a6, sizeof(void *))) return ERROR_INVALID_PARAMETER;
     void *nullp = nullptr;
-    memcpy(a6, &nullp, sizeof(nullp));
+    if (!a6 || !tt_probe_poke_copy(a6, &nullp, sizeof nullp)) return ERROR_INVALID_PARAMETER;
     if (!a1 || !ras_conn_exists((HANDLE)a1)) return ERROR_INVALID_HANDLE;
     void *sh = nullptr;
+    uint64_t seq = 0;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        uintptr_t id = g_next_ras_script++;
-        if (!id) { id = 0x52530001u; g_next_ras_script = 0x52530002u; }
-        sh = (void *)id;
-        g_ras_scripts[sh] = RasScriptSession{ (HANDLE)a1, {} };
+        if (!tt::try_hash_insert_probe(g_ras_scripts)) return ERROR_NOT_ENOUGH_MEMORY;
+        uintptr_t start = g_next_ras_script;
+        do {
+            uintptr_t cand = g_next_ras_script++;
+            if (!cand) { cand = 0x52530001u; g_next_ras_script = 0x52530002u; }
+            if (g_ras_scripts.find((void *)cand) == g_ras_scripts.end()) { sh = (void *)cand; break; }
+        } while (g_next_ras_script != start);
+        if (!sh) return ERROR_NOT_ENOUGH_MEMORY;
+        seq = g_next_ras_script_seq++;
+        g_ras_scripts.emplace(sh, RasScriptSession{ seq, (HANDLE)a1, {} });
     }
-    memcpy(a6, &sh, sizeof(sh));
+    if (!tt_probe_poke_copy(a6, &sh, sizeof sh)) {
+        tt::ScopedLock lk(ras_conn_lock);
+        auto it = g_ras_scripts.find(sh);
+        if (it != g_ras_scripts.end() && it->second.seq == seq) g_ras_scripts.erase(it);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_RasScriptReceive(void *h, BYTE *buf, DWORD *cb) { (void)h; (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return ERROR_INVALID_HANDLE; }

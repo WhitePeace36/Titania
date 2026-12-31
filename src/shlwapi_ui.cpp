@@ -283,6 +283,7 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (!m) {
                 auto *cand = (MsgCheck *)lp;
                 if (!cand || g_msgcheck_valid.find(cand) == g_msgcheck_valid.end() || cand->bound_hwnd) return FALSE;
+                if (!tt::try_hash_insert_probe(g_msgchecks)) return FALSE;
                 m = cand;
                 __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
                 m->bound_hwnd = h;
@@ -493,6 +494,7 @@ static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (!m) {
                 auto *cand = (MsgCheckEx *)lp;
                 if (!cand || g_msgcheckex_valid.find(cand) == g_msgcheckex_valid.end() || cand->bound_hwnd) return FALSE;
+                if (!tt::try_hash_insert_probe(g_msgcheckexs)) return FALSE;
                 m = cand;
                 __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
                 m->bound_hwnd = h;

@@ -1381,11 +1381,11 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
     if (sync && pAsyncHandle) return E_INVALIDARG;
     if (dwUserDataSize > 983) return (HRESULT)0x80158210; /* DPNERR_ENUMQUERYTOOLARGE */
     DWORD desc_sz = 0;
-    memcpy(&desc_sz, pAppDesc, sizeof(DWORD));
+    if (!tt_probe_peek_copy(&desc_sz, pAppDesc, sizeof(DWORD))) return E_POINTER;
     GUID want_app = {};
     bool have_app = false;
-    if (desc_sz >= 40 && tt_mem_readable(pAppDesc, 40)) {
-        memcpy(&want_app, (const BYTE *)pAppDesc + 24, sizeof(GUID));
+    if (desc_sz >= 40 && tt_mem_readable(pAppDesc, 40) &&
+        tt_probe_peek_copy(&want_app, (const BYTE *)pAppDesc + 24, sizeof(GUID))) {
         static const GUID kZeroGuid = {};
         have_app = !tt_guid_eq(want_app, kZeroGuid);
     }
@@ -1400,11 +1400,18 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
         if (!sync) {
+            if (!tt::try_alloc_probe(sizeof(decltype(s->async_ops)::value_type) + sizeof(void *) * 4u + 64u))
+                return E_OUTOFMEMORY;
             async_h = s->next_id++;
             s->async_ops[async_h] = pvUserContext;
         }
     }
-    if (!sync && pAsyncHandle) *pAsyncHandle = async_h;
+    if (!sync && pAsyncHandle && !tt_probe_poke_copy(pAsyncHandle, &async_h, sizeof async_h)) {
+        tt::ScopedLock l(s->mtx);
+        auto it = s->async_ops.find(async_h);
+        if (it != s->async_ops.end() && it->second == pvUserContext) s->async_ops.erase(it);
+        return E_POINTER;
+    }
     DP8AppDescCopy match_desc;
     {
         tt::ScopedLock hl(g_dp8_hosts_mtx);

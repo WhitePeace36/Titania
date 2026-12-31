@@ -2340,8 +2340,8 @@ static HRESULT WINAPI dmport_SetReadNotificationHandle(EmulatedDMusicPort *, HAN
 static HRESULT WINAPI dmport_Read(EmulatedDMusicPort *, void *) { return S_FALSE; }
 static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *self, void *pInst, void **pp, void *pNoteRanges, DWORD dwNumNoteRanges)
 {
-    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-    *pp = nullptr;
+    void *z = nullptr;
+    if (!pp || !tt_probe_poke_copy(pp, &z, sizeof z)) return E_POINTER;
     if (!pInst || !tt_mem_readable(pInst, sizeof(void *))) return E_POINTER;
     if (dwNumNoteRanges && (!pNoteRanges || !tt_mem_readable(pNoteRanges, sizeof(DWORD)))) return E_INVALIDARG;
     EmulatedDownloadedInst *ret = nullptr;
@@ -2369,7 +2369,25 @@ static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *self, void *
             ret = di;
         }
     }
-    *pp = ret;
+    void *out_p = ret;
+    if (!tt_probe_poke_copy(pp, &out_p, sizeof out_p)) {
+        bool drop_table = false;
+        {
+            tt::ScopedLock l(self->mtx);
+            for (auto it = self->downloaded.begin(); it != self->downloaded.end(); ++it) {
+                if (it->obj == ret) {
+                    if (--it->count == 0) {
+                        self->downloaded.erase(it);
+                        drop_table = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (drop_table) dmdown_Release(ret);
+        dmdown_Release(ret);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static HRESULT WINAPI dmport_UnloadInstrument(EmulatedDMusicPort *self, void *pDown)

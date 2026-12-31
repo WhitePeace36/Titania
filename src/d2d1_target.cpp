@@ -45,16 +45,23 @@ struct LookupTable3D final : Com<LookupTable3D, ID2D1LookupTable3D_> {
     Factory *factory;
     UINT32 ext[3];
     std::vector<float> rgba; /* ext[0] * ext[1] * ext[2] * 4 normalized [0,1] RGBA */
+    bool published = false;
     LookupTable3D(Factory *f, const UINT32 e[3], std::vector<float> data) : factory(f), rgba(std::move(data))
     {
         ext[0] = e[0]; ext[1] = e[1]; ext[2] = e[2];
         f->AddRef();
+    }
+    bool publish()
+    {
         tt::ScopedLock l(g_lut3d_lock);
+        if (!tt::try_hash_insert_probe(g_lut3d_live)) return false;
         g_lut3d_live.insert(static_cast<const void *>(this));
+        published = true;
+        return true;
     }
     ~LookupTable3D()
     {
-        { tt::ScopedLock l(g_lut3d_lock); g_lut3d_live.erase(static_cast<const void *>(this)); }
+        if (published) { tt::ScopedLock l(g_lut3d_lock); g_lut3d_live.erase(static_cast<const void *>(this)); }
         factory->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4182,7 +4189,9 @@ HRESULT WINAPI DCFront::CreateLookupTable3D(UINT32 precision, const UINT32 *exte
     }
     auto *lut = new (std::nothrow) LookupTable3D(r->factory, ext, std::move(rgba));
     if (!lut) return E_OUTOFMEMORY;
-    *out = lut;
+    if (!lut->publish()) { lut->Release(); return E_OUTOFMEMORY; }
+    tt::IUnknown *out_u = lut;
+    if (!tt_probe_poke_copy(out, &out_u, sizeof out_u)) { lut->Release(); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI DCFront::CreateImageSourceFromDxgi(tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out)
@@ -4995,21 +5004,21 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
     /* the program's pointers are read and written outside the factory lock */
     HRESULT WINAPI GetDC(UINT32 mode, HDC *dc) override
     {
-        if (!dc || !tt_mem_writable(dc, sizeof *dc)) return E_POINTER;
-        *dc = nullptr;
+        HDC z = nullptr;
+        if (!dc || !tt_probe_poke_copy(dc, &z, sizeof z)) return E_POINTER;
         ComPin pin(outer);
         HDC v = nullptr;
         HRESULT hr = r->get_dc(mode, &v);
-        *dc = v;
+        if (!tt_probe_poke_copy(dc, &v, sizeof v)) {
+            if (SUCCEEDED(hr)) r->release_dc(nullptr);
+            return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI ReleaseDC(const RECT *update) override
     {
-        RECT u;
-        if (update) {
-            if (!tt_mem_readable(update, sizeof *update)) return E_INVALIDARG;
-            memcpy(&u, update, sizeof u);
-        }
+        RECT u{};
+        if (update && !tt_probe_peek_copy(&u, update, sizeof u)) return E_INVALIDARG;
         ComPin pin(outer);
         return r->release_dc(update ? &u : nullptr);
     }

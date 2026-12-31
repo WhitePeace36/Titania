@@ -346,8 +346,16 @@ static NtPrintSelectedDrvInfo *ntprint_alloc_selected(const NtPrintDriverEntry &
     rec.ptrs[4] = si->pszManufacturer;
     rec.ptrs[5] = si->pszOEMUrl;
     rec.ptrs[6] = si->pszProvider;
-    tt::ScopedLock lk(g_ntprint_mu);
-    g_ntprint_selinfos[si] = std::move(rec);
+    {
+        tt::ScopedLock lk(g_ntprint_mu);
+        if (!g_ntprint_selinfos.count(si) && !tt::try_hash_insert_probe(g_ntprint_selinfos)) {
+            lk.unlock();
+            for (WCHAR *p : rec.ptrs) tt_heap_free(p);
+            tt_heap_free(si);
+            return nullptr;
+        }
+        g_ntprint_selinfos[si] = std::move(rec);
+    }
     return si;
 }
 
@@ -734,8 +742,16 @@ static WINAPI HANDLE tt_PSetupCreatePrinterDeviceInfoList(HWND hwndParent)
     if (!list) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return nullptr; }
     list->hwnd = hwndParent;
     ntprint_populate_defaults(list->drivers);
-    tt::ScopedLock lk(g_ntprint_mu);
-    g_ntprint_devlists.insert(list);
+    {
+        tt::ScopedLock lk(g_ntprint_mu);
+        if (!tt::try_hash_insert_probe(g_ntprint_devlists)) {
+            lk.unlock();
+            delete list;
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return nullptr;
+        }
+        g_ntprint_devlists.insert(list);
+    }
     return (HANDLE)list;
 }
 
@@ -953,8 +969,17 @@ static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
         di3->pName, di3->pEnvironment, di3->pDriverPath, di3->pDataFile, di3->pConfigFile,
         di3->pHelpFile, di3->pDependentFiles, di3->pMonitorName, di3->pDefaultDataType
     }};
-    tt::ScopedLock lk(g_ntprint_mu);
-    g_ntprint_di3s[di3] = rec;
+    {
+        tt::ScopedLock lk(g_ntprint_mu);
+        if (!g_ntprint_di3s.count(di3) && !tt::try_hash_insert_probe(g_ntprint_di3s)) {
+            lk.unlock();
+            for (WCHAR *p : rec.ptrs) tt_heap_free(p);
+            tt_heap_free(di3);
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return nullptr;
+        }
+        g_ntprint_di3s[di3] = rec;
+    }
     return di3;
 }
 

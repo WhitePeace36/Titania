@@ -429,6 +429,10 @@ static WINAPI HANDLE tt_OsThunkDdCreateDirectDrawObject(HDC hdc)
     obj->hdc = hdc;
     HANDLE h = alloc_dd_handle();
     pthread_mutex_lock(&g_ddthk_mu);
+    if (!tt::try_hash_insert_probe(g_dd_objs)) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        return nullptr;
+    }
     g_dd_objs[h] = std::move(obj);
     pthread_mutex_unlock(&g_ddthk_mu);
     return h;
@@ -1409,6 +1413,11 @@ static WINAPI HANDLE tt_OsThunkDdCreateMoComp(HANDLE hDirectDraw, DD_CREATEMOCOM
     }
     mc->dd = hDirectDraw;
     if (has_guid) mc->guid = g;
+    if (!tt::try_hash_insert_probe(g_dd_mocomps)) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        puData->ddRVal = DDERR_OUTOFMEMORY_;
+        return nullptr;
+    }
     HANDLE h = alloc_dd_handle();
     g_dd_mocomps[h] = std::move(mc);
     pthread_mutex_unlock(&g_ddthk_mu);

@@ -7,6 +7,7 @@
 #include "util/ascii.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/url_pct.h"
@@ -257,10 +258,15 @@ struct WsObjEntry {
 static pthread_mutex_t g_ws_obj_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, WsObjEntry> g_ws_objs;
 
-void ws_obj_register(void *ptr, uint32_t magic) {
-    if (!ptr) return;
+static bool ws_obj_try_register(void *ptr, uint32_t magic) {
+    if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
+    if (!g_ws_objs.count(ptr) && !tt::try_hash_insert_probe(g_ws_objs)) return false;
     g_ws_objs[ptr] = { magic, 1u, false };
+    return true;
+}
+void ws_obj_register(void *ptr, uint32_t magic) {
+    (void)ws_obj_try_register(ptr, magic);
 }
 
 bool ws_obj_valid(const void *ptr, uint32_t magic) {
@@ -446,8 +452,7 @@ HRESULT heap_dup_xml_string(WS_HEAP *heap, const WS_XML_STRING &src, WS_XML_STRI
 
 HRESULT WINAPI WsCreateHeap(SIZE_T maxSize, SIZE_T trimSize, const WS_HEAP_PROPERTY *properties,
                             ULONG propertyCount, WS_HEAP **heap, WS_ERROR *error) {
-    if (!probe_write_t(heap)) return E_INVALIDARG;
-    *heap = nullptr;
+    if (!heap || !tt_poke_zero(heap, sizeof *heap)) return E_INVALIDARG;
     if (propertyCount > 0) {
         if (!probe_read_t(properties, propertyCount)) return E_INVALIDARG;
         /* Windows defines no settable heap creation properties */
@@ -457,8 +462,11 @@ HRESULT WINAPI WsCreateHeap(SIZE_T maxSize, SIZE_T trimSize, const WS_HEAP_PROPE
     if (!h) return E_OUTOFMEMORY;
     h->maxSize = maxSize;
     h->trimSize = trimSize;
-    ws_obj_register(h, MAGIC_HEAP);
-    *heap = h;
+    if (!ws_obj_try_register(h, MAGIC_HEAP)) { destroy_heap(h); return E_OUTOFMEMORY; }
+    if (!tt_probe_poke_copy(heap, &h, sizeof h)) {
+        if (ws_obj_unregister(h, MAGIC_HEAP)) destroy_heap(h);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -726,8 +734,7 @@ static HRESULT deep_copy_fault(WS_HEAP *heap, const WS_FAULT *src, WS_FAULT *dst
 }
 
 HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG propertyCount, WS_ERROR **error) {
-    if (!probe_write_t(error)) return E_INVALIDARG;
-    *error = nullptr;
+    if (!error || !tt_poke_zero(error, sizeof *error)) return E_INVALIDARG;
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount))
         return E_INVALIDARG;
 
@@ -751,8 +758,11 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
     WS_ERROR *e = new (std::nothrow) WS_ERROR();
     if (!e) return E_OUTOFMEMORY;
     e->langId = langId;
-    ws_obj_register(e, MAGIC_ERROR);
-    *error = e;
+    if (!ws_obj_try_register(e, MAGIC_ERROR)) { destroy_error(e); return E_OUTOFMEMORY; }
+    if (!tt_probe_poke_copy(error, &e, sizeof e)) {
+        if (ws_obj_unregister(e, MAGIC_ERROR)) destroy_error(e);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

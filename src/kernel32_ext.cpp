@@ -958,10 +958,26 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
         if (!a) tt_heap_free(m);
         return ERROR_INVALID_PARAMETER;
     }
+    bool inserted = false;
     {
         tt::ScopedLock l(g_pss_marker_lock);
-        if (!a) g_pss_own_markers.insert(m);
-        else g_pss_custom_markers[m] = a_copy;
+        if (!a) {
+            if (g_pss_own_markers.count(m) || tt::try_hash_insert_probe(g_pss_own_markers)) {
+                g_pss_own_markers.insert(m);
+                inserted = true;
+            }
+        } else if (g_pss_custom_markers.count(m) || tt::try_hash_insert_probe(g_pss_custom_markers)) {
+            g_pss_custom_markers[m] = a_copy;
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        if (!a) tt_heap_free(m);
+        else if (tt_code_callable((const void *)a_copy.free)) {
+            tt::AppCall app;
+            a_copy.free(a_copy.ctx, m);
+        }
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (!tt_poke_copy(out, &m, sizeof m)) {
         bool owned = false;

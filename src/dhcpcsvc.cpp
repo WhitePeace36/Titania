@@ -304,8 +304,15 @@ void *dhcp_tracked_alloc(SIZE_T bytes)
 {
     void *p = k32_heap_alloc(bytes);
     if (!p) return nullptr;
-    tt::ScopedLock l(g_alloc_lock);
-    g_dhcp_allocs.insert(p);
+    {
+        tt::ScopedLock l(g_alloc_lock);
+        if (!g_dhcp_allocs.count(p) && !tt::try_hash_insert_probe(g_dhcp_allocs)) {
+            l.unlock();
+            k32_heap_free(p);
+            return nullptr;
+        }
+        g_dhcp_allocs.insert(p);
+    }
     return p;
 }
 
@@ -2742,6 +2749,12 @@ static WINAPI DWORD tt_Dhcpv6QueryLeaseInfo(WCHAR *adapterName, DHCPV6_LEASE_INF
 
     {
         tt::ScopedLock l(g_alloc_lock);
+        if (!tt::try_hash_insert_probe(g_v6_lease_allocs)) {
+            l.unlock();
+            for (void *s : subs) k32_heap_free(s);
+            k32_heap_free(info);
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        }
         g_v6_lease_allocs.emplace(info, std::move(subs));
     }
     if (!tt_poke(leaseInfo, info)) {
@@ -2787,6 +2800,12 @@ static WINAPI DWORD tt_Dhcpv6QueryLeaseInfoArray(
 
     {
         tt::ScopedLock l(g_alloc_lock);
+        if (!tt::try_hash_insert_probe(g_v6_lease_arr_allocs)) {
+            l.unlock();
+            for (void *s : subs) k32_heap_free(s);
+            k32_heap_free(arr);
+            return DHCP_ERR_NOT_ENOUGH_MEMORY;
+        }
         g_v6_lease_arr_allocs.emplace(arr, std::move(subs));
     }
     DWORD cnt = (DWORD)v6_ifs.size();

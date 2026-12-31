@@ -1927,6 +1927,8 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
     ULONG_PTR h = 0;
     {
         tt::ScopedWrLock lk(g_ese_lock);
+        if (!tt::try_alloc_probe(sizeof(decltype(g_instances)::value_type) + sizeof(void *) * 4u + 64u))
+            return JET_errOutOfMemory;
         std::unique_ptr<EseInstance> inst(new (std::nothrow) EseInstance());
         if (!inst) return JET_errOutOfMemory;
         inst->handle = g_next_inst++;

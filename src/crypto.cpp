@@ -426,6 +426,7 @@ template <class T> T *capi_reg(T *o)
     CapiShard &sh = capi_shard(o);
     CryptoWrLock l(sh.lock);
     if (!sh.set) sh.set = new (sh.set_buf) std::unordered_set<const void *>();
+    if (!tt::try_hash_insert_probe(*sh.set)) return nullptr;
     sh.set->insert(o);
     return o;
 }
@@ -460,6 +461,29 @@ static inline capi_ref<capi_prov> as_prov(ULONG_PTR h) { return capi_get<capi_pr
 static inline capi_ref<capi_hash> as_chash(ULONG_PTR h) { return capi_get<capi_hash>(h, CAPI_HASH_MAGIC); }
 static inline capi_ref<capi_key> as_ckey(ULONG_PTR h) { return capi_get<capi_key>(h, CAPI_KEY_MAGIC); }
 static inline BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
+template <class T> static BOOL capi_publish_out(T *o, ULONG_PTR *out)
+{
+    if (!o) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    /* Hold an extra ref across register+poke so o cannot be freed/reused (ABA) before rollback. */
+    o->refs.fetch_add(1, std::memory_order_relaxed);
+    capi_ref<T> pin(o);
+    if (!capi_reg(o)) {
+        capi_put(o);
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    ULONG_PTR hv = (ULONG_PTR)o;
+    if (!tt_probe_poke_copy(out, &hv, sizeof hv)) {
+        bool owned = false;
+        {
+            CapiShard &sh = capi_shard(o);
+            CryptoWrLock l(sh.lock);
+            owned = sh.set && sh.set->erase(o) != 0;
+        }
+        if (owned) capi_put(o);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    return TRUE;
+}
 static WINAPI __attribute__((noinline)) BOOL capi_release_prov(ULONG_PTR hp, DWORD bad_err)
 {
     if (!hp) return fail(bad_err);
@@ -1249,10 +1273,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_create_hash_ms(ULONG_PTR prov
     h->prov = pv.get();
     h->prov_id = pv->id;
     h->prov->refs.fetch_add(1, std::memory_order_relaxed);
-    capi_reg(h);
-    ULONG_PTR hv = (ULONG_PTR)h;
-    memcpy(out, &hv, sizeof hv);
-    return TRUE;
+    return capi_publish_out(h, out);
 }
 static WINAPI TT_NOSP BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
@@ -1430,29 +1451,29 @@ static WINAPI __attribute__((noinline)) BOOL crypt_duplicate_hash_ms(ULONG_PTR h
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     capi_hash *n = new (std::nothrow) capi_hash();
     if (!n) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    obj_lock hl(h.get());
-    n->algid = h->algid; n->hmac_key = h->hmac_key; n->hmac_inner = h->hmac_inner; n->hmac_outer = h->hmac_outer; n->has_hmac_key = h->has_hmac_key; n->has_hmac_info = h->has_hmac_info; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
-    n->tls_secret = h->tls_secret; n->tls_label = h->tls_label; n->tls_seed = h->tls_seed; n->tls_key_block = h->tls_key_block;
-    n->schannel_enc_alg = h->schannel_enc_alg; n->schannel_enc_bits = h->schannel_enc_bits;
-    n->schannel_mac_alg = h->schannel_mac_alg; n->schannel_mac_bits = h->schannel_mac_bits;
-    if (h->mac_key) {
-        n->mac_key = h->mac_key->clone();
-        if (!n->mac_key) { delete n; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        memcpy(n->mac_buf, h->mac_buf, sizeof n->mac_buf);
-        n->mac_len = h->mac_len;
+    {
+        obj_lock hl(h.get());
+        n->algid = h->algid; n->hmac_key = h->hmac_key; n->hmac_inner = h->hmac_inner; n->hmac_outer = h->hmac_outer; n->has_hmac_key = h->has_hmac_key; n->has_hmac_info = h->has_hmac_info; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
+        n->tls_secret = h->tls_secret; n->tls_label = h->tls_label; n->tls_seed = h->tls_seed; n->tls_key_block = h->tls_key_block;
+        n->schannel_enc_alg = h->schannel_enc_alg; n->schannel_enc_bits = h->schannel_enc_bits;
+        n->schannel_mac_alg = h->schannel_mac_alg; n->schannel_mac_bits = h->schannel_mac_bits;
+        if (h->mac_key) {
+            n->mac_key = h->mac_key->clone();
+            if (!n->mac_key) { delete n; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            memcpy(n->mac_buf, h->mac_buf, sizeof n->mac_buf);
+            n->mac_len = h->mac_len;
+        }
+        hasher *c = h->h.clone();
+        if (!c) { delete n; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.is_md2 = c->is_md2; n->h.md2 = c->md2; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
+        delete c;
     }
-    hasher *c = h->h.clone();
-    if (!c) { delete n; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-    std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.is_md2 = c->is_md2; n->h.md2 = c->md2; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
-    delete c;
-    capi_reg(n);
-    *out = (ULONG_PTR)n;
-    return TRUE;
+    return capi_publish_out(n, out);
 }
 static WINAPI TT_NOSP BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
-    bool out_ok = out && capi_probe_writable_ptr(out, sizeof *out);
-    if (out_ok) *out = 0;
+    ULONG_PTR z = 0;
+    bool out_ok = out && tt_probe_poke_copy(out, &z, sizeof z);
     if (!hh || res || flags || !out_ok) return fail(ERROR_INVALID_PARAMETER);
     return crypt_duplicate_hash_ms(hh, out);
 }
@@ -1525,7 +1546,7 @@ static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DW
             k->salt.assign(11, 0);
         }
     }
-    return capi_reg(k);
+    return k;
 }
 static void rc4_reset(capi_key *k)
 {
@@ -1626,8 +1647,8 @@ static void sym_reset(capi_key *k) { memcpy(k->iv_cur, k->iv, sizeof k->iv); k->
 static WINAPI __attribute__((noinline)) BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
 {
     (void)pub;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
-    *out = 0;
+    ULONG_PTR z = 0;
+    if (!out || !tt_probe_poke_copy(out, &z, sizeof z)) return fail(ERROR_INVALID_PARAMETER);
     auto pv = as_prov(prov);
     if (!pv || !data || len < 12 || !tt_mem_readable(data, len)) return fail(ERROR_INVALID_PARAMETER);
     if (data[0] != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
@@ -1643,26 +1664,26 @@ static WINAPI __attribute__((noinline)) BOOL sym_CryptImportKey(ULONG_PTR prov, 
             return fail(NTE_BAD_DATA_);
         }
         capi_key *nk = sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
-        if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        *out = (ULONG_PTR)nk;
-        return TRUE;
+        return capi_publish_out(nk, out);
     }
     capi_key *k = new (std::nothrow) capi_key();
     if (!k) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (kl && !try_alloc_probe_local(kl)) { delete k; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-    k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), unbounded */
+    if (kl) {
+        if (!tt::try_vec_grow(k->key, kl)) { delete k; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        k->key.resize(kl);
+        if (!tt_probe_peek_copy(k->key.data(), data + 12, kl)) { delete k; return fail(ERROR_INVALID_PARAMETER); }
+    }
+    k->algid = algid; k->flags = flags;   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), unbounded */
     k->prov_id = pv->id;
-    capi_reg(k);
-    *out = (ULONG_PTR)k;
-    return TRUE;
+    return capi_publish_out(k, out);
 }
 static WINAPI TT_NOSP BOOL sym_CryptDestroyKey(ULONG_PTR k) { return capi_destroy_key(k, nullptr); }
 static WINAPI __attribute__((noinline)) BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
     auto pv = as_prov(p);
     if (!pv) return fail(ERROR_INVALID_PARAMETER);
-    if (!k || !tt_mem_writable(k, sizeof *k)) return fail(ERROR_INVALID_PARAMETER);
-    *k = 0;
+    ULONG_PTR z = 0;
+    if (!k || !tt_probe_poke_copy(k, &z, sizeof z)) return fail(ERROR_INVALID_PARAMETER);
     if (a == 1 || a == 2) return fail(NTE_NOT_SUPPORTED);   /* AT_KEYEXCHANGE / AT_SIGNATURE: no key containers */
     if (!sym_alg(a)) return fail(NTE_BAD_ALGID);
     unsigned n = sym_keylen(a, f, pv->base);
@@ -1671,9 +1692,7 @@ static WINAPI __attribute__((noinline)) BOOL sym_CryptGenKey(ULONG_PTR p, DWORD 
     RAND_bytes(key, (int)n);
     capi_key *nk = sym_new(a, key, n, f, nullptr, pv.get());
     OPENSSL_cleanse(key, sizeof key);
-    if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    *k = (ULONG_PTR)nk;
-    return TRUE;
+    return capi_publish_out(nk, k);
 }
 /* CryptDeriveKey: the key is the start of the hash value; when the hash is shorter than the key,
  * the documented extension: H(0x36-pad ^ hash) || H(0x5C-pad ^ hash) */
@@ -1681,74 +1700,75 @@ static WINAPI __attribute__((noinline)) BOOL crypt_derive_key_ms(ULONG_PTR p, DW
 {
     auto pv = as_prov(p);
     auto h = as_chash(hh);
-    BOOL r;
-    obj_lock hash_lock(h.get());
-    if (!pv) r = fail(ERROR_INVALID_PARAMETER);
-    else if (!h) r = fail(ERROR_INVALID_PARAMETER);
-    else if (h->algid == 0x4C02 /* CALG_SCHANNEL_MASTER_HASH */ && (a == 0x4C07 /* CALG_SCHANNEL_ENC_KEY */ || a == 0x4C03 /* CALG_SCHANNEL_MAC_KEY */)) {
-        bool is_srv = (f & 0x400u /* CRYPT_SERVER */) != 0;
-        size_t mac_len = h->schannel_mac_bits / 8u;
-        size_t enc_len = schannel_enc_key_bytes(h->schannel_enc_alg, h->schannel_enc_bits);
-        size_t iv_len = h->schannel_enc_alg ? sym_block(h->schannel_enc_alg) : 0u;
-        if (a == 0x4C07) {
-            if (!h->schannel_enc_alg || !enc_len || !sym_alg(h->schannel_enc_alg) ||
-                2 * mac_len + 2 * enc_len + 2 * iv_len > h->tls_key_block.size())
-                return fail(NTE_BAD_FLAGS);
-            size_t koff = 2 * mac_len + (is_srv ? enc_len : 0);
-            size_t ioff = 2 * mac_len + 2 * enc_len + (is_srv ? iv_len : 0);
-            capi_key *nk = sym_new(h->schannel_enc_alg, h->tls_key_block.data() + koff, (unsigned)enc_len, f | CRYPT_NO_SALT_, nullptr, pv.get());
-            if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (iv_len) { memcpy(nk->iv, h->tls_key_block.data() + ioff, iv_len); sym_reset(nk); }
-            *k = (ULONG_PTR)nk;
-            r = TRUE;
-        } else {
-            if (!h->schannel_mac_alg || !mac_len || 2 * mac_len > h->tls_key_block.size())
-                return fail(NTE_BAD_FLAGS);
-            size_t moff = is_srv ? mac_len : 0;
-            capi_key *nk = new (std::nothrow) capi_key();
-            if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            nk->algid = CALG_RC2_; nk->flags = f; nk->prov_id = pv->id;
-            nk->key.assign(h->tls_key_block.data() + moff, h->tls_key_block.data() + moff + mac_len);
-            capi_reg(nk);
-            *k = (ULONG_PTR)nk;
-            r = TRUE;
+    BOOL r = FALSE;
+    capi_key *out_key = nullptr;
+    {
+        obj_lock hash_lock(h.get());
+        if (!pv) r = fail(ERROR_INVALID_PARAMETER);
+        else if (!h) r = fail(ERROR_INVALID_PARAMETER);
+        else if (h->algid == 0x4C02 /* CALG_SCHANNEL_MASTER_HASH */ && (a == 0x4C07 /* CALG_SCHANNEL_ENC_KEY */ || a == 0x4C03 /* CALG_SCHANNEL_MAC_KEY */)) {
+            bool is_srv = (f & 0x400u /* CRYPT_SERVER */) != 0;
+            size_t mac_len = h->schannel_mac_bits / 8u;
+            size_t enc_len = schannel_enc_key_bytes(h->schannel_enc_alg, h->schannel_enc_bits);
+            size_t iv_len = h->schannel_enc_alg ? sym_block(h->schannel_enc_alg) : 0u;
+            if (a == 0x4C07) {
+                if (!h->schannel_enc_alg || !enc_len || !sym_alg(h->schannel_enc_alg) ||
+                    2 * mac_len + 2 * enc_len + 2 * iv_len > h->tls_key_block.size())
+                    return fail(NTE_BAD_FLAGS);
+                size_t koff = 2 * mac_len + (is_srv ? enc_len : 0);
+                size_t ioff = 2 * mac_len + 2 * enc_len + (is_srv ? iv_len : 0);
+                capi_key *nk = sym_new(h->schannel_enc_alg, h->tls_key_block.data() + koff, (unsigned)enc_len, f | CRYPT_NO_SALT_, nullptr, pv.get());
+                if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                if (iv_len) { memcpy(nk->iv, h->tls_key_block.data() + ioff, iv_len); sym_reset(nk); }
+                out_key = nk;
+            } else {
+                if (!h->schannel_mac_alg || !mac_len || 2 * mac_len > h->tls_key_block.size())
+                    return fail(NTE_BAD_FLAGS);
+                size_t moff = is_srv ? mac_len : 0;
+                capi_key *nk = new (std::nothrow) capi_key();
+                if (!nk) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                if (mac_len && !tt::try_vec_grow(nk->key, mac_len)) { delete nk; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+                nk->algid = CALG_RC2_; nk->flags = f; nk->prov_id = pv->id;
+                nk->key.assign(h->tls_key_block.data() + moff, h->tls_key_block.data() + moff + mac_len);
+                out_key = nk;
+            }
+        }
+        else if (!sym_alg(a)) r = fail(NTE_BAD_ALGID);
+        else if (!sym_keylen(a, f, pv->base)) r = fail(NTE_BAD_FLAGS);
+        else if (h->algid == 0x8005 || h->algid == 0x8009 || !capi_start(h.get()) || !capi_hash_finish(h.get())) r = fail(NTE_BAD_HASH);
+        else {
+            unsigned n = sym_keylen(a, f, pv->base), hl = h->h.vlen;
+            unsigned char buf[2 * EVP_MAX_MD_SIZE];
+            memcpy(buf, h->h.value, hl);
+            /* AES-128 from a 16- or 20-byte hash takes the extension too (Windows, per Wine's tests) */
+            bool pad = hl < n || (a == CALG_AES_128_ && (hl == 16 || hl == 20));
+            if (pad) {
+                unsigned char p1[64], p2[64];
+                for (unsigned i = 0; i < 64; i++) { unsigned char v = i < hl ? h->h.value[i] : 0; p1[i] = v ^ 0x36; p2[i] = v ^ 0x5C; }
+                unsigned l1 = 0, l2 = 0;
+                bool ok_pad = true;
+                if (h->h.is_md2) { md2_state::oneshot(p1, 64, buf); md2_state::oneshot(p2, 64, buf + 16); }
+                else if (!h->h.type || EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL) != 1 || EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL) != 1)
+                    ok_pad = false;
+                OPENSSL_cleanse(p1, sizeof p1);
+                OPENSSL_cleanse(p2, sizeof p2);
+                if (!ok_pad) { OPENSSL_cleanse(buf, sizeof buf); return fail(NTE_BAD_HASH); }
+            }
+            const unsigned char *ssrc = (!pad && hl > n) ? (buf + n) : nullptr;
+            size_t slen = (!pad && hl > n) ? (size_t)(hl - n) : 0;
+            out_key = sym_new(a, buf, n, f, ssrc, pv.get(), slen);   /* CRYPT_CREATE_SALT: the rest of the hash */
+            OPENSSL_cleanse(buf, sizeof buf);
+            if (!out_key) r = fail(ERROR_NOT_ENOUGH_MEMORY);
         }
     }
-    else if (!sym_alg(a)) r = fail(NTE_BAD_ALGID);
-    else if (!sym_keylen(a, f, pv->base)) r = fail(NTE_BAD_FLAGS);
-    else if (h->algid == 0x8005 || h->algid == 0x8009 || !capi_start(h.get()) || !capi_hash_finish(h.get())) r = fail(NTE_BAD_HASH);
-    else {
-        unsigned n = sym_keylen(a, f, pv->base), hl = h->h.vlen;
-        unsigned char buf[2 * EVP_MAX_MD_SIZE];
-        memcpy(buf, h->h.value, hl);
-        /* AES-128 from a 16- or 20-byte hash takes the extension too (Windows, per Wine's tests) */
-        bool pad = hl < n || (a == CALG_AES_128_ && (hl == 16 || hl == 20));
-        if (pad) {
-            unsigned char p1[64], p2[64];
-            for (unsigned i = 0; i < 64; i++) { unsigned char v = i < hl ? h->h.value[i] : 0; p1[i] = v ^ 0x36; p2[i] = v ^ 0x5C; }
-            unsigned l1 = 0, l2 = 0;
-            bool ok_pad = true;
-            if (h->h.is_md2) { md2_state::oneshot(p1, 64, buf); md2_state::oneshot(p2, 64, buf + 16); }
-            else if (!h->h.type || EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL) != 1 || EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL) != 1)
-                ok_pad = false;
-            OPENSSL_cleanse(p1, sizeof p1);
-            OPENSSL_cleanse(p2, sizeof p2);
-            if (!ok_pad) { OPENSSL_cleanse(buf, sizeof buf); return fail(NTE_BAD_HASH); }
-        }
-        const unsigned char *ssrc = (!pad && hl > n) ? (buf + n) : nullptr;
-        size_t slen = (!pad && hl > n) ? (size_t)(hl - n) : 0;
-        capi_key *nk = sym_new(a, buf, n, f, ssrc, pv.get(), slen);   /* CRYPT_CREATE_SALT: the rest of the hash */
-        OPENSSL_cleanse(buf, sizeof buf);
-        if (!nk) r = fail(ERROR_NOT_ENOUGH_MEMORY);
-        else { *k = (ULONG_PTR)nk; r = TRUE; }
-    }
+    if (out_key) r = capi_publish_out(out_key, k);
     TT_TRACE("CryptDeriveKey(alg %#x, flags %#x) -> %d\n", a, f, r);
     return r;
 }
 static WINAPI TT_NOSP BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f, ULONG_PTR *k)
 {
-    if (!capi_probe_writable_ptr(k, sizeof *k)) return fail(ERROR_INVALID_PARAMETER);
-    *k = 0;
+    ULONG_PTR z = 0;
+    if (!k || !tt_probe_poke_copy(k, &z, sizeof z)) return fail(ERROR_INVALID_PARAMETER);
     if (!p || !hh) return fail(ERROR_INVALID_PARAMETER);
     return crypt_derive_key_ms(p, a, hh, f, k);
 }

@@ -10634,8 +10634,12 @@ static WINAPI BOOL tt_ReportSymbolLoadSummary(HANDLE process, const WCHAR *pdb, 
 /* ---- RangeMap* (6, opaque monotonic handle table) ---- */
 static WINAPI void *tt_RangeMapCreate(void)
 {
-    uintptr_t h = (__atomic_fetch_add(&g_rangemap_seq, 1, __ATOMIC_RELAXED) << 2) | 2u;
     tt::ScopedLock l(sym_lock);
+    if (!tt::try_hash_insert_probe(g_rangemaps)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    uintptr_t h = (__atomic_fetch_add(&g_rangemap_seq, 1, __ATOMIC_RELAXED) << 2) | 2u;
     g_rangemaps.emplace(h, RangeMapObj_{});
     return (void *)h;
 }
@@ -10660,6 +10664,10 @@ static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD s
         tt::ScopedLock l(sym_lock);
         auto it = g_rangemaps.find((uintptr_t)rm);
         if (it == g_rangemaps.end()) return FALSE;
+        if (!tt::try_vec_grow(it->second.ranges, it->second.ranges.size() + 1u)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         it->second.ranges.push_back(std::move(ent));
     }
     if (written_ok) (void)tt_poke(written, size);

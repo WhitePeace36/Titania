@@ -127,6 +127,7 @@ struct SsoEntry {
 };
 
 struct SspiCredUiEntry {
+    uint64_t seq = 0;
     BYTE cred_type[16] = {};
     DWORD logon_lo = 0;
     LONG logon_hi = 0;
@@ -147,6 +148,7 @@ struct CredUiState {
     std::vector<PendingCred> pending;
     std::unordered_map<std::string, SsoEntry> sso;
     uintptr_t next_sspi_handle = 0x53430001u;
+    uint64_t next_sspi_seq = 1u;
     std::unordered_map<uintptr_t, SspiCredUiEntry> sspi_ctxs;
 
     ~CredUiState()
@@ -1220,15 +1222,16 @@ static WINAPI ULONG tt_SspiUpdateCredentials(HANDLE ContextHandle, const void *C
 static WINAPI ULONG tt_SspiUnmarshalCredUIContext(const BYTE *MarshaledCredUIContext,
                                                   ULONG MarshaledCredUIContextLength, void **CredUIContext)
 {
-    if (!CredUIContext || !tt_mem_writable(CredUIContext, sizeof(*CredUIContext))) return SEC_E_INVALID_TOKEN_;
-    *CredUIContext = nullptr;
+    void *z = nullptr;
+    if (!CredUIContext || !tt_probe_poke_copy(CredUIContext, &z, sizeof z)) return SEC_E_INVALID_TOKEN_;
     if (!MarshaledCredUIContext || MarshaledCredUIContextLength < sizeof(SSPI_CREDUI_CONTEXT_) ||
         !tt_mem_readable(MarshaledCredUIContext, MarshaledCredUIContextLength))
         return SEC_E_INVALID_TOKEN_;
 
     if (!tt::try_alloc_probe(MarshaledCredUIContextLength)) return SEC_E_INSUFFICIENT_MEMORY_;
     std::vector<BYTE> snap(MarshaledCredUIContextLength);
-    memcpy(snap.data(), MarshaledCredUIContext, MarshaledCredUIContextLength);
+    if (!tt_probe_peek_copy(snap.data(), MarshaledCredUIContext, MarshaledCredUIContextLength))
+        return SEC_E_INVALID_TOKEN_;
 
     SspiCredUiEntry entry;
     bool parsed = false;
@@ -1316,32 +1319,64 @@ static WINAPI ULONG tt_SspiUnmarshalCredUIContext(const BYTE *MarshaledCredUICon
         return SEC_E_INSUFFICIENT_MEMORY_;
     }
 
-    uintptr_t hval = 0;
-    std::u16string target_copy = entry.target;
-    ULONG auth_err = entry.auth_error;
-    {
-        auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
-        hval = st.next_sspi_handle++;
-        if (!hval) hval = st.next_sspi_handle++;
-        st.sspi_ctxs[hval] = std::move(entry);
-    }
-
     SSPI_CREDUI_CONTEXT_ *ctx = (SSPI_CREDUI_CONTEXT_ *)out;
     ctx->cbHeaderLength = sizeof(SSPI_CREDUI_CONTEXT_);
-    ctx->CredUIContextHandle = (HANDLE)hval;
-    ctx->dwAuthError = auth_err;
-    if (!target_copy.empty()) {
+    ctx->dwAuthError = entry.auth_error;
+    if (!entry.target.empty()) {
         SSPI_UNICODE_STRING_ *us = (SSPI_UNICODE_STRING_ *)(out + sizeof(SSPI_CREDUI_CONTEXT_));
         WCHAR *wbuf = (WCHAR *)(out + sizeof(SSPI_CREDUI_CONTEXT_) + sizeof(SSPI_UNICODE_STRING_));
-        memcpy(wbuf, target_copy.data(), target_copy.size() * sizeof(WCHAR));
-        wbuf[target_copy.size()] = 0;
-        us->Length = (USHORT)(target_copy.size() * sizeof(WCHAR));
-        us->MaximumLength = (USHORT)((target_copy.size() + 1) * sizeof(WCHAR));
+        memcpy(wbuf, entry.target.data(), entry.target.size() * sizeof(WCHAR));
+        wbuf[entry.target.size()] = 0;
+        us->Length = (USHORT)(entry.target.size() * sizeof(WCHAR));
+        us->MaximumLength = (USHORT)((entry.target.size() + 1) * sizeof(WCHAR));
         us->Buffer = wbuf;
         ctx->TargetName = us;
     }
-    *CredUIContext = out;
+
+    uintptr_t hval = 0;
+    uint64_t seq = 0;
+    {
+        auto &st = credui_state();
+        tt::ScopedLock lk(st.mu);
+        if (!tt::try_hash_insert_probe(st.sspi_ctxs)) {
+            lk.unlock();
+            tt_heap_free(out);
+            entry.wipe();
+            return SEC_E_INSUFFICIENT_MEMORY_;
+        }
+        uintptr_t start = st.next_sspi_handle;
+        do {
+            uintptr_t cand = st.next_sspi_handle++;
+            if (cand && st.sspi_ctxs.find(cand) == st.sspi_ctxs.end()) { hval = cand; break; }
+        } while (st.next_sspi_handle != start);
+        if (!hval) {
+            lk.unlock();
+            tt_heap_free(out);
+            entry.wipe();
+            return SEC_E_INSUFFICIENT_MEMORY_;
+        }
+        seq = st.next_sspi_seq++;
+        entry.seq = seq;
+        st.sspi_ctxs.emplace(hval, std::move(entry));
+    }
+    ctx->CredUIContextHandle = (HANDLE)hval;
+    if (!tt_probe_poke_copy(CredUIContext, &out, sizeof out)) {
+        SspiCredUiEntry dropped;
+        bool owned = false;
+        {
+            auto &st = credui_state();
+            tt::ScopedLock lk(st.mu);
+            auto it = st.sspi_ctxs.find(hval);
+            if (it != st.sspi_ctxs.end() && it->second.seq == seq) {
+                dropped = std::move(it->second);
+                st.sspi_ctxs.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) dropped.wipe();
+        tt_heap_free(out);
+        return SEC_E_INVALID_TOKEN_;
+    }
     return SEC_E_OK_;
 }
 

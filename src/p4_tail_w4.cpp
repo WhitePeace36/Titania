@@ -1543,12 +1543,18 @@ static WINAPI HRESULT tt_wiasCreateChildAppItem(BYTE *pParentWiasContext, LONG l
     child->full_name = std::move(full);
     {
         tt::ScopedLock lk(g_wia_mu);
+        if (!tt::try_hash_insert_probe(g_wia_items)) {
+            lk.unlock();
+            delete child;
+            return E_OUTOFMEMORY;
+        }
         if (pParentWiasContext) {
             WiaItemCtx_ *parent = wia_lookup_locked(pParentWiasContext);
-            if (!parent) { delete child; return E_INVALIDARG; }
+            if (!parent) { lk.unlock(); delete child; return E_INVALIDARG; }
             size_t want = 0;
             if (!tt::checked_add(parent->children.size(), (size_t)1u, &want) ||
                 !tt::try_vec_grow(parent->children, want)) {
+                lk.unlock();
                 delete child;
                 return E_OUTOFMEMORY;
             }
@@ -1559,15 +1565,16 @@ static WINAPI HRESULT tt_wiasCreateChildAppItem(BYTE *pParentWiasContext, LONG l
     }
     BYTE *out_child = reinterpret_cast<BYTE *>(child);
     if (!tt_probe_poke_copy(ppWiasChildContext, &out_child, sizeof(out_child))) {
+        bool owned = false;
         {
             tt::ScopedLock lk(g_wia_mu);
-            g_wia_items.erase(child);
-            if (child->parent && g_wia_items.count(child->parent)) {
+            owned = g_wia_items.erase(child) != 0;
+            if (owned && child->parent && g_wia_items.count(child->parent)) {
                 auto &cv = child->parent->children;
                 cv.erase(std::remove(cv.begin(), cv.end(), child), cv.end());
             }
         }
-        delete child;
+        if (owned) delete child;
         return E_POINTER;
     }
     return S_OK;
@@ -1613,6 +1620,11 @@ static WINAPI HRESULT tt_wiasCreateDrvItem(LONG lObjectFlags, BSTR bstrItemName,
     ctx->drv_item = drv;
     {
         tt::ScopedLock lk(g_wia_mu);
+        if (!tt::try_hash_insert_probe(g_wia_items) || !tt::try_hash_insert_probe(g_wia_drv_items)) {
+            lk.unlock();
+            drv->Release();
+            return E_OUTOFMEMORY;
+        }
         g_wia_items.insert(ctx);
         g_wia_drv_items.insert(drv);
     }

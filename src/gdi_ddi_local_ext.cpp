@@ -2846,6 +2846,11 @@ static WINAPI HGDIOBJ tt_GdiTrackHCreate(HGDIOBJ hobj)
     prune_stale_gdi_map(g_tracked_handles, 0);
     {
         tt::ScopedLock l(g_ddi_local_lock);
+        if (!g_tracked_handles.count(hobj) && !tt::try_hash_insert_probe(g_tracked_handles)) {
+            l.unlock();
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         g_tracked_handles[hobj] = { live, ++g_track_seq, tid };
         __atomic_store_n(&g_ddi_has_obj, 1u, __ATOMIC_RELEASE);
     }

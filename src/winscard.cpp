@@ -935,6 +935,12 @@ static LONG connect_impl(SCARDCONTEXT_ hContext, const std::string &reader, DWOR
         if (pcard && pcsc_bridge().ready()) pcsc_bridge().disconnect(pcard, SCARD_LEAVE_CARD_);
         return err;
     }
+    if (!tt::try_hash_insert_probe(g_cards)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        delete card;
+        if (pcard && pcsc_bridge().ready()) pcsc_bridge().disconnect(pcard, SCARD_LEAVE_CARD_);
+        return SCARD_E_NO_MEMORY_;
+    }
     card->handle = g_next_card++;
     card->ctx = hContext;
     card->pcsc_card = pcard;

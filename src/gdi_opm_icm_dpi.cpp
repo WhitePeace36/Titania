@@ -1348,6 +1348,14 @@ static HGDIOBJ create_dx_surface_bitmap_common(HDC hdc, UINT uiWidth, UINT uiHei
     prune_stale_gdi_map(g_dx_surface_bitmaps, g_dx_surface_bitmaps_prune_at, G_BITMAP);
     {
         tt::ScopedLock l(g_opm_icm_lock);
+        if (!g_dx_surface_bitmaps.count(hb) && !tt::try_hash_insert_probe(g_dx_surface_bitmaps)) {
+            l.unlock();
+            typedef BOOL (WINAPI *del_t)(HGDIOBJ);
+            static void *del_slot;
+            if (auto pDel = cached_fn<del_t>(&del_slot, "gdi32", "DeleteObject")) pDel(hb);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         g_bitmap_dpi_scale.erase(hb);
         g_dx_surface_bitmaps[hb] = { bm_obj, Format, SubResourceIndex, Flags, hDxSharedSurface, false };
         __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);

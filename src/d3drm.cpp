@@ -8508,9 +8508,9 @@ public:
     }
     HRESULT WINAPI AddPlane(tt::IUnknown *, D3DVECTOR_ *pt, D3DVECTOR_ *norm, DWORD, DWORD *id) override
     {
-        if (!pt || !norm || !id || !tt_mem_readable(pt, sizeof(*pt)) || !tt_mem_readable(norm, sizeof(*norm)) || !tt_mem_writable(id, 4))
+        D3DVECTOR_ p{}, n{};
+        if (!pt || !norm || !id || !tt_probe_peek_copy(&p, pt, sizeof p) || !tt_probe_peek_copy(&n, norm, sizeof n) || !tt_mem_writable(id, 4))
             return E_INVALIDARG;
-        D3DVECTOR_ p = *pt, n = *norm;
         DWORD pid = 0;
         {
             tt::ScopedLock l(st_.mu);
@@ -8518,7 +8518,13 @@ public:
             pid = next_id_++;
             planes_.push_back({ pid, p, n });
         }
-        *id = pid;
+        if (!tt_probe_poke_copy(id, &pid, sizeof pid)) {
+            tt::ScopedLock l(st_.mu);
+            for (auto it = planes_.begin(); it != planes_.end(); ++it) {
+                if (it->id == pid) { planes_.erase(it); break; }
+            }
+            return E_INVALIDARG;
+        }
         return D3DRM_OK_;
     }
     HRESULT WINAPI DeletePlane(DWORD id, DWORD) override
@@ -9173,9 +9179,11 @@ public:
     }
     HRESULT register_client(const GUID &guid, DWORD *id)
     {
-        if (!tt_probe_read_guid(&guid) || !id || !tt_mem_writable(id, 4)) return E_INVALIDARG;
-        GUID g = guid;
+        GUID g{};
+        if (!tt_probe_read_guid(&guid) || !tt_probe_peek_copy(&g, &guid, sizeof g) || !id || !tt_mem_writable(id, 4))
+            return E_INVALIDARG;
         DWORD cid = 0;
+        bool inserted = false;
         {
             tt::ScopedLock l(mu_);
             bool found = false;
@@ -9184,9 +9192,18 @@ public:
                 if (!tt::try_vec_grow(clients_, clients_.size() + 1)) return E_OUTOFMEMORY;
                 cid = next_client_id_++;
                 clients_.push_back({ g, cid });
+                inserted = true;
             }
         }
-        *id = cid;
+        if (!tt_probe_poke_copy(id, &cid, sizeof cid)) {
+            if (inserted) {
+                tt::ScopedLock l(mu_);
+                for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+                    if (it->second == cid && tt_guid_eq(it->first, g)) { clients_.erase(it); break; }
+                }
+            }
+            return E_INVALIDARG;
+        }
         return D3DRM_OK_;
     }
     HRESULT unregister_client(const GUID &guid)

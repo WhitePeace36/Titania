@@ -739,16 +739,14 @@ static NTSTATUS rim_register_common(
 
     std::u16string filter;
     if (pDeviceName) {
-        if (!tt_probe_read(pDeviceName, sizeof(UNICODE_STRING_))) return RIM_STATUS_ACCESS_VIOLATION;
         UNICODE_STRING_ us = {};
-        memcpy(&us, pDeviceName, sizeof us);
+        if (!tt_probe_peek_copy(&us, pDeviceName, sizeof us)) return RIM_STATUS_ACCESS_VIOLATION;
         if ((us.Length & 1u) != 0 || us.Length > us.MaximumLength) return RIM_STATUS_INVALID_PARAMETER;
         if (us.Length > 0) {
             if (!us.Buffer) return RIM_STATUS_INVALID_PARAMETER;
-            if (!tt_probe_read(us.Buffer, us.Length)) return RIM_STATUS_ACCESS_VIOLATION;
             size_t chars = us.Length / sizeof(WCHAR);
-            filter.resize(chars);
-            memcpy(filter.data(), us.Buffer, us.Length);
+            if (!tt::try_str_reset_resize(filter, chars)) return RIM_STATUS_INSUFFICIENT_RESOURCES;
+            if (!tt_probe_peek_copy(filter.data(), us.Buffer, us.Length)) return RIM_STATUS_ACCESS_VIOLATION;
         }
     }
 
@@ -780,17 +778,29 @@ static NTSTATUS rim_register_common(
     o->u.custom.data = reg;
     o->u.custom.destroy = destroy_rim_reg;
 
+    bool inserted = false;
     pthread_mutex_lock(&g_rim_lock);
-    g_rim_regs.insert(reg);
+    if (tt::try_hash_insert_probe(g_rim_regs)) {
+        g_rim_regs.insert(reg);
+        inserted = true;
+    }
     pthread_mutex_unlock(&g_rim_lock);
+    if (!inserted) {
+        tt_object_release(o);
+        return RIM_STATUS_INSUFFICIENT_RESOURCES;
+    }
 
+    tt::Ref pin(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
         return RIM_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    memcpy(phRim, &h, sizeof h);
+    if (!tt_probe_poke_copy(phRim, &h, sizeof h)) {
+        tt_handle_close_if(h, o);
+        return RIM_STATUS_ACCESS_VIOLATION;
+    }
     return RIM_STATUS_SUCCESS;
 }
 
@@ -881,17 +891,29 @@ static WINAPI NTSTATUS tt_RIMAddInputObserver(
     o->u.custom.data = obs;
     o->u.custom.destroy = destroy_rim_observer;
 
+    bool inserted = false;
     pthread_mutex_lock(&g_rim_lock);
-    g_rim_observers.insert(obs);
+    if (tt::try_hash_insert_probe(g_rim_observers)) {
+        g_rim_observers.insert(obs);
+        inserted = true;
+    }
     pthread_mutex_unlock(&g_rim_lock);
+    if (!inserted) {
+        tt_object_release(o);
+        return RIM_STATUS_INSUFFICIENT_RESOURCES;
+    }
 
+    tt::Ref pin(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
         return RIM_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    memcpy(phObserver, &h, sizeof h);
+    if (!tt_probe_poke_copy(phObserver, &h, sizeof h)) {
+        tt_handle_close_if(h, o);
+        return RIM_STATUS_ACCESS_VIOLATION;
+    }
     return RIM_STATUS_SUCCESS;
 }
 

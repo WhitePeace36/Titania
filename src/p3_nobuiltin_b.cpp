@@ -656,9 +656,9 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
     if (!is_delete) {
         if (!phProv || !tt_mem_writable(phProv, sizeof(ULONG_PTR)))
             return sc_fail(ERROR_INVALID_PARAM_);
-    } else if (phProv && tt_mem_writable(phProv, sizeof(ULONG_PTR))) {
+    } else if (phProv) {
         ULONG_PTR z = 0;
-        memcpy(phProv, &z, sizeof(z));
+        tt_probe_poke_copy(phProv, &z, sizeof z);
     }
 
     std::string cname = cont_opt ? *cont_opt : "DefaultSmartCardContainer";
@@ -679,8 +679,10 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
     prov->flags = dwFlags;
 
     ULONG_PTR out_h = 0;
+    std::shared_ptr<ScContainer> created_cont;
     {
         tt::ScopedLock lk(g_sc_lock);
+        if (!tt::try_hash_insert_probe(g_sc_provs)) return sc_fail(ERROR_OUTOFMEMORY_);
         if (is_verify) {
             prov->ephemeral_cont = tt::try_make_shared<ScContainer>();
             if (!prov->ephemeral_cont) return sc_fail(ERROR_OUTOFMEMORY_);
@@ -690,19 +692,41 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
                 if (it != g_sc_containers.end()) return sc_fail(SC_NTE_EXISTS);
                 auto c = tt::try_make_shared<ScContainer>();
                 if (!c) return sc_fail(ERROR_OUTOFMEMORY_);
-                g_sc_containers[key] = c;
+                std::string kcopy;
+                if (!tt::try_str_reserve(kcopy, key.size()) ||
+                    !tt::try_alloc_probe(sizeof(decltype(g_sc_containers)::value_type) + sizeof(void *) * 4u + 64u))
+                    return sc_fail(ERROR_OUTOFMEMORY_);
+                kcopy = key;
+                g_sc_containers.emplace(std::move(kcopy), c);
+                created_cont = c;
             } else if (it == g_sc_containers.end()) {
                 if (cont_opt && !cont_opt->empty())
                     return sc_fail(SC_NTE_BAD_KEYSET);
                 auto c = tt::try_make_shared<ScContainer>();
                 if (!c) return sc_fail(ERROR_OUTOFMEMORY_);
-                g_sc_containers[key] = c;
+                std::string kcopy;
+                if (!tt::try_str_reserve(kcopy, key.size()) ||
+                    !tt::try_alloc_probe(sizeof(decltype(g_sc_containers)::value_type) + sizeof(void *) * 4u + 64u))
+                    return sc_fail(ERROR_OUTOFMEMORY_);
+                kcopy = key;
+                g_sc_containers.emplace(std::move(kcopy), c);
+                created_cont = c;
             }
         }
         out_h = g_sc_next_handle++;
         g_sc_provs[out_h] = prov;
     }
-    memcpy(phProv, &out_h, sizeof(ULONG_PTR));
+    if (!tt_probe_poke_copy(phProv, &out_h, sizeof(ULONG_PTR))) {
+        tt::ScopedLock lk(g_sc_lock);
+        auto pit = g_sc_provs.find(out_h);
+        if (pit != g_sc_provs.end() && pit->second == prov) g_sc_provs.erase(pit);
+        if (created_cont) {
+            auto cit = g_sc_containers.find(key);
+            if (cit != g_sc_containers.end() && cit->second == created_cont)
+                g_sc_containers.erase(cit);
+        }
+        return sc_fail(ERROR_INVALID_PARAM_);
+    }
     return TRUE;
 }
 
@@ -956,12 +980,14 @@ static BOOL sc_publish_key(ULONG_PTR *phKey, const std::shared_ptr<ScKeyObj> &k)
     ULONG_PTR kh = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
+        if (!tt::try_hash_insert_probe(g_sc_keys)) return sc_fail(ERROR_OUTOFMEMORY_);
         kh = g_sc_next_handle++;
         g_sc_keys[kh] = k;
     }
     if (!tt_poke_copy(phKey, &kh, sizeof(ULONG_PTR))) {
         tt::ScopedLock lk(g_sc_lock);
-        g_sc_keys.erase(kh);
+        auto it = g_sc_keys.find(kh);
+        if (it != g_sc_keys.end() && it->second == k) g_sc_keys.erase(it);
         return sc_fail(ERROR_INVALID_PARAM_);
     }
     return TRUE;
@@ -993,9 +1019,10 @@ static WINAPI BOOL tt_sc_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, U
         k->eff_keylen = bits;
         ULONG_PTR kh = 0;
         std::shared_ptr<ScContainer> cont;
-        std::shared_ptr<ScKeyObj> prev_key;
+        std::shared_ptr<ScKeyObj> prev_key, cloned_key;
         {
             tt::ScopedLock lk(g_sc_lock);
+            if (!tt::try_hash_insert_probe(g_sc_keys)) return sc_fail(ERROR_OUTOFMEMORY_);
             cont = p->ephemeral_cont;
             if (!cont) {
                 std::string ck = sc_cont_key(p->spec->id, (p->flags & SC_CRYPT_MACHINE) != 0, p->container);
@@ -1003,19 +1030,22 @@ static WINAPI BOOL tt_sc_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, U
                 if (it != g_sc_containers.end()) cont = it->second;
             }
             if (cont) {
+                cloned_key = k->clone();
+                if (!cloned_key) return sc_fail(ERROR_OUTOFMEMORY_);
                 prev_key = is_sign ? cont->sign : cont->keyx;
-                if (is_sign) cont->sign = k->clone();
-                else cont->keyx = k->clone();
+                if (is_sign) cont->sign = cloned_key;
+                else cont->keyx = cloned_key;
             }
             kh = g_sc_next_handle++;
             g_sc_keys[kh] = k;
         }
         if (!tt_poke_copy(phKey, &kh, sizeof(ULONG_PTR))) {
             tt::ScopedLock lk(g_sc_lock);
-            g_sc_keys.erase(kh);
+            auto it = g_sc_keys.find(kh);
+            if (it != g_sc_keys.end() && it->second == k) g_sc_keys.erase(it);
             if (cont) {
-                if (is_sign) cont->sign = std::move(prev_key);
-                else cont->keyx = std::move(prev_key);
+                if (is_sign && cont->sign == cloned_key) cont->sign = std::move(prev_key);
+                else if (!is_sign && cont->keyx == cloned_key) cont->keyx = std::move(prev_key);
             }
             return sc_fail(ERROR_INVALID_PARAM_);
         }

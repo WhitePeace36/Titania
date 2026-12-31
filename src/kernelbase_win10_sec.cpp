@@ -2016,7 +2016,8 @@ static WINAPI HRESULT tt_SharedLocalIsEnabled(BOOL *isEnabled)
 
 static pthread_mutex_t g_edp_mu = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t g_edp_next_id = 0x45440001u;
-struct EdpSub_ { void *callback; void *context; };
+static uint64_t g_edp_next_seq = 1u;
+struct EdpSub_ { uint64_t seq; void *callback; void *context; };
 static std::unordered_map<uintptr_t, EdpSub_> g_edp_subs;
 
 static WINAPI BOOL tt_GetIsEdpEnabled(void)
@@ -2030,6 +2031,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
     if (!tt_probe_read(callback, 1u) || !tt_probe_write(subscription, sizeof *subscription))
         return ERROR_NOACCESS;
     uintptr_t h = 0;
+    uint64_t seq = 0;
     {
         tt::ScopedLock lk(g_edp_mu);
         if (!tt::try_hash_insert_probe(g_edp_subs)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -2039,10 +2041,16 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
             if (cand && g_edp_subs.find(cand) == g_edp_subs.end()) { h = cand; break; }
         } while (g_edp_next_id != start);
         if (!h) return ERROR_NOT_ENOUGH_MEMORY;
-        g_edp_subs.emplace(h, EdpSub_{ callback, context });
+        seq = g_edp_next_seq++;
+        g_edp_subs.emplace(h, EdpSub_{ seq, callback, context });
     }
     void *out = (void *)h;
-    memcpy(subscription, &out, sizeof out);
+    if (!tt_probe_poke_copy(subscription, &out, sizeof out)) {
+        tt::ScopedLock lk(g_edp_mu);
+        auto it = g_edp_subs.find(h);
+        if (it != g_edp_subs.end() && it->second.seq == seq) g_edp_subs.erase(it);
+        return ERROR_NOACCESS;
+    }
     return ERROR_SUCCESS;
 }
 

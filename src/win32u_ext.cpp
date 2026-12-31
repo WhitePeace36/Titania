@@ -1555,7 +1555,9 @@ static WINAPI ULONG tt_NtGdiMakeFontDir(DWORD embed, BYTE *buffer, UINT size, co
     if (!path || len <= sizeof(WCHAR) || (len & 1u) ||
         len > W32_MAX_FONT_PATH_CHARS * sizeof(WCHAR) || !w32_probe_r(path, len)) return 0;
     size_t wlen = len / sizeof(WCHAR);
-    std::u16string path_copy((const char16_t *)path, wlen);
+    std::u16string path_copy;
+    if (!tt::try_str_reset_resize(path_copy, wlen)) return 0;
+    if (!tt_probe_peek_copy(path_copy.data(), path, len)) return 0;
     if (path_copy.back() != 0) return 0;
     const WCHAR *lpath = (const WCHAR *)path_copy.data();
     W32_FN(INT, "gdi32", AddFontResourceExW, const WCHAR *, DWORD, void *);
@@ -1594,9 +1596,9 @@ static WINAPI ULONG tt_NtGdiMakeFontDir(DWORD embed, BYTE *buffer, UINT size, co
     put_str(fam);
     put_str(full);
     put_str(style);
-    memcpy(buffer, &fd, sizeof(fd));
+    bool poked = tt_probe_poke_copy(buffer, &fd, sizeof(fd));
     if (p_RemoveFontResourceExW) p_RemoveFontResourceExW(lpath, 0x10, nullptr);
-    return (ULONG)(offsetof(W32_FONTDIR, szFaceName) + pos);
+    return poked ? (ULONG)(offsetof(W32_FONTDIR, szFaceName) + pos) : 0;
 }
 
 static WINAPI BOOL tt_NtGdiMaskBlt(HDC hdc, INT x_dst, INT y_dst, INT width_dst, INT height_dst,
@@ -5289,6 +5291,10 @@ static WINAPI BOOL tt_NtUserSetJobUILimits(HANDLE hJob, DWORD limits)
         return FALSE;
     }
     tt::ScopedLock lk(g_w32_ext26_lock);
+    if (!g_w32_job_ui_limits.count(key) && !tt::try_hash_insert_probe(g_w32_job_ui_limits)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     g_w32_job_ui_limits[key] = limits;
     return TRUE;
 }
@@ -5313,8 +5319,15 @@ static WINAPI BOOL tt_NtUserSetShellSpecialWindow(HWND hwnd, DWORD kind)
         return FALSE;
     }
     tt::ScopedLock lk(g_w32_ext26_lock);
-    if (hwnd) g_w32_shell_special_hwnds[kind] = hwnd;
-    else g_w32_shell_special_hwnds.erase(kind);
+    if (hwnd) {
+        if (!g_w32_shell_special_hwnds.count(kind) && !tt::try_hash_insert_probe(g_w32_shell_special_hwnds)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_w32_shell_special_hwnds[kind] = hwnd;
+    } else {
+        g_w32_shell_special_hwnds.erase(kind);
+    }
     __atomic_store_n(&w32_shell_hwnd_count, g_w32_shell_special_hwnds.size(), __ATOMIC_RELEASE);
     return TRUE;
 }

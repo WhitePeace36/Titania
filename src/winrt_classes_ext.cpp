@@ -25009,20 +25009,26 @@ static WINAPI HRESULT tt_appx_GetPackageApplicabilityForUserLogon(const WCHAR *u
 static WINAPI HRESULT tt_appx_RegisterNotificationForUser(
     const WCHAR *userSid, const WCHAR *notificationType, void *callback, void *context, uint64_t *cookie)
 {
-    if (!tt_probe_write_obj(cookie)) return E_POINTER;
-    *cookie = 0u;
+    uint64_t z = 0u;
+    if (!cookie || !tt_probe_poke_copy(cookie, &z, sizeof z)) return E_POINTER;
     std::u16string sid, type;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
+    std::u16string sid_lo = tt_u16_ascii_lower(sid);
+    std::u16string type_lo = tt_u16_ascii_lower(type);
     uint64_t c = 0;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
-        if (!st) return E_OUTOFMEMORY;
+        if (!st || !tt::try_hash_insert_probe(st->notifications)) return E_OUTOFMEMORY;
         c = ++st->next_notif_cookie;
-        st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, tt_u16_ascii_lower(sid), tt_u16_ascii_lower(type), callback, context });
+        st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, std::move(sid_lo), std::move(type_lo), callback, context });
     }
-    *cookie = c;
+    if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->notifications.erase(c);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

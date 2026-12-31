@@ -3663,10 +3663,20 @@ public:
         DWORD tid = 0;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(timers_, timers_.size() + 1u)) return E_OUTOFMEMORY;
             tid = next_id_++;
             timers_.push_back({ tid, when, param });
         }
-        *id = tid;
+        if (!tt_probe_poke_copy(id, &tid, sizeof tid)) {
+            tt::ScopedLock l(lock_);
+            for (auto it = timers_.begin(); it != timers_.end(); ++it) {
+                if (it->id == tid && it->when == when && it->param == param) {
+                    timers_.erase(it);
+                    break;
+                }
+            }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI KillTimer(DWORD id) override

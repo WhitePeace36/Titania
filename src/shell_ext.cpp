@@ -4247,8 +4247,10 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", GetCurrentObject, UXOBJ (WINAPI *)(HDC, UINT));
-    if (out && !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (out) *out = nullptr;
+    if (out) {
+        HDC z = nullptr;
+        if (!tt_probe_poke_copy(out, &z, sizeof z)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    }
     const BP_PAINTPARAMS_ *pp = (const BP_PAINTPARAMS_ *)params;
     if (!target && !rc && !out && !format && !params) return nullptr;
     RECT rcs{};
@@ -4300,6 +4302,7 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     {
         tt::ScopedLock l(paint_lock);
         if (tt::try_vec_grow(paint_live, paint_live.size() + 1)) {
+            b->refs = 2; /* 1 table ref + 1 pin ref across poke to prevent pointer-reuse ABA */
             paint_live.push_back(b);
             pushed = true;
         }
@@ -4309,7 +4312,20 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    *out = b->mem;
+    HDC mem = b->mem;
+    if (!tt_probe_poke_copy(out, &mem, sizeof mem)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(paint_lock);
+            auto it = std::find(paint_live.begin(), paint_live.end(), b);
+            if (it != paint_live.end()) { paint_live.erase(it); owned = true; }
+        }
+        if (owned) paint_buf_unref(b);
+        paint_buf_unref(b);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    paint_buf_unref(b);
     return (HANDLE)b;
 }
 static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)

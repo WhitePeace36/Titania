@@ -124,7 +124,16 @@ static std::unordered_map<void *, AiNodeKind> g_ai_nodes;
 static void *ai_alloc(size_t sz, AiNodeKind kind)
 {
     void *p = calloc(1, sz);
-    if (p) { tt::ScopedLock l(g_ai_lock); g_ai_nodes[p] = kind; }
+    if (!p) return nullptr;
+    {
+        tt::ScopedLock l(g_ai_lock);
+        if (!g_ai_nodes.count(p) && !tt::try_hash_insert_probe(g_ai_nodes)) {
+            l.unlock();
+            free(p);
+            return nullptr;
+        }
+        g_ai_nodes[p] = kind;
+    }
     return p;
 }
 static WINAPI void ai_free_list(void *a, size_t next_off, AiNodeKind kind)

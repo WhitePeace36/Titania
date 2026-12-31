@@ -8808,6 +8808,7 @@ BOOL g_kmt_stereo_enabled = FALSE;
 static WINAPI uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
+    if (!tt::try_hash_insert_probe(g_kmt_aux_handles)) return 0;
     uint32_t h = ++g_kmt_ext_next_h;
     if (!h) h = ++g_kmt_ext_next_h;
     g_kmt_aux_handles[h] = { kind, device, sync };
@@ -8968,6 +8969,8 @@ static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
     ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     tt::ScopedLock l(g_kmt_ext_lock);
+    if (!g_kmt_ctx_prio.count(a.hContext) && !tt::try_hash_insert_probe(g_kmt_ctx_prio))
+        return KMT_STATUS_NO_MEMORY;
     g_kmt_ctx_prio[a.hContext] = a.Priority;
     return KMT_STATUS_SUCCESS;
 }
@@ -8990,6 +8993,8 @@ static WINAPI NTSTATUS tt_D3DKMTSetContextInProcessSchedulingPriority(void *p)
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
     ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     tt::ScopedLock l(g_kmt_ext_lock);
+    if (!g_kmt_ctx_inproc_prio.count(a.hContext) && !tt::try_hash_insert_probe(g_kmt_ctx_inproc_prio))
+        return KMT_STATUS_NO_MEMORY;
     g_kmt_ctx_inproc_prio[a.hContext] = a.Priority;
     return KMT_STATUS_SUCCESS;
 }
@@ -9117,6 +9122,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateContext(void *p)
     uint32_t hDev = 0;
     if (!tt_peek_copy(&hDev, p, sizeof hDev)) return KMT_STATUS_ACCESS_VIOLATION;
     uint32_t h = kmt_aux_alloc(1u, hDev);
+    if (!h) return KMT_STATUS_NO_MEMORY;
     if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_CTX_, hContext), &h, sizeof h)) {
         kmt_aux_free(h);
         return KMT_STATUS_ACCESS_VIOLATION;
@@ -9146,6 +9152,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateHwContext(void *p)
     uint32_t hDev = 0;
     if (!tt_peek_copy(&hDev, p, sizeof hDev)) return KMT_STATUS_ACCESS_VIOLATION;
     uint32_t h = kmt_aux_alloc(2u, hDev);
+    if (!h) return KMT_STATUS_NO_MEMORY;
     if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_HWCTX_, hHwContext), &h, sizeof h)) {
         kmt_aux_free(h);
         return KMT_STATUS_ACCESS_VIOLATION;
@@ -9208,6 +9215,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
     NTSTATUS st = kmt_create_sync_impl(sd);
     if (st != KMT_STATUS_SUCCESS) return st;
     uint32_t h = kmt_aux_alloc(4u, d.hDevice, sd.hSyncObject);
+    if (!h) { kmt_destroy_sync_handle(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }
     {
         kmt_state *kst = kmt();
         if (!kst) { kmt_aux_free(h); kmt_destroy_sync_handle(sd.hSyncObject); return KMT_STATUS_NO_MEMORY; }

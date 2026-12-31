@@ -572,9 +572,16 @@ static void *sam_alloc(size_t bytes)
     if (bytes == 0) bytes = 1;
     void *p = tt_heap_alloc(bytes, true);
     if (!p) return nullptr;
-    auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
-    st.allocs.insert(p);
+    {
+        auto &st = sam_state();
+        tt::ScopedLock lk(st.mu);
+        if (!st.allocs.count(p) && !tt::try_hash_insert_probe(st.allocs)) {
+            lk.unlock();
+            tt_heap_free(p);
+            return nullptr;
+        }
+        st.allocs.insert(p);
+    }
     return p;
 }
 
@@ -592,6 +599,7 @@ static void sam_free_internal(void *p)
 
 static HANDLE alloc_handle_locked(SamState &st, const SamHandleEntry &e)
 {
+    if (!tt::try_hash_insert_probe(st.handles)) return nullptr;
     uintptr_t h = st.next_handle;
     st.next_handle += 4;
     st.handles[h] = e;
@@ -781,6 +789,7 @@ static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerH
         e.access = granted;
         h = alloc_handle_locked(st, e);
     }
+    if (!h) return ST_NO_MEMORY;
     *ServerHandle = h;
     return ST_SUCCESS;
 }
@@ -909,8 +918,10 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
             return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0020u /* SAM_SERVER_LOOKUP_DOMAIN */))
             return ST_ACCESS_DENIED;
+        bool found = false;
         for (const auto &d : st.domains) {
             if (d.sid == sid) {
+                found = true;
                 SamHandleEntry de;
                 de.kind = SAM_OBJ_DOMAIN;
                 de.domain_idx = d.index;
@@ -919,8 +930,9 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
                 break;
             }
         }
+        if (!found) return ST_NO_SUCH_DOMAIN;
     }
-    if (!h) return ST_NO_SUCH_DOMAIN;
+    if (!h) return ST_NO_MEMORY;
     *DomainHandle = h;
     return ST_SUCCESS;
 }
@@ -1554,6 +1566,7 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
         ue.rid = rid;
         ue.access = ug;
         uh = alloc_handle_locked(st, ue);
+        if (!uh) { d.users.erase(rid); d.modified_count--; return ST_NO_MEMORY; }
         granted = ue.access;
     }
     *UserHandle = uh;
@@ -1593,6 +1606,7 @@ static WINAPI NTSTATUS tt_SamOpenUser(HANDLE DomainHandle, ACCESS_MASK DesiredAc
         ue.access = ug;
         uh = alloc_handle_locked(st, ue);
     }
+    if (!uh) return ST_NO_MEMORY;
     *UserHandle = uh;
     return ST_SUCCESS;
 }
@@ -1939,6 +1953,7 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
         ge.rid = rid;
         ge.access = gg;
         gh = alloc_handle_locked(st, ge);
+        if (!gh) { d.groups.erase(rid); d.modified_count--; return ST_NO_MEMORY; }
     }
     *GroupHandle = gh;
     *RelativeId = rid;
@@ -1967,6 +1982,7 @@ static WINAPI NTSTATUS tt_SamOpenGroup(HANDLE DomainHandle, ACCESS_MASK DesiredA
         ge.access = gg;
         gh = alloc_handle_locked(st, ge);
     }
+    if (!gh) return ST_NO_MEMORY;
     *GroupHandle = gh;
     return ST_SUCCESS;
 }
@@ -2273,6 +2289,7 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
         ae.rid = rid;
         ae.access = ag;
         ah = alloc_handle_locked(st, ae);
+        if (!ah) { d.aliases.erase(rid); d.modified_count--; return ST_NO_MEMORY; }
     }
     *AliasHandle = ah;
     *RelativeId = rid;
@@ -2301,6 +2318,7 @@ static WINAPI NTSTATUS tt_SamOpenAlias(HANDLE DomainHandle, ACCESS_MASK DesiredA
         ae.access = ag;
         ah = alloc_handle_locked(st, ae);
     }
+    if (!ah) return ST_NO_MEMORY;
     *AliasHandle = ah;
     return ST_SUCCESS;
 }

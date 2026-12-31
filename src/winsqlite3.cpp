@@ -1878,13 +1878,30 @@ static int sysv_vtab_find_function(
         if (!fc) return 0;
         fc->guest_pApp = garg;
         fc->xFunc = gfn;
+        bool inserted = false;
         {
             tt::ScopedLock lk(g_func_ctx_mutex);
-            g_func_ctx_set.insert(fc);
+            if (tt::try_hash_insert_probe(g_func_ctx_set)) {
+                g_func_ctx_set.insert(fc);
+                inserted = true;
+            }
         }
+        if (!inserted) { delete fc; return 0; }
+        bool pushed = false;
         {
             tt::ScopedLock lk(g_vtab_mutex);
-            mw->find_func_ctxs.push_back(fc);
+            if (tt::try_vec_grow(mw->find_func_ctxs, mw->find_func_ctxs.size() + 1u)) {
+                mw->find_func_ctxs.push_back(fc);
+                pushed = true;
+            }
+        }
+        if (!pushed) {
+            {
+                tt::ScopedLock lk(g_func_ctx_mutex);
+                g_func_ctx_set.erase(fc);
+            }
+            delete fc;
+            return 0;
         }
         if (pxFunc) *pxFunc = sysv_func_xFunc;
         if (ppArg) *ppArg = fc;
@@ -3040,6 +3057,7 @@ static WINAPI int tt_sqlite3_create_function_v2(
     fc->xDestroy = xDestroy;
     {
         tt::ScopedLock lk(g_func_ctx_mutex);
+        if (!tt::try_hash_insert_probe(g_func_ctx_set)) { lk.unlock(); delete fc; return SQLITE_NOMEM_; }
         g_func_ctx_set.insert(fc);
     }
     int r = h->create_function_v2(
@@ -3170,6 +3188,7 @@ static WINAPI int tt_sqlite3_create_window_function(
     fc->xDestroy = xDestroy;
     {
         tt::ScopedLock lk(g_func_ctx_mutex);
+        if (!tt::try_hash_insert_probe(g_func_ctx_set)) { lk.unlock(); delete fc; return SQLITE_NOMEM_; }
         g_func_ctx_set.insert(fc);
     }
     return h->create_window_function(

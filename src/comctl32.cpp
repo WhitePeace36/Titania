@@ -4825,7 +4825,7 @@ static void td_state_drop(void *p)
 static bool td_attach_st(HWND h, td_state *st)
 {
     tt::ScopedLock l(g_td_mu);
-    if (g_td_map.count(h)) return false;
+    if (g_td_map.count(h) || !tt::try_hash_insert_probe(g_td_map)) return false;
     __atomic_add_fetch(&st->refs, 1u, __ATOMIC_RELAXED);
     g_td_map[h] = st;
     return true;
@@ -7489,9 +7489,19 @@ HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
     m->reg_key = reg_key;
     m->cmp_fn = cmp;
     if (m->max_items > 0) mru_load_from_reg(m);
+    bool inserted = false;
     {
         tt::ScopedLock l(g_mru_lock);
-        g_mrus[(HANDLE)m] = m;
+        if (tt::try_hash_insert_probe(g_mrus)) {
+            g_mrus[(HANDLE)m] = m;
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        if (m->reg_key) { typedef LONG (WINAPI *rclk_t)(HANDLE); if (auto pClose = a32<rclk_t>("RegCloseKey")) pClose(m->reg_key); }
+        delete m;
+        tt_set_last_error(saved_err);
+        return NULL;
     }
     tt_set_last_error(saved_err);
     return (HANDLE)m;

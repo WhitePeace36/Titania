@@ -2066,6 +2066,7 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         }
 #endif
     }
+    if (!tt::try_vec_grow(devices, devices.size() + 1u)) return MCIERR_OUT_OF_MEMORY;
     UINT id = 1;
     while (by_id(id)) id++;
     d->id = id;

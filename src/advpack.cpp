@@ -704,7 +704,7 @@ WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, D
 {
     (void)flags; (void)reserved;
     ustr inf, sec;
-    if (!inf_file || !phinf || !tt_mem_writable(phinf, sizeof(void *))) return HR_E_INVALIDARG;
+    if (!inf_file || !phinf || !tt_poke(phinf, (void *)nullptr)) return HR_E_INVALIDARG;
     if (!probe_wstr(inf_file, inf)) return HR_E_INVALIDARG;
     if (inf.empty()) { tt_set_last_error(ERR_FILE_NOT_FOUND); return hr_from_w32(ERR_FILE_NOT_FOUND); }
     if (install_sec && !probe_wstr(install_sec, sec)) return HR_E_INVALIDARG;
@@ -722,6 +722,12 @@ WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, D
     uint64_t my_gen = 0;
     {
         tt::ScopedLock l(g_adv_hinf_lock);
+        if (!g_adv_hinf_handles.count(h) && !tt::try_hash_insert_probe(g_adv_hinf_handles)) {
+            l.unlock();
+            clear_ldids(h, ldids);
+            sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(h);
+            return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
+        }
         my_gen = ++g_adv_hinf_gen;
         g_adv_hinf_handles[h] = AdvHinfEntry{ my_gen, std::move(ldids) };
     }

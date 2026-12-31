@@ -903,6 +903,7 @@ static WINAPI int tt_WTDataPeek(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts,
 static WINAPI HMGR tt_WTMgrOpen(HWND hWnd, UINT wMsgBase)
 {
     pthread_mutex_lock(&g_wt_mu);
+    if (!tt::try_hash_insert_probe(g_managers)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
     HMGR h = (HMGR)(uintptr_t)(g_next_hmgr++);
     g_managers[(uintptr_t)h] = { h, hWnd, wMsgBase };
     pthread_mutex_unlock(&g_wt_mu);
@@ -1125,7 +1126,7 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExA(HMGR hMgr, int nType, LPSTR lpszModu
     std::string mod, proc;
     if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
     pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
     g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
     pthread_mutex_unlock(&g_wt_mu);
@@ -1138,7 +1139,7 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExW(HMGR hMgr, int nType, LPWSTR lpszMod
     std::string mod, proc;
     if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
     pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
     g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
     pthread_mutex_unlock(&g_wt_mu);

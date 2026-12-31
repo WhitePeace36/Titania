@@ -1714,17 +1714,25 @@ public:
     /* IDispatcherQueue */
     HRESULT WINAPI CreateTimer(IDispatcherQueueTimer_CM **result) override
     {
-        if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
-        *result = nullptr;
+        if (!result || !tt_poke_zero(result, sizeof *result)) return E_POINTER;
         tt::ScopedLock lk2(lock_);
         UINT_PTR tid = next_timer_id_++;
         lk2.unlock();
         DispatcherQueueTimerImpl *t = new (std::nothrow) DispatcherQueueTimerImpl(this, tid);
         if (!t) return E_OUTOFMEMORY;
         tt::ScopedLock lk3(lock_);
+        if (!tt::try_vec_grow(timers_, timers_.size() + 1u)) {
+            lk3.unlock();
+            t->Release();
+            return E_OUTOFMEMORY;
+        }
         timers_.push_back(t);
         lk3.unlock();
-        *result = t;
+        IDispatcherQueueTimer_CM *out_t = t;
+        if (!tt_probe_poke_copy(result, &out_t, sizeof out_t)) {
+            t->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 

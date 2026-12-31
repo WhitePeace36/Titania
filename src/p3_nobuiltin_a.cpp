@@ -696,8 +696,16 @@ static WINAPI void *tt_WdsSeqAlloc(SIZE_T cb, DWORD dwFlags)
     }
     void *p = tt_heap_alloc(cb, true);
     if (!p) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
-    tt::ScopedLock lk(g_wds_lock);
-    g_wds_seq_allocs.insert(p);
+    {
+        tt::ScopedLock lk(g_wds_lock);
+        if (!g_wds_seq_allocs.count(p) && !tt::try_hash_insert_probe(g_wds_seq_allocs)) {
+            lk.unlock();
+            tt_heap_free(p);
+            tt_set_last_error(kErrNotEnoughMemory);
+            return nullptr;
+        }
+        g_wds_seq_allocs.insert(p);
+    }
     return p;
 }
 
