@@ -2297,7 +2297,7 @@ struct DdGuestBuf {
 };
 
 struct DrawDibState {
-    pthread_mutex_t      op_mtx;
+    tt::CallMutex        op_mtx;
     HANDLE               h = nullptr;
     bool                 closing = false;
     int                  inflight = 0;
@@ -2319,15 +2319,8 @@ struct DrawDibState {
     DRAWDIBTIME_         timing{};
     DrawDibState        *next_retired = nullptr;
 
-    DrawDibState()
-    {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&op_mtx, &a);
-        pthread_mutexattr_destroy(&a);
-    }
-    ~DrawDibState() { pthread_mutex_destroy(&op_mtx); }
+    DrawDibState() = default;
+    ~DrawDibState() = default;
     DrawDibState(const DrawDibState &) = delete;
     DrawDibState &operator=(const DrawDibState &) = delete;
 };

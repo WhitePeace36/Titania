@@ -598,15 +598,15 @@ void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u);
 void weak_pin_undo(void *arg);
 [[gnu::noinline]] void weak_drain(const void *key);
 
-template <class T>
-static inline T locked_copy(pthread_mutex_t &m, const T &v)
+template <class M, class T>
+static inline T locked_copy(M &m, const T &v)
 {
     tt::UnwindLock l(m);
     return v;
 }
 
-template <class T>
-static inline T *weak_addref(pthread_mutex_t *lock, T *const *slot, const void *key)
+template <class M, class T>
+static inline T *weak_addref(M *lock, T *const *slot, const void *key)
 {
     tt::UnwindUndo u(nullptr, weak_pin_undo, true);
     T *p = nullptr;
@@ -780,8 +780,8 @@ class BaseFilter : public IBaseFilter_ {
     pthread_cond_t cond_cv_ = PTHREAD_COND_INITIALIZER;
     uint64_t cond_gen_ = 0;
 public:
-    pthread_mutex_t lock_;                 /* recursive: state, pins */
-    pthread_mutex_t stream_lock_;          /* streaming calls (Receive/EndOfStream) vs. flushes */
+    tt::CallMutex lock_;                   /* fiber-keyed recursive: state, pins */
+    tt::CallMutex stream_lock_;            /* streaming calls (Receive/EndOfStream) vs. flushes */
     void cond_broadcast()
     {
         tt::ScopedLock cl(cond_mu_);
@@ -795,54 +795,7 @@ public:
         pthread_cond_broadcast(&cond_cv_);
         tt_mutex_unlock_plain(&cond_mu_);
     }
-    /* Unwind-safe temporary full unlock of a recursive mutex that may be tracked in tt_unwind_locks.
-     * Clears matching tt_unwind_locks entries atomically under NoStop while unlocked so TerminateThread
-     * or SEH unwind from guest callbacks never double-unlocks or blocks in pthread_mutex_lock during unwind. */
-    struct RecursiveUnwindUnlock {
-        static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
-        pthread_mutex_t *m_ = nullptr;
-        unsigned depth_ = 0;
-        unsigned saved_[kCap];
-        unsigned nsaved_ = 0;
-        void unlock(pthread_mutex_t *m)
-        {
-            m_ = m;
-            depth_ = 0;
-            nsaved_ = 0;
-            tt::NoStop ns;
-            unsigned n = tt_unwind_locks.n;
-            if (n > kCap) n = kCap;
-            for (unsigned i = 0; i < n; i++) {
-                if (tt_unwind_locks.e[i].obj == (void *)m) {
-                    tt_unwind_locks.e[i].obj = nullptr;
-                    saved_[nsaved_++] = i;
-                }
-            }
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            while (pthread_mutex_unlock(m) == 0) depth_++;
-        }
-        void relock()
-        {
-            if (!m_ || !depth_) return;
-            unsigned d = depth_;
-            depth_ = 0;
-            if (tt_mutex_is_region(m_)) {
-                for (unsigned i = 0; i < d; i++) pthread_mutex_lock(m_);
-                tt::NoStop ns;
-                for (unsigned k = 0; k < nsaved_; k++)
-                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            } else {
-                tt::NoStop ns;
-                tt_mutex_lock_blocked(m_);
-                for (unsigned i = 1; i < d; i++) tt_mutex_lock_plain(m_);
-                for (unsigned k = 0; k < nsaved_; k++)
-                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            }
-            nsaved_ = 0;
-        }
-    };
+    using RecursiveUnwindUnlock = tt::CallMutexTempUnlock;
     /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
     void cond_wait_until(const struct timespec *until)
     {

@@ -836,44 +836,15 @@ struct Device {
     }
 };
 
-/* every command (released while "play ... wait" waits); the player threads never take it. Recursive, as the commands use the program's
- * parameter blocks under it: a bad one raises an ordinary exception there (under a plain lock it ends the process), see send_command */
-pthread_mutex_t cmd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* every command (released while "play ... wait" waits); the player threads never take it. Fiber-keyed recursive, as the commands
+ * use the program's parameter blocks under it: a bad one raises an ordinary exception there, see send_command */
+tt::CallMutex cmd_lock;
 /* Temporarily drops all recursive hold levels of cmd_lock while clearing matching tt_unwind_locks entries
  * so SEH/longjmp/TerminateThread never double-unlocks and recursive MCI callers never sleep holding cmd_lock. */
 struct CmdUnlock {
-    static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
-    pthread_mutex_t *m_ = nullptr;
-    unsigned depth_ = 0;
-    unsigned saved_[kCap];
-    unsigned nsaved_ = 0;
-    explicit CmdUnlock(tt::UnwindLock *lk)
-    {
-        if (!lk) return;
-        m_ = &lk->m;
-        tt::NoStop ns;
-        unsigned n = tt_unwind_locks.n;
-        if (n > kCap) n = kCap;
-        for (unsigned i = 0; i < n; i++) {
-            if (tt_unwind_locks.e[i].obj == (void *)m_) {
-                tt_unwind_locks.e[i].obj = nullptr;
-                saved_[nsaved_++] = i;
-            }
-        }
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        while (pthread_mutex_unlock(m_) == 0) depth_++;
-    }
-    ~CmdUnlock()
-    {
-        if (!m_ || !depth_) return;
-        tt::may_end();
-        tt::NoStop ns;
-        tt_mutex_lock_blocked(m_);
-        for (unsigned i = 1; i < depth_; i++) tt_mutex_lock_plain(m_);
-        for (unsigned k = 0; k < nsaved_; k++)
-            if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    }
+    tt::CallMutexTempUnlock u_;
+    explicit CmdUnlock(tt::UnwindLock<tt::CallMutex> *lk) { if (lk) u_.unlock(&lk->m); }
+    ~CmdUnlock() { u_.relock(); }
     CmdUnlock(const CmdUnlock &) = delete;
     CmdUnlock &operator=(const CmdUnlock &) = delete;
 };
@@ -1872,7 +1843,7 @@ void destroy_hwnd(HWND h)
             pm(h, 0x0010 /* WM_CLOSE */, 0, 0);
     }
 }
-void destroy_video_hwnds(HWND vh, HWND ch, tt::UnwindLock *lk)
+void destroy_video_hwnds(HWND vh, HWND ch, tt::UnwindLock<tt::CallMutex> *lk)
 {
     if (!vh && !ch) return;
     CmdUnlock u(lk);
@@ -1881,7 +1852,7 @@ void destroy_video_hwnds(HWND vh, HWND ch, tt::UnwindLock *lk)
 }
 void retire_mci_waiter_unwind(void *p);
 /* closes a device; a thread waiting in "play ... wait" or stop_player frees it when it wakes */
-void destroy(Device *d, tt::UnwindLock *lk = nullptr)
+void destroy(Device *d, tt::UnwindLock<tt::CallMutex> *lk = nullptr)
 {
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
     tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
@@ -1994,7 +1965,7 @@ void drain_closed_orphans(void)
     }
     repush.end();
 }
-void drain_closed_orphans_lk(tt::UnwindLock *lk)
+void drain_closed_orphans_lk(tt::UnwindLock<tt::CallMutex> *lk)
 {
     mci_drain_retired_io();
     drain_closed_orphans();
@@ -2016,7 +1987,7 @@ void drain_closed_orphans_lk(tt::UnwindLock *lk)
 Device *by_id(UINT id) { for (auto *d : devices) if (d->id == id) return d; return nullptr; }
 Device *by_alias(const str &a) { for (auto *d : devices) if (ieq(d->alias, a)) return d; return nullptr; }
 /* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
-void reap(tt::UnwindLock *lk = nullptr)
+void reap(tt::UnwindLock<tt::CallMutex> *lk = nullptr)
 {
     drain_closed_orphans_lk(lk);
     for (;;) {
@@ -2096,7 +2067,7 @@ DWORD from_ms(Device *d, double ms)
 struct Ctx {
     bool wide;                   /* string buffers in the parameter blocks are WCHAR */
     str *ret = nullptr;          /* mciSendString: the textual result instead of the parameter block's buffer */
-    tt::UnwindLock *lk = nullptr; /* cmd_lock, released while "play ... wait" waits or during window calls */
+    tt::UnwindLock<tt::CallMutex> *lk = nullptr; /* cmd_lock, released while "play ... wait" waits or during window calls */
 };
 
 /* where a notification goes, and what pending one it replaces */
@@ -2113,7 +2084,7 @@ void notify_done(Device *d, DWORD flags, DWORD_PTR param, MCIERROR r)
     post_notify(h, MCI_NOTIFY_SUCCESSFUL, d ? d->id : 0);
 }
 
-MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem, const str &alias_in, Device **out, tt::UnwindLock *lk = nullptr)
+MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem, const str &alias_in, Device **out, tt::UnwindLock<tt::CallMutex> *lk = nullptr)
 {
     if (flags & MCI_OPEN_SHAREABLE) {
         if (type_in.empty() || ieq(type_in, "waveaudio") || ieq(type_in, "sequencer") || ieq(type_in, "mpegvideo") || ieq(type_in, "avivideo"))

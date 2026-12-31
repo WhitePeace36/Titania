@@ -493,7 +493,7 @@ struct Copied {
 };
 struct Doc {
     LONG refs = 1;
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex lock;
     std::unique_ptr<cfb::Backing> bk;
     void (*bk_destroy)(void *) = nullptr;
     cfb::File file;
@@ -544,7 +544,7 @@ struct Doc {
         return false;
     }
     void forget(ElemRef *e) { open.erase(std::remove(open.begin(), open.end(), e), open.end()); }
-    ~Doc() { pthread_mutex_destroy(&lock); }
+    ~Doc() = default;
 };
 static Doc *g_retired_docs = nullptr;
 static void ole32_drain_retired_docs(void);

@@ -987,7 +987,7 @@ public:
     std::unordered_map<ustr, ULONG> name_index;
     std::vector<Section> others;     /* the stream's other sections, kept */
     size_t index = 0;                /* where ours goes among them */
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex lock;
 
     static ustr fold_name(const ustr &n)
     {
@@ -1055,7 +1055,6 @@ public:
     ~PropStg()
     {
         names.clear(); name_index.clear(); others.clear();
-        pthread_mutex_destroy(&lock);
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {

@@ -49,7 +49,7 @@ struct Driver {
 };
 
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;              /* the list and the fields above; never held while a driver runs */
-pthread_mutex_t seq = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;  /* open and close sequences (recursive: a DriverProc may open or close drivers) */
+tt::CallMutex seq;                                             /* open and close sequences (fiber-keyed recursive: a DriverProc may open or close drivers) */
 std::vector<Driver *> drivers;   /* includes instances being opened or closed: they hold the module */
 Driver *retired_drivers = nullptr;
 ULONG_PTR next_handle = 0x1000;

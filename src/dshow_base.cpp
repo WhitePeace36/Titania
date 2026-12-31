@@ -1174,7 +1174,7 @@ static void connect_unwound(void *self)
     if (!self) return;
     BasePin *p = (BasePin *)self;
     if (tt_unwind_ending) {
-        tt::PlainLock l(p->filter_->lock_);
+        tt::PlainAnyLock l(p->filter_->lock_);
         p->peer_ = nullptr;
         slot_detach_plain(&p->peer_);
         memset(&p->mt_, 0, sizeof p->mt_);
@@ -1666,12 +1666,6 @@ HRESULT InputPin::NewSegment(REFERENCE_TIME s, REFERENCE_TIME e, double r) { ret
 
 BaseFilter::BaseFilter(const GUID &clsid) : clsid_(clsid)
 {
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&lock_, &a);
-    pthread_mutex_init(&stream_lock_, &a);
-    pthread_mutexattr_destroy(&a);
     w32_load();
 }
 BaseFilter::~BaseFilter()
@@ -1680,8 +1674,6 @@ BaseFilter::~BaseFilter()
     auto old_clk = slot_take(&clock_);
     clock_ = nullptr;
     old_clk.reset();
-    pthread_mutex_destroy(&stream_lock_);
-    pthread_mutex_destroy(&lock_);
     pthread_cond_destroy(&cond_cv_);
     pthread_mutex_destroy(&cond_mu_);
     pthread_mutex_destroy(&sink_lock_);
@@ -2181,7 +2173,7 @@ void Renderer::wait_render()
     cond_broadcast();
     while (rendering_ && !tt_process_only_exiter() && !tt_process_is_terminating()) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
 }
-static void join_unlocking_recursive(pthread_mutex_t *m, HANDLE th)
+static void join_unlocking_recursive(tt::CallMutex *m, HANDLE th)
 {
     BaseFilter::RecursiveUnwindUnlock u;
     u.unlock(m);
@@ -2216,10 +2208,9 @@ HRESULT Renderer::on_stop()
     tt::UnwindUndo stop_u(nullptr, [](void *r) {
         if (!r) return;
         Renderer *rr = (Renderer *)r;
-        tt_mutex_lock_plain(&rr->lock_);
+        tt::PlainAnyLock l(rr->lock_);
         if (rr->stopping_ > 0) rr->stopping_--;
         rr->cond_broadcast_plain();
-        tt_mutex_unlock_plain(&rr->lock_);
     }, /*at_end=*/true);
     { tt::NoStop ns; stopping_++; stop_u.held(this); }
     if (decommit_on_stop() && in_) {
@@ -2342,10 +2333,9 @@ void Renderer::render_unwound(void *self)
 {
     if (!self) return;
     Renderer *r = (Renderer *)self;
-    tt_mutex_lock_plain(&r->lock_);
+    tt::PlainAnyLock l(r->lock_);
     if (r->rendering_ > 0) r->rendering_--;
     r->cond_broadcast_plain();
-    tt_mutex_unlock_plain(&r->lock_);
 }
 HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 {

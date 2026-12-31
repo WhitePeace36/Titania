@@ -170,8 +170,8 @@ struct msg_t {
     bool bad_oid = false;          /* ContentInfo of an unknown type: failed once its content is seen (Windows order) */
     bool updating = false;         /* in CryptMsgUpdate: pfnStreamOutput may not feed the message again */
     bool raised = false;           /* pfnStreamOutput raised in this update */
-    /* one CryptMsg* call at a time; recursive: pfnStreamOutput may call back with the message */
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    /* one CryptMsg* call at a time; fiber-keyed recursive: pfnStreamOutput may call back with the message */
+    tt::CallMutex lock;
 
     ~msg_t()
     {
@@ -180,7 +180,6 @@ struct msg_t {
         if (cx) EVP_CIPHER_CTX_free(cx);
         OPENSSL_cleanse(ce_key.data(), ce_key.size());
         OPENSSL_cleanse(pending_key.data(), pending_key.size());
-        pthread_mutex_destroy(&lock);
     }
 };
 

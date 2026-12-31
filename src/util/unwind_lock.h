@@ -76,8 +76,14 @@ struct CallMutex {
         uint32_t c = 1;
         if (__builtin_expect(!state.compare_exchange_strong(c, 0, std::memory_order_release, std::memory_order_relaxed), 0)) unlock_waited();
     }
+    __attribute__((always_inline)) void lock_plain()
+    {
+        if (__builtin_expect(try_lock(), 1)) return;
+        wait_plain();
+    }
     WINAPI __attribute__((noinline, cold)) bool wait();   /* takes it. false: a stop came first and is due (tt_stop_due) */
     WINAPI __attribute__((noinline, cold)) bool wait_for_ms(unsigned ms);   /* bounded wait (ExitProcess loader-lock reclaim) */
+    WINAPI __attribute__((noinline, cold)) void wait_plain();   /* at_end=true unwind callback lock without tt_nosuspend/tt_stop_due */
     WINAPI __attribute__((noinline, cold)) void unlock_waited();
 };
 
@@ -141,27 +147,134 @@ public:
 /* in a drop: the entry was marked */
 inline bool entry_marked() { return tt_unwind_locks.e[tt_unwind_locks.n].frame & 1; }
 
+}
+extern "C" void tt_call_mutex_unlock_unwind(void *v);      /* process_suspend.cpp */
+extern "C" void tt_call_mutex_ns_unlock_unwind(void *v);   /* process_suspend.cpp: registered in tt_regions_undone() */
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_call_mutex_ns_wait_ms(tt::CallMutex *m);
+namespace tt {
+
 inline void unlock_held(void *m) { if (m) tt_mutex_unlock_unwind((pthread_mutex_t *)m); }
-inline void unlock_held(CallMutex *m) { if (m) m->unlock(); }
+inline void unlock_held(CallMutex *m) { tt_call_mutex_unlock_unwind(m); }
 inline void unlock_held(pthread_mutex_t *m) { unlock_held((void *)m); }
 
-struct UnwindLock {
-    pthread_mutex_t &m;
+template <class M> struct UnwindDrop;
+template <> struct UnwindDrop<pthread_mutex_t> { static constexpr void (*fn)(void *) = unlock_held; };
+template <> struct UnwindDrop<CallMutex>       { static constexpr void (*fn)(void *) = tt_call_mutex_unlock_unwind; };
+
+template <class M = pthread_mutex_t> struct UnwindLock {
+    M &m;
     CallEntry entry;
-    __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &x) : m(x), entry(unlock_held) { entry.lock(&x, &x, false); }
+    __attribute__((always_inline)) explicit UnwindLock(M &x) : m(x), entry(UnwindDrop<M>::fn) { entry.lock(&x, &x, false); }
     __attribute__((always_inline)) ~UnwindLock() { entry.unlock(&m); }
     UnwindLock(const UnwindLock &) = delete;
     UnwindLock &operator=(const UnwindLock &) = delete;
 };
+template <class M> UnwindLock(M &) -> UnwindLock<M>;
 
 /* For calls that never run the program's code (cryptography), or only in a tt::CallOut. m: a CallMutex, a recursive pthread mutex, or NULL */
 template <class M> struct CallLock {
     M *m;
     CallEntry entry;
-    __attribute__((always_inline)) explicit CallLock(M *x) : m(x), entry([](void *v) { unlock_held((M *)v); }) { entry.lock(x, x); }
+    __attribute__((always_inline)) explicit CallLock(M *x) : m(x), entry(UnwindDrop<M>::fn) { entry.lock(x, x); }
     __attribute__((always_inline)) ~CallLock() { entry.unlock(m); }
     CallLock(const CallLock &) = delete;
     CallLock &operator=(const CallLock &) = delete;
+};
+
+/* Short pure-host critical section on a CallMutex: holds tt_nosuspend + CallEntry(finish=true), matching
+ * LoaderScopedLock/MsxCallLock and registered in tt_regions_undone(). */
+struct HostCallLock {
+    CallMutex *m;
+    CallEntry entry;
+    __attribute__((always_inline)) explicit HostCallLock(CallMutex *x) : m(x), entry(tt_call_mutex_ns_unlock_unwind)
+    {
+        if (!m) return;
+        tt_nosuspend_enter();
+        if (__builtin_expect(!m->try_lock(), 0))
+            tt_call_mutex_ns_wait_ms(m);
+        entry.held(m);
+        entry.mark();
+    }
+    __attribute__((always_inline)) ~HostCallLock()
+    {
+        if (!m) return;
+        entry.pop();
+        m->unlock();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        }
+    }
+    HostCallLock(const HostCallLock &) = delete;
+    HostCallLock &operator=(const HostCallLock &) = delete;
+};
+
+/* Plain lock for at_end=true unwind callbacks (supports both CallMutex and pthread_mutex_t). */
+template <class M> struct PlainAnyLock;
+template <> struct PlainAnyLock<CallMutex> {
+    CallMutex &m;
+    __attribute__((always_inline)) explicit PlainAnyLock(CallMutex &x) : m(x) { m.lock_plain(); }
+    __attribute__((always_inline)) ~PlainAnyLock() { m.unlock(); }
+    PlainAnyLock(const PlainAnyLock &) = delete;
+    PlainAnyLock &operator=(const PlainAnyLock &) = delete;
+};
+template <> struct PlainAnyLock<pthread_mutex_t> {
+    pthread_mutex_t &m;
+    __attribute__((always_inline)) explicit PlainAnyLock(pthread_mutex_t &x) : m(x) { tt_mutex_lock_plain(&m); }
+    __attribute__((always_inline)) ~PlainAnyLock() { tt_mutex_unlock_plain(&m); }
+    PlainAnyLock(const PlainAnyLock &) = delete;
+    PlainAnyLock &operator=(const PlainAnyLock &) = delete;
+};
+template <class M> PlainAnyLock(M &) -> PlainAnyLock<M>;
+
+/* Unwind-safe temporary full unlock of a recursive CallMutex tracked in tt_unwind_locks.
+ * Clears matching tt_unwind_locks entries atomically under NoStop while unlocked and restores
+ * full recursion depth + entries atomically on relock(). */
+struct CallMutexTempUnlock {
+    static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
+    CallMutex *m_ = nullptr;
+    unsigned depth_ = 0;
+    unsigned saved_[kCap];
+    unsigned nsaved_ = 0;
+    void unlock(CallMutex *m)
+    {
+        if (!m || !m->owned_by_self()) return;
+        m_ = m;
+        depth_ = 0;
+        nsaved_ = 0;
+        NoStop ns;
+        unsigned n = tt_unwind_locks.n;
+        if (n > kCap) n = kCap;
+        for (unsigned i = 0; i < n; i++) {
+            if (tt_unwind_locks.e[i].obj == (void *)m) {
+                tt_unwind_locks.e[i].obj = nullptr;
+                saved_[nsaved_++] = i;
+            }
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        depth_ = m->depth;
+        m->depth = 1;
+        m->unlock();
+    }
+    void relock()
+    {
+        if (!m_ || !depth_) return;
+        unsigned d = depth_;
+        depth_ = 0;
+        may_end();
+        for (bool got = false; !got; ) {
+            NoStop ns;
+            if (m_->try_lock() || m_->wait()) {
+                got = true;
+                m_->depth += d - 1;
+                for (unsigned k = 0; k < nsaved_; k++)
+                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+        }
+        nsaved_ = 0;
+    }
 };
 
 }

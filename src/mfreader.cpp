@@ -225,7 +225,7 @@ template <class R> void async_worker(void *p)
     tt::UnwindUndo w_undo(nullptr, [](void *arg) {
         if (!arg) return;
         R *x = (R *)arg;
-        tt::PlainLock l(x->lock_);
+        tt::PlainAnyLock l(x->lock_);
         x->in_flight_ = false;
         x->worker_ = false;
         x->flushes_ = 0;
@@ -373,9 +373,9 @@ static inline bool mfreader_deque_probe(const std::deque<T> &dq, size_t add = 1u
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     /* Lock order: io_lock_ -> lock_ -> tex_lock_. lock_ is short-hold state only (never held across
      * FFmpeg demux/decode/seek or guest IMFByteStream I/O); io_lock_ serializes FFmpeg container/codecs. */
-    pthread_mutex_t io_lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    using UnwindLock = tt::UnwindLock;
+    tt::CallMutex io_lock_;
+    tt::CallMutex lock_;
+    using UnwindLock = tt::UnwindLock<tt::CallMutex>;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     IMFByteStream_ *bytes_ = nullptr;
@@ -893,8 +893,6 @@ public:
     ~SourceReader()
     {
         pthread_mutex_destroy(&tex_lock_);
-        pthread_mutex_destroy(&io_lock_);
-        pthread_mutex_destroy(&lock_);
     }
     HRESULT open(const char *url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {

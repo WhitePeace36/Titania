@@ -393,8 +393,8 @@ struct RTL_TRACE_DATABASE_ {
     SIZE_T CurrentSize;
     SIZE_T NoOfTraces;
     RTL_TRACE_HASH_FN HashFunction;
-    pthread_mutex_t Lock;
-    pthread_t LockOwner;
+    tt::CallMutex Lock;
+    uint64_t LockOwner;
     ULONG LockDepth;
     RTL_TRACE_BLOCK_ **Buckets;
     LONG Refs;
@@ -430,7 +430,6 @@ void drain_retired_trace_dbs()
     while (list) {
         RTL_TRACE_DATABASE_ *nxt = list->RetiredNext;
         list->RetiredNext = nullptr;
-        pthread_mutex_destroy(&list->Lock);
         tt_heap_free(list);
         list = nxt;
     }
@@ -463,7 +462,6 @@ void release_trace_db(RTL_TRACE_DATABASE_ *db)
         }
     }
     if (destroy_now) {
-        pthread_mutex_destroy(&db->Lock);
         tt_heap_free(db);
     }
 }
@@ -573,16 +571,7 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
         return nullptr;
     }
 
-    pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    if (pthread_mutex_init(&db->Lock, &attr) != 0) {
-        pthread_mutexattr_destroy(&attr);
-        tt_heap_free(db->Buckets);
-        tt_heap_free(db);
-        return nullptr;
-    }
-    pthread_mutexattr_destroy(&attr);
+    new (&db->Lock) tt::CallMutex();
 
     db->Flags = flags;
     db->Tag = tag;
@@ -622,7 +611,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseDestroy(RTL_TRACE_DATABASE_ *db)
     RTL_TRACE_BLOCK_ **buckets = nullptr;
     ULONG nb = 0;
     {
-        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        tt::CallLock<tt::CallMutex> lk(&db->Lock);
         __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
         buckets = db->Buckets;
         nb = db->NoOfBuckets;
@@ -677,7 +666,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
 
     RTL_TRACE_BLOCK_ *res_blk = nullptr;
     {
-        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        tt::CallLock<tt::CallMutex> lk(&db->Lock);
         if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
             return FALSE;
         ULONG bidx = h % db->NoOfBuckets;
@@ -703,7 +692,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
         memcpy(blk->Trace, local_trace, trace_bytes);
         RTL_TRACE_BLOCK_ *discard = nullptr;
         {
-            tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+            tt::CallLock<tt::CallMutex> lk(&db->Lock);
             if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
                 discard = blk;
             } else {
@@ -764,7 +753,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
 
     RTL_TRACE_BLOCK_ *found = nullptr;
     {
-        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        tt::CallLock<tt::CallMutex> lk(&db->Lock);
         if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
             return FALSE;
         ULONG bidx = h % db->NoOfBuckets;
@@ -792,7 +781,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
     if (!tt_peek_copy(&en, enumerator, sizeof(en))) return FALSE;
     RTL_TRACE_BLOCK_ *cur = nullptr;
     {
-        tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+        tt::CallLock<tt::CallMutex> lk(&db->Lock);
         if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
             return FALSE;
 
@@ -826,13 +815,13 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
 static WINAPI BOOLEAN tt_RtlTraceDatabaseLock(RTL_TRACE_DATABASE_ *db)
 {
     if (!acquire_trace_db(db, false)) return FALSE;
-    pthread_mutex_lock(&db->Lock);
+    db->Lock.lock_blocking();
     if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        pthread_mutex_unlock(&db->Lock);
+        db->Lock.unlock();
         release_trace_db(db);
         return FALSE;
     }
-    db->LockOwner = pthread_self();
+    db->LockOwner = tt_cur_fiber_id_get();
     db->LockDepth++;
     return TRUE;
 }
@@ -842,15 +831,15 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseUnlock(RTL_TRACE_DATABASE_ *db)
     if (!db) return FALSE;
     TraceDbRef ref(db, true);
     if (!ref) return FALSE;
-    if (pthread_mutex_trylock(&db->Lock) != 0) return FALSE;
-    if (db->LockDepth == 0 || !pthread_equal(db->LockOwner, pthread_self())) {
-        pthread_mutex_unlock(&db->Lock);
+    if (!db->Lock.try_lock()) return FALSE;
+    if (db->LockDepth == 0 || db->LockOwner != tt_cur_fiber_id_get()) {
+        db->Lock.unlock();
         return FALSE;
     }
     db->LockDepth--;
     if (db->LockDepth == 0) db->LockOwner = 0;
-    pthread_mutex_unlock(&db->Lock); /* release trylock recursion */
-    pthread_mutex_unlock(&db->Lock); /* release caller's Lock() acquisition */
+    db->Lock.unlock(); /* release try_lock recursion */
+    db->Lock.unlock(); /* release caller's Lock() acquisition */
     release_trace_db(db); /* release Lock()'s ref */
     return TRUE;
 }
@@ -860,7 +849,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
     if (!db) return FALSE;
     TraceDbRef ref(db);
     if (!ref) return FALSE;
-    tt::CallLock<pthread_mutex_t> lk(&db->Lock);
+    tt::CallLock<tt::CallMutex> lk(&db->Lock);
     if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic)
         return FALSE;
     SIZE_T counted = 0;

@@ -931,7 +931,7 @@ public:
     LONGLONG t0_ = 0;                       /* the container's start time (100 ns) */
     LONGLONG duration_ = 0;
     /* streaming */
-    pthread_mutex_t state_lock_;
+    tt::CallMutex state_lock_;
     pthread_mutex_t q_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t q_cond_ = PTHREAD_COND_INITIALIZER;
     bool quit_ = false, streaming_ = false, stopping_ = false, stop_pending_ = false;
@@ -946,11 +946,6 @@ public:
     bool has_video_ = false;                /* a connected video pin sets the position */
     Splitter() : BaseFilter(CLSID_TtFFmpegSplitter), in_(new (std::nothrow) SplitIn(this))
     {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&state_lock_, &a);
-        pthread_mutexattr_destroy(&a);
         if (in_) pins_.push_back(in_);
     }
     ~Splitter()
@@ -959,7 +954,6 @@ public:
         close();
         pthread_cond_destroy(&q_cond_);
         pthread_mutex_destroy(&q_lock_);
-        pthread_mutex_destroy(&state_lock_);
     }
     void destroy() override { stop_streaming(); }
     void close()
@@ -1299,7 +1293,7 @@ public:
     {
         auto *s = static_cast<Splitter *>(p);
         if (!s) return;
-        tt_mutex_lock_plain(&s->lock_);
+        tt::PlainAnyLock l(s->lock_);
         s->stopping_ = false;
         bool any = s->demux_ != nullptr;
         for (auto *o : s->outs_) if (o->thread_) any = true;
@@ -1311,16 +1305,14 @@ public:
                 s->cond_broadcast_plain();
             }
         }
-        tt_mutex_unlock_plain(&s->lock_);
     }
     static void stop_pending_undo(void *p)
     {
         auto *s = static_cast<Splitter *>(p);
         if (!s) return;
-        tt_mutex_lock_plain(&s->lock_);
+        tt::PlainAnyLock l(s->lock_);
         s->stop_pending_ = false;
         s->cond_broadcast_plain();
-        tt_mutex_unlock_plain(&s->lock_);
     }
     /* noinline: keep Stop()'s pending_undo and stop_streaming()'s undo in distinct i386 fs:0 frames */
     [[gnu::noinline]] void stop_streaming()

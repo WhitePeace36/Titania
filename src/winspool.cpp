@@ -931,7 +931,7 @@ bool tt_print_job_end(tt_print_job *j)
 namespace {
 struct prn_handle {
     std::atomic<int> refs { 1 };   /* the open handle, plus one per call in progress */
-    pthread_mutex_t mu;            /* held for the body of every call on the handle (recursive: the save
+    tt::CallMutex mu;              /* held for the body of every call on the handle (fiber-keyed recursive: the save
                                       dialog of StartDocPrinter pumps messages) */
     bool closed = false;           /* ClosePrinter ran: calls that waited on mu fail */
     bool server = false;
@@ -944,15 +944,8 @@ struct prn_handle {
     uint64_t gen = 0;
     struct added { int id; std::string path; };
     std::vector<added> added_jobs;   /* AddJob, waiting for ScheduleJob */
-    prn_handle()
-    {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&mu, &a);
-        pthread_mutexattr_destroy(&a);
-    }
-    ~prn_handle() { pthread_mutex_destroy(&mu); }
+    prn_handle() = default;
+    ~prn_handle() = default;
     prn_handle(const prn_handle &) = delete;
     prn_handle &operator=(const prn_handle &) = delete;
 };
@@ -986,7 +979,7 @@ bool publish_prn_handle(prn_handle *h, HANDLE *out)
             }
         }
         if (owned) {
-            { tt::ScopedLock lk(h->mu); h->closed = true; }
+            { tt::HostCallLock lk(&h->mu); h->closed = true; }
             unref(h);
         }
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1002,7 +995,7 @@ class handle_use {
     {
         if (!x) return;
         auto *h = (prn_handle *)x;
-        tt_mutex_unlock_unwind(&h->mu);
+        tt::unlock_held(&h->mu);
         if (!tt_unwind_ending) unref(h);   /* (stopped anywhere: its members may be half changed) */
     }
 public:

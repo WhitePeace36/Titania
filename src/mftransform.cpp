@@ -584,7 +584,7 @@ class Transform final : public IMFTransform_ {
         AddRef();
         return tt_com_qi_publish_ref(out, static_cast<IMFTransform_ *>(this), static_cast<IMFTransform_ *>(this));
     }
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex lock_;
     const MftInfo *info_;
     IMFAttributes_ *attrs_ = nullptr;
     IMFAttributes_ *out_stream_attrs_ = nullptr;
@@ -2214,7 +2214,6 @@ public:
         if (pkt_) av.av_packet_free(&pkt_);
         if (tex_pool_) tt_mf_texture_pool_release(tex_pool_);
         delete_dmo();
-        pthread_mutex_destroy(&lock_);
     }
     tt_mf_ifaces::VideoProcExtState *vp_ext_ = nullptr;
     class DmoTearOff;
@@ -4120,7 +4119,7 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt_in, IMFMediaType_ **out)
 
 class Transform::DmoTearOff final : public IMediaObject_mft {
     Transform *t_;
-    uintptr_t lock_owner_ = 0;
+    uint64_t lock_owner_ = 0;
     LONG lock_depth_ = 0;
     pthread_mutex_t mp3_lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMediaBuffer_ *mp3_in_buf_ = nullptr;
@@ -4128,11 +4127,7 @@ class Transform::DmoTearOff final : public IMediaObject_mft {
     size_t mp3_frame_idx_ = 0;
     LONGLONG mp3_pts_ = 0;
     LONGLONG max_latency_ = 0;
-    static uintptr_t self_tid()
-    {
-        uintptr_t id = (uintptr_t)pthread_self();
-        return id ? id : 1;
-    }
+    static uint64_t self_tid() { return tt_cur_fiber_id_get(); }
     void release_mp3_state()
     {
         IMediaBuffer_ *drop = nullptr;
@@ -4150,11 +4145,11 @@ public:
     ~DmoTearOff()
     {
         release_mp3_state();
-        uintptr_t me = self_tid();
+        uint64_t me = self_tid();
         if (__atomic_load_n(&lock_owner_, __ATOMIC_ACQUIRE) == me) {
             while (lock_depth_ > 0) {
-                if (--lock_depth_ == 0) __atomic_store_n(&lock_owner_, (uintptr_t)0, __ATOMIC_RELEASE);
-                pthread_mutex_unlock(&t_->lock_);
+                if (--lock_depth_ == 0) __atomic_store_n(&lock_owner_, (uint64_t)0, __ATOMIC_RELEASE);
+                if (t_->lock_.owned_by_self()) t_->lock_.unlock();
             }
         }
         pthread_mutex_destroy(&mp3_lock_);
@@ -4959,14 +4954,14 @@ public:
     }
     HRESULT WINAPI Lock(LONG lock) override
     {
-        uintptr_t me = self_tid();
+        uint64_t me = self_tid();
         if (lock) {
-            pthread_mutex_lock(&t_->lock_);
+            t_->lock_.lock_blocking();
             __atomic_store_n(&lock_owner_, me, __ATOMIC_RELEASE);
             lock_depth_++;
         } else if (__atomic_load_n(&lock_owner_, __ATOMIC_ACQUIRE) == me && lock_depth_ > 0) {
-            if (--lock_depth_ == 0) __atomic_store_n(&lock_owner_, (uintptr_t)0, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&t_->lock_);
+            if (--lock_depth_ == 0) __atomic_store_n(&lock_owner_, (uint64_t)0, __ATOMIC_RELEASE);
+            t_->lock_.unlock();
         }
         return S_OK;
     }

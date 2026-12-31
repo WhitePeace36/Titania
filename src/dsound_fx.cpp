@@ -686,7 +686,7 @@ struct DmoState {
     void (WINAPI *get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure (caller holds pm) */
     HRESULT (WINAPI *set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters (caller holds pm) */
     void (*flush)(FxCore *core, unsigned rate, unsigned ch) = nullptr;      /* allocates delay lines off dev->dsp_lock, swaps under it */
-    pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive: the effect runs on the program's buffers under it, see UnwindLock */
+    tt::CallMutex m;   /* fiber-keyed recursive: the effect runs on the program's buffers under it, see UnwindLock */
     WAVEFORMATEX in = {}, out = {};
     bool in_set = false, out_set = false;
     bool in_float = false;   /* IEEE float (tag 3 or WAVEFORMATEXTENSIBLE KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) */
@@ -712,7 +712,7 @@ struct DmoState {
             if (p.drop && p.buf) tt::com_release_safe(p.buf);
         }
     }
-    ~DmoState() { pthread_mutex_destroy(&m); }
+    ~DmoState() = default;
     void pin_held_locked()   /* m held, held != nullptr */
     {
         for (HeldPin &p : held_pins) if (p.gen == held_gen) { p.pins++; return; }

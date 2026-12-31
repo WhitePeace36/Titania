@@ -6356,7 +6356,7 @@ public:
     }
     void reclaim(bool all) { reclaim_list(mm_, wo_, hdrs_, all, &queued_, &hdr_pool_); }
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
-    void write_ds(const BYTE *p, DWORD n, tt::UnwindLock &dev_l)
+    void write_ds(const BYTE *p, DWORD n, tt::UnwindLock<pthread_mutex_t> &dev_l)
     {
         if (!wf_.nBlockAlign || size_ < wf_.nBlockAlign) return;
         DWORD silence = wf_.nAvgBytesPerSec / 50;   /* ~20 ms trailing safety silence */

@@ -410,7 +410,7 @@ std::vector<BYTE> dss_sig_le_to_der(const BYTE in40[40])
 /* ---- Internal CSP Object Types ---- */
 
 struct DssKey {
-    pthread_mutex_t mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* tt::CallLock */
+    tt::CallMutex mtx;   /* tt::CallLock */
     uint64_t prov_id = 0;
     DWORD algid = 0;
     DWORD flags = 0;
@@ -446,12 +446,11 @@ struct DssKey {
         if (!raw_key.empty()) explicit_bzero(raw_key.data(), raw_key.size());
         if (!iv.empty()) explicit_bzero(iv.data(), iv.size());
         if (!salt.empty()) explicit_bzero(salt.data(), salt.size());
-        pthread_mutex_destroy(&mtx);
     }
 };
 
 struct DssHash {
-    pthread_mutex_t mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* tt::CallLock */
+    tt::CallMutex mtx;   /* tt::CallLock */
     uint64_t prov_id = 0;
     DWORD algid = 0;
     DWORD hmac_algid = CALG_SHA1_;
@@ -468,7 +467,6 @@ struct DssHash {
         if (md_ctx) EVP_MD_CTX_free(md_ctx);
         if (!hmac_key.empty()) explicit_bzero(hmac_key.data(), hmac_key.size());
         if (!digest.empty()) explicit_bzero(digest.data(), digest.size());
-        pthread_mutex_destroy(&mtx);
     }
 };
 

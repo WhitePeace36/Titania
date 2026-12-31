@@ -2883,6 +2883,43 @@ WINAPI void tt::CallMutex::unlock_waited()
     state.exchange(late.load(std::memory_order_relaxed) ? 4 : 0, std::memory_order_release);
     tt_futex_wake((uint32_t *)&state, 1);
 }
+/* Plain contention wait for at_end=true unwind callbacks (never touches tt_nosuspend or tt_stop_due). */
+WINAPI void tt::CallMutex::wait_plain()
+{
+    for (;;) {
+        uint32_t c = state.load(std::memory_order_relaxed);
+        if (!c || c == 4) {
+            if (state.compare_exchange_strong(c, 2, std::memory_order_acquire, std::memory_order_relaxed)) break;
+            continue;
+        }
+        if (c == 1 && !state.compare_exchange_strong(c, 2, std::memory_order_relaxed)) continue;
+        tt_futex_wait((uint32_t *)&state, 2, NULL);
+    }
+    owner.store(tt_cur_fiber_id_get(), std::memory_order_relaxed);
+    depth = 1;
+}
+extern "C" void tt_call_mutex_unlock_unwind(void *v)
+{
+    auto *m = static_cast<tt::CallMutex *>(v);
+    if (m && m->owned_by_self()) m->unlock();
+}
+extern "C" void tt_call_mutex_ns_unlock_unwind(void *v)
+{
+    auto *m = static_cast<tt::CallMutex *>(v);
+    if (!m || !m->owned_by_self()) return;
+    m->unlock();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (tt_nosuspend > 0) tt_nosuspend_leave();
+}
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_call_mutex_ns_wait_ms(tt::CallMutex *m)
+{
+    tt_nosuspend_leave();
+    tt::may_end();
+    for (bool got = false; !got; ) {
+        tt::NoStop s;
+        if ((got = m->wait())) tt_nosuspend_enter();
+    }
+}
 /* Condition variables: a sequence word and a waiter count in the pthread_cond_t's storage, on futexes
  * (titania.h redirects pthread_cond_wait/timedwait/signal/broadcast). The wait releases the mutex through the
  * region wrapper, so a waiter is outside every region and is stopped like any thread that sleeps in the

@@ -325,7 +325,7 @@ class Sink final : public tt::Com<Sink, IMFMediaSink_> {
 public:
     /* recursive like Windows' critical section: a queued event asks the program's callback for its work queue
      * (GetParameters) under it, and samples and marker contexts are the program's too */
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex lock_;
     pthread_mutex_t cond_mu_ = PTHREAD_MUTEX_INITIALIZER; /* non-recursive leaf lock paired with cond_ */
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
     uint64_t cond_gen_ = 0;
@@ -342,52 +342,7 @@ public:
         pthread_cond_broadcast(&cond_);
         tt_mutex_unlock_plain(&cond_mu_);
     }
-    /* Unwind-safe temporary full unlock of recursive lock_ (any depth >= 1) while waiting on non-recursive cond_mu_. */
-    struct RecursiveUnwindUnlock {
-        static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
-        pthread_mutex_t *m_ = nullptr;
-        unsigned depth_ = 0;
-        unsigned saved_[kCap];
-        unsigned nsaved_ = 0;
-        void unlock(pthread_mutex_t *m)
-        {
-            m_ = m;
-            depth_ = 0;
-            nsaved_ = 0;
-            tt::NoStop ns;
-            unsigned n = tt_unwind_locks.n;
-            if (n > kCap) n = kCap;
-            for (unsigned i = 0; i < n; i++) {
-                if (tt_unwind_locks.e[i].obj == (void *)m) {
-                    tt_unwind_locks.e[i].obj = nullptr;
-                    saved_[nsaved_++] = i;
-                }
-            }
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            while (pthread_mutex_unlock(m) == 0) depth_++;
-        }
-        void relock()
-        {
-            if (!m_ || !depth_) return;
-            unsigned d = depth_;
-            depth_ = 0;
-            if (tt_mutex_is_region(m_)) {
-                for (unsigned i = 0; i < d; i++) pthread_mutex_lock(m_);
-                tt::NoStop ns;
-                for (unsigned k = 0; k < nsaved_; k++)
-                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            } else {
-                tt::NoStop ns;
-                tt_mutex_lock_blocked(m_);
-                for (unsigned i = 1; i < d; i++) tt_mutex_lock_plain(m_);
-                for (unsigned k = 0; k < nsaved_; k++)
-                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            }
-            nsaved_ = 0;
-        }
-    };
+    using RecursiveUnwindUnlock = tt::CallMutexTempUnlock;
     /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
     void cond_wait_until(int64_t deadline_ns)
     {
@@ -538,7 +493,7 @@ public:
         if (!tok) return;
         if (!tok->removed) {
             if (Sink *s = tok->sink) {
-                tt::PlainLock l(s->lock_);
+                tt::PlainAnyLock l(s->lock_);
                 s->render_over_locked(tok->tid, /*plain=*/true);
             }
         }
@@ -638,7 +593,6 @@ public:
         delete r_;
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&cond_mu_);
-        pthread_mutex_destroy(&lock_);
     }
     size_t queued_samples() { size_t n = 0; for (auto &i : items_) if (i.sample) n++; return n; }
     void request_more()
@@ -679,10 +633,9 @@ public:
     {
         if (!p) return;
         Sink *s = static_cast<Sink *>(p);
-        tt_mutex_lock_plain(&s->lock_);
+        tt::PlainAnyLock l(s->lock_);
         if (s->timer_scheduling_ && s->timer_gen_ == s->timer_sched_gen_) s->timer_active_ = false;
         s->timer_scheduling_ = false;
-        tt_mutex_unlock_plain(&s->lock_);
     }
     void schedule_timer()
     {
@@ -776,7 +729,7 @@ public:
     {
         if (!p) return;
         Sink *s = static_cast<Sink *>(p);
-        tt_mutex_lock_plain(&s->lock_);
+        tt::PlainAnyLock l(s->lock_);
         if (s->has_presenter_tid_) {
             for (size_t i = 0; i < s->render_tids_.size(); i++) {
                 if (s->render_tids_[i] == s->presenter_tid_) {
@@ -791,7 +744,6 @@ public:
         while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         s->thread_running_ = false;
         s->cond_broadcast_plain();
-        tt_mutex_unlock_plain(&s->lock_);
     }
     static void release_sample_unwind(void *p)
     {

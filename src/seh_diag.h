@@ -788,6 +788,7 @@ extern "C" void tt_loader_unlock_unwind(void *);    /* loader.cpp */
 extern "C" void tt_msx_misc_unlock_unwind(void *);  /* msxml.cpp */
 extern "C" void tt_msx_doc_unlock_unwind(void *);   /* msxml.cpp */
 namespace tt_gdi { void gdi_shared_leave_unwind(void *); }   /* gdi.cpp */
+extern "C" void tt_call_mutex_ns_unlock_unwind(void *); /* process_suspend.cpp */
 static inline int tt_regions_undone(uintptr_t sp, uintptr_t slot)
 {
     int n = 0, gdi = 0;
@@ -799,6 +800,8 @@ static inline int tt_regions_undone(uintptr_t sp, uintptr_t slot)
             n += l.obj && tt_mutex_is_region((pthread_mutex_t *)l.obj) && ((pthread_mutex_t *)l.obj)->__data.__owner == gettid();
         else if (l.drop == tt_loader_unlock_unwind)
             n += l.obj == &tt_loader_cm && tt_loader_cm.owned_by_self();
+        else if (l.drop == tt_call_mutex_ns_unlock_unwind)
+            n += l.obj != nullptr && static_cast<tt::CallMutex *>(l.obj)->owned_by_self();
         else if (l.drop == tt_msx_misc_unlock_unwind || l.drop == tt_msx_doc_unlock_unwind)
             n += l.obj != nullptr;
         else if (l.drop == gdi_unlock_unwind) gdi++;

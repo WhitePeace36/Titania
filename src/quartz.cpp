@@ -766,11 +766,11 @@ public:
             return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
         return inner_addref();
     }
-    /* Recursive, and program code runs under it in places, so no no-suspend region: taken with tt::CallLock, or tt::UnwindLock
-     * where the program is called (bug: a thread ended in Run or Pause left it locked for ever) */
-    pthread_mutex_t lock_;
+    /* Fiber-keyed recursive lock (program code runs under it in places, so no no-suspend region): taken with
+     * tt::CallLock, or tt::UnwindLock where the program is called */
+    tt::CallMutex lock_;
     template <class T> T copied(const T &v) { tt::CallLock l(&lock_); return v; }
-    using UnwindLock = tt::UnwindLock;
+    using UnwindLock = tt::UnwindLock<tt::CallMutex>;
     pthread_mutex_t ev_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t ev_cond_ = PTHREAD_COND_INITIALIZER;
     MediaControl mc_{ this, this };
@@ -959,11 +959,6 @@ public:
 
     Graph()
     {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&lock_, &a);
-        pthread_mutexattr_destroy(&a);
         w32_load();
         ev_handle_ = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
@@ -1082,7 +1077,6 @@ public:
         pthread_mutex_destroy(&async_lock_);
         pthread_cond_destroy(&ev_cond_);
         pthread_mutex_destroy(&ev_lock_);
-        pthread_mutex_destroy(&lock_);
     }
     tt::IUnknown *ensure_mapper()
     {

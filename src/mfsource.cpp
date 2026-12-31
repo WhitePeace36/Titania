@@ -792,8 +792,8 @@ constexpr HRESULT MF_E_UNEXPECTED_ = (HRESULT)0xC00D36BB, MF_E_OPERATION_CANCELL
 class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     /* the IStream has one position: Seek + Read/Write + the pos_ update are one step, or concurrent
-     * (Begin)Read calls read the same bytes twice. Recursive like Windows' critical section. Taken before lock_. */
-    pthread_mutex_t io_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+     * (Begin)Read calls read the same bytes twice. Fiber-keyed recursive lock. Taken before lock_. */
+    tt::CallMutex io_;
     IStream_ *s_;
     QWORD pos_ = 0;
     bool closed_ = false;
@@ -874,7 +874,6 @@ public:
     {
         { tt::ScopedWrLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
         tt_mf_ifaces::delete_bytestream_ext_state(ext_);
-        pthread_mutex_destroy(&io_);
         pthread_mutex_destroy(&lock_);
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
@@ -2024,31 +2023,7 @@ static void inspect_pcm_wav_hdr(const std::vector<uint8_t> &buf, bool &bad_pcm, 
     }
 }
 
-/* Suspend- and terminate-safe lock for short pure-host critical sections on an unregistered recursive mutex. */
-struct SafeHostLock {
-    pthread_mutex_t *m;
-    tt::CallEntry entry;
-    __attribute__((always_inline)) explicit SafeHostLock(pthread_mutex_t *x) : m(x), entry([](void *v) { tt::unlock_held((pthread_mutex_t *)v); })
-    {
-        tt_nosuspend_enter();
-        int r = tt_mutex_trylock_plain(x);
-        if (r == EBUSY) r = tt_mutex_lock_blocked(x);
-        if (r && r != EOWNERDEAD) { tt_nosuspend_leave(); m = nullptr; return; }
-        entry.held(x);
-        entry.mark();
-    }
-    ~SafeHostLock()
-    {
-        if (m) {
-            tt_mutex_unlock_plain(m);
-            entry.pop();
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_nosuspend_leave();
-        }
-    }
-    SafeHostLock(const SafeHostLock &) = delete;
-    SafeHostLock &operator=(const SafeHostLock &) = delete;
-};
+using SafeHostLock = tt::HostCallLock;
 
 class MediaSource;
 
@@ -2056,8 +2031,8 @@ class MediaSource final : public EventGen<MediaSource, IOrigin> {
 public:
     /* Lock order: io_lock_ -> lock_. lock_ is short-hold state only (never held across
      * FFmpeg av_read_frame / av_seek_frame or guest IMFByteStream callbacks). */
-    pthread_mutex_t io_lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex io_lock_;
+    tt::CallMutex lock_;
     enum State { STOPPED, STARTED, PAUSED, SHUTDOWN } state_ = STOPPED;
     std::string url_;
     tt::ComBox<IMFByteStream_> bytes_;
@@ -2141,11 +2116,7 @@ public:
     }
     void grab_ref() { AddRef(); }
     MediaSource() { self = this; }
-    ~MediaSource()
-    {
-        pthread_mutex_destroy(&io_lock_);
-        pthread_mutex_destroy(&lock_);
-    }
+    ~MediaSource() = default;
     HRESULT open(const char *url, IMFByteStream_ *bs)
     {
         if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
@@ -2556,9 +2527,8 @@ public:
     {
         MediaSource *s = static_cast<MediaSource *>(p);
         if (!s) return;
-        tt_mutex_lock_plain(&s->lock_);
+        tt::PlainAnyLock l(s->lock_);
         if (s->io_active_ > 0) s->io_active_--;
-        tt_mutex_unlock_plain(&s->lock_);
     }
     /* called under io_lock_ with lock_ NOT held */
     void seek_io(LONGLONG t)
@@ -2909,9 +2879,8 @@ public:
     {
         if (!p) return;
         MediaSource *src = (MediaSource *)p;
-        tt_mutex_lock_plain(&src->lock_);
+        tt::PlainAnyLock l(src->lock_);
         src->worker_ = false;
-        tt_mutex_unlock_plain(&src->lock_);
     }
     static void worker_unref_end(void *p)
     {

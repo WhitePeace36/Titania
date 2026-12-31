@@ -417,10 +417,10 @@ struct Stream {
     unsigned users = 0, converting = 0;
     bool closing = false;   /* acmStreamClose is waiting: new calls see an invalid handle */
     HANDLE drvh = nullptr;  /* the HACMDRIVER it was opened on (acmDriverClose: ACMERR_BUSY while it is open) */
-    /* conversions on one stream from several threads take turns. Recursive: they work on the program's buffers, see UnwindLock */
-    pthread_mutex_t convert_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    /* conversions on one stream from several threads take turns. Fiber-keyed recursive: they work on the program's buffers, see UnwindLock */
+    tt::CallMutex convert_lock;
     Stream() = default;
-    ~Stream() { delete mp3; pthread_mutex_destroy(&convert_lock); }
+    ~Stream() { delete mp3; }
     Stream(const Stream &) = delete;
     Stream &operator=(const Stream &) = delete;
 };
@@ -1013,15 +1013,10 @@ static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
     {
-        /* convert_lock is recursive for UnwindLock in acmStreamConvert; mp3_dec_reset is pure host work,
-         * so enter NoStop + tt_mutex_lock_blocked so neither SuspendThread nor TerminateThread can park holding it. */
-        tt::NoStop ns;
-        int r = tt_mutex_trylock_plain(&st->convert_lock);
-        if (r == EBUSY) r = tt_mutex_lock_blocked(&st->convert_lock);
-        if (!r) {
-            if (st->mp3) mp3_dec_reset(st->mp3);
-            tt_mutex_unlock_plain(&st->convert_lock);
-        }
+        /* convert_lock is fiber-keyed recursive for UnwindLock in acmStreamConvert; mp3_dec_reset is pure host work,
+         * so HostCallLock holds tt_nosuspend across it so neither SuspendThread nor TerminateThread can park holding it. */
+        tt::HostCallLock cl(&st->convert_lock);
+        if (st->mp3) mp3_dec_reset(st->mp3);
     }
     return MMSYSERR_NOERROR;   /* synchronous: nothing is pending */
 }

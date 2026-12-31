@@ -78,8 +78,8 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 
 namespace tt_dshow_ext {
 
-template <typename T>
-static inline HRESULT locked_poke_field(pthread_mutex_t &mu, const T &field, T *out)
+template <typename M, typename T>
+static inline HRESULT locked_poke_field(M &mu, const T &field, T *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     T v = ds::locked_copy(mu, field);
@@ -3904,7 +3904,7 @@ static_assert(sizeof(AM_STREAM_INFO_DS) == 32, "AM_STREAM_INFO layout");
 
 struct StreamCtrlState {
     AM_STREAM_INFO_DS info_{ 0, 0, 0, 0, 0 };
-    WINAPI HRESULT start_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStart, DWORD dwCookie)
+    template <class M> WINAPI HRESULT start_at(M &lk, const REFERENCE_TIME *ptStart, DWORD dwCookie)
     {
         REFERENCE_TIME start_val = 0;
         if (ptStart && (!tt_mem_readable(ptStart, sizeof(*ptStart)) || !tt_probe_peek_copy(&start_val, ptStart, sizeof(start_val))))
@@ -3927,7 +3927,7 @@ struct StreamCtrlState {
         }
         return S_OK;
     }
-    WINAPI HRESULT stop_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStop, BOOL bSendExtra, DWORD dwCookie)
+    template <class M> WINAPI HRESULT stop_at(M &lk, const REFERENCE_TIME *ptStop, BOOL bSendExtra, DWORD dwCookie)
     {
         REFERENCE_TIME stop_val = 0;
         if (ptStop && (!tt_mem_readable(ptStop, sizeof(*ptStop)) || !tt_probe_peek_copy(&stop_val, ptStop, sizeof(stop_val))))
@@ -3951,7 +3951,7 @@ struct StreamCtrlState {
         }
         return S_OK;
     }
-    HRESULT get_info(pthread_mutex_t &lk, void *pInfo)
+    template <class M> HRESULT get_info(M &lk, void *pInfo)
     {
         if (!pInfo || !tt_mem_writable(pInfo, sizeof(AM_STREAM_INFO_DS))) return E_POINTER;
         AM_STREAM_INFO_DS snap = ds::locked_copy(lk, info_);
@@ -5092,7 +5092,7 @@ public:
      * inter-frame codecs keep their reference frames. vfw_mu_ is a leaf lock held only around codec calls. */
     typedef LONG_PTR (WINAPI *vfw_send_t)(void *, UINT, uintptr_t, uintptr_t);
     typedef LONG_PTR (WINAPI *vfw_close_t)(void *);
-    pthread_mutex_t vfw_mu_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex vfw_mu_;
     void *vfw_hic_ = nullptr;
     vfw_send_t vfw_send_ = nullptr;
     vfw_close_t vfw_close_ = nullptr;
@@ -5139,7 +5139,7 @@ public:
     typedef UINT (WINAPI *acm_close_t)(HANDLE, DWORD);
     typedef UINT (WINAPI *acm_hdr_t)(HANDLE, ACMSTREAMHEADER_DS *, DWORD);
     typedef UINT (WINAPI *acm_reset_t)(HANDLE, DWORD);
-    pthread_mutex_t acm_mu_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex acm_mu_;
     HANDLE acm_has_ = nullptr;
     acm_close_t acm_close_fn_ = nullptr;
     acm_hdr_t acm_prep_fn_ = nullptr;
@@ -5631,8 +5631,6 @@ public:
     }
     ~TransformFilter() override
     {
-        pthread_mutex_destroy(&vfw_mu_);
-        pthread_mutex_destroy(&acm_mu_);
         pthread_mutex_destroy(&mpeg_mu_);
     }
     void destroy() override
@@ -7760,10 +7758,9 @@ public:
     {
         if (!p) return;
         auto *sf = static_cast<PullSplitterFilter *>(p);
-        tt_mutex_lock_plain(&sf->lock_);
+        tt::PlainAnyLock l(sf->lock_);
         sf->stopping_ = false;
         sf->cond_broadcast_plain();
-        tt_mutex_unlock_plain(&sf->lock_);
     }
     HRESULT WINAPI Stop() override
     {
@@ -16070,17 +16067,9 @@ public:
     bool eos_ = false;
     unsigned stop_gen_ = 0;   /* Stop calls: a Receive or EndOfStream that began before the last one ends */
     uint32_t snap_inflight_ = 0;
-    pthread_mutex_t state_lock_;
+    tt::CallMutex state_lock_;
 
-    DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter)
-    {
-        /* Recursive like BaseFilter::lock_/stream_lock_ so re-entrant guest COM calls inside Stop/Pause/Run cannot self-deadlock. */
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&state_lock_, &a);
-        pthread_mutexattr_destroy(&a);
-    }
+    DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter) {}
 
     struct OutPinSnap {
         DWORD idx;
@@ -16101,7 +16090,7 @@ public:
         if (!self) return;
         DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
         if (tt_unwind_ending || tt_nosuspend) {
-            tt::PlainLock l(f->lock_);
+            tt::PlainAnyLock l(f->lock_);
             if (--f->snap_inflight_ == 0) f->cond_broadcast_plain();
         } else {
             tt::UnwindLock l(f->lock_);
@@ -16113,7 +16102,7 @@ public:
         if (!self) return;
         DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
         if (tt_unwind_ending || tt_nosuspend) {
-            tt::PlainLock l(f->lock_);
+            tt::PlainAnyLock l(f->lock_);
             f->eos_ = false;
         } else {
             tt::UnwindLock l(f->lock_);
@@ -16631,7 +16620,7 @@ public:
         old_dmo.reset();
         if (iu) iu->Release();
     }
-    ~DmoWrapperFilter() { destroy(); pthread_mutex_destroy(&state_lock_); }
+    ~DmoWrapperFilter() { destroy(); }
 
     HRESULT query_extra(const GUID &iid, void **out) override
     {

@@ -1105,8 +1105,8 @@ class WmCore {
 public:
     /* Lock order: io_lock -> lock. lock is short-hold state only (never held across
      * SourceReader::ReadSample / SetCurrentPosition or guest IStream callbacks). */
-    pthread_mutex_t io_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex io_lock;
+    tt::CallMutex lock;
     uint64_t open_gen = 0;
     IMFSourceReader_ *mf = nullptr;
     std::vector<WmStream> streams;   /* in stream-number order */
@@ -1122,7 +1122,7 @@ public:
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
 
-    ~WmCore() { if (!tt_unwind_ending) close(); pthread_mutex_destroy(&io_lock); pthread_mutex_destroy(&lock); }
+    ~WmCore() { if (!tt_unwind_ending) close(); }
     bool has_com_refs() const
     {
         if (mf) return true;
@@ -7022,7 +7022,7 @@ class Writer final : public IWMWriter_ {
         {
             Writer *w = (Writer *)p;
             if (!w) return;
-            tt::PlainLock l(w->core_.lock);
+            tt::PlainAnyLock l(w->core_.lock);
             if (w->sink_readers_) --w->sink_readers_;
         }
         static void sink_retired_drain_undo(void *p)
@@ -7381,7 +7381,7 @@ public:
     {
         Writer *w = (Writer *)p;
         if (!w) return;
-        tt::PlainLock l(w->core_.lock);
+        tt::PlainAnyLock l(w->core_.lock);
         w->starting_ = false;
     }
     HRESULT WINAPI GetInputCount(DWORD *pc) override
