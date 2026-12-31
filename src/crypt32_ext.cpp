@@ -244,6 +244,7 @@ struct lru_cache;
 struct lru_entry {
     DWORD magic = 0x4555524C; /* 'LRUE' */
     int refs = 1;             /* 1 for caller on Create + 1 while linked in cache + 1 per Find/AddRef */
+    uint64_t gen = 0;
     bool in_cache = false;
     bool suppress_removal = false;
     bool dead = false;
@@ -258,6 +259,7 @@ struct lru_entry {
 struct lru_cache {
     DWORD magic = 0x4355524C; /* 'LRUC' */
     DWORD max_entries = 0;    /* 0 = unlimited */
+    uint64_t gen = 0;
     bool lru_disabled = false;
     void (WINAPI *on_removal)(void *, void *) = nullptr;
     std::vector<lru_entry *> entries; /* LRU at front(), MRU at back() */
@@ -266,6 +268,7 @@ pthread_mutex_t lru_table_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<lru_cache *> g_lru_caches;
 std::unordered_set<lru_entry *> g_lru_entries;
 lru_entry *g_lru_retired = nullptr;
+uint64_t g_lru_gen = 0;
 
 static bool lru_entry_live_locked(lru_entry *e) { return g_lru_entries.count(e) != 0 && !e->dead; }
 static lru_entry *lru_take_retired_locked(void)
@@ -1268,6 +1271,27 @@ struct LRU_CONFIG_ {
 };
 static_assert(sizeof(LRU_CONFIG_) == (sizeof(void *) == 8 ? 32 : 20), "LRU_CONFIG_ size");
 
+static void lru_detach_cache_locked(lru_cache *c, bool suppress, void *pvRemovalContext, lru_entry **head_out)
+{
+    lru_entry **tail = head_out;
+    for (auto *e : c->entries) {
+        e->in_cache = false;
+        e->cache = nullptr;
+        e->suppress_removal = suppress;
+        e->removal_ctx = pvRemovalContext;
+        if (--e->refs <= 0) {
+            g_lru_entries.erase(e);
+            e->next_retired = nullptr;
+            *tail = e;
+            tail = &e->next_retired;
+        }
+    }
+    c->entries.clear();
+    for (auto *e : g_lru_entries) {
+        if (e->cache == c) e->cache = nullptr;
+    }
+}
+
 static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)nullptr)) return fail(E_INVALIDARG_);
@@ -1281,9 +1305,12 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     c->max_entries = cfg.cMaxEntries; /* 0 = unlimited */
     c->on_removal = cfg.pfnOnRemoval;
     bool inserted = false;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(lru_table_lock);
         if (tt::try_hash_insert_probe(g_lru_caches)) {
+            my_gen = ++g_lru_gen;
+            c->gen = my_gen;
             g_lru_caches.insert(c);
             inserted = true;
         }
@@ -1293,8 +1320,20 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     if (!tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)c)) {
-        { tt::ScopedLock lk(lru_table_lock); g_lru_caches.erase(c); }
-        delete c;
+        lru_cache *drop_c = nullptr;
+        lru_entry *detached = nullptr;
+        {
+            tt::ScopedLock lk(lru_table_lock);
+            auto it = g_lru_caches.find(c);
+            if (it != g_lru_caches.end() && (*it)->gen == my_gen) {
+                g_lru_caches.erase(it);
+                lru_detach_cache_locked(c, true, nullptr, &detached);
+                c->magic = 0;
+                drop_c = c;
+            }
+        }
+        delete drop_c;
+        lru_delete_retired(detached);
         return fail(E_INVALIDARG_);
     }
     return TRUE;
@@ -1313,6 +1352,7 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
     e->key_blob.pbData = e->key.empty() ? nullptr : e->key.data();
     e->data = pvData;
     bool ok = false, oom = false;
+    uint64_t my_gen = 0;
     lru_entry *retired = nullptr;
     {
         tt::ScopedLock lk(lru_table_lock);
@@ -1322,6 +1362,8 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
             if (!tt::try_hash_insert_probe(g_lru_entries)) {
                 oom = true;
             } else {
+                my_gen = ++g_lru_gen;
+                e->gen = my_gen;
                 e->cache = c;
                 e->on_removal = c->on_removal;
                 e->in_cache = false;
@@ -1338,9 +1380,27 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
         return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
     }
     if (!tt_mem_writable(phEntry, sizeof(void *)) || !tt_poke(phEntry, (void *)e)) {
-        { tt::ScopedLock lk(lru_table_lock); g_lru_entries.erase(e); }
-        e->magic = 0;
-        delete e;
+        lru_entry *to_destroy = nullptr;
+        {
+            tt::ScopedLock lk(lru_table_lock);
+            auto it = g_lru_entries.find(e);
+            if (it != g_lru_entries.end() && !(*it)->dead && (*it)->gen == my_gen) {
+                if (--e->refs <= 0) {
+                    if (e->in_cache) {
+                        if (e->cache && g_lru_caches.count(e->cache)) {
+                            auto &vec = e->cache->entries;
+                            auto vit = std::find(vec.begin(), vec.end(), e);
+                            if (vit != vec.end()) vec.erase(vit);
+                        }
+                        e->in_cache = false;
+                    }
+                    g_lru_entries.erase(it);
+                    e->magic = 0;
+                    to_destroy = e;
+                }
+            }
+        }
+        delete to_destroy;
         return fail(E_INVALIDARG_);
     }
     return TRUE;
@@ -1594,23 +1654,7 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
         retired = lru_take_retired_locked();
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.erase(c) == 0) { lk.unlock(); lru_delete_retired(retired); delete drain; return nullptr; }
-        lru_entry **tail = &drain->head;
-        for (auto *e : c->entries) {
-            e->in_cache = false;
-            e->cache = nullptr;
-            e->suppress_removal = suppress;
-            e->removal_ctx = pvRemovalContext;
-            if (--e->refs <= 0) {
-                g_lru_entries.erase(e);
-                e->next_retired = nullptr;
-                *tail = e;
-                tail = &e->next_retired;
-            }
-        }
-        c->entries.clear();
-        for (auto *e : g_lru_entries) {
-            if (e->cache == c) e->cache = nullptr;
-        }
+        lru_detach_cache_locked(c, suppress, pvRemovalContext, &drain->head);
         c->magic = 0;
         delete c;
     }
@@ -1921,6 +1965,7 @@ struct async_param_item {
 
 struct crypt_async_handle {
     DWORD magic = 0x43595341u; /* 'ASYC' */
+    uint64_t gen = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<async_param_item> params;
     ~crypt_async_handle() { pthread_mutex_destroy(&lock); }
@@ -1928,6 +1973,7 @@ struct crypt_async_handle {
 
 pthread_mutex_t g_async_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<crypt_async_handle *> g_async_handles;
+uint64_t g_async_gen = 0;
 
 static bool async_oid_parse(const char *oid, bool &is_int, ULONG_PTR &int_val, std::string &str_val)
 {
@@ -1987,9 +2033,12 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
     auto *h = new (std::nothrow) crypt_async_handle();
     if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     bool pushed = false;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_async_lock);
         if (tt::try_vec_grow(g_async_handles, g_async_handles.size() + 1)) {
+            my_gen = ++g_async_gen;
+            h->gen = my_gen;
             g_async_handles.push_back(h);
             pushed = true;
         }
@@ -1999,10 +2048,19 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     if (!tt_poke_copy(phAsync, &h, sizeof h)) {
-        tt::ScopedLock lk(g_async_lock);
-        for (auto it = g_async_handles.begin(); it != g_async_handles.end(); ++it)
-            if (*it == h) { g_async_handles.erase(it); break; }
-        delete h;
+        crypt_async_handle *drop_h = nullptr;
+        {
+            tt::ScopedLock lk(g_async_lock);
+            for (auto it = g_async_handles.begin(); it != g_async_handles.end(); ++it) {
+                if (*it == h && (*it)->gen == my_gen) {
+                    drop_h = *it;
+                    drop_h->magic = 0;
+                    g_async_handles.erase(it);
+                    break;
+                }
+            }
+        }
+        delete drop_h;
         return fail(E_INVALIDARG_);
     }
     return TRUE;
@@ -2684,11 +2742,16 @@ static WINAPI BOOL tt_CryptObjectLocatorInitialize(const void *params, void *cb_
         (out_ctx && !tt_poke(out_ctx, (void *)nullptr)) ||
         !tt_poke(out_h, (void *)id)) {
         (void)tt_poke(out_h, (void *)nullptr);
+        ObjLocator *drop = nullptr;
         {
             tt::ScopedLock lk(g_cr26_mu);
-            g_locators.erase(id);
+            auto it = g_locators.find(id);
+            if (it != g_locators.end() && it->second == obj && --it->second->refs <= 0) {
+                drop = it->second;
+                g_locators.erase(it);
+            }
         }
-        delete obj;
+        if (drop) { drop->magic = 0; delete drop; }
         return fail(ERROR_INVALID_PARAMETER);
     }
     return TRUE;
@@ -3619,11 +3682,16 @@ static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, con
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     if (out && (!tt_mem_writable(out, sizeof *out) || !tt_poke(out, (void *)id))) {
+        DefCtxObj *drop = nullptr;
         {
             tt::ScopedLock lk(g_cr26_mu);
-            g_def_ctxs.erase(id);
+            auto it = g_def_ctxs.find(id);
+            if (it != g_def_ctxs.end() && it->second == obj) {
+                drop = it->second;
+                g_def_ctxs.erase(it);
+            }
         }
-        delete obj;
+        if (drop) { drop->magic = 0; delete drop; }
         return fail(ERROR_INVALID_PARAMETER);
     }
     return TRUE;

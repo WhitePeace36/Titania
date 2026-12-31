@@ -139,10 +139,12 @@ template <typename B> static bool ext_append_cloned_pnext(const VkBaseInStructur
 static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
 static pthread_mutex_t vk_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t vk_reg_gen = 0;
 struct live_inst_entry {
     VkInstance inst;
     PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wayland_present_support;
     uint8_t d3d;   /* 1: DXVK, 2: VKD3D-Proton (flip-model only) */
+    uint64_t gen;
 };
 static std::vector<live_inst_entry> *live_instances(void)
 {
@@ -2357,10 +2359,10 @@ static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurface
 
 typedef VkBool32 (WINAPI *ms_utils_cb)(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *, void *);
 typedef VkBool32 (WINAPI *ms_report_cb)(VkDebugReportFlagsEXT, VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t, const char *, const char *, void *);
-typedef struct { void *cb; void *user; } cb_wrap;
-struct dbg_utils_rec { VkInstance inst; VkDebugUtilsMessengerEXT handle; cb_wrap *w; };
-struct dbg_report_rec { VkInstance inst; VkDebugReportCallbackEXT handle; cb_wrap *w; };
-struct inst_dbg_rec { VkInstance inst; std::vector<cb_wrap *> wraps; };
+struct cb_wrap { void *cb; void *user; cb_wrap *next; };
+struct dbg_utils_rec { VkInstance inst; VkDebugUtilsMessengerEXT handle; cb_wrap *w; uint64_t gen; };
+struct dbg_report_rec { VkInstance inst; VkDebugReportCallbackEXT handle; cb_wrap *w; uint64_t gen; };
+struct inst_dbg_rec { VkInstance inst; std::vector<cb_wrap *> wraps; uint64_t gen; };
 static std::vector<dbg_utils_rec> *dbg_utils_wraps(void) { alignas(std::vector<dbg_utils_rec>) static unsigned char b[sizeof(std::vector<dbg_utils_rec>)]; static auto *v = new (b) std::vector<dbg_utils_rec>(); return v; }
 static std::vector<dbg_report_rec> *dbg_report_wraps(void) { alignas(std::vector<dbg_report_rec>) static unsigned char b[sizeof(std::vector<dbg_report_rec>)]; static auto *v = new (b) std::vector<dbg_report_rec>(); return v; }
 static std::vector<inst_dbg_rec> *inst_dbg_wraps(void) { alignas(std::vector<inst_dbg_rec>) static unsigned char b[sizeof(std::vector<inst_dbg_rec>)]; static auto *v = new (b) std::vector<inst_dbg_rec>(); return v; }
@@ -2405,25 +2407,44 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
     if (!ci || !out || !tt_peek_copy(&c, ci, sizeof c)) return VK_ERROR_INITIALIZATION_FAILED;
     cb_wrap *w = ((cb_wrap*)malloc(sizeof *w));
     if (!w) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    w->cb = (void *)c.pfnUserCallback; w->user = c.pUserData;
+    w->cb = (void *)c.pfnUserCallback; w->user = c.pUserData; w->next = NULL;
     c.pfnUserCallback = utils_tramp; c.pUserData = w;
     VkDebugUtilsMessengerEXT handle = VK_NULL_HANDLE;
     VkResult r = __atomic_load_n(&tt_real_vkCreateDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)(i, &c, NULL, &handle);
     if (r == VK_SUCCESS) {
+        bool tracked = false;
+        uint64_t my_gen = 0;
         {
             tt::ScopedLock l(vk_lock);
-            dbg_utils_wraps()->push_back({ i, handle, w });
+            auto *v = dbg_utils_wraps();
+            if (tt::try_vec_grow(*v, v->size() + 1)) {
+                my_gen = ++vk_reg_gen;
+                v->push_back({ i, handle, w, my_gen });
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+            free(w);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         if (!tt_poke_copy(out, &handle, sizeof handle)) {
+            bool removed = false;
             {
                 tt::ScopedLock l(vk_lock);
                 auto *v = dbg_utils_wraps();
                 for (size_t k = 0; k < v->size(); k++) {
-                    if ((*v)[k].inst == i && (*v)[k].handle == handle && (*v)[k].w == w) { v->erase(v->begin() + (long)k); break; }
+                    if ((*v)[k].inst == i && (*v)[k].handle == handle && (*v)[k].w == w && (*v)[k].gen == my_gen) {
+                        v->erase(v->begin() + (long)k);
+                        removed = true;
+                        break;
+                    }
                 }
             }
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
-            free(w);
+            if (removed) {
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+                free(w);
+            }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     } else free(w);
@@ -2432,7 +2453,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
 static VKT_WINAPI void tt_vk_special_vkDestroyDebugUtilsMessengerEXT(VkInstance i, VkDebugUtilsMessengerEXT m, const VkAllocationCallbacks *a)
 {
     (void)a;
-    __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)(i, m, NULL);
+    if (!m) return;
     cb_wrap *w = NULL;
     {
         tt::ScopedLock l(vk_lock);
@@ -2441,6 +2462,8 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDebugUtilsMessengerEXT(VkInstance 
             if ((*v)[k].inst == i && (*v)[k].handle == m) { w = (*v)[k].w; v->erase(v->begin() + (long)k); break; }
         }
     }
+    if (!w) return;
+    if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, m, NULL);
     free(w);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstance i, const VkDebugReportCallbackCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugReportCallbackEXT *out)
@@ -2450,25 +2473,44 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
     if (!ci || !out || !tt_peek_copy(&c, ci, sizeof c)) return VK_ERROR_INITIALIZATION_FAILED;
     cb_wrap *w = ((cb_wrap*)malloc(sizeof *w));
     if (!w) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    w->cb = (void *)c.pfnCallback; w->user = c.pUserData;
+    w->cb = (void *)c.pfnCallback; w->user = c.pUserData; w->next = NULL;
     c.pfnCallback = report_tramp; c.pUserData = w;
     VkDebugReportCallbackEXT handle = VK_NULL_HANDLE;
     VkResult r = __atomic_load_n(&tt_real_vkCreateDebugReportCallbackEXT, __ATOMIC_ACQUIRE)(i, &c, NULL, &handle);
     if (r == VK_SUCCESS) {
+        bool tracked = false;
+        uint64_t my_gen = 0;
         {
             tt::ScopedLock l(vk_lock);
-            dbg_report_wraps()->push_back({ i, handle, w });
+            auto *v = dbg_report_wraps();
+            if (tt::try_vec_grow(*v, v->size() + 1)) {
+                my_gen = ++vk_reg_gen;
+                v->push_back({ i, handle, w, my_gen });
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+            free(w);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         if (!tt_poke_copy(out, &handle, sizeof handle)) {
+            bool removed = false;
             {
                 tt::ScopedLock l(vk_lock);
                 auto *v = dbg_report_wraps();
                 for (size_t k = 0; k < v->size(); k++) {
-                    if ((*v)[k].inst == i && (*v)[k].handle == handle && (*v)[k].w == w) { v->erase(v->begin() + (long)k); break; }
+                    if ((*v)[k].inst == i && (*v)[k].handle == handle && (*v)[k].w == w && (*v)[k].gen == my_gen) {
+                        v->erase(v->begin() + (long)k);
+                        removed = true;
+                        break;
+                    }
                 }
             }
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
-            free(w);
+            if (removed) {
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+                free(w);
+            }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     } else free(w);
@@ -2477,7 +2519,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
 static VKT_WINAPI void tt_vk_special_vkDestroyDebugReportCallbackEXT(VkInstance i, VkDebugReportCallbackEXT m, const VkAllocationCallbacks *a)
 {
     (void)a;
-    __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)(i, m, NULL);
+    if (!m) return;
     cb_wrap *w = NULL;
     {
         tt::ScopedLock l(vk_lock);
@@ -2486,6 +2528,8 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDebugReportCallbackEXT(VkInstance 
             if ((*v)[k].inst == i && (*v)[k].handle == m) { w = (*v)[k].w; v->erase(v->begin() + (long)k); break; }
         }
     }
+    if (!w) return;
+    if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, m, NULL);
     free(w);
 }
 
@@ -2815,7 +2859,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                         free(exts);
                         return VK_ERROR_OUT_OF_HOST_MEMORY;
                     }
-                    w->cb = (void *)d.pfnUserCallback; w->user = d.pUserData; ci_wraps.push_back(w); d.pfnUserCallback = utils_tramp; d.pUserData = w;
+                    w->cb = (void *)d.pfnUserCallback; w->user = d.pUserData; w->next = NULL; ci_wraps.push_back(w); d.pfnUserCallback = utils_tramp; d.pUserData = w;
                 }
                 *tail = &d; tail = &d.pNext;
             } else if (hdr.sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT) {
@@ -2836,7 +2880,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                         free(exts);
                         return VK_ERROR_OUT_OF_HOST_MEMORY;
                     }
-                    w->cb = (void *)d.pfnCallback; w->user = d.pUserData; ci_wraps.push_back(w); d.pfnCallback = report_tramp; d.pUserData = w;
+                    w->cb = (void *)d.pfnCallback; w->user = d.pUserData; w->next = NULL; ci_wraps.push_back(w); d.pfnCallback = report_tramp; d.pUserData = w;
                 }
                 *tail = &d; tail = &d.pNext;
             } else if (!ext_append_cloned_pnext(s, other_copies, &tail)) {
@@ -2853,34 +2897,60 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     free(exts);
     if (r == VK_SUCCESS) {
         const uint8_t d3d = !strncmp(eng_buf, "vkd3d", 5) ? 2 : !strcmp(eng_buf, "DXVK") ? 1 : 0;
+        bool tracked = false;
+        uint64_t my_gen = 0;
         {
             tt::ScopedLock l(vk_lock);
             PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
                 (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(inst, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
-            live_instances()->push_back({ inst, wl_sup, d3d });
-            if (!ci_wraps.empty()) inst_dbg_wraps()->push_back({ inst, std::move(ci_wraps) });
-            resolve_instance_functions(inst);
+            auto *lv = live_instances();
+            auto *iv = inst_dbg_wraps();
+            if (tt::try_vec_grow(*lv, lv->size() + 1) &&
+                (ci_wraps.empty() || tt::try_vec_grow(*iv, iv->size() + 1))) {
+                my_gen = ++vk_reg_gen;
+                lv->push_back({ inst, wl_sup, d3d, my_gen });
+                if (!ci_wraps.empty()) iv->push_back({ inst, std::move(ci_wraps), my_gen });
+                resolve_instance_functions(inst);
+                tracked = true;
+            }
         }
-        if (!tt_poke_copy(out, &inst, sizeof inst)) {
-            std::vector<cb_wrap *> drop_wraps;
+        if (!tracked) {
+            if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL);
+            for (cb_wrap *w : ci_wraps) free(w);
+            r = VK_ERROR_OUT_OF_HOST_MEMORY;
+            tt_vk_failed(r);
+        } else if (!tt_poke_copy(out, &inst, sizeof inst)) {
+            bool removed = false;
+            cb_wrap *to_free = NULL;
             {
                 tt::ScopedLock l(vk_lock);
                 auto *v = live_instances();
                 for (auto it = v->begin(); it != v->end(); ++it) {
-                    if (it->inst == inst) { v->erase(it); break; }
+                    if (it->inst == inst && it->gen == my_gen) { v->erase(it); removed = true; break; }
                 }
-                auto *iv = inst_dbg_wraps();
-                for (auto it = iv->begin(); it != iv->end(); ++it) {
-                    if (it->inst == inst) { drop_wraps = std::move(it->wraps); iv->erase(it); break; }
+                if (removed) {
+                    auto *pm = phys_dev_insts();
+                    for (auto pit = pm->begin(); pit != pm->end(); )
+                        pit = (pit->second == inst) ? pm->erase(pit) : std::next(pit);
+                    auto *iv = inst_dbg_wraps();
+                    for (auto it = iv->begin(); it != iv->end(); ++it) {
+                        if (it->inst == inst && it->gen == my_gen) {
+                            for (cb_wrap *w : it->wraps) { w->next = to_free; to_free = w; }
+                            iv->erase(it);
+                            break;
+                        }
+                    }
+                    if (!v->empty()) resolve_remaining_instances_locked();
                 }
-                if (!v->empty()) resolve_remaining_instances_locked();
             }
-            if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL);
-            {
-                tt::ScopedLock l(vk_lock);
-                if (live_instances()->empty()) dev_dispatch_reset_all_locked();
+            if (removed) {
+                if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL);
+                {
+                    tt::ScopedLock l(vk_lock);
+                    if (live_instances()->empty()) dev_dispatch_reset_all_locked();
+                }
+                while (to_free) { cb_wrap *n = to_free->next; free(to_free); to_free = n; }
             }
-            for (cb_wrap *w : drop_wraps) free(w);
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             tt_vk_failed(r);
         } else {
@@ -2897,45 +2967,50 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
 {
     (void)a;
     if (!i) return;
+    bool removed = false;
+    uint64_t inst_gen = 0;
     PFN_vkDestroyInstance real_di = NULL;
+    cb_wrap *to_free = NULL;
     {
         tt::ScopedLock l(vk_lock);
         auto *v = live_instances();
         for (auto it = v->begin(); it != v->end(); ++it) {
-            if (it->inst == i) { v->erase(it); break; }
+            if (it->inst == i) { inst_gen = it->gen; v->erase(it); removed = true; break; }
         }
-        auto *pm = phys_dev_insts();
-        for (auto pit = pm->begin(); pit != pm->end(); )
-            pit = (pit->second == i) ? pm->erase(pit) : std::next(pit);
-        real_di = __atomic_load_n(&tt_real_vkDestroyInstance, __ATOMIC_ACQUIRE);
-        if (!v->empty()) resolve_remaining_instances_locked();
+        if (removed) {
+            auto *pm = phys_dev_insts();
+            for (auto pit = pm->begin(); pit != pm->end(); )
+                pit = (pit->second == i) ? pm->erase(pit) : std::next(pit);
+            auto *iv = inst_dbg_wraps();
+            for (size_t k = 0; k < iv->size();) {
+                if ((*iv)[k].inst == i && (*iv)[k].gen == inst_gen) {
+                    for (cb_wrap *w : (*iv)[k].wraps) { w->next = to_free; to_free = w; }
+                    iv->erase(iv->begin() + (long)k);
+                } else k++;
+            }
+            auto *uv = dbg_utils_wraps();
+            for (size_t k = 0; k < uv->size();) {
+                if ((*uv)[k].inst == i) { (*uv)[k].w->next = to_free; to_free = (*uv)[k].w; uv->erase(uv->begin() + (long)k); }
+                else k++;
+            }
+            auto *rv = dbg_report_wraps();
+            for (size_t k = 0; k < rv->size();) {
+                if ((*rv)[k].inst == i) { (*rv)[k].w->next = to_free; to_free = (*rv)[k].w; rv->erase(rv->begin() + (long)k); }
+                else k++;
+            }
+            real_di = __atomic_load_n(&tt_real_vkDestroyInstance, __ATOMIC_ACQUIRE);
+            if (!v->empty()) resolve_remaining_instances_locked();
+        }
     }
+    if (!removed) return;
     if (real_di) real_di(i, NULL);
     /* Free ci->pNext debug callback wraps (and any un-destroyed messenger/report wraps for this instance)
      * AFTER host vkDestroyInstance finishes invoking create/destroy-time callbacks. */
-    std::vector<cb_wrap *> to_free;
     {
         tt::ScopedLock l(vk_lock);
-        auto *iv = inst_dbg_wraps();
-        for (size_t k = 0; k < iv->size();) {
-            if ((*iv)[k].inst == i) {
-                for (cb_wrap *w : (*iv)[k].wraps) to_free.push_back(w);
-                iv->erase(iv->begin() + (long)k);
-            } else k++;
-        }
-        auto *uv = dbg_utils_wraps();
-        for (size_t k = 0; k < uv->size();) {
-            if ((*uv)[k].inst == i) { to_free.push_back((*uv)[k].w); uv->erase(uv->begin() + (long)k); }
-            else k++;
-        }
-        auto *rv = dbg_report_wraps();
-        for (size_t k = 0; k < rv->size();) {
-            if ((*rv)[k].inst == i) { to_free.push_back((*rv)[k].w); rv->erase(rv->begin() + (long)k); }
-            else k++;
-        }
         if (live_instances()->empty()) dev_dispatch_reset_all_locked();
     }
-    for (cb_wrap *w : to_free) free(w);
+    while (to_free) { cb_wrap *n = to_free->next; free(to_free); to_free = n; }
 }
 /* ------------------------------------------------------------------ VK_KHR_external_{memory,semaphore,fence}_win32 */
 
@@ -12805,7 +12880,7 @@ static VkResult vk_host_create_instance(const VkInstanceCreateInfo *ci, const Vk
             tt::ScopedLock l(vk_lock);
             PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
                 (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(inst, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
-            live_instances()->push_back({ inst, wl_sup, d3d });
+            live_instances()->push_back({ inst, wl_sup, d3d, ++vk_reg_gen });
             resolve_instance_functions(inst);
         }
         *out = inst;

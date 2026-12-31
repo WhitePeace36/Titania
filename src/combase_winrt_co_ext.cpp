@@ -993,6 +993,7 @@ struct uCLSSPEC_ {
 struct FuncDescAllocRecord {
     void *arr;
     ULONG count;
+    uint64_t gen;
 };
 
 struct CLIPDATA_PV {
@@ -1028,6 +1029,7 @@ std::unordered_set<void *> g_live_vrf_states;
 std::vector<std::u16string> g_remote_bindings;
 std::unordered_map<std::u16string, GUID> g_ole1_clsids;
 std::vector<FuncDescAllocRecord> g_funcdesc_allocs;
+uint64_t g_funcdesc_gen = 0;
 std::vector<tt::IUnknown *> g_context_objects;
 
 GUID g_process_id{};
@@ -2998,20 +3000,17 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
         }
         guard->count = i + 1;
     }
+    bool pushed = false;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock l(g_state_lock);
-        g_funcdesc_allocs.push_back({ arr, nfuncs });
-    }
-    if (!tt_poke(pppFuncDescs, arr)) {
-        {
-            tt::ScopedLock l(g_state_lock);
-            for (size_t i = 0; i < g_funcdesc_allocs.size(); i++) {
-                if (g_funcdesc_allocs[i].arr == arr) {
-                    g_funcdesc_allocs.erase(g_funcdesc_allocs.begin() + (long)i);
-                    break;
-                }
-            }
+        if (tt::try_vec_grow(g_funcdesc_allocs, g_funcdesc_allocs.size() + 1)) {
+            my_gen = ++g_funcdesc_gen;
+            g_funcdesc_allocs.push_back({ arr, nfuncs, my_gen });
+            pushed = true;
         }
+    }
+    if (!pushed) {
         for (ULONG j = 0; j < nfuncs; j++) {
             FUNCDESC *fd = arr[j];
             arr[j] = nullptr;
@@ -3019,6 +3018,32 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
         }
         fd_undo.end();
         tt_CoTaskMemFree(arr);
+        delete guard;
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_poke(pppFuncDescs, arr)) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(g_state_lock);
+            for (size_t i = 0; i < g_funcdesc_allocs.size(); i++) {
+                if (g_funcdesc_allocs[i].arr == arr && g_funcdesc_allocs[i].gen == my_gen) {
+                    g_funcdesc_allocs.erase(g_funcdesc_allocs.begin() + (long)i);
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if (owned) {
+            for (ULONG j = 0; j < nfuncs; j++) {
+                FUNCDESC *fd = arr[j];
+                arr[j] = nullptr;
+                if (fd && tt_probe_com_iface(pTypeInfo, 21, true)) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
+            }
+            fd_undo.end();
+            tt_CoTaskMemFree(arr);
+        } else {
+            fd_undo.end();
+        }
         delete guard;
         return E_POINTER;
     }

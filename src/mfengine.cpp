@@ -3015,8 +3015,7 @@ public:
     }
     HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *h) override
     {
-        if (!h || !tt_probe_write_obj(h)) return E_POINTER;
-        *h = nullptr;
+        if (!h || !tt_probe_write_obj(h) || !tt_poke(h, (HANDLE)nullptr)) return E_POINTER;
         HANDLE dup = nullptr;
         HRESULT hr = S_OK;
         {
@@ -3031,9 +3030,9 @@ public:
                 hr = E_FAIL;
         }
         if (hr < 0) return hr;
+        tt::Ref dup_obj = tt::handle(dup, 0);
         if (!tt_poke(h, dup)) {
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
-            if (ch) ch(dup);
+            if (dup_obj) tt_handle_close_if(dup, dup_obj.get());
             return E_POINTER;
         }
         return S_OK;

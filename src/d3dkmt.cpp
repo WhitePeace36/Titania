@@ -9900,10 +9900,9 @@ static WINAPI NTSTATUS tt_D3DKMTGetDWMVerticalBlankEvent(void *p)
     if (!fn) return KMT_STATUS_UNSUCCESSFUL;
     HANDLE ev = fn(nullptr, FALSE, TRUE, nullptr);
     if (!ev) return KMT_STATUS_NO_MEMORY;
+    tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
     if (!tt_poke(d.phEvent, ev)) {
-        typedef BOOL (WINAPI *close_h_t)(HANDLE);
-        auto ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        if (ch) ch(ev);
+        if (ev_obj) tt_handle_close_if(ev, ev_obj.get());
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;
@@ -10004,6 +10003,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetProcessList(void *p)
     auto fn = (open_proc_t)tt_builtin_lookup("kernel32", "OpenProcess");
     HANDLE hp = fn ? fn(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, tt_win_id(tt_self_pid())) : nullptr;
     if (!hp) return KMT_STATUS_UNSUCCESSFUL;
+    tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
     d.ProcessCount = 1u;
     bool wrote_list = tt_poke_copy(d.pProcessList, &hp, sizeof hp);
     if (!wrote_list || !tt_poke_copy(p, &d, sizeof d)) {
@@ -10011,9 +10011,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetProcessList(void *p)
             HANDLE z = nullptr;
             tt_poke_copy(d.pProcessList, &z, sizeof z);
         }
-        typedef BOOL (WINAPI *close_h_t)(HANDLE);
-        auto ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        if (ch) ch(hp);
+        if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
         return KMT_STATUS_ACCESS_VIOLATION;
     }
     return KMT_STATUS_SUCCESS;

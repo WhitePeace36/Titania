@@ -26041,3 +26041,11 @@ src/user32_msg.cpp                     ^test_sib_fiber_tail_1440\b
 src/user32_rawinput.cpp                ^test_sib_fiber_tail_1440\b
 src/gdi_region.cpp                     ^test_sib_fiber_tail_1440\b
 tests/test_sib_fiber_tail_1440.c       ^test_sib_fiber_tail_1440\b
+src/crypt32_ext.cpp                    ^test_sib_poke_rb_w2_1440\b
+src/combase_winrt_co_ext.cpp           ^test_sib_poke_rb_w2_1440\b
+src/vulkan.cpp                         ^test_sib_poke_rb_w2_1440\b
+src/d3dkmt.cpp                         ^test_sib_poke_rb_w2_1440\b
+src/mfengine.cpp                       ^test_sib_poke_rb_w2_1440\b
+src/powrprof.cpp                       ^test_sib_poke_rb_w2_1440\b
+src/atom.cpp                           ^test_sib_poke_rb_w2_1440\b
+tests/test_sib_poke_rb_w2_1440.c       ^test_sib_poke_rb_w2_1440\b

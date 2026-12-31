@@ -151,6 +151,7 @@ struct local_entry { std::u16string name; std::u16string key; uint32_t refs; boo
 struct local_table {
     uint32_t signature = TABLE_SIGNATURE;
     uint32_t refs = 1;
+    uint64_t gen = 0;
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
     std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
@@ -176,6 +177,7 @@ struct table_ref {
 };
 pthread_rwlock_t g_atom_tables_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<local_table *> g_atom_tables;
+uint64_t g_atom_tables_gen = 0;
 bool try_u16_copy(std::u16string &dst, const char16_t *s, size_t n) noexcept
 {
     if (!tt::try_str_reserve(dst, n)) return false;
@@ -962,14 +964,28 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
     if (!tt_probe_write_range(ret, sizeof(*ret), &pst)) return pst;
     local_table *t = new (std::nothrow) local_table;
     if (!t) return ST_NO_MEMORY;
+    uint64_t my_gen = 0;
     {
         tt::ScopedWrLock l(g_atom_tables_lock);
         if (!tt::try_hash_insert_probe(g_atom_tables)) { delete t; return ST_NO_MEMORY; }
+        my_gen = ++g_atom_tables_gen;
+        t->gen = my_gen;
         g_atom_tables.insert(t);
     }
     if (!tt_poke(ret, t)) {
-        { tt::ScopedWrLock l(g_atom_tables_lock); g_atom_tables.erase(t); }
-        delete t;
+        bool owned = false;
+        {
+            tt::ScopedWrLock l(g_atom_tables_lock);
+            auto it = g_atom_tables.find(t);
+            if (it != g_atom_tables.end() && (*it)->gen == my_gen) {
+                g_atom_tables.erase(it);
+                owned = true;
+            }
+        }
+        if (owned && __atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            tt::kill_magic(t->signature);
+            delete t;
+        }
         return (NTST)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
     }
     return ST_SUCCESS;

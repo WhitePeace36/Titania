@@ -279,6 +279,7 @@ struct PwrNotifyEntry {
     DWORD magic;
     int kind; /* 1=suspend, 2=setting, 3=effective_mode */
     uint32_t listener;   /* power_events.h */
+    uint64_t gen;
 };
 constexpr DWORD PWR_NOTIFY_MAGIC = 0x5057524Eu;
 
@@ -290,6 +291,7 @@ bool g_admin_policy_set = false;
 GLOBAL_POWER_POLICY_ g_global_policy = {};
 std::map<UINT, LegacyScheme> g_legacy_schemes;
 std::set<PwrNotifyEntry *> g_live_pwr_notify;
+uint64_t g_pwr_notify_gen = 0;
 
 void init_power_state_locked()
 {
@@ -1321,14 +1323,30 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
         memcpy(&sub, recipient, sizeof sub);
         if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id() };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id(), 0 };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
+        my_gen = ++g_pwr_notify_gen;
+        e->gen = my_gen;
         g_live_pwr_notify.insert(e);
     }
     const uint32_t id = e->listener;
-    *reg_handle = (HANDLE)e;   /* (before the callback can come, which may end the registration: `e` is not used from here on) */
+    if (!tt_poke(reg_handle, (HANDLE)e)) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_pwr_lock);
+            auto it = g_live_pwr_notify.find(e);
+            if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
+                g_live_pwr_notify.erase(it);
+                tt::kill_magic(e->magic);
+                owned = true;
+            }
+        }
+        if (owned) delete e;
+        return ERROR_INVALID_PARAMETER;
+    }
     tt_power_listen(id, nullptr, flags == 0 ? (HWND)recipient : nullptr, nullptr, flags == 2 ? &sub : nullptr);
     return ERROR_SUCCESS;
 }
@@ -1363,20 +1381,28 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         if (!tt_peek_copy(&sub, recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
         if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id() };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id(), 0 };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
+        my_gen = ++g_pwr_notify_gen;
+        e->gen = my_gen;
         g_live_pwr_notify.insert(e);
     }
     const uint32_t id = e->listener;
     if (!tt_poke(reg_handle, (HANDLE)e)) {
+        bool owned = false;
         {
             tt::ScopedLock lk(g_pwr_lock);
-            g_live_pwr_notify.erase(e);
+            auto it = g_live_pwr_notify.find(e);
+            if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
+                g_live_pwr_notify.erase(it);
+                tt::kill_magic(e->magic);
+                owned = true;
+            }
         }
-        tt::kill_magic(e->magic);
-        delete e;
+        if (owned) delete e;
         return ERROR_INVALID_PARAMETER;
     }
     if (flags == 2) tt_power_listen(id, &g, nullptr, nullptr, &sub);
@@ -1404,17 +1430,33 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
 {
     if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return E_INVALIDARG;
-    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0 };
-    if (!e) { *reg_handle = nullptr; return E_OUTOFMEMORY; }
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0, 0 };
+    if (!e) { (void)tt_poke(reg_handle, (void *)nullptr); return E_OUTOFMEMORY; }
     /* Windows synchronously invokes the callback once on registration with the current mode */
     int mode = 2; /* EffectivePowerModeBalanced */
+    uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
+        my_gen = ++g_pwr_notify_gen;
+        e->gen = my_gen;
         g_live_pwr_notify.insert(e);
         if (guid_eq(g_active_scheme_guid, GUID_HIGH_PERF)) mode = 3; /* HighPerformance */
         else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) mode = 0; /* BatterySaver */
     }
-    *reg_handle = (void *)e;
+    if (!tt_poke(reg_handle, (void *)e)) {
+        bool owned = false;
+        {
+            tt::ScopedLock lk(g_pwr_lock);
+            auto it = g_live_pwr_notify.find(e);
+            if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
+                g_live_pwr_notify.erase(it);
+                tt::kill_magic(e->magic);
+                owned = true;
+            }
+        }
+        if (owned) delete e;
+        return E_POINTER;
+    }
     if (tt_code_callable((const void *)cb)) {
         tt::AppCall app;
         cb(mode, ctx);
