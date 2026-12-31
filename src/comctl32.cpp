@@ -2744,17 +2744,46 @@ void chain_unref(subclass_chain *c) { if (c && __atomic_sub_fetch(&c->refs, 1u, 
 pthread_rwlock_t chains_rw = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<HWND, subclass_chain *> *chains;
 subclass_chain *retired_chains = nullptr;
+void drain_retired_chains();
+TT_RETIRE_DRAIN_HOOK(comctl32_chains_retire_hook, drain_retired_chains)
+void repush_retired_chains(void *p)
+{
+    auto *rem = static_cast<subclass_chain *>(p);
+    if (!rem) return;
+    subclass_chain *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    subclass_chain *head = __atomic_load_n(&retired_chains, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&retired_chains, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&comctl32_chains_retire_hook);
+}
 void drain_retired_chains()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_chains, __ATOMIC_ACQUIRE), 1)) return;
-    subclass_chain *list = __atomic_exchange_n(&retired_chains, (subclass_chain *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&comctl32_chains_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_chains, /*at_end=*/true);
+    subclass_chain *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_chains, (subclass_chain *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
     while (list) {
-        subclass_chain *next = list->next_retired;
+        subclass_chain *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
         delete list;
         list = next;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(comctl32_chains_retire_hook, drain_retired_chains)
 void chain_unref_unwind(subclass_chain *c)
 {
     if (c && __atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) == 0) {

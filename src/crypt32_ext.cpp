@@ -37,6 +37,8 @@
 
 using namespace cr;
 
+static void drain_retired_lru_walks(void);
+
 namespace {
 
 TT_DEFINE_CACHED_API(api)
@@ -1481,10 +1483,8 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
     e->data = pvData;
     bool ok = false, oom = false;
     uint64_t my_gen = 0;
-    lru_entry *retired = nullptr;
     {
         tt::ScopedLock lk(lru_table_lock);
-        retired = lru_take_retired_locked();
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.count(c)) {
             if (!tt::try_hash_insert_probe(g_lru_entries)) {
@@ -1501,7 +1501,7 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
             }
         }
     }
-    lru_delete_retired(retired);
+    drain_retired_lru_walks();
     if (!ok) {
         e->magic = 0;
         delete e;
@@ -1587,12 +1587,10 @@ static WINAPI void tt_I_CryptReleaseLruEntry(void *hEntry)
 {
     if (!hEntry) return;
     lru_entry *to_destroy = nullptr;
-    lru_entry *retired = nullptr;
     {
         tt::ScopedLock lk(lru_table_lock);
-        retired = lru_take_retired_locked();
         auto *e = (lru_entry *)hEntry;
-        if (!lru_entry_live_locked(e)) { lk.unlock(); lru_delete_retired(retired); return; }
+        if (!lru_entry_live_locked(e)) { lk.unlock(); drain_retired_lru_walks(); return; }
         if (--e->refs <= 0) {
             if (e->in_cache) {
                 lru_unlink_locked((e->cache && g_lru_caches.count(e->cache)) ? e->cache : nullptr, e);
@@ -1601,7 +1599,7 @@ static WINAPI void tt_I_CryptReleaseLruEntry(void *hEntry)
             to_destroy = e;
         }
     }
-    lru_delete_retired(retired);
+    drain_retired_lru_walks();
     if (to_destroy) lru_destroy_entry(to_destroy);
 }
 
@@ -1760,17 +1758,15 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
     struct LruDrain { lru_entry *head = nullptr; };
     auto *drain = new (std::nothrow) LruDrain();
     if (!drain) return nullptr;
-    lru_entry *retired = nullptr;
     {
         tt::ScopedLock lk(lru_table_lock);
-        retired = lru_take_retired_locked();
         auto *c = (lru_cache *)hCache;
-        if (g_lru_caches.erase(c) == 0) { lk.unlock(); lru_delete_retired(retired); delete drain; return nullptr; }
+        if (g_lru_caches.erase(c) == 0) { lk.unlock(); delete drain; drain_retired_lru_walks(); return nullptr; }
         lru_detach_cache_locked(c, suppress, pvRemovalContext, &drain->head);
         c->magic = 0;
         delete c;
     }
-    lru_delete_retired(retired);
+    drain_retired_lru_walks();
     tt::UnwindUndo drain_undo(drain, [](void *p) {
         auto *d = (LruDrain *)p;
         lru_delete_retired(d->head);
@@ -4347,19 +4343,79 @@ static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 }
 struct LruWalk { std::vector<lru_entry *> snap; size_t next = 0; LruWalk *next_retired = nullptr; };
 static LruWalk *g_lru_retired_walks = nullptr;
+TT_RETIRE_DRAIN_HOOK(g_lru_walk_drain_hook, drain_retired_lru_walks)
+static void repush_retired_lru_walks(void *p)
+{
+    auto *rem = static_cast<LruWalk *>(p);
+    if (!rem) return;
+    LruWalk *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    LruWalk *h = __atomic_load_n(&g_lru_retired_walks, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_lru_retired_walks, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_lru_walk_drain_hook);
+}
+static void repush_retired_lru_entries(void *p)
+{
+    auto *rem = static_cast<lru_entry *>(p);
+    if (!rem) return;
+    lru_entry *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt_mutex_lock_plain(&lru_table_lock);
+    tail->next_retired = g_lru_retired;
+    __atomic_store_n(&g_lru_retired, rem, __ATOMIC_RELEASE);
+    tt_mutex_unlock_plain(&lru_table_lock);
+    tt_retire_drain_mark(&g_lru_walk_drain_hook);
+}
 static void drain_retired_lru_walks(void)
 {
-    if (__builtin_expect(__atomic_load_n(&g_lru_retired_walks, __ATOMIC_RELAXED) != nullptr, 0)) {
-        LruWalk *list = __atomic_exchange_n(&g_lru_retired_walks, (LruWalk *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { LruWalk *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(__atomic_load_n(&g_lru_retired_walks, __ATOMIC_ACQUIRE) == nullptr &&
+                         __atomic_load_n(&g_lru_retired, __ATOMIC_ACQUIRE) == nullptr, 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_lru_walk_drain_hook);
+        return;
     }
-    if (__builtin_expect(__atomic_load_n(&g_lru_retired, __ATOMIC_ACQUIRE) != nullptr, 0)) {
-        lru_entry *retired = nullptr;
-        { tt::ScopedLock lk(lru_table_lock); retired = lru_take_retired_locked(); }
-        lru_delete_retired(retired);
+    tt::UnwindUndo repush_w(nullptr, repush_retired_lru_walks, /*at_end=*/true);
+    tt::UnwindUndo repush_e(nullptr, repush_retired_lru_entries, /*at_end=*/true);
+    LruWalk *wlist = nullptr;
+    {
+        tt::NoStop ns;
+        wlist = __atomic_exchange_n(&g_lru_retired_walks, (LruWalk *)nullptr, __ATOMIC_ACQ_REL);
+        repush_w.held(wlist);
     }
+    lru_entry *elist = nullptr;
+    if (__atomic_load_n(&g_lru_retired, __ATOMIC_ACQUIRE) != nullptr) {
+        tt::ScopedLock lk(lru_table_lock);
+        elist = lru_take_retired_locked();
+        repush_e.held(elist);
+    }
+    while (wlist) {
+        LruWalk *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = wlist->next_retired;
+            repush_w.held(n);
+            wlist->next_retired = nullptr;
+        }
+        delete wlist;
+        wlist = n;
+    }
+    repush_w.end();
+    while (elist) {
+        lru_entry *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = elist->next_retired;
+            repush_e.held(n);
+            elist->next_retired = nullptr;
+        }
+        elist->magic = 0;
+        delete elist;
+        elist = n;
+    }
+    repush_e.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_lru_walk_drain_hook, drain_retired_lru_walks)
 
 static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *cb)(void *, void *), void *arg)
 {

@@ -1947,13 +1947,46 @@ struct ConnectUnwind {
     ConnectUnwind *next_retired = nullptr;
 };
 static ConnectUnwind *retired_conn_unwinds = nullptr;
+static void drain_retired_conn_unwinds(void);
+TT_RETIRE_DRAIN_HOOK(g_ldap_conn_drain_hook, drain_retired_conn_unwinds)
+static void repush_retired_conn_unwinds(void *p)
+{
+    auto *rem = static_cast<ConnectUnwind *>(p);
+    if (!rem) return;
+    ConnectUnwind *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    ConnectUnwind *h = __atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_conn_unwinds, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ldap_conn_drain_hook);
+}
 static void drain_retired_conn_unwinds(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED), 1)) return;
-    ConnectUnwind *list = __atomic_exchange_n(&retired_conn_unwinds, (ConnectUnwind *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { ConnectUnwind *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_conn_unwinds, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ldap_conn_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_conn_unwinds, /*at_end=*/true);
+    ConnectUnwind *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_conn_unwinds, (ConnectUnwind *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ConnectUnwind *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = list->next_retired;
+            repush.held(n);
+            list->next_retired = nullptr;
+        }
+        delete list;
+        list = n;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_ldap_conn_drain_hook, drain_retired_conn_unwinds)
 
 static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout, Op op)
 {

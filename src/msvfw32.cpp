@@ -1996,20 +1996,47 @@ static ULONG_PTR g_next_hic = 0x40410000u;
 static void msvfw32_drain_retired(void);
 TT_RETIRE_DRAIN_HOOK(g_msvfw32_drain_hook, msvfw32_drain_retired)
 
+static void repush_retired_hics(void *p)
+{
+    auto *rem = static_cast<HicEntry *>(p);
+    if (!rem) return;
+    HicEntry *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(g_ic_lock);
+        tail->next_retired = g_hic_retired;
+        __atomic_store_n(&g_hic_retired, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_msvfw32_drain_hook);
+}
+
 static void drain_retired_hics()
 {
     if (__builtin_expect(!__atomic_load_n(&g_hic_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_msvfw32_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_hics, /*at_end=*/true);
     HicEntry *list = nullptr;
     {
         tt::ScopedLock l(g_ic_lock);
         list = g_hic_retired;
         __atomic_store_n(&g_hic_retired, (HicEntry *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        HicEntry *next = list->next_retired;
+        HicEntry *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
         delete list;
         list = next;
     }
+    repush.end();
 }
 
 static const std::vector<BuiltinCodec> *g_builtin_codecs = nullptr;
@@ -2354,20 +2381,46 @@ static void close_dd_hic(HANDLE hic, bool begun)
 }
 
 static DrawDibState *g_dd_retired = nullptr;
+static void repush_retired_dds(void *p)
+{
+    auto *rem = static_cast<DrawDibState *>(p);
+    if (!rem) return;
+    DrawDibState *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(g_dd_lock);
+        tail->next_retired = g_dd_retired;
+        __atomic_store_n(&g_dd_retired, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_msvfw32_drain_hook);
+}
 static void drain_retired_dds()
 {
     if (__builtin_expect(!__atomic_load_n(&g_dd_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_msvfw32_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_dds, /*at_end=*/true);
     DrawDibState *list = nullptr;
     {
         tt::ScopedLock l(g_dd_lock);
         list = g_dd_retired;
         __atomic_store_n(&g_dd_retired, (DrawDibState *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        DrawDibState *next = list->next_retired;
+        DrawDibState *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
         delete list;
         list = next;
     }
+    repush.end();
 }
 
 static void msvfw32_drain_retired(void)

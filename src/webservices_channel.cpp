@@ -7361,7 +7361,9 @@ struct WS_SERVICE_HOST {
         WS_LISTENER *listener = nullptr;
         WS_CHANNEL *activeChannel = nullptr;
         pthread_t thread{};
+        pid_t threadTid = 0;
         bool threadRunning = false;
+        bool threadKilled = false;
     };
     std::vector<EndpointEntry *> endpoints;
 
@@ -7492,6 +7494,7 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
 struct ServiceHostWorkerArg {
     WS_SERVICE_HOST *host;
     WS_SERVICE_HOST::EndpointEntry *entry;
+    ServiceHostWorkerArg *next_retired = nullptr;
 };
 
 static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_HOST::EndpointEntry *entry,
@@ -7747,36 +7750,133 @@ struct AcceptChannelGuard {
     WS_HEAP *opHeap = nullptr;
     bool ctxLive = false;
     WS_OPERATION_CONTEXT ctx{};
+    AcceptChannelGuard *next_retired = nullptr;
 };
 
-static void accept_channel_clear_active(void *p) {
-    auto *g = static_cast<AcceptChannelGuard *>(p);
-    if (!g) return;
-    tt::PlainLock l(g->host->lock);
-    if (g->entry->activeChannel == g->ch)
-        g->entry->activeChannel = nullptr;
+static AcceptChannelGuard *g_retired_accept_guards = nullptr;
+static ServiceHostWorkerArg *g_retired_host_refs = nullptr;
+static void ws_drain_retired_host_work(void);
+TT_RETIRE_DRAIN_HOOK(g_ws_host_retire_hook, ws_drain_retired_host_work)
+
+static void ws_repush_accept_guards(void *p) {
+    auto *rem = static_cast<AcceptChannelGuard *>(p);
+    if (!rem) return;
+    AcceptChannelGuard *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    AcceptChannelGuard *h = __atomic_load_n(&g_retired_accept_guards, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_accept_guards, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_host_retire_hook);
 }
 
-static void accept_channel_cleanup(void *p) {
+static void ws_repush_host_refs(void *p) {
+    auto *rem = static_cast<ServiceHostWorkerArg *>(p);
+    if (!rem) return;
+    ServiceHostWorkerArg *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    ServiceHostWorkerArg *h = __atomic_load_n(&g_retired_host_refs, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_host_refs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_host_retire_hook);
+}
+
+static void accept_channel_retire_at_end(void *p) {
     auto *g = static_cast<AcceptChannelGuard *>(p);
-    if (!g || tt_unwind_ending) return;
-    {
+    if (!g) return;
+    if (g->host && g->entry) {
+        tt::PlainLock l(g->host->lock);
+        if (g->entry->activeChannel == g->ch)
+            g->entry->activeChannel = nullptr;
+        g->host = nullptr;
+        g->entry = nullptr;
+    }
+    AcceptChannelGuard *h = __atomic_load_n(&g_retired_accept_guards, __ATOMIC_RELAXED);
+    do { g->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_accept_guards, &h, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_host_retire_hook);
+}
+
+static void host_ref_retire_at_end(void *p) {
+    auto *wa = static_cast<ServiceHostWorkerArg *>(p);
+    if (!wa) return;
+    if (wa->host && wa->entry) {
+        tt::PlainLock l(wa->host->lock);
+        wa->entry->threadKilled = true;
+        wa->entry = nullptr;
+    }
+    ServiceHostWorkerArg *h = __atomic_load_n(&g_retired_host_refs, __ATOMIC_RELAXED);
+    do { wa->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_host_refs, &h, wa, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ws_host_retire_hook);
+}
+
+static void accept_channel_cleanup_fields(AcceptChannelGuard *g) {
+    if (g->host && g->entry) {
         tt::ScopedLock l(g->host->lock);
         if (g->entry->activeChannel == g->ch)
             g->entry->activeChannel = nullptr;
+        g->host = nullptr;
+        g->entry = nullptr;
     }
     if (g->ctxLive) {
         g->ctxLive = false;
         pthread_mutex_destroy(&g->ctx.cancelLock);
     }
-    if (g->opHeap) WsFreeHeap(g->opHeap);
-    if (g->outMsg) WsFreeMessage(g->outMsg);
-    if (g->inMsg) WsFreeMessage(g->inMsg);
+    if (g->opHeap) { auto *x = g->opHeap; g->opHeap = nullptr; WsFreeHeap(x); }
+    if (g->outMsg) { auto *x = g->outMsg; g->outMsg = nullptr; WsFreeMessage(x); }
+    if (g->inMsg)  { auto *x = g->inMsg;  g->inMsg = nullptr;  WsFreeMessage(x); }
     if (g->ch) {
-        WsCloseChannel(g->ch, nullptr, nullptr);
-        WsFreeChannel(g->ch);
+        auto *x = g->ch;
+        g->ch = nullptr;
+        WsCloseChannel(x, nullptr, nullptr);
+        WsFreeChannel(x);
     }
-    delete g;
+}
+
+static void ws_drain_retired_host_work(void) {
+    if (__builtin_expect(!__atomic_load_n(&g_retired_accept_guards, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_host_refs, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ws_host_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush_g(nullptr, ws_repush_accept_guards, /*at_end=*/true);
+    tt::UnwindUndo repush_h(nullptr, ws_repush_host_refs, /*at_end=*/true);
+    AcceptChannelGuard *glist = nullptr;
+    ServiceHostWorkerArg *hlist = nullptr;
+    {
+        tt::NoStop ns;
+        glist = __atomic_exchange_n(&g_retired_accept_guards, (AcceptChannelGuard *)nullptr, __ATOMIC_ACQ_REL);
+        repush_g.held(glist);
+        hlist = __atomic_exchange_n(&g_retired_host_refs, (ServiceHostWorkerArg *)nullptr, __ATOMIC_ACQ_REL);
+        repush_h.held(hlist);
+    }
+    while (glist) {
+        AcceptChannelGuard *cur = glist;
+        {
+            tt::NoStop ns;
+            glist = cur->next_retired;
+            repush_g.held(glist);
+            cur->next_retired = nullptr;
+        }
+        accept_channel_cleanup_fields(cur);
+        delete cur;
+    }
+    repush_g.end();
+    while (hlist) {
+        ServiceHostWorkerArg *cur = hlist;
+        {
+            tt::NoStop ns;
+            hlist = cur->next_retired;
+            repush_h.held(hlist);
+            cur->next_retired = nullptr;
+        }
+        WS_SERVICE_HOST *h = cur->host;
+        delete cur;
+        if (h && ws_obj_release(h, MAGIC_HOST)) destroy_host(h);
+    }
+    repush_h.end();
 }
 
 static void *service_host_accept_thread(void *arg) {
@@ -7784,19 +7884,19 @@ static void *service_host_accept_thread(void *arg) {
     auto *wa = (ServiceHostWorkerArg *)arg;
     WS_SERVICE_HOST *host = wa->host;
     auto *entry = wa->entry;
-    delete wa;
+    wa->next_retired = nullptr;
+    __atomic_store_n(&entry->threadTid, tt_current()->tid, __ATOMIC_RELEASE);
 
-    /* Worker owns one host ref acquired in WsOpenServiceHost before pthread_create. */
-    tt::UnwindUndo host_undo(host, [](void *p) {
-        auto *h = static_cast<WS_SERVICE_HOST *>(p);
-        if (h && !tt_unwind_ending && ws_obj_release(h, MAGIC_HOST)) destroy_host(h);
-    }, /*at_end=*/false);
+    /* Worker owns one host ref acquired in WsOpenServiceHost before pthread_create; at_end=true
+     * retires wa safely off-thread-exit without locks/delete/COM inside tt_unwind_ending. */
+    tt::UnwindUndo host_undo(wa, host_ref_retire_at_end, /*at_end=*/true);
     bool ep_pinned = tt_pin_add(entry);
     tt::UnwindUndo ep_pin_undo(ep_pinned ? (void *)entry : nullptr, [](void *p) {
         if (p) tt_pin_drop(p);
     }, /*at_end=*/true);
 
     while (!host->stopFlag.load(std::memory_order_acquire)) {
+        ws_drain_retired_host_work();
         WS_CHANNEL *ch = nullptr;
         if (FAILED(WsCreateChannelForListener(entry->listener, entry->ep.channelProperties.properties,
                                               entry->ep.channelProperties.propertyCount, &ch, nullptr)))
@@ -7813,21 +7913,17 @@ static void *service_host_accept_thread(void *arg) {
             WsFreeChannel(ch);
             break;
         }
-        tt::UnwindUndo accept_undo(g, accept_channel_cleanup, /*at_end=*/false);
-        tt::UnwindUndo active_undo(nullptr, accept_channel_clear_active, /*at_end=*/true);
+        tt::UnwindUndo accept_undo(g, accept_channel_retire_at_end, /*at_end=*/true);
         bool stopped = false;
         {
             tt::ScopedLock l(host->lock);
             stopped = host->stopFlag.load(std::memory_order_acquire);
-            if (!stopped) {
-                entry->activeChannel = ch;
-                active_undo.held(g);
-            }
+            if (!stopped) entry->activeChannel = ch;
         }
         if (stopped) {
-            active_undo.end();
-            accept_undo.end();
-            accept_channel_cleanup(g);
+            accept_channel_cleanup_fields(g);
+            { tt::NoStop ns; accept_undo.end(); }
+            delete g;
             break;
         }
 
@@ -7894,19 +7990,23 @@ static void *service_host_accept_thread(void *arg) {
             WsResetHeap(g->opHeap, nullptr);
         }
 
-        {
-            tt::ScopedLock l(host->lock);
-            if (entry->activeChannel == ch) entry->activeChannel = nullptr;
-            active_undo.end();
-        }
-        accept_undo.end();
-        accept_channel_cleanup(g);
+        accept_channel_cleanup_fields(g);
+        { tt::NoStop ns; accept_undo.end(); }
+        delete g;
     }
 
-    ep_pin_undo.end();
-    if (ep_pinned) tt_pin_drop(entry);
-    host_undo.end();
-    if (ws_obj_release(host, MAGIC_HOST)) destroy_host(host);
+    ws_drain_retired_host_work();
+    {
+        tt::NoStop ns;
+        ep_pin_undo.end();
+        if (ep_pinned) tt_pin_drop(entry);
+        host_undo.end();
+        wa->entry = nullptr;
+        ServiceHostWorkerArg *h = __atomic_load_n(&g_retired_host_refs, __ATOMIC_RELAXED);
+        do { wa->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_host_refs, &h, wa, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ws_host_retire_hook);
+    }
     return nullptr;
 }
 
@@ -7947,6 +8047,8 @@ HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CO
             tt::ScopedLock l(serviceHost->lock);
             stopped = serviceHost->stopFlag.load(std::memory_order_acquire);
             if (!stopped) {
+                e->threadTid = 0;
+                e->threadKilled = false;
                 pthread_t tid{};
                 prc = pthread_create(&tid, nullptr, service_host_accept_thread, wa);
                 if (prc == 0) {
@@ -7994,8 +8096,11 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
             if (e->threadRunning) {
                 t = e->thread;
                 e->threadRunning = false;
-                if (tt_pin_count(e) || pthread_equal(t, pthread_self())) detach_self = true;
-                else join = true;
+                pid_t wtid = __atomic_load_n(&e->threadTid, __ATOMIC_ACQUIRE);
+                if (e->threadKilled || (wtid && tt_thread_tid_stopped(wtid, false)) || tt_pin_count(e) || pthread_equal(t, pthread_self()))
+                    detach_self = true;
+                else
+                    join = true;
             }
         }
         if (join) pthread_join(t, nullptr);
@@ -8049,6 +8154,7 @@ HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
 }
 
 void WINAPI WsFreeServiceHost(WS_SERVICE_HOST *serviceHost) {
+    ws_drain_retired_host_work();
     HostRef pin(serviceHost);
     if (!pin) return;
     bool destroyNow = false;

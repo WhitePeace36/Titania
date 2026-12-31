@@ -3492,18 +3492,46 @@ struct RefClockState {
     }
 };
 static RefClockState *g_wmv_refclock_retired_head = nullptr;
+static void wmv_drain_retired_refclocks(void);
+TT_RETIRE_DRAIN_HOOK(g_wmv_refclock_drain_hook, wmv_drain_retired_refclocks)
+static void wmv_repush_retired_refclocks(void *p)
+{
+    auto *rem = static_cast<RefClockState *>(p);
+    if (!rem) return;
+    RefClockState *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    RefClockState *h = __atomic_load_n(&g_wmv_refclock_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_wmv_refclock_retired_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wmv_refclock_drain_hook);
+}
 static void wmv_drain_retired_refclocks(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_wmv_refclock_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    RefClockState *list = __atomic_exchange_n(&g_wmv_refclock_retired_head, (RefClockState *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_wmv_refclock_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, wmv_repush_retired_refclocks, /*at_end=*/true);
+    RefClockState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_wmv_refclock_retired_head, (RefClockState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
     while (list) {
-        RefClockState *nx = list->next_retired;
+        RefClockState *nx = nullptr;
+        {
+            tt::NoStop ns;
+            nx = list->next_retired;
+            repush.held(nx);
+            list->next_retired = nullptr;
+        }
         delete list;
         list = nx;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_wmv_refclock_drain_hook, wmv_drain_retired_refclocks)
 static void wmv_retire_refclock(RefClockState *st)
 {
     RefClockState *h = __atomic_load_n(&g_wmv_refclock_retired_head, __ATOMIC_RELAXED);
@@ -5110,14 +5138,17 @@ struct AsyncState {
     {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
-        tt::PlainLock l(s->lock);
-        uint64_t rid = __atomic_exchange_n(&s->run_id, (uint64_t)0, __ATOMIC_ACQ_REL);
-        s->thread = s->closing = false;
-        s->thread_tid = 0;
-        if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
-        LONG cur = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
-        while (cur > 1 && !__atomic_compare_exchange_n(&s->refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-        pthread_cond_broadcast(&s->cond);
+        bool last = false;
+        {
+            tt::PlainLock l(s->lock);
+            uint64_t rid = __atomic_exchange_n(&s->run_id, (uint64_t)0, __ATOMIC_ACQ_REL);
+            s->thread = s->closing = false;
+            s->thread_tid = 0;
+            if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
+            last = (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0);
+            pthread_cond_broadcast(&s->cond);
+        }
+        if (last) retire_state(s);
     }
     static void thread_unwind_guest(void *p)
     {
@@ -5252,16 +5283,43 @@ void AsyncState::RpcJobBase::retire(RpcJobBase *j)
     while (!__atomic_compare_exchange_n(&g_retired_wmv_rpc_jobs, &head, j, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_wmv_rpc_job_drain_hook);
 }
+static void wmv_repush_retired_rpc_jobs(void *p)
+{
+    auto *rem = static_cast<AsyncState::RpcJobBase *>(p);
+    if (!rem) return;
+    AsyncState::RpcJobBase *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    AsyncState::RpcJobBase *head = __atomic_load_n(&g_retired_wmv_rpc_jobs, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_wmv_rpc_jobs, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wmv_rpc_job_drain_hook);
+}
 void AsyncState::RpcJobBase::drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_wmv_rpc_jobs, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    RpcJobBase *list = __atomic_exchange_n(&g_retired_wmv_rpc_jobs, (RpcJobBase *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_wmv_rpc_job_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, wmv_repush_retired_rpc_jobs, /*at_end=*/true);
+    RpcJobBase *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_wmv_rpc_jobs, (RpcJobBase *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
     while (list) {
-        RpcJobBase *next = list->next_retired;
+        RpcJobBase *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
         list->destroy(list);
         list = next;
     }
+    repush.end();
 }
 
 class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {

@@ -42,6 +42,7 @@
 #include "util/live_com.h"
 #include "util/try_alloc.h"
 #include "util/com_cold.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include <pthread.h>
@@ -65,13 +66,46 @@ static inline HRESULT with_sg(const GUID &src, Fn &&fn)
 
 namespace tt_mfx {
 static ActivateCreateToken *g_retired_activate_tokens = nullptr;
+void activate_drain_retired_tokens(void);
+TT_RETIRE_DRAIN_HOOK(g_mfx_act_tok_drain_hook, activate_drain_retired_tokens)
+static void activate_repush_retired_tokens(void *p)
+{
+    auto *rem = static_cast<ActivateCreateToken *>(p);
+    if (!rem) return;
+    ActivateCreateToken *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    ActivateCreateToken *h = __atomic_load_n(&g_retired_activate_tokens, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_activate_tokens, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mfx_act_tok_drain_hook);
+}
 void activate_drain_retired_tokens(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&g_retired_activate_tokens, __ATOMIC_RELAXED), 1)) return;
-    ActivateCreateToken *list = __atomic_exchange_n(&g_retired_activate_tokens, (ActivateCreateToken *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { ActivateCreateToken *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&g_retired_activate_tokens, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_mfx_act_tok_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, activate_repush_retired_tokens, /*at_end=*/true);
+    ActivateCreateToken *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_activate_tokens, (ActivateCreateToken *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ActivateCreateToken *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = list->next_retired;
+            repush.held(n);
+            list->next_retired = nullptr;
+        }
+        delete list;
+        list = n;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_mfx_act_tok_drain_hook, activate_drain_retired_tokens)
 void activate_retire_token(ActivateCreateToken *t)
 {
     ActivateCreateToken *h = __atomic_load_n(&g_retired_activate_tokens, __ATOMIC_RELAXED);

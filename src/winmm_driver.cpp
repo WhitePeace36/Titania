@@ -63,21 +63,50 @@ std::vector<Driver *> drivers;   /* includes instances being opened or closed: t
 Driver *retired_drivers = nullptr;
 ULONG_PTR next_handle = 0x1000;
 
+void reap_retired_drivers();
+TT_RETIRE_DRAIN_HOOK(winmm_drv_retire_hook, reap_retired_drivers)
+void repush_retired_drivers(void *p)
+{
+    auto *rem = static_cast<Driver *>(p);
+    if (!rem) return;
+    Driver *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(lock);
+        tail->next_retired = retired_drivers;
+        __atomic_store_n(&retired_drivers, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&winmm_drv_retire_hook);
+}
+
 void reap_retired_drivers()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_drivers, __ATOMIC_ACQUIRE), 1)) return;
-    for (;;) {
-        Driver *d = nullptr;
-        {
-            tt::ScopedLock l(lock);
-            d = retired_drivers;
-            if (d) __atomic_store_n(&retired_drivers, d->next_retired, __ATOMIC_RELAXED);
-        }
-        if (!d) break;
-        delete d;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&winmm_drv_retire_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, repush_retired_drivers, /*at_end=*/true);
+    Driver *list = nullptr;
+    {
+        tt::ScopedLock l(lock);
+        list = retired_drivers;
+        __atomic_store_n(&retired_drivers, (Driver *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
+    }
+    while (list) {
+        Driver *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
+        delete list;
+        list = next;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(winmm_drv_retire_hook, reap_retired_drivers)
 
 Driver *find(HANDLE h) { for (auto *d : drivers) if (d->h == h && d->ready && !d->closing) return d; return nullptr; }
 bool module_in_use(HMODULE m, const Driver *except)

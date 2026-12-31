@@ -584,22 +584,49 @@ struct DrvMidi {
 pthread_mutex_t g_drv_midi_lock = PTHREAD_MUTEX_INITIALIZER;
 DrvMidi *g_drv_midi_head = nullptr;
 DrvMidi *g_drv_midi_retired = nullptr;
+void drain_retired_drv_midi();
+TT_RETIRE_DRAIN_HOOK(drv_midi_retire_hook, drain_retired_drv_midi)
+void repush_retired_drv_midi(void *p)
+{
+    auto *rem = static_cast<DrvMidi *>(p);
+    if (!rem) return;
+    DrvMidi *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(g_drv_midi_lock);
+        tail->next_retired = g_drv_midi_retired;
+        __atomic_store_n(&g_drv_midi_retired, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&drv_midi_retire_hook);
+}
 void drain_retired_drv_midi()
 {
     if (__builtin_expect(!__atomic_load_n(&g_drv_midi_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&drv_midi_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_drv_midi, /*at_end=*/true);
     DrvMidi *list = nullptr;
     {
         tt::ScopedLock l(g_drv_midi_lock);
         list = g_drv_midi_retired;
         __atomic_store_n(&g_drv_midi_retired, (DrvMidi *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        DrvMidi *next = list->next_retired;
+        DrvMidi *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
         delete list;
         list = next;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(drv_midi_retire_hook, drain_retired_drv_midi)
 
 /* DriverCallback for the program's MIDIOPENDESC */
 void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)

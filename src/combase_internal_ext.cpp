@@ -26,6 +26,7 @@
 #include "util/builtin_api.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/fiber_tls.h"
 #include "util/com_alloc.h"
@@ -705,24 +706,51 @@ struct AggIdHandler final : tt::IUnknown {
 };
 
 static AggIdHandler *g_retired_agg_ids = nullptr;
+static void drain_retired_agg_ids(void);
+TT_RETIRE_DRAIN_HOOK(g_agg_id_drain_hook, drain_retired_agg_ids)
+static void repush_retired_agg_ids(void *p)
+{
+    auto *rem = static_cast<AggIdHandler *>(p);
+    if (!rem) return;
+    AggIdHandler *tail = rem;
+    while (tail->retired_next) tail = tail->retired_next;
+    {
+        tt::PlainLock l(g_live_id_lock);
+        tail->retired_next = g_retired_agg_ids;
+        __atomic_store_n(&g_retired_agg_ids, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_agg_id_drain_hook);
+}
 static void drain_retired_agg_ids(void)
 {
+    if (__builtin_expect(!__atomic_load_n(&g_retired_agg_ids, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_agg_id_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_agg_ids, /*at_end=*/true);
     AggIdHandler *list = nullptr;
     {
         tt::ScopedLock l(g_live_id_lock);
         list = g_retired_agg_ids;
-        g_retired_agg_ids = nullptr;
+        __atomic_store_n(&g_retired_agg_ids, (AggIdHandler *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        AggIdHandler *nxt = list->retired_next;
-        list->retired_next = nullptr;
+        AggIdHandler *nxt = nullptr;
+        {
+            tt::NoStop ns;
+            nxt = list->retired_next;
+            repush.held(nxt);
+            list->retired_next = nullptr;
+        }
         __atomic_store_n(&list->handler, (tt::IUnknown *)nullptr, __ATOMIC_RELAXED);
         __atomic_store_n(&list->stdm, (IMarshal_ *)nullptr, __ATOMIC_RELAXED);
         delete list;
         list = nxt;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_agg_id_drain_hook, drain_retired_agg_ids)
 
 static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId, tt::UnwindUndo *undo = nullptr)
 {
@@ -760,7 +788,7 @@ static void unpin_agg_id_unwind(void *p)
         tt::PlainLock l(g_live_id_lock);
         if (--agg->pins == 0 && agg->dead) {
             agg->retired_next = g_retired_agg_ids;
-            g_retired_agg_ids = agg;
+            __atomic_store_n(&g_retired_agg_ids, agg, __ATOMIC_RELEASE);
             retired = true;
         }
     }

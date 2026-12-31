@@ -2729,15 +2729,43 @@ struct PropSheetExtArrayImpl {
         }
     }
 };
+static void repush_retired_psxa(void *p)
+{
+    auto *rem = static_cast<PropSheetExtArrayImpl *>(p);
+    if (!rem) return;
+    PropSheetExtArrayImpl *tail = rem;
+    while (tail->retired_next) tail = tail->retired_next;
+    PropSheetExtArrayImpl *h = __atomic_load_n(&g_retired_psxa, __ATOMIC_RELAXED);
+    do { tail->retired_next = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_psxa, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_psxa_drain_hook);
+}
 static void drain_retired_psxa(void)
 {
-    if (!__atomic_load_n(&g_retired_psxa, __ATOMIC_ACQUIRE)) return;
-    PropSheetExtArrayImpl *list = __atomic_exchange_n(&g_retired_psxa, (PropSheetExtArrayImpl *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(!__atomic_load_n(&g_retired_psxa, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_psxa_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_psxa, /*at_end=*/true);
+    PropSheetExtArrayImpl *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_psxa, (PropSheetExtArrayImpl *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
     while (list) {
-        PropSheetExtArrayImpl *nxt = list->retired_next;
+        PropSheetExtArrayImpl *nxt = nullptr;
+        {
+            tt::NoStop ns;
+            nxt = list->retired_next;
+            repush.held(nxt);
+            list->retired_next = nullptr;
+        }
         delete list;
         list = nxt;
     }
+    repush.end();
 }
 pthread_mutex_t psxa_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<PropSheetExtArrayImpl *> psxa_live;

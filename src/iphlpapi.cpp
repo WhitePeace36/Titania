@@ -1584,21 +1584,77 @@ struct monitor_start {   /* start_monitor hands it to the thread, and one that t
     monitor_start *ho_next = nullptr;
     monitor_start *next_retired = nullptr;
 };
+void repush_retired_subs(void *p)
+{
+    auto *rem = static_cast<mib_sub *>(p);
+    if (!rem) return;
+    mib_sub *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(note_lock);
+        tail->next_retired = retired_subs;
+        __atomic_store_n(&retired_subs, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_iphlp_note_drain_hook);
+}
+void repush_retired_monitors(void *p)
+{
+    auto *rem = static_cast<monitor_start *>(p);
+    if (!rem) return;
+    monitor_start *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(note_lock);
+        tail->next_retired = retired_monitors;
+        __atomic_store_n(&retired_monitors, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_iphlp_note_drain_hook);
+}
 void drain_retired_note()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_subs, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&retired_monitors, __ATOMIC_ACQUIRE), 1)) return;
-    mib_sub *slist;
-    monitor_start *mlist;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_iphlp_note_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_s(nullptr, repush_retired_subs, /*at_end=*/true);
+    tt::UnwindUndo repush_m(nullptr, repush_retired_monitors, /*at_end=*/true);
+    mib_sub *slist = nullptr;
+    monitor_start *mlist = nullptr;
     {
         tt::ScopedLock l(note_lock);
         slist = retired_subs;
-        __atomic_store_n(&retired_subs, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&retired_subs, (mib_sub *)nullptr, __ATOMIC_RELEASE);
+        repush_s.held(slist);
         mlist = retired_monitors;
-        __atomic_store_n(&retired_monitors, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&retired_monitors, (monitor_start *)nullptr, __ATOMIC_RELEASE);
+        repush_m.held(mlist);
     }
-    while (slist) { mib_sub *n = slist->next_retired; delete slist; slist = n; }
-    while (mlist) { monitor_start *n = mlist->next_retired; delete mlist; mlist = n; }
+    while (slist) {
+        mib_sub *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = slist->next_retired;
+            repush_s.held(n);
+            slist->next_retired = nullptr;
+        }
+        delete slist;
+        slist = n;
+    }
+    repush_s.end();
+    while (mlist) {
+        monitor_start *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = mlist->next_retired;
+            repush_m.held(n);
+            mlist->next_retired = nullptr;
+        }
+        delete mlist;
+        mlist = n;
+    }
+    repush_m.end();
 }
 WINAPI DWORD monitor(void *arg);
 pthread_mutex_t monitor_ho_lock = PTHREAD_MUTEX_INITIALIZER;

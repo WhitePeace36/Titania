@@ -845,23 +845,51 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     return result;
 }
 
+static void reap_retired_contexts(void);
+TT_RETIRE_DRAIN_HOOK(g_scard_ctx_drain_hook, reap_retired_contexts)
+static void repush_retired_contexts(void *p)
+{
+    auto *rem = static_cast<ContextObj *>(p);
+    if (!rem) return;
+    ContextObj *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock lk(g_scard_lock);
+        tail->next_retired = g_retired_contexts;
+        __atomic_store_n(&g_retired_contexts, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_scard_ctx_drain_hook);
+}
+
 static void reap_retired_contexts(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_contexts, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_scard_ctx_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_contexts, /*at_end=*/true);
     ContextObj *list = nullptr;
     {
         tt::ScopedLock lk(g_scard_lock);
         list = g_retired_contexts;
-        __atomic_store_n(&g_retired_contexts, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_retired_contexts, (ContextObj *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
     while (list) {
-        ContextObj *next = list->next_retired;
+        ContextObj *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->next_retired;
+            repush.held(next);
+            list->next_retired = nullptr;
+        }
         pthread_cond_destroy(&list->cv);
         delete list;
         list = next;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_scard_ctx_drain_hook, reap_retired_contexts)
 
 static void undo_scard_wait(void *p)
 {

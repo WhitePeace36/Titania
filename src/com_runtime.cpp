@@ -45,6 +45,7 @@
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/guid_hash.h"
@@ -1704,14 +1705,47 @@ struct ComProbeCand {
     ComProbeCand *next_retired = nullptr;
 };
 static ComProbeCand *retired_probe_cands = nullptr;
+static void drain_retired_probe_cands(void);
+TT_RETIRE_DRAIN_HOOK(g_com_probe_drain_hook, drain_retired_probe_cands)
+static void repush_retired_probe_cands(void *p)
+{
+    auto *rem = static_cast<ComProbeCand *>(p);
+    if (!rem) return;
+    ComProbeCand *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    ComProbeCand *h = __atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_probe_cands, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_com_probe_drain_hook);
+}
 static void drain_retired_probe_cands(void)
 {
-    if (!__builtin_expect(__atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED) != nullptr, 0))
+    if (__builtin_expect(__atomic_load_n(&retired_probe_cands, __ATOMIC_ACQUIRE) == nullptr, 1))
         return;
-    ComProbeCand *list = __atomic_exchange_n(&retired_probe_cands, (ComProbeCand *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { ComProbeCand *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_com_probe_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_probe_cands, /*at_end=*/true);
+    ComProbeCand *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_probe_cands, (ComProbeCand *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ComProbeCand *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = list->next_retired;
+            repush.held(n);
+            list->next_retired = nullptr;
+        }
+        delete list;
+        list = n;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_com_probe_drain_hook, drain_retired_probe_cands)
 
 static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 {
@@ -2050,14 +2084,47 @@ struct RotPinVec {
     RotPinVec *next_retired = nullptr;
 };
 static RotPinVec *retired_rot_pin_vecs = nullptr;
+static void drain_retired_rot_pin_vecs(void);
+TT_RETIRE_DRAIN_HOOK(g_rot_pin_vec_drain_hook, drain_retired_rot_pin_vecs)
+static void repush_retired_rot_pin_vecs(void *p)
+{
+    auto *rem = static_cast<RotPinVec *>(p);
+    if (!rem) return;
+    RotPinVec *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    RotPinVec *h = __atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_rot_pin_vecs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rot_pin_vec_drain_hook);
+}
 static void drain_retired_rot_pin_vecs(void)
 {
-    if (!__builtin_expect(__atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_ACQUIRE) != nullptr, 0))
+    if (__builtin_expect(__atomic_load_n(&retired_rot_pin_vecs, __ATOMIC_ACQUIRE) == nullptr, 1))
         return;
-    RotPinVec *list = __atomic_exchange_n(&retired_rot_pin_vecs, (RotPinVec *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { RotPinVec *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_rot_pin_vec_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_rot_pin_vecs, /*at_end=*/true);
+    RotPinVec *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_rot_pin_vecs, (RotPinVec *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        RotPinVec *n = nullptr;
+        {
+            tt::NoStop ns;
+            n = list->next_retired;
+            repush.held(n);
+            list->next_retired = nullptr;
+        }
+        delete list;
+        list = n;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_rot_pin_vec_drain_hook, drain_retired_rot_pin_vecs)
 void rot_unpublish(rot_entry &e);
 void rot_destroy_unlocked(rot_entry &e)
 {
