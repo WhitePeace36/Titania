@@ -27363,3 +27363,13 @@ src/security.cpp                       ^test_ph1_abi_wf_crypt_1440\b
 src/security_access.cpp                ^test_ph1_abi_wf_crypt_1440\b
 src/security_internal.h                ^test_ph1_abi_wf_crypt_1440\b
 tests/test_ph1_abi_wf_crypt_1440.c     ^test_ph1_abi_wf_crypt_1440\b
+src/util/host_worker_pool.h            ^test_sib_ph1_alc_rt_xhr_1440\b
+src/mshtml_xhr.cpp                     ^test_sib_ph1_alc_rt_xhr_1440\b
+src/msxml_http.cpp                     ^test_sib_ph1_alc_rt_xhr_1440\b
+src/rpc_rt.cpp                         ^test_sib_ph1_alc_rt_xhr_1440\b
+src/rpcrt4_ext.cpp                     ^test_sib_ph1_alc_rt_xhr_1440\b
+src/dsound_fx.cpp                      ^test_sib_ph1_alc_rt_xhr_1440\b
+src/wayland_input.cpp                  ^test_sib_ph1_alc_rt_xhr_1440\b
+src/dmusic.cpp                         ^test_sib_ph1_alc_rt_xhr_1440\b
+src/shobj.cpp                          ^test_sib_ph1_alc_rt_xhr_1440\b
+tests/test_sib_ph1_alc_rt_xhr_1440.c   ^test_sib_ph1_alc_rt_xhr_1440\b

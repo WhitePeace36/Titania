@@ -16,6 +16,7 @@
 #include "http.h"
 void tt_http_cancel_plain(tt_http_req *r); /* http.cpp: plain-lock cancel for at_end=true unwinds */
 #include "util/ascii.h"
+#include "util/host_worker_pool.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/locked_copy.h"
@@ -976,10 +977,10 @@ static void async_fetch_cancel(void *p)
 
 static HRESULT read_http_body_all(tt_http_req *r, tt::TryBuf &out);
 
-static void *async_fetch_worker(void *arg)
+static void async_fetch_worker(void *arg)
 {
     auto *warg = static_cast<AsyncFetchWorkerArg *>(arg);
-    if (!warg) return nullptr;
+    if (!warg) return;
     AptWorkerSlot *slot = warg->slot;
     HWND hwnd = warg->hwnd;
     tt_http_req *req = warg->req;
@@ -1039,7 +1040,6 @@ static void *async_fetch_worker(void *arg)
     slot->release();
     if (started) tt_http_stop(req);
     delete req;
-    return nullptr;
 }
 
 void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
@@ -1076,10 +1076,7 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
     warg->cancel = cancel;
     warg->picture = picture;
     apt_worker_register(w, slot);
-    pthread_t th{};
-    if (pthread_create(&th, nullptr, async_fetch_worker, warg) == 0) {
-        pthread_detach(th);
-    } else {
+    if (!tt::http_reader_pool_submit(async_fetch_worker, warg)) {
         apt_worker_unregister(w, slot);
         slot->release();
         if (warg->started) tt_http_stop(req);
@@ -1633,7 +1630,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
         return true;
     }
 
-    static void *worker_proc(void *arg)
+    static void worker_proc(void *arg)
     {
         Job *j = static_cast<Job *>(arg);
         AptWorkerSlot *slot = j->slot;
@@ -1719,7 +1716,6 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
         slot->release();
         tt_http_stop(r);
         delete r;
-        return nullptr;
     }
 
     ~HtmlXhrObj()
@@ -2341,7 +2337,6 @@ public:
             if (as) {
                 AptWorkerSlot *slot = new (std::nothrow) AptWorkerSlot();
                 Job *j = slot ? new (std::nothrow) Job{ slot, r, my_gen, w } : nullptr;
-                pthread_t th;
                 if (slot && j) {
                     slot->obj = this;
                     slot->gen = my_gen;
@@ -2350,8 +2345,7 @@ public:
                     slot->req = r;
                     __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
                     apt_worker_register(w, slot);
-                    if (pthread_create(&th, nullptr, worker_proc, j) == 0) {
-                        pthread_detach(th);
+                    if (tt::http_reader_pool_submit(worker_proc, j)) {
                         sg->cleared = true;
                         sg->req = nullptr;
                         send_end_undo.end();
@@ -2649,7 +2643,7 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
         HWND wnd;
     };
 
-    static void *worker_proc(void *arg)
+    static void worker_proc(void *arg)
     {
         Job *j = static_cast<Job *>(arg);
         AptWorkerSlot *slot = j->slot;
@@ -2717,7 +2711,6 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
         slot->release();
         tt_http_stop(r);
         delete r;
-        return nullptr;
     }
 
     ~HtmlXdrObj()
@@ -3092,7 +3085,6 @@ public:
         cur_req_ = r;
         AptWorkerSlot *slot = new (std::nothrow) AptWorkerSlot();
         Job *j = slot ? new (std::nothrow) Job{ slot, r, my_gen, w } : nullptr;
-        pthread_t th;
         if (slot && j) {
             slot->obj = this;
             slot->gen = my_gen;
@@ -3101,8 +3093,7 @@ public:
             slot->req = r;
             __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
             apt_worker_register(w, slot);
-            if (pthread_create(&th, nullptr, worker_proc, j) == 0) {
-                pthread_detach(th);
+            if (tt::http_reader_pool_submit(worker_proc, j)) {
                 sg->cleared = true;
                 sg->req = nullptr;
                 send_end_undo.end();

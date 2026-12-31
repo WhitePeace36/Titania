@@ -5699,6 +5699,30 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         uint8_t kind = 0; /* 0=other, 1=note_on, 2=note_off */
         uint16_t note_key = 0;
     };
+    struct SoundingBits {
+        uint64_t words[32] = {};   /* 16 MIDI channels x 128 notes = 2048 bits = 256 bytes */
+        static inline unsigned word_idx(uint16_t nk) { return (unsigned)((((nk >> 8) & 0x0Fu) << 1) | ((nk & 0x7Fu) >> 6)); }
+        static inline uint64_t bit_mask(uint16_t nk) { return 1ull << (nk & 63u); }
+        void set(uint16_t nk) { words[word_idx(nk)] |= bit_mask(nk); }
+        void clear(uint16_t nk) { words[word_idx(nk)] &= ~bit_mask(nk); }
+        void drain_note_offs(std::vector<uint32_t> &dst)
+        {
+            for (unsigned i = 0; i < 32; ++i) {
+                uint64_t w = words[i];
+                if (!w) continue;
+                words[i] = 0;
+                const unsigned ch = i >> 1;
+                const unsigned key_base = (i & 1u) << 6;
+                while (w) {
+                    unsigned b = (unsigned)__builtin_ctzll(w);
+                    w &= w - 1;
+                    if (tt::try_vec_grow(dst, dst.size() + 1u))
+                        dst.push_back(0x80u | ch | ((key_base | b) << 8));
+                }
+            }
+        }
+    };
+    static_assert(sizeof(SoundingBits) == 256, "SoundingBits");
     struct ActivePlay {
         ComRef<DirectMusicSegmentStateObj> state;
         ComRef<IDirectMusicAudioPath_> ap;
@@ -5711,7 +5735,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         size_t next_ev = 0;
         uint64_t last_ns = 0;
         bool finite_auto_end = false;
-        std::vector<uint16_t> sounding;
+        SoundingBits sounding;
     };
     std::vector<ActivePlay> active_plays_;
     std::vector<uint32_t> pending_msgs_;
@@ -5976,6 +6000,7 @@ private:
 
         std::vector<uint32_t> batch;
         std::vector<ActivePlay> finished_plays;
+        (void)tt::try_vec_grow(batch, 64u);
 
         for (;;) {
             batch.clear();
@@ -5993,7 +6018,8 @@ private:
                 if (should_stop()) break;
 
                 if (!pending_msgs_.empty()) {
-                    batch.swap(pending_msgs_);
+                    if (tt::try_vec_grow(batch, batch.size() + pending_msgs_.size()))
+                        batch.insert(batch.end(), pending_msgs_.begin(), pending_msgs_.end());
                     pending_msgs_.clear();
                 }
 
@@ -6038,21 +6064,16 @@ private:
                             if (tt::try_vec_grow(batch, batch.size() + 1))
                                 batch.push_back(ev.msg);
                             if (ev.kind == 1) {
-                                if (tt::try_vec_grow(p.sounding, p.sounding.size() + 1))
-                                    p.sounding.push_back(ev.note_key);
+                                p.sounding.set(ev.note_key);
                             } else if (ev.kind == 2) {
-                                auto nit = std::find(p.sounding.begin(), p.sounding.end(), ev.note_key);
-                                if (nit != p.sounding.end()) p.sounding.erase(nit);
+                                p.sounding.clear(ev.note_key);
                             }
                         }
                         if (p.cur_mt >= (double)pass_end) {
                             if (p.repeats_left > 0) {
                                 const bool inf_rep = (p.repeats_left == 0xFFFFFFFFu);
                                 if (!inf_rep) p.repeats_left--;
-                                for (uint16_t nk : p.sounding)
-                                    if (tt::try_vec_grow(batch, batch.size() + 1))
-                                        batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
-                                p.sounding.clear();
+                                p.sounding.drain_note_offs(batch);
                                 double span = (double)pass_end - (double)p.loop_start;
                                 double over = p.cur_mt - (double)pass_end;
                                 if (span > 0.0 && over >= span) {
@@ -6076,10 +6097,7 @@ private:
                                 }
                                 p.cur_mt = next_mt;
                             } else if (p.finite_auto_end) {
-                                for (uint16_t nk : p.sounding)
-                                    if (tt::try_vec_grow(batch, batch.size() + 1))
-                                        batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
-                                p.sounding.clear();
+                                p.sounding.drain_note_offs(batch);
                                 p.state.get()->set_seek(p.length);
                                 p.state.get()->mark_finished();
                                 done_seg = true;
@@ -6992,9 +7010,7 @@ public:
                              (pSegmentState && static_cast<IDirectMusicSegmentState8_ *>(it->state.get()) == pSegmentState) ||
                              (pSegment && it->state.get()->raw_segment() == pSegment);
                 if (match) {
-                    for (uint16_t nk : it->sounding)
-                        if (tt::try_vec_grow(pending_msgs_, pending_msgs_.size() + 1))
-                            pending_msgs_.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                    it->sounding.drain_note_offs(pending_msgs_);
                     stopped_plays.push_back(std::move(*it));
                     it = active_plays_.erase(it);
                 } else ++it;

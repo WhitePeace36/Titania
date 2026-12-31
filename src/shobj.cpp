@@ -751,15 +751,35 @@ static DWORD alive_token(void)
 {
     if (__atomic_load_n(&alive_fd, __ATOMIC_ACQUIRE) >= 0) return 0;
     tt::KeepErrno ke;
-    tt::ScopedLock l(alive_init);
-    if (alive_fd >= 0) return 0;
-    page_pid = (uint32_t)getpid();
-    int fd = alive_open();
-    if (fd < 0) { usleep(2000); fd = alive_open(); }
-    if (fd >= 0) { names_sweep(ns_dir()); __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); return 0; }
-    int e = errno;
-    tt_log("shobj: no liveness token (%s): no shared object\n", strerror(e));
-    return e == EMFILE || e == ENFILE ? ERROR_TOO_MANY_OPEN_FILES : ERROR_NOT_ENOUGH_MEMORY;   /* (never "access denied": it says nothing about the name) */
+    int fd = -1;
+    int err = 0;
+    bool published = false;
+    {
+        tt::ScopedLock l(alive_init);
+        if (alive_fd >= 0) return 0;
+        page_pid = (uint32_t)getpid();
+        fd = alive_open();
+        if (fd < 0) {
+            err = errno;
+            l.unlock();
+            usleep(2000);
+            tt::ScopedLock l2(alive_init);
+            if (alive_fd >= 0) return 0;
+            page_pid = (uint32_t)getpid();
+            fd = alive_open();
+            if (fd < 0) err = errno;
+            else { __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); published = true; }
+        } else {
+            __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE);
+            published = true;
+        }
+    }
+    if (published) {
+        names_sweep(ns_dir());
+        return 0;
+    }
+    tt_log("shobj: no liveness token (%s): no shared object\n", strerror(err));
+    return err == EMFILE || err == ENFILE ? ERROR_TOO_MANY_OPEN_FILES : ERROR_NOT_ENOUGH_MEMORY;   /* (never "access denied": it says nothing about the name) */
 }
 static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
 {

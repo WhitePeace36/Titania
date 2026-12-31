@@ -1636,12 +1636,19 @@ static void touch_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id,
 static void touch_frame(void *d, struct wl_touch *t)
 {
     (void)d; (void)t;
-    std::vector<tt_wl_touch_contact> batch;
+    tt_wl_touch_contact stack_batch[16];
+    std::vector<tt_wl_touch_contact> heap_batch;
+    size_t n = 0;
+    bool use_heap = false;
     tt_wl_lock();
+    const size_t total = touch_slots.size();
+    if (total > 16) use_heap = tt::try_vec_grow(heap_batch, total);
     for (size_t i = 0; i < touch_slots.size(); ) {
         wl_touch_slot &s = touch_slots[i];
         if (s.ww && s.ww->win) {
-            batch.push_back({ s.ww->win, s.id, s.sx, s.sy, s.major, s.minor, s.orientation, s.state });
+            tt_wl_touch_contact c{ s.ww->win, s.id, s.sx, s.sy, s.major, s.minor, s.orientation, s.state };
+            if (use_heap) heap_batch.push_back(c);
+            else if (n < 16) stack_batch[n++] = c;
         }
         if (s.state == 2) {
             touch_slots.erase(touch_slots.begin() + (ptrdiff_t)i);
@@ -1652,20 +1659,36 @@ static void touch_frame(void *d, struct wl_touch *t)
         }
     }
     tt_wl_unlock();
-    if (!batch.empty()) tt_user_on_touch_frame(batch.data(), batch.size());
+    if (use_heap) {
+        if (!heap_batch.empty()) tt_user_on_touch_frame(heap_batch.data(), heap_batch.size());
+    } else if (n > 0) {
+        tt_user_on_touch_frame(stack_batch, n);
+    }
 }
 static void touch_cancel(void *d, struct wl_touch *t)
 {
     (void)d; (void)t;
-    std::vector<tt_wl_touch_contact> batch;
+    tt_wl_touch_contact stack_batch[16];
+    std::vector<tt_wl_touch_contact> heap_batch;
+    size_t n = 0;
+    bool use_heap = false;
     tt_wl_lock();
+    const size_t total = touch_slots.size();
+    if (total > 16) use_heap = tt::try_vec_grow(heap_batch, total);
     for (const wl_touch_slot &s : touch_slots) {
-        if (s.ww && s.ww->win)
-            batch.push_back({ s.ww->win, s.id, s.sx, s.sy, s.major, s.minor, s.orientation, 3 });
+        if (s.ww && s.ww->win) {
+            tt_wl_touch_contact c{ s.ww->win, s.id, s.sx, s.sy, s.major, s.minor, s.orientation, 3 };
+            if (use_heap) heap_batch.push_back(c);
+            else if (n < 16) stack_batch[n++] = c;
+        }
     }
     touch_slots.clear();
     tt_wl_unlock();
-    if (!batch.empty()) tt_user_on_touch_frame(batch.data(), batch.size());
+    if (use_heap) {
+        if (!heap_batch.empty()) tt_user_on_touch_frame(heap_batch.data(), heap_batch.size());
+    } else if (n > 0) {
+        tt_user_on_touch_frame(stack_batch, n);
+    }
 }
 static void touch_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor)
 {

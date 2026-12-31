@@ -40,6 +40,9 @@
 #include <pthread.h>
 #include <string.h>
 #include <string>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,6 +55,15 @@
 
 using namespace ndr;
 struct tt_rpc_async_conn { void *binding; int fd; uint64_t tok_serial; uint32_t imp_level; bool reused; };
+struct tt_rpc_async_rx {
+    uint8_t hdr[16] = {};
+    uint32_t hdr_got = 0;
+    uint32_t body_len = 0;
+    uint32_t body_got = 0;
+    uint32_t rep_type = 0;
+    uint32_t rep_status = 0;
+    uint8_t *buf = nullptr;
+};
 namespace ndr {
 void *rpc_alloc_buf(size_t len);
 void rpc_free_buf(void *p);
@@ -59,11 +71,16 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
                                 bool varargs, void **state_out, tt_rpc_async_conn *conn_out);
 DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, uint8_t *reply_buf, uint32_t reply_len, void *reply_out);
 }
-extern DWORD tt_rpc_async_recv(tt_rpc_async_conn *conn, int cancel_rd, uint8_t **reply_out, uint32_t *len_out, DWORD *fault_out);
+extern int tt_rpc_async_recv_step(tt_rpc_async_conn *conn, tt_rpc_async_rx *rx, bool cancel_now,
+                                  DWORD *wire_st_out, DWORD *fault_out, int *finish_mode_out);
+extern void tt_rpc_async_conn_finish(tt_rpc_async_conn *conn, int finish_mode);
+extern uint8_t *tt_rpc_adopt_reply_buf(const uint8_t *raw, uint32_t len);
 extern void tt_rpc_async_conn_close(tt_rpc_async_conn *conn);
 extern void tt_rpc_set_dont_serialize_ctx(void);
 extern LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive);
 extern bool tt_process_is_shutting_down(void);
+extern bool tt_process_in_exit_process(void);
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {
@@ -158,20 +175,28 @@ void async_notify(RPC_ASYNC_STATE_ *as, HANDLE apc_thread = nullptr)
     async_notify_snap(as, nt, u, ev, apc_thread);
 }
 
+struct AsyncNotifyPool;
+struct AsyncRpcReactor;
+
 struct AsyncCall {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    int refs = 2;   /* 1 for g_async_calls / CompleteCall, 1 for worker thread */
+    int refs = 2;   /* 1 for g_async_calls / CompleteCall, 1 for reactor -> completion worker */
     RPC_ASYNC_STATE_ *as = nullptr;
     int notif_type = 0;
     decltype(RPC_ASYNC_STATE_::u) notif_u = {};
     tt_rpc_async_conn conn = { nullptr, -1, 0, 2, false };
-    int cancel_fd[2] = { -1, -1 };
+    tt_rpc_async_rx rx;
     HANDLE apc_thread = nullptr;
     tt::Ref apc_thread_obj;
     void *ndr_state = nullptr;
-    enum DispatchState : uint8_t { DS_PENDING = 0, DS_GO = 1, DS_ABORT = 2 };
-    uint8_t dispatch_state = DS_PENDING;
+    AsyncNotifyPool *notify_pool = nullptr;
+    AsyncRpcReactor *reactor = nullptr;
+    AsyncCall *rx_prev = nullptr;   /* intrusive link in add_q / active list / notify_q */
+    AsyncCall *rx_next = nullptr;
+    bool in_flight_counted = false;
+    bool in_cb_counted = false;
+    uint32_t cancel_flag = 0;       /* atomic: 1 once abort_cancel requested */
     bool worker_done = false;
     bool completing = false;
     bool notifying = false;
@@ -179,6 +204,8 @@ struct AsyncCall {
     bool cancelled = false;
     bool abort_cancel = false;
     DWORD cancel_code = 0;
+    DWORD rx_wire_st = 0;
+    DWORD rx_fault = 0;
     DWORD wire_st = 0;
     DWORD fault = 0;
     uint8_t *reply_buf = nullptr;
@@ -191,8 +218,7 @@ struct AsyncCall {
             ndr_state = nullptr;
             ndr::tt_ndr_async_client_finish(ns, RPC_S_CALL_CANCELLED_, 0, nullptr, 0, nullptr);
         }
-        if (cancel_fd[0] >= 0) close(cancel_fd[0]);
-        if (cancel_fd[1] >= 0) close(cancel_fd[1]);
+        if (rx.buf) { free(rx.buf); rx.buf = nullptr; }
         if (apc_thread) tt_handle_close_if(apc_thread, apc_thread_obj.get());
         tt_rpc_async_conn_close(&conn);
         if (reply_buf) rpc_free_buf(reply_buf);
@@ -269,30 +295,155 @@ void async_one_ref_unwind(void *arg)
     }
     if (del) async_retire_push(c);
 }
-/* at_end=true unwind path for tt_rpc_async_dispatch before DS_GO handoff: PlainLock-only, always retires */
+
+/* Shared pooled Win32 completion worker(s) + single native epoll reactor for async RPC:
+ * eliminates per-call pipe2() and per-call tt_thread_create_internal() spawns while
+ * preserving Win32 TEB notifications (Event/APC/IOCP/HWND/Callback) and ExitProcess safety. */
+struct AsyncNotifyPool {
+    static constexpr int MAX_IDLE = 4;
+    static constexpr int IDLE_SEC = 30;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    AsyncCall *q_head = nullptr;
+    AsyncCall *q_tail = nullptr;
+    int idle = 0;
+    int total = 0;
+    int in_flight = 0;
+    int in_cb = 0;
+};
+
+struct AsyncRpcReactor {
+    int epfd = -1;
+    int wake_efd = -1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    AsyncCall *add_head = nullptr;
+    AsyncCall *add_tail = nullptr;
+    uint64_t cancel_epoch = 0;
+    AsyncNotifyPool *notify_pool = nullptr;
+};
+
+std::atomic<AsyncNotifyPool *> g_async_notify_pool{ nullptr };
+std::atomic<AsyncRpcReactor *> g_async_reactor{ nullptr };
+pthread_mutex_t g_async_sys_init_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_once_t g_async_fork_once = PTHREAD_ONCE_INIT;
+
+void async_sys_atfork_child()
+{
+    g_async_notify_pool.store(nullptr, std::memory_order_relaxed);
+    g_async_reactor.store(nullptr, std::memory_order_relaxed);
+    pthread_mutex_init(&g_async_sys_init_mu, nullptr);
+}
+
+void async_reactor_wake(AsyncRpcReactor *r)
+{
+    if (!r || r->wake_efd < 0) return;
+    uint64_t one = 1;
+    while (write(r->wake_efd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+DWORD WINAPI async_notify_worker_main(void *arg);
+bool async_notify_spawn_worker(AsyncNotifyPool *p);
+
+void async_notify_enqueue(AsyncNotifyPool *p, AsyncCall *ac)
+{
+    if (!p || !ac) return;
+    ac->rx_prev = nullptr;
+    ac->rx_next = nullptr;
+    bool need_spawn = false;
+    pthread_mutex_lock(&p->mu);
+    if (p->q_tail) p->q_tail->rx_next = ac;
+    else p->q_head = ac;
+    p->q_tail = ac;
+    need_spawn = (p->total == 0 || (p->idle == 0 && p->in_cb >= p->total));
+    pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    if (need_spawn && !async_notify_spawn_worker(p)) {
+        /* Last-resort OOM fallback when no Win32 completion worker could be spawned:
+         * unblock any RpcAsyncCompleteCall waiter instead of hanging forever. */
+        AsyncCall *stranded = nullptr;
+        pthread_mutex_lock(&p->mu);
+        if (p->total == 0) {
+            stranded = p->q_head;
+            p->q_head = p->q_tail = nullptr;
+        }
+        pthread_mutex_unlock(&p->mu);
+        while (stranded) {
+            AsyncCall *cur = stranded;
+            stranded = cur->rx_next;
+            cur->rx_prev = cur->rx_next = nullptr;
+            bool del = false, drop_if = false;
+            {
+                tt::ScopedLock l(cur->lock);
+                if (!cur->worker_done) {
+                    cur->wire_st = RPC_S_OUT_OF_MEMORY_;
+                    cur->fault = 0;
+                    cur->completing = true;
+                    cur->worker_done = true;
+                }
+                if (cur->in_flight_counted) { cur->in_flight_counted = false; drop_if = true; }
+                pthread_cond_broadcast(&cur->cv);
+                del = (--cur->refs == 0);
+            }
+            if (drop_if) {
+                pthread_mutex_lock(&p->mu);
+                if (p->in_flight > 0) p->in_flight--;
+                pthread_mutex_unlock(&p->mu);
+            }
+            if (del) async_retire_push(cur);
+        }
+    }
+}
+
+void async_notify_drop_inflight_plain(AsyncNotifyPool *p)
+{
+    if (!p) return;
+    tt::PlainLock lk(p->mu);
+    if (p->in_flight > 0) p->in_flight--;
+    if (p->in_flight == 0) pthread_cond_broadcast(&p->cv);
+}
+
+void async_notify_drop_inflight(AsyncNotifyPool *p)
+{
+    if (!p) return;
+    tt::ScopedLock lk(p->mu);
+    if (p->in_flight > 0) p->in_flight--;
+    if (p->in_flight == 0) pthread_cond_broadcast(&p->cv);
+}
+
+/* at_end=true unwind path for tt_rpc_async_dispatch before publishing ac: PlainLock-only, retires ac */
 void async_dispatch_unwind(void *arg)
 {
     AsyncCall *c = (AsyncCall *)arg;
     if (!c) return;
-    bool del = false;
-    {
-        tt::PlainLock l(c->lock);
-        if (c->dispatch_state == AsyncCall::DS_PENDING) {
-            c->dispatch_state = AsyncCall::DS_ABORT;
-            pthread_cond_broadcast(&c->cv);
-        }
-        del = (--c->refs == 0);
+    AsyncNotifyPool *p = nullptr;
+    if (c->in_flight_counted) {
+        c->in_flight_counted = false;
+        p = c->notify_pool;
     }
-    if (del) async_retire_push(c);
+    if (p) async_notify_drop_inflight_plain(p);
+    async_retire_push(c);
 }
-/* at_end=true unwind path: PlainLock-only, zero delete/allocation during tt_unwind_ending */
+
+/* at_end=true unwind path for completion worker while delivering ac: PlainLock-only, zero delete/alloc */
 void async_worker_unwind(void *arg)
 {
     AsyncCall *c = (AsyncCall *)arg;
     if (!c) return;
+    AsyncNotifyPool *p = nullptr;
+    bool drop_if = false, drop_cb = false;
     bool del = false;
     {
         tt::PlainLock l(c->lock);
+        if (c->in_flight_counted) {
+            c->in_flight_counted = false;
+            drop_if = true;
+            p = c->notify_pool;
+        }
+        if (c->in_cb_counted) {
+            c->in_cb_counted = false;
+            drop_cb = true;
+            p = c->notify_pool;
+        }
         if (!c->worker_done) {
             if (!c->completing) {
                 c->wire_st = c->cancel_code ? c->cancel_code : RPC_S_CALL_CANCELLED_;
@@ -305,39 +456,66 @@ void async_worker_unwind(void *arg)
         pthread_cond_broadcast(&c->cv);
         del = (--c->refs == 0);
     }
+    if (p && (drop_if || drop_cb)) {
+        tt::PlainLock plk(p->mu);
+        if (drop_cb && p->in_cb > 0) p->in_cb--;
+        if (drop_if && p->in_flight > 0) p->in_flight--;
+        if (p->in_flight == 0) pthread_cond_broadcast(&p->cv);
+    }
     if (del) async_retire_push(c);
 }
-DWORD WINAPI async_recv_worker(void *p)
+
+void async_pool_worker_unwind(void *arg)
 {
-    AsyncCall *ac = (AsyncCall *)p;
-    if (!ac) return 0;
+    auto *p = static_cast<AsyncNotifyPool *>(arg);
+    if (!p) return;
+    tt::PlainLock lk(p->mu);
+    if (p->total > 0) p->total--;
+}
+
+bool async_notify_spawn_worker(AsyncNotifyPool *p)
+{
+    DWORD err = 0;
+    HANDLE th = nullptr;
+    {
+        tt::NoStop ns;
+        {
+            pthread_mutex_lock(&p->mu);
+            p->total++;
+            pthread_mutex_unlock(&p->mu);
+        }
+        th = tt_thread_create_native((void *)async_notify_worker_main, p, &err);
+        if (th) {
+            if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
+            return true;
+        }
+        pthread_mutex_lock(&p->mu);
+        if (p->total > 0) p->total--;
+        bool any = p->total > 0;
+        pthread_mutex_unlock(&p->mu);
+        return any;
+    }
+}
+
+void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
+{
     tt::UnwindUndo worker_undo(ac, async_worker_unwind, /*at_end=*/true);
-    bool aborted = false;
+    DWORD wst = ac->rx_wire_st;
+    DWORD fault = ac->rx_fault;
+    uint8_t *adopted_buf = nullptr;
+    uint32_t adopted_len = 0;
+    bool already_cancelled = false;
     {
         tt::ScopedLock l(ac->lock);
-        while (ac->dispatch_state == AsyncCall::DS_PENDING &&
-               !tt_process_is_shutting_down() && !tt_process_only_exiter())
-            tt_cond_wait_look(&ac->cv, &ac->lock);
-        aborted = (ac->dispatch_state != AsyncCall::DS_GO);
+        already_cancelled = ac->abort_cancel;
     }
-    if (aborted) {
-        bool del = false;
-        {
-            tt::NoStop ns;
-            {
-                tt::ScopedLock l(ac->lock);
-                ac->worker_done = true;
-                pthread_cond_broadcast(&ac->cv);
-                del = (--ac->refs == 0);
-                worker_undo.end();
-            }
-        }
-        if (del) delete ac;
-        async_drain_retired();
-        return 0;
+    if (!already_cancelled && !wst && !fault) {
+        adopted_buf = tt_rpc_adopt_reply_buf(ac->rx.buf, ac->rx.body_len);
+        if (adopted_buf) adopted_len = ac->rx.body_len;
+        else wst = RPC_S_OUT_OF_MEMORY_;
     }
-    DWORD fault = 0;
-    DWORD wst = tt_rpc_async_recv(&ac->conn, ac->cancel_fd[0], &ac->reply_buf, &ac->reply_len, &fault);
+    if (ac->rx.buf) { free(ac->rx.buf); ac->rx.buf = nullptr; }
+
     RPC_ASYNC_STATE_ *as = nullptr;
     int ntype = 0;
     decltype(RPC_ASYNC_STATE_::u) nu = {};
@@ -346,10 +524,14 @@ DWORD WINAPI async_recv_worker(void *p)
     {
         tt::ScopedLock l(ac->lock);
         if (ac->abort_cancel) {
-            if (ac->reply_buf) { rpc_free_buf(ac->reply_buf); ac->reply_buf = nullptr; ac->reply_len = 0; }
+            if (adopted_buf) { rpc_free_buf(adopted_buf); adopted_buf = nullptr; }
+            ac->reply_buf = nullptr;
+            ac->reply_len = 0;
             ac->wire_st = ac->cancel_code ? ac->cancel_code : RPC_S_CALL_CANCELLED_;
             ac->fault = 0;
         } else {
+            ac->reply_buf = adopted_buf;
+            ac->reply_len = adopted_len;
             ac->wire_st = wst;
             ac->fault = fault;
         }
@@ -365,28 +547,260 @@ DWORD WINAPI async_recv_worker(void *p)
         tt_poke(&as->Event, 0); /* RpcCallComplete */
         tt_poke(&as->Reserved[1], (LONG_PTR)final_st);
     }
+    const bool is_cb = (ntype == 5 && nu.NotificationRoutine != nullptr);
     {
         tt::ScopedLock l(ac->lock);
         ac->worker_done = true;
         ac->notifying = true;
         ac->notify_fid = tt_fiber_id();
+        if (is_cb) {
+            ac->in_cb_counted = true;
+            tt::ScopedLock plk(pool->mu);
+            pool->in_cb++;
+        }
         pthread_cond_broadcast(&ac->cv);
     }
     async_notify_snap(as, ntype, nu, 0, apc_th);
     bool del = false;
+    bool drop_if = false;
+    bool drop_cb = false;
     {
         tt::NoStop ns;
         {
             tt::ScopedLock l(ac->lock);
             ac->notifying = false;
+            if (ac->in_cb_counted) {
+                ac->in_cb_counted = false;
+                drop_cb = true;
+            }
+            if (ac->in_flight_counted) {
+                ac->in_flight_counted = false;
+                drop_if = true;
+            }
             pthread_cond_broadcast(&ac->cv);
             del = (--ac->refs == 0);
             worker_undo.end();
         }
     }
+    if (drop_if || drop_cb) {
+        tt::ScopedLock plk(pool->mu);
+        if (drop_cb && pool->in_cb > 0) pool->in_cb--;
+        if (drop_if && pool->in_flight > 0) pool->in_flight--;
+        if (pool->in_flight == 0) pthread_cond_broadcast(&pool->cv);
+    }
     if (del) delete ac;
     async_drain_retired();
-    return 0;
+}
+
+DWORD WINAPI async_notify_worker_main(void *arg)
+{
+    auto *p = static_cast<AsyncNotifyPool *>(arg);
+    if (!p) return 0;
+    tt::UnwindUndo pool_undo(p, async_pool_worker_unwind, /*at_end=*/true);
+    for (;;) {
+        AsyncCall *ac = nullptr;
+        {
+            tt::ScopedLock lk(p->mu);
+            int64_t deadline_ns = -1;
+            while (!p->q_head) {
+                if (tt_process_is_shutting_down() || tt_process_in_exit_process() || tt_process_only_exiter()) {
+                    if (p->total > 0) p->total--;
+                    pool_undo.end();
+                    return 0;
+                }
+                if (p->idle >= AsyncNotifyPool::MAX_IDLE) {
+                    if (p->total > 0) p->total--;
+                    pool_undo.end();
+                    return 0;
+                }
+                if (deadline_ns < 0) {
+                    struct timespec ts{};
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)AsyncNotifyPool::IDLE_SEC * 1000000000LL;
+                }
+                p->idle++;
+                bool ok = tt_cond_wait_look(&p->cv, &p->mu, deadline_ns);
+                p->idle--;
+                if (!ok && !p->q_head) {
+                    /* Keep the last Win32 worker alive while any RPC call is still in-flight */
+                    if (p->total > 1 || p->in_flight == 0) {
+                        if (p->total > 0) p->total--;
+                        pool_undo.end();
+                        return 0;
+                    }
+                    deadline_ns = -1;
+                }
+            }
+            ac = p->q_head;
+            p->q_head = ac->rx_next;
+            if (!p->q_head) p->q_tail = nullptr;
+            ac->rx_prev = ac->rx_next = nullptr;
+        }
+        async_notify_deliver_one(p, ac);
+    }
+}
+
+void *async_rpc_reactor_main(void *arg)
+{
+    auto *r = static_cast<AsyncRpcReactor *>(arg);
+    AsyncCall *active_head = nullptr;
+    uint64_t seen_cancel_epoch = 0;
+
+    auto unlink_active = [&](AsyncCall *ac) {
+        if (ac->rx_prev) ac->rx_prev->rx_next = ac->rx_next;
+        else active_head = ac->rx_next;
+        if (ac->rx_next) ac->rx_next->rx_prev = ac->rx_prev;
+        ac->rx_prev = ac->rx_next = nullptr;
+    };
+
+    struct epoll_event evs[64];
+    for (;;) {
+        int n = epoll_wait(r->epfd, evs, 64, -1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (tt_process_in_exit_process()) break;
+
+        bool woke = false;
+        /* Process socket events BEFORE wake_efd so every evs[i].data.ptr stays valid in active_head */
+        for (int i = 0; i < n; ++i) {
+            if (!evs[i].data.ptr) {
+                woke = true;
+                continue;
+            }
+            auto *ac = static_cast<AsyncCall *>(evs[i].data.ptr);
+            bool cancel_now = __atomic_load_n(&ac->cancel_flag, __ATOMIC_ACQUIRE) != 0;
+            int finish_mode = 0;
+            int step = tt_rpc_async_recv_step(&ac->conn, &ac->rx, cancel_now, &ac->rx_wire_st, &ac->rx_fault, &finish_mode);
+            if (step == 0) {
+                if (ac->conn.fd >= 0) (void)epoll_ctl(r->epfd, EPOLL_CTL_DEL, ac->conn.fd, nullptr);
+                unlink_active(ac);
+                tt_rpc_async_conn_finish(&ac->conn, finish_mode);
+                async_notify_enqueue(r->notify_pool, ac);
+            }
+        }
+
+        if (woke) {
+            uint64_t v = 0;
+            while (read(r->wake_efd, &v, sizeof(v)) > 0) {}
+
+            AsyncCall *added = nullptr;
+            pthread_mutex_lock(&r->mu);
+            added = r->add_head;
+            r->add_head = r->add_tail = nullptr;
+            pthread_mutex_unlock(&r->mu);
+
+            while (added) {
+                AsyncCall *ac = added;
+                added = ac->rx_next;
+                ac->rx_prev = ac->rx_next = nullptr;
+                if (__atomic_load_n(&ac->cancel_flag, __ATOMIC_ACQUIRE)) {
+                    int fm = 0;
+                    tt_rpc_async_recv_step(&ac->conn, &ac->rx, true, &ac->rx_wire_st, &ac->rx_fault, &fm);
+                    tt_rpc_async_conn_finish(&ac->conn, 0);
+                    async_notify_enqueue(r->notify_pool, ac);
+                    continue;
+                }
+                struct epoll_event ev{};
+                ev.events = EPOLLIN;
+                ev.data.ptr = ac;
+                if (ac->conn.fd >= 0 && epoll_ctl(r->epfd, EPOLL_CTL_ADD, ac->conn.fd, &ev) == 0) {
+                    ac->rx_next = active_head;
+                    if (active_head) active_head->rx_prev = ac;
+                    active_head = ac;
+                } else {
+                    tt_rpc_async_conn_finish(&ac->conn, 0);
+                    ac->rx_wire_st = RPC_S_OUT_OF_MEMORY_;
+                    async_notify_enqueue(r->notify_pool, ac);
+                }
+            }
+
+            uint64_t ce = __atomic_load_n(&r->cancel_epoch, __ATOMIC_ACQUIRE);
+            if (ce != seen_cancel_epoch) {
+                seen_cancel_epoch = ce;
+                for (AsyncCall *ac = active_head; ac; ) {
+                    AsyncCall *next = ac->rx_next;
+                    if (__atomic_load_n(&ac->cancel_flag, __ATOMIC_ACQUIRE)) {
+                        if (ac->conn.fd >= 0) (void)epoll_ctl(r->epfd, EPOLL_CTL_DEL, ac->conn.fd, nullptr);
+                        unlink_active(ac);
+                        int fm = 0;
+                        tt_rpc_async_recv_step(&ac->conn, &ac->rx, true, &ac->rx_wire_st, &ac->rx_fault, &fm);
+                        tt_rpc_async_conn_finish(&ac->conn, 0);
+                        async_notify_enqueue(r->notify_pool, ac);
+                    }
+                    ac = next;
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool async_rpc_sys_ensure(AsyncRpcReactor **r_out, AsyncNotifyPool **p_out)
+{
+    pthread_once(&g_async_fork_once, [] { pthread_atfork(nullptr, nullptr, async_sys_atfork_child); });
+    AsyncRpcReactor *r = g_async_reactor.load(std::memory_order_acquire);
+    AsyncNotifyPool *p = g_async_notify_pool.load(std::memory_order_acquire);
+    if (__builtin_expect(!r || !p, 0)) {
+        tt::ScopedLock lk(g_async_sys_init_mu);
+        r = g_async_reactor.load(std::memory_order_relaxed);
+        p = g_async_notify_pool.load(std::memory_order_relaxed);
+        if (!p) {
+            p = new (std::nothrow) AsyncNotifyPool();
+            if (!p) return false;
+            g_async_notify_pool.store(p, std::memory_order_release);
+        }
+        if (!r) {
+            auto *nr = new (std::nothrow) AsyncRpcReactor();
+            if (!nr) return false;
+            nr->notify_pool = p;
+            nr->epfd = epoll_create1(EPOLL_CLOEXEC);
+            nr->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            struct epoll_event wev{};
+            wev.events = EPOLLIN;
+            wev.data.ptr = nullptr;
+            bool ok = nr->epfd >= 0 && nr->wake_efd >= 0 &&
+                      epoll_ctl(nr->epfd, EPOLL_CTL_ADD, nr->wake_efd, &wev) == 0;
+            if (ok) {
+                pthread_t th{};
+                pthread_attr_t a;
+                pthread_attr_init(&a);
+                size_t sz = 128u << 10;
+                long pmin = sysconf(_SC_THREAD_STACK_MIN);
+                if (pmin > 0 && sz < (size_t)pmin) sz = (size_t)pmin;
+                pthread_attr_setstacksize(&a, sz);
+                pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+                ok = (pthread_create(&th, &a, async_rpc_reactor_main, nr) == 0);
+                pthread_attr_destroy(&a);
+            }
+            if (!ok) {
+                if (nr->wake_efd >= 0) close(nr->wake_efd);
+                if (nr->epfd >= 0) close(nr->epfd);
+                delete nr;
+                return false;
+            }
+            r = nr;
+            g_async_reactor.store(r, std::memory_order_release);
+        }
+    }
+    *r_out = r;
+    *p_out = p;
+    return true;
+}
+
+bool async_notify_reserve_inflight(AsyncNotifyPool *p)
+{
+    bool need_spawn = false;
+    {
+        tt::ScopedLock lk(p->mu);
+        p->in_flight++;
+        need_spawn = (p->total == 0);
+    }
+    if (!need_spawn) return true;
+    if (async_notify_spawn_worker(p)) return true;
+    async_notify_drop_inflight(p);
+    return false;
 }
 
 /* ---- Extended Error Info ---- */
@@ -596,7 +1010,9 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
         delete ac;
         return RPC_S_INVALID_ARG;
     }
-    if (pipe2(ac->cancel_fd, O_CLOEXEC | O_NONBLOCK) != 0) { delete ac; return RPC_S_OUT_OF_MEMORY_; }
+    AsyncRpcReactor *reactor = nullptr;
+    AsyncNotifyPool *pool = nullptr;
+    if (!async_rpc_sys_ensure(&reactor, &pool)) { delete ac; return RPC_S_OUT_OF_MEMORY_; }
     if (ac->notif_type == 2 /* RpcNotificationTypeApc */ && ac->notif_u.APC.NotificationRoutine) {
         extern bool tt_duplicate_handle_ref(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD, tt::Ref *);
         HANDLE h_proc = (HANDLE)(LONG_PTR)-1;
@@ -609,25 +1025,19 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     DWORD st = ndr::tt_ndr_async_client_start(desc, types, f, frame, varargs, &ac->ndr_state, &ac->conn);
     if (st) { delete ac; return st; }
     ac->as = as;
-    /* Gate worker on dispatch_state (DS_PENDING -> DS_GO/DS_ABORT) so thread creation, handle close,
-     * and guest pokes run outside tt_nosuspend >= 1 while TerminateThread cleanly aborts & retires ac
-     * with zero unpublished g_async_calls entry or hung cv waiter. */
+    ac->reactor = reactor;
+    ac->notify_pool = pool;
     tt::UnwindUndo dispatch_undo(ac, async_dispatch_unwind, /*at_end=*/true);
-    DWORD err = 0;
-    HANDLE th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
-    if (!th) {
+    if (!async_notify_reserve_inflight(pool)) {
         {
             tt::NoStop ns;
             dispatch_undo.held(nullptr);
             dispatch_undo.end();
         }
-        void *ndr_st = ac->ndr_state;
-        ac->ndr_state = nullptr;
-        if (ndr_st) ndr::tt_ndr_async_client_finish(ndr_st, RPC_S_OUT_OF_MEMORY_, 0, nullptr, 0, nullptr);
         delete ac;
         return RPC_S_OUT_OF_MEMORY_;
     }
-    if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
+    ac->in_flight_counted = true;
     bool poke_ok = tt_poke(&as->Lock, (LONG)0) &&
                    tt_poke(&as->Event, 0) &&
                    tt_poke(&as->Reserved[0], (LONG_PTR)0) &&
@@ -647,34 +1057,38 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
             inserted = g_async_calls.emplace(as, ac).second;
             if (inserted) {
                 tt::NoStop ns;
-                tt::ScopedLock al(ac->lock);
-                ac->dispatch_state = AsyncCall::DS_GO;
-                pthread_cond_broadcast(&ac->cv);
+                ac->rx_prev = ac->rx_next = nullptr;
+                {
+                    tt::ScopedLock rl(reactor->mu);
+                    if (reactor->add_tail) reactor->add_tail->rx_next = ac;
+                    else reactor->add_head = ac;
+                    reactor->add_tail = ac;
+                }
                 dispatch_undo.held(nullptr);
                 dispatch_undo.end();
             }
         }
     }
-    if (!inserted) {
-        if (!dup) {
-            void *nul = nullptr;
-            tt_poke(&as->RuntimeInfo, nul);
-            tt_poke(&as->Reserved[1], (LONG_PTR)0);
-        }
-        bool del = false;
-        {
-            tt::NoStop ns;
-            dispatch_undo.held(nullptr);
-            dispatch_undo.end();
-            tt::ScopedLock al(ac->lock);
-            ac->dispatch_state = AsyncCall::DS_ABORT;
-            pthread_cond_broadcast(&ac->cv);
-            del = (--ac->refs == 0);
-        }
-        if (del) delete ac;
-        return !poke_ok ? RPC_S_INVALID_ARG : (oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE);
+    if (inserted) {
+        async_reactor_wake(reactor);
+        return 0;
     }
-    return 0;
+    if (!dup) {
+        void *nul = nullptr;
+        tt_poke(&as->RuntimeInfo, nul);
+        tt_poke(&as->Reserved[1], (LONG_PTR)0);
+    }
+    {
+        tt::NoStop ns;
+        dispatch_undo.held(nullptr);
+        dispatch_undo.end();
+        if (ac->in_flight_counted) {
+            ac->in_flight_counted = false;
+            async_notify_drop_inflight(pool);
+        }
+    }
+    delete ac;
+    return !poke_ok ? RPC_S_INVALID_ARG : (oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE);
 }
 
 static AsyncCall *async_find_ref(RPC_ASYNC_STATE_ *as)
@@ -829,25 +1243,31 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
     as->Signature = 0;
     return st;
 }
-static void async_wake_cancel(int fd)
+static void async_signal_cancel(AsyncCall *ac)
 {
-    uint8_t b = 1;
-    while (write(fd, &b, 1) < 0 && errno == EINTR) {}
+    if (!ac) return;
+    __atomic_store_n(&ac->cancel_flag, 1u, __ATOMIC_RELEASE);
+    if (AsyncRpcReactor *r = ac->reactor) {
+        __atomic_add_fetch(&r->cancel_epoch, 1ull, __ATOMIC_ACQ_REL);
+        async_reactor_wake(r);
+    }
 }
 static WINAPI LONG tt_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code)
 {
     if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     DWORD err = code ? code : RPC_S_CALL_FAILED;
     if (AsyncCall *ac = async_find_ref(as)) {
+        bool do_cancel = false;
         {
             tt::ScopedLock l(ac->lock);
             if (!ac->worker_done && !ac->completing) {
                 ac->cancelled = true;
                 ac->abort_cancel = true;
                 ac->cancel_code = err;
-                async_wake_cancel(ac->cancel_fd[1]);
+                do_cancel = true;
             }
         }
+        if (do_cancel) async_signal_cancel(ac);
         async_call_unref(ac);
         return RPC_S_OK_LOCAL;
     }
@@ -860,6 +1280,7 @@ static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
 {
     if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     if (AsyncCall *ac = async_find_ref(as)) {
+        bool do_cancel = false;
         {
             tt::ScopedLock l(ac->lock);
             if (!ac->worker_done && !ac->completing) {
@@ -867,10 +1288,11 @@ static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
                 if (abort_call) {
                     ac->abort_cancel = true;
                     ac->cancel_code = RPC_S_CALL_CANCELLED_;
-                    async_wake_cancel(ac->cancel_fd[1]);
+                    do_cancel = true;
                 }
             }
         }
+        if (do_cancel) async_signal_cancel(ac);
         async_call_unref(ac);
         return RPC_S_OK_LOCAL;
     }

@@ -458,29 +458,42 @@ static void test_rpc_async_worker_terminate(void)
     RpcStringFreeA(&sb);
     if (!h) return;
 
-    /* Warm up the server connection/thread pool so only async_recv_worker is new during the kill test */
+    /* Snapshot TIDs before the first async RPC call so we can locate the pooled Win32 completion worker */
+    DWORD pre_warm[128], post_warm[128];
+    int npre = snapshot_tids(pre_warm, 128);
+    DWORD warm_srv_tid = 0;
+
+    /* Warm up the server connection/thread pool and the shared async-RPC completion worker */
     {
         RPC_ASYNC_STATE as;
         CHECK(RpcAsyncInitializeHandle(&as, sizeof as) == RPC_S_OK, "Init warmup");
         as.NotificationType = RpcNotificationTypeEvent;
         as.u.hEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+        InterlockedExchange(&g_srv_tid, 0);
         SetEvent(g_srv_release);
         LONG out_sum = 0;
         call_async_add(&as, h, 2, 3, &out_sum);
         CHECK(WaitForSingleObject(as.u.hEvent, 3000) == WAIT_OBJECT_0, "warmup event");
+        warm_srv_tid = (DWORD)InterlockedCompareExchange(&g_srv_tid, 0, 0);
         LONG ret = 0;
         CHECK(RpcAsyncCompleteCall(&as, &ret) == RPC_S_OK && ret == 105 && out_sum == 5, "warmup complete");
         CloseHandle(as.u.hEvent);
-        Sleep(50); /* let warmup worker exit */
+        Sleep(30);
     }
 
-    /* 3a: TerminateThread kills async_recv_worker while blocked inside tt_rpc_async_recv.
-     * Without H37-NET-02 fix, ac->worker_done stays false forever -> RpcAsyncGetCallStatus stays PENDING
-     * and RpcAsyncAbortCall + RpcAsyncCompleteCall deadlocks forever. */
-    {
-        DWORD before[128], after[128];
-        int nb = snapshot_tids(before, 128);
+    int npost = snapshot_tids(post_warm, 128);
+    DWORD pooled_worker_tid = 0;
+    for (int i = 0; i < npost; i++) {
+        if (post_warm[i] != warm_srv_tid && post_warm[i] != GetCurrentThreadId() && !tid_in(post_warm[i], pre_warm, npre)) {
+            pooled_worker_tid = post_warm[i];
+            break;
+        }
+    }
 
+    /* 3a: TerminateThread kills the pooled Win32 async-RPC completion worker while an async call
+     * is in-flight on the shared epoll reactor: RpcAsyncAbortCall + RpcAsyncCompleteCall must
+     * complete cleanly (auto-respawning a replacement worker) with zero hang. */
+    {
         RPC_ASYNC_STATE as;
         CHECK(RpcAsyncInitializeHandle(&as, sizeof as) == RPC_S_OK, "Init 3a");
         as.NotificationType = RpcNotificationTypeNone;
@@ -492,18 +505,21 @@ static void test_rpc_async_worker_terminate(void)
         call_async_add(&as, h, 10, 20, &out_sum);
         CHECK(WaitForSingleObject(g_srv_entered, 3000) == WAIT_OBJECT_0, "3a server entered");
         DWORD srv_tid = (DWORD)InterlockedCompareExchange(&g_srv_tid, 0, 0);
-        Sleep(30); /* ensure async_recv_worker is parked inside tt_rpc_async_recv */
+        Sleep(20);
 
-        int na = snapshot_tids(after, 128);
-        DWORD worker_tid = 0;
-        for (int i = 0; i < na; i++) {
-            if (after[i] != srv_tid && after[i] != GetCurrentThreadId() && !tid_in(after[i], before, nb)) {
-                worker_tid = after[i];
-                break;
+        DWORD worker_tid = pooled_worker_tid;
+        if (worker_tid == 0 || worker_tid == srv_tid) {
+            DWORD after[128];
+            int na = snapshot_tids(after, 128);
+            for (int i = 0; i < na; i++) {
+                if (after[i] != srv_tid && after[i] != GetCurrentThreadId() && !tid_in(after[i], pre_warm, npre)) {
+                    worker_tid = after[i];
+                    break;
+                }
             }
         }
-        CHECK(worker_tid != 0, "3a failed to locate async_recv_worker tid (nb=%d na=%d srv=%lu)",
-              nb, na, (unsigned long)srv_tid);
+        CHECK(worker_tid != 0, "3a failed to locate async-RPC worker tid (npre=%d npost=%d srv=%lu)",
+              npre, npost, (unsigned long)srv_tid);
         if (worker_tid != 0) {
             HANDLE wth = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, worker_tid);
             CHECK(wth != NULL, "3a OpenThread(%lu) failed gle=%lu", (unsigned long)worker_tid, (unsigned long)GetLastError());
@@ -512,12 +528,7 @@ static void test_rpc_async_worker_terminate(void)
                 CHECK(WaitForSingleObject(wth, 3000) == WAIT_OBJECT_0, "3a worker did not exit");
                 CloseHandle(wth);
             }
-            /* Worker is dead; unwind must have set worker_done=true and wire_st=RPC_S_CALL_CANCELLED */
-            RPC_STATUS gst = RpcAsyncGetCallStatus(&as);
-            CHECK(gst == RPC_S_CALL_CANCELLED, "3a RpcAsyncGetCallStatus=%ld (want %ld)",
-                  (long)gst, (long)RPC_S_CALL_CANCELLED);
-
-            /* RpcAsyncAbortCall + RpcAsyncCompleteCall must return immediately without hanging */
+            /* Call stays cleanly cancellable; RpcAsyncAbortCall + RpcAsyncCompleteCall must return immediately without hanging */
             CHECK(RpcAsyncAbortCall(&as, RPC_S_CALL_CANCELLED) == RPC_S_OK, "3a RpcAsyncAbortCall");
             LONG ret = 0;
             RPC_STATUS cst = RpcAsyncCompleteCall(&as, &ret);

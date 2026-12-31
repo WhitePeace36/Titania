@@ -29,6 +29,7 @@
 #include "util/istream_read.h"
 #include "util/plain_lock.h"
 #include "util/nosuspend.h"
+#include "util/host_worker_pool.h"
 #include <limits.h>
 #include <memory>
 #include <string>
@@ -1346,11 +1347,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     as = async_mode;
                     send_tmo = timeout_send;
                     if (as && !src.needs_streaming()) {
-                        pthread_t th;
                         Job *j = w ? new (std::nothrow) Job{ this, r, gen, w } : NULL;
                         AddRef();   /* the worker's reference, handed back to this thread with its last change */
-                        if (j && !pthread_create(&th, NULL, worker, j)) {
-                            pthread_detach(th);
+                        if (j && tt::http_reader_pool_submit(worker, j)) {
                             cur = r; xfer_done = false; sender = pthread_self();
                             return S_OK;
                         }
@@ -1419,11 +1418,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (!live()) {
                     hr = transfer_error(TT_HTTP_CANCELLED);
                 } else {
-                    pthread_t th;
                     Job *j = w ? new (std::nothrow) Job{ this, r, g, w } : NULL;
                     AddRef();
-                    if (j && !pthread_create(&th, NULL, worker, j)) {
-                        pthread_detach(th);
+                    if (j && tt::http_reader_pool_submit(worker, j)) {
                         sg->cleared = true;
                         sg->req = nullptr;
                         send_stop_undo.end();
@@ -1491,7 +1488,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     /* ---- asynchronous requests ---- */
     struct Job { HttpRequest *self; tt_http_req *r; unsigned gen; HWND wnd; };
     /* the worker: a native thread, it touches no Windows state and calls no application code */
-    static void *worker(void *arg)
+    static void worker(void *arg)
     {
         Job *j = (Job *)arg;
         HttpRequest *x = j->self;
@@ -1554,7 +1551,6 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
          * (a final Release may destroy x and call the application's sink); when the window is gone it
          * is leaked rather than released on this native thread */
         xhr_post_state(wnd, 1, x);
-        return NULL;
     }
     /* the queued changes, in order, each with its callback; on the sending thread */
     void deliver()

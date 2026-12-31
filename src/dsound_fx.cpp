@@ -11,6 +11,7 @@
 #include "util/read_once.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/try_alloc.h"
 #include <atomic>
 #include <new>
 
@@ -713,10 +714,12 @@ struct DmoState {
         }
     }
     ~DmoState() = default;
-    void pin_held_locked()   /* m held, held != nullptr */
+    bool pin_held_locked()   /* m held, held != nullptr */
     {
-        for (HeldPin &p : held_pins) if (p.gen == held_gen) { p.pins++; return; }
+        for (HeldPin &p : held_pins) if (p.gen == held_gen) { p.pins++; return true; }
+        if (!tt::try_vec_grow(held_pins, held_pins.size() + 1u)) return false;
         held_pins.push_back({ held_gen, held, 1, false });
+        return true;
     }
     IMediaBuffer *drop_held_locked()   /* m held: clears held, returns buffer to Release unlocked (or nullptr if pinned) */
     {
@@ -1072,18 +1075,25 @@ public:
         tt::CallRefs refs;
         if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
         else { { tt::AppCall a; st->owner->AddRef(); } refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }); }
-        auto *tok = new (std::nothrow) PinTok{ st, 0 };
-        if (!tok) return E_OUTOFMEMORY;
-        refs.hold(tok, [](void *p) {
-            auto *t = (PinTok *)p;
+        PinTok tok{ st, 0 };
+        auto unpin_tok = [](void *p) {
+            auto *t = static_cast<PinTok *>(p);
+            if (!t || !t->gen) return;
             IMediaBuffer *rel = nullptr;
-            if (t->gen) {
+            {
                 tt::UnwindLock l(t->st->m);
                 rel = t->st->unpin_held_locked(t->gen);
+                t->gen = 0;
             }
-            delete t;
-            if (rel) { tt::AppCall a; rel->Release(); }
-        });
+            if (rel && !tt_unwind_ending) { tt::AppCall a; rel->Release(); }
+        };
+        tt::UnwindUndo pin_undo(&tok, unpin_tok);
+        struct PinScope {
+            PinTok *t;
+            tt::UnwindUndo *u;
+            void (*fn)(void *);
+            ~PinScope() { u->end(); if (t->gen) fn(t); }
+        } pin_scope{ &tok, &pin_undo, unpin_tok };
         {
             tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
@@ -1091,8 +1101,8 @@ public:
             if (!out_buf) return E_POINTER;
             in_buf = st->held;
             gen = st->held_gen;
-            st->pin_held_locked();
-            tok->gen = gen;
+            if (!st->pin_held_locked()) return E_OUTOFMEMORY;
+            tok.gen = gen;
         }
         if (!tt_probe_com_iface(out_buf, 6, true)) return E_POINTER;
         BYTE *src = nullptr, *dst = nullptr;
@@ -1136,7 +1146,8 @@ public:
                 }
             }
             rel_held = st->unpin_held_locked(gen);
-            tok->gen = 0;
+            tok.gen = 0;
+            pin_undo.end();
         }
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
         DWORD st_inc = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;

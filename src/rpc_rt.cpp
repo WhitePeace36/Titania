@@ -538,24 +538,6 @@ bool read_all(int fd, void *p, size_t n)
     }
     return true;
 }
-bool read_all_cancellable(int fd, int cancel_rd, void *p, size_t n, bool *cancelled)
-{
-    uint8_t *b = (uint8_t *)p;
-    while (n) {
-        pollfd pfs[2] = { { fd, POLLIN, 0 }, { cancel_rd, POLLIN, 0 } };
-        int pr = poll(pfs, 2, -1);
-        if (pr < 0) { if (errno == EINTR) continue; return false; }
-        if (pfs[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) { if (cancelled) *cancelled = true; return false; }
-        if (pfs[0].revents & POLLNVAL) return false;
-        if (pfs[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            ssize_t k = recv(fd, b, n, MSG_DONTWAIT);
-            if (k < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return false; }
-            if (k == 0) return false;
-            b += k; n -= (size_t)k;
-        }
-    }
-    return true;
-}
 uint32_t rpc_to_sec_imp_level(ULONG rpc_imp)
 {
     switch (rpc_imp) {
@@ -1826,51 +1808,129 @@ DWORD tt_rpc_async_send(void *handle, RPC_MESSAGE_ *msg, tt_rpc_async_conn *out)
     return RPC_S_SERVER_UNAVAILABLE;
 }
 
-DWORD tt_rpc_async_recv(tt_rpc_async_conn *conn, int cancel_rd, uint8_t **reply_out, uint32_t *len_out, DWORD *fault_out)
+struct tt_rpc_async_rx {
+    uint8_t hdr[sizeof(RepHdr)] = {};
+    uint32_t hdr_got = 0;
+    uint32_t body_len = 0;
+    uint32_t body_got = 0;
+    uint32_t rep_type = 0;
+    uint32_t rep_status = 0;
+    uint8_t *buf = nullptr;
+};
+
+/* Incremental non-blocking receive step for the shared epoll async-RPC reactor.
+ * Returns 1 if waiting for more bytes (keep fd in epoll), 0 when done/error/cancelled.
+ * Caller removes conn->fd from epoll BEFORE calling tt_rpc_async_conn_finish().
+ * finish_mode: 0 = close only, 1 = return fd to binding->idle, 2 = close & drain idle. */
+int tt_rpc_async_recv_step(tt_rpc_async_conn *conn, tt_rpc_async_rx *rx, bool cancel_now,
+                           DWORD *wire_st_out, DWORD *fault_out, int *finish_mode_out)
 {
-    *reply_out = nullptr; *len_out = 0; *fault_out = 0;
+    if (wire_st_out) *wire_st_out = 0;
+    if (fault_out) *fault_out = 0;
+    if (finish_mode_out) *finish_mode_out = 0;
+    if (!conn || !rx || conn->fd < 0) {
+        if (wire_st_out) *wire_st_out = RPC_S_CALL_FAILED;
+        return 0;
+    }
+    if (cancel_now) {
+        if (rx->buf) { free(rx->buf); rx->buf = nullptr; }
+        if (wire_st_out) *wire_st_out = 1818u /* RPC_S_CALL_CANCELLED */;
+        return 0;
+    }
+    const int fd = conn->fd;
+    while (rx->hdr_got < sizeof(RepHdr)) {
+        ssize_t k = recv(fd, rx->hdr + rx->hdr_got, sizeof(RepHdr) - rx->hdr_got, MSG_DONTWAIT);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+            if (wire_st_out) *wire_st_out = RPC_S_CALL_FAILED;
+            if (finish_mode_out) *finish_mode_out = 2;
+            return 0;
+        }
+        if (k == 0) {
+            if (wire_st_out) *wire_st_out = RPC_S_CALL_FAILED;
+            if (finish_mode_out) *finish_mode_out = 2;
+            return 0;
+        }
+        rx->hdr_got += (uint32_t)k;
+    }
+    if (rx->rep_type == 0) {
+        RepHdr r;
+        memcpy(&r, rx->hdr, sizeof(r));
+        if (r.len < sizeof(r) || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) {
+            if (wire_st_out) *wire_st_out = RPC_S_CALL_FAILED;
+            if (finish_mode_out) *finish_mode_out = 2;
+            return 0;
+        }
+        rx->body_len = r.len - (uint32_t)sizeof(r);
+        rx->rep_type = r.type;
+        rx->rep_status = r.status;
+        if (rx->rep_type == T_REPLY && rx->body_len > 0) {
+            size_t alloc_sz = (size_t)rx->body_len + 8u;
+            if (!tt::can_alloc_hw(alloc_sz) || !(rx->buf = (uint8_t *)malloc(alloc_sz))) {
+                if (wire_st_out) *wire_st_out = RPC_S_OUT_OF_MEMORY;
+                return 0;
+            }
+        }
+    }
+    while (rx->body_got < rx->body_len) {
+        uint8_t sink[1024];
+        size_t rem = (size_t)(rx->body_len - rx->body_got);
+        void *dst = rx->buf ? (void *)(rx->buf + rx->body_got) : (void *)sink;
+        size_t take = rx->buf ? rem : (rem < sizeof(sink) ? rem : sizeof(sink));
+        ssize_t k = recv(fd, dst, take, MSG_DONTWAIT);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+            if (rx->buf) { free(rx->buf); rx->buf = nullptr; }
+            if (wire_st_out) *wire_st_out = RPC_S_CALL_FAILED;
+            return 0;
+        }
+        if (k == 0) {
+            if (rx->buf) { free(rx->buf); rx->buf = nullptr; }
+            if (wire_st_out) *wire_st_out = RPC_S_CALL_FAILED;
+            return 0;
+        }
+        rx->body_got += (uint32_t)k;
+    }
+    if (finish_mode_out) *finish_mode_out = 1;
+    if (rx->rep_type == T_FAULT) {
+        if (rx->buf) { free(rx->buf); rx->buf = nullptr; }
+        if (fault_out) *fault_out = rx->rep_status ? rx->rep_status : RPC_S_CALL_FAILED;
+        return 0;
+    }
+    return 0;
+}
+
+void tt_rpc_async_conn_finish(tt_rpc_async_conn *conn, int finish_mode)
+{
+    if (!conn) return;
     Binding *b = (Binding *)conn->binding;
     int fd = conn->fd;
+    bool reused = conn->reused;
     conn->binding = nullptr;
     conn->fd = -1;
     BindingRef ref(b);
-    if (fd < 0) return RPC_S_CALL_FAILED;
-    bool cancelled = false;
-    RepHdr r;
-    if (!read_all_cancellable(fd, cancel_rd, &r, sizeof r, &cancelled)) {
-        close(fd);
-        if (!cancelled && conn->reused && b) binding_drain_idle(b);
-        return cancelled ? 1818u /* RPC_S_CALL_CANCELLED */ : RPC_S_CALL_FAILED;
+    if (fd >= 0) {
+        if (finish_mode == 1 && b) {
+            tt::ScopedLock l(b->lock);
+            if (tt::try_vec_grow(b->idle, b->idle.size() + 1u)) {
+                b->idle.push_back({ fd, conn->tok_serial, conn->imp_level });
+                fd = -1;
+            }
+        }
+        if (fd >= 0) close(fd);
     }
-    if (r.len < sizeof r || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) {
-        close(fd);
-        if (conn->reused && b) binding_drain_idle(b);
-        return RPC_S_CALL_FAILED;
-    }
-    uint32_t plen = r.len - (uint32_t)sizeof r;
-    uint8_t *p = (uint8_t *)tt_heap_alloc(plen + 8, false);
-    if (!p) { close(fd); return RPC_S_OUT_OF_MEMORY; }
-    if (plen && !read_all_cancellable(fd, cancel_rd, p, plen, &cancelled)) {
-        tt_heap_free(p);
-        close(fd);
-        return cancelled ? 1818u : RPC_S_CALL_FAILED;
-    }
-    if (b) {
-        tt::ScopedLock l(b->lock);
-        if (tt::try_vec_grow(b->idle, b->idle.size() + 1u)) b->idle.push_back({ fd, conn->tok_serial, conn->imp_level });
-        else close(fd);
-    } else {
-        close(fd);
-    }
-    if (r.type == T_FAULT) {
-        tt_heap_free(p);
-        *fault_out = r.status ? r.status : RPC_S_CALL_FAILED;
-        return 0;
-    }
-    if (!rpc_buf_track(p)) { tt_heap_free(p); return RPC_S_OUT_OF_MEMORY; }
-    *reply_out = p;
-    *len_out = plen;
-    return 0;
+    if (finish_mode == 2 && reused && b) binding_drain_idle(b);
+}
+
+uint8_t *tt_rpc_adopt_reply_buf(const uint8_t *raw, uint32_t len)
+{
+    uint8_t *p = (uint8_t *)tt_heap_alloc((size_t)len + 8u, false);
+    if (!p) return nullptr;
+    if (len && raw) memcpy(p, raw, len);
+    if (!rpc_buf_track(p)) { tt_heap_free(p); return nullptr; }
+    return p;
 }
 
 void tt_rpc_async_conn_close(tt_rpc_async_conn *conn)
