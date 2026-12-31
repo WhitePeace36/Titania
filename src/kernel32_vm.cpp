@@ -4930,7 +4930,7 @@ static __attribute__((noinline, cold)) bool vm_away_drain_impl(bool stop_reaper)
                 pthread_cond_signal(&vm_reaper_cv);
                 signaled_stop = true;
             }
-            if (vm_reaper_head) {
+            if (!stop_reaper && vm_reaper_head) {
                 b = vm_reaper_head;
                 vm_reaper_head = b->next;
                 if (!vm_reaper_head) vm_reaper_tail = nullptr;
@@ -4938,7 +4938,7 @@ static __attribute__((noinline, cold)) bool vm_away_drain_impl(bool stop_reaper)
                 vm_reaper_busy_cnt++;
                 drained = true;
                 tt_nosuspend_enter();
-            } else if (vm_reaper_busy_cnt) {
+            } else if (vm_reaper_head || vm_reaper_busy_cnt) {
                 drained = true;
                 if (stop_reaper) {
                     if (pthread_cond_clockwait(&vm_reaper_done_cv, &vm_reaper_mu, CLOCK_MONOTONIC, &dl) == ETIMEDOUT)
@@ -5114,9 +5114,6 @@ static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away, bool rearm
     for (int i = 0; i < nspans; i++) away.take_mapped(spans[i].lo, spans[i].sz);
     bool ok = use_madv && madvise(a, size, MADV_DONTNEED) == 0;
     if (!ok) {
-        if (size >= VM_MADV_PRE_MIN && !nspans && !rearm_ww &&
-            !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
-            madvise(a, size, MADV_DONTNEED);
         ok = vm_remap_prot_none(a, size);
         if (!ok && away.n) {
             tt_eos_pre_p3_mprotect(a, size, PROT_NONE);   /* (the contents are gone already) */
