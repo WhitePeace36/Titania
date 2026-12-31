@@ -25,6 +25,7 @@
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
+#include "util/vm_probe.h"
 #include <cmath>
 #include <set>
 #include <vector>
@@ -1088,7 +1089,6 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     if (hdr.fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
     if (hdr.cbSrcLength > hdr.dwReservedDriver[0] || hdr.cbDstLength > hdr.dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
     Converting busy(st);   /* before buffer probes: faulting large demand-zero buffers must report ACMERR_BUSY to concurrent Close */
-    NTSTATUS pst = 0;
     DWORD probe_dst = hdr.cbDstLength;
 #if !TT_64
     /* 32-bit Windows (Lost Horizon bug 24723, msacm.c:968) allows huge cbDstLength (e.g. (DWORD)-4)
@@ -1116,8 +1116,8 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
         }
     }
 #endif
-    if ((hdr.cbSrcLength && (!hdr.pbSrc || !tt_probe_read_range(hdr.pbSrc, hdr.cbSrcLength, &pst))) ||
-        (probe_dst && (!hdr.pbDst || !tt_probe_write_range(hdr.pbDst, probe_dst, &pst))))
+    if ((hdr.cbSrcLength && (!hdr.pbSrc || !tt_vm_buf_readable(hdr.pbSrc, hdr.cbSrcLength, /*user_only=*/true))) ||
+        (probe_dst && (!hdr.pbDst || !tt_vm_buf_writable(hdr.pbDst, probe_dst, /*host_syscall=*/false, /*user_only=*/true))))
         return MMSYSERR_INVALPARAM;
 #if !TT_64
     if (hdr.cbDstLength > probe_dst) hdr.cbDstLength = probe_dst;

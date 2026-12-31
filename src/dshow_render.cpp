@@ -28,6 +28,7 @@
 #include "util/guest_raise.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
+#include "util/vm_probe.h"
 #include "util/locked_copy.h"
 #include "util/nosuspend.h"
 #include "util/try_alloc.h"
@@ -1269,6 +1270,7 @@ public:
     struct FrameBuf {
         LONG refs = 1;
         size_t n = 0;
+        size_t cap = 0;
         uint8_t *p = nullptr;
         FrameBuf *next_retired = nullptr;
         static inline FrameBuf *retired_head = nullptr;
@@ -1288,6 +1290,7 @@ public:
             if (!b) { free(mem); return nullptr; }
             b->p = mem;
             b->n = sz;
+            b->cap = sz;
             return b;
         }
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
@@ -1321,7 +1324,10 @@ public:
         bool ensure_unique(size_t sz)
         {
             if (!sz) { reset(); return true; }
-            if (b && __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) == 1 && b->n == sz) return true;
+            if (b && __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) == 1 && b->cap >= sz && b->cap <= sz * 2u + (1u << 20)) {
+                b->n = sz;
+                return true;
+            }
             FrameBuf *nb = FrameBuf::alloc(sz);
             if (!nb) { reset(); return false; }
             reset(nb);
@@ -1386,6 +1392,45 @@ public:
     REFERENCE_TIME next_start_ = 0, next_end_ = 0;
     bool have_next_ = false;
     FrameRef fill_, fill_raw_;   /* next_ and next_raw_ while prepare() fills them, outside frame_lock_ */
+    FrameRef buf_pool_[4];       /* recycled FrameBuf slots touched only on prepare() thread and destructor */
+    FrameBuf *acquire_frame_buf(size_t sz)
+    {
+        if (!sz) return nullptr;
+        FrameBuf::drain_retired();
+        const size_t max_cap = sz <= (SIZE_MAX - (1u << 20)) / 2u ? sz * 2u + (1u << 20) : SIZE_MAX;
+        for (FrameRef &slot : buf_pool_) {
+            FrameBuf *b = slot.b;
+            if (b && __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) == 1 && b->cap >= sz && b->cap <= max_cap) {
+                b->n = sz;
+                b->pin();
+                return b;
+            }
+        }
+        FrameBuf *nb = FrameBuf::alloc(sz);
+        if (!nb) return nullptr;
+        for (FrameRef &slot : buf_pool_) {
+            if (!slot.b || __atomic_load_n(&slot.b->refs, __ATOMIC_ACQUIRE) == 1) {
+                nb->pin();
+                slot.reset(nb);
+                break;
+            }
+        }
+        return nb;
+    }
+    bool acquire_fill_buf(size_t sz)
+    {
+        if (!sz) { fill_.clear(); return true; }
+        const size_t max_cap = sz <= (SIZE_MAX - (1u << 20)) / 2u ? sz * 2u + (1u << 20) : SIZE_MAX;
+        if (fill_.b && __atomic_load_n(&fill_.b->refs, __ATOMIC_ACQUIRE) == 1 &&
+            fill_.b->cap >= sz && fill_.b->cap <= max_cap) {
+            fill_.b->n = sz;
+            return true;
+        }
+        FrameBuf *nb = acquire_frame_buf(sz);
+        if (!nb) { fill_.clear(); return false; }
+        fill_.reset(nb);
+        return true;
+    }
     LONG w_ = 0, h_ = 0, arx_ = 0, ary_ = 0;
     RECT src_ = {}, dst_ = {};
     MFVideoNormalizedRect_ norm_src_ = { 0.0f, 0.0f, 1.0f, 1.0f };
@@ -2171,7 +2216,7 @@ public:
             { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
             fill_.clear();
             if (size_ok && total > 0 && actual >= 0 && (size_t)(uint32_t)actual >= total) {
-                FrameBuf *rb = FrameBuf::alloc(total);
+                FrameBuf *rb = acquire_frame_buf(total);
                 if (rb) {
                     tt::UnwindUndo rb_undo(rb, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
                     tt_guest_read(rb->p, p, total);
@@ -2207,7 +2252,7 @@ public:
         if (!tt::checked_mul(stride, (size_t)(uint32_t)rows, &total)) return;
         LONG actual = snap.actual;
         if (actual < 0 || (size_t)(uint32_t)actual < total) return;
-        if (kind_ == KIND_VR && !tt_mem_readable(p, total)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
+        if (kind_ == KIND_VR && !tt_vm_buf_readable(p, total)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
         LONG fw, fh;
         size_t dst_bytes = 0;
         {
@@ -2219,14 +2264,22 @@ public:
                 !tt::checked_mul(px, (size_t)4u, &dst_bytes)) return;
             take_next_locked();
         }
-        FrameBuf *src_b = FrameBuf::alloc(total);
+        /* Fast path: top-down 32bpp on VideoRenderer needs no raw copy or flip — read directly into pooled fill_. */
+        if (kind_ == KIND_VR && bpp == 4 && b->biHeight < 0 && fw == b->biWidth && fh == rows && stride == (size_t)(uint32_t)fw * 4u) {
+            if (!acquire_fill_buf(dst_bytes)) return;
+            tt_guest_read(fill_.wdata(), p, dst_bytes);
+            fill_raw_.clear();
+            give_next(snap, fw, fh);
+            return;
+        }
+        FrameBuf *src_b = acquire_frame_buf(total);
         if (!src_b) return;
         {
             tt::UnwindUndo sb_undo(src_b, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
             tt_guest_read(src_b->p, p, total);
             sb_undo.end();
         }
-        if (!fill_.ensure_unique(dst_bytes)) { src_b->unpin(); return; }
+        if (!acquire_fill_buf(dst_bytes)) { src_b->unpin(); return; }
         const BYTE *sp = src_b->p;
         size_t wu = (size_t)(uint32_t)fw;
         for (LONG y = 0; y < fh; y++) {

@@ -11,6 +11,7 @@
  * Cookies live for the process (not persisted).
  */
 #include "http.h"
+#include "util/vm_probe.h"
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len);                      /* src/http.cpp */
 DWORD tt_ws_recv_try_begin(tt_ws_conn *c);                                                          /* src/http.cpp */
@@ -2633,7 +2634,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
     if (!h) return FALSE;
     if (!got || !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_poke(got, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!buf || (n && !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!buf || (n && !tt_vm_buf_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
         if (h->kind == K_FTP_FILE && !h->data_write && spool_active(h.get())) {
             if (n == 0) return TRUE;
@@ -2667,6 +2668,11 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             dfd = h->data_fd;
             rm = inet_recv_timeout_ms(h.get());
             h->io.enter();
+        }
+        if (!tt_vm_buf_writable(buf, n, /*host_syscall=*/true)) {
+            { tt::ScopedLock lk(h->mu); h->io_leave(); }
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
         }
         ssize_t k = tcp_recv_some(dfd, buf, n, 0, rm);
         bool closing = false;
@@ -2771,7 +2777,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
     if (!b || !tt_mem_writable(b, sizeof *b) || b->dwStructSize != sizeof *b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD n = b->dwBufferLength;
     void *buf = b->lpvBuffer;
-    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && (!buf || !tt_vm_buf_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
         DWORD got = 0;
         BOOL ok = tt_InternetReadFile(r, buf, n, &got);

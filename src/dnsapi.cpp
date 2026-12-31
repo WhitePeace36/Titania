@@ -1304,15 +1304,17 @@ WINAPI DWORD aq_cancelled(void *p)   /* the cancelled query's callback, on a thr
     aq_release(q);
     return 0;
 }
-typedef HANDLE (WINAPI *CreateThread_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-typedef BOOL (WINAPI *CloseHandle_t)(HANDLE);
+extern "C" bool tt_tp_queue_work_internal(DWORD (WINAPI *fn)(void *), void *ctx);   /* threadpool.cpp */
+typedef BOOL (WINAPI *QueueUserWorkItem_t)(DWORD (WINAPI *)(void *), void *, ULONG);
 bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
 {
-    static CreateThread_t ct = (CreateThread_t)tt_builtin_lookup("kernel32", "CreateThread");
-    static CloseHandle_t ch  = (CloseHandle_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    HANDLE t = ct ? ct(nullptr, 0, fn, arg, 0, nullptr) : nullptr;
-    if (t && ch) ch(t);
-    return t != nullptr;
+    if (!tt_thread_has_teb()) return tt_tp_queue_work_internal(fn, arg);
+    static const QueueUserWorkItem_t quwi = (QueueUserWorkItem_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
+    if (!quwi) return tt_tp_queue_work_internal(fn, arg);
+    DWORD saved = tt_get_last_error();
+    BOOL ok = quwi(fn, arg, 0x10 /* WT_EXECUTELONGFUNCTION */);
+    tt_set_last_error(saved);
+    return ok != FALSE;
 }
 } // namespace
 

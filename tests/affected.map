@@ -27206,3 +27206,16 @@ src/kernel32_p3_ext.cpp                ^test_sib_ph1_lck1_1440\b
 src/crypt_msg.cpp                      ^test_sib_ph1_lck1_1440\b
 src/atom.cpp                           ^test_sib_ph1_lck1_1440\b
 tests/test_sib_ph1_lck1_1440.c         ^test_sib_ph1_lck1_1440\b
+src/crypto_ssl.inc                     ^test_sib_ph1_alc1_1440\b
+src/dssenh.cpp                         ^test_sib_ph1_alc1_1440\b
+src/p3_nobuiltin_b.cpp                 ^test_sib_ph1_alc1_1440\b
+src/dnsapi.cpp                         ^test_sib_ph1_alc1_1440\b
+src/file_lock.cpp                      ^test_sib_ph1_alc1_1440\b
+src/util/vm_probe.h                    ^test_sib_ph1_alc1_1440\b
+src/winmm_wave.cpp                     ^test_sib_ph1_alc1_1440\b
+src/winhttp.cpp                        ^test_sib_ph1_alc1_1440\b
+src/wininet.cpp                        ^test_sib_ph1_alc1_1440\b
+src/httpapi.cpp                        ^test_sib_ph1_alc1_1440\b
+src/msacm.cpp                          ^test_sib_ph1_alc1_1440\b
+src/dshow_render.cpp                   ^test_sib_ph1_alc1_1440\b
+tests/test_sib_ph1_alc1_1440.c         ^test_sib_ph1_alc1_1440\b

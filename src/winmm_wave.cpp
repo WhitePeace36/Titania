@@ -28,6 +28,7 @@
 #include "util/known_wait.h"
 #include "util/com_alloc.h"
 #include "util/code_ptr.h"
+#include "util/vm_probe.h"
 #include "util/endian.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
@@ -1103,7 +1104,7 @@ static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
     WAVEHDR_ s;
     if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
-    if (s.dwBufferLength && (!s.lpData || !tt_mem_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
+    if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
         tt::ScopedLock l(w->lock);
         if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
@@ -1800,7 +1801,7 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (!w) return MMSYSERR_INVALHANDLE;
     WAVEHDR_ s;
     if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
-    if (s.dwBufferLength && (!s.lpData || !tt_mem_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
+    if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
         tt::ScopedLock l(w->lock);
         if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;

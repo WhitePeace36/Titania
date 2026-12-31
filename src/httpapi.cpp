@@ -28,6 +28,7 @@
 #include "util/nosuspend.h"
 #include "util/peek_len.h"
 #include "util/plain_lock.h"
+#include "util/vm_probe.h"
 #include "util/reg_list.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
@@ -5955,7 +5956,7 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
     if (req_buf_len < sizeof(HTTP_REQUEST_V1_)) return ERR_INSUFFICIENT_BUFFER;
 
     /* Probe all caller-writable buffers BEFORE locking g_mu or queueing to native I/O thread (H3) */
-    if (!tt_mem_writable(req_buf, req_buf_len)) return ERR_NOACCESS;
+    if (!tt_vm_buf_writable(req_buf, req_buf_len)) return ERR_NOACCESS;
     if (bytes_returned && !tt_mem_writable(bytes_returned, sizeof *bytes_returned)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
@@ -6074,7 +6075,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
 
     /* Probe caller buffers BEFORE taking g_mu or queueing to native I/O thread (H3) */
-    if (!tt_mem_writable(buf, buf_len)) return ERR_NOACCESS;
+    if (!tt_vm_buf_writable(buf, buf_len)) return ERR_NOACCESS;
     if (bytes_returned && !tt_mem_writable(bytes_returned, sizeof *bytes_returned)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 

@@ -278,30 +278,49 @@ DWORD sym_block_bytes(DWORD alg)
     }
 }
 
-EVP_CIPHER *fetch_sym_cipher(DWORD alg, DWORD mode)
+static const char *const kDssCipherNames[] = {
+    "RC4",
+    "RC2-ECB", "RC2-CFB", "RC2-CBC",
+    "DES-ECB", "DES-CFB", "DES-CBC",
+    "DES-EDE-ECB", "DES-EDE-CFB", "DES-EDE-CBC",
+    "DES-EDE3-ECB", "DES-EDE3-CFB", "DES-EDE3-CBC",
+};
+static constexpr int kDssCipherCount = (int)(sizeof(kDssCipherNames) / sizeof(kDssCipherNames[0]));
+static std::atomic<EVP_CIPHER *> g_dss_cipher_cache[kDssCipherCount];
+static std::atomic<EVP_MAC *> g_dss_hmac_cache { nullptr };
+
+const EVP_CIPHER *fetch_sym_cipher(DWORD alg, DWORD mode)
 {
-    switch (alg) {
-    case CALG_RC4_:
-        return cr::cipher_fetch("RC4");
-    case CALG_RC2_:
-        if (mode == CRYPT_MODE_ECB_) return cr::cipher_fetch("RC2-ECB");
-        if (mode == CRYPT_MODE_CFB_) return cr::cipher_fetch("RC2-CFB");
-        return cr::cipher_fetch("RC2-CBC");
-    case CALG_DES_:
-        if (mode == CRYPT_MODE_ECB_) return cr::cipher_fetch("DES-ECB");
-        if (mode == CRYPT_MODE_CFB_) return cr::cipher_fetch("DES-CFB");
-        return cr::cipher_fetch("DES-CBC");
-    case CALG_3DES_112_:
-        if (mode == CRYPT_MODE_ECB_) return cr::cipher_fetch("DES-EDE-ECB");
-        if (mode == CRYPT_MODE_CFB_) return cr::cipher_fetch("DES-EDE-CFB");
-        return cr::cipher_fetch("DES-EDE-CBC");
-    case CALG_3DES_:
-        if (mode == CRYPT_MODE_ECB_) return cr::cipher_fetch("DES-EDE3-ECB");
-        if (mode == CRYPT_MODE_CFB_) return cr::cipher_fetch("DES-EDE3-CFB");
-        return cr::cipher_fetch("DES-EDE3-CBC");
-    default:
-        return nullptr;
+    int base = -1;
+    if (alg == CALG_RC4_) base = 0;
+    else {
+        int m = (mode == CRYPT_MODE_ECB_) ? 0 : (mode == CRYPT_MODE_CFB_) ? 1 : 2;
+        switch (alg) {
+        case CALG_RC2_:      base = 1 + m; break;
+        case CALG_DES_:      base = 4 + m; break;
+        case CALG_3DES_112_: base = 7 + m; break;
+        case CALG_3DES_:     base = 10 + m; break;
+        default: return nullptr;
+        }
     }
+    EVP_CIPHER *c = g_dss_cipher_cache[base].load(std::memory_order_acquire);
+    if (c) return c;
+    c = cr::cipher_fetch(kDssCipherNames[base]);
+    if (!c) return nullptr;
+    EVP_CIPHER *exp = nullptr;
+    if (!g_dss_cipher_cache[base].compare_exchange_strong(exp, c)) { EVP_CIPHER_free(c); c = exp; }
+    return c;
+}
+
+const EVP_MAC *fetch_hmac_mac()
+{
+    EVP_MAC *m = g_dss_hmac_cache.load(std::memory_order_acquire);
+    if (m) return m;
+    m = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    if (!m) return nullptr;
+    EVP_MAC *exp = nullptr;
+    if (!g_dss_hmac_cache.compare_exchange_strong(exp, m)) { EVP_MAC_free(m); m = exp; }
+    return m;
 }
 
 const EVP_MD *get_evp_md(DWORD alg)
@@ -410,8 +429,10 @@ struct DssKey {
     std::vector<BYTE> salt;
     EVP_CIPHER_CTX *enc_ctx = nullptr;
     EVP_CIPHER_CTX *dec_ctx = nullptr;
-    EVP_CIPHER *enc_cipher = nullptr;
-    EVP_CIPHER *dec_cipher = nullptr;
+    const EVP_CIPHER *enc_cipher = nullptr;
+    const EVP_CIPHER *dec_cipher = nullptr;
+    DWORD enc_eff_bits = 0;
+    DWORD dec_eff_bits = 0;
     bool enc_active = false;
     bool dec_active = false;
     size_t enc_buffered = 0;
@@ -421,8 +442,6 @@ struct DssKey {
     {
         if (enc_ctx) EVP_CIPHER_CTX_free(enc_ctx);
         if (dec_ctx) EVP_CIPHER_CTX_free(dec_ctx);
-        if (enc_cipher) EVP_CIPHER_free(enc_cipher);
-        if (dec_cipher) EVP_CIPHER_free(dec_cipher);
         if (pkey) EVP_PKEY_free(pkey);
         if (!raw_key.empty()) explicit_bzero(raw_key.data(), raw_key.size());
         if (!iv.empty()) explicit_bzero(iv.data(), iv.size());
@@ -857,10 +876,9 @@ bool ensure_hmac_ctx(DssHash &h)
     if (h.mac_ctx) return true;
     const EVP_MD *md = get_evp_md(h.hmac_algid);
     if (!md) return false;
-    EVP_MAC *mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    const EVP_MAC *mac = fetch_hmac_mac();
     if (!mac) return false;
-    h.mac_ctx = EVP_MAC_CTX_new(mac);
-    EVP_MAC_free(mac);
+    h.mac_ctx = EVP_MAC_CTX_new(const_cast<EVP_MAC *>(mac));
     if (!h.mac_ctx) return false;
     OSSL_PARAM params[2] = {
         OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0),
@@ -1798,18 +1816,29 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
 struct WipedBuf {
     BYTE *p = nullptr;
     size_t n = 0;
+    BYTE inline_buf[4096];
     bool alloc(size_t sz)
     {
         reset();
         if (!sz) return true;
-        p = (BYTE *)calloc(1, sz);
+        if (sz <= sizeof(inline_buf)) {
+            p = inline_buf;
+            n = sz;
+            return true;
+        }
+        p = (BYTE *)malloc(sz);
         if (!p) return false;
         n = sz;
         return true;
     }
     void reset()
     {
-        if (p) { explicit_bzero(p, n); free(p); p = nullptr; n = 0; }
+        if (p) {
+            explicit_bzero(p, n);
+            if (p != inline_buf) free(p);
+            p = nullptr;
+            n = 0;
+        }
     }
     ~WipedBuf() { reset(); }
     WipedBuf() = default;
@@ -1921,31 +1950,44 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             if (h && h->finished) return fail(NTE_BAD_HASH_STATE_);
 
             if (!k->enc_active) {
-                if (k->enc_ctx) EVP_CIPHER_CTX_free(k->enc_ctx);
-                if (k->enc_cipher) EVP_CIPHER_free(k->enc_cipher);
-                k->enc_cipher = fetch_sym_cipher(k->algid, k->mode);
-                k->enc_ctx = EVP_CIPHER_CTX_new();
-                if (!k->enc_cipher || !k->enc_ctx) return fail_ossl(NTE_FAIL_);
-                if (EVP_EncryptInit_ex(k->enc_ctx, k->enc_cipher, nullptr, nullptr, nullptr) != 1)
-                    return fail_ossl(NTE_FAIL_);
-                if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
-                    int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
-                    if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
-                        EVP_CIPHER_CTX_set_key_length(k->enc_ctx, klen) != 1)
-                        return fail_ossl(NTE_BAD_KEY_);
-                    if (k->algid == CALG_RC2_) {
-                        int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
-                        if (EVP_CIPHER_CTX_ctrl(k->enc_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
-                            return fail_ossl(NTE_BAD_KEY_);
-                    }
-                } else {
-                    int req_kl = EVP_CIPHER_get_key_length(k->enc_cipher);
-                    if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
-                }
+                const EVP_CIPHER *ciph = fetch_sym_cipher(k->algid, k->mode);
+                if (!ciph) return fail_ossl(NTE_FAIL_);
+                DWORD eff_bits = (k->algid == CALG_RC2_) ? (k->eff_bitlen ? k->eff_bitlen : k->bitlen) : 0u;
                 if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
                 const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
-                if (EVP_EncryptInit_ex(k->enc_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
-                    return fail_ossl(NTE_FAIL_);
+                if (k->enc_ctx && k->enc_cipher == ciph && k->enc_eff_bits == eff_bits) {
+                    const BYTE *kp = (k->algid == CALG_RC4_) ? k->raw_key.data() : nullptr;
+                    if (EVP_EncryptInit_ex(k->enc_ctx, nullptr, nullptr, kp, ivp) != 1) {
+                        EVP_CIPHER_CTX_free(k->enc_ctx);
+                        k->enc_ctx = nullptr;
+                        k->enc_cipher = nullptr;
+                        return fail_ossl(NTE_FAIL_);
+                    }
+                } else {
+                    if (!k->enc_ctx) k->enc_ctx = EVP_CIPHER_CTX_new();
+                    else EVP_CIPHER_CTX_reset(k->enc_ctx);
+                    k->enc_cipher = nullptr;
+                    if (!k->enc_ctx) return fail_ossl(NTE_FAIL_);
+                    if (EVP_EncryptInit_ex(k->enc_ctx, ciph, nullptr, nullptr, nullptr) != 1)
+                        return fail_ossl(NTE_FAIL_);
+                    if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
+                        int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
+                        if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
+                            EVP_CIPHER_CTX_set_key_length(k->enc_ctx, klen) != 1)
+                            return fail_ossl(NTE_BAD_KEY_);
+                        if (k->algid == CALG_RC2_) {
+                            if (EVP_CIPHER_CTX_ctrl(k->enc_ctx, EVP_CTRL_SET_RC2_KEY_BITS, (int)eff_bits, nullptr) != 1)
+                                return fail_ossl(NTE_BAD_KEY_);
+                        }
+                    } else {
+                        int req_kl = EVP_CIPHER_get_key_length(ciph);
+                        if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
+                    }
+                    if (EVP_EncryptInit_ex(k->enc_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
+                        return fail_ossl(NTE_FAIL_);
+                    k->enc_cipher = ciph;
+                    k->enc_eff_bits = eff_bits;
+                }
                 if (blk) EVP_CIPHER_CTX_set_padding(k->enc_ctx, k->padding ? 1 : 0);
                 k->enc_active = true;
                 k->enc_buffered = 0;
@@ -1966,7 +2008,14 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             } else if (ok) {
                 k->enc_buffered = blk ? (size_t)(total_in % blk) : 0;
             }
-            if (!ok) return fail_ossl(NTE_FAIL_);
+            if (!ok) {
+                EVP_CIPHER_CTX_free(k->enc_ctx);
+                k->enc_ctx = nullptr;
+                k->enc_cipher = nullptr;
+                k->enc_active = false;
+                k->enc_buffered = 0;
+                return fail_ossl(NTE_FAIL_);
+            }
             size_t total_sz = len1 + (size_t)len2;
             if (total_sz > (size_t)UINT32_MAX) return fail(NTE_BAD_LEN_);
             total = (DWORD)total_sz;
@@ -2025,31 +2074,44 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         if (!out.alloc(buf_sz)) return fail(NTE_NO_MEMORY_);
 
         if (!k->dec_active) {
-            if (k->dec_ctx) EVP_CIPHER_CTX_free(k->dec_ctx);
-            if (k->dec_cipher) EVP_CIPHER_free(k->dec_cipher);
-            k->dec_cipher = fetch_sym_cipher(k->algid, k->mode);
-            k->dec_ctx = EVP_CIPHER_CTX_new();
-            if (!k->dec_cipher || !k->dec_ctx) return fail_ossl(NTE_FAIL_);
-            if (EVP_DecryptInit_ex(k->dec_ctx, k->dec_cipher, nullptr, nullptr, nullptr) != 1)
-                return fail_ossl(NTE_FAIL_);
-            if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
-                int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
-                if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
-                    EVP_CIPHER_CTX_set_key_length(k->dec_ctx, klen) != 1)
-                    return fail_ossl(NTE_BAD_KEY_);
-                if (k->algid == CALG_RC2_) {
-                    int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
-                    if (EVP_CIPHER_CTX_ctrl(k->dec_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
-                        return fail_ossl(NTE_BAD_KEY_);
-                }
-            } else {
-                int req_kl = EVP_CIPHER_get_key_length(k->dec_cipher);
-                if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
-            }
+            const EVP_CIPHER *ciph = fetch_sym_cipher(k->algid, k->mode);
+            if (!ciph) return fail_ossl(NTE_FAIL_);
+            DWORD eff_bits = (k->algid == CALG_RC2_) ? (k->eff_bitlen ? k->eff_bitlen : k->bitlen) : 0u;
             if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
             const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
-            if (EVP_DecryptInit_ex(k->dec_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
-                return fail_ossl(NTE_FAIL_);
+            if (k->dec_ctx && k->dec_cipher == ciph && k->dec_eff_bits == eff_bits) {
+                const BYTE *kp = (k->algid == CALG_RC4_) ? k->raw_key.data() : nullptr;
+                if (EVP_DecryptInit_ex(k->dec_ctx, nullptr, nullptr, kp, ivp) != 1) {
+                    EVP_CIPHER_CTX_free(k->dec_ctx);
+                    k->dec_ctx = nullptr;
+                    k->dec_cipher = nullptr;
+                    return fail_ossl(NTE_FAIL_);
+                }
+            } else {
+                if (!k->dec_ctx) k->dec_ctx = EVP_CIPHER_CTX_new();
+                else EVP_CIPHER_CTX_reset(k->dec_ctx);
+                k->dec_cipher = nullptr;
+                if (!k->dec_ctx) return fail_ossl(NTE_FAIL_);
+                if (EVP_DecryptInit_ex(k->dec_ctx, ciph, nullptr, nullptr, nullptr) != 1)
+                    return fail_ossl(NTE_FAIL_);
+                if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
+                    int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
+                    if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
+                        EVP_CIPHER_CTX_set_key_length(k->dec_ctx, klen) != 1)
+                        return fail_ossl(NTE_BAD_KEY_);
+                    if (k->algid == CALG_RC2_) {
+                        if (EVP_CIPHER_CTX_ctrl(k->dec_ctx, EVP_CTRL_SET_RC2_KEY_BITS, (int)eff_bits, nullptr) != 1)
+                            return fail_ossl(NTE_BAD_KEY_);
+                    }
+                } else {
+                    int req_kl = EVP_CIPHER_get_key_length(ciph);
+                    if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
+                }
+                if (EVP_DecryptInit_ex(k->dec_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
+                    return fail_ossl(NTE_FAIL_);
+                k->dec_cipher = ciph;
+                k->dec_eff_bits = eff_bits;
+            }
             /* Disable OpenSSL's internal block holdback so non-final CAPI streaming chunks decrypt in-place immediately;
              * validate and strip PKCS#5 padding explicitly on Final=TRUE. */
             if (blk) EVP_CIPHER_CTX_set_padding(k->dec_ctx, 0);
@@ -2065,7 +2127,13 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
                  len2 >= 0 && (size_t)len2 <= buf_sz - len1;
             k->dec_active = false;
         }
-        if (!ok || len1 + (size_t)len2 > (size_t)in_len) return fail_ossl(NTE_BAD_DATA_);
+        if (!ok || len1 + (size_t)len2 > (size_t)in_len) {
+            EVP_CIPHER_CTX_free(k->dec_ctx);
+            k->dec_ctx = nullptr;
+            k->dec_cipher = nullptr;
+            k->dec_active = false;
+            return fail_ossl(NTE_BAD_DATA_);
+        }
         total = (DWORD)(len1 + (size_t)len2);
         if (Final && blk > 0 && k->padding != 0) {
             if (total < blk) return fail(NTE_BAD_DATA_);

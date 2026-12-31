@@ -14,6 +14,7 @@
  * masking, fragments, ping/pong, the close handshake) is done here, as Windows' winhttp does it.
  */
 #include "http.h"
+#include "util/vm_probe.h"
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 void tt_http_set_resp_timeout(tt_http_req *r, long ms);                                            /* src/http.cpp */
 void tt_http_set_http_protocols(tt_http_req *r, DWORD flags);                                      /* src/http.cpp */
@@ -1992,7 +1993,7 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
     href h = get(r, K_REQUEST);
     if (!h || !have_response(h.get())) return FALSE;
     if (got && !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && (!buf || !tt_vm_buf_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!h->async) {
         long k = tt_http_read(h->req, buf, n, true);   /* Win11 26100 fills across chunks up to n or EOF (sweep162) */
         if (k < 0) {
@@ -3423,7 +3424,7 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
     if (!h->async) {
         if (!got || !type || !tt_mem_writable(got, sizeof *got) || !tt_mem_writable(type, sizeof *type))
             return ERROR_INVALID_PARAMETER;
-        if (!tt_mem_writable(buf, len)) return ERROR_INVALID_PARAMETER;
+        if (!tt_vm_buf_writable(buf, len)) return ERROR_INVALID_PARAMETER;
         DWORD g = 0, t = 0, e = 0;
         {
             ws_use use(h.get());
@@ -3448,7 +3449,7 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
             return ERROR_INVALID_PARAMETER;
         return e;
     }
-    if (!tt_mem_writable(buf, len)) return ERROR_INVALID_PARAMETER;
+    if (!tt_vm_buf_writable(buf, len)) return ERROR_INVALID_PARAMETER;
     ws_use use(h.get());
     if (!use.ok) return use.oom ? ERROR_NOT_ENOUGH_MEMORY : 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;

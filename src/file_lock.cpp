@@ -71,6 +71,7 @@ static inline kpt kend(uint64_t off, uint64_t len) { return off && len == 0 - of
 struct tt_flock_rec { tt_object *owner; uint64_t off, len; bool excl; ULONG key; kpt max_end; };   /* off + len may be 2^64 */
 /* a thread that waits for another process's lock (fl_wait_other); fd is -1 while it has no descriptor for that */
 struct fl_kwait { int fd = -1; pid_t tid = 0; bool excl = false, listed = false, kicked = false; };
+namespace { struct lk_wait; }
 struct tt_flocks {
     dev_t dev;
     ino_t ino;
@@ -84,7 +85,8 @@ struct tt_flocks {
     int refs = 1;            /* atomic lifetime refcount: table entry + active waiters + pending wakes */
     bool dead = false;       /* last handle closed; removed from flocks_files (l->mu held) */
     std::vector<fl_kwait *> kw;   /* the threads in fl_wait_other (l->mu held) */
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   /* per-file lock guarding r, kfd, hinted, sleepers, dead, kw */
+    lk_wait *async_waiters = nullptr; /* intra-process contended async LockFileEx waiters parked off-thread (l->mu held) */
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   /* per-file lock guarding r, kfd, hinted, sleepers, dead, kw, async_waiters */
     tt_flocks *next_free = nullptr;   /* deferred retire list for async-signal-safe wait_q cancel */
 };   /* one per file */
 struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *); void *ctx; };
@@ -116,9 +118,10 @@ void fl_retire_at_end(void *p)
 }
 /* how a lock request completes: LockFileEx's OVERLAPPED, or NtLockFile's IO_STATUS_BLOCK, event, APC and context */
 struct lk_nt { IO_STATUS_BLOCK_ *io; tt_object *ev; void *apc; void *ctx; };
-/* a lock request that waits on an overlapped handle: a native thread grants it and completes it */
+/* a lock request that waits on an overlapped handle: multiplexed on a pooled native worker */
 struct lk_wait { tt_flocks *l; tt_object *o; OVERLAPPED *ov; lk_nt nt; uint64_t off, len; bool excl; ULONG key; uint64_t issuer;
-                 tt_object *issuer_obj /* a reference to the issuer's thread object, for the APC */; bool cancelled; bool completing; bool busy; };
+                 tt_object *issuer_obj /* a reference to the issuer's thread object, for the APC */; bool cancelled; bool completing; bool busy;
+                 lk_wait *next = nullptr; };
 struct sync_lk_wait { tt_flocks *l; tt_object *o; uint64_t issuer; bool cancelled; fl_kwait kw; };
 static inline void fl_ref(tt_flocks *l) { if (l) __atomic_add_fetch(&l->refs, 1, __ATOMIC_RELAXED); }
 static inline void fl_unref(tt_flocks *l) { if (l && __atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL) == 0) { pthread_mutex_destroy(&l->mu); delete l; } }
@@ -149,6 +152,11 @@ static pthread_mutex_t flocks_map_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t flocks_wait_m = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t flocks_done_gen;                                /* bumped when a lock_waiter finishes completing */
 static bool flocks_cancel_sleepers;                             /* a thread may sleep in tt_flocks_cancel() (flocks_wait_m held) */
+static pthread_mutex_t fl_pool_m = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: never nests flocks_wait_m or l->mu */
+static pthread_cond_t  fl_pool_cv = PTHREAD_COND_INITIALIZER;
+static lk_wait *fl_pool_head = nullptr, *fl_pool_tail = nullptr;
+static int fl_pool_total = 0, fl_pool_idle = 0, fl_pool_blocking = 0;
+static void fl_pool_kick(void);
 static void fl_lock(tt_flocks *l) { pthread_mutex_lock(&l->mu); }
 static void fl_unlock(tt_flocks *l) { pthread_mutex_unlock(&l->mu); }
 namespace { struct FLock { tt_flocks *l; FLock(tt_flocks *x) : l(x) { fl_lock(l); } ~FLock() { fl_unlock(l); } }; }
@@ -156,7 +164,23 @@ static tt_flocks *fl_mark_wake(tt_flocks *l)   /* l->mu held; caller invokes fl_
 {
     if (!l) return nullptr;
     __atomic_add_fetch(&l->wait_gen, 1, __ATOMIC_SEQ_CST);
-    if (!l->sleepers) return nullptr;
+    lk_wait *aw = l->async_waiters;
+    l->async_waiters = nullptr;
+    bool had_aw = aw != nullptr;
+    if (aw) {
+        pthread_mutex_lock(&fl_pool_m);
+        while (aw) {
+            lk_wait *nx = aw->next;
+            aw->next = nullptr;
+            if (fl_pool_tail) fl_pool_tail->next = aw;
+            else fl_pool_head = aw;
+            fl_pool_tail = aw;
+            aw = nx;
+        }
+        pthread_cond_broadcast(&fl_pool_cv);
+        pthread_mutex_unlock(&fl_pool_m);
+    }
+    if (!l->sleepers && !had_aw) return nullptr;
     l->sleepers = false;
     fl_ref(l);
     return l;
@@ -165,6 +189,7 @@ static void fl_wake_now(tt_flocks *l)    /* outside l->mu */
 {
     if (!l) return;
     syscall(SYS_futex, &l->wait_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    fl_pool_kick();
     fl_unref(l);
 }
 static bool fl_mark_done(void)   /* flocks_wait_m held; caller invokes fl_wake_done() after unlocking flocks_wait_m if true */
@@ -1066,12 +1091,83 @@ static void nt_lock_complete(tt_object *o, const lk_nt &nt, NTSTATUS st, tt_thre
     if (nt.apc) tt_apc_let_go(issuer, a);
     else if (port) tt_iocp_post_announced(port, key, nt.ctx, (DWORD)st, 0);
 }
-static void *lock_waiter(void *arg)
+static void *fl_pool_worker(void *);
+static bool fl_pool_spawn_thread(void)
 {
-    lk_wait *w = (lk_wait *)arg;
-    DWORD st;
+    pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int e = pthread_create(&th, &a, fl_pool_worker, nullptr);
+    pthread_attr_destroy(&a);
+    return e == 0;
+}
+static void fl_pool_kick(void)
+{
+    bool spawn = false;
+    pthread_mutex_lock(&fl_pool_m);
+    if (fl_pool_head) {
+        if (fl_pool_idle > 0) pthread_cond_broadcast(&fl_pool_cv);
+        else if (fl_pool_total == 0 || fl_pool_blocking >= fl_pool_total) {
+            fl_pool_total++;
+            spawn = true;
+        }
+    }
+    pthread_mutex_unlock(&fl_pool_m);
+    if (spawn && !fl_pool_spawn_thread()) {
+        pthread_mutex_lock(&fl_pool_m);
+        fl_pool_total--;
+        pthread_mutex_unlock(&fl_pool_m);
+    }
+}
+static bool fl_pool_submit(lk_wait *w)
+{
+    bool spawn = false;
+    bool must_spawn = false;
+    w->next = nullptr;
+    pthread_mutex_lock(&fl_pool_m);
+    if (fl_pool_tail) fl_pool_tail->next = w;
+    else fl_pool_head = w;
+    fl_pool_tail = w;
+    if (fl_pool_idle > 0) {
+        pthread_cond_signal(&fl_pool_cv);
+    } else if (fl_pool_total == 0 || fl_pool_blocking >= fl_pool_total) {
+        fl_pool_total++;
+        spawn = true;
+        must_spawn = true;
+    }
+    pthread_mutex_unlock(&fl_pool_m);
+    if (spawn && !fl_pool_spawn_thread()) {
+        pthread_mutex_lock(&fl_pool_m);
+        fl_pool_total--;
+        bool failed = must_spawn && (fl_pool_total == 0 || fl_pool_blocking >= fl_pool_total);
+        if (failed) {
+            /* Unlink w if it has not been picked up by another worker yet. */
+            lk_wait *prev = nullptr, *cur = fl_pool_head;
+            bool unlinked = false;
+            while (cur) {
+                if (cur == w) {
+                    if (prev) prev->next = cur->next;
+                    else fl_pool_head = cur->next;
+                    if (fl_pool_tail == cur) fl_pool_tail = prev;
+                    cur->next = nullptr;
+                    unlinked = true;
+                    break;
+                }
+                prev = cur;
+                cur = cur->next;
+            }
+            pthread_mutex_unlock(&fl_pool_m);
+            return !unlinked;
+        }
+        pthread_mutex_unlock(&fl_pool_m);
+    }
+    return true;
+}
+static void lock_waiter_run(lk_wait *w)
+{
+    DWORD st = 0;
     int hint_retries = 0;
     fl_kwait kw;
+    bool parked = false;
     fl_lock(w->l);
     for (;;) {
         if (__atomic_load_n(&w->cancelled, __ATOMIC_ACQUIRE) || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) {
@@ -1086,9 +1182,44 @@ static void *lock_waiter(void *arg)
         fl_wait_end(w->l, kw, w->off, w->len, r);
         if (!r) { st = 0; break; }
         if (r == 4) { st = 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */; break; }
+        if (r == 1) {
+            /* Intra-process contention: park off-thread on w->l->async_waiters; unlock/close/cancel wakes via fl_mark_wake. */
+            w->next = w->l->async_waiters;
+            w->l->async_waiters = w;
+            parked = true;
+            break;
+        }
+        /* Cross-process contention (r == 2) or hint sweep (r == 3): ensure another pool worker can drain queued work. */
+        bool need_spawn = false;
+        pthread_mutex_lock(&fl_pool_m);
+        fl_pool_blocking++;
+        if (fl_pool_head && fl_pool_idle == 0 && fl_pool_blocking >= fl_pool_total) {
+            fl_pool_total++;
+            need_spawn = true;
+        }
+        pthread_mutex_unlock(&fl_pool_m);
+        if (need_spawn) {
+            fl_unlock(w->l);
+            if (!fl_pool_spawn_thread()) {
+                pthread_mutex_lock(&fl_pool_m);
+                fl_pool_total--;
+                pthread_mutex_unlock(&fl_pool_m);
+            }
+            fl_lock(w->l);
+            pthread_mutex_lock(&fl_pool_m);
+            fl_pool_blocking--;
+            pthread_mutex_unlock(&fl_pool_m);
+            continue;
+        }
         if (r == 3) fl_wait_hint(w->l, sg);
-        else if (r == 1) fl_wait(w->l);
         else fl_wait_other(w->l, w->o, kw, busy, w->excl);
+        pthread_mutex_lock(&fl_pool_m);
+        fl_pool_blocking--;
+        pthread_mutex_unlock(&fl_pool_m);
+    }
+    if (parked) {
+        fl_unlock(w->l);
+        return;
     }
     __atomic_store_n(&w->completing, true, __ATOMIC_RELEASE);
     fl_unlock(w->l);
@@ -1111,7 +1242,38 @@ static void *lock_waiter(void *arg)
     if (w->issuer_obj) tt_object_release(w->issuer_obj);
     fl_unref(w->l);
     delete w;
-    return NULL;
+}
+static void *fl_pool_worker(void *)
+{
+    for (;;) {
+        lk_wait *w = nullptr;
+        pthread_mutex_lock(&fl_pool_m);
+        while (!fl_pool_head) {
+            if (tt_process_only_exiter()) {
+                fl_pool_total--;
+                pthread_mutex_unlock(&fl_pool_m);
+                return NULL;
+            }
+            struct timespec ts = {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += 10;
+            fl_pool_idle++;
+            int rc = pthread_cond_clockwait(&fl_pool_cv, &fl_pool_m, CLOCK_MONOTONIC, &ts);
+            fl_pool_idle--;
+            if (rc == ETIMEDOUT && !fl_pool_head &&
+                (fl_pool_total > 1 || !__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE))) {
+                fl_pool_total--;
+                pthread_mutex_unlock(&fl_pool_m);
+                return NULL;
+            }
+        }
+        w = fl_pool_head;
+        fl_pool_head = w->next;
+        if (!fl_pool_head) fl_pool_tail = nullptr;
+        w->next = nullptr;
+        pthread_mutex_unlock(&fl_pool_m);
+        lock_waiter_run(w);
+    }
 }
 /* the file object of a lock call: a data file opened with FILE_READ_DATA or FILE_WRITE_DATA */
 static tt::Ref lock_target(HANDLE h)
@@ -1367,11 +1529,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
                 tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 995 /* ERROR_OPERATION_ABORTED */);
                 return FALSE;
             }
-            pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
-            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-            int e = pthread_create(&th, &a, lock_waiter, w);
-            pthread_attr_destroy(&a);
-            if (e) {
+            if (!fl_pool_submit(w)) {
                 bool wake_done = false;
                 {
                     tt::ScopedLock wg(flocks_wait_m);

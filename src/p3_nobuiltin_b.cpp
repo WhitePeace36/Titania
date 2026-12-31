@@ -27,6 +27,7 @@
 #include "crypt_int.h"
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/param_build.h>
@@ -331,17 +332,26 @@ struct ScKeyObj {
     BYTE      rc4_s[256] = {};
     unsigned  rc4_i = 0, rc4_j = 0;
     bool      rc4_init = false;
+    /* Cached pre-keyed symmetric cipher contexts (guarded by ctx_mtx) */
+    pthread_mutex_t ctx_mtx = PTHREAD_MUTEX_INITIALIZER;
+    EVP_CIPHER_CTX *enc_ctx = nullptr;
+    EVP_CIPHER_CTX *dec_ctx = nullptr;
+    const EVP_CIPHER *enc_cipher = nullptr;
+    const EVP_CIPHER *dec_cipher = nullptr;
     bool      is_rsa() const { return algid == SC_CALG_RSA_KEYX || algid == SC_CALG_RSA_SIGN; }
 
     ScKeyObj() = default;
     ~ScKeyObj()
     {
+        if (enc_ctx) EVP_CIPHER_CTX_free(enc_ctx);
+        if (dec_ctx) EVP_CIPHER_CTX_free(dec_ctx);
         if (!key_bytes.empty()) explicit_bzero(key_bytes.data(), key_bytes.size());
         if (!iv.empty()) explicit_bzero(iv.data(), iv.size());
         if (!cbc_iv.empty()) explicit_bzero(cbc_iv.data(), cbc_iv.size());
         if (!salt.empty()) explicit_bzero(salt.data(), salt.size());
         explicit_bzero(rc4_s, sizeof(rc4_s));
         if (pkey) EVP_PKEY_free(pkey);
+        pthread_mutex_destroy(&ctx_mtx);
     }
     ScKeyObj(const ScKeyObj &) = delete;
     ScKeyObj &operator=(const ScKeyObj &) = delete;
@@ -482,10 +492,16 @@ static bool sc_sym_key_len_valid(DWORD algid, size_t len)
 struct ScWipedBuf {
     BYTE *p = nullptr;
     size_t n = 0;
+    BYTE inline_buf[4096];
     bool alloc(size_t sz)
     {
         reset();
         if (!sz) return true;
+        if (sz <= sizeof(inline_buf)) {
+            p = inline_buf;
+            n = sz;
+            return true;
+        }
         p = static_cast<BYTE *>(malloc(sz));
         if (!p) return false;
         n = sz;
@@ -493,7 +509,12 @@ struct ScWipedBuf {
     }
     void reset()
     {
-        if (p) { explicit_bzero(p, n); free(p); p = nullptr; n = 0; }
+        if (p) {
+            explicit_bzero(p, n);
+            if (p != inline_buf) free(p);
+            p = nullptr;
+            n = 0;
+        }
     }
     ~ScWipedBuf() { reset(); }
     ScWipedBuf() = default;
@@ -547,19 +568,82 @@ static void sc_rc4_crypt(ScKeyObj &k, BYTE *buf, size_t n, bool final_block)
     if (final_block) k.rc4_init = false;
 }
 
-static EVP_CIPHER *sc_fetch_cipher(DWORD algid, DWORD mode)
+static const char *const kScCipherNames[] = {
+    "AES-128-CBC", "AES-128-ECB",
+    "AES-192-CBC", "AES-192-ECB",
+    "AES-256-CBC", "AES-256-ECB",
+    "DES-EDE3-CBC", "DES-EDE3-ECB",
+    "DES-EDE-CBC", "DES-EDE-ECB",
+    "DES-CBC", "DES-ECB",
+    "RC2-CBC", "RC2-ECB",
+};
+static constexpr int kScCipherCount = (int)(sizeof(kScCipherNames) / sizeof(kScCipherNames[0]));
+static std::atomic<EVP_CIPHER *> g_sc_cipher_cache[kScCipherCount];
+static std::atomic<EVP_MAC *> g_sc_hmac_cache { nullptr };
+
+static const EVP_CIPHER *sc_fetch_cipher(DWORD algid, DWORD mode)
 {
-    bool ecb = (mode == 2u);
+    int idx = -1;
     switch (algid) {
-    case SC_CALG_AES_128:  return cr::cipher_fetch(ecb ? "AES-128-ECB" : "AES-128-CBC");
-    case SC_CALG_AES_192:  return cr::cipher_fetch(ecb ? "AES-192-ECB" : "AES-192-CBC");
-    case SC_CALG_AES_256:  return cr::cipher_fetch(ecb ? "AES-256-ECB" : "AES-256-CBC");
-    case SC_CALG_3DES:     return cr::cipher_fetch(ecb ? "DES-EDE3-ECB" : "DES-EDE3-CBC");
-    case SC_CALG_3DES_112: return cr::cipher_fetch(ecb ? "DES-EDE-ECB" : "DES-EDE-CBC");
-    case SC_CALG_DES:      return cr::cipher_fetch(ecb ? "DES-ECB" : "DES-CBC");
-    case SC_CALG_RC2:      return cr::cipher_fetch(ecb ? "RC2-ECB" : "RC2-CBC");
+    case SC_CALG_AES_128:  idx = 0; break;
+    case SC_CALG_AES_192:  idx = 2; break;
+    case SC_CALG_AES_256:  idx = 4; break;
+    case SC_CALG_3DES:     idx = 6; break;
+    case SC_CALG_3DES_112: idx = 8; break;
+    case SC_CALG_DES:      idx = 10; break;
+    case SC_CALG_RC2:      idx = 12; break;
     default:               return nullptr;
     }
+    if (mode == 2u) idx++;
+    EVP_CIPHER *c = g_sc_cipher_cache[idx].load(std::memory_order_acquire);
+    if (c) return c;
+    c = cr::cipher_fetch(kScCipherNames[idx]);
+    if (!c) return nullptr;
+    EVP_CIPHER *exp = nullptr;
+    if (!g_sc_cipher_cache[idx].compare_exchange_strong(exp, c)) { EVP_CIPHER_free(c); c = exp; }
+    return c;
+}
+
+static const EVP_MAC *sc_hmac_mac()
+{
+    EVP_MAC *m = g_sc_hmac_cache.load(std::memory_order_acquire);
+    if (m) return m;
+    m = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    if (!m) return nullptr;
+    EVP_MAC *exp = nullptr;
+    if (!g_sc_hmac_cache.compare_exchange_strong(exp, m)) { EVP_MAC_free(m); m = exp; }
+    return m;
+}
+
+static EVP_CIPHER_CTX *sc_key_ctx_locked(ScKeyObj &k, const EVP_CIPHER *ciph, bool enc, const BYTE *iv)
+{
+    EVP_CIPHER_CTX *&slot = enc ? k.enc_ctx : k.dec_ctx;
+    const EVP_CIPHER *&cached = enc ? k.enc_cipher : k.dec_cipher;
+    if (slot && cached == ciph) {
+        if ((enc ? EVP_EncryptInit_ex(slot, nullptr, nullptr, nullptr, iv)
+                 : EVP_DecryptInit_ex(slot, nullptr, nullptr, nullptr, iv)) == 1)
+            return slot;
+        EVP_CIPHER_CTX_free(slot);
+        slot = nullptr;
+        cached = nullptr;
+    }
+    if (!slot) slot = EVP_CIPHER_CTX_new();
+    else EVP_CIPHER_CTX_reset(slot);
+    cached = nullptr;
+    if (!slot) return nullptr;
+    bool ok = (enc ? EVP_EncryptInit_ex(slot, ciph, nullptr, nullptr, nullptr)
+                   : EVP_DecryptInit_ex(slot, ciph, nullptr, nullptr, nullptr)) == 1;
+    if (ok && k.algid == SC_CALG_RC2)
+        ok = EVP_CIPHER_CTX_set_key_length(slot, (int)k.key_bytes.size()) == 1;
+    if (ok) ok = (enc ? EVP_EncryptInit_ex(slot, nullptr, nullptr, k.key_bytes.data(), iv)
+                      : EVP_DecryptInit_ex(slot, nullptr, nullptr, k.key_bytes.data(), iv)) == 1;
+    if (!ok) {
+        EVP_CIPHER_CTX_free(slot);
+        slot = nullptr;
+        return nullptr;
+    }
+    cached = ciph;
+    return slot;
 }
 
 static EVP_PKEY *sc_gen_rsa(unsigned bits)
@@ -586,13 +670,25 @@ static bool sc_finalize_hash_locked(ScHashObj &h)
     if (h.finalized) return true;
     if (h.algid == SC_CALG_HMAC) {
         const EVP_MD *md = sc_evp_md(h.hmac_algid);
-        if (!md) return false;
-        unsigned int out_len = 0;
+        const EVP_MAC *mac = md ? sc_hmac_mac() : nullptr;
+        if (!mac) return false;
+        EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(const_cast<EVP_MAC *>(mac));
+        if (!mctx) return false;
+        OSSL_PARAM params[2] = {
+            OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0),
+            OSSL_PARAM_construct_end()
+        };
+        static const BYTE empty = 0;
+        const BYTE *kp = h.hmac_key.empty() ? &empty : h.hmac_key.data();
+        size_t out_len = 0;
         BYTE buf[EVP_MAX_MD_SIZE];
-        if (!HMAC(md, h.hmac_key.data(), (int)h.hmac_key.size(),
-                  reinterpret_cast<const unsigned char *>(h.hmac_data.data()), h.hmac_data.size(), buf, &out_len))
-            return false;
+        bool ok = EVP_MAC_init(mctx, kp, h.hmac_key.size(), params) == 1 &&
+                  (!h.hmac_data.size() || EVP_MAC_update(mctx, reinterpret_cast<const unsigned char *>(h.hmac_data.data()), h.hmac_data.size()) == 1) &&
+                  EVP_MAC_final(mctx, buf, &out_len, sizeof(buf)) == 1;
+        EVP_MAC_CTX_free(mctx);
+        if (!ok) { ERR_clear_error(); return false; }
         h.digest.assign(buf, buf + out_len);
+        explicit_bzero(buf, out_len);
         h.finalized = true;
         return true;
     }
@@ -1688,31 +1784,34 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     }
     if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
-    EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
+    const EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
     if (!ciph) return sc_fail(SC_NTE_BAD_ALGID);
-    EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
-    if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
 
     size_t out_total = 0;
     int out2 = 0;
-    bool ok = EVP_EncryptInit_ex(cctx, ciph, nullptr, nullptr, nullptr) == 1;
-    if (ok && k->algid == SC_CALG_RC2)
-        ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)k->key_bytes.size()) == 1;
-    if (ok) ok = EVP_EncryptInit_ex(cctx, nullptr, nullptr, k->key_bytes.data(), iv_local.data()) == 1;
-    if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
-    for (DWORD off = 0; ok && off < in_len; ) {
-        DWORD step = std::min<DWORD>(in_len - off, 0x40000000u);
-        int out1 = 0;
-        ok = EVP_EncryptUpdate(cctx, out.p + out_total, &out1, plain.p + off, (int)step) == 1;
-        if (ok) out_total += (size_t)out1;
-        off += step;
+    bool ok = false;
+    {
+        tt::ScopedLock clk(k->ctx_mtx);
+        EVP_CIPHER_CTX *cctx = sc_key_ctx_locked(*k, ciph, true, iv_local.data());
+        ok = cctx != nullptr;
+        if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
+        for (DWORD off = 0; ok && off < in_len; ) {
+            DWORD step = std::min<DWORD>(in_len - off, 0x40000000u);
+            int out1 = 0;
+            ok = EVP_EncryptUpdate(cctx, out.p + out_total, &out1, plain.p + off, (int)step) == 1;
+            if (ok) out_total += (size_t)out1;
+            off += step;
+        }
+        if (ok && Final) {
+            ok = EVP_EncryptFinal_ex(cctx, out.p + out_total, &out2) == 1;
+            if (ok) out_total += (size_t)out2;
+        }
+        if (!ok && k->enc_ctx) {
+            EVP_CIPHER_CTX_free(k->enc_ctx);
+            k->enc_ctx = nullptr;
+            k->enc_cipher = nullptr;
+        }
     }
-    if (ok && Final) {
-        ok = EVP_EncryptFinal_ex(cctx, out.p + out_total, &out2) == 1;
-        if (ok) out_total += (size_t)out2;
-    }
-    EVP_CIPHER_CTX_free(cctx);
-    EVP_CIPHER_free(ciph);
     if (!ok) return sc_fail(SC_NTE_FAIL);
 
     DWORD total = (DWORD)out_total;
@@ -1812,31 +1911,34 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     }
     if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
-    EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
+    const EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
     if (!ciph) return sc_fail(SC_NTE_BAD_ALGID);
-    EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
-    if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
 
     size_t out_total = 0;
     int out2 = 0;
-    bool ok = EVP_DecryptInit_ex(cctx, ciph, nullptr, nullptr, nullptr) == 1;
-    if (ok && k->algid == SC_CALG_RC2)
-        ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)k->key_bytes.size()) == 1;
-    if (ok) ok = EVP_DecryptInit_ex(cctx, nullptr, nullptr, k->key_bytes.data(), iv_local.data()) == 1;
-    if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
-    for (DWORD off = 0; ok && off < in_len; ) {
-        DWORD step = std::min<DWORD>(in_len - off, 0x40000000u);
-        int out1 = 0;
-        ok = EVP_DecryptUpdate(cctx, out.p + out_total, &out1, enc.p + off, (int)step) == 1;
-        if (ok) out_total += (size_t)out1;
-        off += step;
+    bool ok = false;
+    {
+        tt::ScopedLock clk(k->ctx_mtx);
+        EVP_CIPHER_CTX *cctx = sc_key_ctx_locked(*k, ciph, false, iv_local.data());
+        ok = cctx != nullptr;
+        if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
+        for (DWORD off = 0; ok && off < in_len; ) {
+            DWORD step = std::min<DWORD>(in_len - off, 0x40000000u);
+            int out1 = 0;
+            ok = EVP_DecryptUpdate(cctx, out.p + out_total, &out1, enc.p + off, (int)step) == 1;
+            if (ok) out_total += (size_t)out1;
+            off += step;
+        }
+        if (ok && Final) {
+            ok = EVP_DecryptFinal_ex(cctx, out.p + out_total, &out2) == 1;
+            if (ok) out_total += (size_t)out2;
+        }
+        if (!ok && k->dec_ctx) {
+            EVP_CIPHER_CTX_free(k->dec_ctx);
+            k->dec_ctx = nullptr;
+            k->dec_cipher = nullptr;
+        }
     }
-    if (ok && Final) {
-        ok = EVP_DecryptFinal_ex(cctx, out.p + out_total, &out2) == 1;
-        if (ok) out_total += (size_t)out2;
-    }
-    EVP_CIPHER_CTX_free(cctx);
-    EVP_CIPHER_free(ciph);
     if (!ok) return sc_fail(SC_NTE_BAD_DATA);
 
     {
