@@ -455,17 +455,45 @@ struct LayoutLock : tt::CallMutex {
     }
 };
 static LayoutLock::Outer *g_dw_outer_retire_head = nullptr;
+static void drain_retired_dw_outers();
+TT_RETIRE_DRAIN_HOOK(g_dw_outer_retire_hook, drain_retired_dw_outers)
+static void repush_retired_dw_outers(void *p)
+{
+    auto *list = static_cast<LayoutLock::Outer *>(p);
+    if (!list) return;
+    LayoutLock::Outer *tail = list;
+    while (tail->next) tail = tail->next;
+    LayoutLock::Outer *head = __atomic_load_n(&g_dw_outer_retire_head, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_dw_outer_retire_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dw_outer_retire_hook);
+}
 static void drain_retired_dw_outers()
 {
-    if (!__atomic_load_n(&g_dw_outer_retire_head, __ATOMIC_ACQUIRE)) return;
-    LayoutLock::Outer *list = __atomic_exchange_n(&g_dw_outer_retire_head, (LayoutLock::Outer *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        LayoutLock::Outer *next = list->next;
-        delete list;
-        list = next;
+    if (__builtin_expect(!__atomic_load_n(&g_dw_outer_retire_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dw_outer_retire_hook);
+        return;
     }
+    tt::UnwindUndo repush_u(nullptr, repush_retired_dw_outers, /*at_end=*/true);
+    LayoutLock::Outer *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_dw_outer_retire_head, (LayoutLock::Outer *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        LayoutLock::Outer *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush_u.held(list);
+        }
+        delete cur;
+    }
+    repush_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_dw_outer_retire_hook, drain_retired_dw_outers)
 static void retire_dw_outer(LayoutLock::Outer *o)
 {
     if (!o) return;

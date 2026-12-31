@@ -364,6 +364,59 @@ bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0
     return true;
 }
 
+struct SentAsyncPool {
+    static constexpr unsigned CAP = 64u;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt_sent *head = nullptr;
+    unsigned cnt = 0;
+    bool dead = false;
+    ~SentAsyncPool()
+    {
+        tt_sent *list = nullptr;
+        {
+            tt::ScopedLock lk(mu);
+            dead = true;
+            list = head;
+            head = nullptr;
+            cnt = 0;
+        }
+        while (tt_sent *s = list) { list = s->next; free(s); }
+    }
+    tt_sent *alloc()
+    {
+        tt_sent *s = nullptr;
+        {
+            tt::ScopedLock lk(mu);
+            if (head) { s = head; head = s->next; cnt--; }
+        }
+        if (s) {
+            memset(s, 0, sizeof *s);
+            return s;
+        }
+        return (tt_sent *)calloc(1, sizeof(tt_sent));
+    }
+    void release(tt_sent *s)
+    {
+        if (!s) return;
+        if (tt_unwind_ending) {
+            if (tt_mutex_trylock_plain(&mu) == 0) {
+                if (!dead && cnt < CAP) { s->next = head; head = s; cnt++; tt_mutex_unlock_plain(&mu); return; }
+                tt_mutex_unlock_plain(&mu);
+            }
+            free(s);
+            return;
+        }
+        {
+            tt::ScopedLock lk(mu);
+            if (!dead && cnt < CAP) { s->next = head; head = s; cnt++; return; }
+        }
+        free(s);
+    }
+};
+static SentAsyncPool g_sent_async_pool;
+tt_sent *tt_user32::sent_async_alloc(void) { return g_sent_async_pool.alloc(); }
+void tt_user32::sent_async_free(tt_sent *s) { g_sent_async_pool.release(s); }
+
 /* SendNotifyMessage / SendMessageCallback: the own thread's window runs the message at once; another
  * thread's gets it as a sent message without the sender waiting */
 static WINAPI BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from, bool broadcast = false)
@@ -400,7 +453,7 @@ static WINAPI BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_
         return TRUE;
     }
     if (!win->thread) return TRUE;
-    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    tt_sent *s = sent_async_alloc();
     if (!s) return FALSE;
     /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
      * pinned, so it is never recycled for another thread meanwhile (review 100 F2: a freed sender was dereferenced) */

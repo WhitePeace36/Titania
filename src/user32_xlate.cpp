@@ -1300,7 +1300,7 @@ struct sent_deferred {
     void run() const
     {
         if (queue_cb) queue_sent(queue_cb->sender, queue_cb);
-        if (free_raw) free(free_raw);
+        if (free_raw) sent_async_free(free_raw);
         if (free_local) free_local_sent(free_local);
         if (xunref) sent_xunref(xunref);
     }
@@ -1481,7 +1481,7 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
             SENDASYNCPROC_ cb = s->cb; HWND sh = s->hwnd; UINT sm = s->msg; ULONG_PTR cd = s->cb_data; LRESULT sr = s->result;
             taken.leave();
             if (frame) frame_recycle(frame);
-            free(s);
+            sent_async_free(s);
             if (cb && tt_code_callable((const void *)cb)) {
                 { tt::AppCall app; cb(sh, sm, cd, sr); }
                 tt_undo_left_below();   /* drain stale entries left by cb() while preserving same-frame kernel */

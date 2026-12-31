@@ -26,6 +26,7 @@
 #include "util/peek_len.h"
 #include "util/named_object.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/code_ptr.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
@@ -9351,19 +9352,42 @@ uint64_t clock_ns(clockid_t c) { timespec t; clock_gettime(c, &t); return (uint6
 static rswap *g_rswap_retired_head = nullptr;
 static void rswap_drain_retired(void);
 TT_RETIRE_DRAIN_HOOK(g_rswap_drain_hook, rswap_drain_retired)
+static void rswap_repush_retired(void *p)
+{
+    auto *list = static_cast<rswap *>(p);
+    if (!list) return;
+    rswap *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    rswap *head = __atomic_load_n(&g_rswap_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_rswap_retired_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rswap_drain_hook);
+}
 static void rswap_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_rswap_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_rswap_drain_hook);
         return;
     }
-    rswap *list = __atomic_exchange_n(&g_rswap_retired_head, (rswap *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        rswap *nx = list->next_retired;
-        delete list;
-        list = nx;
+    tt::UnwindUndo repush_u(nullptr, rswap_repush_retired, /*at_end=*/true);
+    rswap *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_rswap_retired_head, (rswap *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
     }
+    while (list) {
+        rswap *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush_u.held(list);
+        }
+        delete cur;
+    }
+    repush_u.end();
 }
 static void rswap_retire_delete(rswap *r)
 {

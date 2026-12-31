@@ -27777,3 +27777,14 @@ src/user32_hooks.cpp                   ^test_h65_p3_av_dlk_1440\b
 src/xaudio2.cpp                        ^test_h65_p3_av_dlk_1440\b
 src/hid.cpp                            ^test_h65_p3_av_dlk_1440\b
 tests/test_h65_p3_av_dlk_1440.c        ^test_h65_p3_av_dlk_1440\b
+src/treeview.cpp                       ^test_h63_65_p3_perf_1440\b
+src/vulkan.cpp                         ^test_h63_65_p3_perf_1440\b
+src/file_lock.cpp                      ^test_h63_65_p3_perf_1440\b
+src/ntdll_trace_ext.cpp                ^test_h63_65_p3_perf_1440\b
+src/dwrite_layout.cpp                  ^test_h63_65_p3_perf_1440\b
+src/user32_internal.h                  ^test_h63_65_p3_perf_1440\b
+src/user32_msg.cpp                     ^test_h63_65_p3_perf_1440\b
+src/user32_window.cpp                  ^test_h63_65_p3_perf_1440\b
+src/user32_xlate.cpp                   ^test_h63_65_p3_perf_1440\b
+src/directml.cpp                       ^test_h63_65_p3_perf_1440\b
+tests/test_h63_65_p3_perf_1440.c       ^test_h63_65_p3_perf_1440\b

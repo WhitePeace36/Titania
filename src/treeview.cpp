@@ -233,15 +233,42 @@ struct treeview : tt::ctl_base {
 treeview *g_tv_retired_head = nullptr;
 void tv_drain_retired(void);
 TT_RETIRE_DRAIN_HOOK(g_tv_drain_hook, tv_drain_retired)
+void tv_repush_retired(void *p)
+{
+    auto *list = static_cast<treeview *>(p);
+    if (!list) return;
+    treeview *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    treeview *h = __atomic_load_n(&g_tv_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_tv_retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_tv_drain_hook);
+}
 void tv_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_tv_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_tv_drain_hook);
         return;
     }
-    treeview *list = __atomic_exchange_n(&g_tv_retired_head, (treeview *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { treeview *nx = list->next_retired; delete list; list = nx; }
+    tt::UnwindUndo repush_u(nullptr, tv_repush_retired, /*at_end=*/true);
+    treeview *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_tv_retired_head, (treeview *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        treeview *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush_u.held(list);
+        }
+        delete cur;
+    }
+    repush_u.end();
 }
 void tv_retire(treeview *t)
 {

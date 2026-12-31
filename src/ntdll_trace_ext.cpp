@@ -417,24 +417,53 @@ pthread_mutex_t g_trace_db_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<RTL_TRACE_DATABASE_ *> g_trace_dbs;
 RTL_TRACE_DATABASE_ *g_retired_trace_dbs = nullptr;
 
+void drain_retired_trace_dbs();
+TT_RETIRE_DRAIN_HOOK(g_trace_db_drain_hook, drain_retired_trace_dbs)
+
+void repush_retired_trace_dbs(void *p)
+{
+    auto *list = static_cast<RTL_TRACE_DATABASE_ *>(p);
+    if (!list) return;
+    RTL_TRACE_DATABASE_ *tail = list;
+    while (tail->RetiredNext) tail = tail->RetiredNext;
+    {
+        tt::PlainLock l(g_trace_db_lock);
+        tail->RetiredNext = g_retired_trace_dbs;
+        __atomic_store_n(&g_retired_trace_dbs, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_trace_db_drain_hook);
+}
+
 void drain_retired_trace_dbs()
 {
+    if (__builtin_expect(!__atomic_load_n(&g_retired_trace_dbs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_trace_db_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_u(nullptr, repush_retired_trace_dbs, /*at_end=*/true);
     RTL_TRACE_DATABASE_ *list = nullptr;
     {
         tt::ScopedLock l(g_trace_db_lock);
         list = g_retired_trace_dbs;
-        g_retired_trace_dbs = nullptr;
+        __atomic_store_n(&g_retired_trace_dbs, (RTL_TRACE_DATABASE_ *)nullptr, __ATOMIC_RELEASE);
         for (RTL_TRACE_DATABASE_ *db = list; db; db = db->RetiredNext)
             g_trace_dbs.erase(db);
+        repush_u.held(list);
     }
     while (list) {
-        RTL_TRACE_DATABASE_ *nxt = list->RetiredNext;
-        list->RetiredNext = nullptr;
-        tt_heap_free(list);
-        list = nxt;
+        RTL_TRACE_DATABASE_ *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->RetiredNext;
+            cur->RetiredNext = nullptr;
+            repush_u.held(list);
+        }
+        cur->Lock.~CallMutex();
+        tt_heap_free(cur);
     }
+    repush_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_trace_db_drain_hook, drain_retired_trace_dbs)
 
 bool acquire_trace_db(RTL_TRACE_DATABASE_ *db, bool allow_destroying = false)
 {
@@ -476,7 +505,7 @@ void release_trace_db_undo(void *p)
         tt::PlainLock l(g_trace_db_lock);
         if (--db->Refs == 0) {
             db->RetiredNext = g_retired_trace_dbs;
-            g_retired_trace_dbs = db;
+            __atomic_store_n(&g_retired_trace_dbs, db, __ATOMIC_RELEASE);
             retired = true;
         }
     }

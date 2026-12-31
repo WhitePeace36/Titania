@@ -2061,7 +2061,53 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         tt::ComBox<tt::IUnknown> disp;
         std::vector<BoundSlot>   ins, outs;
         BoundSlot                tmp, pers;
+        BindDropState           *free_next = nullptr;
     };
+    struct BindStatePool {
+        static constexpr unsigned CAP = 16u;
+        static constexpr size_t VEC_CAP_LIMIT = 64u;
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        BindDropState *head = nullptr;
+        unsigned cnt = 0;
+        bool dead = false;
+        ~BindStatePool()
+        {
+            BindDropState *list = nullptr;
+            {
+                tt::ScopedLock lk(mu);
+                dead = true;
+                list = head;
+                head = nullptr;
+                cnt = 0;
+            }
+            while (BindDropState *st = list) { list = st->free_next; delete st; }
+        }
+        BindDropState *alloc()
+        {
+            BindDropState *st = nullptr;
+            {
+                tt::ScopedLock lk(mu);
+                if (head) { st = head; head = st->free_next; st->free_next = nullptr; cnt--; }
+            }
+            return st ? st : new (std::nothrow) BindDropState();
+        }
+        void release(BindDropState *st)
+        {
+            if (!st) return;
+            st->tmp.offset = 0; st->tmp.size = 0;
+            st->pers.offset = 0; st->pers.size = 0;
+            if (st->ins.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->ins);
+            if (st->outs.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->outs);
+            {
+                tt::ScopedLock lk(mu);
+                if (!dead && cnt < CAP) { st->free_next = head; head = st; cnt++; return; }
+            }
+            delete st;
+        }
+    };
+    static BindStatePool bind_pool_;
+    static BindDropState *alloc_bind_state() { return bind_pool_.alloc(); }
+    static void recycle_bind_state(BindDropState *st) { bind_pool_.release(st); }
     static void drop_bind_state(void *p)
     {
         auto *st = static_cast<BindDropState *>(p);
@@ -2073,32 +2119,38 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         if (st->tmp.res)  st->tmp.res.reset();
         if (st->disp)     st->disp.reset();
         re_guard.end();
-        delete st;
+        recycle_bind_state(st);
     }
 
     static BindDropState *parse_bindings_state(UINT32 count, const DML_BINDING_DESC *descs)
     {
-        auto *st = new (std::nothrow) BindDropState();
+        auto *st = alloc_bind_state();
         if (!st) return nullptr;
         if (count == 0) return st;
         if (!descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC))) {
-            delete st;
+            recycle_bind_state(st);
             return nullptr;
         }
         struct RawBind { tt::IUnknown *buf; UINT64 off, sz; };
         size_t raw_cb = 0, ins_cb = 0;
         if (!tt::checked_mul((size_t)count, sizeof(RawBind), &raw_cb) ||
             !tt::checked_mul((size_t)count, sizeof(BoundSlot), &ins_cb)) {
-            delete st;
+            recycle_bind_state(st);
             return nullptr;
         }
-        RawBind *raw = new (std::nothrow) RawBind[count];
-        if (!raw) { delete st; return nullptr; }
+        RawBind stack_raw[8];
+        RawBind *heap_raw = nullptr;
+        RawBind *raw = stack_raw;
+        if (count > 8) {
+            heap_raw = new (std::nothrow) RawBind[count];
+            if (!heap_raw) { recycle_bind_state(st); return nullptr; }
+            raw = heap_raw;
+        }
         /* Pre-verify fallible capacity for st->ins before std::vector::reserve (under -fno-exceptions). */
-        if (!tt::try_alloc_probe(ins_cb)) { delete[] raw; delete st; return nullptr; }
+        if (st->ins.capacity() < count && !tt::try_alloc_probe(ins_cb)) { delete[] heap_raw; recycle_bind_state(st); return nullptr; }
         for (UINT32 i = 0; i < count; ++i) {
             DML_BINDING_DESC d = {};
-            if (!tt_probe_peek_copy(&d, descs + i, sizeof(d))) { delete[] raw; delete st; return nullptr; }
+            if (!tt_probe_peek_copy(&d, descs + i, sizeof(d))) { delete[] heap_raw; recycle_bind_state(st); return nullptr; }
             RawBind rb = { nullptr, 0, 0 };
             if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc) {
                 DML_BUFFER_BINDING bb = {};
@@ -2108,9 +2160,9 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
             }
             raw[i] = rb;
         }
-        st->ins.reserve(count);
+        if (st->ins.capacity() < count) st->ins.reserve(count);
         tt::UnwindUndo st_undo(st, drop_bind_state);
-        tt::UnwindUndo raw_undo(raw, [](void *p) { delete[] static_cast<RawBind *>(p); });
+        tt::UnwindUndo raw_undo(heap_raw, [](void *p) { delete[] static_cast<RawBind *>(p); });
         for (UINT32 i = 0; i < count; ++i) {
             const RawBind &rb = raw[i];
             BoundSlot slot = {};
@@ -2122,7 +2174,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
             st->ins.push_back(std::move(slot));
         }
         raw_undo.end();
-        delete[] raw;
+        delete[] heap_raw;
         st_undo.end();
         return st;
     }
@@ -2162,7 +2214,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
     {
         tt::SelfPin<DmlBindingTable> self_pin(this);
         BoundSlot next = parse_single(binding);
-        auto *st = new (std::nothrow) BindDropState();
+        auto *st = alloc_bind_state();
         {
             tt::ScopedLock lk(lock_);
             BoundSlot &dst = is_pers ? persistent_ : temp_;
@@ -2217,11 +2269,11 @@ public:
     HRESULT WINAPI Reset(const DML_BINDING_TABLE_DESC *desc) override
     {
         tt::SelfPin<DmlBindingTable> self_pin(this);
-        auto *st = new (std::nothrow) BindDropState();
+        auto *st = alloc_bind_state();
         if (!st) return E_OUTOFMEMORY;
         tt::ComBox<tt::IUnknown> next_disp;
         if (desc) {
-            if (!tt_probe_read_obj(desc)) { delete st; return E_POINTER; }
+            if (!tt_probe_read_obj(desc)) { recycle_bind_state(st); return E_POINTER; }
             DML_BINDING_TABLE_DESC d = {};
             memcpy(&d, desc, sizeof(d));
             if (d.Dispatchable) {
@@ -2230,7 +2282,7 @@ public:
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLCompiledOperator *>(co.get()));
                 } else {
                     auto init = DmlOperatorInitializer::acquire(d.Dispatchable);
-                    if (!init) { delete st; return E_INVALIDARG; }
+                    if (!init) { recycle_bind_state(st); return E_INVALIDARG; }
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
                 }
             }
@@ -2277,7 +2329,55 @@ public:
         std::vector<MappedBinding>      m_ins, m_outs;
         std::vector<size_t>             staged_ins, staged_outs;
         bool                            executed = false;
+        DispatchState                  *free_next = nullptr;
     };
+    struct DispatchStatePool {
+        static constexpr unsigned CAP = 16u;
+        static constexpr size_t VEC_CAP_LIMIT = 64u;
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        DispatchState *head = nullptr;
+        unsigned cnt = 0;
+        bool dead = false;
+        ~DispatchStatePool()
+        {
+            DispatchState *list = nullptr;
+            {
+                tt::ScopedLock lk(mu);
+                dead = true;
+                list = head;
+                head = nullptr;
+                cnt = 0;
+            }
+            while (DispatchState *st = list) { list = st->free_next; delete st; }
+        }
+        DispatchState *alloc()
+        {
+            DispatchState *st = nullptr;
+            {
+                tt::ScopedLock lk(mu);
+                if (head) { st = head; head = st->free_next; st->free_next = nullptr; cnt--; }
+            }
+            return st ? st : new (std::nothrow) DispatchState();
+        }
+        void release(DispatchState *st)
+        {
+            if (!st) return;
+            if (st->ins.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->ins);
+            if (st->outs.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->outs);
+            if (st->m_ins.capacity() > VEC_CAP_LIMIT) std::vector<MappedBinding>().swap(st->m_ins);
+            if (st->m_outs.capacity() > VEC_CAP_LIMIT) std::vector<MappedBinding>().swap(st->m_outs);
+            if (st->staged_ins.capacity() > VEC_CAP_LIMIT) std::vector<size_t>().swap(st->staged_ins);
+            if (st->staged_outs.capacity() > VEC_CAP_LIMIT) std::vector<size_t>().swap(st->staged_outs);
+            {
+                tt::ScopedLock lk(mu);
+                if (!dead && cnt < CAP) { st->free_next = head; head = st; cnt++; return; }
+            }
+            delete st;
+        }
+    };
+    static DispatchStatePool dispatch_pool_;
+    static DispatchState *alloc_dispatch_state() { return dispatch_pool_.alloc(); }
+    static void recycle_dispatch_state(DispatchState *st) { dispatch_pool_.release(st); }
     static void dispatch_cleanup(void *p);
 
     void WINAPI RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
@@ -2946,28 +3046,53 @@ void DmlCommandRecorder::destroy(void *p)
 }
 HRESULT WINAPI DmlCommandRecorder::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
 
+DmlBindingTable::BindStatePool DmlBindingTable::bind_pool_;
+DmlCommandRecorder::DispatchStatePool DmlCommandRecorder::dispatch_pool_;
+
 void DmlCommandRecorder::dispatch_cleanup(void *p)
 {
     auto *st = static_cast<DispatchState *>(p);
-    if (!st) return;
+    if (!st || tt_unwind_ending) return;
     tt::UnwindUndo re_guard(st, dispatch_cleanup);
-    for (size_t i = st->m_outs.size(); i--;)
-        unmap_binding(st->m_outs[i], st->executed);
-    for (size_t i = st->m_ins.size(); i--;)
-        unmap_binding(st->m_ins[i], false);
+    while (!st->m_outs.empty()) {
+        MappedBinding mb = std::move(st->m_outs.back());
+        st->m_outs.pop_back();
+        unmap_binding(mb, st->executed);
+    }
+    while (!st->m_ins.empty()) {
+        MappedBinding mb = std::move(st->m_ins.back());
+        st->m_ins.pop_back();
+        unmap_binding(mb, false);
+    }
+    while (!st->outs.empty()) {
+        BoundSlot s = std::move(st->outs.back());
+        st->outs.pop_back();
+        s.res.reset();
+    }
+    while (!st->ins.empty()) {
+        BoundSlot s = std::move(st->ins.back());
+        st->ins.pop_back();
+        s.res.reset();
+    }
+    st->staged_outs.clear();
+    st->staged_ins.clear();
     if (st->stg) {
         DmlStaging *s = st->stg;
         st->stg = nullptr;
         if (st->dev && !st->stg_dirty) st->dev->checkin_staging(s);
         else DmlStaging::destroy(s);
     }
+    st->co = {};
+    st->bt = {};
     if (st->dev) {
         DmlDevice *d = st->dev;
         st->dev = nullptr;
         d->Release();
     }
+    st->executed = false;
+    st->stg_dirty = false;
     re_guard.end();
-    delete st;
+    recycle_dispatch_state(st);
 }
 
 static void dml_unwind_unmap_empty(void *p)
@@ -3110,7 +3235,7 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
     auto co = DmlCompiledOperator::acquire(dispatchable);
     if (!co) return;
 
-    auto *st = new (std::nothrow) DispatchState();
+    auto *st = alloc_dispatch_state();
     if (!st) return;
     st->dev = dev_;
     if (st->dev) st->dev->AddRef();

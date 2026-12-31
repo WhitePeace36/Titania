@@ -95,17 +95,46 @@ extern void tt_wait_q_pop(tt_wait_q_hook *h);
 extern void tt_sio_on_unlink(tt_sio_on *s);
 namespace {
 tt_flocks *g_fl_retire = nullptr;
+void fl_reap_retired();
+TT_RETIRE_DRAIN_HOOK(g_fl_drain_hook, fl_reap_retired)
+void fl_repush_retired(void *p)
+{
+    auto *list = static_cast<tt_flocks *>(p);
+    if (!list) return;
+    tt_flocks *tail = list;
+    while (tail->next_free) tail = tail->next_free;
+    tt_flocks *head = __atomic_load_n(&g_fl_retire, __ATOMIC_RELAXED);
+    do { tail->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_fl_retire, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_fl_drain_hook);
+}
 void fl_reap_retired()
 {
-    tt_flocks *list = __atomic_exchange_n(&g_fl_retire, (tt_flocks *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        tt_flocks *nx = list->next_free;
-        pthread_mutex_destroy(&list->mu);
-        delete list;
-        list = nx;
+    if (__builtin_expect(!__atomic_load_n(&g_fl_retire, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_fl_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush_u(nullptr, fl_repush_retired, /*at_end=*/true);
+    tt_flocks *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_fl_retire, (tt_flocks *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        tt_flocks *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_free;
+            cur->next_free = nullptr;
+            repush_u.held(list);
+        }
+        pthread_mutex_destroy(&cur->mu);
+        delete cur;
+    }
+    repush_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_fl_drain_hook, fl_reap_retired)
 void fl_retire_at_end(void *p)
 {
     auto *l = (tt_flocks *)p;

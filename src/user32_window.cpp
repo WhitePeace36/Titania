@@ -401,7 +401,7 @@ static void wev_unref(tt_wehook *k) { if (!__atomic_sub_fetch(&k->refs, 1, __ATO
 void tt_user32::sent_free_unwaited(tt_sent *s)
 {
     if (s->kind == SENT_WINEVENT) wev_unref((tt_wehook *)s->cb_data);
-    free(s);
+    sent_async_free(s);
 }
 void tt_user32::wev_run(tt_sent *s)
 {

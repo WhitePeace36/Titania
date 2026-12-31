@@ -673,6 +673,8 @@ bool sent_abandon(tt_sent *s);
 void sent_drop_waiting(struct tt_msgq *q, HWND h);
 void sent_frames_ended(tt_thread *t);
 void sent_free_unwaited(tt_sent *s);
+tt_sent *sent_async_alloc(void);
+void sent_async_free(tt_sent *s);
 void set_active(tt_window *w);
 bool set_active_cas(tt_window *w, HWND expected);
 extern bool desktop_fg;   /* SetForegroundWindow(GetDesktopWindow()): SetFocus/SetActiveWindow stay thread-local until foreground returns */
