@@ -1073,6 +1073,7 @@ WINAPI __attribute__((no_stack_protector)) long tt_com_apartment(void)
 static __thread bool ro_mta_ref;
 static bool ro_implicit_mta_held;   /* Win11 26100 (sweep119): implicit-MTA RoGetActivationFactory leaves 1 sticky process-wide MTA hold */
 static __thread bool ole_dd_init;   /* drag-drop stays registered on mismatched CoUninitialize() until OleUninitialize() */
+bool tt_com_thread_dirty(void) { return com_init != 0 || ro_mta_ref || imm_apt != 0 || ole_dd_init || init_spies != nullptr; }
 extern "C" bool tt_com_ro_ensure_mta(void)
 {
     if (tt_com_apartment() < 0) return false;

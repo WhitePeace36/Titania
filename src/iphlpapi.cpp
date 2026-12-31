@@ -63,6 +63,11 @@
 #include <linux/neighbour.h>
 #include <linux/errqueue.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+
+extern "C" volatile int tt_process_exiting;
 #include <time.h>
 #include <ctype.h>
 #include <sys/socket.h>
@@ -3984,16 +3989,22 @@ int64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64
 bool v6_ttl_zero(int fam, const IP_OPTION_INFO_ *opt) { return fam == AF_INET6 && opt && !opt->Ttl; }
 /* one echo: the status (IP_*) and what came back */
 struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; };
-echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout)
+bool echo_open_and_send(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen,
+                        const IP_OPTION_INFO_ *opt, DWORD timeout, int *fd_out, int *raw_out, uint16_t *id_out, uint16_t *seq_out,
+                        int64_t *t0_out, int64_t *deadline_out, echo_result *r_out, int *open_errno_out = nullptr)
 {
-    tt::KeepErrno keep_errno;
-    echo_result r = {}; r.status = IP_GENERAL_FAILURE_;
-    if (v6_ttl_zero(fam, opt)) return r;   /* Win11: an ICMPv6 hop limit of 0 is refused, nothing is sent */
+    *fd_out = -1;
+    if (open_errno_out) *open_errno_out = 0;
+    *r_out = {};
+    r_out->status = IP_GENERAL_FAILURE_;
+    if (v6_ttl_zero(fam, opt)) return false;   /* Win11: an ICMPv6 hop limit of 0 is refused, nothing is sent */
     int s = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, fam == AF_INET ? (int)IPPROTO_ICMP : (int)IPPROTO_ICMPV6);
     if (s < 0) s = socket(fam, SOCK_RAW | SOCK_CLOEXEC, fam == AF_INET ? (int)IPPROTO_ICMP : (int)IPPROTO_ICMPV6);   /* CAP_NET_RAW instead of ping_group_range */
     if (s < 0) {   /* the host allows no ICMP socket (ping_group_range, no CAP_NET_RAW): say so, not a network failure */
-        if (errno == EACCES || errno == EPERM) r.status = ERR_ACCESS_DENIED;
-        return r;
+        int e = errno;
+        if (open_errno_out) *open_errno_out = e;
+        if (e == EACCES || e == EPERM) r_out->status = ERR_ACCESS_DENIED;
+        return false;
     }
     int raw = 0; socklen_t tl = sizeof raw; getsockopt(s, SOL_SOCKET, SO_TYPE, &raw, &tl); raw = raw == SOCK_RAW;
     int on = 1;
@@ -4007,16 +4018,25 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
     if (src && src->ss_family) bind(s, (const sockaddr *)src, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
     static uint16_t seq_counter;
     uint16_t seq = (uint16_t)__atomic_add_fetch(&seq_counter, 1, __ATOMIC_RELAXED), id = (uint16_t)getpid();
-    std::vector<uint8_t> pkt(8 + reqlen);
+    size_t pkt_len = 8 + reqlen;
+    uint8_t pkt_stack[128];
+    std::vector<uint8_t> pkt_heap;
+    uint8_t *pkt = pkt_stack;
+    if (pkt_len > sizeof pkt_stack) {
+        if (!tt::try_vec_grow(pkt_heap, pkt_len)) { close(s); return false; }
+        pkt_heap.resize(pkt_len);
+        pkt = pkt_heap.data();
+    }
+    memset(pkt, 0, 8);
     pkt[0] = fam == AF_INET ? 8 : 128;   /* echo request */
-    memcpy(&pkt[4], &id, 2); uint16_t ns = htons(seq); memcpy(&pkt[6], &ns, 2);
-    if (reqlen) memcpy(&pkt[8], req, reqlen);
+    memcpy(pkt + 4, &id, 2); uint16_t ns = htons(seq); memcpy(pkt + 6, &ns, 2);
+    if (reqlen) memcpy(pkt + 8, req, reqlen);
     if (fam == AF_INET && raw) {   /* the kernel computes it only for ping sockets (and ICMPv6) */
         uint32_t sum = 0;
-        for (size_t k = 0; k + 1 < pkt.size(); k += 2) sum += (uint32_t)(pkt[k] << 8 | pkt[k + 1]);
-        if (pkt.size() & 1) sum += (uint32_t)pkt.back() << 8;
+        for (size_t k = 0; k + 1 < pkt_len; k += 2) sum += (uint32_t)(pkt[k] << 8 | pkt[k + 1]);
+        if (pkt_len & 1) sum += (uint32_t)pkt[pkt_len - 1] << 8;
         while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-        uint16_t c = htons((uint16_t)~sum); memcpy(&pkt[2], &c, 2);
+        uint16_t c = htons((uint16_t)~sum); memcpy(pkt + 2, &c, 2);
     }
     int64_t t0_ns = now_ns();
     /* Win11 Vista+: timeout 0 waits at least one kernel timer tick (~15 ms), so a loopback echo reply
@@ -4024,14 +4044,100 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
     int64_t timeout_ns = (timeout ? (int64_t)timeout : 15LL) * 1000000LL;
     int64_t deadline_ns = (timeout_ns > INT64_MAX - t0_ns) ? INT64_MAX : t0_ns + timeout_ns;
     ssize_t sr;
-    do { sr = sendto(s, pkt.data(), pkt.size(), 0, (const sockaddr *)&dst, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)); } while (sr < 0 && errno == EINTR);
+    do { sr = sendto(s, pkt, pkt_len, 0, (const sockaddr *)&dst, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)); } while (sr < 0 && errno == EINTR);
     if (sr < 0) {
-        r.status = errno == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ : errno == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ : errno == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
-        close(s); return r;
+        r_out->status = errno == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ : errno == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ : errno == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
+        close(s); return false;
     }
-    r.status = IP_REQ_TIMED_OUT_;
-    std::vector<uint8_t> buf(70000);   /* heap-allocated: avoid 70 KiB on guest thread stack */
+    r_out->status = IP_REQ_TIMED_OUT_;
+    *fd_out = s; *raw_out = raw; *id_out = id; *seq_out = seq; *t0_out = t0_ns; *deadline_out = deadline_ns;
+    return true;
+}
+bool echo_handle_ready(int s, int fam, int raw, uint16_t id, uint16_t seq, int64_t t0_ns, short revents,
+                       uint8_t *buf, size_t buflen, echo_result *r_out)
+{
+    static const bool icmp_test_hooks = []() { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
+    if (__builtin_expect(icmp_test_hooks, 0)) {
+        char *hv = tt_env_get("TITANIA_TEST_ICMP_FORCE_POLLERR");
+        if (hv) {
+            if (hv[0] == '1' && hv[1] == '\0') revents = POLLERR;
+            free(hv);
+        }
+    }
     const size_t addr_sz = fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+    alignas(16) char ctl[512]; sockaddr_storage from;
+    iovec v = { buf, buflen };
+    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
+    if (revents & POLLERR) {   /* an ICMP error for our request (unreachable, TTL exceeded) */
+        ssize_t er;
+        do { er = recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT); } while (er < 0 && errno == EINTR);
+        if (er >= 0)
+            for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+                if (!((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR) || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR))) continue;
+                if (c->cmsg_len < CMSG_LEN(sizeof(sock_extended_err))) continue;
+                sock_extended_err ee; memcpy(&ee, CMSG_DATA(c), sizeof ee);
+                if (ee.ee_origin != SO_EE_ORIGIN_LOCAL) {
+                    const char *off = (const char *)SO_EE_OFFENDER((sock_extended_err *)CMSG_DATA(c));
+                    const char *cmsg_end = (const char *)c + c->cmsg_len;
+                    if (off >= (const char *)CMSG_DATA(c) && off <= cmsg_end && (size_t)(cmsg_end - off) >= addr_sz)
+                        memcpy(&r_out->from, off, addr_sz);
+                }
+                if (ee.ee_errno == EMSGSIZE) r_out->status = IP_PACKET_TOO_BIG_;
+                else {
+                    bool exceeded = fam == AF_INET ? ee.ee_type == 11 : ee.ee_type == 3;
+                    r_out->status = exceeded ? IP_TTL_EXPIRED_TRANSIT_ : IP_DEST_HOST_UNREACHABLE_;
+                }
+                r_out->rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
+                return true;
+            }
+        int so_err = 0; socklen_t sl = sizeof so_err;
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err != 0) {
+            r_out->status = so_err == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ :
+                            so_err == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ :
+                            so_err == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
+            r_out->rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
+            return true;
+        }
+        if (er < 0 && !(revents & POLLIN)) {
+            r_out->status = IP_GENERAL_FAILURE_;
+            r_out->rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
+            return true;
+        }
+        if (!(revents & POLLIN)) return false;
+        m.msg_namelen = sizeof from; m.msg_controllen = sizeof ctl; m.msg_flags = 0;
+    }
+    if (!(revents & POLLIN)) return true;
+    ssize_t n;
+    do { n = recvmsg(s, &m, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+    if (n < 0) return false;
+    uint8_t *icmp = buf; ssize_t ilen = n;
+    if (raw && fam == AF_INET) { int hl = (buf[0] & 15) * 4; icmp = buf + hl; ilen = n - hl; if (n >= 9) r_out->ttl = buf[8]; }
+    if (ilen < 8 || icmp[0] != (fam == AF_INET ? 0 : 129)) return false;   /* echo reply */
+    uint16_t rseq; memcpy(&rseq, icmp + 6, 2);
+    uint16_t rid; memcpy(&rid, icmp + 4, 2);
+    if (ntohs(rseq) != seq || (raw && rid != id)) return false;
+    for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_len < CMSG_LEN(sizeof(int))) continue;
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL) memcpy(&r_out->ttl, CMSG_DATA(c), sizeof(int));
+        if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) memcpy(&r_out->ttl, CMSG_DATA(c), sizeof(int));
+    }
+    r_out->status = IP_SUCCESS_; r_out->rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL); r_out->from = from;
+    size_t dlen = (size_t)(ilen - 8);
+    if (dlen && tt::try_vec_grow(r_out->data, dlen))
+        r_out->data.assign(icmp + 8, icmp + ilen);
+    return true;
+}
+echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout)
+{
+    tt::KeepErrno keep_errno;
+    echo_result r = {};
+    int s = -1, raw = 0; uint16_t id = 0, seq = 0; int64_t t0_ns = 0, deadline_ns = 0;
+    if (!echo_open_and_send(fam, src, dst, req, reqlen, opt, timeout, &s, &raw, &id, &seq, &t0_ns, &deadline_ns, &r))
+        return r;
+    size_t cap = 70000;
+    uint8_t *buf = (uint8_t *)malloc(cap);   /* heap-allocated: avoid 70 KiB on guest thread stack */
+    if (!buf) { cap = 4096; buf = (uint8_t *)malloc(cap); }
+    if (!buf) { close(s); r.status = IP_GENERAL_FAILURE_; return r; }
     for (bool first = true;; first = false) {
         int64_t cur_ns = now_ns();
         if (cur_ns >= deadline_ns && !first) break;   /* a 0 ms timeout still takes a reply that is already there (loopback) */
@@ -4043,74 +4149,9 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         int pr = ppoll(&p, 1, &ts, nullptr);
         if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
-        static const bool icmp_test_hooks = []() { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
-        if (__builtin_expect(icmp_test_hooks, 0)) {
-            char *hv = tt_env_get("TITANIA_TEST_ICMP_FORCE_POLLERR");
-            if (hv) {
-                if (hv[0] == '1' && hv[1] == '\0') p.revents = POLLERR;
-                free(hv);
-            }
-        }
-        alignas(16) char ctl[512]; sockaddr_storage from;
-        iovec v = { buf.data(), buf.size() };
-        msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
-        if (p.revents & POLLERR) {   /* an ICMP error for our request (unreachable, TTL exceeded) */
-            ssize_t er;
-            do { er = recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT); } while (er < 0 && errno == EINTR);
-            if (er >= 0)
-                for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
-                    if (!((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR) || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR))) continue;
-                    if (c->cmsg_len < CMSG_LEN(sizeof(sock_extended_err))) continue;
-                    sock_extended_err ee; memcpy(&ee, CMSG_DATA(c), sizeof ee);
-                    if (ee.ee_origin != SO_EE_ORIGIN_LOCAL) {
-                        const char *off = (const char *)SO_EE_OFFENDER((sock_extended_err *)CMSG_DATA(c));
-                        const char *cmsg_end = (const char *)c + c->cmsg_len;
-                        if (off >= (const char *)CMSG_DATA(c) && off <= cmsg_end && (size_t)(cmsg_end - off) >= addr_sz)
-                            memcpy(&r.from, off, addr_sz);
-                    }
-                    if (ee.ee_errno == EMSGSIZE) r.status = IP_PACKET_TOO_BIG_;
-                    else {
-                        bool exceeded = fam == AF_INET ? ee.ee_type == 11 : ee.ee_type == 3;
-                        r.status = exceeded ? IP_TTL_EXPIRED_TRANSIT_ : IP_DEST_HOST_UNREACHABLE_;
-                    }
-                    r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
-                    close(s); return r;
-                }
-            int so_err = 0; socklen_t sl = sizeof so_err;
-            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err != 0) {
-                r.status = so_err == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ :
-                           so_err == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ :
-                           so_err == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
-                r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
-                break;
-            }
-            if (er < 0 && !(p.revents & POLLIN)) {
-                r.status = IP_GENERAL_FAILURE_;
-                r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
-                break;
-            }
-            if (!(p.revents & POLLIN)) continue;
-            m.msg_namelen = sizeof from; m.msg_controllen = sizeof ctl; m.msg_flags = 0;
-        }
-        if (!(p.revents & POLLIN)) break;
-        ssize_t n;
-        do { n = recvmsg(s, &m, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
-        if (n < 0) continue;
-        uint8_t *icmp = buf.data(); ssize_t ilen = n;
-        if (raw && fam == AF_INET) { int hl = (buf[0] & 15) * 4; icmp = buf.data() + hl; ilen = n - hl; if (n >= 9) r.ttl = buf[8]; }
-        if (ilen < 8 || icmp[0] != (fam == AF_INET ? 0 : 129)) continue;   /* echo reply */
-        uint16_t rseq; memcpy(&rseq, icmp + 6, 2);
-        uint16_t rid; memcpy(&rid, icmp + 4, 2);
-        if (ntohs(rseq) != seq || (raw && rid != id)) continue;
-        for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
-            if (c->cmsg_len < CMSG_LEN(sizeof(int))) continue;
-            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL) memcpy(&r.ttl, CMSG_DATA(c), sizeof(int));
-            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) memcpy(&r.ttl, CMSG_DATA(c), sizeof(int));
-        }
-        r.status = IP_SUCCESS_; r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL); r.from = from;
-        r.data.assign(icmp + 8, icmp + ilen);
-        break;
+        if (echo_handle_ready(s, fam, raw, id, seq, t0_ns, p.revents, buf, cap, &r)) break;
     }
+    free(buf);
     close(s);
     return r;
 }
@@ -4120,17 +4161,25 @@ DWORD put_reply4(const echo_result &e, const sockaddr_storage &dst, void *reply,
     size_t room = size > sizeof(ICMP_REPLY_) ? size - sizeof(ICMP_REPLY_) : 0;
     size_t n = e.data.size() < room ? e.data.size() : room;
     size_t written = sizeof(ICMP_REPLY_) + n;
-    std::vector<uint8_t> tmp(written, 0);
-    ICMP_REPLY_ *r = (ICMP_REPLY_ *)tmp.data();
+    uint8_t sbuf[256];
+    std::vector<uint8_t> hbuf;
+    uint8_t *tmp = sbuf;
+    if (written > sizeof sbuf) {
+        if (!tt::try_vec_grow(hbuf, written)) { if (poke_ok) *poke_ok = false; return 0; }
+        hbuf.resize(written);
+        tmp = hbuf.data();
+    }
+    memset(tmp, 0, sizeof(ICMP_REPLY_));
+    ICMP_REPLY_ *r = (ICMP_REPLY_ *)tmp;
     r->Address = e.status == IP_SUCCESS_ || e.from.ss_family == AF_INET ? ((const sockaddr_in *)(e.from.ss_family ? &e.from : &dst))->sin_addr.s_addr : ((const sockaddr_in *)&dst)->sin_addr.s_addr;
     r->Status = e.status; r->RoundTripTime = e.rtt;
     DWORD cnt = (e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_) ? 1 : 0;
     r->Reserved = (USHORT)cnt;   /* IcmpParseReplies reads the count here */
     r->Data = (char *)reply + sizeof(ICMP_REPLY_);
-    if (n) memcpy(tmp.data() + sizeof(ICMP_REPLY_), e.data.data(), n);
+    if (n) memcpy(tmp + sizeof(ICMP_REPLY_), e.data.data(), n);
     r->DataSize = (USHORT)n;
     r->Options.Ttl = (BYTE)e.ttl;
-    bool ok = size >= sizeof(ICMP_REPLY_) && tt_poke_copy(reply, tmp.data(), written);
+    bool ok = size >= sizeof(ICMP_REPLY_) && tt_poke_copy(reply, tmp, written);
     if (poke_ok) *poke_ok = ok;
     return ok ? cnt : 0;
 }
@@ -4139,12 +4188,20 @@ DWORD put_reply6(const echo_result &e, void *reply, DWORD size, bool *poke_ok = 
     size_t room = size > sizeof(ICMPV6_REPLY_) ? size - sizeof(ICMPV6_REPLY_) : 0;
     size_t n = e.data.size() < room ? e.data.size() : room;
     size_t written = sizeof(ICMPV6_REPLY_) + n;
-    std::vector<uint8_t> tmp(written, 0);
-    ICMPV6_REPLY_ *r = (ICMPV6_REPLY_ *)tmp.data();
+    uint8_t sbuf[256];
+    std::vector<uint8_t> hbuf;
+    uint8_t *tmp = sbuf;
+    if (written > sizeof sbuf) {
+        if (!tt::try_vec_grow(hbuf, written)) { if (poke_ok) *poke_ok = false; return 0; }
+        hbuf.resize(written);
+        tmp = hbuf.data();
+    }
+    memset(tmp, 0, sizeof(ICMPV6_REPLY_));
+    ICMPV6_REPLY_ *r = (ICMPV6_REPLY_ *)tmp;
     if (e.from.ss_family == AF_INET6) { const sockaddr_in6 *f = (const sockaddr_in6 *)&e.from; memcpy(r->Address.addr, &f->sin6_addr, 16); r->Address.scope = f->sin6_scope_id; }
     r->Status = e.status; r->RoundTripTime = e.rtt;
-    if (n) memcpy(tmp.data() + sizeof(ICMPV6_REPLY_), e.data.data(), n);
-    bool ok = size >= sizeof(ICMPV6_REPLY_) && tt_poke_copy(reply, tmp.data(), written);
+    if (n) memcpy(tmp + sizeof(ICMPV6_REPLY_), e.data.data(), n);
+    bool ok = size >= sizeof(ICMPV6_REPLY_) && tt_poke_copy(reply, tmp, written);
     if (poke_ok) *poke_ok = ok;
     return ok && (e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_) ? 1 : 0;
 }
@@ -4153,6 +4210,10 @@ struct echo_job {
     void *reply; DWORD size, timeout; tt_object *event; void *apc; void *apc_ctx; tt_thread *thread; tt_object *thread_obj;
     icmp_h *icmp = nullptr;
     struct { ULONG_PTR status; ULONG_PTR info; } iosb;
+    int fd = -1; int raw = 0; uint16_t id = 0, seq = 0;
+    int64_t t0_ns = 0, deadline_ns = 0;
+    bool polled_once = false;
+    echo_job *next = nullptr; echo_job *prev = nullptr;
 };
 WINAPI void echo_apc(ULONG_PTR p)
 {
@@ -4175,11 +4236,9 @@ void icmp_release(icmp_h *i)
         delete i;
     }
 }
-void *echo_thread(void *p)   /* native thread: no TEB access */
+void echo_complete_job(echo_job *j, const echo_result &e)
 {
-    echo_job *j = (echo_job *)p;
     /* Win11: IcmpCloseHandle does not cancel already-submitted async IcmpSendEcho2 requests */
-    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout);
     bool poke_ok = false;
     if (tt_mem_writable(j->reply, j->size)) {
         DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size, &poke_ok) : put_reply6(e, j->reply, j->size, &poke_ok);
@@ -4211,7 +4270,310 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     if (!apc_owns_job) delete j;
     if (tobj) tt_object_release(tobj);
     if (ih) icmp_release(ih);
+}
+
+/* Single-thread epoll reactor for async IcmpSendEcho2/Icmp6SendEcho2: multiplexes all concurrent pings
+ * on one 128 KiB native thread with a single shared recv buffer instead of spawning a thread per ping. */
+pthread_mutex_t icmp_rx_start_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t icmp_rx_mu = PTHREAD_MUTEX_INITIALIZER;
+int icmp_rx_started = 0;
+int icmp_rx_epfd = -1;
+int icmp_rx_wake_fd = -1;
+echo_job *icmp_rx_q_head = nullptr;
+echo_job *icmp_rx_q_tail = nullptr;
+
+void icmp_rx_atfork_child(void)
+{
+    if (icmp_rx_epfd >= 0) { close(icmp_rx_epfd); icmp_rx_epfd = -1; }
+    if (icmp_rx_wake_fd >= 0) { close(icmp_rx_wake_fd); icmp_rx_wake_fd = -1; }
+    __atomic_store_n(&icmp_rx_started, 0, __ATOMIC_RELAXED);
+    icmp_rx_q_head = icmp_rx_q_tail = nullptr;
+    icmp_rx_mu = PTHREAD_MUTEX_INITIALIZER;
+    icmp_rx_start_mu = PTHREAD_MUTEX_INITIALIZER;
+}
+void *icmp_reactor_main(void *)   /* native thread: no TEB access */
+{
+    int epfd = -1, wfd = -1;
+    {
+        pthread_mutex_lock(&icmp_rx_mu);
+        epfd = icmp_rx_epfd;
+        wfd = icmp_rx_wake_fd;
+        pthread_mutex_unlock(&icmp_rx_mu);
+    }
+    size_t recv_cap = 70000;
+    uint8_t *recv_buf = (uint8_t *)malloc(recv_cap);
+    if (!recv_buf) { recv_cap = 4096; recv_buf = (uint8_t *)malloc(recv_cap); }
+    echo_job *active_head = nullptr;
+    size_t active_count = 0;
+    echo_job *def_head = nullptr, *def_tail = nullptr;
+    auto link_active = [&](echo_job *j) {
+        j->prev = nullptr;
+        j->next = active_head;
+        if (active_head) active_head->prev = j;
+        active_head = j;
+        active_count++;
+    };
+    auto unlink_active = [&](echo_job *j) {
+        if (j->prev) j->prev->next = j->next; else active_head = j->next;
+        if (j->next) j->next->prev = j->prev;
+        j->prev = j->next = nullptr;
+        active_count--;
+    };
+    auto push_deferred = [&](echo_job *j) {
+        j->prev = j->next = nullptr;
+        if (def_tail) def_tail->next = j; else def_head = j;
+        def_tail = j;
+    };
+    auto start_job = [&](echo_job *j) -> bool {
+        if (!recv_buf) {
+            echo_result r = {}; r.status = IP_GENERAL_FAILURE_;
+            echo_complete_job(j, r);
+            return true;
+        }
+        echo_result r = {};
+        int open_err = 0;
+        if (!echo_open_and_send(j->fam, &j->src, j->dst, j->req.data(), j->req.size(),
+                                j->has_opt ? &j->opt : nullptr, j->timeout,
+                                &j->fd, &j->raw, &j->id, &j->seq, &j->t0_ns, &j->deadline_ns, &r, &open_err)) {
+            if ((open_err == EMFILE || open_err == ENFILE) && active_count > 0) {
+                push_deferred(j);
+                return false;
+            }
+            echo_complete_job(j, r);
+            return true;
+        }
+        epoll_event ev = {};
+        ev.events = EPOLLIN | EPOLLERR;
+        ev.data.ptr = j;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, j->fd, &ev) != 0) {
+            close(j->fd); j->fd = -1;
+            r = {}; r.status = IP_GENERAL_FAILURE_;
+            echo_complete_job(j, r);
+            return true;
+        }
+        j->polled_once = false;
+        link_active(j);
+        return true;
+    };
+    epoll_event evs[64];
+    for (;;) {
+        echo_job *incoming = nullptr;
+        {
+            pthread_mutex_lock(&icmp_rx_mu);
+            incoming = icmp_rx_q_head;
+            icmp_rx_q_head = icmp_rx_q_tail = nullptr;
+            pthread_mutex_unlock(&icmp_rx_mu);
+        }
+        while (incoming) {
+            echo_job *nx = incoming->next;
+            incoming->next = incoming->prev = nullptr;
+            start_job(incoming);
+            incoming = nx;
+        }
+        int timeout_ms = -1;
+        if (!active_head) {
+            if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating()) {
+                pthread_mutex_lock(&icmp_rx_mu);
+                if (!icmp_rx_q_head) {
+                    __atomic_store_n(&icmp_rx_started, 2, __ATOMIC_RELEASE);
+                    icmp_rx_epfd = -1;
+                    icmp_rx_wake_fd = -1;
+                    pthread_mutex_unlock(&icmp_rx_mu);
+                    break;
+                }
+                pthread_mutex_unlock(&icmp_rx_mu);
+                continue;
+            }
+        } else {
+            int64_t cur_ns = now_ns();
+            int64_t min_dl = INT64_MAX;
+            for (echo_job *j = active_head; j; j = j->next) {
+                if (j->deadline_ns < min_dl) min_dl = j->deadline_ns;
+            }
+            int64_t rem_ns = min_dl > cur_ns ? min_dl - cur_ns : 0;
+            if (rem_ns == 0) timeout_ms = 0;
+            else {
+                int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+                timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
+            }
+        }
+        int n = epoll_wait(epfd, evs, 64, timeout_ms);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        bool freed_slot = false;
+        size_t max_batches = (active_count / 64u) + 2u;
+        for (size_t batch = 0;; batch++) {
+            for (int i = 0; i < n; i++) {
+                if (!evs[i].data.ptr) {
+                    for (;;) {
+                        uint64_t v;
+                        ssize_t rr = read(wfd, &v, sizeof v);
+                        if (rr > 0) continue;
+                        if (rr < 0 && errno == EINTR) continue;
+                        break;
+                    }
+                    continue;
+                }
+                echo_job *j = (echo_job *)evs[i].data.ptr;
+                short rev = (short)((evs[i].events & EPOLLIN ? POLLIN : 0) |
+                                    (evs[i].events & (EPOLLERR | EPOLLHUP) ? POLLERR : 0));
+                echo_result r = {};
+                r.status = IP_REQ_TIMED_OUT_;
+                if (echo_handle_ready(j->fd, j->fam, j->raw, j->id, j->seq, j->t0_ns, rev, recv_buf, recv_cap, &r)) {
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, j->fd, nullptr);
+                    close(j->fd); j->fd = -1;
+                    unlink_active(j);
+                    echo_complete_job(j, r);
+                    freed_slot = true;
+                }
+            }
+            if (n < 64 || batch + 1u >= max_batches) break;
+            do { n = epoll_wait(epfd, evs, 64, 0); } while (n < 0 && errno == EINTR);
+            if (n <= 0) break;
+        }
+        if (active_head) {
+            int64_t cur_ns = now_ns();
+            for (echo_job *j = active_head; j;) {
+                echo_job *nx = j->next;
+                if (j->polled_once && cur_ns >= j->deadline_ns) {
+                    /* Non-blocking final probe so a reply queued beyond earlier epoll batches is never lost. */
+                    echo_result r = {};
+                    r.status = IP_REQ_TIMED_OUT_;
+                    if (!recv_buf || !echo_handle_ready(j->fd, j->fam, j->raw, j->id, j->seq, j->t0_ns, POLLIN | POLLERR, recv_buf, recv_cap, &r))
+                        r.status = IP_REQ_TIMED_OUT_;
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, j->fd, nullptr);
+                    close(j->fd); j->fd = -1;
+                    unlink_active(j);
+                    echo_complete_job(j, r);
+                    freed_slot = true;
+                } else {
+                    j->polled_once = true;
+                }
+                j = nx;
+            }
+        }
+        if (def_head && (freed_slot || !active_head)) {
+            echo_job *retry = def_head;
+            def_head = def_tail = nullptr;
+            while (retry) {
+                echo_job *nx = retry->next;
+                retry->next = retry->prev = nullptr;
+                if (!start_job(retry)) {
+                    if (nx) {
+                        def_tail->next = nx;
+                        while (def_tail->next) def_tail = def_tail->next;
+                    }
+                    break;
+                }
+                retry = nx;
+            }
+        }
+    }
+    echo_job *stranded = nullptr;
+    {
+        pthread_mutex_lock(&icmp_rx_mu);
+        __atomic_store_n(&icmp_rx_started, 2, __ATOMIC_RELEASE);
+        stranded = icmp_rx_q_head;
+        icmp_rx_q_head = icmp_rx_q_tail = nullptr;
+        icmp_rx_epfd = -1;
+        icmp_rx_wake_fd = -1;
+        pthread_mutex_unlock(&icmp_rx_mu);
+    }
+    bool exiting = __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating();
+    auto drop_list = [&](echo_job *head) {
+        while (head) {
+            echo_job *j = head;
+            head = j->next;
+            if (j->fd >= 0) { close(j->fd); j->fd = -1; }
+            if (!exiting) {
+                echo_result r = {}; r.status = IP_GENERAL_FAILURE_;
+                echo_complete_job(j, r);
+            } else {
+                if (j->event) tt_object_release(j->event);
+                if (j->thread_obj) tt_object_release(j->thread_obj);
+                if (j->icmp) icmp_release(j->icmp);
+                delete j;
+            }
+        }
+    };
+    drop_list(active_head);
+    drop_list(def_head);
+    drop_list(stranded);
+    if (wfd >= 0) close(wfd);
+    if (epfd >= 0) close(epfd);
+    free(recv_buf);
     return nullptr;
+}
+bool icmp_rx_ensure_started()
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { pthread_atfork(nullptr, nullptr, icmp_rx_atfork_child); });
+    if (__atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) == 1) return true;
+    tt::ScopedLock sl(icmp_rx_start_mu);
+    int st = __atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE);
+    if (st == 1) return true;
+    if (st == 2 || __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating()) return false;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return false;
+    int wf = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (wf < 0) { close(ep); return false; }
+    epoll_event ev = {};
+    ev.events = EPOLLIN;
+    ev.data.ptr = nullptr;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, wf, &ev) != 0) { close(wf); close(ep); return false; }
+    {
+        tt::ScopedLock lk(icmp_rx_mu);
+        icmp_rx_epfd = ep;
+        icmp_rx_wake_fd = wf;
+    }
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    long min_stk = sysconf(_SC_THREAD_STACK_MIN);
+    size_t stk_sz = (min_stk > 0 && (size_t)min_stk > (128u << 10)) ? (size_t)min_stk : (128u << 10);
+    pthread_attr_setstacksize(&a, stk_sz);
+    sigset_t all, prev;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGABRT);
+    pthread_sigmask(SIG_SETMASK, &all, &prev);
+    pthread_t th;
+    int rc = pthread_create(&th, &a, icmp_reactor_main, nullptr);
+    pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+    pthread_attr_destroy(&a);
+    if (rc != 0) {
+        {
+            tt::ScopedLock lk(icmp_rx_mu);
+            icmp_rx_epfd = -1;
+            icmp_rx_wake_fd = -1;
+        }
+        close(wf); close(ep);
+        return false;
+    }
+    tt::ScopedLock lk(icmp_rx_mu);
+    if (__atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) == 0)
+        __atomic_store_n(&icmp_rx_started, 1, __ATOMIC_RELEASE);
+    return __atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) == 1;
+}
+bool icmp_rx_submit(echo_job *j)
+{
+    if (!icmp_rx_ensure_started()) return false;
+    tt::ScopedLock lk(icmp_rx_mu);
+    if (__atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) != 1) return false;
+    j->next = j->prev = nullptr;
+    if (icmp_rx_q_tail) icmp_rx_q_tail->next = j; else icmp_rx_q_head = j;
+    icmp_rx_q_tail = j;
+    if (icmp_rx_wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr;
+        do { wr = write(icmp_rx_wake_fd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
+    }
+    return true;
 }
 }
 static pthread_mutex_t g_icmp_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4352,16 +4714,13 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         j->apc = event ? nullptr : apc; j->apc_ctx = apc_ctx;
         j->icmp = ih;
         if (j->apc) { j->thread = tt_current(); j->thread_obj = j->thread->handle_obj; if (j->thread_obj) __atomic_add_fetch(&j->thread_obj->refs, 1, __ATOMIC_ACQ_REL); }
-        pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        int rc = pthread_create(&t, &a, echo_thread, j);
-        pthread_attr_destroy(&a);
-        if (rc) {
+        if (!icmp_rx_submit(j)) {
             if (j->event) tt_object_release(j->event);
             if (j->thread_obj) tt_object_release(j->thread_obj);
             delete j;
             tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0;
         }
-        ih_guard.h = nullptr;   /* handed off to echo_thread */
+        ih_guard.h = nullptr;   /* handed off to icmp_reactor_main */
         tt_set_last_error(ERR_IO_PENDING);
         trace_echo(0, ERR_IO_PENDING);
         return 0;

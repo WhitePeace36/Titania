@@ -73,8 +73,11 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <vector>
 #include "util/fnv1a.h"
 #include "util/guid.h"
+#include "util/host_clock.h"
 #include "util/known_wait.h"
 
+extern "C" volatile int tt_process_exiting;
+extern bool tt_com_thread_dirty(void);
 extern void tt_com_set_dispatcher_mta(bool on);
 extern bool tt_com_mta_alive(void);
 extern bool tt_com_seh_filter(const EXCEPTION_RECORD *rec, void *);
@@ -1148,15 +1151,255 @@ void client_died(DWORD pid)
         if (int32_t *rp = find_refs_of(hit, pid)) adjust_locked(hit, lk, pid, -*rp);
     }
 }
-typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-DWORD WINAPI client_died_thread(void *pid_arg) { client_died((DWORD)((uintptr_t)pid_arg & 0xFFFFFFFFu)); return 0; }
-/* a dead client's references go on a thread of their own: releasing them may wait for an STA that does not
+void serve(Conn &c, DWORD client);
+struct DispJob { int fd; DWORD pid; bool is_died; DispJob *next; };
+constexpr unsigned ORPC_DISP_IDLE_CAP = 8;
+constexpr int64_t ORPC_DISP_IDLE_SEC = 30;
+pthread_mutex_t disp_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t disp_cv = PTHREAD_COND_INITIALIZER;
+DispJob *disp_head = nullptr;
+DispJob *disp_tail = nullptr;
+DispJob *disp_retired = nullptr;
+unsigned disp_started = 0;
+unsigned disp_spawning = 0;
+unsigned disp_idle = 0;
+unsigned disp_claimed = 0;
+bool disp_need_respawn = false;
+
+void orpc_server_atfork_child(void)
+{
+    if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+    if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
+    __atomic_store_n(&server_started, false, __ATOMIC_RELAXED);
+    server_lock = PTHREAD_MUTEX_INITIALIZER;
+    disp_mu = PTHREAD_MUTEX_INITIALIZER;
+    disp_cv = PTHREAD_COND_INITIALIZER;
+    disp_head = disp_tail = disp_retired = nullptr;
+    disp_started = 0;
+    disp_spawning = 0;
+    disp_idle = 0;
+    disp_claimed = 0;
+    __atomic_store_n(&disp_need_respawn, false, __ATOMIC_RELAXED);
+}
+void orpc_server_register_atfork(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { pthread_atfork(nullptr, nullptr, orpc_server_atfork_child); });
+}
+void disp_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&disp_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    DispJob *list = __atomic_exchange_n(&disp_retired, (DispJob *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        DispJob *nx = list->next;
+        delete list;
+        list = nx;
+    }
+}
+bool disp_unlink_locked(DispJob *target)
+{
+    DispJob *prev = nullptr;
+    for (DispJob *cur = disp_head; cur; prev = cur, cur = cur->next) {
+        if (cur == target) {
+            if (prev) prev->next = cur->next; else disp_head = cur->next;
+            if (disp_tail == cur) disp_tail = prev;
+            cur->next = nullptr;
+            return true;
+        }
+    }
+    return false;
+}
+void disp_worker_unwind(void *p)
+{
+    uintptr_t mode = (uintptr_t)p;
+    if (!mode) return;
+    tt::PlainLock lk(disp_mu);
+    if (mode == 4) {
+        if (disp_spawning > 0) disp_spawning--;
+    } else {
+        if (mode == 2) {
+            if (disp_claimed > 0) disp_claimed--; else if (disp_idle > 0) disp_idle--;
+        }
+        if (disp_started > 0) disp_started--;
+    }
+    if (disp_head && disp_idle == 0 && disp_claimed == 0 && disp_spawning == 0 &&
+        !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && !tt_process_is_terminating()) {
+        __atomic_store_n(&disp_need_respawn, true, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+    }
+    pthread_cond_broadcast(&disp_cv);
+}
+void disp_job_unwind(void *p)
+{
+    auto *j = static_cast<DispJob *>(p);
+    if (!j) return;
+    if (j->fd >= 0) { close(j->fd); j->fd = -1; }
+    if (!tt_unwind_ending) tt_com_set_dispatcher_mta(false);
+    DispJob *h = __atomic_load_n(&disp_retired, __ATOMIC_RELAXED);
+    do { j->next = h; }
+    while (!__atomic_compare_exchange_n(&disp_retired, &h, j, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+}
+DWORD WINAPI dispatcher_worker(void *)
+{
+    tt_own_thread own;
+    tt::UnwindUndo worker_undo((void *)4, disp_worker_unwind, /*at_end=*/true);
+    tt::UnwindUndo job_undo((void *)nullptr, disp_job_unwind, /*at_end=*/true);
+    {
+        tt::ScopedLock lk(disp_mu);
+        if (disp_spawning > 0) disp_spawning--;
+        disp_started++;
+        worker_undo.held((void *)1);
+    }
+    for (;;) {
+        DispJob *cur = nullptr;
+        {
+            tt::ScopedLock lk(disp_mu);
+            int64_t idle_deadline_ns = -1;
+            while (!disp_head) {
+                if (disp_idle >= ORPC_DISP_IDLE_CAP ||
+                    __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) ||
+                    tt_process_is_terminating()) {
+                    disp_started--;
+                    job_undo.end();
+                    worker_undo.end();
+                    return 0;
+                }
+                if (idle_deadline_ns < 0) {
+                    tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+                    idle_deadline_ns = (t.sec + ORPC_DISP_IDLE_SEC) * 1000000000LL + t.nsec;
+                }
+                disp_idle++;
+                worker_undo.held((void *)2);
+                bool woke = tt_cond_wait_look(&disp_cv, &disp_mu, idle_deadline_ns);
+                if (disp_claimed > 0) disp_claimed--; else if (disp_idle > 0) disp_idle--;
+                worker_undo.held((void *)1);
+                if (!disp_head && (!woke ||
+                                   __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) ||
+                                   tt_process_is_terminating())) {
+                    disp_started--;
+                    job_undo.end();
+                    worker_undo.end();
+                    return 0;
+                }
+            }
+            cur = disp_head;
+            disp_head = cur->next;
+            if (!disp_head) disp_tail = nullptr;
+            cur->next = nullptr;
+            job_undo.held(cur);
+        }
+        {
+            tt_program_call pc;
+            if (cur->is_died) {
+                client_died(cur->pid);
+            } else {
+                tt_com_set_dispatcher_mta(true);
+                Conn c; c.fd = cur->fd;
+                serve(c, cur->pid);
+                tt::NoStop ns;
+                int fd = cur->fd;
+                cur->fd = -1;
+                if (fd >= 0) close(fd);
+                tt_com_set_dispatcher_mta(false);
+                job_undo.held(nullptr);
+            }
+        }
+        if (cur->is_died) {
+            tt::NoStop ns;
+            job_undo.held(nullptr);
+        }
+        delete cur;
+        if (tt_com_thread_dirty()) {
+            /* Guest COM code left per-thread COM/OLE/spy state behind: retire so tt_com_thread_exit() cleans it. */
+            bool mark_respawn = false;
+            {
+                tt::ScopedLock lk(disp_mu);
+                disp_started--;
+                if (disp_head && disp_idle == 0 && disp_claimed == 0 && disp_spawning == 0 &&
+                    !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && !tt_process_is_terminating()) {
+                    __atomic_store_n(&disp_need_respawn, true, __ATOMIC_RELEASE);
+                    mark_respawn = true;
+                }
+                job_undo.end();
+                worker_undo.end();
+            }
+            if (mark_respawn) tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+            return 0;
+        }
+    }
+}
+void orpc_disp_respawn_if_needed()
+{
+    bool do_spawn = false;
+    {
+        tt::ScopedLock lk(disp_mu);
+        if (disp_head && disp_idle == 0 && disp_claimed == 0 && disp_spawning == 0 &&
+            !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && !tt_process_is_terminating()) {
+            disp_spawning++;
+            do_spawn = true;
+        }
+    }
+    if (!do_spawn) return;
+    tt::NoStop ns;
+    DWORD err = 0;
+    HANDLE th = tt_thread_create_internal(256 << 10, dispatcher_worker, nullptr, 0, nullptr, &err);
+    if (th) {
+        if (tt_object *tobj = tt_handle_get(th, TT_OBJ_THREAD)) {
+            tt_handle_close_if(th, tobj);
+            tt_object_release(tobj);
+        }
+        return;
+    }
+    tt::ScopedLock lk(disp_mu);
+    if (disp_spawning > 0) disp_spawning--;
+}
+bool orpc_disp_submit(DispJob *j)
+{
+    orpc_server_register_atfork();
+    disp_drain_retired();
+    j->next = nullptr;
+    bool need_spawn = false;
+    {
+        tt::ScopedLock lk(disp_mu);
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating())
+            return false;
+        if (disp_tail) disp_tail->next = j; else disp_head = j;
+        disp_tail = j;
+        if (disp_idle > 0) {
+            disp_idle--;
+            disp_claimed++;
+            pthread_cond_signal(&disp_cv);
+            return true;
+        }
+        disp_spawning++;
+        need_spawn = true;
+    }
+    if (!need_spawn) return true;
+    tt::NoStop ns;
+    DWORD err = 0;
+    HANDLE th = tt_thread_create_internal(256 << 10, dispatcher_worker, nullptr, 0, nullptr, &err);
+    if (th) {
+        if (tt_object *tobj = tt_handle_get(th, TT_OBJ_THREAD)) {
+            tt_handle_close_if(th, tobj);
+            tt_object_release(tobj);
+        }
+        return true;
+    }
+    tt::ScopedLock lk(disp_mu);
+    if (disp_spawning > 0) disp_spawning--;
+    return !disp_unlink_locked(j);
+}
+/* a dead client's references go on a pooled worker: releasing them may wait for an STA that does not
  * pump right now, and the listener must go on accepting connections meanwhile (review 103 F10) */
 void client_died_async(DWORD pid)
 {
-    HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, client_died_thread, (void *)(uintptr_t)pid, 0, nullptr);
-    if (t) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
-    else client_died(pid);
+    DispJob *j = new (std::nothrow) DispJob{ -1, pid, true, nullptr };
+    if (!j || !orpc_disp_submit(j)) {
+        delete j;
+        client_died(pid);
+    }
 }
 void watch_client(DWORD pid)
 {
@@ -1177,24 +1420,14 @@ void watch_client(DWORD pid)
     client_died_async(pid);   /* gone already: its references would never expire (review 103 F11) */
 }
 
-void serve(Conn &c, DWORD client);
-struct ConnArg { int fd; DWORD pid; };
-DWORD WINAPI dispatcher_thread(void *p)
-{
-    ConnArg a = *(ConnArg *)p;
-    delete (ConnArg *)p;
-    tt_com_set_dispatcher_mta(true);
-    Conn c; c.fd = a.fd;
-    serve(c, a.pid);
-    close(a.fd);
-    tt_com_set_dispatcher_mta(false);
-    return 0;
-}
 DWORD WINAPI listener_thread(void *)
 {
+    std::vector<pollfd> pf;
+    std::vector<DWORD> pids;
     for (;;) {
-        std::vector<pollfd> pf;
-        std::vector<DWORD> pids;
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating()) return 0;
+        pf.clear();
+        pids.clear();
         if (!tt::try_vec_grow(pf, 2u)) { usleep(100000); continue; }
         pf.push_back({ listen_fd, POLLIN, 0 });
         pf.push_back({ wake_fd, POLLIN, 0 });
@@ -1230,17 +1463,15 @@ DWORD WINAPI listener_thread(void *)
         if (fd < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
         struct ucred cr; socklen_t cl = sizeof cr;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) { close(fd); continue; }   /* the same user only */
-        ConnArg *a = new (std::nothrow) ConnArg{ fd, (DWORD)cr.pid };
-        if (!a) { close(fd); continue; }
-        HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, dispatcher_thread, a, 0, nullptr);
-        if (!t) { close(fd); delete a; continue; }
-        fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+        DispJob *j = new (std::nothrow) DispJob{ fd, (DWORD)cr.pid, false, nullptr };
+        if (!j || !orpc_disp_submit(j)) { close(fd); delete j; continue; }
     }
 }
 bool ensure_server(void)
 {
     if (__atomic_load_n(&server_started, __ATOMIC_ACQUIRE)) return true;
     if (!com_ok()) return false;
+    orpc_server_register_atfork();
     tt::ScopedLock l(server_lock);
     if (server_started) return true;
     std::string path = sock_path((DWORD)getpid());
@@ -1304,12 +1535,17 @@ void orpc_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_jobs, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_apts, __ATOMIC_ACQUIRE) &&
-                         !__atomic_load_n(&g_retired_tconns, __ATOMIC_ACQUIRE), 1))
+                         !__atomic_load_n(&g_retired_tconns, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&disp_retired, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&disp_need_respawn, __ATOMIC_ACQUIRE), 1))
         return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_orpc_retire_drain_hook);
         return;
     }
+    disp_drain_retired();
+    if (__atomic_exchange_n(&disp_need_respawn, false, __ATOMIC_ACQ_REL))
+        orpc_disp_respawn_if_needed();
     tt::UnwindUndo repush_jobs(nullptr, [](void *p) {
         auto *rem = static_cast<Job *>(p);
         if (!rem) return;
