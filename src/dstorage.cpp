@@ -2302,12 +2302,14 @@ public:
         });
         tt::UnwindUndo drop_end(this, drop_alive_ref_at_end, /*at_end=*/true);
         close_impl(false);
+        bool last = false;
         {
             tt::NoStop ns;
+            last = (__atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL) == 0);
             drop_end.end();
             drop_undo.end();
         }
-        drop_alive_ref();
+        if (last) delete this;
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2549,8 +2551,6 @@ public:
     {
         auto *cs = static_cast<CloseState *>(p);
         if (!cs) return;
-        DsQueue *drop_q = cs->retire_ref ? cs->q : nullptr;
-        cs->retire_ref = false;
         if (!tt_unwind_ending) {
             if (cs->idx < cs->leftover.size()) {
                 tt::UnwindUndo cont(cs, close_state_drain);
@@ -2562,12 +2562,14 @@ public:
             }
             DsQueue *q = cs->q;
             bool cleanup = cs->cleanup_here;
+            DsQueue *drop_q = cs->retire_ref ? cs->q : nullptr;
             delete cs;
             q->join_worker();
             if (cleanup) q->uploader_.cleanup();
             if (drop_q) drop_q->drop_alive_ref();
             return;
         }
+        DsQueue *drop_q = cs->retire_ref ? cs->q : nullptr;
         delete cs;
         if (drop_q) drop_q->drop_alive_ref();
     }
@@ -2663,12 +2665,14 @@ public:
             else join_worker();
         }
         if (pin_self) {
+            bool last = false;
             {
                 tt::NoStop ns;
+                last = (__atomic_sub_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL) == 0);
                 self_pin_end.end();
                 self_pin.end();
             }
-            drop_alive_ref();
+            if (last) delete this;
         }
     }
 

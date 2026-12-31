@@ -9025,7 +9025,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
             __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
         if (__atomic_exchange_n(&s->lock_held, false, __ATOMIC_ACQ_REL))
-            tt_mutex_unlock_unwind(&tt_loader_lock);
+            tt_mutex_unlock_plain(&tt_loader_lock);
         LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
         do { s->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));

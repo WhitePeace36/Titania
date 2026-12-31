@@ -752,35 +752,40 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
         new_e->dealloc = f->mem;
         new_e->stack_base = f->mem + f->alloc_size;
         new_e->alloc_size = f->alloc_size;
-        pthread_mutex_lock(&conv_fiber_lock);
-        if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1)) {
-            pthread_mutex_unlock(&conv_fiber_lock);
-            free(new_e);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        conv_stacks.push_back(new_e);
-        __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&conv_fiber_lock);
     }
-    if (!live_fiber(f, true)) {
+    {
+        tt::NoSuspend ns;
         if (new_e) {
             pthread_mutex_lock(&conv_fiber_lock);
-            for (size_t i = 0; i < conv_stacks.size(); i++) {
-                if (conv_stacks[i] == new_e) { conv_stack_erase_locked(i); break; }
+            if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1)) {
+                pthread_mutex_unlock(&conv_fiber_lock);
+                free(new_e);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
             }
+            conv_stacks.push_back(new_e);
+            __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
             pthread_mutex_unlock(&conv_fiber_lock);
-            free(new_e);
         }
-        tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */);
-        return FALSE;
-    }
-    __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+        if (!live_fiber(f, true)) {
+            if (new_e) {
+                pthread_mutex_lock(&conv_fiber_lock);
+                for (size_t i = 0; i < conv_stacks.size(); i++) {
+                    if (conv_stacks[i] == new_e) { conv_stack_erase_locked(i); break; }
+                }
+                pthread_mutex_unlock(&conv_fiber_lock);
+                free(new_e);
+            }
+            tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */);
+            return FALSE;
+        }
+        __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
 #if !TT_64
-    if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
-        __atomic_fetch_and((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+        if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
+            __atomic_fetch_and((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
 #endif
-    TEB_FIELD(void *, TEB_FiberData) = NULL;
+        TEB_FIELD(void *, TEB_FiberData) = NULL;
+    }
     tt_actctx_fiber_demote();
     f->actctx = nullptr;
     tt_fiber_reclaim_parked(t);

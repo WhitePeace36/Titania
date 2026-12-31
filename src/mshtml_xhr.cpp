@@ -1406,9 +1406,21 @@ struct MshtmlSendGuard {
     unsigned gen = 0;
     tt_http_req *req = nullptr;
     tt::TryBuf *body = nullptr;
+    void *owner = nullptr;
+    void (*release_owner)(void *) = nullptr;
     bool cleared = false;
     MshtmlSendGuard *next_retired = nullptr;
 };
+
+static void mshtml_send_guard_free(MshtmlSendGuard *sg)
+{
+    if (!sg) return;
+    void *ow = sg->owner;
+    auto rel = sg->release_owner;
+    sg->owner = nullptr;
+    delete sg;
+    if (ow && rel) rel(ow);
+}
 
 static MshtmlSendGuard *g_mshtml_retired_send_guards = nullptr;
 static void mshtml_drain_retired_send_guards();
@@ -1448,9 +1460,11 @@ static void mshtml_drain_retired_send_guards()
         if (cur->req) {
             tt_http_stop(cur->req);
             delete cur->req;
+            cur->req = nullptr;
         }
         delete cur->body;
-        delete cur;
+        cur->body = nullptr;
+        mshtml_send_guard_free(cur);
     }
     repush.end();
 }
@@ -1468,20 +1482,11 @@ static void mshtml_send_guard_unwind(void *p)
         }
         s->cleared = true;
     }
-    if (tt_unwind_ending) {
-        if (s->req) tt_http_cancel_plain(s->req);
-        MshtmlSendGuard *h = __atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_RELAXED);
-        do { s->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&g_mshtml_retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_mshtml_send_drain_hook);
-        return;
-    }
-    if (s->req) {
-        tt_http_stop(s->req);
-        delete s->req;
-    }
-    delete s->body;
-    delete s;
+    if (s->req) tt_http_cancel_plain(s->req);
+    MshtmlSendGuard *h = __atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_RELAXED);
+    do { s->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_mshtml_retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_mshtml_send_drain_hook);
 }
 
 class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
@@ -2256,6 +2261,9 @@ public:
                     in_flight_ = true;
                     my_gen = gen_;
                     sg->gen = my_gen;
+                    AddRef();
+                    sg->owner = this;
+                    sg->release_owner = release_xhr_obj_void;
                     send_end_undo.held(sg);
                     body_u.end();
                     break;
@@ -2287,7 +2295,7 @@ public:
                 sg->cleared = true;
                 send_end_undo.end();
             }
-            delete sg;
+            mshtml_send_guard_free(sg);
             delete r;
             delete body_data;
             return (HRESULT)0x800C0005u /* INET_E_RESOURCE_NOT_FOUND */;
@@ -2306,7 +2314,7 @@ public:
                 sg->cleared = true;
                 send_end_undo.end();
                 l.unlock();
-                delete sg;
+                mshtml_send_guard_free(sg);
                 tt_http_stop(r);
                 delete r;
                 return kEAbort;
@@ -2330,7 +2338,7 @@ public:
                         sg->req = nullptr;
                         send_end_undo.end();
                         l.unlock();
-                        delete sg;
+                        mshtml_send_guard_free(sg);
                         return S_OK;
                     }
                     __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
@@ -2339,7 +2347,7 @@ public:
                     sg->cleared = true;
                     send_end_undo.end();
                     l.unlock();
-                    delete sg;
+                    mshtml_send_guard_free(sg);
                     apt_worker_unregister(w, slot);
                     slot->release();
                     delete j;
@@ -2352,7 +2360,7 @@ public:
                 sg->cleared = true;
                 send_end_undo.end();
                 l.unlock();
-                delete sg;
+                mshtml_send_guard_free(sg);
                 if (slot) slot->release();
                 delete j;
                 tt_http_stop(r);
@@ -2398,7 +2406,7 @@ public:
             sg->cleared = true;
             send_end_undo.end();
         }
-        delete sg;
+        mshtml_send_guard_free(sg);
         tt_http_stop(r);
         delete r;
         if (!live) return kEAbort;
@@ -3019,6 +3027,9 @@ public:
             in_flight_ = true;
             my_gen = gen_;
             sg->gen = my_gen;
+            AddRef();
+            sg->owner = this;
+            sg->release_owner = release_xdr_obj_void;
             send_end_undo.held(sg);
             body_u.end();
         }
@@ -3037,7 +3048,7 @@ public:
                 sg->cleared = true;
                 send_end_undo.end();
             }
-            delete sg;
+            mshtml_send_guard_free(sg);
             delete r;
             delete body_data;
             return (HRESULT)0x800C0005u;
@@ -3055,7 +3066,7 @@ public:
             sg->cleared = true;
             send_end_undo.end();
             l.unlock();
-            delete sg;
+            mshtml_send_guard_free(sg);
             tt_http_stop(r);
             delete r;
             return kEAbort;
@@ -3078,7 +3089,7 @@ public:
                 sg->req = nullptr;
                 send_end_undo.end();
                 l.unlock();
-                delete sg;
+                mshtml_send_guard_free(sg);
                 return S_OK;
             }
             __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
@@ -3087,7 +3098,7 @@ public:
             sg->cleared = true;
             send_end_undo.end();
             l.unlock();
-            delete sg;
+            mshtml_send_guard_free(sg);
             apt_worker_unregister(w, slot);
             slot->release();
             delete j;
@@ -3100,7 +3111,7 @@ public:
         sg->cleared = true;
         send_end_undo.end();
         l.unlock();
-        delete sg;
+        mshtml_send_guard_free(sg);
         if (slot) slot->release();
         delete j;
         tt_http_stop(r);

@@ -563,11 +563,20 @@ struct SubmitBatch {
     size_t owner_i = 0;
     size_t retire_i = 0;
 };
-static void submit_batch_cleanup(void *p)
+static void submit_batch_retire_at_end(void *p);
+static void submit_batch_cleanup(void *p);
+static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_end, tt::UnwindUndo *outer_undo)
 {
-    auto *b = static_cast<SubmitBatch *>(p);
     if (!b) return;
-    tt::UnwindUndo again(b, submit_batch_cleanup);
+    tt::UnwindUndo again_end(nullptr, submit_batch_retire_at_end, /*at_end=*/true);
+    tt::UnwindUndo again(nullptr, submit_batch_cleanup);
+    {
+        tt::NoStop ns;
+        again_end.held(b);
+        again.held(b);
+        if (outer_end) outer_end->end();
+        if (outer_undo) outer_undo->end();
+    }
     if (b->mapped_res) {
         void *mr = b->mapped_res;
         b->mapped_res = nullptr;
@@ -604,9 +613,14 @@ static void submit_batch_cleanup(void *p)
         b->dev = nullptr;
         if (!tt_unwind_ending) d->Release();
     }
-    again.end();
+    {
+        tt::NoStop ns;
+        again.end();
+        again_end.end();
+    }
     delete b;
 }
+static void submit_batch_cleanup(void *p) { submit_batch_cleanup_handoff(static_cast<SubmitBatch *>(p), nullptr, nullptr); }
 static SubmitBatch *g_d2d_retired_batches = nullptr;
 static void d2d_drain_retired_batches();
 TT_RETIRE_DRAIN_HOOK(g_d2d_batch_drain_hook, d2d_drain_retired_batches)
@@ -914,12 +928,7 @@ void Device::submit()
                     d3d::swap_state(ctx1, b->prev_state, nullptr);
                 }
             }
-            {
-                tt::NoStop ns;
-                bu_end.end();
-                bu.end();
-            }
-            submit_batch_cleanup(b);
+            submit_batch_cleanup_handoff(b, &bu_end, &bu);
         }
     }
 }

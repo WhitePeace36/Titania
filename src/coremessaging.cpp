@@ -966,9 +966,6 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
         {
             auto *s = static_cast<FinishState *>(p);
             if (!s) return;
-            DispatcherQueueImpl *drop_q = s->retire_ref ? s->q : nullptr;
-            bool invoke_handlers = s->retire_ref;
-            s->retire_ref = false;
             if (!tt_unwind_ending) {
                 tt::UnwindUndo retry(s, drop, false, true);
                 s->cleanup_timers_and_hwnd();
@@ -979,9 +976,10 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
                     if (n) n->release();
                 }
                 s->finalize_state_and_post();
-                s->run_pending_actions(invoke_handlers);
+                s->run_pending_actions(s->retire_ref);
                 retry.end();
             }
+            DispatcherQueueImpl *drop_q = s->retire_ref ? s->q : nullptr;
             delete s;
             if (drop_q) drop_q->Release();
         }
@@ -1390,12 +1388,9 @@ public:
         }
         lk3.unlock();
 
-        {
-            tt::NoStop ns;
-            fin_end.end();
-            fin_undo.end();
-        }
+        fin_undo.end();
         finish_shutdown_on_thread();
+        fin_end.end();
     }
 
     bool add_shutdown_deferral()
@@ -1461,6 +1456,23 @@ public:
 
         /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
         FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false, false, nullptr };
+        tt::UnwindUndo fs_end(nullptr, [](void *p) {
+            if (!p || !tt_unwind_ending) return;
+            auto *s = static_cast<FinishState *>(p);
+            {
+                tt::PlainLock lk3(s->q->lock_);
+                s->q->state_ = QState::ShutDown;
+                for (auto *a : s->q->shutdown_actions_) {
+                    if (a) a->mark_completed_status_only_plain();
+                }
+            }
+            for (auto *a : s->actions) {
+                if (a) a->mark_completed_status_only_plain();
+            }
+            __atomic_add_fetch(&s->q->refs_, 1, __ATOMIC_ACQ_REL);
+            s->retire_ref = true;
+            dq_retire_finish_state(s);
+        }, /*at_end=*/true);
         tt::ScopedLock lk2(lock_);
         if (state_ >= QState::ShuttingDown) {
             lk2.unlock();
@@ -1480,6 +1492,7 @@ public:
             for (auto *n : on_completed_) {
                 if (n) { n->addref(); fs->completed.push_back(n); }
             }
+            fs_end.held(fs);
         }
         lk2.unlock();
         if (!fs) {
@@ -1515,23 +1528,6 @@ public:
 
         /* Outer guarantee: even if a Completed action handler itself unwinds, state/WM_QUIT/refs finish cleanly. */
         refs.hold(fs, FinishState::drop);
-        tt::UnwindUndo fs_end((void *)fs, [](void *p) {
-            if (!p || !tt_unwind_ending) return;
-            auto *s = static_cast<FinishState *>(p);
-            {
-                tt::PlainLock lk3(s->q->lock_);
-                s->q->state_ = QState::ShutDown;
-                for (auto *a : s->q->shutdown_actions_) {
-                    if (a) a->mark_completed_status_only_plain();
-                }
-            }
-            for (auto *a : s->actions) {
-                if (a) a->mark_completed_status_only_plain();
-            }
-            __atomic_add_fetch(&s->q->refs_, 1, __ATOMIC_ACQ_REL);
-            s->retire_ref = true;
-            dq_retire_finish_state(s);
-        }, /*at_end=*/true);
         /* Inner guarantee on SEH unwind during drain_work_items/ShutdownCompleted: still complete ShutdownQueueAsync actions. */
         tt::UnwindUndo complete_undo((void *)fs, [](void *p) {
             if (!p || tt_unwind_ending) return;

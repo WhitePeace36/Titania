@@ -3592,6 +3592,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
     for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
         sock_op *op = *it;
         if ((ov && op->ov != ov) || (only && op->issuer != only->serial)) { ++it; continue; }
+        if (!tt::try_vec_grow(out, out.size() + 1)) break;
         tt_sock *as = op->acc ? op->acc->u.file.sock : nullptr;
         bool found = false;
         if (as) {
@@ -3609,12 +3610,6 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             pthread_mutex_unlock(&as->m);
         }
         if (found) {
-            if (!tt::try_vec_grow(out, out.size() + 1)) {
-                /* keep tracked=false and finish inline? no: avoid abort under lock */
-                op->tracked = false;
-                it = ls->accepted_ops.erase(it);
-                continue;
-            }
             op->tracked = false;
             out.push_back(op);
         }

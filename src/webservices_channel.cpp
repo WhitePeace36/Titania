@@ -53,6 +53,7 @@ bool tt_tls_has_disallowed(void);                                    /* src/cryp
 bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len); /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);       /* src/crypt_chain.cpp */
 void *tt_tls_get_x509_store(unsigned *out_gen);                      /* src/crypt32.cpp */
+bool tt_pipe_cancel_conn(tt_object *o, void *ov, tt_thread *only, DWORD status); /* src/pipe.cpp */
 namespace cr {
 EVP_PKEY *capi_prov_key(ULONG_PTR hprov, DWORD keyspec, bool *exportable = nullptr);
 EVP_PKEY *ncrypt_key_pkey(ULONG_PTR h);
@@ -1697,7 +1698,8 @@ static void pipe_io_stage_cleanup(void *raw) {
     auto *st = static_cast<PipeIoStage *>(raw);
     if (!st) return;
     if (st->pending) {
-        st->pending = false;
+        if (st->pipeObj && st->pipeObj->type == TT_OBJ_FILE && st->pipeObj->u.file.pipe)
+            tt_pipe_cancel_conn(st->pipeObj, &st->ov, nullptr, 0xC0000120u /* STATUS_CANCELLED */);
         bool same = false;
         if (st->pipeObj) {
             tt_object *cur = tt_handle_get(st->hPipe, TT_OBJ_FILE);
@@ -1710,7 +1712,14 @@ static void pipe_io_stage_cleanup(void *raw) {
             const auto &k = ws_k32();
             if (k.CancelIoEx) k.CancelIoEx(st->hPipe, &st->ov);
             if (k.GetOverlappedResult) k.GetOverlappedResult(st->hPipe, &st->ov, &st->done, TRUE);
+        } else if (__atomic_load_n(&st->ov.Internal, __ATOMIC_ACQUIRE) == 0x103u /* STATUS_PENDING */) {
+            PipeIoStage *head = __atomic_load_n(&g_retired_pipe_stages, __ATOMIC_RELAXED);
+            do { st->next_retired = head; }
+            while (!__atomic_compare_exchange_n(&g_retired_pipe_stages, &head, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
+            return;
         }
+        st->pending = false;
     }
     void *base = st->alloc_base;
     HANDLE hp = st->hPipe;
@@ -1818,14 +1827,16 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
         st->done = 0;
         DWORD chunk = (DWORD)std::min<size_t>(len - sent, stage_cap);
         memcpy(stage_buf, data + sent, chunk);
+        st->pending = true;
         BOOL ok = k.WriteFile(hPipe, stage_buf, chunk, &st->done, &st->ov);
         if (!ok) {
             DWORD err = k.GetLastError ? k.GetLastError() : 0;
-            if (err != 997u /* ERROR_IO_PENDING */) { res = false; break; }
-            st->pending = true;
+            if (err != 997u /* ERROR_IO_PENDING */) { st->pending = false; res = false; break; }
             bool wok = pipe_wait_ov(hPipe, &st->ov, wEv, wakeEv, deadline, &st->done, nullptr);
             st->pending = false;
             if (!wok) { res = false; break; }
+        } else {
+            st->pending = false;
         }
         DWORD done = st->done;
         if (done == 0 || done > chunk) { res = false; break; }
@@ -1866,16 +1877,18 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
     st->ov.hEvent = rEv;
     st->done = 0;
     ssize_t ret = 0;
+    st->pending = true;
     BOOL ok = k.ReadFile(hPipe, stage_buf, chunk, &st->done, &st->ov);
     if (!ok) {
         DWORD err = k.GetLastError ? k.GetLastError() : 0;
         if (err == 109u /* ERROR_BROKEN_PIPE */ || err == 38u /* ERROR_HANDLE_EOF */) {
+            st->pending = false;
             ret = 0;
         } else if (err != 997u /* ERROR_IO_PENDING */) {
+            st->pending = false;
             ret = -1;
         } else {
             bool to = false;
-            st->pending = true;
             bool rok = pipe_wait_ov(hPipe, &st->ov, rEv, wakeEv, deadline, &st->done, &to);
             st->pending = false;
             if (!rok) {
@@ -1892,6 +1905,7 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
             }
         }
     } else {
+        st->pending = false;
         DWORD done = st->done;
         if (done > chunk) done = chunk;
         if (done) memcpy(buf, stage_buf, done);
@@ -6454,13 +6468,14 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                 st->next_retired = nullptr;
                 tt::UnwindUndo st_undo(st, pipe_io_stage_cleanup, /*at_end=*/false);
                 tt::UnwindUndo st_end(st, pipe_io_stage_retire_at_end, /*at_end=*/true);
+                st->pending = true;
                 BOOL ok = k.ConnectNamedPipe(hPipe, &st->ov);
                 if (!ok) {
                     DWORD err = k.GetLastError ? k.GetLastError() : 0;
                     if (err == 535u /* ERROR_PIPE_CONNECTED */) {
+                        st->pending = false;
                         ok = TRUE;
                     } else if (err == 997u /* ERROR_IO_PENDING */) {
-                        st->pending = true;
                         HANDLE hs[3] = { opEv, listPipeWake, chWake };
                         DWORD wr = k.WaitForMultipleObjects(3, hs, FALSE, 0xFFFFFFFFu);
                         bool need_cancel = true;
@@ -6481,8 +6496,11 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                         }
                         st->pending = false;
                     } else {
+                        st->pending = false;
                         acceptHr = WS_E_OPERATION_ABORTED;
                     }
+                } else {
+                    st->pending = false;
                 }
                 if (!ok && SUCCEEDED(acceptHr)) acceptHr = WS_E_OPERATION_ABORTED;
                 tt_object *dropPipe = nullptr;

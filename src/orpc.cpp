@@ -471,29 +471,31 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
     }
     for (;;) {
         Job *j = nullptr;
+        tt::UnwindUndo job_undo(nullptr, [](void *p) { Job *jb = (Job *)p; if (!jb->async) jb->complete(1); jb->unref(); });
+        tt::UnwindUndo job_end(nullptr, [](void *p) {
+            if (!tt_unwind_ending || !p) return;
+            Job *jb = (Job *)p;
+            if (!jb->async) jb->complete(2);
+            if (__atomic_sub_fetch(&jb->refs, 1, __ATOMIC_ACQ_REL) == 0)
+                retire_job_at_end(jb);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock lk(a->lock);
             if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) break;
             j = a->q.front(); a->q.pop_front();
+            job_undo.held(j);
+            job_end.held(j);
         }
+        j->fn(j->arg);
+        bool last = false;
         {
-            tt::UnwindUndo job_undo(j, [](void *p) { Job *jb = (Job *)p; if (!jb->async) jb->complete(1); jb->unref(); });
-            tt::UnwindUndo job_end(j, [](void *p) {
-                if (!tt_unwind_ending || !p) return;
-                Job *jb = (Job *)p;
-                if (!jb->async) jb->complete(2);
-                if (__atomic_sub_fetch(&jb->refs, 1, __ATOMIC_ACQ_REL) == 0)
-                    retire_job_at_end(jb);
-            }, /*at_end=*/true);
-            j->fn(j->arg);
-            {
-                tt::NoStop ns;
-                job_end.end();
-                job_undo.end();
-            }
+            tt::NoStop ns;
+            if (!j->async) j->complete(1);
+            last = (__atomic_sub_fetch(&j->refs, 1, __ATOMIC_ACQ_REL) == 0);
+            job_end.end();
+            job_undo.end();
         }
-        if (!j->async) j->complete(1);
-        j->unref();
+        if (last) delete j;
     }
     bool do_free = false;
     {
