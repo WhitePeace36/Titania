@@ -236,9 +236,9 @@ static void test_csp_module(const char *dll, DWORD prov_type, ALG_ID alg_blk, AL
         pDKey(hp, hk);
     }
 
-    /* RC4 repeated Final=TRUE (re-keys cleanly on cached ctx) */
+    /* RC4 repeated Final=TRUE + KP_ALGID_ truncation after encrypt (dssenh review catch #3) */
     HCRYPTKEY hrc4 = 0;
-    CHECK(pGen(hp, alg_rc4, 0, &hrc4) && hrc4, "%s CPGenKey(RC4)", dll);
+    CHECK(pGen(hp, alg_rc4, (strcmp(dll, "dssenh.dll") == 0) ? (256u << 16) : 0u, &hrc4) && hrc4, "%s CPGenKey(RC4)", dll);
     if (hrc4) {
         for (int r = 0; r < 8; r++) {
             BYTE b[40], orig[40];
@@ -248,6 +248,18 @@ static void test_csp_module(const char *dll, DWORD prov_type, ALG_ID alg_blk, AL
             CHECK(pEnc(hp, hrc4, 0, TRUE, 0, b, &dl, sizeof(b)) && dl == 40 &&
                   pDec(hp, hrc4, 0, TRUE, 0, b, &dl) && dl == 40 &&
                   memcmp(b, orig, 40) == 0, "%s RC4[%d]", dll, r);
+        }
+        if (strcmp(dll, "dssenh.dll") == 0) {
+            /* KP_ALGID_ truncates 256-bit RC4 key to 128-bit default; cached enc_cipher/dec_cipher must be invalidated */
+            ALG_ID new_alg = CALG_RC4;
+            CHECK(pSetKP(hp, hrc4, KP_ALGID, (const BYTE *)&new_alg, 0), "dssenh KP_ALGID after RC4 encrypt");
+            BYTE b[40], orig[40];
+            for (int j = 0; j < 40; j++) orig[j] = (BYTE)(0x55 ^ j);
+            memcpy(b, orig, 40);
+            DWORD dl = 40;
+            CHECK(pEnc(hp, hrc4, 0, TRUE, 0, b, &dl, sizeof(b)) && dl == 40 &&
+                  pDec(hp, hrc4, 0, TRUE, 0, b, &dl) && dl == 40 &&
+                  memcmp(b, orig, 40) == 0, "dssenh RC4 roundtrip after KP_ALGID truncation");
         }
         pDKey(hp, hrc4);
     }
@@ -496,10 +508,23 @@ static void test_alc12_vm_probe(void)
                     CHECK(pConv(has, &h, 0) == 11 /* MMSYSERR_INVALPARAM */, "acmStreamConvert RO pbDst rejected");
                     CHECK(VirtualProtect(dst, 4096, PAGE_READWRITE, &oldp), "restore dst RW");
 
-                    /* PAGE_GUARD dst must fail and consume the guard once */
+                    /* PAGE_GUARD dst must fail and consume the guard once; also preserve caller LastError on failed probe */
                     CHECK(VirtualProtect(dst, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect dst GUARD");
+                    SetLastError(0xBEEFu);
                     CHECK(pConv(has, &h, 0) == 11 /* MMSYSERR_INVALPARAM */, "acmStreamConvert GUARD pbDst rejected");
+                    CHECK(GetLastError() == 0xBEEFu, "acmStreamConvert probe preserved LastError=0x%lx", (unsigned long)GetLastError());
                     CHECK(pConv(has, &h, 0) == 0 && h.cbDstLengthUsed == 256, "acmStreamConvert succeeds after guard consumed");
+
+                    /* Top-of-address-space wraparound pointer (void*)-1 must be rejected without clobbering LastError */
+                    BYTE *saved_src = h.pbSrc;
+                    DWORD saved_slen = h.cbSrcLength;
+                    h.pbSrc = (BYTE *)(uintptr_t)-1;
+                    h.cbSrcLength = 1;
+                    SetLastError(0xCAFEu);
+                    CHECK(pConv(has, &h, 0) == 11 /* MMSYSERR_INVALPARAM */, "acmStreamConvert (void*)-1 rejected");
+                    CHECK(GetLastError() == 0xCAFEu, "acmStreamConvert (void*)-1 preserved LastError=0x%lx", (unsigned long)GetLastError());
+                    h.pbSrc = saved_src;
+                    h.cbSrcLength = saved_slen;
 
                     pUnp(has, &h, 0);
                 }
@@ -533,7 +558,13 @@ static void test_alc12_vm_probe(void)
                     BYTE *big = (BYTE *)VirtualAlloc(NULL, 4u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                     if (noacc && big) {
                         ULONG got = 0;
+                        SetLastError(0xABCDu);
                         CHECK(pRecv(hq, 0, 0, noacc, 8192, &got, NULL) == ERROR_NOACCESS, "HttpReceiveHttpRequest NOACCESS -> 998");
+                        CHECK(GetLastError() == 0xABCDu, "HttpReceiveHttpRequest NOACCESS preserved LastError=0x%lx", (unsigned long)GetLastError());
+                        SetLastError(0xDCBAu);
+                        CHECK(pRecv(hq, 0, 0, (void *)(uintptr_t)-4096, 4096, &got, NULL) == ERROR_NOACCESS,
+                              "HttpReceiveHttpRequest (void*)-4096 wraparound -> 998");
+                        CHECK(GetLastError() == 0xDCBAu, "HttpReceiveHttpRequest wraparound preserved LastError=0x%lx", (unsigned long)GetLastError());
                         OVERLAPPED ov;
                         memset(&ov, 0, sizeof(ov));
                         ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);

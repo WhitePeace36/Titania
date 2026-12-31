@@ -1611,6 +1611,8 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         }
         DWORD blk = sym_block_bytes(new_alg);
         k->iv.assign(blk, 0);
+        k->enc_cipher = nullptr;
+        k->dec_cipher = nullptr;
         k->enc_active = k->dec_active = false;
         k->enc_buffered = 0;
         return TRUE;

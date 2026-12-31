@@ -1168,6 +1168,7 @@ static void lock_waiter_run(lk_wait *w)
     int hint_retries = 0;
     fl_kwait kw;
     bool parked = false;
+    bool spawn_failed = false;
     fl_lock(w->l);
     for (;;) {
         if (__atomic_load_n(&w->cancelled, __ATOMIC_ACQUIRE) || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) {
@@ -1193,7 +1194,7 @@ static void lock_waiter_run(lk_wait *w)
         bool need_spawn = false;
         pthread_mutex_lock(&fl_pool_m);
         fl_pool_blocking++;
-        if (fl_pool_head && fl_pool_idle == 0 && fl_pool_blocking >= fl_pool_total) {
+        if (!spawn_failed && fl_pool_head && fl_pool_idle == 0 && fl_pool_blocking >= fl_pool_total) {
             fl_pool_total++;
             need_spawn = true;
         }
@@ -1201,6 +1202,7 @@ static void lock_waiter_run(lk_wait *w)
         if (need_spawn) {
             fl_unlock(w->l);
             if (!fl_pool_spawn_thread()) {
+                spawn_failed = true;
                 pthread_mutex_lock(&fl_pool_m);
                 fl_pool_total--;
                 pthread_mutex_unlock(&fl_pool_m);

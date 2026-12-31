@@ -1321,18 +1321,6 @@ public:
         size_t size() const { return b ? b->n : 0; }
         const uint8_t *data() const { return b ? b->p : nullptr; }
         uint8_t *wdata() const { return b ? b->p : nullptr; }
-        bool ensure_unique(size_t sz)
-        {
-            if (!sz) { reset(); return true; }
-            if (b && __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) == 1 && b->cap >= sz && b->cap <= sz * 2u + (1u << 20)) {
-                b->n = sz;
-                return true;
-            }
-            FrameBuf *nb = FrameBuf::alloc(sz);
-            if (!nb) { reset(); return false; }
-            reset(nb);
-            return true;
-        }
     };
     struct UnwindFrameRef {
         FrameRef r;
