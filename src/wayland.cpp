@@ -568,8 +568,23 @@ tt_monitor *tt_wl_monitor(int i)
 
 /* ------------------------------------------------------------------ vblank timing (vblank.cpp) */
 
+extern bool tt_vblank_has_waiters(int64_t now_ns);   /* vblank.cpp */
+namespace tt_wl { void key_event_win(tt_window *win, uint32_t key, bool down, bool repeat); }
 static std::vector<struct tt_wl_window *> pres_deferred;
 static int64_t pres_next_due_ns;
+static bool pres_rearm_urgent;
+static constexpr int64_t PRES_REARM_UNANCHORED_NS = 50000000LL;
+static constexpr int64_t PRES_REARM_ACTIVE_NS     = 250000000LL;
+static constexpr int64_t PRES_REARM_IDLE_NS       = 4000000000LL;
+
+void tt_wl_pres_rearm_now(bool force)
+{
+    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
+    if (!due) return;
+    if (!force && due - mono_ns() <= PRES_REARM_ACTIVE_NS) return;
+    if (!__atomic_exchange_n(&pres_rearm_urgent, true, __ATOMIC_ACQ_REL))
+        wl_wake_event_thread();
+}
 static void pres_update_due_locked(void)
 {
     int64_t soonest = INT64_MAX;
@@ -599,11 +614,13 @@ void tt_wl::pres_defer_remove(struct tt_wl_window *ww)
 }
 static void pres_rearm_due(int64_t *now_out)
 {
+    bool urgent = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE) &&
+                  __atomic_exchange_n(&pres_rearm_urgent, false, __ATOMIC_ACQ_REL);
     int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
     if (!due) return;
     int64_t now = mono_ns();
     if (now_out) *now_out = now;
-    if (now < due) return;
+    if (!urgent && now < due) return;
     bool rearmed = false;
     tt_wl_lock();
     size_t w = 0;
@@ -613,7 +630,7 @@ static void pres_rearm_due(int64_t *now_out)
             ww->pres_next_ns = 0;
             continue;
         }
-        if (now >= ww->pres_next_ns) {
+        if (urgent || now >= ww->pres_next_ns) {
             ww->pres_next_ns = 0;
             pres_request(ww, true);
             rearmed = true;
@@ -651,11 +668,13 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
             ww->fb_content = NULL;
             if (presented) ww->pres_anchored = true;
             if ((ww->vk_surface || ww->vk_extras) && ww->shown) {
-                /* Throttle vk_surface feedback to 4 Hz (250 ms) once anchored (50 ms backoff while
-                 * unanchored) so 200-400 FPS games do not contend on display->mutex every frame while
-                 * still re-anchoring quickly after mode/VRR changes or vblank resets. */
-                int64_t delay = (presented || ww->pres_anchored) ? 250000000LL : 50000000LL;
-                pres_defer_locked(ww, mono_ns() + delay);
+                /* Keep 50 ms backoff while unanchored and 4 Hz (250 ms) while vblank waiters are
+                 * active; once anchored with no vblank waiters, back off to 4 s so event_thread
+                 * stops waking and flushing shared wl.display unnecessarily. */
+                int64_t now = mono_ns();
+                int64_t delay = !(presented || ww->pres_anchored) ? PRES_REARM_UNANCHORED_NS
+                              : tt_vblank_has_waiters(now) ? PRES_REARM_ACTIVE_NS : PRES_REARM_IDLE_NS;
+                pres_defer_locked(ww, now + delay);
             }
         }
     } else if (ww->fb_main == r) ww->fb_main = NULL;
@@ -669,11 +688,15 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
     tt_wl_unlock();
     delete to_free;
 }
-/* 3-read tightest-bracket sample of (CLOCK_MONOTONIC - clk) in nanoseconds, cached via seqlock. */
-static bool pres_clock_measure(clockid_t clk, int64_t *off_out)
+/* Tightest-bracket sample of (CLOCK_MONOTONIC - clk) in nanoseconds, cached via seqlock.
+ * Early-outs once span <= 2 us and reports best_span so callers reject preempted brackets (> 50 us). */
+static constexpr int64_t PRES_CLOCK_GOOD_SPAN_NS = 2000LL;
+static constexpr int64_t PRES_CLOCK_MAX_SPAN_NS  = 50000LL;
+static int64_t pres_clock_test_span_ns;
+static bool pres_clock_measure(clockid_t clk, int64_t *off_out, int64_t *span_out)
 {
     int64_t best_span = INT64_MAX, best_off = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 8; k++) {
         struct timespec m0, p, m1;
         clock_gettime(CLOCK_MONOTONIC, &m0);
         if (clock_gettime(clk, &p) != 0) return false;
@@ -685,10 +708,13 @@ static bool pres_clock_measure(clockid_t clk, int64_t *off_out)
         if (span >= 0 && span < best_span) {
             best_span = span;
             best_off = (t0 + (span >> 1)) - tp;
+            if (best_span <= PRES_CLOCK_GOOD_SPAN_NS) break;
         }
     }
     if (best_span == INT64_MAX) return false;
+    if (__builtin_expect(pres_clock_test_span_ns > 0, 0)) best_span = pres_clock_test_span_ns;
     *off_out = best_off;
+    if (span_out) *span_out = best_span;
     return true;
 }
 struct pres_clock_cache_t {
@@ -707,19 +733,22 @@ static __attribute__((noinline, cold)) int64_t pres_clock_refresh(clockid_t clk)
     int64_t now_mono = mono_ns();
     int64_t sbias = tt_suspend_bias_ns_at(now_mono);
     uint32_t s = __atomic_load_n(&pres_clock_cache.seq, __ATOMIC_RELAXED);
-    if (s && pres_clock_cache.clk == clk && pres_clock_cache.sbias_ns == sbias &&
-        now_mono >= pres_clock_cache.mono_ns && (now_mono - pres_clock_cache.mono_ns) < 50000000LL)
+    bool have_prev = s != 0 && pres_clock_cache.clk == clk && pres_clock_cache.sbias_ns == sbias;
+    if (have_prev && now_mono >= pres_clock_cache.mono_ns && (now_mono - pres_clock_cache.mono_ns) < 50000000LL)
         return pres_clock_cache.off_ns;
-    int64_t off = 0, sbias2 = sbias;
+    int64_t off = 0, span = INT64_MAX, sbias2 = sbias;
     bool stable = false;
     for (int tries = 0; tries < 4; tries++) {
         int64_t sbias1 = tt_suspend_bias_ns();
-        if (!pres_clock_measure(clk, &off)) return 0;
+        if (!pres_clock_measure(clk, &off, &span)) return have_prev ? pres_clock_cache.off_ns : 0;
         now_mono = mono_ns();
         sbias2 = tt_suspend_bias_ns_at(now_mono);
         if (sbias1 == sbias2) { stable = true; break; }
     }
-    if (!stable) return off;
+    have_prev = s != 0 && pres_clock_cache.clk == clk && pres_clock_cache.sbias_ns == sbias2;
+    /* Reject preempted brackets (> 50 us): keep the previous valid offset instead of injecting a step. */
+    if (!stable || span > PRES_CLOCK_MAX_SPAN_NS)
+        return have_prev ? pres_clock_cache.off_ns : off;
     __atomic_store_n(&pres_clock_cache.seq, s + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&pres_clock_cache.clk, clk, __ATOMIC_RELAXED);
@@ -1367,6 +1396,78 @@ static const struct wl_registry_listener registry_listener = { reg_global, reg_r
  * logical size w x h (0: none) and done, 5 empties the first output's geometry. Returns the topology id, 0 when it cannot */
 uint32_t tt_wl_test_hotplug(int op, int w, int h)
 {
+    if (op == 90) {
+        /* Smooth-strafe P0 Wayland/vblank/T-6 self-test (TITANIA_TEST_HOOKS=1).
+         * w == 0: before any DwmFlush (expect !tt_vblank_has_waiters); w == 1: right after DwmFlush (expect active). */
+        uint32_t bits = 0;
+        /* 0x01: tight CLOCK_MONOTONIC_RAW bracket populates seqlock cache */
+        pres_clock_test_span_ns = 0;
+        {
+            tt::ScopedLock lk(pres_clock_mu);
+            pres_clock_cache.seq = 0;
+        }
+        (void)tt_wl_pres_clock_mono_offset_ns(CLOCK_MONOTONIC_RAW);
+        if ((__atomic_load_n(&pres_clock_cache.seq, __ATOMIC_ACQUIRE) & 1u) == 0 &&
+            __atomic_load_n(&pres_clock_cache.seq, __ATOMIC_ACQUIRE) != 0 &&
+            pres_clock_cache.clk == CLOCK_MONOTONIC_RAW)
+            bits |= 0x01u;
+        /* 0x02: preempted bracket (> 50 us) preserves previous valid cached offset */
+        const int64_t sentinel_off = 0x123456789LL;
+        int64_t now = mono_ns();
+        {
+            tt::ScopedLock lk(pres_clock_mu);
+            pres_clock_cache.clk = CLOCK_MONOTONIC_RAW;
+            pres_clock_cache.off_ns = sentinel_off;
+            pres_clock_cache.mono_ns = now - 100000000LL;   /* expired (> 50 ms) */
+            pres_clock_cache.sbias_ns = tt_suspend_bias_ns_at(now);
+            pres_clock_cache.seq = 4u;
+        }
+        pres_clock_test_span_ns = PRES_CLOCK_MAX_SPAN_NS + 50000LL;
+        int64_t got_rej = tt_wl_pres_clock_mono_offset_ns(CLOCK_MONOTONIC_RAW);
+        bool kept = (got_rej == sentinel_off && pres_clock_cache.off_ns == sentinel_off);
+        pres_clock_test_span_ns = 0;
+        int64_t got_ok = tt_wl_pres_clock_mono_offset_ns(CLOCK_MONOTONIC_RAW);
+        if (kept && got_ok != sentinel_off && pres_clock_cache.off_ns == got_ok)
+            bits |= 0x02u;
+        /* 0x04: preempted first sample with no previous cache does not poison cache */
+        {
+            tt::ScopedLock lk(pres_clock_mu);
+            pres_clock_cache.seq = 0;
+        }
+        pres_clock_test_span_ns = PRES_CLOCK_MAX_SPAN_NS + 50000LL;
+        (void)tt_wl_pres_clock_mono_offset_ns(CLOCK_MONOTONIC_RAW);
+        bool unpoisoned = (__atomic_load_n(&pres_clock_cache.seq, __ATOMIC_ACQUIRE) == 0);
+        pres_clock_test_span_ns = 0;
+        if (unpoisoned) bits |= 0x04u;
+        /* 0x08: tt_vblank_has_waiters matches w (0 = idle, 1 = active) */
+        bool has_w = tt_vblank_has_waiters(mono_ns());
+        if (has_w == (w != 0)) bits |= 0x08u;
+        /* 0x10: tt_wl_pres_rearm_now gating (ignores <= 250 ms unless force; wakes backed-off 4 s) */
+        int64_t saved_due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
+        bool saved_urg = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE);
+        int64_t tnow = mono_ns();
+        __atomic_store_n(&pres_rearm_urgent, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&pres_next_due_ns, tnow + 100000000LL, __ATOMIC_RELEASE);
+        tt_wl_pres_rearm_now(false);
+        bool ok_short = !__atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE);
+        tt_wl_pres_rearm_now(true);
+        bool ok_force = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&pres_rearm_urgent, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&pres_next_due_ns, tnow + PRES_REARM_IDLE_NS, __ATOMIC_RELEASE);
+        tt_wl_pres_rearm_now(false);
+        bool ok_idle = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&pres_next_due_ns, saved_due, __ATOMIC_RELEASE);
+        __atomic_store_n(&pres_rearm_urgent, saved_urg, __ATOMIC_RELEASE);
+        if (ok_short && ok_force && ok_idle) bits |= 0x10u;
+        /* 0x20: key_event_win works safely inside batch scope */
+        {
+            tt_user_input_batch_begin();
+            key_event_win(NULL, 30, true, true);
+            tt_user_input_batch_end();
+        }
+        bits |= 0x20u;
+        return bits;
+    }
     static struct wl_registry *reg;
     static uint32_t next_name = 1000;
     if (tt_wl_available()) return 0;
@@ -1476,19 +1577,35 @@ static void *event_thread(void *p)
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
         bool dead = false;
+        bool want_out = false;
         bool shared_dpy = __atomic_load_n(&wl_display_shared, __ATOMIC_ACQUIRE) != 0;
         for (;;) {
+            /* Flush outbound requests BEFORE wl_display_prepare_read() so we never hold
+             * reader_count = 1 across socket I/O or display->mutex flush contention with Mesa WSI. */
+            if (!want_out && __atomic_load_n(&wl.flush_needed, __ATOMIC_ACQUIRE) &&
+                __atomic_exchange_n(&wl.flush_needed, false, __ATOMIC_ACQ_REL)) {
+                if (wl_display_flush(wl.display) < 0 && errno == EAGAIN) {
+                    __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
+                    want_out = true;
+                }
+            }
+            bool dispatched = false;
             while (wl_display_prepare_read(wl.display) != 0) {
                 wl_input_batch_scope batch;
                 int dp = wl_display_dispatch_pending(wl.display);
                 flush_pointer_rel();
                 flush_layer_kb_leaves();
                 if (dp < 0) { dead = true; break; }
+                dispatched = true;
             }
             if (dead) break;
+            if (dispatched && !want_out && __atomic_load_n(&wl.flush_needed, __ATOMIC_ACQUIRE)) {
+                wl_display_cancel_read(wl.display);   /* flush requests queued by dispatch outside prepare_read */
+                continue;
+            }
             /* Check cb_queue while reader_count >= 1 only on initial entry or when an external
-             * thread (Vulkan WSI / EGL) may read wl.display; otherwise the post-POLLIN cb_dispatch()
-             * already drained everything event_thread read without redundant pre-poll lock pairs. */
+             * thread (Vulkan WSI / EGL) may read wl.display; when shared_dpy && wl.cb_queue we
+             * skip the post-POLLIN cb_dispatch() below so each WSI wake runs one check, not two. */
             if (wl.cb_queue && (cb_pre_check || shared_dpy)) {
                 cb_pre_check = false;
                 if (wl_display_prepare_read_queue(wl.display, wl.cb_queue) == 0) {
@@ -1497,6 +1614,7 @@ static void *event_thread(void *p)
                     int e = errno;
                     wl_display_cancel_read(wl.display);   /* drop reader_count before locking */
                     if (e != EAGAIN || cb_dispatch() < 0) { dead = true; break; }
+                    poll_now = 0;
                     continue;
                 }
             }
@@ -1514,14 +1632,6 @@ static void *event_thread(void *p)
             break;
         }
         if (dead) break;
-        bool want_out = false;
-        if (__atomic_load_n(&wl.flush_needed, __ATOMIC_ACQUIRE) &&
-            __atomic_exchange_n(&wl.flush_needed, false, __ATOMIC_ACQ_REL)) {
-            if (wl_display_flush(wl.display) < 0 && errno == EAGAIN) {
-                __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
-                want_out = true;
-            }
-        }
         if (slow_poll_ms) usleep(slow_poll_ms * 1000);
         struct pollfd fds[3] = {
             { fd, (short)(POLLIN | (want_out ? POLLOUT : 0)), 0 },
@@ -1550,17 +1660,22 @@ static void *event_thread(void *p)
         }
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
-        if (got_wl && cb_dispatch() < 0) break;
+        if (got_wl && !(shared_dpy && wl.cb_queue) && cb_dispatch() < 0) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
             uint64_t n; ssize_t r;
             do { r = read(wl.repeat_fd, &n, sizeof n); } while (r < 0 && errno == EINTR);
             if (r == (ssize_t)sizeof n) {
                 tt_wl_lock();
-                uint32_t rkey = wl.keyboard_focus ? wl.repeat_key : 0;
-                if (!wl.keyboard_focus) stop_repeat();
+                struct tt_wl_window *ww = wl.keyboard_focus;
+                uint32_t rkey = ww ? wl.repeat_key : 0;
+                tt_window *rwin = ww ? ww->win : NULL;
+                if (!ww) stop_repeat();
                 tt_wl_unlock();
-                if (rkey) key_event(rkey, true, true);
+                if (rkey) {
+                    wl_input_batch_scope batch;
+                    key_event_win(rwin, rkey, true, true);
+                }
             }
         }
     }

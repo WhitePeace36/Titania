@@ -26842,3 +26842,7 @@ src/builtin_programs.cpp               ^test_p0_bodycam_eac_p25_1440\b
 src/loader.cpp                         ^test_p0_bodycam_eac_p25_1440\b
 tests/anticheat_unix.c                 ^test_p0_bodycam_eac_p25_1440\b
 tests/test_p0_bodycam_eac_p25_1440.c   ^test_p0_bodycam_eac_p25_1440\b
+src/wayland.cpp                        ^test_sj_p0_sched_wl_1440\b
+src/wayland_input.cpp                  ^test_sj_p0_sched_wl_1440\b
+src/vblank.cpp                         ^test_sj_p0_sched_wl_1440\b
+tests/test_sj_p0_sched_wl_1440.c       ^test_sj_p0_sched_wl_1440\b

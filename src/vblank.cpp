@@ -43,6 +43,7 @@
 #include <new>
 
 extern "C" WINAPI uint64_t tt_awake_fast_100ns(void);
+extern void tt_wl_pres_rearm_now(bool force);   /* wayland.cpp */
 
 namespace {
 
@@ -75,6 +76,7 @@ uint32_t vblank_waiters;           /* threads currently blocked in tt_vblank_wai
 pthread_mutex_t ev_wait_lock = PTHREAD_MUTEX_INITIALIZER;
 tt_vblank_ev_reg *ev_wait_head = nullptr;
 uint32_t ev_wait_count = 0;        /* D3DKMTWaitForVerticalBlankEvent2 waiters needing event wakeup on re-anchor */
+int64_t vblank_last_wait_ns;       /* CLOCK_MONOTONIC timestamp of last tt_vblank_wait entry (0: never) */
 /* Lock-free per-monitor snapshot for 0-spill WINAPI tt_vblank_scanline_ms (invalidated on mode/remove/forget). */
 struct ScanlineSnap {
     uint32_t seq;
@@ -196,7 +198,7 @@ slot *slot_for(void *output, int mhz)
     if (!s) s = claim_slot(output, mhz);
     if (s && s->mode_mhz != mhz) { rebase_mode(s, mhz, mono_ns()); rebased = true; }
     pthread_mutex_unlock(&write_lock);
-    if (rebased) wake_waiters();
+    if (rebased) { wake_waiters(); tt_wl_pres_rearm_now(true); }
     return s;
 }
 
@@ -244,6 +246,7 @@ void tt_vblank_test_forget(void *output)
     }
     pthread_mutex_unlock(&write_lock);
     __atomic_add_fetch(&vblank_snap_gen, 1u, __ATOMIC_RELEASE);
+    tt_wl_pres_rearm_now(true);
 }
 
 void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t msc, bool vsync)
@@ -377,9 +380,11 @@ void tt_vblank_wait(int mon, int64_t after_ns)
         [](void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_RELEASE); },
         /*at_end=*/true);
     tt_nosuspend_enter();
-    __atomic_add_fetch(&vblank_waiters, 1, __ATOMIC_SEQ_CST);
+    uint32_t prev_waiters = __atomic_fetch_add(&vblank_waiters, 1, __ATOMIC_SEQ_CST);
     waiter_undo.held(&vblank_waiters);
     tt_nosuspend_leave();
+    __atomic_store_n(&vblank_last_wait_ns, after_ns, __ATOMIC_RELEASE);
+    if (prev_waiters == 0) tt_wl_pres_rearm_now(false);
     for (;;) {
         uint32_t w = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE) != orig_out) break;
@@ -406,9 +411,11 @@ void tt_vblank_ev_register(tt_vblank_ev_reg *node, void *ev_obj)
     node->next = ev_wait_head;
     if (ev_wait_head) ev_wait_head->prev = node;
     ev_wait_head = node;
-    __atomic_add_fetch(&ev_wait_count, 1u, __ATOMIC_SEQ_CST);
+    uint32_t prev = __atomic_fetch_add(&ev_wait_count, 1u, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&ev_wait_lock);
     tt_nosuspend_leave();
+    __atomic_store_n(&vblank_last_wait_ns, mono_ns(), __ATOMIC_RELEASE);
+    if (prev == 0) tt_wl_pres_rearm_now(false);
 }
 
 void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
@@ -427,6 +434,14 @@ void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
     }
     pthread_mutex_unlock(&ev_wait_lock);
     tt_nosuspend_leave();
+}
+
+bool tt_vblank_has_waiters(int64_t now_ns)
+{
+    if (__atomic_load_n(&vblank_waiters, __ATOMIC_ACQUIRE) > 0 ||
+        __atomic_load_n(&ev_wait_count, __ATOMIC_ACQUIRE) > 0) return true;
+    int64_t last = __atomic_load_n(&vblank_last_wait_ns, __ATOMIC_ACQUIRE);
+    return last != 0 && now_ns - last < 1000000000LL;
 }
 
 /* Unified vertical timing + scanline computation (TIME-11: shared by D3DKMTGetScanLine and DirectDraw).

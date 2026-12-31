@@ -1356,12 +1356,9 @@ int tt_wl_test_keyboard_move(struct tt_wl_window *ww, uint32_t key)
     wl_array_release(&keys);
     return from != NULL;
 }
-void tt_wl::key_event(uint32_t key, bool down, bool repeat)
+namespace tt_wl { void key_event_win(tt_window *win, uint32_t key, bool down, bool repeat); }
+void tt_wl::key_event_win(tt_window *win, uint32_t key, bool down, bool repeat)
 {
-    tt_wl_lock();
-    struct tt_wl_window *ww = wl.keyboard_focus;
-    tt_window *win = ww ? ww->win : NULL;
-    tt_wl_unlock();
     uint32_t sym = 0, utf = 0;
     if (wl.keymap) {
         const xkb_keysym_t *syms;
@@ -1370,6 +1367,14 @@ void tt_wl::key_event(uint32_t key, bool down, bool repeat)
         if (down && wl.xkb_state) utf = xkb_state_key_get_utf32(wl.xkb_state, key + 8);
     }
     tt_user_on_key(win, key, down, sym, utf, repeat);
+}
+void tt_wl::key_event(uint32_t key, bool down, bool repeat)
+{
+    tt_wl_lock();
+    struct tt_wl_window *ww = wl.keyboard_focus;
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
+    key_event_win(win, key, down, repeat);
 }
 static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
 {
