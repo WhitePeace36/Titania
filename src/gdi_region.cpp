@@ -4,6 +4,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "xwindow.h"
 #include <memory>
 #include <new>
@@ -1642,7 +1643,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags,
  * then the damage collects per toplevel and goes out once, when the batch ends. Like DWM, which
  * composes finished frames, the screen never shows a parent erased and drawn over its children before
  * they paint again. A batch that runs longer than a frame presents anyway. */
-static __thread int defer_depth;
+static tt::FiberVal<int> defer_depth;
 static uint64_t mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 static void collect_surface_locked(gdi_surface_entry &e, std::vector<pending_present> &out)
 {
@@ -1687,7 +1688,7 @@ static void collect_present_locked(gdi_dc *dc, std::vector<pending_present> &out
         e->pending.left = std::min(e->pending.left, dc->dirty.left); e->pending.top = std::min(e->pending.top, dc->dirty.top);
         e->pending.right = std::max(e->pending.right, dc->dirty.right); e->pending.bottom = std::max(e->pending.bottom, dc->dirty.bottom);
     }
-    if (defer_depth > 0 && mono_ms() - e->since < 16) return;
+    if (defer_depth.get() > 0 && mono_ms() - e->since < 16) return;
     collect_surface_locked(*e, out);
 }
 /* xembed.cpp (a native thread): a buffer came back to an embedded child with frames still pending, or it is visible
@@ -1724,7 +1725,7 @@ void tt_gdi_window_glass(HWND h, bool see_through)
         if (!e.drawn) { std::fill_n((uint32_t *)b->top, (size_t)b->w * b->h, see_through ? 0u : 0xFFFFFFu); return; }   /* (as window_surface) */
         e.pending = { 0, 0, b->w, b->h };
         if (!e.has_pending) { e.has_pending = true; e.since = mono_ms(); }
-        if (defer_depth > 0) return;   /* (goes out with the batch) */
+        if (defer_depth.get() > 0) return;   /* (goes out with the batch) */
         collect_surface_locked(e, jobs);
     }
     dispatch_presents(jobs);
@@ -1759,8 +1760,12 @@ void tt_gdi_gamma_changed(void)
 int tt_gdi_test_presents(HWND top) { gdi_guard g; auto it = surfaces.find(top); return it == surfaces.end() ? 0 : (int)it->second.seq; }   /* (test hook) */
 void tt_gdi_defer(bool on)
 {
-    if (on) { defer_depth++; return; }
-    if (defer_depth > 0 && --defer_depth == 0) tt_gdi_flush();
+    if (on) { defer_depth.inc(); return; }
+    int d = defer_depth.get();
+    if (d > 0) {
+        defer_depth.set(d - 1);
+        if (d == 1) tt_gdi_flush();
+    }
 }
 /* region handles for user32 (InvalidateRgn, RedrawWindow, GetUpdateRgn) */
 bool tt_gdi_region_get(HANDLE rgn, pixman_region32_t *out)
@@ -2258,7 +2263,7 @@ static WINAPI __attribute__((noinline)) BOOL end_paint_impl(HWND h, const PAINTS
     }
     tt_ReleaseDC(h, hdc);
     paint_caret_restore(hdc);
-    if (defer_depth == 1) tt_user_painted();   /* (more: inside an UpdateWindow, whose caller may be half way through its own paint) */
+    if (defer_depth.get() == 1) tt_user_painted();   /* (more: inside an UpdateWindow, whose caller may be half way through its own paint) */
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps) { return end_paint_impl(h, ps); }
@@ -2282,7 +2287,7 @@ static void refresh_held_dirty_locked(void)
 }
 void tt_gdi::gdi_flush_held_dc(HDC h)
 {
-    if (defer_depth > 0 || tt_gdi_lock_depth() != 0) return;
+    if (defer_depth.get() > 0 || tt_gdi_lock_depth() != 0) return;
     std::vector<pending_present> jobs;
     {
         gdi_guard g;
@@ -2295,7 +2300,7 @@ void tt_gdi::gdi_flush_held_dc(HDC h)
 }
 extern "C" WINAPI __attribute__((noinline, cold)) void tt_gdi_flush_held_ms(void)
 {
-    if (defer_depth > 0 || tt_gdi_lock_depth() != 0) return;
+    if (defer_depth.get() > 0 || tt_gdi_lock_depth() != 0) return;
     std::vector<pending_present> jobs;
     {
         gdi_guard g;

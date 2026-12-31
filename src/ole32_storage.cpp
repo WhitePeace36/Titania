@@ -1221,7 +1221,10 @@ public:
      * (A proxy that arrives on another thread is not told from a program that uses the source there: not refused) */
     bool in_a_copy() const
     {
-        const void *tok = copy_owner_token();
+        if (doc->copying.empty()) return false;
+        uintptr_t id = copy_owner_id.get();
+        if (!id) return false;
+        const void *tok = reinterpret_cast<const void *>(id);
         return std::any_of(doc->copying.begin(), doc->copying.end(),
                            [&](const Copied &c) { return c.in() == tok && c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
     }

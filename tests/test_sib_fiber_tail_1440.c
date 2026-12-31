@@ -911,6 +911,85 @@ static void work_user32_sendinput(void)
     }
 }
 
+static volatile LONG g_paint_calls;
+static int g_paint_do_migrate;
+
+static LRESULT CALLBACK paint_batch_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_PAINT) {
+        InterlockedIncrement(&g_paint_calls);
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        if (g_paint_do_migrate) {
+            g_paint_do_migrate = 0;
+            mig_park_to_b();
+            if (g_mig.do_longjmp) {
+                if (dc) EndPaint(h, &ps);
+                longjmp(g_mig.jbuf, 1);
+            }
+        }
+        if (dc) {
+            PatBlt(dc, 0, 0, 16, 16, WHITENESS);
+            EndPaint(h, &ps);
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void work_user32_paint_batch(void)
+{
+    static ATOM cls_atom;
+    if (!cls_atom) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = paint_batch_wndproc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"SibFiberPaintBatchCls";
+        cls_atom = RegisterClassW(&wc);
+    }
+    HWND hw = CreateWindowExW(0, L"SibFiberPaintBatchCls", L"pb", WS_POPUP | WS_VISIBLE,
+                              0, 0, 32, 32, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(hw != NULL);
+    if (!hw) return;
+    InvalidateRect(hw, NULL, TRUE);
+
+    MSG m;
+    g_paint_calls = 0;
+    g_paint_do_migrate = 1;
+    int got_paint = 0;
+    while (PeekMessageW(&m, hw, WM_PAINT, WM_PAINT, PM_REMOVE)) {
+        got_paint = 1;
+        if (g_mig.do_longjmp) {
+            if (setjmp(g_mig.jbuf) == 0)
+                DispatchMessageW(&m);
+        } else {
+            DispatchMessageW(&m);
+        }
+        break;
+    }
+    CHECK(got_paint == 1);
+    CHECK(g_mig.resumed_on_b == 1);
+    CHECK(g_paint_calls == 1);
+    DestroyWindow(hw);
+
+    /* Fresh window on Thread B: paint_batch and paired gdi defer_depth must be cleanly balanced (0). */
+    HWND hw2 = CreateWindowExW(0, L"SibFiberPaintBatchCls", L"pb2", WS_POPUP | WS_VISIBLE,
+                               0, 0, 32, 32, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(hw2 != NULL);
+    if (hw2) {
+        g_paint_calls = 0;
+        g_paint_do_migrate = 0;
+        InvalidateRect(hw2, NULL, TRUE);
+        CHECK(UpdateWindow(hw2) != 0);
+        CHECK(g_paint_calls == 1);
+        /* PeekMessage fast path (!paint_batch) and GdiFlush must work cleanly. */
+        CHECK(!PeekMessageW(&m, hw2, WM_PAINT, WM_PAINT, PM_NOREMOVE));
+        CHECK(GdiFlush() != 0);
+        DestroyWindow(hw2);
+    }
+}
+
 /* ------------------------------------------------------------------ 7. etw tls_classic_cb (P1 #53) */
 
 static const GUID ETW_PROV_GUID = { 0x9b144001, 0x3311, 0x4422, { 0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef } };
@@ -1060,12 +1139,14 @@ int main(void)
     run_migrated(work_storage_asked, 0);
     run_migrated(work_storage_asked, 1);
 
-    /* 6. user32 thread_dpi_ctx, mw_mask/mw_available, in_send_input/injected_extra */
+    /* 6. user32 thread_dpi_ctx, mw_mask/mw_available, in_send_input/injected_extra, paint_batch+gdi defer_depth */
     run_migrated(work_user32_dpi_ctx, 0);
     run_migrated(work_user32_msgwait_apc, 0);
     run_migrated(work_user32_msgwait_apc, 1);
     run_migrated(work_user32_sendinput, 0);
     run_migrated(work_user32_sendinput, 1);
+    run_migrated(work_user32_paint_batch, 0);
+    run_migrated(work_user32_paint_batch, 1);
 
     /* 7. etw tls_classic_cb */
     run_migrated(work_etw_classic, 0);

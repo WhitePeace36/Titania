@@ -1032,7 +1032,7 @@ static bool peek(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, b
     bool r = peek_queue(quit_stays, out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
-        if (remove && !paint_batch.get()) { paint_batch.set(true); tt_gdi_defer(true); }
+        if (remove && !paint_batch.get() && paint_batch.set(true)) tt_gdi_defer(true);
     } else if (paint_batch.get() && (!r || !paint_pending(my_queue()))) {
         paint_batch.set(false);
         tt_gdi_defer(false);

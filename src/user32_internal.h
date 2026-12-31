@@ -426,6 +426,9 @@ bool hwnd_matches(HWND filter, HWND h);
 template <class T>
 struct FiberProxy {
     tt::FiberVal<T> v;
+    FiberProxy() = default;
+    FiberProxy(const FiberProxy &) = delete;
+    FiberProxy &operator=(const FiberProxy &) = delete;
     __attribute__((always_inline)) operator T() const { return v.get(); }
     __attribute__((always_inline)) T operator=(T x) { v.set(x); return x; }
 };
