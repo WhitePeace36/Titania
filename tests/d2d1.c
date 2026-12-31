@@ -2312,7 +2312,7 @@ static void test_command_list(void)
     hr = LIST_CLOSE(l);
     ok(hr == D2DERR_PUSH_POP_UNBALANCED, "Close: %#lx", hr);   /* EndDraw failed while it was the target */
     ID2D1Image_Release(l);
-    /* lists in lists in lists: drawn, until it is too deep */
+    /* lists in lists in lists: deep nesting works iteratively without artificial depth caps */
     l = list_begin(dc);
     ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)br);
     list_end(dc, l, target);
@@ -2326,7 +2326,7 @@ static void test_command_list(void)
         if (hr == S_OK) { ID2D1Image_Release(l); l = next; }
         else ID2D1Image_Release(next);
     }
-    ok(levels > 32 && hr == D2DERR_CYCLIC_GRAPH, "nesting: %#lx after %d levels", hr, levels);
+    ok(levels == 1000 && hr == S_OK, "nesting: %#lx after %d levels", hr, levels);
     hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
     ok(hr == S_OK, "the deepest list: %#lx", hr);
     readback(tex);
@@ -2670,7 +2670,7 @@ static void test_frozen_brushes(void)
     readback(tex);
     ok_px(10, 10, 0xff00ff00, 2); ok_px(50, 50, 0xff00ff00, 2);
     ok(ID2D1Image_Release(evil_list) == 0, "no reference cycle");
-    /* lists inside each other through image brushes, as deep as it goes */
+    /* lists inside each other through image brushes: deep nesting works iteratively without artificial depth caps */
     ID2D1Image *l = list_begin(dc);
     ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)green);
     list_end(dc, l, target);
@@ -2686,7 +2686,7 @@ static void test_frozen_brushes(void)
         if (hr == S_OK) { ID2D1Image_Release(l); l = next; }
         else ID2D1Image_Release(next);
     }
-    ok(levels > 32 && hr == D2DERR_CYCLIC_GRAPH, "nesting through brushes: %#lx after %d levels", hr, levels);
+    ok(levels == 1000 && hr == S_OK, "nesting through brushes: %#lx after %d levels", hr, levels);
     hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
     ok(hr == S_OK, "the deepest list: %#lx", hr);
     readback(tex);

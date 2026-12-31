@@ -137,20 +137,22 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
         BOOL ok;
         {
             tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-            tl_loader_callout_depth++;
+            bool callout_bumped = tl_loader_callout_depth.inc();
+            if (callout_bumped) callout_undo.held((void *)1);
             { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
             callout_undo.back();
             callout_undo.end();
-            if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+            if (callout_bumped) tl_loader_callout_depth.dec();
         }
         if (!ok) {
             {
                 tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-                tl_loader_callout_depth++;
+                bool callout_bumped = tl_loader_callout_depth.inc();
+                if (callout_bumped) callout_undo.held((void *)1);
                 { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
                 callout_undo.back();
                 callout_undo.end();
-                if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+                if (callout_bumped) tl_loader_callout_depth.dec();
             }
             {
                 tt::UnwindLock lk(tt_loader_lock);
@@ -807,7 +809,8 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
         tt::UnwindUndo undo_snap(heap_buf, free_if_nonnull);
         {
             tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-            tl_loader_callout_depth++;
+            bool callout_bumped = tl_loader_callout_depth.inc();
+            if (callout_bumped) callout_undo.held((void *)1);
             for (size_t j = 0; j < i; j++) {
                 const dll_notif &n = snap[j];
                 bool live = false;
@@ -816,7 +819,7 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
             }
             callout_undo.back();
             callout_undo.end();
-            if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+            if (callout_bumped) tl_loader_callout_depth.dec();
         }
         undo_snap.end();
         free(heap_buf);
@@ -1274,7 +1277,8 @@ bool tt_loader::release_module(tt_module *m)
                 bool ok;
                 {
                     tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-                    tl_loader_callout_depth++;
+                    bool callout_bumped = tl_loader_callout_depth.inc();
+                    if (callout_bumped) callout_undo.held((void *)1);
                     {
                         tt::AppCall app;
                         ok = tt_seh_guard([](void *p) {
@@ -1284,7 +1288,7 @@ bool tt_loader::release_module(tt_module *m)
                     }
                     callout_undo.back();
                     callout_undo.end();
-                    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+                    if (callout_bumped) tl_loader_callout_depth.dec();
                 }
                 if (!ok)
                     tt_log("%s: exception %08x in hooked builtin DllMain(DLL_PROCESS_DETACH)\n", m->name, (unsigned)code);

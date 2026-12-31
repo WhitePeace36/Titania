@@ -301,11 +301,26 @@ struct RT {
     size_t pool_max = 8;
     struct ContextObj *scratch = nullptr;   /* draws the tiles of image brushes and the images below effects */
     const RT *outer = nullptr;              /* of a scratch context while it draws: the context it draws for */
+    struct PrebakedTile {
+        const ID2D1Brush *brush = nullptr;
+        Bitmap *tile = nullptr;
+        Mat to_brush = IDENTITY;
+    };
+    const PrebakedTile *prebaked = nullptr;
+    size_t prebaked_count = 0;
+    const std::vector<const Bitmap *> *tile_targets = nullptr;
     /* what this context and those it draws for are drawing into cannot be read: D2DERR_BITMAP_BOUND_AS_TARGET.
      * shortcut: a context's own target is only refused through effects, lists and brushes drawn for it */
     bool bound_as_target(const Bitmap *b, bool own) const
     {
-        for (const RT *x = own ? this : outer; x; x = x->outer) if (b && x->target == b) return true;
+        if (!b) return false;
+        for (const RT *x = own ? this : outer; x; x = x->outer) {
+            if (x->target == b) return true;
+            if (x->tile_targets) {
+                for (const Bitmap *tb : *x->tile_targets)
+                    if (tb == b) return true;
+            }
+        }
         return false;
     }
     std::vector<Bitmap *> tiles;            /* the last tiles; a draw uses at most one */
@@ -549,6 +564,12 @@ struct RT {
         }
         case BR_BITMAP: return bitmap_brush(c.get(), c->bmp, m, p, srv, samp, for_op);
         case BR_IMAGE: {
+            if (!space && prebaked_count) {
+                for (size_t i = 0; i < prebaked_count; i++) {
+                    if (prebaked[i].brush == b)
+                        return bitmap_brush(c.get(), prebaked[i].tile, mul(prebaked[i].to_brush, m), p, srv, samp, for_op);
+                }
+            }
             auto bm = bitmap_of(c->img, factory);
             if (bm && c->src.left == 0 && c->src.top == 0 && c->src.right == bm->w * 96.f / bm->dpix && c->src.bottom == bm->h * 96.f / bm->dpiy)
                 return bitmap_brush(c.get(), bm.get(), m, p, srv, samp, for_op);
@@ -3237,6 +3258,7 @@ struct DCFront : RTFront<ID2D1DeviceContext7> {
     BOOL WINAPI IsDxgiFormatSupported(UINT32 f) override;
     BOOL WINAPI IsBufferPrecisionSupported(UINT32 p) override;
     void list_bases(const Mat &world, Mat out[2]);
+    void play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 composite);
     HRESULT image_bounds(CommandList *l, const Mat &world, D2D1_RECT_F *out);
     HRESULT WINAPI GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *out) override;
     HRESULT WINAPI GetImageWorldBounds(ID2D1Image *img, D2D1_RECT_F *out) override;
@@ -3755,52 +3777,7 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
         });
         return;
     }
-    if (!r->can_draw()) return;
-    if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }   /* as image_bounds */
-    if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
-    if (FAILED(l->usable())) { r->set_error(l->usable()); return; }
-    static thread_local std::vector<const CommandList *> tl_list_replay;
-    if (std::find(tl_list_replay.begin(), tl_list_replay.end(), l) != tl_list_replay.end()) {
-        r->set_error(D2DERR_CYCLIC_GRAPH);
-        return;
-    }
-    if (tt_stack_ends(65536) || !tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u)) {
-        r->set_error(E_OUTOFMEMORY);
-        return;
-    }
-    Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];
-    D2D1_RECT_F bounds = { 0, 0, 0, 0 };
-    if (composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
-        HRESULT hr = rect ? S_OK : image_bounds(l, world, &bounds);
-        if (FAILED(hr)) { r->set_error(hr); return; }
-        if (rect) bounds = bounds_of(world, *rect);
-    }
-    list_bases(world, base);
-    UINT32 aa = r->aa, text_aa = r->text_aa, blend = r->blend, unit = r->unit;
-    D2D1_TAG t1 = r->tag1, t2 = r->tag2;
-    Mat xf = r->xf;
-    auto *saved_params = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>(r->params);
-    if (!saved_params) { r->set_error(E_OUTOFMEMORY); return; }
-    RenderingParamsPin saved_pin(saved_params, r->factory);
-    Device *dev = r->dev;
-    ComPin dev_pin(dev);
-    const size_t replay_prev = tl_list_replay.size();
-    tl_list_replay.push_back(l);
-    tt::UnwindUndo replay_undo((void *)(uintptr_t)(replay_prev + 1u), [](void *p) {
-        size_t k = (size_t)(uintptr_t)p - 1u;
-        if (tl_list_replay.size() > k) tl_list_replay.resize(k);
-    });
-    dc_as_image(this, world, rect, &bounds, l->group || composite, composite, [&] {
-        HRESULT hr = list_play(l, this, base);
-        if (FAILED(hr)) r->set_error(hr);
-        r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
-    });
-    replay_undo.end();
-    if (tl_list_replay.size() > replay_prev) tl_list_replay.resize(replay_prev);
-    tt::ComBox<IDWriteRenderingParams> replaced = std::move(r->params);
-    r->params = std::move(*saved_params);
-    saved_pin.release_now();
-    if (replaced) { FUnlock u(r->factory); replaced.reset(); }
+    play_list(l, o, rect, composite);
 }
 void DCFront::draw_effect(Effect *e, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
 {
@@ -3853,9 +3830,7 @@ void DCFront::draw_effect(Effect *e, D2D1_POINT_2F o, const D2D1_RECT_F *rect, U
     });
     if (res.b) r->effects.give(res.b, res.deep);
 }
-/* draw() as one image: cut to rect (NULL: not at all; under world), through a layer of its own when layer is
- * set, composited with the mode; bounds: what BOUNDED_SOURCE_COPY replaces, transformed already */
-void DCFront::as_image(const Mat &world, const D2D1_RECT_F *rect, const D2D1_RECT_F *bounds, bool layer, UINT32 composite, void (*draw)(void *), void *ctx)
+static bool as_image_enter(RT *r, const Mat &world, const D2D1_RECT_F *rect, const D2D1_RECT_F *bounds, bool layer, UINT32 composite, size_t *out_depth)
 {
     Mat xf = r->xf;
     bool bounded = composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, mask = rect && (world._12 != 0 || world._21 != 0);
@@ -3878,11 +3853,23 @@ void DCFront::as_image(const Mat &world, const D2D1_RECT_F *rect, const D2D1_REC
         if (g) g->Release();
     }
     r->xf = xf;
-    if (r->clips.size() == depth + pushed) draw(ctx);   /* fewer: no memory for a layer */
+    *out_depth = depth;
+    return r->clips.size() == depth + pushed;   /* fewer: no memory for a layer */
+}
+static void as_image_leave(RT *r, size_t depth)
+{
     while (r->clips.size() > depth) {
         if (r->clips.back().layer) r->pop_layer();
         else r->pop_clip();
     }
+}
+/* draw() as one image: cut to rect (NULL: not at all; under world), through a layer of its own when layer is
+ * set, composited with the mode; bounds: what BOUNDED_SOURCE_COPY replaces, transformed already */
+void DCFront::as_image(const Mat &world, const D2D1_RECT_F *rect, const D2D1_RECT_F *bounds, bool layer, UINT32 composite, void (*draw)(void *), void *ctx)
+{
+    size_t depth = 0;
+    if (as_image_enter(r, world, rect, bounds, layer, composite, &depth)) draw(ctx);
+    as_image_leave(r, depth);
 }
 HRESULT DCFront::create_realization(ID2D1Geometry *g, bool stroked, float w, ID2D1StrokeStyle *s, ID2D1GeometryRealization **out)
 {
@@ -5333,6 +5320,471 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
     if (FAILED(hr)) { set_error(hr); return nullptr; }
     *to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
     return t;
+}
+
+/* Iterative CommandList replay on DCFront: handles arbitrarily deep nested CommandList DrawImage calls
+ * and nested ImageBrush(CommandList) fills in O(1) C++ stack, O(1) scratch ContextObj, and O(1) FLock depth. */
+struct PlayFrame {
+    DCFront *dc = nullptr;
+    CommandList *cl = nullptr;   /* AddRef'd */
+    size_t idx = 0;
+    Mat base[2] = { IDENTITY, IDENTITY };
+    Mat m = IDENTITY;
+    UINT32 unit = 0;
+    bool drawn = false;
+    UINT32 saved_aa = 0, saved_text_aa = 0, saved_blend = 0, saved_unit = 0;
+    D2D1_TAG saved_t1 = 0, saved_t2 = 0;
+    Mat saved_xf = IDENTITY;
+    tt::ComBox<IDWriteRenderingParams> saved_params;
+    size_t clip_depth = 0;
+    RT::PrebakedTile prebaked[2];
+    size_t prebaked_count = 0;
+    /* tile frame state (when rendering an ImageBrush's CommandList onto root->scratch) */
+    bool is_tile = false;
+    const ID2D1Brush *tile_brush = nullptr;
+    Bitmap *tile_bmp = nullptr;      /* AddRef'd; moved to parent prebaked on normal pop */
+    Mat tile_to_brush = IDENTITY;
+    Bitmap *prev_target = nullptr;   /* AddRef'd (swapped out of scratch) */
+    const RT *prev_outer = nullptr;
+    float prev_dpix = 96, prev_dpiy = 96;
+    UINT32 prev_rt_unit = 0;
+    HRESULT prev_error = S_OK;
+    bool prev_drawing = false;
+    std::vector<ClipEntry> prev_clips;
+    const RT::PrebakedTile *prev_prebaked = nullptr;
+    size_t prev_prebaked_count = 0;
+    bool pushed_tile_target = false;
+};
+struct PlayState {
+    RT *root_r = nullptr;
+    Device *dev = nullptr;
+    ContextObj *scratch = nullptr;   /* AddRef'd once when first tile frame activates */
+    const std::vector<const Bitmap *> *prev_tile_targets = nullptr;
+    std::vector<const Bitmap *> tile_targets;
+    std::vector<const CommandList *> *active = nullptr;
+    size_t active_prev = 0;
+    std::vector<PlayFrame> frames;
+    int active_tiles = 0;
+    bool cleaned = false;
+};
+static void play_release_prebaked(PlayFrame &fr, RT *pool_rt, bool recycle)
+{
+    if (fr.dc && fr.dc->r && fr.dc->r->prebaked == fr.prebaked) {
+        fr.dc->r->prebaked = nullptr;
+        fr.dc->r->prebaked_count = 0;
+    }
+    for (size_t i = 0; i < fr.prebaked_count; i++) {
+        Bitmap *t = fr.prebaked[i].tile;
+        fr.prebaked[i].tile = nullptr;
+        if (!t) continue;
+        if (recycle && pool_rt && pool_rt->tiles.size() < 4) pool_rt->tiles.push_back(t);
+        else t->Release();
+    }
+    fr.prebaked_count = 0;
+}
+static void play_pop_frame(PlayState *st, bool unwinding)
+{
+    PlayFrame &fr = st->frames.back();
+    RT *cur_r = fr.dc->r;
+    play_release_prebaked(fr, st->root_r, !unwinding);
+    as_image_leave(cur_r, fr.clip_depth);
+    cur_r->aa = fr.saved_aa;
+    cur_r->text_aa = fr.saved_text_aa;
+    cur_r->blend = fr.saved_blend;
+    cur_r->unit = fr.saved_unit;
+    cur_r->tag1 = fr.saved_t1;
+    cur_r->tag2 = fr.saved_t2;
+    cur_r->xf = fr.saved_xf;
+    tt::ComBox<IDWriteRenderingParams> replaced = std::move(cur_r->params);
+    cur_r->params = std::move(fr.saved_params);
+    if (fr.is_tile) {
+        HRESULT tile_hr = cur_r->error;
+        cur_r->clips.swap(fr.prev_clips);
+        cur_r->set_target(fr.prev_target);
+        if (fr.prev_target) { fr.prev_target->Release(); fr.prev_target = nullptr; }
+        if (fr.pushed_tile_target && !st->tile_targets.empty()) st->tile_targets.pop_back();
+        cur_r->prebaked = fr.prev_prebaked;
+        cur_r->prebaked_count = fr.prev_prebaked_count;
+        cur_r->dpix = fr.prev_dpix;
+        cur_r->dpiy = fr.prev_dpiy;
+        cur_r->unit = fr.prev_rt_unit;
+        cur_r->error = fr.prev_error;
+        {
+            tt::NoStop ns;
+            __atomic_store_n(&cur_r->drawing, fr.prev_drawing, __ATOMIC_RELEASE);
+            __atomic_store_n(&cur_r->outer, fr.prev_outer, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
+            st->active_tiles--;
+        }
+        Bitmap *done_tile = fr.tile_bmp;
+        fr.tile_bmp = nullptr;
+        if (!unwinding && st->frames.size() >= 2) {
+            PlayFrame &parent = st->frames[st->frames.size() - 2];
+            if (FAILED(tile_hr)) {
+                parent.dc->r->set_error(tile_hr);
+                if (done_tile) done_tile->Release();
+            } else if (done_tile && parent.prebaked_count < 2) {
+                parent.prebaked[parent.prebaked_count++] = { fr.tile_brush, done_tile, fr.tile_to_brush };
+            } else if (done_tile) {
+                done_tile->Release();
+            }
+        } else if (done_tile) {
+            done_tile->Release();
+        }
+    }
+    CommandList *cl = fr.cl;
+    fr.cl = nullptr;
+    st->frames.pop_back();
+    if (st->active && st->active->size() > st->active_prev) st->active->pop_back();
+    if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
+    if (replaced) { FUnlock u(cur_r->factory); replaced.reset(); }
+}
+static void play_state_cleanup(void *raw)
+{
+    auto *st = static_cast<PlayState *>(raw);
+    if (!st || st->cleaned) return;
+    st->cleaned = true;
+    if (!tt_unwind_ending) {
+        FLock fl(st->root_r->factory);
+        while (!st->frames.empty()) play_pop_frame(st, true);
+        if (st->scratch) {
+            st->scratch->core.tile_targets = st->prev_tile_targets;
+            ContextObj *sc = st->scratch;
+            st->scratch = nullptr;
+            sc->Release();
+        }
+    }
+    if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
+    delete st;
+}
+static void play_state_end_cleanup(void *raw)
+{
+    auto *st = static_cast<PlayState *>(raw);
+    if (!st) return;
+    int n = st->active_tiles;
+    if (n > 0) {
+        st->active_tiles = 0;
+        __atomic_sub_fetch(&st->dev->tiles, n, __ATOMIC_ACQ_REL);
+    }
+    if (st->scratch) {
+        __atomic_store_n(&st->scratch->core.drawing, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->scratch->core.outer, (const RT *)nullptr, __ATOMIC_RELEASE);
+    }
+}
+void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 composite)
+{
+    if (!r->can_draw()) return;
+    if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }   /* as image_bounds */
+    if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
+    if (FAILED(l->usable())) { r->set_error(l->usable()); return; }
+    static thread_local std::vector<const CommandList *> tl_list_replay;
+    if (std::find(tl_list_replay.begin(), tl_list_replay.end(), l) != tl_list_replay.end()) {
+        r->set_error(D2DERR_CYCLIC_GRAPH);
+        return;
+    }
+    if (tt_stack_ends(65536)) { r->set_error(E_OUTOFMEMORY); return; }
+
+    Device *dev = r->dev;
+    ComPin dev_pin(dev);
+    auto *st = new (std::nothrow) PlayState();
+    if (!st) { r->set_error(E_OUTOFMEMORY); return; }
+    st->root_r = r;
+    st->dev = dev;
+    st->active = &tl_list_replay;
+    st->active_prev = tl_list_replay.size();
+    tt::UnwindUndo guest_undo(st, play_state_cleanup);
+    tt::UnwindUndo end_undo(st, play_state_end_cleanup, /*at_end=*/true);
+
+    auto push_list = [&](DCFront *target_dc, CommandList *sub, D2D1_POINT_2F off, const D2D1_RECT_F *sub_rect, UINT32 comp) {
+        RT *tr = target_dc->r;
+        if (!tr->can_draw()) return;
+        if (sub->dev->factory != tr->factory) { tr->set_error(D2DERR_WRONG_FACTORY); return; }
+        if (sub->dev->dev != tr->dev->dev) { tr->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
+        if (FAILED(sub->usable())) { tr->set_error(sub->usable()); return; }
+        if (std::find(tl_list_replay.begin(), tl_list_replay.end(), sub) != tl_list_replay.end()) {
+            tr->set_error(D2DERR_CYCLIC_GRAPH);
+            return;
+        }
+        Mat world = mul(Mat{ 1, 0, 0, 1, off.x - (sub_rect ? sub_rect->left : 0), off.y - (sub_rect ? sub_rect->top : 0) }, tr->xf);
+        D2D1_RECT_F bounds = { 0, 0, 0, 0 };
+        if (comp == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
+            HRESULT hr = sub_rect ? S_OK : target_dc->image_bounds(sub, world, &bounds);
+            if (FAILED(hr)) { tr->set_error(hr); return; }
+            if (sub_rect) bounds = bounds_of(world, *sub_rect);
+        }
+        if (!tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u) ||
+            !tt::try_vec_grow(st->frames, st->frames.size() + 1u)) {
+            tr->set_error(E_OUTOFMEMORY);
+            return;
+        }
+        sub->AddRef();
+        tl_list_replay.push_back(sub);
+        PlayFrame fr;
+        fr.dc = target_dc;
+        fr.cl = sub;
+        target_dc->list_bases(world, fr.base);
+        fr.saved_aa = tr->aa;
+        fr.saved_text_aa = tr->text_aa;
+        fr.saved_blend = tr->blend;
+        fr.saved_unit = tr->unit;
+        fr.saved_t1 = tr->tag1;
+        fr.saved_t2 = tr->tag2;
+        fr.saved_xf = tr->xf;
+        fr.saved_params = tr->params;
+        if (!as_image_enter(tr, world, sub_rect, &bounds, sub->group || comp, comp, &fr.clip_depth)) {
+            fr.idx = sub->ops.size();
+            st->frames.push_back(std::move(fr));
+            return;
+        }
+        st->frames.push_back(std::move(fr));
+        target_dc->SetTextRenderingParams(nullptr);
+        Mat x = st->frames.back().base[0];
+        target_dc->SetTransform(&x);
+    };
+
+    /* Returns: 1 = pushed child tile frame, -1 = error set (skip op), 0 = no prebake needed */
+    auto try_prebake_brush = [&](PlayFrame &cur, ID2D1Brush *b) -> int {
+        if (!b) return 0;
+        RT *tr = cur.dc->r;
+        if (!tr->can_draw()) return 0;
+        for (size_t i = 0; i < cur.prebaked_count; i++)
+            if (cur.prebaked[i].brush == b) return 0;
+        auto bc = brush_core(b);
+        if (!bc || bc->factory != tr->factory || bc->kind != BR_IMAGE) return 0;
+        auto sub_pin = list_of(bc->img);
+        if (!sub_pin) return 0;
+        CommandList *sub = sub_pin.get();
+        Mat m = mul(bc->xf, tr->dev_xf()), inv;
+        double w = (double)bc->src.right - bc->src.left, h = (double)bc->src.bottom - bc->src.top;
+        ClipInfo ci;
+        if (!(w > 0 && h > 0) || !isfinite(w) || !isfinite(h) || !invert(m, &inv) || !tr->clip_info(ci, false)) return 0;
+        D2D1_RECT_F vis = bounds_of(inv, { (float)ci.sc.l, (float)ci.sc.t, (float)ci.sc.r, (float)ci.sc.b });
+        double sx = hypot(m._11, m._12), sy = hypot(m._21, m._22);
+        if (!isfinite(sx) || !isfinite(sy) || !isfinite(vis.left) || !isfinite(vis.top) || !isfinite(vis.right) || !isfinite(vis.bottom)) return 0;
+        if (sub->dev->factory != tr->factory) { tr->set_error(D2DERR_WRONG_FACTORY); return -1; }
+        if (sub->dev->dev != tr->dev->dev) { tr->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return -1; }
+        if (FAILED(sub->usable())) { tr->set_error(sub->usable()); return -1; }
+        if (std::find(tl_list_replay.begin(), tl_list_replay.end(), sub) != tl_list_replay.end()) {
+            tr->set_error(D2DERR_CYCLIC_GRAPH);
+            return -1;
+        }
+        const double repeat = 4096, whole = MAX_BITMAP;
+        TileAxis x(w, sx, bc->exx == 0, vis.left, vis.right, bc->exx == 0 ? whole : repeat);
+        TileAxis y(h, sy, bc->exy == 0, vis.top, vis.bottom, bc->exy == 0 ? whole : repeat);
+        bool deep = fmt_linear(tr->target->pf.format);
+        D2D1_PIXEL_FORMAT f = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
+        Bitmap *tile = nullptr;
+        for (size_t i = 0; i < r->tiles.size(); i++) {
+            if (r->tiles[i]->w == x.n && r->tiles[i]->h == y.n && r->tiles[i]->pf.format == f.format) {
+                tile = r->tiles[i];
+                r->tiles.erase(r->tiles.begin() + i);
+                break;
+            }
+        }
+        if (!tile) {
+            HRESULT hr = bitmap_create(dev, { x.n, y.n }, nullptr, 0, f, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &tile);
+            if (FAILED(hr)) { tr->set_error(hr); return -1; }
+        }
+        if (!r->scratch) {
+            r->scratch = new (std::nothrow) ContextObj();
+            if (!r->scratch) { tile->Release(); tr->set_error(E_OUTOFMEMORY); return -1; }
+            dev->AddRef();
+            rt_setup(r->scratch->core, r->factory, dev, RT_CONTEXT, 96, 96);
+            r->scratch->core.pool_max = 4;
+            r->scratch->publish();
+        }
+        if (!st->scratch) {
+            r->scratch->AddRef();
+            st->scratch = r->scratch;
+            st->prev_tile_targets = st->scratch->core.tile_targets;
+            st->scratch->core.tile_targets = &st->tile_targets;
+        }
+        if (!tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u) ||
+            !tt::try_vec_grow(st->frames, st->frames.size() + 1u) ||
+            !tt::try_vec_grow(st->tile_targets, st->tile_targets.size() + 1u)) {
+            tile->Release();
+            tr->set_error(E_OUTOFMEMORY);
+            return -1;
+        }
+        RT &s = st->scratch->core;
+        PlayFrame fr;
+        fr.is_tile = true;
+        fr.dc = st->scratch;
+        fr.cl = sub;
+        fr.tile_brush = b;
+        fr.tile_bmp = tile;
+        fr.tile_to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
+        fr.prev_target = s.swap_target(tile);
+        if (fr.prev_target) {
+            st->tile_targets.push_back(fr.prev_target);
+            fr.pushed_tile_target = true;
+        }
+        fr.prev_outer = s.outer;
+        fr.prev_dpix = s.dpix;
+        fr.prev_dpiy = s.dpiy;
+        fr.prev_rt_unit = s.unit;
+        fr.prev_error = s.error;
+        fr.prev_drawing = s.drawing;
+        fr.prev_clips.swap(s.clips);
+        fr.prev_prebaked = s.prebaked;
+        fr.prev_prebaked_count = s.prebaked_count;
+        fr.saved_aa = s.aa;
+        fr.saved_text_aa = s.text_aa;
+        fr.saved_blend = s.blend;
+        fr.saved_unit = tr->unit;
+        fr.saved_t1 = s.tag1;
+        fr.saved_t2 = s.tag2;
+        fr.saved_xf = s.xf;
+        fr.saved_params = s.params;
+        s.dpix = tr->dpix;
+        s.dpiy = tr->dpiy;
+        s.unit = tr->unit;
+        s.error = S_OK;
+        s.prebaked = nullptr;
+        s.prebaked_count = 0;
+        {
+            tt::NoStop ns;
+            __atomic_store_n(&s.drawing, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&s.outer, r, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+            st->active_tiles++;
+        }
+        sub->AddRef();
+        tl_list_replay.push_back(sub);
+        s.clear(nullptr);
+        bool px = tr->unit == D2D1_UNIT_MODE_PIXELS;
+        double ux = px ? 1 : 96 / tr->dpix, uy = px ? 1 : 96 / tr->dpiy;
+        Mat tile_xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy),
+                        (float)((-bc->src.left * x.k - x.first) * ux), (float)((-bc->src.top * y.k - y.first) * uy) };
+        s.xf = tile_xf;
+        st->scratch->list_bases(tile_xf, fr.base);
+        D2D1_RECT_F dummy = { 0, 0, 0, 0 };
+        if (!as_image_enter(&s, tile_xf, nullptr, &dummy, sub->group, D2D1_COMPOSITE_MODE_SOURCE_OVER, &fr.clip_depth)) {
+            fr.idx = sub->ops.size();
+            st->frames.push_back(std::move(fr));
+            return 1;
+        }
+        st->frames.push_back(std::move(fr));
+        st->scratch->SetTextRenderingParams(nullptr);
+        Mat xf0 = st->frames.back().base[0];
+        st->scratch->SetTransform(&xf0);
+        return 1;
+    };
+
+    push_list(this, l, o, rect, composite);
+
+    while (!st->frames.empty()) {
+        PlayFrame &cur = st->frames.back();
+        if (cur.idx >= cur.cl->ops.size()) {
+            play_pop_frame(st, false);
+            continue;
+        }
+        const size_t op_idx = cur.idx++;
+        const ListOp &op = cur.cl->ops[op_idx];
+        DCFront *dc = cur.dc;
+        RT *tr = dc->r;
+
+        /* Prebake ImageBrush(CommandList) operands iteratively before running the op */
+        ID2D1Brush *b0 = nullptr, *b1 = nullptr;
+        switch (op.op) {
+        case ListOp::GLYPHS: b0 = (ID2D1Brush *)op.o[2]; break;
+        case ListOp::LINE: case ListOp::GEOMETRY: case ListOp::RECTANGLE: case ListOp::OPACITY_MASK:
+        case ListOp::MESH: case ListOp::INK: case ListOp::FILL_RECTANGLE:
+            b0 = (ID2D1Brush *)op.o[1]; break;
+        case ListOp::FILL_GEOMETRY:
+            b0 = (ID2D1Brush *)op.o[1]; b1 = (ID2D1Brush *)op.o[2]; break;
+        default: break;
+        }
+        if (b0 || b1) {
+            int pb = try_prebake_brush(cur, b0);
+            if (pb == 0 && b1) pb = try_prebake_brush(cur, b1);
+            if (pb == 1) {
+                st->frames[st->frames.size() - 2].idx = op_idx;
+                continue;
+            }
+            if (pb < 0) {
+                play_release_prebaked(cur, r, true);
+                continue;
+            }
+        }
+
+        if (cur.prebaked_count) {
+            tr->prebaked = cur.prebaked;
+            tr->prebaked_count = cur.prebaked_count;
+        }
+        const D2D1_RECT_F *r0 = op.has0 ? &op.r[0] : nullptr;
+        const D2D1_RECT_F *r1 = op.has1 ? &op.r[1] : nullptr;
+        auto *sb1 = (ID2D1Brush *)op.o[1];
+        auto *ss2 = (ID2D1StrokeStyle *)op.o[2];
+        switch (op.op) {
+        case ListOp::AA: dc->SetAntialiasMode(op.u); break;
+        case ListOp::TEXT_AA: dc->SetTextAntialiasMode(op.u); break;
+        case ListOp::TAGS: dc->SetTags(op.t[0], op.t[1]); break;
+        case ListOp::PARAMS: dc->SetTextRenderingParams((IDWriteRenderingParams *)op.o[0]); break;
+        case ListOp::TRANSFORM: {
+            cur.m = op.m;
+            Mat x = mul(cur.m, cur.base[cur.unit]);
+            dc->SetTransform(&x);
+            break;
+        }
+        case ListOp::BLEND: dc->SetPrimitiveBlend(op.u); break;
+        case ListOp::UNIT: {
+            cur.unit = op.u == D2D1_UNIT_MODE_PIXELS;
+            dc->SetUnitMode(op.u);
+            Mat x = mul(cur.m, cur.base[cur.unit]);
+            dc->SetTransform(&x);
+            break;
+        }
+        case ListOp::CLEAR:
+            if (cur.drawn || op.c.a != 0) { dc->Clear(&op.c); cur.drawn = true; }
+            break;
+        case ListOp::GLYPHS:
+            dc->DrawGlyphRun1(op.p[0], (const DWRITE_GLYPH_RUN *)op.o[0], (const DWRITE_GLYPH_RUN_DESCRIPTION *)op.o[1], (ID2D1Brush *)op.o[2], op.u);
+            cur.drawn = true;
+            break;
+        case ListOp::LINE: dc->DrawLine(op.p[0], op.p[1], sb1, op.f, ss2); cur.drawn = true; break;
+        case ListOp::GEOMETRY: dc->DrawGeometry((ID2D1Geometry *)op.o[0], sb1, op.f, ss2); cur.drawn = true; break;
+        case ListOp::RECTANGLE: dc->DrawRectangle(&op.r[0], sb1, op.f, ss2); cur.drawn = true; break;
+        case ListOp::BITMAP:
+            dc->DrawBitmap1((ID2D1Bitmap *)op.o[0], r0, op.f, op.u, r1, (const D2D1_MATRIX_4X4_F *)op.o[1]);
+            cur.drawn = true;
+            break;
+        case ListOp::IMAGE: {
+            ID2D1Image *img = (ID2D1Image *)op.o[0];
+            cur.drawn = true;
+            if (auto sub = list_of(img)) {
+                D2D1_POINT_2F sub_o = op.has0 ? op.p[0] : D2D1_POINT_2F{ 0, 0 };
+                push_list(dc, sub.get(), sub_o, r1, op.u2);
+            } else {
+                dc->DrawImage(img, op.has0 ? &op.p[0] : nullptr, r1, op.u, op.u2);
+            }
+            break;
+        }
+        case ListOp::OPACITY_MASK: dc->FillOpacityMask1((ID2D1Bitmap *)op.o[0], sb1, r0, r1); cur.drawn = true; break;
+        case ListOp::MESH: dc->FillMesh((tt::IUnknown *)op.o[0], sb1); cur.drawn = true; break;
+        case ListOp::INK: dc->DrawInk((tt::IUnknown *)op.o[0], sb1, (tt::IUnknown *)op.o[2]); cur.drawn = true; break;
+        case ListOp::SPRITES:
+            dc->DrawSpriteBatch((tt::IUnknown *)op.o[0], op.n[0], op.n[1], (ID2D1Bitmap *)op.o[1], op.u, op.u2);
+            cur.drawn = true;
+            break;
+        case ListOp::GRADIENT_MESH: dc->DrawGradientMesh((tt::IUnknown *)op.o[0]); cur.drawn = true; break;
+        case ListOp::GDI_METAFILE: dc->DrawGdiMetafile((tt::IUnknown *)op.o[0], op.has0 ? &op.p[0] : nullptr); cur.drawn = true; break;
+        case ListOp::GDI_METAFILE1: dc->DrawGdiMetafile1((tt::IUnknown *)op.o[0], r0, r1); cur.drawn = true; break;
+        case ListOp::FILL_GEOMETRY: dc->FillGeometry((ID2D1Geometry *)op.o[0], sb1, (ID2D1Brush *)op.o[2]); cur.drawn = true; break;
+        case ListOp::FILL_RECTANGLE: dc->FillRectangle(&op.r[0], sb1); cur.drawn = true; break;
+        case ListOp::PUSH_CLIP: dc->PushAxisAlignedClip(&op.r[0], op.u); break;
+        case ListOp::PUSH_LAYER: dc->PushLayer1((const D2D1_LAYER_PARAMETERS *)op.o[0], nullptr); break;
+        case ListOp::POP_CLIP: dc->PopAxisAlignedClip(); break;
+        case ListOp::POP_LAYER: dc->PopLayer(); break;
+        default: tr->set_error(D2DERR_INTERNAL_ERROR); break;
+        }
+        /* Release prebaked tiles on the frame that just ran (note: IMAGE may have pushed a new frame) */
+        if (op.op != ListOp::IMAGE) play_release_prebaked(st->frames.back(), r, true);
+    }
+
+    end_undo.end();
+    guest_undo.end();
+    play_state_cleanup(st);
 }
 
 HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)

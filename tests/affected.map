@@ -26201,3 +26201,10 @@ src/dwrite_fontset.cpp                 ^test_h60_p0_av3_1440\b
 src/dwrite_text.cpp                    ^test_h60_p0_av3_1440\b
 tests/test_h60_p0_av3_1440.c           ^test_h60_p0_av3_1440\b
 src/file_path.cpp                      ^setupapi\b
+src/loader.cpp                         ^test_rtl_eat_parity_1440\b
+src/loader_api.cpp                     ^test_rtl_eat_parity_1440\b
+src/loader_internal.h                  ^test_rtl_eat_parity_1440\b
+src/d2d1_list.cpp                      ^test_rtl_eat_parity_1440\b
+src/d2d1_target.cpp                    ^test_rtl_eat_parity_1440\b
+src/d2d1_internal.h                    ^test_rtl_eat_parity_1440\b
+tests/test_rtl_eat_parity_1440.c       ^test_rtl_eat_parity_1440\b

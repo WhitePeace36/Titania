@@ -4,6 +4,7 @@
 
 #include "titania.h"
 #include "module_lookup.h"
+#include "util/fiber_tls.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -184,7 +185,7 @@ const char *ordinal_name(const char *lname, const char *func);
 extern __thread const char *load_dir;
 void loader_mirror_enter(void);
 void loader_mirror_leave(void);
-extern __thread int tl_loader_callout_depth;
+extern tt::FiberVal<int> tl_loader_callout_depth;
 void loader_callout_dec_undo(void *);
 extern __thread DWORD load_flags;
 constexpr DWORD LOAD_CURRENT_FIRST = 0x10000;   /* a load_flags bit of our own: a relative path is not looked for in the program's folder first */

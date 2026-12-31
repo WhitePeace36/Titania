@@ -1933,8 +1933,6 @@ static inline __attribute__((always_inline)) Pin<CommandList> list_of(ID2D1Image
     return live_pin<CommandList>(img, ObjKind::CommandList);
 }
 void rt_detach_list(struct RT *rt);   /* the list was closed while it was rt's target */
-/* the list onto dc; base[unit]: the transform its coordinates in that unit mode (D2D1_UNIT_MODE) get */
-HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2]);
 /* in device pixels, where pens the transforms do not scale have their width; world: the list's DIPs to them;
  * an empty list: all 0; everything: +-FLT_MAX */
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out);

@@ -1495,6 +1495,18 @@ static void *export_target(void *p)
     if (!memcmp(p, "\x48\x83\xEC\x28\x85\xC9", 6)) return p;       /* kernel32!BaseThreadInitThunk body */
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
     if (!memcmp(p, "\xFC\x48\x8B\x05", 4) && ((BYTE *)p)[0x29] == 0xE8) return p; /* ntdll!KiUserExceptionDispatcher */
+    /* Proton-shaped ntdll in-image bodies (Bodycam Pass 17/19/20) */
+    if (!memcmp(p, "\x48\x83\xEC\x48\x49\x89\xD0\x48\x89\xCA", 10) &&
+        ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;               /* ntdll!RtlUserThreadStart */
+    if (!memcmp(p, "\x48\x8B\x0C\x24\x48\x8B\x54\x24\x08", 9) &&
+        ((BYTE *)p)[22] == 0xFC && ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p; /* ntdll!KiUserApcDispatcher */
+    if (!memcmp(p, "\x65\x48\x8B\x04\x25\x60\x00\x00\x00\x48\x85\xC0", 12) &&
+        ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;               /* ntdll!KiUserCallbackDispatcher */
+    if (!memcmp(p, "\x48\xFF\x25", 3)) return p;                                    /* ntdll!__wine_unix_call */
+    if (!memcmp(p, "\x55\x48\x89\xE5\x48\x83\xEC\x40", 8) &&
+        ((BYTE *)p)[0x32] == 0xFF && ((BYTE *)p)[0x33] == 0x15) return p;           /* ntdll!wine_nt_to_unix_file_name */
+    if (!memcmp(p, "\xBA\x03\x00\x00\x00\x49\x89\xC8\x48\x8B\x0D", 11) &&
+        ((BYTE *)p)[15] == 0x48 && ((BYTE *)p)[16] == 0xFF && ((BYTE *)p)[17] == 0x25) return p; /* ntdll!wine_server_call */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&
         (((BYTE *)p)[24] == 0xE8 || (((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25))) return p;
     /* In-image .data export (ntdll LdrSystemDllInitBlock, _fltused; user32 gSharedInfo, gapfnScSendMessage): a

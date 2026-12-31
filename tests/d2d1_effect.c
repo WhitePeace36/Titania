@@ -1448,7 +1448,7 @@ static void test_lists(void)
     hr = draw_with(rec, 10, 10, NULL, 1, 0, NULL, 0);
     ok(hr == S_OK, "nested: %#lx", hr);
     ok_px(20, 20, gp(7, 6), 0, "nested");
-    /* too deep is an error when it is recorded, not a crash when it is drawn */
+    /* deep effect-in-list nesting works without artificial depth caps (H57-LIM-02) */
     HRESULT deep = S_OK;
     for (int i = 0; i < 10 && deep == S_OK; i++) {
         Fx *f = fx_on(&FX_Opacity, rec);
@@ -1460,7 +1460,10 @@ static void test_lists(void)
         REL(f); REL(rec);
         rec = n;
     }
-    ok(deep == CYCLIC_GRAPH, "70 levels: %#lx", deep);
+    ok(deep == S_OK, "70 levels: %#lx", deep);
+    hr = draw_with(rec, 10, 10, NULL, 1, 0, NULL, 0);
+    ok(hr == S_OK, "draw 70 levels: %#lx", hr);
+    ok_px(20, 20, gp(7, 6), 0, "70 levels");
     /* errors are the recording's */
     Fx *empty = fx(&FX_Opacity);
     ID2D1Image *bad_list = list_begin();

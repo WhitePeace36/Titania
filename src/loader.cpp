@@ -2515,8 +2515,8 @@ constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 #endif
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 void *tt_ntdll_call5_pc = nullptr;  /* src/nt_hook_call.h: ntdll's mapped NT_BODY_CALL5_OFF trampoline, once placed */
-static __thread int tl_in_ntdll_qip;
-static void qip_dec_undo(void *) { if (tl_in_ntdll_qip > 0) tl_in_ntdll_qip--; }
+static tt::FiberVal<int> tl_in_ntdll_qip;
+static void qip_dec_undo(void *p) { if (p) tl_in_ntdll_qip.dec(); }
 NTSTATUS tt_ntdll_call5(void *fn, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
 {
     const uintptr_t args[5] = { a0, a1, a2, a3, a4 };
@@ -2529,15 +2529,17 @@ bool tt_ntdll_hooked_qip_slow(HANDLE h, int cls, void *buf, ULONG len, ULONG *re
     static void *s_qip;
     void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess");
     tt_undo_left();
-    if (!fn || tl_in_ntdll_qip || !__atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE)) return false;
+    if (!fn || tl_in_ntdll_qip.get() || !__atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE)) return false;
 #ifdef __x86_64__
     if (tt_ntb_on_stack((uintptr_t)__builtin_frame_address(0))) return false;
 #endif
     tt::UnwindUndo qip_undo((void *)nullptr, qip_dec_undo);
-    tl_in_ntdll_qip++;
+    bool bumped = tl_in_ntdll_qip.inc();
+    if (bumped) qip_undo.held((void *)1);
     NTSTATUS st = tt_ntdll_call5(fn, (uintptr_t)h, (uintptr_t)(ULONG)cls, (uintptr_t)buf, (uintptr_t)len, (uintptr_t)ret);
     qip_undo.back();
-    tl_in_ntdll_qip--;
+    qip_undo.end();
+    if (bumped) tl_in_ntdll_qip.dec();
     if (out_st) *out_st = st;
     return true;
 }
@@ -7697,12 +7699,12 @@ static void builtin_richedit_attach(const char *lname)
         tt_richedit_attach(lname);
     }
 }
-__thread int tt_loader::tl_loader_callout_depth;
-void tt_loader::loader_callout_dec_undo(void *) { if (tl_loader_callout_depth > 0) tl_loader_callout_depth--; }
+tt::FiberVal<int> tt_loader::tl_loader_callout_depth;
+void tt_loader::loader_callout_dec_undo(void *p) { if (p) tl_loader_callout_depth.dec(); }
 bool tt_loader_in_callout(void)
 {
     tt_undo_left();
-    return tt_loader::tl_loader_callout_depth > 0;
+    return tt_loader::tl_loader_callout_depth.get() > 0;
 }
 
 /* one reference more to a builtin; from 0 it is loaded anew */
@@ -12218,7 +12220,8 @@ BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
     if (!c.ep) return TRUE;
     OwnContext own(m);
     tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-    tl_loader_callout_depth++;
+    bool callout_bumped = tl_loader_callout_depth.inc();
+    if (callout_bumped) callout_undo.held((void *)1);
     DWORD code = 0;
     bool ok;
     {
@@ -12227,7 +12230,7 @@ BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
     }
     callout_undo.back();
     callout_undo.end();
-    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+    if (callout_bumped) tl_loader_callout_depth.dec();
     if (!ok) {
         tt_log("%s: exception %08x in DllMain(%s)\n", m->name, (unsigned)code, reason_name(reason));
         if (reason == DLL_PROCESS_ATTACH) m->init_status = code;
@@ -12250,7 +12253,8 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     if (!cbs) return;
     OwnContext own(m);
     tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-    tl_loader_callout_depth++;
+    bool callout_bumped = tl_loader_callout_depth.inc();
+    if (callout_bumped) callout_undo.held((void *)1);
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
     bool ok;
@@ -12260,7 +12264,7 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     }
     callout_undo.back();
     callout_undo.end();
-    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+    if (callout_bumped) tl_loader_callout_depth.dec();
     if (!ok)   /* as Windows: the module's remaining callbacks are skipped */
         tt_log("%s: exception %08x in a TLS callback (%s)\n", m->name, (unsigned)code, reason_name(reason));
 }
@@ -12509,7 +12513,7 @@ void tt_loader_reset_abandoned_lock(void)
  * if the exiting thread still owns it (e.g. ExitThread siglongjmp'd out of DllMain/TLS callback). */
 void tt_loader_unlock_for_thread_exit(void)
 {
-    tl_loader_callout_depth = 0;
+    tl_loader_callout_depth.set(0);
     pid_t me = (pid_t)syscall(SYS_gettid);
     bool owns_lock = ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me);
     if (!owns_lock && !tl_attaching_top && !tl_snap_top) return;
@@ -12742,10 +12746,10 @@ void tt_process_attach_all(void)
         static void *s_qip;
         if (tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
             tt::AppCall app;
-            int prev_in = tl_in_ntdll_qip;
+            int prev_in = tl_in_ntdll_qip.get();
             DWORD code = 0;
             if (!tt_seh_guard(process_attach_hooked_qip_run, nullptr, nullptr, nullptr, &code)) {
-                tl_in_ntdll_qip = prev_in;
+                tl_in_ntdll_qip.set(prev_in);
                 tt_log("process attach hooked NtQueryInformationProcess raised exception %08x\n", (unsigned)code);
             }
         }

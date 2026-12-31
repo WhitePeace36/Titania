@@ -172,10 +172,10 @@ HRESULT CommandList::take_image(ID2D1Image *&img)
     }
     auto l = list_of(img);
     if (!l) return not_image(img, dev->factory);
-    if (l.get() == this) return D2DERR_CYCLIC_GRAPH;
     if (l->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;   /* its lock is not the one held */
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     TRY(l->usable());
+    if (l.get() == this) return D2DERR_CYCLIC_GRAPH;
     if (depth <= l->depth) depth = l->depth + 1;
     return S_OK;
 }
@@ -662,22 +662,6 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
     if (refs) { tt::AppCall ac; return run_direct(); }
     return run_direct();
 }
-/* internal replay onto Titania's own Player/Measure sinks (may run under FLock, so no AppCall) */
-static HRESULT stream_internal(CommandList *cl, ID2D1CommandSink *sink)
-{
-    {
-        FLock l(cl->dev->factory);
-        TRY(cl->usable());
-    }
-    cl->AddRef();
-    tt::UnwindUndo cl_undo(static_cast<tt::IUnknown *>(static_cast<ID2D1CommandList *>(cl)), pin_release_v);
-    HRESULT hr = sink->BeginDraw();
-    for (size_t i = 0; SUCCEEDED(hr) && i < cl->ops.size(); i++) hr = sink_op(sink, cl->ops[i], nullptr);
-    if (SUCCEEDED(hr)) hr = sink->EndDraw();
-    cl_undo.end();
-    pin_release(static_cast<ID2D1CommandList *>(cl));
-    return hr;
-}
 /* a closed list does not change any more: no lock while the application's sink runs */
 HRESULT WINAPI CommandList::Stream(ID2D1CommandSink *sink)
 {
@@ -717,62 +701,6 @@ template <class D> struct SinkT : tt::Com<D, ID2D1CommandSink4> {
     HRESULT WINAPI SetPrimitiveBlend1(UINT32 b) override { return this->SetPrimitiveBlend(b); }
     HRESULT WINAPI SetPrimitiveBlend2(UINT32 b) override { return this->SetPrimitiveBlend(b); }
 };
-struct Player final : SinkT<Player> {
-    ID2D1DeviceContext3 *dc;
-    bool drawn = false;
-    Player(ID2D1DeviceContext3 *c, const Mat *b) : SinkT(b), dc(c) {}
-    HRESULT done() { drawn = true; return S_OK; }   /* drawing errors are the context's */
-    HRESULT apply() { Mat x = xf(); dc->SetTransform(&x); return S_OK; }
-    HRESULT WINAPI BeginDraw() override { dc->SetTextRenderingParams(nullptr); return apply(); }
-    HRESULT WINAPI SetAntialiasMode(UINT32 a) override { dc->SetAntialiasMode(a); return S_OK; }
-    HRESULT WINAPI SetTags(D2D1_TAG t1, D2D1_TAG t2) override { dc->SetTags(t1, t2); return S_OK; }
-    HRESULT WINAPI SetTextAntialiasMode(UINT32 a) override { dc->SetTextAntialiasMode(a); return S_OK; }
-    HRESULT WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override { dc->SetTextRenderingParams(p); return S_OK; }
-    HRESULT WINAPI SetTransform(const D2D1_MATRIX_3X2_F *x) override { m = *x; return apply(); }
-    HRESULT WINAPI SetPrimitiveBlend(UINT32 b) override { dc->SetPrimitiveBlend(b); return S_OK; }
-    HRESULT WINAPI SetUnitMode(UINT32 u) override { SinkT::SetUnitMode(u); dc->SetUnitMode(u); return apply(); }
-    HRESULT WINAPI Clear(const D2D1_COLOR_F *c) override
-    {
-        if (!drawn && c->a == 0) return S_OK;   /* of the list's own pixels: transparent already */
-        dc->Clear(c);
-        return done();
-    }
-    HRESULT WINAPI DrawGlyphRun(D2D1_POINT_2F o, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, ID2D1Brush *b, UINT32 mm) override
-    { dc->DrawGlyphRun1(o, run, d, b, mm); return done(); }
-    HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override { dc->DrawLine(p0, p1, b, w, s); return done(); }
-    HRESULT WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override { dc->DrawGeometry(g, b, w, s); return done(); }
-    HRESULT WINAPI DrawRectangle(const D2D1_RECT_F *r, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override { dc->DrawRectangle(r, b, w, s); return done(); }
-    HRESULT WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT op, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp) override
-    { dc->DrawBitmap1(bmp, dst, op, interp, src, persp); return done(); }
-    HRESULT WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 interp, UINT32 comp) override
-    { dc->DrawImage(img, o, r, interp, comp); return done(); }
-    HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mk, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { dc->FillOpacityMask1(mk, b, dst, src); return done(); }
-    HRESULT WINAPI FillMesh(tt::IUnknown *m, ID2D1Brush *b) override { dc->FillMesh(m, b); return done(); }
-    HRESULT WINAPI DrawInk(tt::IUnknown *i, ID2D1Brush *b, tt::IUnknown *st) override { dc->DrawInk(i, b, st); return done(); }
-    HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *sb, UINT32 a, UINT32 n, ID2D1Bitmap *bm, UINT32 interp, UINT32 opt) override
-    { dc->DrawSpriteBatch(sb, a, n, bm, interp, opt); return done(); }
-    HRESULT WINAPI DrawGradientMesh(tt::IUnknown *m) override { dc->DrawGradientMesh(m); return done(); }
-    HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *o) override { dc->DrawGdiMetafile(mf, o); return done(); }
-    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { dc->DrawGdiMetafile1(mf, dst, src); return done(); }
-    HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *ob) override { dc->FillGeometry(g, b, ob); return done(); }
-    HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *b) override { dc->FillRectangle(r, b); return done(); }
-    HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32 a) override { dc->PushAxisAlignedClip(r, a); return S_OK; }
-    /* without the recorded ID2D1Layer, which may be in use around the list */
-    HRESULT WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *) override { dc->PushLayer1(p, nullptr); return S_OK; }
-    HRESULT WINAPI PopAxisAlignedClip() override { dc->PopAxisAlignedClip(); return S_OK; }
-    HRESULT WINAPI PopLayer() override { dc->PopLayer(); return S_OK; }
-};
-HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2])
-{
-    auto *p = new (std::nothrow) Player(dc, base);
-    if (!p) return E_OUTOFMEMORY;
-    tt::UnwindUndo p_undo(p, [](void *x) { ((Player *)x)->Release(); });
-    HRESULT hr = stream_internal(l, p);
-    p_undo.end();
-    p->Release();
-    return hr;
-}
-
 /* ---- bounds ---- */
 D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r)
 {
@@ -787,6 +715,8 @@ struct Measure final : SinkT<Measure> {
     std::vector<D2D1_RECT_F> clips;
     const float dpix, dpiy;
     Factory *const factory;   /* of the list: its image sources */
+    CommandList *pending_sub = nullptr;
+    Mat pending_world = IDENTITY;
     Measure(const Mat *b, float dx, float dy, Factory *f) : SinkT(b), dpix(dx), dpiy(dy), factory(f) {}
     float pen(float w) const { return unit ? w : w * (dpix / 96); }   /* like RT::stroke_polys */
     static D2D1_RECT_F cut(const D2D1_RECT_F &a, const D2D1_RECT_F &b)
@@ -895,14 +825,12 @@ struct Measure final : SinkT<Measure> {
         else if (auto bm = bitmap_of(img, factory)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
         else if (auto l = list_of(img)) {
             /* with its place in this list: its pens may not scale with it. xf() is for the unit now set, like
-             * the one the context plays it under */
-            tt::CallRefs refs;
-            CommandList *lp = l.get();
-            refs.hold(l.ref_obj, pin_release_v);
-            l.detach();
+             * the one the context plays it under; pushed onto list_bounds's iterative frame stack */
             Mat w = mul(Mat{ 1, 0, 0, 1, dx, dy }, xf());
-            HRESULT hr = list_bounds(lp, unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
-            return FAILED(hr) ? hr : put(b);
+            pending_sub = l.get();
+            pending_sub->AddRef();
+            pending_world = unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w;
+            return S_OK;
         } else if (auto e = effect_of(img)) {
             tt::CallRefs refs;
             Effect *ep = e.get();
@@ -986,33 +914,125 @@ struct Measure final : SinkT<Measure> {
     HRESULT WINAPI PopAxisAlignedClip() override { clips.pop_back(); return S_OK; }
     HRESULT WINAPI PopLayer() override { clips.pop_back(); return S_OK; }
 };
+struct BoundsFrame {
+    CommandList *cl = nullptr;
+    size_t idx = 0;
+    Mat base[2] = { IDENTITY, IDENTITY };
+    Mat m = IDENTITY;
+    UINT32 unit = 0;
+    D2D1_RECT_F acc = Measure::NOTHING;
+    std::vector<D2D1_RECT_F> clips;
+};
+struct BoundsState {
+    std::vector<const CommandList *> *active = nullptr;
+    size_t active_prev = 0;
+    std::vector<BoundsFrame> frames;
+    Measure *measure = nullptr;
+};
+static void bounds_state_cleanup(void *raw)
+{
+    auto *st = static_cast<BoundsState *>(raw);
+    if (!st) return;
+    if (st->measure) {
+        if (st->measure->pending_sub) {
+            CommandList *sub = st->measure->pending_sub;
+            st->measure->pending_sub = nullptr;
+            if (!tt_unwind_ending) pin_release(static_cast<ID2D1CommandList *>(sub));
+        }
+        if (!tt_unwind_ending) st->measure->Release();
+    }
+    while (!st->frames.empty()) {
+        CommandList *cl = st->frames.back().cl;
+        st->frames.pop_back();
+        if (cl && !tt_unwind_ending) pin_release(static_cast<ID2D1CommandList *>(cl));
+    }
+    if (st->active && st->active->size() > st->active_prev) st->active->resize(st->active_prev);
+    delete st;
+}
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
     static thread_local std::vector<const CommandList *> tl_list_bounds;
     if (std::find(tl_list_bounds.begin(), tl_list_bounds.end(), l) != tl_list_bounds.end())
         return D2DERR_CYCLIC_GRAPH;
-    if (tt_stack_ends(65536) || !tt::try_vec_grow(tl_list_bounds, tl_list_bounds.size() + 1u))
-        return E_OUTOFMEMORY;
-    const size_t prev = tl_list_bounds.size();
-    tl_list_bounds.push_back(l);
-    tt::UnwindUndo bounds_undo((void *)(uintptr_t)(prev + 1u), [](void *p) {
-        size_t k = (size_t)(uintptr_t)p - 1u;
-        if (tl_list_bounds.size() > k) tl_list_bounds.resize(k);
-    });
-    const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
-    auto *p = new (std::nothrow) Measure(base, dpix, dpiy, l->dev->factory);
-    if (!p) {
-        bounds_undo.end();
-        if (tl_list_bounds.size() > prev) tl_list_bounds.resize(prev);
-        return E_OUTOFMEMORY;
+    if (tt_stack_ends(65536)) return E_OUTOFMEMORY;
+    auto *st = new (std::nothrow) BoundsState();
+    if (!st) return E_OUTOFMEMORY;
+    st->active = &tl_list_bounds;
+    st->active_prev = tl_list_bounds.size();
+    tt::UnwindUndo st_undo(st, bounds_state_cleanup);
+
+    const Mat dpi_scale = { 96 / dpix, 0, 0, 96 / dpiy, 0, 0 };
+    auto push_frame = [&](CommandList *cl, const Mat &w) -> HRESULT {
+        {
+            FLock lk(cl->dev->factory);
+            TRY(cl->usable());
+        }
+        if (std::find(tl_list_bounds.begin(), tl_list_bounds.end(), cl) != tl_list_bounds.end())
+            return D2DERR_CYCLIC_GRAPH;
+        if (!tt::try_vec_grow(tl_list_bounds, tl_list_bounds.size() + 1u) ||
+            !tt::try_vec_grow(st->frames, st->frames.size() + 1u))
+            return E_OUTOFMEMORY;
+        cl->AddRef();
+        tl_list_bounds.push_back(cl);
+        BoundsFrame fr;
+        fr.cl = cl;
+        fr.base[0] = w;
+        fr.base[1] = mul(dpi_scale, w);
+        st->frames.push_back(std::move(fr));
+        return S_OK;
+    };
+
+    HRESULT hr = push_frame(l, world);
+    if (SUCCEEDED(hr)) {
+        st->measure = new (std::nothrow) Measure(st->frames.back().base, dpix, dpiy, l->dev->factory);
+        if (!st->measure) hr = E_OUTOFMEMORY;
     }
-    tt::UnwindUndo p_undo(p, [](void *x) { ((Measure *)x)->Release(); });
-    HRESULT hr = stream_internal(l, p);
-    if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
-    p_undo.end();
-    p->Release();
-    bounds_undo.end();
-    if (tl_list_bounds.size() > prev) tl_list_bounds.resize(prev);
+    while (SUCCEEDED(hr) && !st->frames.empty()) {
+        Measure *m = st->measure;
+        BoundsFrame &cur = st->frames.back();
+        m->base = cur.base;
+        if (cur.idx < cur.cl->ops.size()) {
+            const ListOp &op = cur.cl->ops[cur.idx++];
+            hr = sink_op(m, op, nullptr);
+            if (SUCCEEDED(hr) && m->pending_sub) {
+                CommandList *sub = m->pending_sub;
+                Mat sub_world = m->pending_world;
+                m->pending_sub = nullptr;
+                cur.m = m->m;
+                cur.unit = m->unit;
+                cur.acc = m->acc;
+                cur.clips.swap(m->clips);
+                hr = push_frame(sub, sub_world);
+                pin_release(static_cast<ID2D1CommandList *>(sub));
+                if (SUCCEEDED(hr)) {
+                    m->base = st->frames.back().base;
+                    m->m = IDENTITY;
+                    m->unit = 0;
+                    m->acc = Measure::NOTHING;
+                    m->clips.clear();
+                }
+            }
+            continue;
+        }
+        D2D1_RECT_F done = m->acc.left < m->acc.right ? m->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
+        CommandList *finished = cur.cl;
+        st->frames.pop_back();
+        if (tl_list_bounds.size() > st->active_prev) tl_list_bounds.pop_back();
+        pin_release(static_cast<ID2D1CommandList *>(finished));
+        if (st->frames.empty()) {
+            *out = done;
+            break;
+        }
+        BoundsFrame &parent = st->frames.back();
+        m->base = parent.base;
+        m->m = parent.m;
+        m->unit = parent.unit;
+        m->acc = parent.acc;
+        m->clips.swap(parent.clips);
+        m->put(done);
+    }
+    st_undo.end();
+    bounds_state_cleanup(st);
     return hr;
 }
 
