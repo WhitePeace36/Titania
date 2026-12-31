@@ -5663,7 +5663,7 @@ public:
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
                 mark_spawn_drain();
                 return;
             }
@@ -5682,71 +5682,134 @@ public:
                 delete p;
                 if (st && st_obj) tt_handle_close_if(st, st_obj);
                 if (st_obj) tt_object_release(st_obj);
-                if (wref && s) s->drop_life_ref();
-                if (sref && s) s->drop_life_ref();
+                if (wref && s) s->drop_life_ref(/*host_only=*/true);
+                if (sref && s) s->drop_life_ref(/*host_only=*/true);
                 rest.end();
             }
         }
     };
 private:
 
+    /* Detach all guest COM refs/pmsgs without calling guest Release/tt_heap_free (host-only teardown). */
+    void detach_all_host_only()
+    {
+        notif_queue_.clear();
+        live_pmsgs_.clear();
+        for (auto &ap : active_plays_) { (void)ap.state.detach(); (void)ap.ap.detach(); }
+        active_plays_.clear();
+        for (auto &p : playing_) (void)p.detach();
+        playing_.clear();
+        for (auto &p : ports_) (void)p.detach();
+        ports_.clear();
+        for (auto &kv : pchannels_) (void)kv.second.port.detach();
+        pchannels_.clear();
+        (void)clock_.detach();
+        (void)graph_.detach();
+        (void)default_ap_.detach();
+        (void)dsound_.detach();
+        (void)dmusic_.detach();
+    }
+    /* Pop and release one guest COM ref / pmsg at a time under chained-SEH retry; returns false when drained. */
+    bool drain_one_locked()
+    {
+        void *pmsg = nullptr;
+        tt::ComBoxNode<DirectMusicSegmentStateObj> *st = nullptr;
+        tt::ComBoxNode<IDirectMusicAudioPath_> *ap = nullptr;
+        tt::ComBoxNode<IDirectMusicPort_> *pt = nullptr;
+        tt::ComBoxNode<DMReferenceClock> *clk = nullptr;
+        tt::ComBoxNode<IDirectMusicGraph_> *gr = nullptr;
+        tt::ComBoxNode<DMUnknown> *ds = nullptr;
+        tt::ComBoxNode<IDirectMusic8_> *dm = nullptr;
+        {
+            tt::ScopedLock l(mtx_);
+            inited_ = false;
+            audiopaths_in_use_ = false;
+            player_stop_ = false;
+            pending_msgs_.clear();
+            notif_types_.clear();
+            if (!notif_queue_.empty()) {
+                DMUS_NOTIFICATION_PMSG_ *np = notif_queue_.front();
+                notif_queue_.pop_front();
+                live_pmsgs_.erase(np);
+                pmsg = np;
+            } else if (!live_pmsgs_.empty()) {
+                auto it = live_pmsgs_.begin();
+                pmsg = it->first;
+                live_pmsgs_.erase(it);
+            } else if (!active_plays_.empty()) {
+                auto &a = active_plays_.back();
+                if ((st = a.state.detach()) != nullptr) {
+                } else if ((ap = a.ap.detach()) != nullptr) {
+                } else {
+                    active_plays_.pop_back();
+                    return true;
+                }
+            } else if (!playing_.empty()) {
+                st = playing_.back().detach();
+                playing_.pop_back();
+            } else if (!ports_.empty()) {
+                pt = ports_.back().detach();
+                ports_.pop_back();
+            } else if (!pchannels_.empty()) {
+                auto it = pchannels_.begin();
+                pt = it->second.port.detach();
+                pchannels_.erase(it);
+            } else if ((clk = clock_.detach()) != nullptr) {
+            } else if ((gr = graph_.detach()) != nullptr) {
+            } else if ((ap = default_ap_.detach()) != nullptr) {
+            } else if ((ds = dsound_.detach()) != nullptr) {
+            } else if ((dm = dmusic_.detach()) != nullptr) {
+            } else {
+                return false;
+            }
+        }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (pmsg) free_pmsg_raw(pmsg);
+        else if (st) st->release();
+        else if (ap) ap->release();
+        else if (pt) pt->release();
+        else if (clk) clk->release();
+        else if (gr) gr->release();
+        else if (ds) ds->release();
+        else if (dm) dm->release();
+        return true;
+    }
+    [[gnu::noinline, gnu::cold]] static void drain_and_drop(void *p)
+    {
+        auto *self = static_cast<DirectMusicPerformanceObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && tt_thread_has_teb() && tt_nosuspend == 0) {
+            tt::UnwindUndo retry(self, drain_and_drop, false, true);
+            while (self->drain_one_locked()) {}
+            retry.end();
+        }
+        self->drop_life_ref();
+    }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<DirectMusicPerformanceObj *>(p);
-        if (!self || tt_unwind_ending) return;
+        if (!self) return;
+        if (tt_unwind_ending || !tt_thread_has_teb() || tt_nosuspend != 0) {
+            self->detach_all_host_only();
+            delete self;
+            return;
+        }
         tt::UnwindUndo retry(self, destroy, false, true);
-        while (!self->notif_queue_.empty()) {
-            DMUS_NOTIFICATION_PMSG_ *np = self->notif_queue_.front();
-            self->notif_queue_.pop_front();
-            self->live_pmsgs_.erase(np);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            free_pmsg_raw(np);
-        }
-        while (!self->live_pmsgs_.empty()) {
-            auto it = self->live_pmsgs_.begin();
-            void *ptr = it->first;
-            self->live_pmsgs_.erase(it);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            free_pmsg_raw(ptr);
-        }
-        while (!self->active_plays_.empty()) {
-            auto &ap = self->active_plays_.back();
-            if (auto *s = ap.state.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); s->release(); continue; }
-            if (auto *a = ap.ap.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); a->release(); continue; }
-            self->active_plays_.pop_back();
-        }
-        while (!self->playing_.empty()) {
-            auto *n = self->playing_.back().detach();
-            self->playing_.pop_back();
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (n) n->release();
-        }
-        while (!self->ports_.empty()) {
-            auto *n = self->ports_.back().detach();
-            self->ports_.pop_back();
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (n) n->release();
-        }
-        while (!self->pchannels_.empty()) {
-            auto it = self->pchannels_.begin();
-            auto *n = it->second.port.detach();
-            self->pchannels_.erase(it);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (n) n->release();
-        }
-        if (auto *n = self->clock_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
-        if (auto *n = self->graph_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
-        if (auto *n = self->default_ap_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
-        if (auto *n = self->dsound_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
-        if (auto *n = self->dmusic_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        while (self->drain_one_locked()) {}
         retry.end();
         delete self;
     }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
-    void drop_life_ref()
+    void drop_life_ref(bool host_only = false)
     {
-        if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            destroy(this);
+        if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (host_only) {
+                detach_all_host_only();
+                delete this;
+            } else {
+                destroy(this);
+            }
+        }
     }
     static void mark_spawn_drain();
     static void retire_spawn_token(PlayerSpawnToken *tok);
@@ -6223,7 +6286,7 @@ public:
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DirectMusicPerformanceObj *p)
     {
         p->stop_player_thread();
-        p->drop_life_ref();
+        drain_and_drop(p);
     }
     ULONG WINAPI Release() override
     {

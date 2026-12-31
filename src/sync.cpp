@@ -8825,6 +8825,7 @@ static inline void fls_cur_set(TEB_FLS_DATA_ *d) { TEB_FIELD(TEB_FLS_DATA_ *, TE
 static FLS_LIST_ENTRY_ *fls_retired_head = nullptr;   /* fls_list_lock */
 static uint32_t fls_retired_pending = 0;
 struct fls_free_ctx;
+static fls_free_ctx *g_fls_retired_ctxs = nullptr;
 static void fls_drain_retired_ctxs(void);
 static void fls_free_chunks_and_block(TEB_FLS_DATA_ *d)
 {
@@ -8855,7 +8856,8 @@ static void fls_repush_retired(void *p)
 static void fls_drain_retired(void)
 {
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        if (__atomic_load_n(&fls_retired_pending, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&fls_retired_pending, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_fls_retired_ctxs, __ATOMIC_ACQUIRE))
             tt_retire_drain_mark(&g_fls_drain_hook);
         return;
     }
@@ -9093,7 +9095,6 @@ struct fls_free_ctx {
     unsigned in_c;
     void *vals[];
 };
-static fls_free_ctx *g_fls_retired_ctxs;
 static void fls_drain_retired(fls_free_ctx *list)
 {
     while (list) { fls_free_ctx *nx = list->next_retired; free(list); list = nx; }
