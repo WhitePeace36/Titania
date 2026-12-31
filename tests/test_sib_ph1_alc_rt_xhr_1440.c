@@ -529,6 +529,34 @@ static void WINAPI rpc_nested_cb(PRPC_ASYNC_STATE as, void *ctx, RPC_ASYNC_EVENT
     SetEvent(nc->done_ev);
 }
 
+static int tid_in(DWORD tid, const DWORD *list, int n)
+{
+    for (int i = 0; i < n; i++) if (list[i] == tid) return 1;
+    return 0;
+}
+
+typedef struct {
+    HANDLE wait_ev;
+    HANDLE done_ev;
+    DWORD wait_rc;
+} WaitPeerCbCtx;
+
+static void WINAPI rpc_wait_peer_cb(PRPC_ASYNC_STATE as, void *ctx, RPC_ASYNC_EVENT ev)
+{
+    (void)ctx; (void)ev;
+    WaitPeerCbCtx *wc = (WaitPeerCbCtx *)as->UserInfo;
+    wc->wait_rc = WaitForSingleObject(wc->wait_ev, 4000);
+    SetEvent(wc->done_ev);
+}
+
+static HANDLE g_exit_cb_hit = NULL;
+static void WINAPI rpc_exit_cb(PRPC_ASYNC_STATE as, void *ctx, RPC_ASYNC_EVENT ev)
+{
+    (void)as; (void)ctx; (void)ev;
+    if (g_exit_cb_hit) SetEvent(g_exit_cb_hit);
+    ExitThread(0);
+}
+
 static void test_rpc_async_reactor(void)
 {
     init_rpc_if();
@@ -547,6 +575,10 @@ static void test_rpc_async_reactor(void)
     CHECK(RpcBindingFromStringBindingA(sb, &h) == RPC_S_OK && h != NULL, "BindingFromString");
     RpcStringFreeA(&sb);
     if (!h) return;
+
+    /* Snapshot TIDs before first async RPC call to track pooled Win32 completion workers */
+    DWORD pre_warm[128];
+    int npre = snapshot_tids(pre_warm, 128);
 
     /* Warmup 1 call to start reactor + pooled Win32 completion worker + server conn thread */
     {
@@ -696,6 +728,117 @@ static void test_rpc_async_reactor(void)
         CloseHandle(as.u.hEvent);
     }
 
+    /* 2h (Pin review #3): Repeated TerminateThread on idle Win32 completion worker must not leak
+     * AsyncNotifyPool::idle — a subsequent nested callback call must still spawn a helper and complete. */
+    {
+        DWORD srv_tids[128];
+        int nsrv = 0;
+        /* Capture server conn thread(s) by issuing a warmup and noting threads present before idle kill */
+        for (int round = 0; round < 5; round++) {
+            RPC_ASYNC_STATE w_as;
+            CHECK(RpcAsyncInitializeHandle(&w_as, sizeof(w_as)) == RPC_S_OK, "rpc idle-kill warmup init[%d]", round);
+            w_as.NotificationType = RpcNotificationTypeEvent;
+            w_as.u.hEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+            LONG sum = 0, ret = 0;
+            call_async_op(&w_as, h, round, 1, &sum);
+            CHECK(WaitForSingleObject(w_as.u.hEvent, 4000) == WAIT_OBJECT_0, "rpc idle-kill warmup wait[%d]", round);
+            CHECK(RpcAsyncCompleteCall(&w_as, &ret) == RPC_S_OK, "rpc idle-kill warmup complete[%d]", round);
+            CloseHandle(w_as.u.hEvent);
+            Sleep(15);
+
+            /* Locate newly spawned idle Win32 completion worker (newest TID not in pre_warm/srv_tids) */
+            DWORD cur[128];
+            int nc = snapshot_tids(cur, 128);
+            DWORD kill_tid = 0;
+            for (int i = nc - 1; i >= 0; i--) {
+                if (cur[i] != GetCurrentThreadId() && !tid_in(cur[i], pre_warm, npre) && !tid_in(cur[i], srv_tids, nsrv)) {
+                    /* First round: record any earlier thread(s) if >1 appeared; pick highest TID (completion worker spawned after server) */
+                    kill_tid = cur[i];
+                    break;
+                }
+            }
+            if (round == 0 && kill_tid != 0) {
+                for (int i = 0; i < nc && nsrv < 128; i++) {
+                    if (cur[i] != kill_tid && !tid_in(cur[i], pre_warm, npre))
+                        srv_tids[nsrv++] = cur[i];
+                }
+            }
+            if (kill_tid != 0) {
+                HANDLE wth = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, kill_tid);
+                if (wth) {
+                    TerminateThread(wth, 1);
+                    WaitForSingleObject(wth, 3000);
+                    CloseHandle(wth);
+                }
+            }
+        }
+        /* After 5 idle-worker kills (exceeding MAX_IDLE=4), nested callback must NOT deadlock */
+        NestedCbCtx nc = { h, CreateEventA(NULL, FALSE, FALSE, NULL), 0, 0 };
+        RPC_ASYNC_STATE as;
+        CHECK(RpcAsyncInitializeHandle(&as, sizeof(as)) == RPC_S_OK, "rpc post-idle-kill cb init");
+        as.UserInfo = &nc;
+        as.NotificationType = RpcNotificationTypeCallback;
+        as.u.NotificationRoutine = (PFN_RPCNOTIFICATION_ROUTINE)rpc_nested_cb;
+        LONG sum = 0, ret = 0;
+        call_async_op(&as, h, 12, 34, &sum);
+        CHECK(WaitForSingleObject(nc.done_ev, 5000) == WAIT_OBJECT_0, "rpc post-idle-kill nested cb wait");
+        CHECK(nc.inner_sum == 100 && nc.inner_ret == 1100, "rpc post-idle-kill nested sum=%ld ret=%ld", (long)nc.inner_sum, (long)nc.inner_ret);
+        CHECK(RpcAsyncCompleteCall(&as, &ret) == RPC_S_OK && sum == 46 && ret == 1046, "rpc post-idle-kill cb complete");
+        CloseHandle(nc.done_ev);
+    }
+
+    /* 2i (Pin review #4b): Simultaneous Callback waiting on peer Event queued on same pool */
+    {
+        for (int iter = 0; iter < 6; iter++) {
+            HANDLE peer_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            HANDLE cb_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+            WaitPeerCbCtx wc = { peer_ev, cb_done, WAIT_TIMEOUT };
+            RPC_ASYNC_STATE as1, as2;
+            CHECK(RpcAsyncInitializeHandle(&as1, sizeof(as1)) == RPC_S_OK, "rpc 4b init1[%d]", iter);
+            CHECK(RpcAsyncInitializeHandle(&as2, sizeof(as2)) == RPC_S_OK, "rpc 4b init2[%d]", iter);
+            as1.UserInfo = &wc;
+            as1.NotificationType = RpcNotificationTypeCallback;
+            as1.u.NotificationRoutine = (PFN_RPCNOTIFICATION_ROUTINE)rpc_wait_peer_cb;
+            as2.NotificationType = RpcNotificationTypeEvent;
+            as2.u.hEvent = peer_ev;
+            LONG sum1 = 0, sum2 = 0, ret1 = 0, ret2 = 0;
+            call_async_op(&as1, h, 10 + iter, 20, &sum1);
+            call_async_op(&as2, h, 30 + iter, 40, &sum2);
+            CHECK(WaitForSingleObject(cb_done, 5000) == WAIT_OBJECT_0 && wc.wait_rc == WAIT_OBJECT_0,
+                  "rpc 4b wait[%d] rc=%lu", iter, (unsigned long)wc.wait_rc);
+            CHECK(RpcAsyncCompleteCall(&as1, &ret1) == RPC_S_OK && sum1 == 30 + iter, "rpc 4b complete1[%d]", iter);
+            CHECK(RpcAsyncCompleteCall(&as2, &ret2) == RPC_S_OK && sum2 == 70 + iter, "rpc 4b complete2[%d]", iter);
+            CloseHandle(peer_ev);
+            CloseHandle(cb_done);
+        }
+    }
+
+    /* 2j (Pin review #4a): Callback calling ExitThread while peer Event completions are queued */
+    {
+        g_exit_cb_hit = CreateEventA(NULL, FALSE, FALSE, NULL);
+        for (int iter = 0; iter < 6; iter++) {
+            ResetEvent(g_exit_cb_hit);
+            HANDLE ev2 = CreateEventA(NULL, FALSE, FALSE, NULL);
+            RPC_ASYNC_STATE as1, as2;
+            CHECK(RpcAsyncInitializeHandle(&as1, sizeof(as1)) == RPC_S_OK, "rpc 4a init1[%d]", iter);
+            CHECK(RpcAsyncInitializeHandle(&as2, sizeof(as2)) == RPC_S_OK, "rpc 4a init2[%d]", iter);
+            as1.NotificationType = RpcNotificationTypeCallback;
+            as1.u.NotificationRoutine = (PFN_RPCNOTIFICATION_ROUTINE)rpc_exit_cb;
+            as2.NotificationType = RpcNotificationTypeEvent;
+            as2.u.hEvent = ev2;
+            LONG sum1 = 0, sum2 = 0, ret1 = 0, ret2 = 0;
+            call_async_op(&as1, h, 1 + iter, 2, &sum1);
+            call_async_op(&as2, h, 3 + iter, 4, &sum2);
+            CHECK(WaitForSingleObject(g_exit_cb_hit, 4000) == WAIT_OBJECT_0, "rpc 4a exit_cb[%d]", iter);
+            CHECK(WaitForSingleObject(ev2, 4000) == WAIT_OBJECT_0, "rpc 4a peer ev[%d] (not stranded)", iter);
+            CHECK(RpcAsyncCompleteCall(&as1, &ret1) == RPC_S_OK && sum1 == 3 + iter, "rpc 4a complete1[%d]", iter);
+            CHECK(RpcAsyncCompleteCall(&as2, &ret2) == RPC_S_OK && sum2 == 7 + iter, "rpc 4a complete2[%d]", iter);
+            CloseHandle(ev2);
+        }
+        CloseHandle(g_exit_cb_hit);
+        g_exit_cb_hit = NULL;
+    }
+
     RpcBindingFree(&h);
     RpcMgmtStopServerListening(NULL);
     CloseHandle(g_rpc_block_entered);
@@ -794,6 +937,35 @@ typedef struct {
 
 struct TMediaObject { const TMediaObjectVtbl *lpVtbl; };
 
+static void *g_dmo_lj_buf[5];
+static volatile LONG g_dmo_lj_armed = 0;
+static HRESULT WINAPI mb_getbuf_longjmp(TMediaBuffer *s, BYTE **p, DWORD *l)
+{
+    if (InterlockedExchange(&g_dmo_lj_armed, 0) == 1)
+        __builtin_longjmp(g_dmo_lj_buf, 1);
+    if (p) *p = s->data;
+    if (l) *l = s->len;
+    return S_OK;
+}
+static const TMediaBufferVtbl kMbLongjmpVtbl = { mb_qi, mb_addref, mb_release, mb_setlen, mb_getmax, mb_getbuf_longjmp };
+
+static __attribute__((noinline)) void dmo_call_process_output_deep(TMediaObject *dmo, TMediaBuffer *out_mb)
+{
+    volatile BYTE pad[512];
+    pad[0] = 0x11;
+    (void)pad[0];
+    DMO_ODB_T odb = { out_mb, 0, 0, 0 };
+    DWORD status = 0;
+    dmo->lpVtbl->ProcessOutput(dmo, 0, 1, &odb, &status);
+}
+
+static __attribute__((noinline)) void dmo_clobber_stack(void)
+{
+    volatile BYTE clobber[4096];
+    memset((void *)clobber, 0xA5, sizeof(clobber));
+    (void)clobber[0];
+}
+
 static void test_dsound_dmo_process_output(void)
 {
     TMediaObject *dmo = NULL;
@@ -863,6 +1035,37 @@ static void test_dsound_dmo_process_output(void)
         CHECK(dmo->lpVtbl->Flush(dmo) == S_OK, "DMO Flush");
     }
     CHECK(in_mb.refs == 1, "DMO in_mb refcount clean (%ld)", (long)in_mb.refs);
+
+    /* Pin review #1: unreported guest longjmp out of IMediaBuffer::GetBufferAndLength + stack clobber
+     * must unwind heap-backed PinTok cleanly on next Titania call (zero UAF/segfault, refcount restored). */
+    {
+        TMediaBuffer lj_out = { &kMbLongjmpVtbl, 1, (BYTE *)out_pcm, sizeof(out_pcm), 0 };
+        in_mb.len = sizeof(in_pcm);
+        CHECK(dmo->lpVtbl->ProcessInput(dmo, 0, &in_mb, 0, 0, 0) == S_OK, "DMO lj ProcessInput");
+        InterlockedExchange(&g_dmo_lj_armed, 1);
+        volatile int jumped = 0;
+        if (__builtin_setjmp(g_dmo_lj_buf) == 0) {
+            dmo_call_process_output_deep(dmo, &lj_out);
+        } else {
+            jumped = 1;
+        }
+        CHECK(jumped == 1, "DMO __builtin_longjmp fired");
+        dmo_clobber_stack();
+        /* Flush triggers tt_undo_left / UnwindLock -> unpins stale PinTok safely from heap DmoState */
+        CHECK(dmo->lpVtbl->Flush(dmo) == S_OK, "DMO post-longjmp Flush");
+        CHECK(in_mb.refs == 1, "DMO post-longjmp in_mb refs=%ld (want 1)", (long)in_mb.refs);
+
+        /* Follow-up normal ProcessInput/ProcessOutput still succeeds cleanly */
+        in_mb.len = sizeof(in_pcm);
+        out_mb.len = 0;
+        CHECK(dmo->lpVtbl->ProcessInput(dmo, 0, &in_mb, 0, 0, 0) == S_OK, "DMO post-longjmp ProcessInput");
+        DMO_ODB_T odb = { &out_mb, 0, 0, 0 };
+        DWORD status = 0;
+        CHECK(dmo->lpVtbl->ProcessOutput(dmo, 0, 1, &odb, &status) == S_OK && out_mb.len == sizeof(in_pcm),
+              "DMO post-longjmp ProcessOutput len=%lu", (unsigned long)out_mb.len);
+        CHECK(in_mb.refs == 1, "DMO post-longjmp final refs=%ld", (long)in_mb.refs);
+    }
+
     dmo->lpVtbl->Release(dmo);
 }
 

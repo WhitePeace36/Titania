@@ -1808,6 +1808,7 @@ DWORD tt_rpc_async_send(void *handle, RPC_MESSAGE_ *msg, tt_rpc_async_conn *out)
     return RPC_S_SERVER_UNAVAILABLE;
 }
 
+static_assert(sizeof(RepHdr) == 16, "RepHdr size must match tt_rpc_async_rx::hdr");
 struct tt_rpc_async_rx {
     uint8_t hdr[sizeof(RepHdr)] = {};
     uint32_t hdr_got = 0;

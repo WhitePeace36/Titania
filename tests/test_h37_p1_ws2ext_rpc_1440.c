@@ -528,7 +528,10 @@ static void test_rpc_async_worker_terminate(void)
                 CHECK(WaitForSingleObject(wth, 3000) == WAIT_OBJECT_0, "3a worker did not exit");
                 CloseHandle(wth);
             }
-            /* Call stays cleanly cancellable; RpcAsyncAbortCall + RpcAsyncCompleteCall must return immediately without hanging */
+            /* Call is still pending on the epoll reactor; RpcAsyncAbortCall + RpcAsyncCompleteCall must return immediately without hanging */
+            RPC_STATUS gst = RpcAsyncGetCallStatus(&as);
+            CHECK(gst == RPC_S_ASYNC_CALL_PENDING, "3a RpcAsyncGetCallStatus=%ld (want %ld)",
+                  (long)gst, (long)RPC_S_ASYNC_CALL_PENDING);
             CHECK(RpcAsyncAbortCall(&as, RPC_S_CALL_CANCELLED) == RPC_S_OK, "3a RpcAsyncAbortCall");
             LONG ret = 0;
             RPC_STATUS cst = RpcAsyncCompleteCall(&as, &ret);

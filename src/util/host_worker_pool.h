@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <new>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,7 +33,7 @@ struct HostWorkerPool {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::deque<Task> q;
-    int idle = 0, claimed = 0, total = 0;
+    int idle = 0, claimed = 0;
 
     explicit HostWorkerPool(size_t stack_sz = 128u << 10) : stack_bytes(stack_sz) {}
 
@@ -46,7 +47,6 @@ struct HostWorkerPool {
             bool have_ts = false;
             while (p->q.empty()) {
                 if (p->idle >= MAX_IDLE || tt_process_in_exit_process()) {
-                    p->total--;
                     pthread_mutex_unlock(&p->mu);
                     return nullptr;
                 }
@@ -59,7 +59,6 @@ struct HostWorkerPool {
                 int rc = pthread_cond_clockwait(&p->cv, &p->mu, CLOCK_MONOTONIC, &ts);
                 if (p->claimed > 0) p->claimed--; else p->idle--;
                 if ((rc == ETIMEDOUT || tt_process_in_exit_process()) && p->q.empty()) {
-                    p->total--;
                     pthread_mutex_unlock(&p->mu);
                     return nullptr;
                 }
@@ -85,7 +84,6 @@ struct HostWorkerPool {
                 pthread_cond_signal(&cv);
                 return true;
             }
-            total++;
         }
 
         pthread_t th{};
@@ -96,18 +94,22 @@ struct HostWorkerPool {
         if (pmin > 0 && sz < (size_t)pmin) sz = (size_t)pmin;
         pthread_attr_setstacksize(&a, sz);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        sigset_t all, prev;
+        sigfillset(&all);
+        sigdelset(&all, SIGSEGV);
+        sigdelset(&all, SIGBUS);
+        sigdelset(&all, SIGFPE);
+        sigdelset(&all, SIGILL);
+        sigdelset(&all, SIGABRT);
+        pthread_sigmask(SIG_SETMASK, &all, &prev);
         int e = pthread_create(&th, &a, worker_main, this);
+        pthread_sigmask(SIG_SETMASK, &prev, nullptr);
         pthread_attr_destroy(&a);
         if (!e) return true;
 
         tt::ScopedLock lk(mu);
-        total--;
         for (auto it = q.rbegin(); it != q.rend(); ++it) {
             if (it->fn == fn && it->arg == arg) {
-                if (total > 0) {
-                    if (idle > 0) { idle--; claimed++; pthread_cond_signal(&cv); }
-                    return true;
-                }
                 q.erase(std::next(it).base());
                 return false;
             }

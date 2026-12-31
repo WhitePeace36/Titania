@@ -695,10 +695,29 @@ struct DmoState {
     unsigned mix_rate = 0;   /* device mixing rate while attached to a buffer */
     DsLock pm;               /* parameter changes: 0-spill lock serializing SetParam/SetAllParameters/GetAllParameters */
     struct HeldPin { uint64_t gen; IMediaBuffer *buf; unsigned pins; bool drop; };
+    struct PinTok { DmoState *st = nullptr; uint64_t gen = 0; bool used = false; bool heap = false; };
     IMediaBuffer *held = nullptr;   /* ProcessInput's buffer until ProcessOutput used it up */
     DWORD held_pos = 0;
     uint64_t held_gen = 0, next_held_gen = 0;
     std::vector<HeldPin> held_pins;
+    PinTok inline_toks[4];
+    PinTok *alloc_pin_tok_locked(uint64_t g)   /* m held */
+    {
+        for (PinTok &t : inline_toks) {
+            if (!t.used) {
+                t.st = this; t.gen = g; t.used = true; t.heap = false;
+                return &t;
+            }
+        }
+        return new (std::nothrow) PinTok{ this, g, true, true };
+    }
+    static void free_pin_tok_locked(PinTok *t)   /* m held */
+    {
+        if (!t) return;
+        t->gen = 0;
+        t->used = false;
+        if (t->heap) delete t;
+    }
     void drain_guest()
     {
         if (IMediaBuffer *h = held) {
@@ -1008,6 +1027,7 @@ public:
     HRESULT WINAPI SetInputMaxLatency(DWORD, REFERENCE_TIME) override { return E_NOTIMPL; }
     HRESULT WINAPI Flush() override
     {
+        tt_undo_left();   /* drain any abandoned ProcessOutput pin on this thread before drop_held_locked */
         IMediaBuffer *old_held = nullptr;
         {
             tt::UnwindLock l(st->m);
@@ -1071,29 +1091,32 @@ public:
         bufs[0].dwStatus = 0;
         IMediaBuffer *in_buf = nullptr, *out_buf = bufs[0].pBuffer;
         uint64_t gen = 0;
-        struct PinTok { DmoState *st; uint64_t gen; };
         tt::CallRefs refs;
         if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
         else { { tt::AppCall a; st->owner->AddRef(); } refs.hold(st->owner, [](void *p) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }); }
-        PinTok tok{ st, 0 };
         auto unpin_tok = [](void *p) {
-            auto *t = static_cast<PinTok *>(p);
-            if (!t || !t->gen) return;
+            auto *t = static_cast<DmoState::PinTok *>(p);
+            if (!t) return;
             IMediaBuffer *rel = nullptr;
             {
                 tt::UnwindLock l(t->st->m);
-                rel = t->st->unpin_held_locked(t->gen);
-                t->gen = 0;
+                if (t->gen) rel = t->st->unpin_held_locked(t->gen);
+                DmoState::free_pin_tok_locked(t);
             }
             if (rel && !tt_unwind_ending) { tt::AppCall a; rel->Release(); }
         };
-        tt::UnwindUndo pin_undo(&tok, unpin_tok);
+        tt::UnwindUndo pin_undo(nullptr, unpin_tok);
         struct PinScope {
-            PinTok *t;
+            DmoState::PinTok *tok;
             tt::UnwindUndo *u;
             void (*fn)(void *);
-            ~PinScope() { u->end(); if (t->gen) fn(t); }
-        } pin_scope{ &tok, &pin_undo, unpin_tok };
+            ~PinScope() {
+                if (tok) {
+                    u->end();
+                    fn(tok);
+                }
+            }
+        } pin_scope{ nullptr, &pin_undo, unpin_tok };
         {
             tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
@@ -1102,7 +1125,10 @@ public:
             in_buf = st->held;
             gen = st->held_gen;
             if (!st->pin_held_locked()) return E_OUTOFMEMORY;
-            tok.gen = gen;
+            DmoState::PinTok *tok = st->alloc_pin_tok_locked(gen);
+            if (!tok) { (void)st->unpin_held_locked(gen); return E_OUTOFMEMORY; }
+            pin_undo.held(tok);
+            pin_scope.tok = tok;
         }
         if (!tt_probe_com_iface(out_buf, 6, true)) return E_POINTER;
         BYTE *src = nullptr, *dst = nullptr;
@@ -1146,7 +1172,9 @@ public:
                 }
             }
             rel_held = st->unpin_held_locked(gen);
-            tok.gen = 0;
+            DmoState::free_pin_tok_locked(pin_scope.tok);
+            pin_scope.tok = nullptr;
+            pin_undo.held(nullptr);
             pin_undo.end();
         }
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
