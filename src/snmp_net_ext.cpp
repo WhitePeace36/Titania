@@ -4809,7 +4809,7 @@ struct WsnmpState {
     std::unordered_map<HANDLE, WinSnmpVbl> vbls;
     std::unordered_map<HANDLE, WinSnmpPdu> pdus;
 };
-WINAPI WsnmpState &wsnmp_state() { static WsnmpState s; return s; }
+WINAPI __attribute__((noinline)) WsnmpState &wsnmp_state() { static WsnmpState s; return s; }
 
 static void wsnmp_set_err_locked(WsnmpState &st, HANDLE sess, DWORD err)
 {
@@ -6408,7 +6408,7 @@ struct MgmtState {
     uintptr_t next_h = 0x4600001u;
     std::unordered_map<HANDLE, MgmtSession> sessions;
 };
-MgmtState &mgmt_state() { static MgmtState s; return s; }
+WINAPI __attribute__((noinline)) MgmtState &mgmt_state() { static MgmtState s; return s; }
 
 static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, INT timeout, INT retries)
 {
@@ -7720,7 +7720,7 @@ struct ClusState {
     std::unordered_map<HANDLE, ClusNotifyPort> notifies;
     std::unordered_map<HANDLE, ClusRegKey> regkeys;
 };
-static ClusState &clus_state() { static ClusState s; return s; }
+static WINAPI __attribute__((noinline)) ClusState &clus_state() { static ClusState s; return s; }
 
 static DWORD clus_write_wstr(const std::u16string &src, WCHAR *buf, DWORD *pcch)
 {
@@ -9756,7 +9756,7 @@ struct MprState {
     std::vector<MPR_IPINIP_INTERFACE_0_> ipinip_names;
     std::unordered_set<void *> bufs;
 };
-MprState &mprapi_state() { static MprState s; return s; }
+WINAPI __attribute__((noinline)) MprState &mprapi_state() { static MprState s; return s; }
 
 static void *mpr_alloc_buf(size_t sz)
 {

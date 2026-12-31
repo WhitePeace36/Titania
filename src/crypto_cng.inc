@@ -352,7 +352,7 @@ cng_alg *pseudo_alg(uintptr_t v)
     return pseudo_defs[v >> 4].v == v ? pseudo_algs[v >> 4] : nullptr;
 }
 /* an algorithm handle: an opened provider or a pseudo-handle (no reference needed for those) */
-cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg>(h, MAGIC_ALG); }
+WINAPI cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg>(h, MAGIC_ALG); }
 
 /* ---- legacy algorithms: OpenSSL's legacy provider in a private library context, loaded on first need */
 const EVP_MD *md_of(int h)

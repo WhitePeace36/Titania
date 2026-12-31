@@ -19,7 +19,7 @@
 const char *tt_rt_dir(void);   /* hbroker.cpp: the user's private runtime directory, "" when there is none */
 /* TITANIA_TEST_EFI_ROOT (with TITANIA_TEST_HOOKS=1) stands in for /sys/firmware/efi; its file "reads" then grows by a byte
  * with each read of the SecureBoot variable (tests/secureboot_once.sh) */
-inline const char *tt_efi_test_root(void)
+inline WINAPI __attribute__((noinline, cold)) const char *tt_efi_test_root(void)
 {
     static const char *const root = [] {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *r = getenv("TITANIA_TEST_EFI_ROOT");
@@ -177,7 +177,7 @@ inline uint32_t tt_efi_secureboot_shared(void)
     tt_flock_close_ns(fd);
     return (uint32_t)v;
 }
-inline uint32_t tt_efi_secureboot_enabled(void)
+inline WINAPI __attribute__((noinline, cold)) uint32_t tt_efi_secureboot_enabled(void)
 {
     static const uint32_t on = tt_efi_is_uefi() ? tt_efi_secureboot_shared() : 0u;
     return on;

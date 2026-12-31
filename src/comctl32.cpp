@@ -4359,7 +4359,7 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
     release_tmp();
     return true;
 }
-static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, COLORREF bk, UINT style,
+static WINAPI void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, COLORREF bk, UINT style,
                      int xbm = 0, int ybm = 0, DWORD dwRop = 0x00CC0020u, DWORD fState = 0, DWORD frame = 0)
 {
     if (cx <= 0 || cy <= 0) return;
@@ -4401,21 +4401,21 @@ static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx
     }
     if (src) dd(src);
 }
-static WINAPI BOOL tt_ImageList_DrawEx(void *h, int i, HDC dc, int x, int y, int dx, int dy, COLORREF bk, COLORREF fg, UINT style)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_ImageList_DrawEx(void *h, int i, HDC dc, int x, int y, int dx, int dy, COLORREF bk, COLORREF fg, UINT style)
 {
     (void)fg;
     imagelist *p = il(h);
     if (!p || i < 0 || (size_t)i >= p->images.size()) return FALSE;
     int cx = dx > 0 ? std::min(dx, p->cx) : p->cx, cy = dy > 0 ? std::min(dy, p->cy) : p->cy;
     if (bk == CLR_DEFAULT_) bk = p->bk;
-    draw_one(p, p->images[(size_t)i], dc, x, y, cx, cy, bk, style);
+    draw_one(p, p->images.data()[(size_t)i], dc, x, y, cx, cy, bk, style);
     int ov = (int)((style >> 8) & 0xF);   /* INDEXTOOVERLAYMASK */
-    if (ov && p->overlay[ov] >= 0 && p->overlay[ov] < (int)p->images.size()) draw_one(p, p->images[(size_t)p->overlay[ov]], dc, x, y, cx, cy, CLR_NONE_, style | 1);
+    if (ov && p->overlay[ov] >= 0 && p->overlay[ov] < (int)p->images.size()) draw_one(p, p->images.data()[(size_t)p->overlay[ov]], dc, x, y, cx, cy, CLR_NONE_, style | 1);
     return TRUE;
 }
-static WINAPI BOOL tt_ImageList_Draw(void *h, int i, HDC dc, int x, int y, UINT style) { return tt_ImageList_DrawEx(h, i, dc, x, y, 0, 0, CLR_DEFAULT_, CLR_DEFAULT_, style); }
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_ImageList_Draw(void *h, int i, HDC dc, int x, int y, UINT style) { return tt_ImageList_DrawEx(h, i, dc, x, y, 0, 0, CLR_DEFAULT_, CLR_DEFAULT_, style); }
 struct IMAGELISTDRAWPARAMS_ { DWORD cbSize; void *himl; int i; HDC hdcDst; int x, y, cx, cy, xBitmap, yBitmap; COLORREF rgbBk, rgbFg; UINT fStyle; DWORD dwRop, fState, Frame; COLORREF crEffect; };
-static bool snapshot_draw_params(const IMAGELISTDRAWPARAMS_ *d, IMAGELISTDRAWPARAMS_ *cp)
+static inline __attribute__((always_inline)) bool snapshot_draw_params(const IMAGELISTDRAWPARAMS_ *d, IMAGELISTDRAWPARAMS_ *cp)
 {
     constexpr DWORD kV5Size = (DWORD)offsetof(IMAGELISTDRAWPARAMS_, fState);
     DWORD cb = 0;
@@ -4426,7 +4426,7 @@ static bool snapshot_draw_params(const IMAGELISTDRAWPARAMS_ *d, IMAGELISTDRAWPAR
     cp->cbSize = cb;
     return true;
 }
-static WINAPI BOOL tt_ImageList_DrawIndirect(IMAGELISTDRAWPARAMS_ *d)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_ImageList_DrawIndirect(IMAGELISTDRAWPARAMS_ *d)
 {
     IMAGELISTDRAWPARAMS_ cp;
     if (!snapshot_draw_params(d, &cp)) return FALSE;
@@ -4434,10 +4434,10 @@ static WINAPI BOOL tt_ImageList_DrawIndirect(IMAGELISTDRAWPARAMS_ *d)
     if (!p || cp.i < 0 || (size_t)cp.i >= p->images.size()) return FALSE;
     int cx = cp.cx > 0 ? std::min(cp.cx, p->cx) : p->cx, cy = cp.cy > 0 ? std::min(cp.cy, p->cy) : p->cy;
     COLORREF bk = cp.rgbBk == CLR_DEFAULT_ ? p->bk : cp.rgbBk;
-    draw_one(p, p->images[(size_t)cp.i], cp.hdcDst, cp.x, cp.y, cx, cy, bk, cp.fStyle, cp.xBitmap, cp.yBitmap, cp.dwRop, cp.fState, cp.Frame);
+    draw_one(p, p->images.data()[(size_t)cp.i], cp.hdcDst, cp.x, cp.y, cx, cy, bk, cp.fStyle, cp.xBitmap, cp.yBitmap, cp.dwRop, cp.fState, cp.Frame);
     int ov = (int)((cp.fStyle >> 8) & 0xF);
     if (ov && p->overlay[ov] >= 0 && p->overlay[ov] < (int)p->images.size())
-        draw_one(p, p->images[(size_t)p->overlay[ov]], cp.hdcDst, cp.x, cp.y, cx, cy, CLR_NONE_, cp.fStyle | 1u);
+        draw_one(p, p->images.data()[(size_t)p->overlay[ov]], cp.hdcDst, cp.x, cp.y, cx, cy, CLR_NONE_, cp.fStyle | 1u);
     return TRUE;
 }
 /* ImageList_Copy: ILCF_MOVE (0) copies src's image over dst's, ILCF_SWAP (1) exchanges them */

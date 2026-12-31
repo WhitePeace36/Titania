@@ -1657,7 +1657,7 @@ static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, void
 }
 extern bool tt_file_delete_pending(tt_object *o, nlink_t nlink);
 static ULONG handle_granted_access(DWORD rights, const tt_object *o);
-static NTSTATUS_ file_ref(HANDLE h, tt::Ref &o, DWORD *rights)
+static WINAPI NTSTATUS_ file_ref(HANDLE h, tt::Ref &o, DWORD *rights)
 {
     NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_FILE, o, rights);
     if (st == ST_INVALID_HANDLE) {
@@ -3258,7 +3258,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
     }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }
-static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
 {
     tt::Ref o; DWORD acc;
     if (NTSTATUS_ st = file_ref(h, o, &acc)) return st;
@@ -3298,7 +3298,7 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
     tt_iosb_store(io, flush_st, 0);
     return flush_st;
 }
-static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {
     /* sweep130 q1440.iocp.NtFlushBuffersFile.file.iosb_null: a handle that may write (nothing is recorded for another) */
     if (!io) {

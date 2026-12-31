@@ -775,7 +775,7 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
     for (char *c = out; *c && hashes < 2; c++) { if (*c == '#') hashes++; else *c = (char)toupper((unsigned char)*c); }
     return true;
 }
-static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool wide)
+static WINAPI UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool wide)
 {
     NTSTATUS pst;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }

@@ -138,7 +138,7 @@ struct NlsScratch {
 };
 
 /* Custom CPTABLEINFO conversions (Windows .nls format) */
-static NTSTATUS custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_wchars,
+static WINAPI NTSTATUS custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_wchars,
                                 const char *src, DWORD srclen, DWORD *out_n)
 {
     *out_n = 0;
@@ -221,7 +221,7 @@ static NTSTATUS custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_
     return ST_SUCCESS;
 }
 
-static NTSTATUS custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
+static WINAPI NTSTATUS custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
                                 const WCHAR *src, DWORD src_wchars, bool upcase, DWORD *out_n)
 {
     *out_n = 0;
@@ -311,7 +311,7 @@ static NTSTATUS custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstle
     return ST_SUCCESS;
 }
 
-static NTSTATUS cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *src, DWORD srclen, DWORD *out_n)
+static WINAPI NTSTATUS cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *src, DWORD srclen, DWORD *out_n)
 {
     *out_n = 0;
     if (!src || !srclen) return ST_SUCCESS;
@@ -361,7 +361,7 @@ static NTSTATUS cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *s
     return ST_SUCCESS;
 }
 
-static NTSTATUS cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWORD src_wchars, bool upcase, DWORD *out_n)
+static WINAPI NTSTATUS cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWORD src_wchars, bool upcase, DWORD *out_n)
 {
     *out_n = 0;
     if (!src || !src_wchars) return ST_SUCCESS;
@@ -883,7 +883,7 @@ static WINAPI DWORD tt_RtlUnicodeStringToAnsiSize(const UNICODE_STRING *str)
     return n + 1u;
 }
 
-static WINAPI DWORD tt_RtlOemStringToUnicodeSize(const STRING_ *str)
+static WINAPI TT_NOSP DWORD tt_RtlOemStringToUnicodeSize(const STRING_ *str)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!str) return sizeof(WCHAR);
@@ -895,7 +895,7 @@ static WINAPI DWORD tt_RtlOemStringToUnicodeSize(const STRING_ *str)
     return (wchars + 1u) * sizeof(WCHAR);
 }
 
-static WINAPI DWORD tt_RtlUnicodeStringToOemSize(const UNICODE_STRING *str)
+static WINAPI TT_NOSP DWORD tt_RtlUnicodeStringToOemSize(const UNICODE_STRING *str)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!str) return 1;
@@ -907,7 +907,7 @@ static WINAPI DWORD tt_RtlUnicodeStringToOemSize(const UNICODE_STRING *str)
     return n + 1u;
 }
 
-static WINAPI NTSTATUS tt_RtlOemToUnicodeN(WCHAR *dst, DWORD dstlen, DWORD *reslen, const char *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlOemToUnicodeN(WCHAR *dst, DWORD dstlen, DWORD *reslen, const char *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     if (srclen > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
@@ -922,7 +922,7 @@ static WINAPI NTSTATUS tt_RtlOemToUnicodeN(WCHAR *dst, DWORD dstlen, DWORD *resl
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUnicodeToOemN(char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeToOemN(char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
@@ -935,7 +935,7 @@ static WINAPI NTSTATUS tt_RtlUnicodeToOemN(char *dst, DWORD dstlen, DWORD *resle
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToOemN(char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeToOemN(char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
@@ -948,7 +948,7 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToOemN(char *dst, DWORD dstlen, DWORD 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToMultiByteN(char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeToMultiByteN(char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
@@ -961,7 +961,7 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToMultiByteN(char *dst, DWORD dstlen, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlCustomCPToUnicodeN(CPTABLEINFO_ *info, WCHAR *dst, DWORD dstlen, DWORD *reslen, const char *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlCustomCPToUnicodeN(CPTABLEINFO_ *info, WCHAR *dst, DWORD dstlen, DWORD *reslen, const char *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     CPTABLEINFO_ ci = {};
@@ -978,7 +978,7 @@ static WINAPI NTSTATUS tt_RtlCustomCPToUnicodeN(CPTABLEINFO_ *info, WCHAR *dst, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     CPTABLEINFO_ ci = {};
@@ -993,7 +993,7 @@ static WINAPI NTSTATUS tt_RtlUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, D
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
     CPTABLEINFO_ ci = {};
@@ -1018,7 +1018,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeStringToCountedOemString(STRING_ *ds
     return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, false, false);
 }
 
-static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const STRING_ *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const STRING_ *src, BOOLEAN alloc)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!dst || !src) return ST_ACCESS_VIOLATION;

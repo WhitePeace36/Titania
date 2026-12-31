@@ -80,9 +80,9 @@ struct nc_secret : nc_obj {
 };
 pthread_rwlock_t nc_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<void *> *nc_handles;
-void nc_put(nc_obj *o);
+WINAPI void nc_put(nc_obj *o);
 nc_key::~nc_key() { akey_put(k); nc_put(prov); pthread_mutex_destroy(&lock); }
-void nc_put(nc_obj *o)
+WINAPI void nc_put(nc_obj *o)
 {
     if (!o || o->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     DWORD m = o->magic;
@@ -99,7 +99,7 @@ void nc_register(nc_obj *o)
     nc_handles->insert(o);
 }
 /* a counted reference to the live object of that type behind h */
-template <class T> T *nc_get(ULONG_PTR h, DWORD magic)
+template <class T> WINAPI T *nc_get(ULONG_PTR h, DWORD magic)
 {
     tt::ScopedRdLock l(nc_lock);
     if (!h || !nc_handles || !nc_handles->count((void *)h)) return nullptr;
@@ -2357,7 +2357,7 @@ struct CngCfgState {
     std::unordered_map<std::string, std::shared_ptr<tt::TryBuf>> func_props; /* key: cng_fp_key + "|" + PROP_UPPER */
     std::unordered_map<HANDLE, tt::Ref> notify_events;
 };
-CngCfgState &cng_cfg() { static CngCfgState s; return s; }
+WINAPI __attribute__((noinline)) CngCfgState &cng_cfg() { static CngCfgState s; return s; }
 
 std::string cng_upper(const std::string &s)
 {

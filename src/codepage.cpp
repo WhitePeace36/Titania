@@ -1524,7 +1524,7 @@ static WINAPI LPSTR tt_CharPrevExA(WORD cp, LPCSTR start, LPCSTR ptr, DWORD flag
 
 /* CharToOem / OemToChar: ANSI (or UTF-16) <-> OEM code page, with best fit; n bytes or characters,
  * in place allowed */
-static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
+static WINAPI BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
 {
     if (!s || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
@@ -1583,28 +1583,28 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
     return ok;
 }
 static WINAPI BOOL tt_CharToOemBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, false); }
-static WINAPI BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return oem_conv(s, d, (DWORD)(len + 1), true, false);
 }
 static WINAPI BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, true); }
-static WINAPI BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return oem_conv(s, d, (DWORD)(len + 1), true, true);
 }
 static WINAPI BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, false, false); }
-static WINAPI BOOL tt_OemToCharA(LPCSTR s, LPSTR d)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_OemToCharA(LPCSTR s, LPSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return oem_conv(s, d, (DWORD)(len + 1), false, false);
 }
 static WINAPI BOOL tt_OemToCharBuffW(LPCSTR s, LPWSTR d, DWORD n) { return oem_conv(s, d, n, false, true); }
-static WINAPI BOOL tt_OemToCharW(LPCSTR s, LPWSTR d)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_OemToCharW(LPCSTR s, LPWSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

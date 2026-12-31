@@ -207,7 +207,7 @@ struct BthState {
     std::unordered_map<HANDLE, BthRadioFind> radio_finds;
     std::unordered_map<HANDLE, BthDeviceFind> device_finds;
 };
-BthState &bth_state() { static BthState s; return s; }
+WINAPI __attribute__((noinline)) BthState &bth_state() { static BthState s; return s; }
 
 static constexpr int BTH_RADIO_KIND_ = 0x42544852; /* "BTHR" */
 

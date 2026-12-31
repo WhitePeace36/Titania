@@ -196,9 +196,9 @@ UINT system_dpi()
 }
 void WINAPI Factory::GetDesktopDpi(FLOAT *x, FLOAT *y)
 {
-    float d = (float)system_dpi();
-    if (x && tt_mem_writable(x, sizeof(*x))) tt_poke(x, d);
-    if (y && tt_mem_writable(y, sizeof(*y))) tt_poke(y, d);
+    UINT d = system_dpi();
+    if (x && tt_mem_writable(x, sizeof(*x))) tt_poke(x, (float)d);
+    if (y && tt_mem_writable(y, sizeof(*y))) tt_poke(y, (float)d);
 }
 
 /* DXVK's d3d11.dll (as d3d10.cpp finds d3d10core) */

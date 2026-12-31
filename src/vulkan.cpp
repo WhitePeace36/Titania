@@ -1426,9 +1426,8 @@ static void dev_dispatch_reset_all_locked(void)
     live_devices = 0;
 }
 
-static bool vk_load(void)
+static WINAPI __attribute__((noinline, cold)) bool vk_load_slow(void)
 {
-    if (__atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE)) return true;
     bool loaded = false;
     pthread_mutex_lock(&vk_lock);
     if (!host_gipa) {
@@ -1455,6 +1454,10 @@ static bool vk_load(void)
     pthread_mutex_unlock(&vk_lock);
     if (loaded) tt_nostop_refresh();
     return __atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE) != NULL;
+}
+static inline __attribute__((always_inline)) bool vk_load(void)
+{
+    return __builtin_expect(__atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE) != NULL, 1) ? true : vk_load_slow();
 }
 
 /* the thunk table sorted by name, made once: concurrent first lookups wait for it (bug: an unguarded "ready" flag

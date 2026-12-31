@@ -760,12 +760,21 @@ HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
     }
     return S_OK;
 }
-WINAPI HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
+WINAPI __attribute__((noinline)) HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
 {
     WgiHandlerBox *box = nullptr;
     {
         tt::ScopedLock l(g_lock);
-        for (size_t i = 0; i < h.list.size(); i++) if (h.list[i].first == t.value) { box = h.list[i].second; if (i + 1 < h.list.size()) h.list[i] = h.list.back(); h.list.pop_back(); break; }
+        const size_t n = h.list.size();
+        auto *d = h.list.data();
+        for (size_t i = 0; i < n; i++) {
+            if (d[i].first == t.value) {
+                box = d[i].second;
+                if (i + 1 < n) d[i] = d[n - 1];
+                h.list.erase(h.list.end() - 1);
+                break;
+            }
+        }
     }
     if (box) box->release();
     return S_OK;   /* unknown tokens are ignored, as on Windows */

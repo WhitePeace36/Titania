@@ -573,7 +573,7 @@ static inline ULONG xstate_feature_offset(const XSTATE_CONFIGURATION_ *cfg, ULON
     return cfg->Features[feature_id].Offset - 512u;
 }
 
-static const XSTATE_CONFIGURATION_ *default_xstate_config(void)
+static WINAPI __attribute__((noinline)) const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
     static XSTATE_CONFIGURATION_ cfg = []() {
         uint8_t fl = tt_xstate_flags();
@@ -1882,13 +1882,11 @@ constexpr ULONG64 kCompacted = 1ull << 63;
 extern "C" __attribute__((visibility("hidden"))) uint8_t tt_xstate_avx;   /* seh_asm.S reads TT_XS_AVX */
 uint8_t tt_xstate_avx;
 /* computed once on any thread (cpuid/xgetbv only: also from a signal handler); TT_XS_DONE marks it known */
-uint8_t tt_xstate_flags(void)
+static WINAPI __attribute__((noinline, cold)) uint8_t xstate_flags_init(void)
 {
-    uint8_t f = __atomic_load_n(&tt_xstate_avx, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(f, 1)) return f;
     unsigned a = 0, b = 0, c = 0, d = 0;
     host_xstate_info hi = {};
-    f = TT_XS_DONE;
+    uint8_t f = TT_XS_DONE;
     if (tt_processor_feature(39 /* PF_AVX_INSTRUCTIONS_AVAILABLE: AVX with YMM in XCR0 */)) {
         f |= TT_XS_AVX;
         hi.off[2] = 576; hi.sz[2] = 256;
@@ -1932,6 +1930,11 @@ uint8_t tt_xstate_flags(void)
     g_xs_host = hi;
     __atomic_store_n(&tt_xstate_avx, f, __ATOMIC_RELEASE);
     return f;
+}
+uint8_t tt_xstate_flags(void)
+{
+    uint8_t f = __atomic_load_n(&tt_xstate_avx, __ATOMIC_ACQUIRE);
+    return __builtin_expect(f, 1) ? f : xstate_flags_init();
 }
 /* KUSER_SHARED_DATA.XState (kuser.cpp): what Windows' kernel publishes there, read by programs directly */
 void tt_xstate_config_to(uint8_t *dst) { memcpy(dst, default_xstate_config(), sizeof(XSTATE_CONFIGURATION_)); }
@@ -2689,7 +2692,7 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlCopyContext(CONTEXT *dst, DWORD flags, CONTEXT *src)
+static WINAPI TT_NOSP NTSTATUS tt_RtlCopyContext(CONTEXT *dst, DWORD flags, CONTEXT *src)
 {
     NTSTATUS st = ST_SUCCESS;
     if ((flags & 0x40u) && !(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;

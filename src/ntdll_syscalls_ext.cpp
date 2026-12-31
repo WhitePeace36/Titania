@@ -611,9 +611,8 @@ void port_wait_retire(void *p)
     tt_retire_drain_mark(&g_port_drain_hook);
 }
 
-void port_drain_retired()
+static WINAPI __attribute__((noinline, cold)) void port_drain_retired_slow()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_port_retire_pending, __ATOMIC_ACQUIRE), 1)) return;
     PortWaitState *list = nullptr;
     {
         tt::ScopedLock lk(g_port_retire_mu);
@@ -650,6 +649,11 @@ void port_drain_retired()
         }
         delete ws;
     }
+}
+void port_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_port_retire_pending, __ATOMIC_ACQUIRE), 1)) return;
+    port_drain_retired_slow();
 }
 
 static void port_handle_destroy(void *p)
@@ -2638,7 +2642,7 @@ extern void tt_ov_wake_if_needed(void *ovp);
 namespace {
 union FILE_SEG_ELEM_ { uint64_t Buffer; uint64_t Alignment; };
 
-NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx, IOSB_ *iosb,
+WINAPI NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx, IOSB_ *iosb,
                            const FILE_SEG_ELEM_ *segs, ULONG len, const int64_t *offset, const ULONG *key, bool is_write)
 {
     (void)key;
@@ -3956,7 +3960,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtWaitForMultipleObjects32(ULONG n, const LONG
 constexpr NTSTATUS ST_NOT_FOUND = (NTSTATUS)0xC0000225, ST_INVALID_IMAGE_HASH = (NTSTATUS)0xC0000428;
 constexpr unsigned SIGNING_LEVEL_MAX = 0x0F;   /* SE_SIGNING_LEVEL_CUSTOM_6 */
 /* a file handle with any of `rights` when its rights are tracked */
-static NTSTATUS signing_file(HANDLE h, DWORD rights)
+static WINAPI NTSTATUS signing_file(HANDLE h, DWORD rights)
 {
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     DWORD a; tt::Ref f = tt_ref_rights(h, 0, &a);

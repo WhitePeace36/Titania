@@ -804,7 +804,7 @@ static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok
     return S_OK;
 }
 
-static HRESULT var_format_num_common(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
+static WINAPI HRESULT var_format_num_common(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
                                      int iGroup, ULONG dwFlags, bool as_pct, bool as_cur, BSTR *pbstrOut)
 {
     (void)dwFlags;
@@ -1553,7 +1553,7 @@ struct OleFontImpl final : IFont_ {
     OleFontPersistTearOff persist;
     OleFontPropBagTearOff propbag;
     FontPoints points;
-    void changed(LONG dispid);   /* tells the sinks, after a property was set; no lock held */
+    void WINAPI changed(LONG dispid);   /* tells the sinks, after a property was set; no lock held */
 
     OleFontImpl() { disp.o = persist.o = propbag.o = points.o = points.events.o = points.notify.o = this; points.events.iid = &IID_IFontEventsDisp_; points.notify.iid = &IID_IPropertyNotifySink_; hfont_font_created(); }
     ~OleFontImpl()
@@ -2001,7 +2001,7 @@ HRESULT WINAPI FontPoints::FindConnectionPoint(const GUID &iid, IConnectionPoint
     *cp = p;
     return S_OK;
 }
-void OleFontImpl::changed(LONG dispid)
+void WINAPI OleFontImpl::changed(LONG dispid)
 {
     static const char16_t *const names[] = { u"Name", nullptr, u"Size", u"Bold", u"Italic", u"Underline", u"Strikethrough", u"Weight", u"Charset" };
     static const GUID null_iid = {};
@@ -4675,9 +4675,14 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         const GUID *pg = tt_refiid_ptr(g);
         if (!pg || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
-        GUID v = *pg;
+        uint64_t g0, g1;
+        memcpy(&g0, pg, 8);
+        memcpy(&g1, (const char *)pg + 8, 8);
+        __asm__ volatile("" : "+r"(g0), "+r"(g1));
         tt::ScopedLock l(lock);
-        guid = v; has_guid = true;
+        memcpy(&guid, &g0, 8);
+        memcpy((char *)&guid + 8, &g1, 8);
+        has_guid = true;
         return S_OK;
     }
     HRESULT WINAPI SetTypeFlags(UINT f) override
@@ -6310,9 +6315,14 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     {
         const GUID *pg = tt_refiid_ptr(g);
         if (!pg || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
-        GUID v = *pg;
+        uint64_t g0, g1;
+        memcpy(&g0, pg, 8);
+        memcpy(&g1, (const char *)pg + 8, 8);
+        __asm__ volatile("" : "+r"(g0), "+r"(g1));
         tt::ScopedLock l(lock);
-        guid = v; has_guid = true;
+        memcpy(&guid, &g0, 8);
+        memcpy((char *)&guid + 8, &g1, 8);
+        has_guid = true;
         return S_OK;
     }
     HRESULT WINAPI SetDocString(WCHAR *s) override

@@ -172,7 +172,7 @@ static WINAPI void tt_CsrFreeCaptureBuffer(CSR_CAPTURE_BUFFER_ *CaptureBuffer)
     if (owned) tt_heap_free(CaptureBuffer);
 }
 
-static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG MessageLength,
+static WINAPI ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG MessageLength,
                                        void **CapturedData, void **out_ptr)
 {
     if (out_ptr) *out_ptr = nullptr;

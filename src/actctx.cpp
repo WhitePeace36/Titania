@@ -333,7 +333,7 @@ void tt_actctx_fiber_free(void *state)
 /* the live contexts: a handle is looked up, never dereferenced first (a probe of the memory cost
  * ~500 ns per Activate/Deactivate pair, and a readable block holding the magic passed) */
 static pthread_rwlock_t live_lock = PTHREAD_RWLOCK_INITIALIZER;
-static std::unordered_set<const actctx *> &live()
+static WINAPI __attribute__((noinline)) std::unordered_set<const actctx *> &live()
 {
     alignas(std::unordered_set<const actctx *>) static unsigned char buf[sizeof(std::unordered_set<const actctx *>)];
     static auto *s = new (buf) std::unordered_set<const actctx *>;

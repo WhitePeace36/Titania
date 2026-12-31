@@ -3745,7 +3745,7 @@ public:
     {
         return s_->inner.QueryInterface(iid, out);
     }
-    HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
+    WINAPI HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
@@ -3767,7 +3767,7 @@ public:
         *out = t;
         return DI_OK;
     }
-    HRESULT enum_devices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags, bool di8)
+    WINAPI HRESULT enum_devices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags, bool di8)
     {
         if (!cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
         if (di8 && ((type > DI8DEVCLASS_GAMECTRL && type < DI8DEVTYPE_DEVICE) || type > DI8DEVTYPE_SUPPLEMENTAL)) return DIERR_INVALIDPARAM;
@@ -3798,7 +3798,7 @@ public:
         inst_undo.end();
         return hr;
     }
-    HRESULT device_status(const GUID *g)
+    WINAPI HRESULT device_status(const GUID *g)
     {
         if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
         if (!s_->version) return DIERR_NOTINITIALIZED;
@@ -3808,7 +3808,7 @@ public:
         if (lookup_desc(all, gid, nullptr)) return DI_OK;
         return DIERR_DEVICENOTREG;
     }
-    HRESULT find_device(const GUID *cls, const C *name, GUID *out)
+    WINAPI HRESULT find_device(const GUID *cls, const C *name, GUID *out)
     {
         if (!cls || !name || !out) return E_POINTER_;
         if (!tt_mem_readable(cls, sizeof(GUID)) || !tt_mem_writable(out, sizeof(GUID))) return E_POINTER_;

@@ -1382,7 +1382,7 @@ static __thread int ddepth;
 static __thread uintptr_t dstack_low_none;
 #define dstack_at(i) (dstack_s.ctx_at(i))
 #define dstack_low_at(i) (dstack_s.low_at(i))
-static __attribute__((noinline, cold)) bool dstack_grow(int need)
+static WINAPI __attribute__((noinline, cold)) bool dstack_grow(int need)
 {
     int ci = (need >> 6) - 1;
     if (ci < 0) return false;
@@ -1415,7 +1415,7 @@ static __attribute__((noinline, cold)) bool dstack_grow(int need)
 /* The host stack pointer at the entry's latest call into the program with nothing but the dispatcher and Titania's own language
  * handler between it and the entry (~0: none, 1: that handler unwinds now): a walk that stops there goes on with the entry,
  * no DWARF walk is needed to find that out (bug: a plain __try / __except cost five times as much). */
-static inline uintptr_t *dstack_push(CONTEXT *c)   /* for tt_eh_call */
+static inline __attribute__((always_inline)) uintptr_t *dstack_push(CONTEXT *c)   /* for tt_eh_call */
 {
     if (__builtin_expect(ddepth >= DSTACK_INLINE, 0)) {
         int ci = (ddepth >> 6) - 1;
@@ -1496,7 +1496,7 @@ static inline CONTEXT *dstack_ctx(int i) { return (CONTEXT *)((uintptr_t)dstack_
 /* The entry is over, left by a jump nobody reports (__builtin_longjmp out of a filter or a __finally block): it would lead the
  * walk, now at sp, back down the stack, or its context has been overwritten. (Bug: the walk went on in it, the next exception
  * was unhandled.) raise: an exception or unwind starts at sp, nothing live lies below. */
-static bool dstack_dead(int i, uintptr_t sp, bool raise)
+static WINAPI bool dstack_dead(int i, uintptr_t sp, bool raise)
 {
     uintptr_t lo = tt_low_in_room(tt_stack_low(tt_teb())), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase), e = (uintptr_t)dstack_ctx(i);
     if (e < lo || e >= hi || sp < lo || sp > hi) return false;   /* (in thread memory, or another stack's) */
@@ -1853,7 +1853,7 @@ static WINAPI __attribute__((noinline, cold)) bool guard_room(void)
     if (!e) tt_log("no memory: an exception out of this guarded call passes its guard\n");
     return e;
 }
-static void guard_push(uintptr_t sp, seh_guard *g, void *ret)
+static inline __attribute__((always_inline)) void guard_push(uintptr_t sp, seh_guard *g, void *ret)
 {
     uintptr_t lo = tt_low_in_room(tt_stack_low(tt_teb())), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     if (__builtin_expect(ddepth > 0, 0)) ddepth = dstack_live(ddepth, sp, true);   /* (the guard is found at its nesting) */
@@ -1865,7 +1865,7 @@ static void guard_push(uintptr_t sp, seh_guard *g, void *ret)
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     guards.n++;
 }
-static __attribute__((noinline, cold)) void guard_pop_slow(uintptr_t sp)
+static WINAPI __attribute__((noinline, cold)) void guard_pop_slow(uintptr_t sp)
 {
     unsigned i = guards.n, n = i;
     while (i && guards.e[i - 1].sp != sp) i--;
@@ -1885,8 +1885,8 @@ static inline void guard_pop(uintptr_t sp)
 }
 static __attribute__((noinline)) void guard_enter(seh_guard *g, void *ret) { guard_push(g->sp, g, ret); g->ddepth = ddepth; }   /* (out of the function with the setjmp) */
 /* tt::KernelCallback (util/kernel_callback.h) */
-extern "C" void tt_kernel_callback_enter(void *p, void *ret) { guard_push((uintptr_t)p, NULL, ret); }
-extern "C" void tt_kernel_callback_leave(void *p) { guard_pop((uintptr_t)p); }
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_kernel_callback_enter(void *p, void *ret) { guard_push((uintptr_t)p, NULL, ret); }
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_kernel_callback_leave(void *p) { guard_pop((uintptr_t)p); }
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 static void unwind_locks_drop(uintptr_t sp)
 {
@@ -3083,7 +3083,7 @@ static __attribute__((noinline, cold)) bool dstack_resolve_lazy(int i, CONTEXT *
  * CRT called terminate()). An unwind that leaves drops it with the frames below it (RtlRestoreContext). */
 /* ctx: a stub of seh_asm.S read the return address itself, maybe after its own frame had used up the stack */
 static inline void real_rip(CONTEXT *ctx) { ctx->Rip = real_return(ctx->Rip, ctx->Rsp - 8); }
-extern "C" WINAPI int tt_seh_host_call_enter(CONTEXT *caller)
+extern "C" WINAPI __attribute__((no_stack_protector)) int tt_seh_host_call_enter(CONTEXT *caller)
 {
     int d = ddepth;
     real_rip(caller);

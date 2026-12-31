@@ -2583,7 +2583,7 @@ static void kmt_close_adapter_infos(const KMT_ADAPTERINFO *infos, size_t n)
     if (removed) kmt_fast_adapters_rebuild_locked(st);
 }
 
-static bool kmt_find_open_adapter(UINT hAdapter, kmt_adapter_entry *out)
+static WINAPI bool kmt_find_open_adapter(UINT hAdapter, kmt_adapter_entry *out)
 {
     if (!hAdapter) return false;
     kmt_state *st = kmt();
@@ -3241,7 +3241,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     if (!tt_mem_readable(p, sizeof(KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP))) return KMT_STATUS_INVALID_PARAMETER;
@@ -9906,7 +9906,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetDisplayModeList(void *p)
     memcpy(p, &d, sizeof d);
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTGetMultisampleMethodList(void *p)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTGetMultisampleMethodList(void *p)
 {
     struct KMT_MULTISAMPLEMETHOD { UINT NumSamples; UINT NumQualityLevels; UINT Reserved; };
     struct KMT_GETMULTISAMPLEMETHODLIST {

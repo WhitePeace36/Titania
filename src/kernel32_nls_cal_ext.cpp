@@ -544,7 +544,7 @@ static bool is_greg_like_calid(DWORD calId)
         || calId == CAL_GREGORIAN_XLIT_ENGLISH_K2 || calId == CAL_GREGORIAN_XLIT_FRENCH_K2;
 }
 
-static bool cal_to_greg_year(DWORD calId, UINT year, UINT era, int &gy)
+static WINAPI bool cal_to_greg_year(DWORD calId, UINT year, UINT era, int &gy)
 {
     if (is_greg_like_calid(calId)) {
         if (era != 1 || year < 1 || year > 9999) return false;

@@ -1586,9 +1586,15 @@ static CDECL __attribute__((noinline, cold)) int wctomb_s_eilseq_ms(char *dst, s
 }
 
 /* 8 nonzero ASCII/Latin-1/byte steps (caller checks page boundary and destination room); xmm0-3 only */
+TT_SCAN_INLINE __m128i local_zero128(void)
+{
+    __m128i z;
+    __asm__ volatile("pxor %0, %0" : "=x"(z));
+    return z;
+}
 TT_SCAN_INLINE bool ascii8_widen_nz(const char *s, WCHAR *d)
 {
-    __m128i z = _mm_setzero_si128();
+    __m128i z = local_zero128();
     __m128i v = _mm_loadl_epi64((const __m128i *)s);
     if (_mm_movemask_epi8(_mm_or_si128(v, _mm_cmpeq_epi8(v, z))) & 0xFF) return false;
     if (d) _mm_storeu_si128((__m128i *)d, _mm_unpacklo_epi8(v, z));
@@ -1596,7 +1602,7 @@ TT_SCAN_INLINE bool ascii8_widen_nz(const char *s, WCHAR *d)
 }
 TT_SCAN_INLINE bool bytes8_widen_nz(const char *s, WCHAR *d)
 {
-    __m128i z = _mm_setzero_si128();
+    __m128i z = local_zero128();
     __m128i v = _mm_loadl_epi64((const __m128i *)s);
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, z)) & 0xFF) return false;
     if (d) _mm_storeu_si128((__m128i *)d, _mm_unpacklo_epi8(v, z));

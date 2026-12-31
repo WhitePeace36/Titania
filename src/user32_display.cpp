@@ -174,7 +174,8 @@ static WINAPI __attribute__((noinline)) BOOL get_monitor_info_w_inner(HMONITOR h
 }
 static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_monitor_info_a_ex_ms(HMONITOR h, MONITORINFOEXA *mi)
 {
-    MONITORINFOEXW w = { sizeof w };
+    MONITORINFOEXW w;
+    w.cbSize = sizeof w;
     if (!get_monitor_info_w_inner(h, &w, sizeof w)) return FALSE;
     mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
     memset(mi->szDevice, 0, sizeof mi->szDevice);

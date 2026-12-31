@@ -2556,7 +2556,7 @@ extern "C" void tt_stack_room_pend(tt_thread *t, void **slot)
 }
 /* the program had its overflow and did not set the guard page again: the end of the room is no second one */
 extern "C" bool tt_stack_room_spent(void) { return stack_end_told; }
-extern "C" uintptr_t tt_stack_room_low(uintptr_t lo, uintptr_t here)
+extern "C" WINAPI uintptr_t tt_stack_room_low(uintptr_t lo, uintptr_t here)
 {
     const uintptr_t floor = tt_vm_stack_floor(lo);
     return here >= floor ? floor : lo;
@@ -2734,13 +2734,13 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
 /* Copy-on-write write fault on a MEM_MAPPED / MEM_IMAGE PAGE_WRITECOPY or PAGE_EXECUTE_WRITECOPY
  * page (mem_lock held, async-signal-safe): privatizes the single 4 KiB page via MAP_PRIVATE|MAP_ANONYMOUS
  * and transitions its Windows protection to PAGE_READWRITE / PAGE_EXECUTE_READWRITE with COW_DIRTY (flag 64). */
-static bool cow_candidate(const region &r)
+static inline __attribute__((always_inline)) bool cow_candidate(const region &r)
 {
     DWORD acc = r.prot & 0xFF;
     return r.state == MEM_COMMIT && !(r.prot & 0x100) && (acc == 0x08 || acc == 0x80) && (r.type == 0x40000 /* MEM_MAPPED */ || r.type == MEM_IMAGE);
 }
-static DWORD cow_own_prot(DWORD prot) { return (prot & ~0xFFu) | ((prot & 0xFF) == 0x80 ? 0x40u : 0x04u); }
-static bool cow_already_private(const region &r)
+static inline __attribute__((always_inline)) DWORD cow_own_prot(DWORD prot) { return (prot & ~0xFFu) | ((prot & 0xFF) == 0x80 ? 0x40u : 0x04u); }
+static inline __attribute__((always_inline)) bool cow_already_private(const region &r)
 {
     return r.type == MEM_IMAGE || ((r.alloc_prot & 0xFF) == 0x08 || (r.alloc_prot & 0xFF) == 0x80);
 }
@@ -2750,7 +2750,7 @@ static tt::page_writes page_state;   /* (mem_lock) */
 static bool cow_opened;              /* atomic, stays set */
 static constexpr size_t COW_RUN = 8, COW_MOST = 512;   /* pages: written in a row before the next ones are opened; opened at once */
 static unsigned cow_pause;           /* (mem_lock) so many more first writes one by one: the last pages opened were asked about at once */
-static bool cow_open(const region &r) { return (r.flags & REG_F_COW_OPEN) && cow_candidate(r); }
+static inline __attribute__((always_inline)) bool cow_open(const region &r) { return (r.flags & REG_F_COW_OPEN) && cow_candidate(r); }
 /* addr's page, or, where the pages are the process's own already, all of the region up to end */
 static bool cow_fault_locked(void *addr, uintptr_t end = 0)
 {
@@ -6127,8 +6127,10 @@ WINAPI TT_NOSP __attribute__((noinline)) void *tt_virtual_alloc_small_fast_ms(SI
             }
             bool can_give = (mr != 0);
             if (__builtin_expect(mr == 0, 1)) {
+                uintptr_t ab = a;
+                __asm__ volatile("" : "+r"(ab));
                 region r;
-                r.base = (uint8_t *)a; r.alloc_base = (uint8_t *)a; r.size = len;
+                r.base = (uint8_t *)ab; r.alloc_base = (uint8_t *)ab; r.size = len;
                 r.prot = prot; r.type = MEM_PRIVATE; r.alloc_prot = prot;
                 r.state = MEM_COMMIT; r.flags = 0; r.awe_gen = 0;
                 region_node *ins = region_insert(r);

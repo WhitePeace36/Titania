@@ -3399,7 +3399,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList2> {
         if (!reference) return E_INVALIDARG;
         *reference = NULL;
         if (i >= fonts.size()) return E_FAIL;
-        const FontEntry &fe = data->fonts[fonts[i]];
+        const FontEntry &fe = data->fonts.data()[fonts.data()[i]];
         DWRITE_FONT_AXIS_VALUE_ std_axes[4] = {
             { DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)fe.weight },
             { DWRITE_FONT_AXIS_TAG_WIDTH_, dwrite_stretch_to_width(fe.stretch) },
@@ -3514,14 +3514,15 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
     {
         if (!font || !tt_poke_zero(font, sizeof(*font))) return E_INVALIDARG;
         if (i >= fonts.size()) return E_FAIL;
-        return dwrite_publish_com(font, static_cast<IDWriteFont3 *>(new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, this)));
+        const size_t fi = fonts.data()[i];
+        return dwrite_publish_com(font, static_cast<IDWriteFont3 *>(new_font_obj(coll.get(), data, (UINT32)fi, data->fonts.data()[fi].sims, this)));
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
     {
         if (!reference) return E_INVALIDARG;
         *reference = NULL;
         if (i >= fonts.size()) return E_FAIL;
-        const FontEntry &fe = data->fonts[fonts[i]];
+        const FontEntry &fe = data->fonts.data()[fonts.data()[i]];
         DWRITE_FONT_AXIS_VALUE_ std_axes[4] = {
             { DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)fe.weight },
             { DWRITE_FONT_AXIS_TAG_WIDTH_, dwrite_stretch_to_width(fe.stretch) },

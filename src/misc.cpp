@@ -752,9 +752,8 @@ TT_RETIRE_DRAIN_HOOK(g_com_mta_drain_hook, com_drain_retired_mta)
 void tt_com_mta_usage(int d);
 void tt_com_revoke_apartment(long apt);
 bool tt_com_has_any_apartment(void);
-static void com_drain_retired_mta(void)
+static WINAPI __attribute__((noinline, cold)) void com_drain_retired_mta_slow(void)
 {
-    if (__builtin_expect(__atomic_load_n(&g_com_retired_mta_drops, __ATOMIC_ACQUIRE) <= 0, 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_com_mta_drain_hook);
         return;
@@ -784,6 +783,11 @@ static void com_drain_retired_mta(void)
         }
     }
     rearm.end();
+}
+static void com_drain_retired_mta(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_com_retired_mta_drops, __ATOMIC_ACQUIRE) <= 0, 1)) return;
+    com_drain_retired_mta_slow();
 }
 void tt_com_mta_retire_drop(bool drain_now)
 {

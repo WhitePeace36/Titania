@@ -17691,7 +17691,7 @@ struct DllClassEntry {
     tt_winrt_factory factory;
 };
 
-static HRESULT dll_get_activation_factory_filtered(HSTRING classId, tt::IActivationFactory **out,
+static WINAPI HRESULT dll_get_activation_factory_filtered(HSTRING classId, tt::IActivationFactory **out,
                                                    const DllClassEntry *entries, size_t count)
 {
     if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
@@ -17706,7 +17706,7 @@ static HRESULT dll_get_activation_factory_filtered(HSTRING classId, tt::IActivat
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 
-static HRESULT dll_get_class_object_none(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI HRESULT dll_get_class_object_none(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID c, i;

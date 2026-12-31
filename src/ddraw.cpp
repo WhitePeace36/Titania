@@ -43,7 +43,7 @@
 #include "module_lookup.h"
 #include "com.h"
 #include "user.h"
-extern void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb);   /* vblank.cpp */
+extern WINAPI void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb);   /* vblank.cpp */
 #include "display.h"
 extern void tt_user_monitor_native_size(int mon, int *w, int *h);
 #include <pthread.h>
@@ -1288,7 +1288,7 @@ struct ClipPin {
     Clipper *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
-bool clipper_valid(const Clipper *c)
+WINAPI bool clipper_valid(const Clipper *c)
 {
     if (!c) return false;
     tt::ScopedRdLock l(g_dd_live_lock);
@@ -1501,7 +1501,7 @@ bool sync_display_mode_locked()
     return true;
 }
 /* the mode the application sees now */
-void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
+WINAPI void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
 {
     w32_load();
     sync_display_mode_locked();
@@ -6793,7 +6793,7 @@ template <class B> HRESULT DDImpl<B>::GetMonitorFrequency(DWORD *f)
     return tt_poke(f, refresh_hz()) ? DD_OK : DDERR_INVALIDPARAMS;
 }
 /* scan lines from the unified vblank grid helper (vblank.cpp, TIME-11) */
-void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
+WINAPI void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
 {
     DWORD w, h, bpp;
     current_mode(d, &w, &h, &bpp);
@@ -6801,7 +6801,7 @@ void scan_position(DirectDraw *d, DWORD *line, bool *in_vb)
     tt_vblank_scanline(0, h, &l, in_vb);
     *line = l;
 }
-template <class B> HRESULT DDImpl<B>::GetScanLine(DWORD *l)
+template <class B> __attribute__((no_stack_protector)) HRESULT DDImpl<B>::GetScanLine(DWORD *l)
 {
     if (!l || !tt_mem_writable(l, sizeof(*l))) return DDERR_INVALIDPARAMS;
     DWORD line = 0;
@@ -6810,7 +6810,7 @@ template <class B> HRESULT DDImpl<B>::GetScanLine(DWORD *l)
     if (!tt_poke(l, line)) return DDERR_INVALIDPARAMS;
     return vb ? DDERR_VERTICALBLANKINPROGRESS : DD_OK;
 }
-template <class B> HRESULT DDImpl<B>::GetVerticalBlankStatus(BOOL *b)
+template <class B> __attribute__((no_stack_protector)) HRESULT DDImpl<B>::GetVerticalBlankStatus(BOOL *b)
 {
     if (!b || !tt_mem_writable(b, sizeof(*b))) return DDERR_INVALIDPARAMS;
     DWORD l = 0;

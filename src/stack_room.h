@@ -19,7 +19,7 @@ void tt_vm_stack_trim(uint8_t *lo, uint8_t *lim);
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_stack_room_of, tt_stack_room_floor;   /* kernel32_vm.cpp */
 /* The program's code runs in the room, called back by a call that had used up the stack: another call from there may never return, so
  * the overflow that is pending cannot wait for that. */
-extern "C" uintptr_t tt_stack_room_low(uintptr_t lo, uintptr_t here);
+extern "C" WINAPI uintptr_t tt_stack_room_low(uintptr_t lo, uintptr_t here);
 /* lo, the low end of this thread's stack for the dispatchers, or the end of the room when their own code runs in there */
 static inline __attribute__((always_inline)) uintptr_t tt_low_in_room(uintptr_t lo)
 {

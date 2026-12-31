@@ -997,7 +997,7 @@ bool tt_user32::thread_sent_hooked_for(HWND hwnd)
     if (!w || !w->thread) return false;
     return thread_sent_hooked(w->thread);
 }
-__attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
+WINAPI __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
 {
     if (from && sent_hooked() && thread_sent_hooked(tt_ensure_thread())) {
         LRESULT mr = 0;

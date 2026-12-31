@@ -1380,6 +1380,10 @@ static __attribute__((noinline)) WINAPI BOOL lock_file_via_nt(void *fn, HANDLE h
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
+static __attribute__((noinline)) WINAPI TT_NOSP NTSTATUS unlock_file_call_nt(void *fn, HANDLE h, void *iop, void *off, void *len)
+{
+    return tt_hooked_nt(fn, h, iop, off, len, 0);
+}
 static __attribute__((noinline)) WINAPI TT_NOSP BOOL unlock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, OVERLAPPED *o)
 {
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off, len; };
@@ -1387,7 +1391,7 @@ static __attribute__((noinline)) WINAPI TT_NOSP BOOL unlock_file_via_nt(void *fn
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     sc->off = (LONGLONG)off; sc->len = (LONGLONG)len;
     IO_STATUS_BLOCK_ *iop = o ? (IO_STATUS_BLOCK_ *)o : &sc->io;
-    NTSTATUS st = tt_hooked_nt(fn, h, iop, &sc->off, &sc->len, 0);
+    NTSTATUS st = unlock_file_call_nt(fn, h, iop, &sc->off, &sc->len);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }

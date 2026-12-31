@@ -430,7 +430,7 @@ static void vblank_vtiming(int mon, uint32_t vactive_override, uint32_t *vactive
         __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
 }
 
-void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
+WINAPI void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
 {
     uint32_t vactive, vtotal;
     vblank_vtiming(mon, vactive_override, &vactive, &vtotal);

@@ -4481,13 +4481,19 @@ static WINAPI TT_NOSP DWORD tt_PfBindInterfaceToIPAddress(HANDLE h, int type, BY
     if ((type != 0 && type != 1) || !addr) return ERR_INVALID_PARAMETER;
     size_t alen = (type == 0) ? 4 : 16;
     if (!tt_mem_readable(addr, alen)) return ERR_INVALID_PARAMETER;
-    BYTE tmp[16] = {};
-    memcpy(tmp, addr, alen);
+    uint64_t b0 = 0, b1 = 0;
+    if (type == 0) {
+        memcpy(&b0, addr, 4);
+    } else {
+        memcpy(&b0, addr, 8);
+        memcpy(&b1, addr + 8, 8);
+    }
     tt::ScopedLock l(pf_lock);
     auto it = pf_ifaces.find(h);
     if (it == pf_ifaces.end()) return 6 /* ERROR_INVALID_HANDLE */;
     it->second.bound_type = type;
-    memcpy(it->second.bound_addr, tmp, sizeof it->second.bound_addr);
+    memcpy(it->second.bound_addr, &b0, 8);
+    memcpy(it->second.bound_addr + 8, &b1, 8);
     it->second.bound = true;
     return NO_ERROR_;
 }
@@ -5314,7 +5320,7 @@ bool local_addr_matches_if(const ifc &i, int fam, const uint8_t *addr)
 }
 
 /* Validate optional remote server name: NULL, empty, ".", "localhost", "127.0.0.1", or local hostname -> local. */
-DWORD check_remote_server(const WCHAR *server)
+WINAPI DWORD check_remote_server(const WCHAR *server)
 {
     if (!server) return NO_ERROR_;
     std::u16string u16;

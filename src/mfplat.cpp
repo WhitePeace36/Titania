@@ -3054,13 +3054,13 @@ struct DisabledPlugin {
 pthread_mutex_t plugin_lock = PTHREAD_MUTEX_INITIALIZER;
 size_t disabled_plugin_count = 0;
 
-std::vector<PreferredPlugin> &preferred_plugins()
+WINAPI __attribute__((noinline)) std::vector<PreferredPlugin> &preferred_plugins()
 {
     alignas(std::vector<PreferredPlugin>) static unsigned char buf[sizeof(std::vector<PreferredPlugin>)];
     static auto *v = new (buf) std::vector<PreferredPlugin>;
     return *v;
 }
-std::vector<DisabledPlugin> &disabled_plugins()
+WINAPI __attribute__((noinline)) std::vector<DisabledPlugin> &disabled_plugins()
 {
     alignas(std::vector<DisabledPlugin>) static unsigned char buf[sizeof(std::vector<DisabledPlugin>)];
     static auto *v = new (buf) std::vector<DisabledPlugin>;

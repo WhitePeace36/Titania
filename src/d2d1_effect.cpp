@@ -2200,10 +2200,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
     void WINAPI GetDpi(float *dx, float *dy) override
     {
-        float x, y;
-        { FLock l(dev_->factory); x = dpix_; y = dpiy_; }
-        if (dx && tt_mem_writable(dx, sizeof(*dx))) *dx = x;
-        if (dy && tt_mem_writable(dy, sizeof(*dy))) *dy = y;
+        uint32_t bx, by;
+        { FLock l(dev_->factory); memcpy(&bx, &dpix_, sizeof bx); memcpy(&by, &dpiy_, sizeof by); }
+        if (dx && tt_mem_writable(dx, sizeof(*dx))) memcpy(dx, &bx, sizeof bx);
+        if (dy && tt_mem_writable(dy, sizeof(*dy))) memcpy(dy, &by, sizeof by);
     }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override
     {

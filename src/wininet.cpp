@@ -8362,7 +8362,7 @@ void sync_cache_index_locked(std::optional<tt::ScopedLock> &lk, bool initial)
     g_cache_idx_check_gen = g_cache_idx_gen;
 }
 
-void ensure_cache_init_locked(std::optional<tt::ScopedLock> &lk)
+WINAPI __attribute__((noinline, cold)) void ensure_cache_init_locked(std::optional<tt::ScopedLock> &lk)
 {
     if (!g_cache_entries) {
         struct CacheTables {
@@ -9480,7 +9480,7 @@ template <class C> HANDLE cache_find_first(const std::string &pattern, void *inf
     return (HANDLE)hid;
 }
 
-template <class C> BOOL cache_find_next(HANDLE h, void *info, DWORD *cb)
+template <class C> WINAPI BOOL cache_find_next(HANDLE h, void *info, DWORD *cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb) || (info && *cb == 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD cb_in = *cb;

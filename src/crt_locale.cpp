@@ -714,7 +714,7 @@ template <bool U = false> static inline crt_locinfo *current_fast_ms(void)
     crt_locinfo *li = __atomic_load_n(&loc_state[U ? 1 : 0].locinfo_fast, __ATOMIC_ACQUIRE);
     return __builtin_expect(li != nullptr, 1) ? li : (U ? ucrt_current_slow_ms() : current_slow_ms());
 }
-crt_locinfo *crt_locinfo_of(void *locale, bool ucrt)
+WINAPI __attribute__((no_stack_protector)) crt_locinfo *crt_locinfo_of(void *locale, bool ucrt)
 {
     if (!locale) return ucrt ? current_fast_ms<true>() : current_fast_ms<false>();
     char *p = (char *)((crt_locale_struct *)locale)->locinfo;
@@ -1056,7 +1056,7 @@ int wascii_icmp(const WCHAR *a, const WCHAR *b, size_t n)
     return 0;
 }
 size_t wcsnlen_(const WCHAR *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
-template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
+template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> WINAPI int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
 {
     if (!a || !b) { crt_refuse<D>(); return NLSCMPERROR; }
     if (n > (size_t)PTRDIFF_MAX) n = (size_t)PTRDIFF_MAX;
@@ -1076,7 +1076,7 @@ template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_a(const cha
     errno = saved;
     return r - 2;
 }
-template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
+template <crt_dll D = CRT_SHARED, bool U = (D == CRT_UCRT)> WINAPI int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
 {
     if (!a || !b) { crt_refuse<D>(); return NLSCMPERROR; }
     const tt_nls_locale *l = crt_locinfo_of(loc, U)->cat[CRT_LC_COLLATE];
@@ -1201,7 +1201,7 @@ template <bool U> static CDECL __attribute__((no_stack_protector)) WCHAR towlowe
     if (__builtin_expect(c < 0x80, 1)) return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
     return wcase_slow_ms<U, false>(c, l);
 }
-template <crt_dll D> static int wcs_case(WCHAR *s, size_t n, bool upper, void *loc, bool secure, bool ucrt)
+template <crt_dll D> static WINAPI __attribute__((no_stack_protector)) int wcs_case(WCHAR *s, size_t n, bool upper, void *loc, bool secure, bool ucrt)
 {
     if (!s) return crt_refuse<D>();
     size_t len = secure ? wcsnlen_(s, n) : tt_wcslen(s);

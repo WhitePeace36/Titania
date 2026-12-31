@@ -198,12 +198,12 @@ static WINAPI __attribute__((noinline, cold)) BOOL refuse_message(UINT m)
     tt_set_last_error(m > MSG_LAST ? ERROR_INVALID_PARAMETER : 1159 /* ERROR_MESSAGE_SYNC_ONLY */);
     return FALSE;
 }
-WINAPI __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked_kernel(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot)
+WINAPI TT_NOSP __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked_kernel(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot)
 {
     tt::KernelCallback kernel;
     return call_wndproc_hooked(w, m, wp, lp, from, slot, true);
 }
-static WINAPI __attribute__((noinline)) LRESULT send_api_hooked_kernel(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
+static WINAPI TT_NOSP __attribute__((noinline)) LRESULT send_api_hooked_kernel(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
     tt::KernelCallback kernel;
     return send_message_from(h, m, w, l, from);

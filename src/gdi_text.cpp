@@ -5168,7 +5168,7 @@ static bool known_family(const WCHAR *face)
 /* EnumFontFamilies(Ex)/EnumFonts. With a face name: every style of that family (or the face with that
  * full name); without: the first style of every family. Ex: once per charset of the face (filtered
  * by lfCharSet), else once. The entries are collected under the GDI lock, the callback runs without it. */
-static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex, bool direct_guest = true)
+static WINAPI int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bool ex, bool direct_guest = true)
 {
     pthread_once(&ft_once, ft_init);
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }

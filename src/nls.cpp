@@ -3242,6 +3242,14 @@ static inline __attribute__((always_inline)) int nls_lcmap_w_fast(const tt_nls_l
     }
     return n;
 }
+static WINAPI TT_NOSP __attribute__((noinline)) void nls_ascii_case_copy(char *d, const char *s, int n, bool upper)
+{
+    for (int i = 0; i < n; i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) c ^= 0x20u;
+        d[i] = (char)c;
+    }
+}
 static inline __attribute__((always_inline)) int nls_lcmap_a_fast(const tt_nls_locale *l, DWORD flags, const char *s, int sl, char *d, int dl)
 {
     DWORD f = flags & ~USE_CP_ACP;
@@ -3272,12 +3280,7 @@ static inline __attribute__((always_inline)) int nls_lcmap_a_fast(const tt_nls_l
     if (!dl) return n;
     if (__builtin_expect(dl < n, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (__builtin_expect(s != d && (uintptr_t)d > (uintptr_t)s && (uintptr_t)d < (uintptr_t)(s + n), 0)) return -1;
-    bool upper = (casef == LCMAP_UPPERCASE);
-    for (int i = 0; i < n; i++) {
-        uint8_t c = (uint8_t)s[i];
-        if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) c ^= 0x20u;
-        d[i] = (char)c;
-    }
+    nls_ascii_case_copy(d, s, n, casef == LCMAP_UPPERCASE);
     return n;
 }
 

@@ -6043,7 +6043,7 @@ LONG modify_record_set_impl(HANDLE hCreds, DNS_RECORD_ *pCurSet, DNS_RECORD_ *pN
     return (LONG)DNS_ERROR_RCODE_NOT_IMPLEMENTED_;
 }
 
-DWORD async_reg_host_addrs_impl(const void *adapter, const void *host, const void *addrs, DWORD addr_count,
+WINAPI DWORD async_reg_host_addrs_impl(const void *adapter, const void *host, const void *addrs, DWORD addr_count,
                                 const void *servers, DWORD server_count, const void *domain,
                                 void *cb, void *ctx, DWORD flags, int cs)
 {

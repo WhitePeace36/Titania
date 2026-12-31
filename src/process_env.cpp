@@ -4056,11 +4056,15 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
         si->lpReserved2 = (BYTE *)pp->RuntimeData.Buffer;
     }
 }
+static WINAPI __attribute__((noinline)) const STARTUPINFOA *startup_info_a_cached(void)
+{
+    static const STARTUPINFOA cached = [] { STARTUPINFOA c; memset(&c, 0, sizeof c); fill_startup_info(&c, false); return c; }();
+    return &cached;
+}
 /* the ANSI copy is made once (Windows): later changes to the process parameters show in GetStartupInfoW only */
 static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
 {
-    static const STARTUPINFOA cached = [] { STARTUPINFOA c; memset(&c, 0, sizeof c); fill_startup_info(&c, false); return c; }();
-    if (si) tt_poke_copy(si, &cached, sizeof cached);
+    if (si) tt_poke_copy(si, startup_info_a_cached(), sizeof(STARTUPINFOA));
 }
 static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { fill_startup_info(si, true); }
 

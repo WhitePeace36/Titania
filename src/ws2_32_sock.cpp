@@ -73,12 +73,12 @@ static inline __attribute__((always_inline)) void ws2_nosuspend_leave(void)
     }
 }
 struct sref_fast {
-    tt_object *o = nullptr;
+    tt_object *o;
     tt_sock *s = nullptr;
-    int fd = -1;
-    tt_thread *owner = nullptr;
-    int slot = -1;
-    uintptr_t mark = 0;
+    int fd;
+    tt_thread *owner;
+    int slot;
+    uintptr_t mark;
     __attribute__((always_inline)) bool acquire(SOCKET h)
     {
         if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking, 0))
@@ -131,7 +131,7 @@ struct sref_fast {
             if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
                 tt_object_destroy_ms(o);
         }
-        s = nullptr; o = nullptr; fd = -1;
+        s = nullptr;
     }
     void transfer_to(sref &dst)
     {

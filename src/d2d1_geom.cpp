@@ -1424,7 +1424,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
         if (!in_figure) { if (error == S_OK) error = D2DERR_WRONG_STATE; return false; }
         return true;
     }
-    Figure &fig() { return path->figs.back(); }
+    Figure &fig() { return path->figs.data()[path->figs.size() - 1]; }
     uint8_t flag() const { return seg_flags & D2D1_PATH_SEGMENT_FORCE_UNSTROKED ? SEG_UNSTROKED : 0; }
     void add_bezier_locked(const D2D1_BEZIER_SEGMENT &b)
     {

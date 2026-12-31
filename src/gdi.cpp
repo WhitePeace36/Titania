@@ -38,7 +38,7 @@ static inline int gdi_spin_cap(int max_spin)
     int b = tt_wait_spin_budget();
     return b <= 0 ? 0 : (b < max_spin ? b : max_spin);
 }
-static inline int gdi_spin_budget(gdi_spin_adapt *st, int max_spin)
+static inline __attribute__((always_inline)) int gdi_spin_budget(gdi_spin_adapt *st, int max_spin)
 {
     int base = gdi_spin_cap(max_spin);
     if (base <= 0) return 0;

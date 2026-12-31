@@ -250,10 +250,8 @@ static PRTL_MEMORY_STREAM_FINAL_RELEASE_ROUTINE_ g_oop_final_release_guest = nul
 /* Populate both singleton IStream vtables and the OOP FinalRelease pointer with real in-image
  * ntdll.dll PE export addresses in <2 GiB read-only guest user memory (resolved off-lock;
  * never falls back to host ELF .data vtables). */
-static void ensure_memstream_vtables(void)
+static WINAPI __attribute__((noinline, cold)) void ensure_memstream_vtables_slow(void)
 {
-    if (__atomic_load_n(&g_inproc_vtbl_guest, __ATOMIC_ACQUIRE)) return;
-
     tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
     auto res = [nt](const char *name, void *fallback) -> void * {
         void *p = nt ? tt_get_proc_address(nt, name, 0) : nullptr;
@@ -304,8 +302,13 @@ static void ensure_memstream_vtables(void)
     __atomic_store_n(&g_oop_vtbl_guest, &vtbls[1], __ATOMIC_RELEASE);
     __atomic_store_n(&g_inproc_vtbl_guest, &vtbls[0], __ATOMIC_RELEASE);
 }
+static inline __attribute__((always_inline)) void ensure_memstream_vtables(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_inproc_vtbl_guest, __ATOMIC_ACQUIRE), 0))
+        ensure_memstream_vtables_slow();
+}
 
-static WINAPI void tt_RtlInitMemoryStream(RTL_MEMORY_STREAM_ *Stream)
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlInitMemoryStream(RTL_MEMORY_STREAM_ *Stream)
 {
     if (!Stream || !user_range_ok(Stream, sizeof(*Stream))) return;
     ensure_memstream_vtables();
@@ -314,7 +317,7 @@ static WINAPI void tt_RtlInitMemoryStream(RTL_MEMORY_STREAM_ *Stream)
     (void)poke_user(Stream, &init, sizeof(init));
 }
 
-static WINAPI void tt_RtlInitOutOfProcessMemoryStream(RTL_MEMORY_STREAM_ *Stream)
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlInitOutOfProcessMemoryStream(RTL_MEMORY_STREAM_ *Stream)
 {
     if (!Stream || !user_range_ok(Stream, sizeof(*Stream))) return;
     ensure_memstream_vtables();

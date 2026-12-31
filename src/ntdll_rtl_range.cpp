@@ -1131,10 +1131,10 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlRemoveEntryHashTable(HT_TABLE_ *ht, HT_ENTRY
 
 static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG_PTR sig, HT_CONTEXT_ *ctx)
 {
-    HT_TABLE_ t = {};
+    HT_TABLE_ t;
     if (!ht || !tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t)) return nullptr;
     LIST_ENTRY_ *head = ht_bucket(t, ht_idx(t, sig));
-    LIST_ENTRY_ head_le = {};
+    LIST_ENTRY_ head_le;
     if (!ht_peek_le(head, &head_le)) return nullptr;
     if (ctx) {
         HT_CONTEXT_ c = { head, head, sig };
@@ -1143,7 +1143,7 @@ static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG
     LIST_ENTRY_ *p = head_le.Flink;
     LIST_ENTRY_ *hare = p;
     while (p && p != head) {
-        HT_ENTRY_ e = {};
+        HT_ENTRY_ e;
         if (!tt_peek_copy(&e, p, sizeof e)) return nullptr;
         if (e.Signature == sig) {
             if (ctx) {
@@ -1162,20 +1162,20 @@ static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG
 static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ *ctx)
 {
     if (!ht || !ctx) return nullptr;
-    HT_TABLE_ t = {};
-    HT_CONTEXT_ c = {};
+    HT_TABLE_ t;
+    HT_CONTEXT_ c;
     if (!tt_peek_copy(&t, ht, sizeof t) || !tt_peek_copy(&c, ctx, sizeof c) || !c.ChainHead || !c.PrevLinkage)
         return nullptr;
-    LIST_ENTRY_ prev_le = {};
+    LIST_ENTRY_ prev_le;
     if (!ht_peek_le(c.PrevLinkage, &prev_le)) return nullptr;
     LIST_ENTRY_ *start = prev_le.Flink;
     if (!start || start == c.ChainHead) return nullptr;
-    LIST_ENTRY_ start_le = {};
+    LIST_ENTRY_ start_le;
     if (!ht_peek_le(start, &start_le)) return nullptr;
     LIST_ENTRY_ *p = start_le.Flink;
     LIST_ENTRY_ *hare = p;
     while (p && p != c.ChainHead) {
-        HT_ENTRY_ e = {};
+        HT_ENTRY_ e;
         if (!tt_peek_copy(&e, p, sizeof e)) return nullptr;
         if (e.Signature == c.Signature) {
             if (!tt_poke(&ctx->PrevLinkage, e.Linkage.Blink)) return nullptr;

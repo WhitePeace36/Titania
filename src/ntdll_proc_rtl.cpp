@@ -1427,9 +1427,8 @@ static inline void rcu_domain_release(RcuDomain *d)
 
 static RcuDomain *g_rcu_retired_head = nullptr;
 
-static void rcu_drain_retired(void)
+static WINAPI __attribute__((noinline, cold)) void rcu_drain_retired_slow(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&g_rcu_retired_head, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
     RcuDomain *list = __atomic_exchange_n(&g_rcu_retired_head, (RcuDomain *)nullptr, __ATOMIC_ACQ_REL);
     if (!list) return;
@@ -1440,6 +1439,11 @@ static void rcu_drain_retired(void)
             delete list;
         list = nx;
     }
+}
+static void rcu_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_rcu_retired_head, __ATOMIC_ACQUIRE), 1)) return;
+    rcu_drain_retired_slow();
 }
 TT_RETIRE_DRAIN_HOOK(g_rcu_domain_drain_hook, rcu_drain_retired)
 
@@ -1536,7 +1540,7 @@ static void rcu_sync_unlock(void *p)
         tt_wake_syscall(SYS_futex, &d->sync_lock, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
 
-static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
+static WINAPI __attribute__((no_stack_protector)) void *tt_RtlRcuAllocate(SIZE_T size)
 {
     rcu_drain_retired();
     void *p = tt_heap_alloc(size ? size : 1, true);

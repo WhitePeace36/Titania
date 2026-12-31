@@ -220,7 +220,7 @@ struct SslState {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::set<void *> handles;
 };
-SslState &ssl_state() { static SslState s; return s; }
+WINAPI __attribute__((noinline)) SslState &ssl_state() { static SslState s; return s; }
 
 bool ssl_register(ssl_obj *o)
 {
@@ -230,7 +230,7 @@ bool ssl_register(ssl_obj *o)
     st.handles.insert(o);
     return true;
 }
-void ssl_put(ssl_obj *o)
+WINAPI void ssl_put(ssl_obj *o)
 {
     if (!o || o->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     DWORD m = o->magic;
@@ -240,7 +240,7 @@ void ssl_put(ssl_obj *o)
     else if (m == SSL_HASH_MAGIC) delete (ssl_hash *)o;
 }
 void obj_put(ssl_hash *h) { ssl_put(h); }   /* for obj_lock */
-template <class T> T *ssl_get(ULONG_PTR h, DWORD magic)
+template <class T> WINAPI T *ssl_get(ULONG_PTR h, DWORD magic)
 {
     auto &st = ssl_state();
     tt::ScopedLock lk(st.lock);

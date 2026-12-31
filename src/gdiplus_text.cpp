@@ -79,7 +79,7 @@ Gdi load_gdi()
 #undef L
     return G;
 }
-const Gdi &gdi()
+WINAPI __attribute__((noinline)) const Gdi &gdi()
 {
     static const Gdi G = load_gdi();   /* two racing first calls compute the same table */
     return G;

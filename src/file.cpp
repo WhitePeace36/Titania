@@ -5022,6 +5022,10 @@ static bool ft_to_ftime_val(int64_t v, tt_ftime *t)
     *t = tt_ft100_to_ftime((uint64_t)v);
     return true;
 }
+static __attribute__((noinline)) WINAPI TT_NOSP NTSTATUS set_ftime_call_nt(void *fn, HANDLE h, void *io, void *fb, ULONG fbsz)
+{
+    return tt_hooked_nt(fn, h, io, fb, fbsz, 4 /* FileBasicInformation */);
+}
 static __attribute__((noinline)) WINAPI TT_NOSP BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
 {
     struct fbasic_t { int64_t Creation, LastAccess, LastWrite, Change; DWORD Attributes, Pad; };
@@ -5030,7 +5034,7 @@ static __attribute__((noinline)) WINAPI TT_NOSP BOOL set_ftime_via_nt(void *fn, 
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto put = [](const FILETIME *f) -> int64_t { return f ? (int64_t)(((uint64_t)f->dwHighDateTime << 32) | f->dwLowDateTime) : 0; };
     sc->fb.Creation = put(c); sc->fb.LastAccess = put(a); sc->fb.LastWrite = put(w);
-    NTSTATUS st = tt_hooked_nt(fn, h, &sc->io, &sc->fb, sizeof(fbasic_t), 4 /* FileBasicInformation */);
+    NTSTATUS st = set_ftime_call_nt(fn, h, &sc->io, &sc->fb, (ULONG)sizeof(fbasic_t));
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }

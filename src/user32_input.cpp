@@ -335,7 +335,7 @@ static WINAPI BOOL tt_SetKeyboardState(const BYTE *s)
     return TRUE;
 }
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
-static bool kbd_log_take(unsigned *ctr, bool *last)
+static inline __attribute__((always_inline)) bool kbd_log_take(unsigned *ctr, bool *last)
 {
     if (__atomic_load_n(ctr, __ATOMIC_RELAXED) >= 32) return false;
     unsigned k = __atomic_add_fetch(ctr, 1, __ATOMIC_RELAXED);

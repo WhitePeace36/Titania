@@ -332,7 +332,7 @@ extern uint32_t hook_mask;
 static inline bool hooked(int id) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(id), 0); }
 static inline bool sent_hooked(void) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_CALLWNDPROC_) | HOOK_BIT(WH_CALLWNDPROCRET_)), 0); }
 LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode = true);
-LRESULT call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread);
+WINAPI LRESULT call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread);
 WINAPI __attribute__((noinline)) LRESULT call_wndproc_hooked_kernel(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot);
 bool cbt_refuses_activation(HWND h, bool mouse);   /* HCBT_ACTIVATE; callers test hooked(WH_CBT_) */
 void hooks_thread_exit(tt_thread *t);

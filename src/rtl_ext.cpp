@@ -445,7 +445,7 @@ ULONG bm_next_run(const RTL_BITMAP_ *b, ULONG from, bool on, ULONG *len)
     return start;
 }
 /* RtlFindSetRuns/RtlFindClearRuns: the first count runs, or the count longest (longest first) */
-ULONG bm_runs(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, bool longest, bool on)
+WINAPI ULONG bm_runs(const RTL_BITMAP_ *b, RTL_BITMAP_RUN_ *runs, ULONG count, bool longest, bool on)
 {
     if (!b || !runs || !count) return 0;
     ULONG n = 0, pos = 0, len;

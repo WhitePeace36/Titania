@@ -7,7 +7,7 @@
 
 /* rec: a place in the frame of the function that ret returns from */
 #if TT_64
-extern "C" void tt_kernel_callback_enter(void *rec, void *ret), tt_kernel_callback_leave(void *rec);   /* seh.cpp */
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_kernel_callback_enter(void *rec, void *ret), tt_kernel_callback_leave(void *rec);   /* seh.cpp */
 #else
 extern "C" void tt_kernel_callback_undo(void *ret);   /* seh32.cpp: does nothing, the dispatch knows the entry by it */
 #endif
@@ -17,7 +17,7 @@ class KernelCallback {
     uintptr_t rec_;
 public:
     __attribute__((always_inline)) KernelCallback() { tt_kernel_callback_enter(&rec_, __builtin_return_address(0)); }
-    ~KernelCallback() { tt_kernel_callback_leave(&rec_); }
+    __attribute__((always_inline)) ~KernelCallback() { tt_kernel_callback_leave(&rec_); }
 #else
     UnwindUndo rec_;
 public:

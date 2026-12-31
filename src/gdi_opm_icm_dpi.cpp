@@ -274,7 +274,7 @@ bool ieq_u16_ascii(const std::u16string &a, const char *b)
 }
 
 /* ---- Helper: resolve UNICODE_STRING display device name to monitor index ---- */
-bool resolve_display_device(const UNICODE_STRING *pstrDeviceName, int *mon_out, NTSTATUS *st_out)
+WINAPI bool resolve_display_device(const UNICODE_STRING *pstrDeviceName, int *mon_out, NTSTATUS *st_out)
 {
     if (!pstrDeviceName) {
         *st_out = ST_INVALID_PARAMETER_;
