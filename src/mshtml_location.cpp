@@ -4340,19 +4340,29 @@ public:
     }
     HRESULT WINAPI get_parent(IHTMLWindow2_m **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        IHTMLWindow2_m *zero = nullptr;
+        if (!p || !tt_probe_poke_copy(p, &zero, sizeof zero)) return E_POINTER;
         auto *h = lock_host();
         if (h) {
             void *pw = nullptr;
             HRESULT hr = h->host_get_parent_frame_win(&pw);
             h->host_release_inner();
             if (hr == S_OK && pw) {
-                *p = static_cast<IHTMLWindow2_m *>(pw);
+                auto *out_p = static_cast<IHTMLWindow2_m *>(pw);
+                if (!tt_probe_poke_copy(p, &out_p, sizeof out_p)) {
+                    out_p->Release();
+                    return E_POINTER;
+                }
                 return S_OK;
             }
         }
-        AddRef(); *p = this; return S_OK;
+        IHTMLWindow2_m *self = this;
+        AddRef();
+        if (!tt_probe_poke_copy(p, &self, sizeof self)) {
+            Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI open(BSTR, BSTR, BSTR, VARIANT_BOOL, IHTMLWindow2_m **pomWindowResult) override
     {
@@ -4361,9 +4371,13 @@ public:
     }
     HRESULT WINAPI get_self(IHTMLWindow2_m **p) override
     {
+        if (!p) return E_POINTER;
         IHTMLWindow2_m *self = this;
-        if (!p || !tt_probe_poke_copy(p, &self, sizeof self)) return E_POINTER;
         AddRef();
+        if (!tt_probe_poke_copy(p, &self, sizeof self)) {
+            Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_top(IHTMLWindow2_m **p) override
@@ -4402,9 +4416,13 @@ public:
     }
     HRESULT WINAPI get_window(IHTMLWindow2_m **p) override
     {
+        if (!p) return E_POINTER;
         IHTMLWindow2_m *self = this;
-        if (!p || !tt_probe_poke_copy(p, &self, sizeof self)) return E_POINTER;
         AddRef();
+        if (!tt_probe_poke_copy(p, &self, sizeof self)) {
+            Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI navigate(BSTR url) override

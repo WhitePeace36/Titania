@@ -1726,7 +1726,7 @@ static WINAPI HRESULT tt_SignerSignEx(
     const EVP_MD *md = md_of_oid(hash_oid);
     if (!md) { cleanup_prov(); cleanup_certs(); return (HRESULT)NTE_BAD_ALGID_; }
 
-    tt::TryBuf subj_bytes;
+    std::string subj_bytes;
     cr::SubjectFd subj_fd;
     bool use_fd = false;
     bool is_pe = false;
@@ -1792,24 +1792,30 @@ static WINAPI HRESULT tt_SignerSignEx(
         }
         use_fd = true;
         is_pe = is_pe_fd(subj_fd.fd, subj_fd.size);
-    } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
-        SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
-        if (!pbi || !tt_mem_readable(pbi, sizeof(SIGNER_BLOB_INFO_))) {
+    } else if (subj.dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
+        SIGNER_BLOB_INFO_ bi{};
+        if (!subj.pSignerBlobInfo || !tt_peek_copy(&bi, subj.pSignerBlobInfo, sizeof bi)) {
             cleanup_prov();
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        SIGNER_BLOB_INFO_ bi;
-        memcpy(&bi, pbi, sizeof bi);
-        if (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob))) {
-            cleanup_prov();
-            cleanup_certs();
-            return (HRESULT)E_INVALIDARG_;
-        }
-        if (bi.cbBlob && !subj_bytes.append(bi.pbBlob, bi.cbBlob)) {
-            cleanup_prov();
-            cleanup_certs();
-            return E_OUTOFMEMORY_;
+        if (bi.cbBlob) {
+            if (!bi.pbBlob) {
+                cleanup_prov();
+                cleanup_certs();
+                return (HRESULT)E_INVALIDARG_;
+            }
+            if (!tt::try_str_reset_resize(subj_bytes, bi.cbBlob)) {
+                cleanup_prov();
+                cleanup_certs();
+                return E_OUTOFMEMORY_;
+            }
+            if (!tt_peek_copy(&subj_bytes[0], bi.pbBlob, bi.cbBlob)) {
+                subj_bytes.clear();
+                cleanup_prov();
+                cleanup_certs();
+                return (HRESULT)E_INVALIDARG_;
+            }
         }
         is_pe = is_pe_file(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() });
     } else {
@@ -2009,16 +2015,17 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
             sig_len = sig_der.size();
         }
     } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
-        SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
-        if (!pbi || !tt_mem_readable(pbi, sizeof(SIGNER_BLOB_INFO_)))
+        SIGNER_BLOB_INFO_ *pbi = nullptr;
+        SIGNER_BLOB_INFO_ bi{};
+        if (!tt_peek_copy(&pbi, &pSubjectInfo->pSignerBlobInfo, sizeof pbi) || !pbi ||
+            !tt_peek_copy(&bi, pbi, sizeof bi))
             return (HRESULT)E_INVALIDARG_;
-        SIGNER_BLOB_INFO_ bi;
-        memcpy(&bi, pbi, sizeof bi);
-        if (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)))
-            return (HRESULT)E_INVALIDARG_;
-        tt::TryBuf subj_bytes;
-        if (bi.cbBlob && !subj_bytes.append(bi.pbBlob, bi.cbBlob))
-            return E_OUTOFMEMORY_;
+        std::string subj_bytes;
+        if (bi.cbBlob) {
+            if (!bi.pbBlob) return (HRESULT)E_INVALIDARG_;
+            if (!tt::try_str_reset_resize(subj_bytes, bi.cbBlob)) return E_OUTOFMEMORY_;
+            if (!tt_peek_copy(&subj_bytes[0], bi.pbBlob, bi.cbBlob)) return (HRESULT)E_INVALIDARG_;
+        }
         if (!file_signature(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() }, &sig_der) || sig_der.empty())
             return TRUST_E_NOSIGNATURE_HR;
         sig_ptr = sig_der.data();

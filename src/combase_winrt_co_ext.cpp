@@ -1632,16 +1632,20 @@ static WINAPI HRESULT tt_RoGetActivatableClassRegistration(HSTRING activatableCl
                     std::vector<WCHAR> pbuf;
                     for (int tries = 0; tries < 4; tries++) {
                         size_t nw = (size_t)cb / sizeof(WCHAR) + 1u;
-                        if (!tt::try_vec_grow(pbuf, nw)) break;
+                        size_t qbytes = 0;
+                        if (!tt::checked_mul(nw, sizeof(WCHAR), &qbytes) || qbytes > UINT32_MAX ||
+                            !tt::try_vec_grow(pbuf, nw))
+                            break;
                         pbuf.assign(nw, 0);
-                        DWORD qcb = (DWORD)(nw * sizeof(WCHAR));
+                        DWORD qcb = (DWORD)qbytes;
                         qrc = reg_qval(hk, (const WCHAR *)u"DllPath", nullptr, &type, (BYTE *)pbuf.data(), &qcb);
                         if (qrc == 234 /* ERROR_MORE_DATA */ && qcb > cb) { cb = qcb; continue; }
                         if (qrc == 0 && (type == 1 || type == 2) && qcb >= sizeof(WCHAR)) {
                             size_t n = qcb / sizeof(WCHAR);
                             if (n > pbuf.size()) n = pbuf.size();
                             while (n && pbuf[n - 1] == 0) n--;
-                            if (n) dll_path.assign((const char16_t *)pbuf.data(), n);
+                            if (n && tt::try_str_reset_resize(dll_path, n))
+                                memcpy(&dll_path[0], pbuf.data(), n * sizeof(char16_t));
                         }
                         break;
                     }

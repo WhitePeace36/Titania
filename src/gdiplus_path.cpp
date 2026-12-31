@@ -223,17 +223,17 @@ static WINAPI TT_NOSP GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYT
     if (n <= 0 || !gp_u32_mul(n, sizeof(*pts)) ||
         !tt::checked_mul((size_t)n, sizeof(*pts), &pts_bytes) ||
         !tt::checked_add(pts_bytes, (size_t)n, &total_bytes)) {
-        *out = nullptr;
+        (void)gp_zero_out(out);
         return OutOfMemory;
     }   /* Windows */
     if (!tt_probe_read_array(pts, (size_t)n, sizeof(*pts)) || !tt_mem_readable(types, (size_t)n)) return InvalidParameter;
     GpPath *p = new (std::nothrow) GpPath();
-    if (!p) { *out = nullptr; return OutOfMemory; }
+    if (!p) { (void)gp_zero_out(out); return OutOfMemory; }
     p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
     if ((size_t)n > p->pts.max_size() || (size_t)n > p->types.max_size() ||
         !tt::try_alloc_probe(total_bytes)) {
         delete p;
-        *out = nullptr;
+        (void)gp_zero_out(out);
         return OutOfMemory;
     }
     std::vector<BYTE> tcopy((size_t)n);
@@ -244,7 +244,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYT
     if (types_valid(tcopy.data(), n)) {
         if (!tt::try_alloc_probe(pts_bytes)) {
             delete p;
-            *out = nullptr;
+            (void)gp_zero_out(out);
             return OutOfMemory;
         }
         p->pts.resize((size_t)n);

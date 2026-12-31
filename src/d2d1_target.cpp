@@ -3723,25 +3723,18 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
     Device *dev = r->dev;
     ComPin dev_pin(dev);
     const size_t replay_prev = tl_list_replay.size();
-    tt::UnwindUndo replay_undo((void *)(uintptr_t)replay_prev, [](void *p) {
-        size_t k = (size_t)(uintptr_t)p;
+    tl_list_replay.push_back(l);
+    tt::UnwindUndo replay_undo((void *)(uintptr_t)(replay_prev + 1u), [](void *p) {
+        size_t k = (size_t)(uintptr_t)p - 1u;
         if (tl_list_replay.size() > k) tl_list_replay.resize(k);
-    }, /*at_end=*/true);
-    {
-        tt::NoStop ns;
-        tl_list_replay.push_back(l);
-        replay_undo.held((void *)(uintptr_t)replay_prev);
-    }
+    });
     dc_as_image(this, world, rect, &bounds, l->group || composite, composite, [&] {
         HRESULT hr = list_play(l, this, base);
         if (FAILED(hr)) r->set_error(hr);
         r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
     });
-    {
-        tt::NoStop ns;
-        replay_undo.end();
-        if (tl_list_replay.size() > replay_prev) tl_list_replay.resize(replay_prev);
-    }
+    replay_undo.end();
+    if (tl_list_replay.size() > replay_prev) tl_list_replay.resize(replay_prev);
     tt::ComBox<IDWriteRenderingParams> replaced = std::move(r->params);
     r->params = std::move(*saved_params);
     saved_pin.release_now();

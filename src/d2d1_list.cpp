@@ -10,16 +10,45 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <float.h>
 
 namespace d2d {
 
+static thread_local bool tl_cmdlist_draining = false;
+static thread_local std::vector<tt::IUnknown *> tl_cmdlist_pending;
+
 static void cmdlist_drain(CommandList *self)
 {
     if (!self->refs.empty()) {
         FUnlock u(self->dev ? self->dev->factory : nullptr);
+        if (tl_cmdlist_draining) {
+            if (tt::try_vec_grow(tl_cmdlist_pending, tl_cmdlist_pending.size() + self->refs.size())) {
+                while (!self->refs.empty()) {
+                    tt::IUnknown *o = self->refs.back();
+                    self->refs.pop_back();
+                    if (o) tl_cmdlist_pending.push_back(o);
+                }
+            }
+        } else {
+            tl_cmdlist_draining = true;
+            tt::UnwindUndo drain_undo((void *)1, [](void *) { tl_cmdlist_draining = false; });
+            while (!self->refs.empty() || !tl_cmdlist_pending.empty()) {
+                tt::IUnknown *o = nullptr;
+                if (!tl_cmdlist_pending.empty()) {
+                    o = tl_cmdlist_pending.back();
+                    tl_cmdlist_pending.pop_back();
+                } else {
+                    o = self->refs.back();
+                    self->refs.pop_back();
+                }
+                if (o) tt::com_release_safe(o);
+            }
+            drain_undo.end();
+            tl_cmdlist_draining = false;
+        }
         while (!self->refs.empty()) {
             tt::IUnknown *o = self->refs.back();
             self->refs.pop_back();
@@ -959,14 +988,31 @@ struct Measure final : SinkT<Measure> {
 };
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
+    static thread_local std::vector<const CommandList *> tl_list_bounds;
+    if (std::find(tl_list_bounds.begin(), tl_list_bounds.end(), l) != tl_list_bounds.end())
+        return D2DERR_CYCLIC_GRAPH;
+    if (tt_stack_ends(65536) || !tt::try_vec_grow(tl_list_bounds, tl_list_bounds.size() + 1u))
+        return E_OUTOFMEMORY;
+    const size_t prev = tl_list_bounds.size();
+    tl_list_bounds.push_back(l);
+    tt::UnwindUndo bounds_undo((void *)(uintptr_t)(prev + 1u), [](void *p) {
+        size_t k = (size_t)(uintptr_t)p - 1u;
+        if (tl_list_bounds.size() > k) tl_list_bounds.resize(k);
+    });
     const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
     auto *p = new (std::nothrow) Measure(base, dpix, dpiy, l->dev->factory);
-    if (!p) return E_OUTOFMEMORY;
+    if (!p) {
+        bounds_undo.end();
+        if (tl_list_bounds.size() > prev) tl_list_bounds.resize(prev);
+        return E_OUTOFMEMORY;
+    }
     tt::UnwindUndo p_undo(p, [](void *x) { ((Measure *)x)->Release(); });
     HRESULT hr = stream_internal(l, p);
     if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
     p_undo.end();
     p->Release();
+    bounds_undo.end();
+    if (tl_list_bounds.size() > prev) tl_list_bounds.resize(prev);
     return hr;
 }
 
