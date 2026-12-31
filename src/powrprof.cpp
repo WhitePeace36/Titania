@@ -851,7 +851,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         struct { BYTE AcOnLine, BatteryPresent, Charging, Discharging, Spare1[3], Tag; DWORD MaxCapacity, RemainingCapacity, Rate, EstimatedTime, DefaultAlert1, DefaultAlert2; } s = {};
         static_assert(sizeof s == 32);
         tt_battery_state b;
-        tt_power_status_cached(&b);
+        tt_power_status_refresh(&b);
         s.AcOnLine = b.ac;
         s.BatteryPresent = b.present;
         if (b.present) {   /* mWh, mW (negative: discharging) and seconds (BATTERY_UNKNOWN_TIME unless it discharges), as documented */
@@ -1405,14 +1405,16 @@ static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, co
 
 /* ------------------------------------------------------------------ Power Notification APIs */
 
-/* 0 = ok, 1 = OOM, 2 = poke fault (always deletes e on failure). Caller reads e->listener BEFORE calling. */
+/* 0 = ok, 1 = OOM, 2 = poke fault (always cleans up listener and deletes e on failure). Caller reads e->listener BEFORE calling. */
 static int pwr_register_and_publish(PwrNotifyEntry *e, void *reg_handle_slot, int *out_mode = nullptr)
 {
     uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
         if (!tt::try_hash_insert_probe(g_live_pwr_notify)) {
+            uint32_t lid = e->listener;
             lk.unlock();
+            if (lid) tt_power_unlisten(lid);
             delete e;
             return 1;
         }
@@ -1424,19 +1426,24 @@ static int pwr_register_and_publish(PwrNotifyEntry *e, void *reg_handle_slot, in
             else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) *out_mode = 0; /* BatterySaver */
         }
     }
-    void *val = (void *)e;
-    if (!tt_probe_poke_copy(reg_handle_slot, &val, sizeof val)) {
+    /* Single pointer-width store so concurrent readers and write watchpoints never see a torn handle. */
+    if (!tt_poke((void **)reg_handle_slot, (void *)e)) {
         bool owned = false;
+        uint32_t lid = 0;
         {
             tt::ScopedLock lk(g_pwr_lock);
             auto it = g_live_pwr_notify.find(e);
             if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
+                lid = e->listener;
                 g_live_pwr_notify.erase(it);
                 tt::kill_magic(e->magic);
                 owned = true;
             }
         }
-        if (owned) delete e;
+        if (owned) {
+            if (lid) tt_power_unlisten(lid);
+            delete e;
+        }
         return 2;
     }
     return 0;
@@ -1524,16 +1531,14 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
         return E_INVALIDARG;
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, 0, 0 };
     if (!e) {
-        void *z = nullptr;
-        (void)tt_probe_poke_copy(reg_handle, &z, sizeof z);
+        (void)tt_poke(reg_handle, (void *)nullptr);
         return E_OUTOFMEMORY;
     }
     /* Windows synchronously invokes the callback once on registration with the current mode */
     int mode = 2; /* EffectivePowerModeBalanced */
     int rc = pwr_register_and_publish(e, reg_handle, &mode);
     if (rc == 1) {
-        void *z = nullptr;
-        (void)tt_probe_poke_copy(reg_handle, &z, sizeof z);
+        (void)tt_poke(reg_handle, (void *)nullptr);
         return E_OUTOFMEMORY;
     }
     if (rc == 2) return E_POINTER;

@@ -8154,35 +8154,19 @@ static uint32_t power_status_read(tt_battery_state *more)
     return v;
 }
 /* Games poll this per frame: the sysfs scan is cached for 1 s. Snapshot = refresh tick (ms, never 0) << 32 | bytes
- * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits).
- * Both GetSystemPowerStatus and NtPowerInformation(SystemBatteryState) share this snapshot. */
+ * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits) */
 static std::atomic<uint64_t> power_snap{0};
 static pthread_mutex_t power_refresh = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t power_bat_mu = PTHREAD_MUTEX_INITIALIZER;
-static tt_battery_state power_bat_snap{};
-
-static uint64_t power_status_publish_locked(uint32_t now, tt_battery_state *out)
-{
-    tt_battery_state bat{};
-    const uint32_t v = power_status_read(&bat);
-    {
-        tt::ScopedLock bl(power_bat_mu);
-        power_bat_snap = bat;
-    }
-    const uint64_t s = (uint64_t)now << 32 | v;
-    power_snap.store(s, std::memory_order_release);
-    if (out) *out = bat;
-    return s;
-}
-
 uint32_t tt_power_status_refresh(tt_battery_state *more)
 {
     tt::ScopedLock l(power_refresh);
-    return (uint32_t)power_status_publish_locked((uint32_t)tt_tick_ms() | 1u, more);
+    const uint32_t v = power_status_read(more);
+    power_snap.store((uint64_t)((uint32_t)tt_tick_ms() | 1u) << 32 | v, std::memory_order_release);
+    return v;
 }
-
-uint32_t tt_power_status_cached(tt_battery_state *more)
+static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 {
+    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     uint64_t s = power_snap.load(std::memory_order_acquire);
     uint32_t now = (uint32_t)tt_tick_ms() | 1u;
     if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000u) {
@@ -8190,24 +8174,13 @@ uint32_t tt_power_status_cached(tt_battery_state *more)
         if (!(s >> 32) ? !pthread_mutex_lock(&power_refresh) : !pthread_mutex_trylock(&power_refresh)) {
             s = power_snap.load(std::memory_order_acquire);
             if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000u) {
-                s = power_status_publish_locked(now, more);
-                pthread_mutex_unlock(&power_refresh);
-                return (uint32_t)s;
+                s = (uint64_t)now << 32 | power_status_read(nullptr);
+                power_snap.store(s, std::memory_order_release);
             }
             pthread_mutex_unlock(&power_refresh);
         }
     }
-    if (more) {
-        tt::ScopedLock bl(power_bat_mu);
-        *more = power_bat_snap;
-    }
-    return (uint32_t)s;
-}
-
-static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
-{
-    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    uint32_t v = tt_power_status_cached(nullptr), unknown = 0xFFFFFFFF;
+    uint32_t v = (uint32_t)s, unknown = 0xFFFFFFFF;
     memcpy(st, &v, 4);
     memcpy(st + 4, &unknown, 4); memcpy(st + 8, &unknown, 4);              /* lifetimes unknown */
     return TRUE;

@@ -3807,7 +3807,10 @@ static void *pulse_main(void *arg)
                 return nullptr;
             }
         }
-        if (off[0] || off[1]) tt_power_hold(off[1], off[0]);
+        if (off[0] || off[1]) {
+            tt_power_hold(off[1], off[0]);
+            continue;
+        }
         if (next == UINT64_MAX) next = 50;
         struct timespec ts = { (time_t)(next / 1000), (long)(next % 1000) * 1000000 };
         nanosleep(&ts, nullptr);   /* (interrupted: looks again) */

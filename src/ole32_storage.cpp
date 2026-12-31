@@ -1083,6 +1083,7 @@ public:
     }
     bool try_addref()
     {
+        if (__atomic_load_n(&destroying_, __ATOMIC_ACQUIRE)) return false;
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
         while (cur > 0) {
             if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -1092,18 +1093,15 @@ public:
     }
     /* references of its enumerators: they keep it open, but programs do not see them in the count */
     LONG held = 0;
+    bool destroying_ = false;
+    bool flush_started_ = false;
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<Storage *>(p);
         if (!self || tt_unwind_ending) return;
         self->unpublish();
-        if (self->propset_ || self->doc) {
+        if (self->doc || __atomic_load_n(&self->propset_, __ATOMIC_ACQUIRE)) {
             tt::UnwindUndo retry(self, destroy);
-            if (void *ps = self->propset_) {
-                self->propset_ = nullptr;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                propset_destroy(ps);
-            }
             if (Doc *d = self->doc) {
                 self->doc = nullptr;
                 void *raw_bk = nullptr;
@@ -1113,13 +1111,14 @@ public:
                 {
                     Lock l(d);
                     if (self->root) {
-                        bool do_flush = !d->closed && !d->broken && !(self->mode & STGM_TRANSACTED) && d->file.writable;
-                        d->closed = true;
+                        bool do_flush = !self->flush_started_ && !d->closed && !d->broken && !(self->mode & STGM_TRANSACTED) && d->file.writable;
                         if (do_flush) {
+                            self->flush_started_ = true;
                             self->doc = d;
                             d->file.flush();
                             self->doc = nullptr;
                         }
+                        d->closed = true;
                         if (d->bk_destroy && d->bk) {
                             raw_bk = d->bk.release();
                             raw_bk_destroy = d->bk_destroy;
@@ -1153,6 +1152,9 @@ public:
                 }
                 ole32_drain_retired_docs();
             }
+            if (void *ps = __atomic_exchange_n(&self->propset_, nullptr, __ATOMIC_ACQ_REL)) {
+                propset_destroy(ps);
+            }
             retry.end();
         }
         ole32_drain_retired_docs();
@@ -1161,7 +1163,8 @@ public:
     ULONG drop_ref()
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_COLD(destroy(this));
+        if (!r && !__atomic_exchange_n(&destroying_, true, __ATOMIC_ACQ_REL))
+            TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     void hold() { __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }

@@ -177,6 +177,23 @@ static void full_after(void)
     }
     CHECK(total > 60, "only %d cases", total);
 }
+static void reent_release_cb(ULONGLONG at)
+{
+    IEnumSTATSTG *en = NULL; IPropertySetStorage *pss = NULL;
+    (void)at;
+    if (g_deep || !g_left) return;
+    g_deep = 1; g_left = 0;
+    IStorage_AddRef(g_in); IStorage_Release(g_in);
+    if (!IStorage_EnumElements(g_in, 0, NULL, 0, &en) && en) IEnumSTATSTG_Release(en);
+    if (!IStorage_QueryInterface(g_in, &IID_IPropertySetStorage, (void **)&pss) && pss) {
+        IEnumSTATPROPSETSTG *ep = NULL;
+        if (!IPropertySetStorage_Enum(pss, &ep) && ep) IEnumSTATPROPSETSTG_Release(ep);
+        IPropertySetStorage_Release(pss);
+    }
+    put(g_in, L"late_reent", "two", 3);
+    g_made++;
+    g_deep = 0;
+}
 static void flush(void)
 {
     static const int many[] = { 1, 20, 140 };   /* 140: the directory and the FAT grow meanwhile */
@@ -215,6 +232,19 @@ static void flush(void)
         IStorage_Release(root); free(c.p); free(d.p);
     }
     CHECK(m > 3, "only %u WriteAt", m - 1);
+    /* AddRef/Release, EnumElements/Release, and IPropertySetStorage inside WriteAt during last Release: no UAF or double-destroy */
+    {
+        disk d = { { &dk_vtbl }, 1, NULL, 0, NULL }, c; IStorage *root = NULL, *r;
+        HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK);
+        put(root, L"first", "one", 3);
+        g_in = root; g_made = 0; g_left = 1; g_deep = 0; d.on_write = reent_release_cb;
+        IStorage_Release(root);
+        CHECK(g_made == 1 && d.refs == 1, "re-entrant Release flush: made=%d refs=%ld", g_made, d.refs);
+        r = reopen(&d, &c);
+        CHECK(r && is(r, L"first", "one", 3) && is(r, L"late_reent", "two", 3), "re-entrant Release flush lost streams");
+        if (r) IStorage_Release(r);
+        free(c.p); free(d.p);
+    }
     full_after();
 }
 /* ================================================================== endless */
@@ -300,6 +330,13 @@ static void raise_(void)
     if (!setjmp(out)) { IStorage_Commit(root, STGC_OVERWRITE); CHECK(0, "the exception did not arrive"); }
     d.on_write = NULL; s = NULL; HR(IStorage_OpenStream(root, L"s", NULL, RW_EX, 0, &s), STG_E_REVERTED);
     IStorage_Release(root); CHECK(d.refs == 1, "%ld references to the ILockBytes are left", d.refs - 1); free(d.p);
+    /* exception out of WriteAt during last Release of a direct-mode root: no second flush on unwind, ILockBytes still released */
+    memset(&d, 0, sizeof d); d.iface.lpVtbl = &dk_vtbl; d.refs = 1; root = NULL;
+    HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK); put(root, L"s", was, LONG_ONE);
+    g_writes = 0; g_raise = -1; d.on_write = raise_at;
+    if (!setjmp(out)) { IStorage_Release(root); CHECK(0, "Release flush exception did not arrive"); }
+    d.on_write = NULL; CHECK(g_writes == 1, "Release flush retried on unwind: %ld WriteAt", g_writes);
+    CHECK(d.refs == 1, "%ld references to the ILockBytes are left after Release flush exception", d.refs - 1); free(d.p);
     RemoveVectoredExceptionHandler(veh); free(was); free(now);
 }
 

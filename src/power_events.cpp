@@ -49,6 +49,17 @@ void clear_teller(void *p)
         pthread_cond_broadcast(&changed);
     }
 }
+void clear_teller_spawn(void *p)
+{
+    if (!p) return;
+    const uintptr_t my_gen = (uintptr_t)p;
+    tt::PlainLock l(lock);
+    if (teller_gen == my_gen && teller_state == 1) {
+        teller_state = 0;
+        teller_gen++;
+        pthread_cond_broadcast(&changed);
+    }
+}
 void call_back(uint32_t id, ULONG pbt, void *setting)
 {
     tt::UnwindUndo undo(nullptr, clear_running, true);
@@ -116,19 +127,21 @@ void tell_all(const Event &ev, const std::vector<Listener> &list)
 WINAPI DWORD tell(void *arg)
 {
     const uintptr_t my_gen = (uintptr_t)arg;
+    tt::UnwindUndo teller_undo(nullptr, clear_teller, true);
     {
+        tt::NoSuspend region;
         tt::ScopedLock l(lock);
-        while (teller_state == 1 && teller_gen == my_gen) tt_cond_wait_look(&changed, &lock);
-        if (teller_gen != my_gen || teller_state != 2) return 0;
+        if (teller_gen != my_gen || teller_state != 1) return 0;
+        teller_state = 2;
+        teller_undo.held((void *)my_gen);
     }
-    tt::UnwindUndo teller_undo((void *)my_gen, clear_teller, true);
     for (;;) {
         Event ev;
         std::vector<Listener> list;
         {
             tt::NoSuspend region;
             tt::ScopedLock l(lock);
-            if (events.empty()) { teller_state = 0; teller = nullptr; teller_undo.end(); pthread_cond_broadcast(&changed); return 0; }
+            if (events.empty()) { teller_state = 0; teller = nullptr; teller_gen++; teller_undo.end(); pthread_cond_broadcast(&changed); return 0; }
             teller = tt_current();
             ev = events.front();
             events.erase(events.begin());
@@ -150,7 +163,7 @@ uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
 {
     Event ev = { pbt, 0, only, {} };
     if (guid) memcpy(ev.guid, guid, 16);
-    tt::UnwindUndo spawn_undo(nullptr, clear_teller, true);
+    tt::UnwindUndo spawn_undo(nullptr, clear_teller_spawn, true);
     uintptr_t my_gen = 0;
     {
         tt::ScopedLock l(lock);
@@ -167,19 +180,16 @@ uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
     HANDLE t = tt_thread_create_internal(64 << 10, tell, (void *)my_gen, 0, nullptr, &err);
     tt::Ref ho;
     if (t) {
-        {
-            tt::ScopedLock l(lock);
-            teller_state = 2;
-            spawn_undo.end();
-            pthread_cond_broadcast(&changed);
-        }
+        spawn_undo.end();
         ho = tt::handle(t, TT_OBJ_THREAD);
     } else {
         tt::ScopedLock l(lock);
-        teller_state = 0;
-        teller_gen++;
+        if (teller_gen == my_gen && teller_state == 1) {
+            teller_state = 0;
+            teller_gen++;
+            pthread_cond_broadcast(&changed);
+        }
         spawn_undo.end();
-        pthread_cond_broadcast(&changed);
     }   /* (the next event tells this one too) */
     if (t && ho) tt_handle_close_if(t, ho.get());
     return ev.number;

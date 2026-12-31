@@ -30,5 +30,4 @@ bool tt_power_supply_wanted();
 /* kernel32_ext.cpp */
 struct tt_battery_state { bool ac, present, charging, discharging; uint64_t full_uwh, now_uwh, rate_uw; };
 uint32_t tt_power_status_refresh(tt_battery_state *b = nullptr);   /* bytes 0-3 of SYSTEM_POWER_STATUS, read now; GetSystemPowerStatus has them too */
-uint32_t tt_power_status_cached(tt_battery_state *b = nullptr);    /* same, reusing the 1 s cached /sys/class/power_supply snapshot */
 bool tt_power_setting_now(const void *guid, BYTE *data, DWORD *len);
