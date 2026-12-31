@@ -23,7 +23,6 @@
 
 using namespace shl;
 using tt::IUnknown;
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 #define K32(name, ret, ...) SHL_API("kernel32", name, ret, __VA_ARGS__)

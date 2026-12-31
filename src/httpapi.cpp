@@ -41,8 +41,6 @@ extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t a
 void *tt_tls_get_x509_store(unsigned *out_gen);                                                          /* src/crypt32.cpp */
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out); /* src/security_objects.cpp */
 extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);     /* src/security_objects.cpp */
-extern bool tt_process_only_exiter(void);                                                                  /* src/process_thread.cpp */
-extern bool tt_process_is_terminating(void);                                                               /* src/process_thread.cpp */
 
 #include <arpa/inet.h>
 #include <errno.h>

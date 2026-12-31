@@ -40,7 +40,6 @@
 using namespace tt_mfattr;
 using tt_mfx::ActivateBase;
 using tt_mfx::ObjRef;
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))

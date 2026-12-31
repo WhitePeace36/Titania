@@ -48,7 +48,6 @@
 #include <vector>
 
 extern bool tt_heap_free_checked(void *p);
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 

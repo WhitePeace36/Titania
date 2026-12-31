@@ -31,7 +31,6 @@
 #include "util/unwind_undo.h"
 #include <fcntl.h>
 #include <sched.h>
-bool tt_stop_due(void);   /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include <sys/prctl.h>
 #include <sys/sysinfo.h>
@@ -61,7 +60,6 @@ extern __thread int tt_thread_nlangs;   /* kernel32_ext.cpp: SetThreadPreferredU
 bool tt_tp_starved;   /* atomic: jobs or waits need a thread, and the injector's own cannot be made: kuser.cpp's updater calls tt_tp_tick */
 void tt_tp_tick(void);
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 static void tq_drain_retired();
 namespace {
 

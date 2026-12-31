@@ -1285,7 +1285,6 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
  * a timer sends the signal again. */
 extern int tt_has_console;         /* kernel32.cpp */
 extern "C" bool tt_debug_signal_dump(int sig);   /* process.cpp */
-bool tt_console_attached(void);
 namespace {
 pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<BOOL (WINAPI *)(DWORD)> ctrl_handlers;
@@ -1586,7 +1585,6 @@ static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
 /* ------------------------------------------------------------------ console fonts and display mode */
 /* The terminal draws the text: the "console font" is its cell size (TIOCGWINSZ pixels / cells), 8x16
  * when the terminal does not tell or for an off-screen screen buffer, one font (index 0), Consolas. */
-int tt_console_kind(HANDLE h);
 int tt_console_tty_kind(HANDLE h);
 namespace {
 struct COORD_ { SHORT X, Y; };

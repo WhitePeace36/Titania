@@ -25,7 +25,6 @@
 #include <vector>
 
 extern bool tt_process_in_exit_process(void);
-extern bool tt_process_only_exiter(void);
 extern void tt_com_mta_usage(int d);
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 

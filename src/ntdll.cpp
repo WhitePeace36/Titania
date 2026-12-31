@@ -956,7 +956,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         else if (sub.size() == 9 && istarts(sub, "CurrentIn")) ckind = TT_CONDRV_IN_KIND;
         else if (sub.size() == 10 && istarts(sub, "CurrentOut")) ckind = TT_CONDRV_OUT_KIND;
         if (ckind) {
-            extern bool tt_console_attached(void);
             if (ckind != TT_CONDRV_SRV_KIND && !tt_console_attached())
                 return io->Status = ST_INVALID_HANDLE;
             HANDLE h = tt_console_open_condrv(ckind, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0, tt_file_access(access));

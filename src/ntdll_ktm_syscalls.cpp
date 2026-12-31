@@ -44,7 +44,6 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "iocp_post.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>

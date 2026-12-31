@@ -38,7 +38,6 @@
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern void tt_devenum_delete_custom_devnode_prop(DWORD dn, const void *fmtid_16, DWORD pid);   /* devenum.cpp */
 #include <algorithm>
 #include <atomic>

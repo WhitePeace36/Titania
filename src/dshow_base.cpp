@@ -28,7 +28,6 @@
 #include <new>
 #include <unordered_map>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
 
 namespace ds {

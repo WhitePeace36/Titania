@@ -22,7 +22,6 @@
 #include "plain_lock.h"
 #include "unwind_undo.h"
 
-extern bool tt_process_only_exiter(void);
 
 struct tt_completing {
     uint32_t under_way = 0, waiters = 0;

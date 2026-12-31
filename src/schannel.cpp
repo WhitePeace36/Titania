@@ -30,8 +30,6 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 extern __thread bool tt_unwind_ending;   /* seh_host_unwind.cpp */
 #include "fingerprint.h"
 #include "nls.h"

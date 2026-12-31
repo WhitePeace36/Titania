@@ -46,7 +46,6 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern __thread bool tt_unwind_ending;
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR

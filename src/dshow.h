@@ -23,8 +23,6 @@
 #include <vector>
 #include <string>
 
-extern bool tt_process_is_terminating(void);
-extern bool tt_process_only_exiter(void);
 
 typedef double REFTIME;
 typedef LONG_PTR OAHWND, OAEVENT;

@@ -17,7 +17,6 @@
 #include "util/io_closed.h"
 #include "util/io_threads.h"
 #include "util/known_wait.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/try_alloc.h"

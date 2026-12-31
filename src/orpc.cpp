@@ -67,7 +67,6 @@
 #include <unordered_map>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);
 #include <unordered_set>
 #include <deque>
 #include <vector>

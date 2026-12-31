@@ -1211,7 +1211,7 @@ char *tt_u2a(const char *s, int len, unsigned cp)
  * bytes are none of them */
 namespace { struct acp_ctype { uint8_t up[256], lo[256], cls[256]; }; }
 static std::atomic<acp_ctype *> acp_ctype_tab;
-static __attribute__((noinline)) acp_ctype *build_acp_ctype()
+static WINAPI __attribute__((noinline, cold)) acp_ctype *build_acp_ctype()
 {
     acp_ctype *c = (acp_ctype *)calloc(1, sizeof *c);
     if (!c) return nullptr;
@@ -1235,7 +1235,7 @@ static __attribute__((noinline)) acp_ctype *build_acp_ctype()
 static inline acp_ctype *acp_ct() { acp_ctype *c = acp_ctype_tab.load(std::memory_order_acquire); return c ? c : build_acp_ctype(); }
 unsigned char tt_acp_upper(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->up[b] : (unsigned char)tt_ascii_toupper(b); }
 unsigned char tt_acp_lower(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->lo[b] : (unsigned char)tt_ascii_tolower(b); }
-unsigned tt_acp_class(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->cls[b] : 0; }
+WINAPI __attribute__((no_stack_protector)) unsigned tt_acp_class(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->cls[b] : 0; }
 /* CharUpperA / CharLowerA / CharUpperBuffA / CharLowerBuffA on an ANSI string: double-byte characters stay */
 void tt_acp_case(char *s, size_t n, bool upper)
 {
@@ -1411,7 +1411,6 @@ static WINAPI void tt_SetFileApisToANSI(void) { tt_file_apis_oem = false; }
 static WINAPI void tt_SetFileApisToOEM(void) { tt_file_apis_oem = true; }
 /* the console's code pages start as the OEM code page; only valid code pages can be set. A process without a console
  * (DETACHED_PROCESS, a GUI program that allocated none) has none: 0, and setting one fails with ERROR_INVALID_HANDLE */
-bool tt_console_attached(void);   /* kernel32.cpp */
 bool WINAPI tt_console_cp_io(bool output, UINT *get, const UINT *set);   /* console_output.cpp */
 static WINAPI UINT tt_GetConsoleCP(void)
 {
@@ -1490,7 +1489,7 @@ static WINAPI BOOL tt_IsDBCSLeadByteEx(UINT cp, BYTE b)
     const cp_table *t = tt_cp_find(tt_cp_resolve(cp));
     return t && t->maxchar == 2 && tt_cp_lead(t, b);
 }
-bool tt_acp_lead(unsigned char b) { const cp_table *t = tt_acp_table; return t && t->maxchar == 2 && tt_cp_lead(t, b); }
+WINAPI __attribute__((no_stack_protector)) bool tt_acp_lead(unsigned char b) { const cp_table *t = tt_acp_table; return t && t->maxchar == 2 && tt_cp_lead(t, b); }
 bool tt_acp_dbcs(void) { const cp_table *t = tt_acp_table; return t && t->maxchar == 2; }
 static WINAPI BOOL tt_IsDBCSLeadByte(BYTE b)
 {

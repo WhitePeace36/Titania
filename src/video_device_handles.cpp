@@ -8,7 +8,6 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>

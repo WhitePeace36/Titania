@@ -1751,14 +1751,14 @@ static volatile int process_terminating;
 static volatile int shutdown_threads_dead;
 bool tt_process_is_shutting_down(void) { tt_look_arm(); return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0; }
 bool tt_process_in_exit_process(void) { tt_look_arm(); return __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) != 0; }
-bool tt_process_is_terminating(void)
+WINAPI __attribute__((no_stack_protector)) bool tt_process_is_terminating(void)
 {
     tt_look_arm();
     return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0 ||
            __atomic_load_n(&process_terminating, __ATOMIC_ACQUIRE) != 0;
 }
 /* the caller is in ExitProcess, which has ended the others: nobody comes who could end a wait of it */
-bool tt_process_only_exiter(void)
+WINAPI __attribute__((no_stack_protector)) bool tt_process_only_exiter(void)
 {
     tt_look_arm();
     if (!__atomic_load_n(&shutdown_threads_dead, __ATOMIC_ACQUIRE)) return false;

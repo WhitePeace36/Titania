@@ -46,8 +46,6 @@
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_is_shutting_down(void);
-extern bool tt_process_is_terminating(void);
-extern bool tt_process_only_exiter(void);
 
 int tt_ds_result_pause_ms;   /* test hook: TitaniaRegionTest op 65 */
 

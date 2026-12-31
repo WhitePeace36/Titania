@@ -211,7 +211,6 @@ public:
     }
 };
 }
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern HRESULT tt_mf_open_media_url(const WCHAR *url, IMFByteStream_ **out);   /* mfsource.cpp */
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
 namespace {

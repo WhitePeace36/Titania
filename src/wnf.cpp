@@ -38,7 +38,6 @@
 #include <new>
 
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);
 extern bool tt_caller_is_system_service(void);   /* security_objects.cpp */
 extern "C" bool tt_tp_queue_work_internal(DWORD (WINAPI *fn)(void *), void *ctx);   /* threadpool.cpp */
 

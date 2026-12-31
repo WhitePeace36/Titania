@@ -3961,7 +3961,6 @@ static WINAPI bool xheap_destroy(HANDLE hh)
         pthread_mutex_lock(&h->inner);
         pthread_mutex_unlock(&h->inner);
     }
-    extern bool tt_process_only_exiter(void);
     extern void tt_futex_wait_look(uint32_t *word, uint32_t expected);
     bool only_exiter = false;
     for (;;) {
@@ -6276,7 +6275,7 @@ extern "C" WINAPI TT_NOSP void *tt_LocalFree(void *h)
     }
     return local_free_handle(h);
 }
-void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
+WINAPI __attribute__((no_stack_protector)) void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
 {
     void *p = NULL;

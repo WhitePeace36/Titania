@@ -44,7 +44,6 @@
 #include <vector>
 
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);
 
 void tt_threadpool_wait_quiet(void *w, HANDLE h);   /* threadpool.cpp */
 

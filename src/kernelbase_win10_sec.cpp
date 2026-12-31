@@ -47,7 +47,6 @@ extern DWORD tt_get_process_affinity_update_mode(void);
 extern bool tt_is_wine_name(const char *n);
 extern bool tt_wine_name_allowed(const void *caller);
 extern bool tt_is_builtin_dll(const char *lname);
-extern bool tt_kuser_page(void);
 extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);
 
 extern "C" void *tt_encode_pointer(void *);

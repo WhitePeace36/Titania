@@ -1763,7 +1763,6 @@ static WINAPI BOOL tt_WTSUnRegisterSessionNotificationEx(HANDLE srv, HWND h)
 }
 static WINAPI DWORD tt_WTSGetActiveConsoleSessionId(void)
 {
-    extern bool tt_kuser_page(void);
     uint32_t v = 1;
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D8u, &v)) return v;
     return 1;
@@ -2322,7 +2321,6 @@ static WINAPI BOOL tt_WTSEnableChildSessions(BOOL enable)
     tt_set_last_error(0);
     return TRUE;
 }
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

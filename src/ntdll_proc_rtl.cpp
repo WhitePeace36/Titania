@@ -50,7 +50,6 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-extern bool tt_process_only_exiter(void);
 extern __thread bool tt_unwind_ending;
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -2274,7 +2273,6 @@ static WINAPI NTSTATUS tt_RtlRegisterAvailableCpusChangeNotification(HANDLE proc
 }
 static WINAPI void tt_RtlUnregisterAvailableCpusChangeNotification(void *reg) { (void)reg; }
 
-extern bool tt_kuser_page(void);
 TT_COLD_FN static uintptr_t kuser_u32_slow(uintptr_t a, uintptr_t dflt)
 {
     uint32_t v;

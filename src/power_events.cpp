@@ -12,7 +12,6 @@
 #include <vector>
 
 WINAPI struct tt_window *tt_window_get(HWND h);
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 struct Listener { uint32_t id; bool suspend; uint8_t guid[16]; HWND hwnd; tt_power_setting *slot; tt_power_subscribe sub; };

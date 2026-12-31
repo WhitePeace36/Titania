@@ -65,7 +65,6 @@
 #include <sched.h>
 #include <new>
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace tt_ds {
 namespace {

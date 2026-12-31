@@ -22,7 +22,6 @@
 #include <new>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
-extern bool tt_stop_due(void);                                               /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 namespace tt {

@@ -67,7 +67,6 @@ static inline HRESULT wmv_qi(tt::IUnknown *u, const GUID &iid, void **out)
 #include <unordered_map>
 #include <vector>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 
 /* ================================================================== SDK layouts (wmsdkidl.h, wmsbuffer.h) */
 

@@ -12,7 +12,6 @@
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"

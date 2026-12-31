@@ -27,7 +27,6 @@
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>

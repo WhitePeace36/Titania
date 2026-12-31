@@ -14,7 +14,6 @@
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
 #include "util/try_alloc.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -138,7 +137,7 @@ static DWORD enlist_get(HANDLE h, DWORD req_right, KtmRef<enlist_state> &out, DW
 }
 
 /* Returns 0 (active), 1 (committed), 2 (rolled back), or -1 (not a KTM transaction handle). */
-int tt_ktm_tx_state(HANDLE h)
+WINAPI int tt_ktm_tx_state(HANDLE h)
 {
     KtmRef<tx_state> t;
     if (tx_get(h, 0, t)) return -1;

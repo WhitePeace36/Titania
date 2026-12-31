@@ -27,8 +27,6 @@
 #include "util/retire_drain.h"
 #include "util/wipe.h"
 #include <new>
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

@@ -3171,7 +3171,7 @@ WINAPI void tt_alert_thread(tt_thread *t)
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }
-void tt_run_apcs(void)
+WINAPI void tt_run_apcs(void)
 {
     tt_thread *me = tt_current();
     if (!me) return;
@@ -3290,7 +3290,7 @@ static WINAPI __attribute__((noinline, cold)) int ms_wait_spin_init(void)
 void tt_wait_spin_reset(void) { __atomic_store_n(&wait_spin, -1, __ATOMIC_RELAXED); }   /* the process mask has one processor now, or more again */
 
 /* the spin budget in pause iterations (iocp.cpp spins the same way before a port wait sleeps) */
-int tt_wait_spin_budget(void)
+WINAPI __attribute__((no_stack_protector)) int tt_wait_spin_budget(void)
 {
     int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
     return n < 0 ? ms_wait_spin_init() : n;
@@ -8828,7 +8828,6 @@ void tt_fls_thread_gone(tt_thread *t)   /* it ended, perhaps in a callback */
     fls_run_end(t->serial, true);
 }
 /* not for the thread's own (a callback that frees its slot), and not at the process's end: the threads are stopped then */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 static void fls_wait_finish(void *p)
 {
     if (!p) return;

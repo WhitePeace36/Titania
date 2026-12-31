@@ -59,7 +59,6 @@ extern void tt_rpc_async_conn_close(tt_rpc_async_conn *conn);
 extern void tt_rpc_set_dont_serialize_ctx(void);
 extern LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive);
 extern bool tt_process_is_shutting_down(void);
-extern bool tt_process_only_exiter(void);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {

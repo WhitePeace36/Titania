@@ -27,7 +27,6 @@
 #include <vector>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);
 
 /* COM/WinRT interfaces invoked on caller-supplied objects must have external linkage (CLAUDE.md) */
 namespace tt_cm {

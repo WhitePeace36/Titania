@@ -116,7 +116,6 @@ static DWORD win32_err_to_rtl(DWORD w)
 extern DWORD tt_rtl_get_thread_error_mode(void);
 extern NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out);
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: leaf ms_abi TLS check */
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetThreadErrorMode(void)
 {
     if (__builtin_expect(!tt_thread_has_teb_ms(), 0)) return 0u;
@@ -152,7 +151,6 @@ extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_ntstatus_to_dos_e
     }
     return 317;   /* ERROR_MR_MID_NOT_FOUND */
 }
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s) { return tt_ntstatus_to_dos_error_ms(s); }
 static WINAPI __attribute__((no_stack_protector)) DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
 {
     if (__builtin_expect(tt_thread_has_teb_ms(), 1)) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
@@ -1558,9 +1556,8 @@ extern "C" void WINAPI tt_DebugBreak(void);
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
-bool tt_console_attached(void);
-static int console_kind_ref(HANDLE h, tt_object **out_obj);
-int tt_console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
+static WINAPI int console_kind_ref(HANDLE h, tt_object **out_obj);
+WINAPI __attribute__((no_stack_protector)) int tt_console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
 int tt_console_kind_ref(HANDLE h, tt_object **out_obj) { return console_kind_ref(h, out_obj); }
 /* a terminal handle ('i'/'o') */
 static int console_tty_kind_ref(HANDLE h, tt_object **out_obj)
@@ -1581,7 +1578,7 @@ static int console_tty_kind_ref(HANDLE h, tt_object **out_obj)
 }
 int tt_console_tty_kind(HANDLE h) { return console_tty_kind_ref(h, nullptr); }
 /* terminal handles and off-screen screen buffers (console_output.cpp) */
-static int console_kind_ref(HANDLE h, tt_object **out_obj)
+static WINAPI int console_kind_ref(HANDLE h, tt_object **out_obj)
 {
     if (!tt_console_attached()) { if (out_obj) *out_obj = nullptr; return 0; }
     extern int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj);
@@ -1738,7 +1735,7 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
     }
 }
 static __thread bool console_initing = false;
-static void console_ensure_init(void)
+static WINAPI __attribute__((noinline, cold)) void console_ensure_init(void)
 {
     if (__atomic_load_n(&console_attach_init, __ATOMIC_ACQUIRE) == 2 || console_initing) return;
     pthread_mutex_lock(&console_attach_lock);
@@ -1795,7 +1792,7 @@ void tt_console_init_peb(void)
     update_peb_console_handle(__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) != 0);
 }
 /* the process has a console (lock-free after initial one-time setup) */
-bool tt_console_attached(void)
+WINAPI __attribute__((no_stack_protector)) bool tt_console_attached(void)
 {
     if (__atomic_load_n(&console_attach_init, __ATOMIC_ACQUIRE) != 2 && !console_initing) console_ensure_init();
     return __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) != 0;

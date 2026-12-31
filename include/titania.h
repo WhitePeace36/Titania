@@ -1354,7 +1354,7 @@ void *tt_global_lock(void *h);
 void tt_global_unlock(void *h);
 void tt_global_free(void *h);
 bool tt_global_size(void *h, size_t *n);              /* false: not a (live) handle */
-void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed with LocalFree) */
+WINAPI void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed with LocalFree) */
 void tt_process_attach_all(void);
 void tt_process_attach_module(tt_module *m);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
@@ -1686,7 +1686,7 @@ bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, voi
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);
 void tt_apc_drain_free(tt_thread *t);
 WINAPI void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
-void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
+WINAPI void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
  * thread while it holds one of Titania's own locks: a thread parked for good, or killed, inside the handle
  * table's, the thread list's, the memory table's or the loader's lock took the next thread that needed it
@@ -1932,7 +1932,7 @@ HANDLE tt_timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access);
 void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns);
 WINAPI bool tt_timer_cancel(tt_object *o);
 void tt_timer2_cancel(tt_object *o);
-HANDLE tt_std_handle(int fd);
+WINAPI HANDLE tt_std_handle(int fd);
 DWORD tt_wait(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable);
 DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeout_ms, bool alertable, bool (*extra)(void));
 DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitForSingleObject: pseudo handles too */
@@ -1940,7 +1940,7 @@ WINAPI NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *time
 WINAPI NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *handles, bool wait_all, bool alertable, const LONGLONG *timeout);
 void tt_thread_wake(tt_thread *t);
 void tt_thread_wake_msg(tt_thread *t);
-int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
+WINAPI int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
 void tt_thread_finished(tt_thread *t);
 DWORD tt_thread_id(tt_thread *t);   /* its Windows thread ID (waits for a just-created thread to start) */
 bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code);   /* ExitProcess/TerminateThread stopped it; true if teardown deferred */
@@ -2124,7 +2124,7 @@ extern __thread int tt_reg_depth;
 extern __thread int tt_reg_sys;
 extern __thread bool tt_reg_app;
 extern bool tt_reg_checks;   /* registry.cpp: a key has a stored descriptor (checked for the full administrator too) */
-bool tt_code_is_titania(const void *p);   /* loader.cpp: p is in Titania's own code */
+WINAPI bool tt_code_is_titania(const void *p);   /* loader.cpp: p is in Titania's own code */
 struct tt_reg_call {   /* (kept always: the registry is loaded, and descriptors found, inside the first call) */
     tt_reg_call() { if (!tt_reg_depth++) tt_reg_app = !tt_reg_sys; }
     ~tt_reg_call() { tt_reg_depth--; }
@@ -2349,13 +2349,13 @@ unsigned tt_locale_oem_cp(const char *locale);
 unsigned tt_locale_ansi_cp(const char *locale);
 void tt_system_code_pages(unsigned *acp, unsigned *oem);   /* the system's: TITANIA_LOCALE, LC_ALL, LC_CTYPE, LANG, TITANIA_ACP; no manifest */
 /* a DBCS lead byte of the ANSI code page (IsDBCSLeadByte) */
-bool tt_acp_lead(unsigned char b);
+WINAPI bool tt_acp_lead(unsigned char b);
 bool tt_acp_dbcs(void);                              /* the ANSI code page is a double-byte one (932, 936, 949, 950, 1361) */
 /* single-byte characters of the ANSI code page: case mapping (only pairs the code page has) and
  * classes (1 alpha, 2 upper, 4 lower, 8 digit); tt_acp_case maps a string, double-byte characters stay */
 unsigned char tt_acp_upper(unsigned char b);
 unsigned char tt_acp_lower(unsigned char b);
-unsigned tt_acp_class(unsigned char b);
+WINAPI unsigned tt_acp_class(unsigned char b);
 void tt_acp_case(char *s, size_t n, bool upper);
 /* the console's input / output code page (GetConsoleCP / GetConsoleOutputCP): file.cpp converts terminal I/O */
 unsigned tt_console_cp(bool output);
@@ -2497,8 +2497,8 @@ static inline uint64_t tt_qpc_100ns(void) { return tt_boottime_100ns(); }
  * It is constant between two suspends: a cached measurement, checked against the clocks at every call (two
  * vDSO clock reads, or one with tt_suspend_bias_ns_at for a caller that has just read CLOCK_MONOTONIC; a
  * reading that is not fresh only costs time). The first conversion after a resume is right. */
-int64_t tt_suspend_bias_ns(void);
-int64_t tt_suspend_bias_ns_at(int64_t mono_ns);
+WINAPI int64_t tt_suspend_bias_ns(void);
+WINAPI int64_t tt_suspend_bias_ns_at(int64_t mono_ns);
 extern uint32_t tt_test_clock_slow_ns;
 extern bool tt_kuser_mapped;
 /* The interrupt time (Windows' InterruptTime: time since boot, including sleep and hibernation), read through
@@ -2601,7 +2601,7 @@ void tt_memory_unregister(void *base);
 #define TT_VM_BUILTIN_GAP 4u   /* x64: reserve 64 MiB headroom above first builtin (ntdll) + 1 MiB gap between builtins */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
 void tt_vm_unmap(void *addr, size_t size);
-int  tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);
+WINAPI int  tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);
 WINAPI int tt_futex_wake(uint32_t *addr, int n);
 
 /* SEH entry points used from host code */
@@ -3050,8 +3050,17 @@ struct GuestScratch {
 
 } /* namespace tt */
 
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
+extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
+static inline __attribute__((always_inline)) DWORD tt_ntstatus_to_dos_error(NTSTATUS s) { return tt_ntstatus_to_dos_error_ms(s); }
 WINAPI DWORD tt_set_last_nt_error(NTSTATUS s);
+WINAPI bool tt_stop_due(void);
+WINAPI int  tt_console_kind(HANDLE h);
+WINAPI bool tt_console_attached(void);
+WINAPI int  tt_ktm_tx_state(HANDLE h);
+WINAPI bool tt_kuser_page(void);
+WINAPI bool tt_process_is_terminating(void);
+WINAPI bool tt_process_only_exiter(void);
+WINAPI bool tt_numa_node_ok(DWORD node);
 
 /* Hook-detected ntdll forwarding (loader.cpp): zero overhead when ntdll is unpatched; routes Win32 file/handle APIs
  * through guest-hooked in-image ntdll exports (e.g. Denuvo VFS hooks on NtCreateFile/NtReadFile/NtQueryInformationFile). */

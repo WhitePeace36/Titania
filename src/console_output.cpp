@@ -46,7 +46,6 @@ extern bool tt_anticheat_eos_game(void);
 #include <string>
 #include <vector>
 
-extern bool tt_console_attached(void);   /* kernel32.cpp */
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);   /* sync.cpp */
 
 extern int tt_console_tty_kind(HANDLE h);   /* kernel32.cpp: 'o' for a terminal output handle */
@@ -2163,7 +2162,6 @@ static WINAPI BOOL tt_ScrollConsoleScreenBufferA(HANDLE h, const SMALL_RECT_ *s,
 static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, const void *sa, DWORD flags, void *data)
 {
     (void)data;
-    extern bool tt_console_attached(void);
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     /* every other flag value makes a text buffer (Windows takes 0 too); conhost has no graphics buffers */
     if ((share & ~7u) || (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
@@ -2418,7 +2416,6 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
 }
 static DWORD get_title_safe(const std::u16string &src_field, void *buf, DWORD n, bool wide)
 {
-    extern bool tt_console_attached(void);
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_NOACCESS); return 0; }

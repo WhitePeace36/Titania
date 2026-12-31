@@ -12,7 +12,6 @@
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 
-extern bool tt_process_only_exiter(void);
 
 /* propsys.h layout; Titania calls it on application stores (CopyPropertyStore, encoder configs) */
 struct IPropertyStore_mfx : tt::IUnknown {

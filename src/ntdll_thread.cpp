@@ -41,7 +41,6 @@ extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 extern DWORD tt_hbroker_new_thread(pid_t pid, DWORD tid, bool run);
 #define TT_NOSP __attribute__((no_stack_protector))
 
-extern bool tt_process_is_terminating(void);
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
@@ -109,7 +108,6 @@ constexpr NTSTATUS ST_INVALID_PARAMETER_MIX = (NTSTATUS)0xC0000030, ST_OBJECT_NA
 } // namespace
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* security.cpp */
-extern bool tt_process_is_terminating(void);
 namespace {
 /* OBJECT_ATTRIBUTES as Windows' object manager captures them, with the zero-syscall probes (STATUS_ACCESS_VIOLATION;
  * a consumed PAGE_GUARD: STATUS_GUARD_PAGE_VIOLATION): the structure, the name's UNICODE_STRING and its buffer, and

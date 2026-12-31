@@ -25,7 +25,6 @@
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <cmath>
 #include <set>
 #include <vector>

@@ -180,7 +180,6 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
 }
 static WINAPI __attribute__((noinline, cold)) BOOL processor_feature_slow_ms(DWORD f)
 {
-    extern bool tt_kuser_page(void);
     if (tt_kuser_page()) return *(const volatile uint8_t *)((uintptr_t)0x7FFE0274u + f);
     uint64_t m = __atomic_load_n(&proc_feature_mask, __ATOMIC_ACQUIRE);
     if (!m) m = compute_processor_features();
@@ -225,7 +224,6 @@ static WINAPI bool read_peb_version(DWORD *maj, DWORD *min, DWORD *bld, DWORD *p
 }
 static WINAPI void read_kuser_version(DWORD *maj, DWORD *min, DWORD *bld)
 {
-    extern bool tt_kuser_page(void);
     *maj = TT_WIN_MAJOR; *min = TT_WIN_MINOR; *bld = TT_WIN_BUILD;
     if (tt_kuser_page()) {
         uint32_t km = 0, kn = 0, kb = 0;
@@ -236,14 +234,12 @@ static WINAPI void read_kuser_version(DWORD *maj, DWORD *min, DWORD *bld)
 }
 static WINAPI WORD live_suite_mask(void)
 {
-    extern bool tt_kuser_page(void);
     uint32_t v = 0x100u /* VER_SUITE_SINGLEUSERTS */;
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &v)) return (WORD)v;
     return 0x100u;
 }
 static WINAPI BYTE live_product_type(void)
 {
-    extern bool tt_kuser_page(void);
     uint8_t valid = 0;
     uint32_t pt = 1;
     if (tt_kuser_page() && tt_peek_u8((const void *)(uintptr_t)0x7FFE0268u, &valid) && valid &&
@@ -638,7 +634,7 @@ static const tt_cpu_topo &get_topo_full(void)
 }
 /* a NUMA node the *Numa allocation and mapping calls take: one GetLogicalProcessorInformation(Ex) reports (sysfs), or
  * NUMA_NO_PREFERRED_NODE */
-bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_nodes().size(); }
+WINAPI bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_nodes().size(); }
 /* the same nodes for the GetNuma* queries and SystemNumaProcessorMap (bug: they knew one node, the records several) */
 WINAPI TT_NOSP ULONG tt_numa_highest(void) { size_t n = get_nodes().size(); return n ? (ULONG)(n - 1) : 0; }
 ULONGLONG tt_numa_mask(ULONG node) { const auto &ns = get_nodes(); return node < ns.size() ? ns[node] : 1; }   /* node <= tt_numa_highest() */

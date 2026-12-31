@@ -5871,7 +5871,6 @@ static ustr package_arg(const ustr &a)
     return a;
 }
 
-extern bool tt_process_is_terminating(void);
 
 /* Minimal SCM handler for `msiexec.exe /V` (the official Windows Installer service ImagePath). */
 namespace {

@@ -11,7 +11,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 #define FUNCS(X) X(GetDeviceQueue) X(GetSwapchainImagesKHR) X(CreateRenderPass) X(DestroyRenderPass) X(CreateDescriptorSetLayout) \
     X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \

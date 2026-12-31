@@ -1142,7 +1142,7 @@ extern "C" void *tt_low_data_alloc(size_t size, size_t align)
     return (void *)ma;
 }
 #endif
-bool tt_code_is_titania(const void *p)
+WINAPI __attribute__((no_stack_protector)) bool tt_code_is_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < etext;
 }
@@ -4479,7 +4479,6 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay)
         tt_nosuspend_leave();
     } else {
         tt_nosuspend_leave();
-        extern bool tt_stop_due(void);   /* process_suspend.cpp */
         while ((st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE)) != 2) {
             tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {

@@ -26,7 +26,6 @@
 #include <linux/futex.h>
 #include "titania.h"
 namespace tt_process { int tt_log_fd(void); }
-bool tt_stop_due(void);   /* process_suspend.cpp */
 /* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr. tt_log_fd only does getenv
  * and open the first time: no locks, no statics with guards (this runs inside static initialisation) */
 static void guard_fatal_log(const char *msg, size_t n)

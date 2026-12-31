@@ -52,8 +52,6 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_stop_due(void);               /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "nt_io.h"
 #include "nt_due.h"

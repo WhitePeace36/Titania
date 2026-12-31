@@ -37,8 +37,6 @@
 #include <vector>
 #include <new>
 
-extern bool tt_process_is_terminating(void);
-extern bool tt_process_only_exiter(void);
 
 namespace {
 

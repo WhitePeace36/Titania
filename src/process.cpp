@@ -428,7 +428,7 @@ void tt_milestone_slow(int kind, const char *what)
     tt_log("milestone: %s\n", what);
 }
 
-int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
+WINAPI __attribute__((no_stack_protector)) int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
 {
     return (int)tt_wait_syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
 }
@@ -497,7 +497,7 @@ static int64_t suspend_bias_measure(void)
     return lo - (lo % 100 + 100) % 100;   /* rounded down, also below 0 */
 }
 uint32_t tt_suspend_bias_epoch;
-static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen)
+static WINAPI __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen)
 {
     int64_t bias = suspend_bias_measure();
     for (;;) {
@@ -517,7 +517,7 @@ static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen
         /* CAS failed: seen now holds the current suspend_bias; re-check against it. */
     }
 }
-__attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
+WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
 {
     int64_t b = boot_ns();
     int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_ACQUIRE);
@@ -527,7 +527,7 @@ __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_n
     }
     return suspend_bias_refresh(cached);
 }
-__attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_MONOTONIC)); }
+WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_MONOTONIC)); }
 
 /* ------------------------------------------------------------------ unicode */
 

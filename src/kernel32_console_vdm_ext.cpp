@@ -57,7 +57,6 @@
 #include <unordered_map>
 #include <vector>
 
-extern int tt_console_kind(HANDLE h);
 extern bool tt_file_apis_oem;
 
 namespace {

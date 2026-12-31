@@ -19,7 +19,6 @@
 #include "util/retire_drain.h"
 #include "util/io_threads.h"
 #include "util/wipe.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <atomic>
 #include <climits>

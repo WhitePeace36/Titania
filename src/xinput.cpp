@@ -44,7 +44,6 @@
 #include "util/readlink_str.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
-extern bool tt_process_only_exiter(void);
 #include <linux/input.h>
 #include <sys/inotify.h>
 #include <sys/eventfd.h>

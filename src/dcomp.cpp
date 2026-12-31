@@ -77,7 +77,6 @@ void tt_vk_blend_next(HWND h);   /* vulkan.cpp */
 void tt_vk_set_blt_hwnd(HWND h, bool blt);   /* vulkan.cpp */
 void tt_vk_keep_child(HWND h);
 bool tt_vk_window_has_wayland_surface(HWND h);
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
 constexpr HRESULT DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED = (HRESULT)0x88980801;

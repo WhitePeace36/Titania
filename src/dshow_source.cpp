@@ -35,7 +35,6 @@
 #include <algorithm>
 #include <deque>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace ds {
 namespace {

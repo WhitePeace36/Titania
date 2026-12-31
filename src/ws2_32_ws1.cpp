@@ -8,7 +8,6 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/read_once.h"
 #include "util/svc_main.h"
 #include "util/try_alloc.h"

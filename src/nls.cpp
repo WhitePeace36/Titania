@@ -493,7 +493,7 @@ static const tt_nls_locale *tt_nls_invariant_mathan(void)
     return l;
 }
 
-const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
+WINAPI const tt_nls_locale *tt_nls_from_lcid(DWORD lcid)
 {
     switch (lcid) {
     case 0: case 0x400: case 0x800: case 0xC00: case 0x1400: return tt_nls_user();

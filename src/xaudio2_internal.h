@@ -23,7 +23,6 @@
 #include <vector>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);
 
 /* src/xaudio2_codec.cpp: xWMA/XMA2 packets -> interleaved float (nullptr/-1 without FFmpeg) */
 struct tt_xa_codec;

@@ -67,8 +67,6 @@
 #include <string>
 #include <vector>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 
 using namespace ttwmi;
 

@@ -28,7 +28,6 @@
 #include <limits.h>
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
-bool tt_stop_due(void);                                /* process_suspend.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
 extern size_t tt_write_watch_count;                    /* writewatch.cpp */
 extern uintptr_t tt_write_watch_min, tt_write_watch_max;

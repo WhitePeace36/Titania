@@ -33,7 +33,6 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/rwlock.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <string>
 #include <vector>
 #include <unordered_map>

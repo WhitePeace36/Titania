@@ -428,7 +428,7 @@ __attribute__((constructor)) static void tls_retire_obj_key_init(void)
 void tt_retire_obj_defer_enter(void) { __atomic_add_fetch(&g_retire_obj_defer, 1u, __ATOMIC_SEQ_CST); }
 void tt_retire_obj_defer_leave(void) { __atomic_sub_fetch(&g_retire_obj_defer, 1u, __ATOMIC_SEQ_CST); }
 
-void tt_retire_drain_register(tt_retire_drain_hook *h)
+WINAPI void tt_retire_drain_register(tt_retire_drain_hook *h)
 {
     if (!h || !h->fn) return;
     if (__atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) == 2u) return;
@@ -451,7 +451,7 @@ void tt_retire_drain_register(tt_retire_drain_hook *h)
     }
 }
 
-void tt_retire_drain_mark(tt_retire_drain_hook *h)
+WINAPI __attribute__((no_stack_protector)) void tt_retire_drain_mark(tt_retire_drain_hook *h)
 {
     if (!h || !h->fn) return;
     if (__builtin_expect(__atomic_load_n(&h->registered, __ATOMIC_ACQUIRE) != 2u, 0))
@@ -858,7 +858,7 @@ static inline HANDLE *peb_std_slot(int i)
     return slot;
 }
 
-HANDLE tt_std_handle(int fd)
+WINAPI HANDLE tt_std_handle(int fd)
 {
     if (fd < 0 || fd > 2) return INVALID_HANDLE_VALUE;
     HANDLE h_new = nullptr;
@@ -1193,7 +1193,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
         if (refused == 2) { set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
         if (!strcasecmp(d, "CON") || !strcasecmp(d, "CONIN$") || !strcasecmp(d, "CONOUT$")) {
-            extern bool tt_console_attached(void);
             if (!tt_console_attached()) { set_file_err(ERROR_INVALID_HANDLE, (NTSTATUS)0xC0000008); return INVALID_HANDLE_VALUE; }
         }
         if (!strcasecmp(d, "CON") && (disp == TRUNCATE_EXISTING || ((acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)) && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA))))) {
@@ -1288,7 +1287,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {
         const char *dn = wpath + 4;
         if (!strcasecmp(dn, "CON") || !strcasecmp(dn, "CONIN$") || !strcasecmp(dn, "CONOUT$")) {
-            extern bool tt_console_attached(void);
             if (!tt_console_attached()) { set_file_err(ERROR_INVALID_HANDLE, (NTSTATUS)0xC0000008); return INVALID_HANDLE_VALUE; }
         }
         if (!strcasecmp(dn, "CON") && (disp == TRUNCATE_EXISTING || ((acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)) && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA))))) {
@@ -4409,7 +4407,6 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     if (void *fn = tt_ntdll_hooked(&s_ntfb, "NtFlushBuffersFile")) {
         if (!is_console_handle_for_nt_fwd(h)) return flush_via_nt(fn, h);
     }
-    extern int tt_console_kind(HANDLE h);
     int ck = tt_console_kind(h);
     if (ck == 'i') { extern BOOL tt_console_flush_input(HANDLE h); return tt_console_flush_input(h); }
     if (ck == 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

@@ -77,7 +77,6 @@ static const size_t LATER = 8192;              /* bytes of events that may wait 
 static const size_t LIST_AT_ONCE = 64;         /* new directories listed before others may have the drain lock (add_missed) */
 static const size_t NAMES_AT_ONCE = 1000;      /* the same: no further directory after so many names */
 static const size_t EVENTS_AT_ONCE = 4096;     /* events handled before others may have the locks (handle_events) */
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *); void *ctx; };
 extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);   /* iocp.cpp */
 extern void tt_wait_q_pop(tt_wait_q_hook *h);

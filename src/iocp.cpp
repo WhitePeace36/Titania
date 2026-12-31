@@ -53,8 +53,6 @@
 #include "util/keep_errno.h"
 #include "util/io_threads.h"
 #include "stack_room.h"
-extern bool tt_process_is_terminating(void);
-extern bool tt_process_only_exiter(void);
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

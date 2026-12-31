@@ -69,7 +69,6 @@ static bool p4_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include <atomic>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);
 extern bool tt_process_is_shutting_down(void);
 #include "user.h"
 #include "fingerprint.h"

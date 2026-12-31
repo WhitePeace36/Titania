@@ -80,7 +80,6 @@ WINAPI __attribute__((noinline, cold)) bool tt_user32::msgq_grow(struct tt_msgq 
     return true;
 }
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
-bool tt_stop_due(void);   /* process_suspend.cpp */
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *lk)
 {
     for (int spin = 0; spin < 40; spin++) {

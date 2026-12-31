@@ -38,7 +38,6 @@
 #include "util/try_shared.h"
 #include "util/try_alloc.h"
 #include "fingerprint.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "ntdll_alpc_internal.h"
 #include "orpc.h"
 #include "rpc_server_flag.h"

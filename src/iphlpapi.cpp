@@ -41,7 +41,6 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "proclist.h"
 #include "fingerprint.h"
 #include "display.h"
@@ -77,7 +76,6 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <string>
 #include <vector>
 
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 #define NO_ERROR_ 0

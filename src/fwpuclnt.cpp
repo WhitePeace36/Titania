@@ -23,7 +23,6 @@
 #include "util/io_threads.h"
 #include "com.h"
 #include <new>
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>

@@ -54,8 +54,6 @@ static inline HRESULT with_sg(const GUID &src, Fn &&fn)
     return fn(static_cast<const GUID &>(sg));
 }
 }
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 
 /* ---- MFPlay GUIDs (mfplay.h) ---- */
 TT_GUID(IID_IMFPMediaPlayer, 0xa714590a, 0x58af, 0x430a, 0x85, 0xbf, 0x44, 0xf5, 0xec, 0x83, 0x8d, 0x85);

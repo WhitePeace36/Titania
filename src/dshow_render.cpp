@@ -38,7 +38,6 @@
 #include "util/retire_obj.h"
 
 extern bool tt_process_in_exit_process(void);
-extern bool tt_process_only_exiter(void);
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>

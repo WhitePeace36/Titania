@@ -103,9 +103,7 @@ bool tt_fd_path(int fd, std::string *out);                     /* share.cpp */
 bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);
 bool tt_any_name_held(void), tt_name_held(const std::string &key);   /* share.cpp */
 
-extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
-extern int tt_ktm_tx_state(HANDLE h);
 
 namespace {
 

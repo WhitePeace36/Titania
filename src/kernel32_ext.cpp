@@ -175,7 +175,6 @@ static WINAPI TT_NOSP BOOL tt_SetThreadStackGuarantee(ULONG *size)
     return TRUE;
 }
 struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 /* the groups as ProcessGroupInformation gives them (the handle checked: bug, any handle was taken); a count too small
  * fails with ERROR_INSUFFICIENT_BUFFER and the count needed */
 static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *groups)
@@ -4258,7 +4257,6 @@ static bool remote_read_limits(tt_object *o, pid_t pid, uint64_t *tmax_out, uint
 static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n);
 struct vm_region { DWORD state, protect, type; uintptr_t end; };
 static bool query_region(pid_t pid, uintptr_t a, vm_region &g);
-extern bool tt_kuser_page(void);   /* kuser.cpp */
 static BOOL vm_read_impl(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_done, bool probe_buf)
 {
     if (probe_done && done && (local_hidden_first((uintptr_t)done, sizeof(*done), nullptr) || !tt_mem_writable(done, sizeof(*done)))) {
@@ -5977,7 +5975,6 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
     *node = found;
     return TRUE;
 }
-bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
 static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD type, DWORD prot, DWORD node)
 {
     if (!tt_numa_node_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }

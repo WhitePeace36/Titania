@@ -50,7 +50,6 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/plain_lock.h"
 #include "util/io_threads.h"
 #include "nt_due.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "nt_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"

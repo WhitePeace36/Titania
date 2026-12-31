@@ -45,7 +45,6 @@
 #include "util/leaf.h"
 extern void tt_com_mta_retire_drop(bool drain_now);
 extern void tt_com_mta_drain_retired(void);
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "mmcss.h"
 #include "com_server.h"

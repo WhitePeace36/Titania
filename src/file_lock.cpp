@@ -90,7 +90,6 @@ struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *
 extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);   /* iocp.cpp */
 extern void tt_wait_q_pop(tt_wait_q_hook *h);
 extern void tt_sio_on_unlink(tt_sio_on *s);
-extern bool tt_stop_due(void);   /* process_suspend.cpp */
 namespace {
 tt_flocks *g_fl_retire = nullptr;
 void fl_reap_retired()

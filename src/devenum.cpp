@@ -49,8 +49,6 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include <atomic>
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"

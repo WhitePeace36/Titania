@@ -2497,7 +2497,7 @@ WINAPI void tt_unwind_leave_ms(void) { tt_nosuspend_leave_slow(); }
 WINAPI void tt_unwind_wait_ms(void) { if (!tt_nosuspend) tt_app_call_pending(false); }
 /* Before the wait for a lock, counted as blocked: a stop came first. Not for a thread that was ended and finishes its call:
  * the handler sets tt_suspend_pending again each time, and the lock is part of what it has to finish. */
-bool tt_stop_due(void)
+WINAPI __attribute__((no_stack_protector)) bool tt_stop_due(void)
 {
     if (!tt_suspend_pending || tt_nosuspend != 1) return false;
     return !(in_call_lock() && tt_thread_has_teb() && __atomic_load_n(&tt_current()->term_deferred, __ATOMIC_SEQ_CST));

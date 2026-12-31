@@ -3,7 +3,6 @@
  * for good, and from then on the thread could be stopped inside any lock of ours.) */
 #pragma once
 #include "titania.h"
-bool tt_stop_due(void);   /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 /* waits at most ms; 0: locked, ETIMEDOUT and the like: not */

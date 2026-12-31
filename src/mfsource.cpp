@@ -51,7 +51,6 @@
 
 using namespace tt_mfattr;
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 constexpr HRESULT MF_E_END_OF_STREAM = (HRESULT)0xC00D3E84, MF_E_OPERATION_CANCELLED = (HRESULT)0xC00D36ED;
 constexpr HRESULT NS_E_FILE_NOT_FOUND_ = (HRESULT)0xC00D001Au, NS_E_SERVER_NOT_FOUND_ = (HRESULT)0xC00D0035u;

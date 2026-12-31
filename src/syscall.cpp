@@ -677,7 +677,6 @@ static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool instr_active, w32_table_filled;
 static void stubs_init(void)
 {
-    extern bool tt_kuser_page(void);
     extern void tt_kuser_put32(size_t off, uint32_t v);
     extern bool tt_kuser_reserved;   /* kernel32.cpp: the 64 KiB at 0x7FFE0000 are ours */
     if (!tt_kuser_page()) return;

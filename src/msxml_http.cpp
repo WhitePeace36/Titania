@@ -42,7 +42,6 @@
 using tt::IUnknown;
 
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 void tt_http_cancel_plain(tt_http_req *r);  /* http.cpp: plain-lock cancel for at_end=true unwinds */
 
 /* msxml.cpp: a DOMDocument (IDispatch) of msxml version 3, 4 or 6 loaded from response bytes; S_FALSE when they do not parse */

@@ -36,7 +36,6 @@
 #include "util/guest_raise.h"
 #include "util/host_io.h"
 #include "util/io_threads.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_lock.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"

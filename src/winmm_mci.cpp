@@ -40,7 +40,6 @@
 #include "winmm_int.h"
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif

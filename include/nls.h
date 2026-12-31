@@ -15,7 +15,7 @@ struct tt_nls_locale;
 const tt_nls_locale *tt_nls_user(void);                               /* the user default locale */
 WINAPI const tt_nls_locale *tt_nls_ui(void);                                 /* the user's display (UI) language */
 const tt_nls_locale *tt_nls_invariant(void);                          /* LOCALE_INVARIANT / "" */
-const tt_nls_locale *tt_nls_from_lcid(DWORD lcid);                    /* default ids (0, 0x400, 0x800...) resolve */
+WINAPI const tt_nls_locale *tt_nls_from_lcid(DWORD lcid);                    /* default ids (0, 0x400, 0x800...) resolve */
 const tt_nls_locale *tt_nls_from_name(const WCHAR *name);             /* NULL = user default, "" = invariant */
 /* also a well-formed tag Windows accepts as a transient custom locale ("xx-XX", LCID 0x1000) */
 const tt_nls_locale *tt_nls_from_name_any(const WCHAR *name);

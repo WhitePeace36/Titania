@@ -11,8 +11,6 @@
  * Cookies live for the process (not persisted).
  */
 #include "http.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len);                      /* src/http.cpp */
 DWORD tt_ws_recv_try_begin(tt_ws_conn *c);                                                          /* src/http.cpp */

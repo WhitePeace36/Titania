@@ -1974,7 +1974,6 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 
 /* ================================================================== kernel32 */
 
-bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
 
 static WINAPI TT_NOSP void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {

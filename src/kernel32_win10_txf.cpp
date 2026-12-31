@@ -44,7 +44,6 @@
 #include <vector>
 #include <new>
 
-extern int tt_ktm_tx_state(HANDLE h);
 extern NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean);
 extern bool tt_secure_mem_cache_deregister(void *callback);
 extern DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, void *ctx), void *ctx);

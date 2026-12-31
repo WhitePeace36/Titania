@@ -18,7 +18,6 @@
 #include "util/handle_rights.h"
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cstring>
 #include <errno.h>

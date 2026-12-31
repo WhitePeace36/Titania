@@ -71,7 +71,6 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 #include <stdio.h>
 #include <unordered_set>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace tt_dshow_ext {
 

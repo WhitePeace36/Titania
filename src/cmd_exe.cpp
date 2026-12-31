@@ -40,7 +40,6 @@ extern BOOL tt_console_flush_input(HANDLE h);
 extern int tt_console_tty_kind(HANDLE h);     /* kernel32.cpp: 'i': the terminal on stdin */
 extern int tt_pcon_in_fd(void);
 extern bool tt_tty_fg(void);                  /* console_tty.cpp */
-extern bool tt_console_attached(void);        /* kernel32.cpp */
 extern void tt_ctrl_count_in(int *counts);    /* kernel32_more.cpp */
 extern void tt_ctrl_settle(void);
 

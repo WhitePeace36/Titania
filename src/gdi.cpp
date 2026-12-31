@@ -120,7 +120,6 @@ static void gdi_late_leave(void)
 }
 /* Holds nothing yet, and the late ones wait only for the current holder: no cycle. One wake-up is enough: with late ones
  * coming all the time this thread goes on to the lock and becomes a late one itself. */
-bool tt_stop_due(void);   /* process_suspend.cpp */
 static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
 {
     uint32_t v;

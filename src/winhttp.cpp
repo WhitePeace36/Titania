@@ -73,8 +73,6 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #include <netdb.h>
 #include <sys/socket.h>
 
-extern bool tt_process_is_terminating(void);
-extern bool tt_process_only_exiter(void);
 
 #define ERROR_WINHTTP(n) (12000 + (n))
 #define ERROR_WINHTTP_INCORRECT_HANDLE_TYPE ERROR_WINHTTP(18)

@@ -56,7 +56,6 @@
 #include <type_traits>
 #include <vector>
 
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 
 namespace {
 

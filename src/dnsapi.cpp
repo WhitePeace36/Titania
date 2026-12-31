@@ -46,7 +46,6 @@
 #include <sys/stat.h>
 #include <time.h>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 #include <unistd.h>
 #include <unordered_map>

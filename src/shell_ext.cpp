@@ -30,7 +30,6 @@
 #include "util/guest_copy.h"
 #include "util/istream_read.h"
 #include "util/io_threads.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/keep_errno.h"

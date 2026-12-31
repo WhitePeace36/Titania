@@ -90,7 +90,6 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <vector>
 #include <time.h>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 extern void tt_freeze_for_event(void);
 extern unsigned tt_freeze_pause;
 

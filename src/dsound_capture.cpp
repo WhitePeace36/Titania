@@ -8,7 +8,6 @@
 #include "util/unwind_undo.h"
 #include <new>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace tt_ds {
 

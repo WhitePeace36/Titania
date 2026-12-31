@@ -32,7 +32,6 @@
 #include "util/retire_obj.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

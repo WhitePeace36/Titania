@@ -29,7 +29,6 @@
 #include <vector>
 #include <new>
 
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 using namespace tt_mfattr;
 

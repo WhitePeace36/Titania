@@ -6,7 +6,6 @@
 
 void tt_unwind_locks_end(void);   /* process_suspend.cpp: the thread ends in the middle of a call: its entries are dropped */
 extern __thread bool tt_unwind_ending;   /* ... meanwhile: a drop gives back locks only, it must not call the program (a last Release) */
-bool tt_stop_due(void);   /* process_suspend.cpp: before the wait for a lock, in a tt::NoStop and tt_ns_blocked: a stop is due first */
 WINAPI void tt_unwind_leave_ms(void) __attribute__((noinline, cold));   /* tt_nosuspend_leave_slow, sparing the caller's XMM registers */
 WINAPI void tt_unwind_wait_ms(void) __attribute__((noinline, cold));    /* tt::may_end: a thread that was ended does end here */
 

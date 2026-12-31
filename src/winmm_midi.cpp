@@ -39,7 +39,6 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/unwind_lock.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/known_wait.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"

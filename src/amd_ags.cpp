@@ -49,7 +49,6 @@
 
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);   /* version.cpp */
 bool tt_loader_replaced_native(const char *lname, char *out, size_t n);       /* loader.cpp */
-bool tt_stop_due(void);                                                       /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 using namespace amd_ifaces;
 

@@ -105,7 +105,6 @@ void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullp
 DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);   /* ntdll_thread.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);                 /* loader.cpp */
 bool tt_vm_ws_materialize(const void *addr, size_t len);                          /* kernel32_vm.cpp */
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
 int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *); /* kernel32_vm.cpp */
 uint32_t tt_virtual_query_batch(const void *, tt_vm_mbi *, uint32_t, uint32_t *, uint64_t *, DWORD *); /* kernel32_vm.cpp */

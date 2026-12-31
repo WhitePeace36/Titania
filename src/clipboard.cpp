@@ -52,7 +52,6 @@
 #include <time.h>
 #include <vector>
 bool tt_global_is_handle_table(const void *p); /* kernel32_heap.cpp */
-extern bool tt_process_only_exiter(void);      /* process_thread.cpp */
 typedef bool (*tt_wl_clip_test_read_fn)(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap);
 void tt_wl_clip_set_test_reader(tt_wl_clip_test_read_fn fn);   /* wayland_clipboard.cpp */
 int tt_wl_clip_paste_test(int which);                          /* wayland_clipboard.cpp */

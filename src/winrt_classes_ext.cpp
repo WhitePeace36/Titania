@@ -59,7 +59,6 @@ static inline bool zero_out(void *dst, size_t n) { return wr_poke_zero(dst, n); 
 extern bool tt_portal_screencast_available();
 extern int tt_portal_screencast_start_cancelable(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path, int cancel_fd);
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
-extern bool tt_process_only_exiter(void);
 #include "util/screencast_pw.h"
 #include "com_server.h"
 #include "util/k32_alloc.h"

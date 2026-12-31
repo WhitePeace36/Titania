@@ -3295,7 +3295,6 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlQueryPackageIdentity(HANDLE tok, WCHAR *ful
 
 static WINAPI BOOLEAN tt_RtlGetNtProductType(DWORD *type)
 {
-    extern bool tt_kuser_page(void);
     DWORD pt = 1 /* NtProductWinNt */;
     uint8_t valid = 0;
     uint32_t v = 0;

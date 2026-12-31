@@ -33,7 +33,6 @@
 #include "util/io_threads.h"
 #include "util/code_ptr.h"
 #include "util/try_alloc.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <dirent.h>
 #include <fcntl.h>
 #include <ifaddrs.h>

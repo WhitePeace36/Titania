@@ -293,7 +293,6 @@ static WINAPI bool vm_busy_overlaps_locked(uintptr_t lo, uintptr_t hi)
     }
     return false;
 }
-extern bool tt_stop_due(void);   /* process_suspend.cpp */
 /* Wait until no in-flight VM syscall overlaps [lo, hi). Returns true if mem_lock was dropped (caller must re-lookup). */
 static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
 {
@@ -6207,7 +6206,6 @@ NTSTATUS tt_vm_target_nt_ex(HANDLE p, DWORD need, pid_t *pid, DWORD *granted_out
 {
     return vm_target_nt_impl(p, need, false, pid, granted_out, can_query_out);
 }
-extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
 {
     NTSTATUS st = tt_vm_target_nt(p, need, pid);
@@ -9890,7 +9888,6 @@ static WINAPI TT_NOSP void tt_FlushProcessWriteBuffers(void)
 }
 static WINAPI __attribute__((noinline, cold)) SIZE_T large_page_min_slow_ms(void)
 {
-    extern bool tt_kuser_page(void);
     uint32_t v = 2u << 20;
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE0244u, &v)) return (SIZE_T)v;
     return 2u << 20;

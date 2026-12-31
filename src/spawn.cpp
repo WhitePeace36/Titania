@@ -3125,7 +3125,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     uint32_t tok_off = (uint32_t)tok_off64;
     uint32_t proc_sd_off = (uint32_t)proc_sd_off64, thr_sd_off = (uint32_t)thr_sd_off64;
     uint32_t size = (uint32_t)size64;
-    extern bool tt_console_attached(void);
     bool is_cui_child = opt.batch || (opt.subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */);
     bool parent_has_con = tt_console_attached();
     bool new_con_flag = (opt.creation_flags & 0x10u /* CREATE_NEW_CONSOLE */) != 0;

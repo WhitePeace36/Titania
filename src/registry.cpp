@@ -48,7 +48,6 @@
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
-bool tt_stop_due(void);   /* process_suspend.cpp */
 #include "util/guid.h"
 #include "util/host_move.h"
 #include "util/regf.h"

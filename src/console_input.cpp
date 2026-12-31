@@ -46,10 +46,8 @@
 #include <string>
 extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);   /* pipe.cpp */
 
-extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' output, 0 not a console */
 extern DWORD tt_console_input_mode(void);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);   /* kernel32.cpp */
-extern bool tt_console_attached(void);
 extern void tt_ctrl_terminal_closed(void);     /* kernel32_more.cpp */
 extern void tt_obj_wake(tt_object *o);         /* sync.cpp */
 extern void tt_sio_on_unlink(tt_sio_on *s);    /* iocp.cpp */

@@ -51,8 +51,6 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
-extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
-extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
 #include "util/token_serial.h"

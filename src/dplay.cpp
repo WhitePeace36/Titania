@@ -34,7 +34,6 @@
 #include "util/com_slots.h"
 #include "com.h"
 
-extern bool tt_process_only_exiter(void); /* process_thread.cpp */
 #include <unordered_set>
 #include <algorithm>
 #include <memory>

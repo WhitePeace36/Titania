@@ -75,7 +75,6 @@
 #include <vector>
 #include <new>
 
-extern int tt_ktm_tx_state(HANDLE h);
 extern bool tt_pipe_set_attr(tt_object *o, DWORD attr_type, const std::string &name,
                              const uint8_t *val, size_t val_len);
 extern bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
