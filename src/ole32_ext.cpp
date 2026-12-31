@@ -6176,15 +6176,16 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
     buf = um_align(buf, 3);
     WCHAR **snb = nullptr;
     if (psnb) {
-        if (!tt_mem_readable(psnb, sizeof(*psnb))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
-        memcpy(&snb, psnb, sizeof(snb));
+        if (!tt_mem_readable(psnb, sizeof(*psnb)) || !tt_peek_copy(&snb, psnb, sizeof(snb))) {
+            raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
+            return buf;
+        }
     }
     if (!snb) {
         if (!um_check_write(flags, raw_buf, buf, 12)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
-        um_put<DWORD>(buf, 0);
-        um_put<DWORD>(buf, 0);
-        um_put<DWORD>(buf, 0);
-        return buf;
+        DWORD z3[3] = { 0, 0, 0 };
+        if (!tt_poke_copy(buf, z3, sizeof z3)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
+        return buf + sizeof z3;
     }
     /* Snapshot strings once into a bounded host buffer to prevent guest TOCTOU length growth;
      * defer raise_rpc until after TryBuf is destroyed so SEH unwind cannot leak snap. */
@@ -6193,9 +6194,8 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
         tt::TryBuf snap;
         uint64_t total_chars = 0, cnt = 0;
         for (WCHAR **p = snb; ; p++) {
-            if (!tt_mem_readable(p, sizeof(*p))) { err = ndr::RPC_X_BAD_STUB_DATA; break; }
             const WCHAR *s = nullptr;
-            memcpy(&s, p, sizeof(s));
+            if (!tt_mem_readable(p, sizeof(*p)) || !tt_peek_copy(&s, p, sizeof(s))) { err = ndr::RPC_X_BAD_STUB_DATA; break; }
             if (!s) break;
             size_t slen = 0;
             if (!tt_peek_len(s, &slen)) { err = ndr::RPC_X_BAD_STUB_DATA; break; }
@@ -6233,12 +6233,12 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
             err = ndr::RPC_X_BAD_STUB_DATA;
         if (!err) {
             /* Windows RemSNB: ulCntStr = total WCHARs, ulCntChar = string count, then conformant WCHAR count */
-            um_put<DWORD>(buf, (DWORD)total_chars);
-            um_put<DWORD>(buf, (DWORD)cnt);
-            um_put<DWORD>(buf, (DWORD)total_chars);
-            if (snap.size()) {
-                memcpy(buf, snap.data(), snap.size());
-                buf += snap.size();
+            DWORD hdr[3] = { (DWORD)total_chars, (DWORD)cnt, (DWORD)total_chars };
+            if (!tt_poke_copy(buf, hdr, sizeof hdr) ||
+                (snap.size() && !tt_poke_copy(buf + sizeof hdr, snap.data(), snap.size()))) {
+                err = ndr::RPC_X_BAD_STUB_DATA;
+            } else {
+                buf += sizeof hdr + snap.size();
             }
         }
     }

@@ -948,8 +948,7 @@ static WINAPI CONFIGRET tt_CM_Get_Log_Conf_Priority_Ex(LOG_CONF lcLogConf, PRIOR
     if (it == g_lc_handles.end() || it->second->removed) return CR_INVALID_LOG_CONF;
     PRIORITY prio = it->second->priority;
     l.unlock();
-    *pPriority = prio;
-    return CR_SUCCESS;
+    return tt_poke(pPriority, prio) ? CR_SUCCESS : CR_INVALID_POINTER;
 }
 
 static WINAPI CONFIGRET tt_CM_Get_Log_Conf_Priority(LOG_CONF lcLogConf, PRIORITY *pPriority, ULONG ulFlags)
@@ -993,7 +992,7 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
     if (prdResDes && !tt_poke(prdResDes, out_rd)) {
         tt::ScopedLock rl(g_lc_lock);
         auto hit = g_rd_handles.find(out_rd);
-        if (hit != g_rd_handles.end()) {
+        if (hit != g_rd_handles.end() && hit->second == rd) {
             ResDesObj *r = hit->second;
             g_rd_handles.erase(hit);
             r->handles--;
@@ -1043,7 +1042,7 @@ static WINAPI CONFIGRET tt_CM_Modify_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdRe
     if (!tt_poke(prdResDes, out_rd)) {
         tt::ScopedLock rl(g_lc_lock);
         auto hit = g_rd_handles.find(out_rd);
-        if (hit != g_rd_handles.end()) {
+        if (hit != g_rd_handles.end() && hit->second == rd) {
             ResDesObj *r = hit->second;
             g_rd_handles.erase(hit);
             r->handles--;
@@ -1194,8 +1193,7 @@ static WINAPI CONFIGRET tt_CM_Get_Res_Des_Data_Size_Ex(ULONG *pulSize, RES_DES r
     if (it == g_rd_handles.end() || it->second->removed) return CR_INVALID_RES_DES;
     ULONG sz = (ULONG)it->second->data.size();
     l.unlock();
-    *pulSize = sz;
-    return CR_SUCCESS;
+    return tt_poke(pulSize, sz) ? CR_SUCCESS : CR_INVALID_POINTER;
 }
 
 static WINAPI CONFIGRET tt_CM_Get_Res_Des_Data_Size(ULONG *pulSize, RES_DES rdResDes, ULONG ulFlags)
@@ -1216,7 +1214,10 @@ static WINAPI CONFIGRET tt_CM_Get_Res_Des_Data_Ex(RES_DES rdResDes, void *Buffer
         if (it == g_rd_handles.end() || it->second->removed) return CR_INVALID_RES_DES;
         const auto &d = it->second->data;
         if (BufferLen < d.size()) return CR_BUFFER_SMALL;
-        copy = d;
+        if (!d.empty()) {
+            if (!tt::try_vec_grow(copy, d.size())) return CR_OUT_OF_MEMORY;
+            copy.assign(d.begin(), d.end());
+        }
     }
     if (!copy.empty()) {
         if (!tt_mem_writable(Buffer, copy.size()) || !tt_poke_copy(Buffer, copy.data(), copy.size()))
@@ -1272,7 +1273,7 @@ CONFIGRET find_conflicting_devnodes(DEVINST self_dn, RESOURCEID id, const BYTE *
     hits.clear();
     std::vector<BYTE> local_data;
     if (len > 0 && data) {
-        if (!tt::try_alloc_probe(len)) return CR_OUT_OF_MEMORY;
+        if (!tt::try_vec_grow(local_data, len)) return CR_OUT_OF_MEMORY;
         local_data.resize(len);
         if (!tt_peek_copy(local_data.data(), data, len)) return CR_INVALID_POINTER;
     }
@@ -1345,6 +1346,10 @@ static WINAPI CONFIGRET tt_CM_Query_Resource_Conflict_List(CONFLICT_LIST *pclCon
     if (cr != CR_SUCCESS) return cr;
     ConflictListObj *cl = new (std::nothrow) ConflictListObj;
     if (!cl) return CR_OUT_OF_MEMORY;
+    if (!hits.empty() && !tt::try_vec_grow(cl->items, hits.size())) {
+        delete cl;
+        return CR_OUT_OF_MEMORY;
+    }
     for (DEVINST dn : hits) {
         ConflictEntry e;
         e.devinst = dn;
@@ -1368,7 +1373,7 @@ static WINAPI CONFIGRET tt_CM_Query_Resource_Conflict_List(CONFLICT_LIST *pclCon
         {
             tt::ScopedLock rl(g_lc_lock);
             auto hit = g_conflict_handles.find(h);
-            if (hit != g_conflict_handles.end()) {
+            if (hit != g_conflict_handles.end() && hit->second == cl) {
                 drop = hit->second;
                 g_conflict_handles.erase(hit);
             }

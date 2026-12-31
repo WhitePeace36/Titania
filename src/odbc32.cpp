@@ -1313,7 +1313,7 @@ static void collect_drivers_from_registry(std::vector<std::pair<std::u16string, 
 
 static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handle);
 
-static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
+static SQLRETURN sql_alloc_handle_impl(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr, SQLINTEGER init_odbc_ver)
 {
     bool out_ok = OutputHandlePtr && tt_probe_write(OutputHandlePtr, sizeof(SQLHANDLE));
     if (HandleType == SQL_HANDLE_STMT_) {
@@ -1336,7 +1336,9 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                 drv_dbc = dbc->drv_handle;
             }
         }
-        if (!odbc_poke_val(OutputHandlePtr, static_cast<SQLHANDLE>(nullptr))) return SQL_ERROR_;
+        if (!odbc_poke_val(OutputHandlePtr, static_cast<SQLHANDLE>(nullptr))) {
+            return push_diag_handle(SQL_HANDLE_DBC_, InputHandle, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+        }
         if (not_connected) return SQL_ERROR_;
         SQLHANDLE drv_stmt = nullptr;
         SQLHANDLE drv_descs[4] = {};
@@ -1372,6 +1374,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             }
         }
         SQLHANDLE new_stmt = nullptr;
+        OdbcHandle *expected_stmt = nullptr;
         bool oom = false;
         {
             tt::ScopedLock lk(g_odbc_mutex);
@@ -1409,6 +1412,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                     stmt->int_attrs[SQL_ATTR_IMP_ROW_DESC_] = reinterpret_cast<uintptr_t>(stmt->ird);
                     stmt->int_attrs[SQL_ATTR_IMP_PARAM_DESC_] = reinterpret_cast<uintptr_t>(stmt->ipd);
                     new_stmt = stmt->self;
+                    expected_stmt = stmt;
                 }
             }
         }
@@ -1419,12 +1423,36 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         }
         if (stmt_undo) { refs.give(stmt_undo); delete stmt_undo; }
         if (!tt_probe_write(OutputHandlePtr, sizeof(SQLHANDLE)) || !odbc_poke_val(OutputHandlePtr, new_stmt)) {
-            tt_SQLFreeHandle(SQL_HANDLE_STMT_, new_stmt);
+            OdbcDriverRef drop_drv;
+            SQLHANDLE drop_drv_h = nullptr;
+            std::vector<OdbcDriverRef> drop_drvs;
+            {
+                tt::ScopedLock lk(g_odbc_mutex);
+                if (OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle)) {
+                    push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+                }
+                if (OdbcHandle *cur = find_handle_locked(SQL_HANDLE_STMT_, new_stmt); cur == expected_stmt) {
+                    drop_drv = cur->drv;
+                    drop_drv_h = cur->drv_handle;
+                    cur->drv_handle = nullptr;
+                    destroy_handle_locked(new_stmt, &drop_drvs);
+                }
+            }
+            for (auto &d : drop_drvs) {
+                if (OdbcDriver *raw = d.detach()) refs.hold(raw, odbc_drv_release_raw);
+            }
+            std::vector<OdbcDriverRef>().swap(drop_drvs);
+            OdbcDriver *ddrv = drop_drv.detach();
+            if (ddrv) refs.hold(ddrv, odbc_drv_release_raw);
+            if (ddrv && ddrv->pSQLFreeHandle && drop_drv_h) {
+                odbc_call_drv(ddrv->pSQLFreeHandle, SQL_HANDLE_STMT_, drop_drv_h);
+            }
             return SQL_ERROR_;
         }
         return SQL_SUCCESS_;
     }
     SQLHANDLE out_h = nullptr;
+    OdbcHandle *expected_h = nullptr;
     SQLRETURN rc = SQL_SUCCESS_;
     bool write_out = false;
     {
@@ -1438,6 +1466,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             }
             OdbcHandle *env = alloc_handle_locked(SQL_HANDLE_ENV_, nullptr);
             if (!env) return SQL_ERROR_;
+            if (init_odbc_ver) env->odbc_version = init_odbc_ver;
             if (host_odbc()->alloc_handle) {
                 void *hh = nullptr;
                 if (host_odbc()->alloc_handle(SQL_HANDLE_ENV_, nullptr, &hh) == SQL_SUCCESS_) {
@@ -1445,6 +1474,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                 }
             }
             out_h = env->self;
+            expected_h = env;
             write_out = true;
             break;
         }
@@ -1467,6 +1497,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             }
             env->ever_had_dbc = true;
             out_h = dbc->self;
+            expected_h = dbc;
             break;
         }
         case SQL_HANDLE_DESC_: {
@@ -1487,6 +1518,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
                 break;
             }
             out_h = desc->self;
+            expected_h = desc;
             break;
         }
         default:
@@ -1497,40 +1529,38 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         }
     }
     if (write_out && !odbc_poke_val(OutputHandlePtr, out_h)) {
-        if (out_h) tt_SQLFreeHandle(HandleType, out_h);
+        std::vector<OdbcDriverRef> drop_drvs;
+        {
+            tt::ScopedLock lk(g_odbc_mutex);
+            if (HandleType == SQL_HANDLE_DBC_) {
+                if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, InputHandle))
+                    push_diag(env, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+            } else if (HandleType == SQL_HANDLE_DESC_) {
+                if (OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle))
+                    push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+            }
+            if (out_h && expected_h && find_handle_locked(HandleType, out_h) == expected_h) {
+                destroy_handle_locked(out_h, &drop_drvs);
+            }
+        }
         return SQL_ERROR_;
     }
     return rc;
 }
 
+static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
+{
+    return sql_alloc_handle_impl(HandleType, InputHandle, OutputHandlePtr, 0);
+}
+
 static WINAPI SQLRETURN tt_SQLAllocHandleStd(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
 {
-    SQLRETURN rc = tt_SQLAllocHandle(HandleType, InputHandle, OutputHandlePtr);
-    if (rc == SQL_SUCCESS_ && HandleType == SQL_HANDLE_ENV_ && OutputHandlePtr) {
-        SQLHANDLE h = *OutputHandlePtr;
-        if (h) {
-            tt::ScopedLock lk(g_odbc_mutex);
-            if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, h)) {
-                env->odbc_version = 3; /* SQL_OV_ODBC3 */
-            }
-        }
-    }
-    return rc;
+    return sql_alloc_handle_impl(HandleType, InputHandle, OutputHandlePtr, HandleType == SQL_HANDLE_ENV_ ? 3 : 0);
 }
 
 static WINAPI SQLRETURN tt_SQLAllocEnv(SQLHENV *EnvironmentHandle)
 {
-    SQLRETURN rc = tt_SQLAllocHandle(SQL_HANDLE_ENV_, nullptr, EnvironmentHandle);
-    if (rc == SQL_SUCCESS_ && EnvironmentHandle) {
-        SQLHANDLE h = *EnvironmentHandle;
-        if (h) {
-            tt::ScopedLock lk(g_odbc_mutex);
-            if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, h)) {
-                env->odbc_version = 2; /* SQL_OV_ODBC2 */
-            }
-        }
-    }
-    return rc;
+    return sql_alloc_handle_impl(SQL_HANDLE_ENV_, nullptr, EnvironmentHandle, 2);
 }
 
 static WINAPI SQLRETURN tt_SQLAllocConnect(SQLHENV EnvironmentHandle, SQLHDBC *ConnectionHandle)
@@ -4722,7 +4752,7 @@ static bool write_driver_or_translator_reg(
 
     ++usage;
     reg_set_dword_w(h_drv, u"UsageCount", usage);
-    if (out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) *out_usage = usage;
+    if (out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) (void)odbc_poke_val(out_usage, usage);
 
     reg_close(h_drv);
     reg_close(h_root);
@@ -4741,7 +4771,7 @@ static bool remove_driver_or_translator_reg(const char16_t *group_key, const std
             inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
             return false;
         }
-        if (out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) *out_usage = 0;
+        if (out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) (void)odbc_poke_val(out_usage, static_cast<DWORD>(0));
         return true;
     }
 
@@ -4772,7 +4802,7 @@ static bool remove_driver_or_translator_reg(const char16_t *group_key, const std
         }
     }
     reg_close(h_root);
-    if (ok && out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) *out_usage = usage;
+    if (ok && out_usage && tt_mem_writable(out_usage, sizeof(DWORD))) (void)odbc_poke_val(out_usage, usage);
     return ok;
 }
 
@@ -5429,11 +5459,12 @@ static WINAPI BOOL tt_SQLInstallDriverExW(LPCWSTR lpszDriver, LPCWSTR lpszPathIn
     if (!write_driver_or_translator_reg(u"ODBC Drivers", items, path_in, out_path, lpdwUsageCount)) return FALSE;
 
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) (void)odbc_poke_val(pcbPathOut, len);
     if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len + 1) * sizeof(WCHAR))) {
-        memcpy(lpszPathOut, out_path.data(), len * sizeof(WCHAR));
-        lpszPathOut[len] = 0;
-        return TRUE;
+        WCHAR nul = 0;
+        if ((!len || tt_poke_copy(lpszPathOut, out_path.data(), len * sizeof(WCHAR))) &&
+            tt_poke_copy(lpszPathOut + len, &nul, sizeof(nul)))
+            return TRUE;
     }
     inst_push_error(ODBC_ERROR_OUTPUT_STRING_TRUNCATED_, u"Output string truncated");
     return FALSE;
@@ -5456,11 +5487,12 @@ static WINAPI BOOL tt_SQLInstallDriverEx(LPCSTR lpszDriver, LPCSTR lpszPathIn, L
 
     std::string out_path = u16_to_a(out_path_w);
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) (void)odbc_poke_val(pcbPathOut, len);
     if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len) + 1)) {
-        memcpy(lpszPathOut, out_path.data(), len);
-        lpszPathOut[len] = '\0';
-        return TRUE;
+        char nul = '\0';
+        if ((!len || tt_poke_copy(lpszPathOut, out_path.data(), len)) &&
+            tt_poke_copy(lpszPathOut + len, &nul, 1))
+            return TRUE;
     }
     inst_push_error(ODBC_ERROR_OUTPUT_STRING_TRUNCATED_, u"Output string truncated");
     return FALSE;
@@ -5514,11 +5546,12 @@ static WINAPI BOOL tt_SQLInstallTranslatorExW(LPCWSTR lpszTranslator, LPCWSTR lp
     if (!write_driver_or_translator_reg(u"ODBC Translators", items, path_in, out_path, lpdwUsageCount)) return FALSE;
 
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) (void)odbc_poke_val(pcbPathOut, len);
     if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len + 1) * sizeof(WCHAR))) {
-        memcpy(lpszPathOut, out_path.data(), len * sizeof(WCHAR));
-        lpszPathOut[len] = 0;
-        return TRUE;
+        WCHAR nul = 0;
+        if ((!len || tt_poke_copy(lpszPathOut, out_path.data(), len * sizeof(WCHAR))) &&
+            tt_poke_copy(lpszPathOut + len, &nul, sizeof(nul)))
+            return TRUE;
     }
     inst_push_error(ODBC_ERROR_OUTPUT_STRING_TRUNCATED_, u"Output string truncated");
     return FALSE;
@@ -5541,11 +5574,12 @@ static WINAPI BOOL tt_SQLInstallTranslatorEx(LPCSTR lpszTranslator, LPCSTR lpszP
 
     std::string out_path = u16_to_a(out_path_w);
     WORD len = static_cast<WORD>(out_path.size());
-    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) *pcbPathOut = len;
+    if (pcbPathOut && tt_mem_writable(pcbPathOut, sizeof(WORD))) (void)odbc_poke_val(pcbPathOut, len);
     if (lpszPathOut && cbPathOutMax > len && tt_mem_writable(lpszPathOut, static_cast<size_t>(len) + 1)) {
-        memcpy(lpszPathOut, out_path.data(), len);
-        lpszPathOut[len] = '\0';
-        return TRUE;
+        char nul = '\0';
+        if ((!len || tt_poke_copy(lpszPathOut, out_path.data(), len)) &&
+            tt_poke_copy(lpszPathOut + len, &nul, 1))
+            return TRUE;
     }
     inst_push_error(ODBC_ERROR_OUTPUT_STRING_TRUNCATED_, u"Output string truncated");
     return FALSE;
@@ -6440,8 +6474,8 @@ static WINAPI DWORD tt_CloseODBCPerfData(void)
 static WINAPI DWORD tt_CollectODBCPerfData(const WCHAR *val_name, void **data, DWORD *total_bytes, DWORD *num_types)
 {
     (void)val_name; (void)data;
-    if (total_bytes && tt_mem_writable(total_bytes, sizeof *total_bytes)) *total_bytes = 0;
-    if (num_types && tt_mem_writable(num_types, sizeof *num_types)) *num_types = 0;
+    if (total_bytes && tt_mem_writable(total_bytes, sizeof *total_bytes)) (void)odbc_poke_val(total_bytes, static_cast<DWORD>(0));
+    if (num_types && tt_mem_writable(num_types, sizeof *num_types)) (void)odbc_poke_val(num_types, static_cast<DWORD>(0));
     return ERROR_SUCCESS;
 }
 
@@ -6451,7 +6485,7 @@ static WINAPI SQLRETURN tt_CursorLibLockStmt(SQLHSTMT h, DWORD flags) { (void)fl
 static WINAPI SQLRETURN tt_CursorLibTransact(SQLHENV henv, SQLHDBC hdbc, SQLUSMALLINT ftype)
 { return tt_SQLTransact(henv, hdbc, ftype); }
 static WINAPI BOOL tt_LockHandle(SQLSMALLINT type, SQLHANDLE h, void **out)
-{ (void)type; if (out && tt_mem_writable(out, sizeof *out)) *out = h; return h != nullptr ? TRUE : FALSE; }
+{ (void)type; if (out && tt_mem_writable(out, sizeof *out)) (void)odbc_poke_val(out, static_cast<void *>(h)); return h != nullptr ? TRUE : FALSE; }
 static WINAPI void *tt_GetODBCSharedData(void)
 {
     BYTE *cur = __atomic_load_n(&g_odbc_shared_data, __ATOMIC_ACQUIRE);

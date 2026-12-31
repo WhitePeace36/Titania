@@ -1352,8 +1352,8 @@ void put(WCHAR *d, const std::string &s, size_t n) { if (tt_utf8_to_utf16(s.c_st
 template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MODULE64_T<C> *mi)
 {
     if (!mi) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    bool mi_readable = tt_mem_readable(mi, sizeof(DWORD));
-    DWORD sz = mi_readable ? mi->SizeOfStruct : 0;
+    DWORD sz = 0;
+    bool mi_readable = tt_mem_readable(mi, sizeof(DWORD)) && tt_peek_copy(&sz, mi, sizeof(sz));
     IMAGEHLP_MODULE64_T<C> out{};
     {
         tt::ScopedLock l(sym_lock);
@@ -3429,12 +3429,14 @@ struct VARIANT_MINI_ { WORD vt, r1, r2, r3; uint64_t val; };
 static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const char *name, SYMBOL_INFO_T<char> *si)
 {
     std::string name_copy;
+    SYMBOL_INFO_T<char> in_si = {};
     if (!read_guest_cstr(name, 1024, name_copy) || name_copy.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
-        si->SizeOfStruct != sizeof(SYMBOL_INFO_T<char>)) {
+        !tt_peek_copy(&in_si, si, offsetof(SYMBOL_INFO_T<char>, Name)) ||
+        in_si.SizeOfStruct != sizeof(SYMBOL_INFO_T<char>)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    ULONG max = si->MaxNameLen;
+    ULONG max = in_si.MaxNameLen;
     ULONG tid = 0, tsz = 0, ttag = 0;
     ULONG64 mbase = 0;
     std::string tname;
@@ -3454,27 +3456,38 @@ static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const cha
         ttag = t.tag;
         tname = t.name;
     }
+    std::string ansi_name;
     if (max > 0) {
         tt::UA a(tname.c_str(), tt_file_cp());
         const char *as = a.c_str() ? a.c_str() : "";
-        size_t write_bytes = std::min<size_t>(strlen(as), (size_t)(max - 1)) + 1;
-        if (!tt_mem_writable(si->Name, write_bytes)) {
+        size_t copy = std::min<size_t>(strlen(as), (size_t)(max - 1));
+        if (!tt_mem_writable(si->Name, copy + 1)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+        ansi_name.assign(as, copy);
+    }
+    in_si.TypeIndex = tid;
+    in_si.Index = tid;
+    in_si.Size = tsz;
+    in_si.ModBase = mbase;
+    in_si.Flags = 0;
+    in_si.Value = 0;
+    in_si.Address = 0;
+    in_si.Register = 0;
+    in_si.Scope = 0;
+    in_si.Tag = ttag;
+    in_si.NameLen = (ULONG)tname.size();
+    if (!tt_poke_copy(si, &in_si, offsetof(SYMBOL_INFO_T<char>, Name))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (max > 0) {
+        if (!tt_poke_copy(si->Name, ansi_name.c_str(), ansi_name.size() + 1)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
     }
-    si->TypeIndex = tid;
-    si->Index = tid;
-    si->Size = tsz;
-    si->ModBase = mbase;
-    si->Flags = 0;
-    si->Value = 0;
-    si->Address = 0;
-    si->Register = 0;
-    si->Scope = 0;
-    si->Tag = ttag;
-    si->NameLen = (ULONG)tname.size();
-    if (max) put(si->Name, tname, max);
     return TRUE;
 }
 
@@ -7901,9 +7914,9 @@ static WINAPI BOOL tt_MiniDumpReadDumpStream(void *base, ULONG type, MD_DIR **di
         return FALSE;
     }
     auto clear_out = [&]() {
-        if (dir) *dir = nullptr;
-        if (stream) *stream = nullptr;
-        if (size) *size = 0;
+        if (dir) (void)tt_poke(dir, (MD_DIR *)nullptr);
+        if (stream) (void)tt_poke(stream, (void *)nullptr);
+        if (size) (void)tt_poke(size, (ULONG)0);
     };
     MD_HEADER hdr = {};
     if (!base || !tt_mem_readable(base, sizeof hdr) || !tt_peek_copy(&hdr, base, sizeof hdr)) {
@@ -8972,12 +8985,14 @@ static WINAPI BOOL tt_SymGetSourceFileW(HANDLE process, ULONG64 base, const WCHA
 static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WCHAR *name, SYMBOL_INFO_T<WCHAR> *si)
 {
     std::string na;
+    SYMBOL_INFO_T<WCHAR> in_si = {};
     if (!read_guest_wstr(name, 1024, na) || na.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
-        si->SizeOfStruct != sizeof(SYMBOL_INFO_T<WCHAR>)) {
+        !tt_peek_copy(&in_si, si, offsetof(SYMBOL_INFO_T<WCHAR>, Name)) ||
+        in_si.SizeOfStruct != sizeof(SYMBOL_INFO_T<WCHAR>)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    ULONG max_n = si->MaxNameLen;
+    ULONG max_n = in_si.MaxNameLen;
     ULONG t_id = 0, t_size = 0, t_tag = 0;
     DWORD64 mod_base = 0;
     std::string t_name;
@@ -9151,6 +9166,11 @@ static WINAPI BOOL tt_SymGetTypeInfoEx(HANDLE process, DWORD64 mod_base, IMAGEHL
             alignas(8) BYTE scratch[32] = {};
             if (tt_SymGetTypeInfo(process, mod_base, tid, req_kinds[r], scratch)) {
                 if (!tt_poke_copy(row + roff, scratch, needed_sz)) {
+                    if (req_kinds[r] == 1) {
+                        WCHAR *w = nullptr;
+                        memcpy(&w, scratch, sizeof w);
+                        tt_LocalFree(w);
+                    }
                     free(type_ids);
                     tt_set_last_error(ERROR_INVALID_PARAMETER_);
                     return FALSE;
@@ -9220,7 +9240,10 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
             ULONG uw_sz = 4u + ((ULONG)((codes + 1u) & ~1u) * 2u);
             if (flags & 0x4u /* UNW_FLAG_CHAININFO */) uw_sz += 12u; /* RUNTIME_FUNCTION */
             else if (flags & 0x3u /* UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER */) uw_sz += 4u; /* ExceptionHandler RVA */
-            if (!buf) { *size = uw_sz; return TRUE; }
+            if (!buf) {
+                if (!tt_poke(size, uw_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+                return TRUE;
+            }
             ULONG in_sz = 0;
             if (!tt_peek_copy(&in_sz, size, sizeof in_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
             if (in_sz < uw_sz) { (void)tt_poke(size, uw_sz); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
@@ -9240,7 +9263,7 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
 #else
     (void)mod_base;
 #endif
-    *size = 0;
+    (void)tt_poke(size, (ULONG)0);
     tt_set_last_error(ERROR_NOT_FOUND_);
     return FALSE;
 }
@@ -9248,12 +9271,15 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
 template <class C>
 static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
 {
-    if (!si || !tt_mem_writable(si, sizeof(*si)) || si->SizeOfStruct != sizeof(*si)) {
+    SYMBOL_INFO_T<C> in_si = {};
+    if (!si || !tt_mem_writable(si, sizeof(*si)) ||
+        !tt_peek_copy(&in_si, si, offsetof(SYMBOL_INFO_T<C>, Name)) ||
+        in_si.SizeOfStruct != sizeof(*si)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    DWORD64 in_base = si->ModBase, in_addr = si->Address;
-    ULONG in_index = si->Index, max_n = si->MaxNameLen;
+    DWORD64 in_base = in_si.ModBase, in_addr = in_si.Address;
+    ULONG in_index = in_si.Index, max_n = in_si.MaxNameLen;
     size_t idx = 0;
     DWORD64 mod_base = 0, sym_addr = 0;
     ULONG sym_size = 0, sym_flags = 0, sym_tag = 10;

@@ -9601,12 +9601,16 @@ WINAPI const WCHAR *tt_pSetupDirectoryIdToPath(const WCHAR *subdir, UINT *id, co
                                                const WCHAR *os_src, WCHAR *buf, DWORD buf_size, DWORD *req)
 {
     (void)inf_src; (void)os_src;
-    if (!id || !tt_mem_readable(id, sizeof(*id))) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    UINT id_val = 0;
+    if (!id || !tt_mem_readable(id, sizeof(id_val)) || !tt_peek_copy(&id_val, id, sizeof(id_val))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return nullptr;
+    }
     if (req && !tt_mem_writable(req, sizeof(*req))) { set_error(ERR_INVALID_USER_BUFFER); return nullptr; }
     ustr sub;
     if (subdir && !probe_wstr_in(subdir, sub)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     ustr base;
-    if (!dirid_path(nullptr, (int)*id, base)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    if (!dirid_path(nullptr, (int)id_val, base)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     if (!sub.empty()) base = join(base, sub);
     DWORD need = (DWORD)base.size() + 1;
     if (req && !tt_poke(req, need)) { set_error(ERR_INVALID_USER_BUFFER); return nullptr; }
