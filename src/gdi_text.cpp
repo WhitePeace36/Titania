@@ -3444,7 +3444,7 @@ static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
     if (tt_GetKerningPairsW(h, 0, nullptr)) r |= 0x0008;   /* GCP_USEKERNING */
     return r;
 }
-static void collect_unicode_ranges(gdi_face *f, std::vector<std::pair<uint32_t, uint32_t>> &ranges, uint32_t *total_out)
+static bool collect_unicode_ranges(gdi_face *f, std::vector<std::pair<uint32_t, uint32_t>> &ranges, uint32_t *total_out)
 {
     uint32_t total = 0;
     tt::ScopedLock fl(f->main.file->mu);
@@ -3452,11 +3452,15 @@ static void collect_unicode_ranges(gdi_face *f, std::vector<std::pair<uint32_t, 
     while (gi) {
         if (c > 0xFFFF) break;
         if (!ranges.empty() && ranges.back().first + ranges.back().second == c && ranges.back().second < 0xFFFF) ranges.back().second++;
-        else ranges.push_back({ (uint32_t)c, 1 });
+        else {
+            if (!tt::try_vec_grow(ranges, ranges.size() + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            ranges.push_back({ (uint32_t)c, 1 });
+        }
         total++;
         c = FT_Get_Next_Char(f->main.face, c, &gi);
     }
     *total_out = total;
+    return true;
 }
 static WINAPI __attribute__((noinline, cold)) bool ensure_glyphset_ms(ft_file *file)
 {
@@ -3468,7 +3472,10 @@ static WINAPI __attribute__((noinline, cold)) bool ensure_glyphset_ms(ft_file *f
     while (gi) {
         if (c > 0xFFFF) break;
         if (!ranges.empty() && ranges.back().first + ranges.back().second == c && ranges.back().second < 0xFFFF) ranges.back().second++;
-        else ranges.push_back({ (uint32_t)c, 1 });
+        else {
+            if (!tt::try_vec_grow(ranges, ranges.size() + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            ranges.push_back({ (uint32_t)c, 1 });
+        }
         total++;
         c = FT_Get_Next_Char(file->face, c, &gi);
     }
@@ -3489,7 +3496,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_font_unicode_ranges_slow
     {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f, false)) return 0;
-        collect_unicode_ranges(f, ranges, &total);
+        if (!collect_unicode_ranges(f, ranges, &total)) return 0;
     }
     DWORD size = (DWORD)(16 + ranges.size() * 4);
     if (!gs) return size;

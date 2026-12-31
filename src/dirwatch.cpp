@@ -58,6 +58,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1405,10 +1406,11 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
     complete_all_unlocked(comps);
 }
 
-static std::string below_root(const tt_dirwatch *w, const std::string &p)   /* relative to root; "": not below it */
+static std::string_view below_root_sv(const tt_dirwatch *w, const std::string &p)   /* relative to root; "": not below it */
 {
     const size_t n = w->root == "/" ? 0 : w->root.size();
-    return p.size() > n + 1 && p[n] == '/' && !p.compare(0, n, w->root, 0, n) ? p.substr(n + 1) : std::string();
+    return p.size() > n + 1 && p[n] == '/' && !p.compare(0, n, w->root, 0, n)
+        ? std::string_view(p.data() + n + 1, p.size() - (n + 1)) : std::string_view();
 }
 static std::string canonicalize_dirwatch_path(const char *path)
 {
@@ -1428,7 +1430,8 @@ static void drain_for_canon_path(const std::string &p, char *buf, size_t bufsz, 
     pthread_mutex_lock(&dw_lock);
     for (const auto &kv : live) {
         const tt_dirwatch *w = kv.second;
-        if (p == w->root || !below_root(w, p).empty()) ids.push_back(kv.first);
+        if ((p == w->root || !below_root_sv(w, p).empty()) && tt::try_vec_grow(ids, ids.size() + 1u))
+            ids.push_back(kv.first);
     }
     pthread_mutex_unlock(&dw_lock);
     for (uint64_t id : ids) drain_watch_by_id(id, buf, bufsz, flush, now);
@@ -1454,13 +1457,25 @@ static std::string dirwatch_mark_begin(const char *path, std::vector<std::string
     if (p.empty()) return {};
     std::vector<uint64_t> ids;
     pthread_mutex_lock(&dw_lock);
-    for (const auto &kv : live) if (!below_root(kv.second, p).empty()) ids.push_back(kv.first);
+    for (const auto &kv : live)
+        if (!below_root_sv(kv.second, p).empty() && tt::try_vec_grow(ids, ids.size() + 1u))
+            ids.push_back(kv.first);
     pthread_mutex_unlock(&dw_lock);
     if (ids.empty()) return {};
     alignas(inotify_event) char buf[2048];
     for (uint64_t id : ids) drain_watch_by_id(id, buf, sizeof buf, true, true);
     pthread_mutex_lock(&dw_lock);
-    for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) (kv.second->*field).push_back(rel);
+    for (auto &kv : live) {
+        std::string_view rel = below_root_sv(kv.second, p);
+        if (!rel.empty()) {
+            auto &v = kv.second->*field;
+            std::string s;
+            if (tt::try_str_reserve(s, rel.size()) && tt::try_vec_grow(v, v.size() + 1u)) {
+                s.assign(rel.data(), rel.size());
+                v.push_back(std::move(s));
+            }
+        }
+    }
     pthread_mutex_unlock(&dw_lock);
     return p;
 }
@@ -1472,7 +1487,10 @@ static void dirwatch_mark_end(const std::string &p, std::vector<std::string> tt_
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) {
         auto &r = kv.second->*field;
-        if (auto it = std::find(r.begin(), r.end(), below_root(kv.second, p)); it != r.end()) r.erase(it);
+        std::string_view rel = below_root_sv(kv.second, p);
+        if (!rel.empty()) {
+            if (auto it = std::find(r.begin(), r.end(), rel); it != r.end()) r.erase(it);
+        }
     }
     pthread_mutex_unlock(&dw_lock);
 }

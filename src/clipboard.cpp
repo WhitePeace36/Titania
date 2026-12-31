@@ -108,7 +108,7 @@ void clip_open_gate_unwind(void *p)
 struct ClipOpenGate {
     tt::UnwindUndo undo_;
     bool held_ = false;
-    explicit ClipOpenGate(DWORD me) : undo_(nullptr, clip_open_gate_unwind, /*at_end=*/true)
+    [[gnu::noinline]] void acquire(DWORD me)
     {
         tt::ScopedLock l(clip_open_lock);
         while (clip_open_gate_tid && clip_open_gate_tid != me) {
@@ -120,7 +120,7 @@ struct ClipOpenGate {
         held_ = true;
         undo_.held((void *)1);
     }
-    void unlock()
+    [[gnu::noinline]] void unlock()
     {
         if (!held_) return;
         tt::ScopedLock l(clip_open_lock);
@@ -131,7 +131,9 @@ struct ClipOpenGate {
         }
         undo_.end();
     }
-    ~ClipOpenGate() { unlock(); }
+    __attribute__((always_inline)) explicit ClipOpenGate(DWORD me)
+        : undo_(nullptr, clip_open_gate_unwind, /*at_end=*/true) { acquire(me); }
+    __attribute__((always_inline)) ~ClipOpenGate() { unlock(); }
     ClipOpenGate(const ClipOpenGate &) = delete;
     ClipOpenGate &operator=(const ClipOpenGate &) = delete;
 };
@@ -826,7 +828,7 @@ void clip_shm_gate_unwind(void *p)
 struct ClipShmGate {
     tt::UnwindUndo undo_;
     bool held_ = false;
-    ClipShmGate() : undo_(nullptr, clip_shm_gate_unwind, /*at_end=*/true)
+    [[gnu::noinline]] void acquire()
     {
         tt::ScopedLock l(clip_shm_lock);
         while (clip_shm_busy) {
@@ -837,6 +839,24 @@ struct ClipShmGate {
         held_ = true;
         undo_.held((void *)1);
     }
+    [[gnu::noinline]] void release()
+    {
+        if (!held_) return;
+        int fd = -1;
+        {
+            tt::ScopedLock l(clip_shm_lock);
+            fd = clip_shm_ofd_fd;
+        }
+        if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
+        tt::ScopedLock l(clip_shm_lock);
+        clip_shm_ofd_fd = -1;
+        held_ = false;
+        clip_shm_busy = false;
+        undo_.end();
+        pthread_cond_broadcast(&clip_shm_cv);
+    }
+    __attribute__((always_inline)) ClipShmGate()
+        : undo_(nullptr, clip_shm_gate_unwind, /*at_end=*/true) { acquire(); }
     bool locked() const { return held_; }
     bool lock_ofd(int fd, short type)
     {
@@ -858,22 +878,7 @@ struct ClipShmGate {
         tt::ScopedLock l(clip_shm_lock);
         if (clip_shm_ofd_fd == fd) clip_shm_ofd_fd = -1;
     }
-    ~ClipShmGate()
-    {
-        if (!held_) return;
-        int fd = -1;
-        {
-            tt::ScopedLock l(clip_shm_lock);
-            fd = clip_shm_ofd_fd;
-        }
-        if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
-        tt::ScopedLock l(clip_shm_lock);
-        clip_shm_ofd_fd = -1;
-        held_ = false;
-        clip_shm_busy = false;
-        undo_.end();
-        pthread_cond_broadcast(&clip_shm_cv);
-    }
+    __attribute__((always_inline)) ~ClipShmGate() { release(); }
     ClipShmGate(const ClipShmGate &) = delete;
     ClipShmGate &operator=(const ClipShmGate &) = delete;
 };
@@ -1179,7 +1184,7 @@ bool shm_update_listeners(Fn fn)
             }
             if (cnt) {
                 if (!tt::try_vec_grow(lst, (size_t)cnt)) {
-                    lock_clip_shm(fd, F_UNLCK);
+                    sl.unlock_ofd(fd);
                     return false;
                 }
                 lst.resize((size_t)cnt);

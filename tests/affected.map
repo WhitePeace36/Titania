@@ -28064,3 +28064,16 @@ src/winmm_driver.cpp                   ^test_p3_retire_tail_1440\b
 src/winscard.cpp                       ^test_p3_retire_tail_1440\b
 src/webservices_channel.cpp            ^test_p3_retire_tail_1440\b
 tests/test_p3_retire_tail_1440.c       ^test_p3_retire_tail_1440\b
+src/util/unwind_lock.h                 ^test_h69_p1_dlk_1440\b
+src/process_suspend.cpp                ^test_h69_p1_dlk_1440\b
+src/ntdll_trace_ext.cpp                ^test_h69_p1_dlk_1440\b
+src/clipboard.cpp                      ^test_h69_p1_dlk_1440\b
+src/credman.cpp                        ^test_h69_p1_dlk_1440\b
+src/kernel32_p3_ext.cpp                ^test_h69_p1_dlk_1440\b
+src/wmi.cpp                            ^test_h69_p1_dlk_1440\b
+src/shell_ext.cpp                      ^test_h69_p1_dlk_1440\b
+src/mfsource.cpp                       ^test_h69_p1_dlk_1440\b
+src/dirwatch.cpp                       ^test_h69_p1_dlk_1440\b
+src/gdi_text.cpp                       ^test_h69_p1_dlk_1440\b
+src/msi_ext.cpp                        ^test_h69_p1_dlk_1440\b
+tests/test_h69_p1_dlk_1440.c           ^test_h69_p1_dlk_1440\b

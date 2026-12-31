@@ -2811,10 +2811,24 @@ WINAPI int tt_mutex_lock_blocked(pthread_mutex_t *m)
  * kept for those that wait (4; bug: measuring a layout that three threads measured in a loop took a fourth hundreds of turns; again
  * when only every second unlock did so: the same thread was woken for the others each time). Never handed to one of
  * them: it may be suspended. Who comes then waits 1 ms at most, and has waited too. */
+WINAPI void tt::CallMutex::lock_blocking_slow()
+{
+    CallEntry e(tt_call_mutex_unlock_unwind);
+    for (bool got = false; !got; ) {
+        NoStop s;
+        if ((got = wait())) e.held(this);
+    }
+    e.pop();
+}
 WINAPI bool tt::CallMutex::wait()
 {
     static const timespec one_ms = { 0, 1000000 };
     for (uint64_t since = 0;;) {
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            uint32_t cur = state.load(std::memory_order_acquire);
+            if (cur == 0 || cur == 4) tt_futex_wake((uint32_t *)&state, 1);
+            return false;
+        }
         uint32_t c = state.load(std::memory_order_relaxed);
         if (!c || (c == 4 && since)) {
             if (state.compare_exchange_strong(c, 2, std::memory_order_acquire, std::memory_order_relaxed)) break;
@@ -2853,7 +2867,11 @@ WINAPI bool tt::CallMutex::wait()
         tt_blocked_futex = prev_futex;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (is_late) { tt_count_lock_wait = NULL; late.fetch_sub(2, std::memory_order_relaxed); }
-        if (stop) return false;
+        if (stop || (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due())) {
+            uint32_t cur = state.load(std::memory_order_acquire);
+            if (cur == 0 || cur == 4) tt_futex_wake((uint32_t *)&state, 1);
+            return false;
+        }
     }
     owner.store(tt_cur_fiber_id_get(), std::memory_order_relaxed);
     depth = 1;

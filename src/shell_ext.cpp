@@ -9326,18 +9326,14 @@ static WINAPI HRESULT tt_SHELL32_SHCreateLocalServer(const GUID *clsid, DWORD, c
 static pthread_key_t g_undo_tls_key;
 static pthread_once_t g_undo_tls_once = PTHREAD_ONCE_INIT;
 static shell_ext_com::ThreadUndoManager *g_retired_undo_mgrs = nullptr;
-static void shell_drain_retired_undo_mgrs(void);
-TT_RETIRE_DRAIN_HOOK(g_shell_undo_drain_hook, shell_drain_retired_undo_mgrs)
 
-/* Drains ThreadUndoManagers retired by pthread_key dtors only on safe TEB-bearing entry points. */
+/* Drains ThreadUndoManagers retired by pthread_key dtors only on shell COM entry points (never in TT_RETIRE_DRAIN_HOOK). */
 static void shell_drain_retired_undo_mgrs(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_undo_mgrs, __ATOMIC_ACQUIRE), 1))
         return;
-    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_shell_undo_drain_hook);
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0 || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, [](void *p) {
         auto *rem = static_cast<shell_ext_com::ThreadUndoManager *>(p);
         if (!rem) return;
@@ -9346,7 +9342,6 @@ static void shell_drain_retired_undo_mgrs(void)
         auto *head = __atomic_load_n(&g_retired_undo_mgrs, __ATOMIC_RELAXED);
         do { tail->next_retired = head; }
         while (!__atomic_compare_exchange_n(&g_retired_undo_mgrs, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_shell_undo_drain_hook);
     }, /*at_end=*/true);
     shell_ext_com::ThreadUndoManager *list = nullptr;
     {
@@ -9362,7 +9357,10 @@ static void shell_drain_retired_undo_mgrs(void)
             repush.held(list);
             cur->next_retired = nullptr;
         }
-        cur->Release();
+        DWORD ex = 0;
+        tt_seh_guard([](void *arg) {
+            static_cast<shell_ext_com::ThreadUndoManager *>(arg)->Release();
+        }, cur, nullptr, nullptr, &ex);
     }
     repush.end();
 }
@@ -9374,7 +9372,6 @@ static void undo_tls_dtor(void *p)
     auto *head = __atomic_load_n(&g_retired_undo_mgrs, __ATOMIC_RELAXED);
     do { um->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_undo_mgrs, &head, um, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_shell_undo_drain_hook);
 }
 static void undo_tls_init(void) { pthread_key_create(&g_undo_tls_key, undo_tls_dtor); }
 

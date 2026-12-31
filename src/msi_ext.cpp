@@ -296,19 +296,6 @@ struct DualDbLock {
 
 /* ------------------------------------------------------------------ IDT Export / Import */
 
-std::string idt_escape(const std::string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) {
-        if (c == '\t') out.push_back('\x10');
-        else if (c == '\r') out.push_back('\x11');
-        else if (c == '\n') out.push_back('\x19');
-        else out.push_back((char)c);
-    }
-    return out;
-}
-
 std::string idt_unescape(const std::string &s)
 {
     std::string out;
@@ -390,9 +377,27 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
     if (table_name.empty() || folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
     if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
 
-    std::string out;
-    struct PendingBlob { std::shared_ptr<Blob> blob; std::string sub_unix, ibd_unix; };
+    tt::TryBuf out;
+    struct PendingBlob { std::shared_ptr<Blob> blob; ustr ibd_name; };
     std::vector<PendingBlob> pending_blobs;
+    auto append_escaped = [&](const std::string &s) -> bool {
+        size_t need = 0;
+        if (__builtin_add_overflow(out.size(), s.size(), &need) || !out.reserve(need)) return false;
+        for (unsigned char ch : s) {
+            char c = (ch == '\t') ? '\x10' : (ch == '\r') ? '\x11' : (ch == '\n') ? '\x19' : (char)ch;
+            if (!out.append(&c, 1)) return false;
+        }
+        return true;
+    };
+    auto append_cp = [&](const ustr &u, UINT cp, bool escape) -> bool {
+        size_t est = 0;
+        if (__builtin_mul_overflow(u.size(), (size_t)4, &est) ||
+            __builtin_add_overflow(est, (size_t)16, &est) ||
+            !tt::try_alloc_probe(est))
+            return false;
+        std::string enc = cp_encode(u, cp);
+        return escape ? append_escaped(enc) : out.append(enc.data(), enc.size());
+    };
     {
         tt::ScopedLock lock(db->lock);
         if (table_name == u"_ForceCodepage") {
@@ -407,6 +412,7 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
         if (!t) return E_FUNCTION_FAILED;
 
         std::vector<size_t> pcols;
+        if (!tt::try_vec_grow(pcols, t->cols.size())) return ERROR_NOT_ENOUGH_MEMORY;
         for (size_t c = 0; c < t->cols.size(); c++) {
             if (!(t->cols[c].type & T_TEMPORARY)) pcols.push_back(c);
         }
@@ -414,39 +420,40 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
 
         /* Line 1: column names */
         for (size_t i = 0; i < pcols.size(); i++) {
-            if (i) out.push_back('\t');
-            out += cp_encode(t->cols[pcols[i]].name, db->codepage);
+            if (i && !out.append("\t", 1)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!append_cp(t->cols[pcols[i]].name, db->codepage, false)) return ERROR_NOT_ENOUGH_MEMORY;
         }
-        out += "\r\n";
+        if (!out.append("\r\n", 2)) return ERROR_NOT_ENOUGH_MEMORY;
 
         /* Line 2: column type specifications */
         for (size_t i = 0; i < pcols.size(); i++) {
-            if (i) out.push_back('\t');
-            out += u8(type_string(t->cols[pcols[i]].type));
+            if (i && !out.append("\t", 1)) return ERROR_NOT_ENOUGH_MEMORY;
+            std::string ts = u8(type_string(t->cols[pcols[i]].type));
+            if (!out.append(ts.data(), ts.size())) return ERROR_NOT_ENOUGH_MEMORY;
         }
-        out += "\r\n";
+        if (!out.append("\r\n", 2)) return ERROR_NOT_ENOUGH_MEMORY;
 
         /* Line 3: [codepage\t]TableName\tKey1[\tKey2...] */
         if (db->codepage && db->codepage != 1252) {
             char cpbuf[32];
-            snprintf(cpbuf, sizeof cpbuf, "%u\t", (unsigned)db->codepage);
-            out += cpbuf;
+            int n = snprintf(cpbuf, sizeof cpbuf, "%u\t", (unsigned)db->codepage);
+            if (n > 0 && !out.append(cpbuf, (size_t)n)) return ERROR_NOT_ENOUGH_MEMORY;
         }
-        out += cp_encode(table_name, db->codepage);
+        if (!append_cp(table_name, db->codepage, false)) return ERROR_NOT_ENOUGH_MEMORY;
         for (size_t c : pcols) {
             if (t->cols[c].type & T_KEY) {
-                out.push_back('\t');
-                out += cp_encode(t->cols[c].name, db->codepage);
+                if (!out.append("\t", 1) || !append_cp(t->cols[c].name, db->codepage, false))
+                    return ERROR_NOT_ENOUGH_MEMORY;
             }
         }
-        out += "\r\n";
+        if (!out.append("\r\n", 2)) return ERROR_NOT_ENOUGH_MEMORY;
 
         /* Line 4+: rows */
         t->ensure_sorted(db.get());
         for (const auto &r : t->rows) {
             if (r->temporary) continue;
             for (size_t i = 0; i < pcols.size(); i++) {
-                if (i) out.push_back('\t');
+                if (i && !out.append("\t", 1)) return ERROR_NOT_ENOUGH_MEMORY;
                 size_t c = pcols[i];
                 int type = t->cols[c].type;
                 const Field &f = r->v[c];
@@ -459,42 +466,57 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
                         ustr key_part;
                         for (size_t k : pcols) {
                             if (t->cols[k].type & T_KEY) {
+                                const ustr &ks = r->v[k].str();
+                                size_t need = 0;
+                                if (__builtin_add_overflow(key_part.size(), ks.size() + (key_part.empty() ? 0u : 1u), &need) ||
+                                    !tt::try_str_reserve(key_part, need))
+                                    return ERROR_NOT_ENOUGH_MEMORY;
                                 if (!key_part.empty()) key_part.push_back(u'.');
-                                key_part += r->v[k].str();
+                                key_part += ks;
                             }
                         }
-                        ustr ibd_name = key_part + u".ibd";
+                        ustr ibd_name;
+                        size_t ibd_need = 0;
+                        if (__builtin_add_overflow(key_part.size(), (size_t)4, &ibd_need) ||
+                            !tt::try_str_reserve(ibd_name, ibd_need))
+                            return ERROR_NOT_ENOUGH_MEMORY;
+                        ibd_name = key_part;
+                        ibd_name += u".ibd";
                         if (!is_safe_filename_component(key_part) || !is_safe_filename_component(ibd_name))
                             return E_FUNCTION_FAILED;
-                        std::string sub_unix = unix_path(join_win_path(folder, table_name));
-                        std::string ibd_unix = unix_path(join_win_path(join_win_path(folder, table_name), ibd_name));
-                        pending_blobs.push_back({ std::move(blob), std::move(sub_unix), std::move(ibd_unix) });
-                        out += idt_escape(cp_encode(ibd_name, db->codepage));
+                        if (!append_cp(ibd_name, db->codepage, true)) return ERROR_NOT_ENOUGH_MEMORY;
+                        if (!tt::try_vec_grow(pending_blobs, pending_blobs.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
+                        pending_blobs.push_back({ std::move(blob), std::move(ibd_name) });
                     }
                 } else if (is_string(type)) {
-                    out += idt_escape(cp_encode(f.str(), db->codepage));
+                    if (!append_cp(f.str(), db->codepage, true)) return ERROR_NOT_ENOUGH_MEMORY;
                 } else {
                     char nbuf[32];
-                    snprintf(nbuf, sizeof nbuf, "%d", f.integer());
-                    out += nbuf;
+                    int n = snprintf(nbuf, sizeof nbuf, "%d", f.integer());
+                    if (n > 0 && !out.append(nbuf, (size_t)n)) return ERROR_NOT_ENOUGH_MEMORY;
                 }
             }
-            out += "\r\n";
+            if (!out.append("\r\n", 2)) return ERROR_NOT_ENOUGH_MEMORY;
         }
     }
 
-    for (const auto &pb : pending_blobs) {
-        if (!ensure_dir_unix(pb.sub_unix)) return E_FUNCTION_FAILED;
-        int bfd = -1;
-        uint64_t bsz = 0;
-        if (pb.blob->data.empty() && blob_fd_info(pb.blob.get(), &bfd, &bsz)) {
-            if (!export_fd_blob_to_file(bfd, bsz, pb.ibd_unix))
+    if (!pending_blobs.empty()) {
+        ustr sub_win = join_win_path(folder, table_name);
+        std::string sub_unix = unix_path(sub_win);
+        if (!ensure_dir_unix(sub_unix)) return E_FUNCTION_FAILED;
+        for (const auto &pb : pending_blobs) {
+            std::string ibd_unix = unix_path(join_win_path(sub_win, pb.ibd_name));
+            int bfd = -1;
+            uint64_t bsz = 0;
+            if (pb.blob->data.empty() && blob_fd_info(pb.blob.get(), &bfd, &bsz)) {
+                if (!export_fd_blob_to_file(bfd, bsz, ibd_unix))
+                    return E_FUNCTION_FAILED;
+            } else if (tt_save_replace(ibd_unix.c_str(), pb.blob->data.data(), pb.blob->data.size())) {
                 return E_FUNCTION_FAILED;
-        } else if (tt_save_replace(pb.ibd_unix.c_str(), pb.blob->data.data(), pb.blob->data.size())) {
-            return E_FUNCTION_FAILED;
+            }
         }
     }
-    return tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), out.data(), out.size()) ? E_FUNCTION_FAILED : ERROR_SUCCESS;
+    return tt_save_replace(unix_path(join_win_path(folder, filename)).c_str(), out.data() ? out.data() : "", out.size()) ? E_FUNCTION_FAILED : ERROR_SUCCESS;
 }
 
 UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)

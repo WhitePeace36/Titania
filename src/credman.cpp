@@ -648,7 +648,7 @@ void cred_write_gate_unwind(void *p)
 struct CredWriteGate {
     tt::UnwindUndo undo_;
     bool held_ = false;
-    CredWriteGate() : undo_(nullptr, cred_write_gate_unwind, /*at_end=*/true)
+    [[gnu::noinline]] void acquire()
     {
         tt::ScopedLock l(cred_lock);
         while (cred_write_busy) {
@@ -659,8 +659,7 @@ struct CredWriteGate {
         held_ = true;
         undo_.held((void *)1);
     }
-    bool locked() const { return held_; }
-    ~CredWriteGate()
+    [[gnu::noinline]] void release()
     {
         if (!held_) return;
         tt::ScopedLock l(cred_lock);
@@ -669,6 +668,10 @@ struct CredWriteGate {
         undo_.end();
         pthread_cond_broadcast(&cred_cv);
     }
+    __attribute__((always_inline)) CredWriteGate()
+        : undo_(nullptr, cred_write_gate_unwind, /*at_end=*/true) { acquire(); }
+    bool locked() const { return held_; }
+    __attribute__((always_inline)) ~CredWriteGate() { release(); }
     CredWriteGate(const CredWriteGate &) = delete;
     CredWriteGate &operator=(const CredWriteGate &) = delete;
 };

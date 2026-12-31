@@ -1891,11 +1891,13 @@ public:
         tt::ScopedLock l(source_lock_);
         return source != nullptr;
     }
-    void push_packet(AVPacket *p)
+    bool push_packet(AVPacket *p)
     {
+        if (!tt::try_deque_push_ok(packets)) return false;
         size_t sz = av_pkt_bytes(p);
         packets.push_back(p);
         packet_bytes += sz;
+        return true;
     }
     AVPacket *pop_packet()
     {
@@ -2786,18 +2788,25 @@ public:
             } else {
                 for (auto *s : streams_)
                     if (s->av_index == p->stream_index && s->active && !s->eos) {
-                        free_p.end();
-                        s->push_packet(p);
-                        return;
+                        if (s->push_packet(p)) {
+                            free_p.end();
+                            return;
+                        }
+                        break;
                     }
             }
         }
         free_p.end();
         av.av_packet_free(&p);
     }
+    struct DeliverDrop {
+        tt::IUnknown *token = nullptr;
+        IMFSample_ *smp = nullptr;
+        std::deque<SourceStream::SampleReq> reqs;
+    };
     /* answers `req` of `s` under io_lock_ (lock_ taken only around short state transitions);
-       appends tokens/samples to release outside lock_ */
-    void deliver_io(SourceStream *s, SourceStream::SampleReq req, std::vector<tt::IUnknown *> &drop)
+       stashes tokens/samples without allocating under lock_ so worker releases them off-lock */
+    void deliver_io(SourceStream *s, SourceStream::SampleReq req, DeliverDrop &drop)
     {
         AVPacket *p = nullptr;
         bool skipped = false;
@@ -2808,7 +2817,7 @@ public:
             {
                 tt::UnwindLock l(lock_);
                 if (state_ == SHUTDOWN) {
-                    if (req.token) drop.push_back(req.token);
+                    drop.token = req.token;
                     return;
                 }
                 if (!s->packets.empty()) {
@@ -2840,7 +2849,7 @@ public:
             if (p) av.av_packet_free(&p);
             tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) {
-                if (req.token) drop.push_back(req.token);
+                drop.token = req.token;
                 return;
             }
             if (req.thin != s->active_thin) {
@@ -2850,9 +2859,8 @@ public:
                 tv.lVal = s->active_thin ? 1 : 0;
                 s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
             }
-            if (req.token) drop.push_back(req.token);
-            for (auto &r : s->requests) if (r.token) drop.push_back(r.token);
-            s->requests.clear();
+            drop.token = req.token;
+            drop.reqs.swap(s->requests);
             s->eos = true;
             s->event(MEEndOfStream);
             bool all = true;
@@ -2872,8 +2880,8 @@ public:
         av.av_packet_free(&p);
         tt::UnwindLock l(lock_);
         if (state_ == SHUTDOWN) {
-            if (req.token) drop.push_back(req.token);
-            if (smp) drop.push_back(smp);
+            drop.token = req.token;
+            drop.smp = smp;
             return;
         }
         if (req.thin != s->active_thin && (!req.thin || skipped)) {
@@ -2885,14 +2893,14 @@ public:
         }
         tt::IUnknown *token = req.token;
         if (hr < 0) {   /* no memory for the sample: the stream fails as Windows' sources do */
-            if (token) drop.push_back(token);
+            drop.token = token;
             s->event(MEError_, hr);
             return;
         }
         if (key) smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
-        if (token) { smp->SetUnknown(MFSampleExtension_Token, token); drop.push_back(token); }
+        if (token) { smp->SetUnknown(MFSampleExtension_Token, token); drop.token = token; }
         s->event_unk(MEMediaSample, smp);
-        drop.push_back(smp);
+        drop.smp = smp;
     }
     static void worker_leave(void *p)
     {
@@ -2926,7 +2934,7 @@ public:
         tt::UnwindUndo ref_undo((void *)src, worker_unref_seh, /*at_end=*/false);
         tt::UnwindUndo w_undo((void *)src, worker_leave, /*at_end=*/true);
         for (;;) {
-            std::vector<tt::IUnknown *> drop;
+            DeliverDrop drop;
             bool done = false;
             {
                 tt::UnwindLock iol(src->io_lock_);
@@ -2946,9 +2954,12 @@ public:
                     if (req.token) tok_guard.give(req.token);
                 }
             }
-            if (!drop.empty()) {
+            if (drop.token || drop.smp || !drop.reqs.empty()) {
                 tt::CallRefs drefs;
-                for (auto *u : drop) drefs.hold(u, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
+                if (drop.token) drefs.hold(drop.token, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
+                if (drop.smp) drefs.hold(drop.smp, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
+                for (auto &r : drop.reqs)
+                    if (r.token) drefs.hold(r.token, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
             }
             src->drain_pending_close();
             if (done) break;

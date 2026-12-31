@@ -522,10 +522,48 @@ struct TraceHeapGuard {
 };
 
 struct TraceDbRef {
+    tt::UnwindUndo undo_;
     RTL_TRACE_DATABASE_ *db = nullptr;
-    explicit TraceDbRef(RTL_TRACE_DATABASE_ *d, bool allow_destroying = false)
-        : db(acquire_trace_db(d, allow_destroying) ? d : nullptr) {}
-    ~TraceDbRef() { release_trace_db(db); }
+    [[gnu::noinline]] void acquire(RTL_TRACE_DATABASE_ *d, bool allow_destroying)
+    {
+        tt::NoStop ns;
+        if (acquire_trace_db(d, allow_destroying)) {
+            db = d;
+            undo_.held(d);
+        }
+    }
+    [[gnu::noinline]] void release()
+    {
+        RTL_TRACE_DATABASE_ *d = db;
+        if (!d) return;
+        bool retired = false;
+        {
+            tt::NoStop ns;
+            db = nullptr;
+            undo_.end();
+            {
+                tt::PlainLock l(g_trace_db_lock);
+                if (--d->Refs == 0) {
+                    d->RetiredNext = g_retired_trace_dbs;
+                    g_retired_trace_dbs = d;
+                    retired = true;
+                }
+            }
+            if (retired) tt_retire_drain_mark(&g_trace_db_drain_hook);
+        }
+        if (retired) drain_retired_trace_dbs();
+    }
+    __attribute__((always_inline)) explicit TraceDbRef(RTL_TRACE_DATABASE_ *d, bool allow_destroying = false)
+        : undo_(nullptr, release_trace_db_undo, /*at_end=*/true)
+    {
+        acquire(d, allow_destroying);
+    }
+    __attribute__((always_inline)) ~TraceDbRef() { release(); }
+    __attribute__((always_inline)) void detach()
+    {
+        db = nullptr;
+        undo_.end();
+    }
     explicit operator bool() const { return db != nullptr; }
     TraceDbRef(const TraceDbRef &) = delete;
     TraceDbRef &operator=(const TraceDbRef &) = delete;
@@ -546,7 +584,6 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
         if (!g_sc) return false;
         void **guest_trace = *g_sc.get();
         memcpy(guest_trace, local_trace, trace_bytes);
-        tt::UnwindUndo db_guard(db, release_trace_db_undo, /*at_end=*/true);
         tt::UnwindUndo heap_guard(heap_p, trace_free_undo, false);
         tt::UnwindUndo guest_guard(g_sc.heap ? (void *)g_sc.get() : nullptr,
                                    [](void *p) { if (p) tt_heap_free(p); }, false);
@@ -557,7 +594,6 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
         }
         guest_guard.end();
         heap_guard.end();
-        db_guard.end();
         *out_hash = h;
         return true;
     }
@@ -565,7 +601,6 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
     void *guest_heap = tt_heap_alloc(trace_bytes, false);
     if (!guest_heap) return false;
     memcpy(guest_heap, local_trace, trace_bytes);
-    tt::UnwindUndo db_guard(db, release_trace_db_undo, /*at_end=*/true);
     tt::UnwindUndo heap_guard(heap_p, trace_free_undo, false);
     tt::UnwindUndo guest_guard(guest_heap, [](void *p) { if (p) tt_heap_free(p); }, false);
     ULONG h;
@@ -575,7 +610,6 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
     }
     guest_guard.end();
     heap_guard.end();
-    db_guard.end();
     tt_heap_free(guest_heap);
     *out_hash = h;
     return true;
@@ -843,15 +877,22 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
 
 static WINAPI BOOLEAN tt_RtlTraceDatabaseLock(RTL_TRACE_DATABASE_ *db)
 {
-    if (!acquire_trace_db(db, false)) return FALSE;
-    db->Lock.lock_blocking();
-    if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
-        db->Lock.unlock();
-        release_trace_db(db);
-        return FALSE;
+    if (!db) return FALSE;
+    TraceDbRef ref(db, false);
+    if (!ref) return FALSE;
+    tt::CallEntry lk(tt_call_mutex_unlock_unwind);
+    lk.lock(&db->Lock, &db->Lock, /*finish=*/false);
+    {
+        tt::NoStop ns;
+        if (__atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic) {
+            lk.unlock(&db->Lock);
+            return FALSE;
+        }
+        db->LockOwner = tt_cur_fiber_id_get();
+        db->LockDepth++;
+        lk.pop();
+        ref.detach();
     }
-    db->LockOwner = tt_cur_fiber_id_get();
-    db->LockDepth++;
     return TRUE;
 }
 

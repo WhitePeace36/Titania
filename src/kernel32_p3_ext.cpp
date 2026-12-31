@@ -395,7 +395,7 @@ static void dosdev_write_gate_unwind(void *p)
 struct DosDevWriteGate {
     tt::UnwindUndo undo_;
     bool held_ = false;
-    DosDevWriteGate() : undo_(nullptr, dosdev_write_gate_unwind, /*at_end=*/true)
+    [[gnu::noinline]] void acquire()
     {
         tt::ScopedLock l(g_dosdev_write_lock);
         while (g_dosdev_write_busy) {
@@ -406,8 +406,7 @@ struct DosDevWriteGate {
         held_ = true;
         undo_.held((void *)1);
     }
-    bool locked() const { return held_; }
-    ~DosDevWriteGate()
+    [[gnu::noinline]] void release()
     {
         if (!held_) return;
         tt::ScopedLock l(g_dosdev_write_lock);
@@ -418,6 +417,10 @@ struct DosDevWriteGate {
         undo_.end();
         pthread_cond_broadcast(&g_dosdev_write_cv);
     }
+    __attribute__((always_inline)) DosDevWriteGate()
+        : undo_(nullptr, dosdev_write_gate_unwind, /*at_end=*/true) { acquire(); }
+    bool locked() const { return held_; }
+    __attribute__((always_inline)) ~DosDevWriteGate() { release(); }
     DosDevWriteGate(const DosDevWriteGate &) = delete;
     DosDevWriteGate &operator=(const DosDevWriteGate &) = delete;
 };

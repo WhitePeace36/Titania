@@ -64,10 +64,7 @@ struct CallMutex {
     __attribute__((always_inline)) void lock_blocking()
     {
         if (__builtin_expect(try_lock(), 1)) return;
-        for (;;) {
-            NoStop s;
-            if (wait()) return;
-        }
+        lock_blocking_slow();
     }
     __attribute__((always_inline)) void unlock()
     {
@@ -81,6 +78,7 @@ struct CallMutex {
         if (__builtin_expect(try_lock(), 1)) return;
         wait_plain();
     }
+    WINAPI __attribute__((noinline, cold)) void lock_blocking_slow();
     WINAPI __attribute__((noinline, cold)) bool wait();   /* takes it. false: a stop came first and is due (tt_stop_due) */
     WINAPI __attribute__((noinline, cold)) bool wait_for_ms(unsigned ms);   /* bounded wait (ExitProcess loader-lock reclaim) */
     WINAPI __attribute__((noinline, cold)) void wait_plain();   /* at_end=true unwind callback lock without tt_nosuspend/tt_stop_due */
