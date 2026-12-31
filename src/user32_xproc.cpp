@@ -2004,12 +2004,9 @@ static uint64_t prefix_key(void)
     __atomic_store_n(&key, k, __ATOMIC_RELAXED);
     return k;
 }
-static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out)
+static constexpr uint32_t XMQ_BOTH_ = 4u;
+static void xm_list_emit(const std::vector<HWND> &list, std::vector<uint8_t> *out)
 {
-    std::vector<HWND> list;
-    pthread_mutex_lock(&win_lock);
-    if (!parent) sorted_children(NULL, list, (qflags & XMQ_MESSAGE_ONLY) != 0);
-    else if (tt_window_get(parent)) { if (qflags & XMQ_RECURSIVE) descendants(parent, list); else sorted_children(parent, list); }
     for (HWND h : list) {
         tt_window *w = tt_window_get(h);
         if (!w) continue;
@@ -2022,23 +2019,50 @@ static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out)
         if (!tt::checked_add(out->size(), need, &total) || !tt::try_vec_grow(*out, total)) break;
         put(*out, &e, sizeof e); put(*out, w->cls->name, e.ncls * 2u); put(*out, t, e.ntext * 2u);
     }
+}
+static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out)
+{
+    std::vector<HWND> list;
+    pthread_mutex_lock(&win_lock);
+    if (!parent && (qflags & XMQ_BOTH_)) {
+        sorted_children(NULL, list, false);
+        xm_list_emit(list, out);
+        xm_entry sep = {};
+        size_t total = 0;
+        if (tt::checked_add(out->size(), sizeof sep, &total) && tt::try_vec_grow(*out, total)) {
+            put(*out, &sep, sizeof sep);
+            list.clear();
+            sorted_children(NULL, list, true);
+            xm_list_emit(list, out);
+        }
+        pthread_mutex_unlock(&win_lock);
+        return;
+    }
+    if (!parent) sorted_children(NULL, list, (qflags & XMQ_MESSAGE_ONLY) != 0);
+    else if (tt_window_get(parent)) { if (qflags & XMQ_RECURSIVE) descendants(parent, list); else sorted_children(parent, list); }
+    xm_list_emit(list, out);
     pthread_mutex_unlock(&win_lock);
 }
-static bool xm_parse(const std::vector<uint8_t> &in, std::vector<xm_win> &out)
+static bool xm_parse(const std::vector<uint8_t> &in, std::vector<xm_win> &out, std::vector<xm_win> *msg_out = nullptr)
 {
+    std::vector<xm_win> *dst = &out;
     size_t o = 0;
     while (o + sizeof(xm_entry) <= in.size()) {
         xm_entry e; memcpy(&e, in.data() + o, sizeof e); o += sizeof e;
         if (o + (e.ncls + (size_t)e.ntext) * 2 > in.size()) return false;
+        if (!e.hwnd && !e.ncls && !e.ntext) {
+            if (msg_out) dst = msg_out;
+            continue;
+        }
         xm_win w; w.hwnd = (HWND)(uintptr_t)e.hwnd; w.tid = e.tid; w.style = e.style; w.parent = (HWND)(uintptr_t)e.parent;
         w.cls.assign((const WCHAR *)(in.data() + o), (const WCHAR *)(in.data() + o) + e.ncls); w.cls.push_back(0); o += e.ncls * 2u;
         w.text.assign((const WCHAR *)(in.data() + o), (const WCHAR *)(in.data() + o) + e.ntext); w.text.push_back(0); o += e.ntext * 2u;
-        out.push_back(std::move(w));
+        dst->push_back(std::move(w));
     }
     return true;
 }
 /* the windows of process pid (parent 0: its top-level ones), or of parent's owner */
-static void xm_windows(pid_t pid, HWND parent, uint32_t qflags, std::vector<xm_win> &out)
+static void xm_windows(pid_t pid, HWND parent, uint32_t qflags, std::vector<xm_win> &out, std::vector<xm_win> *msg_out = nullptr)
 {
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_LIST;
@@ -2051,13 +2075,19 @@ static void xm_windows(pid_t pid, HWND parent, uint32_t qflags, std::vector<xm_w
     bool ok = tt_xm_write(fd, &req, NULL, 0) && xm_wait_reply(fd, SMTO_BLOCK_, 1000, &rep, &data);
     tt_xm_release(fd, ok);
     if (!ok) tt_xm_unreachable(pid);
-    if (ok && !rep.status && (parent || rep.arg[0] == prefix_key())) xm_parse(data, out);   /* the top-level windows of this prefix only */
+    if (ok && !rep.status && (parent || rep.arg[0] == prefix_key())) xm_parse(data, out, msg_out);   /* the top-level windows of this prefix only */
 }
 void tt_user32::foreign_toplevels_ex(std::vector<xm_win> &out, bool msg_only)
 {
     std::vector<pid_t> pids;
     tt_xwin_pids(&pids);
     for (pid_t p : pids) xm_windows(p, NULL, msg_only ? XMQ_MESSAGE_ONLY : 0, out);
+}
+void tt_user32::foreign_toplevels_both(std::vector<xm_win> &top_out, std::vector<xm_win> &msg_out)
+{
+    std::vector<pid_t> pids;
+    tt_xwin_pids(&pids);
+    for (pid_t p : pids) xm_windows(p, NULL, XMQ_BOTH_, top_out, &msg_out);
 }
 void tt_user32::foreign_toplevels(std::vector<HWND> &out)
 {
@@ -2090,7 +2120,7 @@ void tt_user32::foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out)
     tt_xwin_pids(&pids);
     for (pid_t p : pids) {
         std::vector<xm_win> v;
-        xm_windows(p, NULL, 0, v); xm_windows(p, NULL, XMQ_MESSAGE_ONLY, v);
+        xm_windows(p, NULL, XMQ_BOTH_, v);
         for (const xm_win &w : v) if (w.tid == tid) out.push_back(w.hwnd);
         if (!out.empty()) return;   /* a thread lives in one process */
     }

@@ -1170,7 +1170,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         }
         pthread_mutex_lock(&win_lock);
         w->style = (w->style & ~WS_CHILD) | WS_POPUP;
-        w->parent = NULL; w->owner = owner;
+        w->parent = NULL; set_window_owner_locked(w, owner);
         w->zorder = --zorder_top;
         zlist_sync_locked(w);
         pthread_mutex_unlock(&win_lock);
@@ -1187,7 +1187,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
         pthread_mutex_lock(&win_lock);
         w->style = (w->style & ~WS_POPUP) | WS_CHILD;
-        w->parent = owner; w->owner = NULL;
+        w->parent = owner; set_window_owner_locked(w, NULL);
         w->zorder = ++zorder_bottom;
         zlist_sync_locked(w);
         pthread_mutex_unlock(&win_lock);
@@ -2568,7 +2568,7 @@ uint32_t tt_user32::cursor_epoch, tt_user32::lock_epoch;
 void tt_user32::set_pointer_locked(bool locked)
 {
     if (pointer_locked != locked) { cursor_moved_by_program(); __atomic_store_n(&lock_epoch, lock_epoch + 1, __ATOMIC_RELAXED); }
-    pointer_locked = locked;
+    __atomic_store_n(&pointer_locked, locked, __ATOMIC_RELEASE);
     locked_moved = false;
 }
 
@@ -2637,8 +2637,10 @@ static void pointer_motion(tt_window *w, double sx, double sy, uint32_t epoch)
     pointer_window = w;
     vcur_x = ox + sx; vcur_y = oy + sy;
     clamp_clip();
-    cursor_pos_store((LONG)vcur_x, (LONG)vcur_y);
+    LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
+    cursor_pos_store_locked(nx, ny);
     pthread_mutex_unlock(&input_state_lock);
+    mouse_move_record(nx, ny, in_send_input ? (ULONG_PTR)injected_extra : 0);
     post_mouse(w, WM_MOUSEMOVE, 0);
     track_motion();
 }
@@ -2651,6 +2653,7 @@ void tt_user_on_pointer_motion(tt_window *w, double sx, double sy)
  * not void a relative motion: a game that centres the cursor every frame would lose what the user moved meanwhile. */
 static void locked_motion(double dx, double dy, uint32_t epoch)
 {
+    if (!__atomic_load_n(&pointer_locked, __ATOMIC_ACQUIRE)) return;
     if (ll_waits_any(LL_MOUSE) && ll_defer({ [](const ll_event &e) { locked_motion(e.x, e.y, e.epoch); }, NULL, 0, 0, 0, 0, dx, dy, epoch }, LL_MOUSE, LL_ADD)) return;
     if (hooked(WH_MOUSE_LL_) || tt_shm_watch_has_other(3)) {
         pthread_mutex_lock(&input_state_lock);
@@ -2663,6 +2666,7 @@ static void locked_motion(double dx, double dy, uint32_t epoch)
             return;
     }
     tt_window *pw = NULL;
+    LONG rec_x = 0, rec_y = 0;
     pthread_mutex_lock(&input_state_lock);
     if (pointer_locked && pointer_window && epoch == lock_epoch) {
         POINT old = cursor_pos_get();
@@ -2670,13 +2674,17 @@ static void locked_motion(double dx, double dy, uint32_t epoch)
         clamp_clip();
         LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
         if (nx != old.x || ny != old.y) {
-            cursor_pos_store(nx, ny);
+            cursor_pos_store_locked(nx, ny);
+            rec_x = nx; rec_y = ny;
             locked_moved = true;
             pw = pointer_window;
         }
     }
     pthread_mutex_unlock(&input_state_lock);
-    if (pw) post_mouse(pw, WM_MOUSEMOVE, 0);
+    if (pw) {
+        mouse_move_record(rec_x, rec_y, in_send_input ? (ULONG_PTR)injected_extra : 0);
+        post_mouse(pw, WM_MOUSEMOVE, 0);
+    }
 }
 void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, bool absolute)
 {

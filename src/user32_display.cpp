@@ -445,16 +445,34 @@ struct disp_shm_mon {
 };
 struct disp_shm_table {
     uint64_t cookie;
+    uint64_t seq;   /* even: stable, odd: write in progress (seqlock for lock-free EnumDisplaySettings) */
     disp_shm_mon mon[16];
 };
+static_assert(offsetof(disp_shm_table, seq) == 8 && offsetof(disp_shm_table, mon) == 16, "32/64 SHM layout");
 static constexpr size_t DISP_SHM_HDR_SZ = offsetof(disp_shm_table, mon);
 static std::vector<disp_shm_mon> disp_local;
 static uint8_t *disp_shm_base = nullptr;
+static const disp_shm_table *disp_shm_hdr = nullptr;   /* permanent 1-page RO mapping for lock-free seq reads */
 static size_t disp_shm_cap = 0;
 static size_t disp_shm_map_bytes = 0;
 static bool disp_shm_inited = false;
 static int disp_shm_fd = -1;
 static uint32_t disp_my_tag = 0;
+static uint64_t disp_local_seq = 2;
+static uint64_t disp_synced_seq = 0;
+static uint32_t disp_synced_topo = 0;
+static uint32_t disp_synced_nmon = 0;
+static uint8_t disp_synced_dpi_aware = 2;
+static uint8_t disp_has_foreign_fs = 0;
+static uint64_t disp_fs_checked_100ns = 0;
+struct disp_reg_cache_entry {
+    uint32_t valid;
+    int32_t w, h, bpp;
+    uint16_t orient;
+};
+static std::vector<disp_reg_cache_entry> disp_reg_cache;   /* protected by disp_state_lock */
+static uint32_t disp_reg_any_valid = 0;
+static uint32_t mon_orient_nonzero = 0;
 
 /* Dynamic per-monitor display state (no fixed 16/64 monitor caps; leaf lock ordered strictly inside emu_mode_lock). */
 static pthread_mutex_t disp_state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -479,6 +497,7 @@ static void maybe_prune_disp_state(void)
     __atomic_store_n(&disp_state_topo, topo, __ATOMIC_RELEASE);
     for (auto it = mon_orient_map.begin(); it != mon_orient_map.end(); )
         it = it->first >= lim ? mon_orient_map.erase(it) : std::next(it);
+    __atomic_store_n(&mon_orient_nonzero, (uint32_t)mon_orient_map.size(), __ATOMIC_RELEASE);
     for (auto it = dc_boot_persist_set.begin(); it != dc_boot_persist_set.end(); )
         it = *it >= lim ? dc_boot_persist_set.erase(it) : std::next(it);
     for (auto it = dc_disable_virt_res_set.begin(); it != dc_disable_virt_res_set.end(); )
@@ -487,6 +506,7 @@ static void maybe_prune_disp_state(void)
 static uint32_t get_mon_orient(int mon)
 {
     if (mon < 0) return 0;
+    if (__builtin_expect(__atomic_load_n(&mon_orient_nonzero, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
     maybe_prune_disp_state();
     tt::ScopedLock l(disp_state_lock);
     auto it = mon_orient_map.find((uint32_t)mon);
@@ -500,6 +520,7 @@ static void set_mon_orient(int mon, uint32_t v)
     uint32_t k = (uint32_t)mon;
     if (v == 0) {
         mon_orient_map.erase(k);
+        __atomic_store_n(&mon_orient_nonzero, (uint32_t)mon_orient_map.size(), __ATOMIC_RELEASE);
         return;
     }
     auto it = mon_orient_map.find(k);
@@ -509,6 +530,7 @@ static void set_mon_orient(int mon, uint32_t v)
     }
     if (!tt::try_hash_insert_probe(mon_orient_map)) return;
     mon_orient_map.emplace(k, v);
+    __atomic_store_n(&mon_orient_nonzero, (uint32_t)mon_orient_map.size(), __ATOMIC_RELEASE);
 }
 static int get_dc_dpi_step(UINT id)
 {
@@ -622,7 +644,7 @@ static void disp_shm_init_locked(void)
     disp_shm_inited = true;
     disp_my_tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
     char name[96]; uint64_t cookie = 0;
-    if (tt_session_shm_name(name, sizeof name, "disp", &cookie) && disp_my_tag) {
+    if (tt_session_shm_name(name, sizeof name, "disp2", &cookie) && disp_my_tag) {
         int fd = tt_session_shm_open(name);
         if (fd >= 0) {
             struct stat st;
@@ -633,8 +655,14 @@ static void disp_shm_init_locked(void)
                         auto *hdr = reinterpret_cast<disp_shm_table *>(disp_shm_base);
                         if (hdr->cookie != cookie) {
                             memset(disp_shm_base + DISP_SHM_HDR_SZ, 0, disp_shm_cap * sizeof(disp_shm_mon));
+                            __atomic_store_n(&hdr->seq, 2ull, __ATOMIC_RELEASE);
                             __atomic_store_n(&hdr->cookie, cookie, __ATOMIC_RELEASE);
+                        } else if (__atomic_load_n(&hdr->seq, __ATOMIC_RELAXED) == 0) {
+                            __atomic_store_n(&hdr->seq, 2ull, __ATOMIC_RELEASE);
                         }
+                        void *hp = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+                        if (hp != MAP_FAILED)
+                            __atomic_store_n(&disp_shm_hdr, static_cast<const disp_shm_table *>(hp), __ATOMIC_RELEASE);
                         disp_shm_flock(fd, F_UNLCK);
                         return;
                     }
@@ -680,19 +708,67 @@ struct disp_shm_guard {
         tt_nosuspend_leave();
     }
 };
-static void disp_sync_mon_locked(int mon)
+static inline uint64_t disp_shm_seq_read_locked(void)
+{
+    if (disp_shm_fd >= 0 && disp_shm_base) {
+        auto *hdr = reinterpret_cast<disp_shm_table *>(disp_shm_base);
+        uint64_t s = __atomic_load_n(&hdr->seq, __ATOMIC_ACQUIRE);
+        if (s == 0 || (s & 1u)) {
+            /* Repair crashed writer or legacy zero sequence under F_WRLCK */
+            s = (s | 1u) + 1u;
+            __atomic_store_n(&hdr->seq, s, __ATOMIC_RELEASE);
+        }
+        return s;
+    }
+    return __atomic_load_n(&disp_local_seq, __ATOMIC_ACQUIRE);
+}
+static inline void disp_shm_bump_seq_locked(void)
+{
+    if (disp_shm_fd >= 0 && disp_shm_base) {
+        auto *hdr = reinterpret_cast<disp_shm_table *>(disp_shm_base);
+        uint64_t s = __atomic_load_n(&hdr->seq, __ATOMIC_RELAXED);
+        uint64_t next = ((s | 1u) + 1u);
+        if (next == 0) next = 2;
+        __atomic_store_n(&hdr->seq, next, __ATOMIC_RELEASE);
+    } else {
+        uint64_t next = __atomic_load_n(&disp_local_seq, __ATOMIC_RELAXED) + 2u;
+        if (next == 0) next = 2;
+        __atomic_store_n(&disp_local_seq, next, __ATOMIC_RELEASE);
+    }
+}
+static void disp_reg_cache_store_locked(int mon, const disp_shm_mon &sm)
+{
+    if (mon < 0) return;
+    tt::ScopedLock l(disp_state_lock);
+    size_t idx = (size_t)mon;
+    if (idx >= disp_reg_cache.size()) {
+        if (!tt::try_vec_grow(disp_reg_cache, idx + 1)) return;
+        disp_reg_cache.resize(idx + 1, disp_reg_cache_entry{});
+    }
+    disp_reg_cache[idx] = { sm.reg_valid, sm.reg_w, sm.reg_h, sm.reg_bpp, sm.reg_orient };
+    uint32_t any = 0;
+    for (const auto &e : disp_reg_cache) if (e.valid) { any = 1; break; }
+    __atomic_store_n(&disp_reg_any_valid, any, __ATOMIC_RELEASE);
+}
+static bool disp_sync_mon_locked(int mon, bool *saw_foreign_fs = nullptr)
 {
     disp_shm_mon *smp = disp_shm_slot_locked(mon);
-    if (!smp) return;
+    if (!smp) return false;
     disp_shm_mon &sm = *smp;
+    bool mutated = false;
     if (sm.fs_pid > 0 && sm.fs_pid != (int32_t)tt_self_pid()) {
         if (!tt_proc_alive_tag((pid_t)sm.fs_pid, sm.fs_tag)) {
             /* Fullscreen process exited: Win11 restores display to saved registry mode (or native). */
             sm.fs_pid = 0; sm.fs_tag = 0;
             if (sm.reg_valid) { sm.cur_w = sm.reg_w; sm.cur_h = sm.reg_h; sm.cur_bpp = sm.reg_bpp == 32 ? 0 : sm.reg_bpp; sm.cur_orient = sm.reg_orient; }
             else { sm.cur_w = sm.cur_h = sm.cur_bpp = 0; sm.cur_orient = 0; }
+            disp_shm_bump_seq_locked();
+            mutated = true;
+        } else if (saw_foreign_fs) {
+            *saw_foreign_fs = true;
         }
     }
+    disp_reg_cache_store_locked(mon, sm);
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     int ew = (sm.cur_w == nw && sm.cur_h == nh) ? 0 : sm.cur_w;
@@ -704,6 +780,42 @@ static void disp_sync_mon_locked(int mon)
         set_mon_orient(mon, eo);
         __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
     }
+    return mutated;
+}
+static void disp_sync_if_needed(int mon)
+{
+    uint32_t topo = tt_user_monitor_topology();
+    uint8_t dpi_aware = proc_dpi_aware() ? 1 : 0;
+    uint64_t synced = __atomic_load_n(&disp_synced_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(synced != 0 &&
+                         topo == __atomic_load_n(&disp_synced_topo, __ATOMIC_ACQUIRE) &&
+                         dpi_aware == __atomic_load_n(&disp_synced_dpi_aware, __ATOMIC_ACQUIRE) &&
+                         mon >= 0 && (uint32_t)mon < __atomic_load_n(&disp_synced_nmon, __ATOMIC_ACQUIRE), 1)) {
+        const disp_shm_table *hdr = __atomic_load_n(&disp_shm_hdr, __ATOMIC_ACQUIRE);
+        uint64_t cur_seq = hdr ? __atomic_load_n(&hdr->seq, __ATOMIC_ACQUIRE)
+                               : (disp_shm_fd < 0 ? __atomic_load_n(&disp_local_seq, __ATOMIC_ACQUIRE) : 0ull);
+        if (__builtin_expect(cur_seq == synced && (cur_seq & 1u) == 0, 1)) {
+            if (__builtin_expect(__atomic_load_n(&disp_has_foreign_fs, __ATOMIC_ACQUIRE) == 0, 1))
+                return;
+            uint64_t now = tt_monotonic_100ns();
+            uint64_t prev = __atomic_load_n(&disp_fs_checked_100ns, __ATOMIC_ACQUIRE);
+            if (now >= prev && (now - prev) < 2500000ull)   /* throttle foreign fs_pid /proc check to 250 ms */
+                return;
+        }
+    }
+    disp_shm_guard g;
+    int cnt = tt_wl_monitor_count();
+    int limit = std::max(cnt, mon + 1);
+    bool foreign_fs = false;
+    for (int i = 0; i < limit; i++)
+        disp_sync_mon_locked(i, &foreign_fs);
+    uint64_t seq = disp_shm_seq_read_locked();
+    __atomic_store_n(&disp_has_foreign_fs, foreign_fs ? 1 : 0, __ATOMIC_RELEASE);
+    if (foreign_fs) __atomic_store_n(&disp_fs_checked_100ns, tt_monotonic_100ns(), __ATOMIC_RELEASE);
+    __atomic_store_n(&disp_synced_topo, tt_user_monitor_topology(), __ATOMIC_RELEASE);
+    __atomic_store_n(&disp_synced_dpi_aware, proc_dpi_aware() ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&disp_synced_nmon, (uint32_t)limit, __ATOMIC_RELEASE);
+    __atomic_store_n(&disp_synced_seq, seq, __ATOMIC_RELEASE);
 }
 static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, DWORD flags)
 {
@@ -713,7 +825,7 @@ static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, 
     int w, h, bpp = 32;
     DWORD orient = 0;
     if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) {
-        { disp_shm_guard g; disp_sync_mon_locked(mon); }
+        disp_sync_if_needed(mon);
         m = tt_wl_monitor(mon);   /* (a new list) */
         w = monitor_w(m); h = monitor_h(m);
         int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
@@ -722,11 +834,15 @@ static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, 
     } else if (idx == (DWORD)-2 /* ENUM_REGISTRY_SETTINGS: saved registry mode, else native mode */) {
         int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
         w = nw; h = nh; bpp = 32;
-        disp_shm_guard g;
-        if (disp_shm_mon *sm = disp_shm_slot_locked(mon); sm && sm->reg_valid) {
-            if (sm->reg_w > 0 && sm->reg_h > 0) { w = sm->reg_w; h = sm->reg_h; }
-            if (sm->reg_bpp > 0) bpp = sm->reg_bpp;
-            orient = sm->reg_orient <= 3 ? sm->reg_orient : 0;
+        disp_sync_if_needed(mon);
+        if (__atomic_load_n(&disp_reg_any_valid, __ATOMIC_ACQUIRE)) {
+            tt::ScopedLock l(disp_state_lock);
+            if ((size_t)mon < disp_reg_cache.size() && disp_reg_cache[(size_t)mon].valid) {
+                const auto &rc = disp_reg_cache[(size_t)mon];
+                if (rc.w > 0 && rc.h > 0) { w = rc.w; h = rc.h; }
+                if (rc.bpp > 0) bpp = rc.bpp;
+                orient = rc.orient <= 3 ? rc.orient : 0;
+            }
         }
     } else if (flags & EDS_ROTATEDMODE_) {
         DWORD n = mode_count(mon);
@@ -736,7 +852,7 @@ static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, 
         if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     } else {
         if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
-        { disp_shm_guard g; disp_sync_mon_locked(mon); }
+        disp_sync_if_needed(mon);
         orient = get_mon_orient(mon);
         if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     }
@@ -821,6 +937,7 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
             sm->cur_w = w; sm->cur_h = hh; sm->cur_bpp = bpp; sm->cur_orient = (uint16_t)orient;
             if (fullscreen) { sm->fs_pid = (int32_t)tt_self_pid(); sm->fs_tag = disp_my_tag; }
             else { sm->fs_pid = 0; sm->fs_tag = 0; }
+            disp_shm_bump_seq_locked();
         }
         uint32_t prev_orient = get_mon_orient(mon);
         changed = (m->emu_w != w || m->emu_h != hh || m->emu_bpp != bpp || prev_orient != orient);
@@ -829,6 +946,7 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
             set_mon_orient(mon, orient);
             __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
         }
+        __atomic_store_n(&disp_synced_seq, 0ull, __ATOMIC_RELEASE);
     }
     if (!changed) return;
     TT_TRACE("display mode on %s: %dx%d %d bpp orient=%u (emulated via viewport)\n", m->name, eff_w, eff_h, eff_bpp, orient);
@@ -943,7 +1061,10 @@ static LONG change_display_settings_ex_w_inner(LPCWSTR dev, const DEVMODEW *dm, 
             sm->reg_h = hh ? hh : nh;
             sm->reg_bpp = bpp ? bpp : 32;
             sm->reg_orient = (uint16_t)orient;
+            disp_reg_cache_store_locked(mon, *sm);
+            disp_shm_bump_seq_locked();
         }
+        __atomic_store_n(&disp_synced_seq, 0ull, __ATOMIC_RELEASE);
     }
     if (!(flags & CDS_NORESET_)) apply_emu_mode(mon, w, hh, bpp, orient, (flags & CDS_FULLSCREEN_) != 0 && dm != nullptr);
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
@@ -1197,7 +1318,7 @@ static LONG query_display_config(UINT f, UINT max_paths, UINT max_modes, UINT *n
     bool internal = false;
     const DC_LUID dc_luid = get_dc_luid();
     for (UINT i = 0; i < n; i++) {
-        { disp_shm_guard g; disp_sync_mon_locked((int)i); }
+        disp_sync_if_needed((int)i);
         tt_monitor *m = tt_wl_monitor((int)i);
         tt_display_mon dm;
         tt_display_monitor((int)i, &dm);

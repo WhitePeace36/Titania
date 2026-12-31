@@ -438,14 +438,15 @@ namespace {
 /* Idle message connections belong to the process (MULTI-7: thread-local idle connections starved
  * the 65th thread against TT_XM_MAX_PEER_CONNS). Busy entries stay in the list so a nested send
  * never reuses the outer call's connection and tt_xm_release knows which fds are pooled. */
-struct xm_conn { pid_t pid; int fd; bool busy; uint32_t used; };
+struct xm_conn { pid_t pid; int fd; bool busy; uint32_t used; bool enumerate; };
 std::vector<xm_conn> *xm_pool;
 uint32_t xm_pool_clock;
 pthread_mutex_t xm_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr size_t XM_POOL_MAX_IDLE = 32;
 constexpr size_t XM_POOL_PEER_IDLE = 16;
+constexpr size_t XM_POOL_ENUM_PEER_IDLE = 2;
 
-int xm_pool_take_idle(pid_t pid, tt::UnwindUndo *on_fd = nullptr)
+int xm_pool_take_idle(pid_t pid, bool enumerate, tt::UnwindUndo *on_fd = nullptr)
 {
     int stale[XM_POOL_MAX_IDLE + 8];
     size_t nstale = 0;
@@ -465,6 +466,7 @@ int xm_pool_take_idle(pid_t pid, tt::UnwindUndo *on_fd = nullptr)
                 }
                 c.busy = true;
                 c.used = ++xm_pool_clock;
+                if (!enumerate) c.enumerate = false;
                 got = c.fd;
                 if (on_fd) on_fd->held((void *)(intptr_t)(got + 1));
                 break;
@@ -504,9 +506,39 @@ bool xm_skipped(pid_t pid)
     for (xm_bad &b : xm_bads) if (b.pid == pid && b.until > now) return true;
     return false;
 }
+struct xwin_pid_seen { uint32_t pid, tag; uint64_t until; };
+xwin_pid_seen xwin_pid_cache[32];
+unsigned xwin_pid_cache_next;
+pthread_mutex_t xwin_pid_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+bool xwin_pid_alive_cached(int slot, uint64_t w)
+{
+    uint32_t pid = (uint32_t)w;
+    uint32_t tag = __atomic_load_n(&table[slot].tag, __ATOMIC_ACQUIRE);
+    uint64_t now = xm_now_ms();
+    {
+        tt::ScopedLock l(xwin_pid_cache_lock);
+        for (const xwin_pid_seen &c : xwin_pid_cache)
+            if (c.pid == pid && c.tag == tag && now < c.until) return true;
+    }
+    if (!slot_alive_as(w, tag)) return false;
+    tt::ScopedLock l(xwin_pid_cache_lock);
+    xwin_pid_seen *dst = nullptr;
+    for (xwin_pid_seen &c : xwin_pid_cache)
+        if (c.pid == pid) { dst = &c; break; }
+    if (!dst) dst = &xwin_pid_cache[xwin_pid_cache_next++ % 32];
+    *dst = { pid, tag, now + 500 };
+    return true;
+}
+void xwin_pid_forget(pid_t pid)
+{
+    tt::ScopedLock l(xwin_pid_cache_lock);
+    for (xwin_pid_seen &c : xwin_pid_cache)
+        if (c.pid == (uint32_t)pid) c.until = 0;
+}
 }
 void tt_xm_unreachable(pid_t pid)
 {
+    xwin_pid_forget(pid);
     tt::ScopedLock l(xm_bad_lock);
     xm_bad *slot = NULL;
     for (xm_bad &b : xm_bads) if (b.pid == pid) slot = &b;
@@ -517,25 +549,20 @@ void tt_xm_unreachable(pid_t pid)
 int tt_xm_acquire(pid_t pid, bool enumerate, int *err, tt::UnwindUndo *on_fd)
 {
     *err = 0;
-    if (int fd = xm_pool_take_idle(pid, on_fd); fd >= 0) return fd;
-    /* enumeration: skips a process that did not answer lately, and keeps no connection (a process with many
-     * threads that each listed windows once would hold that many connections at the owner, up to its limit) */
+    if (int fd = xm_pool_take_idle(pid, enumerate, on_fd); fd >= 0) return fd;
+    /* enumeration: skips a process that did not answer lately, and caps idle pooled sockets per peer */
     if (enumerate && xm_skipped(pid)) { *err = 1460; return -1; }
     int fd = tt_hbroker_window_messages(pid, enumerate, err);
     if (fd < 0) {
         if (*err == 1816) {
-            if (int reuse = xm_pool_take_idle(pid, on_fd); reuse >= 0) { *err = 0; return reuse; }
+            if (int reuse = xm_pool_take_idle(pid, enumerate, on_fd); reuse >= 0) { *err = 0; return reuse; }
         }
         if (enumerate && *err != 1816) tt_xm_unreachable(pid);
         return -1;   /* (the limit: not unreachable) */
     }
-    if (enumerate) {
-        if (on_fd) { tt::NoStop ns; on_fd->held((void *)(intptr_t)(fd + 1)); }
-        return fd;
-    }
     tt::ScopedLock l(xm_pool_lock);
     if (!xm_pool) xm_pool = new (std::nothrow) std::vector<xm_conn>();
-    if (xm_pool) xm_pool->push_back({ pid, fd, true, ++xm_pool_clock });
+    if (xm_pool) xm_pool->push_back({ pid, fd, true, ++xm_pool_clock, enumerate });
     if (on_fd) on_fd->held((void *)(intptr_t)(fd + 1));
     return fd;
 }
@@ -556,13 +583,14 @@ void tt_xm_release(int fd, bool ok)
                 close_self = true;
             } else {
                 pid_t pid = (*xm_pool)[idx].pid;
+                bool is_enum = (*xm_pool)[idx].enumerate;
                 (*xm_pool)[idx].busy = false;
                 (*xm_pool)[idx].used = ++xm_pool_clock;
-                auto evict_oldest = [&](pid_t only_pid) {
+                auto evict_oldest = [&](pid_t only_pid, bool only_enum) {
                     size_t victim = xm_pool->size();
                     for (size_t i = 0; i < xm_pool->size(); i++) {
                         const xm_conn &c = (*xm_pool)[i];
-                        if (c.busy || (only_pid && c.pid != only_pid)) continue;
+                        if (c.busy || (only_pid && c.pid != only_pid) || (only_enum && !c.enumerate)) continue;
                         if (victim == xm_pool->size() || (int32_t)(c.used - (*xm_pool)[victim].used) < 0) victim = i;
                     }
                     if (victim < xm_pool->size()) {
@@ -571,12 +599,24 @@ void tt_xm_release(int fd, bool ok)
                         xm_pool->erase(xm_pool->begin() + (long)victim);
                     }
                 };
-                size_t peer_idle = 0, total_idle = 0;
+                size_t enum_peer_idle = 0, peer_idle = 0, total_idle = 0;
                 for (const xm_conn &c : *xm_pool) {
-                    if (!c.busy) { total_idle++; if (c.pid == pid) peer_idle++; }
+                    if (!c.busy) {
+                        total_idle++;
+                        if (c.pid == pid) {
+                            peer_idle++;
+                            if (c.enumerate) enum_peer_idle++;
+                        }
+                    }
                 }
-                while (peer_idle > XM_POOL_PEER_IDLE) { evict_oldest(pid); peer_idle--; total_idle--; }
-                while (total_idle > XM_POOL_MAX_IDLE) { evict_oldest(0); total_idle--; }
+                if (is_enum) {
+                    while (enum_peer_idle > XM_POOL_ENUM_PEER_IDLE) {
+                        evict_oldest(pid, true);
+                        enum_peer_idle--; peer_idle--; total_idle--;
+                    }
+                }
+                while (peer_idle > XM_POOL_PEER_IDLE) { evict_oldest(pid, false); peer_idle--; total_idle--; }
+                while (total_idle > XM_POOL_MAX_IDLE) { evict_oldest(0, false); total_idle--; }
             }
         }
     }
@@ -610,7 +650,7 @@ void tt_xwin_pids(std::vector<pid_t> *out)
         for (pid_t p : *out) if ((uint32_t)p == pid) { seen = true; break; }
         for (size_t k = 0; !seen && k < dead.size(); k++) seen = dead[k].first == pid && dead[k].second == table[i].tag;
         if (seen) continue;   /* (a dead owner with thousands of slots is asked about once) */
-        if (slot_alive(i, w)) out->push_back((pid_t)pid);
+        if (xwin_pid_alive_cached(i, w)) out->push_back((pid_t)pid);
         else dead.push_back({ pid, table[i].tag });
     }
 }
@@ -637,13 +677,26 @@ int tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool nonb
 }
 bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n) { return tt_xm_send(fd, h, data, n, false) > 0; }
 
+struct xm_read_buf {
+    uint8_t *p = nullptr;
+    size_t cap = 0;
+    ~xm_read_buf() { free(p); }
+};
+static thread_local xm_read_buf tl_xm_read_buf;
+
 bool tt_xm_read(int fd, tt_xm_hdr *h, tt::TryBuf *out)
 {
-    /* into a buffer that is not cleared first (bug: resizing the vector zero-filled 32 KiB per packet) */
+    /* reusable per-thread scratch buffer avoids per-packet 32 KiB malloc/free */
     size_t cap = sizeof *h + TT_XM_INLINE;
-    uint8_t *buf = (uint8_t *)malloc(cap);
     *out = tt::TryBuf();
-    if (!buf) return false;
+    if (tl_xm_read_buf.cap < cap) {
+        uint8_t *nb = (uint8_t *)malloc(cap);
+        if (!nb) return false;
+        free(tl_xm_read_buf.p);
+        tl_xm_read_buf.p = nb;
+        tl_xm_read_buf.cap = cap;
+    }
+    uint8_t *buf = tl_xm_read_buf.p;
     iovec v = { buf, cap };
     int mfd = -1, nfd = 0;
     const ssize_t r = tt_recv_fds(fd, &v, 1, &mfd, 1, &nfd, MSG_TRUNC);
@@ -675,7 +728,6 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, tt::TryBuf *out)
         }
     }
     if (mfd >= 0) close(mfd);
-    free(buf);
     if (!ok) *out = tt::TryBuf();
     return ok;
 }

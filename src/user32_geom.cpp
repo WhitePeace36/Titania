@@ -753,7 +753,8 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
     bool pre_notified_owned = skip_changing;
     if (!skip_changing && !(flags & SWP_NOZORDER) && !(flags & 0x0200 /* SWP_NOOWNERZORDER */) &&
         !w->parent && !tt_is_child(w) && !w->message_only &&
-        !(after == (HWND)(LONG_PTR)-2 && !(w->exstyle & 0x8u))) {
+        !(after == (HWND)(LONG_PTR)-2 && !(w->exstyle & 0x8u)) &&
+        __atomic_load_n(&total_owned_count, __ATOMIC_ACQUIRE) != 0) {
         tt::BoxVec<HWND> owned_notified;
         if (owned_notified.v) {
             collect_owned_windows(w, *owned_notified.v);
@@ -801,11 +802,17 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
             if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
                 eff_after = (HWND)0 /* HWND_TOP */;
         }
-        tt::BoxVec<HWND> late_owned;
-        z_changed = set_zorder(w, eff_after, no_own, (no_own || pre_notified_owned || !late_owned.v) ? nullptr : late_owned.v);
-        if (late_owned.v && !late_owned.v->empty()) {
-            notify_owned_changing(*late_owned.v);
-            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        bool want_late = !no_own && !pre_notified_owned && !w->parent && !tt_is_child(w) && !w->message_only &&
+                         __atomic_load_n(&total_owned_count, __ATOMIC_ACQUIRE) != 0;
+        if (want_late) {
+            tt::BoxVec<HWND> late_owned;
+            z_changed = set_zorder(w, eff_after, no_own, late_owned.v);
+            if (late_owned.v && !late_owned.v->empty()) {
+                notify_owned_changing(*late_owned.v);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            }
+        } else {
+            z_changed = set_zorder(w, eff_after, no_own, nullptr);
         }
     }
     RECT cur_pre = tt_rect_load(&w->rect);
@@ -912,9 +919,12 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
         foreground(w, false);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
-    tt::BoxVec<HWND> promoted_changed;
+    std::vector<HWND> *promoted_changed = nullptr;
+    tt::UnwindUndo promoted_undo(nullptr, [](void *p) { delete static_cast<std::vector<HWND> *>(p); });
     if (!(flags & SWP_NOZORDER) && !(flags & 0x0200 /* SWP_NOOWNERZORDER */) && wp.hwndInsertAfter == (HWND)(LONG_PTR)-1 &&
         !w->parent && !tt_is_child(w) && !w->message_only && w->owner) {
+        promoted_changed = new (std::nothrow) std::vector<HWND>();
+        promoted_undo.held(promoted_changed);
         HWND prev_h = h;
         HWND cur_own = w->owner;
         tt::BoxVec<HWND> seen_b;
@@ -935,9 +945,9 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
             if (!tt_window_get(h) || w->destroyed) return TRUE;
             tt_window *pw = tt_window_get(prev_h);
             if ((ow = tt_window_get(oh)) && !ow->destroyed && pw && !pw->destroyed) {
-                if (promote_topmost_owner(ow, pw) && promoted_changed.v &&
-                    tt::try_vec_grow(*promoted_changed.v, promoted_changed.v->size() + 1u))
-                    promoted_changed.v->push_back(oh);
+                if (promote_topmost_owner(ow, pw) && promoted_changed &&
+                    tt::try_vec_grow(*promoted_changed, promoted_changed->size() + 1u))
+                    promoted_changed->push_back(oh);
             }
             prev_h = oh;
             cur_own = next_own;
@@ -1003,12 +1013,15 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
     }
-    if (promoted_changed.v) {
-        for (HWND oh : *promoted_changed.v) {
+    if (promoted_changed) {
+        for (HWND oh : *promoted_changed) {
             if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed)
                 tt_user32_send_windowposchanged(ow, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x1800);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
+        promoted_undo.end();
+        delete promoted_changed;
+        promoted_changed = nullptr;
     }
     RECT fin_r = tt_rect_load(&w->rect), fin_c = tt_rect_load(&w->client);
     if (!w->maximized && !w->minimized &&
@@ -3507,7 +3520,11 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
          * owner chain): such an owner is refused and the old one stays */
         { int n = 0; for (tt_window *o = tt_window_get((HWND)v); o; o = tt_window_get(o->owner))
             if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
-        w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
+        {
+            tt::ScopedLock l(win_lock);
+            set_window_owner_locked(w, (HWND)v);
+        }
+        tt_wlhints_owner_changed(w); break;
     case GWL_ID: {
         /* a top-level window's ID slot holds its menu: a value that is no menu fails (Win11 26100) */
         if (v && !tt_is_child(w) && !::tt_menu_valid((HMENU)v)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return 0; }

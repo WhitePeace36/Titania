@@ -43,6 +43,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1439,12 +1440,86 @@ static pthread_mutex_t devs_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_hid_dev *> devs;
 static char root_sys[512], root_dev[512];
 static pthread_once_t root_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t hid_ino_lock = PTHREAD_MUTEX_INITIALIZER;
+static int hid_ino = -1, hid_dev_wd = -1, hid_sys_wd = -1;
+static uint64_t hid_dirty_gen = 1, hid_clean_gen = 0;
+static tt_si_source hid_last_si;
+static bool hid_has_last_si = false;
+
+static void hid_try_arm_inotify_locked(void)
+{
+    if (hid_ino < 0) hid_ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (hid_ino < 0) return;
+    constexpr uint32_t m = IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM;
+    if (hid_dev_wd < 0) hid_dev_wd = inotify_add_watch(hid_ino, root_dev, m);
+    if (hid_sys_wd < 0) hid_sys_wd = inotify_add_watch(hid_ino, root_sys, m);
+}
+static bool hid_drain_inotify_dirty(void)
+{
+    tt::ScopedLock l(hid_ino_lock);
+    if (hid_dev_wd < 0) {
+        hid_try_arm_inotify_locked();
+        if (hid_dev_wd < 0) return true;   /* cannot watch: force full scan */
+    }
+    alignas(struct inotify_event) char buf[4096];
+    bool changed = false;
+    for (;;) {
+        ssize_t n;
+        do { n = read(hid_ino, buf, sizeof buf); } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+        for (ssize_t off = 0; off < n; ) {
+            auto *ev = reinterpret_cast<const struct inotify_event *>(buf + off);
+            if (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED)) {
+                if (ev->mask & IN_IGNORED) {
+                    if (ev->wd == hid_dev_wd) hid_dev_wd = -1;
+                    if (ev->wd == hid_sys_wd) hid_sys_wd = -1;
+                }
+                changed = true;
+            } else if (ev->wd == hid_sys_wd) {
+                changed = true;
+            } else if (ev->wd == hid_dev_wd && ev->len && !strncmp(ev->name, "hidraw", 6)) {
+                changed = true;
+            }
+            off += (ssize_t)sizeof(*ev) + ev->len;
+        }
+    }
+    if (changed) __atomic_add_fetch(&hid_dirty_gen, 1, __ATOMIC_ACQ_REL);
+    return false;
+}
+static bool hid_si_read_env(void **env, void **ver)
+{
+    void *pp = nullptr;
+    return tt_peb && tt_probe_peek_copy(&pp, tt_peb + PEB_ProcessParameters, sizeof pp) && pp &&
+           tt_probe_peek_copy(env, &((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, sizeof *env) &&
+           tt_probe_peek_copy(ver, &((RTL_USER_PROCESS_PARAMETERS *)pp)->EnvironmentVersion, sizeof *ver);
+}
+static tt_si_source hid_si_source_now(void)
+{
+    tt_si_source s;
+    if (!hid_si_read_env(&s.env, &s.version)) s.env = nullptr;
+    if (tt_si_getenv("SteamVirtualGamepadInfo", s.file)) s.file_id = tt_si_file_id_of(s.file.c_str());
+    return s;
+}
+static bool hid_si_unchanged(void)
+{
+    tt_si_source snap;
+    {
+        tt::ScopedLock l(hid_ino_lock);
+        if (!hid_has_last_si) return false;
+        snap = hid_last_si;
+    }
+    void *e = nullptr, *v = nullptr;
+    if (!snap.env || !hid_si_read_env(&e, &v) || e != snap.env || v != snap.version) return false;
+    return snap.file.empty() || tt_si_file_id_of(snap.file.c_str()) == snap.file_id;
+}
 static void root_init(void)
 {
     std::string r;
     tt_si_getenv("TITANIA_HID_ROOT", r);
     snprintf(root_sys, sizeof root_sys, "%s/sys/class/hidraw", r.c_str());
     snprintf(root_dev, sizeof root_dev, "%s/dev", r.c_str());
+    tt::ScopedLock l(hid_ino_lock);
+    hid_try_arm_inotify_locked();
 }
 const char *tt_hid_dev_dir(void) { pthread_once(&root_once, root_init); return root_dev; }
 
@@ -1594,7 +1669,12 @@ static uint64_t g_published_gen = 0; /* protected by devs_lock: latest published
 int tt_hid_refresh(void)
 {
     pthread_once(&root_once, root_init);
+    bool force_scan = hid_drain_inotify_dirty();
+    uint64_t dirty_snap = __atomic_load_n(&hid_dirty_gen, __ATOMIC_ACQUIRE);
+    if (!force_scan && dirty_snap == __atomic_load_n(&hid_clean_gen, __ATOMIC_ACQUIRE) && hid_si_unchanged())
+        return tt_hid_count();
     uint64_t my_gen = __atomic_add_fetch(&g_refresh_gen, 1, __ATOMIC_ACQ_REL);
+    tt_si_source cur_si = hid_si_source_now();
     std::vector<std::string> names;
     if (DIR *dir = opendir(root_sys)) {
         struct dirent *e;
@@ -1675,8 +1755,17 @@ int tt_hid_refresh(void)
             }
             for (size_t i = 0; i < devs.size(); i++)
                 if (!seen[i] && !devs[i]->evdev) __atomic_store_n(&devs[i]->present, false, __ATOMIC_RELEASE);
+            if (!force_scan) {
+                uint64_t prev = __atomic_load_n(&hid_clean_gen, __ATOMIC_RELAXED);
+                while (dirty_snap > prev && !__atomic_compare_exchange_n(&hid_clean_gen, &prev, dirty_snap, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+            }
         }
         count = (int)devs.size();
+    }
+    {
+        tt::ScopedLock l(hid_ino_lock);
+        hid_last_si = std::move(cur_si);
+        hid_has_last_si = true;
     }
     for (tt_hid_dev *f : found) if (f) free_dev(f);
     return count;
@@ -1828,8 +1917,62 @@ struct tt_hidh {
         sync *next_drop;
     };
     std::vector<sync *> syncs;
+    /* Atomic-fast-path completion fence (avoids re-acquiring h->m per HID report when no cancel/close waits). */
+    struct HidCompleting {
+        uint32_t under_way = 0, waiters = 0;
+        pthread_mutex_t *wait_m = nullptr;
+
+        static void undo_waiter(void *arg)
+        {
+            auto *self = static_cast<HidCompleting *>(arg);
+            if (!self) return;
+            pthread_mutex_t *m = __atomic_load_n(&self->wait_m, __ATOMIC_ACQUIRE);
+            if (!m) return;
+            tt::PlainLock l(*m);
+            if (self->waiters) __atomic_sub_fetch(&self->waiters, 1u, __ATOMIC_RELEASE);
+        }
+        void begin()
+        {
+            tt_nosuspend_enter();
+            __atomic_add_fetch(&under_way, 1u, __ATOMIC_RELAXED);
+        }
+        void end_locked(pthread_cond_t *c)
+        {
+            if (__atomic_sub_fetch(&under_way, 1u, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&waiters, __ATOMIC_SEQ_CST) != 0)
+                pthread_cond_broadcast(c);
+            tt_nosuspend_leave();
+        }
+        void end_unlocked(pthread_cond_t *c, pthread_mutex_t *m)
+        {
+            if (__atomic_sub_fetch(&under_way, 1u, __ATOMIC_SEQ_CST) == 0 &&
+                __builtin_expect(__atomic_load_n(&waiters, __ATOMIC_SEQ_CST) != 0, 0)) {
+                pthread_mutex_lock(m);
+                if (__atomic_load_n(&under_way, __ATOMIC_RELAXED) == 0 && waiters)
+                    pthread_cond_broadcast(c);
+                pthread_mutex_unlock(m);
+            }
+            tt_nosuspend_leave();
+        }
+        void wait(pthread_cond_t *c, pthread_mutex_t *m)
+        {
+            if (!__atomic_load_n(&under_way, __ATOMIC_ACQUIRE)) return;
+            pthread_mutex_unlock(m);
+            tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
+            pthread_mutex_lock(m);
+            if (__atomic_load_n(&under_way, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&waiters, 1u, __ATOMIC_SEQ_CST);
+                u.held(this);
+                while (__atomic_load_n(&under_way, __ATOMIC_SEQ_CST) && !tt_process_only_exiter())
+                    tt_cond_wait_look(c, m);
+                __atomic_sub_fetch(&waiters, 1u, __ATOMIC_RELEASE);
+                u.end();
+            }
+        }
+    };
     bool dead, stop;
-    tt_completing completing;
+    HidCompleting completing;
     int stop_fd;
     pthread_t th;
     bool th_started;
@@ -1878,16 +2021,21 @@ static void hid_drain_in_flight(tt_hidh *h)
     h->completing.wait(&h->c, &h->m);
     pthread_mutex_unlock(&h->m);
 }
-/* takes one input report, with the report ID first (0 without IDs), into buf (cap + 1 bytes), filled up with zeros to len. 0: none, or
- * one of another collection, -1: unplugged */
-static int take_report(int fd, bool numbered, const uint8_t *ids, uint32_t len, uint8_t *buf, size_t cap)
+/* takes one input report, with the report ID first (0 without IDs), into buf (cap + 1 bytes), filled up with zeros to len.
+ * 1: report ready, 0: EAGAIN (none available), 2: report of another collection, -1: unplugged */
+static int take_report_ex(int fd, bool numbered, const uint8_t *ids, uint32_t len, uint8_t *buf, size_t cap, bool nb_sock)
 {
+    uint8_t *dst = numbered ? buf : buf + 1;
     ssize_t r;
-    do r = read(fd, numbered ? buf : buf + 1, cap); while (r < 0 && errno == EINTR);
-    if (r < 0 && errno == EAGAIN) return 0;
+    if (nb_sock) {
+        do r = recv(fd, dst, cap, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    } else {
+        do r = read(fd, dst, cap); while (r < 0 && errno == EINTR);
+    }
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
     if (r <= 0) return -1;
     if (!numbered) { buf[0] = 0; r++; }
-    if (!has_id(ids, buf[0])) return 0;
+    if (!has_id(ids, buf[0])) return 2;
     if ((uint32_t)r < len) memset(buf + r, 0, len - (size_t)r);
     return 1;
 }
@@ -1897,37 +2045,47 @@ static void *reader(void *arg)
     tt_hidh *h = (tt_hidh *)arg;
     size_t cap = std::max<size_t>(4096, h->len[0]);
     std::vector<uint8_t> buf(cap + 1);
-    for (;;) {
+    bool fd_nonblock = false;
+    if (!h->sock) {
+        int fl = fcntl(h->fd, F_GETFL, 0);
+        if (fl >= 0 && ((fl & O_NONBLOCK) || fcntl(h->fd, F_SETFL, fl | O_NONBLOCK) == 0))
+            fd_nonblock = true;
+    }
+    bool eof = false;
+    for (; !eof;) {
         struct pollfd pf[2] = { { h->fd, POLLIN, 0 }, { h->stop_fd, POLLIN, 0 } };
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
         if (pf[1].revents) break;
         uint32_t L = h->len[0];
-        int r = take_report(h->fd, h->numbered, h->ids[0], L, buf.data(), cap);
-        if (r < 0) break;
-        if (!r) continue;
-        pthread_mutex_lock(&h->m);
-        if (!h->pending.empty()) {
-            tt_hidh::pend p = h->pending.front();
-            h->pending.pop_front();
-            h->completing.begin();
-            pthread_mutex_unlock(&h->m);
-            if (tt_poke_copy(p.buf, buf.data(), L))
-                hid_finish_pend(h->obj, p, 0, L);
-            else
-                hid_finish_pend(h->obj, p, (DWORD)STATUS_ACCESS_VIOLATION, 0);
+        int max_burst = (fd_nonblock || h->sock) ? 16 : 1;
+        for (int burst = 0; burst < max_burst; burst++) {
+            if (burst > 0 && __atomic_load_n(&h->stop, __ATOMIC_RELAXED)) { eof = true; break; }
+            int r = take_report_ex(h->fd, h->numbered, h->ids[0], L, buf.data(), cap, burst > 0 && h->sock);
+            if (r < 0) { eof = true; break; }
+            if (r == 0) break;
+            if (r == 2) continue;
             pthread_mutex_lock(&h->m);
-            h->completing.end(&h->c);
+            if (!h->pending.empty()) {
+                tt_hidh::pend p = h->pending.front();
+                h->pending.pop_front();
+                h->completing.begin();
+                pthread_mutex_unlock(&h->m);
+                if (tt_poke_copy(p.buf, buf.data(), L))
+                    hid_finish_pend(h->obj, p, 0, L);
+                else
+                    hid_finish_pend(h->obj, p, (DWORD)STATUS_ACCESS_VIOLATION, 0);
+                h->completing.end_unlocked(&h->c, &h->m);
+                continue;
+            }
+            if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
+            memcpy(h->ring + ((h->head + h->count) % h->nbuf) * L, buf.data(), L);
+            h->count++;
+            if (!h->syncs.empty()) {
+                if (__atomic_load_n(&h->completing.waiters, __ATOMIC_RELAXED)) pthread_cond_broadcast(&h->c);
+                else pthread_cond_signal(&h->c);
+            }
             pthread_mutex_unlock(&h->m);
-            continue;
         }
-        if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
-        memcpy(h->ring + ((h->head + h->count) % h->nbuf) * L, buf.data(), L);
-        h->count++;
-        if (!h->syncs.empty()) {
-            if (h->completing.waiters) pthread_cond_broadcast(&h->c);
-            else pthread_cond_signal(&h->c);
-        }
-        pthread_mutex_unlock(&h->m);
     }
     pthread_mutex_lock(&h->m);
     h->dead = true;
@@ -1939,9 +2097,7 @@ static void *reader(void *arg)
     pthread_mutex_unlock(&h->m);
     if (!left.empty()) {
         for (auto &p : left) hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
-        pthread_mutex_lock(&h->m);
-        h->completing.end(&h->c);
-        pthread_mutex_unlock(&h->m);
+        h->completing.end_unlocked(&h->c, &h->m);
     }
     return NULL;
 }
@@ -2029,9 +2185,7 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
             else st = (DWORD)STATUS_ACCESS_VIOLATION;
         }
         hid_finish_pend(d.obj, d.p, st, len);
-        pthread_mutex_lock(&d.h->m);
-        d.h->completing.end(&d.h->c);
-        pthread_mutex_unlock(&d.h->m);
+        d.h->completing.end_unlocked(&d.h->c, &d.h->m);
         tt_object_release(d.obj);
     };
     for (size_t i = 0; i < nsbo; i++) finish(sbo[i]);
@@ -2076,7 +2230,7 @@ static void *writer(void *arg)
             pthread_mutex_unlock(&h->m);
             hid_finish_pend(h->obj, p, st, e ? 0 : (DWORD)h->len[1]);
             pthread_mutex_lock(&h->m);
-            h->completing.end(&h->c);
+            h->completing.end_locked(&h->c);
         }
         if (h->wstop && (e || tt_monotonic_100ns() >= h->wend)) break;   /* closing: a dead device, or one slower than the program */
     }
@@ -2135,7 +2289,8 @@ int tt_hid_open_node(int dev)
 }
 int tt_hid_read_node(int fd, int dev, const tt_hid_coll &c, uint8_t *buf)
 {
-    return take_report(fd, tt_hid_get(dev)->numbered, c.ids[0], c.len[0], buf, TT_HID_REPORT_MAX - 1);
+    int r = take_report_ex(fd, tt_hid_get(dev)->numbered, c.ids[0], c.len[0], buf, TT_HID_REPORT_MAX - 1, false);
+    return r == 1 ? 1 : (r < 0 ? -1 : 0);
 }
 
 /* CONF-14: synthetic mouse/keyboard HID descriptors backing virtual K_HID nodes (di < 0) so CreateFile
@@ -2659,7 +2814,7 @@ bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
     pthread_mutex_unlock(&h->m);
     for (auto &p : hit) hid_finish_pend(o, p, ST_CANCELLED, 0);
     pthread_mutex_lock(&h->m);
-    if (!hit.empty()) h->completing.end(&h->c);
+    if (!hit.empty()) h->completing.end_locked(&h->c);
     h->completing.wait(&h->c, &h->m);
     pthread_mutex_unlock(&h->m);
     return any || !hit.empty();
@@ -2721,7 +2876,7 @@ void tt_hid_thread_gone(uint64_t thread)
                     }
                     q->erase(q->begin() + (ptrdiff_t)qw, q->end());
                 }
-                if (h->completing.under_way && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
+                if (__atomic_load_n(&h->completing.under_way, __ATOMIC_ACQUIRE) && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
                     to_drain.push_back(h->obj);
             }
             pthread_mutex_unlock(&h->m);
@@ -2730,9 +2885,7 @@ void tt_hid_thread_gone(uint64_t thread)
     for (auto &p : hit) {
         hid_finish_pend(p.first, p.second, ST_CANCELLED, 0);
         tt_hidh *h = p.first->u.file.hid;
-        pthread_mutex_lock(&h->m);
-        h->completing.end(&h->c);
-        pthread_mutex_unlock(&h->m);
+        h->completing.end_unlocked(&h->c, &h->m);
         tt_object_release(p.first);
     }
     for (tt_object *o : to_drain) { hid_drain_in_flight(o->u.file.hid); tt_object_release(o); }

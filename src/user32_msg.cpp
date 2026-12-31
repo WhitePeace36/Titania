@@ -789,6 +789,7 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
     if (!q || q == &dead_queue) return;
+    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) return;
     msgq_lock(q);
     uint16_t dropped_qs = msgq_drop_if(q, [&](int i) {
         if ((q->e[i].qs & QS_INTERNAL_) || q->e[i].msg.hwnd != h) return false;
@@ -2332,7 +2333,7 @@ static WINAPI __attribute__((noinline)) UINT_PTR timer_set_q(struct tt_msgq *q, 
         ts->by_key.emplace(timer_key{ h, id, sys }, t);
         timer_hwnd_link(ts, t);
         timer_proc_inc(ts, proc);
-        q->timer_count++;
+        __atomic_store_n(&q->timer_count, q->timer_count + 1, __ATOMIC_RELEASE);
     } else {
         uint64_t prev_due = t->due;
         if (t->proc != proc) {
@@ -2395,7 +2396,7 @@ static WINAPI __attribute__((noinline)) bool timer_kill_q(struct tt_msgq *q, HWN
             timer_proc_dec(ts, t->proc);
             heap_remove(ts->heap, t->heap_idx);
             free(t);
-            if (q->timer_count > 0) q->timer_count--;
+            if (q->timer_count > 0) __atomic_store_n(&q->timer_count, q->timer_count - 1, __ATOMIC_RELEASE);
             purge_materialized_timer_locked(q, h, id, sys);
             timers_changed_locked(q);
             removed = true;
@@ -2435,6 +2436,7 @@ void tt_timers_window_destroyed(tt_thread *th, HWND h)
     queue_ref ref(th);
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return;
+    if (__builtin_expect(__atomic_load_n(&q->timer_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
     msgq_lock(q);
     if (tt_timer_store *ts = q->timer_store) {
         auto it = ts->by_hwnd.find(h);
@@ -2447,7 +2449,7 @@ void tt_timers_window_destroyed(tt_thread *th, HWND h)
                 timer_proc_dec(ts, t->proc);
                 heap_remove(ts->heap, t->heap_idx);
                 free(t);
-                if (q->timer_count > 0) q->timer_count--;
+                if (q->timer_count > 0) __atomic_store_n(&q->timer_count, q->timer_count - 1, __ATOMIC_RELEASE);
                 t = next;
             }
             timers_changed_locked(q);

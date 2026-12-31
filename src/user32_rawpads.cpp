@@ -136,7 +136,7 @@ static const tt_hid_dev *identify(raw_pad &p, const tt_joy_info &j, int *dev, in
     p.usage = tt_hid_pad_usage(&j);
     return nullptr;
 }
-static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the pad is read */
+static raw_pad_ref make_pad(const tt_joy_info &j, bool allow_defer = true)   /* null: it is open how the pad is read */
 {
     raw_pad_ref p = tt::try_make_shared<raw_pad>();
     if (!p) return nullptr;
@@ -144,9 +144,12 @@ static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the 
     char node[512];
     const tt_hid_dev *d = identify(*p, j, &dev, &coll);
     if (int r = d && tt_hid_copy_node(dev, node, sizeof node) ? node_readable(node) : 0) {
-        if (r < 0) return nullptr;
-        p->dev = dev; p->coll = &d->coll[coll];
-        return p;
+        if (r < 0) {
+            if (allow_defer) return nullptr;
+        } else {
+            p->dev = dev; p->coll = &d->coll[coll];
+            return p;
+        }
     }
     p->info = j;
     tt_joy_layout_of(&j, &p->layout);
@@ -195,32 +198,22 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
 std::vector<raw_pad_ref> tt_user32::raw_pads_known(void) { tt::ScopedLock l(pads_lock); return pads; }
 raw_pad_ref tt_user32::raw_pad_of(const tt_joy_info &j, bool described)
 {
-    bool coming = true;
-    uint64_t deadline = 0;
-    uint32_t delay_us = 1000;
-    for (int i = 0; ; i++) {
-        for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
-        if (!described) {
-            raw_pad_ref p = tt::try_make_shared<raw_pad>();
-            if (!p) return nullptr;
-            int dev, coll;
-            identify(*p, j, &dev, &coll);
-            return p;
-        }
-        if (!coming) return nullptr;
-        if (i) {
-            uint64_t now = tt_monotonic_100ns();
-            if (!deadline) deadline = now + 20000000ull;   /* 2 s ceiling */
-            if (now >= deadline) return nullptr;
-            uint64_t rem_us = (deadline - now + 9) / 10;
-            uint32_t sleep_us = rem_us < delay_us ? (uint32_t)rem_us : delay_us;
-            struct timespec ts = { (time_t)(sleep_us / 1000000u), (long)((sleep_us % 1000000u) * 1000u) };
-            nanosleep(&ts, NULL);
-            if (delay_us < 25000) delay_us = delay_us * 2 > 25000 ? 25000 : delay_us * 2;
-        }
-        tt::ScopedLock s(look_lock);
-        coming = look_locked();
+    for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
+    if (!described) {
+        raw_pad_ref p = tt::try_make_shared<raw_pad>();
+        if (!p) return nullptr;
+        int dev, coll;
+        identify(*p, j, &dev, &coll);
+        return p;
     }
+    {
+        tt::ScopedLock s(look_lock);
+        look_locked();
+    }
+    for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
+    /* Do not stall calling thread in nanosleep during udev's transient permission window:
+     * synthesize evdev descriptor immediately while tt-rawpads settles the hidraw node off-thread. */
+    return make_pad(j, false);
 }
 void tt_user32::raw_pads_look(void)
 {

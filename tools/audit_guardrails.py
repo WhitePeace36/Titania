@@ -7137,7 +7137,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'window messages between processes | include/xwindow.h | - | tt_xm_hdr XM_* XC_* XMF_* XMQ_* | 1766c36c80c6',
     'embedded windows and frames of others | include/xwindow.h | - | tt_xwin_info tt_xp_msg tt_xp_formats XP_* XPP_* XPF_* XPB_* XE_* | f6f99b4a74a8',
     'atoms | src/atom.cpp | "atoms" | shared_file shared_bucket name_hash GLOBAL_ATOM_FIRST USER_ATOM_FIRST TOKEN_BASE WORD_* TABLE_INIT | e52705b1ae1e',
-    'display modes | src/user32_display.cpp | "disp" | disp_shm_table | 91255f35324f',
+    'display modes | src/user32_display.cpp | "disp2" | disp_shm_table | 8ec7d7633c5a',
     'input state | src/user32_input.cpp | "u32input5" | shm_input_state | d9ab419886e0',
     'clipboard | src/clipboard.cpp | CLIP_SHM_NAME="clipboard2" | ShmClipHdr ShmClipItem SHM_* CLIP_SHM_F_* CLIP_SHM_MAGIC | 64f4a100aee0',
     'cursors | src/cursoricon.cpp | SHM_CUR_MAGIC=0x54544332u | shm_cursor_table shm_cursor_slot shm_proc_slot shm_cursor_blob_hdr | 4219ce6db2d9',

@@ -2927,6 +2927,75 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
     return true;
 }
 
+/* Per-thread refcounted cache of recently seen subclass_chain pointers: eliminates global chains_rw
+ * + hash lookup on every message while keeping 100% UAF safety via counted chain_ref ownership. */
+struct SubclassTlsCache {
+    static constexpr size_t N = 4;
+    struct Slot { HWND h = NULL; subclass_chain *c = nullptr; } slots[N];
+    size_t next = 0;
+
+    subclass_chain *lookup_ref(HWND h)
+    {
+        for (size_t i = 0; i < N; i++) {
+            if (slots[i].h == h && slots[i].c) {
+                chain_ref(slots[i].c);
+                return slots[i].c;
+            }
+        }
+        return nullptr;
+    }
+    void put(HWND h, subclass_chain *c)
+    {
+        if (!h || !c) return;
+        subclass_chain *drop = nullptr;
+        {
+            tt::NoStop ns;
+            for (size_t i = 0; i < N; i++) {
+                if (slots[i].h == h) {
+                    if (slots[i].c == c) return;
+                    drop = slots[i].c;
+                    chain_ref(c);
+                    slots[i].c = c;
+                    break;
+                }
+            }
+            if (!drop) {
+                size_t idx = N;
+                for (size_t i = 0; i < N; i++) if (!slots[i].c) { idx = i; break; }
+                if (idx == N) idx = next++ % N;
+                drop = slots[idx].c;
+                chain_ref(c);
+                slots[idx] = { h, c };
+            }
+        }
+        chain_unref(drop);
+    }
+    void evict(HWND h)
+    {
+        subclass_chain *drop = nullptr;
+        {
+            tt::NoStop ns;
+            for (size_t i = 0; i < N; i++) {
+                if (slots[i].h == h) {
+                    drop = slots[i].c;
+                    slots[i] = { NULL, nullptr };
+                    break;
+                }
+            }
+        }
+        chain_unref(drop);
+    }
+    ~SubclassTlsCache()
+    {
+        for (size_t i = 0; i < N; i++) {
+            subclass_chain *c = slots[i].c;
+            slots[i] = { NULL, nullptr };
+            chain_unref(c);
+        }
+    }
+};
+static thread_local SubclassTlsCache tl_sub_cache;
+
 void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *undo = nullptr, tt::UnwindUndo *end_undo = nullptr)
 {
     HWND h = c->hwnd;
@@ -2956,6 +3025,7 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
         }
         if (!do_restore) { chain_unref(c); return; }
     }
+    tl_sub_cache.evict(h);
     bool restored = restore_wndproc(h, orig, ansi);
     if (restored) __atomic_store_n(&c->restored, true, __ATOMIC_RELEASE);
     if (restored || was_destroyed) {
@@ -2988,19 +3058,10 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
     }
 }
 
-LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPARAM l)
+LRESULT call_chain_resolved(subclass_chain *c, HWND h, int level, const subclass &s, WNDPROC_ original, UINT msg, WPARAM w, LPARAM l)
 {
     typedef LRESULT (WINAPI *cwp_t)(WNDPROC_, HWND, UINT, WPARAM, LPARAM);
     static void *cwp_slot_; cwp_t const cwp = (cwp_t)tt_cached_builtin(&cwp_slot_, "user32", "CallWindowProcW");
-    subclass s = {}; WNDPROC_ original = NULL;
-    {
-        /* per-window lock only covers the lookup: procedures may send this window more messages */
-        tt::ScopedLock lk(c->mu);
-        original = c->original;
-        if (level >= (int)c->procs.size()) level = (int)c->procs.size() - 1;
-        while (level >= 0 && c->procs[(size_t)level].removed) level--;
-        if (level >= 0) s = c->procs[(size_t)level];
-    }
     if (level < 0) return original ? cwp(original, h, msg, w, l) : 0;
     auto *rv = running.get();
     if (!rv) return 0;
@@ -3023,11 +3084,27 @@ LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPA
     if (rv->size() > base) rv->resize(base);
     return r;
 }
+
+LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPARAM l)
+{
+    subclass s = {}; WNDPROC_ original = NULL;
+    {
+        /* per-window lock only covers the lookup: procedures may send this window more messages */
+        tt::ScopedLock lk(c->mu);
+        original = c->original;
+        if (level >= (int)c->procs.size()) level = (int)c->procs.size() - 1;
+        while (level >= 0 && c->procs[(size_t)level].removed) level--;
+        if (level >= 0) s = c->procs[(size_t)level];
+    }
+    return call_chain_resolved(c, h, level, s, original, msg, w, l);
+}
 }
 static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     subclass_chain *c = nullptr;
     WNDPROC_ passthrough = NULL;
+    subclass top_sub = {};
+    WNDPROC_ top_orig = NULL;
     int top = -1;
     tt::UnwindUndo call_undo(nullptr, [](void *p) {
         uintptr_t v = (uintptr_t)p;
@@ -3035,9 +3112,17 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     });
     tt::UnwindUndo call_end_undo(nullptr, abort_subclass_call_end, /*at_end=*/true);
     tt::UnwindUndo cur_u(nullptr, abort_chain_wait, /*at_end=*/true);
+    bool tried_tls = false;
     for (;;) {
         subclass_chain *cur = nullptr;
-        {
+        bool from_tls = false;
+        if (!tried_tls) {
+            tried_tls = true;
+            tt::NoStop ns;
+            cur = tl_sub_cache.lookup_ref(h);
+            if (cur) { cur_u.held(cur); from_tls = true; }
+        }
+        if (!cur) {
             tt::ScopedRdLock rlk(chains_rw);
             if (!chains) break;
             auto it = chains->find(h);
@@ -3071,10 +3156,18 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
                 call_undo.held(tag);
                 call_end_undo.held(tag);
                 cur_u.held(nullptr);
+                top_orig = c->original;
                 top = (int)c->procs.size() - 1;
+                while (top >= 0 && c->procs[(size_t)top].removed) top--;
+                if (top >= 0) top_sub = c->procs[(size_t)top];
             }
         }
-        if (cur) { tt::NoStop ns; cur_u.held(nullptr); chain_unref(cur); }
+        if (cur) {
+            if (from_tls) tl_sub_cache.evict(h);
+            { tt::NoStop ns; cur_u.held(nullptr); chain_unref(cur); }
+        } else if (c && !from_tls && msg != 0x0082 /* WM_NCDESTROY */) {
+            tl_sub_cache.put(h, c);
+        }
         if (retry) continue;
         if (need_reap) {
             if (reap_dead_chain(h, &passthrough)) break;
@@ -3088,8 +3181,9 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         static void *cwp_slot_; cwp_t const cwp = (cwp_t)tt_cached_builtin(&cwp_slot_, "user32", "CallWindowProcW");
         return cwp(passthrough, h, msg, w, l);
     }
-    LRESULT r = call_chain(c, h, top, msg, w, l);
+    LRESULT r = call_chain_resolved(c, h, top, top_sub, top_orig, msg, w, l);
     call_undo.back();
+    if (msg == 0x0082 /* WM_NCDESTROY */) tl_sub_cache.evict(h);
     finish_subclass_call(c, msg == 0x0082 /* WM_NCDESTROY */, &call_undo, &call_end_undo);
     return r;
 }
@@ -3402,6 +3496,7 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
             chain_unref(drop);
             chain_unref(c);
         }
+        tl_sub_cache.evict(h);
     }
     return found;
 }
@@ -3453,12 +3548,16 @@ struct strip {
     HANDLE bmp = nullptr, mask = nullptr;
     uint32_t *bits = nullptr;   /* top-down 32bpp DIB pixel buffer when created by il_create_topdown_dib32() */
     int bits_w = 0, bits_h = 0;
+    uint32_t *mask_bits = nullptr;   /* lazily cached top-down 32bpp decoded mask strip (owned, freed on ~strip) */
+    int mask_w = 0, mask_h = 0;
+    uint8_t mask_failed = 0;
     ~strip()
     {
         typedef BOOL (WINAPI *do_t)(HANDLE);
         static do_t del = g32<do_t>("DeleteObject");
         if (bmp) del(bmp);
         if (mask) del(mask);
+        free(mask_bits);
     }
 };
 struct StripPtr {
@@ -4072,19 +4171,38 @@ static void il_rebuild_atlas(imagelist *p)
     HDC sdc = pCcdc ? pCcdc(NULL) : nullptr;
     if (ddc && pSo) {
         HANDLE od = pSo(ddc, p->atlas_bmp);
+        const strip *cached_strip = nullptr;
+        il_buf cached_spx;
+        int cached_sw = 0, cached_sh = 0;
         for (size_t k = 0; k < count; k++) {
             const image &im = p->images[k];
             int dy = (int)k * p->cy;
             if (is_c32 && atlas_px && im.s && im.s->bmp) {
-                BITMAP_ sb = {};
-                il_buf spx;
-                if (bitmap_info(im.s->bmp, &sb) && il_read_topdown_bits32(im.s->bmp, (int)sb.width, (int)sb.height, spx)) {
+                const uint32_t *src_px = im.s->bits;
+                int sw = im.s->bits_w, sh = im.s->bits_h;
+                if (!src_px || sw <= 0 || sh <= 0) {
+                    if (im.s.p != cached_strip) {
+                        cached_strip = nullptr;
+                        BITMAP_ sb = {};
+                        if (bitmap_info(im.s->bmp, &sb) && il_read_topdown_bits32(im.s->bmp, (int)sb.width, (int)sb.height, cached_spx)) {
+                            cached_strip = im.s.p;
+                            cached_sw = (int)sb.width;
+                            cached_sh = (int)sb.height;
+                        }
+                    }
+                    if (im.s.p == cached_strip) {
+                        src_px = cached_spx.p;
+                        sw = cached_sw;
+                        sh = cached_sh;
+                    }
+                }
+                if (src_px && sw > 0 && sh > 0) {
                     int sx0 = im.index * p->cx;
-                    int cw = std::min(p->cx, std::max(0, (int)sb.width - sx0));
-                    int ch = std::min(p->cy, (int)sb.height);
+                    int cw = std::min(p->cx, std::max(0, sw - sx0));
+                    int ch = std::min(p->cy, sh);
                     for (int y = 0; y < ch; y++)
                         memcpy(atlas_px + (size_t)(dy + y) * (size_t)p->cx,
-                               spx.p + (size_t)y * (size_t)sb.width + (size_t)sx0,
+                               src_px + (size_t)y * (size_t)sw + (size_t)sx0,
                                (size_t)cw * sizeof(uint32_t));
                     continue;
                 }
@@ -4211,10 +4329,36 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
         if (!il_read_topdown_bits32(im.s->bmp, (int)sb.width, (int)sb.height, spx)) return false;
         src_px = spx.p; src_w = (int)sb.width; src_h = (int)sb.height;
     }
-    il_buf mpx;
-    BITMAP_ mb = {};
-    bool have_mask = !im.has_alpha && (p->flags & ILC_MASK) && !(style & 0x20u /* ILD_IMAGE */) &&
-                     im.s->mask && bitmap_info(im.s->mask, &mb) && il_read_topdown_bits32(im.s->mask, (int)mb.width, (int)mb.height, mpx);
+    const uint32_t *mask_px = nullptr;
+    int mask_w = 0, mask_h = 0;
+    bool have_mask = false;
+    if (!im.has_alpha && (p->flags & ILC_MASK) && !(style & 0x20u /* ILD_IMAGE */) && im.s->mask) {
+        mask_px = __atomic_load_n(&im.s->mask_bits, __ATOMIC_ACQUIRE);
+        if (mask_px) {
+            mask_w = im.s->mask_w;
+            mask_h = im.s->mask_h;
+            have_mask = mask_w > 0 && mask_h > 0;
+        } else if (!__atomic_load_n(&im.s->mask_failed, __ATOMIC_ACQUIRE)) {
+            BITMAP_ mb = {};
+            il_buf mpx;
+            if (bitmap_info(im.s->mask, &mb) && il_read_topdown_bits32(im.s->mask, (int)mb.width, (int)mb.height, mpx)) {
+                im.s->mask_w = (int)mb.width;
+                im.s->mask_h = (int)mb.height;
+                uint32_t *exp = nullptr;
+                if (__atomic_compare_exchange_n(&im.s->mask_bits, &exp, mpx.p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    mask_px = mpx.p;
+                    mpx.p = nullptr;   /* ownership transferred to strip::mask_bits */
+                } else {
+                    mask_px = exp;
+                }
+                mask_w = im.s->mask_w;
+                mask_h = im.s->mask_h;
+                have_mask = mask_px && mask_w > 0 && mask_h > 0;
+            } else {
+                __atomic_store_n(&im.s->mask_failed, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
     bool key_mask = !im.has_alpha && !have_mask && (p->flags & ILC_MASK) && !(style & 0x20u /* ILD_IMAGE */) && im.key != CLR_NONE_;
     bool transparent = (style & 1u /* ILD_TRANSPARENT */) || bk == CLR_NONE_;
     uint32_t bk_bgr = ((bk & 0xFFu) << 16) | (bk & 0xFF00u) | ((bk >> 16) & 0xFFu);
@@ -4347,8 +4491,8 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
                 continue;
             }
             bool is_masked = false;
-            if (have_mask && sx < mb.width && sy < mb.height)
-                is_masked = (mpx.p[(size_t)sy * (size_t)mb.width + (size_t)sx] & 0x00FFFFFFu) != 0u;
+            if (have_mask && sx < mask_w && sy < mask_h)
+                is_masked = (mask_px[(size_t)sy * (size_t)mask_w + (size_t)sx] & 0x00FFFFFFu) != 0u;
             else if (key_mask)
                 is_masked = ((sp & 0x00FFFFFFu) == key_bgr);
             if (is_masked) {

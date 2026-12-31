@@ -54,6 +54,7 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern HWND tt_user_focus_window(void);
@@ -3123,7 +3124,7 @@ struct ux_dlg_tex {
 };
 
 pthread_mutex_t ux_theme_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<ux_theme *> ux_live_themes;
+std::unordered_set<ux_theme *> ux_live_themes;
 std::unordered_map<HWND, ux_win_theme> ux_win_themes;
 std::unordered_map<HWND, ux_win_subapp> ux_subapp_wins;
 std::unordered_map<HWND, ux_dlg_tex> ux_dlg_textures;
@@ -3142,7 +3143,7 @@ ux_theme *ux_theme_ref(HANDLE h)
 {
     if (!h) return nullptr;
     tt::ScopedLock l(ux_theme_lock);
-    auto it = std::find(ux_live_themes.begin(), ux_live_themes.end(), (ux_theme *)h);
+    auto it = ux_live_themes.find((ux_theme *)h);
     if (it == ux_live_themes.end()) return nullptr;
     __atomic_add_fetch(&(*it)->refs, 1, __ATOMIC_ACQ_REL);
     return *it;
@@ -3292,14 +3293,14 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
     {
         tt::ScopedLock l(ux_theme_lock);
         bool need_win_slot = (w != nullptr && ux_win_themes.find(h) == ux_win_themes.end());
-        if (!tt::try_vec_grow(ux_live_themes, ux_live_themes.size() + 1) ||
+        if (!tt::try_hash_insert_probe(ux_live_themes) ||
             (need_win_slot && !tt::try_hash_insert_probe(ux_win_themes))) {
             l.unlock();
             delete t;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
-        ux_live_themes.push_back(t);
+        ux_live_themes.insert(t);
         if (w) {
             ux_win_themes[h] = { h, w, t };
             ux_sync_hwnd_count_locked();
@@ -4002,7 +4003,7 @@ static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
     ux_theme *t = nullptr;
     {
         tt::ScopedLock l(ux_theme_lock);
-        auto it = std::find(ux_live_themes.begin(), ux_live_themes.end(), (ux_theme *)h);
+        auto it = ux_live_themes.find((ux_theme *)h);
         if (it == ux_live_themes.end()) return E_HANDLE_;
         t = *it;
         ux_live_themes.erase(it);
@@ -4058,7 +4059,7 @@ struct DTBGOPTS_ {
     RECT rcClip;
 };
 static_assert(sizeof(DTBGOPTS_) == 24, "DTBGOPTS layout");
-static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int state, const RECT *r, const void *opts_ptr)
+static HRESULT draw_theme_background_ref(ux_theme *t, HDC dc, int part, int state, const RECT *r, const DTBGOPTS_ *opts, bool check_opts)
 {
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXGDI));
     UXAPI("gdi32", CreateRectRgn, UXGDI (WINAPI *)(int, int, int, int));
@@ -4066,12 +4067,9 @@ static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int s
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXGDI));
     UXAPI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
     UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
-    ux_theme *t = ux_theme_ref(h);
-    if (!t) return E_HANDLE_;
     if (!r || !tt_mem_readable(r, sizeof(RECT))) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
     if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
-    const DTBGOPTS_ *opts = (const DTBGOPTS_ *)opts_ptr;
-    if (opts && (!tt_mem_readable(opts, sizeof(DTBGOPTS_)) || opts->dwSize != sizeof(DTBGOPTS_))) { ux_theme_unref(t); return E_INVALIDARG_; }
+    if (check_opts && opts && (!tt_mem_readable(opts, sizeof(DTBGOPTS_)) || opts->dwSize != sizeof(DTBGOPTS_))) { ux_theme_unref(t); return E_INVALIDARG_; }
     int64_t rw = (int64_t)r->right - (int64_t)r->left;
     int64_t rh = (int64_t)r->bottom - (int64_t)r->top;
     if (rw > 0 && rh > 0 && rw <= 65536 && rh <= 65536) {
@@ -4131,17 +4129,22 @@ static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int s
     ux_theme_unref(t);
     return 0;
 }
+static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int state, const RECT *r, const void *opts_ptr)
+{
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    return draw_theme_background_ref(t, dc, part, state, r, (const DTBGOPTS_ *)opts_ptr, true);
+}
 static WINAPI HRESULT tt_DrawThemeBackground(HANDLE h, HDC dc, int part, int state, const RECT *r, const RECT *clip)
 {
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
     if (clip) {
-        ux_theme *t = ux_theme_ref(h);
-        if (!t) return E_HANDLE_;
-        ux_theme_unref(t);
-        if (!tt_mem_readable(clip, sizeof(RECT))) return (HRESULT)0x80004003; /* E_POINTER */
+        if (!tt_mem_readable(clip, sizeof(RECT))) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
         DTBGOPTS_ o = { sizeof(DTBGOPTS_), 0x01u /* DTBG_CLIPRECT */, *clip };
-        return tt_DrawThemeBackgroundEx(h, dc, part, state, r, &o);
+        return draw_theme_background_ref(t, dc, part, state, r, &o, false);
     }
-    return tt_DrawThemeBackgroundEx(h, dc, part, state, r, nullptr);
+    return draw_theme_background_ref(t, dc, part, state, r, nullptr, false);
 }
 static WINAPI HRESULT tt_GetThemePartSize(HANDLE h, HDC dc, int part, int state, const RECT *r, int kind, SIZE *sz)
 {
@@ -4206,13 +4209,13 @@ struct UXBLEND { BYTE op, flags, alpha, format; };
 typedef void *UXOBJ;
 struct UXBMI { DWORD size; LONG w, h; WORD planes, bpp; DWORD compression, image_size; LONG xppm, yppm; DWORD used, important; DWORD colors[1]; };
 struct paint_buffer { LONG refs; HDC target, mem; UXOBJ bmp, old, old_font; uint32_t *bits; RECT rc, exclude; int w, h, format; bool blend, has_exclude; UXBLEND bf; };
-static std::vector<paint_buffer *> paint_live;                    /* handles are checked against it, never dereferenced blind */
+static std::unordered_set<paint_buffer *> paint_live;             /* handles are checked against it, never dereferenced blind */
 static pthread_mutex_t paint_lock = PTHREAD_MUTEX_INITIALIZER;
 static paint_buffer *paint_buf_ref(HANDLE h, bool take = false)
 {
     paint_buffer *b = nullptr;
     tt::ScopedLock l(paint_lock);
-    auto it = std::find(paint_live.begin(), paint_live.end(), (paint_buffer *)h);
+    auto it = paint_live.find((paint_buffer *)h);
     if (h && it != paint_live.end()) {
         b = *it;
         __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);
@@ -4301,9 +4304,9 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     bool pushed = false;
     {
         tt::ScopedLock l(paint_lock);
-        if (tt::try_vec_grow(paint_live, paint_live.size() + 1)) {
+        if (tt::try_hash_insert_probe(paint_live)) {
             b->refs = 2; /* 1 table ref + 1 pin ref across poke to prevent pointer-reuse ABA */
-            paint_live.push_back(b);
+            paint_live.insert(b);
             pushed = true;
         }
     }

@@ -410,6 +410,7 @@ bool foreign_strings(HWND h, std::vector<WCHAR> *cls, std::vector<WCHAR> *text);
 void foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out);
 void foreign_toplevels(std::vector<HWND> &out);
 void foreign_toplevels_ex(std::vector<xm_win> &out, bool msg_only);
+void foreign_toplevels_both(std::vector<xm_win> &top_out, std::vector<xm_win> &msg_out);
 void frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child);
 int padded_border();
 int toplevel_border(DWORD style, DWORD exstyle, int border, int pad);
@@ -635,6 +636,9 @@ static inline LONG_PTR extra_read(tt_window *w, int idx, size_t n)
     LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v); return v;
 }
 void zlist_sync_locked(tt_window *w);
+void set_window_owner_locked(tt_window *w, HWND new_owner);
+extern uint32_t total_owned_count;
+extern uint32_t foreign_parent_child_count;
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
 void activate_change(tt_window *nw, bool click_active = false);
 void activate_local_change(tt_window *prev_w, tt_window *next_w);
@@ -832,10 +836,14 @@ static inline POINT cursor_pos_get(void)
     uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
     return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
 }
-static inline void cursor_pos_store(LONG x, LONG y)
+static inline void cursor_pos_store_locked(LONG x, LONG y)
 {
     uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
     __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
+}
+static inline void cursor_pos_store(LONG x, LONG y)
+{
+    cursor_pos_store_locked(x, y);
     mouse_move_record(x, y, in_send_input ? (ULONG_PTR)injected_extra : 0);
 }
 /* the end of a no-suspend region, inline up to the rare stop */

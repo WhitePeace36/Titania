@@ -2533,6 +2533,8 @@ static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; if (
  * Actions: MSGFLT_RESET 0 (requires m == 0), MSGFLT_ALLOW 1, MSGFLT_DISALLOW 2. */
 static pthread_mutex_t wnd_msg_filter_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<tt_window *, std::unordered_map<UINT, uint8_t>> wnd_msg_filters;
+static uint32_t wnd_msg_filters_count = 0;
+static uint32_t wnd_msg_filter_writers = 0;
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s)
 {
     tt_window *w = tt_window_get(h);
@@ -2545,20 +2547,24 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
     if (a > 2 || (a == 0 && m != 0) || (s && cb != 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD ext = 0;
     bool dead = false;
+    __atomic_add_fetch(&wnd_msg_filter_writers, 1u, __ATOMIC_SEQ_CST);
     {
         tt::ScopedLock l(wnd_msg_filter_lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
             dead = true;
         } else if (a == 0) {
             wnd_msg_filters.erase(w);
+            __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
         } else {
             auto &map = wnd_msg_filters[w];
             uint8_t want = (uint8_t)a;
             auto it = map.find(m);
             if (it != map.end() && it->second == want) ext = want;   /* ALREADYALLOWED_FORWND (1) / ALREADYDISALLOWED_FORWND (2) */
             else map[m] = want;
+            __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
         }
     }
+    __atomic_sub_fetch(&wnd_msg_filter_writers, 1u, __ATOMIC_RELEASE);
     if (dead) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (s && !tt_poke_copy((char *)s + 4, &ext, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
@@ -2575,6 +2581,8 @@ struct prop_index {
 static constexpr size_t PROP_STRIPES = 32;
 struct alignas(64) PropStripe {
     tt::FastRwLock lock;
+    uint32_t active_setters = 0;
+    uint32_t deferred_count = 0;
     std::unordered_map<tt_window *, std::vector<ATOM>> deferred_atoms;
     std::unordered_map<tt_window *, prop_index> indices;
 };
@@ -2755,7 +2763,7 @@ static WINAPI __attribute__((noinline)) bool prop_insert_locked(
     p->name = copy;
     p->atom_refs = str_atom >= 0xC000u ? 1u : 0u;
     p->prev = tail;
-    if (tail) tail->next = p; else w->props = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
+    if (tail) tail->next = p; else __atomic_store_n(&w->props, p, __ATOMIC_RELEASE);   /* at the end: EnumProps goes oldest first (Win11 26100) */
     p->data = d;
     uint32_t new_cnt = cnt + 1;
     if (auto it = st.indices.find(w); it != st.indices.end()) {
@@ -2793,25 +2801,29 @@ static WINAPI TT_NOSP __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR 
     ATOM extra_del = 0;
     {
         PropStripe &st = prop_stripe_for(w);
-        tt::ScopedFastWrLock l(st.lock);
-        if (__builtin_expect(__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE), 0)) {
-            dead = true;
-        } else {
-            tt_prop *tail = nullptr;
-            uint32_t cnt = 0;
-            tt_prop *existing = prop_find_locked(st, w, kp, str_atom, &tail, &cnt);
-            if (!existing) {
-                if (!prop_insert_locked(st, w, tail, cnt, kp, klen, kheap, is_str, str_atom, d))
-                    oom = true;
+        __atomic_add_fetch(&st.active_setters, 1u, __ATOMIC_SEQ_CST);
+        {
+            tt::ScopedFastWrLock l(st.lock);
+            if (__builtin_expect(__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE), 0)) {
+                dead = true;
             } else {
-                if (str_atom >= 0xC000u) {
-                    existing->atom = (uintptr_t)str_atom;
-                    if (existing->atom_refs < 2) existing->atom_refs++;
-                    else extra_del = str_atom;
+                tt_prop *tail = nullptr;
+                uint32_t cnt = 0;
+                tt_prop *existing = prop_find_locked(st, w, kp, str_atom, &tail, &cnt);
+                if (!existing) {
+                    if (!prop_insert_locked(st, w, tail, cnt, kp, klen, kheap, is_str, str_atom, d))
+                        oom = true;
+                } else {
+                    if (str_atom >= 0xC000u) {
+                        existing->atom = (uintptr_t)str_atom;
+                        if (existing->atom_refs < 2) existing->atom_refs++;
+                        else extra_del = str_atom;
+                    }
+                    existing->data = d;
                 }
-                existing->data = d;
             }
         }
+        __atomic_sub_fetch(&st.active_setters, 1u, __ATOMIC_RELEASE);
     }
     if (__builtin_expect(dead, 0)) {
         if (str_atom >= 0xC000u) prop_delete_atom(str_atom);
@@ -2894,18 +2906,22 @@ static WINAPI __attribute__((noinline)) void prop_unlink_locked(
             if (it != st.deferred_atoms.end()) {
                 auto &def = it->second;
                 if (std::find(def.begin(), def.end(), *del_atom) != def.end()) *del_count = p->atom_refs;
-                else if (tt::try_vec_grow(def, def.size() + 1u)) def.push_back(*del_atom);
-                else *del_count = p->atom_refs;
+                else if (tt::try_vec_grow(def, def.size() + 1u)) {
+                    def.push_back(*del_atom);
+                    __atomic_store_n(&st.deferred_count, (uint32_t)st.deferred_atoms.size(), __ATOMIC_RELEASE);
+                } else *del_count = p->atom_refs;
             } else if (tt::try_hash_insert_probe(st.deferred_atoms, sizeof(ATOM) + 32u)) {
                 auto &def = st.deferred_atoms[w];
-                if (tt::try_vec_grow(def, def.size() + 1u)) def.push_back(*del_atom);
-                else { st.deferred_atoms.erase(w); *del_count = p->atom_refs; }
+                if (tt::try_vec_grow(def, def.size() + 1u)) {
+                    def.push_back(*del_atom);
+                    __atomic_store_n(&st.deferred_count, (uint32_t)st.deferred_atoms.size(), __ATOMIC_RELEASE);
+                } else { st.deferred_atoms.erase(w); *del_count = p->atom_refs; }
             } else {
                 *del_count = p->atom_refs;
             }
         }
     }
-    if (p->prev) p->prev->next = p->next; else w->props = p->next;
+    if (p->prev) p->prev->next = p->next; else __atomic_store_n(&w->props, p->next, __ATOMIC_RELEASE);
     if (p->next) p->next->prev = p->prev;
     if (!st.indices.empty()) {
         if (auto it = st.indices.find(w); it != st.indices.end()) {
@@ -2955,22 +2971,29 @@ static WINAPI TT_NOSP __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPC
 static WINAPI TT_NOSP HANDLE tt_RemovePropW(HWND h, LPCWSTR n) { return prop_remove_w(h, n, false); }
 void tt_user32::props_free(tt_window *w)
 {
-    {
+    if (__builtin_expect(__atomic_load_n(&wnd_msg_filters_count, __ATOMIC_ACQUIRE) != 0 ||
+                         __atomic_load_n(&wnd_msg_filter_writers, __ATOMIC_SEQ_CST) != 0, 0)) {
         tt::ScopedLock fl(wnd_msg_filter_lock);
-        wnd_msg_filters.erase(w);
+        if (wnd_msg_filters.erase(w))
+            __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
     }
+    PropStripe &st = prop_stripe_for(w);
+    if (__builtin_expect(__atomic_load_n(&w->props, __ATOMIC_ACQUIRE) == NULL &&
+                         __atomic_load_n(&st.deferred_count, __ATOMIC_ACQUIRE) == 0 &&
+                         __atomic_load_n(&st.active_setters, __ATOMIC_SEQ_CST) == 0, 1))
+        return;
     tt_prop *head = NULL;
     std::vector<ATOM> def_atoms;
     {
-        PropStripe &st = prop_stripe_for(w);
         tt::ScopedFastWrLock l(st.lock);
         head = w->props;
-        w->props = NULL;
+        __atomic_store_n(&w->props, (tt_prop *)NULL, __ATOMIC_RELEASE);
         st.indices.erase(w);
         auto it = st.deferred_atoms.find(w);
         if (it != st.deferred_atoms.end()) {
             def_atoms = std::move(it->second);
             st.deferred_atoms.erase(it);
+            __atomic_store_n(&st.deferred_count, (uint32_t)st.deferred_atoms.size(), __ATOMIC_RELEASE);
         }
     }
     for (tt_prop *p = head, *n; p; p = n) {
@@ -3417,6 +3440,8 @@ static WINAPI HWND window_from_point_impl(POINT pt, bool send_hittest, bool call
     }
     tt_window *w = (!send_hittest && !caller_dpi) ? NULL : topmost_child(NULL, top_matches);
     if (!w) {
+        if (__builtin_expect(__atomic_load_n(&foreign_parent_child_count, __ATOMIC_ACQUIRE) == 0, 1))
+            return NULL;
         /* Local children embedded under another process's top-level window */
         tt::BoxVec<HWND> fparents;
         if (fparents.v) {

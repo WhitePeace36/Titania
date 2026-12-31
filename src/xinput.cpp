@@ -194,6 +194,9 @@ uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keys
 alignas(8) uint64_t ks_rep_due[4] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };   /* 0=queued, UINT64_MAX=idle, else next repeat 100ns QPC */
 void *xi_filter_env, *xi_filter_ver;  /* published under xi.lock: fast-path check for PEB env changes */
 uint8_t xi_filter_active;
+uint8_t xi_filter_has_file;            /* 1 if xi.filter->file is non-empty */
+uint64_t xi_filter_want_gen;           /* latest filter_watch_gen published under xi.lock */
+uint64_t xi_filter_watched_gen;        /* filter_watch_gen armed in input_thread's inotify watch (0 = unwatched) */
 void publish_key_masks()   /* xi.lock held */
 {
     uint8_t sm = 0, km = 0;
@@ -898,57 +901,65 @@ unsigned kernel_cap_bits()
     __atomic_store_n(&bits, b, __ATOMIC_RELAXED);
     return b;
 }
-bool read_caps(const std::string &dev, const char *what, std::vector<uint64_t> &w, unsigned *word_bits)
+bool read_caps_stack(const std::string &dev, const char *what, uint64_t *w, size_t max_w, size_t *out_n, unsigned *word_bits)
 {
     tt::KeepErrno ke;
-    w.clear();
+    *out_n = 0;
     unsigned bits = kernel_cap_bits();
-    FILE *f = fopen(sysfs("/sys/" + dev + "/device/capabilities/" + what).c_str(), "re");
-    if (!f) return false;
-    char tok[32];
-    for (;;) {
-        int c;
-        while ((c = fgetc(f)) != EOF && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {}
-        if (c == EOF) break;
+    std::string sp = sysfs("/sys/" + dev + "/device/capabilities/" + what);
+    int fd;
+    do { fd = open(sp.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    char buf[512];
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    size_t count = 0;
+    const char *p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        uint64_t v = 0;
         size_t len = 0;
-        bool bad = false;
-        while (c != EOF && c != ' ' && c != '\t' && c != '\n' && c != '\r') {
-            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!hex || len + 1 >= sizeof(tok)) bad = true;
-            else tok[len++] = (char)c;
-            c = fgetc(f);
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            char c = *p++;
+            unsigned d;
+            if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+            else return false;
+            if (++len > 16) return false;
+            v = (v << 4) | d;
         }
-        if (bad || len == 0) { w.clear(); break; }
-        tok[len] = '\0';
-        errno = 0;
-        char *end = nullptr;
-        unsigned long long v = strtoull(tok, &end, 16);
-        if (errno == ERANGE || end != tok + len) { w.clear(); break; }
         if (v > 0xffffffffULL) bits = 64u;
-        if (!tt::try_vec_grow(w, w.size() + 1)) { w.clear(); break; }
-        w.push_back((uint64_t)v);
+        if (count >= max_w) return false;
+        w[count++] = v;
     }
-    if (ferror(f)) w.clear();
-    fclose(f);
+    *out_n = count;
     *word_bits = bits;
-    return !w.empty();
+    return count > 0;
 }
-bool cap_bit(const std::vector<uint64_t> &w, unsigned word_bits, unsigned b)
+bool cap_bit_arr(const uint64_t *w, size_t n, unsigned word_bits, unsigned b)
 {
     size_t idx = b / word_bits;
-    return idx < w.size() && ((w[w.size() - 1 - idx] >> (b % word_bits)) & 1ULL) != 0;
+    return idx < n && ((w[n - 1 - idx] >> (b % word_bits)) & 1ULL) != 0;
 }
 bool may_be_controller(const std::string &dev)
 {
-    std::vector<uint64_t> kw, aw;
-    unsigned kbits = 64u, abits = 64u;
-    bool has_k = read_caps(dev, "key", kw, &kbits);
-    bool south = !has_k || cap_bit(kw, kbits, BTN_SOUTH);
-    bool joy = !has_k || cap_bit(kw, kbits, BTN_JOYSTICK);
+    uint64_t ew[4], kw[32], aw[8];
+    size_t en = 0, kn = 0, an = 0;
+    unsigned ebits = 64u, kbits = 64u, abits = 64u;
+    if (read_caps_stack(dev, "ev", ew, 4, &en, &ebits) && !cap_bit_arr(ew, en, ebits, EV_KEY))
+        return false;
+    bool has_k = read_caps_stack(dev, "key", kw, 32, &kn, &kbits);
+    bool south = !has_k || cap_bit_arr(kw, kn, kbits, BTN_SOUTH);
+    bool joy = !has_k || cap_bit_arr(kw, kn, kbits, BTN_JOYSTICK);
     if (!south && !joy) return false;
-    bool has_a = read_caps(dev, "abs", aw, &abits);
-    if (!has_a || cap_bit(aw, abits, ABS_X)) return true;
-    return south && (cap_bit(aw, abits, ABS_RX) || cap_bit(aw, abits, ABS_HAT0X) || !has_k || cap_bit(kw, kbits, BTN_DPAD_UP));
+    bool has_a = read_caps_stack(dev, "abs", aw, 8, &an, &abits);
+    if (!has_a || cap_bit_arr(aw, an, abits, ABS_X)) return true;
+    return south && (cap_bit_arr(aw, an, abits, ABS_RX) || cap_bit_arr(aw, an, abits, ABS_HAT0X) || !has_k || cap_bit_arr(kw, kn, kbits, BTN_DPAD_UP));
 }
 
 int pad_prio(const Pad &p, const tt_si_policy &pol)
@@ -1001,9 +1012,11 @@ void publish_filter_meta_locked()   /* xi.lock held */
     __atomic_store_n(&xi_filter_ver, ver, __ATOMIC_RELEASE);
     __atomic_store_n(&xi_filter_active, (env && !xi.pads.empty()) ? 1 : 0, __ATOMIC_RELEASE);
     std::string f = xi.filter ? xi.filter->file : std::string();
+    __atomic_store_n(&xi_filter_has_file, !f.empty() ? 1 : 0, __ATOMIC_RELEASE);
     if (f != xi.filter_watch_file) {
         xi.filter_watch_file = std::move(f);
         xi.filter_watch_gen++;
+        __atomic_store_n(&xi_filter_want_gen, xi.filter_watch_gen, __ATOMIC_RELEASE);
         wake_signal(xi.wake);
     }
 }
@@ -1113,24 +1126,27 @@ static const char *xinput_sysfs_root(void)
     return root;
 }
 
-void open_device(const std::string &path)
+void open_device(const std::string &path,
+                 const std::shared_ptr<const tt_si_source> *batch_src = nullptr,
+                 const tt_si_policy *batch_pol = nullptr)
 {
     for (Pad *q : xi.pads) if (q->path == path) return;
     struct stat st;
     if (stat(path.c_str(), &st) < 0) return;
+    bool synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
+    /* keyboards, mice and unreadable nodes are rejected before allocating Pad or opening evdev
+     * (the close of an evdev node waits for the kernel RCU grace period on the calling thread) */
+    if (!synthetic || xinput_sysfs_root()) {
+        if (access(path.c_str(), R_OK)) return;
+        std::string dev = synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
+                        : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
+        if (!may_be_controller(dev)) return;
+    }
     Pad *p = new (std::nothrow) Pad();
     if (!p) return;
     p->path = path;
     p->rdev = st.st_rdev; p->ino = st.st_ino;
-    p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
-    /* keyboards and mice are not opened: the close of an evdev node waits for the kernel (RCU, 8 ms and more), here on the
-     * thread of the game's first call */
-    if (!p->synthetic || xinput_sysfs_root()) {
-        /* by device number: a link or a container may give the node the name of another device */
-        std::string dev = p->synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
-                        : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
-        if (access(path.c_str(), R_OK) || !may_be_controller(dev)) { delete p; return; }
-    }
+    p->synthetic = synthetic;
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
         p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (p->fd >= 0) {
@@ -1175,14 +1191,21 @@ void open_device(const std::string &path)
             if (found) break;
         }
     }
-    std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
+    std::shared_ptr<const tt_si_source> src = (batch_src && *batch_src)
+        ? *batch_src
+        : tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
     if (!src) {
         if (p->fd >= 0) close(p->fd);
         delete p;
         return;
     }
-    tt_si_policy pol;
-    tt_si_load_policy(pol);
+    tt_si_policy local_pol;
+    const tt_si_policy *pol_p = batch_pol;
+    if (!pol_p) {
+        tt_si_load_policy(local_pol);
+        pol_p = &local_pol;
+    }
+    const tt_si_policy &pol = *pol_p;
     p->hidden = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
     p->slot_prio = pad_prio(*p, pol);
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
@@ -1259,7 +1282,11 @@ void scan_dir()
     while (struct dirent *e = readdir(d)) if (!strncmp(e->d_name, "event", 5) && !strchr(e->d_name, '.')) names.push_back(e->d_name);
     closedir(d);
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 5) < atoi(b.c_str() + 5); });
-    for (auto &n : names) open_device(xi.dir + "/" + n);
+    if (names.empty()) return;
+    std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
+    for (auto &n : names) open_device(xi.dir + "/" + n, src ? &src : nullptr, &pol);
 }
 
 bool find_supply(const char *dev_path, std::string *dir);
@@ -1299,9 +1326,6 @@ void *input_thread(void *)
     uint64_t seen_filter_gen = 0;
     for (;;) {
         pf.clear(); who.clear(); resolve.clear();
-        if (xi.ino >= 0 && tt::try_vec_grow(pf, pf.size() + 1u) && tt::try_vec_grow(who, who.size() + 1u)) {
-            pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr);
-        }
         bool filter_watch_dirty = false;
         std::string cur_filter_file;
         pthread_mutex_lock(&xi.lock);
@@ -1362,11 +1386,14 @@ void *input_thread(void *)
             }
             filter_base = want_base;
             if (armed && filter_wd >= 0) { refresh_filter(true); wait_ms = 0; }
+            __atomic_store_n(&xi_filter_watched_gen, (filter_wd >= 0 && !filter_base.empty()) ? seen_filter_gen : 0ull, __ATOMIC_RELEASE);
         }
         if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
         if (!resolve.empty()) { resolve_batteries(resolve); wait_ms = 0; }
 
-        if (xi.wake >= 0) { pf.push_back({ xi.wake, POLLIN, 0 }); who.push_back(nullptr); }
+        /* Poll inotify AFTER active pad fds so unplug POLLHUPs release XInput slots before same-batch replugs open. */
+        if (xi.ino >= 0 && tt::try_vec_grow(pf, pf.size() + 1u) && tt::try_vec_grow(who, who.size() + 1u)) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
+        if (xi.wake >= 0 && tt::try_vec_grow(pf, pf.size() + 1u) && tt::try_vec_grow(who, who.size() + 1u)) { pf.push_back({ xi.wake, POLLIN, 0 }); who.push_back(nullptr); }
         if (tt_poll_eintr(pf.data(), pf.size(), wait_ms) <= 0) continue;
         for (size_t i = 0; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
@@ -2157,6 +2184,22 @@ static WINAPI DWORD tt_xinput14_ord109(DWORD i, void *out)
 template <class F> static auto with_filtered_lock(F &&fn)
 {
     pthread_once(&xi.once, start);
+    if (__builtin_expect(!filter_env_stale(), 1)) {
+        bool has_file = __atomic_load_n(&xi_filter_has_file, __ATOMIC_ACQUIRE) != 0;
+        bool fast_ok = !has_file;
+        if (has_file && xi.ino >= 0) {
+            uint64_t wg = __atomic_load_n(&xi_filter_want_gen, __ATOMIC_ACQUIRE);
+            if (wg && __atomic_load_n(&xi_filter_watched_gen, __ATOMIC_ACQUIRE) == wg) {
+                /* If inotify fd has no unread events, SteamVirtualGamepadInfo is unchanged: skip stat() + double-lock. */
+                struct pollfd pfd = { xi.ino, POLLIN, 0 };
+                if (poll(&pfd, 1, 0) == 0) fast_ok = true;
+            }
+        }
+        if (fast_ok) {
+            tt::ScopedLock lk(xi.lock);
+            if (xi.pads.empty() || (xi.filter && (xi.filter->file.empty() == !has_file))) return fn();
+        }
+    }
     for (std::shared_ptr<const tt_si_source> checked;;) {
         std::shared_ptr<const tt_si_source> src;
         {
