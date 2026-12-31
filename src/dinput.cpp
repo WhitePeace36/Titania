@@ -1642,10 +1642,10 @@ public:
                 break;
             }
             case DIPROP_INSTANCENAME: case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_TYPENAME: case DIPROP_USERNAME: {
-                if (id == DIPROP_KEYNAME) { if (i < 0 || dv->d.kind != KBD) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; } out_str = dv->objs[(size_t)i].name; has_str = true; }
+                if (id == DIPROP_KEYNAME) { if (i < 0 || dv->d.kind != KBD) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; } if (!tt::try_str_reserve(out_str, dv->objs[(size_t)i].name.size())) { hr = DIERR_OUTOFMEMORY; break; } out_str = dv->objs[(size_t)i].name; has_str = true; }
                 else if (i >= 0) hr = DIERR_UNSUPPORTED;
-                else if (id == DIPROP_INSTANCENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { out_str = dv->d.inst_name; has_str = true; } }
-                else if (id == DIPROP_PRODUCTNAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { out_str = dv->d.prod_name; has_str = true; } }
+                else if (id == DIPROP_INSTANCENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else if (!tt::try_str_reserve(out_str, dv->d.inst_name.size())) hr = DIERR_OUTOFMEMORY; else { out_str = dv->d.inst_name; has_str = true; } }
+                else if (id == DIPROP_PRODUCTNAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else if (!tt::try_str_reserve(out_str, dv->d.prod_name.size())) hr = DIERR_OUTOFMEMORY; else { out_str = dv->d.prod_name; has_str = true; } }
                 else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); out_str = t; has_str = true; } }
                 else {
                     if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
@@ -1735,11 +1735,18 @@ public:
             if (!tt_probe_read_val((const DIPROPRANGE_ *)h, &r, &pst)) return E_POINTER_;
             in_min = r.lMin; in_max = r.lMax;
         } else if (id == DIPROP_INSTANCENAME) {
-            if (!tt_probe_read_range(h, sizeof(DIPROPSTRING_), &pst)) return E_POINTER_;
+            DIPROPSTRING_ ds;
+            if (!tt_probe_read_val((const DIPROPSTRING_ *)h, &ds, &pst)) return E_POINTER_;
             size_t wlen = 0;
-            if (!tt_safe_cwcsnlen(((const DIPROPSTRING_ *)h)->wsz, 260, &wlen)) return DIERR_INVALIDPARAM;
-            char *u = tt_w2u(((const DIPROPSTRING_ *)h)->wsz, (int)wlen);
-            in_inst = u ? u : ""; free(u);
+            if (!tt_safe_cwcsnlen(ds.wsz, 260, &wlen)) return DIERR_INVALIDPARAM;
+            if (wlen) {
+                char *u = tt_w2u(ds.wsz, (int)wlen);
+                if (!u) return DIERR_OUTOFMEMORY;
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(in_inst, ulen)) { free(u); return DIERR_OUTOFMEMORY; }
+                in_inst.assign(u, ulen);
+                free(u);
+            }
         }
         HRESULT hr = DI_OK;
         Device *dv = v_;
@@ -2326,7 +2333,13 @@ public:
         memcpy(&sz, &d->dwSize, sizeof sz);
         if (sz != sizeof(*d) && sz != devinst_dx3<C>()) return DIERR_INVALIDPARAM;
         if (!tt_mem_writable(d, sz)) return E_POINTER_;
-        fill_instance(d, sz, v_->d, v_->version);
+        std::string inst_snap;
+        pthread_mutex_lock(&v_->lock);
+        bool ok = tt::try_str_reserve(inst_snap, v_->d.inst_name.size());
+        if (ok) inst_snap = v_->d.inst_name;
+        pthread_mutex_unlock(&v_->lock);
+        if (!ok) return DIERR_OUTOFMEMORY;
+        fill_instance(d, sz, v_->d, v_->version, inst_snap.c_str());
         return DI_OK;
     }
     HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
@@ -3040,13 +3053,13 @@ public:
         return tt_poke_copy(p, &hdr, sizeof hdr) ? DI_OK : E_POINTER_;
     }
 
-    static void fill_instance(DIDEVICEINSTANCE_T<C> *d, DWORD sz, const dev_desc &dd, DWORD version)
+    static void fill_instance(DIDEVICEINSTANCE_T<C> *d, DWORD sz, const dev_desc &dd, DWORD version, const char *inst_override = nullptr)
     {
         memset(d, 0, sz);
         d->dwSize = sz;
         d->guidInstance = dd.instance; d->guidProduct = dd.product;
         d->dwDevType = version >= 0x800 ? dd.type8 : dd.type7;
-        copy_name(d->tszInstanceName, dd.inst_name.c_str(), 260);
+        copy_name(d->tszInstanceName, inst_override ? inst_override : dd.inst_name.c_str(), 260);
         copy_name(d->tszProductName, dd.prod_name.c_str(), 260);
         if (sz >= sizeof(*d)) { d->wUsagePage = dd.page; d->wUsage = dd.usage; }
     }

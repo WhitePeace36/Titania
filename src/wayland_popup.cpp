@@ -1628,7 +1628,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
-    ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
+    ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->vk_presented = false; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
     ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->geom_w = ww->geom_h = 0; ww->shown = false; ww->want_show = false; ww->configured = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
     ww->fs_req = 0; ww->max_req = 0;
     state_guard_erase(ww);
@@ -2311,6 +2311,7 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
         ww->vk_sub = vsub;
         ww->vk_z = ++ww->vk_z_next;
         ww->vk_opaque_state = -1;
+        ww->vk_presented = false;
         wl_surface_set_user_data(ww->vk_surface, ww);
         wl_subsurface_set_position(ww->vk_sub, 0, 0);
         wl_subsurface_set_desync(ww->vk_sub);
@@ -2434,7 +2435,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
         if (!sub) { wl_surface_destroy(s); return NULL; }
     }
     struct wl_surface *below = top_content(ww);
-    auto *x = new (std::nothrow) tt_wl_window::vk_extra{ s, sub, NULL, NULL, ++ww->vk_z_next, -1, wsi, ww->vk_extras };
+    auto *x = new (std::nothrow) tt_wl_window::vk_extra{ s, sub, NULL, NULL, ++ww->vk_z_next, -1, false, wsi, ww->vk_extras };
     if (!x) {
         if (sub) wl_subsurface_destroy(sub);
         wl_surface_destroy(s);
@@ -2527,6 +2528,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     ensure_vk_surface(ww);
     if (!ww->vk_surface) { tt_wl_unlock(); return NULL; }
     ww->vk_stale = false;
+    ww->vk_presented = false;
     if (wsi) ww->wsi_surfaces++;   /* before own_tearing: the WSI owns fifo, commit timer and tearing control on it now */
     own_tearing(ww, !wsi);
     content_type_swapchain(ww);
@@ -2567,10 +2569,13 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
     } else if (ww->vk_surface == wls) {
         if (vk_primary_active(ww)) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
-        if (ww->wsi_surfaces == 0 && ww->vk_opaque_state == 1) {
-            wl_surface_set_opaque_region(ww->vk_surface, NULL);
-            ww->vk_opaque_state = -1;
-            changed = true;
+        if (ww->wsi_surfaces == 0) {
+            ww->vk_presented = false;
+            if (ww->vk_opaque_state == 1) {
+                wl_surface_set_opaque_region(ww->vk_surface, NULL);
+                ww->vk_opaque_state = -1;
+                changed = true;
+            }
         }
         if (!vk_primary_active(ww) && !ww->remote_content) {
             if (ww->vk_extras) {
@@ -2663,6 +2668,32 @@ void tt_wl_vulkan_set_opaque(struct tt_wl_window *ww, void *wls, bool opaque)
     tt_wl_unlock();
     if (sent) flush();
 }
+/* Track whether a Vulkan content subsurface currently holds a presented swapchain buffer.
+ * Clearing on last-swapchain destruction resets opaque_state and flushes deferred GDI without
+ * committing wls (Mesa WSI may still own wls until vkDestroyDevice finishes). */
+void tt_wl_vulkan_set_presented(struct tt_wl_window *ww, void *wls, bool presented)
+{
+    if (!ww || !wls || !wl.ok) return;
+    tt_wl_lock();
+    bool *p = NULL;
+    int *state = NULL;
+    if (wls == ww->vk_surface) { p = &ww->vk_presented; state = &ww->vk_opaque_state; }
+    else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { p = &x->presented; state = &x->opaque_state; break; }
+    bool need_flush = false;
+    if (p) {
+        *p = presented;
+        if (!presented) {
+            if (state && *state == 1) {
+                wl_surface_set_opaque_region((struct wl_surface *)wls, NULL);
+                *state = -1;
+                need_flush = true;
+            }
+            if (gdi_flush_deferred_locked(ww)) need_flush = true;
+        }
+    }
+    tt_wl_unlock();
+    if (need_flush) flush();
+}
 /* test hook: the content surface on top (NULL: none) */
 void *tt_wl_test_top_content(struct tt_wl_window *ww)
 {
@@ -2736,6 +2767,7 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         wl_surface_set_user_data(s, NULL);
         ww->vk_surface = NULL;
         ww->vk_opaque_state = -1;
+        ww->vk_presented = false;
         ww->vk_stale = false;
         if (vk_primary_active(ww)) ww->local_presenters--;
     }
@@ -3212,6 +3244,7 @@ struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_wind
         ww->vk_ctype = NULL;
         ww->syncobj = NULL;
         ww->vk_opaque_state = -1;
+        ww->vk_presented = false;
         ww->vk_stale = false;
         dmabuf_fb_end(ww->content_fb);
         if (!ww->vk_extras) {
@@ -3575,8 +3608,9 @@ int tt_wl_test_h18a_popup(tt_window *w)
     return bits;
 }
 
-/* Test hook (TITANIA_TEST_HOOKS=1): Hunt 66 WSI / direct-scanout / VRR cadence fixes (H66-WSI-01, H66-WSI-02, H66-WSI-03). */
-int tt_wl_test_h66_wsi(void)
+/* Test hook (TITANIA_TEST_HOOKS=1): Hunt 66 & 67 WSI / direct-scanout / VRR cadence fixes. */
+extern int tt_vk_test_h67_wsi(HWND hwnd, void *wls, bool (*step_fn)(void *ctx, int step), void *ctx);
+static int wl_test_wsi_common(tt_window *h67_win)
 {
     struct wire_counts {
         int top_attach, top_damage, top_damage_full, top_commit;
@@ -3747,6 +3781,7 @@ int tt_wl_test_h66_wsi(void)
         tmp.amod_sent = UINT32_MAX;
         tmp.opaque_state = 1;
         tmp.vk_opaque_state = 1;
+        tmp.vk_presented = true;
         tmp.probe_x = -1;
         tmp.local_presenters = 1;
         tmp.wsi_surfaces = 1;
@@ -3768,6 +3803,144 @@ int tt_wl_test_h66_wsi(void)
         RECT small_dmg = { 0, 0, 16, 16 };
         drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
 
+        /* H66-WSI-01a: covered parent gdi_commit emits zero attach/damage/pace/commit and marks gdi_deferred */
+        if (h67_win) {
+            /* Hunt 67 (H67-WSI-01): pre-present GDI must render; presented opaque suppresses parent commits;
+             * last-swapchain / device destruction on live VkSurfaceKHR flushes deferred GDI & restores paints. */
+            tmp.vk_opaque_state = -1;
+            tmp.vk_presented = false;
+            tmp.gdi_deferred = false;
+            tmp.gdi[0].busy = 0;
+
+            /* 0x001: opaque set before first present -> gdi_commit commits normally */
+            tt_wl_unlock();
+            tt_wl_vulkan_set_opaque(&tmp, s_vk, true);
+            tt_wl_lock();
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            bool p1 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            if (tmp.vk_opaque_state == 1 && !tmp.vk_presented && p1 && !tmp.gdi_deferred &&
+                wc.top_attach == 1 && wc.top_commit == 1)
+                bits |= 0x001;
+            tmp.gdi[0].busy = 0;
+
+            /* 0x002: after first present -> gdi_commit suppressed (0 parent commits) & marks gdi_deferred */
+            tt_wl_unlock();
+            tt_wl_vulkan_set_presented(&tmp, s_vk, true);
+            tt_wl_lock();
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            bool p2 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            if (tmp.vk_presented && !p2 && tmp.gdi_deferred &&
+                wc.top_attach == 0 && wc.top_damage == 0 && wc.top_commit == 0 && wc.pace_ops == 0)
+                bits |= 0x002;
+
+            /* 0x004: clearing presented on live VkSurfaceKHR flushes deferred GDI & allows subsequent GDI commits */
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            tt_wl_unlock();
+            tt_wl_vulkan_set_presented(&tmp, s_vk, false);
+            tt_wl_lock();
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            bool flushed_after = (!tmp.vk_presented && tmp.vk_opaque_state == -1 && !tmp.gdi_deferred &&
+                                  tmp.local_presenters == 1 && wc.top_attach == 1 && wc.top_commit == 1);
+            tmp.gdi[0].busy = 0;
+            drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            bool p3 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+            drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+            if (flushed_after && p3 && !tmp.gdi_deferred && wc.top_attach == 1 && wc.top_commit == 1)
+                bits |= 0x004;
+            tmp.gdi[0].busy = 0;
+
+            /* 0x008: sibling vk_extra pre-present / presented / cleared lifecycle */
+            void *dpy_out = NULL;
+            tt_wl_unlock();
+            void *s_ex = tt_wl_vulkan_surface(&tmp, &dpy_out);
+            tt_wl_vulkan_set_opaque(&tmp, s_ex, true);
+            tt_wl_lock();
+            if (s_ex && tmp.vk_extras && tmp.vk_extras->s == s_ex) {
+                drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                bool e1 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+                drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                bool ex_pre = (e1 && !tmp.gdi_deferred && wc.top_attach == 1 && wc.top_commit == 1);
+                tmp.gdi[0].busy = 0;
+                tt_wl_unlock();
+                tt_wl_vulkan_set_presented(&tmp, s_ex, true);
+                tt_wl_lock();
+                drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                bool e2 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
+                drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                bool ex_cov = (!e2 && tmp.gdi_deferred && wc.top_attach == 0 && wc.top_commit == 0);
+                drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                tt_wl_unlock();
+                tt_wl_vulkan_set_presented(&tmp, s_ex, false);
+                tt_wl_lock();
+                drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
+                bool ex_clr = (!tmp.gdi_deferred && wc.top_attach == 1 && wc.top_commit == 1);
+                tmp.gdi[0].busy = 0;
+                if (ex_pre && ex_cov && ex_clr) bits |= 0x008;
+                tt_wl_unlock();
+                tt_wl_vulkan_surface_release(&tmp, s_ex);
+                tt_wl_lock();
+            }
+
+            /* 0x010..0x200: full vulkan.cpp wsi_create/present/oldSwapchain/destroy/device_destroyed integration */
+            struct h67_ctx {
+                struct tt_wl_window *ww;
+                int sv_fd;
+                struct wl_display *dpy;
+                uint32_t id_top, id_vk, id_vp_top, id_fifo, id_timer;
+                decltype(drain_wire) *drain;
+                RECT dmg;
+            } hctx = { &tmp, sv[1], dpy, id_top, id_vk, id_vp_top, id_fifo, id_timer, &drain_wire, small_dmg };
+            auto step_fn = +[](void *vp, int step) -> bool {
+                auto *c = (h67_ctx *)vp;
+                wire_counts w = {};
+                tt_wl_lock();
+                bool ok = false;
+                if (step == 0) {
+                    (*c->drain)(c->sv_fd, c->dpy, NULL, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    bool gc = gdi_commit(c->ww, &c->ww->gdi[0], &c->dmg);
+                    (*c->drain)(c->sv_fd, c->dpy, &w, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    ok = (c->ww->vk_opaque_state == 1 && !c->ww->vk_presented && gc && !c->ww->gdi_deferred && w.top_attach == 1 && w.top_commit == 1);
+                    c->ww->gdi[0].busy = 0;
+                } else if (step == 1) {
+                    (*c->drain)(c->sv_fd, c->dpy, NULL, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    bool gc = gdi_commit(c->ww, &c->ww->gdi[0], &c->dmg);
+                    (*c->drain)(c->sv_fd, c->dpy, &w, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    ok = (!c->ww->vk_presented && gc && !c->ww->gdi_deferred && w.top_attach == 1 && w.top_commit == 1);
+                    c->ww->gdi[0].busy = 0;
+                } else if (step == 2) {
+                    (*c->drain)(c->sv_fd, c->dpy, NULL, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    bool gc = gdi_commit(c->ww, &c->ww->gdi[0], &c->dmg);
+                    (*c->drain)(c->sv_fd, c->dpy, &w, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    ok = (c->ww->vk_presented && c->ww->vk_opaque_state == 1 && !gc && c->ww->gdi_deferred &&
+                          w.top_attach == 0 && w.top_damage == 0 && w.top_commit == 0 && w.pace_ops == 0);
+                } else if (step == 3) {
+                    (*c->drain)(c->sv_fd, c->dpy, &w, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    ok = (c->ww->vk_presented && c->ww->vk_opaque_state == 1 && c->ww->gdi_deferred &&
+                          w.top_attach == 0 && w.top_damage == 0 && w.top_commit == 0);
+                } else if (step == 4) {
+                    (*c->drain)(c->sv_fd, c->dpy, &w, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    bool fl = (!c->ww->vk_presented && c->ww->vk_opaque_state == -1 && !c->ww->gdi_deferred &&
+                               c->ww->local_presenters == 1 && w.top_attach == 1 && w.top_commit == 1);
+                    c->ww->gdi[0].busy = 0;
+                    (*c->drain)(c->sv_fd, c->dpy, NULL, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    bool gc = gdi_commit(c->ww, &c->ww->gdi[0], &c->dmg);
+                    (*c->drain)(c->sv_fd, c->dpy, &w, c->id_top, c->id_vk, c->id_vp_top, c->id_fifo, c->id_timer);
+                    ok = fl && gc && !c->ww->gdi_deferred && w.top_attach == 1 && w.top_commit == 1;
+                    c->ww->gdi[0].busy = 0;
+                }
+                tt_wl_unlock();
+                return ok;
+            };
+            tmp.win = h67_win;
+            struct tt_wl_window *saved_win_wl = __atomic_exchange_n(&h67_win->wl, &tmp, __ATOMIC_ACQ_REL);
+            tt_wl_unlock();
+            bits |= tt_vk_test_h67_wsi(h67_win->hwnd, s_vk, step_fn, &hctx);
+            tt_wl_lock();
+            __atomic_store_n(&h67_win->wl, saved_win_wl, __ATOMIC_RELEASE);
+            tmp.win = &dummy_win;
+        } else {
         /* H66-WSI-01a: covered parent gdi_commit emits zero attach/damage/pace/commit and marks gdi_deferred */
         bool c1 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
         drain_wire(sv[1], dpy, &wc, id_top, id_vk, id_vp_top, id_fifo, id_timer);
@@ -3795,6 +3968,7 @@ int tt_wl_test_h66_wsi(void)
         tt_wl_unlock();
         void *reused = tt_wl_vulkan_surface(&tmp, &dpy_out);
         tt_wl_vulkan_set_opaque(&tmp, reused, true);
+        tt_wl_vulkan_set_presented(&tmp, reused, true);
         tt_wl_lock();
         drain_wire(sv[1], dpy, NULL, id_top, id_vk, id_vp_top, id_fifo, id_timer);
         bool c3 = gdi_commit(&tmp, &tmp.gdi[0], &small_dmg);
@@ -3889,6 +4063,7 @@ int tt_wl_test_h66_wsi(void)
         tt_wl_unlock();
         void *s_ex = tt_wl_vulkan_surface(&tmp, &dpy_out);
         tt_wl_vulkan_set_opaque(&tmp, s_ex, true);
+        tt_wl_vulkan_set_presented(&tmp, s_ex, true);
         tt_wl_lock();
         if (s_ex && tmp.vk_extras && tmp.vk_extras->s == s_ex) {
             /* Ensure primary vk_z > extra z before release to verify top_content skips detached vk_surface */
@@ -3932,6 +4107,7 @@ int tt_wl_test_h66_wsi(void)
             tt_wl_unlock();
             void *p2 = tt_wl_vulkan_surface(&tmp, &dpy_out);
             tt_wl_vulkan_set_opaque(&tmp, p2, true);
+            tt_wl_vulkan_set_presented(&tmp, p2, true);
             void *ex_tr = tt_wl_vulkan_surface(&tmp, &dpy_out);
             tt_wl_vulkan_set_opaque(&tmp, ex_tr, false);
             tt_wl_lock();
@@ -3959,6 +4135,7 @@ int tt_wl_test_h66_wsi(void)
                     bits |= 0x800;
                 vk_sub = NULL; /* destroyed by tt_wl_detach_content_surface */
             }
+        }
         }
 
         if (wl.locked) drop_lock(false);
@@ -4014,5 +4191,7 @@ int tt_wl_test_h66_wsi(void)
     close(sv[1]);
     return bits;
 }
+int tt_wl_test_h66_wsi(void) { return wl_test_wsi_common(NULL); }
+int tt_wl_test_h67_wsi(tt_window *w) { return w ? wl_test_wsi_common(w) : -1; }
 
 

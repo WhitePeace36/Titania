@@ -795,9 +795,9 @@ bool tt_wl::content_covers_parent_opaque(const struct tt_wl_window *ww)
     if (ww->vk_x != 0 || ww->vk_y != 0 || ww->vk_w != ww->surf_w || ww->vk_h != ww->surf_h) return false;
     struct wl_surface *top = top_content((struct tt_wl_window *)ww);
     if (!top) return false;
-    if (top == ww->vk_surface) return ww->vk_opaque_state == 1;
+    if (top == ww->vk_surface) return ww->vk_opaque_state == 1 && ww->vk_presented;
     for (auto *x = ww->vk_extras; x; x = x->next)
-        if (x->s == top) return x->opaque_state == 1;
+        if (x->s == top) return x->opaque_state == 1 && x->presented;
     return false;
 }
 bool tt_wl::parent_surface_in_sync(const struct tt_wl_window *ww)

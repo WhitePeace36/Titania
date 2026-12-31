@@ -26520,3 +26520,11 @@ src/sync.cpp                           ^test_sj_p1_sync_spin_1440\b
 src/ntdll_obj.cpp                      ^test_sj_p1_sync_spin_1440\b
 src/shobj.cpp                          ^test_sj_p1_sync_spin_1440\b
 tests/test_sj_p1_sync_spin_1440.c      ^test_sj_p1_sync_spin_1440\b
+src/wayland_internal.h                 ^test_h67_p1_wsi_1440\b
+src/wayland_surface.cpp                ^test_h67_p1_wsi_1440\b
+src/wayland_popup.cpp                  ^test_h67_p1_wsi_1440\b
+src/vulkan.cpp                         ^test_h67_p1_wsi_1440\b
+src/d3dkmt.cpp                         ^test_h67_p1_wsi_1440\b
+src/dinput.cpp                         ^test_h67_p1_wsi_1440\b
+src/wlhints.cpp                        ^test_h67_p1_wsi_1440\b
+tests/test_h67_p1_wsi_1440.c           ^test_h67_p1_wsi_1440\b

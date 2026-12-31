@@ -10202,10 +10202,14 @@ extern "C" int tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *m
     HANDLE h = (HANDLE)nt_or_kmt;
     auto copy_meta = [&](const kmt_blob &blob) {
         if (!meta_sz) return;
+        kmt_state *st = kmt();
+        if (!st) { *meta_sz = 0; return; }
+        tt::ScopedRdLock l(st->lock);
         size_t cap = *meta_sz;
-        *meta_sz = blob.size();
-        if (meta_out && cap && blob.size())
-            memcpy(meta_out, blob.data(), cap < blob.size() ? cap : blob.size());
+        size_t n = blob.size();
+        *meta_sz = n;
+        if (meta_out && cap && n)
+            memcpy(meta_out, blob.data(), cap < n ? cap : n);
     };
     /* Try NT handle bundle first (covers resource, semaphore, and fence NT handles). */
     {

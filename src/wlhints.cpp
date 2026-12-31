@@ -8,6 +8,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <string>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
 
@@ -301,6 +303,10 @@ extern int tt_imm_test_text_input_wanted(HWND h);
 extern int tt_wl_test_text_input(struct tt_wl_window *ww);
 extern int tt_wl_test_tray_classify(const tt_window *w);
 extern int tt_wl_test_h66_wsi(void);
+extern int tt_wl_test_h67_wsi(tt_window *w);
+extern "C" int32_t tt_d3dkmt_host_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, void **out_nt_or_kmt);
+extern "C" int tt_d3dkmt_host_open_fd(void *nt_or_kmt, void *meta_out, size_t *meta_sz);
+extern "C" void tt_d3dkmt_host_release_kmt(void *kmt_handle);
 
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
@@ -328,6 +334,37 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x66 && w) return tt_wl_test_h24_input(w);
     if (what == 0x67 && w) return tt_wl_test_h24_foreign(h);
     if (what == 0x68) return hooks_on() ? tt_wl_test_h66_wsi() : -1;
+    if (what == 0x69) return hooks_on() && w ? tt_wl_test_h67_wsi(w) : -1;
+    if (what == 0x6A) {
+        if (!hooks_on()) return -1;
+        int efd = eventfd(0, EFD_CLOEXEC);
+        if (efd < 0) return -1;
+        uint8_t init_meta[64];
+        memset(init_meta, 0x5A, sizeof init_meta);
+        void *kmt_h = nullptr;
+        int32_t st = tt_d3dkmt_host_share_fd(efd, 2u /* TT_D3D_SHARE_MEM_KMT */, init_meta, sizeof init_meta, &kmt_h);
+        close(efd);
+        return st == 0 ? (int)(uintptr_t)kmt_h : -1;
+    }
+    if (what == 0x6B) {
+        if (!hooks_on() || !h) return -1;
+        uint8_t buf[4096];
+        size_t sz = sizeof buf;
+        int fd = tt_d3dkmt_host_open_fd((void *)h, buf, &sz);
+        if (fd < 0) return -2;
+        close(fd);
+        size_t n = sz < sizeof buf ? sz : sizeof buf;
+        if (n > 0) {
+            uint8_t b0 = buf[0];
+            for (size_t i = 1; i < n; i++) if (buf[i] != b0) return -3;
+        }
+        return (int)sz;
+    }
+    if (what == 0x6C) {
+        if (!hooks_on() || !h) return -1;
+        tt_d3dkmt_host_release_kmt((void *)h);
+        return 1;
+    }
     if (what == 0x60 && w) return (int)icon_images(w).size();
     if (what >= 0x1000 && what <= 0x1400 && w) {
         int want = what - 0x1000;

@@ -7798,6 +7798,7 @@ struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND h
     bool blend;             /* created with VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR */
     bool glass_dirty;       /* window glass toggled after creation: trigger VK_SUBOPTIMAL_KHR */
     uint8_t canceled;       /* WSI_PENDING canceled mid-create: 1=surface destroyed, 2=device destroyed */
+    bool wl_presented;      /* Wayland content subsurface notified of first successful present */
 };
 static std::deque<wsi_chain> wsi_chains;
 static unsigned wsi_chains_gen;
@@ -8020,6 +8021,18 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
 static bool wsi_gamma_possible(VkDevice dev, const VkSwapchainCreateInfoKHR *ci);   /* below: they need the device's record */
 static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc);
 /* vkCreateSwapchainKHR on a window of this process (both architectures) */
+/* Clear Wayland presented/opaque state and flush deferred GDI if no live swapchain still owns wls.
+ * Called with wsi_lock held (lock order: wsi_lock -> tt_wl_lock). */
+extern void tt_wl_vulkan_set_presented(struct tt_wl_window *ww, void *wls, bool presented);
+static void wsi_clear_wl_if_idle_locked(HWND hwnd, void *wls)
+{
+    if (!wls) return;
+    for (const auto &c : wsi_chains)
+        if (c.sc && !c.destroyed && c.wls == wls) return;   /* replacement swapchain (e.g. oldSwapchain recreate) owns wls */
+    tt_window *top = vk_top_level(tt_window_get(hwnd));
+    tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (ww) tt_wl_vulkan_set_presented(ww, wls, false);
+}
 static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend, bool blt = false, bool dcomp_blend = false)
 {
     VkSwapchainCreateInfoKHR ci_snap;
@@ -8068,7 +8081,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
             wsi_chains.emplace_back();   /* std::deque never invalidates pointers to existing elements */
             slot = &wsi_chains.back();
         }
-        *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false, 0 };
+        *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false, 0, (!wls || child != NULL) };
         if (slot_evicted) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
     if (__builtin_expect(evicted != NULL, 0)) vk_gamma_free(evicted);
@@ -8114,6 +8127,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         canceled = slot->canceled;
         if (canceled || r != VK_SUCCESS) {
             *slot = {};
+            if (!canceled && wls && !child) wsi_clear_wl_if_idle_locked(hwnd, wls);
         } else {
             slot->gamma = ramp;
             slot->gamma_no = gamma_on || !gamma_takes;
@@ -8137,6 +8151,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         if (slot) {
             tt::ScopedLock l(wsi_lock);
             if (slot->sc == sc_local && slot->dev == dev) { drop_ramp = slot->gamma; *slot = {}; }
+            if (wls && !child) wsi_clear_wl_if_idle_locked(hwnd, wls);
             __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
         }
         if (drop_ramp) vk_gamma_free(drop_ramp);
@@ -8166,16 +8181,30 @@ extern unsigned tt_wl_wsi_dead_gen;   /* wayland_popup.cpp: bumped for every sur
 static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
 {
     vk_gamma *ramp = NULL;
+    HWND hwnd = NULL;
+    void *wls = NULL;
+    struct tt_wl_child *child = NULL;
     if (s && s != WSI_PENDING) {
         tt::ScopedLock l(wsi_lock);
-        for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) { ramp = c.gamma; c = {}; }
+        for (auto &c : wsi_chains)
+            if (c.sc == s && c.dev == dev) {
+                ramp = c.gamma;
+                if (!c.destroyed) { hwnd = c.hwnd; wls = c.wls; child = c.child; }
+                c = {};
+            }
         __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);   /* (a reused handle is no longer "found alive") */
     }
     if (__builtin_expect(ramp != NULL, 0)) vk_gamma_free(ramp);
-    vk_nosuspend ns;
-    __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
+    {
+        vk_nosuspend ns;
+        __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
+    }
+    if (wls && !child) {
+        tt::ScopedLock l(wsi_lock);
+        wsi_clear_wl_if_idle_locked(hwnd, wls);
+    }
 }
 /* the ramps of swapchains that are forgotten without their vkDestroySwapchainKHR */
 static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
@@ -8194,11 +8223,17 @@ static void wsi_device_destroyed(VkDevice dev)
 {
     wsi_free_ramps(dev, VK_NULL_HANDLE);
     tt::ScopedLock l(wsi_lock);
+    struct cleared_surf { HWND hwnd; void *wls; };
+    std::vector<cleared_surf> cleared;
     for (auto &c : wsi_chains) {
         if (!c.sc || c.dev != dev) continue;
+        if (c.wls && !c.child && !c.destroyed && tt::try_vec_grow(cleared, cleared.size() + 1))
+            cleared.push_back({ c.hwnd, c.wls });
         if (c.sc == WSI_PENDING) { c.destroyed = true; c.retired = true; c.canceled = 2; }
         else c = {};
     }
+    for (const auto &s : cleared)
+        wsi_clear_wl_if_idle_locked(s.hwnd, s.wls);
     __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
     __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);
@@ -8247,7 +8282,7 @@ static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR
                 matched_dev = c.dev;
                 hwnd = c.hwnd; w = c.w; h = c.h;
                 min_w = c.min_w; min_h = c.min_h; max_w = c.max_w; max_h = c.max_h;
-                presented = c.presented && !c.destroyed && !wsi_unseen(c); d3d = c.d3d; glass_dirty = c.glass_dirty;
+                presented = c.presented && c.wl_presented && !c.destroyed && !wsi_unseen(c); d3d = c.d3d; glass_dirty = c.glass_dirty;
                 slot = (int)k; has_gamma = c.gamma != NULL; gamma_no = c.gamma_no;
                 has_qpc_dom = c.has_qpc_dom; qpc_dom_is_raw = c.qpc_dom_is_raw; saw_rel = c.saw_rel_target; qpc_dom_id = c.qpc_dom_id;
                 break;
@@ -8289,11 +8324,12 @@ static void wsi_refresh_glass_blend(HWND h, bool blt_update, bool blt_val)
     if (bumped) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
 }
 void tt_vk_glass_changed(HWND h) { wsi_refresh_glass_blend(h, false, false); }
-/* 0 normal, 1 unseen (wsi_unseen_present), 2 destroyed (wsi_lost_present) */
+/* -1 first present (needs Wayland notify after real_fn), 0 normal, 1 unseen, 2 destroyed */
 static __attribute__((noinline, cold)) int wsi_mark_presented_slow(const VkSwapchainKHR *scs, uint32_t n)
 {
     if (!n || !vk_can_read_array(scs, n)) return 0;
     int mode = 0;
+    bool need_wl_pres = false;
     tt::guest_array<VkSwapchainKHR, 64> local_scs(n);
     if (!local_scs.p || !local_scs.read(scs, n)) return 0;
     {
@@ -8305,12 +8341,52 @@ static __attribute__((noinline, cold)) int wsi_mark_presented_slow(const VkSwapc
                     c.presented = true;
                     if (c.destroyed) mode = 2;
                     else if (mode == 0 && n == 1 && wsi_unseen(c)) mode = 1;
+                    else if (!c.wl_presented) need_wl_pres = true;
                     break;
                 }
         }
     }
+    if (mode == 0 && need_wl_pres) mode = -1;
     if (n == 1 && local_scs.p[0] == wsi_ext_cache.sc) wsi_ext_cache.presented = (mode == 0);
     return mode;
+}
+/* Cold first-present transition: notify Wayland once real vkQueuePresentKHR actually attached a buffer. */
+static __attribute__((noinline, cold)) void wsi_notify_wl_presented(const VkPresentInfoKHR *pi, VkResult res)
+{
+    if (!pi || !pi->swapchainCount || !pi->pSwapchains) return;
+    if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR && !pi->pResults) return;
+    uint32_t cnt = pi->swapchainCount;
+    if (!vk_can_read_array(pi->pSwapchains, cnt) ||
+        (pi->pResults && !vk_can_read_array(pi->pResults, cnt)))
+        return;
+    tt::guest_array<VkSwapchainKHR, 8> scs(cnt);
+    if (!scs.p || !scs.read(pi->pSwapchains, cnt)) return;
+    bool single_ok = false;
+    {
+        tt::ScopedLock l(wsi_lock);
+        for (uint32_t i = 0; i < cnt; i++) {
+            VkResult ri = res;
+            if (pi->pResults && !vk_read_val(&pi->pResults[i], &ri)) break;
+            if (ri != VK_SUCCESS && ri != VK_SUBOPTIMAL_KHR) continue;
+            for (auto &c : wsi_chains) {
+                if (c.sc == scs.p[i] && !c.destroyed) {
+                    if (!c.wl_presented) {
+                        c.wl_presented = true;
+                        if (c.wls && !c.child) {
+                            tt_window *top = vk_top_level(tt_window_get(c.hwnd));
+                            tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
+                            if (ww) tt_wl_vulkan_set_presented(ww, c.wls, true);
+                        }
+                    }
+                    if (cnt == 1) single_ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (single_ok && scs.p[0] == wsi_ext_cache.sc &&
+        wsi_ext_cache.gen == __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE))
+        wsi_ext_cache.presented = true;
 }
 static inline int wsi_mark_presented(const VkSwapchainKHR *scs, uint32_t n)
 {
@@ -8832,7 +8908,7 @@ __attribute__((no_stack_protector)) static VkResult local_queue_present(VkQueue 
     const VkPresentInfoKHR &pi_copy = *pi_probed;
     wsi_present_guard present_guard;
     int mark = wsi_mark_presented(pi_copy.pSwapchains, pi_copy.swapchainCount);
-    if (__builtin_expect(mark != 0, 0)) {
+    if (__builtin_expect(mark > 0, 0)) {
         present_guard.leave();
         return mark == 2 ? wsi_lost_present(q, &pi_copy) : wsi_unseen_present(q, &pi_copy);
     }
@@ -8870,6 +8946,8 @@ __attribute__((no_stack_protector)) static VkResult local_queue_present(VkQueue 
         vk_nosuspend ns;
         res = real_fn(q, &pi_copy);
     }
+    if (__builtin_expect(mark < 0, 0))
+        wsi_notify_wl_presented(&pi_copy, res);
     if ((res == VK_SUCCESS || (pi_copy.pResults && (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_ERROR_SURFACE_LOST_KHR))) &&
         pi_copy.swapchainCount && pi_copy.pSwapchains) {
         uint32_t cnt = pi_copy.swapchainCount;
@@ -13497,4 +13575,95 @@ extern "C" VkResult tt_vk_host_create_hwnd_surface(VkInstance inst, void *hwnd_p
         else if (wls) tt_wl_vulkan_surface_release(ww, wls);
     }
     return r;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H67-WSI-01 swapchain create / present / oldSwapchain recreate /
+ * last-swapchain destroy / device destroy transitions against a live VkSurfaceKHR. */
+int tt_vk_test_h67_wsi(HWND hwnd, void *wls, bool (*step_fn)(void *ctx, int step), void *ctx)
+{
+    if (!hwnd || !wls || !step_fn) return 0;
+    int bits = 0;
+    static VkSwapchainKHR h67_next_sc;
+    static VkResult h67_pres_rc;
+    const VkDevice d1 = (VkDevice)(uintptr_t)0x67D1u;
+    const VkQueue q1 = (VkQueue)(uintptr_t)0x67A1u;
+    const VkSurfaceKHR surf = (VkSurfaceKHR)0x6751ull;
+    auto mock_cs = +[](VkDevice, const VkSwapchainCreateInfoKHR *, const VkAllocationCallbacks *, VkSwapchainKHR *out) -> VkResult {
+        *out = h67_next_sc;
+        return VK_SUCCESS;
+    };
+    auto mock_dsc = +[](VkDevice, VkSwapchainKHR, const VkAllocationCallbacks *) {};
+    auto mock_pres = +[](VkQueue, const VkPresentInfoKHR *) -> VkResult { return h67_pres_rc; };
+
+    auto saved_cs = __atomic_exchange_n(&tt_real_vkCreateSwapchainKHR, mock_cs, __ATOMIC_ACQ_REL);
+    auto saved_dsc = __atomic_exchange_n(&tt_real_vkDestroySwapchainKHR, mock_dsc, __ATOMIC_ACQ_REL);
+    auto saved_pres = __atomic_exchange_n(&tt_real_vkQueuePresentKHR, mock_pres, __ATOMIC_ACQ_REL);
+    surface_map(surf, hwnd, wls, NULL, false);
+
+    VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
+    ci.surface = surf;
+    ci.imageExtent = { 1920, 1080 };
+    ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    ci.minImageCount = 2;
+    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+
+    /* 0x010: create opaque swapchain -> pre-present GDI must NOT be suppressed */
+    VkSwapchainKHR sc1 = VK_NULL_HANDLE;
+    h67_next_sc = (VkSwapchainKHR)0x67C1ull;
+    if (wsi_create_swapchain(d1, &ci, &sc1, NULL, false) == VK_SUCCESS && sc1 == h67_next_sc && step_fn(ctx, 0))
+        bits |= 0x010;
+
+    /* 0x020: failed first present leaves vk_presented=false (still no GDI blackout) */
+    uint32_t img0 = 0;
+    VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &sc1;
+    pi.pImageIndices = &img0;
+    h67_pres_rc = VK_ERROR_OUT_OF_DATE_KHR;
+    if (local_queue_present(q1, &pi, &pi) == VK_ERROR_OUT_OF_DATE_KHR && step_fn(ctx, 1))
+        bits |= 0x020;
+
+    /* 0x040: successful first present enables opaque parent suppression (zero parent commits) */
+    h67_pres_rc = VK_SUCCESS;
+    VkResult pr2 = local_queue_present(q1, &pi, &pi);
+    if ((pr2 == VK_SUCCESS || pr2 == VK_SUBOPTIMAL_KHR) && step_fn(ctx, 2))
+        bits |= 0x040;
+
+    /* 0x080: oldSwapchain recreate + destroy old swapchain preserves suppression with zero parent commits */
+    VkSwapchainCreateInfoKHR ci2 = ci;
+    ci2.oldSwapchain = sc1;
+    VkSwapchainKHR sc2 = VK_NULL_HANDLE;
+    h67_next_sc = (VkSwapchainKHR)0x67C2ull;
+    if (wsi_create_swapchain(d1, &ci2, &sc2, NULL, false) == VK_SUCCESS && sc2 == h67_next_sc) {
+        wsi_destroy_swapchain(d1, sc1);
+        sc1 = VK_NULL_HANDLE;
+        if (step_fn(ctx, 3)) bits |= 0x080;
+    }
+
+    /* 0x100: destroying last swapchain on live VkSurfaceKHR clears presented+opaque and flushes deferred GDI */
+    if (sc2) { wsi_destroy_swapchain(d1, sc2); sc2 = VK_NULL_HANDLE; }
+    if (step_fn(ctx, 4)) bits |= 0x100;
+
+    /* 0x200: wsi_device_destroyed on live VkSurfaceKHR clears presented+opaque and flushes deferred GDI */
+    VkSwapchainKHR sc3 = VK_NULL_HANDLE;
+    h67_next_sc = (VkSwapchainKHR)0x67C3ull;
+    if (wsi_create_swapchain(d1, &ci, &sc3, NULL, false) == VK_SUCCESS && sc3 == h67_next_sc) {
+        pi.pSwapchains = &sc3;
+        h67_pres_rc = VK_SUCCESS;
+        VkResult pr3 = local_queue_present(q1, &pi, &pi);
+        if ((pr3 == VK_SUCCESS || pr3 == VK_SUBOPTIMAL_KHR) && step_fn(ctx, 2)) {
+            wsi_device_destroyed(d1);
+            if (step_fn(ctx, 4)) bits |= 0x200;
+        } else {
+            wsi_device_destroyed(d1);
+        }
+    }
+
+    if (sc1) wsi_destroy_swapchain(d1, sc1);
+    void *uwls = NULL; struct tt_wl_window *uww = NULL; struct tt_wl_child *uchild = NULL;
+    surface_unmap(surf, &uwls, &uww, &uchild);
+    __atomic_store_n(&tt_real_vkCreateSwapchainKHR, saved_cs, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_real_vkDestroySwapchainKHR, saved_dsc, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_real_vkQueuePresentKHR, saved_pres, __ATOMIC_RELEASE);
+    return bits;
 }
