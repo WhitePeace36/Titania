@@ -43,7 +43,6 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include <vector>
 
 void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
-void tt_set_short_slice(void);                         /* kuser.cpp: EEVDF short-slice hint */
 void tt_event_set_own(tt_object *o);   /* sync.cpp: its waiter comes, also when it is suspended */
 void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
 void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
@@ -1629,7 +1628,6 @@ void theap_update(std::vector<timer_entry *> &h, timer_entry *t)
 }
 void *timer_main(void *)
 {
-    ::tt_set_short_slice();
     std::vector<item_owner *> fire;
     pthread_mutex_lock(&t_lock);
     for (;;) {

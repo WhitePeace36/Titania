@@ -10,7 +10,7 @@
  *           absolute FILETIME timeout, and NtWaitForWorkViaWorkerFactory sub-ms precision via
  *           absolute FUTEX_WAIT_BITSET + QPC re-arm spin (no whole-ms ceiling rounding).
  *   4. T-8: AFD reactor IOCTL_AFD_POLL sub-ms timeout via epoll_pwait2 (no integer-ms ceiling),
- *           plus threadpool sub-ms timer firing (with EEVDF short-slice timer_main).
+ *           plus threadpool sub-ms timer firing.
  */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
@@ -435,7 +435,7 @@ static void test_t8_afd_threadpool(void)
     closesocket(s);
     WSACleanup();
 
-    /* Threadpool sub-ms timer (exercises timer_main with short EEVDF slice) */
+    /* Threadpool sub-ms timer sanity check */
     tp_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     PTP_TIMER t = CreateThreadpoolTimer(tp_timer_cb, NULL, NULL);
     CHECK(tp_ev != NULL && t != NULL, "CreateThreadpoolTimer");

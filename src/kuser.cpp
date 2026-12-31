@@ -585,14 +585,14 @@ WINAPI __attribute__((noinline, cold)) void tt_kuser_reach(int64_t ft)
  * It asks for the shortest EEVDF slice (sched_setattr's sched_runtime, Linux 6.12+) without privilege so
  * waking ticks get an early virtual deadline; host nice values are left untouched. */
 struct sched_attr_ { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period; };
-void tt_set_short_slice(void)
+static void updater_set_slice(void)
 {
     pid_t tid = (pid_t)syscall(SYS_gettid);
     sched_attr_ a = {};
     if (syscall(SYS_sched_getattr, tid, &a, sizeof a, 0)) return;
     if (a.policy != 0 /* SCHED_OTHER */ && a.policy != 3 /* SCHED_BATCH */ && a.policy != 5 /* SCHED_IDLE */) return;   /* inherited realtime: nothing to gain */
     a.size = sizeof a; a.runtime = 100000;   /* 0.1 ms, the shortest slice; policy and nice stay untouched */
-    a.flags |= 1 /* SCHED_FLAG_RESET_ON_FORK */;   /* not for child threads */
+    a.flags |= 1 /* SCHED_FLAG_RESET_ON_FORK */;   /* not for the threads tt_tp_tick starts */
     syscall(SYS_sched_setattr, tid, &a, 0);
 }
 
@@ -650,7 +650,7 @@ static void *updater(void *)
         pthread_setname_np(pthread_self(), "tt-kuser");
         prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
     }
-    tt_set_short_slice();
+    updater_set_slice();
     syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);   /* (refused: the clock never slows down) */
     const uint64_t LOOK = (uint64_t)TICK_US * 1000;
     uint64_t look = tt_monotonic_100ns() * 100 + LOOK;   /* when to ask next whether the program pauses */
