@@ -10878,6 +10878,7 @@ run "test_h67_p3_hash_probe_1440 (Hunt 67 P3 #2 + siblings: try_hash_insert_prob
 run "test_h65_66_p3_dshow_gdi_1440 (Hunt 65/66 P3: dshow FiberVal threaded graph, CombineTransform/GdiFlush 0-spill ABI)" "TEST_H65_66_P3_DSHOW_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_66_p3_dshow_gdi_1440.exe
 run "test_sib_cxa_api_hdrs2_1440 (SIB-H68 hdrs2: per-call-site compile-time-literal tt_cached_builtin slots across 9 internal headers + 5 cpps)" "TEST_SIB_CXA_API_HDRS2_1440 OK" env DBUS_SESSION_BUS_ADDRESS= WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_hdrs2_1440.exe
 run "test_sib_stl_t4b_1440 (Sibling H69 locked-STL Tier 4 Part B OOM guards across 15 P1-P4 satellite files)" "TEST_SIB_STL_T4B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t4b_1440.exe
+run "test_fix_mfengine_evr_1440 (EVR VideoPresenter software D3D9 fallback without d3d9.dll + uninit DM9 DXVA2_E_NOT_INITIALIZED Win11 parity)" "TEST_FIX_MFENGINE_EVR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=0 TITANIA_PROTON=0 TITANIA_STRICT=1 prlimit --core=1 ../titania test_fix_mfengine_evr_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

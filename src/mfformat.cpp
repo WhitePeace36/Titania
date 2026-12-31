@@ -2203,6 +2203,124 @@ struct IDirect3DSurface9_evr : tt::IUnknown {
     virtual HRESULT WINAPI GetDC(HDC *hdc) = 0;
     virtual HRESULT WINAPI ReleaseDC(HDC hdc) = 0;
 };
+struct IDirect3DDevice9_evr : tt::IUnknown {
+    virtual HRESULT WINAPI TestCooperativeLevel() = 0;
+    virtual UINT WINAPI GetAvailableTextureMem() = 0;
+    virtual HRESULT WINAPI EvictManagedResources() = 0;
+    virtual HRESULT WINAPI GetDirect3D(void **d) = 0;
+    virtual HRESULT WINAPI GetDeviceCaps(void *c) = 0;
+    virtual HRESULT WINAPI GetDisplayMode(UINT sc, void *m) = 0;
+    virtual HRESULT WINAPI GetCreationParameters(void *p) = 0;
+    virtual HRESULT WINAPI SetCursorProperties(UINT x, UINT y, void *s) = 0;
+    virtual void WINAPI SetCursorPosition(int x, int y, DWORD f) = 0;
+    virtual BOOL WINAPI ShowCursor(BOOL s) = 0;
+    virtual HRESULT WINAPI CreateAdditionalSwapChain(void *pp, void **sc) = 0;
+    virtual HRESULT WINAPI GetSwapChain(UINT i, void **sc) = 0;
+    virtual UINT WINAPI GetNumberOfSwapChains() = 0;
+    virtual HRESULT WINAPI Reset(void *pp) = 0;
+    virtual HRESULT WINAPI Present(const RECT *s, const RECT *d, HWND w, const void *r) = 0;
+    virtual HRESULT WINAPI GetBackBuffer(UINT sc, UINT i, UINT t, IDirect3DSurface9_evr **b) = 0;
+    virtual HRESULT WINAPI GetRasterStatus(UINT sc, void *s) = 0;
+    virtual HRESULT WINAPI SetDialogBoxMode(BOOL e) = 0;
+    virtual void WINAPI SetGammaRamp(UINT sc, DWORD f, const void *r) = 0;
+    virtual void WINAPI GetGammaRamp(UINT sc, void *r) = 0;
+    virtual HRESULT WINAPI CreateTexture(UINT w, UINT h, UINT levels, DWORD usage, DWORD fmt, DWORD pool, void **t, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI CreateVolumeTexture(UINT w, UINT h, UINT d, UINT levels, DWORD usage, DWORD fmt, DWORD pool, void **t, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI CreateCubeTexture(UINT e, UINT levels, DWORD usage, DWORD fmt, DWORD pool, void **t, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(UINT n, DWORD usage, DWORD fvf, DWORD pool, void **b, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI CreateIndexBuffer(UINT n, DWORD usage, DWORD fmt, DWORD pool, void **b, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI CreateRenderTarget(UINT w, UINT h, DWORD fmt, DWORD ms, DWORD q, BOOL lockable, IDirect3DSurface9_evr **s, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI CreateDepthStencilSurface(UINT w, UINT h, DWORD fmt, DWORD ms, DWORD q, BOOL discard, IDirect3DSurface9_evr **s, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI UpdateSurface(IDirect3DSurface9_evr *src, const RECT *sr, IDirect3DSurface9_evr *dst, const POINT *dp) = 0;
+    virtual HRESULT WINAPI UpdateTexture(void *src, void *dst) = 0;
+    virtual HRESULT WINAPI GetRenderTargetData(IDirect3DSurface9_evr *rt, IDirect3DSurface9_evr *dst) = 0;
+    virtual HRESULT WINAPI GetFrontBufferData(UINT sc, IDirect3DSurface9_evr *dst) = 0;
+    virtual HRESULT WINAPI StretchRect(IDirect3DSurface9_evr *src, const RECT *sr, IDirect3DSurface9_evr *dst, const RECT *dr, DWORD filter) = 0;
+    virtual HRESULT WINAPI ColorFill(IDirect3DSurface9_evr *s, const RECT *r, DWORD c) = 0;
+    virtual HRESULT WINAPI CreateOffscreenPlainSurface(UINT w, UINT h, DWORD fmt, DWORD pool, IDirect3DSurface9_evr **s, HANDLE *sh) = 0;
+    virtual HRESULT WINAPI SetRenderTarget(DWORD idx, IDirect3DSurface9_evr *rt) = 0;
+    virtual HRESULT WINAPI GetRenderTarget(DWORD idx, IDirect3DSurface9_evr **rt) = 0;
+    virtual HRESULT WINAPI SetDepthStencilSurface(IDirect3DSurface9_evr *ds) = 0;
+    virtual HRESULT WINAPI GetDepthStencilSurface(IDirect3DSurface9_evr **ds) = 0;
+    virtual HRESULT WINAPI BeginScene() = 0;
+    virtual HRESULT WINAPI EndScene() = 0;
+    virtual HRESULT WINAPI Clear(DWORD n, const void *rects, DWORD flags, DWORD color, float z, DWORD stencil) = 0;
+    virtual HRESULT WINAPI SetTransform(DWORD st, const void *m) = 0;
+    virtual HRESULT WINAPI GetTransform(DWORD st, void *m) = 0;
+    virtual HRESULT WINAPI MultiplyTransform(DWORD st, const void *m) = 0;
+    virtual HRESULT WINAPI SetViewport(const void *vp) = 0;
+    virtual HRESULT WINAPI GetViewport(void *vp) = 0;
+    virtual HRESULT WINAPI SetMaterial(const void *mat) = 0;
+    virtual HRESULT WINAPI GetMaterial(void *mat) = 0;
+    virtual HRESULT WINAPI SetLight(DWORD idx, const void *l) = 0;
+    virtual HRESULT WINAPI GetLight(DWORD idx, void *l) = 0;
+    virtual HRESULT WINAPI LightEnable(DWORD idx, BOOL en) = 0;
+    virtual HRESULT WINAPI GetLightEnable(DWORD idx, BOOL *en) = 0;
+    virtual HRESULT WINAPI SetClipPlane(DWORD idx, const float *p) = 0;
+    virtual HRESULT WINAPI GetClipPlane(DWORD idx, float *p) = 0;
+    virtual HRESULT WINAPI SetRenderState(DWORD st, DWORD val) = 0;
+    virtual HRESULT WINAPI GetRenderState(DWORD st, DWORD *val) = 0;
+    virtual HRESULT WINAPI CreateStateBlock(DWORD type, void **sb) = 0;
+    virtual HRESULT WINAPI BeginStateBlock() = 0;
+    virtual HRESULT WINAPI EndStateBlock(void **sb) = 0;
+    virtual HRESULT WINAPI SetClipStatus(const void *cs) = 0;
+    virtual HRESULT WINAPI GetClipStatus(void *cs) = 0;
+    virtual HRESULT WINAPI GetTexture(DWORD stage, void **t) = 0;
+    virtual HRESULT WINAPI SetTexture(DWORD stage, void *t) = 0;
+    virtual HRESULT WINAPI GetTextureStageState(DWORD stage, DWORD type, DWORD *val) = 0;
+    virtual HRESULT WINAPI SetTextureStageState(DWORD stage, DWORD type, DWORD val) = 0;
+    virtual HRESULT WINAPI GetSamplerState(DWORD sampler, DWORD type, DWORD *val) = 0;
+    virtual HRESULT WINAPI SetSamplerState(DWORD sampler, DWORD type, DWORD val) = 0;
+    virtual HRESULT WINAPI ValidateDevice(DWORD *passes) = 0;
+    virtual HRESULT WINAPI SetPaletteEntries(UINT idx, const void *entries) = 0;
+    virtual HRESULT WINAPI GetPaletteEntries(UINT idx, void *entries) = 0;
+    virtual HRESULT WINAPI SetCurrentTexturePalette(UINT idx) = 0;
+    virtual HRESULT WINAPI GetCurrentTexturePalette(UINT *idx) = 0;
+    virtual HRESULT WINAPI SetScissorRect(const RECT *r) = 0;
+    virtual HRESULT WINAPI GetScissorRect(RECT *r) = 0;
+    virtual HRESULT WINAPI SetSoftwareVertexProcessing(BOOL sw) = 0;
+    virtual BOOL WINAPI GetSoftwareVertexProcessing() = 0;
+    virtual HRESULT WINAPI SetNPatchMode(float segs) = 0;
+    virtual float WINAPI GetNPatchMode() = 0;
+    virtual HRESULT WINAPI DrawPrimitive(DWORD pt, UINT sv, UINT pc) = 0;
+    virtual HRESULT WINAPI DrawIndexedPrimitive(DWORD pt, INT bvi, UINT mvi, UINT nv, UINT si, UINT pc) = 0;
+    virtual HRESULT WINAPI DrawPrimitiveUP(DWORD pt, UINT pc, const void *data, UINT stride) = 0;
+    virtual HRESULT WINAPI DrawIndexedPrimitiveUP(DWORD pt, UINT mvi, UINT nv, UINT pc, const void *idx, DWORD ifmt, const void *data, UINT stride) = 0;
+    virtual HRESULT WINAPI ProcessVertices(UINT ssi, UINT di, UINT vc, void *dst, void *decl, DWORD flags) = 0;
+    virtual HRESULT WINAPI CreateVertexDeclaration(const void *elems, void **decl) = 0;
+    virtual HRESULT WINAPI SetVertexDeclaration(void *decl) = 0;
+    virtual HRESULT WINAPI GetVertexDeclaration(void **decl) = 0;
+    virtual HRESULT WINAPI SetFVF(DWORD fvf) = 0;
+    virtual HRESULT WINAPI GetFVF(DWORD *fvf) = 0;
+    virtual HRESULT WINAPI CreateVertexShader(const DWORD *bc, void **vs) = 0;
+    virtual HRESULT WINAPI SetVertexShader(void *vs) = 0;
+    virtual HRESULT WINAPI GetVertexShader(void **vs) = 0;
+    virtual HRESULT WINAPI SetVertexShaderConstantF(UINT reg, const float *d, UINT n) = 0;
+    virtual HRESULT WINAPI GetVertexShaderConstantF(UINT reg, float *d, UINT n) = 0;
+    virtual HRESULT WINAPI SetVertexShaderConstantI(UINT reg, const int *d, UINT n) = 0;
+    virtual HRESULT WINAPI GetVertexShaderConstantI(UINT reg, int *d, UINT n) = 0;
+    virtual HRESULT WINAPI SetVertexShaderConstantB(UINT reg, const BOOL *d, UINT n) = 0;
+    virtual HRESULT WINAPI GetVertexShaderConstantB(UINT reg, BOOL *d, UINT n) = 0;
+    virtual HRESULT WINAPI SetStreamSource(UINT n, void *vb, UINT off, UINT stride) = 0;
+    virtual HRESULT WINAPI GetStreamSource(UINT n, void **vb, UINT *off, UINT *stride) = 0;
+    virtual HRESULT WINAPI SetStreamSourceFreq(UINT n, UINT div) = 0;
+    virtual HRESULT WINAPI GetStreamSourceFreq(UINT n, UINT *div) = 0;
+    virtual HRESULT WINAPI SetIndices(void *ib) = 0;
+    virtual HRESULT WINAPI GetIndices(void **ib) = 0;
+    virtual HRESULT WINAPI CreatePixelShader(const DWORD *bc, void **ps) = 0;
+    virtual HRESULT WINAPI SetPixelShader(void *ps) = 0;
+    virtual HRESULT WINAPI GetPixelShader(void **ps) = 0;
+    virtual HRESULT WINAPI SetPixelShaderConstantF(UINT reg, const float *d, UINT n) = 0;
+    virtual HRESULT WINAPI GetPixelShaderConstantF(UINT reg, float *d, UINT n) = 0;
+    virtual HRESULT WINAPI SetPixelShaderConstantI(UINT reg, const int *d, UINT n) = 0;
+    virtual HRESULT WINAPI GetPixelShaderConstantI(UINT reg, int *d, UINT n) = 0;
+    virtual HRESULT WINAPI SetPixelShaderConstantB(UINT reg, const BOOL *d, UINT n) = 0;
+    virtual HRESULT WINAPI GetPixelShaderConstantB(UINT reg, BOOL *d, UINT n) = 0;
+    virtual HRESULT WINAPI DrawRectPatch(UINT h, const float *segs, const void *info) = 0;
+    virtual HRESULT WINAPI DrawTriPatch(UINT h, const float *segs, const void *info) = 0;
+    virtual HRESULT WINAPI DeletePatch(UINT h) = 0;
+    virtual HRESULT WINAPI CreateQuery(DWORD type, void **q) = 0;
+};
 struct IMFDesiredSample_evr : tt::IUnknown {
     virtual HRESULT WINAPI GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) = 0;
     virtual void WINAPI SetDesiredSampleTimeAndDuration(LONGLONG time, LONGLONG duration) = 0;
@@ -2211,6 +2329,7 @@ struct IMFDesiredSample_evr : tt::IUnknown {
 
 namespace {
 TT_GUID(IID_IDirect3DDevice9_evr, 0xd0223b96, 0xbf7a, 0x43fd, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb);
+TT_GUID(IID_IDirect3DResource9_evr, 0x05eec05d, 0x8f7d, 0x4362, 0xb9, 0x99, 0xd1, 0xba, 0xf3, 0x57, 0xc7, 0x04);
 TT_GUID(IID_IMFDesiredSample_evr, 0x56c294d0, 0x753e, 0x4260, 0x8d, 0x61, 0xa3, 0xd8, 0x82, 0x0b, 0x1d, 0x54);
 TT_GUID(MF_SA_REQUIRED_SAMPLE_COUNT_evr, 0x18802c61, 0x324b, 0x4952, 0xab, 0xd0, 0x17, 0x6f, 0xf5, 0xc6, 0x96, 0xff);
 TT_GUID(IID_IDirect3DDevice9Ex_evr, 0xb18b10ce, 0x2649, 0x405a, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a);
@@ -3799,6 +3918,288 @@ public:
     HRESULT WINAPI GetVideoService(HANDLE handle, const GUID &riid, void **service) override;
 };
 
+class EvrSoftD3D9Device;
+class EvrSoftD3D9Surface final : public IDirect3DSurface9_evr {
+    LONG refs_ = 1;
+    EvrSoftD3D9Device *dev_;
+    D3DSURFACE_DESC_evr desc_;
+    UINT pitch_;
+    BYTE bpp_;
+    BYTE *bits_;
+public:
+    EvrSoftD3D9Surface(EvrSoftD3D9Device *dev, const D3DSURFACE_DESC_evr &desc, UINT pitch, BYTE bpp, BYTE *bits);
+    ~EvrSoftD3D9Surface();
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (guid_eq(g, IID_IUnknown) || guid_eq(g, IID_IDirect3DResource9_evr) || guid_eq(g, IID_IDirect3DSurface9)) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirect3DSurface9_evr *>(this), static_cast<tt::IUnknown *>(this));
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI TT_NOSP GetDevice(void **dev) override;
+    HRESULT WINAPI TT_NOSP SetPrivateData(const GUID &, const void *, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetPrivateData(const GUID &, void *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP FreePrivateData(const GUID &) override { return E_NOTIMPL; }
+    DWORD WINAPI TT_NOSP SetPriority(DWORD) override { return 0; }
+    DWORD WINAPI TT_NOSP GetPriority() override { return 0; }
+    void WINAPI TT_NOSP PreLoad() override {}
+    DWORD WINAPI TT_NOSP GetType() override { return 1u /* D3DRTYPE_SURFACE */; }
+    HRESULT WINAPI TT_NOSP GetContainer(const GUID &, void **out) override
+    {
+        if (out && tt_mem_writable(out, sizeof(*out))) (void)tt_poke(out, (void *)nullptr);
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI TT_NOSP GetDesc(D3DSURFACE_DESC_evr *desc) override
+    {
+        if (!desc || !tt_mem_writable(desc, sizeof(*desc))) return (HRESULT)0x8876086C;
+        return tt_probe_poke_copy(desc, &desc_, sizeof(desc_)) ? S_OK : (HRESULT)0x8876086C;
+    }
+    HRESULT WINAPI TT_NOSP LockRect(D3DLOCKED_RECT_evr *rect, const RECT *r, DWORD) override
+    {
+        if (!rect || !tt_mem_writable(rect, sizeof(*rect))) return (HRESULT)0x8876086C;
+        BYTE *p = bits_;
+        if (r) {
+            RECT loc{};
+            if (!tt_probe_peek_copy(&loc, r, sizeof(loc))) return (HRESULT)0x8876086C;
+            if (loc.left < 0 || loc.top < 0 || loc.left >= loc.right || loc.top >= loc.bottom ||
+                (UINT)loc.right > desc_.Width || (UINT)loc.bottom > desc_.Height)
+                return (HRESULT)0x8876086C;
+            if (loc.left || loc.top) {
+                DWORD fmt = desc_.Format;
+                size_t xoff = (planar_420(fmt) || fmt == fcc('N','V','1','1') || fmt == fcc('I','M','C','1') || fmt == fcc('I','M','C','3'))
+                    ? (size_t)loc.left
+                    : (fmt == fcc('P','0','1','0') ? (size_t)((uint64_t)loc.left * 2u) : (size_t)(((uint64_t)loc.left * bpp_) / 8u));
+                p = bits_ + (size_t)loc.top * pitch_ + xoff;
+            }
+        }
+        D3DLOCKED_RECT_evr lr = { (INT)pitch_, p };
+        return tt_probe_poke_copy(rect, &lr, sizeof(lr)) ? S_OK : (HRESULT)0x8876086C;
+    }
+    HRESULT WINAPI TT_NOSP UnlockRect() override { return S_OK; }
+    HRESULT WINAPI TT_NOSP GetDC(HDC *hdc) override
+    {
+        if (hdc && tt_mem_writable(hdc, sizeof(*hdc))) (void)tt_poke(hdc, (HDC)nullptr);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI TT_NOSP ReleaseDC(HDC) override { return E_NOTIMPL; }
+};
+
+/* Software D3D9 device fallback used only when d3d9.dll is unavailable or cannot create a Vulkan device,
+ * matching Windows where EVR's default presenter always initializes its IDirect3DDeviceManager9. */
+class EvrSoftD3D9Device final : public IDirect3DDevice9_evr {
+    LONG refs_ = 1;
+    HRESULT create_surface(UINT w, UINT h, DWORD fmt, DWORD pool, DWORD usage, IDirect3DSurface9_evr **s, HANDLE *sh)
+    {
+        if (!s || !tt_mem_writable(s, sizeof(*s))) return (HRESULT)0x8876086C;
+        if (!tt_poke(s, (IDirect3DSurface9_evr *)nullptr)) return (HRESULT)0x8876086C;
+        if (sh) {
+            if (!tt_mem_writable(sh, sizeof(*sh)) || !tt_poke(sh, (HANDLE)nullptr)) return (HRESULT)0x8876086C;
+        }
+        if (!w || !h) return (HRESULT)0x8876086C;
+        const VideoFormat *f = find_code(fmt);
+        if (!f) return (HRESULT)0x8876086C;
+        uint64_t row = stride_for64(f, w);
+        uint64_t rows = (uint64_t)h;
+        if (planar_420(fmt)) {
+            uint64_t w2 = ((uint64_t)w + 1u) & ~1ull;
+            if (row < w2) row = w2;
+            rows = (uint64_t)h + (((uint64_t)h + 1u) >> 1);
+        } else if (fmt == fcc('P','0','1','0')) {
+            uint64_t w2 = (((uint64_t)w + 1u) & ~1ull) * 2u;
+            if (row < w2) row = w2;
+            rows = (uint64_t)h + (((uint64_t)h + 1u) >> 1);
+        } else if (fmt == fcc('N','V','1','1')) {
+            uint64_t w4 = ((uint64_t)w + 3u) & ~3ull;
+            if (row < w4) row = w4;
+            rows = (uint64_t)h + (((uint64_t)h + 1u) >> 1);
+        } else if (fmt == fcc('I','M','C','1') || fmt == fcc('I','M','C','3')) {
+            rows = (uint64_t)h * 2u;
+        }
+        if (!row || row > (uint64_t)INT32_MAX || rows > SIZE_MAX) return (HRESULT)0x8876086C;
+        size_t total = 0;
+        if (!tt::checked_mul<size_t>((size_t)row, (size_t)rows, &total) || !total) return E_OUTOFMEMORY;
+        BYTE *bits = (BYTE *)tt_heap_alloc_ms(total, true);
+        if (!bits) return E_OUTOFMEMORY;
+        D3DSURFACE_DESC_evr desc = { fmt, 1u /* D3DRTYPE_SURFACE */, usage, pool, 0u, 0u, w, h };
+        auto *surf = new (std::nothrow) EvrSoftD3D9Surface(this, desc, (UINT)row, f->bpp, bits);
+        if (!surf) { tt_heap_free_ms(bits); return E_OUTOFMEMORY; }
+        if (!tt_poke(s, static_cast<IDirect3DSurface9_evr *>(surf))) { surf->Release(); return (HRESULT)0x8876086C; }
+        return S_OK;
+    }
+public:
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (guid_eq(g, IID_IUnknown) || guid_eq(g, IID_IDirect3DDevice9_evr)) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirect3DDevice9_evr *>(this), static_cast<tt::IUnknown *>(this));
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI TT_NOSP TestCooperativeLevel() override { return S_OK; }
+    UINT WINAPI TT_NOSP GetAvailableTextureMem() override { return 256u * 1024u * 1024u; }
+    HRESULT WINAPI TT_NOSP EvictManagedResources() override { return S_OK; }
+    HRESULT WINAPI TT_NOSP GetDirect3D(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetDeviceCaps(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetDisplayMode(UINT, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetCreationParameters(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetCursorProperties(UINT, UINT, void *) override { return E_NOTIMPL; }
+    void WINAPI TT_NOSP SetCursorPosition(int, int, DWORD) override {}
+    BOOL WINAPI TT_NOSP ShowCursor(BOOL) override { return FALSE; }
+    HRESULT WINAPI TT_NOSP CreateAdditionalSwapChain(void *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetSwapChain(UINT, void **) override { return E_NOTIMPL; }
+    UINT WINAPI TT_NOSP GetNumberOfSwapChains() override { return 1; }
+    HRESULT WINAPI TT_NOSP Reset(void *) override { return S_OK; }
+    HRESULT WINAPI TT_NOSP Present(const RECT *, const RECT *, HWND, const void *) override { return S_OK; }
+    HRESULT WINAPI TT_NOSP GetBackBuffer(UINT, UINT, UINT, IDirect3DSurface9_evr **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetRasterStatus(UINT, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetDialogBoxMode(BOOL) override { return S_OK; }
+    void WINAPI TT_NOSP SetGammaRamp(UINT, DWORD, const void *) override {}
+    void WINAPI TT_NOSP GetGammaRamp(UINT, void *) override {}
+    HRESULT WINAPI TT_NOSP CreateTexture(UINT, UINT, UINT, DWORD, DWORD, DWORD, void **, HANDLE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateVolumeTexture(UINT, UINT, UINT, UINT, DWORD, DWORD, DWORD, void **, HANDLE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateCubeTexture(UINT, UINT, DWORD, DWORD, DWORD, void **, HANDLE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateVertexBuffer(UINT, DWORD, DWORD, DWORD, void **, HANDLE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateIndexBuffer(UINT, DWORD, DWORD, DWORD, void **, HANDLE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateRenderTarget(UINT w, UINT h, DWORD fmt, DWORD, DWORD, BOOL, IDirect3DSurface9_evr **s, HANDLE *sh) override
+    {
+        return create_surface(w, h, fmt, 0u /* D3DPOOL_DEFAULT */, 1u /* D3DUSAGE_RENDERTARGET */, s, sh);
+    }
+    HRESULT WINAPI TT_NOSP CreateDepthStencilSurface(UINT, UINT, DWORD, DWORD, DWORD, BOOL, IDirect3DSurface9_evr **, HANDLE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP UpdateSurface(IDirect3DSurface9_evr *, const RECT *, IDirect3DSurface9_evr *, const POINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP UpdateTexture(void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetRenderTargetData(IDirect3DSurface9_evr *, IDirect3DSurface9_evr *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetFrontBufferData(UINT, IDirect3DSurface9_evr *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP StretchRect(IDirect3DSurface9_evr *, const RECT *, IDirect3DSurface9_evr *, const RECT *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP ColorFill(IDirect3DSurface9_evr *, const RECT *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateOffscreenPlainSurface(UINT w, UINT h, DWORD fmt, DWORD pool, IDirect3DSurface9_evr **s, HANDLE *sh) override
+    {
+        return create_surface(w, h, fmt, pool, 0u, s, sh);
+    }
+    HRESULT WINAPI TT_NOSP SetRenderTarget(DWORD, IDirect3DSurface9_evr *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetRenderTarget(DWORD, IDirect3DSurface9_evr **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetDepthStencilSurface(IDirect3DSurface9_evr *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetDepthStencilSurface(IDirect3DSurface9_evr **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP BeginScene() override { return S_OK; }
+    HRESULT WINAPI TT_NOSP EndScene() override { return S_OK; }
+    HRESULT WINAPI TT_NOSP Clear(DWORD, const void *, DWORD, DWORD, float, DWORD) override { return S_OK; }
+    HRESULT WINAPI TT_NOSP SetTransform(DWORD, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetTransform(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP MultiplyTransform(DWORD, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetViewport(const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetViewport(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetMaterial(const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetMaterial(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetLight(DWORD, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetLight(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP LightEnable(DWORD, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetLightEnable(DWORD, BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetClipPlane(DWORD, const float *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetClipPlane(DWORD, float *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetRenderState(DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetRenderState(DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateStateBlock(DWORD, void **sb) override
+    {
+        if (sb && tt_mem_writable(sb, sizeof(*sb))) (void)tt_poke(sb, (void *)nullptr);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI TT_NOSP BeginStateBlock() override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP EndStateBlock(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetClipStatus(const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetClipStatus(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetTexture(DWORD, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetTexture(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetTextureStageState(DWORD, DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetTextureStageState(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetSamplerState(DWORD, DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetSamplerState(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP ValidateDevice(DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetPaletteEntries(UINT, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetPaletteEntries(UINT, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetCurrentTexturePalette(UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetCurrentTexturePalette(UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetScissorRect(const RECT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetScissorRect(RECT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetSoftwareVertexProcessing(BOOL) override { return E_NOTIMPL; }
+    BOOL WINAPI TT_NOSP GetSoftwareVertexProcessing() override { return TRUE; }
+    HRESULT WINAPI TT_NOSP SetNPatchMode(float) override { return E_NOTIMPL; }
+    float WINAPI GetNPatchMode() override { return 0.0f; }
+    HRESULT WINAPI TT_NOSP DrawPrimitive(DWORD, UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP DrawIndexedPrimitive(DWORD, INT, UINT, UINT, UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP DrawPrimitiveUP(DWORD, UINT, const void *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP DrawIndexedPrimitiveUP(DWORD, UINT, UINT, UINT, const void *, DWORD, const void *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP ProcessVertices(UINT, UINT, UINT, void *, void *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateVertexDeclaration(const void *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetVertexDeclaration(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetVertexDeclaration(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetFVF(DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetFVF(DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateVertexShader(const DWORD *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetVertexShader(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetVertexShader(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetVertexShaderConstantF(UINT, const float *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetVertexShaderConstantF(UINT, float *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetVertexShaderConstantI(UINT, const int *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetVertexShaderConstantI(UINT, int *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetVertexShaderConstantB(UINT, const BOOL *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetVertexShaderConstantB(UINT, BOOL *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetStreamSource(UINT, void *, UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetStreamSource(UINT, void **, UINT *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetStreamSourceFreq(UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetStreamSourceFreq(UINT, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetIndices(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetIndices(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreatePixelShader(const DWORD *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetPixelShader(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetPixelShader(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetPixelShaderConstantF(UINT, const float *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetPixelShaderConstantF(UINT, float *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetPixelShaderConstantI(UINT, const int *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetPixelShaderConstantI(UINT, int *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP SetPixelShaderConstantB(UINT, const BOOL *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetPixelShaderConstantB(UINT, BOOL *, UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP DrawRectPatch(UINT, const float *, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP DrawTriPatch(UINT, const float *, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP DeletePatch(UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP CreateQuery(DWORD, void **) override { return E_NOTIMPL; }
+};
+
+EvrSoftD3D9Surface::EvrSoftD3D9Surface(EvrSoftD3D9Device *dev, const D3DSURFACE_DESC_evr &desc, UINT pitch, BYTE bpp, BYTE *bits)
+    : dev_(dev), desc_(desc), pitch_(pitch), bpp_(bpp), bits_(bits)
+{
+    dev_->AddRef();
+}
+EvrSoftD3D9Surface::~EvrSoftD3D9Surface()
+{
+    tt_heap_free_ms(bits_);
+    dev_->Release();
+}
+HRESULT WINAPI TT_NOSP EvrSoftD3D9Surface::GetDevice(void **dev)
+{
+    if (!dev || !tt_mem_writable(dev, sizeof(*dev)) || !tt_poke(dev, (void *)nullptr)) return (HRESULT)0x8876086C;
+    dev_->AddRef();
+    if (!tt_poke(dev, static_cast<void *>(dev_))) { dev_->Release(); return (HRESULT)0x8876086C; }
+    return S_OK;
+}
+
 class EvrVideoPresenter final : public IMFVideoPresenter_ {
     struct InnerUnk final : tt::IUnknown {
         EvrVideoPresenter *self_;
@@ -3993,6 +4394,7 @@ public:
         auto pGetProc = (gpa_t)tt_cached_builtin(&gpa_slot, "kernel32", "GetProcAddress");
         auto pGetDesk = (gdw_t)tt_cached_builtin(&gdw_slot, "user32", "GetDesktopWindow");
         HMODULE d3d9_mod = nullptr;
+        bool dm_ready = false;
         if (pLoadLib) { tt::AppCall app; d3d9_mod = pLoadLib("d3d9.dll"); }
         if (d3d9_mod) mod_undo.held((void *)d3d9_mod);
         typedef tt::IUnknown *(WINAPI *d3d9_create_t)(UINT);
@@ -4038,7 +4440,9 @@ public:
                     }
                     if (dhr >= 0 && dev9) {
                         tt::UnwindUndo dev_undo(dev9, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((tt::IUnknown *)p); });
-                        { tt::AppCall app; raw->ResetDevice(dev9, token); }
+                        HRESULT rhr;
+                        { tt::AppCall app; rhr = raw->ResetDevice(dev9, token); }
+                        if (rhr >= 0) dm_ready = true;
                         dev_undo.end();
                         tt::com_release_safe(dev9);
                     }
@@ -4047,6 +4451,20 @@ public:
                 tt::com_release_safe(d3d9);
             } else if (d3d9) {
                 tt::com_release_safe(d3d9);
+            }
+        }
+        if (!dm_ready) {
+            if (d3d9_mod) {
+                HMODULE drop = d3d9_mod;
+                d3d9_mod = nullptr;
+                mod_undo.held(nullptr);
+                if (pFreeLib) { tt::AppCall app; pFreeLib(drop); }
+            }
+            if (auto *soft = new (std::nothrow) EvrSoftD3D9Device()) {
+                tt::UnwindUndo soft_undo(soft, [](void *p) { if (p && !tt_unwind_ending) static_cast<EvrSoftD3D9Device *>(p)->Release(); });
+                { tt::AppCall app; raw->ResetDevice(soft, token); }
+                soft_undo.end();
+                soft->Release();
             }
         }
         EvrComBox<IDirect3DDeviceManager9_evr> *box = new (std::nothrow) EvrComBox<IDirect3DDeviceManager9_evr>(raw);
