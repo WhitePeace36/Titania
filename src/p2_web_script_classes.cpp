@@ -22920,8 +22920,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
         }
     } unit_const_guard;
     auto parse_vbs_class_line = [&](const std::u16string &sl, VbsClassDef &cdef, bool &in_c, bool &in_cp,
-                                    std::u16string &end_kw, size_t &m_idx) {
+                                    std::u16string &end_kw, size_t &m_idx) -> bool {
         if (script_ieq(sl, u"end class")) {
+            bool oom = false;
             if (st && !cdef.name.empty()) {
                 cdef.owner_item = script_ascii_lower(scope->context_item());
                 VbsClassDef old_c;
@@ -22935,13 +22936,17 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         break;
                     }
                 }
-                if (!updated && tt::try_vec_grow(st->vbs_classes, st->vbs_classes.size() + 1u))
-                    st->vbs_classes.push_back(std::move(cdef));
+                if (!updated) {
+                    if (tt::try_vec_grow(st->vbs_classes, st->vbs_classes.size() + 1u))
+                        st->vbs_classes.push_back(std::move(cdef));
+                    else
+                        oom = true;
+                }
                 pthread_mutex_unlock(&st->mu);
             }
             cdef = {};
             in_c = false; in_cp = false;
-            return;
+            return !oom;
         }
         if (in_cp) {
             if (script_ieq(sl, end_kw)) {
@@ -22951,7 +22956,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 if (!cdef.members[m_idx].body.empty()) cdef.members[m_idx].body.push_back('\n');
                 cdef.members[m_idx].body.append(sl);
             }
-            return;
+            return true;
         }
         bool is_priv = false, is_def = false;
         std::u16string cr = sl;
@@ -23013,7 +23018,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     cdef.members.push_back({ std::move(mn), true, is_sub, std::move(mp), {}, is_def, is_priv, std::move(mbv), false, {}, pkind });
                 }
             }
-            return;
+            return true;
         }
         std::u16string vdecl = cr;
         if (vdecl.size() > 4 && script_ieq(vdecl.substr(0, 4), u"dim ")) vdecl = script_trim(vdecl.substr(4));
@@ -23053,6 +23058,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 }
             }
         }
+        return true;
     };
     if (start_i == 0 && depth <= 1) {
         bool scan_cls = false, scan_cls_proc = false, scan_proc = false, scan_is_sub = false, scan_is_priv = false, scan_has_bl = false;
@@ -23067,7 +23073,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
             std::u16string sl = script_trim(lines[si]);
             if (sl.empty() || sl[0] == '\'') continue;
             if (scan_cls) {
-                parse_vbs_class_line(sl, scan_cdef, scan_cls, scan_cls_proc, scan_cls_end, scan_cls_m_idx);
+                if (!parse_vbs_class_line(sl, scan_cdef, scan_cls, scan_cls_proc, scan_cls_end, scan_cls_m_idx))
+                    return E_OUTOFMEMORY;
                 continue;
             }
             if (scan_proc) {
@@ -23200,7 +23207,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
         }
 
         if (in_class) {
-            parse_vbs_class_line(ln, cur_cls, in_class, in_cls_proc, cur_cls_end, cur_cls_m_idx);
+            if (!parse_vbs_class_line(ln, cur_cls, in_class, in_cls_proc, cur_cls_end, cur_cls_m_idx))
+                return E_OUTOFMEMORY;
             continue;
         }
         if (in_proc) {

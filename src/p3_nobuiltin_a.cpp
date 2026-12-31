@@ -387,7 +387,10 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
 static WdsPartialMsg *wds_alloc_partial_msg(DWORD severity, std::string text)
 {
     auto *m = new (std::nothrow) WdsPartialMsg();
-    if (!m) return nullptr;
+    if (!m) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return nullptr;
+    }
     m->severity = severity;
     m->text = std::move(text);
     bool inserted = false;
@@ -400,6 +403,7 @@ static WdsPartialMsg *wds_alloc_partial_msg(DWORD severity, std::string text)
     }
     if (!inserted) {
         delete m;
+        tt_set_last_error(kErrNotEnoughMemory);
         return nullptr;
     }
     return m;

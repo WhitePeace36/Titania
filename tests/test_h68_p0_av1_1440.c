@@ -113,6 +113,24 @@ static void test_gdi_bitmap_attr(void)
     CHECK(pClr(hbm, 1) == hbm, "ClearBitmapAttributes(1)");
     CHECK(pGet(hbm) == 0, "GetBitmapAttributes == 0 after clear");
     DeleteObject(hbm);
+
+    fn_set_t pSetBr = (fn_set_t)(void *)GetProcAddress(hgdi, "SetBrushAttributes");
+    fn_set_t pClrBr = (fn_set_t)(void *)GetProcAddress(hgdi, "ClearBrushAttributes");
+    fn_get_t pGetBr = (fn_get_t)(void *)GetProcAddress(hgdi, "GetBrushAttributes");
+    CHECK(pSetBr && pClrBr && pGetBr, "gdi32 brush attribute exports resolved");
+    if (pSetBr && pClrBr && pGetBr) {
+        HBRUSH hbr = CreateSolidBrush(RGB(10, 20, 30));
+        CHECK(hbr != NULL, "CreateSolidBrush");
+        if (hbr) {
+            CHECK(pGetBr(hbr) == 0, "initial GetBrushAttributes == 0");
+            CHECK(pSetBr(hbr, 1) == hbr, "SetBrushAttributes(1)");
+            CHECK(pGetBr(hbr) == 1, "GetBrushAttributes == 1");
+            CHECK(pSetBr(hbr, 1) == hbr, "SetBrushAttributes(1) idempotent");
+            CHECK(pClrBr(hbr, 1) == hbr, "ClearBrushAttributes(1)");
+            CHECK(pGetBr(hbr) == 0, "GetBrushAttributes == 0 after clear");
+            DeleteObject(hbr);
+        }
+    }
 }
 
 /* ---- 4. slc SLRegisterEvent / SLUnregisterEvent ---- */
@@ -258,6 +276,24 @@ static void test_netapi_ext(void)
 
     CHECK(pMsgAdd(NULL, L"H68MSG1") == 0, "NetMessageNameAdd");
     CHECK(pMsgAdd(NULL, L"h68msg1") == 2276u /* NERR_DuplicateName */, "NetMessageNameAdd dup");
+
+    typedef DWORD (WINAPI *fn_msgenum_t)(LPCWSTR, DWORD, LPBYTE *, DWORD, LPDWORD, LPDWORD, LPDWORD);
+    typedef DWORD (WINAPI *fn_msginfo_t)(LPCWSTR, LPCWSTR, DWORD, LPBYTE *);
+    typedef DWORD (WINAPI *fn_msgsend_t)(LPCWSTR, LPCWSTR, LPCWSTR, LPBYTE, DWORD);
+    fn_msgenum_t pMsgEnum = (fn_msgenum_t)(void *)GetProcAddress(h, "NetMessageNameEnum");
+    fn_msginfo_t pMsgInfo = (fn_msginfo_t)(void *)GetProcAddress(h, "NetMessageNameGetInfo");
+    fn_msgsend_t pMsgSend = (fn_msgsend_t)(void *)GetProcAddress(h, "NetMessageBufferSend");
+    CHECK(pMsgEnum && pMsgInfo && pMsgSend, "NetMessageNameEnum/GetInfo/BufferSend resolved");
+    if (pMsgEnum && pMsgInfo && pMsgSend) {
+        LPBYTE ebuf = NULL, ibuf = NULL;
+        DWORD er = 0, te = 0, rh = 0;
+        CHECK(pMsgEnum(NULL, 0, &ebuf, (DWORD)-1, &er, &te, &rh) == 0 && er >= 1 && ebuf != NULL, "NetMessageNameEnum");
+        if (ebuf) pFree(ebuf);
+        CHECK(pMsgInfo(NULL, L"H68MSG1", 0, &ibuf) == 0 && ibuf != NULL, "NetMessageNameGetInfo");
+        if (ibuf) pFree(ibuf);
+        BYTE msg_payload[] = "hi";
+        CHECK(pMsgSend(NULL, L"H68MSG1", NULL, msg_payload, 2) == 0, "NetMessageBufferSend");
+    }
     CHECK(pMsgDel(NULL, L"H68MSG1") == 0, "NetMessageNameDel");
 }
 
@@ -367,6 +403,37 @@ static void test_winsta(void)
     CHECK(h1 != NULL && h2 != NULL && h1 != h2, "ServerLicensingOpenW/A");
     if (h1) pC(h1);
     if (h2) pC(h2);
+
+    HMODULE hvss = LoadLibraryA("vssapi.dll");
+    CHECK(hvss != NULL, "LoadLibraryA(vssapi.dll)");
+    if (hvss) {
+        typedef HRESULT (WINAPI *fn_vss_t)(void **);
+        fn_vss_t pVss = (fn_vss_t)(void *)GetProcAddress(hvss, "CreateVssBackupComponentsInternal");
+        CHECK(pVss != NULL, "CreateVssBackupComponentsInternal resolved");
+        if (pVss) {
+            void *comp = NULL;
+            CHECK(pVss(&comp) == S_OK && comp != NULL, "CreateVssBackupComponentsInternal");
+            if (comp) {
+                void **vt = *(void ***)comp;
+                typedef ULONG (WINAPI *fn_rel_t)(void *);
+                typedef HRESULT (WINAPI *fn_init_t)(void *, WCHAR *);
+                typedef HRESULT (WINAPI *fn_xml_t)(void *, WCHAR **);
+                typedef HRESULT (WINAPI *fn_alt_t)(void *, GUID, int, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, BOOLEAN, const WCHAR *);
+                typedef HRESULT (WINAPI *fn_sub_t)(void *, GUID, int, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, BOOLEAN);
+                typedef HRESULT (WINAPI *fn_rng_t)(void *, GUID, int, const WCHAR *, const WCHAR *, UINT, const WCHAR *);
+                static const GUID wid = { 0x68001122, 0x3344, 0x5566, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+                CHECK(((fn_init_t)vt[5])(comp, NULL) == S_OK, "VSS InitializeForBackup");
+                CHECK(((fn_alt_t)vt[28])(comp, wid, 1, L"lp", L"comp1", L"C:\\a", L"*.dat", 0, L"C:\\b") == S_OK, "VSS AddAlternativeLocationMapping");
+                CHECK(((fn_sub_t)vt[29])(comp, wid, 1, L"lp", L"comp1", L"slp", L"sub1", 0) == S_OK, "VSS AddRestoreSubcomponent");
+                CHECK(((fn_alt_t)vt[31])(comp, wid, 1, L"lp", L"comp1", L"C:\\a", L"f.dat", 0, L"C:\\c") == S_OK, "VSS AddNewTarget");
+                CHECK(((fn_rng_t)vt[32])(comp, wid, 1, L"lp", L"comp1", 0, L"C:\\r.rng") == S_OK, "VSS SetRangesFilePath");
+                WCHAR *xml = NULL;
+                CHECK(((fn_xml_t)vt[26])(comp, &xml) == S_OK && xml != NULL && wcsstr(xml, L"comp1") != NULL, "VSS SaveAsXML contains comp1");
+                if (xml) SysFreeString(xml);
+                ((fn_rel_t)vt[2])(comp);
+            }
+        }
+    }
 }
 
 /* ---- 13. wdscore (>4096 log entries + partial msg + usmt + publish, H68-AV-01 + H68-LIM-01) ---- */

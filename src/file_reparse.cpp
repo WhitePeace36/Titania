@@ -521,11 +521,13 @@ NTSTATUS set_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
                 auto nit = reparse_data_map.find({ nst.st_dev, nst.st_ino });
                 if (nit != reparse_data_map.end()) {
                     nit->second = std::move(it->second);
+                    reparse_data_map.erase(it);
                     reparse_data_cnt.fetch_sub(1, std::memory_order_release);
                 } else {
-                    reparse_data_map.emplace(InodeKey{ nst.st_dev, nst.st_ino }, std::move(it->second));
+                    auto nh = reparse_data_map.extract(it);
+                    nh.key() = InodeKey{ nst.st_dev, nst.st_ino };
+                    reparse_data_map.insert(std::move(nh));
                 }
-                reparse_data_map.erase(it);
             } else if (!has_nst) {
                 reparse_data_map.erase(it);
                 reparse_data_cnt.fetch_sub(1, std::memory_order_release);

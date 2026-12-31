@@ -1137,7 +1137,10 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
             return it->second.def_wnd;
-        if (!creating_ime_tid_push_locked(tid)) return nullptr;
+        if (!creating_ime_tid_push_locked(tid)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         create_undo.held((void *)(uintptr_t)tid);
     }
     DWORD saved_err = tt_get_last_error();
@@ -2783,27 +2786,30 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
             }
             if (ui_cls.v && ui_cls.v->size() > 1 && mod && tt_window_get(def)) {
                 tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
+                bool pushed = false;
                 {
                     tt::ScopedLock l(imm_lock);
-                    creating_ime_tid_push_locked(tid);
-                    create_undo.held((void *)(uintptr_t)tid);
+                    pushed = creating_ime_tid_push_locked(tid);
+                    if (pushed) create_undo.held((void *)(uintptr_t)tid);
                 }
-                HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
-                    0, ui_cls.v->data(), (const WCHAR *)u"",
-                    0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
-                {
-                    tt::ScopedLock l(imm_lock);
-                    creating_ime_tid_erase_one_locked(tid);
-                    create_undo.end();
-                }
-                if (ui) {
-                    auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetWindowLongPtrW");
-                    if (swl) swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)cur_himc);
-                    tt::ScopedLock l(imm_lock);
-                    auto wit = ime_windows.find(tid);
-                    if (wit != ime_windows.end() && wit->second.def_wnd == def) {
-                        wit->second.ui_wnd = ui;
-                        wit->second.ui_hkl = kl;
+                if (pushed) {
+                    HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+                        0, ui_cls.v->data(), (const WCHAR *)u"",
+                        0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
+                    {
+                        tt::ScopedLock l(imm_lock);
+                        creating_ime_tid_erase_one_locked(tid);
+                        create_undo.end();
+                    }
+                    if (ui) {
+                        auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetWindowLongPtrW");
+                        if (swl) swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)cur_himc);
+                        tt::ScopedLock l(imm_lock);
+                        auto wit = ime_windows.find(tid);
+                        if (wit != ime_windows.end() && wit->second.def_wnd == def) {
+                            wit->second.ui_wnd = ui;
+                            wit->second.ui_hkl = kl;
+                        }
                     }
                 }
             }

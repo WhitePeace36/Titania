@@ -1819,8 +1819,9 @@ class VssBackupComponentsImpl final : public tt::Com<VssBackupComponentsImpl, IV
         std::vector<std::u16string> ranges;
     };
 
-    CompEntry *find_or_add_comp_locked(GUID writerId, int ct, const std::u16string &lp, const std::u16string &name)
+    CompEntry *find_or_add_comp_locked(GUID writerId, int ct, const std::u16string &lp, const std::u16string &name, bool *added = nullptr)
     {
+        if (added) *added = false;
         for (auto &c : components_) {
             if (tt_guid_eq(c.writer_id, writerId) && c.ct == ct && c.logical_path == lp && c.name == name)
                 return &c;
@@ -1835,6 +1836,7 @@ class VssBackupComponentsImpl final : public tt::Com<VssBackupComponentsImpl, IV
         nc.logical_path.assign(lp);
         nc.name.assign(name);
         components_.push_back(std::move(nc));
+        if (added) *added = true;
         return &components_.back();
     }
 
@@ -2072,8 +2074,13 @@ public:
             return E_OUTOFMEMORY;
         entry.append(path); entry.push_back(u'|'); entry.append(spec); entry.append(u"->"); entry.append(dst);
         tt::ScopedLock lk(mu_);
-        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
-        if (!c || !tt::try_vec_grow(c->alt_mappings, c->alt_mappings.size() + 1u)) return E_OUTOFMEMORY;
+        bool added = false;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
+        if (!c) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(c->alt_mappings, c->alt_mappings.size() + 1u)) {
+            if (added) components_.pop_back();
+            return E_OUTOFMEMORY;
+        }
         c->alt_mappings.push_back(std::move(entry));
         return S_OK;
     }
@@ -2092,8 +2099,13 @@ public:
             return E_OUTOFMEMORY;
         entry.append(slp); entry.push_back(u'\\'); entry.append(sname);
         tt::ScopedLock lk(mu_);
-        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
-        if (!c || !tt::try_vec_grow(c->subcomponents, c->subcomponents.size() + 1u)) return E_OUTOFMEMORY;
+        bool added = false;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
+        if (!c) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(c->subcomponents, c->subcomponents.size() + 1u)) {
+            if (added) components_.pop_back();
+            return E_OUTOFMEMORY;
+        }
         c->subcomponents.push_back(std::move(entry));
         return S_OK;
     }
@@ -2123,8 +2135,13 @@ public:
             return E_OUTOFMEMORY;
         entry.append(path); entry.push_back(u'\\'); entry.append(fname); entry.append(u"->"); entry.append(alt);
         tt::ScopedLock lk(mu_);
-        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
-        if (!c || !tt::try_vec_grow(c->new_targets, c->new_targets.size() + 1u)) return E_OUTOFMEMORY;
+        bool added = false;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
+        if (!c) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(c->new_targets, c->new_targets.size() + 1u)) {
+            if (added) components_.pop_back();
+            return E_OUTOFMEMORY;
+        }
         c->new_targets.push_back(std::move(entry));
         return S_OK;
     }
@@ -2135,8 +2152,13 @@ public:
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRangesFile, rf))
             return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
-        if (!c || !tt::try_vec_grow(c->ranges, c->ranges.size() + 1u)) return E_OUTOFMEMORY;
+        bool added = false;
+        CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
+        if (!c) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(c->ranges, c->ranges.size() + 1u)) {
+            if (added) components_.pop_back();
+            return E_OUTOFMEMORY;
+        }
         c->ranges.push_back(std::move(rf));
         return S_OK;
     }

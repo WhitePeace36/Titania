@@ -1799,8 +1799,8 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
             if (!known) {
                 if (Attribute >= 1000) {
                     bool need_int = dbc->int_attrs.find(Attribute) == dbc->int_attrs.end();
-                    if ((need_int && !tt::try_alloc_probe(sizeof(decltype(dbc->int_attrs)::value_type) + sizeof(void *) * 4u + 64u)) ||
-                        !tt::try_vec_grow(dbc->pending_attrs, dbc->pending_attrs.size() + 1u))
+                    if (!tt::try_vec_grow(dbc->pending_attrs, dbc->pending_attrs.size() + 1u) ||
+                        (need_int && !tt::try_alloc_probe(sizeof(decltype(dbc->int_attrs)::value_type) + sizeof(void *) * 4u + 64u)))
                         return push_diag(dbc, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
                     dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
                     dbc->pending_attrs.push_back(std::move(pa));

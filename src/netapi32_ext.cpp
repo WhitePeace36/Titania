@@ -1973,7 +1973,7 @@ static WINAPI DWORD tt_NetMessageNameDel(LPCWSTR servername, LPCWSTR msgname)
 
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    es.ensure_msg_init_locked();
+    if (!es.ensure_msg_init_locked()) return ERROR_NOT_ENOUGH_MEMORY;
     for (auto it = es.msg_names.begin(); it != es.msg_names.end(); ++it) {
         if (ieq_u16(*it, nm)) {
             es.msg_names.erase(it);
@@ -2000,13 +2000,27 @@ static WINAPI DWORD tt_NetMessageNameEnum(LPCWSTR servername, DWORD level, LPBYT
 
     DWORD start = resume_handle ? *resume_handle : 0;
     std::vector<std::u16string> snap;
+    bool oom = false;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
-        es.ensure_msg_init_locked();
-        if (start < es.msg_names.size())
-            snap.assign(es.msg_names.begin() + start, es.msg_names.end());
+        if (!es.ensure_msg_init_locked()) {
+            oom = true;
+        } else if (start < es.msg_names.size()) {
+            size_t cnt = es.msg_names.size() - start;
+            if (!tt::try_vec_grow(snap, cnt)) {
+                oom = true;
+            } else {
+                for (size_t i = start; i < es.msg_names.size(); i++) {
+                    std::u16string cp;
+                    if (!tt::try_str_reserve(cp, es.msg_names[i].size())) { oom = true; break; }
+                    cp.assign(es.msg_names[i]);
+                    snap.push_back(std::move(cp));
+                }
+            }
+        }
     }
+    if (oom) return ERROR_NOT_ENOUGH_MEMORY;
     if (snap.empty()) {
         if (resume_handle) *resume_handle = 0;
         return NERR_Success_;
@@ -2059,9 +2073,16 @@ static WINAPI DWORD tt_NetMessageNameGetInfo(LPCWSTR servername, LPCWSTR msgname
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
-        es.ensure_msg_init_locked();
+        if (!es.ensure_msg_init_locked()) return ERROR_NOT_ENOUGH_MEMORY;
         bool ok = false;
-        for (const auto &m : es.msg_names) if (ieq_u16(m, nm)) { found = m; ok = true; break; }
+        for (const auto &m : es.msg_names) {
+            if (ieq_u16(m, nm)) {
+                if (!tt::try_str_reserve(found, m.size())) return ERROR_NOT_ENOUGH_MEMORY;
+                found.assign(m);
+                ok = true;
+                break;
+            }
+        }
         if (!ok) return NERR_NameNotFound_;
     }
     std::u16string empty;
@@ -2100,7 +2121,7 @@ static WINAPI DWORD tt_NetMessageBufferSend(LPCWSTR servername, LPCWSTR msgname,
     if (to.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    es.ensure_msg_init_locked();
+    if (!es.ensure_msg_init_locked()) return ERROR_NOT_ENOUGH_MEMORY;
     for (const auto &m : es.msg_names)
         if (ieq_u16(m, to)) return NERR_Success_;
     return NERR_NameNotFound_;
