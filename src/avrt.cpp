@@ -793,7 +793,6 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
         g = c->g;
         g->refs++;
         tt::ScopedLock l(g->lock);
-        if (c->in_turn) { c->done = c->turn; c->in_turn = false; }
         c->waiters++;   /* Leave/Delete from another thread meanwhile: c and g stay valid until we are out */
         wait_u.held(c);
     }
@@ -801,6 +800,7 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
     DWORD err = 0;
     {
         tt::ScopedLock l(g->lock);
+        if (!c->closed && c->in_turn) { c->done = c->turn; c->in_turn = false; }
         for (;;) {
             if (c->closed) { err = ERROR_INVALID_HANDLE; break; }
             if (tt_process_only_exiter() || tt_process_is_terminating()) { err = ERROR_ACCESS_DENIED; break; }

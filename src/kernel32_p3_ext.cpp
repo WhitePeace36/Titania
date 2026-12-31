@@ -4390,24 +4390,25 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                 if (now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec)) break;
             }
             uint32_t seen_seq = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)&c->hdr->seq | 1u; /* pshared FUTEX_WAKE(1) relay on suspend/terminate */
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             mailslot_file_unlock(c);
             pthread_mutex_unlock(&c->mu);
             int frc;
             {
-                uintptr_t prev_futex = tt_blocked_futex;
-                tt_blocked_futex = (uintptr_t)&c->hdr->seq | 1u; /* pshared FUTEX_WAKE(1) relay on suspend/terminate */
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                {
-                    tt_known_wait kw;
-                    frc = (int)syscall(SYS_futex, &c->hdr->seq, FUTEX_WAIT_BITSET, seen_seq,
-                                       has_dl ? &dl : nullptr, nullptr, FUTEX_BITSET_MATCH_ANY);
-                }
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                tt_blocked_futex = prev_futex;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_known_wait kw;
+                frc = (int)syscall(SYS_futex, &c->hdr->seq, FUTEX_WAIT_BITSET, seen_seq,
+                                   has_dl ? &dl : nullptr, nullptr, FUTEX_BITSET_MATCH_ANY);
             }
             int fe = errno;
+            /* Keep tt_nosuspend >= 1 across clearing tt_blocked_futex and reacquiring c->mu so
+             * SuspendThread/TerminateThread cannot steal the woken FUTEX_WAKE(1) token in between. */
+            tt_nosuspend_enter();
+            tt_blocked_futex = prev_futex;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             pthread_mutex_lock(&c->mu);
+            tt_nosuspend_leave();
             mailslot_file_lock(c);
             if (frc < 0 && fe == ETIMEDOUT) {
                 if (mailslot_pop_msg_locked(c, len, msg, &pop_st)) have_msg = true;

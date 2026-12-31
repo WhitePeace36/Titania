@@ -180,6 +180,39 @@ static void test_avrt_per_group(void)
     HANDLE kh2 = NULL;
     CHECK(pAvCreate(&kh2, &kp, &reuse_id, &kto), "GUID reuse after TerminateThread+Delete failed (%lu)", GetLastError());
     if (kh2) CHECK(pAvDelete(kh2), "delete reused group failed (%lu)", GetLastError());
+
+    /* Review #2: INFINITE timeout group with pred/parent/succ must advance cleanly with no gap between
+     * clearing c->in_turn and calling advance(g). */
+    struct avrt_group_ctx inf_g;
+    memset(&inf_g, 0, sizeof inf_g);
+    inf_g.cycles = 10;
+    inf_g.ready_pred = CreateEventA(NULL, TRUE, FALSE, NULL);
+    inf_g.ready_succ = CreateEventA(NULL, TRUE, FALSE, NULL);
+    inf_g.go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    LARGE_INTEGER inf_p, inf_to;
+    inf_p.QuadPart = 5000LL; /* 500 us */
+    inf_to.QuadPart = -1LL;  /* THREAD_ORDER_GROUP_INFINITE_TIMEOUT */
+    HANDLE inf_h = NULL;
+    CHECK(pAvCreate(&inf_h, &inf_p, &inf_g.id, &inf_to), "create INFINITE-timeout group failed (%lu)", GetLastError());
+    if (inf_h) {
+        HANDLE tp2 = CreateThread(NULL, 0, avrt_pred_thread, &inf_g, 0, NULL);
+        HANDLE ts2 = CreateThread(NULL, 0, avrt_succ_thread, &inf_g, 0, NULL);
+        CHECK(WaitForSingleObject(inf_g.ready_pred, 5000) == WAIT_OBJECT_0, "inf pred join timeout");
+        CHECK(WaitForSingleObject(inf_g.ready_succ, 5000) == WAIT_OBJECT_0, "inf succ join timeout");
+        SetEvent(inf_g.go_ev);
+        for (int i = 0; i < inf_g.cycles; i++) {
+            CHECK(pAvWait(inf_h), "inf parent wait cycle %d failed (%lu)", i, GetLastError());
+            if (InterlockedCompareExchange(&inf_g.cur_step, 2, 1) != 1)
+                InterlockedIncrement(&inf_g.phase_err);
+        }
+        CHECK(pAvWait(inf_h), "inf parent final-release wait failed (%lu)", GetLastError());
+        CHECK(WaitForSingleObject(tp2, 5000) == WAIT_OBJECT_0, "inf pred exit timeout");
+        CHECK(WaitForSingleObject(ts2, 5000) == WAIT_OBJECT_0, "inf succ exit timeout");
+        CHECK(pAvDelete(inf_h), "delete inf group failed (%lu)", GetLastError());
+        CHECK(inf_g.phase_err == 0, "inf group ordering phase errors: %ld", inf_g.phase_err);
+        CloseHandle(tp2); CloseHandle(ts2);
+    }
+    CloseHandle(inf_g.ready_pred); CloseHandle(inf_g.ready_succ); CloseHandle(inf_g.go_ev);
 }
 
 /* =========================================================================
@@ -295,6 +328,24 @@ static DWORD WINAPI ms_reader_thread(LPVOID p)
     return 0;
 }
 
+struct ms_stress_arg {
+    HANDLE srv;
+    volatile LONG *got;
+    volatile LONG *stop;
+};
+
+static DWORD WINAPI ms_stress_reader(LPVOID p)
+{
+    struct ms_stress_arg *a = (struct ms_stress_arg *)p;
+    char buf[32];
+    while (!InterlockedCompareExchange(a->stop, 0, 0)) {
+        DWORD n = 0;
+        if (!ReadFile(a->srv, buf, sizeof buf, &n, NULL)) break;
+        if (n > 0) InterlockedIncrement(a->got);
+    }
+    return 0;
+}
+
 static void test_mailslot_targeted_wake_and_cache(void)
 {
     DWORD pid = GetCurrentProcessId();
@@ -404,6 +455,37 @@ static void test_mailslot_targeted_wake_and_cache(void)
     CHECK(WaitForSingleObject(tsa, 5000) == WAIT_OBJECT_0, "terminated mailslot reader did not exit");
     CloseHandle(tsa); CloseHandle(tsb);
     CloseHandle(sa.started_ev); CloseHandle(sb.started_ev);
+
+    /* E. Review #1: rapid SuspendThread/ResumeThread storm on reader 1 while messages arrive
+     * -> zero lost FUTEX_WAKE(1) tokens across SYS_futex return -> c->mu reacquire! */
+    {
+        volatile LONG got = 0, stop = 0;
+        struct ms_stress_arg st = { srv, &got, &stop };
+        HANDLE r1 = CreateThread(NULL, 0, ms_stress_reader, &st, 0, NULL);
+        HANDLE r2 = CreateThread(NULL, 0, ms_stress_reader, &st, 0, NULL);
+        Sleep(15);
+        const LONG total = 24;
+        for (LONG i = 0; i < total; i++) {
+            SuspendThread(r1);
+            char m[8] = "S1";
+            CHECK(WriteFile(cli, m, 2, &wr, NULL) && wr == 2, "stress WriteFile %ld failed", i);
+            ResumeThread(r1);
+            if ((i & 3) == 3) Sleep(1);
+        }
+        DWORD t0 = GetTickCount();
+        while (InterlockedCompareExchange(&got, 0, 0) < total && GetTickCount() - t0 < 5000)
+            Sleep(5);
+        CHECK(InterlockedCompareExchange(&got, 0, 0) == total,
+              "Review #1: lost FUTEX_WAKE(1) under suspend storm (got %ld / %ld)", got, total);
+        InterlockedExchange(&stop, 1);
+        CancelIoEx(srv, NULL);
+        CloseHandle(cli);
+        CloseHandle(srv);
+        CHECK(WaitForSingleObject(r1, 5000) == WAIT_OBJECT_0, "stress r1 exit timeout");
+        CHECK(WaitForSingleObject(r2, 5000) == WAIT_OBJECT_0, "stress r2 exit timeout");
+        CloseHandle(r1); CloseHandle(r2);
+        return;
+    }
 
     CloseHandle(cli);
     CloseHandle(srv);
@@ -517,6 +599,92 @@ static void test_opengl_hidden_exchange_gate(void)
         wglDeleteContext(rc3);
         ReleaseDC(hw3, dc3);
         DestroyWindow(hw3);
+    }
+
+    /* Case 4 (Review #3): glCopyTexImage2D reading default FBO 0 arms front_exch_needed */
+    HDC dc4 = NULL; HGLRC rc4 = NULL;
+    HWND hw4 = make_hidden_gl_win(wc.lpszClassName, &dc4, &rc4);
+    CHECK(hw4 != NULL, "hidden GL win 4 creation failed");
+    if (hw4) {
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 4, 4, 0);
+        glDeleteTextures(1, &tex);
+        glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(SwapBuffers(dc4), "win4 SwapBuffers #1 failed");
+        glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(SwapBuffers(dc4), "win4 SwapBuffers #2 failed");
+        unsigned char px[4] = { 0, 0, 0, 0 };
+        glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK(glGetError() == GL_NO_ERROR, "win4 GL error after glCopyTexImage2D+SwapBuffers");
+        CHECK(px[0] > 240 && px[1] < 16 && px[2] > 240,
+              "Review #3: expected Magenta (Frame 1) after glCopyTexImage2D armed exchange, got (%u,%u,%u)",
+              px[0], px[1], px[2]);
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(rc4);
+        ReleaseDC(hw4, dc4);
+        DestroyWindow(hw4);
+    }
+
+    /* Case 5 (Review #3): glBlitFramebuffer reading default FBO 0 & glDrawBuffersARB arm front_exch_needed */
+    HDC dc5 = NULL; HGLRC rc5 = NULL;
+    HWND hw5 = make_hidden_gl_win(wc.lpszClassName, &dc5, &rc5);
+    CHECK(hw5 != NULL, "hidden GL win 5 creation failed");
+    if (hw5) {
+        typedef void (APIENTRY *pfn_glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+        pfn_glBlitFramebuffer pBlit = (pfn_glBlitFramebuffer)wglGetProcAddress("glBlitFramebuffer");
+        if (pBlit) {
+            pBlit(0, 0, 4, 4, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glClearColor(1.0f, 0.5f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(SwapBuffers(dc5), "win5 SwapBuffers #1 failed");
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(SwapBuffers(dc5), "win5 SwapBuffers #2 failed");
+            unsigned char px[4] = { 0, 0, 0, 0 };
+            glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            CHECK(glGetError() == GL_NO_ERROR, "win5 GL error after glBlitFramebuffer+SwapBuffers");
+            CHECK(px[0] > 240 && px[1] > 100 && px[1] < 160 && px[2] < 16,
+                  "Review #3: expected Orange (Frame 1) after glBlitFramebuffer armed exchange, got (%u,%u,%u)",
+                  px[0], px[1], px[2]);
+        }
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(rc5);
+        ReleaseDC(hw5, dc5);
+        DestroyWindow(hw5);
+    }
+
+    /* Case 6 (Review #3): glDrawBuffersARB(GL_FRONT_LEFT) arms front_exch_needed */
+    HDC dc6 = NULL; HGLRC rc6 = NULL;
+    HWND hw6 = make_hidden_gl_win(wc.lpszClassName, &dc6, &rc6);
+    CHECK(hw6 != NULL, "hidden GL win 6 creation failed");
+    if (hw6) {
+        typedef void (APIENTRY *pfn_glDrawBuffersARB)(GLsizei, const GLenum *);
+        pfn_glDrawBuffersARB pDrawBufsARB = (pfn_glDrawBuffersARB)wglGetProcAddress("glDrawBuffersARB");
+        if (pDrawBufsARB) {
+            GLenum fl = GL_FRONT_LEFT, bl = GL_BACK_LEFT;
+            pDrawBufsARB(1, &fl);
+            pDrawBufsARB(1, &bl);
+            glClearColor(0.0f, 1.0f, 0.5f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(SwapBuffers(dc6), "win6 SwapBuffers #1 failed");
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(SwapBuffers(dc6), "win6 SwapBuffers #2 failed");
+            unsigned char px[4] = { 0, 0, 0, 0 };
+            glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            CHECK(glGetError() == GL_NO_ERROR, "win6 GL error after glDrawBuffersARB+SwapBuffers");
+            CHECK(px[0] < 16 && px[1] > 240 && px[2] > 100 && px[2] < 160,
+                  "Review #3: expected SpringGreen (Frame 1) after glDrawBuffersARB armed exchange, got (%u,%u,%u)",
+                  px[0], px[1], px[2]);
+        }
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(rc6);
+        ReleaseDC(hw6, dc6);
+        DestroyWindow(hw6);
     }
 }
 

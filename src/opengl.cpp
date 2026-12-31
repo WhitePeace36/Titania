@@ -427,7 +427,18 @@ static void (*real_glSignalSemaphoreEXT)(GLuint, GLuint, const GLuint *, GLuint,
 static void (*real_glReadBuffer)(GLenum);
 static void (*real_glDrawBuffer)(GLenum);
 static void (*real_glDrawBuffers)(GLsizei, const GLenum *);
+static void (*real_glDrawBuffersARB)(GLsizei, const GLenum *);
 static void (*real_glCopyPixels)(GLint, GLint, GLsizei, GLsizei, GLenum);
+static void (*real_glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+static void (*real_glBlitFramebufferEXT)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+static void (*real_glCopyTexImage1D)(GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLint);
+static void (*real_glCopyTexImage2D)(GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint);
+static void (*real_glCopyTexSubImage1D)(GLenum, GLint, GLint, GLint, GLint, GLsizei);
+static void (*real_glCopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+static void (*real_glCopyTexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+static void (*real_glNamedFramebufferReadBuffer)(GLuint, GLenum);
+static void (*real_glNamedFramebufferDrawBuffer)(GLuint, GLenum);
+static void (*real_glNamedFramebufferDrawBuffers)(GLuint, GLsizei, const GLenum *);
 static void (*real_glGetFramebufferParameteriv)(GLenum, GLenum, GLint *);
 static void (*real_glGetNamedFramebufferParameteriv)(GLuint, GLenum, GLint *);
 static GLsync (*real_glFenceSync)(GLenum, GLbitfield);
@@ -468,6 +479,7 @@ static void gl_drain_cross_swap_if_pending();
 static GLsync gl_sync_add(GLsync real_s);
 static GLsync gl_sync_lookup(GLsync guest_s, bool erase);
 static void gl_mark_front_exch(bool read_too);
+static void gl_mark_front_exch_if_default_read();
 static inline bool gl_mode_uses_front(GLenum mode)
 {
     return mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_FRONT_RIGHT ||
@@ -830,6 +842,68 @@ static void wrap_glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum typ
     if (cur_ctx) gl_mark_front_exch(true);
     __atomic_load_n(&real_glCopyPixels, __ATOMIC_ACQUIRE)(x, y, w, h, type);
 }
+static void wrap_glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glBlitFramebuffer, __ATOMIC_ACQUIRE)(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
+static void wrap_glBlitFramebufferEXT(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glBlitFramebufferEXT, __ATOMIC_ACQUIRE)(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
+static void wrap_glCopyTexImage1D(GLenum target, GLint level, GLenum ifmt, GLint x, GLint y, GLsizei w, GLint border)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glCopyTexImage1D, __ATOMIC_ACQUIRE)(target, level, ifmt, x, y, w, border);
+}
+static void wrap_glCopyTexImage2D(GLenum target, GLint level, GLenum ifmt, GLint x, GLint y, GLsizei w, GLsizei h, GLint border)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glCopyTexImage2D, __ATOMIC_ACQUIRE)(target, level, ifmt, x, y, w, h, border);
+}
+static void wrap_glCopyTexSubImage1D(GLenum target, GLint level, GLint xoff, GLint x, GLint y, GLsizei w)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glCopyTexSubImage1D, __ATOMIC_ACQUIRE)(target, level, xoff, x, y, w);
+}
+static void wrap_glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glCopyTexSubImage2D, __ATOMIC_ACQUIRE)(target, level, xoff, yoff, x, y, w, h);
+}
+static void wrap_glCopyTexSubImage3D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint zoff, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+    gl_mark_front_exch_if_default_read();
+    __atomic_load_n(&real_glCopyTexSubImage3D, __ATOMIC_ACQUIRE)(target, level, xoff, yoff, zoff, x, y, w, h);
+}
+static void wrap_glNamedFramebufferReadBuffer(GLuint fb, GLenum mode)
+{
+    if (cur_ctx && fb == 0 && gl_mode_uses_front(mode)) gl_mark_front_exch(true);
+    __atomic_load_n(&real_glNamedFramebufferReadBuffer, __ATOMIC_ACQUIRE)(fb, mode);
+}
+static void wrap_glNamedFramebufferDrawBuffer(GLuint fb, GLenum mode)
+{
+    if (cur_ctx && fb == 0 && gl_mode_uses_front(mode)) gl_mark_front_exch(false);
+    __atomic_load_n(&real_glNamedFramebufferDrawBuffer, __ATOMIC_ACQUIRE)(fb, mode);
+}
+static void wrap_glNamedFramebufferDrawBuffers(GLuint fb, GLsizei n, const GLenum *bufs)
+{
+    if (n > 0 && bufs) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GLenum), &bytes) || !tt_mem_readable(bufs, bytes)) {
+            gl_set_pending_error(GL_INVALID_VALUE);
+            return;
+        }
+        if (cur_ctx && fb == 0) {
+            for (GLsizei i = 0; i < n; i++) {
+                uint32_t b = 0;
+                if (tt_peek_u32(bufs + i, &b) && gl_mode_uses_front((GLenum)b)) { gl_mark_front_exch(false); break; }
+            }
+        }
+    }
+    __atomic_load_n(&real_glNamedFramebufferDrawBuffers, __ATOMIC_ACQUIRE)(fb, n, bufs);
+}
 static void wrap_glReadBuffer(GLenum mode)
 {
     if (cur_ctx && gl_mode_uses_front(mode)) gl_mark_front_exch(true);
@@ -865,7 +939,7 @@ static void wrap_glDrawBuffer(GLenum mode)
     if (mode == GL_BACK && gl_ctx_is_peer()) mode = GL_FRONT;
     __atomic_load_n(&real_glDrawBuffer, __ATOMIC_ACQUIRE)(mode);
 }
-static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
+static void gl_draw_buffers_common(GLsizei n, const GLenum *bufs, void (*fn)(GLsizei, const GLenum *))
 {
     if (gl_is_wl_single_buf(false) && gl_fbo_binding(false) == 0 && n >= 0) {
         auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
@@ -875,7 +949,7 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
         if (n > std::min(max_db, 32)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
         if (n == 0) {
             gl_sb_set_draw(GL_NONE);
-            __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(0, bufs);
+            fn(0, bufs);
             return;
         }
         size_t bytes = (size_t)n * sizeof(GLenum);
@@ -898,7 +972,7 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
         if (front_cnt > 1) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
         gl_sb_set_draw(snap[0] == GL_FRONT_LEFT ? GL_FRONT_LEFT : GL_NONE);
         for (GLsizei i = 0; i < n; i++) mapped[i] = (snap[i] == GL_FRONT_LEFT) ? GL_BACK_LEFT : snap[i];
-        __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, mapped);
+        fn(n, mapped);
         return;
     }
     if (n > 0 && bufs) {
@@ -914,7 +988,15 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
             }
         }
     }
-    __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, bufs);
+    fn(n, bufs);
+}
+static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
+{
+    gl_draw_buffers_common(n, bufs, __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE));
+}
+static void wrap_glDrawBuffersARB(GLsizei n, const GLenum *bufs)
+{
+    gl_draw_buffers_common(n, bufs, __atomic_load_n(&real_glDrawBuffersARB, __ATOMIC_ACQUIRE));
 }
 static void wrap_glCreateMemoryObjectsEXT(GLsizei n, GLuint *ids)
 {
@@ -1196,7 +1278,10 @@ static void *wrap_gl_win32_get(const char *name, void *p)
     WRAP_GL(glGetIntegerv) WRAP_GL(glGetInteger64v) WRAP_GL(glGetBooleanv) WRAP_GL(glGetFloatv)
     WRAP_GL(glGetDoublev) WRAP_GL(glGetUnsignedBytevEXT) WRAP_GL(glGetIntegeri_v) WRAP_GL(glGetInteger64i_v)
     WRAP_GL(glGetBooleani_v) WRAP_GL(glGetFloati_v) WRAP_GL(glGetDoublei_v) WRAP_GL(glGetUnsignedBytei_vEXT)
-    WRAP_GL(glClear) WRAP_GL(glFinish) WRAP_GL(glFlush) WRAP_GL(glReadPixels) WRAP_GL(glCopyPixels) WRAP_GL(glReadBuffer) WRAP_GL(glDrawBuffer) WRAP_GL(glDrawBuffers)
+    WRAP_GL(glClear) WRAP_GL(glFinish) WRAP_GL(glFlush) WRAP_GL(glReadPixels) WRAP_GL(glCopyPixels) WRAP_GL(glReadBuffer) WRAP_GL(glDrawBuffer) WRAP_GL(glDrawBuffers) WRAP_GL(glDrawBuffersARB)
+    WRAP_GL(glBlitFramebuffer) WRAP_GL(glBlitFramebufferEXT)
+    WRAP_GL(glCopyTexImage1D) WRAP_GL(glCopyTexImage2D) WRAP_GL(glCopyTexSubImage1D) WRAP_GL(glCopyTexSubImage2D) WRAP_GL(glCopyTexSubImage3D)
+    WRAP_GL(glNamedFramebufferReadBuffer) WRAP_GL(glNamedFramebufferDrawBuffer) WRAP_GL(glNamedFramebufferDrawBuffers)
     WRAP_GL(glGetFramebufferParameteriv) WRAP_GL(glGetNamedFramebufferParameteriv)
     WRAP_GL(glGenFramebuffers) WRAP_GL(glGenFramebuffersEXT) WRAP_GL(glCreateFramebuffers)
     WRAP_GL(glDeleteFramebuffers) WRAP_GL(glDeleteFramebuffersEXT) WRAP_GL(glBindFramebuffer) WRAP_GL(glBindFramebufferEXT)
@@ -2206,10 +2291,10 @@ static void gl_upload_rgba_buffer_core(int w, int h, const uint8_t *rgba)
     auto draw_buf = __atomic_load_n(&real_glDrawBuffer, __ATOMIC_ACQUIRE);
     auto gen_tex = __atomic_load_n(&real_glGenTextures, __ATOMIC_ACQUIRE);
     auto bind_tex = __atomic_load_n(&real_glBindTexture, __ATOMIC_ACQUIRE);
-    if (!get_iv || !bind_fb || !gen_fb || !del_fb || !gen_tex || !bind_tex || !p_glPixelStorei ||
+    auto blit_fb = __atomic_load_n(&real_glBlitFramebuffer, __ATOMIC_ACQUIRE);
+    if (!get_iv || !bind_fb || !gen_fb || !del_fb || !gen_tex || !bind_tex || !blit_fb || !p_glPixelStorei ||
         !p_glTexImage2D || (void *)p_glTexImage2D == (void *)gl_noop ||
         !p_glFramebufferTexture2D || (void *)p_glFramebufferTexture2D == (void *)gl_noop ||
-        !p_glBlitFramebuffer || (void *)p_glBlitFramebuffer == (void *)gl_noop ||
         !p_glDeleteTextures || (void *)p_glDeleteTextures == (void *)gl_noop)
         return;
 
@@ -2260,7 +2345,7 @@ static void gl_upload_rgba_buffer_core(int w, int h, const uint8_t *rgba)
         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         bind_fb(GL_READ_FRAMEBUFFER, fbo);
         p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-        p_glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        blit_fb(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
     bind_fb(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
     if (fbo) del_fb(1, &fbo);
@@ -2729,6 +2814,14 @@ static void gl_mark_front_exch(bool read_too)
     if (cur_draw) __atomic_store_n(&cur_draw->front_exch_needed, true, __ATOMIC_RELEASE);
     if (read_too && cur_read && cur_read != cur_draw)
         __atomic_store_n(&cur_read->front_exch_needed, true, __ATOMIC_RELEASE);
+}
+static void gl_mark_front_exch_if_default_read()
+{
+    if (!cur_ctx || cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API || cur_ctx->is_peer) return;
+    bool need_d = cur_draw && !__atomic_load_n(&cur_draw->front_exch_needed, __ATOMIC_RELAXED);
+    bool need_r = cur_read && cur_read != cur_draw && !__atomic_load_n(&cur_read->front_exch_needed, __ATOMIC_RELAXED);
+    if (!need_d && !need_r) return;
+    if (gl_fbo_binding(true) == 0) gl_mark_front_exch(true);
 }
 static void gl_exchange_front_back(glsurf *s)
 {
