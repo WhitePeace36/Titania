@@ -181,10 +181,17 @@ struct wf_wait_guard {
 
 wf_wait_guard *g_retired_wf_waits = nullptr;
 static __thread wf_wait_guard *tls_wf_guard = nullptr;
+static __thread bool tls_wf_guard_armed = false;
 static pthread_key_t tls_wf_guard_key;
 static pthread_once_t tls_wf_guard_once = PTHREAD_ONCE_INIT;
 static bool tls_wf_guard_key_ready = false;
-static void tls_wf_guard_dtor(void *) { delete tls_wf_guard; tls_wf_guard = nullptr; }
+static void tls_wf_guard_dtor(void *)
+{
+    wf_wait_guard *g = tls_wf_guard;
+    tls_wf_guard = nullptr;
+    tls_wf_guard_armed = false;
+    delete g;
+}
 static void tls_wf_guard_init(void)
 {
     if (pthread_key_create(&tls_wf_guard_key, tls_wf_guard_dtor) == 0)
@@ -209,7 +216,8 @@ static inline wf_wait_guard *wf_guard_alloc(pid_t tid)
 static inline void wf_guard_recycle(wf_wait_guard *g)
 {
     if (!g) return;
-    if (__builtin_expect(!tls_wf_guard && !tt_unwind_ending, 1) && tls_wf_guard_arm()) {
+    if (__builtin_expect(!tls_wf_guard && !tt_unwind_ending, 1) &&
+        (__builtin_expect(tls_wf_guard_armed, 1) || (tls_wf_guard_armed = tls_wf_guard_arm()))) {
         tls_wf_guard = g;
         return;
     }
@@ -681,26 +689,31 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *m
     tt_object *drop_obj = nullptr;
     tt_thread *drop_th = nullptr;
     {
-        tt::ScopedLock lk(wf->lock);
-        if (wf->shutdown) {
-            is_shutdown = true;
-            drop_obj = guard->obj; guard->obj = nullptr;
-            guard->wf = nullptr;
-            wait_undo.end();
-        } else {
-            if (wf->has_timeout) {
-                has_timeout = true;
-                raw_timeout = wf->timeout;
+        tt::NoSuspend ns;
+        {
+            tt::ScopedLock lk(wf->lock);
+            if (wf->shutdown) {
+                is_shutdown = true;
+                drop_obj = guard->obj; guard->obj = nullptr;
+                guard->wf = nullptr;
+                wait_undo.end();
+            } else {
+                if (wf->has_timeout) {
+                    has_timeout = true;
+                    raw_timeout = wf->timeout;
+                }
+                tt_thread_ref(me);
+                guard->th = me;
+                wf->waiting.enter();
+                guard->entered = true;
             }
-            tt_thread_ref(me);
-            guard->th = me;
-            wf->waiting.enter();
-            guard->entered = true;
+        }
+        if (is_shutdown) {
+            if (drop_obj) tt_object_release(drop_obj);
+            wf_guard_recycle(guard);
         }
     }
     if (is_shutdown) {
-        if (drop_obj) tt_object_release(drop_obj);
-        wf_guard_recycle(guard);
         ULONG z = 0;
         if (!tt_poke_copy(packets_returned, &z, sizeof z)) return ST_ACCESS_VIOLATION;
         return ST_TIMEOUT;

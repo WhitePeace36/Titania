@@ -3047,6 +3047,7 @@ struct alignas(64) ApcPoolState {
 static ApcPoolState g_apc_pool;
 static __thread struct tt_apc *tls_free_apcs = nullptr;
 static __thread uint32_t tls_free_apcs_n = 0;
+static __thread bool tls_apc_armed = false;
 static TT_AI void apc_pool_lock(void) { tt_nosuspend_enter(); lk(&g_apc_pool.lock); }
 static TT_AI void apc_pool_unlock(void)
 {
@@ -3059,6 +3060,7 @@ static TT_AI void apc_pool_unlock(void)
 }
 static void tls_apc_flush(void)
 {
+    tls_apc_armed = false;
     struct tt_apc *head = tls_free_apcs;
     if (!head) return;
     tls_free_apcs = nullptr;
@@ -3108,7 +3110,7 @@ static void apc_free(struct tt_apc *a)
 {
     if (!a) return;
     if (__builtin_expect(tls_free_apcs_n < TLS_APC_CAP && !tt_unwind_ending, 1)) {
-        if (tls_free_apcs_n > 0 || tls_free_objs_arm()) {
+        if (__builtin_expect(tls_apc_armed, 1) || (tls_apc_armed = tls_free_objs_arm())) {
             a->next = tls_free_apcs;
             tls_free_apcs = a;
             tls_free_apcs_n++;
@@ -5612,13 +5614,15 @@ void tt_thread_told(tt_thread *t)
             __atomic_store_n((uint8_t *)t->teb + 0x340, (uint8_t)0, __ATOMIC_RELEASE);
     }
 #endif
+    extern void tt_susp_in_wake(tt_thread *t);
     tt_object *o = t->handle_obj;
     if (o) olock(o);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
-    if (!o) { tt_look_wake(); return; }
+    if (!o) { tt_susp_in_wake(t); tt_look_wake(); return; }
     if (o->wait_head) wake_locked(o);
     ounlock(o);
+    tt_susp_in_wake(t);
     tt_look_wake();
 }
 static bool thread_terminated(tt_thread *t, DWORD code, bool later)
@@ -5652,7 +5656,9 @@ static bool thread_terminated(tt_thread *t, DWORD code, bool later)
     tt_thread_end_stamp(t, nullptr);
     t->exit_code = code;
     if (later && !own) {
+        extern void tt_susp_in_wake(tt_thread *t);
         __atomic_store_n(&t->finished, 2, __ATOMIC_RELEASE);
+        tt_susp_in_wake(t);
         tt_look_wake();
     } else tt_thread_told(t);
     return own;

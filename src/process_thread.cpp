@@ -2161,7 +2161,15 @@ static bool terminate_other_threads(UINT code, bool teardown)
                 targets[ntargets++] = { t, obj, false };
             }
             if (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
-            if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
+            if (t->susp_count + (t->suspended ? 1 : 0) >= 127) {
+                uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+                if (!t->suspended && nstops < scap && (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - req) < 0) {
+                    tt_thread_ref(t);
+                    stops[nstops].t = t;
+                    stops[nstops++].gen = req;
+                }
+                continue;   /* MAXIMUM_SUSPEND_COUNT: stopped (or stopping) already */
+            }
             uint32_t gen;
             if (nstops < scap && suspend_begin(t, &gen)) {
                 if (suspend_signal(t)) {

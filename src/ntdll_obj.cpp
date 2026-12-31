@@ -3343,10 +3343,17 @@ static void keyed_undo(void *p)
     tt_retire_drain_mark(&g_keyed_drain_hook);
 }
 static __thread keyed_entry *tls_keyed_entry = nullptr;
+static __thread bool tls_keyed_armed = false;
 static pthread_key_t tls_keyed_key;
 static pthread_once_t tls_keyed_once = PTHREAD_ONCE_INIT;
 static bool tls_keyed_key_ready = false;
-static void tls_keyed_dtor(void *) { delete tls_keyed_entry; tls_keyed_entry = nullptr; }
+static void tls_keyed_dtor(void *)
+{
+    keyed_entry *e = tls_keyed_entry;
+    tls_keyed_entry = nullptr;
+    tls_keyed_armed = false;
+    delete e;
+}
 static void tls_keyed_init(void)
 {
     if (pthread_key_create(&tls_keyed_key, tls_keyed_dtor) == 0)
@@ -3361,7 +3368,8 @@ static __attribute__((noinline, cold)) bool tls_keyed_arm(void)
 static inline void keyed_entry_recycle(keyed_entry *me)
 {
     if (!me) return;
-    if (__builtin_expect(!tls_keyed_entry && !tt_unwind_ending, 1) && tls_keyed_arm()) {
+    if (__builtin_expect(!tls_keyed_entry && !tt_unwind_ending, 1) &&
+        (__builtin_expect(tls_keyed_armed, 1) || (tls_keyed_armed = tls_keyed_arm()))) {
         tls_keyed_entry = me;
         return;
     }

@@ -86,6 +86,29 @@ static DWORD WINAPI syn01_suspender_thread(LPVOID p)
     return prev == (DWORD)-1 ? 1 : 0;
 }
 
+typedef struct {
+    PFN_TitaniaTestNoSuspend hook;
+    HANDLE ready_ev;
+    int ms;
+} Syn01LongState;
+
+static DWORD WINAPI syn01_long_busy_thread(LPVOID p)
+{
+    Syn01LongState *s = (Syn01LongState *)p;
+    SetEvent(s->ready_ev);
+    if (s->hook) s->hook(0, s->ms);
+    else Sleep((DWORD)s->ms);
+    return 0;
+}
+
+static DWORD WINAPI syn01_delayed_kill_thread(LPVOID p)
+{
+    HANDLE target = (HANDLE)p;
+    Sleep(25);
+    TerminateThread(target, 0x5678);
+    return 0;
+}
+
 static DWORD WINAPI syn01_stress_worker(LPVOID p)
 {
     volatile LONG *stop = (volatile LONG *)p;
@@ -164,6 +187,53 @@ static void test_ph1_syn_01(void)
     InterlockedExchange(&stop, 1);
     CHECK(WaitForMultipleObjects(6, ws, TRUE, 5000) < WAIT_OBJECT_0 + 6, "PH1-SYN-01 stress join");
     for (int i = 0; i < 6; i++) CloseHandle(ws[i]);
+
+    /* Review #5438 pin (a): concurrent SuspendThread (in nosuspend region) + TerminateThread must not
+     * tear down or unmap the live stack while the prior suspension is still in flight. */
+    for (int r = 0; r < 6; r++) {
+        Syn01State st = { hook, CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL), 0, 0 };
+        HANDLE tt = CreateThread(NULL, 0, syn01_busy_thread, &st, 0, NULL);
+        CHECK(tt != NULL, "PH1-SYN-01 pin(a): create tt[%d]", r);
+        WaitForSingleObject(st.ready_ev, 5000);
+        Sleep(10); /* tt enters nosuspend region */
+        HANDLE ts = CreateThread(NULL, 0, syn01_suspender_thread, tt, 0, NULL);
+        CHECK(ts != NULL, "PH1-SYN-01 pin(a): create ts[%d]", r);
+        Sleep(5);  /* ts is in flight inside suspend_wait(tt) with susp_count==1, susp_ack<susp_req */
+        CHECK(TerminateThread(tt, 0x1234), "PH1-SYN-01 pin(a): TerminateThread[%d] err=%lu", r, (unsigned long)GetLastError());
+        CHECK(WaitForSingleObject(tt, 5000) == WAIT_OBJECT_0, "PH1-SYN-01 pin(a): tt terminated[%d]", r);
+        DWORD ec = 0;
+        CHECK(GetExitCodeThread(tt, &ec) && ec == 0x1234, "PH1-SYN-01 pin(a): exit code[%d]=0x%lx", r, (unsigned long)ec);
+        CHECK(WaitForSingleObject(ts, 5000) == WAIT_OBJECT_0, "PH1-SYN-01 pin(a): ts joined[%d]", r);
+        CloseHandle(ts); CloseHandle(tt);
+        CloseHandle(st.ready_ev); CloseHandle(st.done_ev);
+    }
+
+    /* Review #5438 pin (b): GetThreadContext waiting on a nosuspend-blocked suspended thread wakes
+     * promptly via tt_susp_in_wake when TerminateThread terminates the target (no 250 ms stall). */
+    if (hook && hook(0, 0) >= 0) {
+        Syn01LongState sl = { hook, CreateEventA(NULL, TRUE, FALSE, NULL), 400 };
+        HANDLE tg = CreateThread(NULL, 0, syn01_long_busy_thread, &sl, 0, NULL);
+        CHECK(tg != NULL, "PH1-SYN-01 pin(b): create tg");
+        WaitForSingleObject(sl.ready_ev, 5000);
+        Sleep(15); /* tg enters 400 ms nosuspend region */
+        /* Spawn killer that terminates tg in 25 ms while GetThreadContext waits on tg's susp_in futex */
+        HANDLE killer = CreateThread(NULL, 0, syn01_delayed_kill_thread, tg, 0, NULL);
+        CHECK(killer != NULL, "PH1-SYN-01 pin(b): create killer");
+        CONTEXT gctx;
+        memset(&gctx, 0, sizeof(gctx));
+        gctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        QueryPerformanceCounter(&t0);
+        BOOL gok = GetThreadContext(tg, &gctx);
+        DWORD gerr = GetLastError();
+        QueryPerformanceCounter(&t1);
+        double gms = qpc_ms(t0, t1, freq);
+        CHECK(!gok && gerr == ERROR_ACCESS_DENIED,
+              "PH1-SYN-01 pin(b): GetThreadContext on terminated nosuspend thread ok=%d err=%lu", (int)gok, (unsigned long)gerr);
+        CHECK(gms < 200.0, "PH1-SYN-01 pin(b): GetThreadContext stalled %.2f ms (missed tt_susp_in_wake)", gms);
+        CHECK(WaitForSingleObject(killer, 5000) == WAIT_OBJECT_0, "PH1-SYN-01 pin(b): killer joined");
+        CHECK(WaitForSingleObject(tg, 5000) == WAIT_OBJECT_0, "PH1-SYN-01 pin(b): tg terminated");
+        CloseHandle(killer); CloseHandle(tg); CloseHandle(sl.ready_ev);
+    }
 }
 
 /* ---- PH1-SYN-02: per-stripe tt_handle_enum + inherit_count ---- */
@@ -576,6 +646,42 @@ static void test_ph1_syn_11(void)
         DWORD n51 = GetEnvironmentVariableW(L"PH1_REN_KEY_051", out, 512);
         CHECK(n51 == 10 && wcscmp(out, L"VAL_051_OK") == 0, "PH1-SYN-11: live PEB key rename new key missed");
     }
+
+    /* Review #5438 pin (c): live in-place PEB earlier-key shadowing (AAA=1\0BBB=2\0\0 -> BBB=9\0BBB=2\0\0)
+     * and in-place PEB truncation (peb_env[0] = 0) must be observed immediately. */
+    CHECK(SetEnvironmentVariableW(L"PH1_SHAD_AAA", L"111111"), "PH1-SYN-11 pin(c): set AAA");
+    CHECK(SetEnvironmentVariableW(L"PH1_SHAD_BBB", L"222222"), "PH1-SYN-11 pin(c): set BBB");
+    peb_env = read_peb_env();
+    CHECK(peb_env != NULL, "PH1-SYN-11 pin(c): peb_env");
+    if (peb_env) {
+        WCHAR *p_aaa = NULL, *p_bbb = NULL;
+        for (WCHAR *p = peb_env; *p; p += wcslen(p) + 1) {
+            if (wcsncmp(p, L"PH1_SHAD_AAA=111111", 19) == 0) p_aaa = p;
+            else if (wcsncmp(p, L"PH1_SHAD_BBB=222222", 19) == 0) p_bbb = p;
+        }
+        CHECK(p_aaa != NULL && p_bbb != NULL && p_aaa < p_bbb, "PH1-SYN-11 pin(c): found AAA before BBB");
+        if (p_aaa && p_bbb && p_aaa < p_bbb) {
+            /* Shadow BBB by overwriting earlier AAA=111111 in-place with BBB=999999 */
+            memcpy(p_aaa, L"PH1_SHAD_BBB=999999", 19 * sizeof(WCHAR));
+            DWORD nb = GetEnvironmentVariableW(L"PH1_SHAD_BBB", out, 512);
+            CHECK(nb == 6 && wcscmp(out, L"999999") == 0,
+                  "PH1-SYN-11 pin(c): earlier-key shadowing got='%ls' (expected 999999)", out);
+            /* Restore AAA=111111 and test in-place truncation peb_env[0] = 0 */
+            memcpy(p_aaa, L"PH1_SHAD_AAA=111111", 19 * sizeof(WCHAR));
+            WCHAR saved0 = peb_env[0];
+            peb_env[0] = 0;
+            DWORD nt = GetEnvironmentVariableW(L"PH1_SHAD_BBB", out, 512);
+            DWORD terr = GetLastError();
+            peb_env[0] = saved0; /* restore immediately */
+            CHECK(nt == 0 && terr == ERROR_ENVVAR_NOT_FOUND,
+                  "PH1-SYN-11 pin(c): peb_env[0]=0 truncation still returned n=%lu err=%lu", (unsigned long)nt, (unsigned long)terr);
+            /* Confirm normal lookup works again after restore */
+            nb = GetEnvironmentVariableW(L"PH1_SHAD_BBB", out, 512);
+            CHECK(nb == 6 && wcscmp(out, L"222222") == 0, "PH1-SYN-11 pin(c): post-restore BBB");
+        }
+    }
+    SetEnvironmentVariableW(L"PH1_SHAD_AAA", NULL);
+    SetEnvironmentVariableW(L"PH1_SHAD_BBB", NULL);
 
     /* Clean up */
     for (int i = 0; i < 150; i++) {

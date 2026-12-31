@@ -3153,17 +3153,25 @@ int tt_process::env_find(const char *name, size_t nl)
 static bool peb_env_snapshot_locked(tt::TryBuf &out);
 static const WCHAR *peb_env_ptr_locked(void);
 
+/* Fault-safe bulk compare of guest WCHARs p[0..n) against host reference ref[0..n). */
+static bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
+{
+    WCHAR chunk[512];
+    size_t off = 0;
+    while (off < n) {
+        size_t take = n - off < 512 ? n - off : 512;
+        if (!tt_peek_copy(chunk, p + off, take * sizeof(WCHAR)) ||
+            memcmp(chunk, ref + off, take * sizeof(WCHAR)) != 0)
+            return false;
+        off += take;
+    }
+    return true;
+}
 /* the PEB block still is what tt_env was written to it as */
 static bool peb_env_untouched_locked(void)
 {
     const WCHAR *p = peb_env_ptr_locked();
-    if (!p) return false;
-    size_t i = 0;
-    for (int64_t v; i + 4 <= peb_env_written_n; i += 4)
-        if (!tt_peek_i64(p + i, &v) || memcmp(&v, peb_env_written + i, sizeof v)) return false;
-    for (uint16_t c; i < peb_env_written_n; i++)
-        if (!tt_peek_u16(p + i, &c) || c != peb_env_written[i]) return false;
-    return i != 0;
+    return p && peb_env_written_n != 0 && peb_env_range_eq_locked(p, peb_env_written, peb_env_written_n);
 }
 /* tt_env from the live PEB block, before a change: what the program wrote there itself stays (bug: SetEnvironmentVariable
  * rebuilt the block from tt_env and undid it). false: the block is unreadable, tt_env stays as it is. */
@@ -3778,6 +3786,13 @@ static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl
                 for (size_t i = 0; ok && i < nl; i++)
                     ok = tt_peek_u16(p + e.key_off + i, &ch) && env_fold(ch) == env_fold(name[i]);
                 if (ok && tt_peek_u16(p + e.key_off + nl, &ch) && ch == '=') {
+                    /* Verify prefix p[0..e.key_off) still matches peb_env_written so in-place guest truncation
+                     * (peb_env[0]=0 / embedded NUL-NUL) or earlier-key shadowing falls back to live linear scan. */
+                    if (e.key_off > peb_env_written_n ||
+                        (e.key_off > 0 && !peb_env_range_eq_locked(p, peb_env_written, e.key_off))) {
+                        fallback = true;
+                        break;
+                    }
                     const WCHAR *v = p + e.key_off + nl + 1;
                     const WCHAR *ve = peb_env_nul(v, end);
                     if (!ve) { fallback = true; break; }

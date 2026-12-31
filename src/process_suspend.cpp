@@ -3171,6 +3171,7 @@ static bool asleep_stop_it(tt_thread *t)
 static uint32_t g_susp_in_waiters = 0;
 void tt_susp_in_wake(tt_thread *t)
 {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&g_susp_in_waiters, __ATOMIC_SEQ_CST) != 0, 0))
         futex_op(&t->susp_in, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
 }
@@ -3182,27 +3183,32 @@ static void susp_in_waiter_undo(void *p)
  * in suspend_handler (susp_in == 1 or 5). broadcast=true (Get/SetThreadContext) signals all asleep threads side by side. */
 void tt_asleep_to_handler_locked(tt_thread *t, bool broadcast)
 {
-    asleep_stop *a = asleep_find(t);
-    const bool in_sleep = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == TT_SUSP_IN_SLEEP;
-    if (!a && !in_sleep) return;
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
-        if (a) asleep_drop(a);
-        return;
+    for (;;) {
+        asleep_stop *a = asleep_find(t);
+        const bool in_sleep = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == TT_SUSP_IN_SLEEP;
+        if (!a && !in_sleep) return;
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
+            if (a) asleep_drop(a);
+            return;
+        }
+        const uint32_t gen = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        if ((!a || !a->signalled) && (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0) {   /* (else something woke it, and it stopped itself) */
+            const bool sig = suspend_signal(t);
+            if (a) a->signalled = sig;
+            if (broadcast)
+                for (unsigned i = 0; i < nasleep; i++)
+                    if (!asleep[i].signalled && asleep[i].t != t) asleep[i].signalled = suspend_signal(asleep[i].t);
+        }
+        tt_thread_ref(t);
+        pthread_mutex_unlock(&suspend_lock);
+        suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
+        pthread_mutex_lock(&suspend_lock);
+        tt_thread_unref(t);
+        a = asleep_find(t);
+        if (a && (__atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE) == gen ||
+                  a->signalled || __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != TT_SUSP_IN_SLEEP))
+            asleep_drop(a);
     }
-    const uint32_t gen = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-    if ((!a || !a->signalled) && (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0) {   /* (else something woke it, and it stopped itself) */
-        const bool sig = suspend_signal(t);
-        if (a) a->signalled = sig;
-        if (broadcast)
-            for (unsigned i = 0; i < nasleep; i++)
-                if (!asleep[i].signalled && asleep[i].t != t) asleep[i].signalled = suspend_signal(asleep[i].t);
-    }
-    tt_thread_ref(t);
-    pthread_mutex_unlock(&suspend_lock);
-    suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
-    pthread_mutex_lock(&suspend_lock);
-    tt_thread_unref(t);
-    if ((a = asleep_find(t))) asleep_drop(a);
 }
 static void asleep_to_handler(tt_thread *t)
 {
@@ -3370,8 +3376,18 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
     int prev_susp = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL);
     tt_look_wake();
     if (prev_susp != 0 || t->suspended) {
+        if (t->suspended) return false;
         asleep_stop *a = asleep_find(t);
-        if (!a && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != TT_SUSP_IN_SLEEP) return false;
+        if (!a && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != TT_SUSP_IN_SLEEP) {
+            /* With suspend_lock dropped across suspend_wait, a prior suspension may still be in flight:
+             * callers must wait for its ack before treating t as stopped (e.g., TerminateThread/freeze_others). */
+            uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+            if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - req) < 0) {
+                *gen = req;
+                return true;
+            }
+            return false;
+        }
         if (a) asleep_drop(a);   /* stopped in its sleep: whoever stops it once more may want it in the handler (TerminateThread, ExitProcess) */
         *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
         futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* in the handler already, as its sleep has ended or another one's registers were asked for: it acks again (SDR2-1: it hung) */
@@ -3484,7 +3500,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
         if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t, true, true); return prev; }   /* sleeps here until resumed */
-        const bool sleeps = !locked && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
+        const bool sleeps = !locked && prev == 0 && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
         bool signalled = sleeps || suspend_signal(t);
         if (signalled && !sleeps) {
             tt_thread_ref(t);
@@ -4263,7 +4279,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     DWORD exc_active = 0;
     pthread_mutex_lock(&suspend_lock);
     /* H45-SIB-04: re-check TT_SUSP_IN_SLEEP under suspend_lock in case a concurrent SuspendThread parked t after L3745. */
-    if (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == TT_SUSP_IN_SLEEP)
+    while (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == TT_SUSP_IN_SLEEP)
         tt_asleep_to_handler_locked(t, false);
     susp_ctx_lock(t);
     CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
