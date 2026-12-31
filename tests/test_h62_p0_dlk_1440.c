@@ -658,23 +658,27 @@ static void test_h62_dlk_01_exit_parked_fiber_loader_lock(void)
     CloseHandle(pi.hProcess);
 }
 
+static volatile LONG g_ldr_susp_started;
 static volatile LONG g_ldr_susp_stop;
 
 static DWORD WINAPI ldr_suspend_worker(void *p)
 {
     (void)p;
-    HMODULE nt = GetModuleHandleA("ntdll.dll");
-    ldr_enum_fn_t fn_enum = nt ? (ldr_enum_fn_t)(void *)GetProcAddress(nt, "LdrEnumerateLoadedModules") : NULL;
+    InterlockedExchange(&g_ldr_susp_started, 1);
     while (!InterlockedCompareExchange(&g_ldr_susp_stop, 0, 0)) {
+        /* Host-only loader-lock operations (LoadLockGuard / LoaderScopedLock).
+         * Do NOT call LdrEnumerateLoadedModules here: its guest callback runs under AppCall
+         * while holding the loader lock (as on Windows), so SuspendThread while stopped in cb
+         * would hold the loader lock while the suspender calls LoadLibraryW. */
         HMODULE h = LoadLibraryW(L"version.dll");
         if (h) {
             (void)GetProcAddress(h, "GetFileVersionInfoSizeW");
             FreeLibrary(h);
         }
-        if (fn_enum) {
-            int seen = 0;
-            fn_enum(0, dlk02_verify_cb, &seen);
-        }
+        HMODULE m = NULL;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               (LPCWSTR)(const void *)ldr_suspend_worker, &m) && m)
+            FreeLibrary(m);
     }
     return 0;
 }
@@ -699,13 +703,15 @@ static void test_h62_dlk_01_loader_suspend_and_plain(void)
         CHECK(rt(51, 0) == 0);
     }
 
-    /* 2. SuspendThread while worker loops LoadLibraryW/FreeLibrary/LdrEnumerateLoadedModules
-     *    (LoadLockGuard + LoaderUnwindLock) must never deadlock the suspender's loader calls. */
+    /* 2. SuspendThread while worker loops LoadLibraryW/FreeLibrary/GetModuleHandleExW
+     *    (LoadLockGuard + LoaderScopedLock) must never deadlock the suspender's loader calls. */
+    InterlockedExchange(&g_ldr_susp_started, 0);
     InterlockedExchange(&g_ldr_susp_stop, 0);
     HANDLE wt = CreateThread(NULL, 0, ldr_suspend_worker, NULL, 0, NULL);
     CHECK(wt != NULL);
     if (!wt) return;
-    Sleep(5);
+    /* Wait until wt is past DLL_THREAD_ATTACH (which holds the loader lock under AppCall). */
+    while (!InterlockedCompareExchange(&g_ldr_susp_started, 0, 0)) SwitchToThread();
     for (int i = 0; i < 80; i++) {
         DWORD prev = SuspendThread(wt);
         CHECK(prev != (DWORD)-1);
