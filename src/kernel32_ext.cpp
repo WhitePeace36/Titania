@@ -3928,6 +3928,7 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     PROCESS_MEMORY_COUNTERS_EX2_ m = {};
     m.cb = cb >= sz_ex2 ? sz_ex2 : (cb >= sz_ex ? sz_ex : sz_pmc);
     if (!tt_mem_writable(c, m.cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (!pid) { extern bool tt_vm_away_drain_sync(void); tt_vm_away_drain_sync(); }
     m.PageFaultCount = proc_page_faults(pid);
     static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "RssShmem:", "VmSwap:" };
     SIZE_T v[5];
@@ -6559,6 +6560,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
             tt_RaiseException(0xC0000005u, 0, 2, ei);
             return FALSE;
         }
+        if (!pid) { extern bool tt_vm_away_drain_sync(void); tt_vm_away_drain_sync(); }
         static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "RssShmem:", "VmSwap:" };
         SIZE_T v[5];
         status_kb_pid(pid, names, v);

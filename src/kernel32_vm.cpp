@@ -62,6 +62,10 @@ static int hguard_find(uintptr_t a);
  * q1440.protect.dib.*, q1440.unmap.dib.*) */
 static bool secured_refuses(uint16_t flags, DWORD prot) { return (flags & REG_F_SECURED) && ((prot & 0x100) || !(prot & 0xCC)); }
 static uint64_t g_awe_region_gen = 1;
+extern "C" volatile int tt_process_exiting;   /* process_thread.cpp */
+extern __thread bool tt_unwind_ending;        /* process.cpp */
+bool tt_vm_away_drain_sync(void);
+void tt_vm_away_shutdown(void);
 /* O(log N) AVL tree of non-overlapping VM regions backed by async-signal-safe mmap slabs.
  * Nodes live at stable addresses until freed onto region_free_head, so erasing a node never
  * invalidates pointers to other live nodes (including its in-order successor during iteration). */
@@ -1576,6 +1580,11 @@ template <class F> static int protect_range_locked(region_node *n, uint8_t *a, s
         }
         for (int i = 0; i < nops; i++) {
             if (tt_eos_pre_p3_mprotect(ops[i].s, ops[i].len, ops[i].new_kprot) == 0) continue;
+#ifdef __x86_64__
+            if (errno == ENOMEM && tt_vm_away_drain_sync() &&
+                tt_eos_pre_p3_mprotect(ops[i].s, ops[i].len, ops[i].new_kprot) == 0)
+                continue;
+#endif
             err = errno;
             fail_end = ops[i].s + ops[i].len;
             break;
@@ -4484,6 +4493,10 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
                                     bool pinned = vm_busy_add_locked(a, a + size);
                                     if (pinned) { tt_nosuspend_enter(); mem_lock_leave(false); }
                                     int mr = tt_eos_pre_p3_mprotect((void *)a, size, prot);
+#ifdef __x86_64__
+                                    if (mr != 0 && errno == ENOMEM && tt_vm_away_drain_sync())
+                                        mr = tt_eos_pre_p3_mprotect((void *)a, size, prot);
+#endif
                                     int e = errno;
                                     if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); }
                                     if (mr != 0) {
@@ -4535,6 +4548,10 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
                     mem_lock_leave(false);
                 }
                 int r = prot != PROT_NONE ? tt_eos_pre_p3_mprotect((void *)a, size, prot) : 0;
+#ifdef __x86_64__
+                if (r != 0 && errno == ENOMEM && tt_vm_away_drain_sync())
+                    r = tt_eos_pre_p3_mprotect((void *)a, size, prot);
+#endif
                 int e = errno;
                 if (r == 0 && huge_madv >= 0 && madvise((void *)a, size, huge_madv) == 0 && huge_madv_ok)
                     *huge_madv_ok = true;
@@ -4630,13 +4647,18 @@ bool tt_heap_give_room(bool taken);   /* kernel32_heap.cpp */
 /* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
  * running are waited for), or the heaps gave back what they had kept, and it may try again. Other pages may have been moved meanwhile: the callers go on until this is false,
  * 8 times at most. Not with mem_lock, or any other lock that a free takes after it. */
+#ifndef __x86_64__
 static void vm_away_wait_undo(void *p)
 {
     if (p) __atomic_fetch_sub(&vm_away_waiters, 1, __ATOMIC_RELEASE);
 }
+#endif
 static bool vm_away_wait(uint32_t seen, bool taken)   /* taken: the address the program asked for is in use */
 {
-    if (sizeof(void *) == 8) return false;
+#ifdef __x86_64__
+    (void)seen;
+    return !taken && tt_vm_away_drain_sync();
+#else
     const int e = errno;
     auto now = [](const uint32_t *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); };
     /* SEQ_CST Dekker with vm_away::take_mapped and vm_away::drop so zero-waiter frees skip FUTEX_WAKE (H9P-7). */
@@ -4663,6 +4685,7 @@ static bool vm_away_wait(uint32_t seen, bool taken)   /* taken: the address the 
     const bool room = done != seen || tt_heap_give_room(taken);
     errno = e;
     return room;
+#endif
 }
 bool tt_vm_away_wait(uint32_t seen) { return vm_away_wait(seen, false); }
 /* Are 256 MB contiguous free beside [lo, hi) or elsewhere in user VA (while [lo, hi) is mapped)?
@@ -4701,9 +4724,277 @@ static bool vm_room_beside(uintptr_t lo, uintptr_t hi)
     }
     return false;
 }
+struct vm_away_part { void *at; size_t size; };
+static constexpr size_t VM_AWAY_TABLE = 2u << 20;
+static constexpr size_t VM_MADV_PRE_MIN = 128u << 10;   /* pre-zap anonymous pages under shared mmap_read_lock before MAP_FIXED */
+static __attribute__((noinline, cold)) void vm_away_drop_parts(const vm_away_part *parts, int n)
+{
+    for (int i = 0; i < n; i++) {
+        /* munmap keeps the others' mmap and mprotect waiting as long as it frees pages, MADV_DONTNEED does not (before Linux
+         * 6.17 it lets them in between two steps: at most 16 MB each, up to 1 GB). At most 65 steps, however little of the
+         * range is in use, and none ends within a huge page */
+        uintptr_t p = (uintptr_t)parts[i].at;
+        const size_t size = parts[i].size, most = std::max(size / 64, std::min<size_t>(size / 16, 16u << 20));
+        const uintptr_t e = p + size, step = (most + VM_AWAY_TABLE - 1) & ~(VM_AWAY_TABLE - 1);
+        for (uintptr_t next; p < e; p = next) {
+            const uintptr_t d = step - p % step;
+            next = e - p > d ? p + d : e;
+            madvise((void *)p, next - p, MADV_DONTNEED);
+            __atomic_fetch_add(&vm_away_count[1], 1, __ATOMIC_RELAXED);
+        }
+        munmap(parts[i].at, parts[i].size);
+        tt_vm_unhide_range(parts[i].at, parts[i].size);
+    }
+    __atomic_fetch_add(&vm_away_done, 1, __ATOMIC_SEQ_CST);
+    if (sizeof(void *) == 4 && __atomic_load_n(&vm_away_waiters, __ATOMIC_SEQ_CST) != 0)
+        syscall(SYS_futex, &vm_away_done, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+}
+#ifdef __x86_64__
+/* Lazy background reaper for detached vm_away ranges (x86-64 only): VirtualFree/UnmapViewOfFile returns
+ * immediately once MREMAP_DONTUNMAP detaches the pages, while this thread runs MADV_DONTNEED + munmap
+ * off the game's allocator lock. Queue grows dynamically (no cap); OOM falls back to synchronous drop. */
+struct vm_away_batch {
+    vm_away_batch *next;
+    int n;
+    vm_away_part part[16];
+};
+static constexpr unsigned VM_REAPER_MAX_SPARES = 16;
+static pthread_mutex_t vm_reaper_start_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t vm_reaper_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vm_reaper_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t vm_reaper_done_cv = PTHREAD_COND_INITIALIZER;
+static int vm_reaper_started;      /* 0 = not started, 1 = running, -1 = create failed */
+static int vm_reaper_sync_mode;    /* 1 = process exit or forked child: drop synchronously */
+static uint32_t vm_reaper_inflight;
+static vm_away_batch *vm_reaper_head, *vm_reaper_tail, *vm_reaper_spare;
+static unsigned vm_reaper_spare_cnt, vm_reaper_busy_cnt;
+static bool vm_reaper_stop;
+
+static void vm_away_reaper_atfork_child(void)
+{
+    __atomic_store_n(&vm_reaper_sync_mode, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&vm_reaper_started, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vm_reaper_inflight, 0, __ATOMIC_RELAXED);
+    vm_reaper_head = vm_reaper_tail = vm_reaper_spare = nullptr;
+    vm_reaper_spare_cnt = 0;
+    vm_reaper_busy_cnt = 0;
+    vm_reaper_stop = false;
+    vm_reaper_mu = PTHREAD_MUTEX_INITIALIZER;
+    vm_reaper_start_mu = PTHREAD_MUTEX_INITIALIZER;
+    vm_reaper_cv = PTHREAD_COND_INITIALIZER;
+    vm_reaper_done_cv = PTHREAD_COND_INITIALIZER;
+}
+static void *vm_away_reaper_main(void *)
+{
+    extern int tt_anticheat_main_launcher(void);
+    if (getenv("EAC_LAUNCHERDIR") || tt_anticheat_main_launcher() == 2)
+        syscall(SYS_prctl, PR_SET_NAME, "tt-vm-reaper", 0, 0, 0);
+    else
+        pthread_setname_np(pthread_self(), "tt-vm-reaper");
+    for (;;) {
+        vm_away_batch *b = nullptr;
+        {
+            tt::ScopedLock lk(vm_reaper_mu);
+            while (!vm_reaper_head && !vm_reaper_stop)
+                pthread_cond_wait(&vm_reaper_cv, &vm_reaper_mu);
+            if (!vm_reaper_head && vm_reaper_stop) {
+                if (!vm_reaper_busy_cnt) pthread_cond_broadcast(&vm_reaper_done_cv);
+                break;
+            }
+            b = vm_reaper_head;
+            vm_reaper_head = b->next;
+            if (!vm_reaper_head) vm_reaper_tail = nullptr;
+            b->next = nullptr;
+            vm_reaper_busy_cnt++;
+        }
+        vm_away_drop_parts(b->part, b->n);
+        vm_away_batch *to_free = nullptr;
+        {
+            tt::ScopedLock lk(vm_reaper_mu);
+            if (vm_reaper_spare_cnt < VM_REAPER_MAX_SPARES) {
+                b->next = vm_reaper_spare;
+                vm_reaper_spare = b;
+                vm_reaper_spare_cnt++;
+            } else {
+                to_free = b;
+            }
+            vm_reaper_busy_cnt--;
+            __atomic_fetch_sub(&vm_reaper_inflight, 1, __ATOMIC_RELEASE);
+            if (!vm_reaper_head && !vm_reaper_busy_cnt)
+                pthread_cond_broadcast(&vm_reaper_done_cv);
+        }
+        if (to_free) free(to_free);
+    }
+    return nullptr;
+}
+static int vm_away_reaper_ensure_started(void)
+{
+    static pthread_once_t hooks_once = PTHREAD_ONCE_INIT;
+    pthread_once(&hooks_once, [] { pthread_atfork(nullptr, nullptr, vm_away_reaper_atfork_child); });
+    tt::ScopedLock sl(vm_reaper_start_mu);
+    int st = __atomic_load_n(&vm_reaper_started, __ATOMIC_ACQUIRE);
+    if (st != 0) return st;
+    if (__atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE))
+        return -1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    long min_stk = sysconf(_SC_THREAD_STACK_MIN);
+    size_t stk_sz = (min_stk > 0 && (size_t)min_stk > (128u << 10)) ? (size_t)min_stk : (128u << 10);
+    pthread_attr_setstacksize(&attr, stk_sz);
+    sigset_t all, prev;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGABRT);
+    pthread_sigmask(SIG_SETMASK, &all, &prev);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, vm_away_reaper_main, nullptr);
+    pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) {
+        __atomic_store_n(&vm_reaper_started, 1, __ATOMIC_SEQ_CST);
+        return 1;
+    }
+    __atomic_store_n(&vm_reaper_started, -1, __ATOMIC_RELEASE);
+    return -1;
+}
+static __attribute__((noinline, cold)) bool vm_away_reaper_enqueue(const vm_away_part *parts, int n)
+{
+    if (__builtin_expect(tt_in_fault_handler != 0 || tt_unwind_ending ||
+                         __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0 ||
+                         __atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE) != 0, 0))
+        return false;
+    int st = __atomic_load_n(&vm_reaper_started, __ATOMIC_ACQUIRE);
+    if (st == 0) st = vm_away_reaper_ensure_started();
+    if (st != 1) return false;
+    {
+        tt::ScopedLock lk(vm_reaper_mu);
+        if (vm_reaper_stop || __atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE)) return false;
+        if (vm_away_batch *b = vm_reaper_spare) {
+            vm_reaper_spare = b->next;
+            vm_reaper_spare_cnt--;
+            b->next = nullptr;
+            b->n = n;
+            memcpy(b->part, parts, (size_t)n * sizeof(vm_away_part));
+            if (vm_reaper_tail) vm_reaper_tail->next = b;
+            else vm_reaper_head = b;
+            vm_reaper_tail = b;
+            __atomic_fetch_add(&vm_reaper_inflight, 1, __ATOMIC_SEQ_CST);
+            pthread_cond_signal(&vm_reaper_cv);
+            return true;
+        }
+    }
+    auto *b = (vm_away_batch *)malloc(sizeof(vm_away_batch));
+    if (!b) return false;
+    b->next = nullptr;
+    b->n = n;
+    memcpy(b->part, parts, (size_t)n * sizeof(vm_away_part));
+    {
+        tt::ScopedLock lk(vm_reaper_mu);
+        if (vm_reaper_stop || __atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE)) {
+            lk.unlock();
+            free(b);
+            return false;
+        }
+        if (vm_reaper_tail) vm_reaper_tail->next = b;
+        else vm_reaper_head = b;
+        vm_reaper_tail = b;
+        __atomic_fetch_add(&vm_reaper_inflight, 1, __ATOMIC_SEQ_CST);
+        pthread_cond_signal(&vm_reaper_cv);
+    }
+    return true;
+}
+static __attribute__((noinline, cold)) bool vm_away_drain_impl(bool stop_reaper)
+{
+    if (stop_reaper) __atomic_store_n(&vm_reaper_sync_mode, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vm_reaper_started, __ATOMIC_SEQ_CST) != 1) return false;
+    if (!stop_reaper && __atomic_load_n(&vm_reaper_inflight, __ATOMIC_ACQUIRE) == 0) return false;
+    int saved_errno = errno;
+    struct timespec dl = {};
+    if (stop_reaper) {
+        clock_gettime(CLOCK_MONOTONIC, &dl);
+        dl.tv_sec += 1;
+    }
+    bool drained = false;
+    bool signaled_stop = false;
+    for (;;) {
+        vm_away_batch *b = nullptr;
+        {
+            tt::ScopedLock lk(vm_reaper_mu);
+            if (stop_reaper && !signaled_stop) {
+                vm_reaper_stop = true;
+                pthread_cond_signal(&vm_reaper_cv);
+                signaled_stop = true;
+            }
+            if (vm_reaper_head) {
+                b = vm_reaper_head;
+                vm_reaper_head = b->next;
+                if (!vm_reaper_head) vm_reaper_tail = nullptr;
+                b->next = nullptr;
+                vm_reaper_busy_cnt++;
+                drained = true;
+                tt_nosuspend_enter();
+            } else if (vm_reaper_busy_cnt) {
+                drained = true;
+                if (stop_reaper) {
+                    if (pthread_cond_clockwait(&vm_reaper_done_cv, &vm_reaper_mu, CLOCK_MONOTONIC, &dl) == ETIMEDOUT)
+                        break;
+                } else {
+                    pthread_cond_wait(&vm_reaper_done_cv, &vm_reaper_mu);
+                }
+                continue;
+            } else {
+                break;
+            }
+        }
+        vm_away_drop_parts(b->part, b->n);
+        vm_away_batch *to_free = nullptr;
+        {
+            tt::ScopedLock lk(vm_reaper_mu);
+            if (vm_reaper_spare_cnt < VM_REAPER_MAX_SPARES) {
+                b->next = vm_reaper_spare;
+                vm_reaper_spare = b;
+                vm_reaper_spare_cnt++;
+            } else {
+                to_free = b;
+            }
+            vm_reaper_busy_cnt--;
+            __atomic_fetch_sub(&vm_reaper_inflight, 1, __ATOMIC_RELEASE);
+            if (!vm_reaper_head && !vm_reaper_busy_cnt)
+                pthread_cond_broadcast(&vm_reaper_done_cv);
+        }
+        tt_nosuspend_leave();
+        if (to_free) free(to_free);
+    }
+    errno = saved_errno;
+    return drained;
+}
+static inline bool vm_away_has_pending(void) { return __atomic_load_n(&vm_reaper_inflight, __ATOMIC_ACQUIRE) != 0; }
+bool tt_vm_away_drain_sync(void) { return vm_away_drain_impl(false); }
+void tt_vm_away_shutdown(void) { (void)vm_away_drain_impl(true); }
+#else
+static inline bool vm_away_has_pending(void) { return false; }
+bool tt_vm_away_drain_sync(void) { return false; }
+void tt_vm_away_shutdown(void) {}
+#endif
+static inline bool vm_remap_prot_none(void *p, size_t n)
+{
+    if (mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED)
+        return true;
+#ifdef __x86_64__
+    if (errno == ENOMEM && tt_vm_away_drain_sync() &&
+        mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED)
+        return true;
+#endif
+    return false;
+}
 struct vm_away {
-    static constexpr size_t LARGE = 4u << 20, TABLE = 2u << 20;   /* below LARGE, freeing takes hardly longer than moving */
-    struct { void *at; size_t size; } part[16];
+    static constexpr size_t LARGE = sizeof(void *) == 8 ? (2u << 20) : (4u << 20), TABLE = VM_AWAY_TABLE;
+    vm_away_part part[16];
     int n = 0;
     vm_away() = default;
     vm_away(const vm_away &) = delete;
@@ -4729,10 +5020,15 @@ struct vm_away {
     }
     __attribute__((noinline, cold)) void take_mapped(void *a, size_t size)
     {
-        /* a free place, aligned like the range (whole page tables move then). Only a hint: MREMAP_FIXED that fails can leave a
-         * hole, which another thread's mapping may fill. i386: not where it would be scarce, others may want it meanwhile */
-        const size_t ask = size + TABLE;
+        /* a free place, aligned like the range when >= 2 MiB (whole page tables move then). Only a hint: MREMAP_FIXED that fails
+         * can leave a hole, which another thread's mapping may fill. i386: not where it would be scarce, others may want it meanwhile */
+        const size_t pad = size >= TABLE ? TABLE : 0;
+        const size_t ask = size + pad;
         void *room = mmap(NULL, ask, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#ifdef __x86_64__
+        if (room == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
+            room = mmap(NULL, ask, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#endif
         if (room == MAP_FAILED) return;
         unsigned prev = __atomic_load_n(&vm_away_count[2], __ATOMIC_RELAXED), want = (unsigned)(ask - size);
         while (want > prev && !__atomic_compare_exchange_n(&vm_away_count[2], &prev, want, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
@@ -4741,7 +5037,8 @@ struct vm_away {
         if (scarce) return;
         int had = n;
         if (sizeof(void *) == 4) __atomic_fetch_add(&vm_away_moving, 1, __ATOMIC_ACQ_REL);
-        move((uintptr_t)a, (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)), size);
+        const uintptr_t to = pad ? (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)) : (uintptr_t)room;
+        move((uintptr_t)a, to, size);
         if (!had && n) {
             tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
             if (vm_away_test() & 4) vm_away_sleep(100);
@@ -4759,6 +5056,12 @@ private:
         tt_vm_hide_range((void *)to, size);   /* (first: a program that walks its address space must not find the pages there) */
         errno = EINVAL;
         long p = vm_away_test() & 2 ? -1 : syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);   /* (glibc before 2.41 drops the hint) */
+#ifdef __x86_64__
+        if (p == -1 && errno == ENOMEM && !(vm_away_test() & 2) && tt_vm_away_drain_sync()) {
+            errno = EINVAL;
+            p = syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);
+        }
+#endif
         const bool pieces = p == -1 && errno == EFAULT;   /* several mappings */
         if (p != (long)to) tt_vm_unhide_range((void *)to, size);
         if (p != -1) {
@@ -4767,34 +5070,29 @@ private:
             return;
         }
         if (!pieces || size < LARGE) return;   /* what stays is freed under the lock, as is everything on a kernel without this */
-        size_t half = (size / 2 + TABLE - 1) & ~(TABLE - 1);
+        const size_t align = size >= 2 * TABLE ? TABLE : 0x1000u;
+        size_t half = (size / 2 + align - 1) & ~(align - 1);
+        if (!half || half >= size) return;
         move(a, to, half);
         move(a + half, to + half, size - half);
     }
     __attribute__((noinline, cold)) void drop()
     {
+        int saved_errno = errno;
         vm_changed();   /* (not only after the slow part: another process writes into what it remembers until it sees this) */
-        if (vm_away_test() & 1) vm_away_sleep(200);   /* (tests: what others can do meanwhile) */
-        for (int i = 0; i < n; i++) {
-            /* munmap keeps the others' mmap and mprotect waiting as long as it frees pages, MADV_DONTNEED does not (before Linux
-             * 6.17 it lets them in between two steps: at most 16 MB each, up to 1 GB). At most 65 steps, however little of the
-             * range is in use, and none ends within a huge page */
-            uintptr_t p = (uintptr_t)part[i].at;
-            const size_t size = part[i].size, most = std::max(size / 64, std::min<size_t>(size / 16, 16u << 20));
-            const uintptr_t e = p + size, step = (most + TABLE - 1) & ~(TABLE - 1);
-            for (uintptr_t next; p < e; p = next) {
-                const uintptr_t d = step - p % step;
-                next = e - p > d ? p + d : e;
-                madvise((void *)p, next - p, MADV_DONTNEED);
-                __atomic_fetch_add(&vm_away_count[1], 1, __ATOMIC_RELAXED);
-            }
-            munmap(part[i].at, part[i].size);
-            tt_vm_unhide_range(part[i].at, part[i].size);
+#ifdef __x86_64__
+        if (__builtin_expect(vm_away_test() == 0, 1) && vm_away_reaper_enqueue(part, n)) {
+            n = 0;
+            tt_nosuspend_leave();
+            errno = saved_errno;
+            return;
         }
-        __atomic_fetch_add(&vm_away_done, 1, __ATOMIC_SEQ_CST);
-        if (sizeof(void *) == 4 && __atomic_load_n(&vm_away_waiters, __ATOMIC_SEQ_CST) != 0)
-            syscall(SYS_futex, &vm_away_done, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+#endif
+        if (vm_away_test() & 1) vm_away_sleep(200);   /* (tests: what others can do meanwhile) */
+        vm_away_drop_parts(part, n);
+        n = 0;
         tt_nosuspend_leave();
+        errno = saved_errno;
     }
 };
 bool tt_vm_any_locked;   /* the program has called VirtualLock */
@@ -4816,7 +5114,10 @@ static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away, bool rearm
     for (int i = 0; i < nspans; i++) away.take_mapped(spans[i].lo, spans[i].sz);
     bool ok = use_madv && madvise(a, size, MADV_DONTNEED) == 0;
     if (!ok) {
-        ok = mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        if (size >= VM_MADV_PRE_MIN && !nspans && !rearm_ww &&
+            !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
+            madvise(a, size, MADV_DONTNEED);
+        ok = vm_remap_prot_none(a, size);
         if (!ok && away.n) {
             tt_eos_pre_p3_mprotect(a, size, PROT_NONE);   /* (the contents are gone already) */
             madvise(a, size, MADV_DONTNEED);
@@ -4867,8 +5168,10 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon, bool sk
             tt_nosuspend_enter();
             mem_lock_leave();
         }
-        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
-                        mmap(a, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        if (anon && sz >= VM_MADV_PRE_MIN && !__builtin_expect(vm_test_remap_fail, 0) &&
+            !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
+            madvise(a, sz, MADV_DONTNEED);
+        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) && vm_remap_prot_none(a, sz);
         bool ok = remapped || (anon && tt_eos_pre_p3_mprotect(a, sz, PROT_NONE) == 0 && madvise(a, sz, MADV_DONTNEED) == 0);
         if (!ok) tt_eos_pre_p3_mprotect(a, sz, PROT_NONE);
         if (pinned) {
@@ -4910,8 +5213,10 @@ static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon, bool sk
             if (!skip_pool_remap || __builtin_expect(vm_test_remap_fail, 0)) {
                 size_t run_len = (size_t)(run_hi - cur);
                 if (pinned) { tt_nosuspend_enter(); mem_lock_leave(); }
-                bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
-                                mmap((void *)cur, run_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+                if (anon && run_len >= VM_MADV_PRE_MIN && !__builtin_expect(vm_test_remap_fail, 0) &&
+                    !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
+                    madvise((void *)cur, run_len, MADV_DONTNEED);
+                bool remapped = !__builtin_expect(vm_test_remap_fail, 0) && vm_remap_prot_none((void *)cur, run_len);
                 bool ok = remapped || (anon && tt_eos_pre_p3_mprotect((void *)cur, run_len, PROT_NONE) == 0 && madvise((void *)cur, run_len, MADV_DONTNEED) == 0);
                 if (!ok) tt_eos_pre_p3_mprotect((void *)cur, run_len, PROT_NONE);
                 if (pinned) { mem_lock_enter(); tt_nosuspend_leave(); }
@@ -4962,8 +5267,10 @@ static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
             tt_nosuspend_enter();
             mem_lock_leave();
         }
-        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
-                        mmap(addr, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        if (anon && (e - a) >= VM_MADV_PRE_MIN && !__builtin_expect(vm_test_remap_fail, 0) &&
+            !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
+            madvise(addr, e - a, MADV_DONTNEED);
+        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) && vm_remap_prot_none(addr, e - a);
         /* anonymous memory: blocking access before dropping pages prevents concurrent dirtying between madvise and mprotect */
         bool ok = remapped || (anon && tt_eos_pre_p3_mprotect(addr, e - a, PROT_NONE) == 0 && madvise(addr, e - a, MADV_DONTNEED) == 0);
         if (!ok) tt_eos_pre_p3_mprotect(addr, e - a, PROT_NONE);
@@ -5218,6 +5525,10 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
         mem_lock_leave();
     }
     void *mr = mmap(a, size, rsec ? PROT_NONE : win_to_prot(wp), mflags | MAP_FIXED, fd, (off_t)off);
+#ifdef __x86_64__
+    if (mr == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
+        mr = mmap(a, size, rsec ? PROT_NONE : win_to_prot(wp), mflags | MAP_FIXED, fd, (off_t)off);
+#endif
     int me = errno;
     if (mr == MAP_FAILED) {
         /* MAP_FIXED may have dropped the old mapping: the placeholder's reservation again */
@@ -5268,6 +5579,10 @@ preserve_retry:
     }
     for (int i = 0; i < nspans; i++) away.take_mapped(spans[i].lo, spans[i].sz);
     void *mr = mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+#ifdef __x86_64__
+    if (mr == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
+        mr = mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+#endif
     if (pinned) {
         mem_lock_enter();
         tt_nosuspend_leave();
@@ -5844,7 +6159,10 @@ static inline void *virtual_alloc_impl(void *addr, SIZE_T size, DWORD type, DWOR
                 tt_nosuspend_enter();
                 mem_lock_leave(false);
             }
-            if ((type & MEM_COMMIT) && mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            if ((type & MEM_COMMIT) &&
+                mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED &&
+                (errno != ENOMEM || !tt_vm_away_drain_sync() ||
+                 mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)) {
                 placeholder_again();   /* MAP_FIXED may have dropped the placeholder's reservation */
                 fail_err = ERROR_NOT_ENOUGH_MEMORY;
             } else if ((type & 0x200000) && !tt_write_watch_add(a, size)) {
@@ -5971,8 +6289,9 @@ static inline void *virtual_alloc_impl(void *addr, SIZE_T size, DWORD type, DWOR
         for (int round = 1;; round++) {
             const uint32_t seen = tt_vm_away_seen();
             res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000, prefer_start);
-            if (sizeof(void *) == 8 || res || round == 8) break;
+            if (res || round == 8) break;
             const int e = errno;
+            if (sizeof(void *) == 8 && (e != ENOMEM || !vm_away_has_pending())) break;
             mem_lock_leave();
             const bool again = vm_away_wait(seen, base && e == EEXIST);
             mem_lock_enter();
@@ -6424,9 +6743,15 @@ vfree_retry:
                     tt_write_watch_remove(ab);
                 }
                 for (int i = 0; i < n_away; i++) away.take_mapped(away_spans[i].lo, away_spans[i].sz);
-                bool ok = (use_madv && madvise(ab, total, MADV_DONTNEED) == 0) ||
-                          mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED ||
-                          (anon && tt_eos_pre_p3_mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0);
+                bool ok = use_madv && madvise(ab, total, MADV_DONTNEED) == 0;
+                if (!ok) {
+                    if (anon && total >= VM_MADV_PRE_MIN && !n_away &&
+                        !(rflags & (REG_F_WRITE_WATCH | 2u)) &&
+                        !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
+                        madvise(ab, total, MADV_DONTNEED);
+                    ok = vm_remap_prot_none(ab, total) ||
+                         (anon && tt_eos_pre_p3_mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0);
+                }
                 if (!ok) tt_eos_pre_p3_mprotect(ab, total, PROT_NONE);
                 if (pinned) {
                     mem_lock_enter();

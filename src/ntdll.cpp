@@ -4847,6 +4847,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         int fd;
         bool close_fd = false;
         if (pid == self) {
+            extern bool tt_vm_away_drain_sync(void);
+            tt_vm_away_drain_sync();
             alignas(8) static uint64_t self_status_kept;
             fd = tt_proc_kept_fd(&self_status_kept, "/proc/self/status");
         } else {

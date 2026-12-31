@@ -1639,6 +1639,7 @@ static void exit_teardown(int code)
     set_shutdown_phase("log_flush");
     top_filter_exc_flush();
     tt_log_flush_sync();
+    { extern void tt_vm_away_shutdown(void); tt_vm_away_shutdown(); }
     set_shutdown_phase("timer_rundown");
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
     { extern void tt_exc_log_flush(void); tt_exc_log_flush(); }
