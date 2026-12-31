@@ -49,8 +49,7 @@
 #include <unordered_set>
 #include <vector>
 
-/* Resolve kernel32 NLS helpers via tt_builtin_lookup */
-template <class F> static inline F mapi_k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define MAPI_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 namespace tt_mapi {
 
@@ -2976,28 +2975,28 @@ static WINAPI LPWSTR tt_MNLS_lstrcpyW(LPWSTR dst, LPCWSTR src)
 static WINAPI INT tt_MNLS_CompareStringW(LCID lcid, DWORD dwCmpFlags, LPCWSTR lpString1, int cchCount1, LPCWSTR lpString2, int cchCount2)
 {
     typedef int (WINAPI *fn_t)(LCID, DWORD, LPCWSTR, int, LPCWSTR, int);
-    auto fn = mapi_k32<fn_t>("CompareStringW");
+    auto fn = (fn_t)MAPI_CACHED_BUILTIN("kernel32", "CompareStringW");
     return fn ? fn(lcid, dwCmpFlags, lpString1, cchCount1, lpString2, cchCount2) : 0;
 }
 
 static WINAPI int tt_mapi_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR mb, int cb, LPWSTR wc, int cch)
 {
     typedef int (WINAPI *fn_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
-    auto fn = mapi_k32<fn_t>("MultiByteToWideChar");
+    auto fn = (fn_t)MAPI_CACHED_BUILTIN("kernel32", "MultiByteToWideChar");
     return fn ? fn(cp, flags, mb, cb, wc, cch) : 0;
 }
 
 static WINAPI int tt_mapi_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR wc, int cch, LPSTR mb, int cb, LPCSTR def, BOOL *used)
 {
     typedef int (WINAPI *fn_t)(UINT, DWORD, LPCWSTR, int, LPSTR, int, LPCSTR, BOOL *);
-    auto fn = mapi_k32<fn_t>("WideCharToMultiByte");
+    auto fn = (fn_t)MAPI_CACHED_BUILTIN("kernel32", "WideCharToMultiByte");
     return fn ? fn(cp, flags, wc, cch, mb, cb, def, used) : 0;
 }
 
 static WINAPI BOOL tt_mapi_IsBadStringPtrW(LPCWSTR lpsz, UINT_PTR ucchMax)
 {
     typedef BOOL (WINAPI *fn_t)(LPCWSTR, UINT_PTR);
-    auto fn = mapi_k32<fn_t>("IsBadStringPtrW");
+    auto fn = (fn_t)MAPI_CACHED_BUILTIN("kernel32", "IsBadStringPtrW");
     return fn ? fn(lpsz, ucchMax) : TRUE;
 }
 
@@ -6357,8 +6356,8 @@ static WINAPI HRESULT tt_HrIStorageFromStream(void *lpUnkIn, const GUID *lpInter
     if (!tt_probe_com_iface(lpUnkIn, 3, true)) return MAPI_E_INVALID_PARAMETER;
     typedef HRESULT (WINAPI *fn_stg_create_t)(void *, DWORD, DWORD, void **);
     typedef HRESULT (WINAPI *fn_ilb_create_t)(void *, BOOL, void **);
-    auto fn_ilb = (fn_ilb_create_t)tt_builtin_lookup("ole32", "CreateILockBytesOnHGlobal");
-    auto fn_stg = (fn_stg_create_t)tt_builtin_lookup("ole32", "StgCreateDocfileOnILockBytes");
+    auto fn_ilb = (fn_ilb_create_t)MAPI_CACHED_BUILTIN("ole32", "CreateILockBytesOnHGlobal");
+    auto fn_stg = (fn_stg_create_t)MAPI_CACHED_BUILTIN("ole32", "StgCreateDocfileOnILockBytes");
     if (!fn_ilb || !fn_stg) return MAPI_E_NO_SUPPORT;
     void *ilb = nullptr;
     HRESULT hr = fn_ilb(nullptr, TRUE, &ilb);
@@ -6548,7 +6547,7 @@ static WINAPI SCODE tt_UNKOBJ_ScSzFromIdsAlloc(LPVOID lpUnkObj, HINSTANCE hInst,
     bool uni = (ulFlags & 0x80000000u) != 0;
     if (uni) {
         typedef int (WINAPI *fn_ls_w_t)(HINSTANCE, UINT, LPWSTR, int);
-        auto fn = (fn_ls_w_t)tt_builtin_lookup("user32", "LoadStringW");
+        auto fn = (fn_ls_w_t)MAPI_CACHED_BUILTIN("user32", "LoadStringW");
         WCHAR tmp[512] = {};
         int n = (fn && hInst) ? fn(hInst, (UINT)ulIds, tmp, 512) : 0;
         if (n <= 0) return MAPI_E_NOT_FOUND;
@@ -6560,7 +6559,7 @@ static WINAPI SCODE tt_UNKOBJ_ScSzFromIdsAlloc(LPVOID lpUnkObj, HINSTANCE hInst,
         return S_OK;
     }
     typedef int (WINAPI *fn_ls_a_t)(HINSTANCE, UINT, LPSTR, int);
-    auto fn = (fn_ls_a_t)tt_builtin_lookup("user32", "LoadStringA");
+    auto fn = (fn_ls_a_t)MAPI_CACHED_BUILTIN("user32", "LoadStringA");
     char tmp[512] = {};
     int n = (fn && hInst) ? fn(hInst, (UINT)ulIds, tmp, 512) : 0;
     if (n <= 0) return MAPI_E_NOT_FOUND;

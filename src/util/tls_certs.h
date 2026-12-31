@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#define TT_TLS_CACHED_BUILTIN_(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 static inline std::vector<std::string> tt_tls_sent_certs(const SSL *ssl)
 {
     std::vector<std::string> ders;
@@ -30,9 +32,9 @@ static inline const void *tt_tls_cert_context_from_ders(const std::vector<std::s
     typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     typedef BOOL (WINAPI *add_fn)(void *, DWORD, const BYTE *, DWORD, DWORD, const void **);
     typedef BOOL (WINAPI *close_fn)(void *, DWORD);
-    auto pOpen = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
-    auto pAdd = (add_fn)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-    auto pClose = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
+    auto pOpen = (open_fn)TT_TLS_CACHED_BUILTIN_("crypt32", "CertOpenStore");
+    auto pAdd = (add_fn)TT_TLS_CACHED_BUILTIN_("crypt32", "CertAddEncodedCertificateToStore");
+    auto pClose = (close_fn)TT_TLS_CACHED_BUILTIN_("crypt32", "CertCloseStore");
     if (!pOpen || !pAdd) return nullptr;
     DWORD saved_err = tt_get_last_error();
     void *store = pOpen((const char *)(uintptr_t)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
@@ -92,9 +94,9 @@ static inline std::vector<X509 *> tt_cert_store_intermediates_x509(const void *c
     typedef const void *(WINAPI *enum_fn)(void *, const void *);
     typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     typedef BOOL (WINAPI *close_fn)(void *, DWORD);
-    auto pEnum = (enum_fn)tt_builtin_lookup("crypt32", "CertEnumCertificatesInStore");
-    auto pOpen = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
-    auto pClose = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
+    auto pEnum = (enum_fn)TT_TLS_CACHED_BUILTIN_("crypt32", "CertEnumCertificatesInStore");
+    auto pOpen = (open_fn)TT_TLS_CACHED_BUILTIN_("crypt32", "CertOpenStore");
+    auto pClose = (close_fn)TT_TLS_CACHED_BUILTIN_("crypt32", "CertCloseStore");
     if (!pEnum) return out;
 
     DWORD saved_err = tt_get_last_error();
@@ -179,4 +181,5 @@ static inline std::vector<std::string> tt_cert_store_intermediates_der(const voi
     return ders;
 }
 
+#undef TT_TLS_CACHED_BUILTIN_
 #endif

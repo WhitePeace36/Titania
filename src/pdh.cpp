@@ -43,6 +43,7 @@
 #include <math.h>
 #include <memory>
 #include <pthread.h>
+#define PDH_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1196,7 +1197,7 @@ std::vector<BYTE> perf_block(const char16_t *query)
     typedef BOOL (WINAPI *conv_t)(const LONGLONG *, WORD *);
     WCHAR comp_name[256] = {};
     DWORD n = 255;
-    if (!((name_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(comp_name, &n)) n = 0;
+    if (!((name_t)PDH_CACHED_BUILTIN("kernel32", "GetComputerNameW"))(comp_name, &n)) n = 0;
 
     perf_data_block b = {};
     memcpy(b.Signature, u"PERF", sizeof b.Signature);
@@ -1205,10 +1206,10 @@ std::vector<BYTE> perf_block(const char16_t *query)
     b.SystemNameOffset = sizeof b;
     b.HeaderLength = (DWORD)((sizeof b + b.SystemNameLength + 7) & ~(size_t)7);
     b.DefaultObject = 238;   /* Processor */
-    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceFrequency"))(&b.PerfFreq);
-    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceCounter"))(&b.PerfTime);
-    ((time_t_)tt_builtin_lookup("kernel32", "GetSystemTimeAsFileTime"))(&b.PerfTime100nSec);
-    ((conv_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime"))(&b.PerfTime100nSec, b.SystemTime);
+    ((qpc_t)PDH_CACHED_BUILTIN("kernel32", "QueryPerformanceFrequency"))(&b.PerfFreq);
+    ((qpc_t)PDH_CACHED_BUILTIN("kernel32", "QueryPerformanceCounter"))(&b.PerfTime);
+    ((time_t_)PDH_CACHED_BUILTIN("kernel32", "GetSystemTimeAsFileTime"))(&b.PerfTime100nSec);
+    ((conv_t)PDH_CACHED_BUILTIN("kernel32", "FileTimeToSystemTime"))(&b.PerfTime100nSec, b.SystemTime);
 
     std::vector<DWORD> wanted = parse_perf_query(query);
     std::vector<BYTE> out(b.HeaderLength, 0);

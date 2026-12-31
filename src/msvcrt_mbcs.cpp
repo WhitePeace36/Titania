@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "util/measured_copy.h"
+#define MBCS_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 namespace {
 constexpr int ENOMEM_ = 12, EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42;
@@ -259,8 +260,7 @@ static CDECL int tt__mbbtype(unsigned char c, int type)
     const mb_snapshot *mb = mb_cur();
     if (type == 1) return mb->trail(c) ? MBC_TRAIL : MBC_ILLEGAL;
     if (mb->lead(c)) return MBC_LEAD;
-    static int (CDECL *crt_isprint)(int);
-    if (!crt_isprint) crt_isprint = (int (CDECL *)(int))tt_builtin_lookup("msvcrt", "isprint");
+    auto crt_isprint = (int (CDECL *)(int))MBCS_CACHED_BUILTIN("msvcrt", "isprint");
     return crt_isprint(c) ? MBC_SINGLE : MBC_ILLEGAL;
 }
 static CDECL int tt__mbbtype_l(unsigned char c, int type, void *) { return tt__mbbtype(c, type); }
@@ -646,8 +646,7 @@ static CDECL int tt__mbscat_s_l(unsigned char *d, size_t n, const unsigned char 
 static CDECL unsigned char *tt__mbsdup(const unsigned char *s)
 {
     if (!s) return nullptr;
-    static void *(CDECL *crt_malloc)(size_t);
-    if (!crt_malloc) crt_malloc = (void *(CDECL *)(size_t))tt_builtin_lookup("msvcrt", "malloc");
+    auto crt_malloc = (void *(CDECL *)(size_t))MBCS_CACHED_BUILTIN("msvcrt", "malloc");
     size_t l = strlen((const char *)s);
     unsigned char *d = (unsigned char *)crt_malloc(l + 1);   /* the program frees it */
     if (d) tt_copy_measured(d, s, l);

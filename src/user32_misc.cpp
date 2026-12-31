@@ -42,6 +42,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+#define U32M_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 /* ------------------------------------------------------------------ misc user32 */
 
@@ -493,7 +494,7 @@ void user_objects_init_once(void)
         user_objects[0].interactive = false;
     }
     typedef void (WINAPI *gsi_t)(void *);
-    if (auto gsi = (gsi_t)tt_builtin_lookup("kernel32", "GetStartupInfoW")) {
+    if (auto gsi = (gsi_t)U32M_CACHED_BUILTIN("kernel32", "GetStartupInfoW")) {
         struct si_w {
             DWORD cb; WCHAR *reserved, *desktop, *title;
             DWORD x, y, xs, ys, xc, yc, fill, flags;
@@ -537,7 +538,7 @@ void service_winsta_name(char *out, size_t n)
     DWORD low = 0x13e7u;
     LONG high = 0;
     typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
-    if (auto gti = (gti_t)tt_builtin_lookup("advapi32", "GetTokenInformation")) {
+    if (auto gti = (gti_t)U32M_CACHED_BUILTIN("advapi32", "GetTokenInformation")) {
         BYTE ts[64] = {};
         DWORD rl = 0;
         if (gti((HANDLE)(LONG_PTR)-4, 10 /* TokenStatistics */, ts, sizeof ts, &rl) && rl >= 16) {
@@ -2599,19 +2600,9 @@ static inline PropStripe &prop_stripe_for(tt_window *w)
     return prop_stripes[h & (PROP_STRIPES - 1)];
 }
 static inline uint32_t prop_key(uintptr_t atom) { return (uint32_t)(atom & 0xFFFFu); }
-static void *s_prop_del_atom_fn = nullptr;
-static WINAPI __attribute__((noinline, cold)) void *prop_del_atom_init()
-{
-    void *p = tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
-    void *val = p ? p : (void *)(uintptr_t)1;
-    __atomic_store_n(&s_prop_del_atom_fn, val, __ATOMIC_RELEASE);
-    return p;
-}
 static inline ATOM (WINAPI *prop_del_atom_fn())(ATOM)
 {
-    void *p = __atomic_load_n(&s_prop_del_atom_fn, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) p = prop_del_atom_init();
-    return __builtin_expect(p != (void *)(uintptr_t)1, 1) ? (ATOM (WINAPI *)(ATOM))p : nullptr;
+    return (ATOM (WINAPI *)(ATOM))U32M_CACHED_BUILTIN("kernel32", "GlobalDeleteAtom");
 }
 static WINAPI TT_NOSP __attribute__((noinline)) void prop_delete_atom(ATOM a)
 {
@@ -2619,19 +2610,9 @@ static WINAPI TT_NOSP __attribute__((noinline)) void prop_delete_atom(ATOM a)
     auto del = prop_del_atom_fn();
     if (del) { DWORD e = tt_get_last_error(); del(a); tt_set_last_error(e); }
 }
-static void *s_prop_add_atom_fn = nullptr;
-static WINAPI __attribute__((noinline, cold)) void *prop_add_atom_init()
-{
-    void *p = tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-    void *val = p ? p : (void *)(uintptr_t)1;
-    __atomic_store_n(&s_prop_add_atom_fn, val, __ATOMIC_RELEASE);
-    return p;
-}
 static inline ATOM (WINAPI *prop_add_atom_fn())(LPCWSTR)
 {
-    void *p = __atomic_load_n(&s_prop_add_atom_fn, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) p = prop_add_atom_init();
-    return __builtin_expect(p != (void *)(uintptr_t)1, 1) ? (ATOM (WINAPI *)(LPCWSTR))p : nullptr;
+    return (ATOM (WINAPI *)(LPCWSTR))U32M_CACHED_BUILTIN("kernel32", "GlobalAddAtomW");
 }
 static WINAPI TT_NOSP __attribute__((noinline)) ATOM prop_add_global_atom(LPCWSTR n, bool *failed)
 {
@@ -2644,19 +2625,9 @@ static WINAPI TT_NOSP __attribute__((noinline)) ATOM prop_add_global_atom(LPCWST
     return a;
 }
 static bool prop_is_atom(LPCWSTR n) { return (uintptr_t)n < 0x10000; }
-static void *s_prop_find_atom_fn = nullptr;
-static WINAPI __attribute__((noinline, cold)) void *prop_find_atom_init()
-{
-    void *p = tt_builtin_lookup("kernel32", "GlobalFindAtomW");
-    void *val = p ? p : (void *)(uintptr_t)1;
-    __atomic_store_n(&s_prop_find_atom_fn, val, __ATOMIC_RELEASE);
-    return p;
-}
 static inline ATOM (WINAPI *prop_find_atom_fn())(LPCWSTR)
 {
-    void *p = __atomic_load_n(&s_prop_find_atom_fn, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) p = prop_find_atom_init();
-    return __builtin_expect(p != (void *)(uintptr_t)1, 1) ? (ATOM (WINAPI *)(LPCWSTR))p : nullptr;
+    return (ATOM (WINAPI *)(LPCWSTR))U32M_CACHED_BUILTIN("kernel32", "GlobalFindAtomW");
 }
 static WINAPI __attribute__((noinline, cold)) ATOM prop_find_global_atom(LPCWSTR n, bool *have_fn)
 {
@@ -3123,7 +3094,7 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
         }
     }
     /* Win11 26100 resolves global string atoms (>= 0xC000) to their string names in EnumProps* */
-    auto ggan = (UINT (WINAPI *)(WORD, WCHAR *, int))tt_builtin_lookup("kernel32", "GlobalGetAtomNameW");
+    auto ggan = (UINT (WINAPI *)(WORD, WCHAR *, int))U32M_CACHED_BUILTIN("kernel32", "GlobalGetAtomNameW");
     if (ggan) {
         DWORD saved_err = tt_get_last_error();
         for (auto &s : out) {
@@ -4858,17 +4829,12 @@ static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out,
     if (n < 0) { *out = w[0] < 0x80 ? w[0] : 0; return n; }   /* a dead key */
     if (n == 0) return 0;
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    static w2m_t w2m_cache;
     int got = 0; BYTE b[2] = { 0, 0 };
     for (int i = 0; i < n && got < 2; i++) {
         if (w[i] < 0x80) b[got++] = (BYTE)w[i];
         else {
             char tmp[8]; BOOL lossy = FALSE;
-            w2m_t w2m = __atomic_load_n(&w2m_cache, __ATOMIC_ACQUIRE);
-            if (__builtin_expect(!w2m, 0)) {
-                w2m = (w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
-                if (w2m) __atomic_store_n(&w2m_cache, w2m, __ATOMIC_RELEASE);
-            }
+            w2m_t w2m = (w2m_t)U32M_CACHED_BUILTIN("kernel32", "WideCharToMultiByte");
             int k = w2m ? w2m(0 /* CP_ACP */, 0, &w[i], 1, tmp, sizeof tmp, NULL, &lossy) : 0;
             if (k == 1 && !lossy) b[got++] = (BYTE)tmp[0];
         }

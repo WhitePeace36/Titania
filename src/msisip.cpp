@@ -27,6 +27,8 @@
 #include <unistd.h>
 #include <vector>
 
+#define MSISIP_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 namespace {
 
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
@@ -669,10 +671,10 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
     typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
     typedef BOOL (WINAPI *cch_t)(ULONG_PTR, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
     typedef BOOL (WINAPI *cdh_t)(ULONG_PTR);
-    auto pAcquire = (cac_t)tt_builtin_lookup("advapi32", "CryptAcquireContextW");
-    auto pRelease = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
-    auto pCreateHash = (cch_t)tt_builtin_lookup("advapi32", "CryptCreateHash");
-    auto pDestroyHash = (cdh_t)tt_builtin_lookup("advapi32", "CryptDestroyHash");
+    auto pAcquire = (cac_t)MSISIP_CACHED_BUILTIN("advapi32", "CryptAcquireContextW");
+    auto pRelease = (crc_t)MSISIP_CACHED_BUILTIN("advapi32", "CryptReleaseContext");
+    auto pCreateHash = (cch_t)MSISIP_CACHED_BUILTIN("advapi32", "CryptCreateHash");
+    auto pDestroyHash = (cdh_t)MSISIP_CACHED_BUILTIN("advapi32", "CryptDestroyHash");
     if (pAcquire && pRelease && pCreateHash && pDestroyHash) {
         ULONG_PTR prov = subj.hProv;
         bool own_prov = false;
@@ -864,7 +866,7 @@ static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
 static WINAPI HRESULT tt_msisip_DllRegisterServer(void)
 {
     typedef BOOL (WINAPI *add_fn)(MSISIP_ADD_NEWPROVIDER *);
-    auto fn = (add_fn)tt_builtin_lookup("crypt32", "CryptSIPAddProvider");
+    auto fn = (add_fn)MSISIP_CACHED_BUILTIN("crypt32", "CryptSIPAddProvider");
     if (!fn) return S_FALSE;
     static const char16_t dll_name[] = u"MSISIP.DLL";
     static const char16_t fn_get[] = u"MsiSIPGetSignedDataMsg";
@@ -890,7 +892,7 @@ static WINAPI HRESULT tt_msisip_DllRegisterServer(void)
 static WINAPI HRESULT tt_msisip_DllUnregisterServer(void)
 {
     typedef BOOL (WINAPI *rem_fn)(MSISIP_GUID *);
-    auto fn = (rem_fn)tt_builtin_lookup("crypt32", "CryptSIPRemoveProvider");
+    auto fn = (rem_fn)MSISIP_CACHED_BUILTIN("crypt32", "CryptSIPRemoveProvider");
     MSISIP_GUID subj = GUID_MSI_SIP;
     if (fn) fn(&subj);
     return S_OK;

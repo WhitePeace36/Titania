@@ -28139,3 +28139,16 @@ src/licensing.cpp                      ^test_sib_cxa_api_direct5_1440\b
 src/imagehlp.cpp                       ^test_sib_cxa_api_direct5_1440\b
 src/shdocvw.cpp                        ^test_sib_cxa_api_direct5_1440\b
 tests/test_sib_cxa_api_direct5_1440.c  ^test_sib_cxa_api_direct5_1440\b
+src/rstrtmgr.cpp                       ^test_sib_cxa_api_direct6_1440\b
+src/p4_satellites.cpp                  ^test_sib_cxa_api_direct6_1440\b
+src/netapi32_ext.cpp                   ^test_sib_cxa_api_direct6_1440\b
+src/msisip.cpp                         ^test_sib_cxa_api_direct6_1440\b
+src/mfsession.cpp                      ^test_sib_cxa_api_direct6_1440\b
+src/vcruntime.cpp                      ^test_sib_cxa_api_direct6_1440\b
+src/pdh.cpp                            ^test_sib_cxa_api_direct6_1440\b
+src/msvcrt_mbcs.cpp                    ^test_sib_cxa_api_direct6_1440\b
+src/mapi32.cpp                         ^test_sib_cxa_api_direct6_1440\b
+src/dhcpcsvc.cpp                       ^test_sib_cxa_api_direct6_1440\b
+src/util/tls_certs.h                   ^test_sib_cxa_api_direct6_1440\b
+src/user32_misc.cpp                    ^test_sib_cxa_api_direct6_1440\b
+tests/test_sib_cxa_api_direct6_1440.c  ^test_sib_cxa_api_direct6_1440\b

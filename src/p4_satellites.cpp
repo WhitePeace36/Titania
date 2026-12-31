@@ -74,9 +74,7 @@
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
 
-template <class F> static inline F sat_api(const char *dll, const char *name) {
-    return (F)tt_builtin_lookup(dll, name);
-}
+#define P4_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
@@ -141,7 +139,7 @@ static bool g_ctl3d_auto_global = false;
 static LRESULT ctl3d_def_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     typedef LRESULT (WINAPI *def_t)(HWND, UINT, WPARAM, LPARAM);
-    auto fn = sat_api<def_t>("user32", "DefWindowProcW");
+    auto fn = (def_t)P4_CACHED_BUILTIN("user32", "DefWindowProcW");
     return fn ? fn(hwnd, msg, wp, lp) : 0;
 }
 
@@ -806,8 +804,8 @@ static bool mime_convert_bytes(UINT cpiSrc, UINT cpiDst, const BYTE *src, size_t
     };
     using fn_mbtwc = int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int);
     using fn_wctmb = int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    auto mbtwc = (fn_mbtwc)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
-    auto wctmb = (fn_wctmb)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
+    auto mbtwc = (fn_mbtwc)P4_CACHED_BUILTIN("kernel32", "MultiByteToWideChar");
+    auto wctmb = (fn_wctmb)P4_CACHED_BUILTIN("kernel32", "WideCharToMultiByte");
     std::vector<WCHAR> wide;
     if (cpiSrc == 1200 /* CP_UNICODE */) {
         size_t wlen = srcLen / 2;
@@ -4522,7 +4520,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         { tt::AppCall app; hr = binfo->GetBindInfo(&grfBINDF, bindinfo_buf); }
         if (FAILED(hr)) return hr;
         using fn_release_bind_info = void (WINAPI *)(void *);
-        if (auto pReleaseBindInfo = (fn_release_bind_info)tt_builtin_lookup("urlmon", "ReleaseBindInfo"))
+        if (auto pReleaseBindInfo = (fn_release_bind_info)P4_CACHED_BUILTIN("urlmon", "ReleaseBindInfo"))
             pReleaseBindInfo(bindinfo_buf);
 
         WCHAR *g_mime = nullptr, *g_fpath = nullptr;
@@ -4542,8 +4540,8 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
 
             using fn_create_file_w = HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
             using fn_close_handle = BOOL (WINAPI *)(HANDLE);
-            auto pCreateFileW = (fn_create_file_w)tt_builtin_lookup("kernel32", "CreateFileW");
-            auto pCloseHandle = (fn_close_handle)tt_builtin_lookup("kernel32", "CloseHandle");
+            auto pCreateFileW = (fn_create_file_w)P4_CACHED_BUILTIN("kernel32", "CreateFileW");
+            auto pCloseHandle = (fn_close_handle)P4_CACHED_BUILTIN("kernel32", "CloseHandle");
             if (!pCreateFileW || !pCloseHandle) return INET_E_RESOURCE_NOT_FOUND_;
 
             HANDLE hf = pCreateFileW((LPCWSTR)fpath.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
@@ -6187,7 +6185,7 @@ static WINAPI HBRUSH tt_Ctl3dCtlColor(HDC hdc, LONG lParam)
 {
     (void)hdc; (void)lParam;
     typedef HBRUSH (WINAPI *get_sb_t)(int);
-    auto fn = sat_api<get_sb_t>("user32", "GetSysColorBrush");
+    auto fn = (get_sb_t)P4_CACHED_BUILTIN("user32", "GetSysColorBrush");
     return fn ? fn(15) : nullptr; /* COLOR_3DFACE */
 }
 
@@ -6236,7 +6234,7 @@ static WINAPI HRESULT tt_wminet_Initialize(BOOLEAN bAllow)
 static WINAPI void *tt_wminet_GetErrorInfo(void)
 {
     typedef HRESULT (WINAPI *gei_t)(ULONG, void **);
-    auto fn = sat_api<gei_t>("oleaut32", "GetErrorInfo");
+    auto fn = (gei_t)P4_CACHED_BUILTIN("oleaut32", "GetErrorInfo");
     void *ei = nullptr;
     if (fn && SUCCEEDED(fn(0, &ei))) return ei;
     return nullptr;
@@ -6547,7 +6545,7 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
         mhtml_url = u"mhtml:" + orig;
     }
 
-    auto create_url_mon = sat_api<HRESULT (WINAPI *)(void *, const WCHAR *, void **)>("urlmon", "CreateURLMoniker");
+    auto create_url_mon = (HRESULT (WINAPI *)(void *, const WCHAR *, void **))P4_CACHED_BUILTIN("urlmon", "CreateURLMoniker");
     if (!create_url_mon) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
     void *new_mk = nullptr;
     hr = create_url_mon(nullptr, (const WCHAR *)mhtml_url.c_str(), &new_mk);
@@ -6997,14 +6995,14 @@ static WINAPI BOOL tt_cdtDrawExt(HDC hdc, INT x, INT y, INT dx, INT dy, INT card
     typedef DWORD (WINAPI *stc_t)(HDC, DWORD);
     typedef BOOL (WINAPI *tout_t)(HDC, int, int, LPCSTR, int);
 
-    auto fn_csb  = sat_api<csb_t>("gdi32", "CreateSolidBrush");
-    auto fn_cpen = sat_api<cpen_t>("gdi32", "CreatePen");
-    auto fn_sel  = sat_api<sel_t>("gdi32", "SelectObject");
-    auto fn_del  = sat_api<del_t>("gdi32", "DeleteObject");
-    auto fn_rr   = sat_api<rrect_t>("gdi32", "RoundRect");
-    auto fn_sbkm = sat_api<sbkm_t>("gdi32", "SetBkMode");
-    auto fn_stc  = sat_api<stc_t>("gdi32", "SetTextColor");
-    auto fn_tout = sat_api<tout_t>("gdi32", "TextOutA");
+    auto fn_csb  = (csb_t)P4_CACHED_BUILTIN("gdi32", "CreateSolidBrush");
+    auto fn_cpen = (cpen_t)P4_CACHED_BUILTIN("gdi32", "CreatePen");
+    auto fn_sel  = (sel_t)P4_CACHED_BUILTIN("gdi32", "SelectObject");
+    auto fn_del  = (del_t)P4_CACHED_BUILTIN("gdi32", "DeleteObject");
+    auto fn_rr   = (rrect_t)P4_CACHED_BUILTIN("gdi32", "RoundRect");
+    auto fn_sbkm = (sbkm_t)P4_CACHED_BUILTIN("gdi32", "SetBkMode");
+    auto fn_stc  = (stc_t)P4_CACHED_BUILTIN("gdi32", "SetTextColor");
+    auto fn_tout = (tout_t)P4_CACHED_BUILTIN("gdi32", "TextOutA");
     if (!fn_csb || !fn_sel || !fn_del || !fn_rr) return TRUE;
 
     bool face_up = (type == 0 || type == 2) && (card >= 0 && card < 52);
@@ -7144,7 +7142,7 @@ static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerNa
     }
     const WCHAR *srv_ptr = pServerName ? (const WCHAR *)srv.c_str() : nullptr;
     typedef BOOL (WINAPI *em_t)(LPCWSTR, DWORD, BYTE *, DWORD, DWORD *, DWORD *);
-    auto fn = sat_api<em_t>("winspool.drv", "EnumMonitorsW");
+    auto fn = (em_t)P4_CACHED_BUILTIN("winspool.drv", "EnumMonitorsW");
     NtPrintMonInfo *mi = new (std::nothrow) NtPrintMonInfo();
     if (!mi) return nullptr;
     if (fn) {
@@ -7241,19 +7239,19 @@ static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR p
 static WINAPI void tt_cryptdll_MD5Init(void *ctx)
 {
     typedef void (WINAPI *fn_t)(void *);
-    auto fn = sat_api<fn_t>("advapi32", "MD5Init");
+    auto fn = (fn_t)P4_CACHED_BUILTIN("advapi32", "MD5Init");
     if (fn) fn(ctx);
 }
 static WINAPI void tt_cryptdll_MD5Update(void *ctx, const BYTE *data, UINT len)
 {
     typedef void (WINAPI *fn_t)(void *, const BYTE *, UINT);
-    auto fn = sat_api<fn_t>("advapi32", "MD5Update");
+    auto fn = (fn_t)P4_CACHED_BUILTIN("advapi32", "MD5Update");
     if (fn) fn(ctx, data, len);
 }
 static WINAPI void tt_cryptdll_MD5Final(void *ctx)
 {
     typedef void (WINAPI *fn_t)(void *);
-    auto fn = sat_api<fn_t>("advapi32", "MD5Final");
+    auto fn = (fn_t)P4_CACHED_BUILTIN("advapi32", "MD5Final");
     if (fn) fn(ctx);
 }
 
@@ -7539,7 +7537,7 @@ static WINAPI UINT tt_WINNLS32GetIMEHotKey(HWND hWnd)
 {
     if (hWnd) {
         typedef BOOL (WINAPI *isw_t)(HWND);
-        auto fn = sat_api<isw_t>("user32", "IsWindow");
+        auto fn = (isw_t)P4_CACHED_BUILTIN("user32", "IsWindow");
         if (fn && !fn(hWnd)) return 0u;
     }
     return 0u;
@@ -7738,7 +7736,7 @@ static WINAPI DWORD tt_RouterGetErrorStringW(DWORD dwError, LPWSTR *lplpErrorStr
     if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPWSTR))) return ERROR_INVALID_PARAMETER;
     *lplpErrorString = NULL;
     typedef DWORD (WINAPI *ras_err_w_t)(UINT, WCHAR *, DWORD);
-    auto ras_err = sat_api<ras_err_w_t>("rasapi32", "RasGetErrorStringW");
+    auto ras_err = (ras_err_w_t)P4_CACHED_BUILTIN("rasapi32", "RasGetErrorStringW");
     if (!ras_err) return 317u /* ERROR_MR_MID_NOT_FOUND */;
     WCHAR buf[512] = {};
     if (ras_err(dwError, buf, 512) != 0 || !buf[0]) return 317u /* ERROR_MR_MID_NOT_FOUND */;
@@ -7755,7 +7753,7 @@ static WINAPI DWORD tt_RouterGetErrorStringA(DWORD dwError, LPSTR *lplpErrorStri
     if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPSTR))) return ERROR_INVALID_PARAMETER;
     *lplpErrorString = NULL;
     typedef DWORD (WINAPI *ras_err_a_t)(UINT, char *, DWORD);
-    auto ras_err = sat_api<ras_err_a_t>("rasapi32", "RasGetErrorStringA");
+    auto ras_err = (ras_err_a_t)P4_CACHED_BUILTIN("rasapi32", "RasGetErrorStringA");
     if (!ras_err) return 317u /* ERROR_MR_MID_NOT_FOUND */;
     char buf[512] = {};
     if (ras_err(dwError, buf, 512) != 0 || !buf[0]) return 317u /* ERROR_MR_MID_NOT_FOUND */;
@@ -7772,31 +7770,31 @@ static WINAPI DWORD tt_RouterGetErrorStringA(DWORD dwError, LPSTR *lplpErrorStri
  * ================================================================== */
 #define MSCAT_FWD1(ret, name, t1) \
     static WINAPI ret tt_mscat_##name(t1 a1) { \
-        typedef ret (WINAPI *fn_t)(t1); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1) : (ret)0; }
 #define MSCAT_FWD2(ret, name, t1, t2) \
     static WINAPI ret tt_mscat_##name(t1 a1, t2 a2) { \
-        typedef ret (WINAPI *fn_t)(t1, t2); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1, t2); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1, a2) : (ret)0; }
 #define MSCAT_FWD3(ret, name, t1, t2, t3) \
     static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3) { \
-        typedef ret (WINAPI *fn_t)(t1, t2, t3); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1, a2, a3) : (ret)0; }
 #define MSCAT_FWD4(ret, name, t1, t2, t3, t4) \
     static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4) { \
-        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1, a2, a3, a4) : (ret)0; }
 #define MSCAT_FWD5(ret, name, t1, t2, t3, t4, t5) \
     static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5) { \
-        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1, a2, a3, a4, a5) : (ret)0; }
 #define MSCAT_FWD6(ret, name, t1, t2, t3, t4, t5, t6) \
     static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6) { \
-        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5, t6); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5, t6); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1, a2, a3, a4, a5, a6) : (ret)0; }
 #define MSCAT_FWD7(ret, name, t1, t2, t3, t4, t5, t6, t7) \
     static WINAPI ret tt_mscat_##name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6, t7 a7) { \
-        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5, t6, t7); auto f = sat_api<fn_t>("wintrust", #name); \
+        typedef ret (WINAPI *fn_t)(t1, t2, t3, t4, t5, t6, t7); auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", #name); \
         return f ? f(a1, a2, a3, a4, a5, a6, a7) : (ret)0; }
 
 MSCAT_FWD3(BOOL,   CryptCATAdminAcquireContext,         void *, const GUID *, DWORD)
@@ -7811,7 +7809,7 @@ MSCAT_FWD3(void *, CryptCATCDFEnumCatAttributes,        void *, void *, void *)
 static WINAPI LPWSTR tt_mscat_CryptCATCDFEnumMembersByCDFTag(void *a1, LPWSTR a2, void *a3, void **a4)
 {
     typedef LPWSTR (WINAPI *fn_t)(void *, LPWSTR, void *, void **, BOOL, void *);
-    auto f = sat_api<fn_t>("wintrust", "CryptCATCDFEnumMembersByCDFTagEx");
+    auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", "CryptCATCDFEnumMembersByCDFTagEx");
     return f ? f(a1, a2, a3, a4, FALSE, nullptr) : nullptr;
 }
 MSCAT_FWD6(LPWSTR, CryptCATCDFEnumMembersByCDFTagEx,    void *, LPWSTR, void *, void **, BOOL, void *)
@@ -7840,7 +7838,7 @@ MSCAT_FWD3(BOOL,   MsCatConstructHashTag,               DWORD, BYTE *, LPWSTR *)
 static WINAPI void tt_mscat_MsCatFreeHashTag(LPWSTR pwszHashTag)
 {
     typedef void (WINAPI *fn_t)(LPWSTR);
-    auto f = sat_api<fn_t>("wintrust", "MsCatFreeHashTag");
+    auto f = (fn_t)P4_CACHED_BUILTIN("wintrust", "MsCatFreeHashTag");
     if (f) f(pwszHashTag);
 }
 
@@ -7937,7 +7935,7 @@ static bool g_wia_stop_requested = false;
 
 static void wia_svc_send_status(void *h, DWORD state, DWORD exit_code, DWORD wait_hint)
 {
-    auto set_stat = sat_api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus");
+    auto set_stat = (BOOL (WINAPI *)(void *, const DWORD *))P4_CACHED_BUILTIN("advapi32", "SetServiceStatus");
     DWORD accepted = (state == 4 /* SERVICE_RUNNING */) ? (1u /* STOP */ | 4u /* SHUTDOWN */) : 0u;
     DWORD st[7] = { 0x20u /* SERVICE_WIN32_SHARE_PROCESS */, state, accepted, exit_code, 0u, 0u, wait_hint };
     if (set_stat && h) set_stat(h, st);
@@ -7947,7 +7945,7 @@ static WINAPI DWORD wia_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
 {
     if (ctrl == 1 /* STOP */ || ctrl == 5 /* SHUTDOWN */) {
         void *h = nullptr;
-        auto set_ev = sat_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent");
+        auto set_ev = (BOOL (WINAPI *)(HANDLE))P4_CACHED_BUILTIN("kernel32", "SetEvent");
         {
             tt::ScopedLock l(g_wia_svc_mu);
             g_wia_stop_requested = true;
@@ -7994,14 +7992,14 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
         g_wia_stop_requested = false;
         g_wia_stop_event = nullptr;
     }
-    auto reg_ctrl = sat_api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
-        "advapi32", "RegisterServiceCtrlHandlerExW");
+    auto reg_ctrl = (void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *))
+        P4_CACHED_BUILTIN("advapi32", "RegisterServiceCtrlHandlerExW");
     void *h = reg_ctrl ? reg_ctrl(name, wia_svc_ctrl, nullptr) : nullptr;
     if (!h) return; /* Not started by the SCM */
 
-    auto create_ev = sat_api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
-    auto wait_one = sat_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-    auto close_h = sat_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto create_ev = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))P4_CACHED_BUILTIN("kernel32", "CreateEventW");
+    auto wait_one = (DWORD (WINAPI *)(HANDLE, DWORD))P4_CACHED_BUILTIN("kernel32", "WaitForSingleObject");
+    auto close_h = (BOOL (WINAPI *)(HANDLE))P4_CACHED_BUILTIN("kernel32", "CloseHandle");
     HANDLE ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) {
         DWORD err = tt_get_last_error();
@@ -8023,10 +8021,10 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
         if (!stop_now) g_wia_svc_state = 2 /* SERVICE_START_PENDING */;
     }
 
-    auto co_init = sat_api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
-    auto co_uninit = sat_api<void (WINAPI *)(void)>("ole32", "CoUninitialize");
-    auto co_reg = sat_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *)>("ole32", "CoRegisterClassObject");
-    auto co_rev = sat_api<HRESULT (WINAPI *)(DWORD)>("ole32", "CoRevokeClassObject");
+    auto co_init = (HRESULT (WINAPI *)(void *, DWORD))P4_CACHED_BUILTIN("ole32", "CoInitializeEx");
+    auto co_uninit = (void (WINAPI *)(void))P4_CACHED_BUILTIN("ole32", "CoUninitialize");
+    auto co_reg = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *))P4_CACHED_BUILTIN("ole32", "CoRegisterClassObject");
+    auto co_rev = (HRESULT (WINAPI *)(DWORD))P4_CACHED_BUILTIN("ole32", "CoRevokeClassObject");
     bool com_inited = false;
     DWORD cookie1 = 0, cookie2 = 0;
 

@@ -46,6 +46,7 @@ struct base_desc_t { const type_info_ *type_descriptor; UINT num_contained; this
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+#define VCRT_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 static inline int ascii_cmp(const char *a, const char *b)
 {
     const unsigned char *p = (const unsigned char *)a;
@@ -57,7 +58,7 @@ static inline bool same_type(const type_info_ *a, const type_info_ *b) { return 
 
 void __attribute__((noreturn)) terminate_now()
 {
-    auto t = (void (CDECL *)(void))tt_builtin_lookup("msvcrt", "terminate");
+    auto t = (void (CDECL *)(void))VCRT_CACHED_BUILTIN("msvcrt", "terminate");
     if (t) t();
     abort();
 }
@@ -294,7 +295,7 @@ static WINAPI __attribute__((noinline, cold)) ULONG_PTR col_base_slow(const void
     typedef void *(WINAPI *rtlpctfh_t)(void *, void **);
     static void *slot;
     rtlpctfh_t f = (rtlpctfh_t)tt_ntdll_export_in_image(&slot, "RtlPcToFileHeader");
-    if (!f) f = (rtlpctfh_t)tt_builtin_lookup("ntdll", "RtlPcToFileHeader");
+    if (!f) f = (rtlpctfh_t)VCRT_CACHED_BUILTIN("ntdll", "RtlPcToFileHeader");
     void *base = nullptr;
     if (f && f((void *)cp, &base) && base) return (ULONG_PTR)base;
     return (ULONG_PTR)cp - c->self;
@@ -468,26 +469,14 @@ static void *(WINAPI *ti_slist_push_fn())(void *, void *)
     typedef void *(WINAPI *fn_t)(void *, void *);
     static void *s_hk;
     if (void *h = tt_ntdll_hooked(&s_hk, "RtlInterlockedPushEntrySList")) return (fn_t)h;   /* a program's hook on it */
-    static fn_t cached;
-    fn_t f = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
-    if (!f) {
-        f = (fn_t)tt_builtin_lookup("ntdll", "RtlInterlockedPushEntrySList");
-        if (f) __atomic_store_n(&cached, f, __ATOMIC_RELEASE);
-    }
-    return f;
+    return (fn_t)VCRT_CACHED_BUILTIN("ntdll", "RtlInterlockedPushEntrySList");
 }
 static void *(WINAPI *ti_slist_flush_fn())(void *)
 {
     typedef void *(WINAPI *fn_t)(void *);
     static void *s_hk;
     if (void *h = tt_ntdll_hooked(&s_hk, "RtlInterlockedFlushSList")) return (fn_t)h;
-    static fn_t cached;
-    fn_t f = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
-    if (!f) {
-        f = (fn_t)tt_builtin_lookup("ntdll", "RtlInterlockedFlushSList");
-        if (f) __atomic_store_n(&cached, f, __ATOMIC_RELEASE);
-    }
-    return f;
+    return (fn_t)VCRT_CACHED_BUILTIN("ntdll", "RtlInterlockedFlushSList");
 }
 static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
 {

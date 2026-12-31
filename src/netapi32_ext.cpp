@@ -37,6 +37,8 @@ using namespace tt_netapi;
 
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 
+#define NET_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 namespace {
 
 /* ============================================================================
@@ -3528,7 +3530,7 @@ static void netp_output_debug(const char *s)
 {
     if (!s || !*s) return;
     using ods_t = void (WINAPI *)(LPCSTR);
-    auto fn = (ods_t)tt_builtin_lookup("kernel32", "OutputDebugStringA");
+    auto fn = (ods_t)NET_CACHED_BUILTIN("kernel32", "OutputDebugStringA");
     if (fn) fn(s);
 }
 
@@ -4005,7 +4007,7 @@ static WINAPI DWORD tt_DsGetDcNameWithAccountW(LPCWSTR comp, LPCWSTR acct, ULONG
     if (dc_info && tt_mem_writable(dc_info, sizeof(void *))) *dc_info = nullptr;
     if (!dc_info || !tt_mem_writable(dc_info, sizeof(void *))) return ERROR_INVALID_PARAMETER;
     auto fn = (DWORD (WINAPI *)(LPCWSTR, LPCWSTR, NET_GUID_ *, LPCWSTR, ULONG, void **))
-        tt_builtin_lookup("netapi32", "DsGetDcNameW");
+        NET_CACHED_BUILTIN("netapi32", "DsGetDcNameW");
     return fn ? fn(comp, dom, dg, site, flags, dc_info) : ERR_NO_SUCH_DOMAIN_;
 }
 static WINAPI DWORD tt_DsGetDcNameWithAccountA(const char *comp, const char *acct, ULONG uac, const char *dom,
@@ -4015,7 +4017,7 @@ static WINAPI DWORD tt_DsGetDcNameWithAccountA(const char *comp, const char *acc
     if (dc_info && tt_mem_writable(dc_info, sizeof(void *))) *dc_info = nullptr;
     if (!dc_info || !tt_mem_writable(dc_info, sizeof(void *))) return ERROR_INVALID_PARAMETER;
     auto fn = (DWORD (WINAPI *)(const char *, const char *, NET_GUID_ *, const char *, ULONG, void **))
-        tt_builtin_lookup("netapi32", "DsGetDcNameA");
+        NET_CACHED_BUILTIN("netapi32", "DsGetDcNameA");
     return fn ? fn(comp, dom, dg, site, flags, dc_info) : ERR_NO_SUCH_DOMAIN_;
 }
 static WINAPI DWORD tt_DsGetDcNextA(HANDLE ctx, PULONG cnt, void **addrs, char **host)
@@ -4238,7 +4240,7 @@ static WINAPI DWORD tt_NetRegisterDomainNameChangeNotification(HANDLE *ev_out)
 {
     if (!ev_out || !tt_mem_writable(ev_out, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
     *ev_out = nullptr;
-    auto pCe = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+    auto pCe = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))NET_CACHED_BUILTIN("kernel32", "CreateEventW");
     if (!pCe) return ERROR_NOT_ENOUGH_MEMORY;
     HANDLE h = pCe(nullptr, TRUE, FALSE, nullptr);
     if (!h) return tt_get_last_error();
@@ -4248,7 +4250,7 @@ static WINAPI DWORD tt_NetRegisterDomainNameChangeNotification(HANDLE *ev_out)
 static WINAPI DWORD tt_NetUnregisterDomainNameChangeNotification(HANDLE ev)
 {
     if (!ev) return ERROR_INVALID_PARAMETER;
-    auto pCh = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    auto pCh = (BOOL (WINAPI *)(HANDLE))NET_CACHED_BUILTIN("kernel32", "CloseHandle");
     return (pCh && pCh(ev)) ? (DWORD)NERR_Success_ : (DWORD)ERROR_INVALID_HANDLE;
 }
 

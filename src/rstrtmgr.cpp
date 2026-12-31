@@ -43,6 +43,7 @@
 #include <unordered_set>
 #include <vector>
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);   /* proclist.cpp */
+#define RM_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 namespace {
 
@@ -984,9 +985,9 @@ static bool rm_post_graceful_close(DWORD target_pid)
     typedef BOOL (WINAPI *enum_fn_t)(enum_cb_t, LPARAM);
     typedef DWORD (WINAPI *gwtpid_fn_t)(HWND, DWORD *);
     typedef BOOL (WINAPI *post_fn_t)(HWND, UINT, WPARAM, LPARAM);
-    auto pEnum = (enum_fn_t)tt_builtin_lookup("user32", "EnumWindows");
-    auto pPid = (gwtpid_fn_t)tt_builtin_lookup("user32", "GetWindowThreadProcessId");
-    auto pPost = (post_fn_t)tt_builtin_lookup("user32", "PostMessageW");
+    auto pEnum = (enum_fn_t)RM_CACHED_BUILTIN("user32", "EnumWindows");
+    auto pPid = (gwtpid_fn_t)RM_CACHED_BUILTIN("user32", "GetWindowThreadProcessId");
+    auto pPost = (post_fn_t)RM_CACHED_BUILTIN("user32", "PostMessageW");
     if (!pEnum || !pPid || !pPost) return false;
     RmEnumWinCtx ctx{ tt_win_id(target_pid), pPid, {} };
     pEnum(rm_enum_windows_cb, (LPARAM)(intptr_t)&ctx);
@@ -1331,7 +1332,7 @@ static WINAPI DWORD tt_RmReserveHeap(DWORD *pSize)
     if (req == 0) {
         if (rm_reserved_heap) {
             typedef BOOL (WINAPI *hdest_t)(HANDLE);
-            if (auto pDestroy = (hdest_t)tt_builtin_lookup("kernel32", "HeapDestroy"))
+            if (auto pDestroy = (hdest_t)RM_CACHED_BUILTIN("kernel32", "HeapDestroy"))
                 pDestroy(rm_reserved_heap);
             rm_reserved_heap = nullptr;
             rm_reserved_heap_bytes = 0;
@@ -1343,8 +1344,8 @@ static WINAPI DWORD tt_RmReserveHeap(DWORD *pSize)
 
     typedef HANDLE (WINAPI *hcreate_t)(DWORD, SIZE_T, SIZE_T);
     typedef BOOL   (WINAPI *hdest_t)(HANDLE);
-    auto pCreate = (hcreate_t)tt_builtin_lookup("kernel32", "HeapCreate");
-    auto pDestroy = (hdest_t)tt_builtin_lookup("kernel32", "HeapDestroy");
+    auto pCreate = (hcreate_t)RM_CACHED_BUILTIN("kernel32", "HeapCreate");
+    auto pDestroy = (hdest_t)RM_CACHED_BUILTIN("kernel32", "HeapDestroy");
     if (!pCreate)
         return RM_ERR_NOT_ENOUGH_MEMORY;
     HANDLE h = pCreate(0, (SIZE_T)req, 0);
