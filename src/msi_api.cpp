@@ -58,6 +58,19 @@ bool handle_close(DWORD h)
     o->release();
     return true;
 }
+bool handle_close_if(DWORD h, Obj *expected)
+{
+    Obj *o;
+    {
+        tt::ScopedLock l(handles_lock);
+        if (!h || h >= handles.size() || handles[h] != expected) return false;
+        o = handles[h];
+        handles[h] = nullptr;
+        free_handles.push_back(h);
+    }
+    o->release();
+    return true;
+}
 UINT handle_close_all()
 {
     std::vector<Obj *> all;
@@ -234,7 +247,7 @@ static UINT open_database(const ustr &path, uintptr_t persist_raw, const ustr &p
     }
     DWORD h = handle_new(db.get());
     if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
-        handle_close(h);
+        handle_close_if(h, db.get());
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
@@ -316,7 +329,7 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
     if (r) return r;
     DWORD h = handle_new(v.get());
     if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
-        handle_close(h);
+        handle_close_if(h, v.get());
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
@@ -599,7 +612,7 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
     }
     DWORD h = handle_new(r.get());
     if (!tt_probe_poke_copy(phrec, &h, sizeof h)) {
-        handle_close(h);
+        handle_close_if(h, r.get());
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
@@ -1089,8 +1102,8 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         db = db_of(hdb);
         if (!db) return ERROR_INVALID_HANDLE;
     }
-    if (!tt_mem_writable(ph, sizeof(*ph))) return ERROR_INVALID_PARAMETER;
-    *ph = 0;
+    DWORD zero = 0;
+    if (!tt_probe_poke_copy(ph, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     if (rh) return r_suminfo(rh, updates, ph);
     Ptr<SumInfoObj> s(new (std::nothrow) SumInfoObj());
     if (!s) return 14 /* ERROR_OUTOFMEMORY */;
@@ -1142,7 +1155,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
     }
     DWORD h = handle_new(s.get());
     if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
-        handle_close(h);
+        handle_close_if(h, s.get());
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;

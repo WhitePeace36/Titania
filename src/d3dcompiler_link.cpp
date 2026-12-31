@@ -3755,8 +3755,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT set_sig(const D3D11_PARAMETER_DESC_ *descs, UINT count, FlgNodeKind kind, ID3D11LinkingNode_ **out_node)
     {
-        if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node))) return fail(E_INVALIDARG, "error: output node pointer is NULL\n");
-        *out_node = nullptr;
+        if (!tt_probe_out_ptr((void **)out_node)) return fail(E_INVALIDARG, "error: output node pointer is NULL\n");
         if (count > 0 && !descs) return fail(E_INVALIDARG, "error: parameter descriptor array is NULL\n");
         size_t dbytes = 0;
         if (count > 0 && !tt::checked_mul((size_t)count, sizeof(D3D11_PARAMETER_DESC_), &dbytes))
@@ -3801,26 +3800,25 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         auto *node = new (std::nothrow) LinkingNode();
         if (!node) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         node->data = nd;
+        if (!node->publish()) {
+            node->Release();
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+        }
+        bool dup = false;
         {
             tt::ScopedLock lk(lock);
             if ((kind == FlgNodeKind::Input && input_node) || (kind == FlgNodeKind::Output && output_node)) {
-                delete node;
-                return fail_locked(E_FAIL, "error: signature already set on function linking graph\n");
+                dup = true;
+            } else {
+                nd->node_id = next_node_id++;
+                if (kind == FlgNodeKind::Input) input_node = nd;
+                else output_node = nd;
+                last_error.clear();
             }
-            nd->node_id = next_node_id++;
-            if (kind == FlgNodeKind::Input) input_node = nd;
-            else output_node = nd;
-            last_error.clear();
         }
-        if (!node->publish()) {
-            {
-                tt::ScopedLock lk(lock);
-                if (kind == FlgNodeKind::Input && input_node == nd) input_node.reset();
-                else if (kind == FlgNodeKind::Output && output_node == nd) output_node.reset();
-            }
-            nd.reset();
+        if (dup) {
             node->Release();
-            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+            return fail(E_FAIL, "error: signature already set on function linking graph\n");
         }
         ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
         if (!tt_probe_poke_copy(out_node, &out_iface, sizeof out_iface)) {
@@ -4326,18 +4324,17 @@ static WINAPI HRESULT tt_D3DCreateLinker(ID3D11Linker_ **linker)
 
 static WINAPI HRESULT tt_D3DCreateFunctionLinkingGraph(UINT flags, ID3D11FunctionLinkingGraph_ **graph)
 {
-    if (flags != 0 || !graph || !tt_mem_writable(graph, sizeof(*graph))) return E_INVALIDARG;
-    *graph = nullptr;
+    if (flags != 0 || !tt_probe_out_ptr((void **)graph)) return E_INVALIDARG;
     auto *g = new (std::nothrow) FunctionLinkingGraph();
     if (!g) return E_OUTOFMEMORY;
-    *graph = static_cast<ID3D11FunctionLinkingGraph_ *>(g);
+    ID3D11FunctionLinkingGraph_ *iface = static_cast<ID3D11FunctionLinkingGraph_ *>(g);
+    if (!tt_probe_poke_copy(graph, &iface, sizeof iface)) { g->Release(); return E_POINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
     if (!data || size < 32 || !iid) return E_INVALIDARG;
     GUID giid{};
     if (!tt_peek_copy(&giid, iid, sizeof(giid))) return E_INVALIDARG;

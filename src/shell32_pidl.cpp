@@ -1255,22 +1255,23 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IShellItem_s32 || *piid == IID_IShellItem2_s32) {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID giid{};
+        if (!tt_probe_guid_ref(iid, &giid)) return E_POINTER;
+        if (giid == IID_IUnknown || giid == IID_IShellItem_s32 || giid == IID_IShellItem2_s32) {
             AddRef();
-            *out = static_cast<IShellItem2_s32 *>(this);
+            void *iface = static_cast<IShellItem2_s32 *>(this);
+            if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistIDList_s32) {
+        if (giid == IID_IPersist_s32 || giid == IID_IPersistIDList_s32) {
             auto *p = new (std::nothrow) ShellItemPersistIDList(this);
-            if (!p) { void *nil = nullptr; (void)tt_probe_poke_copy(out, &nil, sizeof nil); return E_OUTOFMEMORY; }
+            if (!p) return E_OUTOFMEMORY;
             void *iface = static_cast<IPersistIDList_s32 *>(p);
             if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { p->Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IShellItemImageFactory_s32) {
+        if (giid == IID_IShellItemImageFactory_s32) {
             struct ImgFactory final : public tt::Com<ImgFactory, IShellItemImageFactory_s32> {
                 ShellItem2Impl *owner_;
                 explicit ImgFactory(ShellItem2Impl *o) : owner_(o) { owner_->AddRef(); }
@@ -1301,12 +1302,11 @@ public:
                 }
             };
             auto *f = new (std::nothrow) ImgFactory(this);
-            if (!f) { void *nil = nullptr; (void)tt_probe_poke_copy(out, &nil, sizeof nil); return E_OUTOFMEMORY; }
+            if (!f) return E_OUTOFMEMORY;
             void *iface = static_cast<IShellItemImageFactory_s32 *>(f);
             if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { f->Release(); return E_POINTER; }
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
 

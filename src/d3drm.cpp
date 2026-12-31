@@ -8955,16 +8955,23 @@ public:
     HRESULT create_frame(tt::IUnknown *parent, void **out, bool v3)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *f = new_frame(parent);
         if (!f) return E_OUTOFMEMORY;
-        if (!d3drm_poke(out, v3 ? (void *)&f->i3 : (void *)&f->i2)) { f->release(); return E_INVALIDARG; }
+        if (!d3drm_poke(out, v3 ? (void *)&f->i3 : (void *)&f->i2)) {
+            if (parent) {
+                if (D3DRMFrame *pf = D3DRMFrame::from_unknown(parent)) {
+                    pf->del_child(&f->i2);
+                    pf->release();
+                }
+            }
+            f->release();
+            return E_INVALIDARG;
+        }
         return D3DRM_OK_;
     }
     HRESULT create_mesh(void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *m = new (std::nothrow) D3DRMMesh();
         if (!m) return E_OUTOFMEMORY;
         if (!d3drm_poke(out, (void *)m)) { m->Release(); return E_INVALIDARG; }
@@ -8973,7 +8980,6 @@ public:
     HRESULT create_mesh_builder(void **out, bool v3)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *b = new (std::nothrow) D3DRMMeshBuilder();
         if (!b) return E_OUTOFMEMORY;
         if (!d3drm_poke(out, v3 ? (void *)&b->i3 : (void *)&b->i2)) { b->i2.Release(); return E_INVALIDARG; }
@@ -8982,7 +8988,6 @@ public:
     HRESULT create_face(void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *f = new (std::nothrow) D3DRMFace();
         if (!f) return E_OUTOFMEMORY;
         if (!d3drm_poke(out, (void *)f)) { f->Release(); return E_INVALIDARG; }
@@ -8991,7 +8996,6 @@ public:
     HRESULT create_animation(void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *a = new (std::nothrow) D3DRMAnimation();
         if (!a) return E_OUTOFMEMORY;
         if (!d3drm_poke(out, (void *)a)) { a->Release(); return E_INVALIDARG; }
@@ -9000,7 +9004,6 @@ public:
     HRESULT create_animation_set(void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *s = new (std::nothrow) D3DRMAnimationSet();
         if (!s) return E_OUTOFMEMORY;
         if (!d3drm_poke(out, (void *)s)) { s->Release(); return E_INVALIDARG; }
@@ -9009,7 +9012,6 @@ public:
     HRESULT load_texture(const char *fn, void **out, int ver)
     {
         if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-        if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
         if (!fn) return (ver == 1) ? D3DRMERR_BADVALUE_ : D3DRMERR_FILENOTFOUND_;
         auto *t = new (std::nothrow) D3DRMTexture();
         if (!t) return E_OUTOFMEMORY;
@@ -9023,7 +9025,6 @@ public:
     HRESULT create_texture(D3DRMIMAGE_ *img, void **out, bool v3)
     {
         if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-        if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
         auto *t = new (std::nothrow) D3DRMTexture();
         if (!t) return E_OUTOFMEMORY;
         attach_texture(t);
@@ -9050,7 +9051,6 @@ public:
     HRESULT create_light(DWORD type, D3DCOLOR color, void **out)
     {
         if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-        if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
         if (type > 4) return D3DRMERR_BADVALUE_;
         auto *lt = new (std::nothrow) D3DRMLight(type, color);
         if (!lt) return E_OUTOFMEMORY;
@@ -9060,7 +9060,6 @@ public:
     HRESULT create_material(D3DVALUE power, void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *m = new (std::nothrow) D3DRMMaterial(power);
         if (!m) return E_OUTOFMEMORY;
         if (!d3drm_poke(out, (void *)m)) { m->Release(); return E_INVALIDARG; }
@@ -9069,7 +9068,6 @@ public:
     HRESULT create_device(DWORD w, DWORD h, void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *d = new (std::nothrow) D3DRMDevice();
         if (!d) return E_OUTOFMEMORY;
         HRESULT hr = d->i3.Init(w, h);
@@ -9081,7 +9079,6 @@ public:
     HRESULT create_viewport(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h, void **out, bool v2)
     {
         if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-        if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
         auto *vp = new (std::nothrow) D3DRMViewport();
         if (!vp) return E_OUTOFMEMORY;
         HRESULT hr = vp->init_impl(dev, cam, x, y, w, h);
@@ -9094,7 +9091,6 @@ public:
                         D3DVALUE ou, D3DVALUE ov, D3DVALUE su, D3DVALUE sv, void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *w = new (std::nothrow) D3DRMWrap();
         if (!w) return E_OUTOFMEMORY;
         HRESULT hr = w->Init(type, ref, ox, oy, oz, dx, dy, dz, ux, uy, uz, ou, ov, su, sv);
@@ -9105,7 +9101,6 @@ public:
     HRESULT create_user_visual(D3DRMUSERVISUALCALLBACK_ cb, void *ctx, void **out)
     {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-        if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
         auto *u = new (std::nothrow) D3DRMUserVisual();
         if (!u) return E_OUTOFMEMORY;
         HRESULT hr = u->Init(cb, ctx);
@@ -9364,7 +9359,6 @@ public:
         HRESULT WINAPI CreateShadow(tt::IUnknown *vis, ID3DRMLight *lt, D3DVALUE px, D3DVALUE py, D3DVALUE pz, D3DVALUE nx, D3DVALUE ny, D3DVALUE nz, void **out) override
         {
             if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-            if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
             if (!vis || !lt) return D3DRMERR_BADOBJECT_;
             auto *sh = new (std::nothrow) D3DRMShadow();
             if (!sh) return E_OUTOFMEMORY;
@@ -9380,7 +9374,6 @@ public:
         HRESULT WINAPI LoadTextureFromResource(HANDLE hrsrc, void **out) override
         {
             if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-            if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
             if (!hrsrc) return D3DRMERR_BADVALUE_;
             auto *t = new (std::nothrow) D3DRMTexture();
             if (!t) return E_OUTOFMEMORY;
@@ -9455,7 +9448,6 @@ public:
         HRESULT WINAPI LoadTextureFromResource(HANDLE hmod, const char *name, const char *type, void **out) override
         {
             if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-            if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
             if (!name || !type) return D3DRMERR_BADVALUE_;
             using find_t = HANDLE (WINAPI *)(HANDLE, const char *, const char *);
             static void *s_find = nullptr;
@@ -9482,7 +9474,6 @@ public:
         HRESULT WINAPI CreateProgressiveMesh(void **out) override
         {
             if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-            if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
             auto *pm = new (std::nothrow) D3DRMProgressiveMesh();
             if (!pm) return E_OUTOFMEMORY;
             if (!d3drm_poke(out, (void *)pm)) { pm->Release(); return D3DRMERR_BADVALUE_; }
@@ -9533,7 +9524,6 @@ public:
         HRESULT WINAPI CreateClippedVisual(tt::IUnknown *vis, void **out) override
         {
             if (!tt_probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
-            if (!d3drm_poke(out, (void *)nullptr)) return D3DRMERR_BADVALUE_;
             if (!vis) return D3DRMERR_BADOBJECT_;
             auto *cv = new (std::nothrow) D3DRMClippedVisual();
             if (!cv) return E_OUTOFMEMORY;
@@ -9881,7 +9871,6 @@ static D3DVECTOR_ *WINAPI tt_D3DRMVectorRotate(D3DVECTOR_ *ret, D3DVECTOR_ *x, D
 static HRESULT WINAPI tt_Direct3DRMCreate(void **out)
 {
     if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
-    if (!d3drm_poke(out, (void *)nullptr)) return E_INVALIDARG;
     auto *rm = new (std::nothrow) Direct3DRM();
     if (!rm) return E_OUTOFMEMORY;
     if (!d3drm_poke(out, (void *)&rm->i1)) { rm->i1.Release(); return E_INVALIDARG; }

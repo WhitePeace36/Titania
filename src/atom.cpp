@@ -676,7 +676,8 @@ void tt_atom_test_claim(uint32_t fake_cookie)
 }
 
 
-static WINAPI NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
+struct SharedAtomKey { char16_t name[MAX_ATOM_LEN]; uint16_t len; uint32_t hash; };
+static WINAPI NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom, SharedAtomKey *key_out = nullptr)
 {
     char16_t snap[MAX_ATOM_LEN + 1];
     const WCHAR *use = name;
@@ -694,6 +695,11 @@ static WINAPI NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *a
     shared_table *t = &f->t[which];
     const char16_t *n = snap;
     uint32_t h = name_hash(n, len);
+    if (key_out) {
+        memcpy(key_out->name, n, len * sizeof(char16_t));
+        key_out->len = (uint16_t)len;
+        key_out->hash = h;
+    }
     shared_lock l(f);
     uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
     int i = shared_lookup(f, which, first, n, len, h);
@@ -825,6 +831,29 @@ static WINAPI NTST shared_delete(int which, ATOM_ a)
         if (idx->free_top < MAX_ATOMS) idx->free_stack[idx->free_top++] = slot;
     }
     return ST_SUCCESS;
+}
+static void shared_delete_if(int which, ATOM_ a, const SharedAtomKey &key)
+{
+    if (a < MAXINTATOM_) return;
+    shared_file *f = shared_map();
+    if (!f) return;
+    shared_lock l(f);
+    shared_idx_ensure(f, which);
+    shared_table *t = &f->t[which];
+    shared_entry *e = shared_slot(t, which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, a);
+    uint16_t slot = (uint16_t)(a - MAXINTATOM_);
+    if (!e || e->pinned || t->hash[slot] != key.hash || e->len != key.len ||
+        !same_name(e->name, key.name, key.len))
+        return;
+    shared_seq_guard sg(t);
+    uint32_t next_refs = e->refs - 1;
+    __atomic_store_n(&e->refs, next_refs, __ATOMIC_RELEASE);
+    if (!next_refs) {
+        shared_index *idx = &f->idx[which];
+        shared_idx_unlink(idx, t->hash[slot], slot);
+        t->hash[slot] = 0;
+        if (idx->free_top < MAX_ATOMS) idx->free_stack[idx->free_top++] = slot;
+    }
 }
 static WINAPI __attribute__((noinline, cold)) bool shared_info_slow(shared_file *f, int which, uint32_t first, ATOM_ a, char16_t *name, size_t *len, ULONG *refs, ULONG *pinned)
 {
@@ -1038,9 +1067,10 @@ static WINAPI NTST tt_NtAddAtom(const WCHAR *name, ULONG bytes, ATOM_ *atom)
     if (atom && !tt_probe_write_range(atom, sizeof *atom, &pst)) return (NTST)pst;
     if ((uintptr_t)name >= 0x10000 && bytes && !tt_probe_read_range(name, bytes, &pst)) return (NTST)pst;
     ATOM_ out = 0;
-    NTST st = shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out);
+    SharedAtomKey key = {};
+    NTST st = shared_add(0, name, (uintptr_t)name < 0x10000 ? 0 : bytes / 2, &out, &key);
     if (st == ST_SUCCESS && atom && !tt_poke_copy(atom, &out, sizeof out)) {
-        if (out >= MAXINTATOM_) shared_delete(0, out);
+        shared_delete_if(0, out, key);
         return (NTST)0xC0000005u;
     }
     return st;
