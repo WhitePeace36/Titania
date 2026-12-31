@@ -7,6 +7,7 @@
 #ifndef TT_UTIL_LRU_MAP_H
 #define TT_UTIL_LRU_MAP_H
 
+#include "try_alloc.h"
 #include <iterator>
 #include <list>
 #include <stddef.h>
@@ -59,6 +60,29 @@ public:
         auto lit = std::prev(order_.end());
         auto r = map_.emplace(k, Entry{ std::move(v), lit });
         return r.first->second.val;
+    }
+
+    bool try_put(const K &k, const V &v, size_t max_entries, size_t extra_bytes = 0)
+    {
+        auto it = map_.find(k);
+        if (it != map_.end()) {
+            if (extra_bytes && !tt::try_alloc_probe(extra_bytes)) return false;
+            it->second.val = v;
+            order_.splice(order_.end(), order_, it->second.it);
+            return true;
+        }
+        size_t list_extra = 0;
+        if (__builtin_add_overflow(sizeof(K) + 64u, extra_bytes, &list_extra) ||
+            !tt::try_hash_insert_probe(map_, list_extra))
+            return false;
+        while (max_entries && map_.size() >= max_entries && !order_.empty()) {
+            map_.erase(order_.front());
+            order_.pop_front();
+        }
+        order_.push_back(k);
+        auto lit = std::prev(order_.end());
+        map_.emplace(k, Entry{ v, lit });
+        return true;
     }
 
     V &get_or_insert(const K &k, V def, size_t max_entries)

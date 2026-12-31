@@ -370,6 +370,25 @@ static void test_urlmon_securl_lru(void)
     hr = IInternetSecurityManager_MapUrlToZone(sm, L"https://host0.example.test/path/0", &zone, 0);
     CHECK(hr == S_OK && zone == URLZONE_INTERNET);
 
+    /* Long URL (>8 KiB): exercises try_put overflow-checked payload probe + try_str_reserve hit copy */
+    {
+        WCHAR *big_url = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, 10000 * sizeof(WCHAR));
+        CHECK(big_url != NULL);
+        if (big_url) {
+            const WCHAR prefix[] = L"https://longhost.example.test/";
+            int plen = (int)(sizeof(prefix) / sizeof(prefix[0]) - 1);
+            memcpy(big_url, prefix, (size_t)plen * sizeof(WCHAR));
+            for (int i = plen; i < 9000; i++) big_url[i] = (WCHAR)(L'a' + (i % 26));
+            big_url[9000] = 0;
+            for (int rep = 0; rep < 3; rep++) {
+                zone = 0xFFFFFFFFu;
+                hr = IInternetSecurityManager_MapUrlToZone(sm, big_url, &zone, 0);
+                CHECK(hr == S_OK && zone == URLZONE_INTERNET);
+            }
+            HeapFree(GetProcessHeap(), 0, big_url);
+        }
+    }
+
     IInternetSecurityManager_Release(sm);
     FreeLibrary(mod);
     CoUninitialize();

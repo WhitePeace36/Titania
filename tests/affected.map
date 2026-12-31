@@ -26863,6 +26863,7 @@ src/dsound_internal.h                  ^test_ph1_aud_mci_midi_xa2_1440\b
 src/audio.cpp                          ^test_ph1_aud_mci_midi_xa2_1440\b
 tests/test_ph1_aud_mci_midi_xa2_1440.c ^test_ph1_aud_mci_midi_xa2_1440\b
 src/util/counting_bloom.h              ^test_sib_ph1_cap_bloom_1440\b
+src/util/lru_map.h                     ^test_sib_ph1_cap_bloom_1440\b
 src/vulkan32.h                         ^test_sib_ph1_cap_bloom_1440\b
 src/controls.cpp                       ^test_sib_ph1_cap_bloom_1440\b
 src/scrollbar.cpp                      ^test_sib_ph1_cap_bloom_1440\b

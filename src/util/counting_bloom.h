@@ -31,7 +31,7 @@ struct CountingBloom {
     uint64_t words[WORDS] = {};
     uint32_t cnt[Bits] = {};
 
-    static inline uint64_t hash_key(uint64_t k)
+    static inline __attribute__((always_inline)) uint64_t hash_key(uint64_t k)
     {
         uint64_t x = k * 0x9e3779b97f4a7c15ull;
         x ^= x >> 33;
@@ -40,32 +40,45 @@ struct CountingBloom {
         return x;
     }
 
-    static inline size_t word_of(uint64_t h) { return (size_t)((h >> 12) & WORD_MASK); }
-    static inline unsigned bit0_of(uint64_t h) { return (unsigned)(h & 63u); }
-    static inline unsigned bit1_of(uint64_t h) { return (unsigned)((h >> 6) & 63u); }
-    static inline uint64_t mask_of(uint64_t h) { return (1ull << bit0_of(h)) | (1ull << bit1_of(h)); }
+    static inline __attribute__((always_inline)) size_t word_of(uint64_t h) { return (size_t)((h >> 12) & WORD_MASK); }
+    static inline __attribute__((always_inline)) unsigned bit0_of(uint64_t h) { return (unsigned)(h & 63u); }
+    static inline __attribute__((always_inline)) unsigned bit1_of(uint64_t h) { return (unsigned)((h >> 6) & 63u); }
+    static inline __attribute__((always_inline)) uint64_t mask_of(uint64_t h) { return (1ull << bit0_of(h)) | (1ull << bit1_of(h)); }
 
-    inline bool empty() const
+    inline __attribute__((always_inline)) bool empty() const
     {
         return __atomic_load_n(&count, __ATOMIC_ACQUIRE) == 0;
     }
 
-    inline bool may_match_hash(uint64_t h) const
+    inline __attribute__((always_inline)) bool may_match_hash(uint64_t h) const
     {
         if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
         uint64_t m = mask_of(h);
         return (__atomic_load_n(&words[word_of(h)], __ATOMIC_ACQUIRE) & m) == m;
     }
 
-    inline bool may_match_hash_seq_cst(uint64_t h) const
+    inline __attribute__((always_inline)) bool may_match_hash_seq_cst(uint64_t h) const
     {
         if (!__atomic_load_n(&count, __ATOMIC_SEQ_CST)) return false;
         uint64_t m = mask_of(h);
         return (__atomic_load_n(&words[word_of(h)], __ATOMIC_ACQUIRE) & m) == m;
     }
 
-    inline bool may_match(uint64_t k) const { return may_match_hash(hash_key(k)); }
-    inline bool may_match_seq_cst(uint64_t k) const { return may_match_hash_seq_cst(hash_key(k)); }
+    inline __attribute__((always_inline)) bool may_match(uint64_t k) const
+    {
+        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
+        uint64_t h = hash_key(k);
+        uint64_t m = mask_of(h);
+        return (__atomic_load_n(&words[word_of(h)], __ATOMIC_ACQUIRE) & m) == m;
+    }
+
+    inline __attribute__((always_inline)) bool may_match_seq_cst(uint64_t k) const
+    {
+        if (!__atomic_load_n(&count, __ATOMIC_SEQ_CST)) return false;
+        uint64_t h = hash_key(k);
+        uint64_t m = mask_of(h);
+        return (__atomic_load_n(&words[word_of(h)], __ATOMIC_ACQUIRE) & m) == m;
+    }
 
     template <int CountOrder = __ATOMIC_RELEASE>
     inline void add_hash_impl(uint64_t h)

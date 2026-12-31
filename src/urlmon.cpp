@@ -4702,7 +4702,12 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
             securl_cache_.clear();
             securl_cache_gen_ = ns_gen;
         }
-        if (std::u16string *cached = securl_cache_.find(raw_url)) { resolved = *cached; hit = true; }
+        if (std::u16string *cached = securl_cache_.find(raw_url)) {
+            if (tt::try_str_reserve(resolved, cached->size())) {
+                resolved = *cached;
+                hit = true;
+            }
+        }
         pthread_mutex_unlock(&lock_);
         if (!hit) {
             resolve_pluggable_security_url(raw_url, 2 /* PSU_SECURITY_URL_ONLY */, resolved);
@@ -4713,7 +4718,13 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
                     securl_cache_.clear();
                     securl_cache_gen_ = cur_gen;
                 }
-                securl_cache_.put(raw_url, resolved, SECURL_CACHE_MAX);
+                size_t n1 = 0, n2 = 0, n3 = 0, total_chars = 0, extra = 0;
+                if (!__builtin_add_overflow(raw_url.size(), (size_t)1u, &n1) &&
+                    !__builtin_mul_overflow(n1, (size_t)2u, &n2) &&
+                    !__builtin_add_overflow(resolved.size(), (size_t)1u, &n3) &&
+                    !__builtin_add_overflow(n2, n3, &total_chars) &&
+                    !__builtin_mul_overflow(total_chars, sizeof(char16_t), &extra))
+                    securl_cache_.try_put(raw_url, resolved, SECURL_CACHE_MAX, extra);
             }
             pthread_mutex_unlock(&lock_);
         }
