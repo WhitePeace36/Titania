@@ -204,6 +204,15 @@ struct ComSlot {
     explicit operator bool() const { return node != nullptr; }
 };
 
+template <class T>
+static inline void drain_slot(ComSlot<T> &slot)
+{
+    if (auto *n = slot.take()) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        n->release();
+    }
+}
+
 inline HRESULT hr_from_win32(DWORD e)
 {
     return e ? (HRESULT)((e & 0xFFFFu) | 0x80070000u) : S_OK;
@@ -312,7 +321,16 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     AsyncInfoTearOff<CompletedBoolOp> info{this};
 
     CompletedBoolOp(HRESULT h, BYTE r) : hr(h), result(r) {}
-    ~CompletedBoolOp() { completed.reset(); pthread_mutex_destroy(&mu); }
+    ~CompletedBoolOp() { pthread_mutex_destroy(&mu); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CompletedBoolOp *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_slot(self->completed);
+        retry.end();
+        delete self;
+    }
 
     bool is_closed()
     {
@@ -349,7 +367,7 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IAsyncOpBool, &IID_IAsyncInfo }); }
@@ -442,7 +460,18 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         if (!op && bn) bn->release();
         return op;
     }
-    ~CompletedBufOp() { result.reset(); progress.reset(); completed.reset(); pthread_mutex_destroy(&mu); }
+    ~CompletedBufOp() { pthread_mutex_destroy(&mu); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CompletedBufOp *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_slot(self->result);
+        drain_slot(self->progress);
+        drain_slot(self->completed);
+        retry.end();
+        delete self;
+    }
 
     bool is_closed()
     {
@@ -486,7 +515,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IAsyncOpProgBuf, &IID_IAsyncInfo }); }
@@ -628,7 +657,17 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     AsyncInfoTearOff<CompletedU32Op> info{this};
 
     CompletedU32Op(HRESULT h, uint32_t v) : hr(h), result(v) {}
-    ~CompletedU32Op() { progress.reset(); completed.reset(); pthread_mutex_destroy(&mu); }
+    ~CompletedU32Op() { pthread_mutex_destroy(&mu); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CompletedU32Op *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_slot(self->progress);
+        drain_slot(self->completed);
+        retry.end();
+        delete self;
+    }
 
     bool is_closed()
     {
@@ -669,7 +708,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IAsyncOpProgU32, &IID_IAsyncInfo }); }
@@ -847,7 +886,16 @@ struct PositionedInputStream final : IInputStream_ {
         : stm(node), shared_io_mu(std::move(io_mu)), pos(off)
     {
     }
-    ~PositionedInputStream() { stm.reset(); pthread_mutex_destroy(&mu); }
+    ~PositionedInputStream() { pthread_mutex_destroy(&mu); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PositionedInputStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_slot(self->stm);
+        retry.end();
+        delete self;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -868,7 +916,7 @@ struct PositionedInputStream final : IInputStream_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IInputStream, &IID_IClosable }); }
@@ -989,7 +1037,16 @@ struct PositionedOutputStream final : IOutputStream_ {
         : stm(node), shared_io_mu(std::move(io_mu)), pos(off)
     {
     }
-    ~PositionedOutputStream() { stm.reset(); pthread_mutex_destroy(&mu); }
+    ~PositionedOutputStream() { pthread_mutex_destroy(&mu); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PositionedOutputStream *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_slot(self->stm);
+        retry.end();
+        delete self;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1010,7 +1067,7 @@ struct PositionedOutputStream final : IOutputStream_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { &IID_IOutputStream, &IID_IClosable }); }
@@ -1141,6 +1198,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     bool can_write = true;
     bool is_file = false;
     bool closed = false;
+    bool unpublished = false;
 
     struct InputTearOff final : IInputStream_ {
         RandomAccessStreamObj *p;
@@ -1222,9 +1280,20 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     }
     ~RandomAccessStreamObj()
     {
-        unpublish();
-        stm.reset();
         pthread_mutex_destroy(&mu);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<RandomAccessStreamObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->unpublished) {
+            self->unpublished = true;
+            self->unpublish();
+        }
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_slot(self->stm);
+        retry.end();
+        delete self;
     }
 
     bool publish()
@@ -1298,10 +1367,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_COLD({
-            unpublish();
-            delete this;
-        });
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override

@@ -8043,7 +8043,81 @@ public:
     HRESULT WINAPI SetColorKey(DWORD c) override;
     HRESULT WINAPI GetColorKey(DWORD *c) override;
 };
-class AllocPresenterImpl final : public tt::AggCom<AllocPresenterImpl, IVMRSurfaceAllocator_> {
+template <class Ptr>
+static inline void drain_shared(Ptr &slot)
+{
+    if (slot) {
+        Ptr tmp;
+        tmp.swap(slot);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tmp.reset();
+    }
+}
+
+template <class Derived, class I> class AggComDestroy : public I {
+    struct InnerUnk final : tt::IUnknown {
+        AggComDestroy *self_;
+        explicit InnerUnk(AggComDestroy *s) : self_(s) {}
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return static_cast<Derived *>(self_)->inner_qi(g, out);
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
+    };
+    LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) release_cold(uintptr_t self, uintptr_t o_raw)
+    {
+        if (auto *o = reinterpret_cast<tt::IUnknown *>(o_raw))
+            return tt::com_agg_cold<>::release(o);
+        Derived::destroy(static_cast<Derived *>(reinterpret_cast<AggComDestroy *>(self)));
+        return 0;
+    }
+public:
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<I *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return static_cast<Derived *>(this)->inner_qi(g, out);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
+        return inner_addref();
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        tt::IUnknown *o = outer_;
+        if (__builtin_expect(o == nullptr, 1)) {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(r != 0, 1)) return (ULONG)r;
+        }
+        return (ULONG)TT_COLD_CALL(release_cold, this, o);
+    }
+};
+
+class AllocPresenterImpl final : public AggComDestroy<AllocPresenterImpl, IVMRSurfaceAllocator_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<tt::IUnknown> notify_;
@@ -8064,10 +8138,18 @@ public:
 
     ~AllocPresenterImpl()
     {
-        surf_.reset();
-        ddraw_.reset();
-        notify_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AllocPresenterImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_shared(self->surf_);
+        drain_shared(self->ddraw_);
+        drain_shared(self->notify_);
+        retry.end();
+        delete self;
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
@@ -9064,7 +9146,7 @@ HRESULT WINAPI FilterDataTearOff::QueryInterface(const GUID &iid, void **out) { 
 ULONG WINAPI FilterDataTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI FilterDataTearOff::Release() { return owner_->Release(); }
 
-class SeekingPassThruImpl final : public tt::AggCom<SeekingPassThruImpl, ISeekingPassThru_> {
+class SeekingPassThruImpl final : public AggComDestroy<SeekingPassThruImpl, ISeekingPassThru_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IPin_> pin_;
@@ -9075,8 +9157,16 @@ public:
 
     ~SeekingPassThruImpl()
     {
-        pin_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SeekingPassThruImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_shared(self->pin_);
+        retry.end();
+        delete self;
     }
 
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -9472,69 +9562,6 @@ protected:
             ds::w32.CloseHandle(apc_thread_);
             apc_thread_ = nullptr;
         }
-    }
-};
-
-template <class Derived, class I> class AggComDestroy : public I {
-    struct InnerUnk final : tt::IUnknown {
-        AggComDestroy *self_;
-        explicit InnerUnk(AggComDestroy *s) : self_(s) {}
-        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
-        {
-            GUID g{};
-            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-            if (g == IID_IUnknown) {
-                self_->inner_addref();
-                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
-            }
-            return static_cast<Derived *>(self_)->inner_qi(g, out);
-        }
-        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
-        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
-    };
-    LONG refs_ = 1;
-    tt::IUnknown *outer_ = nullptr;
-    InnerUnk inner_{ this };
-    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) release_cold(uintptr_t self, uintptr_t o_raw)
-    {
-        if (auto *o = reinterpret_cast<tt::IUnknown *>(o_raw))
-            return tt::com_agg_cold<>::release(o);
-        Derived::destroy(static_cast<Derived *>(reinterpret_cast<AggComDestroy *>(self)));
-        return 0;
-    }
-public:
-    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
-    tt::IUnknown *outer() const { return outer_; }
-    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<I *>(this); }
-    tt::IUnknown *inner_unknown() { return &inner_; }
-    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG __attribute__((always_inline)) inner_release()
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
-        return (ULONG)r;
-    }
-    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
-    {
-        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
-        GUID g{};
-        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-        return static_cast<Derived *>(this)->inner_qi(g, out);
-    }
-    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
-    {
-        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
-            return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
-        return inner_addref();
-    }
-    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
-    {
-        tt::IUnknown *o = outer_;
-        if (__builtin_expect(o == nullptr, 1)) {
-            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-            if (__builtin_expect(r != 0, 1)) return (ULONG)r;
-        }
-        return (ULONG)TT_COLD_CALL(release_cold, this, o);
     }
 };
 
@@ -13186,18 +13213,23 @@ public:
     HRESULT WINAPI put_Audio(DWORD newVal) override;
 };
 
-class AMMultiMediaStreamImpl final : public tt::AggCom<AMMultiMediaStreamImpl, IAMMultiMediaStream_> {
+class AMMultiMediaStreamImpl final : public AggComDestroy<AMMultiMediaStreamImpl, IAMMultiMediaStream_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     STREAM_TYPE_ type_ = STREAMTYPE_READ_;
     STREAM_STATE_ state_ = STREAMSTATE_STOP_;
     DWORD flags_ = 0;
     bool initialized_ = false;
+    bool teardown_started_ = false;
+    bool cur_joined_mm_ = false;
+    bool cur_joined_fg_ = false;
     std::shared_ptr<IGraphBuilder_> graph_;
     std::shared_ptr<IMediaControl_> graph_mc_;
     std::shared_ptr<IMediaEventEx_> graph_me_;
     std::shared_ptr<MediaStreamFilterImpl> filter_;
     std::shared_ptr<IBaseFilter_> filter_bf_;
+    std::vector<std::shared_ptr<IAMMediaStream_>> teardown_streams_;
+    std::shared_ptr<IAMMediaStream_> cur_stream_;
     std::u16string filename_;
     DWORD video_state_ = 0, audio_state_ = 0;
     HANDLE eos_event_ = nullptr;   /* the graph's */
@@ -13205,25 +13237,59 @@ public:
 
     ~AMMultiMediaStreamImpl()
     {
-        inner_addref();   /* as in ~MediaStreamFilterImpl */
-        if (filter_) {
-            std::vector<std::shared_ptr<IAMMediaStream_>> snap;
-            pthread_mutex_lock(&filter_->lock_);
-            snap = filter_->streams_;
-            pthread_mutex_unlock(&filter_->lock_);
-            for (auto &s : snap) {
-                if (s) {
-                    s->JoinAMMultiMediaStream(nullptr);
-                    s->JoinFilterGraph(nullptr);
-                }
+        pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AMMultiMediaStreamImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->teardown_started_) {
+            self->teardown_started_ = true;
+            self->inner_addref();   /* as in ~MediaStreamFilterImpl */
+            if (self->filter_) {
+                pthread_mutex_lock(&self->filter_->lock_);
+                if (tt::try_vec_grow(self->teardown_streams_, self->filter_->streams_.size()))
+                    self->teardown_streams_ = self->filter_->streams_;
+                pthread_mutex_unlock(&self->filter_->lock_);
             }
         }
-        filter_bf_.reset();
-        filter_.reset();
-        graph_me_.reset();
-        graph_mc_.reset();
-        graph_.reset();
-        pthread_mutex_destroy(&lock_);
+        tt::UnwindUndo retry(self, destroy, false, true);
+        for (;;) {
+            if (!self->cur_stream_) {
+                if (self->teardown_streams_.empty()) break;
+                self->cur_stream_.swap(self->teardown_streams_.back());
+                self->teardown_streams_.pop_back();
+                self->cur_joined_mm_ = false;
+                self->cur_joined_fg_ = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            if (self->cur_stream_) {
+                if (!self->cur_joined_mm_) {
+                    self->cur_joined_mm_ = true;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (tt_probe_com_slots(self->cur_stream_.get(), { 11 }, false)) {
+                        tt::AppCall app;
+                        self->cur_stream_->JoinAMMultiMediaStream(nullptr);
+                    }
+                }
+                if (!self->cur_joined_fg_) {
+                    self->cur_joined_fg_ = true;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (tt_probe_com_slots(self->cur_stream_.get(), { 13 }, false)) {
+                        tt::AppCall app;
+                        self->cur_stream_->JoinFilterGraph(nullptr);
+                    }
+                }
+                drain_shared(self->cur_stream_);
+            }
+        }
+        drain_shared(self->filter_bf_);
+        drain_shared(self->filter_);
+        drain_shared(self->graph_me_);
+        drain_shared(self->graph_mc_);
+        drain_shared(self->graph_);
+        retry.end();
+        delete self;
     }
     /* the graph's event handle, which then is signalled at the end of the streams only (EC_COMPLETE) */
     static HANDLE graph_eos_event(IGraphBuilder_ *g)
@@ -17867,7 +17933,7 @@ HRESULT WINAPI DvdInfo2TearOff::GetDVDDirectory(WCHAR *path, ULONG size, ULONG *
     return size >= need ? S_OK : S_FALSE;
 }
 
-class DvdGraphBuilderImpl final : public tt::AggCom<DvdGraphBuilderImpl, IDvdGraphBuilder_> {
+class DvdGraphBuilderImpl final : public AggComDestroy<DvdGraphBuilderImpl, IDvdGraphBuilder_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IGraphBuilder_> graph_;
@@ -17875,9 +17941,17 @@ public:
 
     ~DvdGraphBuilderImpl()
     {
-        nav_.reset();
-        graph_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DvdGraphBuilderImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_shared(self->nav_);
+        drain_shared(self->graph_);
+        retry.end();
+        delete self;
     }
 
     HRESULT ensure_graph_and_nav(std::shared_ptr<IGraphBuilder_> *out_g, std::shared_ptr<IBaseFilter_> *out_n)
@@ -18676,7 +18750,7 @@ static void parse_avi_all_streams(const std::vector<BYTE> &buf,
     }
 }
 
-class MediaDetImpl final : public tt::AggCom<MediaDetImpl, IMediaDet_> {
+class MediaDetImpl final : public AggComDestroy<MediaDetImpl, IMediaDet_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IGraphBuilder_> graph_;
@@ -18689,11 +18763,25 @@ public:
 
     ~MediaDetImpl()
     {
-        streams_.clear();
-        stream_fps_.clear();
-        filter_.reset();
-        graph_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<MediaDetImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->streams_.empty()) {
+            std::shared_ptr<AM_MEDIA_TYPE> mt;
+            mt.swap(self->streams_.back());
+            self->streams_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            mt.reset();
+        }
+        self->stream_fps_.clear();
+        drain_shared(self->filter_);
+        drain_shared(self->graph_);
+        retry.end();
+        delete self;
     }
 
     static void scan_filter_streams(IBaseFilter_ *flt,
@@ -20846,7 +20934,7 @@ static HWND wmp_create_host_window(HWND parent, const RECT &rc)
                  rc.left, rc.top, w, h, parent, nullptr, nullptr, nullptr);
 }
 
-class WindowsMediaPlayerImpl final : public tt::AggCom<WindowsMediaPlayerImpl, IWMPPlayer4_> {
+class WindowsMediaPlayerImpl final : public AggComDestroy<WindowsMediaPlayerImpl, IWMPPlayer4_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string url_;
@@ -20904,20 +20992,44 @@ public:
 
     ~WindowsMediaPlayerImpl()
     {
-        destroy_host_window();
-        cur_playlist_.reset();
-        cur_media_.reset();
-        media_col_.reset();
-        playlist_col_.reset();
-        cdrom_col_.reset();
-        closed_cap_.reset();
-        err_obj_.reset();
-        dvd_obj_.reset();
-        player_app_.reset();
-        client_site_.reset();
-        moniker_.reset();
-        advises_.clear();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WindowsMediaPlayerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        self->destroy_host_window();
+        drain_shared(self->cur_playlist_);
+        drain_shared(self->cur_media_);
+        drain_shared(self->media_col_);
+        drain_shared(self->playlist_col_);
+        drain_shared(self->cdrom_col_);
+        drain_shared(self->closed_cap_);
+        drain_shared(self->err_obj_);
+        drain_shared(self->dvd_obj_);
+        drain_shared(self->player_app_);
+        drain_shared(self->client_site_);
+        drain_shared(self->moniker_);
+        while (!self->advises_.empty()) {
+            std::shared_ptr<tt::IUnknown> s;
+            s.swap(self->advises_.back().sink);
+            self->advises_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s.reset();
+        }
+        for (auto &cp : self->cps_) {
+            while (!cp.sinks_.empty()) {
+                auto it = cp.sinks_.begin();
+                std::shared_ptr<tt::IUnknown> s;
+                s.swap(it->second);
+                cp.sinks_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                s.reset();
+            }
+        }
+        retry.end();
+        delete self;
     }
 
     void destroy_host_window()

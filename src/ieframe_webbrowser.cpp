@@ -24,6 +24,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
@@ -5491,41 +5492,65 @@ public:
 
     ~WebBrowserImpl()
     {
+        pthread_mutex_destroy(&mshtml_mu_);
+        pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WebBrowserImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
         HWND h = nullptr;
         bool dec_net = false;
         std::shared_ptr<NavFetchJob> old_fetch;
         {
-            tt::ScopedLock lk(mu_);
-            h = hwnd_;
-            hwnd_ = nullptr;
-            old_fetch = std::move(active_fetch_);
-            if (has_net_session_) { has_net_session_ = false; dec_net = true; }
+            tt::ScopedLock lk(self->mu_);
+            h = self->hwnd_;
+            self->hwnd_ = nullptr;
+            old_fetch = std::move(self->active_fetch_);
+            if (self->has_net_session_) { self->has_net_session_ = false; dec_net = true; }
         }
-        cancel_fetch_job(old_fetch);
-        if (h) destroy_wb_window(h);
         if (dec_net) tt_ieframe_net_session_count(2);
-        ole_advises_.clear();
-        event_sinks_.clear();
-        prop_sinks_.clear();
-        view_sink_.reset();
-        site_.reset();
-        saved_site_.reset();
-        container_.reset();
-        container_olecmd_.reset();
-        inplace_site_.reset();
-        inplace_site_ex_.reset();
-        frame_.reset();
-        ui_window_.reset();
-        control_site_.reset();
-        host_ui_.reset();
-        host_ui2_.reset();
-        host_sp_.reset();
-        host_ambient_.reset();
-        mshtml_loc_.reset();
-        mshtml_win_.reset();
-        mshtml_doc_.reset();
-        pthread_mutex_destroy(&mshtml_mu_);
-        pthread_mutex_destroy(&mu_);
+        cancel_fetch_job(old_fetch);
+        old_fetch.reset();
+        if (h) destroy_wb_window(h);
+        auto drop_vec = [](auto &vec) {
+            while (!vec.empty()) {
+                auto *n = vec.back().second.detach();
+                vec.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+        };
+        auto drop_sg = [](auto &sg) {
+            if (auto *n = sg.detach()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+        };
+        drop_vec(self->ole_advises_);
+        drop_vec(self->event_sinks_);
+        drop_vec(self->prop_sinks_);
+        drop_sg(self->view_sink_);
+        drop_sg(self->site_);
+        drop_sg(self->saved_site_);
+        drop_sg(self->container_);
+        drop_sg(self->container_olecmd_);
+        drop_sg(self->inplace_site_);
+        drop_sg(self->inplace_site_ex_);
+        drop_sg(self->frame_);
+        drop_sg(self->ui_window_);
+        drop_sg(self->control_site_);
+        drop_sg(self->host_ui_);
+        drop_sg(self->host_ui2_);
+        drop_sg(self->host_sp_);
+        drop_sg(self->host_ambient_);
+        drop_sg(self->mshtml_loc_);
+        drop_sg(self->mshtml_win_);
+        drop_sg(self->mshtml_doc_);
+        retry.end();
+        delete self;
     }
 
     /* Aggregatable IUnknown helpers with CAS try_inner_addref() */
@@ -5544,7 +5569,7 @@ public:
     ULONG inner_release()
     {
         LONG r = __atomic_sub_fetch(&inner_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 

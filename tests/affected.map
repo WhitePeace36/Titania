@@ -27053,3 +27053,9 @@ src/msctf.cpp                          ^test_h66_p0_dlk1_1440\b
 src/ddraw.cpp                          ^test_h66_p0_dlk1_1440\b
 src/combase_winrt_co_ext.cpp           ^test_h66_p0_dlk1_1440\b
 tests/test_h66_p0_dlk1_1440.c          ^test_h66_p0_dlk1_1440\b
+src/ieframe_webbrowser.cpp             ^test_h66_p1_dlk2_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h66_p1_dlk2_1440\b
+src/shcore_ext.cpp                     ^test_h66_p1_dlk2_1440\b
+src/urlmon.cpp                         ^test_h66_p1_dlk2_1440\b
+src/dshow_classes.cpp                  ^test_h66_p1_dlk2_1440\b
+tests/test_h66_p1_dlk2_1440.c          ^test_h66_p1_dlk2_1440\b

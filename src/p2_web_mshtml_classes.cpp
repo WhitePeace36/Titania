@@ -28,6 +28,7 @@
 #include "mshtml_internal.h"
 #include "mshtml_text.h"
 #include "com_moniker.h"
+#include "util/com_cold.h"
 #include "util/str_conv.h"
 #include "util/io_threads.h"
 #include "util/guest_probe.h"
@@ -386,6 +387,80 @@ inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
     }
     return std::shared_ptr<T>(p, [](T *q) { if (q && !tt_unwind_ending) tt::com_release_safe(q); }, MshPreallocAlloc<char>(cb));
 }
+
+template <class Ptr>
+static inline void drain_sp(Ptr &slot)
+{
+    if (slot) {
+        Ptr tmp;
+        tmp.swap(slot);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tmp.reset();
+    }
+}
+
+template <class Derived, class I> class AggComDestroy : public I {
+    struct InnerUnk final : tt::IUnknown {
+        AggComDestroy *self_;
+        explicit InnerUnk(AggComDestroy *s) : self_(s) {}
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+        {
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (g == IID_IUnknown) {
+                self_->inner_addref();
+                return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+            }
+            return static_cast<Derived *>(self_)->inner_qi(g, out);
+        }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
+    };
+    LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) release_cold(uintptr_t self, uintptr_t o_raw)
+    {
+        if (auto *o = reinterpret_cast<tt::IUnknown *>(o_raw))
+            return tt::com_agg_cold<>::release(o);
+        Derived::destroy(static_cast<Derived *>(reinterpret_cast<AggComDestroy *>(self)));
+        return 0;
+    }
+public:
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<I *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tt::IUnknown *o = outer_) return tt_com_outer_qi(o, tt_refiid_ptr(iid), out);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        return static_cast<Derived *>(this)->inner_qi(g, out);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
+    {
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return (ULONG)TT_COLD_CALL(tt::com_agg_cold<>::addref, o, 0);
+        return inner_addref();
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        tt::IUnknown *o = outer_;
+        if (__builtin_expect(o == nullptr, 1)) {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(r != 0, 1)) return (ULONG)r;
+        }
+        return (ULONG)TT_COLD_CALL(release_cold, this, o);
+    }
+};
 
 inline bool probe_com_obj(const void *p, size_t min_slots = 3)
 {
@@ -4401,6 +4476,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     bool                    is_xmlview_ = false;
     bool                    is_fragment_ = false;
     bool                    is_detached_ = false;
+    bool                    dom_closed_ = false;
     bool                    body_onload_fired_ = false;
     DWORD                   next_sink_cookie_ = 0;
     struct DocEventSink {
@@ -4447,25 +4523,6 @@ public:
 
     ~HtmlDocumentObj()
     {
-        tt_mshtml::tt_mshtml_window_clear_timers_for_token(doc_token_);
-        tt_mshtml::tt_mshtml_unregister_doc_host(doc_token_);
-        tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
-        reset_script_host();
-        tt_mshtml::tt_mshtml_dom_detach_host(dom_tree_);
-        if (owned_window_) {
-            tt_mshtml::tt_mshtml_detach_owned_window(owned_window_);
-            owned_window_ = nullptr;
-        }
-        event_stack_.clear();
-        active_elem_.reset();
-        doc_ev_store_.reset();
-        doc_ext_.reset();
-        dom_tree_.reset();
-        event_sinks_.clear();
-        prop_sinks_.clear();
-        site_.reset();
-        client_site_.reset();
-        cur_moniker_.reset();
         pthread_mutex_destroy(&mu_);
     }
 
@@ -4711,20 +4768,64 @@ public:
     {
         auto *self = static_cast<HtmlDocumentObj *>(p);
         if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
         if (self->doc_ext_) {
-            tt::UnwindUndo retry(self, destroy);
             self->doc_ext_->pre_destroy();
-            auto ext = std::move(self->doc_ext_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            retry.end();
+            drain_sp(self->doc_ext_);
         }
+        if (uintptr_t tok = self->doc_token_) {
+            self->doc_token_ = 0;
+            tt_mshtml::tt_mshtml_window_clear_timers_for_token(tok);
+            tt_mshtml::tt_mshtml_unregister_doc_host(tok);
+        }
+        if (!self->dom_closed_) {
+            self->dom_closed_ = true;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_mshtml::tt_mshtml_dom_close_activex(self->dom_tree_);
+        }
+        self->reset_script_host();
+        tt_mshtml::tt_mshtml_dom_detach_host(self->dom_tree_);
+        if (void *w = self->owned_window_) {
+            self->owned_window_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_mshtml::tt_mshtml_detach_owned_window(w);
+        }
+        while (!self->event_stack_.empty()) {
+            std::shared_ptr<tt_mshtml::EventData> ev;
+            ev.swap(self->event_stack_.back());
+            self->event_stack_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            ev.reset();
+        }
+        drain_sp(self->active_elem_);
+        drain_sp(self->doc_ev_store_);
+        drain_sp(self->dom_tree_);
+        drain_sp(self->frame_nav_hook_);
+        while (!self->event_sinks_.empty()) {
+            std::shared_ptr<IDispatch> s;
+            s.swap(self->event_sinks_.back().sink);
+            self->event_sinks_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s.reset();
+        }
+        while (!self->prop_sinks_.empty()) {
+            std::shared_ptr<IPropertyNotifySink_m> s;
+            s.swap(self->prop_sinks_.back().second);
+            self->prop_sinks_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            s.reset();
+        }
+        drain_sp(self->site_);
+        drain_sp(self->client_site_);
+        drain_sp(self->cur_moniker_);
+        retry.end();
         delete self;
     }
     ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG inner_release()
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -5546,9 +5647,17 @@ public:
     HtmlPopupObj() : site_sub_(this) {}
     ~HtmlPopupObj()
     {
-        doc_.reset();
-        site_.reset();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<HtmlPopupObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_sp(self->doc_);
+        drain_sp(self->site_);
+        retry.end();
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -5568,7 +5677,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
@@ -6407,7 +6516,7 @@ static HRESULT mshtml_proto_query_info(ProtoKind kind, DWORD QueryOption,
     }
 }
 
-class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> {
+class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_m> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     ProtoKind kind_;
@@ -8024,11 +8133,46 @@ public:
     }
     ~ProtocolObj()
     {
-        http_stop_worker();
-        filter_sink_.reset();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
         if (kind_ != ProtoKind::About) ::tt_urlmon_obj_release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ProtocolObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        HANDLE hTh = nullptr;
+        DWORD wtid = 0;
+        HttpHandles *old_h = nullptr;
+        {
+            tt::ScopedLock lk2(self->mu_);
+            self->aborted_ = true;
+            self->http_active_ = false;
+            self->http_result_reported_ = false;
+            self->data_ = tt::TryBuf{};
+            self->post_body_ = tt::TryBuf{};
+            self->pos_ = 0;
+            hTh = self->worker_thread_; self->worker_thread_ = nullptr;
+            wtid = self->worker_tid_; self->worker_tid_ = 0;
+            old_h = self->http_handles_; self->http_handles_ = nullptr;
+            pthread_cond_broadcast(&self->cv_);
+        }
+        if (old_h) { old_h->close_now(); old_h->drop(); }
+        if (hTh) {
+            auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+            auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+            auto ch    = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (!tt_process_only_exiter() && wfso && (!gctid || gctid() != wtid)) wfso(hTh, 0xFFFFFFFFu /* INFINITE */);
+            if (ch) ch(hTh);
+        }
+        drain_sp(self->http_sink_);
+        drain_sp(self->http_neg_);
+        drain_sp(self->post_stream_);
+        drain_sp(self->filter_sink_);
+        self->http_cleanup_cache_file();
+        retry.end();
+        delete self;
     }
 
     HRESULT inner_qi(const GUID &riid, void **ppv)
@@ -9039,9 +9183,23 @@ public:
     PropertyPageObj(const GUID &clsid, const WCHAR *title) : clsid_(clsid), title_(title), disp_(this) {}
     ~PropertyPageObj()
     {
-        page_site_.reset();
-        objects_.clear();
         pthread_mutex_destroy(&mu_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<PropertyPageObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_sp(self->page_site_);
+        while (!self->objects_.empty()) {
+            std::shared_ptr<tt::IUnknown> o;
+            o.swap(self->objects_.back());
+            self->objects_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            o.reset();
+        }
+        retry.end();
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -9061,7 +9219,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -9207,7 +9365,16 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
 
 public:
     DwnBindInfoObj() : persist_(this), site_sub_(this) {}
-    ~DwnBindInfoObj() { site_.reset(); pthread_mutex_destroy(&mu_); }
+    ~DwnBindInfoObj() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DwnBindInfoObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_sp(self->site_);
+        retry.end();
+        delete self;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9229,7 +9396,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, void *pbindinfo) override
@@ -9356,7 +9523,16 @@ class GenericWebObj final : public IDispatch {
 
 public:
     explicit GenericWebObj(const GUID &clsid) : clsid_(clsid), persist_(this), site_sub_(this), cmd_sub_(this), cf_sub_(this) {}
-    ~GenericWebObj() { site_.reset(); pthread_mutex_destroy(&mu_); }
+    ~GenericWebObj() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<GenericWebObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        drain_sp(self->site_);
+        retry.end();
+        delete self;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9390,7 +9566,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }

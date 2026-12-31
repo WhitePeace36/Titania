@@ -4641,6 +4641,7 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
 }
 
 class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityManagerEx2_> {
+    LONG own_refs_ = 1;
     struct Mapping { DWORD zone; std::u16string pat; std::string pat_low; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ComSlot<tt::IUnknown> site_;
@@ -4846,8 +4847,27 @@ public:
     SecurityManager() { ensure_ie_zones_reg(); }
     ~SecurityManager()
     {
-        site_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SecurityManager *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->site_.take_node()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            n->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(SecurityManager *self) { destroy(self); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7556,6 +7576,8 @@ public:
         lm.add(static_cast<IInternetProtocolSink_um *>(&sink_to_), this);
     }
     ~SimpleBinding();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(SimpleBinding *self) { destroy(self); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -7569,7 +7591,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
@@ -8964,12 +8986,26 @@ public:
 
 SimpleBinding::~SimpleBinding()
 {
-    auto &lm = LiveComMap<SimpleBinding>::instance();
-    lm.remove(static_cast<IBinding_ *>(this));
-    lm.remove(static_cast<IInternetProtocolSink_um *>(&sink_to_));
-    proto_.reset();
-    active_sink_.reset();
     pthread_mutex_destroy(&mu_);
+}
+[[gnu::noinline, gnu::cold]] void SimpleBinding::destroy(void *p)
+{
+    auto *self = static_cast<SimpleBinding *>(p);
+    if (!self || tt_unwind_ending) return;
+    auto &lm = LiveComMap<SimpleBinding>::instance();
+    lm.remove(static_cast<IBinding_ *>(self));
+    lm.remove(static_cast<IInternetProtocolSink_um *>(&self->sink_to_));
+    tt::UnwindUndo retry(self, destroy, false, true);
+    if (auto *n = self->proto_.take_node()) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        n->release();
+    }
+    if (auto *n = self->active_sink_.take_node()) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        n->release();
+    }
+    retry.end();
+    delete self;
 }
 void SimpleBinding::set_active_sink(NsBindSink *s)
 {
@@ -12717,11 +12753,26 @@ public:
         : cb_(std::move(cb)), sp_(std::move(sp)) { register_live(); }
     ~BindStatusCallbackHolder()
     {
-        unregister_live();
-        sp_.reset();
-        cb_.reset();
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BindStatusCallbackHolder *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unregister_live();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *n = self->sp_.take_node()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            n->release();
+        }
+        if (auto *n = self->cb_.take_node()) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            n->release();
+        }
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(BindStatusCallbackHolder *self) { destroy(self); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -12735,10 +12786,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unregister_live();
-            delete this;
-        }
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     tt::ComBoxNode<IBindStatusCallback_> *pin_cb()
