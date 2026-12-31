@@ -783,6 +783,16 @@ static void com_drain_retired_mta(void)
     }
     rearm.end();
 }
+void tt_com_mta_retire_drop(bool drain_now)
+{
+    __atomic_add_fetch(&g_com_retired_mta_drops, 1, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_com_mta_drain_hook);
+    if (drain_now) com_drain_retired_mta();
+}
+void tt_com_mta_drain_retired(void)
+{
+    com_drain_retired_mta();
+}
 /* Runs from tt_com_thread_terminated(t) (on TerminateThread/THREAD_PARKS) and tt_com_thread_exit(): host-only, zero locks. */
 static void com_thread_at_end(ComThreadHolds *h)
 {

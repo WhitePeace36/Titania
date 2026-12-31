@@ -1721,7 +1721,7 @@ static void d12_free_cb(void *p)
     for (void *&a : d->alloc) { if (void *ap = a) { a = NULL; d12_rel(ap); } }
     if (void *h = d->rtv_heap) { d->rtv_heap = NULL; d12_rel(h); }
     if (void *l = d->list) { d->list = NULL; d12_rel(l); }
-    if (auto *w = d->win) { d->win = NULL; d12_unpin_node(w); tt_vk_blend_next(NULL); }
+    if (auto *w = d->win) { d->win = NULL; tt_vk_blend_next(NULL); d12_unpin_node(w); }
     if (void *f = d->fence) { d->fence = NULL; d12_rel(f); }
     if (void *dv = d->dev) { d->dev = NULL; d12_rel(dv); }
     if (void *q = d->queue) { d->queue = NULL; d12_rel(q); }

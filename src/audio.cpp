@@ -43,6 +43,8 @@
 #include "util/plain_lock.h"
 #include "util/io_threads.h"
 #include "util/leaf.h"
+extern void tt_com_mta_retire_drop(bool drain_now);
+extern void tt_com_mta_drain_retired(void);
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 #include "mmcss.h"
@@ -335,30 +337,9 @@ void nq_drain_retired(void)
 }
 TT_RETIRE_DRAIN_HOOK(g_audio_nq_drain_hook, nq_drain_retired)
 
-static int32_t g_audio_retired_mta_drops = 0;
-static void audio_drain_retired_mta(void);
-TT_RETIRE_DRAIN_HOOK(g_audio_mta_drain_hook, audio_drain_retired_mta)
-static void audio_drain_retired_mta(void)
-{
-    int32_t cur = __atomic_load_n(&g_audio_retired_mta_drops, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cur <= 0, 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_audio_mta_drain_hook);
-        return;
-    }
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&g_audio_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (cur > 1) tt_retire_drain_mark(&g_audio_mta_drain_hook);
-            tt_com_mta_usage(-1);
-            cur = __atomic_load_n(&g_audio_retired_mta_drops, __ATOMIC_ACQUIRE);
-        }
-    }
-}
 static void audio_mta_defer_drop(void *p)
 {
-    if (!p) return;
-    __atomic_add_fetch(&g_audio_retired_mta_drops, 1, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_audio_mta_drain_hook);
+    if (p) tt_com_mta_retire_drop(false);
 }
 static void notify_thread_exit_unwind(void *p)
 {
@@ -388,6 +369,7 @@ static void notify_restart_unwind(void *p)
 
 DWORD WINAPI notify_main(void *)
 {
+    tt::UnwindUndo thread_exit_undo((void *)1, notify_thread_exit_unwind, /*at_end=*/true);
     /* callbacks make a new device enumerator; guard MTA hold against SEH unwind & TerminateThread */
     tt::UnwindUndo mta_undo((void *)nullptr, audio_mta_defer_drop, /*at_end=*/true);
     {
@@ -395,7 +377,6 @@ DWORD WINAPI notify_main(void *)
         tt_com_mta_usage(1);
         mta_undo.held((void *)1);
     }
-    tt::UnwindUndo thread_exit_undo((void *)1, notify_thread_exit_unwind, /*at_end=*/true);
     tt::UnwindUndo job_unwind(nullptr, [](void *p) {
         if (!p) return;
         bool defer = (tt_unwind_ending || tt_nosuspend != 0);
@@ -415,7 +396,7 @@ DWORD WINAPI notify_main(void *)
         nq.tid_set = true;
     }
     nq_drain_retired();
-    audio_drain_retired_mta();
+    tt_com_mta_drain_retired();
     bool exiting = false;
     for (; !exiting; ) {
         Job *j = nullptr;
@@ -465,10 +446,9 @@ DWORD WINAPI notify_main(void *)
     {
         tt::NoStop ns;
         mta_undo.end();
-        __atomic_add_fetch(&g_audio_retired_mta_drops, 1, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_audio_mta_drain_hook);
+        tt_com_mta_retire_drop(false);
     }
-    audio_drain_retired_mta();
+    tt_com_mta_drain_retired();
     return 0;
 }
 void flush_dirty_endpoint_registry();
@@ -487,10 +467,18 @@ bool notify_start()
         }
     }
     if (!start) return true;
-    HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
+    HANDLE h = nullptr;
+    DWORD err = 0;
+    {
+        tt::NoStop ns;
+        if (!test_thread_fails())
+            h = tt_thread_create_internal(0, notify_main, nullptr, 0, nullptr, &err);
+        if (h) {
+            start_undo.end();
+            if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get());
+        }
+    }
     if (h) {
-        { tt::NoStop ns; start_undo.end(); }
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
         flush_dirty_endpoint_registry();
         return true;
     }
@@ -536,11 +524,18 @@ bool notify_post_job(Job *j, tt::UnwindUndo *restart_u)
     }
     if (!posted) { delete j; return false; }
     if (need_restart) {
-        HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
-        if (h) {
-            { tt::NoStop ns; restart_u->end(); }
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
-        } else {
+        HANDLE h = nullptr;
+        DWORD err = 0;
+        {
+            tt::NoStop ns;
+            if (!test_thread_fails())
+                h = tt_thread_create_internal(0, notify_main, nullptr, 0, nullptr, &err);
+            if (h) {
+                restart_u->end();
+                if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get());
+            }
+        }
+        if (!h) {
             tt::ScopedLock l(nq.lock);
             restart_u->end();
             nq.started = false;

@@ -4553,7 +4553,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
                 if (qd == d) { found_d = true; continue; }
                 tt_object *qo = qd->o;
                 if (qd->ov) {
-                    bool skip = !qd->apc && ov_skip_pipe_done(qd->ov);
+                    bool skip = qd->skip_done;
                     if (qd->apc) pipe_complete_apc(qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true);
                     else tt_overlapped_complete(qo, qd->ov, (DWORD)0xC000009A, 0, false);
                     if (!skip) tt_pipe_transfer_done(qo);
@@ -4947,7 +4947,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         for (xpw_deferred *qd : orphans) {
             tt_object *qo = qd->o;
             if (qd->ov) {
-                bool skip = !qd->apc && ov_skip_pipe_done(qd->ov);
+                bool skip = qd->skip_done;
                 if (qd->apc) pipe_complete_apc(qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true);
                 else tt_overlapped_complete(qo, qd->ov, (DWORD)0xC000009A, 0, false);
                 if (!skip) tt_pipe_transfer_done(qo);

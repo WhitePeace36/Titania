@@ -93,6 +93,15 @@ void period_ref(UINT p, bool begin)
     static void *s_begin = nullptr, *s_end = nullptr;
     ((period_t)tt_cached_builtin(begin ? &s_begin : &s_end, "winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
 }
+static void timer_period_repush(void *arg)
+{
+    uintptr_t v = (uintptr_t)arg;
+    UINT p = (UINT)(v & 0xFu);
+    int32_t left = (int32_t)(v >> 4);
+    if (p >= 1 && p < 16 && left > 0)
+        __atomic_add_fetch(&g_retired_period_drops[p], left, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_winmm_timer_drain_hook);
+}
 static void timer_drain_retired(void)
 {
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
@@ -105,8 +114,21 @@ static void timer_drain_retired(void)
         return;
     }
     for (UINT p = 1; p < 16; p++) {
-        int32_t n = __atomic_exchange_n(&g_retired_period_drops[p], 0, __ATOMIC_ACQ_REL);
-        while (n-- > 0) period_ref(p, false);
+        if (__atomic_load_n(&g_retired_period_drops[p], __ATOMIC_ACQUIRE) <= 0) continue;
+        tt::UnwindUndo rearm(nullptr, timer_period_repush, /*at_end=*/true);
+        int32_t rem = 0;
+        {
+            tt::NoStop ns;
+            rem = __atomic_exchange_n(&g_retired_period_drops[p], 0, __ATOMIC_ACQ_REL);
+            if (rem > 0) rearm.held((void *)(((uintptr_t)(uint32_t)rem << 4) | p));
+        }
+        while (rem > 0) {
+            tt::NoStop ns;
+            rem--;
+            rearm.held((void *)(((uintptr_t)(uint32_t)rem << 4) | p));
+            period_ref(p, false);
+        }
+        rearm.end();
     }
 }
 static void timer_fire_unwind(void *p)
