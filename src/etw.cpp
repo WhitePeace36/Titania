@@ -1516,16 +1516,26 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
             ev.hdr.EventDescriptor = ed;
             ev.hdr.ActivityId = act;
             ev.logger_id = sess.logger_id;
-            ev.data = payload;
+            if (!payload.empty()) {
+                if (!tt::try_vec_grow(ev.data, payload.size())) {
+                    sess.events_lost++;
+                    continue;
+                }
+                ev.data = payload;
+            }
             if (want_file && etl_append_event_locked(sess, ev)) {
                 flush_list[flush_n++] = { s, sess.handle };
             }
             if (want_rt) {
-                bool was_empty = sess.events.empty();
-                sess.events.push_back(std::move(ev));
-                if (was_empty) {
-                    if (sess.rt_waiters > 0) pthread_cond_broadcast(&sess.rt_cv);
-                    if (etw_multi_waiters > 0) wake_multi = true;
+                if (!tt::try_deque_push_ok(sess.events)) {
+                    sess.events_lost++;
+                } else {
+                    bool was_empty = sess.events.empty();
+                    sess.events.push_back(std::move(ev));
+                    if (was_empty) {
+                        if (sess.rt_waiters > 0) pthread_cond_broadcast(&sess.rt_cv);
+                        if (etw_multi_waiters > 0) wake_multi = true;
+                    }
                 }
             }
         }
@@ -3262,6 +3272,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         bool any_events = false;
         bool any_rt_active = false;
         bool cancelled = false;
+        bool oom = false;
         {
             tt::ScopedLock lock(etw_lock);
             for (;;) {
@@ -3275,6 +3286,12 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                         break;
                     }
                     if (!b.consumer->final_events.empty()) {
+                        size_t need = 0;
+                        if (!tt::checked_add(b.events.size(), b.consumer->final_events.size(), &need) ||
+                            !tt::try_vec_grow(b.events, need)) {
+                            oom = true;
+                            break;
+                        }
                         b.events.insert(b.events.end(),
                                         std::make_move_iterator(b.consumer->final_events.begin()),
                                         std::make_move_iterator(b.consumer->final_events.end()));
@@ -3286,6 +3303,12 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                         b.lf.EventsLost = s->events_lost;
                         b.lf.LogfileHeader.EventsLost = s->events_lost;
                         if (!s->events.empty()) {
+                            size_t need = 0;
+                            if (!tt::checked_add(b.events.size(), s->events.size(), &need) ||
+                                !tt::try_vec_grow(b.events, need)) {
+                                oom = true;
+                                break;
+                            }
                             b.events.insert(b.events.end(),
                                             std::make_move_iterator(s->events.begin()),
                                             std::make_move_iterator(s->events.end()));
@@ -3300,7 +3323,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                         }
                     }
                 }
-                if (cancelled || any_events || !any_rt_active)
+                if (cancelled || oom || any_events || !any_rt_active)
                     break;
                 if (batches.size() == 1 && rt_cnt == 1 && only_sess) {
                     only_sess->rt_waiters++;
@@ -3318,6 +3341,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             }
         }
         if (cancelled) { rc = ERROR_CANCELLED; break; }
+        if (oom) { rc = ERROR_NOT_ENOUGH_MEMORY; break; }
         if (!any_events) {
             if (first_pass) {
                 for (auto &b : batches) {
@@ -3454,44 +3478,74 @@ static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG
     ace.rights = rights;
     ace.sid.assign(sb.b, sb.b + tt_sec::sid_len(sb.b));
     size_t add_bytes = 8 + ace.sid.size();
+    std::vector<EtwAce> def_dacl;
+    if (op == 2) def_dacl = default_etw_dacl();
 
     tt::ScopedLock lock(etw_lock);
     EtwAclEntry *ent = nullptr;
     for (auto &e : etw_acls) if (e.guid == g) { ent = &e; break; }
+    bool created = false;
     if (!ent) {
+        if (!tt::try_vec_grow(etw_acls, etw_acls.size() + 1))
+            return ERROR_NOT_ENOUGH_MEMORY;
         etw_acls.push_back({});
         ent = &etw_acls.back();
         ent->guid = g;
         ent->has_dacl = false;
         ent->has_sacl = false;
+        created = true;
     }
+    auto rollback_new = [&]() { if (created) etw_acls.pop_back(); };
     switch (op) {
     case 0: /* EventSecuritySetDACL */
+        if (ent->dacl.capacity() < 1 && !tt::try_vec_grow(ent->dacl, 1)) {
+            rollback_new();
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         ent->has_dacl = true;
         ent->dacl.clear();
         ent->dacl.push_back(std::move(ace));
         break;
     case 1: /* EventSecuritySetSACL */
+        if (ent->sacl.capacity() < 1 && !tt::try_vec_grow(ent->sacl, 1)) {
+            rollback_new();
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         ent->has_sacl = true;
         ent->sacl.clear();
         ent->sacl.push_back(std::move(ace));
         break;
     case 2: { /* EventSecurityAddDACL */
         if (!ent->has_dacl) {
-            std::vector<EtwAce> def = default_etw_dacl();
-            if (def.size() >= 0xFFFFu || etw_acl_bytes(def) + add_bytes > 0xFFFFu - 8u)
+            if (def_dacl.size() >= 0xFFFFu || etw_acl_bytes(def_dacl) + add_bytes > 0xFFFFu - 8u) {
+                rollback_new();
                 return ERROR_INVALID_ACL;
-            ent->dacl = std::move(def);
+            }
+            if (!tt::try_vec_grow(def_dacl, def_dacl.size() + 1)) {
+                rollback_new();
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+            def_dacl.push_back(std::move(ace));
+            ent->dacl = std::move(def_dacl);
             ent->has_dacl = true;
-        } else if (ent->dacl.size() >= 0xFFFFu || etw_acl_bytes(ent->dacl) + add_bytes > 0xFFFFu - 8u) {
-            return ERROR_INVALID_ACL;
+        } else {
+            if (ent->dacl.size() >= 0xFFFFu || etw_acl_bytes(ent->dacl) + add_bytes > 0xFFFFu - 8u)
+                return ERROR_INVALID_ACL;
+            if (!tt::try_vec_grow(ent->dacl, ent->dacl.size() + 1))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            ent->dacl.push_back(std::move(ace));
         }
-        ent->dacl.push_back(std::move(ace));
         break;
     }
     case 3: /* EventSecurityAddSACL */
-        if (ent->sacl.size() >= 0xFFFFu || etw_acl_bytes(ent->sacl) + add_bytes > 0xFFFFu - 8u)
+        if (ent->sacl.size() >= 0xFFFFu || etw_acl_bytes(ent->sacl) + add_bytes > 0xFFFFu - 8u) {
+            rollback_new();
             return ERROR_INVALID_ACL;
+        }
+        if (!tt::try_vec_grow(ent->sacl, ent->sacl.size() + 1)) {
+            rollback_new();
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         ent->has_sacl = true;
         ent->sacl.push_back(std::move(ace));
         break;

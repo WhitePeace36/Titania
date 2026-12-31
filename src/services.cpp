@@ -4176,9 +4176,19 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
     for (auto &v : r->argv_store) r->argv.push_back(v.data());
     r->argv.push_back(nullptr);
     r->argv.pop_back();
+    bool oom = false;
     {
         tt::ScopedLock dl(d->lock);
-        d->active.push_back(r);
+        if (!tt::try_vec_grow(d->active, d->active.size() + 1) ||
+            !tt::try_vec_grow(d->retired, d->retired.size() + d->active.size() + 1)) {
+            oom = true;
+        } else {
+            d->active.push_back(r);
+        }
+    }
+    if (oom) {
+        delete r;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (DWORD err = write_status(svc_name, r->st)) tt_log("service %s: cannot write its state (error %u)\n", svc_name.c_str(), err);
     TT_TRACE("service %s: dispatcher connected, starting ServiceMain\n", svc_name.c_str());
@@ -4500,7 +4510,11 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         if (d) {
             tt::ScopedLock dl(d->lock);
             auto it = std::find(d->active.begin(), d->active.end(), r);
-            if (it != d->active.end()) { d->active.erase(it); d->retired.push_back(r); }
+            if (it != d->active.end()) {
+                d->active.erase(it);
+                if (tt::try_vec_grow(d->retired, d->retired.size() + 1))
+                    d->retired.push_back(r);
+            }
             if (d->active.empty() && d->stop_fd >= 0) {
                 const uint64_t one = 1;
                 (void)tt_write_all_fd(d->stop_fd, &one, sizeof one);

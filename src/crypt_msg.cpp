@@ -2573,7 +2573,7 @@ void extract_nested_sigs(Bytes primary_sig, std::vector<std::vector<unsigned cha
         OBJ_obj2txt(o, sizeof o, aobj, 1);
         if (strcmp(o, "1.3.6.1.4.1.311.2.4.1")) continue;
         int nval = X509_ATTRIBUTE_count(a);
-        for (int j = 0; j < nval && out.size() < 64; j++) {
+        for (int j = 0; j < nval; j++) {
             const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, j);
             if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
             const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence);
@@ -2581,7 +2581,10 @@ void extract_nested_sigs(Bytes primary_sig, std::vector<std::vector<unsigned cha
             if (!p || n <= 0) continue;
             if (p7msg *nm = msg_from_der(p, (size_t)n)) {
                 delete nm;
-                out.emplace_back(p, p + n);
+                std::vector<unsigned char> blob;
+                if (!tt::try_vec_grow(blob, (size_t)n) || !tt::try_vec_grow(out, out.size() + 1)) break;
+                blob.assign(p, p + n);
+                out.push_back(std::move(blob));
             }
         }
     }

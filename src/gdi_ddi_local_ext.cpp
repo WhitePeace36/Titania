@@ -25,6 +25,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "gdi_internal.h"
 #include "display.h"
@@ -1417,14 +1418,20 @@ static WINAPI BOOL tt_GdiEntry11(void *pSurfaceFrom, void *pSurfaceTo)
         return FALSE;
     }
     auto *sfrom = static_cast<dd_surf_km_obj *>(ofrom->u.custom.data);
+    bool oom = false;
     {
         tt::ScopedLock l(g_ddi_local_lock);
         if (std::find(sfrom->attached.begin(), sfrom->attached.end(), hto) == sfrom->attached.end()) {
-            sfrom->attached.push_back(hto);
+            if (!tt::try_vec_grow(sfrom->attached, sfrom->attached.size() + 1)) oom = true;
+            else sfrom->attached.push_back(hto);
         }
     }
     tt_object_release(oto);
     tt_object_release(ofrom);
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 

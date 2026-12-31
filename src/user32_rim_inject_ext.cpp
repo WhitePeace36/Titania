@@ -677,14 +677,17 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
         pkt.source_device = source_dev;
         pkt.input_type = input_type;
         if (!pkt.data.assign(data, len)) continue;
+        if (!tt::try_deque_push_ok(reg->queue)) continue;
         reg->queue.push_back(std::move(pkt));
-        if (reg->pnp_ev.obj) events_to_signal.push_back(clone_pinned_event_locked(reg->pnp_ev));
+        if (reg->pnp_ev.obj && tt::try_vec_grow(events_to_signal, events_to_signal.size() + 1))
+            events_to_signal.push_back(clone_pinned_event_locked(reg->pnp_ev));
     }
     for (RimObserverObj *obs : g_rim_observers) {
         if (!(obs->input_type & input_type)) continue;
         if (obs->usage_page && obs->usage_page != usage_page) continue;
         if (obs->usage && obs->usage != usage) continue;
         if (obs->armed && obs->guest_buf && obs->guest_buf_size > 0) {
+            if (!tt::try_vec_grow(obs_copies, obs_copies.size() + 1)) continue;
             PendingCopy pc;
             if (!pc.payload.assign(data, len)) continue;
             obs->armed = false;
@@ -697,8 +700,10 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
             pkt.source_device = source_dev;
             pkt.input_type = input_type;
             if (!pkt.data.assign(data, len)) continue;
+            if (!tt::try_deque_push_ok(obs->pending)) continue;
             obs->pending.push_back(std::move(pkt));
-            if (obs->ready_ev.obj) events_to_signal.push_back(clone_pinned_event_locked(obs->ready_ev));
+            if (obs->ready_ev.obj && tt::try_vec_grow(events_to_signal, events_to_signal.size() + 1))
+                events_to_signal.push_back(clone_pinned_event_locked(obs->ready_ev));
         }
     }
     pthread_mutex_unlock(&g_rim_lock);

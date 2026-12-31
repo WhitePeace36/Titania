@@ -3412,6 +3412,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             lk2.unlock();
             if (pdwCookie && !p2m_poke(pdwCookie, cookie)) return E_POINTER;
             tt::ScopedLock lk3(o_->mu_);
+            if (!tt::try_vec_grow(o_->event_sinks_, o_->event_sinks_.size() + 1)) {
+                lk3.unlock();
+                if (pdwCookie) (void)p2m_poke(pdwCookie, (DWORD)0);
+                return E_OUTOFMEMORY;
+            }
             o_->event_sinks_.push_back(DocEventSink{ cookie, conn_iid_, takes_ev, std::move(sink) });
             lk3.unlock();
             return S_OK;
@@ -3435,6 +3440,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
             tt::ScopedLock lk2(o_->mu_);
+            if (!tt::try_vec_grow(snap, o_->event_sinks_.size())) {
+                lk2.unlock();
+                return E_OUTOFMEMORY;
+            }
             for (const auto &kv : o_->event_sinks_) {
                 if (kv.diid == conn_iid_) snap.push_back({ kv.cookie, kv.sink });
             }
@@ -3519,6 +3528,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             lk2.unlock();
             if (pdwCookie && !p2m_poke(pdwCookie, cookie)) return E_POINTER;
             tt::ScopedLock lk3(o_->mu_);
+            if (!tt::try_vec_grow(o_->prop_sinks_, o_->prop_sinks_.size() + 1)) {
+                lk3.unlock();
+                if (pdwCookie) (void)p2m_poke(pdwCookie, (DWORD)0);
+                return E_OUTOFMEMORY;
+            }
             o_->prop_sinks_.push_back({ cookie, std::move(sink) });
             lk3.unlock();
             return S_OK;
@@ -3542,6 +3556,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
             tt::ScopedLock lk2(o_->mu_);
+            if (!tt::try_vec_grow(snap, o_->prop_sinks_.size())) {
+                lk2.unlock();
+                return E_OUTOFMEMORY;
+            }
             for (const auto &kv : o_->prop_sinks_) snap.push_back({ kv.first, kv.second });
             lk2.unlock();
             IEnumConnections_m *en = new (std::nothrow) EnumConnectionsObj(std::move(snap));
@@ -3963,11 +3981,16 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 refs.undo(ct);
             }
         }
-        void host_push_event(const std::shared_ptr<tt_mshtml::EventData> &ev) override
+        bool host_push_event(const std::shared_ptr<tt_mshtml::EventData> &ev) override
         {
+            bool ok = false;
             tt::ScopedLock lk2(o_->mu_);
-            o_->event_stack_.push_back(ev);
+            if (tt::try_vec_grow(o_->event_stack_, o_->event_stack_.size() + 1)) {
+                o_->event_stack_.push_back(ev);
+                ok = true;
+            }
             lk2.unlock();
+            return ok;
         }
         void host_pop_event() override
         {

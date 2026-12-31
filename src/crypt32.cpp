@@ -1926,15 +1926,17 @@ void physical_forget(DWORD loc, const std::string &name)
     }
     store_release(drop);
 }
-void coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
+bool coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
 {
     tt::ScopedLock l(coll->lock);
-    for (auto &x : coll->sibs) if (x.s == sib) return;
+    for (auto &x : coll->sibs) if (x.s == sib) return true;
+    if (!tt::try_vec_grow(coll->sibs, coll->sibs.size() + 1)) return false;
     store_addref(sib);
     sibling sb = { sib, flags, prio };
     auto it = coll->sibs.begin();
     while (it != coll->sibs.end() && it->prio >= prio) ++it;   /* higher priority first, then in order of adding */
     coll->sibs.insert(it, sb);
+    return true;
 }
 /* the certificates, CRLs and CTLs in a store's key */
 [[nodiscard]] DWORD reg_delete_contents(HANDLE k)
@@ -2485,14 +2487,15 @@ static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flag
     store_ref s = as_store(sib);
     if (!s) return fail(E_INVALIDARG_);
     std::vector<store *> pinned;
-    bool cyclic = false;
+    bool cyclic = false, added = true;
     {
         tt::ScopedLock gl(coll_graph_lock);
         cyclic = coll_contains(s.get(), c.get(), pinned);
-        if (!cyclic) coll_add(c.get(), s.get(), flags, prio);
+        if (!cyclic) added = coll_add(c.get(), s.get(), flags, prio);
     }
     for (store *p : pinned) store_release(p);
     if (cyclic) return fail(E_INVALIDARG_);
+    if (!added) return fail(ERROR_NOT_ENOUGH_MEMORY);
     return TRUE;
 }
 static WINAPI void tt_CertRemoveStoreFromCollection(void *coll, void *sib)

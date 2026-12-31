@@ -57,6 +57,7 @@
 #include <ctime>
 #include <string_view>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <new>
@@ -7950,7 +7951,7 @@ struct ClusNotifyEvent {
 struct ClusNotifyPort {
     struct Reg { DWORD filter; HANDLE obj; uintptr_t key; };
     std::vector<Reg> regs;
-    std::deque<ClusNotifyEvent> events;
+    std::list<ClusNotifyEvent> events;
 };
 
 struct ClusState {
@@ -8199,10 +8200,20 @@ static WINAPI HANDLE tt_CreateClusterNotifyPort(HANDLE hChange, HANDLE hCluster,
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return nullptr;
         }
-        HANDLE nh = (HANDLE)(st.next_h++);
         ClusNotifyPort np;
-        if (hCluster != INVALID_HANDLE_VALUE && dwFilter) np.regs.push_back({ dwFilter, hCluster, dwKey });
-        st.notifies[nh] = std::move(np);
+        if (hCluster != INVALID_HANDLE_VALUE && dwFilter) {
+            if (!tt::try_vec_grow(np.regs, 1)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
+            np.regs.push_back({ dwFilter, hCluster, dwKey });
+        }
+        if (!tt::try_hash_insert_probe(st.notifies)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        HANDLE nh = (HANDLE)(st.next_h++);
+        st.notifies.emplace(nh, std::move(np));
         return nh;
     }
     auto nit = st.notifies.find(hChange);
@@ -8210,7 +8221,13 @@ static WINAPI HANDLE tt_CreateClusterNotifyPort(HANDLE hChange, HANDLE hCluster,
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    if (hCluster && dwFilter) nit->second.regs.push_back({ dwFilter, hCluster, dwKey });
+    if (hCluster && dwFilter) {
+        if (!tt::try_vec_grow(nit->second.regs, nit->second.regs.size() + 1)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        nit->second.regs.push_back({ dwFilter, hCluster, dwKey });
+    }
     return hChange;
 }
 
@@ -8223,6 +8240,8 @@ static WINAPI DWORD tt_RegisterClusterNotify(HANDLE hChange, DWORD dwFilter, HAN
                   st.resources.count(hObj) || st.networks.count(hObj) || st.netifcs.count(hObj) ||
                   st.regkeys.count(hObj);
     if (!obj_ok) return ERROR_INVALID_HANDLE;
+    if (!tt::try_vec_grow(nit->second.regs, nit->second.regs.size() + 1))
+        return ERROR_NOT_ENOUGH_MEMORY;
     nit->second.regs.push_back({ dwFilter, hObj, dwKey });
     return ERROR_SUCCESS;
 }
@@ -8372,11 +8391,23 @@ static WINAPI HANDLE tt_ClusterNodeOpenEnum(HANDLE hNode, DWORD dwType)
     if (it == st.nodes.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Node, {} };
     for (const auto &kv : st.netifcs) {
-        if (kv.second.cluster == it->second.cluster && kv.second.node_name == it->second.name)
-            er.items.push_back({ 1u, kv.second.name });
+        if (kv.second.cluster == it->second.cluster && kv.second.node_name == it->second.name) {
+            std::u16string nm_copy;
+            if (!tt::try_str_reserve(nm_copy, kv.second.name.size()) ||
+                !tt::try_vec_grow(er.items, er.items.size() + 1)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
+            nm_copy = kv.second.name;
+            er.items.push_back({ 1u, std::move(nm_copy) });
+        }
+    }
+    if (!tt::try_hash_insert_probe(st.enums)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     HANDLE eh = (HANDLE)(st.next_h++);
-    st.enums[eh] = std::move(er);
+    st.enums.emplace(eh, std::move(er));
     return eh;
 }
 static WINAPI DWORD tt_ClusterNodeGetEnumCount(HANDLE h) { return clus_enum_count(h, ClusEnumKind::Node); }
@@ -8396,16 +8427,29 @@ static WINAPI HANDLE tt_CreateClusterGroup(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm, 512) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::u16string reg_path;
+    if (!tt::try_str_reserve(reg_path, nm.size() + 7)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    reg_path = u"Groups\\";
+    reg_path += nm;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE gh : cit->second.groups) {
         if (st.groups.count(gh) && st.groups[gh].name == nm) { tt_set_last_error(ERR_ALREADY_EXISTS_); return nullptr; }
     }
+    size_t rk_need = 0, grp_need = 0, comb_need = 0;
+    if (!tt::try_vec_grow(cit->second.groups, cit->second.groups.size() + 1) ||
+        !tt::hash_insert_probe_bytes(st.regkeys, &rk_need) ||
+        !tt::hash_insert_probe_bytes(st.groups, &grp_need) ||
+        !tt::checked_add(rk_need, grp_need, &comb_need) ||
+        !tt::try_alloc_probe(comb_need)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     HANDLE gh = (HANDLE)(st.next_h++);
     HANDLE kh = (HANDLE)(st.next_h++);
-    st.regkeys[kh] = ClusRegKey{ hClus, u"Groups\\" + nm, {}, {}, {} };
-    st.groups[gh] = ClusGroup{ hClus, nm, {}, 1, {}, {}, kh };
+    st.regkeys.emplace(kh, ClusRegKey{ hClus, std::move(reg_path), {}, {}, {} });
+    st.groups.emplace(gh, ClusGroup{ hClus, std::move(nm), {}, 1, {}, {}, kh });
     cit->second.groups.push_back(gh);
     return gh;
 }
@@ -8552,15 +8596,31 @@ static WINAPI HANDLE tt_CreateClusterResource(HANDLE hGroup, const WCHAR *name, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    std::u16string reg_path;
+    if (!tt::try_str_reserve(reg_path, nm.size() + 10)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    reg_path = u"Resources\\";
+    reg_path += nm;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto git = st.groups.find(hGroup);
     if (git == st.groups.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    HANDLE clus_h = git->second.cluster;
+    auto cit = st.clusters.find(clus_h);
+    size_t rk_need = 0, res_need = 0, comb_need = 0;
+    if (!tt::try_vec_grow(git->second.resources, git->second.resources.size() + 1) ||
+        (cit != st.clusters.end() && !tt::try_vec_grow(cit->second.resources, cit->second.resources.size() + 1)) ||
+        !tt::hash_insert_probe_bytes(st.regkeys, &rk_need) ||
+        !tt::hash_insert_probe_bytes(st.resources, &res_need) ||
+        !tt::checked_add(rk_need, res_need, &comb_need) ||
+        !tt::try_alloc_probe(comb_need)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     HANDLE rh = (HANDLE)(st.next_h++);
     HANDLE kh = (HANDLE)(st.next_h++);
-    st.regkeys[kh] = ClusRegKey{ git->second.cluster, u"Resources\\" + nm, {}, {}, {} };
-    st.resources[rh] = ClusResource{ git->second.cluster, hGroup, nm, tp, {}, 3, {}, {}, kh };
+    st.regkeys.emplace(kh, ClusRegKey{ clus_h, std::move(reg_path), {}, {}, {} });
+    st.resources.emplace(rh, ClusResource{ clus_h, hGroup, std::move(nm), std::move(tp), {}, 3, {}, {}, kh });
     git->second.resources.push_back(rh);
-    if (st.clusters.count(git->second.cluster)) st.clusters[git->second.cluster].resources.push_back(rh);
+    if (cit != st.clusters.end()) cit->second.resources.push_back(rh);
     return rh;
 }
 static WINAPI HANDLE tt_OpenClusterResource(HANDLE hClus, const WCHAR *name)

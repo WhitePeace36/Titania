@@ -2368,23 +2368,35 @@ static WINAPI BOOL tt_GdiAddGlsBounds(HDC hdc, const RECT *prc)
             }
         }
     }
+    bool oom = false;
     {
         tt::ScopedLock l(g_font_emf_lock);
-        auto &gs = g_gls_state[hdc];
-        __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
-        if (gs.obj != id) {
-            gs = {};
-            gs.obj = id;
+        auto it = g_gls_state.find(hdc);
+        if (it == g_gls_state.end()) {
+            if (!tt::try_hash_insert_probe(g_gls_state)) oom = true;
+            else it = g_gls_state.emplace(hdc, gls_dc_state{}).first;
         }
-        if (!gs.has_bounds) {
-            gs.bounds = rc;
-            gs.has_bounds = true;
-        } else {
-            gs.bounds.left   = std::min(gs.bounds.left, rc.left);
-            gs.bounds.top    = std::min(gs.bounds.top, rc.top);
-            gs.bounds.right  = std::max(gs.bounds.right, rc.right);
-            gs.bounds.bottom = std::max(gs.bounds.bottom, rc.bottom);
+        if (!oom) {
+            auto &gs = it->second;
+            __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
+            if (gs.obj != id) {
+                gs = {};
+                gs.obj = id;
+            }
+            if (!gs.has_bounds) {
+                gs.bounds = rc;
+                gs.has_bounds = true;
+            } else {
+                gs.bounds.left   = std::min(gs.bounds.left, rc.left);
+                gs.bounds.top    = std::min(gs.bounds.top, rc.top);
+                gs.bounds.right  = std::max(gs.bounds.right, rc.right);
+                gs.bounds.bottom = std::max(gs.bounds.bottom, rc.bottom);
+            }
         }
+    }
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     return TRUE;
 }
@@ -2448,30 +2460,55 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
             }
         }
     }
+    bool oom = false;
     {
         tt::ScopedLock l(g_font_emf_lock);
-        auto &gs = g_gls_state[hdc];
-        __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
-        if (gs.obj != id) {
-            gs = {};
-            gs.obj = id;
-        }
-        if (has_rc) {
-            if (!gs.has_bounds) {
-                gs.bounds = rc;
-                gs.has_bounds = true;
-            } else {
-                gs.bounds.left   = std::min(gs.bounds.left, rc.left);
-                gs.bounds.top    = std::min(gs.bounds.top, rc.top);
-                gs.bounds.right  = std::max(gs.bounds.right, rc.right);
-                gs.bounds.bottom = std::max(gs.bounds.bottom, rc.bottom);
+        auto it = g_gls_state.find(hdc);
+        bool inserted = false;
+        if (it == g_gls_state.end()) {
+            if (!tt::try_hash_insert_probe(g_gls_state)) oom = true;
+            else {
+                it = g_gls_state.emplace(hdc, gls_dc_state{}).first;
+                inserted = true;
             }
         }
-        gls_record_item item;
-        item.data = std::move(data);
-        item.has_rect = has_rc;
-        item.rc = rc;
-        gs.records.push_back(std::move(item));
+        if (!oom) {
+            auto &gs = it->second;
+            bool reset_gs = (gs.obj != id);
+            size_t need = reset_gs ? 1u : gs.records.size() + 1u;
+            if (!tt::try_vec_grow(gs.records, need)) {
+                if (inserted) g_gls_state.erase(it);
+                oom = true;
+            } else {
+                __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
+                if (reset_gs) {
+                    gs.records.clear();
+                    gs.has_bounds = false;
+                    gs.bounds = {};
+                    gs.obj = id;
+                }
+                if (has_rc) {
+                    if (!gs.has_bounds) {
+                        gs.bounds = rc;
+                        gs.has_bounds = true;
+                    } else {
+                        gs.bounds.left   = std::min(gs.bounds.left, rc.left);
+                        gs.bounds.top    = std::min(gs.bounds.top, rc.top);
+                        gs.bounds.right  = std::max(gs.bounds.right, rc.right);
+                        gs.bounds.bottom = std::max(gs.bounds.bottom, rc.bottom);
+                    }
+                }
+                gls_record_item item;
+                item.data = std::move(data);
+                item.has_rect = has_rc;
+                item.rc = rc;
+                gs.records.push_back(std::move(item));
+            }
+        }
+    }
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     return TRUE;
 }
@@ -2595,24 +2632,32 @@ static WINAPI BOOL tt_GdiEndPageEMF(HANDLE SpoolFileHandle, DWORD dwOptimization
     }
     /* Materialize a real HENHMETAFILE for the completed page outside the lock. */
     HGDIOBJ page_emf = create_empty_emf_page();
-    bool committed = false;
+    bool committed = false, oom = false;
     {
         tt::ScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it != g_emf_spools.end() && it->second.doc_started && it->second.in_page) {
-            it->second.in_page = false;
-            it->second.last_optimization = dwOptimization;
-            if (page_emf) {
-                it->second.pages.push_back(page_emf);
-                page_emf = nullptr;
+            if (page_emf && !tt::try_vec_grow(it->second.pages, it->second.pages.size() + 1)) {
+                oom = true;
+            } else {
+                it->second.in_page = false;
+                it->second.last_optimization = dwOptimization;
+                if (page_emf) {
+                    it->second.pages.push_back(page_emf);
+                    page_emf = nullptr;
+                }
+                committed = true;
             }
-            committed = true;
         }
     }
     if (page_emf) {
-        std::vector<HGDIOBJ> tmp_pages = { page_emf };
-        std::vector<HDC> tmp_dcs;
-        destroy_emf_handles(tmp_pages, tmp_dcs);
+        typedef BOOL (WINAPI *demf_t)(HGDIOBJ);
+        static void *s_demf;
+        if (auto pDemf = cached_fn<demf_t>(&s_demf, "gdi32", "DeleteEnhMetaFile")) pDemf(page_emf);
+    }
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     if (!committed) {
         tt_set_last_error(ERR_INVALID_STATE_);

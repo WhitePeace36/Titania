@@ -332,6 +332,10 @@ bool ws_heap_add_xmlbuf(WS_HEAP *heap, WS_XML_BUFFER *buf) {
     HeapRef href(heap);
     if (!href) return false;
     pthread_mutex_lock(&heap->lock);
+    if (!tt::try_vec_grow(heap->ownedBuffers, heap->ownedBuffers.size() + 1)) {
+        pthread_mutex_unlock(&heap->lock);
+        return false;
+    }
     heap->ownedBuffers.push_back(buf);
     pthread_mutex_unlock(&heap->lock);
     return true;

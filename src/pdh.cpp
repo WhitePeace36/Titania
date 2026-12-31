@@ -4513,7 +4513,13 @@ static WINAPI PDH_STATUS tt_PdhSetCounterValue(void *hc, const void *raw_val, DW
     if (!c) return PDH_INVALID_HANDLE_;
     if (c->instances.empty()) {
         inst_sample is{};
-        is.name = c->path.instance;
+        if (!c->path.instance.empty()) {
+            if (!tt::try_str_reserve(is.name, c->path.instance.size()))
+                return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+            is.name = c->path.instance;
+        }
+        if (!tt::try_vec_grow(c->instances, c->instances.size() + 1))
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         c->instances.push_back(std::move(is));
     }
     inst_sample &inst = c->instances[0];
@@ -4791,11 +4797,15 @@ static PDH_STATUS pla_create_impl(const std::string &name, const std::string &ma
         has_info = true;
     }
     std::string key = pla_key(name);
-    tt::ScopedLock l(pdh_lock);
-    if (g_pla_collections.count(key)) return PDH_PLA_ERROR_ALREADY_EXISTS_;
     PlaCollection col;
+    if (!tt::try_str_reserve(col.name, name.size()) ||
+        !tt::try_str_reserve(col.log_filename, name.size() + 16) ||
+        !tt::try_vec_grow(col.info_blob, sizeof(hdr)))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     col.name = name;
-    col.log_filename = "C:\\PerfLogs\\" + name + ".blg";
+    col.log_filename = "C:\\PerfLogs\\";
+    col.log_filename += name;
+    col.log_filename += ".blg";
     if (has_info) {
         col.mask = hdr[0];
         col.type = hdr[1];
@@ -4805,6 +4815,10 @@ static PDH_STATUS pla_create_impl(const std::string &name, const std::string &ma
     } else {
         col.info_blob.resize(sizeof(hdr), 0);
     }
+    tt::ScopedLock l(pdh_lock);
+    if (g_pla_collections.count(key)) return PDH_PLA_ERROR_ALREADY_EXISTS_;
+    if (!tt::try_hash_insert_probe(g_pla_collections))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     g_pla_collections.emplace(std::move(key), std::move(col));
     return PDH_CSTATUS_VALID_DATA_;
 }
@@ -4826,10 +4840,17 @@ static PDH_STATUS pla_add_item_impl(const std::string &name, const std::string &
     PDH_STATUS st = pla_validate_name_and_machine(name, machine);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
     if (item.empty()) return PDH_INVALID_ARGUMENT_;
+    std::string item_copy;
+    if (!tt::try_str_reserve(item_copy, item.size()))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    item_copy = item;
+    std::string key = pla_key(name);
     tt::ScopedLock l(pdh_lock);
-    auto it = g_pla_collections.find(pla_key(name));
+    auto it = g_pla_collections.find(key);
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
-    it->second.items.emplace_back(type, item);
+    if (!tt::try_vec_grow(it->second.items, it->second.items.size() + 1))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    it->second.items.emplace_back(type, std::move(item_copy));
     return PDH_CSTATUS_VALID_DATA_;
 }
 

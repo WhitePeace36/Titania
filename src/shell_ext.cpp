@@ -8577,7 +8577,7 @@ static WINAPI HANDLE tt_PifMgr_OpenProperties(const WCHAR *pszApp, const WCHAR *
     uintptr_t h = (__atomic_fetch_add(&g_pif_seq, 1, __ATOMIC_RELAXED) << 2) | 1u;
     {
         tt::ScopedLock lk(g_pif_lock);
-        if (g_pif_map.size() < 4096 && tt::try_hash_insert_probe(g_pif_map)) g_pif_map.emplace(h, PifEntry_{});
+        if (tt::try_hash_insert_probe(g_pif_map)) g_pif_map.emplace(h, PifEntry_{});
         else h = 0;
     }
     return (HANDLE)h;

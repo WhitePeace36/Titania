@@ -502,6 +502,7 @@ GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name
     f->coll = c->installed ? nullptr : c;
     f->owner = c;
     f->refs = 1;
+    if (!tt::try_hash_insert_probe(c->objs)) { delete f; return nullptr; }
     c->objs.emplace(std::move(l), f);
     gp_obj_reg(f, GP_KIND_FAMILY);
     return f;

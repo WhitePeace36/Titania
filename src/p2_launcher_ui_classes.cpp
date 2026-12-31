@@ -1743,6 +1743,10 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
             { tt::AppCall app; transition->GetDuration(&dur); }
             if (!std::isfinite(dur) || dur < 0.0) dur = 0.0;
             pthread_mutex_lock(&owner_->mu_);
+            if (!tt::try_vec_grow(owner_->keyframe_offsets_, owner_->keyframe_offsets_.size() + 1)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                return E_OUTOFMEMORY;
+            }
             owner_->keyframe_offsets_.push_back(dur);
             UI_ANIMATION_KEYFRAME_ kf = (UI_ANIMATION_KEYFRAME_)(intptr_t)owner_->keyframe_offsets_.size();
             pthread_mutex_unlock(&owner_->mu_);
@@ -1911,6 +1915,10 @@ public:
         double base = keyframe_time_locked(existingKeyframe);
         double t = base + offset;
         if (!std::isfinite(t) || t < 0.0) t = 0.0;
+        if (!tt::try_vec_grow(keyframe_offsets_, keyframe_offsets_.size() + 1)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         keyframe_offsets_.push_back(t);
         UI_ANIMATION_KEYFRAME_ kf = (UI_ANIMATION_KEYFRAME_)(intptr_t)keyframe_offsets_.size();
         pthread_mutex_unlock(&mu_);
@@ -1926,6 +1934,10 @@ public:
         { tt::AppCall app; transition->GetDuration(&dur); }
         if (!std::isfinite(dur) || dur < 0.0) dur = 0.0;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(keyframe_offsets_, keyframe_offsets_.size() + 1)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         keyframe_offsets_.push_back(dur);
         UI_ANIMATION_KEYFRAME_ kf = (UI_ANIMATION_KEYFRAME_)(intptr_t)keyframe_offsets_.size();
         pthread_mutex_unlock(&mu_);
@@ -5090,6 +5102,11 @@ class ACLMultiImpl final : public IACList_ {
             ComBox *b = new (std::nothrow) ComBox(punk);
             if (!b) { guest_release(punk); return E_OUTOFMEMORY; }
             pthread_mutex_lock(&owner_->mu_);
+            if (!tt::try_vec_grow(owner_->items_, owner_->items_.size() + 1)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                b->unpin();
+                return E_OUTOFMEMORY;
+            }
             owner_->items_.push_back(b);
             pthread_mutex_unlock(&owner_->mu_);
             return S_OK;
@@ -10459,11 +10476,14 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             ComBox *box = new (std::nothrow) ComBox(punkSrc);
             if (!box) { guest_release(punkSrc); return E_OUTOFMEMORY; }
             ComBox *old = nullptr;
+            bool oom = false;
             pthread_mutex_lock(&owner_->mu_);
             auto it = owner_->toolbars_.find(nm);
             if (it != owner_->toolbars_.end()) { old = it->second; it->second = box; }
+            else if (!tt::try_alloc_probe(sizeof(decltype(owner_->toolbars_)::value_type) + sizeof(void *) * 4u + 64u)) oom = true;
             else owner_->toolbars_.emplace(std::move(nm), box);
             pthread_mutex_unlock(&owner_->mu_);
+            if (oom) { box->unpin(); return E_OUTOFMEMORY; }
             if (old) old->unpin();
             return S_OK;
         }

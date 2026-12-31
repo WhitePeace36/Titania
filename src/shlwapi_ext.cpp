@@ -133,18 +133,19 @@ inline HRESULT hr_last_err()
 #define OLE(name, ret, ...) SHL_API("ole32", name, ret __VA_OPT__(,) __VA_ARGS__)
 #define SH32(name, ret, ...) SHL_API("shell32", name, ret __VA_OPT__(,) __VA_ARGS__)
 
-/* Safe guest string copy helpers using tt_read_guest_* */
-bool read_guest_wstr(const WCHAR *s, size_t max_chars, wstr &out)
+/* Safe guest string copy helpers using unbounded tt_peek_guest_* */
+bool read_guest_wstr(const WCHAR *s, wstr &out)
 {
     std::u16string tmp;
-    if (!tt_read_guest_wstr(s, tmp, max_chars)) { out.clear(); return false; }
+    if (!tt_peek_guest_wstr(s, tmp)) { out.clear(); return false; }
+    if (!tt::try_str_reserve(out, tmp.size())) { out.clear(); return false; }
     out.assign(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size());
     return true;
 }
 
-bool read_guest_astr(const char *s, size_t max_chars, std::string &out)
+bool read_guest_astr(const char *s, std::string &out)
 {
-    return tt_read_guest_astr(s, out, max_chars);
+    return tt_peek_guest_astr(s, out);
 }
 
 wstr wlower(const wstr &s)
@@ -764,7 +765,7 @@ struct PropertyBag final : IPropertyBag_ {
         VARTYPE want = 0;
         if (!tt_peek_copy(&want, &pVar->vt, sizeof(want))) return E_POINTER;
         wstr name;
-        if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
+        if (!read_guest_wstr(pszPropName, name) || name.empty()) return E_INVALIDARG;
         if (!can_read()) return E_ACCESSDENIED_;
         if (reg_key) {
             VARIANT res{};
@@ -805,7 +806,7 @@ struct PropertyBag final : IPropertyBag_ {
         VARIANT in{};
         if (!tt_peek_copy(&in, pVar, sizeof(in))) return E_INVALIDARG;
         wstr name;
-        if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
+        if (!read_guest_wstr(pszPropName, name) || name.empty()) return E_INVALIDARG;
         if (!can_write()) return E_ACCESSDENIED_;
         tt::CallRefs self_ref;
         AddRef();
@@ -1008,7 +1009,7 @@ static WINAPI HMODULE tt_MLLoadLibraryW(const WCHAR *new_mod, HMODULE inst, DWOR
 {
     (void)cross_cp;
     wstr name;
-    if (!read_guest_wstr(new_mod, 4096, name) || name.empty()) {
+    if (!read_guest_wstr(new_mod, name) || name.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1044,7 +1045,7 @@ static WINAPI HMODULE tt_MLLoadLibraryW(const WCHAR *new_mod, HMODULE inst, DWOR
 static WINAPI HMODULE tt_MLLoadLibraryA(const char *new_mod, HMODULE inst, DWORD cross_cp)
 {
     std::string a;
-    if (!read_guest_astr(new_mod, 4096, a) || a.empty()) {
+    if (!read_guest_astr(new_mod, a) || a.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1107,7 +1108,7 @@ static WINAPI HRESULT tt_MLBuildResURLW(const WCHAR *lib_name, HMODULE mod, DWOR
     if (!tt::checked_mul((size_t)dest_len, sizeof(WCHAR), &dst_bytes) || !tt_mem_writable(dest, dst_bytes))
         return E_INVALIDARG;
     wstr wlib, wres;
-    if (!read_guest_wstr(lib_name, 1024, wlib) || !read_guest_wstr(res, 1024, wres))
+    if (!read_guest_wstr(lib_name, wlib) || !read_guest_wstr(res, wres))
         return E_INVALIDARG;
     wstr url;
     HRESULT hr = build_res_url_w(wlib, mod, flags, wres, url);
@@ -1125,7 +1126,7 @@ static WINAPI HRESULT tt_MLBuildResURLA(const char *lib_name, HMODULE mod, DWORD
     if (!dest_len) return E_FAIL;
     if (!tt_mem_writable(dest, dest_len)) return E_INVALIDARG;
     std::string alib, ares;
-    if (!read_guest_astr(lib_name, 1024, alib) || !read_guest_astr(res, 1024, ares))
+    if (!read_guest_astr(lib_name, alib) || !read_guest_astr(res, ares))
         return E_INVALIDARG;
     wstr url;
     HRESULT hr = build_res_url_w(to_w(alib.c_str()), mod, flags, to_w(ares.c_str()), url);
@@ -1307,7 +1308,7 @@ static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *sub
     if (!hKey || !riid || !tt_mem_readable(riid, sizeof(GUID)) || !tt_peek_copy(&g, riid, sizeof(g))) return E_INVALIDARG;
     if (!(g == IID_IUnknown || g == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
     wstr sub;
-    if (subkey && !read_guest_wstr(subkey, 2048, sub)) return E_INVALIDARG;
+    if (subkey && !read_guest_wstr(subkey, sub)) return E_INVALIDARG;
     return create_property_bag_on_reg_key_host(hKey, sub, grfMode, g, ppv);
 }
 
@@ -1320,7 +1321,7 @@ static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR
     if (!(g == IID_IUnknown || g == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
     wstr wbag;
     if (bag_name) {
-        if (!read_guest_wstr(bag_name, 512, wbag)) return E_INVALIDARG;
+        if (!read_guest_wstr(bag_name, wbag)) return E_INVALIDARG;
     }
     if (wbag.empty()) wbag = W_("Shell");
     wstr path = wstr(W_("Software\\Microsoft\\Windows\\Shell\\Bags\\")) + hash_pidl_subkey(pidl) + W_("\\") + wbag;
@@ -1406,7 +1407,7 @@ static WINAPI HMODULE tt_SHPinDllOfCLSID(const GUID *clsid)
 static WINAPI HRESULT tt_SHRegisterValidateTemplate(const WCHAR *filename, DWORD dwFlags)
 {
     wstr path;
-    if (!read_guest_wstr(filename, 32768, path) || path.empty()) return E_INVALIDARG;
+    if (!read_guest_wstr(filename, path) || path.empty()) return E_INVALIDARG;
     if (dwFlags & ~SHRVT_VALID_) return E_INVALIDARG;
     if (!dwFlags) { tt_set_last_error(0); return S_FALSE; }
 
@@ -1496,7 +1497,7 @@ static WINAPI HRESULT tt_SHLoadRegUIStringW(HKEY hkey, const WCHAR *value, WCHAR
     if (!tt::checked_mul((size_t)size, sizeof(WCHAR), &bytes) || bytes > 0xFFFFFFFFu || !tt_mem_writable(buf, bytes))
         return E_INVALIDARG;
     wstr val_name;
-    if (value && !read_guest_wstr(value, 2048, val_name)) return E_INVALIDARG;
+    if (value && !read_guest_wstr(value, val_name)) return E_INVALIDARG;
     DWORD type = 0, cb = (DWORD)bytes;
     LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
         hkey, value ? val_name.c_str() : nullptr, nullptr, &type, (BYTE *)buf, &cb);
@@ -1685,7 +1686,7 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathW(const WCHAR *file, WCHAR *path,
     if (!tt::checked_mul((size_t)path_len, sizeof(WCHAR), &bytes) || !tt_mem_writable(path, bytes))
         return E_INVALIDARG;
     wstr wf;
-    if (!read_guest_wstr(file, 32768, wf) || wf.empty()) return E_INVALIDARG;
+    if (!read_guest_wstr(file, wf) || wf.empty()) return E_INVALIDARG;
     wstr full;
     HRESULT hr = build_web_folder_path_w(wf, full);
     if (hr < 0) return hr;
@@ -1698,7 +1699,7 @@ static WINAPI HRESULT tt_SHGetWebFolderFilePathA(const char *file, char *path, D
 {
     if (!file || !path || !path_len || !tt_mem_writable(path, path_len)) return E_INVALIDARG;
     std::string af;
-    if (!read_guest_astr(file, 32768, af) || af.empty()) return E_INVALIDARG;
+    if (!read_guest_astr(file, af) || af.empty()) return E_INVALIDARG;
     wstr full;
     HRESULT hr = build_web_folder_path_w(to_w(af.c_str()), full);
     if (hr < 0) return hr;

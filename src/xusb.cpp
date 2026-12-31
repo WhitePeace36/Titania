@@ -550,6 +550,10 @@ pend:   /* xs.lock held */
         pthread_mutex_unlock(&xs.lock);
         return fail(995 /* ERROR_OPERATION_ABORTED */);
     }
+    if (!tt::try_vec_grow(h->pending, h->pending.size() + 1)) {
+        pthread_mutex_unlock(&xs.lock);
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
     {
         OVL *o = (OVL *)ov;
         void *hev = nullptr;

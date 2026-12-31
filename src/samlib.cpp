@@ -2451,6 +2451,8 @@ static WINAPI NTSTATUS tt_SamAddMemberToAlias(HANDLE AliasHandle, void *MemberId
     for (const auto &m : it->second.members) {
         if (m == sid) return ST_MEMBER_IN_ALIAS;
     }
+    if (!tt::try_vec_grow(it->second.members, it->second.members.size() + 1))
+        return ST_NO_MEMORY;
     it->second.members.push_back(std::move(sid));
     d.modified_count++;
     return ST_SUCCESS;

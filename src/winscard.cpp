@@ -1540,6 +1540,17 @@ static LONG introduce_reader_impl(SCARDCONTEXT_ hContext, const std::string &nam
                                   const std::string &dev)
 {
     if (name.empty() || dev.empty()) return SCARD_E_INVALID_PARAMETER_;
+    std::string key_copy;
+    ReaderEntry re;
+    if (!tt::try_str_reserve(key_copy, name.size()) ||
+        !tt::try_str_reserve(re.name, name.size()) ||
+        !tt::try_str_reserve(re.device_name, dev.size()) ||
+        !tt::try_alloc_probe(sizeof(decltype(re.groups)::value_type) + sizeof(void *) * 4u + 64u + 32u))
+        return SCARD_E_NO_MEMORY_;
+    key_copy = name;
+    re.name = name;
+    re.device_name = dev;
+    re.groups.insert("SCard$DefaultReaders");
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
     if (!context_valid_locked(hContext, false)) {
@@ -1556,11 +1567,11 @@ static LONG introduce_reader_impl(SCARDCONTEXT_ hContext, const std::string &nam
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_S_SUCCESS_;
     }
-    ReaderEntry re;
-    re.name = name;
-    re.device_name = dev;
-    re.groups.insert("SCard$DefaultReaders");
-    g_readers[name] = std::move(re);
+    if (!tt::try_alloc_probe(sizeof(decltype(g_readers)::value_type) + sizeof(void *) * 4u + 64u)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_NO_MEMORY_;
+    }
+    g_readers.emplace(std::move(key_copy), std::move(re));
     notify_all_waiters_locked();
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;

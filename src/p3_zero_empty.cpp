@@ -699,6 +699,11 @@ static WINAPI BOOL tt_OsThunkDdAttachSurface(HANDLE hSurfaceFrom, HANDLE hSurfac
         pthread_mutex_unlock(&g_ddthk_mu);
         return FALSE;
     }
+    if (!tt::try_vec_grow(it->second->attached, it->second->attached.size() + 1)) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     it->second->attached.push_back(hSurfaceTo);
     pthread_mutex_unlock(&g_ddthk_mu);
     return TRUE;

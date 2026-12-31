@@ -435,6 +435,7 @@ static bool alloc_slot_locked(std::vector<SlotT> &vec, std::vector<uint32_t> &fr
         return true;
     }
     if (vec.size() > KB3_SLOT_MASK) return false;
+    if (!tt::try_vec_grow(vec, vec.size() + 1)) return false;
     SlotT s{};
     s.active = true;
     s.gen = 1;
@@ -448,7 +449,8 @@ template <typename SlotT>
 static void free_slot_locked(std::vector<SlotT> &vec, std::vector<uint32_t> &free_slots, SlotT *slot)
 {
     slot->active = false;
-    free_slots.push_back((uint32_t)(slot - vec.data()));
+    if (tt::try_vec_grow(free_slots, free_slots.size() + 1))
+        free_slots.push_back((uint32_t)(slot - vec.data()));
 }
 
 template <typename SlotT>
@@ -2102,13 +2104,23 @@ static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return nullptr;
     }
-    sslot->repo->notifications.emplace(std::u16string(), 0ULL);
+    if (g_notify_free.empty() &&
+        (g_notify_handles.size() > KB3_SLOT_MASK || !tt::try_vec_grow(g_notify_handles, g_notify_handles.size() + 1))) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    const bool need_insert = sslot->repo->notifications.find(std::u16string()) == sslot->repo->notifications.end();
+    if (need_insert && !tt::try_hash_insert_probe(sslot->repo->notifications)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
     uint32_t slot = 0;
     uint16_t gen = 0;
     if (!alloc_slot_locked(g_notify_handles, g_notify_free, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
+    if (need_insert) sslot->repo->notifications.emplace(std::u16string(), 0ULL);
     g_notify_handles[slot].repo = sslot->repo;
     g_notify_handles[slot].name_key.clear();
     return encode_handle(TAG_NOTIFY_KB3, gen, slot);

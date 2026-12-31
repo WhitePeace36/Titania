@@ -67,7 +67,7 @@ struct IMshtmlDocumentHost {
     virtual bool host_is_design_mode() = 0;
     virtual uintptr_t host_get_doc_token() = 0;
     virtual void host_fire_update_ui(WPARAM kind) = 0;
-    virtual void host_push_event(const std::shared_ptr<EventData> &ev) { (void)ev; }
+    virtual bool host_push_event(const std::shared_ptr<EventData> &ev) { (void)ev; return false; }
     virtual void host_pop_event() {}
     virtual std::shared_ptr<EventData> host_current_event() { return nullptr; }
     virtual std::shared_ptr<EventTargetStore> host_doc_event_store() { return nullptr; }

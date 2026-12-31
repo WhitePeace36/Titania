@@ -3523,6 +3523,7 @@ public:
             rate = c->rate_;
             k->order = ++c->next_timer_order_;
             if (has_src && !k->relative && (st == MFCLOCK_STATE_RUNNING || st == MFCLOCK_STATE_PAUSED)) {
+                if (!tt::try_vec_grow(c->timers_, c->timers_.size() + 1)) return E_OUTOFMEMORY;
                 k->grab_ref();
                 c->timers_.push_back(k);
                 c->poll_gen_++;

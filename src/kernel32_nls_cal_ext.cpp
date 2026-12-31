@@ -67,6 +67,7 @@ constexpr NTSTATUS ST_ACCESS_VIOLATION_K2  = (NTSTATUS)0xC0000005u;
 constexpr NTSTATUS ST_INVALID_PARAM_K2     = (NTSTATUS)0xC000000Du;
 constexpr NTSTATUS ST_BUFFER_TOO_SMALL_K2  = (NTSTATUS)0xC0000023u;
 constexpr NTSTATUS ST_UNSUCCESSFUL_K2      = (NTSTATUS)0xC0000001u;
+constexpr NTSTATUS ST_NO_MEMORY_K2         = (NTSTATUS)0xC0000017u;
 constexpr NTSTATUS ST_NOT_SUPPORTED_K2     = (NTSTATUS)0xC00000BBu;
 
 /* Memory flags */
@@ -292,7 +293,7 @@ static int format_duration_impl(const tt_nls_locale *loc, DWORD dwFlags,
 
     std::u16string fmt;
     if (lpFormat) {
-        if (!read_guest_wstr(lpFormat, 2048, fmt)) {
+        if (!tt_peek_guest_wstr(lpFormat, fmt)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return 0;
         }
@@ -744,7 +745,7 @@ static int format_cal_date_impl(const tt_nls_locale *loc, DWORD dwFlags,
 
     std::u16string fmt;
     if (lpFormat) {
-        if (!read_guest_wstr(lpFormat, 2048, fmt)) {
+        if (!tt_peek_guest_wstr(lpFormat, fmt)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return 0;
         }
@@ -1077,14 +1078,14 @@ static WINAPI BOOL tt_NotifyUILanguageChange(DWORD dwFlags, const WCHAR *pcwstrN
     }
     if (pcwstrNewLanguage) {
         std::u16string tmp;
-        if (!read_guest_wstr(pcwstrNewLanguage, 256, tmp)) {
+        if (!tt_peek_guest_wstr(pcwstrNewLanguage, tmp)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return FALSE;
         }
     }
     if (pcwstrPreviousLanguage) {
         std::u16string tmp;
-        if (!read_guest_wstr(pcwstrPreviousLanguage, 256, tmp)) {
+        if (!tt_peek_guest_wstr(pcwstrPreviousLanguage, tmp)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return FALSE;
         }
@@ -1634,7 +1635,7 @@ static WINAPI BOOL tt_GetCalendarDateFormatEx(const WCHAR *lpszLocale, DWORD dwF
     std::u16string loc_name;
     const tt_nls_locale *loc = nullptr;
     if (lpszLocale) {
-        if (!read_guest_wstr(lpszLocale, 256, loc_name)) {
+        if (!tt_peek_guest_wstr(lpszLocale, loc_name)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return 0;
         }
@@ -1748,7 +1749,7 @@ static WINAPI NTSTATUS tt_GetNlsSectionName(UINT CodePage, UINT Base, ULONG Unkn
 
     std::string prefix = "\\NLS\\NlsSectionCP";
     if (BaseName) {
-        if (!read_guest_astr(BaseName, 256, prefix)) return ST_ACCESS_VIOLATION_K2;
+        if (!tt_peek_guest_astr(BaseName, prefix)) return ST_ACCESS_VIOLATION_K2;
     }
     char digits[40];
     int dn = 0;
@@ -1918,7 +1919,7 @@ static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, 
     const tt_nls_locale *loc = nullptr;
     if (lpLocaleName) {
         std::u16string name;
-        if (!read_guest_wstr(lpLocaleName, 256, name)) {
+        if (!tt_peek_guest_wstr(lpLocaleName, name)) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return nullptr;
         }
@@ -2710,9 +2711,9 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
     auto read_opt = [&](const void *p, std::u16string &out, bool &present) -> bool {
         present = (p != nullptr);
         if (!p) return true;
-        if (Unicode) return read_guest_wstr((const WCHAR *)p, 4096, out);
+        if (Unicode) return tt_peek_guest_wstr((const WCHAR *)p, out);
         std::string a;
-        if (!read_guest_astr((const char *)p, 4096, a)) return false;
+        if (!tt_peek_guest_astr((const char *)p, a)) return false;
         out = tt_acp_to_u16(a);
         return true;
     };
@@ -2747,27 +2748,43 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
                 std::u16string msz;
                 if (Unicode) {
                     const WCHAR *p = (const WCHAR *)VariableValue;
-                    for (size_t k = 0; k < 8192; ) {
+                    for (size_t k = 0; ; ) {
                         WCHAR ch = 0;
                         if (!tt_probe_read_val(p + k, &ch)) return ST_ACCESS_VIOLATION_K2;
+                        if (!tt::try_str_reserve(msz, msz.size() + 1u)) return ST_NO_MEMORY_K2;
                         msz.push_back((char16_t)ch);
                         k++;
                         if (ch == 0) {
                             WCHAR nxt = 0;
                             if (!tt_probe_read_val(p + k, &nxt)) return ST_ACCESS_VIOLATION_K2;
-                            if (nxt == 0) { msz.push_back(0); break; }
+                            if (nxt == 0) {
+                                if (!tt::try_str_reserve(msz, msz.size() + 1u)) return ST_NO_MEMORY_K2;
+                                msz.push_back(0);
+                                break;
+                            }
                         }
                     }
                 } else {
                     const char *p = (const char *)VariableValue;
-                    for (size_t k = 0; k < 8192; ) {
+                    for (size_t k = 0; ; ) {
                         std::string item;
-                        if (!read_guest_astr(p + k, 4096, item)) return ST_ACCESS_VIOLATION_K2;
-                        if (item.empty()) { msz.push_back(0); break; }
-                        msz += tt_acp_to_u16(item);
+                        bool oom = false;
+                        if (!tt_peek_guest_astr(p + k, item, false, &oom))
+                            return oom ? ST_NO_MEMORY_K2 : ST_ACCESS_VIOLATION_K2;
+                        if (item.empty()) {
+                            if (!tt::try_str_reserve(msz, msz.size() + 1u)) return ST_NO_MEMORY_K2;
+                            msz.push_back(0);
+                            break;
+                        }
+                        std::u16string witem = tt_acp_to_u16(item);
+                        size_t need = 0;
+                        if (!tt::checked_add(msz.size(), witem.size() + 1u, &need) || !tt::try_str_reserve(msz, need))
+                            return ST_NO_MEMORY_K2;
+                        msz += witem;
                         msz.push_back(0);
                         k += item.size() + 1;
                     }
+                    if (!tt::try_str_reserve(msz, msz.size() + 1u)) return ST_NO_MEMORY_K2;
                     msz.push_back(0);
                 }
                 GuestBuf tmp((msz.size() + 2u) * sizeof(WCHAR), true);

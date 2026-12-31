@@ -480,7 +480,7 @@ WCHAR *wer_out_string(const std::string &utf8)
 bool read_report_key(const WCHAR *key, std::string &out)
 {
     std::u16string k;
-    if (!read_guest_wstr(key, 260, k, nullptr) || k.empty()) return false;
+    if (!tt_peek_guest_wstr(key, k) || k.empty()) return false;
     for (char16_t c : k) if (c == u'\\' || c == u'/' || c == u':') return false;
     if (k == u"." || k == u"..") return false;
     char *u = tt_w2u((const WCHAR *)k.c_str(), (int)k.size());
@@ -685,6 +685,10 @@ static WINAPI LONG tt_WerReportAddFile(HANDLE hReportHandle, const WCHAR *pwzPat
     entry.flags = dwFileFlags;
 
     pthread_mutex_lock(&rep->lock);
+    if (!tt::try_vec_grow(rep->files, rep->files.size() + 1)) {
+        pthread_mutex_unlock(&rep->lock);
+        return WER_E_OUTOFMEMORY_;
+    }
     rep->files.push_back(std::move(entry));
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
@@ -728,6 +732,10 @@ static WINAPI LONG tt_WerReportAddDump(HANDLE hReportHandle, HANDLE hProcess, HA
     entry.has_exception = (pExceptionParam && pExceptionParam->pExceptionPointers != nullptr);
 
     pthread_mutex_lock(&rep->lock);
+    if (!tt::try_vec_grow(rep->dumps, rep->dumps.size() + 1)) {
+        pthread_mutex_unlock(&rep->lock);
+        return WER_E_OUTOFMEMORY_;
+    }
     rep->dumps.push_back(entry);
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
@@ -926,7 +934,7 @@ static WINAPI LONG tt_WerpDeleteReport(HANDLE hStore, const WCHAR *pwszReportKey
 {
     auto st = lookup_wer_store(hStore);
     std::u16string key;
-    if (!st || !read_guest_wstr(pwszReportKey, 260, key, nullptr) || key.empty()) return WER_E_INVALIDARG;
+    if (!st || !tt_peek_guest_wstr(pwszReportKey, key) || key.empty()) return WER_E_INVALIDARG;
     return hresult_from_win32(ERROR_FILE_NOT_FOUND);
 }
 
@@ -939,7 +947,7 @@ static WINAPI LONG tt_WerpLoadReport(HANDLE hStore, const WCHAR *pwszReportKey, 
     }
     auto st = lookup_wer_store(hStore);
     std::u16string key;
-    if (!st || !phReport || !read_guest_wstr(pwszReportKey, 260, key, nullptr) || key.empty()) return WER_E_INVALIDARG;
+    if (!st || !phReport || !tt_peek_guest_wstr(pwszReportKey, key) || key.empty()) return WER_E_INVALIDARG;
     return hresult_from_win32(ERROR_FILE_NOT_FOUND);
 }
 
@@ -957,7 +965,7 @@ static WINAPI LONG tt_WerpSubmitReportFromStore(HANDLE hStore, const WCHAR *key,
     (void)flags; (void)pCallback; (void)pCtx; (void)pReserved;
     auto st = lookup_wer_store(hStore);
     std::u16string k;
-    if (!st || !read_guest_wstr(key, 260, k, nullptr) || k.empty()) return WER_E_INVALIDARG;
+    if (!st || !tt_peek_guest_wstr(key, k) || k.empty()) return WER_E_INVALIDARG;
     if (pResult) {
         if (!tt_mem_writable(pResult, sizeof(int))) return WER_E_INVALIDARG;
         *pResult = WER_SUBMIT_DISABLED_;
@@ -969,7 +977,7 @@ static WINAPI LONG tt_WerpSvcReportFromMachineQueue(const WCHAR *key, DWORD flag
 {
     (void)flags;
     std::u16string k;
-    if (key && !read_guest_wstr(key, 260, k, nullptr)) return WER_E_INVALIDARG;
+    if (key && !tt_peek_guest_wstr(key, k)) return WER_E_INVALIDARG;
     return WER_S_OK;
 }
 
@@ -1244,7 +1252,7 @@ static WINAPI LONG tt_WerpAddAppCompatData(HANDLE hReport, const WCHAR *pwzType,
 {
     auto rep = lookup_wer_report(hReport);
     std::u16string t, d;
-    if (!rep || !read_guest_wstr(pwzType, 260, t, nullptr) || !read_guest_wstr(pwzData, 4096, d, nullptr))
+    if (!rep || !tt_peek_guest_wstr(pwzType, t) || !tt_peek_guest_wstr(pwzData, d))
         return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
     rep->appcompat_data = std::move(d);
@@ -1277,9 +1285,13 @@ static WINAPI LONG tt_WerpAddSecondaryParameter(HANDLE hReport, const WCHAR *pwz
 {
     auto rep = lookup_wer_report(hReport);
     std::u16string n, v;
-    if (!rep || !read_guest_wstr(pwzName, 260, n, nullptr) || !read_guest_wstr(pwzValue, 1024, v, nullptr))
+    if (!rep || !tt_peek_guest_wstr(pwzName, n) || !tt_peek_guest_wstr(pwzValue, v))
         return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
+    if (!tt::try_vec_grow(rep->sec_params, rep->sec_params.size() + 1)) {
+        pthread_mutex_unlock(&rep->lock);
+        return WER_E_OUTOFMEMORY_;
+    }
     rep->sec_params.emplace_back(std::move(n), std::move(v));
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
@@ -1289,10 +1301,19 @@ static WINAPI LONG tt_WerpAddTextToReport(HANDLE hReport, const WCHAR *pwzKey, c
 {
     auto rep = lookup_wer_report(hReport);
     std::u16string k, v;
-    if (!rep || !read_guest_wstr(pwzKey, 260, k, nullptr) || !read_guest_wstr(pwzValue, 4096, v, nullptr))
+    if (!rep || !tt_peek_guest_wstr(pwzKey, k) || !tt_peek_guest_wstr(pwzValue, v))
         return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
-    rep->texts[std::move(k)] = std::move(v);
+    auto it = rep->texts.find(k);
+    if (it != rep->texts.end()) {
+        it->second = std::move(v);
+    } else {
+        if (!tt::try_hash_insert_probe(rep->texts)) {
+            pthread_mutex_unlock(&rep->lock);
+            return WER_E_OUTOFMEMORY_;
+        }
+        rep->texts.emplace(std::move(k), std::move(v));
+    }
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
 }
@@ -1301,7 +1322,7 @@ static WINAPI LONG tt_WerpGetTextFromReport(HANDLE hReport, const WCHAR *pwzKey,
 {
     auto rep = lookup_wer_report(hReport);
     std::u16string k;
-    if (!rep || !phStr || !tt_mem_writable(phStr, sizeof(HANDLE)) || !read_guest_wstr(pwzKey, 260, k, nullptr))
+    if (!rep || !phStr || !tt_mem_writable(phStr, sizeof(HANDLE)) || !tt_peek_guest_wstr(pwzKey, k))
         return WER_E_INVALIDARG;
     *phStr = nullptr;
     std::u16string val;
@@ -1462,7 +1483,7 @@ static WINAPI LONG tt_WerpGetDynamicParameter(HANDLE hReport, const WCHAR *pwzNa
 {
     auto rep = lookup_wer_report(hReport);
     std::u16string n;
-    if (!rep || !pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD)) || !read_guest_wstr(pwzName, 260, n, nullptr))
+    if (!rep || !pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD)) || !tt_peek_guest_wstr(pwzName, n))
         return WER_E_INVALIDARG;
     std::u16string val;
     bool found = false;
@@ -1487,10 +1508,19 @@ static WINAPI LONG tt_WerpSetDynamicParameter(HANDLE hReport, const WCHAR *pwzNa
     (void)flags;
     auto rep = lookup_wer_report(hReport);
     std::u16string n, v;
-    if (!rep || !read_guest_wstr(pwzName, 260, n, nullptr) || !read_guest_wstr(pwzValue, 1024, v, nullptr))
+    if (!rep || !tt_peek_guest_wstr(pwzName, n) || !tt_peek_guest_wstr(pwzValue, v))
         return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
-    rep->dyn_params[std::move(n)] = std::move(v);
+    auto it = rep->dyn_params.find(n);
+    if (it != rep->dyn_params.end()) {
+        it->second = std::move(v);
+    } else {
+        if (!tt::try_hash_insert_probe(rep->dyn_params)) {
+            pthread_mutex_unlock(&rep->lock);
+            return WER_E_OUTOFMEMORY_;
+        }
+        rep->dyn_params.emplace(std::move(n), std::move(v));
+    }
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
 }
@@ -1585,7 +1615,7 @@ static WINAPI LONG tt_WerpSetReportUploadContextToken(HANDLE hReport, const WCHA
 {
     auto rep = lookup_wer_report(hReport);
     std::u16string tok;
-    if (!rep || !read_guest_wstr(pwzToken, 1024, tok, nullptr)) return WER_E_INVALIDARG;
+    if (!rep || !tt_peek_guest_wstr(pwzToken, tok)) return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
     rep->upload_token = std::move(tok);
     pthread_mutex_unlock(&rep->lock);
@@ -1685,7 +1715,7 @@ static WINAPI LONG tt_WerpExtractReportFiles(HANDLE hReport, const WCHAR *destDi
     (void)flags;
     auto rep = lookup_wer_report(hReport);
     std::u16string d;
-    if (!rep || !read_guest_wstr(destDir, 260, d, nullptr) || d.empty()) return WER_E_INVALIDARG;
+    if (!rep || !tt_peek_guest_wstr(destDir, d) || d.empty()) return WER_E_INVALIDARG;
     return WER_S_OK;
 }
 
@@ -1709,7 +1739,7 @@ static WINAPI LONG tt_WerpRestartApplication(HANDLE hProcess, DWORD dwFlags, con
 static WINAPI LONG tt_WerpShowNXNotification(void *pInfo)
 {
     std::u16string app;
-    if (!read_guest_wstr((const WCHAR *)pInfo, 32768, app, nullptr) || app.empty())
+    if (!tt_peek_guest_wstr((const WCHAR *)pInfo, app) || app.empty())
         return WER_E_INVALIDARG;
     TT_TRACE("wer: WerpShowNXNotification app len=%zu (headless)\n", app.size());
     return WER_S_OK;

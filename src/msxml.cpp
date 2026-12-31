@@ -12090,6 +12090,7 @@ HRESULT tt_msxml_sax_start_elem(tt::IUnknown *unk, const char *uri, const char *
     {
         NodeDocLock lock_(d);
         if (!d->xdoc) hr = E_FAIL;
+        else if (!tt::try_vec_grow(d->sax_stack, d->sax_stack.size() + 1)) hr = E_OUTOFMEMORY;
         else {
             xmlNodePtr parent = d->sax_stack.empty() ? (xmlNodePtr)d->xdoc : d->sax_stack.back();
             if (pending_text && *pending_text && !d->sax_stack.empty()) {

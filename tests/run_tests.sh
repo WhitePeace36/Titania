@@ -10842,6 +10842,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P27_1440 OK")
 '
+run "test_h69_p0_oom_lim_1440 (Hunt 69 H69-AV-01 OOM-guarded locked STL mutations across 27 files + H69-LIM-01 cap removals)" "TEST_H69_P0_OOM_LIM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h69_p0_oom_lim_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

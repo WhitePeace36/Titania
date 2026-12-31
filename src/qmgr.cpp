@@ -1883,6 +1883,10 @@ public:
         if (c->pass.size() > 65536) return BG_E_PASSWORD_TOO_LARGE_;
         tt::ScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+        bool replacing = std::any_of(data_->credentials.begin(), data_->credentials.end(),
+                                     [&](const auto &e) { return e->target == v.Target && e->scheme == v.Scheme; });
+        if (!replacing && !tt::try_vec_grow(data_->credentials, data_->credentials.size() + 1))
+            return E_OUTOFMEMORY;
         drop_credentials(v.Target, v.Scheme);
         data_->credentials.push_back(std::move(c));
         return S_OK;

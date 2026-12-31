@@ -4929,28 +4929,35 @@ HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
     auto *box = new (std::nothrow) FilterBox(pFilter);
     if (!box) { tt::com_release_safe(pFilter); return E_OUTOFMEMORY; }
     grefs.hold(box, unpin_filter_box_undo);
-    bool dup = false;
+    bool dup = false, oom = false;
     {
         tt::CallLock l(&g->lock_);
         for (auto *b : g->cached_filters_) {
             if (b && b->f == pFilter) { dup = true; break; }
         }
-        if (!dup) { g->cached_filters_.push_back(box); grefs.give(box); }
+        if (!dup) {
+            if (!tt::try_vec_grow(g->cached_filters_, g->cached_filters_.size() + 1)) oom = true;
+            else { g->cached_filters_.push_back(box); grefs.give(box); }
+        }
     }
-    return S_OK;
+    return oom ? E_OUTOFMEMORY : S_OK;
 }
 HRESULT GraphConfigImpl::EnumCacheFilter(void **ppEnum)
 {
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
     *ppEnum = nullptr;
     std::vector<FilterBox *> snap;
+    bool oom = false;
     {
         tt::CallLock l(&g->lock_);
-        snap.reserve(g->cached_filters_.size());
-        for (auto *b : g->cached_filters_) {
-            if (b) { b->pin(); snap.push_back(b); }
+        if (!tt::try_vec_grow(snap, g->cached_filters_.size())) oom = true;
+        else {
+            for (auto *b : g->cached_filters_) {
+                if (b) { b->pin(); snap.push_back(b); }
+            }
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     auto *e = new (std::nothrow) CacheEnumFilters(std::move(snap), 0);
     if (!e) { for (auto *b : snap) if (b) b->unpin(); return E_OUTOFMEMORY; }
     *ppEnum = static_cast<IEnumFilters_ *>(e);

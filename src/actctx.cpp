@@ -2642,7 +2642,12 @@ static std::u16string module_path(HMODULE mod)
     static const gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
     std::u16string r;
     DWORD n = 0;
-    while (gmfn && n == r.size() && r.size() < 65536) { r.resize(r.empty() ? 1024 : r.size() * 2); n = gmfn(mod, (WCHAR *)r.data(), (DWORD)r.size()); }
+    while (gmfn && n == r.size()) {
+        size_t next = r.empty() ? 1024u : r.size() * 2u;
+        if (next <= r.size() || next > (size_t)UINT32_MAX || !tt::try_str_reserve(r, next)) break;
+        r.resize(next);
+        n = gmfn(mod, (WCHAR *)r.data(), (DWORD)r.size());
+    }
     r.resize(n);
     return r;
 }

@@ -3956,7 +3956,11 @@ static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LON
                 if (!s->com_focus_handler) continue;
                 has_focus = true;
                 pthread_mutex_lock(&g_uia_lock);
-                if (s->advised_focus_hwnds.insert(hwnd).second) any_first = true;
+                if (s->advised_focus_hwnds.find(hwnd) == s->advised_focus_hwnds.end() &&
+                    tt::try_hash_insert_probe(s->advised_focus_hwnds)) {
+                    s->advised_focus_hwnds.insert(hwnd);
+                    any_first = true;
+                }
                 pthread_mutex_unlock(&g_uia_lock);
             }
             if (has_focus) {

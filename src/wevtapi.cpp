@@ -381,7 +381,7 @@ bool eq_ci(const std::u16string &a, const std::u16string &b)
     return true;
 }
 
-bool read_guest_wstr(const WCHAR *p, size_t /*max_chars*/, std::u16string &out, DWORD *err)
+bool read_guest_wstr(const WCHAR *p, std::u16string &out, DWORD *err)
 {
     out.clear();
     if (!p) {
@@ -3036,7 +3036,7 @@ static WINAPI HANDLE tt_EvtOpenSession(DWORD login_class, void *login, DWORD tim
         DWORD err = 0;
         std::u16string tmp;
         if (l.Server) {
-            if (!read_guest_wstr(l.Server, 1024, tmp, &err)) {
+            if (!read_guest_wstr(l.Server, tmp, &err)) {
                 tt_set_last_error(err);
                 return nullptr;
             }
@@ -3045,9 +3045,9 @@ static WINAPI HANDLE tt_EvtOpenSession(DWORD login_class, void *login, DWORD tim
                 return nullptr;
             }
         }
-        if (l.User && !read_guest_wstr(l.User, 1024, tmp, &err)) { tt_set_last_error(err); return nullptr; }
-        if (l.Domain && !read_guest_wstr(l.Domain, 1024, tmp, &err)) { tt_set_last_error(err); return nullptr; }
-        if (l.Password && !read_guest_wstr(l.Password, 1024, tmp, &err)) { tt_set_last_error(err); return nullptr; }
+        if (l.User && !read_guest_wstr(l.User, tmp, &err)) { tt_set_last_error(err); return nullptr; }
+        if (l.Domain && !read_guest_wstr(l.Domain, tmp, &err)) { tt_set_last_error(err); return nullptr; }
+        if (l.Password && !read_guest_wstr(l.Password, tmp, &err)) { tt_set_last_error(err); return nullptr; }
     }
     HANDLE h = alloc_handle(make_evt_obj(EvtKind::Session));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
@@ -3166,7 +3166,7 @@ static WINAPI HANDLE tt_EvtOpenChannelConfig(HANDLE session, const WCHAR *channe
     }
     std::u16string path;
     DWORD err = 0;
-    if (!read_guest_wstr(channel_path, 512, path, &err)) {
+    if (!read_guest_wstr(channel_path, path, &err)) {
         tt_set_last_error(err);
         return nullptr;
     }
@@ -3338,7 +3338,7 @@ static WINAPI BOOL tt_EvtSetChannelConfigProperty(HANDLE channel_cfg, DWORD prop
 
     /* Pre-read any pointed guest payload outside obj->lock. */
     if (v.Type == EVT_VAR_TYPE_STRING && v.StringVal) {
-        if (!read_guest_wstr(v.StringVal, 4096, str_val, &err)) {
+        if (!read_guest_wstr(v.StringVal, str_val, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -3478,7 +3478,7 @@ static WINAPI HANDLE tt_EvtOpenLog(HANDLE session, const WCHAR *path, DWORD flag
     }
     std::u16string p;
     DWORD err = 0;
-    if (!read_guest_wstr(path, 32768, p, &err)) {
+    if (!read_guest_wstr(path, p, &err)) {
         tt_set_last_error(err);
         return nullptr;
     }
@@ -3604,7 +3604,7 @@ static WINAPI BOOL tt_EvtClearLog(HANDLE session, const WCHAR *channel_path, con
     }
     std::u16string path;
     DWORD err = 0;
-    if (!read_guest_wstr(channel_path, 512, path, &err)) {
+    if (!read_guest_wstr(channel_path, path, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -3619,7 +3619,7 @@ static WINAPI BOOL tt_EvtClearLog(HANDLE session, const WCHAR *channel_path, con
     }
     if (target_file) {
         std::u16string target;
-        if (!read_guest_wstr(target_file, 32768, target, &err)) {
+        if (!read_guest_wstr(target_file, target, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -3660,7 +3660,7 @@ static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHA
 
     DWORD err = 0;
     std::u16string target;
-    if (!read_guest_wstr(target_file, 32768, target, &err)) {
+    if (!read_guest_wstr(target_file, target, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -3671,7 +3671,7 @@ static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHA
 
     std::u16string q_str;
     if (query) {
-        if (!read_guest_wstr(query, 65536, q_str, &err)) {
+        if (!read_guest_wstr(query, q_str, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -3689,7 +3689,7 @@ static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHA
 
     if (path) {
         std::u16string p;
-        if (!read_guest_wstr(path, 32768, p, &err)) {
+        if (!read_guest_wstr(path, p, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -3739,7 +3739,7 @@ static WINAPI BOOL tt_EvtArchiveExportedLog(HANDLE session, const WCHAR *log_fil
     }
     std::u16string p;
     DWORD err = 0;
-    if (!read_guest_wstr(log_file_path, 32768, p, &err)) {
+    if (!read_guest_wstr(log_file_path, p, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -3776,7 +3776,7 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
     DWORD err = 0;
     std::u16string q_str, qt;
     if (query) {
-        if (!read_guest_wstr(query, 65536, q_str, &err)) {
+        if (!read_guest_wstr(query, q_str, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -3788,7 +3788,7 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
     }
     std::u16string file_p;
     if (path && src_kind == EVT_QUERY_FILE_PATH) {
-        if (!read_guest_wstr(path, 32768, file_p, &err)) {
+        if (!read_guest_wstr(path, file_p, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -3817,7 +3817,7 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
     if (path) {
         if (src_kind == EVT_QUERY_CHANNEL_PATH) {
             std::u16string p;
-            if (!read_guest_wstr(path, 32768, p, &err)) {
+            if (!read_guest_wstr(path, p, &err)) {
                 tt_set_last_error(err);
                 return nullptr;
             }
@@ -4169,7 +4169,7 @@ static WINAPI HANDLE tt_EvtCreateRenderContext(DWORD value_paths_count, const WC
             }
             std::u16string s;
             DWORD err = 0;
-            if (!read_guest_wstr(vp, SIZE_MAX, s, &err)) {
+            if (!read_guest_wstr(vp, s, &err)) {
                 tt_set_last_error(err);
                 return nullptr;
             }
@@ -4202,7 +4202,7 @@ static WINAPI HANDLE tt_EvtCreateBookmark(const WCHAR *bookmark_xml)
     if (bookmark_xml) {
         std::u16string xml;
         DWORD err = 0;
-        if (!read_guest_wstr(bookmark_xml, 65536, xml, &err)) {
+        if (!read_guest_wstr(bookmark_xml, xml, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -4360,7 +4360,7 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
     DWORD err = 0;
     std::u16string q_str;
     if (query) {
-        if (!read_guest_wstr(query, 65536, q_str, &err)) {
+        if (!read_guest_wstr(query, q_str, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -4379,7 +4379,7 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
     std::u16string canonical;
     if (channel_path) {
         std::u16string p;
-        if (!read_guest_wstr(channel_path, 512, p, &err)) {
+        if (!read_guest_wstr(channel_path, p, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -4492,13 +4492,13 @@ static WINAPI HANDLE tt_EvtOpenPublisherMetadata(HANDLE session, const WCHAR *pu
     }
     std::u16string pid;
     DWORD err = 0;
-    if (!read_guest_wstr(publisher_id, 512, pid, &err)) {
+    if (!read_guest_wstr(publisher_id, pid, &err)) {
         tt_set_last_error(err);
         return nullptr;
     }
     if (log_file_path) {
         std::u16string lp;
-        if (!read_guest_wstr(log_file_path, 32768, lp, &err)) {
+        if (!read_guest_wstr(log_file_path, lp, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -4851,7 +4851,7 @@ static WINAPI BOOL tt_EvtSetObjectArrayProperty(HANDLE object_array, DWORD prop_
     std::u16string s;
     if (is_str && v.StringVal) {
         DWORD err = 0;
-        if (!read_guest_wstr(v.StringVal, 4096, s, &err)) {
+        if (!read_guest_wstr(v.StringVal, s, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -4891,7 +4891,7 @@ static WINAPI BOOL tt_EvtIntAssertConfig(HANDLE session, const WCHAR *manifest_p
     if (!manifest_path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string path;
     DWORD err = 0;
-    if (!read_guest_wstr(manifest_path, 32768, path, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!read_guest_wstr(manifest_path, path, &err)) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -4912,7 +4912,7 @@ static WINAPI DWORD tt_EvtIntCreateBinXMLFromCustomXML(
     if (err_info && !tt_mem_writable(err_info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     std::u16string s;
     DWORD err = 0;
-    if (!read_guest_wstr(xml, 65536, s, &err)) return err ? err : ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr(xml, s, &err)) return err ? err : ERROR_INVALID_PARAMETER;
     std::vector<uint8_t> bin;
     if (!encode_custom_xml_to_binxml(s, bin)) {
         *buf_used = 0;
@@ -4934,7 +4934,7 @@ static WINAPI HANDLE tt_EvtIntCreateLocalLogfile(const WCHAR *path, DWORD flags)
     if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::u16string p;
     DWORD err = 0;
-    if (!read_guest_wstr(path, 32768, p, &err)) { tt_set_last_error(err); return nullptr; }
+    if (!read_guest_wstr(path, p, &err)) { tt_set_last_error(err); return nullptr; }
     if (p.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     DWORD we = write_empty_evtx_file(p);
     if (we != ERROR_SUCCESS) { tt_set_last_error(we); return nullptr; }
@@ -4967,7 +4967,7 @@ static WINAPI BOOL tt_EvtIntGetClassicLogDisplayName(HANDLE session, const WCHAR
     }
     std::u16string name;
     DWORD err = 0;
-    if (!read_guest_wstr(log_name, 512, name, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!read_guest_wstr(log_name, name, &err)) { tt_set_last_error(err); return FALSE; }
     if (!write_guest_wstr_chars(name, buf_size, buf, buf_used, &err)) {
         tt_set_last_error(err);
         return FALSE;
@@ -4994,7 +4994,7 @@ static WINAPI DWORD tt_EvtIntReportEventAndSourceAsync(HANDLE session, const WCH
     if (!provider_name) return ERROR_INVALID_PARAMETER;
     std::u16string prov;
     DWORD err = 0;
-    if (!read_guest_wstr(provider_name, 512, prov, &err)) return err;
+    if (!read_guest_wstr(provider_name, prov, &err)) return err;
     return ERROR_SUCCESS;
 }
 
@@ -5018,7 +5018,7 @@ static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WC
     if (!xml) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string s;
     DWORD err = 0;
-    if (!read_guest_wstr(xml, 65536, s, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!read_guest_wstr(xml, s, &err)) { tt_set_last_error(err); return FALSE; }
     auto obj = get_handle(logfile);
     if (!obj || obj->kind != EvtKind::Log) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     EvtEventData ev;

@@ -507,6 +507,8 @@ static WINAPI CONFIGRET tt_CM_Add_Range(DWORDLONG ullStartValue, DWORDLONG ullEn
     if (!obj) return CR_INVALID_RANGE_LIST;
     if ((ulFlags & CM_ADD_RANGE_DONOTADDIFCONFLICT) && intervals_overlap(obj->ranges, ullStartValue, ullEndValue))
         return CR_FAILURE;
+    if (!tt::try_vec_grow(obj->ranges, obj->ranges.size() + 1))
+        return CR_OUT_OF_MEMORY;
     obj->ranges.push_back({ ullStartValue, ullEndValue });
     canonicalize_intervals(obj->ranges);
     return CR_SUCCESS;
@@ -520,7 +522,8 @@ static WINAPI CONFIGRET tt_CM_Delete_Range(DWORDLONG ullStartValue, DWORDLONG ul
     RangeListObj *obj = range_of_locked(rlh);
     if (!obj) return CR_INVALID_RANGE_LIST;
     std::vector<Interval> out;
-    out.reserve(obj->ranges.size() + 1);
+    if (!tt::try_vec_grow(out, obj->ranges.size() + 1))
+        return CR_OUT_OF_MEMORY;
     for (const Interval &iv : obj->ranges) {
         if (iv.end < ullStartValue || iv.start > ullEndValue) {
             out.push_back(iv);

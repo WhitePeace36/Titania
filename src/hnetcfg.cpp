@@ -2264,7 +2264,9 @@ public:
                 return S_OK;
             }
         }
-        st.restricted_services.push_back({ svc, app, false, serviceSidRestricted != VARIANT_FALSE });
+        if (!tt::try_vec_grow(st.restricted_services, st.restricted_services.size() + 1))
+            return E_OUTOFMEMORY;
+        st.restricted_services.push_back({ std::move(svc), std::move(app), false, serviceSidRestricted != VARIANT_FALSE });
         return S_OK;
     }
     HRESULT WINAPI ServiceRestricted(BSTR serviceName, BSTR appName, VARIANT_BOOL *serviceRestricted) override
@@ -3409,11 +3411,14 @@ public:
         auto *reg = new (std::nothrow) ProductRegistration(id);
         if (!reg) return E_OUTOFMEMORY;
         entry.reg_id = id;
+        bool oom = false;
         {
             FwState &st = fw_state();
             tt::ScopedLock g(st.lock);
-            st.products.push_back(std::move(entry));
+            if (!tt::try_vec_grow(st.products, st.products.size() + 1)) oom = true;
+            else st.products.push_back(std::move(entry));
         }
+        if (oom) { reg->Release(); return E_OUTOFMEMORY; }
         return hnet_poke_new(registration, reg);
     }
     HRESULT WINAPI Item(LONG index, INetFwProduct **product) override

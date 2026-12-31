@@ -2392,8 +2392,7 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
     if (host) {
         host->host_addref_inner();
         dguard.st->host = host;
-        host->host_push_event(ev);
-        dguard.st->pushed = true;
+        dguard.st->pushed = host->host_push_event(ev);
     }
 
     auto set_cur_phase = [&](IDispatch *cur, USHORT phase) {

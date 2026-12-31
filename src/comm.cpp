@@ -136,6 +136,7 @@ struct comm_op {
     pid_t issuer_tid = 0;
     tt_comm *comm = nullptr;
     comm_op *next_free = nullptr;
+    comm_op *next_done = nullptr;
     comm_apc_t apc = nullptr;
     tt_thread *apc_th = nullptr;
     bool issuer_tracked = false;
@@ -206,7 +207,7 @@ struct tt_comm {
     bool have_ic = false; struct serial_icounter_struct ic = {};
     std::deque<comm_op *> reads, writes;
     comm_op *wait = nullptr;
-    std::vector<comm_op *> done_ovl;   /* finished overlapped operations to complete outside the lock */
+    comm_op *done_head = nullptr, *done_tail = nullptr;   /* finished overlapped ops to complete outside the lock */
     tt_completing completing;          /* complete_overlapped() calls (barrier for cancel/purge/close) */
     uint64_t list_id = 0;              /* monotonic id under g_comm_list_lock for OOM-safe batched scan */
     ~tt_comm() { free(ring); }
@@ -225,7 +226,12 @@ int modem_bits(tt_comm *c)
 void finish(tt_comm *c, comm_op *op, DWORD status)
 {
     op->finished = true; op->status = status;
-    if (op->ov) c->done_ovl.push_back(op);
+    if (op->ov) {
+        op->next_done = nullptr;
+        if (c->done_tail) c->done_tail->next_done = op;
+        else c->done_head = op;
+        c->done_tail = op;
+    }
     else if (op->abandoned) comm_op_retire_async(op);
     else pthread_cond_broadcast(&c->c);
 }
@@ -390,11 +396,15 @@ uint64_t service(tt_comm *c)
 
 void complete_overlapped(tt_comm *c)
 {
-    if (c->done_ovl.empty()) return;
-    std::vector<comm_op *> v; v.swap(c->done_ovl);
+    if (!c->done_head) return;
+    comm_op *list = c->done_head;
+    c->done_head = c->done_tail = nullptr;
     c->completing.begin();
     pthread_mutex_unlock(&c->m);
-    for (comm_op *op : v) {
+    while (list) {
+        comm_op *op = list;
+        list = list->next_done;
+        op->next_done = nullptr;
         if (op->apc) tt_complete_io_apc(op->apc_th, op->apc, op->ov, op->status, op->done);
         else tt_overlapped_complete(c->obj, op->ov, op->status, op->done, false);
         comm_clear_busy(c->obj, op->busy);
@@ -407,7 +417,7 @@ void complete_overlapped(tt_comm *c)
 void drain_overlapped(tt_comm *c)
 {
     for (;;) {
-        if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
+        if (c->done_head) { complete_overlapped(c); continue; }
         if (!c->completing.under_way) break;
         c->completing.wait(&c->c, &c->m);
     }
@@ -453,7 +463,7 @@ void *engine(void *arg)
     pthread_mutex_lock(&c->m);
     while (!c->stop) {
         uint64_t next = service(c);
-        if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
+        if (c->done_head) { complete_overlapped(c); continue; }
         int timeout = -1;
         const DWORD line_ev = c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING);
         const bool need_lines = !c->gone && c->lines && (line_ev & ~c->history) != 0;
@@ -671,7 +681,16 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped, tt::U
     if (overlapped) {
         bool fin = op->finished;
         if (fin) {   /* finished at once: completes through the OVERLAPPED like any other */
-            for (size_t i = 0; i < c->done_ovl.size(); i++) if (c->done_ovl[i] == op) { c->done_ovl.erase(c->done_ovl.begin() + i); break; }
+            comm_op *prev = nullptr;
+            for (comm_op *cur = c->done_head; cur; prev = cur, cur = cur->next_done) {
+                if (cur == op) {
+                    if (prev) prev->next_done = cur->next_done;
+                    else c->done_head = cur->next_done;
+                    if (c->done_tail == cur) c->done_tail = prev;
+                    cur->next_done = nullptr;
+                    break;
+                }
+            }
         } else {
             if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
                 auto erase_op = [&](std::deque<comm_op *> &v) {
@@ -680,7 +699,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped, tt::U
                 if (op->kind == OP_READ) erase_op(c->reads);
                 else if (op->kind == OP_WRITE) erase_op(c->writes);
                 else if (c->wait == op) c->wait = nullptr;
-                if (!c->done_ovl.empty()) complete_overlapped(c);
+                if (c->done_head) complete_overlapped(c);
                 if (op_u) op_u->end();
                 delete op;
                 pthread_mutex_unlock(&c->m);
@@ -700,7 +719,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped, tt::U
                 }
             }
         }
-        if (!c->done_ovl.empty()) complete_overlapped(c);
+        if (c->done_head) complete_overlapped(c);
         if (!fin) {
             if (op_u) op_u->end();
             pthread_mutex_unlock(&c->m);
@@ -746,7 +765,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped, tt::U
         op->status = ST_CANCELLED;
         if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
     }
-    if (!c->done_ovl.empty()) complete_overlapped(c);
+    if (c->done_head) complete_overlapped(c);
     DWORD st = op->status, n = op->done;
     comm_apc_t apc = op->apc;
     tt_thread *apc_th = op->apc_th;
@@ -1259,7 +1278,7 @@ static WINAPI BOOL tt_ClearCommError(HANDLE h, DWORD *errors, COMSTAT_ *st)
             st_out.cbInQue = (DWORD)c->count + (DWORD)inq;
             st_out.cbOutQue = (DWORD)outq + pending;
         }
-        if (!c->done_ovl.empty()) complete_overlapped(c);
+        if (c->done_head) complete_overlapped(c);
     }
     if (errors) *errors = err_out;
     if (st) *st = st_out;

@@ -7882,20 +7882,32 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
             if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
             m->order.insert(m->order.begin(), (char)('a' + slot));
         } else {
+            size_t bytes = 0;
+            if (!tt::checked_mul(st->sw.size() + 1, sizeof(WCHAR), &bytes)) {
+                tt_set_last_error(saved_err);
+                return -1;
+            }
             if (m->order.size() < m->max_items) {
                 for (int s = 0; s < (int)m->max_items; s++) {
                     if (!m->slots[s].used) { slot = s; break; }
                 }
             }
+            bool evict = false;
             if (slot < 0) {
                 if (m->order.empty()) { tt_set_last_error(saved_err); return -1; }
                 slot = m->order.back() - 'a';
-                m->order.pop_back();
                 if (slot < 0 || slot >= 29) { tt_set_last_error(saved_err); return -1; }
+                evict = true;
             }
+            if (!tt::try_vec_grow(m->slots[slot].data, bytes) ||
+                (!evict && !tt::try_str_reserve(m->order, m->order.size() + 1))) {
+                tt_set_last_error(saved_err);
+                return -1;
+            }
+            if (evict) m->order.pop_back();
             m->slots[slot].used = true;
-            m->slots[slot].data.resize((st->sw.size() + 1) * sizeof(WCHAR));
-            memcpy(m->slots[slot].data.data(), st->sw.c_str(), (st->sw.size() + 1) * sizeof(WCHAR));
+            m->slots[slot].data.resize(bytes);
+            memcpy(m->slots[slot].data.data(), st->sw.c_str(), bytes);
             m->order.insert(m->order.begin(), (char)('a' + slot));
             mru_write_slot(m, slot);
         }
@@ -8089,12 +8101,17 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
                     if (!m->slots[s].used) { slot = s; break; }
                 }
             }
+            bool evict = false;
             if (slot < 0) {
                 if (m->order.empty()) return -1;
                 slot = m->order.back() - 'a';
-                m->order.pop_back();
                 if (slot < 0 || slot >= 29) return -1;
+                evict = true;
             }
+            if ((cbData && !tt::try_vec_grow(m->slots[slot].data, cbData)) ||
+                (!evict && !tt::try_str_reserve(m->order, m->order.size() + 1)))
+                return -1;
+            if (evict) m->order.pop_back();
             m->slots[slot].used = true;
             if (cbData) m->slots[slot].data.assign(st->in_buf, st->in_buf + cbData);
             else m->slots[slot].data.clear();
