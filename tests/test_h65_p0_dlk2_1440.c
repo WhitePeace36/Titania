@@ -652,6 +652,318 @@ static void test_threadpool_work_migrated_group(void)
     }
 }
 
+/* Mode B3 (review #5599 Item 1): 2-worker fiber swap reusing T1's tp_worker_cb across generations.
+ * T1 (F1, gen 1) and T2 (F2) swap fibers so F2 returns to worker_main on T1 while F1 stays inside C1 on T2.
+ * F2 runs C3 (gen 2) and C3b (gen 3) on T1's reused slot1:
+ *   (a) F2 parked on T1 while stale F1 (gen 1) switches on T2 -> must NOT corrupt slot1 tid to T2 (no deadlock).
+ *   (b) F2 migrated to T3 while stale F1 (gen 1) parks on T2 -> must NOT corrupt slot1 tid to 0 (must wait for T3). */
+static struct {
+    PTP_POOL pool;
+    PTP_CLEANUP_GROUP grp_a;
+    PTP_CLEANUP_GROUP grp_b;
+    PTP_WORK w_back;
+    void *volatile f1;
+    void *volatile f2;
+    void *volatile f1_hop;
+    void *volatile f2_hop;
+    void *volatile f1_dummy;
+    void *volatile f_sib_a;
+    void *volatile f_sib_b;
+    void *volatile f_t3_main;
+    DWORD tid_t1;
+    DWORD tid_t2;
+    DWORD tid_t3;
+    HANDLE ev_both_in;
+    volatile LONG entered;
+    HANDLE ev_t1_parked;
+    HANDLE ev_t2_parked;
+    HANDLE ev_f2_on_t1;
+    HANDLE ev_f1_on_t2;
+    HANDLE ev_f1_switch_a;
+    HANDLE ev_f1_switched_a;
+    HANDLE ev_f1_park_b;
+    HANDLE ev_f1_parked_b;
+    HANDLE ev_f1_unpark_b;
+    HANDLE ev_f1_finish;
+    HANDLE ev_c1_done;
+    HANDLE ev_a_done;
+    HANDLE ev_b_on_t3;
+    HANDLE ev_b_sib_in;
+    HANDLE ev_b_release;
+    HANDLE ev_b_done;
+    volatile LONG b_cb_leaving;
+    volatile LONG b_sib_done;
+    volatile LONG b_sib_premature;
+} g_swap;
+
+static void WINAPI swap_f1_dummy_proc(void *p)
+{
+    (void)p;
+    /* Mode (a): immediately switch back to F1 on T2 (triggers tid=T2 write attempt from stale gen 1). */
+    SwitchToFiber(g_swap.f1);
+    /* Mode (b): F1 parked onto us (triggers tid=0 write attempt from stale gen 1); hold until F_sib_b finishes. */
+    SetEvent(g_swap.ev_f1_parked_b);
+    CHECK(WaitForSingleObject(g_swap.ev_f1_unpark_b, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f1);
+}
+
+static void WINAPI swap_f1_hop_proc(void *p)
+{
+    (void)p;
+    SetEvent(g_swap.ev_t1_parked);
+    CHECK(WaitForSingleObject(g_swap.ev_t2_parked, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f2);
+}
+
+static void WINAPI swap_f2_hop_proc(void *p)
+{
+    (void)p;
+    SetEvent(g_swap.ev_t2_parked);
+    CHECK(WaitForSingleObject(g_swap.ev_t1_parked, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f1);
+}
+
+static void CALLBACK swap_c1_cb(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
+{
+    (void)inst; (void)ctx; (void)work;
+    g_swap.tid_t1 = GetCurrentThreadId();
+    g_swap.f1 = ConvertThreadToFiber(NULL);
+    g_swap.f1_hop = CreateFiber(0, swap_f1_hop_proc, NULL);
+    g_swap.f1_dummy = CreateFiber(0, swap_f1_dummy_proc, NULL);
+    CHECK(g_swap.f1 && g_swap.f1_hop && g_swap.f1_dummy);
+    if (InterlockedIncrement(&g_swap.entered) == 2) SetEvent(g_swap.ev_both_in);
+    CHECK(WaitForSingleObject(g_swap.ev_both_in, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f1_hop);
+    /* Now running on T2 while still inside C1 (stale gen 1 of T1's slot1)! */
+    CHECK(GetCurrentThreadId() == g_swap.tid_t2);
+    SetEvent(g_swap.ev_f1_on_t2);
+
+    /* Case (a): bounce to f1_dummy and back on T2 while F2 is parked on T1 (gen 2). */
+    CHECK(WaitForSingleObject(g_swap.ev_f1_switch_a, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f1_dummy);
+    SetEvent(g_swap.ev_f1_switched_a);
+
+    /* Case (b): park onto f1_dummy on T2 while F2 is migrated on T3 (gen 3). */
+    CHECK(WaitForSingleObject(g_swap.ev_f1_park_b, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f1_dummy);
+
+    CHECK(WaitForSingleObject(g_swap.ev_f1_finish, 10000) == WAIT_OBJECT_0);
+    DeleteFiber(g_swap.f1_dummy);
+    DeleteFiber(g_swap.f2_hop);
+    CHECK(ConvertFiberToThread());
+    SetEvent(g_swap.ev_c1_done);
+}
+
+static void CALLBACK swap_c2_cb(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
+{
+    (void)inst; (void)ctx; (void)work;
+    g_swap.tid_t2 = GetCurrentThreadId();
+    g_swap.f2 = ConvertThreadToFiber(NULL);
+    g_swap.f2_hop = CreateFiber(0, swap_f2_hop_proc, NULL);
+    CHECK(g_swap.f2 && g_swap.f2_hop);
+    if (InterlockedIncrement(&g_swap.entered) == 2) SetEvent(g_swap.ev_both_in);
+    CHECK(WaitForSingleObject(g_swap.ev_both_in, 10000) == WAIT_OBJECT_0);
+    SwitchToFiber(g_swap.f2_hop);
+    /* Now running on T1! Return to worker_main on T1 so T1 reuses slot1 for C3/C3b. */
+    CHECK(GetCurrentThreadId() == g_swap.tid_t1);
+    DeleteFiber(g_swap.f1_hop);
+    SetEvent(g_swap.ev_f2_on_t1);
+}
+
+static void WINAPI swap_sib_a_proc(void *p)
+{
+    (void)p;
+    CHECK(GetCurrentThreadId() == g_swap.tid_t1);
+    /* Trigger stale gen-1 F1 switch on T2 while F2 (gen 2) is parked on T1. */
+    SetEvent(g_swap.ev_f1_switch_a);
+    CHECK(WaitForSingleObject(g_swap.ev_f1_switched_a, 10000) == WAIT_OBJECT_0);
+    /* Must NOT deadlock: slot1 gen 2 is still parked on T1. */
+    CloseThreadpoolCleanupGroupMembers(g_swap.grp_a, FALSE, NULL);
+    SwitchToFiber(g_swap.f2);
+}
+
+static void CALLBACK swap_c3a_cb(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
+{
+    (void)inst; (void)ctx; (void)work;
+    CHECK(GetCurrentThreadId() == g_swap.tid_t1);
+    g_swap.f_sib_a = CreateFiber(0, swap_sib_a_proc, NULL);
+    CHECK(g_swap.f_sib_a != NULL);
+    if (g_swap.f_sib_a) {
+        SwitchToFiber(g_swap.f_sib_a);
+        DeleteFiber(g_swap.f_sib_a);
+    }
+    SetEvent(g_swap.ev_a_done);
+}
+
+static DWORD WINAPI swap_t3(void *p)
+{
+    (void)p;
+    g_swap.tid_t3 = GetCurrentThreadId();
+    g_swap.f_t3_main = ConvertThreadToFiber(NULL);
+    CHECK(g_swap.f_t3_main != NULL);
+    if (g_swap.f_t3_main && g_swap.f2)
+        SwitchToFiber(g_swap.f2);
+    CHECK(ConvertFiberToThread());
+    return 0;
+}
+
+static DWORD WINAPI swap_b_releaser(void *p)
+{
+    (void)p;
+    CHECK(WaitForSingleObject(g_swap.ev_b_sib_in, 10000) == WAIT_OBJECT_0);
+    Sleep(70);
+    if (InterlockedCompareExchange(&g_swap.b_sib_done, 0, 0) != 0)
+        InterlockedExchange(&g_swap.b_sib_premature, 1);
+    SetEvent(g_swap.ev_b_release);
+    return 0;
+}
+
+static void WINAPI swap_sib_b_proc(void *p)
+{
+    (void)p;
+    CHECK(GetCurrentThreadId() == g_swap.tid_t1);
+    HANDLE t3 = CreateThread(NULL, 0, swap_t3, NULL, 0, NULL);
+    CHECK(t3 != NULL);
+    CHECK(WaitForSingleObject(g_swap.ev_b_on_t3, 10000) == WAIT_OBJECT_0);
+
+    /* Trigger stale gen-1 F1 park (tid=0 write attempt) on T2 while F2 (gen 3) runs on T3. */
+    SetEvent(g_swap.ev_f1_park_b);
+    CHECK(WaitForSingleObject(g_swap.ev_f1_parked_b, 10000) == WAIT_OBJECT_0);
+
+    HANDLE rel = CreateThread(NULL, 0, swap_b_releaser, NULL, 0, NULL);
+    CHECK(rel != NULL);
+
+    /* Must WAIT until F2 finishes C3b on T3 despite stale F1 parking on T2! */
+    SetEvent(g_swap.ev_b_sib_in);
+    CloseThreadpoolCleanupGroupMembers(g_swap.grp_b, FALSE, NULL);
+    InterlockedExchange(&g_swap.b_sib_done, 1);
+    CHECK(InterlockedCompareExchange(&g_swap.b_cb_leaving, 0, 0) == 1);
+
+    CHECK(WaitForSingleObject(rel, 10000) == WAIT_OBJECT_0);
+    CloseHandle(rel);
+    SetEvent(g_swap.ev_f1_unpark_b);
+
+    /* Bounce F2 back to T1 via w_back (only T1/F2 is idle while F1 waits on ev_f1_finish). */
+    SubmitThreadpoolWork(g_swap.w_back);
+    CHECK(WaitForSingleObject(t3, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    SwitchToFiber(g_swap.f2);
+}
+
+static void CALLBACK swap_c3b_cb(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
+{
+    (void)inst; (void)ctx; (void)work;
+    CHECK(GetCurrentThreadId() == g_swap.tid_t1);
+    g_swap.f_sib_b = CreateFiber(0, swap_sib_b_proc, NULL);
+    CHECK(g_swap.f_sib_b != NULL);
+    if (g_swap.f_sib_b) {
+        SwitchToFiber(g_swap.f_sib_b);
+        CHECK(GetCurrentThreadId() == g_swap.tid_t3);
+        SetEvent(g_swap.ev_b_on_t3);
+        CHECK(WaitForSingleObject(g_swap.ev_b_release, 10000) == WAIT_OBJECT_0);
+        InterlockedExchange(&g_swap.b_cb_leaving, 1);
+    }
+}
+
+static void CALLBACK swap_back_cb(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK work)
+{
+    (void)inst; (void)ctx; (void)work;
+    SwitchToFiber(g_swap.f_t3_main);
+    CHECK(GetCurrentThreadId() == g_swap.tid_t1);
+    DeleteFiber(g_swap.f_sib_b);
+    CHECK(ConvertFiberToThread());
+    SetEvent(g_swap.ev_b_done);
+}
+
+static void test_threadpool_slot_gen_swap(void)
+{
+    memset(&g_swap, 0, sizeof g_swap);
+    g_swap.pool = CreateThreadpool(NULL);
+    CHECK(g_swap.pool != NULL);
+    SetThreadpoolThreadMaximum(g_swap.pool, 2);
+    CHECK(SetThreadpoolThreadMinimum(g_swap.pool, 2));
+    g_swap.grp_a = CreateThreadpoolCleanupGroup();
+    g_swap.grp_b = CreateThreadpoolCleanupGroup();
+    CHECK(g_swap.grp_a && g_swap.grp_b);
+
+    g_swap.ev_both_in = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_t1_parked = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_t2_parked = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f2_on_t1 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_on_t2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_switch_a = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_switched_a = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_park_b = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_parked_b = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_unpark_b = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_f1_finish = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_c1_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_a_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_b_on_t3 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_b_sib_in = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_b_release = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_swap.ev_b_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+    TP_CALLBACK_ENVIRON env_base, env_a, env_b;
+    InitializeThreadpoolEnvironment(&env_base);
+    SetThreadpoolCallbackPool(&env_base, g_swap.pool);
+    InitializeThreadpoolEnvironment(&env_a);
+    SetThreadpoolCallbackPool(&env_a, g_swap.pool);
+    SetThreadpoolCallbackCleanupGroup(&env_a, g_swap.grp_a, NULL);
+    InitializeThreadpoolEnvironment(&env_b);
+    SetThreadpoolCallbackPool(&env_b, g_swap.pool);
+    SetThreadpoolCallbackCleanupGroup(&env_b, g_swap.grp_b, NULL);
+
+    PTP_WORK w1 = CreateThreadpoolWork(swap_c1_cb, NULL, &env_base);
+    PTP_WORK w2 = CreateThreadpoolWork(swap_c2_cb, NULL, &env_base);
+    PTP_WORK w3a = CreateThreadpoolWork(swap_c3a_cb, NULL, &env_a);
+    PTP_WORK w3b = CreateThreadpoolWork(swap_c3b_cb, NULL, &env_b);
+    g_swap.w_back = CreateThreadpoolWork(swap_back_cb, NULL, &env_base);
+    CHECK(w1 && w2 && w3a && w3b && g_swap.w_back);
+
+    SubmitThreadpoolWork(w1);
+    SubmitThreadpoolWork(w2);
+    CHECK(WaitForSingleObject(g_swap.ev_f1_on_t2, 10000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(g_swap.ev_f2_on_t1, 10000) == WAIT_OBJECT_0);
+    WaitForThreadpoolWorkCallbacks(w2, FALSE);
+
+    /* Case (a): F2 reuses T1's slot1 (gen 2), parks on T1 while stale gen-1 F1 switches on T2. */
+    SubmitThreadpoolWork(w3a);
+    CHECK(WaitForSingleObject(g_swap.ev_a_done, 10000) == WAIT_OBJECT_0);
+    CloseThreadpoolCleanupGroupMembers(g_swap.grp_a, FALSE, NULL);
+
+    /* Case (b): F2 reuses T1's slot1 (gen 3), migrates to T3 while stale gen-1 F1 parks on T2. */
+    SubmitThreadpoolWork(w3b);
+    CHECK(WaitForSingleObject(g_swap.ev_b_done, 10000) == WAIT_OBJECT_0);
+    CHECK(g_swap.b_sib_done == 1);
+    CHECK(g_swap.b_sib_premature == 0);
+    WaitForThreadpoolWorkCallbacks(g_swap.w_back, FALSE);
+    CloseThreadpoolCleanupGroupMembers(g_swap.grp_b, FALSE, NULL);
+
+    /* Release F1 on T2 and clean up. */
+    SetEvent(g_swap.ev_f1_finish);
+    CHECK(WaitForSingleObject(g_swap.ev_c1_done, 10000) == WAIT_OBJECT_0);
+    WaitForThreadpoolWorkCallbacks(w1, FALSE);
+
+    CloseThreadpoolWork(w1);
+    CloseThreadpoolWork(w2);
+    CloseThreadpoolWork(g_swap.w_back);
+    CloseThreadpoolCleanupGroup(g_swap.grp_a);
+    CloseThreadpoolCleanupGroup(g_swap.grp_b);
+    DestroyThreadpoolEnvironment(&env_base);
+    DestroyThreadpoolEnvironment(&env_a);
+    DestroyThreadpoolEnvironment(&env_b);
+    CloseThreadpool(g_swap.pool);
+
+    CloseHandle(g_swap.ev_both_in); CloseHandle(g_swap.ev_t1_parked); CloseHandle(g_swap.ev_t2_parked);
+    CloseHandle(g_swap.ev_f2_on_t1); CloseHandle(g_swap.ev_f1_on_t2);
+    CloseHandle(g_swap.ev_f1_switch_a); CloseHandle(g_swap.ev_f1_switched_a);
+    CloseHandle(g_swap.ev_f1_park_b); CloseHandle(g_swap.ev_f1_parked_b); CloseHandle(g_swap.ev_f1_unpark_b);
+    CloseHandle(g_swap.ev_f1_finish); CloseHandle(g_swap.ev_c1_done);
+    CloseHandle(g_swap.ev_a_done); CloseHandle(g_swap.ev_b_on_t3);
+    CloseHandle(g_swap.ev_b_sib_in); CloseHandle(g_swap.ev_b_release); CloseHandle(g_swap.ev_b_done);
+}
+
 /* ==================================================================
  * 3. src/upnp.cpp: UPnPDeviceFinderImpl async find cancel & release
  *    Mode A: cross-thread fiber migration CancelAsyncFind & Release
@@ -1066,6 +1378,7 @@ int main(void)
     test_wnf();
     test_threadpool_waiter();
     test_threadpool_work_migrated_group();
+    test_threadpool_slot_gen_swap();
     test_upnp();
     test_dshow_worker();
 

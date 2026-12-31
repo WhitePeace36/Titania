@@ -46,11 +46,23 @@ struct tt_conv_stack {
 };
 
 struct tt_fiber_run_watch {
-    pid_t *tid_ptr;
+    uint64_t *state_ptr;
+    uint32_t gen;
     void (*dtor)(void *);
     void *ctx;
 };
 static __thread tt_fiber_run_watch tt_cur_run_watch;
+static inline void run_watch_cas_tid(uint64_t *state_ptr, uint32_t gen, uint32_t new_tid)
+{
+    uint64_t cur = __atomic_load_n(state_ptr, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((uint32_t)(cur >> 32) != gen) return;
+        uint64_t next = ((uint64_t)gen << 32) | (uint64_t)new_tid;
+        if (cur == next) return;
+        if (__atomic_compare_exchange_n(state_ptr, &cur, next, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            return;
+    }
+}
 
 struct tt_fiber {
     void *param;                  /* first: GetFiberData() reads *(void **)GetCurrentFiber() */
@@ -444,31 +456,26 @@ extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
  * and wakes any parked creator thread whose borrowed stack t has now left. */
 extern void tt_undo_thread_ended(tt_thread *);
 extern "C" {
-void tt_fiber_run_watch_set(pid_t *tid_ptr, void (*dtor)(void *), void *ctx)
+void tt_fiber_run_watch_set(uint64_t *state_ptr, uint32_t gen, void (*dtor)(void *), void *ctx)
 {
-    void (*old_dtor)(void *) = nullptr;
-    void *old_ctx = nullptr;
-    {
-        tt::NoSuspend ns;
-        if (tt_cur_run_watch.tid_ptr)
-            __atomic_store_n(tt_cur_run_watch.tid_ptr, (pid_t)0, __ATOMIC_RELEASE);
-        old_dtor = tt_cur_run_watch.dtor;
-        old_ctx = tt_cur_run_watch.ctx;
-        tt_cur_run_watch = { tid_ptr, dtor, ctx };
-        if (tid_ptr)
-            __atomic_store_n(tid_ptr, tt_current()->tid, __ATOMIC_RELEASE);
+    tt::NoSuspend ns;
+    if (tt_cur_run_watch.state_ptr)
+        run_watch_cas_tid(tt_cur_run_watch.state_ptr, tt_cur_run_watch.gen, 0u);
+    void (*old_dtor)(void *) = tt_cur_run_watch.dtor;
+    void *old_ctx = tt_cur_run_watch.ctx;
+    tt_cur_run_watch = { state_ptr, gen, dtor, ctx };
+    if (state_ptr) {
+        uint64_t st = ((uint64_t)gen << 32) | (uint32_t)tt_current()->tid;
+        __atomic_store_n(state_ptr, st, __ATOMIC_RELEASE);
     }
     if (old_dtor) old_dtor(old_ctx);
 }
-void tt_fiber_run_watch_clear(void *ctx)
+void tt_fiber_run_watch_clear(void *ctx, uint32_t gen)
 {
-    void (*dtor)(void *) = nullptr;
-    {
-        tt::NoSuspend ns;
-        if (tt_cur_run_watch.ctx != ctx) return;
-        dtor = tt_cur_run_watch.dtor;
-        tt_cur_run_watch = {};
-    }
+    tt::NoSuspend ns;
+    if (tt_cur_run_watch.ctx != ctx || tt_cur_run_watch.gen != gen) return;
+    void (*dtor)(void *) = tt_cur_run_watch.dtor;
+    tt_cur_run_watch = {};
     if (dtor) dtor(ctx);
 }
 }
@@ -476,13 +483,10 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
 {
     if (t && tt_undos.cap && tt_undos.top != tt_undos.e) tt_undo_thread_ended(t);
     {
-        tt_fiber_run_watch rw{};
-        {
-            tt::NoSuspend ns;
-            rw = tt_cur_run_watch;
-            tt_cur_run_watch = {};
-        }
-        if (rw.tid_ptr) __atomic_store_n(rw.tid_ptr, (pid_t)0, __ATOMIC_RELEASE);
+        tt::NoSuspend ns;
+        tt_fiber_run_watch rw = tt_cur_run_watch;
+        tt_cur_run_watch = {};
+        if (rw.state_ptr) run_watch_cas_tid(rw.state_ptr, rw.gen, 0u);
         if (rw.dtor) rw.dtor(rw.ctx);
     }
     if (tt_fiber_tls *ft = tt_cur_fiber_tls) { tt_cur_fiber_tls = nullptr; tt_fiber_tls_free(ft); }
@@ -559,16 +563,15 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
         auto &ft_slot = *(tt_fiber_tls **)((intptr_t)&tt_cur_fiber_tls + there);
         auto &rw_slot = *(tt_fiber_run_watch *)((intptr_t)&tt_cur_run_watch + there);
         tt_fiber_tls *ft = nullptr;
-        tt_fiber_run_watch rw{};
         {
             tt::NoSuspend ns;
             ft = ft_slot;
             ft_slot = nullptr;
-            rw = rw_slot;
+            tt_fiber_run_watch rw = rw_slot;
             rw_slot = {};
+            if (rw.state_ptr) run_watch_cas_tid(rw.state_ptr, rw.gen, 0u);
+            if (rw.dtor) rw.dtor(rw.ctx);
         }
-        if (rw.tid_ptr) __atomic_store_n(rw.tid_ptr, (pid_t)0, __ATOMIC_RELEASE);
-        if (rw.dtor) rw.dtor(rw.ctx);
         if (ft) tt_fiber_tls_free(ft);
     }
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
@@ -1150,13 +1153,13 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     from->fiber_id = tt_cur_fiber_id;
     tt_cur_fiber_id = to->fiber_id;
     to->fiber_id = 0;
-    if (__builtin_expect(tt_cur_run_watch.tid_ptr != nullptr, 0))
-        __atomic_store_n(tt_cur_run_watch.tid_ptr, (pid_t)0, __ATOMIC_RELEASE);
+    if (__builtin_expect(tt_cur_run_watch.state_ptr != nullptr, 0))
+        run_watch_cas_tid(tt_cur_run_watch.state_ptr, tt_cur_run_watch.gen, 0u);
     from->run_watch = tt_cur_run_watch;
     tt_cur_run_watch = to->run_watch;
     to->run_watch = {};
-    if (__builtin_expect(tt_cur_run_watch.tid_ptr != nullptr, 0))
-        __atomic_store_n(tt_cur_run_watch.tid_ptr, t->tid, __ATOMIC_RELEASE);
+    if (__builtin_expect(tt_cur_run_watch.state_ptr != nullptr, 0))
+        run_watch_cas_tid(tt_cur_run_watch.state_ptr, tt_cur_run_watch.gen, (uint32_t)t->tid);
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
     from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);   /* and its own C++ EH TLS */
@@ -1226,13 +1229,13 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     from->fiber_id = tt_cur_fiber_id;
     tt_cur_fiber_id = to->fiber_id;
     to->fiber_id = 0;
-    if (__builtin_expect(tt_cur_run_watch.tid_ptr != nullptr, 0))
-        __atomic_store_n(tt_cur_run_watch.tid_ptr, (pid_t)0, __ATOMIC_RELEASE);
+    if (__builtin_expect(tt_cur_run_watch.state_ptr != nullptr, 0))
+        run_watch_cas_tid(tt_cur_run_watch.state_ptr, tt_cur_run_watch.gen, 0u);
     from->run_watch = tt_cur_run_watch;
     tt_cur_run_watch = to->run_watch;
     to->run_watch = {};
-    if (__builtin_expect(tt_cur_run_watch.tid_ptr != nullptr, 0))
-        __atomic_store_n(tt_cur_run_watch.tid_ptr, t->tid, __ATOMIC_RELEASE);
+    if (__builtin_expect(tt_cur_run_watch.state_ptr != nullptr, 0))
+        run_watch_cas_tid(tt_cur_run_watch.state_ptr, tt_cur_run_watch.gen, (uint32_t)t->tid);
     if (__builtin_expect(fiber_park_pending(), 0))
         tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
@@ -1459,7 +1462,6 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     tt::UnwindUndo u_seh(nullptr, fiber_drain_retired_undo, /*at_end=*/false);
     tt::UnwindUndo u_end(nullptr, fiber_retire_at_end, /*at_end=*/true);
     void **fls = nullptr;
-    tt_fiber_run_watch rw{};
     {
         tt::NoSuspend ns;
         if (!live_fiber(f, true)) return;   /* a concurrent DeleteFiber won */
@@ -1526,9 +1528,10 @@ static WINAPI void tt_DeleteFiber(void *fiber)
             tt_cur_run_watch = saved_rw;
             f->seh_state = nullptr;
         }
-        rw = f->run_watch;
+        tt_fiber_run_watch rw = f->run_watch;
         f->run_watch = {};
-        if (rw.tid_ptr) __atomic_store_n(rw.tid_ptr, (pid_t)0, __ATOMIC_RELEASE);
+        if (rw.state_ptr) run_watch_cas_tid(rw.state_ptr, rw.gen, 0u);
+        if (rw.dtor) rw.dtor(rw.ctx);
         if (f->cxx_eh_state) { tt_cxx_eh_fiber_free(f->cxx_eh_state); f->cxx_eh_state = nullptr; }
         if (void *ft = f->fiber_tls) { f->fiber_tls = nullptr; tt_fiber_tls_free(ft); }
         if (f->actctx) { tt_actctx_fiber_free(f->actctx); f->actctx = nullptr; }
@@ -1536,7 +1539,6 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         f->fls = nullptr;
         u_end.held(f);
     }
-    if (rw.dtor) rw.dtor(rw.ctx);
     if (fls) tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
     {
         tt::NoSuspend ns;

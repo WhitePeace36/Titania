@@ -304,8 +304,8 @@ enum : uint8_t {
     TP_CB_OWN_DISASSOC = 1u << 3,
 };
 extern "C" {
-void tt_fiber_run_watch_set(pid_t *tid_ptr, void (*dtor)(void *), void *ctx);
-void tt_fiber_run_watch_clear(void *ctx);
+void tt_fiber_run_watch_set(uint64_t *state_ptr, uint32_t gen, void (*dtor)(void *), void *ctx);
+void tt_fiber_run_watch_clear(void *ctx, uint32_t gen);
 }
 struct item_owner;
 struct cleanup_group;
@@ -316,19 +316,19 @@ struct tp_worker_cb {
     uint32_t refs = 1;            /* 1 for worker_main/waiter_main; +1 while bound to callback fiber's run_watch */
     uintptr_t gen = 0;
     pid_t tid = 0;                /* originating OS thread holding tp_thr_cb, or 0 once cleared on that thread */
-    pid_t cb_running_tid = 0;     /* OS tid currently running the callback fiber, or 0 while parked/inactive */
+    alignas(8) uint64_t cb_run_state = 0; /* hi32: (uint32_t)gen, lo32: active OS tid or 0 while parked/inactive */
     tp_worker_cb *next_retired = nullptr;
 };
 static __thread tp_worker_cb *tp_thr_cb = nullptr;
 static tp_worker_cb *retired_worker_cbs = nullptr;
 static void tp_worker_cb_unref(tp_worker_cb *cb, bool at_end = false);
-static void tp_worker_cb_fiber_dtor(void *p) { tp_worker_cb_unref((tp_worker_cb *)p, /*at_end=*/false); }
+static void tp_worker_cb_fiber_dtor(void *p) { tp_worker_cb_unref((tp_worker_cb *)p, /*at_end=*/true); }
 /* True while the callback fiber for this worker slot is either parked (0) or running on this OS thread;
  * false once that fiber has migrated and is actively executing on a different OS thread. */
 static inline bool tp_slot_is_local(const tp_worker_cb *slot)
 {
-    pid_t rtid = __atomic_load_n(&slot->cb_running_tid, __ATOMIC_ACQUIRE);
-    return rtid == 0 || rtid == __atomic_load_n(&slot->tid, __ATOMIC_RELAXED);
+    uint32_t rtid = (uint32_t)__atomic_load_n(&slot->cb_run_state, __ATOMIC_ACQUIRE);
+    return rtid == 0u || rtid == (uint32_t)__atomic_load_n(&slot->tid, __ATOMIC_RELAXED);
 }
 static inline void tp_thr_cb_clear(tp_worker_cb *slot, uintptr_t gen)
 {
@@ -336,9 +336,16 @@ static inline void tp_thr_cb_clear(tp_worker_cb *slot, uintptr_t gen)
     __atomic_store_n(&slot->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->flags, (uint8_t)0, __ATOMIC_RELEASE);
-    /* Store cb_running_tid=0 last so readers that acquire cb_running_tid before current/disassoc_group
-     * never observe 0 paired with a stale non-null owner while a migrated fiber is finishing. */
-    __atomic_store_n(&slot->cb_running_tid, (pid_t)0, __ATOMIC_RELEASE);
+    /* Clear lo32 tid via gen-checked CAS last so readers acquiring cb_run_state before
+     * current/disassoc_group/flags never observe tid==0 paired with a stale owner, and a
+     * stale fiber from an earlier generation cannot clobber a reused slot. */
+    uint32_t g32 = (uint32_t)gen;
+    uint64_t cur = __atomic_load_n(&slot->cb_run_state, __ATOMIC_ACQUIRE);
+    while ((uint32_t)(cur >> 32) == g32 && (uint32_t)cur != 0u) {
+        uint64_t next = (uint64_t)g32 << 32;
+        if (__atomic_compare_exchange_n(&slot->cb_run_state, &cur, next, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            break;
+    }
 }
 
 struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; tp_worker_cb *thr_cb; uintptr_t thr_cb_gen; };
@@ -871,6 +878,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
         init_flags |= TP_CB_OWN;
     if (slot) {
         slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
+        if ((uint32_t)slot_gen == 0u) slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
         in.thr_cb = slot;
         in.thr_cb_gen = slot_gen;
     }
@@ -880,7 +888,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
     tt::UnwindUndo cb_undo(&cus, [](void *ptr) {
         auto *u = (cb_unwind_state *)ptr;
         tp_thr_cb_clear(u->slot, u->gen);
-        if (u->slot) tt_fiber_run_watch_clear(u->slot);
+        if (u->slot) tt_fiber_run_watch_clear(u->slot, (uint32_t)u->gen);
         if (u->df->g) { tp_disassoc_unlink(u->df); u->df->g = nullptr; }
         tp_current.set(nullptr);
         tp_cb_flags.set(0);
@@ -892,10 +900,11 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
     tp_cb_slot.set(slot);
     tp_cb_gen.set(slot_gen);
     if (slot) {
+        tt::NoSuspend ns;
         __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->flags, init_flags, __ATOMIC_RELAXED);
         __atomic_add_fetch(&slot->refs, 1u, __ATOMIC_RELAXED);
-        tt_fiber_run_watch_set(&slot->cb_running_tid, tp_worker_cb_fiber_dtor, slot);
+        tt_fiber_run_watch_set(&slot->cb_run_state, (uint32_t)slot_gen, tp_worker_cb_fiber_dtor, slot);
         __atomic_store_n(&slot->current, o, __ATOMIC_RELEASE);
     }
     o->run(o, &in, arg);
@@ -938,7 +947,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
                     s->df.g = nullptr;
                 }
                 tp_thr_cb_clear(s->thr_cb, s->thr_cb_gen);
-                if (s->thr_cb) tt_fiber_run_watch_clear(s->thr_cb);
+                if (s->thr_cb) tt_fiber_run_watch_clear(s->thr_cb, (uint32_t)s->thr_cb_gen);
                 tp_cb_flags.set(0);
                 tp_cb_slot.set(nullptr);
                 tp_cb_gen.set(0);
@@ -996,7 +1005,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
         owner_done(o, DONE_RUNNING);
     }
     tp_thr_cb_clear(slot, slot_gen);
-    if (slot) tt_fiber_run_watch_clear(slot);
+    if (slot) tt_fiber_run_watch_clear(slot, (uint32_t)slot_gen);
     tp_cb_flags.set(0);
     tp_cb_slot.set(nullptr);
     tp_cb_gen.set(0);
@@ -1158,7 +1167,6 @@ DWORD WINAPI worker_main(void *arg)
     idle_worker local = { tt_current(), nullptr, false };
     idle_worker *self = new (std::nothrow) idle_worker(local);
     if (!self) self = &local;   /* (out of memory: on the stack, as long as no APC ends the thread) */
-    tp_idle_self = self;
     item_owner *last_owner = nullptr;
     tt_thread *wk[WAKES];
     pthread_mutex_lock(&p->lock);
@@ -2880,7 +2888,7 @@ bool tt_tp_runs_own_callback(void)
 {
     if (tp_cb_flags.get() & (TP_CB_OWN | TP_CB_OWN_DISASSOC)) return true;
     tp_worker_cb *slot = tp_thr_cb;
-    return slot && (__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_OWN | TP_CB_OWN_DISASSOC)) != 0;
+    return slot && tp_slot_is_local(slot) && (__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_OWN | TP_CB_OWN_DISASSOC)) != 0;
 }
 /* ... or a simple callback of the program: NtTerminateThread (ntdll_thread.cpp); the others are not recorded */
 bool tt_tp_in_simple_callback(void)
@@ -2889,7 +2897,7 @@ bool tt_tp_in_simple_callback(void)
     if (tt_tp_runs_own_callback()) return false;
     if (tp_cb_flags.get() & (TP_CB_SIMPLE | TP_CB_LET_GO)) return true;
     tp_worker_cb *slot = tp_thr_cb;
-    return slot && (__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_SIMPLE | TP_CB_LET_GO)) != 0;
+    return slot && tp_slot_is_local(slot) && (__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_SIMPLE | TP_CB_LET_GO)) != 0;
 }
 /* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
  * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
