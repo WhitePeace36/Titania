@@ -4822,7 +4822,7 @@ static WINAPI NTSTATUS tt_NtCancelSynchronousIoFile(HANDLE th, void *iosb, sio_s
     NTSTATUS st = cancel_sync(th, iosb);
     if (st == (NTSTATUS)0xC0000022) return st;
     sio_status out = { { st }, 0 };
-    memcpy(status, &out, sizeof out);
+    if (!tt_poke_copy(status, &out, sizeof out)) return (NTSTATUS)0xC0000005;
     return st;
 }
 

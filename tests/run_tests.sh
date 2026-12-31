@@ -10538,6 +10538,7 @@ run "test_d3d_native_bridge_1440 (Phase 3a native-host D3D bridge: RTLD_LOCAL mo
   env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_NATIVE_VKD3D=1 TITANIA_NATIVE_VKD3D_PATH="$SO" WINEDLLOVERRIDES="d3d12=n" TITANIA_DLL_PATH="$TD2" prlimit --core=1 ../titania test_d3d_native_bridge_1440.exe local; R2=$?; rm -rf "$TD2"; [ $R2 -eq 0 ] || exit 1
   echo "TEST_D3D_NATIVE_BRIDGE_1440 ALL OK"
 '
+run "test_h57_p0_av_par_1440 (Hunt 57 P0/P1: H57-AV-01 core NT syscall peek/poke, H57-PAR-01 probe-before-handle, H57-PAR-02 KTM query access, H57-LIM-01 >1MiB env & >64MiB DdCreateSurface)" "TEST_H57_P0_AV_PAR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h57_p0_av_par_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

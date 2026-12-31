@@ -3643,13 +3643,22 @@ static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level,
         return out ? pst : (NTSTATUS)0xC0000005;
     if (!h) return RES_DATA_NOT_FOUND;
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
+    LDR_RESOURCE_INFO_ ri{};
     size_t need = level == 1 ? sizeof(ULONG_PTR) : level == 2 ? 2 * sizeof(ULONG_PTR) : sizeof(LDR_RESOURCE_INFO_);
-    if (level && (!info || !tt_probe_read_range(info, need, &pst)))
-        return info ? pst : (NTSTATUS)0xC0000005;
-    LPCWSTR type = level ? (LPCWSTR)info->Type : NULL;
-    LPCWSTR name = level > 1 ? (LPCWSTR)info->Name : NULL;
-    WORD lang = level > 2 ? (WORD)info->Language : 0;
-    return ldr_find_impl(h, type, name, lang, level, dir, out);
+    if (level) {
+        if (!info || !tt_probe_read_range(info, need, &pst))
+            return info ? pst : (NTSTATUS)0xC0000005;
+        if (!tt_peek_copy(&ri, info, need))
+            return (NTSTATUS)0xC0000005;
+    }
+    LPCWSTR type = level ? (LPCWSTR)ri.Type : NULL;
+    LPCWSTR name = level > 1 ? (LPCWSTR)ri.Name : NULL;
+    WORD lang = level > 2 ? (WORD)ri.Language : 0;
+    void *found = NULL;
+    NTSTATUS st = ldr_find_impl(h, type, name, lang, level, dir, &found);
+    if (!st && !tt_poke_copy(out, &found, sizeof found))
+        return (NTSTATUS)0xC0000005;
+    return st;
 }
 static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry)
 {
@@ -3659,9 +3668,14 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
         extern bool tt_trace_budget(unsigned *n, const char *what);
         if (tt_trace_budget(&ldr_fr_n[(unsigned)st % 64u], "LdrFindResource_U failures")) {
             tt::module_loc loc = h && !((uintptr_t)h & 3) ? tt::locate_module_by_addr(h) : tt::module_loc{};
-            ULONG_PTR t = (level >= 1 && info && tt_mem_readable(info, sizeof(ULONG_PTR))) ? info->Type : 0;
-            ULONG_PTR nm = (level >= 2 && info && tt_mem_readable(info, 2 * sizeof(ULONG_PTR))) ? info->Name : 0;
-            ULONG lg = (level >= 3 && info && tt_mem_readable(info, sizeof(LDR_RESOURCE_INFO_))) ? info->Language : 0;
+            LDR_RESOURCE_INFO_ ri{};
+            if (level >= 1 && info) {
+                size_t need = level == 1 ? sizeof(ULONG_PTR) : level == 2 ? 2 * sizeof(ULONG_PTR) : sizeof(LDR_RESOURCE_INFO_);
+                if (!tt_peek_copy(&ri, info, need)) ri = {};
+            }
+            ULONG_PTR t = level >= 1 ? ri.Type : 0;
+            ULONG_PTR nm = level >= 2 ? ri.Name : 0;
+            ULONG lg = level >= 3 ? ri.Language : 0;
             TT_TRACE("LdrFindResource_U(%p [%s], type=%#lx name=%#lx lang=%#x level=%u) -> %#x\n",
                      h, loc.found ? loc.name : "?", (unsigned long)t, (unsigned long)nm, (unsigned)lg, (unsigned)level, (unsigned)st);
         }

@@ -1838,8 +1838,10 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
                         !tt_probe_write_range(buf, buf_bytes, &pst)))
             return pst ? pst : ST_INVALID_PARAMETER;
     }
-    *str_out = nullptr;
-    if (len_out) *len_out = 0;
+    const WCHAR *null_s = nullptr;
+    if (!tt_poke_copy(str_out, &null_s, sizeof null_s)) return ST_ACCESS_VIOLATION;
+    USHORT zero_len = 0;
+    if (len_out && !tt_poke_copy(len_out, &zero_len, sizeof zero_len)) return ST_ACCESS_VIOLATION;
     static void *find_s_, *acc_s_;
     auto pFind = (NTSTATUS (WINAPI *)(HMODULE, const ULONG_PTR *, ULONG, void **))tt_cached_builtin(&find_s_, "ntdll", "LdrFindResource_U");
     auto pAcc = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_cached_builtin(&acc_s_, "ntdll", "LdrAccessResource");
@@ -1856,27 +1858,44 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
     if (st || !sc->data || sc->size < 2 || !tt_mem_readable(sc->data, sc->size)) return st ? st : ST_NOT_FOUND_N;
     const WCHAR *p = (const WCHAR *)sc->data;
     const WCHAR *end = p + (sc->size / 2);
+    auto copy_wchars = [](WCHAR *dst, const WCHAR *src, ULONG count) -> bool {
+        WCHAR tmp[256];
+        ULONG done = 0;
+        while (done < count) {
+            ULONG n = count - done > 256u ? 256u : (count - done);
+            if (!tt_peek_copy(tmp, src + done, (size_t)n * sizeof(WCHAR)) ||
+                !tt_poke_copy(dst + done, tmp, (size_t)n * sizeof(WCHAR)))
+                return false;
+            done += n;
+        }
+        return true;
+    };
     ULONG idx = id & 15u;
     for (ULONG i = 0; i <= idx; i++) {
         if (p >= end) return ST_NOT_FOUND_N;
-        USHORT slen = *p++;
-        if (p + slen > end) return ST_NOT_FOUND_N;
+        USHORT slen = 0;
+        if (!tt_peek_copy(&slen, p, sizeof slen)) return ST_ACCESS_VIOLATION;
+        p++;
+        if ((size_t)(end - p) < (size_t)slen) return ST_NOT_FOUND_N;
         if (i == idx) {
-            *str_out = p;
-            if (len_out) *len_out = slen;
+            if (!tt_poke_copy(str_out, &p, sizeof p)) return ST_ACCESS_VIOLATION;
+            if (len_out && !tt_poke_copy(len_out, &slen, sizeof slen)) return ST_ACCESS_VIOLATION;
             if (buf && buf_len) {
+                WCHAR nul = 0;
                 if (cap < (ULONG)slen + 1u) {
                     if (cap > 0) {
                         ULONG copy = cap - 1u;
-                        if (copy) memcpy(buf, p, (size_t)copy * sizeof(WCHAR));
-                        buf[copy] = 0;
+                        if (copy && !copy_wchars(buf, p, copy)) return ST_ACCESS_VIOLATION;
+                        if (!tt_poke_copy(buf + copy, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
                     }
-                    *buf_len = (ULONG)slen + 1u;
+                    ULONG need = (ULONG)slen + 1u;
+                    if (!tt_poke_copy(buf_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
                     return ST_BUFFER_TOO_SMALL;
                 }
-                if (slen) memcpy(buf, p, (size_t)slen * sizeof(WCHAR));
-                buf[slen] = 0;
-                *buf_len = slen;
+                if (slen && !copy_wchars(buf, p, slen)) return ST_ACCESS_VIOLATION;
+                if (!tt_poke_copy(buf + slen, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
+                ULONG out_n = slen;
+                if (!tt_poke_copy(buf_len, &out_n, sizeof out_n)) return ST_ACCESS_VIOLATION;
             }
             return ST_SUCCESS;
         }

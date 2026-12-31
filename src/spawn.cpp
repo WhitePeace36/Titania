@@ -7370,8 +7370,8 @@ NTSTATUS read_pp_ustr(const void *base, bool normalized, const UNICODE_STRING &u
     if (u.Length & 1) return UP_INVALID_PARAMETER;
     const uint8_t *ptr = nullptr;
     if (NTSTATUS st = read_pp_buf(base, normalized, u, ptr)) return st;
-    out.resize(u.Length / 2);
-    memcpy(out.data(), ptr, u.Length);
+    if (!tt::try_str_reset_resize(out, u.Length / 2)) return UP_NO_MEMORY;
+    if (!tt_peek_copy(out.data(), ptr, u.Length)) { out.clear(); return UP_ACCESS_VIOLATION; }
     while (!out.empty() && out.back() == u'\0') out.pop_back();
     return UP_SUCCESS;
 }
@@ -7382,8 +7382,9 @@ NTSTATUS read_pp_bytes(const void *base, bool normalized, const UNICODE_STRING &
     if (u.Length == 0) return UP_SUCCESS;
     const uint8_t *ptr = nullptr;
     if (NTSTATUS st = read_pp_buf(base, normalized, u, ptr)) return st;
+    if (!tt::try_vec_grow(out, u.Length)) return UP_NO_MEMORY;
     out.resize(u.Length);
-    memcpy(out.data(), ptr, u.Length);
+    if (!tt_peek_copy(out.data(), ptr, u.Length)) { out.clear(); return UP_ACCESS_VIOLATION; }
     return UP_SUCCESS;
 }
 
@@ -7393,42 +7394,51 @@ NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
     NTSTATUS pst = UP_ACCESS_VIOLATION;
     if (env_size == 1) {
         if (!tt_probe_read_range(env, 1, &pst)) return pst;
+        if (!tt::try_str_reserve(out, 2)) return UP_NO_MEMORY;
         out.assign(2, u'\0');
         return UP_SUCCESS;
     }
-    SIZE_T limit = env_size ? (env_size > 4u * 1024u * 1024u ? 4u * 1024u * 1024u : env_size) : (1u * 1024u * 1024u);
-    limit &= ~(SIZE_T)1;
     uintptr_t base = (uintptr_t)env;
+    SIZE_T limit = env_size ? env_size : (SIZE_T)(UINTPTR_MAX - base);
+    limit &= ~(SIZE_T)1;
     SIZE_T off = 0;
     bool prev_nul = true;   /* true at start of each entry: an immediate NUL terminates the block */
-    while (off + 2 <= limit) {
+    char16_t page_buf[2048];
+    while (limit - off >= 2) {
         if (off > UINTPTR_MAX - base) return UP_ACCESS_VIOLATION;
         uintptr_t cur = base + off;
         SIZE_T to_page = 4096 - (cur & 4095);
         SIZE_T chunk = limit - off;
         if (chunk > to_page) chunk = to_page;
         if (chunk < 2) chunk = 2;   /* straddles page boundary */
-        if (chunk - 1 > UINTPTR_MAX - cur) return UP_ACCESS_VIOLATION;
-        if (!tt_probe_read_range((const void *)cur, chunk, &pst)) return pst;
         SIZE_T nchars = chunk / 2;
-        for (SIZE_T i = 0; i < nchars; i++) {
-            char16_t ch;
-            memcpy(&ch, (const void *)(cur + i * 2), 2);
-            if (ch == u'\0') {
-                if (prev_nul) {
-                    if (out.empty()) out.push_back(u'\0');
-                    out.push_back(u'\0');
-                    return UP_SUCCESS;
-                }
-                out.push_back(u'\0');
+        SIZE_T bytes = nchars * 2;
+        if (bytes - 1 > UINTPTR_MAX - cur) return UP_ACCESS_VIOLATION;
+        if (!tt_probe_read_range((const void *)cur, bytes, &pst)) return pst;
+        if (!tt_peek_copy(page_buf, (const void *)cur, bytes)) return UP_ACCESS_VIOLATION;
+        bool done = false;
+        SIZE_T take = 0;
+        for (; take < nchars; take++) {
+            if (page_buf[take] == u'\0') {
+                if (prev_nul) { done = true; break; }
                 prev_nul = true;
             } else {
-                out.push_back(ch);
                 prev_nul = false;
             }
         }
-        off += nchars * 2;
+        if (take) {
+            if (!tt::try_str_reserve(out, out.size() + take + 2)) { out.clear(); return UP_NO_MEMORY; }
+            out.append(page_buf, take);
+        }
+        if (done) {
+            if (!tt::try_str_reserve(out, out.size() + 2)) { out.clear(); return UP_NO_MEMORY; }
+            if (out.empty()) out.push_back(u'\0');
+            out.push_back(u'\0');
+            return UP_SUCCESS;
+        }
+        off += bytes;
     }
+    if (!tt::try_str_reserve(out, out.size() + 2)) { out.clear(); return UP_NO_MEMORY; }
     if (out.empty() || out.back() != u'\0') out.push_back(u'\0');
     out.push_back(u'\0');
     return UP_SUCCESS;

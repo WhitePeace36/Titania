@@ -2565,15 +2565,19 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (cls < 0 || cls >= 16 || !fsq_tbl[cls].min_len) return ST_INVALID_INFO_CLASS;
     if (len < fsq_tbl[cls].min_len) return ST_INFO_LENGTH_MISMATCH;
     if (!tt_probe_write_aligned(buf, len, fsq_tbl[cls].align8 ? A8 : 4, &pst)) return (NTSTATUS_)pst;
+    auto set_iosb = [&](NTSTATUS_ st, ULONG_PTR info) -> NTSTATUS_ {
+        if (!tt_poke_copy(&io->Information, &info, sizeof info) ||
+            !tt_poke_copy(&io->Status, &st, sizeof st))
+            return ST_ACCESS_VIOLATION;
+        return st;
+    };
     if (tt_console_is_any_handle(h)) {
         if (cls == 4) {
-            *(ULONG *)buf = 0x50u;                 /* FILE_DEVICE_CONSOLE */
-            *((ULONG *)buf + 1) = 0x00020000u;     /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */
-            io->Information = 8;
-            return io->Status = ST_SUCCESS;
+            ULONG dev[2] = { 0x50u /* FILE_DEVICE_CONSOLE */, 0x00020000u /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */ };
+            if (!tt_poke_copy(buf, dev, sizeof dev)) return ST_ACCESS_VIOLATION;
+            return set_iosb(ST_SUCCESS, 8);
         }
-        io->Information = 0;
-        return io->Status = ST_INVALID_DEVICE_REQUEST;
+        return set_iosb(ST_INVALID_DEVICE_REQUEST, 0);
     }
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
@@ -2599,9 +2603,9 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
             if (S_ISFIFO(pst_.st_mode) || (S_ISSOCK(pst_.st_mode) && !o->u.file.path)) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
             else if (S_ISCHR(pst_.st_mode)) type = isatty(o->u.file.fd) ? 0x50 /* CONSOLE */ : 0x15 /* NULL */;
         } else if (o->type == TT_OBJ_SOCKET) type = 0x12;   /* FILE_DEVICE_NETWORK */
-        ((ULONG *)b)[0] = type; ((ULONG *)b)[1] = ch;
-        io->Information = 8;
-        return io->Status = ST_SUCCESS;
+        ULONG dev[2] = { type, ch };
+        if (!tt_poke_copy(b, dev, sizeof dev)) return ST_ACCESS_VIOLATION;
+        return set_iosb(ST_SUCCESS, 8);
     }
     const char16_t *fat = (cls == 5 || cls == 11) && !is_pipe && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 ? tt_fat_name(o->u.file.fd) : nullptr;
     ULONG sector = 512;
@@ -2622,11 +2626,13 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     switch (cls) {
     case 1: {   /* FileFsVolumeInformation */
         file_info fi = stat_obj(o.get(), have_st ? &pst_ : nullptr, nullptr, false, false, true);
-        memset(b, 0, 18);
+        uint8_t hdr[18] = {};
         int64_t vct = 132539328000000000LL; /* 2021-01-01 00:00:00 UTC */
-        memcpy(b, &vct, 8);
-        *(ULONG *)(b + 8) = vol_serial(o.get(), fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
-        b[16] = 1; /* SupportsObjects = TRUE (NTFS) */
+        ULONG ser = vol_serial(o.get(), fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
+        memcpy(hdr, &vct, 8);
+        memcpy(hdr + 8, &ser, 4);
+        hdr[16] = 1; /* SupportsObjects = TRUE (NTFS) */
+        if (!tt_poke_copy(b, hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
         std::u16string label;
         if (!fi.path.empty()) {
             char *wp = tt_unix_to_win(fi.path.c_str());
@@ -2639,51 +2645,51 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
                 free(wp);
             }
         }
-        ULONG w; NTSTATUS_ s = put_name(label, b + 18, len - 18, (ULONG *)(b + 12), &w);
-        io->Information = 18 + w;
-        return io->Status = s;
+        ULONG w = 0; NTSTATUS_ s = put_name(label, b + 18, len - 18, b + 12, &w);
+        if (s == ST_ACCESS_VIOLATION) return s;
+        return set_iosb(s, 18 + w);
     }
     case 3: case 7: {   /* FileFsSizeInformation / FileFsFullSizeInformation */
         struct statvfs vs{}; ULONG per = 8;
         query_statvfs(&vs, &per);
         ULONG n = cls == 3 ? 24 : 32;
-        int64_t *q = (int64_t *)b;
+        uint8_t out[32] = {};
+        int64_t *q = (int64_t *)out;
         q[0] = (int64_t)vs.f_blocks;
         q[1] = (int64_t)vs.f_bavail;
-        if (cls == 7) { q[2] = (int64_t)vs.f_bfree; ((ULONG *)(b + 24))[0] = per; ((ULONG *)(b + 28))[0] = sector; }
-        else { ((ULONG *)(b + 16))[0] = per; ((ULONG *)(b + 20))[0] = sector; }
-        io->Information = n;
-        return io->Status = ST_SUCCESS;
+        if (cls == 7) { q[2] = (int64_t)vs.f_bfree; memcpy(out + 24, &per, 4); memcpy(out + 28, &sector, 4); }
+        else { memcpy(out + 16, &per, 4); memcpy(out + 20, &sector, 4); }
+        if (!tt_poke_copy(b, out, n)) return ST_ACCESS_VIOLATION;
+        return set_iosb(ST_SUCCESS, n);
     }
     case 5: {   /* FileFsAttributeInformation: report NTFS-like semantics */
-        ((ULONG *)b)[0] = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;
-        ((LONG *)b)[1] = 255;
+        ULONG hdr[2] = { fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS, 255u };
+        if (!tt_poke_copy(b, hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
         std::u16string fsname = is_pipe ? u"NPFS" : fat ? fat : u"NTFS";
-        ULONG w; NTSTATUS_ s = put_name(fsname, b + 12, len - 12, (ULONG *)(b + 8), &w);
-        io->Information = 12 + w;
-        return io->Status = s;
+        ULONG w = 0; NTSTATUS_ s = put_name(fsname, b + 12, len - 12, b + 8, &w);
+        if (s == ST_ACCESS_VIOLATION) return s;
+        return set_iosb(s, 12 + w);
     }
-    case 6: memset(b, 0, 48); io->Information = 48; return io->Status = ST_SUCCESS;   /* FileFsControlInformation */
-    case 8: memset(b, 0, 64); io->Information = 64; return io->Status = ST_SUCCESS;   /* FileFsObjectIdInformation */
+    case 6: if (!tt_poke_zero(b, 48)) return ST_ACCESS_VIOLATION; return set_iosb(ST_SUCCESS, 48);   /* FileFsControlInformation */
+    case 8: if (!tt_poke_zero(b, 64)) return ST_ACCESS_VIOLATION; return set_iosb(ST_SUCCESS, 64);   /* FileFsObjectIdInformation */
     case 11: {   /* FileFsSectorSizeInformation (28B) */
         /* as FileStorageInfo, whatever the clusters (Win11 26100, run24 p51_sweep375 q1440.info.*; bug: clusters of 128 KiB were the disk's sectors, for unbuffered reads) */
         ULONG v[7] = { sector, 4096, 4096, fat ? sector : 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
-        memcpy(b, v, sizeof v);
-        io->Information = 28;
-        return io->Status = ST_SUCCESS;
+        if (!tt_poke_copy(b, v, sizeof v)) return ST_ACCESS_VIOLATION;
+        return set_iosb(ST_SUCCESS, 28);
     }
-    case 12: *(ULONG *)b = 0; io->Information = 4; return io->Status = ST_SUCCESS;    /* FileFsDataCopyInformation */
+    case 12: { ULONG z = 0; if (!tt_poke_copy(b, &z, sizeof z)) return ST_ACCESS_VIOLATION; return set_iosb(ST_SUCCESS, 4); } /* FileFsDataCopyInformation */
     case 14: {   /* FileFsFullSizeInformationEx (96B) */
         struct statvfs vs{}; ULONG per = 8;
         query_statvfs(&vs, &per);
-        memset(b, 0, 96);
-        uint64_t *q = (uint64_t *)b;
+        uint8_t out[96] = {};
+        uint64_t *q = (uint64_t *)out;
         q[0] = (uint64_t)vs.f_blocks; q[1] = (uint64_t)vs.f_bavail;
         q[3] = (uint64_t)vs.f_blocks; q[4] = (uint64_t)vs.f_bavail;
         q[6] = vs.f_blocks >= vs.f_bavail ? (uint64_t)(vs.f_blocks - vs.f_bavail) : 0ull;
-        *(ULONG *)(b + 88) = per; *(ULONG *)(b + 92) = sector;
-        io->Information = 96;
-        return io->Status = ST_SUCCESS;
+        memcpy(out + 88, &per, 4); memcpy(out + 92, &sector, 4);
+        if (!tt_poke_copy(b, out, sizeof out)) return ST_ACCESS_VIOLATION;
+        return set_iosb(ST_SUCCESS, 96);
     }
     default: return ST_INVALID_INFO_CLASS;
     }

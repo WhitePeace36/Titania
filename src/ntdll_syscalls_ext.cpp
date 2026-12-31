@@ -1181,7 +1181,7 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     ULONG clen = 0;
     if (conn_info_len) {
         if (!probe_rd(conn_info_len, sizeof clen, &st) || !probe_wr(conn_info_len, sizeof clen, &st)) return st;
-        memcpy(&clen, conn_info_len, sizeof clen);
+        if (!tt_peek_copy(&clen, conn_info_len, sizeof clen)) return ST_ACCESS_VIOLATION;
         if (clen && !conn_info) return ST_ACCESS_VIOLATION;
         if (clen && !probe_wr(conn_info, clen, &st)) return st;   /* STATUS_GUARD_PAGE_VIOLATION stays */
     }
@@ -2436,7 +2436,11 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
     if (!len) return ST_INVALID_PARAMETER;
 
     /* Parse FILE_FULL_EA_INFORMATION entries: NextEntryOffset(4), Flags(1), EaNameLength(1), EaValueLength(2), Name+NUL+Val */
-    const BYTE *p = (const BYTE *)buf;
+    std::vector<BYTE> ea_snap;
+    if (!tt::try_vec_grow(ea_snap, len)) return ST_NO_MEMORY;
+    ea_snap.resize(len);
+    if (!tt_peek_copy(ea_snap.data(), buf, len)) return ST_ACCESS_VIOLATION;
+    const BYTE *p = ea_snap.data();
     size_t off = 0;
     std::vector<EaEntry> parsed;
     for (;;) {
@@ -2452,8 +2456,13 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
         if (p[off + 8 + nlen] != 0 || memchr(p + off + 8, 0, nlen) != nullptr) return ST_EA_LIST_INCONSISTENT;
         EaEntry e{};
         e.flags = flags;
+        if (!tt::try_str_reserve(e.name, nlen)) return ST_NO_MEMORY;
         e.name.assign((const char *)(p + off + 8), nlen);
-        if (vlen) e.value.assign(p + off + 8 + nlen + 1, p + off + 8 + nlen + 1 + vlen);
+        if (vlen) {
+            if (!tt::try_vec_grow(e.value, vlen)) return ST_NO_MEMORY;
+            e.value.assign(p + off + 8 + nlen + 1, p + off + 8 + nlen + 1 + vlen);
+        }
+        if (!tt::try_vec_grow(parsed, parsed.size() + 1u)) return ST_NO_MEMORY;
         parsed.push_back(std::move(e));
         if (!next_off) break;
         size_t next_pos = 0;
@@ -2465,7 +2474,7 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
         if (!ea_store_one(f->u.file.fd, e)) return errno == ENOMEM ? ST_NO_MEMORY : ST_ACCESS_DENIED;
     }
     IOSB_ io = { { ST_OK }, 0 };
-    memcpy(iosb, &io, sizeof io);
+    if (!tt_poke_copy(iosb, &io, sizeof io)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -2480,7 +2489,7 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
     ULONG start_idx = 0;
     if (ea_index) {
         if (!probe_rd(ea_index, sizeof start_idx, &st)) return st;
-        memcpy(&start_idx, ea_index, sizeof start_idx);
+        if (!tt_peek_copy(&start_idx, ea_index, sizeof start_idx)) return ST_ACCESS_VIOLATION;
         if (start_idx > 0) start_idx--; /* 1-based in NT */
     }
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
@@ -2491,14 +2500,18 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
 
     std::vector<EaEntry> all;
     if (!ea_load(f->u.file.fd, all) || all.empty()) {
-        if (buf && len) memset(buf, 0, len);
+        if (buf && len && !tt_poke_zero(buf, len)) return ST_ACCESS_VIOLATION;
         return ST_NO_EAS_ON_FILE;
     }
 
     /* Optional filter by FILE_GET_EA_INFORMATION list */
     std::vector<EaEntry> selected;
     if (ea_list && ea_list_len) {
-        const BYTE *lp = (const BYTE *)ea_list;
+        std::vector<BYTE> list_snap;
+        if (!tt::try_vec_grow(list_snap, ea_list_len)) return ST_NO_MEMORY;
+        list_snap.resize(ea_list_len);
+        if (!tt_peek_copy(list_snap.data(), ea_list, ea_list_len)) return ST_ACCESS_VIOLATION;
+        const BYTE *lp = list_snap.data();
         size_t loff = 0;
         for (;;) {
             if (ea_list_len - loff < 5) return ST_EA_LIST_INCONSISTENT;
@@ -2509,17 +2522,25 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
             if (!nlen || min_need > ea_list_len - loff || lp[loff + 5 + nlen] != 0 ||
                 memchr(lp + loff + 5, 0, nlen) != nullptr)
                 return ST_EA_LIST_INCONSISTENT;
-            std::string want((const char *)(lp + loff + 5), nlen);
+            std::string want;
+            if (!tt::try_str_reserve(want, nlen)) return ST_NO_MEMORY;
+            want.assign((const char *)(lp + loff + 5), nlen);
             bool found = false;
             for (const auto &e : all) {
                 if (e.name.size() == want.size()) {
                     bool eq = true;
                     for (size_t i = 0; i < want.size(); i++)
                         if (toupper((unsigned char)e.name[i]) != toupper((unsigned char)want[i])) { eq = false; break; }
-                    if (eq) { selected.push_back(e); found = true; break; }
+                    if (eq) {
+                        if (!tt::try_vec_grow(selected, selected.size() + 1u)) return ST_NO_MEMORY;
+                        selected.push_back(e); found = true; break;
+                    }
                 }
             }
-            if (!found) selected.push_back({ 0, want, {} });
+            if (!found) {
+                if (!tt::try_vec_grow(selected, selected.size() + 1u)) return ST_NO_MEMORY;
+                selected.push_back({ 0, std::move(want), {} });
+            }
             if (!next_off) break;
             size_t next_pos = 0;
             if ((next_off & 3u) || next_off < min_need ||
@@ -2530,13 +2551,14 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
     } else {
         if (start_idx >= all.size()) {
             IOSB_ io = { { ST_NO_MORE_EAS }, 0 };
-            memcpy(iosb, &io, sizeof io);
+            if (!tt_poke_copy(iosb, &io, sizeof io)) return ST_ACCESS_VIOLATION;
             return ST_NO_MORE_EAS;
         }
+        if (!tt::try_vec_grow(selected, all.size() - start_idx)) return ST_NO_MEMORY;
         for (size_t i = start_idx; i < all.size(); i++) selected.push_back(all[i]);
     }
 
-    BYTE *dst = (BYTE *)buf;
+    std::vector<BYTE> out_buf;
     size_t pos = 0, last_entry_pos = 0;
     size_t written_count = 0;
     for (size_t i = 0; i < selected.size(); i++) {
@@ -2548,30 +2570,32 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
         if (!tt::checked_add(pos, need, &end_pos) || end_pos > len) {
             if (written_count == 0) {
                 IOSB_ io = { { ST_BUFFER_TOO_SMALL }, 0 };
-                memcpy(iosb, &io, sizeof io);
+                if (!tt_poke_copy(iosb, &io, sizeof io)) return ST_ACCESS_VIOLATION;
                 return ST_BUFFER_TOO_SMALL;
             }
             break;
         }
+        if (!tt::try_vec_grow(out_buf, end_pos)) return ST_NO_MEMORY;
+        out_buf.resize(end_pos, 0);
         if (written_count > 0) {
             ULONG delta = (ULONG)(pos - last_entry_pos);
-            memcpy(dst + last_entry_pos, &delta, 4);
+            memcpy(out_buf.data() + last_entry_pos, &delta, 4);
         }
         last_entry_pos = pos;
-        memset(dst + pos, 0, need);
-        dst[pos + 4] = e.flags;
-        dst[pos + 5] = (BYTE)e.name.size();
+        out_buf[pos + 4] = e.flags;
+        out_buf[pos + 5] = (BYTE)e.name.size();
         USHORT vlen = (USHORT)e.value.size();
-        memcpy(dst + pos + 6, &vlen, 2);
-        memcpy(dst + pos + 8, e.name.data(), e.name.size());
-        dst[pos + 8 + e.name.size()] = 0;
-        if (!e.value.empty()) memcpy(dst + pos + 8 + e.name.size() + 1, e.value.data(), e.value.size());
-        pos += need;
+        memcpy(out_buf.data() + pos + 6, &vlen, 2);
+        memcpy(out_buf.data() + pos + 8, e.name.data(), e.name.size());
+        out_buf[pos + 8 + e.name.size()] = 0;
+        if (!e.value.empty()) memcpy(out_buf.data() + pos + 8 + e.name.size() + 1, e.value.data(), e.value.size());
+        pos = end_pos;
         written_count++;
         if (single_entry) break;
     }
+    if (!out_buf.empty() && !tt_poke_copy(buf, out_buf.data(), out_buf.size())) return ST_ACCESS_VIOLATION;
     IOSB_ io = { { ST_OK }, (ULONG_PTR)pos };
-    memcpy(iosb, &io, sizeof io);
+    if (!tt_poke_copy(iosb, &io, sizeof io)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -2779,11 +2803,11 @@ static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, cons
     if (cls == 2 /* FileFsLabelInformation */) {
         if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         IOSB_ io = { { ST_OK }, 0 };
-        memcpy(iosb, &io, sizeof io);
+        if (!tt_poke_copy(iosb, &io, sizeof io)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     IOSB_ io = { { ST_INVALID_INFO_CLASS }, 0 };
-    memcpy(iosb, &io, sizeof io);
+    if (!tt_poke_copy(iosb, &io, sizeof io)) return ST_ACCESS_VIOLATION;
     return ST_INVALID_INFO_CLASS;
 }
 
@@ -3422,10 +3446,10 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
     if (oom) return ST_NO_MEMORY;
 
     ULONG total = (ULONG)out.size();
-    memcpy(len, &total, sizeof total);
+    if (!tt_poke_copy(len, &total, sizeof total)) return ST_ACCESS_VIOLATION;
     if (total == 0) return ST_OK;
     if (!buf || blen < total) return ST_BUFFER_TOO_SMALL;
-    memcpy(buf, out.data(), total);
+    if (!tt_poke_copy(buf, out.data(), total)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -3453,7 +3477,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
     if (!vendor_guid || !probe_rd(vendor_guid, 16, &st)) return vendor_guid ? st : ST_ACCESS_VIOLATION;
     if (!len || !probe_rd(len, sizeof *len, &st) || !probe_wr(len, sizeof *len, &st)) return len ? st : ST_ACCESS_VIOLATION;
     ULONG blen = 0;
-    memcpy(&blen, len, sizeof blen);
+    if (!tt_peek_copy(&blen, len, sizeof blen)) return ST_ACCESS_VIOLATION;
     if (blen && buf && !probe_wr(buf, blen, &st)) return st;
     if (attribs && !probe_wr(attribs, sizeof *attribs, &st)) return st;
     if (s.empty()) return ST_INVALID_PARAMETER;
@@ -3480,10 +3504,10 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
         return ST_VARIABLE_NOT_FOUND;
     }
     ULONG data_sz = (ULONG)data.size();
-    if (attribs) memcpy(attribs, &attr_v, sizeof attr_v);
-    memcpy(len, &data_sz, sizeof data_sz);
+    if (attribs && !tt_poke_copy(attribs, &attr_v, sizeof attr_v)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(len, &data_sz, sizeof data_sz)) return ST_ACCESS_VIOLATION;
     if (!buf || blen < data_sz) return ST_BUFFER_TOO_SMALL;
-    if (data_sz) memcpy(buf, data.data(), data_sz);
+    if (data_sz && !tt_poke_copy(buf, data.data(), data_sz)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -3511,7 +3535,7 @@ static WINAPI NTSTATUS tt_NtQueryIntervalProfile(ULONG source, ULONG *interval)
         auto it = g_prof_intervals.find(source);
         if (it != g_prof_intervals.end()) v = it->second;
     }
-    memcpy(interval, &v, sizeof v);
+    if (!tt_poke_copy(interval, &v, sizeof v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -4280,14 +4304,14 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         if (e) {
             if ((e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL) && ret && r32 >= 8u) {
                 ULONG need = r32 + 8u;
-                memcpy(ret, &need, sizeof need);
+                if (!tt_poke_copy(ret, &need, sizeof need)) return ST_ACCESS_VIOLATION;
             }
             return e;
         }
         if (r32 < 8u || r32 > tmp.size()) return ST_INFO_LENGTH_MISMATCH;
         ULONG str_bytes = r32 - 8u;
         ULONG need = 16u + str_bytes;
-        if (ret) memcpy(ret, &need, sizeof need);
+        if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         if (!probe_wr(buf, need, &st)) return st;
         struct { uint16_t Length, MaximumLength; uint32_t Buffer; } us32 = {};
@@ -4296,13 +4320,13 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         us64.Length = us32.Length;
         us64.MaximumLength = us32.MaximumLength;
         us64.Buffer = str_bytes ? (ULONG64)(uintptr_t)((uint8_t *)buf + 16) : 0ull;
-        memcpy(buf, &us64, sizeof us64);
-        if (str_bytes) memcpy((uint8_t *)buf + 16, tmp.data() + 8, str_bytes);
+        if (!tt_poke_copy(buf, &us64, sizeof us64)) return ST_ACCESS_VIOLATION;
+        if (str_bytes && !tt_poke_copy((uint8_t *)buf + 16, tmp.data() + 8, str_bytes)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     if (len != sizeof(PBI64_) && len != 64u) {
         ULONG need = sizeof(PBI64_);
-        if (ret) memcpy(ret, &need, sizeof need);
+        if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (!probe_wr(buf, len, &st)) return st;
@@ -4325,8 +4349,7 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
             uint64_t peb64 = 0;
             if (tt_thread_has_teb()) {
                 uint8_t *teb64 = tt_teb() - 0x2000;   /* WOW_TEB64_SIZE */
-                if (tt_mem_readable(teb64 + 0x60 /* TEB64.Peb */, sizeof(peb64)))
-                    memcpy(&peb64, teb64 + 0x60, sizeof(peb64));
+                (void)tt_peek_copy(&peb64, teb64 + 0x60 /* TEB64.Peb */, sizeof(peb64));
             }
             o.PebBaseAddress = peb64 ? peb64 : (uint64_t)(uintptr_t)tt_peb64_shadow;
         }
@@ -4343,11 +4366,11 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         memcpy(ext64, &sz64, 8);
         memcpy(ext64 + 8, &o, sizeof o);
         memcpy(ext64 + 56, &flags, 4);
-        memcpy(buf, ext64, sizeof ext64);
+        if (!tt_poke_copy(buf, ext64, sizeof ext64)) return ST_ACCESS_VIOLATION;
     } else {
-        memcpy(buf, &o, sizeof o);
+        if (!tt_poke_copy(buf, &o, sizeof o)) return ST_ACCESS_VIOLATION;
     }
-    if (ret) memcpy(ret, &len, sizeof len);
+    if (ret && !tt_poke_copy(ret, &len, sizeof len)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 /* memory at 64-bit addresses: below 4 GB as NtReadVirtualMemory, above it only a 64-bit process has any (read through
@@ -4401,7 +4424,7 @@ static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, voi
         return st ? st : ST_ACCESS_VIOLATION;
     ULONG64 got = 0;
     st = read_mem64(h, addr, buf, n, &got);
-    if (done) memcpy(done, &got, sizeof got);
+    if (done && !tt_poke_copy(done, &got, sizeof got)) return ST_ACCESS_VIOLATION;
     return st;
 }
 static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, ULONG64 *written)
@@ -4453,7 +4476,7 @@ static WINAPI NTSTATUS tt_NtWow64WriteVirtualMemory64(HANDLE h, ULONG64 addr, co
         return st ? st : ST_ACCESS_VIOLATION;
     ULONG64 put = 0;
     st = write_mem64(h, addr, buf, n, &put);
-    if (done) memcpy(done, &put, sizeof put);
+    if (done && !tt_poke_copy(done, &put, sizeof put)) return ST_ACCESS_VIOLATION;
     return st;
 }
 /* the native (64-bit) system: RtlGetNativeSystemInformation is this call in a 32-bit ntdll */

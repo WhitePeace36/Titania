@@ -1330,7 +1330,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(proc, sizeof *proc, &pst)) return pst;
     PROCESSOR_NUMBER_ pn = { 0, (BYTE)tt_current_cpu_rdtscp_ms(), 0 };
-    memcpy(proc, &pn, sizeof pn);
+    if (!tt_poke_copy(proc, &pn, sizeof pn)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI TT_NOSP ULONG tt_NtGetTickCount(void) { API(g, "kernel32", GetTickCount, DWORD (WINAPI *GetTickCount_t)(void)); return g(); }
@@ -1344,7 +1344,7 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
 #if !TT_64
-    { HANDLE zero = NULL; memcpy(token, &zero, sizeof zero); }
+    { HANDLE zero = NULL; if (!tt_poke_copy(token, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
 #endif
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (process != (HANDLE)(LONG_PTR)-1) {
@@ -1371,7 +1371,7 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
 #if !TT_64
-    { HANDLE zero = NULL; memcpy(token, &zero, sizeof zero); }
+    { HANDLE zero = NULL; if (!tt_poke_copy(token, &zero, sizeof zero)) return ST_ACCESS_VIOLATION; }
 #endif
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (thread != (HANDLE)(LONG_PTR)-2) {

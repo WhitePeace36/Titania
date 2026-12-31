@@ -584,13 +584,17 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     if (!puCreateSurfaceData || !tt_mem_writable(puCreateSurfaceData, sizeof(DD_CREATESURFACEDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
     DWORD w = 64, h = 64;
-    if (puSurfaceDescription && tt_mem_readable(puSurfaceDescription, 16)) {
+    if (puSurfaceDescription) {
         DWORD d[4];
-        memcpy(d, puSurfaceDescription, sizeof(d));
-        /* DDSURFACEDESC: dwSize[0], dwFlags[1], dwHeight[2], dwWidth[3] */
-        if (d[1] & 0x2u /* DDSD_HEIGHT */) h = std::clamp(d[2], 1u, 4096u);
-        if (d[1] & 0x4u /* DDSD_WIDTH */)  w = std::clamp(d[3], 1u, 4096u);
+        if (tt_probe_peek_copy(d, puSurfaceDescription, sizeof(d))) {
+            /* DDSURFACEDESC: dwSize[0], dwFlags[1], dwHeight[2], dwWidth[3] */
+            if (d[1] & 0x2u /* DDSD_HEIGHT */) h = d[2] ? d[2] : 1u;
+            if (d[1] & 0x4u /* DDSD_WIDTH */)  w = d[3] ? d[3] : 1u;
+        }
     }
+    auto set_rval = [&](decltype(puCreateSurfaceData->ddRVal) rv) {
+        (void)tt_probe_poke_copy(&puCreateSurfaceData->ddRVal, &rv, sizeof rv);
+    };
     pthread_mutex_lock(&g_ddthk_mu);
     auto oit = g_dd_objs.find(hDirectDraw);
     if (oit == g_dd_objs.end()) {
@@ -600,23 +604,28 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     std::unique_ptr<DdThkSurface> surf(new (std::nothrow) DdThkSurface());
     if (!surf) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puCreateSurfaceData->ddRVal = DDERR_OUTOFMEMORY_;
+        set_rval(DDERR_OUTOFMEMORY_);
+        return DDHAL_DRIVER_HANDLED_;
+    }
+    size_t pitch_sz = 0, bytes = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)4u, &pitch_sz) || pitch_sz > UINT32_MAX ||
+        !tt::checked_mul(pitch_sz, (size_t)h, &bytes) || !tt::can_alloc_hw(bytes)) {
+        pthread_mutex_unlock(&g_ddthk_mu);
+        set_rval(DDERR_OUTOFMEMORY_);
         return DDHAL_DRIVER_HANDLED_;
     }
     surf->dd = hDirectDraw;
     surf->width = w;
     surf->height = h;
-    surf->pitch = w * 4;
-    size_t bytes = (size_t)w * (size_t)h * 4;
-    if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;
+    surf->pitch = (DWORD)pitch_sz;
     surf->pixels.reset((uint8_t *)tt_heap_alloc(bytes, true));
-    if (!surf->pixels) {
+    if (!surf->pixels || !tt::try_hash_insert_probe(g_dd_surfs)) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        puCreateSurfaceData->ddRVal = DDERR_OUTOFMEMORY_;
+        set_rval(DDERR_OUTOFMEMORY_);
         return DDHAL_DRIVER_HANDLED_;
     }
     surf->pixels_size = bytes;
-    DWORD add = (DWORD)bytes;
+    DWORD add = bytes > UINT32_MAX ? UINT32_MAX : (DWORD)bytes;
     surf->vram_bytes = add;
     oit->second->vram_used = (add > UINT32_MAX - oit->second->vram_used)
         ? UINT32_MAX : (oit->second->vram_used + add);
@@ -624,9 +633,12 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     g_dd_surfs[sh] = std::move(surf);
     pthread_mutex_unlock(&g_ddthk_mu);
 
-    if (hSurface && tt_mem_writable(hSurface, sizeof(HANDLE))) *hSurface = sh;
-    if (puhSurface && tt_mem_writable(puhSurface, sizeof(HANDLE))) *puhSurface = sh;
-    puCreateSurfaceData->ddRVal = DD_OK_;
+    if ((hSurface && !tt_probe_poke_copy(hSurface, &sh, sizeof sh)) ||
+        (puhSurface && !tt_probe_poke_copy(puhSurface, &sh, sizeof sh))) {
+        tt_OsThunkDdDeleteSurfaceObject(sh);
+        return DDHAL_DRIVER_NOTHANDLED_;
+    }
+    set_rval(DD_OK_);
     return DDHAL_DRIVER_HANDLED_;
 }
 

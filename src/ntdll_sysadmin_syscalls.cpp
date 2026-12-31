@@ -117,26 +117,26 @@ inline bool wr(void *p, size_t n, size_t align, NTSTATUS *st) { return tt_probe_
 bool rdwr_ulong(ULONG *p, ULONG *out, NTSTATUS *st)
 {
     if (!wr(p, sizeof(ULONG), sizeof(ULONG), st)) return false;
-    memcpy(out, p, sizeof(ULONG));
+    if (!tt_peek_copy(out, p, sizeof(ULONG))) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
     return true;
 }
-void put_ulong(ULONG *p, ULONG v) { memcpy(p, &v, sizeof v); }
+bool put_ulong(ULONG *p, ULONG v) { return tt_poke_copy(p, &v, sizeof v); }
 
 /* ProbeAndReadUnicodeString + ProbeForRead(Buffer, Length, sizeof(WCHAR)): a private copy */
 bool read_us(const US_ *us, std::u16string &out, NTSTATUS *st)
 {
     out.clear();
     if (!rd(us, sizeof(US_), sizeof(ULONG), st)) return false;
-    US_ u;
-    memcpy(&u, us, sizeof u);
+    US_ u{};
+    if (!tt_peek_copy(&u, us, sizeof u)) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
     if (u.Length & 1u) {
         if (st) *st = ST_INVALID_PARAMETER;
         return false;
     }
     if (!u.Length) return true;
     if (!rd(u.Buffer, u.Length, sizeof(WCHAR), st)) return false;
-    out.resize(u.Length / 2);
-    if (!out.empty()) memcpy(&out[0], u.Buffer, out.size() * 2);
+    if (!tt::try_str_reset_resize(out, u.Length / 2)) { if (st) *st = ST_NO_MEMORY; return false; }
+    if (!tt_peek_copy(&out[0], u.Buffer, out.size() * 2)) { out.clear(); if (st) *st = ST_ACCESS_VIOLATION; return false; }
     return true;
 }
 
@@ -147,7 +147,7 @@ NTSTATUS capture_sized(const void *p, size_t len_off, ULONG min, std::vector<uin
     NTSTATUS st = 0;
     if (!rd(p, len_off + sizeof(ULONG), sizeof(ULONG), &st)) return st;
     ULONG len = 0;
-    memcpy(&len, (const uint8_t *)p + len_off, sizeof len);
+    if (!tt_peek_copy(&len, (const uint8_t *)p + len_off, sizeof len)) return ST_ACCESS_VIOLATION;
     if (len < min) return ST_INVALID_PARAMETER;
     if (!rd(p, len, sizeof(ULONG), &st)) return st;
     std::vector<uint8_t>().swap(out);
@@ -577,7 +577,7 @@ NTSTATUS enumerate_entries(bool boot, void *buf, ULONG *buf_len)
     std::vector<uint8_t> list;
     if (!build_entry_list(boot, list)) return ST_NO_MEMORY;
     ULONG need = (ULONG)list.size();
-    put_ulong(buf_len, need);
+    if (!put_ulong(buf_len, need)) return ST_ACCESS_VIOLATION;
     if (room < need) return ST_BUFFER_TOO_SMALL;
     if (need && !tt_poke_copy(buf, list.data(), need)) return ST_ACCESS_VIOLATION;
     return ST_OK;
@@ -596,9 +596,9 @@ NTSTATUS query_order(bool boot, ULONG *ids, ULONG *count)
     if (NTSTATUS e = boot_store_gate()) return e;
     std::vector<ULONG> order;
     efi_order(boot ? "BootOrder" : "DriverOrder", order);
-    put_ulong(count, (ULONG)order.size());
+    if (!put_ulong(count, (ULONG)order.size())) return ST_ACCESS_VIOLATION;
     if (room < order.size()) return ST_BUFFER_TOO_SMALL;
-    if (!order.empty()) memcpy(ids, order.data(), order.size() * sizeof(ULONG));
+    if (!order.empty() && !tt_poke_copy(ids, order.data(), order.size() * sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -873,7 +873,7 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeys(const void *target, ULONG *count)
     std::vector<OpenSubKey> subs;
     open_subkeys(root, h, subs);
     if (href) tt_handle_close_if(h, href.get());
-    put_ulong(count, (ULONG)subs.size());
+    if (!put_ulong(count, (ULONG)subs.size())) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -897,7 +897,7 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeysEx(const void *target, ULONG buf_len
     const size_t entry = sizeof(HANDLE) + sizeof(US_);
     const size_t hdr = sizeof(HANDLE);   /* ULONG Count, padded to KEY_PID_ARRAY's alignment */
     std::vector<std::u16string> names;
-    names.reserve(subs.size());
+    if (!tt::try_vec_grow(names, subs.size())) return ST_NO_MEMORY;
     size_t arr_bytes = 0, need = 0;
     if (__builtin_mul_overflow(entry, subs.size(), &arr_bytes) ||
         __builtin_add_overflow(hdr, arr_bytes, &need))
@@ -909,20 +909,21 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeysEx(const void *target, ULONG buf_len
         if (__builtin_add_overflow(need, nb, &need)) return ST_NO_MEMORY;
     }
     if (need > 0xFFFFFFFFu) return ST_NO_MEMORY;
-    put_ulong(required, (ULONG)need);
+    if (!put_ulong(required, (ULONG)need)) return ST_ACCESS_VIOLATION;
     if (!buf || buf_len < need) return ST_BUFFER_TOO_SMALL;
     uint8_t *b = (uint8_t *)buf;
-    memset(b, 0, hdr);
-    put_ulong((ULONG *)b, (ULONG)subs.size());
+    if (!tt_poke_zero(b, hdr)) return ST_ACCESS_VIOLATION;
+    if (!put_ulong((ULONG *)b, (ULONG)subs.size())) return ST_ACCESS_VIOLATION;
     size_t str_at = hdr + arr_bytes;
     HANDLE pid = (HANDLE)(ULONG_PTR)tt_win_id(getpid());
     for (size_t i = 0; i < subs.size(); i++) {
         uint8_t *e = b + hdr + entry * i;
         USHORT nb = (USHORT)std::min<size_t>(names[i].size() * 2, 0xFFFCu);
         US_ u = { nb, nb, (WCHAR *)(b + str_at) };
-        memcpy(e, &pid, sizeof pid);
-        memcpy(e + sizeof(HANDLE), &u, sizeof u);
-        memcpy(b + str_at, names[i].data(), nb);
+        if (!tt_poke_copy(e, &pid, sizeof pid) ||
+            !tt_poke_copy(e + sizeof(HANDLE), &u, sizeof u) ||
+            (nb && !tt_poke_copy(b + str_at, names[i].data(), nb)))
+            return ST_ACCESS_VIOLATION;
         str_at += nb;
     }
     return ST_OK;
@@ -1041,12 +1042,12 @@ static WINAPI NTSTATUS tt_NtQueryBootOptions(void *opts, ULONG *len)
     if (timeout == 0xFFFFu) timeout = 0xFFFFFFFFu;
     ULONG current = u16var("BootCurrent", 0xFFFFFFFFu), next = u16var("BootNext", 0xFFFFFFFFu);
     const ULONG need = BOOT_OPTIONS_HDR + sizeof(WCHAR);   /* HeadlessRedirection: L"" */
-    put_ulong(len, need);
+    if (!put_ulong(len, need)) return ST_ACCESS_VIOLATION;
     if (room < need) return ST_BUFFER_TOO_SMALL;
     uint8_t b[BOOT_OPTIONS_HDR + sizeof(WCHAR)] = {};
     ULONG f[5] = { BOOT_OPTIONS_VERSION, need, timeout, current, next };
     memcpy(b, f, sizeof f);
-    memcpy(opts, b, sizeof b);
+    if (!tt_poke_copy(opts, b, sizeof b)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1080,9 +1081,9 @@ static WINAPI NTSTATUS tt_NtTranslateFilePath(const void *in, ULONG out_type, vo
         return ST_INVALID_PARAMETER;
     if (out_type != type) return ST_OBJECT_PATH_NOT_FOUND;
     ULONG need = (ULONG)b.size();
-    put_ulong(out_len, need);
+    if (!put_ulong(out_len, need)) return ST_ACCESS_VIOLATION;
     if (room < need) return ST_BUFFER_TOO_SMALL;
-    memcpy(out, b.data(), need);
+    if (need && !tt_poke_copy(out, b.data(), need)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1155,7 +1156,7 @@ static WINAPI NTSTATUS tt_NtDirectGraphicsCall(ULONG in_len, const void *in, ULO
     if (out_len && !wr(out, out_len, 1, &st)) return st;
     if (ret_len) {
         if (!wr(ret_len, sizeof(ULONG), sizeof(ULONG), &st)) return st;
-        put_ulong(ret_len, 0);
+        if (!put_ulong(ret_len, 0)) return ST_ACCESS_VIOLATION;
     }
     return ST_NOT_SUPPORTED;
 }
@@ -1198,7 +1199,7 @@ static WINAPI NTSTATUS tt_NtGetDevicePowerState(HANDLE device, ULONG *state)
     tt::Ref r;
     if (NTSTATUS e = tt_nt_ref(device, 0, r)) return e;
     if (r->type != TT_OBJ_FILE && r->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
-    put_ulong(state, 1 /* PowerDeviceD0 */);
+    if (!put_ulong(state, 1 /* PowerDeviceD0 */)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1210,7 +1211,7 @@ static WINAPI NTSTATUS tt_NtGetMUIRegistryInfo(ULONG flags, ULONG *size, void *d
     ULONG room = 0;
     if (!rdwr_ulong(size, &room, &st)) return st;
     if (data && room && !wr(data, room, 1, &st)) return st;
-    put_ulong(size, 0);
+    if (!put_ulong(size, 0)) return ST_ACCESS_VIOLATION;
     return ST_NOT_FOUND;
 }
 
@@ -1223,8 +1224,8 @@ static WINAPI NTSTATUS tt_NtLockProductActivationKeys(ULONG *private_ver, ULONG 
     NTSTATUS st = 0;
     if (private_ver && !wr(private_ver, sizeof(ULONG), sizeof(ULONG), &st)) return st;
     if (safe_mode && !wr(safe_mode, sizeof(ULONG), sizeof(ULONG), &st)) return st;
-    if (private_ver) put_ulong(private_ver, 7749);
-    if (safe_mode) put_ulong(safe_mode, 0);
+    if (private_ver && !put_ulong(private_ver, 7749)) return ST_ACCESS_VIOLATION;
+    if (safe_mode && !put_ulong(safe_mode, 0)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1238,7 +1239,7 @@ static WINAPI NTSTATUS tt_NtManageHotPatch(ULONG cls, void *info, ULONG len, ULO
     if (len && !(in_only ? rd(info, len, sizeof(ULONG), &st) : wr(info, len, sizeof(ULONG), &st))) return st;
     if (ret_len) {
         if (!wr(ret_len, sizeof(ULONG), sizeof(ULONG), &st)) return st;
-        put_ulong(ret_len, 0);
+        if (!put_ulong(ret_len, 0)) return ST_ACCESS_VIOLATION;
     }
     return ST_NOT_SUPPORTED;
 }
@@ -1279,7 +1280,7 @@ static WINAPI NTSTATUS tt_NtSetUuidSeed(const BYTE *seed)
     NTSTATUS st = 0;
     if (!rd(seed, 6, 1, &st)) return st;
     BYTE s[6];
-    memcpy(s, seed, sizeof s);
+    if (!tt_peek_copy(s, seed, sizeof s)) return ST_ACCESS_VIOLATION;
     tt_uuid_set_seed(s);
     return ST_OK;
 }
@@ -1295,14 +1296,15 @@ static WINAPI NTSTATUS tt_NtVdmControl(ULONG service, void *data)
     NTSTATUS st = 0;
     if (!wr(data, sizeof(VDM_QUERY_VDM_PROCESS_DATA_), sizeof(ULONG), &st)) return st;
     HANDLE proc = nullptr;
-    memcpy(&proc, data, sizeof proc);
+    if (!tt_peek_copy(&proc, data, sizeof proc)) return ST_ACCESS_VIOLATION;
     tt::Ref r;
     DWORD granted; if (NTSTATUS e = tt_nt_ref_rights(proc, TT_OBJ_PROCESS, r, &granted)) return e;
     if ((LONG_PTR)proc != -1) {
         if (granted && !(granted & (PROCESS_QUERY_INFORMATION_ | PROCESS_QUERY_LIMITED_INFORMATION_))) return ST_ACCESS_DENIED;
     }
     BOOLEAN no = FALSE;
-    memcpy((uint8_t *)data + offsetof(VDM_QUERY_VDM_PROCESS_DATA_, IsVdmProcess), &no, sizeof no);
+    if (!tt_poke_copy((uint8_t *)data + offsetof(VDM_QUERY_VDM_PROCESS_DATA_, IsVdmProcess), &no, sizeof no))
+        return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1347,8 +1349,8 @@ bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st, i
     if (attrs_out) *attrs_out = 0;
     if (!oa) return true;
     if (!rd(oa, sizeof(OA_MIN_), sizeof(void *), st)) return false;
-    OA_MIN_ a;
-    memcpy(&a, oa, sizeof a);
+    OA_MIN_ a{};
+    if (!tt_peek_copy(&a, oa, sizeof a)) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
     if (a.Length != sizeof(OA_MIN_)) {
         if (st) *st = ST_INVALID_PARAMETER;
         return false;
@@ -1793,7 +1795,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, vo
     if (cls > 4u) return ST_INVALID_INFO_CLASS;
 
     ULONG need = (cls == 0) ? (ULONG)sizeof(ULONG64) : (ULONG)(sizeof(ULONG) * 2);
-    if (ret_len) put_ulong(ret_len, need);
+    if (ret_len && !put_ulong(ret_len, need)) return ST_ACCESS_VIOLATION;
     if (!buf || len < need) return ST_BUFFER_TOO_SMALL;
 
     ULONG64 aff = 0;
@@ -1802,8 +1804,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, vo
     if (cls == 0) aff = cp->affinity;
     else { pair[0] = cp->id; pair[1] = cp->flags; }
     pthread_mutex_unlock(&cp->mu);
-    if (cls == 0) memcpy(buf, &aff, sizeof(ULONG64));
-    else memcpy(buf, pair, sizeof pair);
+    if (cls == 0 ? !tt_poke_copy(buf, &aff, sizeof(ULONG64)) : !tt_poke_copy(buf, pair, sizeof pair))
+        return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1825,8 +1827,8 @@ static WINAPI NTSTATUS tt_NtSetInformationCpuPartition(HANDLE h, ULONG cls, void
     ULONG fl = 0;
     bool set_aff = (cls == 0 && buf && len >= sizeof(ULONG64));
     bool set_fl = (!set_aff && buf && len >= sizeof(ULONG));
-    if (set_aff) memcpy(&aff, buf, sizeof(ULONG64));
-    else if (set_fl) memcpy(&fl, buf, sizeof(ULONG));
+    if (set_aff && !tt_peek_copy(&aff, buf, sizeof(ULONG64))) return ST_ACCESS_VIOLATION;
+    else if (set_fl && !tt_peek_copy(&fl, buf, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     pthread_mutex_lock(&cp->mu);
     if (set_aff) cp->affinity = aff;
     else if (set_fl) cp->flags = fl;
@@ -1840,7 +1842,7 @@ static WINAPI NTSTATUS tt_NtQueryIoRingCapabilities(SIZE_T len, void *caps)
     if (len && !wr(caps, len, sizeof(ULONG), &st)) return st;
     if (!caps || len < sizeof(IORING_CAPS_)) return ST_BUFFER_TOO_SMALL;
     IORING_CAPS_ c{ 300u, 0x10000u, 0x20000u, 0u };
-    memcpy(caps, &c, sizeof c);
+    if (!tt_poke_copy(caps, &c, sizeof c)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1853,7 +1855,7 @@ static WINAPI NTSTATUS tt_NtCreateIoRing(HANDLE *out, ULONG create_params_len, c
     if (out_params_len && !wr(out_params, out_params_len, sizeof(ULONG), &st)) return st;
     ULONG ver = 300u, flags = 0, sq_entries = 64u, cq_entries = 128u;
     if (create_params && create_params_len >= sizeof(ULONG)) {
-        memcpy(&ver, create_params, sizeof ver);
+        if (!tt_peek_copy(&ver, create_params, sizeof ver)) return ST_ACCESS_VIOLATION;
         bool ok_ver = (ver >= 1u && ver <= 4u) || ver == 300u || ver == 400u;
         if (!ok_ver) return ST_INVALID_PARAMETER;
     }
@@ -1895,8 +1897,8 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
     bool set_bufs = (cls == 1 && info && len >= sizeof(ULONG));
     bool set_files = (cls == 2 && info && len >= sizeof(ULONG));
     bool set_ev = (cls == 3 && info && len >= sizeof(HANDLE));
-    if (set_bufs || set_files) memcpy(&uval, info, sizeof(ULONG));
-    else if (set_ev) memcpy(&hval, info, sizeof(HANDLE));
+    if ((set_bufs || set_files) && !tt_peek_copy(&uval, info, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+    else if (set_ev && !tt_peek_copy(&hval, info, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
     tt::Ref ev_ref;
     if (set_ev && hval) {
         DWORD ev_acc = 0;
@@ -1918,14 +1920,14 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
 static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, const int64_t *timeout)
 {
     (void)wait_ops;
+    NTSTATUS st = 0;
+    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     DWORD acc; tt::Ref r = tt_ref_rights(h, 0, &acc);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_IORING || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
     if (acc && !(acc & 0x0002u /* IORING_WRITE */)) return ST_ACCESS_DENIED;
-    NTSTATUS st = 0;
-    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (flags & ~1u) return ST_INVALID_PARAMETER;
     auto *io = (IoRingObj *)r->u.custom.data;
     tt::Ref ev;

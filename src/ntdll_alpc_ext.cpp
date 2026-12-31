@@ -750,12 +750,12 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
     if (info_class == ALPC_PORT_SERVER_INFO) {
         /* AlpcServerInformation allows NULL PortHandle when querying a thread */
         if (len < sizeof(ALPC_SERVER_INFORMATION_)) {
-            if (ret_len) { ULONG need = sizeof(ALPC_SERVER_INFORMATION_); memcpy(ret_len, &need, sizeof need); }
+            if (ret_len) { ULONG need = sizeof(ALPC_SERVER_INFORMATION_); if (!tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION; }
             return ST_INFO_LENGTH_MISMATCH;
         }
         ALPC_SERVER_INFORMATION_ si{};
         if (!probe_rd(info, sizeof si, &st)) return st;
-        memcpy(&si, info, sizeof si);
+        if (!tt_peek_copy(&si, info, sizeof si)) return ST_ACCESS_VIOLATION;
         if (!si.In.ThreadHandle) return ST_INVALID_HANDLE;
         if ((LONG_PTR)si.In.ThreadHandle != -2) {
             if (is_pseudo_handle(si.In.ThreadHandle)) return ST_OBJECT_TYPE_MISMATCH;
@@ -773,8 +773,8 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
         ALPC_SERVER_INFORMATION_ out{};
         out.Out.ThreadBlocked = 0;
         out.Out.ConnectedProcessId = current_cid().UniqueProcess;
-        memcpy(info, &out, sizeof out);
-        if (ret_len) { ULONG need = sizeof out; memcpy(ret_len, &need, sizeof need); }
+        if (!tt_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (ret_len) { ULONG need = sizeof out; if (!tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION; }
         return ST_OK;
     }
 
@@ -784,7 +784,7 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
     switch (info_class) {
     case ALPC_PORT_BASIC_INFO: {
         ULONG need = sizeof(ALPC_BASIC_INFORMATION_);
-        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         ALPC_BASIC_INFORMATION_ bi{};
         {
@@ -793,7 +793,7 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
             bi.SequenceNo = ch->seq_no;
             bi.PortContext = (void *)ch->port_context;
         }
-        memcpy(info, &bi, sizeof bi);
+        if (!tt_poke_copy(info, &bi, sizeof bi)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case ALPC_PORT_SERVER_SESSION_INFO: {
@@ -826,7 +826,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
     case ALPC_PORT_ASSOCIATE_COMPLETION_PORT: {
         if (len != sizeof(ALPC_PORT_ASSOCIATE_COMPLETION_PORT_)) return ST_INFO_LENGTH_MISMATCH;
         ALPC_PORT_ASSOCIATE_COMPLETION_PORT_ acp{};
-        memcpy(&acp, info, sizeof acp);
+        if (!tt_peek_copy(&acp, info, sizeof acp)) return ST_ACCESS_VIOLATION;
         tt_object *new_iocp = nullptr;
         if (acp.CompletionPort) {
             if (is_pseudo_handle(acp.CompletionPort)) return ST_OBJECT_TYPE_MISMATCH;
@@ -855,7 +855,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (len != sizeof(ALPC_PORT_MESSAGE_ZONE_INFO_)) return ST_INFO_LENGTH_MISMATCH;
 #endif
         ALPC_PORT_MESSAGE_ZONE_INFO_ zi{};
-        memcpy(&zi, info, sizeof zi);
+        if (!tt_peek_copy(&zi, info, sizeof zi)) return ST_ACCESS_VIOLATION;
         if (!zi.Buffer || !zi.Size) return ST_INVALID_PARAMETER;
         if (!probe_wr(zi.Buffer, zi.Size, &st)) return st;
         tt::ScopedLock l(g_alpc_zone_mu);
@@ -867,7 +867,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
     case ALPC_PORT_REGISTER_COMPLETION_LIST: {
         if (len != sizeof(ALPC_PORT_COMPLETION_LIST_INFO_)) return ST_INFO_LENGTH_MISMATCH;
         ALPC_PORT_COMPLETION_LIST_INFO_ cli{};
-        memcpy(&cli, info, sizeof cli);
+        if (!tt_peek_copy(&cli, info, sizeof cli)) return ST_ACCESS_VIOLATION;
         if (!cli.Buffer || cli.Size < 64u) return ST_INVALID_PARAMETER;
         if (!probe_wr(cli.Buffer, cli.Size, &st)) return st;
         tt::ScopedLock l(ch->mu);
@@ -889,7 +889,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
     case ALPC_PORT_ADJUST_CONCURRENCY: {
         if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         ULONG count = 0;
-        memcpy(&count, info, sizeof count);
+        if (!tt_peek_copy(&count, info, sizeof count)) return ST_ACCESS_VIOLATION;
         tt::ScopedLock l(ch->mu);
         ch->concurrency_count = count;
         if (ch->has_completion_list) tt_alpc_cl_adjust_concurrency_channel(ch.get(), count);
@@ -966,26 +966,26 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformationMessage(HANDLE port_h, PORT_MESS
         BYTE user_sid[28];
         tt_fp::user_sid_bytes(user_sid);
         ULONG need = sizeof user_sid;
-        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_BUFFER_TOO_SMALL;
-        memcpy(msg_info, user_sid, need);
+        if (!tt_poke_copy(msg_info, user_sid, need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case ALPC_MSG_TOKEN_MODIFIED_INFO: {
         ULONG need = 8; /* LUID */
-        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         uint64_t luid = 0x3E7u;
-        memcpy(msg_info, &luid, sizeof luid);
+        if (!tt_poke_copy(msg_info, &luid, sizeof luid)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case ALPC_MSG_DIRECT_STATUS_INFO: {
-        if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+        if (ret_len) { ULONG z = 0; if (!tt_poke_copy(ret_len, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
         return ST_OK;
     }
     case ALPC_MSG_HANDLE_INFO: {
         ULONG need = sizeof(ALPC_MESSAGE_HANDLE_INFORMATION_);
-        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         if (!probe_rd(msg_info, need, &st)) return st;
         return ST_NOT_FOUND;

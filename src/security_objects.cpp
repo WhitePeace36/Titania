@@ -1990,11 +1990,11 @@ static NTSTATUS_S win_to_nt(DWORD e)
 }
 WINAPI NTSTATUS_S tt_sec::tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd)
 {
-    if (TT_64 && h && tt_console_is_any_handle(h)) return (NTSTATUS_S)0xC0000022;
     NTSTATUS pst = 0;
     sd_snap v;
     const bool ok = sd_copy(v, sd, &pst);
     if (pst) return (NTSTATUS_S)pst;
+    if (TT_64 && h && tt_console_is_any_handle(h)) return (NTSTATUS_S)0xC0000022;
     if (!h) return (NTSTATUS_S)0xC0000008;
     if (!tt::handle(h) && !known_handle(h)) return (NTSTATUS_S)0xC0000008;
     SD_ own = { v.rev, v.sbz1, (WORD)(v.ctrl & ~0x8000), (void *)v.part[0], (void *)v.part[1], (void *)v.part[2], (void *)v.part[3] };

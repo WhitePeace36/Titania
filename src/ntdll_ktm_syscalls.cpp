@@ -1760,18 +1760,18 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
         }
         if (query_type == 0u /* KTMOBJECT_TRANSACTION */ || query_type == 2u /* KTMOBJECT_RESOURCE_MANAGER */) {
             tt_ktm::KtmRef<tt_ktm::tm_state> mr;
-            if (NTSTATUS hst = ref_tm(root_handle, 0, mr)) return hst;
+            if (NTSTATUS hst = ref_tm(root_handle, 0x0001u /* TRANSACTIONMANAGER_QUERY_INFORMATION */, mr)) return hst;
             filter_tm = mr->id;
             has_tm_filter = true;
         } else if (query_type == 3u /* KTMOBJECT_ENLISTMENT */) {
             tt_ktm::KtmRef<tt_ktm::rm_state> rr;
-            NTSTATUS hst = ref_rm(root_handle, 0, rr);
+            NTSTATUS hst = ref_rm(root_handle, 0x0001u /* RESOURCEMANAGER_QUERY_INFORMATION */, rr);
             if (hst == ST_OK) {
                 filter_rm = rr->id;
                 has_rm_filter = true;
             } else if (hst == ST_OBJECT_TYPE_MISMATCH) {
                 tt_ktm::KtmRef<tt_ktm::tx_state> tr;
-                if (NTSTATUS tst = ref_tx(root_handle, 0, tr)) return tst;
+                if (NTSTATUS tst = ref_tx(root_handle, 0x0001u /* TRANSACTION_QUERY_INFORMATION */, tr)) return tst;
                 filter_tx = tr->id;
                 has_tx_filter = true;
             } else {
