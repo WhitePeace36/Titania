@@ -897,8 +897,9 @@ public:
         if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
         typedef HRESULT (WINAPI *create_topo_t)(IMFTopology_ **);
         typedef HRESULT (WINAPI *create_node_t)(DWORD, IMFTopologyNode_ **);
-        auto fn_topo = (create_topo_t)tt_builtin_lookup("mf", "MFCreateTopology");
-        auto fn_node = (create_node_t)tt_builtin_lookup("mf", "MFCreateTopologyNode");
+        static void *topo_slot_ = nullptr, *node_slot_ = nullptr;
+        auto fn_topo = (create_topo_t)tt_cached_builtin(&topo_slot_, "mf", "MFCreateTopology");
+        auto fn_node = (create_node_t)tt_cached_builtin(&node_slot_, "mf", "MFCreateTopologyNode");
         if (!fn_topo || !fn_node) return E_UNEXPECTED_;
         tt::CallRefs refs;
         AddRef();
@@ -1050,7 +1051,8 @@ public:
         typedef HRESULT (WINAPI *reg_t)(const GUID &, const GUID &, const WCHAR *, UINT32,
                                         UINT32, const MFT_REGISTER_TYPE_INFO_ *,
                                         UINT32, const MFT_REGISTER_TYPE_INFO_ *);
-        auto fn = (reg_t)tt_builtin_lookup("mfplat", "MFTRegisterLocalByCLSID");
+        static void *reg_slot_ = nullptr;
+        auto fn = (reg_t)tt_cached_builtin(&reg_slot_, "mfplat", "MFTRegisterLocalByCLSID");
         for (DWORD i = 0; i < count; i++) {
             const MFT_REGISTRATION_INFO_ &r = info[i];
             std::u16string nm;

@@ -108,9 +108,9 @@ typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorV
 namespace {
 constexpr DWORD ERROR_INVALID_ADDRESS_ = 487, ERROR_MOD_NOT_FOUND_ = 126, ERROR_INVALID_HANDLE_ = 6, ERROR_INVALID_PARAMETER_ = 87,
     ERROR_NOT_SUPPORTED_ = 50, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_FILE_NOT_FOUND_ = 2, ERROR_NOT_FOUND_ = 1168;
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 /* kernel32's ntdll pass-through n: a program's inline hook on ntdll's export runs (zero cost while ntdll is unpatched) */
-template <class F> static F nt_api(void **slot, const char *n) { void *h = tt_ntdll_hooked(slot, n); return h ? (F)h : api<F>("kernel32", n); }
+#define NT_API(hk_slot, name, ...) ({ static void *k32_slot_ = nullptr; void *h_ = tt_ntdll_hooked((hk_slot), "" name); (__VA_ARGS__)(h_ ? h_ : tt_cached_builtin(&k32_slot_, "kernel32", "" name)); })
 
 struct sym { DWORD64 addr; std::string name; DWORD size = 0; DWORD flags = 0x200 /* SYMFLAG_EXPORT */; DWORD tag = 10 /* SymTagPublicSymbol */; };
 struct pdb_type {
@@ -333,7 +333,7 @@ bool is_self(HANDLE p)
 {
     if (p == (HANDLE)(LONG_PTR)-1) return true;
     DWORD saved = tt_get_last_error();
-    DWORD pid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(p);
+    DWORD pid = API("kernel32", "GetProcessId", DWORD (WINAPI *)(HANDLE))(p);
     tt_set_last_error(saved);
     return tt_linux_id(pid) == getpid();
 }
@@ -634,7 +634,7 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
 {
     out.clear();
     if (!process) { if (err_out) *err_out = 0xC0000008u /* STATUS_INVALID_HANDLE */; return false; }
-    auto gpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId");
+    auto gpid = API("kernel32", "GetProcessId", DWORD (WINAPI *)(HANDLE));
     DWORD pid = gpid ? gpid(process) : 0;
     if (!pid) { if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */; return false; }
     struct Ctx { HANDLE proc; std::vector<remote_mod_dbg> *out; };
@@ -662,7 +662,7 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
      * 64-bit WoW64 host layer modules in system32: ntdll, wow64*), and when SYMOPT_INCLUDE_32BIT_MODULES
      * (0x2000) is set, also appends the 32-bit PEB32 module list (EnumerateLoadedModules* visits the main
      * .exe in both lists; SymInitialize/SymRefreshModuleList deduplicate by base). */
-    auto is_wow = api<BOOL (WINAPI *)(HANDLE, BOOL *)>("kernel32", "IsWow64Process");
+    auto is_wow = API("kernel32", "IsWow64Process", BOOL (WINAPI *)(HANDLE, BOOL *));
     BOOL wow64 = FALSE;
     if (is_wow && is_wow(process, &wow64) && wow64 && !out.empty()) {
         std::vector<remote_mod_dbg> host_mods;
@@ -707,7 +707,7 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
     /* Win11 32-bit WoW64 PEB32->Ldr records system DLLs under C:\windows\system32\ while keeping the main
      * .exe's launch path (e.g. C:\windows\syswow64\msinfo32.exe); rewrite syswow64 -> system32 for non-exe
      * modules so EnumerateLoadedModules/SymInitialize match Win11 26100. */
-    auto is_wow = api<BOOL (WINAPI *)(HANDLE, BOOL *)>("kernel32", "IsWow64Process");
+    auto is_wow = API("kernel32", "IsWow64Process", BOOL (WINAPI *)(HANDLE, BOOL *));
     BOOL wow64 = FALSE;
     if (is_wow && is_wow(process, &wow64) && wow64 && out.size() > 1) {
         static const char k_wow[] = "\\windows\\syswow64\\";
@@ -831,7 +831,7 @@ std::string sym_display_name(const sym &s, const module_info &m, DWORD options)
         return s.name;
     if (s.name[0] == '?') {
         typedef char *(CDECL *und_t)(char *, const char *, int, void *, void *, unsigned short);
-        static const und_t und = (und_t)tt_builtin_lookup("msvcrt", "__unDName");
+        und_t und = API("msvcrt", "__unDName", und_t);
         char buf[2048];
         buf[sizeof buf - 1] = 0;
         DWORD gle = tt_get_last_error();   /* a successful lookup leaves the last error alone */
@@ -916,7 +916,7 @@ static bool get_env_w(const WCHAR *vn, std::basic_string<WCHAR> &val)
 {
     val.clear();
     typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
-    auto gev = api<gev_t>("kernel32", "GetEnvironmentVariableW");
+    auto gev = API("kernel32", "GetEnvironmentVariableW", gev_t);
     if (!gev) return false;
     WCHAR sbo[1024];
     DWORD n = gev(vn, sbo, 1024);
@@ -970,7 +970,7 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
         }
         path_copy.assign(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size());
     }
-    if (invade && process != (HANDLE)(LONG_PTR)-1 && !api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process)) {
+    if (invade && process != (HANDLE)(LONG_PTR)-1 && !API("kernel32", "GetProcessId", DWORD (WINAPI *)(HANDLE))(process)) {
         tt_set_last_error(0xC000000Bu /* STATUS_INVALID_CID */);
         return FALSE;
     }
@@ -1159,7 +1159,7 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
                               std::string *resolved_path = nullptr)
 {
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    cf_t cf = api<cf_t>("kernel32", "CreateFileW");
+    cf_t cf = API("kernel32", "CreateFileW", cf_t);
     std::basic_string<WCHAR> name(image), file = name.substr(name.find_last_of((const WCHAR *)u"\\/:") + 1);
     std::vector<std::basic_string<WCHAR>> tries = { name };
     for (size_t i = 0; i <= search.size();) {
@@ -1513,7 +1513,7 @@ static void *lookup_func_table_entry(DWORD64 addr)
 {
     DWORD64 base = 0;
     static void *s_hk;
-    return nt_api<void *(WINAPI *)(DWORD64, DWORD64 *, void *)>(&s_hk, "RtlLookupFunctionEntry")(addr, &base, nullptr);
+    return NT_API(&s_hk, "RtlLookupFunctionEntry", void *(WINAPI *)(DWORD64, DWORD64 *, void *))(addr, &base, nullptr);
 }
 #endif
 static void *sym_func_table_access_impl(HANDLE process, DWORD64 addr, read_mem_t rd, gmb_t gmb)
@@ -1691,7 +1691,7 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
         HMODULE hmod = tt::with_module_by_name(dll.c_str(), [](tt_module *t) -> HMODULE {
             return t ? (HMODULE)t->base : nullptr;
         });
-        void *f = hmod ? api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress")(hmod, fn.c_str()) : nullptr;
+        void *f = hmod ? API("kernel32", "GetProcAddress", void *(WINAPI *)(HMODULE, const char *))(hmod, fn.c_str()) : nullptr;
         if (f) {
             *name = fn; *addr = (DWORD64)(uintptr_t)f; *modbase = (DWORD64)(uintptr_t)hmod;
             if (sym_idx) *sym_idx = 0;
@@ -3132,7 +3132,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                     }
                     if (sec_rvas.empty() && !mi.builtin && mi.base) {
                         const bool self_proc = is_self(proc_handle);
-                        const bool real_remote = !self_proc && api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(proc_handle) != 0;
+                        const bool real_remote = !self_proc && API("kernel32", "GetProcessId", DWORD (WINAPI *)(HANDLE))(proc_handle) != 0;
                         if (real_remote) {
                             std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
                             tt_pe_view pev{};
@@ -4239,9 +4239,9 @@ HANDLE find_file_in_path_open(find_file_state &st,
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    cf_t cf = api<cf_t>("kernel32", "CreateFileW");
-    gfpn_t gfpn = api<gfpn_t>("kernel32", "GetFullPathNameW");
-    sp_t sp = api<sp_t>("kernel32", "SearchPathW");
+    cf_t cf = API("kernel32", "CreateFileW", cf_t);
+    gfpn_t gfpn = API("kernel32", "GetFullPathNameW", gfpn_t);
+    sp_t sp = API("kernel32", "SearchPathW", sp_t);
     if (!cf) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return NULL; }
 
     bool fatal_err = false;
@@ -6366,7 +6366,7 @@ static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n
         done = true;
     } else if (in_name[0] == '?') {
         typedef char *(CDECL *und_t)(char *, const char *, int, void *, void *, unsigned short);
-        und_t und = (und_t)tt_builtin_lookup("msvcrt", "__unDName");
+        und_t und = API("msvcrt", "__unDName", und_t);
         if (und) {
             if (!und(tmp.data(), in_name.c_str(), (int)cap - 1, nullptr, nullptr, (unsigned short)flags)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER_);
@@ -6857,11 +6857,11 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
             DWORD64 base = 0, frame = 0; void *data = nullptr;
             static void *s_lk, *s_vu;
-            RUNTIME_FUNCTION *fe = nt_api<lookup_t>(&s_lk, "RtlLookupFunctionEntry")(pc, &base, nullptr);
+            RUNTIME_FUNCTION *fe = NT_API(&s_lk, "RtlLookupFunctionEntry", lookup_t)(pc, &base, nullptr);
             DWORD64 probe = 0;
             if (fe && read_mem(process, rd, c.Rsp, &probe, 8)) {
                 CONTEXT tmp = c;
-                nt_api<unwind_t>(&s_vu, "RtlVirtualUnwind")(0, base, pc, fe, &tmp, &data, &frame, nullptr);
+                NT_API(&s_vu, "RtlVirtualUnwind", unwind_t)(0, base, pc, fe, &tmp, &data, &frame, nullptr);
                 c = tmp;
             } else {
                 DWORD64 ret = 0;
@@ -7241,9 +7241,9 @@ static WINAPI BOOL tt_MakeSureDirectoryPathExists(const char *path)
     for (size_t i = start; i < w.size(); i++) {
         if (w[i] != (WCHAR)'\\' && w[i] != (WCHAR)'/') continue;
         std::basic_string<WCHAR> part = w.substr(0, i);
-        DWORD a = api<ga_t>("kernel32", "GetFileAttributesW")(part.c_str());
+        DWORD a = API("kernel32", "GetFileAttributesW", ga_t)(part.c_str());
         if (a != 0xFFFFFFFF) { if (!(a & 0x10)) { tt_set_last_error(183 /* ERROR_ALREADY_EXISTS */); return FALSE; } continue; }
-        if (!api<cd_t>("kernel32", "CreateDirectoryW")(part.c_str(), nullptr)) return FALSE;
+        if (!API("kernel32", "CreateDirectoryW", cd_t)(part.c_str(), nullptr)) return FALSE;
     }
     return TRUE;                                                         /* the part after the last separator is a file name */
 }
@@ -7478,14 +7478,14 @@ void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
     bool names = true;   /* (a process that gave no name is not asked for every other thread's) */
     for (const tt_rthread_ent &e : ids) {
         thread_dump t = {}; t.id = tt_win_id(e.tid); t.teb = e.teb;
-        HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, tt_win_id(e.tid));
+        HANDLE h = API("kernel32", "OpenThread", ot_t)(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, tt_win_id(e.tid));
         if (!h) continue;
         tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
         alignas(16) CONTEXT c = {};
         c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;   /* CONTEXT_ALL */
-        bool susp = api<sr_t>("kernel32", "SuspendThread")(h) != (DWORD)-1;
+        bool susp = API("kernel32", "SuspendThread", sr_t)(h) != (DWORD)-1;
         bool got = susp && tt_nt_get_context_thread_internal(h, &c) == 0;
-        if (susp) api<sr_t>("kernel32", "ResumeThread")(h);
+        if (susp) API("kernel32", "ResumeThread", sr_t)(h);
         if (got && names && o && tt_thread_obj_remote(o.get())) {
             std::string s;
             names = !tt_rthread_value(o.get(), false, TT_RT_NAME, s);
@@ -7610,7 +7610,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     /* failures are HRESULTs in the last error (documented): HRESULT_FROM_WIN32 of the Win32 code */
     auto fail = [](DWORD e) { tt_set_last_error(0x80070000u | e); return FALSE; };
     if (!file || file == INVALID_HANDLE_VALUE) return fail(ERROR_INVALID_HANDLE_);
-    DWORD hpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process);
+    DWORD hpid = API("kernel32", "GetProcessId", DWORD (WINAPI *)(HANDLE))(process);
     if (!hpid || hpid != pid) return fail(hpid ? ERROR_INVALID_PARAMETER_ : ERROR_INVALID_HANDLE_);   /* the handle and the id name one process */
     bool remote = tt_linux_id(pid) != getpid();
     if (remote) {
@@ -7739,7 +7739,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         }
     }
     typedef DWORD (WINAPI *gct_t)(void);
-    DWORD self_tid = api<gct_t>("kernel32", "GetCurrentThreadId")();
+    DWORD self_tid = API("kernel32", "GetCurrentThreadId", gct_t)();
     /* threads: this one from its own context (or the exception's), the others suspended briefly */
     auto &threads = md_box->threads;
     auto &modules = md_box->modules;
@@ -7748,12 +7748,12 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         typedef HANDLE (WINAPI *snap_t)(DWORD, DWORD);
         struct THREADENTRY32_ { DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID; LONG tpBasePri, tpDeltaPri; DWORD dwFlags; };
         typedef BOOL (WINAPI *t32_t)(HANDLE, THREADENTRY32_ *);
-        HANDLE snap = api<snap_t>("kernel32", "CreateToolhelp32Snapshot")(4 /* TH32CS_SNAPTHREAD */, 0);
+        HANDLE snap = API("kernel32", "CreateToolhelp32Snapshot", snap_t)(4 /* TH32CS_SNAPTHREAD */, 0);
         THREADENTRY32_ te = { sizeof te };
         std::vector<DWORD> ids;
         if (snap != INVALID_HANDLE_VALUE) {
             tt::Ref snap_ref = tt::handle(snap, TT_OBJ_CUSTOM);
-            for (BOOL ok = api<t32_t>("kernel32", "Thread32First")(snap, &te); ok; ok = api<t32_t>("kernel32", "Thread32Next")(snap, &te))
+            for (BOOL ok = API("kernel32", "Thread32First", t32_t)(snap, &te); ok; ok = API("kernel32", "Thread32Next", t32_t)(snap, &te))
                 if (te.th32OwnerProcessID == tt_win_id(getpid())) ids.push_back(te.th32ThreadID);
             if (snap_ref) tt_handle_close_if(snap, snap_ref.get());
         }
@@ -7764,7 +7764,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             thread_dump &t = md_box->tmp_thr;
             t = thread_dump(); t.id = id;
             struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR p, tid, aff; LONG pr, bpr; } tbi = {};
-            HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, id);
+            HANDLE h = API("kernel32", "OpenThread", ot_t)(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, id);
             if (!h) continue;
             tt::Ref h_ref = tt::handle(h, TT_OBJ_THREAD);
             tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr);
@@ -7772,7 +7772,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             {
                 typedef LONG (WINAPI *gtd_t)(HANDLE, WCHAR **);
                 WCHAR *desc = nullptr;
-                if (auto gtd = api<gtd_t>("kernel32", "GetThreadDescription")) {
+                if (auto gtd = API("kernel32", "GetThreadDescription", gtd_t)) {
                     if (gtd(h, &desc) >= 0 && desc) {
                         if (*desc) t.name.assign((const char16_t *)desc);
                         tt_LocalFree(desc);
@@ -7798,11 +7798,11 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 CONTEXT &c = md_box->tmp_ctx;
                 memset(&c, 0, sizeof c);
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */
-                if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
+                if (API("kernel32", "SuspendThread", sr_t)(h) == (DWORD)-1) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
                 bool got = tt_nt_get_context_thread_internal(h, &c) == 0;
                 t.ctx = c;
                 if (got) stack_base = read_stack_base(tbi.TebBaseAddress);
-                api<sr_t>("kernel32", "ResumeThread")(h);
+                API("kernel32", "ResumeThread", sr_t)(h);
                 if (!got) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
             }
             if (h_ref) tt_handle_close_if(h, h_ref.get());
@@ -7943,7 +7943,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         MD_MISC mi = { sizeof(MD_MISC), 1 | 2, (ULONG32)pid, 0, 0, 0 };
         FILETIME ct, et, kt, ut;
         typedef BOOL (WINAPI *gpt_t)(HANDLE, FILETIME *, FILETIME *, FILETIME *, FILETIME *);
-        if (api<gpt_t>("kernel32", "GetProcessTimes")(remote ? process : (HANDLE)(LONG_PTR)-1, &ct, &et, &kt, &ut)) {
+        if (API("kernel32", "GetProcessTimes", gpt_t)(remote ? process : (HANDLE)(LONG_PTR)-1, &ct, &et, &kt, &ut)) {
             mi.ProcessCreateTime = (ULONG32)tt_ft100_to_unix_sec(tt_filetime_to_ft100(ct));
             mi.ProcessUserTime = (ULONG32)(tt_filetime_to_ft100(ut) / TT_FT_TICKS_PER_SEC);
             mi.ProcessKernelTime = (ULONG32)(tt_filetime_to_ft100(kt) / TT_FT_TICKS_PER_SEC);
@@ -8296,8 +8296,8 @@ static WINAPI BOOL tt_DbgHelpCreateUserDumpW(const WCHAR *file_name, void *cb, v
         }
     }
     tt::U16 wpath(fname.c_str());
-    auto create_file = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto close_handle = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto create_file = API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto close_handle = API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (!create_file || !close_handle) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     HANDLE hf = create_file(wpath.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (!hf || hf == (HANDLE)(LONG_PTR)-1) return FALSE;
@@ -8379,7 +8379,7 @@ static WINAPI void *tt_MapDebugInformation(HANDLE file_handle, char *file_name, 
         st.sp = std::move(sa);
         HANDLE h = find_file_in_path_open<char>(st, resolved, nullptr, nullptr);
         if (!h) { tt_set_last_error(saved_gle); return nullptr; }
-        auto close_handle = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto close_handle = API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
         if (close_handle) close_handle(h);
     } else {
         return nullptr;
@@ -9712,8 +9712,8 @@ static std::vector<std::string> symsrv_local_stores(const std::string &srv)
 
 static bool symsrv_ensure_dirs(const std::string &dir)
 {
-    auto create_dir = api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
-    auto get_attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto create_dir = API("kernel32", "CreateDirectoryW", BOOL (WINAPI *)(const WCHAR *, void *));
+    auto get_attrs = API("kernel32", "GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
     if (!create_dir || !get_attrs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
     for (size_t i = 1; i <= dir.size(); i++) {
         if (i < dir.size() && dir[i] != '\\' && dir[i] != '/') continue;
@@ -9749,10 +9749,10 @@ static uint32_t cab_csum(const uint8_t *p, size_t n, uint32_t seed)
 /* Stream `src_win` into a single-file MS-CAB archive at `dst_win` using MSZIP (32 KiB blocks) */
 static bool symsrv_write_cab(const std::string &src_win, const std::string &dst_win, const std::string &inner_name, bool overwrite, bool pass_if_exists)
 {
-    auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto sp = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
-    auto gs = api<BOOL (WINAPI *)(HANDLE, LONGLONG *)>("kernel32", "GetFileSizeEx");
-    auto df = api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    auto cf = API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto sp = API("kernel32", "SetFilePointerEx", BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD));
+    auto gs = API("kernel32", "GetFileSizeEx", BOOL (WINAPI *)(HANDLE, LONGLONG *));
+    auto df = API("kernel32", "DeleteFileW", BOOL (WINAPI *)(const WCHAR *));
     if (!cf || !sp || !gs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
 
     tt::U16 wsrc(src_win.c_str()), wdst(dst_win.c_str());
@@ -9914,7 +9914,7 @@ static bool symsrv_get_supplement_impl(const std::string &sym_path, const std::s
     size_t fsep = file.find_last_of("\\/:");
     std::string fname = fsep == std::string::npos ? file : file.substr(fsep + 1);
     if (fname.empty() || fname == "." || fname == "..") { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
-    auto get_attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto get_attrs = API("kernel32", "GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
     if (!get_attrs) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
     for (const auto &store : symsrv_local_stores(sym_path)) {
         std::string cand = store + "\\" + sub + "\\" + fname;
@@ -10068,7 +10068,7 @@ static bool symsrv_store_file(const std::string &srv, const std::string &file, D
 
     if (flags & POINTER) {
         std::string dest = dir + "\\file.ptr";
-        auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+        auto cf = API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
         if (!cf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
         tt::U16 wdst(dest.c_str());
         if (!wdst.c_str()) { tt_set_last_error(8); return false; }

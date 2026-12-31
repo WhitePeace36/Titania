@@ -5008,7 +5008,8 @@ static WINAPI HRESULT tt_CfOpenFileWithOplock(const WCHAR *file_path, DWORD flag
         return (HRESULT)0x8007007Bu /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */;
     if (flags & ~0x0Fu) return E_INVALIDARG;
     using cfw_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+    static void *cfw_slot_ = nullptr;
+    auto pCreateFileW = (cfw_t)tt_cached_builtin(&cfw_slot_, "kernel32", "CreateFileW");
     if (!pCreateFileW) return CF_HR_NOT_SUPPORTED_;
     DWORD access = 0x80000000u /* GENERIC_READ */;
     if (flags & 0x02u /* CF_OPEN_FILE_FLAG_WRITE_ACCESS */) access |= 0x40000000u /* GENERIC_WRITE */;
@@ -5467,8 +5468,9 @@ static WINAPI INT tt_VDMEnumTaskWOW(DWORD pid, void *fp, LPARAM lparam)
     }
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto pOp = (op_t)tt_builtin_lookup("kernel32", "OpenProcess");
-    auto pCh = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *op_slot_ = nullptr, *ch_slot_ = nullptr;
+    auto pOp = (op_t)tt_cached_builtin(&op_slot_, "kernel32", "OpenProcess");
+    auto pCh = (ch_t)tt_cached_builtin(&ch_slot_, "kernel32", "CloseHandle");
     if (pOp) {
         HANDLE hp = pOp(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, pid);
         if (!hp) return 0;

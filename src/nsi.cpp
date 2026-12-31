@@ -1235,19 +1235,22 @@ DWORD do_get_param(uint32_t mod, UINT table, const table_spec &sp,
 
 HANDLE process_heap()
 {
-    static HANDLE (WINAPI *gph)(void) = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
+    static void *slot_ = nullptr;
+    auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&slot_, "kernel32", "GetProcessHeap");
     return gph ? gph() : nullptr;
 }
 void *nsi_heap_alloc(SIZE_T n)
 {
-    static void *(WINAPI *ha)(HANDLE, DWORD, SIZE_T) = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_builtin_lookup("kernel32", "HeapAlloc");
+    static void *slot_ = nullptr;
+    auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&slot_, "kernel32", "HeapAlloc");
     HANDLE h = process_heap();
     return (ha && h) ? ha(h, 8 /* HEAP_ZERO_MEMORY */, n ? n : 1) : nullptr;
 }
 void nsi_heap_free(void *p)
 {
     if (!p) return;
-    static BOOL (WINAPI *hf)(HANDLE, DWORD, void *) = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
+    static void *slot_ = nullptr;
+    auto hf = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_cached_builtin(&slot_, "kernel32", "HeapFree");
     HANDLE h = process_heap();
     if (hf && h) hf(h, 0, p);
 }

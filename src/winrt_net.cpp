@@ -2543,8 +2543,11 @@ static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, c
             hr = E_POINTER;
         }
     }
-    if (lhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(lhs); }
-    if (rhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(rhs); }
+    if (lhs || rhs) {
+        static void *del_slot_ = nullptr;
+        auto del = (HRESULT (WINAPI *)(HSTRING))tt_cached_builtin(&del_slot_, "combase", "WindowsDeleteString");
+        if (del) { if (lhs) del(lhs); if (rhs) del(rhs); }
+    }
     return hr;
 }
 

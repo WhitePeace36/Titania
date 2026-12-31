@@ -454,7 +454,8 @@ bool try_parse_hh_spec(const std::string &raw, std::string &file, std::string &t
 HANDLE create_help_hwnd(HANDLE caller, const std::u16string &caption, const HhRect *rc)
 {
     typedef HANDLE (WINAPI *create_win_w_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HANDLE, HANDLE, HANDLE, void *);
-    auto fn = (create_win_w_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    static void *cw_slot_ = nullptr;
+    auto fn = (create_win_w_t)tt_cached_builtin(&cw_slot_, "user32", "CreateWindowExW");
     if (!fn) return nullptr;
     const WCHAR *title = caption.empty() ? (const WCHAR *)u"HTML Help" : (const WCHAR *)caption.c_str();
     int x = 0, y = 0, w = 640, h = 480;
@@ -472,7 +473,8 @@ BOOL is_live_hwnd(HANDLE hwnd)
 {
     if (!hwnd) return FALSE;
     typedef BOOL (WINAPI *is_win_t)(HANDLE);
-    auto fn = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
+    static void *iw_slot_ = nullptr;
+    auto fn = (is_win_t)tt_cached_builtin(&iw_slot_, "user32", "IsWindow");
     return fn ? fn(hwnd) : FALSE;
 }
 
@@ -480,7 +482,8 @@ void destroy_help_hwnd(HANDLE hwnd)
 {
     if (!hwnd) return;
     typedef BOOL (WINAPI *destroy_win_t)(HANDLE);
-    auto fn = (destroy_win_t)tt_builtin_lookup("user32", "DestroyWindow");
+    static void *dw_slot_ = nullptr;
+    auto fn = (destroy_win_t)tt_cached_builtin(&dw_slot_, "user32", "DestroyWindow");
     if (fn && is_live_hwnd(hwnd)) fn(hwnd);
 }
 

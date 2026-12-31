@@ -67,9 +67,9 @@ int tt_wl_clip_paste_test(int which);                          /* wayland_clipbo
 #include <unistd.h>
 #include <wctype.h>
 
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
-template <class F> static F g32(const char *n) { return (F)tt_builtin_lookup("gdi32", n); }
+#define K32(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "kernel32", "" name); })
+#define U32(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "user32", "" name); })
+#define G32(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "gdi32", "" name); })
 
 namespace {
 
@@ -206,7 +206,7 @@ std::vector<DWORD> clip_render_tids;   /* owner threads currently inside WM_REND
 tt::FiberVal<bool> in_render_format;
 thread_local bool clip_get_oom;
 DWORD clip_render_all_tid;   /* the owner's thread in its WM_RENDERALLFORMATS: data it sets again is not a change */
-DWORD cur_tid() { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
+DWORD cur_tid() { return K32("GetCurrentThreadId", DWORD (WINAPI *)(void))(); }
 uint32_t hwnd32(HWND h) { return (uint32_t)(uintptr_t)h; }
 HWND hwnd_from32(uint32_t v) { return (HWND)(uintptr_t)v; }
 bool is_gdi_fmt(UINT f) { return f == CF_BITMAP || f == CF_DSPBITMAP || f == CF_PALETTE || f == CF_ENHMETAFILE || f == CF_DSPENHMETAFILE; }
@@ -330,18 +330,18 @@ void free_entry(clip_entry &e)
                 }
             }
             e.gdi_pinned = false;
-            if (del) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(e.data);
+            if (del) G32("DeleteObject", BOOL (WINAPI *)(HANDLE))(e.data);
         } else {
-            g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(e.data);
+            G32("DeleteObject", BOOL (WINAPI *)(HANDLE))(e.data);
         }
     } else if (e.fmt == CF_ENHMETAFILE || e.fmt == CF_DSPENHMETAFILE) {
-        g32<BOOL (WINAPI *)(HANDLE)>("DeleteEnhMetaFile")(e.data);
+        G32("DeleteEnhMetaFile", BOOL (WINAPI *)(HANDLE))(e.data);
     } else if (e.fmt == CF_METAFILEPICT || e.fmt == CF_DSPMETAFILEPICT) {
         if (void *p = global_lock(e.data)) {
             if (global_size(e.data) >= sizeof(METAFILEPICT_)) {
                 METAFILEPICT_ mp;
                 if (safe_read_guest(&mp, p, sizeof mp) && mp.hMF)
-                    g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(mp.hMF);
+                    G32("DeleteMetaFile", BOOL (WINAPI *)(HANDLE))(mp.hMF);
             }
             global_unlock(e.data);
         }
@@ -695,7 +695,7 @@ std::string gnome_files(const std::string &hdrop, bool cut)
 SharedBytes dib_of_bitmap(HANDLE bmp)
 {
     struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
-    if (!bmp || !g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(bmp, sizeof b, &b) || b.width <= 0 || b.height <= 0) return SharedBytes();
+    if (!bmp || !G32("GetObjectW", int (WINAPI *)(HANDLE, int, void *))(bmp, sizeof b, &b) || b.width <= 0 || b.height <= 0) return SharedBytes();
     uint64_t stride = 0, bytes = 0;
     const uint64_t max_img = std::min<uint64_t>(UINT32_MAX, (uint64_t)SIZE_MAX - sizeof(BIH));
     if (!tt_dib_size((uint32_t)b.width, (uint32_t)b.height, 32, &stride, &bytes, max_img)) return SharedBytes();
@@ -703,9 +703,9 @@ SharedBytes dib_of_bitmap(HANDLE bmp)
     SharedBytes d = SharedBytes::alloc(sizeof bh + (size_t)bytes);
     if (!d.r) return SharedBytes();
     memcpy(d.wdata(), &bh, sizeof bh);
-    HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
-    int lines = g32<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("GetDIBits")(dc, bmp, 0, (UINT)b.height, d.wdata() + sizeof bh, d.wdata(), 0);
-    u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+    HDC dc = U32("GetDC", HDC (WINAPI *)(HWND))(nullptr);
+    int lines = G32("GetDIBits", int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT))(dc, bmp, 0, (UINT)b.height, d.wdata() + sizeof bh, d.wdata(), 0);
+    U32("ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, dc);
     if (lines <= 0) return SharedBytes();
     return d;
 }
@@ -713,10 +713,10 @@ HANDLE bitmap_of_dib(const char *data, size_t len)
 {
     size_t off = dib_header_bytes(data, len);
     if (!off) return nullptr;
-    HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
-    HANDLE b = g32<HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT)>("CreateDIBitmap")(dc, data, 4 /* CBM_INIT */,
+    HDC dc = U32("GetDC", HDC (WINAPI *)(HWND))(nullptr);
+    HANDLE b = G32("CreateDIBitmap", HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT))(dc, data, 4 /* CBM_INIT */,
                    data + off, data, 0);
-    u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+    U32("ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, dc);
     return b;
 }
 
@@ -1224,7 +1224,7 @@ inline void gap() { if (__builtin_expect(clip_test_gaps != nullptr, 0)) test_gap
 uint32_t owner_pid_for_hwnd(HWND h)
 {
     if (!h) return 0;
-    if (h == u32<HWND (WINAPI *)(void)>("GetDesktopWindow")()) return 0;
+    if (h == U32("GetDesktopWindow", HWND (WINAPI *)(void))()) return 0;
     if (tt_window_get(h)) return (uint32_t)getpid();
     pid_t p = tt_xwin_owner(h, nullptr);
     return p > 0 ? (uint32_t)p : 0;
@@ -1248,11 +1248,11 @@ bool serialize_one_item(ShmBuf &out, uint32_t &count, UINT fmt, HANDLE data, boo
     if (delayed || !data) return push_item(SHM_DELAYED, nullptr, 0);
     if (fmt == CF_BITMAP) {
         struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } bm = {};
-        if (!g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(data, sizeof bm, &bm) || bm.bits) return false; /* DIB sections are not shared */
+        if (!G32("GetObjectW", int (WINAPI *)(HANDLE, int, void *))(data, sizeof bm, &bm) || bm.bits) return false; /* DIB sections are not shared */
         SharedBytes dib = dib_of_bitmap(data);
         return !dib.empty() && push_item(SHM_BITMAP, dib.data(), dib.size());
     } else if (fmt == CF_PALETTE) {
-        auto gpe = g32<UINT (WINAPI *)(HANDLE, UINT, UINT, void *)>("GetPaletteEntries");
+        auto gpe = G32("GetPaletteEntries", UINT (WINAPI *)(HANDLE, UINT, UINT, void *));
         UINT n = gpe ? gpe(data, 0, 0, nullptr) : 0;
         if (n > 0 && n <= 65536) {
             ShmBuf pal;
@@ -1266,7 +1266,7 @@ bool serialize_one_item(ShmBuf &out, uint32_t &count, UINT fmt, HANDLE data, boo
             METAFILEPICT_ mp;
             bool ok = safe_read_guest(&mp, p, sizeof mp);
             global_unlock(data);
-            auto gmfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetMetaFileBitsEx");
+            auto gmfb = G32("GetMetaFileBitsEx", UINT (WINAPI *)(HANDLE, UINT, void *));
             UINT n = (ok && mp.hMF && gmfb) ? gmfb(mp.hMF, 0, nullptr) : 0;
             if (n > 0 && (size_t)n <= SIZE_MAX - 12u) {
                 ShmBuf buf;
@@ -1280,7 +1280,7 @@ bool serialize_one_item(ShmBuf &out, uint32_t &count, UINT fmt, HANDLE data, boo
         }
         return false;
     } else if (fmt == CF_ENHMETAFILE || fmt == CF_DSPENHMETAFILE) {
-        auto gemfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetEnhMetaFileBits");
+        auto gemfb = G32("GetEnhMetaFileBits", UINT (WINAPI *)(HANDLE, UINT, void *));
         UINT n = gemfb ? gemfb(data, 0, nullptr) : 0;
         if (n > 0) {
             ShmBuf bits;
@@ -1535,20 +1535,20 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
             if (lp.resize(4 + (size_t)cnt * 4)) {
                 memcpy(lp.data, &ver, 2); memcpy(lp.data + 2, &cnt, 2);
                 memcpy(lp.data + 4, p, (size_t)cnt * 4);
-                h = g32<HANDLE (WINAPI *)(const void *)>("CreatePalette")(lp.data);
+                h = G32("CreatePalette", HANDLE (WINAPI *)(const void *))(lp.data);
             }
         } else if (it.kind == SHM_METAFILEPICT && it.len > 12 && it.len - 12 <= UINT32_MAX) {
-            auto smfb = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetMetaFileBitsEx");
+            auto smfb = G32("SetMetaFileBitsEx", HANDLE (WINAPI *)(UINT, const void *));
             HANDLE hmf = smfb ? smfb((UINT)(it.len - 12), p + 12) : nullptr;
             if (hmf) {
                 METAFILEPICT_ mp{};
                 memcpy(&mp.mm, p, 4); memcpy(&mp.xExt, p + 4, 4); memcpy(&mp.yExt, p + 8, 4);
                 mp.hMF = hmf;
                 h = global_from_fixed(&mp, sizeof mp);
-                if (!h) g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(hmf);
+                if (!h) G32("DeleteMetaFile", BOOL (WINAPI *)(HANDLE))(hmf);
             }
         } else if (it.kind == SHM_ENHMETAFILE && it.len > 0 && it.len <= UINT32_MAX) {
-            auto semfb = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetEnhMetaFileBits");
+            auto semfb = G32("SetEnhMetaFileBits", HANDLE (WINAPI *)(UINT, const void *));
             if (semfb) h = semfb((UINT)it.len, p);
         }
         if (h) {
@@ -2051,7 +2051,7 @@ HANDLE import_text_to_hglobal(UINT fmt, const char *data, size_t len, bool *oom,
     WCHAR *wtmp = (WCHAR *)malloc(wbytes);
     if (!wtmp) { if (oom) *oom = true; return nullptr; }
     size_t wout = fill_u16(wtmp);
-    auto w2m = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    auto w2m = K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
     int abody = wout ? w2m(text_cp(fmt), 0, wtmp, (int)wout, nullptr, 0, nullptr, nullptr) : 0;
     if (wout && abody <= 0) { free(wtmp); return nullptr; }
     HANDLE g = global_alloc_as((size_t)abody + 1, fixed);
@@ -2269,7 +2269,7 @@ HANDLE get(UINT fmt)
             DWORD code = 0;
             tt_seh_guard([](void *a) {
                 RenderArg *r = (RenderArg *)a;
-                u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(r->owner, 0x0305 /* WM_RENDERFORMAT */, r->fmt, 0);
+                U32("SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(r->owner, 0x0305 /* WM_RENDERFORMAT */, r->fmt, 0);
             }, &ra, nullptr, nullptr, &code);
             rpid_undo.back();
             rpid_undo.end();
@@ -2296,14 +2296,14 @@ HANDLE synthesize(UINT want)
     HANDLE out = nullptr;
     if (want == CF_LOCALE) {
         if (!real(CF_UNICODETEXT) && !real(CF_TEXT) && !real(CF_OEMTEXT)) return nullptr;
-        HANDLE kl = u32<HANDLE (WINAPI *)(DWORD)>("GetKeyboardLayout")(0);
+        HANDLE kl = U32("GetKeyboardLayout", HANDLE (WINAPI *)(DWORD))(0);
         DWORD lcid = (DWORD)((uintptr_t)kl & 0xFFFFu);
         if (!lcid) lcid = 0x0409u;
         out = global_from_fixed(&lcid, sizeof lcid);
     } else if (is_text(want)) {
         UINT order[3] = { CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT };
-        auto w2m = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
-        auto m2w = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+        auto w2m = K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
+        auto m2w = K32("MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
         for (UINT from : order) {
             if (from == want || !real(from)) continue;
             HANDLE src = get(from);
@@ -2407,10 +2407,10 @@ HANDLE synthesize(UINT want)
     } else if (want == CF_METAFILEPICT && real(CF_ENHMETAFILE)) {
         HANDLE hemf = get(CF_ENHMETAFILE);
         if (!hemf) return nullptr;
-        auto gwmf = g32<UINT (WINAPI *)(HANDLE, UINT, BYTE *, int, HDC)>("GetWinMetaFileBits");
-        auto smf = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetMetaFileBitsEx");
+        auto gwmf = G32("GetWinMetaFileBits", UINT (WINAPI *)(HANDLE, UINT, BYTE *, int, HDC));
+        auto smf = G32("SetMetaFileBitsEx", HANDLE (WINAPI *)(UINT, const void *));
         if (!gwmf || !smf) return nullptr;
-        HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
+        HDC dc = U32("GetDC", HDC (WINAPI *)(HWND))(nullptr);
         UINT n = gwmf(hemf, 0, nullptr, 8 /* MM_ANISOTROPIC */, dc);
         if (n > 0) {
             BYTE *bits = (BYTE *)malloc(n);
@@ -2419,7 +2419,7 @@ HANDLE synthesize(UINT want)
                     if (HANDLE hmf = smf(n, bits)) {
                         METAFILEPICT_ mp = { 8 /* MM_ANISOTROPIC */, 0, 0, hmf };
                         BYTE eh[108] = {};
-                        auto geh = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetEnhMetaFileHeader");
+                        auto geh = G32("GetEnhMetaFileHeader", UINT (WINAPI *)(HANDLE, UINT, void *));
                         if (geh && geh(hemf, sizeof eh, eh) >= 40) {
                             RECT frame;
                             memcpy(&frame, eh + 24, sizeof frame);
@@ -2427,13 +2427,13 @@ HANDLE synthesize(UINT want)
                             mp.yExt = frame.bottom - frame.top;
                         }
                         out = global_from_fixed(&mp, sizeof mp);
-                        if (!out) g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(hmf);
+                        if (!out) G32("DeleteMetaFile", BOOL (WINAPI *)(HANDLE))(hmf);
                     }
                 }
                 free(bits);
             }
         }
-        u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+        U32("ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, dc);
     } else if (want == CF_ENHMETAFILE && real(CF_METAFILEPICT)) {
         HANDLE hmfp = get(CF_METAFILEPICT);
         if (!hmfp) return nullptr;
@@ -2443,16 +2443,16 @@ HANDLE synthesize(UINT want)
             if (global_size(hmfp) >= sizeof(METAFILEPICT_)) ok = safe_read_guest(&mp, p, sizeof mp);
             global_unlock(hmfp);
         }
-        auto gmfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetMetaFileBitsEx");
-        auto swmf = g32<HANDLE (WINAPI *)(UINT, const void *, HDC, const void *)>("SetWinMetaFileBits");
+        auto gmfb = G32("GetMetaFileBitsEx", UINT (WINAPI *)(HANDLE, UINT, void *));
+        auto swmf = G32("SetWinMetaFileBits", HANDLE (WINAPI *)(UINT, const void *, HDC, const void *));
         UINT n = (ok && mp.hMF && gmfb && swmf) ? gmfb(mp.hMF, 0, nullptr) : 0;
         if (n > 0) {
             BYTE *bits = (BYTE *)malloc(n);
             if (bits) {
                 if (gmfb(mp.hMF, n, bits) == n) {
-                    HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
+                    HDC dc = U32("GetDC", HDC (WINAPI *)(HWND))(nullptr);
                     out = swmf(n, bits, dc, &mp);
-                    u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+                    U32("ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, dc);
                 }
                 free(bits);
             }
@@ -2461,8 +2461,8 @@ HANDLE synthesize(UINT want)
     if (out) {
         if (clip_entry *ex = find(want)) {
             if (ex->data) {
-                if (want == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(out);
-                else if (want == CF_ENHMETAFILE) g32<BOOL (WINAPI *)(HANDLE)>("DeleteEnhMetaFile")(out);
+                if (want == CF_BITMAP) G32("DeleteObject", BOOL (WINAPI *)(HANDLE))(out);
+                else if (want == CF_ENHMETAFILE) G32("DeleteEnhMetaFile", BOOL (WINAPI *)(HANDLE))(out);
                 else if (want == CF_METAFILEPICT) { clip_entry tmp{ want, out, true, false, std::string() }; free_entry(tmp); }
                 else global_free(out);
                 return ex->data;
@@ -2500,7 +2500,7 @@ int add_synth_slots()
         if (!find(s) && available(s)) {
             HANDLE init_data = nullptr;
             if (s == CF_LOCALE) {
-                HANDLE kl = u32<HANDLE (WINAPI *)(DWORD)>("GetKeyboardLayout")(0);
+                HANDLE kl = U32("GetKeyboardLayout", HANDLE (WINAPI *)(DWORD))(0);
                 DWORD lcid = (DWORD)((uintptr_t)kl & 0xFFFFu);
                 if (!lcid) lcid = 0x0409u;
                 init_data = global_from_fixed(&lcid, sizeof lcid);
@@ -2736,7 +2736,7 @@ void draw_clipboard(HWND viewer, HWND owner)
     if (in_draw_clipboard.get()) return;
     tt::UnwindUndo on_unwind((void *)1, [](void *) { if (!tt_unwind_ending) in_draw_clipboard.set(false); });   /* a viewer of this thread may not come back */
     in_draw_clipboard.set(true);
-    u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+    U32("SendNotifyMessageW", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
     on_unwind.back();
     on_unwind.end();
     in_draw_clipboard.set(false);
@@ -2773,7 +2773,7 @@ void notify_listeners(bool local_on, bool remote_on)
                 if (local_on) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
             } else if (remote_on && tt_xwin_owner(h, nullptr)) {
                 if (tt_thread_has_teb())
-                    u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+                    U32("PostMessageW", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
                 else
                     tt_xproc_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0, false);
             }
@@ -2948,7 +2948,7 @@ void tt_clip_owner_destroying(HWND h)
     if (delayed) {
         DWORD code = 0;
         tt_seh_guard([](void *a) {
-            u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")((HWND)a, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
+            U32("SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))((HWND)a, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
         }, (void *)h, nullptr, nullptr, &code);
     }
     bool notify = false, dropped_delayed = false;
@@ -3066,7 +3066,7 @@ void tt_user_on_clip_send(const char *mime, int fd)
 
 static bool is_valid_wnd(HWND h)
 {
-    return h && (tt_window_get(h) || u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h));
+    return h && (tt_window_get(h) || U32("IsWindow", BOOL (WINAPI *)(HWND))(h));
 }
 static WINAPI BOOL tt_CloseClipboard(void);
 static BOOL close_clipboard_for(DWORD owner_tid, bool set_err);
@@ -3082,7 +3082,7 @@ static void shm_set_closed()
 static WINAPI BOOL tt_OpenClipboard(HWND h)
 {
     if (h && !is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
-    DWORD me = k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")();
+    DWORD me = K32("GetCurrentThreadId", DWORD (WINAPI *)(void))();
     { tt::ScopedLock l(clip_lock); if (!clip_open_tid) wait_resend_locked(); }   /* (before clip_open_lock: up to a second) */
     ClipOpenGate ol(me);
     DWORD dead_open_tid = 0;
@@ -3126,8 +3126,8 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
         /* Win11: when clipboard is not owned by a window in this process (e.g. OpenClipboard(NULL)),
          * moveable handles placed before CloseClipboard are freed and returned as GMEM_FIXED on next open. */
         DWORD owner_pid = 0;
-        bool own_proc = clip_owner && u32<DWORD (WINAPI *)(HWND, DWORD *)>("GetWindowThreadProcessId")(clip_owner, &owner_pid) &&
-                        owner_pid == k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId")();
+        bool own_proc = clip_owner && U32("GetWindowThreadProcessId", DWORD (WINAPI *)(HWND, DWORD *))(clip_owner, &owner_pid) &&
+                        owner_pid == K32("GetCurrentProcessId", DWORD (WINAPI *)(void))();
         if (!own_proc) {
             for (clip_entry &e : clip) {
                 if (!e.data || e.synthesized || is_gdi_fmt(e.fmt) || e.fmt == CF_METAFILEPICT || e.fmt == CF_DSPMETAFILEPICT)
@@ -3279,7 +3279,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
     /* Win11 sends WM_DESTROYCLIPBOARD with SendMessage (ISMEX_SEND) BEFORE clearing clipboard formats
      * and switching clip_owner (CountClipboardFormats() inside WM_DESTROYCLIPBOARD sees the old count). */
     if (old && (tt_window_get(old) || tt_xwin_owner(old, nullptr)))
-        u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
+        U32("SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
     uint64_t pub_gen = 0;
     ShmBuf shm_blob;
     {
@@ -3733,7 +3733,7 @@ static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
     });
     if (!first && sf32) first = hwnd_from32(sf32);
     if (!first || (!tt_window_get(first) && !tt_xwin_owner(first, nullptr)) || first == remove) return FALSE;
-    return (BOOL)u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(first, 0x030D /* WM_CHANGECBCHAIN */, (WPARAM)remove, (LPARAM)next);
+    return (BOOL)U32("SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(first, 0x030D /* WM_CHANGECBCHAIN */, (WPARAM)remove, (LPARAM)next);
 }
 
 
@@ -3752,7 +3752,7 @@ void deliver_drop(void *p)
         BOOL nc = x < 0 || y < 0 || x >= w->client.right - w->client.left || y >= w->client.bottom - w->client.top;
         memcpy(&files[4], &x, 4); memcpy(&files[8], &y, 4); memcpy(&files[12], &nc, 4);
         HANDLE g = global_from(files.data(), files.size());
-        if (g && !u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("PostMessageW")(d->target, 0x0233 /* WM_DROPFILES */, (WPARAM)g, 0)) global_free(g);
+        if (g && !U32("PostMessageW", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(d->target, 0x0233 /* WM_DROPFILES */, (WPARAM)g, 0)) global_free(g);
     }
     delete d;
 }

@@ -2422,13 +2422,13 @@ typedef HDC (WINAPI *ccdc_fn)(HDC);
 typedef BOOL (WINAPI *deldc_fn)(HDC);
 typedef BOOL (WINAPI *geticoninfo_fn)(HICON, ICONINFO_ *);
 typedef BOOL (WINAPI *delobj_fn)(HANDLE);
-template <class F> F gdi(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define GDI_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 /* the pixels of an HBITMAP top-down at `bpp` (with its colour table for <= 8 bpp) */
 HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &stride_out, std::vector<WICColor> *pal)
 {
     BITMAP_ bm;
-    if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return (HRESULT)0x88982f94u;
+    if (!GDI_API("gdi32", "GetObjectW", getobject_fn)(hbm, sizeof bm, &bm)) return (HRESULT)0x88982f94u;
     if (bm.bmWidth <= 0 || bm.bmHeight == 0 || bm.bmHeight == INT_MIN) return E_INVALIDARG;
     w = (UINT)bm.bmWidth;
     h = (UINT)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
@@ -2441,7 +2441,7 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
     bi.h.biSize = sizeof(BMIH_); bi.h.biWidth = (LONG)w; bi.h.biHeight = -(LONG)h; bi.h.biPlanes = 1; bi.h.biBitCount = (WORD)bpp;
     if (bpp <= 8) {
         DIBSECTION_ ds; memset(&ds, 0, sizeof ds);
-        if (gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof ds, &ds) == (int)sizeof(ds) &&
+        if (GDI_API("gdi32", "GetObjectW", getobject_fn)(hbm, sizeof ds, &ds) == (int)sizeof(ds) &&
             ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == bpp && ds.dsBm.bmWidthBytes > 0) {
             const BYTE *src_bits = (const BYTE *)ds.dsBm.bmBits;
             UINT sstride = (UINT)ds.dsBm.bmWidthBytes;
@@ -2452,9 +2452,9 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
                 memcpy(px.p + (size_t)y * stride_out, src_bits + (size_t)sy * sstride, rb);
             }
             if (pal) {
-                HDC dc = gdi<ccdc_fn>("gdi32", "CreateCompatibleDC")(nullptr);
-                gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, 0, nullptr, &bi, 0);
-                gdi<deldc_fn>("gdi32", "DeleteDC")(dc);
+                HDC dc = GDI_API("gdi32", "CreateCompatibleDC", ccdc_fn)(nullptr);
+                GDI_API("gdi32", "GetDIBits", getdibits_fn)(dc, hbm, 0, 0, nullptr, &bi, 0);
+                GDI_API("gdi32", "DeleteDC", deldc_fn)(dc);
                 pal->clear();
                 UINT n = bi.h.biClrUsed ? bi.h.biClrUsed : 1u << bpp;
                 for (UINT i = 0; i < n && i < 256; i++) pal->push_back(bi.colors[i] | 0xff000000u);
@@ -2462,9 +2462,9 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
             return S_OK;
         }
     }
-    HDC dc = gdi<ccdc_fn>("gdi32", "CreateCompatibleDC")(nullptr);
-    int lines = gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, h, px.p, &bi, 0 /* DIB_RGB_COLORS */);
-    gdi<deldc_fn>("gdi32", "DeleteDC")(dc);
+    HDC dc = GDI_API("gdi32", "CreateCompatibleDC", ccdc_fn)(nullptr);
+    int lines = GDI_API("gdi32", "GetDIBits", getdibits_fn)(dc, hbm, 0, h, px.p, &bi, 0 /* DIB_RGB_COLORS */);
+    GDI_API("gdi32", "DeleteDC", deldc_fn)(dc);
     if (lines <= 0) return E_INVALIDARG;
     if (pal && bpp <= 8) {
         pal->clear();
@@ -3422,19 +3422,19 @@ public:
         if (!tt_probe_out_ptr((void **)b)) return E_INVALIDARG;
         if (!hbm) return (HRESULT)0x88982f94u;
         BITMAP_ bm;
-        if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return (HRESULT)0x88982f94u;
+        if (!GDI_API("gdi32", "GetObjectW", getobject_fn)(hbm, sizeof bm, &bm)) return (HRESULT)0x88982f94u;
         int bpp = bm.bmBitsPixel;
         const GUID *fmt;
         std::vector<WICColor> pal;
         if (hpal) {
-            UINT pn = gdi<getpalentries_fn>("gdi32", "GetPaletteEntries")(hpal, 0, 0, nullptr);
+            UINT pn = GDI_API("gdi32", "GetPaletteEntries", getpalentries_fn)(hpal, 0, 0, nullptr);
             if (!pn) return (HRESULT)0x88982f94u;
             bpp = pn <= 2 ? 1 : pn <= 16 ? 4 : 8;
             fmt = bpp == 1 ? &GUID_WICPixelFormat1bppIndexed : bpp == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
             UINT n = 1u << bpp;
             UINT cnt = std::min(pn, n);
             std::vector<DWORD> entries(cnt, 0);
-            UINT got_pal = gdi<getpalentries_fn>("gdi32", "GetPaletteEntries")(hpal, 0, cnt, entries.data());
+            UINT got_pal = GDI_API("gdi32", "GetPaletteEntries", getpalentries_fn)(hpal, 0, cnt, entries.data());
             pal.assign(n, 0xff000000u);
             for (UINT i = 0; i < got_pal && i < n; i++) {
                 DWORD e = entries[i];
@@ -3445,9 +3445,9 @@ public:
             std::vector<WICColor> qpal = pal;
             if (bpp == 8) {
                 typedef HANDLE (WINAPI *getstock_fn)(int);
-                HANDLE def_pal = gdi<getstock_fn>("gdi32", "GetStockObject")(15 /* DEFAULT_PALETTE */);
+                HANDLE def_pal = GDI_API("gdi32", "GetStockObject", getstock_fn)(15 /* DEFAULT_PALETTE */);
                 DWORD def_entries[256] = {};
-                UINT dgot = def_pal ? gdi<getpalentries_fn>("gdi32", "GetPaletteEntries")(def_pal, 0, 256, def_entries) : 0;
+                UINT dgot = def_pal ? GDI_API("gdi32", "GetPaletteEntries", getpalentries_fn)(def_pal, 0, 256, def_entries) : 0;
                 if (dgot) {
                     qpal.assign(256, 0xff000000u);
                     for (UINT i = 0; i < dgot && i < 256; i++) {
@@ -3499,12 +3499,12 @@ public:
         if (!tt_probe_out_ptr((void **)b)) return E_INVALIDARG;
         if (!icon) return WIC_HR_WIN32(1402);
         ICONINFO_ ii;
-        if (!gdi<geticoninfo_fn>("user32", "GetIconInfo")(icon, &ii)) return WIC_HR_WIN32(tt_get_last_error() ? tt_get_last_error() : 1402);
+        if (!GDI_API("user32", "GetIconInfo", geticoninfo_fn)(icon, &ii)) return WIC_HR_WIN32(tt_get_last_error() ? tt_get_last_error() : 1402);
         wic_buf color, mask; UINT w = 0, h = 0, mw = 0, mh = 0, cs = 0, ms = 0;
         HRESULT hr = S_OK;
         if (ii.hbmColor) hr = hbitmap_bits(ii.hbmColor, 32, color, w, h, cs, nullptr);
         if (SUCCEEDED(hr) && ii.hbmMask) hr = hbitmap_bits(ii.hbmMask, 32, mask, mw, mh, ms, nullptr);
-        delobj_fn del = gdi<delobj_fn>("gdi32", "DeleteObject");
+        delobj_fn del = GDI_API("gdi32", "DeleteObject", delobj_fn);
         if (ii.hbmColor) del(ii.hbmColor);
         if (ii.hbmMask) del(ii.hbmMask);
         if (FAILED(hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;

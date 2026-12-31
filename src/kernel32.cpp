@@ -1831,7 +1831,8 @@ static void destroy_console_hwnd(void)
     HWND h = __atomic_exchange_n(&console_hwnd, (HWND)nullptr, __ATOMIC_ACQ_REL);
     if (!h) return;
     typedef BOOL (WINAPI *dw_t)(HWND);
-    if (auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow")) dw(h);
+    static void *dw_slot_ = nullptr;
+    if (auto dw = (dw_t)tt_cached_builtin(&dw_slot_, "user32", "DestroyWindow")) dw(h);
 }
 static WINAPI HWND tt_GetConsoleWindow(void)
 {
@@ -1840,7 +1841,8 @@ static WINAPI HWND tt_GetConsoleWindow(void)
     HWND cur = __atomic_load_n(&console_hwnd, __ATOMIC_ACQUIRE);
     if (cur) return cur;
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
-    cw_t cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    static void *cw_slot_ = nullptr;
+    cw_t cw = (cw_t)tt_cached_builtin(&cw_slot_, "user32", "CreateWindowExW");
     if (!cw) return NULL;
     int ww = 80, wh = 25;
     extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
@@ -1858,7 +1860,8 @@ static WINAPI HWND tt_GetConsoleWindow(void)
     HWND expected = nullptr;
     if (!__atomic_compare_exchange_n(&console_hwnd, &expected, h, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         typedef BOOL (WINAPI *dw_t)(HWND);
-        if (auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow")) dw(h);
+        static void *dw_slot_ = nullptr;
+        if (auto dw = (dw_t)tt_cached_builtin(&dw_slot_, "user32", "DestroyWindow")) dw(h);
         return expected;
     }
     return h;

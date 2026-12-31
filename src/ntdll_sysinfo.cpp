@@ -67,8 +67,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003,
     ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022;
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_ = nullptr; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, "" dll, #name)
 using tt::KeepLastError;
 
 /* the meminfo tt_mem_snapshot reads: /proc/meminfo; the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_MEMINFO names a
@@ -817,8 +816,8 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
             extern NTSTATUS tt_nt_query_system_info_internal(int cls, void *buf, ULONG len, ULONG *ret);
             return tt_nt_query_system_info_internal(0, buf, len, ret);
         }
-        typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *);
-        return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(0, buf, len, ret);
+        API(q, "ntdll", NtQuerySystemInformation, NTSTATUS (WINAPI *NtQuerySystemInformation_t)(int, void *, ULONG, ULONG *));
+        return q(0, buf, len, ret);
     }
     case 73: {
         API(glpi, "kernel32", GetLogicalProcessorInformation, BOOL (WINAPI *GetLogicalProcessorInformation_t)(void *, DWORD *));
@@ -1077,8 +1076,8 @@ static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULON
     }
     if (cls != 0 && cls != 62 && cls != 63) return ST_INVALID_INFO_CLASS;
 #endif
-    typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *);
-    NTSTATUS qst = ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, buf, len, ret);
+    API(q, "ntdll", NtQuerySystemInformation, NTSTATUS (WINAPI *NtQuerySystemInformation_t)(int, void *, ULONG, ULONG *));
+    NTSTATUS qst = q(cls, buf, len, ret);
 #if !TT_64
     /* Win11 WoW64 RtlGetNativeSystemInformation(SystemBasicInformation) reports 4 GiB limit (0xFFFEFFFF). */
     if (!qst && cls == 0 && buf && len == 44) {

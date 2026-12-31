@@ -352,11 +352,7 @@ typedef DWORD (WINAPI *evt_subscribe_cb_t)(DWORD action, void *user_context, HAN
 
 /* ------------------------------------------------------------------ Helpers */
 
-template <class F>
-F lookup_api(const char *dll, const char *name)
-{
-    return (F)tt_builtin_lookup(dll, name);
-}
+#define LOOKUP_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
 
 std::u16string to_lower_u16(const std::u16string &s)
 {
@@ -718,7 +714,7 @@ bool is_local_server(const std::u16string &srv)
     std::u16string s = srv.substr(pos);
     if (s.empty() || s == u"." || eq_ci(s, u"localhost") || s == u"127.0.0.1") return true;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
-    auto gcn = lookup_api<gcn_t>("kernel32", "GetComputerNameW");
+    auto gcn = LOOKUP_API("kernel32", "GetComputerNameW", gcn_t);
     if (!gcn) return false;
     WCHAR me[128] = {};
     DWORD n = 128;
@@ -954,7 +950,7 @@ const char16_t *const CLASSIC_EVENTLOG_KEY = u"SYSTEM\\CurrentControlSet\\Servic
 
 bool reg_read_str(HANDLE k, const char16_t *val_name, std::u16string &out)
 {
-    auto qv = lookup_api<RegQueryValueExW_t>("advapi32", "RegQueryValueExW");
+    auto qv = LOOKUP_API("advapi32", "RegQueryValueExW", RegQueryValueExW_t);
     if (!qv) return false;
     DWORD type = 0, bytes = 0;
     if (qv(k, (const WCHAR *)val_name, nullptr, &type, nullptr, &bytes) != 0) return false;
@@ -979,7 +975,7 @@ bool reg_read_str(HANDLE k, const char16_t *val_name, std::u16string &out)
 
 bool reg_read_u32(HANDLE k, const char16_t *val_name, uint32_t &out)
 {
-    auto qv = lookup_api<RegQueryValueExW_t>("advapi32", "RegQueryValueExW");
+    auto qv = LOOKUP_API("advapi32", "RegQueryValueExW", RegQueryValueExW_t);
     if (!qv) return false;
     DWORD type = 0, val = 0, sz = sizeof(val);
     if (qv(k, (const WCHAR *)val_name, nullptr, &type, &val, &sz) != 0) return false;
@@ -990,7 +986,7 @@ bool reg_read_u32(HANDLE k, const char16_t *val_name, uint32_t &out)
 
 bool reg_read_u64(HANDLE k, const char16_t *val_name, uint64_t &out)
 {
-    auto qv = lookup_api<RegQueryValueExW_t>("advapi32", "RegQueryValueExW");
+    auto qv = LOOKUP_API("advapi32", "RegQueryValueExW", RegQueryValueExW_t);
     if (!qv) return false;
     DWORD type = 0, sz = sizeof(uint64_t);
     uint64_t val = 0;
@@ -1011,7 +1007,7 @@ bool reg_read_u64(HANDLE k, const char16_t *val_name, uint64_t &out)
 
 LONG reg_write_str(HANDLE k, const char16_t *val_name, const std::u16string &s, DWORD reg_type = REG_SZ_)
 {
-    auto sv = lookup_api<RegSetValueExW_t>("advapi32", "RegSetValueExW");
+    auto sv = LOOKUP_API("advapi32", "RegSetValueExW", RegSetValueExW_t);
     if (!sv) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
     std::vector<WCHAR> buf(s.size() + 1, 0);
     if (!s.empty()) memcpy(buf.data(), s.data(), s.size() * sizeof(WCHAR));
@@ -1020,21 +1016,21 @@ LONG reg_write_str(HANDLE k, const char16_t *val_name, const std::u16string &s, 
 
 LONG reg_write_u32(HANDLE k, const char16_t *val_name, uint32_t v)
 {
-    auto sv = lookup_api<RegSetValueExW_t>("advapi32", "RegSetValueExW");
+    auto sv = LOOKUP_API("advapi32", "RegSetValueExW", RegSetValueExW_t);
     if (!sv) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
     return sv(k, (const WCHAR *)val_name, 0, REG_DWORD_, &v, sizeof(v));
 }
 
 LONG reg_write_u64(HANDLE k, const char16_t *val_name, uint64_t v)
 {
-    auto sv = lookup_api<RegSetValueExW_t>("advapi32", "RegSetValueExW");
+    auto sv = LOOKUP_API("advapi32", "RegSetValueExW", RegSetValueExW_t);
     if (!sv) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
     return sv(k, (const WCHAR *)val_name, 0, REG_QWORD_, &v, sizeof(v));
 }
 
 void reg_delete_val(HANDLE k, const char16_t *val_name)
 {
-    auto dv = lookup_api<RegDeleteValueW_t>("advapi32", "RegDeleteValueW");
+    auto dv = LOOKUP_API("advapi32", "RegDeleteValueW", RegDeleteValueW_t);
     if (dv) dv(k, (const WCHAR *)val_name);
 }
 
@@ -1119,8 +1115,8 @@ struct ChannelConfigData {
 void enum_registry_subkeys(const char16_t *key_path, std::vector<std::u16string> &out)
 {
     tt_reg_system reg_sys_;
-    auto open = lookup_api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open = LOOKUP_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto close = LOOKUP_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!open || !close) return;
     HANDLE k = nullptr;
     if (open(reg_hklm(), (const WCHAR *)key_path, 0, REG_KEY_READ_, &k) != 0) return;
@@ -1164,8 +1160,8 @@ bool find_channel_canonical(const std::u16string &path, std::u16string &canonica
         }
     }
     tt_reg_system reg_sys_;
-    auto open = lookup_api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open = LOOKUP_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto close = LOOKUP_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (open && close) {
         std::u16string sub = std::u16string(WINEVT_CHANNELS_KEY) + u"\\" + path;
         HANDLE k = nullptr;
@@ -1214,8 +1210,8 @@ void load_channel_config(const std::u16string &canonical, ChannelConfigData &cfg
     }
 
     tt_reg_system reg_sys_;
-    auto open = lookup_api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open = LOOKUP_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto close = LOOKUP_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!open || !close) return;
 
     std::u16string sub = std::u16string(WINEVT_CHANNELS_KEY) + u"\\" + canonical;
@@ -1256,8 +1252,8 @@ void load_channel_config(const std::u16string &canonical, ChannelConfigData &cfg
 LONG save_channel_config(const ChannelConfigData &cfg)
 {
     /* No tt_reg_system: caller-initiated HKLM writes must respect Windows registry ACLs. */
-    auto create = lookup_api<RegCreateKeyExW_t>("advapi32", "RegCreateKeyExW");
-    auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto create = LOOKUP_API("advapi32", "RegCreateKeyExW", RegCreateKeyExW_t);
+    auto close = LOOKUP_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!create || !close) return (LONG)ERROR_EVT_CONFIGURATION_ERROR_;
 
     std::u16string sub = std::u16string(WINEVT_CHANNELS_KEY) + u"\\" + cfg.name;
@@ -1336,8 +1332,8 @@ std::vector<std::u16string> enumerate_all_publishers()
     std::vector<std::u16string> keys;
     enum_registry_subkeys(WINEVT_PUBLISHERS_KEY, keys);
     tt_reg_system reg_sys_;
-    auto open = lookup_api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open = LOOKUP_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto close = LOOKUP_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (open && close) {
         for (const auto &kname : keys) {
             std::u16string sub = std::u16string(WINEVT_PUBLISHERS_KEY) + u"\\" + kname;
@@ -1368,8 +1364,8 @@ bool lookup_publisher(const std::u16string &id, PublisherInfo &info)
     std::vector<std::u16string> keys;
     enum_registry_subkeys(WINEVT_PUBLISHERS_KEY, keys);
     tt_reg_system reg_sys_;
-    auto open = lookup_api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
+    auto open = LOOKUP_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t);
+    auto close = LOOKUP_API("advapi32", "RegCloseKey", RegCloseKey_t);
     if (!open || !close) return false;
     for (const auto &kname : keys) {
         std::u16string sub = std::u16string(WINEVT_PUBLISHERS_KEY) + u"\\" + kname;
@@ -4421,7 +4417,7 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
     HANDLE h = alloc_handle(std::move(obj));
     if (!h) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     if (have_events && signal_event) {
-        auto pSetEvent = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+        auto pSetEvent = LOOKUP_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE));
         if (pSetEvent) pSetEvent(signal_event);
     }
     tt_set_last_error(ERROR_SUCCESS);

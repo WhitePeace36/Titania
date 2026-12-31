@@ -331,11 +331,7 @@ struct CRYPT_SIGN_MESSAGE_PARA_MINI_ {
 #pragma pack(pop)
 
 /* ---- Dynamic lookup helpers for crypt32 ---- */
-template <typename Fn>
-static Fn c32_fn(const char *name)
-{
-    return (Fn)tt_builtin_lookup("crypt32", name);
-}
+#define C32_FN(name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "crypt32", "" name); })
 
 static bool read_wstr_utf8(const WCHAR *w, std::string &out)
 {
@@ -474,15 +470,15 @@ static bool copy_store_contents(void *src_store, void *dst_store)
     using free_crl_t  = BOOL (WINAPI *)(const cr::CRL_CONTEXT *);
     using free_ctl_t  = BOOL (WINAPI *)(const cr::CTL_CONTEXT *);
 
-    auto pEnumCert = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
-    auto pEnumCrl  = c32_fn<enum_crl_t>("CertEnumCRLsInStore");
-    auto pEnumCtl  = c32_fn<enum_ctl_t>("CertEnumCTLsInStore");
-    auto pAddCert  = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
-    auto pAddCrl   = c32_fn<add_crl_t>("CertAddCRLContextToStore");
-    auto pAddCtl   = c32_fn<add_ctl_t>("CertAddCTLContextToStore");
-    auto pFreeCert = c32_fn<free_cert_t>("CertFreeCertificateContext");
-    auto pFreeCrl  = c32_fn<free_crl_t>("CertFreeCRLContext");
-    auto pFreeCtl  = c32_fn<free_ctl_t>("CertFreeCTLContext");
+    auto pEnumCert = C32_FN("CertEnumCertificatesInStore", enum_cert_t);
+    auto pEnumCrl  = C32_FN("CertEnumCRLsInStore", enum_crl_t);
+    auto pEnumCtl  = C32_FN("CertEnumCTLsInStore", enum_ctl_t);
+    auto pAddCert  = C32_FN("CertAddCertificateContextToStore", add_cert_t);
+    auto pAddCrl   = C32_FN("CertAddCRLContextToStore", add_crl_t);
+    auto pAddCtl   = C32_FN("CertAddCTLContextToStore", add_ctl_t);
+    auto pFreeCert = C32_FN("CertFreeCertificateContext", free_cert_t);
+    auto pFreeCrl  = C32_FN("CertFreeCRLContext", free_crl_t);
+    auto pFreeCtl  = C32_FN("CertFreeCTLContext", free_ctl_t);
     if (!pEnumCert || !pAddCert) return false;
 
     const cr::CERT_CONTEXT *cert = nullptr;
@@ -697,7 +693,7 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
         }
         using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
         using free_cert_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
-        auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
+        auto pEnum = C32_FN("CertEnumCertificatesInStore", enum_cert_t);
         if (pEnum) {
             for (DWORD i = 0; i < s.cDisplayStores; i++) {
                 void *st = stores[i];
@@ -705,7 +701,7 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
                 const cr::CERT_CONTEXT *c = nullptr;
                 while ((c = pEnum(st, c)) != nullptr) {
                     tt::UnwindUndo c_undo((void *)c, [](void *p) {
-                        if (auto f = c32_fn<free_cert_t>("CertFreeCertificateContext")) f((const cr::CERT_CONTEXT *)p);
+                        if (auto f = C32_FN("CertFreeCertificateContext", free_cert_t)) f((const cr::CERT_CONTEXT *)p);
                     });
                     BOOL init_sel = FALSE;
                     { tt::AppCall app; s.pFilterCallback(c, &init_sel, s.pvCallbackData); }
@@ -850,7 +846,7 @@ static const WCHAR *choose_default_cert_store(const cr::CERT_CONTEXT *cc)
         return my_w;
 
     using get_prop_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, DWORD *);
-    if (auto pGetProp = c32_fn<get_prop_t>("CertGetCertificateContextProperty")) {
+    if (auto pGetProp = C32_FN("CertGetCertificateContextProperty", get_prop_t)) {
         DWORD cb = 0;
         if (pGetProp(cc, 2 /* CERT_KEY_PROV_INFO_PROP_ID */, nullptr, &cb) ||
             pGetProp(cc, 5 /* CERT_KEY_CONTEXT_PROP_ID */, nullptr, &cb))
@@ -858,13 +854,13 @@ static const WCHAR *choose_default_cert_store(const cr::CERT_CONTEXT *cc)
     }
 
     using cmp_name_t = BOOL (WINAPI *)(DWORD, cr::BLOB *, cr::BLOB *);
-    if (auto pCmp = c32_fn<cmp_name_t>("CertCompareCertificateName")) {
+    if (auto pCmp = C32_FN("CertCompareCertificateName", cmp_name_t)) {
         cr::BLOB iss = ci.Issuer, sub = ci.Subject;
         if (pCmp(X509_ASN_ENCODING_, &iss, &sub)) return ca_w;
     }
 
     using decode_t = BOOL (WINAPI *)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
-    auto pDecode = c32_fn<decode_t>("CryptDecodeObject");
+    auto pDecode = C32_FN("CryptDecodeObject", decode_t);
     size_t ebytes = 0;
     if (pDecode && ci.cExtension && ci.rgExtension &&
         tt::checked_mul((size_t)ci.cExtension, sizeof(cr::EXT), &ebytes) && tt_mem_readable(ci.rgExtension, ebytes)) {
@@ -899,25 +895,25 @@ static bool store_matches_allow_flags(void *src_store, DWORD allow)
     using free_ctl_t  = BOOL (WINAPI *)(const cr::CTL_CONTEXT *);
 
     if (!(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CERT_)) {
-        if (auto p = c32_fn<enum_cert_t>("CertEnumCertificatesInStore")) {
+        if (auto p = C32_FN("CertEnumCertificatesInStore", enum_cert_t)) {
             if (const cr::CERT_CONTEXT *c = p(src_store, nullptr)) {
-                if (auto f = c32_fn<free_cert_t>("CertFreeCertificateContext")) f(c);
+                if (auto f = C32_FN("CertFreeCertificateContext", free_cert_t)) f(c);
                 return false;
             }
         }
     }
     if (!(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_)) {
-        if (auto p = c32_fn<enum_crl_t>("CertEnumCRLsInStore")) {
+        if (auto p = C32_FN("CertEnumCRLsInStore", enum_crl_t)) {
             if (const cr::CRL_CONTEXT *c = p(src_store, nullptr)) {
-                if (auto f = c32_fn<free_crl_t>("CertFreeCRLContext")) f(c);
+                if (auto f = C32_FN("CertFreeCRLContext", free_crl_t)) f(c);
                 return false;
             }
         }
     }
     if (!(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_)) {
-        if (auto p = c32_fn<enum_ctl_t>("CertEnumCTLsInStore")) {
+        if (auto p = C32_FN("CertEnumCTLsInStore", enum_ctl_t)) {
             if (const cr::CTL_CONTEXT *c = p(src_store, nullptr)) {
-                if (auto f = c32_fn<free_ctl_t>("CertFreeCTLContext")) f(c);
+                if (auto f = C32_FN("CertFreeCTLContext", free_ctl_t)) f(c);
                 return false;
             }
         }
@@ -975,11 +971,11 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
     using free_crl_t    = BOOL (WINAPI *)(const cr::CRL_CONTEXT *);
     using free_ctl_t    = BOOL (WINAPI *)(const cr::CTL_CONTEXT *);
 
-    auto pOpenStore  = c32_fn<open_store_t>("CertOpenStore");
-    auto pCloseStore = c32_fn<close_store_t>("CertCloseStore");
-    auto pAddCert    = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
-    auto pAddCrl     = c32_fn<add_crl_t>("CertAddCRLContextToStore");
-    auto pAddCtl     = c32_fn<add_ctl_t>("CertAddCTLContextToStore");
+    auto pOpenStore  = C32_FN("CertOpenStore", open_store_t);
+    auto pCloseStore = C32_FN("CertCloseStore", close_store_t);
+    auto pAddCert    = C32_FN("CertAddCertificateContextToStore", add_cert_t);
+    auto pAddCrl     = C32_FN("CertAddCRLContextToStore", add_crl_t);
+    auto pAddCtl     = C32_FN("CertAddCTLContextToStore", add_ctl_t);
     if (!pOpenStore || !pCloseStore || !pAddCert) {
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
@@ -1042,8 +1038,8 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
             break;
         }
         cr::BLOB blob{ (DWORD)data.size(), (BYTE *)data.data() };
-        auto pPfxIs = c32_fn<pfx_is_t>("PFXIsPFXBlob");
-        auto pPfxImp = c32_fn<pfx_imp_t>("PFXImportCertStore");
+        auto pPfxIs = C32_FN("PFXIsPFXBlob", pfx_is_t);
+        auto pPfxImp = C32_FN("PFXImportCertStore", pfx_imp_t);
         if (pPfxIs && pPfxImp && pPfxIs(&blob)) {
             CleanWStr pw_copy;
             bool pw_oom = false;
@@ -1063,16 +1059,16 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
         } else {
             using mk_crl_t = const cr::CRL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
             using mk_ctl_t = const cr::CTL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
-            auto pMkCtl = c32_fn<mk_ctl_t>("CertCreateCTLContext");
+            auto pMkCtl = C32_FN("CertCreateCTLContext", mk_ctl_t);
             if (const cr::CTL_CONTEXT *ctl = pMkCtl ? pMkCtl(0x00010001u, blob.pbData, blob.cbData) : nullptr) {
                 /* Check CTL before CryptQueryObject because DER CTLs are PKCS#7 SignedData (ct == 8) */
                 if (allow && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_))
                     tt_set_last_error(E_INVALIDARG_U32_);
                 else
                     ok = pAddCtl && pAddCtl(dest, ctl, CERT_ADD_REPLACE_EXISTING_, nullptr);
-                if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext")) pF(ctl);
+                if (auto pF = C32_FN("CertFreeCTLContext", free_ctl_t)) pF(ctl);
             } else {
-                auto pQuery = c32_fn<query_obj_t>("CryptQueryObject");
+                auto pQuery = C32_FN("CryptQueryObject", query_obj_t);
                 bool queried = false;
                 if (pQuery) {
                     DWORD ct = 0;
@@ -1107,21 +1103,21 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
                         }
                         if (qstore) pCloseStore(qstore, 0);
                         if (qctx) {
-                            if (ct == 1) { if (auto pF = c32_fn<free_cert_t>("CertFreeCertificateContext")) pF((const cr::CERT_CONTEXT *)qctx); }
-                            else if (ct == 3) { if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext")) pF((const cr::CRL_CONTEXT *)qctx); }
-                            else if (ct == 2) { if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext")) pF((const cr::CTL_CONTEXT *)qctx); }
+                            if (ct == 1) { if (auto pF = C32_FN("CertFreeCertificateContext", free_cert_t)) pF((const cr::CERT_CONTEXT *)qctx); }
+                            else if (ct == 3) { if (auto pF = C32_FN("CertFreeCRLContext", free_crl_t)) pF((const cr::CRL_CONTEXT *)qctx); }
+                            else if (ct == 2) { if (auto pF = C32_FN("CertFreeCTLContext", free_ctl_t)) pF((const cr::CTL_CONTEXT *)qctx); }
                         }
                     }
                 }
                 if (!queried) {
                     DWORD qerr = tt_get_last_error();
-                    auto pMkCrl = c32_fn<mk_crl_t>("CertCreateCRLContext");
+                    auto pMkCrl = C32_FN("CertCreateCRLContext", mk_crl_t);
                     if (const cr::CRL_CONTEXT *crl = pMkCrl ? pMkCrl(X509_ASN_ENCODING_, blob.pbData, blob.cbData) : nullptr) {
                         if (allow && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_))
                             tt_set_last_error(E_INVALIDARG_U32_);
                         else
                             ok = pAddCrl && pAddCrl(dest, crl, CERT_ADD_REPLACE_EXISTING_, nullptr);
-                        if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext")) pF(crl);
+                        if (auto pF = C32_FN("CertFreeCRLContext", free_crl_t)) pF(crl);
                     } else {
                         tt_set_last_error(qerr);
                     }
@@ -1169,10 +1165,10 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
     using bin_to_str_t  = BOOL (WINAPI *)(const BYTE *, DWORD, DWORD, char *, DWORD *);
     using pfx_exp_t     = BOOL (WINAPI *)(void *, cr::BLOB *, const WCHAR *, void *, DWORD);
 
-    auto pOpenStore  = c32_fn<open_store_t>("CertOpenStore");
-    auto pCloseStore = c32_fn<close_store_t>("CertCloseStore");
-    auto pSaveStore  = c32_fn<save_store_t>("CertSaveStore");
-    auto pAddCert    = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
+    auto pOpenStore  = C32_FN("CertOpenStore", open_store_t);
+    auto pCloseStore = C32_FN("CertCloseStore", close_store_t);
+    auto pSaveStore  = C32_FN("CertSaveStore", save_store_t);
+    auto pAddCert    = C32_FN("CertAddCertificateContextToStore", add_cert_t);
 
     auto save_store_blob = [&](void *store, DWORD save_as) -> BOOL {
         if (!pSaveStore || !store) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
@@ -1221,7 +1217,7 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
             }
             if (fmt == CRYPTUI_WIZ_EXPORT_FMT_DER_)
                 return write_host_file(info.pwszExportFileName, der.bytes(), der.size()) ? TRUE : FALSE;
-            auto pB2S = c32_fn<bin_to_str_t>("CryptBinaryToStringA");
+            auto pB2S = C32_FN("CryptBinaryToStringA", bin_to_str_t);
             if (!pB2S) {
                 tt_set_last_error(E_INVALIDARG_U32_);
                 return FALSE;
@@ -1247,7 +1243,7 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
             } else if (fmt == CRYPTUI_WIZ_EXPORT_FMT_SER_) {
                 ok = save_store_blob(tmp, CERT_STORE_SAVE_AS_STORE_);
             } else if (fmt == CRYPTUI_WIZ_EXPORT_FMT_PFX_) {
-                auto pPfxExp = c32_fn<pfx_exp_t>("PFXExportCertStoreEx");
+                auto pPfxExp = C32_FN("PFXExportCertStoreEx", pfx_exp_t);
                 CleanWStr pw_copy;
                 bool pw_oom = false;
                 if (!pPfxExp) { tt_set_last_error(ERROR_NOT_SUPPORTED); ok = FALSE; }
@@ -1509,9 +1505,9 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
-        auto pDup  = c32_fn<dup_cert_t>("CertDuplicateCertificateContext");
-        auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext");
+        auto pEnum = C32_FN("CertEnumCertificatesInStore", enum_cert_t);
+        auto pDup  = C32_FN("CertDuplicateCertificateContext", dup_cert_t);
+        auto pFree = C32_FN("CertFreeCertificateContext", free_cert_t);
         if (pEnum && pDup) {
             void **stores = (void **)malloc(st_bytes);
             if (!stores) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1552,7 +1548,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 const cr::CERT_CONTEXT *c = nullptr;
                 while ((c = pEnum(st, c)) != nullptr) {
                     tt::UnwindUndo c_undo((void *)c, [](void *p) {
-                        if (auto f = c32_fn<free_cert_t>("CertFreeCertificateContext")) f((const cr::CERT_CONTEXT *)p);
+                        if (auto f = C32_FN("CertFreeCertificateContext", free_cert_t)) f((const cr::CERT_CONTEXT *)p);
                     });
                     BOOL init_sel = FALSE;
                     BOOL keep = TRUE;
@@ -1623,11 +1619,11 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         using msg_upd_t  = BOOL (WINAPI *)(void *, const BYTE *, DWORD, BOOL);
         using msg_prm_t  = BOOL (WINAPI *)(void *, DWORD, DWORD, void *, DWORD *);
         using msg_cls_t  = BOOL (WINAPI *)(void *);
-        auto pAcq  = c32_fn<acq_key_t>("CryptAcquireCertificatePrivateKey");
-        auto pOpen = c32_fn<open_enc_t>("CryptMsgOpenToEncode");
-        auto pUpd  = c32_fn<msg_upd_t>("CryptMsgUpdate");
-        auto pPrm  = c32_fn<msg_prm_t>("CryptMsgGetParam");
-        auto pCls  = c32_fn<msg_cls_t>("CryptMsgClose");
+        auto pAcq  = C32_FN("CryptAcquireCertificatePrivateKey", acq_key_t);
+        auto pOpen = C32_FN("CryptMsgOpenToEncode", open_enc_t);
+        auto pUpd  = C32_FN("CryptMsgUpdate", msg_upd_t);
+        auto pPrm  = C32_FN("CryptMsgGetParam", msg_prm_t);
+        auto pCls  = C32_FN("CryptMsgClose", msg_cls_t);
         if (!pAcq || !pOpen || !pUpd || !pPrm || !pCls) {
             tt_set_last_error(ERROR_NOT_SUPPORTED);
         } else {
@@ -1682,9 +1678,11 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 if (free_prov) {
                     DWORD saved_e = tt_get_last_error();
                     if (spec == 0xFFFFFFFFu) {
-                        if (auto fn = (LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject")) fn(prov);
-                    } else if (auto fn = (BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext")) {
-                        fn(prov, 0);
+                        static void *nfo_slot_ = nullptr;
+                        if (auto fn = (LONG (WINAPI *)(ULONG_PTR))tt_cached_builtin(&nfo_slot_, "ncrypt", "NCryptFreeObject")) fn(prov);
+                    } else {
+                        static void *crc_slot_ = nullptr;
+                        if (auto fn = (BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_cached_builtin(&crc_slot_, "advapi32", "CryptReleaseContext")) fn(prov, 0);
                     }
                     tt_set_last_error(saved_e);
                 }
@@ -1692,7 +1690,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         }
     } else {
         using sign_msg_t = BOOL (WINAPI *)(CRYPT_SIGN_MESSAGE_PARA_MINI_ *, BOOL, DWORD, const BYTE **, DWORD *, BYTE *, DWORD *);
-        auto pSignMsg = c32_fn<sign_msg_t>("CryptSignMessage");
+        auto pSignMsg = C32_FN("CryptSignMessage", sign_msg_t);
         if (pSignMsg) {
             CRYPT_SIGN_MESSAGE_PARA_MINI_ para{};
             para.cbSize = sizeof(para);
@@ -1767,7 +1765,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
     }
 
     if (owned_signer) {
-        if (auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext")) pFree(signer);
+        if (auto pFree = C32_FN("CertFreeCertificateContext", free_cert_t)) pFree(signer);
     }
     return ok;
 }
@@ -2007,8 +2005,8 @@ static const cr::CERT_CONTEXT *create_local_self_signed_cert(const WCHAR *friend
 {
     using str_to_name_t = BOOL (WINAPI *)(DWORD, const WCHAR *, DWORD, void *, BYTE *, DWORD *, const WCHAR **);
     using self_sign_t   = const cr::CERT_CONTEXT *(WINAPI *)(ULONG_PTR, cr::BLOB *, DWORD, void *, void *, void *, void *, void *);
-    auto pStrToName = c32_fn<str_to_name_t>("CertStrToNameW");
-    auto pSelfSign  = c32_fn<self_sign_t>("CertCreateSelfSignCertificate");
+    auto pStrToName = C32_FN("CertStrToNameW", str_to_name_t);
+    auto pSelfSign  = C32_FN("CertCreateSelfSignCertificate", self_sign_t);
     if (!pStrToName || !pSelfSign) return nullptr;
 
     static const char16_t kDefaultDn[] = u"CN=Titania Local Enroll";
@@ -2188,7 +2186,7 @@ static WINAPI BOOL tt_CryptUIWizSubmitCertRequestNoDS(void *pRequestContext, DWO
     if (pdwStatus) *pdwStatus = 1u;
     if (ppCertContext) {
         *ppCertContext = cert;
-    } else if (auto pFree = c32_fn<BOOL (WINAPI *)(const cr::CERT_CONTEXT *)>("CertFreeCertificateContext")) {
+    } else if (auto pFree = C32_FN("CertFreeCertificateContext", BOOL (WINAPI *)(const cr::CERT_CONTEXT *))) {
         pFree(cert);
     }
     return TRUE;
@@ -2250,9 +2248,9 @@ static WINAPI LONG tt_LocalEnroll(DWORD dwFlags, const WCHAR *pRequestString, vo
     const cr::CERT_CONTEXT *cert = create_local_self_signed_cert(pwszFriendlyName);
     if (!cert) return (LONG)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
 
-    auto pFreeCert = c32_fn<BOOL (WINAPI *)(const cr::CERT_CONTEXT *)>("CertFreeCertificateContext");
-    auto pAddCert  = c32_fn<BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **)>("CertAddCertificateContextToStore");
-    auto pGetProp  = c32_fn<BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, DWORD *)>("CertGetCertificateContextProperty");
+    auto pFreeCert = C32_FN("CertFreeCertificateContext", BOOL (WINAPI *)(const cr::CERT_CONTEXT *));
+    auto pAddCert  = C32_FN("CertAddCertificateContextToStore", BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **));
+    auto pGetProp  = C32_FN("CertGetCertificateContextProperty", BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, DWORD *));
 
     BYTE *der = nullptr;
     if (pCertBlob) {

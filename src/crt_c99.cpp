@@ -28,8 +28,9 @@
 namespace tt_crt { WINAPI int crt_einval(int e = EINVAL); }   /* msvcrt.cpp: the invalid-parameter handler, then errno */
 using tt_crt::crt_einval;
 namespace {
-#define CRT_API(name, ...) ({ static void *tt_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "msvcrt", "" name); })
-WINAPI int *crt_errno() { return CRT_API("_errno", int *(CDECL *)(void))(); }
+#define CRT_API(dll, name, ...) ({ static void *slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&slot_, "" dll, "" name); })
+#define CRT(name, ...) CRT_API("msvcrt", name, __VA_ARGS__)
+WINAPI int *crt_errno() { return CRT("_errno", int *(CDECL *)(void))(); }
 static CDECL __attribute__((noinline, cold)) int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* a forbidden argument: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
@@ -264,10 +265,10 @@ namespace { struct lldiv_ms { long long quot, rem; }; }
 static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_lldiv(long long n, long long d) { lldiv_ms r = { n / d, n % d }; return r; }
 static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_imaxdiv(long long n, long long d) { return tt_lldiv(n, d); }
 static CDECL long long tt_imaxabs(long long v) { return v < 0 ? -v : v; }
-static CDECL long long tt_strtoimax(const char *s, char **e, int b) { return CRT_API("strtoll", long long (CDECL *)(const char *, char **, int))(s, e, b); }
-static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b) { return CRT_API("strtoull", unsigned long long (CDECL *)(const char *, char **, int))(s, e, b); }
-static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return CRT_API("_wcstoi64", long long (CDECL *)(const WCHAR *, WCHAR **, int))(s, e, b); }
-static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return CRT_API("_wcstoui64", unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int))(s, e, b); }
+static CDECL long long tt_strtoimax(const char *s, char **e, int b) { return CRT("strtoll", long long (CDECL *)(const char *, char **, int))(s, e, b); }
+static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b) { return CRT("strtoull", unsigned long long (CDECL *)(const char *, char **, int))(s, e, b); }
+static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return CRT("_wcstoi64", long long (CDECL *)(const WCHAR *, WCHAR **, int))(s, e, b); }
+static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return CRT("_wcstoui64", unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int))(s, e, b); }
 template <crt_dll D> CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int wmemcpy_s_overflow_ms(WCHAR *d, size_t dn, int e)
@@ -292,7 +293,9 @@ template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__wcserror_s(WCH
 {
     if (!buf || !n) return crt_refuse<D>();
     static const WCHAR fallback[] = { 'U','n','k','n','o','w','n',' ','e','r','r','o','r', 0 };
-    auto fn = (WCHAR *(CDECL *)(int))tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "_wcserror");
+    WCHAR *(CDECL *fn)(int);
+    if constexpr (ucrt) fn = CRT_API("ucrtbase", "_wcserror", WCHAR *(CDECL *)(int));
+    else                fn = CRT_API("msvcrt", "_wcserror", WCHAR *(CDECL *)(int));
     const WCHAR *m = fn ? fn(e) : nullptr;
     if (!m) m = fallback;
     size_t l = tt_wcslen(m);
@@ -305,7 +308,9 @@ template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt___wcserror_s(WC
 {
     if (!buf || !n) return crt_refuse<D>();
     static const WCHAR fallback[] = { 'U','n','k','n','o','w','n',' ','e','r','r','o','r', 0 };
-    auto fn = (WCHAR *(CDECL *)(int))tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "_wcserror");
+    WCHAR *(CDECL *fn)(int);
+    if constexpr (ucrt) fn = CRT_API("ucrtbase", "_wcserror", WCHAR *(CDECL *)(int));
+    else                fn = CRT_API("msvcrt", "_wcserror", WCHAR *(CDECL *)(int));
     const WCHAR *m = fn ? fn(*crt_errno()) : nullptr;
     if (!m) m = fallback;
     /* as _strerror_s (sweep357 err.*.__wcserror_s_mess.size_*) */
