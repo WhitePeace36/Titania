@@ -1325,6 +1325,7 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
     }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id(), 0 };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
+    const uint32_t id = e->listener;
     uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
@@ -1332,7 +1333,6 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
         e->gen = my_gen;
         g_live_pwr_notify.insert(e);
     }
-    const uint32_t id = e->listener;
     if (!tt_poke(reg_handle, (HANDLE)e)) {
         bool owned = false;
         {
@@ -1383,6 +1383,7 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
     }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id(), 0 };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
+    const uint32_t id = e->listener;
     uint64_t my_gen = 0;
     {
         tt::ScopedLock lk(g_pwr_lock);
@@ -1390,7 +1391,6 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         e->gen = my_gen;
         g_live_pwr_notify.insert(e);
     }
-    const uint32_t id = e->listener;
     if (!tt_poke(reg_handle, (HANDLE)e)) {
         bool owned = false;
         {

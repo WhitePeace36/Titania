@@ -2735,6 +2735,31 @@ static __attribute__((noinline)) void vk_log_exts(const char *what, VkResult r, 
     else tt_log("%s -> %d (%u exts: [%s])\n", what, (int)r, n, list.c_str());
 }
 
+/* caller holds vk_lock; drains all per-instance tracking state after erasing i from live_instances() */
+static void vk_detach_instance_locked(VkInstance i, uint64_t inst_gen, cb_wrap **to_free)
+{
+    auto *pm = phys_dev_insts();
+    for (auto pit = pm->begin(); pit != pm->end(); )
+        pit = (pit->second == i) ? pm->erase(pit) : std::next(pit);
+    auto *iv = inst_dbg_wraps();
+    for (size_t k = 0; k < iv->size();) {
+        if ((*iv)[k].inst == i && (*iv)[k].gen == inst_gen) {
+            for (cb_wrap *w : (*iv)[k].wraps) { w->next = *to_free; *to_free = w; }
+            iv->erase(iv->begin() + (long)k);
+        } else k++;
+    }
+    auto *uv = dbg_utils_wraps();
+    for (size_t k = 0; k < uv->size();) {
+        if ((*uv)[k].inst == i) { (*uv)[k].w->next = *to_free; *to_free = (*uv)[k].w; uv->erase(uv->begin() + (long)k); }
+        else k++;
+    }
+    auto *rv = dbg_report_wraps();
+    for (size_t k = 0; k < rv->size();) {
+        if ((*rv)[k].inst == i) { (*rv)[k].w->next = *to_free; *to_free = (*rv)[k].w; rv->erase(rv->begin() + (long)k); }
+        else k++;
+    }
+}
+
 static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out)
 {
     (void)a;
@@ -2929,17 +2954,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                     if (it->inst == inst && it->gen == my_gen) { v->erase(it); removed = true; break; }
                 }
                 if (removed) {
-                    auto *pm = phys_dev_insts();
-                    for (auto pit = pm->begin(); pit != pm->end(); )
-                        pit = (pit->second == inst) ? pm->erase(pit) : std::next(pit);
-                    auto *iv = inst_dbg_wraps();
-                    for (auto it = iv->begin(); it != iv->end(); ++it) {
-                        if (it->inst == inst && it->gen == my_gen) {
-                            for (cb_wrap *w : it->wraps) { w->next = to_free; to_free = w; }
-                            iv->erase(it);
-                            break;
-                        }
-                    }
+                    vk_detach_instance_locked(inst, my_gen, &to_free);
                     if (!v->empty()) resolve_remaining_instances_locked();
                 }
             }
@@ -2978,26 +2993,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
             if (it->inst == i) { inst_gen = it->gen; v->erase(it); removed = true; break; }
         }
         if (removed) {
-            auto *pm = phys_dev_insts();
-            for (auto pit = pm->begin(); pit != pm->end(); )
-                pit = (pit->second == i) ? pm->erase(pit) : std::next(pit);
-            auto *iv = inst_dbg_wraps();
-            for (size_t k = 0; k < iv->size();) {
-                if ((*iv)[k].inst == i && (*iv)[k].gen == inst_gen) {
-                    for (cb_wrap *w : (*iv)[k].wraps) { w->next = to_free; to_free = w; }
-                    iv->erase(iv->begin() + (long)k);
-                } else k++;
-            }
-            auto *uv = dbg_utils_wraps();
-            for (size_t k = 0; k < uv->size();) {
-                if ((*uv)[k].inst == i) { (*uv)[k].w->next = to_free; to_free = (*uv)[k].w; uv->erase(uv->begin() + (long)k); }
-                else k++;
-            }
-            auto *rv = dbg_report_wraps();
-            for (size_t k = 0; k < rv->size();) {
-                if ((*rv)[k].inst == i) { (*rv)[k].w->next = to_free; to_free = (*rv)[k].w; rv->erase(rv->begin() + (long)k); }
-                else k++;
-            }
+            vk_detach_instance_locked(i, inst_gen, &to_free);
             real_di = __atomic_load_n(&tt_real_vkDestroyInstance, __ATOMIC_ACQUIRE);
             if (!v->empty()) resolve_remaining_instances_locked();
         }
