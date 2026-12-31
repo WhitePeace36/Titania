@@ -35,30 +35,32 @@ struct wake_ctx {
     HANDLE start_ev;
     HANDLE stop_ev;
     HANDLE target_ev;
-    DWORD target_tid;
+    HANDLE target_thr;
     int signal_after_ms;
-    fn_TitaniaTestPostCall post_call;
+    BOOL queue_apc;
 };
+
+static volatile LONG g_apc_ran;
+static VOID CALLBACK test_apc_cb(ULONG_PTR param)
+{
+    InterlockedAdd(&g_apc_ran, (LONG)param);
+}
 
 static DWORD WINAPI internal_poke_thread(void *arg)
 {
     struct wake_ctx *c = (struct wake_ctx *)arg;
     WaitForSingleObject(c->start_ev, 5000);
     double t0 = qpc_ms();
-    int count = 0;
     while (WaitForSingleObject(c->stop_ev, 0) != WAIT_OBJECT_0) {
         if (c->signal_after_ms > 0 && qpc_ms() - t0 >= (double)c->signal_after_ms) {
-            SetEvent(c->target_ev);
+            if (c->queue_apc && c->target_thr)
+                QueueUserAPC(test_apc_cb, c->target_thr, 1);
+            else if (c->target_ev)
+                SetEvent(c->target_ev);
             break;
         }
-        /* Spin ~0.35 ms between internal messages to hit fractional-ms remainders */
-        double s0 = qpc_ms();
-        while (qpc_ms() - s0 < 0.35) {}
-        if (c->post_call && count < 40) {
-            /* Note: TitaniaTestPostCall posts to calling thread; use PostThreadMessageW or dummy wakeup only if needed. */
-            count++;
-        }
-        if (qpc_ms() - t0 > 30.0) break;
+        Sleep(1);
+        if (qpc_ms() - t0 > 50.0) break;
     }
     return 0;
 }
@@ -78,7 +80,7 @@ static void test_t4_msg_wait_precision(HWND hwnd)
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE start_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    struct wake_ctx ctx = { start_ev, stop_ev, ev, GetCurrentThreadId(), 3, NULL };
+    struct wake_ctx ctx = { start_ev, stop_ev, ev, NULL, 3, FALSE };
     HANDLE th = CreateThread(NULL, 0, internal_poke_thread, &ctx, 0, NULL);
     CHECK(th != NULL, "T-4 create wake thread");
     if (th) {
@@ -113,6 +115,73 @@ static void test_t4_msg_wait_precision(HWND hwnd)
     dt = qpc_ms() - t0;
     CHECK(r == WAIT_TIMEOUT, "T-4 MsgWait(n=0, 5ms internal-drain) r=0x%lx", r);
     CHECK(dt >= 4.5 && dt < 20.0, "T-4 MsgWait(n=0, 5ms internal-drain) dt=%.3f ms", dt);
+
+    /* 2c-ii. ms == 1 handle wait (must stay queued in tt_wait_ex, not fall into 100us polling) */
+    ResetEvent(ev);
+    t0 = qpc_ms();
+    r = MsgWaitForMultipleObjectsEx(1, &ev, 1, QS_ALLINPUT, 0);
+    dt = qpc_ms() - t0;
+    CHECK(r == WAIT_TIMEOUT, "T-4 MsgWait(n=1, 1ms timeout) r=0x%lx", r);
+    CHECK(dt >= 0.9 && dt < 20.0, "T-4 MsgWait(n=1, 1ms timeout) dt=%.3f ms", dt);
+    SetEvent(ev);
+    r = MsgWaitForMultipleObjectsEx(1, &ev, 1, QS_ALLINPUT, 0);
+    CHECK(r == WAIT_OBJECT_0, "T-4 MsgWait(n=1, 1ms signaled) r=0x%lx", r);
+
+    /* 2c-iii. MWMO_WAITALL + unseen timer expiring mid-wait (must advance timers_seen, never busy-spin!) */
+    ResetEvent(ev);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    UINT_PTR tid_all = SetTimer(hwnd, 406, 2, NULL);
+    CHECK(tid_all != 0, "T-4 SetTimer MWMO_WAITALL");
+    t0 = qpc_ms();
+    r = MsgWaitForMultipleObjectsEx(1, &ev, 10, QS_TIMER, MWMO_WAITALL);
+    dt = qpc_ms() - t0;
+    CHECK(r == WAIT_TIMEOUT, "T-4 MWMO_WAITALL + unseen timer timeout r=0x%lx", r);
+    CHECK(dt >= 9.0 && dt < 40.0, "T-4 MWMO_WAITALL + unseen timer dt=%.3f ms", dt);
+    CHECK((GetQueueStatus(QS_TIMER) & QS_TIMER) != 0, "T-4 MWMO_WAITALL marked QS_TIMER");
+    /* MWMO_WAITALL with INFINITE timeout and an unseen timer expiring before handle signals */
+    ResetEvent(ev);
+    ResetEvent(start_ev);
+    ResetEvent(stop_ev);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    struct wake_ctx ctx_all = { start_ev, stop_ev, ev, NULL, 12, FALSE };
+    HANDLE th_all = CreateThread(NULL, 0, internal_poke_thread, &ctx_all, 0, NULL);
+    CHECK(th_all != NULL, "T-4 create MWMO_WAITALL thread");
+    if (th_all) {
+        SetEvent(start_ev);
+        r = MsgWaitForMultipleObjectsEx(1, &ev, INFINITE, QS_TIMER, MWMO_WAITALL);
+        SetEvent(stop_ev);
+        WaitForSingleObject(th_all, 2000);
+        CloseHandle(th_all);
+        CHECK(r == WAIT_OBJECT_0, "T-4 MWMO_WAITALL(INFINITE) + unseen timer r=0x%lx", r);
+    }
+    KillTimer(hwnd, 406);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+
+    /* 2c-iv. MWMO_ALERTABLE + QueueUserAPC (both n=1 and n=0) */
+    HANDLE self_thr = NULL;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_thr, THREAD_SET_CONTEXT, FALSE, 0);
+    CHECK(self_thr != NULL, "T-4 dup self thread");
+    if (self_thr) {
+        for (int with_h = 0; with_h <= 1; with_h++) {
+            InterlockedExchange(&g_apc_ran, 0);
+            ResetEvent(ev);
+            ResetEvent(start_ev);
+            ResetEvent(stop_ev);
+            struct wake_ctx ctx_apc = { start_ev, stop_ev, NULL, self_thr, 3, TRUE };
+            HANDLE th_apc = CreateThread(NULL, 0, internal_poke_thread, &ctx_apc, 0, NULL);
+            CHECK(th_apc != NULL, "T-4 create APC thread (%d)", with_h);
+            if (th_apc) {
+                SetEvent(start_ev);
+                r = MsgWaitForMultipleObjectsEx(with_h ? 1 : 0, with_h ? &ev : NULL, 60, QS_ALLINPUT, MWMO_ALERTABLE);
+                SetEvent(stop_ev);
+                WaitForSingleObject(th_apc, 2000);
+                CloseHandle(th_apc);
+                CHECK(r == WAIT_IO_COMPLETION && InterlockedCompareExchange(&g_apc_ran, 0, 0) == 1,
+                      "T-4 MWMO_ALERTABLE(n=%d) r=0x%lx apc=%ld", with_h, r, g_apc_ran);
+            }
+        }
+        CloseHandle(self_thr);
+    }
     CloseHandle(ev); CloseHandle(start_ev); CloseHandle(stop_ev);
 
     /* 2d. GetMessageW with short SetTimer (10 ms) over 12 ticks: must not systematically overshoot +1 ms/tick */
@@ -300,6 +369,18 @@ static void test_sj_inp_4(HWND hwnd)
     rid.dwFlags = RIDEV_REMOVE;
     rid.hwndTarget = NULL;
     CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid), "SJ-INP-4 unregister raw kbd");
+
+    /* 4c. RIDEV_NOLEGACY OFF: legacy WM_KEYDOWN + TranslateMessage -> WM_CHAR parity */
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    send_vk('D', TRUE);
+    send_vk('D', FALSE);
+    BOOL got_char = FALSE;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+        if (m.message == WM_KEYDOWN && m.wParam == 'D') TranslateMessage(&m);
+        if (m.message == WM_CHAR && (m.wParam == 'd' || m.wParam == 'D')) got_char = TRUE;
+        DispatchMessageW(&m);
+    }
+    CHECK(got_char, "SJ-INP-4 RIDEV_NOLEGACY OFF WM_CHAR 'd'/'D' missing");
 }
 
 /* ============================================================================

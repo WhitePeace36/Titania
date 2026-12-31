@@ -55,7 +55,6 @@ static uint32_t g_clip_rect_pid = 0;
 static DWORD g_clip_rect_wstyle = 0;
 static DWORD g_clip_rect_wexstyle = 0;
 static HWND g_clip_rect_act = nullptr;
-static HWND g_clip_rect_wparent = nullptr;
 static tt_window *g_clip_rect_cwin = nullptr;
 static struct tt_wl_window *g_clip_rect_cwl = nullptr;
 static RECT g_clip_rect_in = {};
@@ -71,13 +70,19 @@ static bool g_setpos_noop_clip = false;
 static RECT g_setpos_noop_crect = {};
 static uint64_t g_setpos_noop_xy = 0;
 static pthread_mutex_t pointer_mode_apply_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void clip_caches_invalidate_locked(void)
+{
+    __atomic_store_n(&g_clip_ver, __atomic_load_n(&g_clip_ver, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_clip_null_seq, __atomic_load_n(&g_clip_null_seq, __ATOMIC_RELAXED) + 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_clip_rect_ok, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_clip_rect_seq, __atomic_load_n(&g_clip_rect_seq, __ATOMIC_RELAXED) + 2u, __ATOMIC_RELEASE);
+}
 void tt_user32::pointer_mode_cache_invalidate_locked(void)
 {
     pm_cache.valid = false;
     pm_gen++;
-    __atomic_store_n(&g_clip_ver, __atomic_load_n(&g_clip_ver, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_clip_rect_ok, false, __ATOMIC_RELEASE);
+    clip_caches_invalidate_locked();
 }
 static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 {
@@ -147,8 +152,7 @@ void tt_user32::update_pointer_mode(void)
         if (lock && !prev_lock) set_pointer_locked(true);
         uint64_t gen = ++pm_gen;
         pm_cache.valid = false;
-        __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_clip_rect_ok, false, __ATOMIC_RELEASE);
+        clip_caches_invalidate_locked();
         pthread_mutex_unlock(&input_state_lock);
         if (lock && !prev_lock) { tt_wl_pointer_lock(true); wl_locked = true; }
         /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
@@ -1191,10 +1195,7 @@ static void shm_clip_sync_local(void)
         clip_rect = shm_cr;
         __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
     }
-    if (clip_diff) {
-        __atomic_store_n(&g_clip_ver, __atomic_load_n(&g_clip_ver, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_clip_rect_ok, false, __ATOMIC_RELEASE);
-    }
+    if (clip_diff) clip_caches_invalidate_locked();
     pthread_mutex_unlock(&input_state_lock);
 }
 static void shm_cur_write(LONG x, LONG y)
@@ -1733,10 +1734,7 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo, uint32_t tc
             clip_rect = shm_cr;
             __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
         }
-        if (clip_diff) {
-            __atomic_store_n(&g_clip_ver, __atomic_load_n(&g_clip_ver, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_clip_rect_ok, false, __ATOMIC_RELEASE);
-        }
+        if (clip_diff) clip_caches_invalidate_locked();
     }
     old = cursor_pos_get();
     if (v.right > v.left && v.bottom > v.top) {   /* an empty desktop (hotplug) has no bounds: std::clamp would abort */
@@ -1758,6 +1756,7 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo, uint32_t tc
         pctx == __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE)) {
         uint32_t ns = __atomic_load_n(&g_setpos_noop_seq, __ATOMIC_RELAXED);
         __atomic_store_n(&g_setpos_noop_seq, ns + 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&g_setpos_noop_topo, topo, __ATOMIC_RELAXED);
         __atomic_store_n(&g_setpos_noop_tctx, tctx, __ATOMIC_RELAXED);
         __atomic_store_n(&g_setpos_noop_pctx, pctx, __ATOMIC_RELAXED);
@@ -1837,12 +1836,13 @@ static WINAPI __attribute__((noinline, cold)) BOOL clip_cursor_noaccess(void)
 }
 static inline void clip_rect_cache_publish_locked(const RECT &in_r, const RECT &clamped_r, uint32_t topo, uint32_t tctx, uint32_t pctx, HWND act, bool hidden, tt_window *cwin, struct tt_wl_window *cwl)
 {
-    if (!topo || !clip_active || !pm_cache.valid ||
+    if (!topo || !clip_active || !pm_cache.valid || (cwin && cwin->parent) ||
         topo != __atomic_load_n(&monitor_topology_id, __ATOMIC_ACQUIRE) ||
         pctx != __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE))
         return;
     uint32_t cs = __atomic_load_n(&g_clip_rect_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&g_clip_rect_seq, cs + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&g_clip_rect_topo, topo, __ATOMIC_RELAXED);
     __atomic_store_n(&g_clip_rect_tctx, tctx, __ATOMIC_RELAXED);
     __atomic_store_n(&g_clip_rect_pctx, pctx, __ATOMIC_RELAXED);
@@ -1864,7 +1864,6 @@ static inline void clip_rect_cache_publish_locked(const RECT &in_r, const RECT &
         __atomic_store_n(&g_clip_rect_wexstyle, cwin->exstyle, __ATOMIC_RELAXED);
         __atomic_store_n(&g_clip_rect_wfs, cwin->fullscreen, __ATOMIC_RELAXED);
         __atomic_store_n(&g_clip_rect_wcf, __atomic_load_n(&cwin->custom_frame, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_clip_rect_wparent, cwin->parent, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_clip_rect_ok, true, __ATOMIC_RELAXED);
     __atomic_store_n(&g_clip_rect_seq, cs + 2u, __ATOMIC_RELEASE);
@@ -1990,11 +1989,10 @@ static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
 static WINAPI TT_NOSP BOOL tt_ClipCursor(const RECT *r)
 {
     if (r) {
-        NTSTATUS pst = 0;
-        if (__builtin_expect(!tt_probe_read_range(r, sizeof(RECT), &pst), 0))
-            return clip_cursor_noaccess();
         RECT c;
-        memcpy(&c, r, sizeof c);
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_read_val(r, &c, &pst), 0))
+            return clip_cursor_noaccess();
         if (__builtin_expect(c.left > c.right || c.top > c.bottom, 0) && !__builtin_expect(tt_debug, 0))
             return TRUE;
         uint32_t s1 = __atomic_load_n(&g_clip_rect_seq, __ATOMIC_ACQUIRE);
@@ -2019,7 +2017,6 @@ static WINAPI TT_NOSP BOOL tt_ClipCursor(const RECT *r)
             DWORD c_wexstyle = __atomic_load_n(&g_clip_rect_wexstyle, __ATOMIC_RELAXED);
             bool c_wfs      = __atomic_load_n(&g_clip_rect_wfs, __ATOMIC_RELAXED);
             bool c_wcf      = __atomic_load_n(&g_clip_rect_wcf, __ATOMIC_RELAXED);
-            HWND c_wparent  = __atomic_load_n(&g_clip_rect_wparent, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (s1 == __atomic_load_n(&g_clip_rect_seq, __ATOMIC_RELAXED) &&
                 c_in.left == c.left && c_in.top == c.top && c_in.right == c.right && c_in.bottom == c.bottom &&
@@ -2039,7 +2036,8 @@ static WINAPI TT_NOSP BOOL tt_ClipCursor(const RECT *r)
                 tt_window *cwin = wl ? cw : NULL;
                 bool win_ok = (cwin == c_cwin && wl == c_cwl);
                 if (win_ok && cwin) {
-                    win_ok = __atomic_load_n(&cwin->rect.left, __ATOMIC_RELAXED) == c_wrect.left &&
+                    win_ok = !cwin->parent &&
+                             __atomic_load_n(&cwin->rect.left, __ATOMIC_RELAXED) == c_wrect.left &&
                              __atomic_load_n(&cwin->rect.top, __ATOMIC_RELAXED) == c_wrect.top &&
                              __atomic_load_n(&cwin->rect.right, __ATOMIC_RELAXED) == c_wrect.right &&
                              __atomic_load_n(&cwin->rect.bottom, __ATOMIC_RELAXED) == c_wrect.bottom &&
@@ -2049,8 +2047,7 @@ static WINAPI TT_NOSP BOOL tt_ClipCursor(const RECT *r)
                              __atomic_load_n(&cwin->client.bottom, __ATOMIC_RELAXED) == c_wclient.bottom &&
                              cwin->style == c_wstyle && cwin->exstyle == c_wexstyle &&
                              cwin->fullscreen == c_wfs &&
-                             __atomic_load_n(&cwin->custom_frame, __ATOMIC_ACQUIRE) == c_wcf &&
-                             cwin->parent == c_wparent;
+                             __atomic_load_n(&cwin->custom_frame, __ATOMIC_ACQUIRE) == c_wcf;
                 }
                 if (win_ok && shm_clip_matches(true, c_clamped, c_pid) && shm_cur_in_sync()) {
                     POINT cur = cursor_pos_get();

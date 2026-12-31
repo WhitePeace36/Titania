@@ -1797,7 +1797,9 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         on_idle.held(idle_s);
         tt_nosuspend_leave();
     }
-    uint64_t deadline = (ms == INFINITE) ? ~0ull : (ms == 0 ? 0ull : now_100ns() + (uint64_t)ms * 10000ull);
+    uint64_t cur0 = (ms == INFINITE || ms == 0) ? 0ull : now_100ns();
+    uint64_t deadline = (ms == INFINITE) ? ~0ull : (ms == 0 ? 0ull : cur0 + (uint64_t)ms * 10000ull);
+    bool first = true;
     DWORD r;
     for (;;) {
         uint64_t target = deadline;
@@ -1808,9 +1810,10 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         if (target == ~0ull) rem_100ns = ~0ull;
         else if (target == 0) rem_100ns = 0;
         else {
-            uint64_t cur = now_100ns();
+            uint64_t cur = (first && cur0) ? cur0 : now_100ns();
             rem_100ns = target > cur ? (target - cur) : 0;
         }
+        first = false;
         if (!all && msgwait_ready()) {
             /* Win11 26100 (msgqueue.c:236): a waiting message is reported before a signalled object and before APCs */
             r = WAIT_OBJECT_0 + n;
@@ -1901,7 +1904,10 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
             }
             if (!ready && !msgwait_ready_ex(false)) continue;   /* only Titania's own */
         }
-        if (r == WAIT_TIMEOUT && timer_cut) continue;
+        if (r == WAIT_TIMEOUT && timer_cut) {
+            if (all && now_100ns() >= tdue) (void)queue_wake_bits(q);   /* advance timers_seen so MWMO_WAITALL never busy-spins on expired tdue */
+            continue;
+        }
         break;
     }
     on_unwind.back();
