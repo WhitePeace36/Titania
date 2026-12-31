@@ -6275,7 +6275,7 @@ extern "C" WINAPI TT_NOSP void *tt_LocalFree(void *h)
     }
     return local_free_handle(h);
 }
-WINAPI __attribute__((no_stack_protector)) void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
+WINAPI TT_NOSP void *tt_local_alloc(size_t n, bool zero) { return tt_heap_alloc_ms(n, zero); }
 static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
 {
     void *p = NULL;

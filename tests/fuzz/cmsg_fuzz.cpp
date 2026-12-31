@@ -51,7 +51,7 @@ void *tt_builtin_lookup(const char *dll, const char *fn)
 }
 bool tt_mem_readable(const void *p, size_t n) { return p != nullptr; }
 void tt_heap_free(void *p) { free(p); }
-void *tt_local_alloc(size_t n, bool zero) { return zero ? calloc(1, n ? n : 1) : malloc(n ? n : 1); }
+WINAPI void *tt_local_alloc(size_t n, bool zero) { return zero ? calloc(1, n ? n : 1) : malloc(n ? n : 1); }
 void tt_log(const char *fmt, ...) { (void)fmt; }
 size_t tt_wcslen(const WCHAR *w) { size_t n = 0; while (w[n]) n++; return n; }
 char *tt_w2u(const WCHAR *w, int len)

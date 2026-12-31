@@ -73,7 +73,7 @@ WEAK void *tt_heap_alloc(size_t n, bool zero) { return zero ? calloc(1, n ? n : 
 WEAK void *tt_heap_realloc(void *p, size_t n, bool) { return realloc(p, n ? n : 1); }
 WEAK void tt_heap_free(void *p) { free(p); }
 WEAK size_t tt_heap_size(const void *) { return 0; }
-WEAK void *tt_local_alloc(size_t n, bool zero) { return tt_heap_alloc(n, zero); }
+WEAK WINAPI void *tt_local_alloc(size_t n, bool zero) { return tt_heap_alloc(n, zero); }
 WEAK bool tt_mem_readable(const void *p, size_t) { return p != nullptr; }
 WEAK bool tt_mem_writable(void *p, size_t) { return p != nullptr; }
 
@@ -192,7 +192,7 @@ WEAK char *tt_w2a(const WCHAR *w, int len, unsigned cp)
 }
 WEAK bool tt_cp_ascii(unsigned) { return true; }
 WEAK bool tt_str_ascii(const char *s) { for (; *s; s++) if ((uint8_t)*s >= 0x80) return false; return true; }
-WEAK bool tt_acp_lead(unsigned char) { return false; }
+WEAK WINAPI bool tt_acp_lead(unsigned char) { return false; }
 WEAK bool tt_acp_dbcs(void) { return false; }
 
 /* ---- paths: Windows paths are Unix paths here ---- */
@@ -299,5 +299,5 @@ WEAK extern "C" WINAPI void tt_undo_back(uintptr_t self, bool pop)
 /* nls.cpp's names, Latin-1; loader.cpp's and actctx.cpp's: all code is the runtime's, no other version is told */
 WEAK WCHAR tt_upcase16(WCHAR c) { return c < 0x80 ? (WCHAR)toupper(c) : (c >= 0xE0 && c <= 0xFE && c != 0xF7) ? (WCHAR)(c - 0x20) : c; }
 WEAK bool tt_name_eq(const char *a, size_t na, const char *b, size_t nb) { return na == nb && !strncasecmp(a, b, na); }
-WEAK bool tt_code_is_titania(const void *) { return true; }
+WEAK WINAPI bool tt_code_is_titania(const void *) { return true; }
 WEAK tt_version3 tt_told_version;
