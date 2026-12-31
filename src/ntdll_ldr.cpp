@@ -1673,8 +1673,10 @@ static WINAPI NTSTATUS tt_LdrFindCreateProcessManifest(ULONG flags, LDR_OUT_OF_P
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_LdrAccessOutOfProcessResource(ULONG flags, LDR_OUT_OF_PROCESS_IMAGE_ *image,
-                                                        const tt_pe_res_data *entry, uint64_t *out_addr, ULONG *out_size)
+extern "C" WINAPI bool tt_res_resolve_module_ms(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out);   /* loader_api.cpp */
+
+static WINAPI TT_NOSP NTSTATUS tt_LdrAccessOutOfProcessResource(ULONG flags, LDR_OUT_OF_PROCESS_IMAGE_ *image,
+                                                                const tt_pe_res_data *entry, uint64_t *out_addr, ULONG *out_size)
 {
     NTSTATUS pst = 0;
     if (flags != 0) return ST_INVALID_PARAMETER;
@@ -1695,7 +1697,7 @@ static WINAPI NTSTATUS tt_LdrAccessOutOfProcessResource(ULONG flags, LDR_OUT_OF_
     uint8_t *base = nullptr;
     size_t img_size = 0;
     bool raw_file = false;
-    if (!tt_res_resolve_module((HMODULE)(uintptr_t)img_snap.DllHandle, &base, &img_size, &raw_file))
+    if (!tt_res_resolve_module_ms((HMODULE)(uintptr_t)img_snap.DllHandle, &base, &img_size, &raw_file))
         return ST_RESOURCE_DATA_NOT_FOUND;
     tt_pe_res_ctx ctx{ base, base, img_size, img_size, raw_file };
     size_t data_off = 0;
@@ -1840,7 +1842,7 @@ extern "C" void tt_alt_res_unload(HMODULE h)
 
 /* NLS2-2 (Win11 26100 RUN23 GI 4): resolve MUI satellite for resource lookup on a module with a MUI config.
  * Returns true with *out_alt on hit; false with *out_err = 15100 (first miss) or 15105 (cached miss). */
-extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DWORD *out_err)
+extern "C" WINAPI bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DWORD *out_err)
 {
     if (out_alt) *out_alt = nullptr;
     if (out_err) *out_err = 0;
@@ -1927,7 +1929,7 @@ extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DW
 }
 
 /* NLS2-2: check if a resource data entry pointer `res` belongs to one of `h`'s loaded MUI satellites. */
-extern "C" bool tt_alt_res_find_entry(HMODULE h, const void *res, uint8_t **out_base, size_t *out_size, bool *out_raw)
+extern "C" WINAPI bool tt_alt_res_find_entry(HMODULE h, const void *res, uint8_t **out_base, size_t *out_size, bool *out_raw)
 {
     if (!h || !res) return false;
     uintptr_t p = (uintptr_t)res;
@@ -2481,7 +2483,7 @@ pthread_mutex_t g_ldr_opt_mu = PTHREAD_MUTEX_INITIALIZER;
 constexpr NTSTATUS ST_OBJECT_NAME_NOT_FOUND_ = (NTSTATUS)0xC0000034;
 constexpr NTSTATUS ST_PROCEDURE_NOT_FOUND_   = (NTSTATUS)0xC000007A;
 
-bool pe_get_image_info(HMODULE h, SIZE_T *img_size, void **res_dir, ULONG *res_size)
+WINAPI bool pe_get_image_info(HMODULE h, SIZE_T *img_size, void **res_dir, ULONG *res_size)
 {
     if (img_size) *img_size = 0;
     if (res_dir) *res_dir = nullptr;
@@ -3044,7 +3046,7 @@ static WINAPI BOOLEAN tt_LdrRscIsTypeExist(HMODULE dll, ULONG_PTR type, ULONG fl
     return tt_loader::ldr_find_resource_dir(dll, path, 1, &dir) == ST_SUCCESS ? TRUE : FALSE;
 }
 
-static WINAPI NTSTATUS tt_LdrpResGetMappingSize(HMODULE dll, SIZE_T *size, ULONG flags, BOOLEAN is_datafile)
+static WINAPI TT_NOSP NTSTATUS tt_LdrpResGetMappingSize(HMODULE dll, SIZE_T *size, ULONG flags, BOOLEAN is_datafile)
 {
     (void)flags; (void)is_datafile;
     NTSTATUS pst = 0;
@@ -3056,8 +3058,8 @@ static WINAPI NTSTATUS tt_LdrpResGetMappingSize(HMODULE dll, SIZE_T *size, ULONG
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_LdrpResGetResourceDirectory(HMODULE dll, SIZE_T size, ULONG flags,
-                                                      void **res_dir, void **out_header)
+static WINAPI TT_NOSP NTSTATUS tt_LdrpResGetResourceDirectory(HMODULE dll, SIZE_T size, ULONG flags,
+                                                              void **res_dir, void **out_header)
 {
     (void)size; (void)flags;
     NTSTATUS pst = 0;

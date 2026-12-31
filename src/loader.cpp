@@ -12157,7 +12157,7 @@ std::vector<deferred_iat_slot> *defer_exe_iat_out = nullptr;   /* tt_loader_lock
 
 /* Query one 4 KiB page's live protection via tt_virtual_query (TEB-less safe, lock-free on MEM_IMAGE).
  * Returns false if the page is no longer a committed, accessible page of the original EXE image. */
-bool deferred_iat_page_prot(uintptr_t page, void *exe_base, int *restore_prot, bool *already_rw)
+bool deferred_iat_page_prot(uintptr_t page, void *exe_base, int *restore_prot, bool *already_rw, uintptr_t *region_end = nullptr)
 {
     struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
     static_assert(sizeof(MBI_) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION ABI");
@@ -12175,6 +12175,10 @@ bool deferred_iat_page_prot(uintptr_t page, void *exe_base, int *restore_prot, b
     if (base_p & 0xF0u) lp |= PROT_EXEC;
     *restore_prot = lp;
     *already_rw = rw;
+    if (region_end) {
+        uintptr_t b = (uintptr_t)mbi.Base;
+        *region_end = (mbi.Size <= UINTPTR_MAX - b) ? (b + mbi.Size) : UINTPTR_MAX;
+    }
     return true;
 }
 
@@ -12185,32 +12189,62 @@ void commit_deferred_iat_slots(const std::vector<deferred_iat_slot> &slots, void
     for (size_t i = 0; i < n; ) {
         uintptr_t lo = (uintptr_t)slots[i].iat & ~(uintptr_t)0xFFFu;
         uintptr_t hi = ((uintptr_t)slots[i].iat + sizeof(PE_ULONG_PTR) - 1) & ~(uintptr_t)0xFFFu;
-        size_t j = i + 1;
-        while (j < n && lo == hi) {
-            uintptr_t jlo = (uintptr_t)slots[j].iat & ~(uintptr_t)0xFFFu;
-            uintptr_t jhi = ((uintptr_t)slots[j].iat + sizeof(PE_ULONG_PTR) - 1) & ~(uintptr_t)0xFFFu;
-            if (jlo != lo || jhi != lo) break;
-            j++;
-        }
-        int prot_lo = 0, prot_hi = 0;
-        bool rw_lo = false, rw_hi = false;
-        if (!deferred_iat_page_prot(lo, exe_base, &prot_lo, &rw_lo)) { i = j; continue; }
-        if (hi != lo && !deferred_iat_page_prot(hi, exe_base, &prot_hi, &rw_hi)) { i = j; continue; }
-        bool chg_lo = !rw_lo, chg_hi = (hi != lo && !rw_hi);
-        if (chg_lo && mprotect((void *)lo, 0x1000u, PROT_READ | PROT_WRITE) != 0) { i = j; continue; }
-        if (chg_hi && mprotect((void *)hi, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
-            if (chg_lo) mprotect((void *)lo, 0x1000u, prot_lo);
-            i = j;
+        int prot = 0;
+        bool rw = false;
+        uintptr_t reg_end = 0;
+        if (!deferred_iat_page_prot(lo, exe_base, &prot, &rw, &reg_end)) { i++; continue; }
+        /* Rare page-straddling slot crossing a protection/region boundary: handle its two pages directly. */
+        if (hi != lo && hi >= reg_end) {
+            int prot_hi = 0;
+            bool rw_hi = false;
+            if (!deferred_iat_page_prot(hi, exe_base, &prot_hi, &rw_hi)) { i++; continue; }
+            bool chg_lo = !rw, chg_hi = !rw_hi;
+            if (chg_lo && mprotect((void *)lo, 0x1000u, PROT_READ | PROT_WRITE) != 0) { i++; continue; }
+            if (chg_hi && mprotect((void *)hi, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
+                if (chg_lo) mprotect((void *)lo, 0x1000u, prot);
+                i++;
+                continue;
+            }
+            PE_ULONG_PTR cur = 0;
+            memcpy(&cur, slots[i].iat, sizeof cur);
+            if (cur == slots[i].orig)
+                memcpy(slots[i].iat, &slots[i].fn, sizeof slots[i].fn);
+            if (chg_hi) mprotect((void *)hi, 0x1000u, prot_hi);
+            if (chg_lo) mprotect((void *)lo, 0x1000u, prot);
+            i++;
             continue;
         }
+        /* Coalesce contiguous same-protection IAT pages into one mprotect pair instead of 2 per 4 KiB page. */
+        if (hi > UINTPTR_MAX - 0x1000u) { i++; continue; }
+        uintptr_t run_lo = lo;
+        uintptr_t run_end = hi + 0x1000u;
+        size_t j = i + 1;
+        while (j < n) {
+            uintptr_t jlo = (uintptr_t)slots[j].iat & ~(uintptr_t)0xFFFu;
+            uintptr_t jhi = ((uintptr_t)slots[j].iat + sizeof(PE_ULONG_PTR) - 1) & ~(uintptr_t)0xFFFu;
+            if (jlo < run_lo || jlo > run_end || jhi > UINTPTR_MAX - 0x1000u) break;
+            if (jhi >= reg_end) {
+                /* Extend across adjacent VM regions only when the next page(s) have identical protection. */
+                uintptr_t check_page = (jlo >= reg_end) ? jlo : jhi;
+                int nprot = 0;
+                bool nrw = false;
+                uintptr_t nreg_end = 0;
+                if (!deferred_iat_page_prot(check_page, exe_base, &nprot, &nrw, &nreg_end) || nprot != prot || nrw != rw || jhi >= nreg_end)
+                    break;
+                reg_end = nreg_end;
+            }
+            if (jhi + 0x1000u > run_end) run_end = jhi + 0x1000u;
+            j++;
+        }
+        size_t run_len = (size_t)(run_end - run_lo);
+        if (!rw && mprotect((void *)run_lo, run_len, PROT_READ | PROT_WRITE) != 0) { i = j; continue; }
         for (size_t k = i; k < j; k++) {
             PE_ULONG_PTR cur = 0;
             memcpy(&cur, slots[k].iat, sizeof cur);
             if (cur == slots[k].orig)
                 memcpy(slots[k].iat, &slots[k].fn, sizeof slots[k].fn);
         }
-        if (chg_hi) mprotect((void *)hi, 0x1000u, prot_hi);
-        if (chg_lo) mprotect((void *)lo, 0x1000u, prot_lo);
+        if (!rw) mprotect((void *)run_lo, run_len, prot);
         i = j;
     }
 }

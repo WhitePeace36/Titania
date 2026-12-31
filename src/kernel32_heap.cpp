@@ -3994,7 +3994,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     return h;
 }
 
-static __attribute__((noinline, cold)) xheap *process_heap_init(void)
+static WINAPI __attribute__((noinline, cold)) xheap *process_heap_init(void)
 {
     pthread_mutex_lock(&ph_init_lock);
     xheap *h = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
@@ -5377,7 +5377,7 @@ static void lfh_walk_slot(const xheap *h, lfh_slab *s, uint32_t slot_idx, uint32
     e->wFlags = busy ? PROCESS_HEAP_ENTRY_BUSY_ : 0;
     memset(&e->Block, 0, sizeof e->Block);
 }
-static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out)
+static WINAPI BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out)
 {
     if (is_lfh_out) *is_lfh_out = false;
     xheap *h = xheap_lookup(heap);
@@ -5860,9 +5860,8 @@ static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const vo
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
-static bool heap_user_info_get_val(const void *p, void **out_val, ULONG *out_flags)
+static WINAPI __attribute__((noinline, cold)) bool heap_user_info_get_val_slow(const void *p, void **out_val, ULONG *out_flags)
 {
-    if (!heap_user_info_maybe(p)) return false;
     bool found = false;
     heap_user_info_ info = {};
     pthread_mutex_lock(&g_heap_meta_lock);
@@ -5883,6 +5882,12 @@ static bool heap_user_info_get_val(const void *p, void **out_val, ULONG *out_fla
         if (out_flags) *out_flags = info.flags;
     }
     return found;
+}
+
+static inline __attribute__((always_inline)) bool heap_user_info_get_val(const void *p, void **out_val, ULONG *out_flags)
+{
+    if (__builtin_expect(!heap_user_info_maybe(p), 1)) return false;
+    return heap_user_info_get_val_slow(p, out_val, out_flags);
 }
 
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_detach_inline_slow(const void *p)
@@ -6058,7 +6063,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlUnlockHeap(HANDLE h)
 static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { tt::KeepLastError keep; return (ULONG)tt_HeapCompact(h, f); }
 static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { tt::KeepLastError keep; return (BOOLEAN)tt_HeapValidate(h, f, p); }
 
-static WINAPI NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
 {
     NTSTATUS pst = 0;
     if (!entry_ptr) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
@@ -6284,9 +6289,9 @@ static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entr
 static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
 alignas(32) static mem_entry mem_free_sentinels[2];   /* &mem_free_sentinels[1] has non-zero low 16 bits and bit 0 clear */
 static tt::FastRwLock mem_handle_lock;
-static inline void mem_handles_rdlock(void) { tt_fast_rwlock_rdlock_ns(&mem_handle_lock); }
-static inline void mem_handles_wrlock(void) { tt_fast_rwlock_wrlock_ns(&mem_handle_lock); }
-static inline void mem_handles_unlock(void) { tt_fast_rwlock_unlock_ns(&mem_handle_lock); }
+static inline __attribute__((always_inline)) void mem_handles_rdlock(void) { tt_fast_rwlock_rdlock_ns(&mem_handle_lock); }
+static inline __attribute__((always_inline)) void mem_handles_wrlock(void) { tt_fast_rwlock_wrlock_ns(&mem_handle_lock); }
+static inline __attribute__((always_inline)) void mem_handles_unlock(void) { tt_fast_rwlock_unlock_ns(&mem_handle_lock); }
 
 /* could h be a moveable handle (by its alignment)? Fixed pointers never are. */
 static inline bool mem_handle_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == sizeof(void *); }
@@ -6306,7 +6311,7 @@ static inline mem_entry *mem_from_handle(const void *h)
 static inline bool mem_fixed_valid(const void *p)
 {
     size_t w;
-    if (!mem_ptr_shaped(p) || (uintptr_t)p < 0x10000 || !tt_peek_word((const size_t *)p - 1, &w)) return false;
+    if (!mem_ptr_shaped(p) || (uintptr_t)p < 0x10000 || !peek_inline((const size_t *)p - 1, &w)) return false;
     if (w == heap_magic(p) || xh_match_live(p, w)) return true;   /* (a private heap's block too) */
     size_t sz = w & ~(size_t)7;
     return !((uintptr_t)p & 15) && sz >= 32 && (uint64_t)sz <= ((uint64_t)1 << 40);
@@ -6885,7 +6890,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
 }
 /* LocalFlags / GlobalFlags: the lock count and the discard state of a moveable handle, 0 for a
  * fixed block */
-static UINT mem_flags(void *h)
+static WINAPI TT_NOSP UINT mem_flags(void *h)
 {
     if (!mem_handle_shaped(h)) {
         if (mem_fixed_valid(h)) return 0;
@@ -6905,11 +6910,11 @@ static UINT mem_flags(void *h)
     if (r == GMEM_INVALID_HANDLE_) tt_set_last_error(ERROR_INVALID_HANDLE);
     return r;
 }
-static WINAPI UINT tt_GlobalFlags(void *h) { return mem_flags(h); }
-static WINAPI UINT tt_LocalFlags(void *h)
+static WINAPI TT_NOSP UINT tt_GlobalFlags(void *h) { return mem_flags(h); }
+static WINAPI TT_NOSP UINT tt_LocalFlags(void *h)
 {
     size_t w;
-    if (!h || (mem_ptr_shaped(h) && ((uintptr_t)h < 0x10000 || !tt_peek_word((const size_t *)h - 1, &w)))) {
+    if (!h || (mem_ptr_shaped(h) && ((uintptr_t)h < 0x10000 || !peek_inline((const size_t *)h - 1, &w)))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return GMEM_INVALID_HANDLE_;
     }
@@ -6918,7 +6923,7 @@ static WINAPI UINT tt_LocalFlags(void *h)
 }
 /* LocalHandle / GlobalHandle: the handle of a block: the moveable handle whose block starts at p
  * (looked up in the block hash), else p itself when it is a fixed block */
-static void *mem_handle_lookup(const void *p)
+static WINAPI TT_NOSP void *mem_handle_lookup(const void *p)
 {
     if (!p || !mem_ptr_shaped(p)) return NULL;
     void *uval = NULL; ULONG uflags = 0;
@@ -6932,15 +6937,15 @@ static void *mem_handle_lookup(const void *p)
     if (!h && mem_fixed_valid(p)) h = (void *)p;
     return h;
 }
-static WINAPI void *tt_LocalHandle(const void *p)
+static WINAPI TT_NOSP void *tt_LocalHandle(const void *p)
 {
     if (!p) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     if (void *h = mem_handle_lookup(p)) return h;
     size_t w;
-    tt_set_last_error((mem_ptr_shaped(p) && ((uintptr_t)p < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)p - 1, &w))) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_HANDLE);
+    tt_set_last_error((mem_ptr_shaped(p) && ((uintptr_t)p < 2 * sizeof(size_t) || !peek_inline((const size_t *)p - 1, &w))) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_HANDLE);
     return NULL;
 }
-static WINAPI void *tt_GlobalHandle(const void *p)
+static WINAPI TT_NOSP void *tt_GlobalHandle(const void *p)
 {
     if (void *h = mem_handle_lookup(p)) return h;
     tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -7025,7 +7030,7 @@ static WINAPI SIZE_T tt_LocalCompact(UINT minfree)
     if (minfree > 0 && avail < (SIZE_T)minfree) avail = tt_HeapCompact(h, 0);
     return avail;
 }
-static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n)
+static WINAPI TT_NOSP SIZE_T tt_LocalShrink(void *h, UINT n)
 {
     if (h && !mem_handle_shaped(h) && !mem_fixed_valid(h)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);

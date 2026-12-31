@@ -1232,18 +1232,29 @@ static WINAPI __attribute__((noinline, cold)) acp_ctype *build_acp_ctype()
     if (!acp_ctype_tab.compare_exchange_strong(expected, c, std::memory_order_acq_rel)) { free(c); c = expected; }
     return c;
 }
-static inline acp_ctype *acp_ct() { acp_ctype *c = acp_ctype_tab.load(std::memory_order_acquire); return c ? c : build_acp_ctype(); }
-unsigned char tt_acp_upper(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->up[b] : (unsigned char)tt_ascii_toupper(b); }
-unsigned char tt_acp_lower(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->lo[b] : (unsigned char)tt_ascii_tolower(b); }
-WINAPI __attribute__((no_stack_protector)) unsigned tt_acp_class(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->cls[b] : 0; }
-/* CharUpperA / CharLowerA / CharUpperBuffA / CharLowerBuffA on an ANSI string: double-byte characters stay */
-void tt_acp_case(char *s, size_t n, bool upper)
+static inline __attribute__((always_inline)) acp_ctype *acp_ct() { acp_ctype *c = acp_ctype_tab.load(std::memory_order_acquire); return c ? c : build_acp_ctype(); }
+static inline __attribute__((always_inline)) unsigned char acp_upper_inline(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->up[b] : (unsigned char)tt_ascii_toupper(b); }
+static inline __attribute__((always_inline)) unsigned char acp_lower_inline(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->lo[b] : (unsigned char)tt_ascii_tolower(b); }
+static inline __attribute__((always_inline)) void acp_case_inline(char *s, size_t n, bool upper)
 {
+    if (!n) return;
+    acp_ctype *c = acp_ct();
+    const uint8_t *tab = c ? (upper ? c->up : c->lo) : nullptr;
     for (size_t i = 0; i < n; i++) {
         unsigned char b = (unsigned char)s[i];
         if (tt_acp_lead(b)) { i++; continue; }
-        s[i] = (char)(upper ? tt_acp_upper(b) : tt_acp_lower(b));
+        s[i] = (char)(tab ? tab[b] : (unsigned char)(upper ? tt_ascii_toupper(b) : tt_ascii_tolower(b)));
     }
+}
+unsigned char tt_acp_upper(unsigned char b) { return acp_upper_inline(b); }
+unsigned char tt_acp_lower(unsigned char b) { return acp_lower_inline(b); }
+WINAPI __attribute__((no_stack_protector)) unsigned tt_acp_class(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->cls[b] : 0; }
+/* CharUpperA / CharLowerA / CharUpperBuffA / CharLowerBuffA on an ANSI string: double-byte characters stay */
+void tt_acp_case(char *s, size_t n, bool upper) { acp_case_inline(s, n, upper); }
+extern "C" {
+WINAPI __attribute__((no_stack_protector)) unsigned char tt_acp_upper_ms(unsigned char b) { return acp_upper_inline(b); }
+WINAPI __attribute__((no_stack_protector)) unsigned char tt_acp_lower_ms(unsigned char b) { return acp_lower_inline(b); }
+WINAPI __attribute__((no_stack_protector)) void tt_acp_case_ms(char *s, size_t n, bool upper) { acp_case_inline(s, n, upper); }
 }
 
 /* ---------------------------------------------------------------- the process's code pages */

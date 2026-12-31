@@ -3740,7 +3740,7 @@ static bool res_astr_readable(LPCSTR s)
 static inline RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *faulted = nullptr)
 { return tt_pe_res_find(c, dir_off, id, faulted); }
 /* the image base of a module or datafile handle and its size */
-static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
+static WINAPI uint8_t *res_image(HMODULE h, size_t *size = nullptr)
 {
     if ((uintptr_t)h & 3) {   /* a datafile: its size as mapped, from its record (review 116 F1: not from its header) */
         uint8_t *b = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
@@ -3778,13 +3778,24 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
 }
 static inline bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file = false)
 { return tt_pe_res_root_at(base, size, c, raw_file); }
-static bool res_root(HMODULE h, res_ctx *c)
+static WINAPI bool res_root(HMODULE h, res_ctx *c)
 {
     size_t size = 0;
     uint8_t *base = res_image(h, &size);
     return base && res_root_at(base, size, c, ((uintptr_t)h & 3u) == 1u);
 }
 extern "C" bool tt_res_resolve_module(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
+{
+    if (!h) return false;
+    size_t sz = 0;
+    uint8_t *b = res_image(h, &sz);
+    if (!b || !sz) return false;
+    if (base_out) *base_out = b;
+    if (size_out) *size_out = sz;
+    if (raw_file_out) *raw_file_out = (((uintptr_t)h & 3u) == 1u);
+    return true;
+}
+extern "C" WINAPI TT_NOSP bool tt_res_resolve_module_ms(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
 {
     if (!h) return false;
     size_t sz = 0;
@@ -3816,7 +3827,7 @@ const char *tt_main_manifest(size_t *len)
     *len = d->Size;
     return (const char *)c.base + d->OffsetToData;
 }
-static __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, NTSTATUS st, DWORD err, const void *ra)
+static WINAPI __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, NTSTATUS st, DWORD err, const void *ra)
 {
     if (!tt_debug || tt_code_is_titania(ra)) return;
     static unsigned fr_fail_n[64];
@@ -3831,7 +3842,7 @@ static __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h, LPCWST
              (unsigned)lang, (unsigned)st, (unsigned)err, c);
 }
 /* NLS2-2: check whether a module has a valid "MUI" (#1) RC_CONFIG resource (signature 0xFECDFECD). */
-static bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, size_t fallback_cap = 0)
+static WINAPI bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, size_t fallback_cap = 0)
 {
     static const WCHAR kMui[] = { 'M', 'U', 'I', 0 };
     void *r = NULL;
@@ -3874,25 +3885,37 @@ extern "C" bool tt_res_mui_config(HMODULE h, WCHAR *fallback_buf, size_t fallbac
     res_ctx c;
     return res_root(h, &c) && res_has_mui_config(c, fallback_buf, fallback_cap);
 }
-extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DWORD *out_err);   /* ntdll_ldr.cpp */
-extern "C" bool tt_alt_res_find_entry(HMODULE h, const void *res, uint8_t **out_base, size_t *out_size, bool *out_raw);
+extern "C" WINAPI bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DWORD *out_err);   /* ntdll_ldr.cpp */
+extern "C" WINAPI bool tt_alt_res_find_entry(HMODULE h, const void *res, uint8_t **out_base, size_t *out_size, bool *out_raw);
 
-static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
+static WINAPI __attribute__((noinline, cold)) HANDLE find_res_mui_slow(HMODULE h, const res_ctx &c, LPCWSTR type, LPCWSTR name, WORD lang, DWORD *mui_err_out)
+{
+    if (!res_has_mui_config(c)) return NULL;
+    HMODULE real_h = h ? h : peb_image_base();
+    HMODULE alt = NULL;
+    DWORD mui_err = 0;
+    if (tt_alt_res_resolve(real_h, lang, &alt, &mui_err) && alt) {
+        res_ctx ac;
+        void *r = NULL;
+        if (res_root(alt, &ac) && res_locate(&ac, type, name, lang, 3, false, &r) == 0)
+            return r;
+    } else if (mui_err) {
+        *mui_err_out = mui_err;
+    }
+    return NULL;
+}
+
+static WINAPI TT_NOSP HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
 {
     void *r = NULL;
     res_ctx c;
     bool have = res_root(h, &c);
     NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, 3, false, &r);
     if (!st) return r;
-    if (have && st != (NTSTATUS)0xC0000005 && st != (NTSTATUS)0xC000000D && res_has_mui_config(c)) {
-        HMODULE real_h = h ? h : peb_image_base();
-        HMODULE alt = NULL;
+    if (have && st != (NTSTATUS)0xC0000005 && st != (NTSTATUS)0xC000000D) {
         DWORD mui_err = 0;
-        if (tt_alt_res_resolve(real_h, lang, &alt, &mui_err) && alt) {
-            res_ctx ac;
-            if (res_root(alt, &ac) && res_locate(&ac, type, name, lang, 3, false, &r) == 0)
-                return r;
-        } else if (mui_err) {
+        if (HANDLE mr = find_res_mui_slow(h, c, type, name, lang, &mui_err)) return mr;
+        if (mui_err) {
             tt_set_last_error(mui_err);
             return NULL;
         }
@@ -3913,7 +3936,7 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
 /* LDR_RESOURCE_INFO { Type, Name, Language } (ULONG_PTR, ULONG_PTR, ULONG). A NULL module has no
  * resources here (Wine: STATUS_RESOURCE_DATA_NOT_FOUND). */
 struct LDR_RESOURCE_INFO_ { ULONG_PTR Type, Name; ULONG Language; };
-static NTSTATUS ldr_find_impl(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
+static WINAPI NTSTATUS ldr_find_impl(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
 {
     if (!h) return RES_DATA_NOT_FOUND;
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
@@ -3981,7 +4004,7 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
     }
     return st;
 }
-static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
+static WINAPI TT_NOSP NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
 namespace tt_loader {
 NTSTATUS ldr_find_resource_dir(HMODULE h, const ULONG_PTR *path, ULONG level, void **out)
 {
@@ -4039,9 +4062,9 @@ static WINAPI HANDLE tt_FindResourceExA(HMODULE h, LPCSTR type, LPCSTR name, WOR
     if ((uintptr_t)name >> 16) free(wn);
     return r;
 }
-static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
+static WINAPI TT_NOSP HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
 static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type) { return tt_FindResourceExA(h, type, name, 0); }
-static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
+static WINAPI TT_NOSP HANDLE tt_LoadResource(HMODULE h, HANDLE res)
 {
     size_t size = 0;
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* Windows 26100 (oracle p13.res.load_null) */
@@ -4296,7 +4319,7 @@ static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR na
 static WINAPI BOOL tt_EnumResourceLanguagesA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p)
 { return tt_EnumResourceLanguagesExA(h, type, name, fn, p, 0, 0); }
 static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
-static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
+static WINAPI TT_NOSP DWORD tt_SizeofResource(HMODULE h, HANDLE res)
 {
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Windows 26100 (oracle p13.res.size_null) */
     size_t img_size = 0;

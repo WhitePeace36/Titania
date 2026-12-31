@@ -45,7 +45,7 @@ inline constexpr NTSTATUS TT_RES_NAME_NOT_FOUND = (NTSTATUS)0xC000008B;
 inline constexpr NTSTATUS TT_RES_LANG_NOT_FOUND = (NTSTATUS)0xC0000204;
 
 /* Page-striding fault-safe read probe (zero syscalls). Bounds-check against image size first. */
-static inline bool tt_pe_res_readable(const void *p, size_t n)
+static inline WINAPI __attribute__((no_stack_protector)) bool tt_pe_res_readable(const void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
@@ -67,7 +67,7 @@ static inline bool tt_pe_res_rva_in(size_t img_size, uint64_t off, uint64_t n)
 }
 
 /* Translate an RVA to a raw file offset inside a file-backed LOAD_LIBRARY_AS_DATAFILE mapping. */
-static inline bool tt_pe_res_rva_to_off(const uint8_t *base, size_t size, uint32_t rva, uint32_t need, size_t *off_out)
+static inline WINAPI __attribute__((no_stack_protector)) bool tt_pe_res_rva_to_off(const uint8_t *base, size_t size, uint32_t rva, uint32_t need, size_t *off_out)
 {
     if (!base || size < 0x40u || !tt_pe_res_readable(base, 0x40u)) return false;
     uint32_t e = 0;
@@ -85,7 +85,7 @@ static inline bool tt_pe_res_rva_to_off(const uint8_t *base, size_t size, uint32
     return true;
 }
 
-static inline bool tt_pe_res_data_off(const tt_pe_res_ctx &c, uint32_t rva, uint32_t need, size_t *off_out)
+static inline WINAPI __attribute__((no_stack_protector)) bool tt_pe_res_data_off(const tt_pe_res_ctx &c, uint32_t rva, uint32_t need, size_t *off_out)
 {
     if (c.raw_file) return tt_pe_res_rva_to_off(c.base, c.size, rva, need, off_out);
     if (!tt_pe_res_rva_in(c.size, rva, need)) return false;
@@ -93,7 +93,7 @@ static inline bool tt_pe_res_data_off(const tt_pe_res_ctx &c, uint32_t rva, uint
     return true;
 }
 
-static inline tt_pe_res_dir *tt_pe_res_dir_at(const tt_pe_res_ctx &c, uint32_t off, uint32_t *count_out)
+static inline WINAPI __attribute__((no_stack_protector)) tt_pe_res_dir *tt_pe_res_dir_at(const tt_pe_res_ctx &c, uint32_t off, uint32_t *count_out)
 {
     if (off > c.lim || c.lim - off < sizeof(tt_pe_res_dir)) return nullptr;
     if (!tt_pe_res_readable(c.root + off, sizeof(tt_pe_res_dir))) return nullptr;
@@ -108,7 +108,7 @@ static inline tt_pe_res_dir *tt_pe_res_dir_at(const tt_pe_res_ctx &c, uint32_t o
 }
 
 /* Counted UTF-16 resource name at name_field; snapshots length once into *len_out (no guest TOCTOU). */
-static inline const WORD *tt_pe_res_name_at(const tt_pe_res_ctx &c, uint32_t name_field, uint16_t *len_out = nullptr)
+static inline WINAPI __attribute__((no_stack_protector)) const WORD *tt_pe_res_name_at(const tt_pe_res_ctx &c, uint32_t name_field, uint16_t *len_out = nullptr)
 {
     size_t off = name_field & 0x7FFFFFFFu;
     if (off > c.lim || c.lim - off < 2u) return nullptr;
@@ -191,7 +191,7 @@ static inline bool tt_pe_res_entry_matches(const tt_pe_res_ctx &c, const tt_pe_r
     return true;
 }
 
-static inline tt_pe_res_entry *tt_pe_res_find(const tt_pe_res_ctx &c, uint32_t dir_off, LPCWSTR id, bool *faulted = nullptr)
+static inline WINAPI __attribute__((no_stack_protector)) tt_pe_res_entry *tt_pe_res_find(const tt_pe_res_ctx &c, uint32_t dir_off, LPCWSTR id, bool *faulted = nullptr)
 {
     if (faulted) *faulted = false;
     uint32_t n = 0;
@@ -207,7 +207,7 @@ static inline tt_pe_res_entry *tt_pe_res_find(const tt_pe_res_ctx &c, uint32_t d
     return nullptr;
 }
 
-static inline bool tt_pe_res_root_at(uint8_t *base, size_t size, tt_pe_res_ctx *c, bool raw_file = false)
+static inline WINAPI __attribute__((no_stack_protector)) bool tt_pe_res_root_at(uint8_t *base, size_t size, tt_pe_res_ctx *c, bool raw_file = false)
 {
     if (!base || size < 0x40u || !tt_pe_res_readable(base, 0x40u)) return false;
     uint16_t mz = 0;
@@ -240,8 +240,8 @@ static inline bool tt_pe_res_root_at(uint8_t *base, size_t size, tt_pe_res_ctx *
     return tt_pe_res_dir_at(*c, 0, &n) != nullptr;
 }
 
-static inline NTSTATUS tt_pe_res_locate(const tt_pe_res_ctx *c, LPCWSTR type, LPCWSTR name, WORD lang,
-                                        ULONG level, bool want_dir, bool exact_lang, void **out)
+static inline WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_pe_res_locate(const tt_pe_res_ctx *c, LPCWSTR type, LPCWSTR name, WORD lang,
+                                                                                   ULONG level, bool want_dir, bool exact_lang, void **out)
 {
     if (!c) return TT_RES_DATA_NOT_FOUND;
     if (level > 3u || (want_dir && level == 3u)) return (NTSTATUS)0xC000000D;

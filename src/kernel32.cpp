@@ -39,9 +39,12 @@
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
+#include <atomic>
 #include <poll.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include "fingerprint.h"
 /* ------------------------------------------------------------------ last error */
 
 static WINAPI DWORD tt_GetLastError(void) { TT_LEAF(); return tt_get_last_error(); }
@@ -169,7 +172,7 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_RtlNtStatusToDosError
 WINAPI __attribute__((no_stack_protector)) DWORD tt_set_last_nt_error(NTSTATUS s)
 {
     DWORD e = tt_ntstatus_to_dos_error_ms(s);
-    if (__builtin_expect(tt_thread_has_teb(), 1)) {
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) {
         TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;
         tt_set_last_error(e);
     }
@@ -1367,9 +1370,14 @@ static WINAPI WCHAR tt_RtlUpcaseUnicodeChar(WCHAR c) { return tt_upcase16_hot(c)
 static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return tt_downcase16_hot(c); }
 static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_upcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_upcase16_hot((WCHAR)(uintptr_t)s); }
 static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_downcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_downcase16_hot((WCHAR)(uintptr_t)s); }
+extern "C" {
+WINAPI unsigned char tt_acp_upper_ms(unsigned char b);   /* codepage.cpp */
+WINAPI unsigned char tt_acp_lower_ms(unsigned char b);
+WINAPI void tt_acp_case_ms(char *s, size_t n, bool upper);
+}
 /* the ANSI code page's case pairs (a single character when the high word is 0) */
-static WINAPI TT_NOSP LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case(s, len, true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
-static WINAPI TT_NOSP LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case(s, len, false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
+static WINAPI TT_NOSP LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case_ms(s, len, true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper_ms((unsigned char)(uintptr_t)s); }
+static WINAPI TT_NOSP LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case_ms(s, len, false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower_ms((unsigned char)(uintptr_t)s); }
 
 /* The lstr functions run under an exception handler on Windows: a string that cannot be read has length 0, a copy
  * from or to memory that cannot be used returns NULL (ERROR_INVALID_PARAMETER) instead of raising the access
@@ -2201,9 +2209,19 @@ static WINAPI TT_K32_NOSP void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWST
 }
 /* QueryThreadCycleTime / QueryProcessCycleTime: the CPU time of the handle's thread or process in cycles, as
  * ThreadCycleTime / ProcessCycleTime report it (bug: the TSC, whatever the handle) */
-static BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)
+#if TT_64
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+static std::atomic<uint32_t> g_cycle_mhz{0};
+static WINAPI __attribute__((noinline, cold)) uint32_t cycle_mhz_init(void)
 {
-    if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    unsigned m = tt_fp::cpu_mhz();
+    uint32_t v = m ? (uint32_t)m : 1000u;
+    g_cycle_mhz.store(v, std::memory_order_release);
+    return v;
+}
+#endif
+static WINAPI __attribute__((noinline)) BOOL cycle_time_slow(bool thread, HANDLE h, ULONG64 *c)
+{
     ULONG64 v[2] = {};
     NTSTATUS st = thread ? tt_nt_query_info_thread_internal(h, 23, v, sizeof v, nullptr)
                          : tt_nt_query_info_process_internal(h, 38, v, sizeof v, nullptr);
@@ -2211,8 +2229,29 @@ static BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)
     *c = v[0];
     return TRUE;
 }
-static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { return cycle_time(true, h, c); }
-static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { return cycle_time(false, h, c); }
+static inline __attribute__((always_inline)) BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)
+{
+    if (__builtin_expect(!c, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+#if TT_64
+    if (__builtin_expect(h == (HANDLE)(LONG_PTR)(thread ? -2 : -1), 1)) {
+        struct timespec ts;
+        long r = tt_host_syscall3_ms(SYS_clock_gettime,
+                                     (long)(thread ? CLOCK_THREAD_CPUTIME_ID : CLOCK_PROCESS_CPUTIME_ID),
+                                     (long)(uintptr_t)&ts, 0L);
+        uint64_t cyc = 0;
+        if (__builtin_expect(r == 0, 1)) {
+            uint32_t mhz = g_cycle_mhz.load(std::memory_order_acquire);
+            if (__builtin_expect(!mhz, 0)) mhz = cycle_mhz_init();
+            cyc = (uint64_t)ts.tv_sec * (uint64_t)mhz * 1000000ull + (uint64_t)ts.tv_nsec * (uint64_t)mhz / 1000ull;
+        }
+        *c = cyc;
+        return TRUE;
+    }
+#endif
+    return cycle_time_slow(thread, h, c);
+}
+static WINAPI TT_NOSP BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { return cycle_time(true, h, c); }
+static WINAPI TT_NOSP BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { return cycle_time(false, h, c); }
 /* the installed memory in kB: at least what the system reports usable (tt_phys_total; Windows' installed figure is
  * the SMBIOS one, never below it); NULL fails with ERROR_INVALID_PARAMETER (bug: wrote through NULL) */
 static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb)
