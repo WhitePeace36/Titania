@@ -1,0 +1,1315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Thu, 31 Dec 2026 01:30:09 +0100
+Subject: [PATCH 2/2] titania: host Vulkan, DXGI adapter, sync, and D3DKMT FD
+ bridge
+
+
+diff --git a/include/private/vkd3d_d3dkmt.h b/include/private/vkd3d_d3dkmt.h
+index d06408b..4003759 100644
+--- a/include/private/vkd3d_d3dkmt.h
++++ b/include/private/vkd3d_d3dkmt.h
+@@ -250,6 +250,17 @@ typedef struct _OBJECT_ATTRIBUTES {
+ 
+ #define OBJ_CASE_INSENSITIVE 0x00000040
+ 
++#endif  /* _WIN32 */
++
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
++
++#ifndef _WIN32
++typedef UINT D3DFORMAT;
++typedef UINT D3DRESOURCETYPE;
++#define D3DRTYPE_SURFACE 1
++#define D3DRTYPE_TEXTURE 3
++#endif
++
+ /* undocumented D3D runtime data descriptors */
+ 
+ struct d3dkmt_dxgi_desc
+@@ -305,7 +316,7 @@ struct d3dkmt_d3d9_desc
+     };
+ };
+ 
+-C_ASSERT( sizeof(struct d3dkmt_d3d9_desc) == 0x58 );
++STATIC_ASSERT( sizeof(struct d3dkmt_d3d9_desc) == 0x58 );
+ 
+ struct d3dkmt_d3d11_desc
+ {
+@@ -320,7 +331,7 @@ struct d3dkmt_d3d11_desc
+     };
+ };
+ 
+-C_ASSERT( sizeof(struct d3dkmt_d3d11_desc) == 0x68 );
++STATIC_ASSERT( sizeof(struct d3dkmt_d3d11_desc) == 0x68 );
+ 
+ struct d3dkmt_d3d12_desc
+ {
+@@ -339,7 +350,7 @@ struct d3dkmt_d3d12_desc
+     UINT64                      unknown_8[1];
+ };
+ 
+-C_ASSERT( sizeof(struct d3dkmt_d3d12_desc) == 0x108 );
++STATIC_ASSERT( sizeof(struct d3dkmt_d3d12_desc) == 0x108 );
+ 
+ union d3dkmt_desc
+ {
+@@ -349,6 +360,10 @@ union d3dkmt_desc
+     struct d3dkmt_d3d12_desc    d3d12;  /* if dxgi.size == sizeof(d3d11) && dxgi.version == 0 && sizeof(desc) == sizeof(d3d12) */
+ };
+ 
++#endif  /* defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE) */
++
++#ifdef _WIN32
++
+ EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTCloseAdapter(const D3DKMT_CLOSEADAPTER *desc);
+ EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTCreateDevice(D3DKMT_CREATEDEVICE *desc);
+ EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTDestroyAllocation(const D3DKMT_DESTROYALLOCATION *desc);
+@@ -366,6 +381,14 @@ EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTShareObjects(UINT count, const D3DKMT_
+ 
+ extern HRESULT d3d12_device_open_resource_descriptor(struct d3d12_device *device, HANDLE handle, D3D12_RESOURCE_DESC1 *desc);
+ 
++#elif defined(VKD3D_TITANIA_NATIVE)
++
++extern HRESULT d3d12_titania_create_shared_handle(struct d3d12_device *device,
++        ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access,
++        const WCHAR *name, HANDLE *handle);
++extern HRESULT d3d12_titania_open_shared_handle(struct d3d12_device *device,
++        HANDLE handle, REFIID riid, void **object);
++
+ #endif  /* _WIN32 */
+ 
+ extern void d3d12_device_open_kmt(struct d3d12_device *device);
+diff --git a/include/private/vkd3d_native_sync_handle.h b/include/private/vkd3d_native_sync_handle.h
+index 1e5eb62..f9a6415 100644
+--- a/include/private/vkd3d_native_sync_handle.h
++++ b/include/private/vkd3d_native_sync_handle.h
+@@ -28,6 +28,12 @@ enum vkd3d_native_sync_handle_type
+ 
+ #ifdef _WIN32
+ typedef struct { HANDLE handle; enum vkd3d_native_sync_handle_type type; } vkd3d_native_sync_handle;
++#elif defined(VKD3D_TITANIA_NATIVE)
++#include "vkd3d_titania_bridge.h"
++#include <sys/eventfd.h>
++#include <sys/poll.h>
++#include <unistd.h>
++typedef struct { union { HANDLE handle; int fd; }; enum vkd3d_native_sync_handle_type type; bool is_win32; } vkd3d_native_sync_handle;
+ #else
+ #include <sys/eventfd.h>
+ #include <sys/poll.h>
+@@ -39,6 +45,8 @@ static inline bool vkd3d_native_sync_handle_eq(vkd3d_native_sync_handle a, vkd3d
+ {
+ #ifdef _WIN32
+     return a.handle == b.handle;
++#elif defined(VKD3D_TITANIA_NATIVE)
++    return a.is_win32 == b.is_win32 && (a.is_win32 ? a.handle == b.handle : a.fd == b.fd);
+ #else
+     return a.fd == b.fd;
+ #endif
+@@ -51,6 +59,10 @@ static inline vkd3d_native_sync_handle vkd3d_native_sync_handle_wrap(HANDLE os_h
+ #ifdef _WIN32
+     handle.handle = os_handle;
+     handle.type = os_handle ? type : VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE;
++#elif defined(VKD3D_TITANIA_NATIVE)
++    handle.handle = os_handle;
++    handle.type = os_handle ? type : VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE;
++    handle.is_win32 = true;
+ #else
+     handle.fd = (int)(intptr_t)os_handle;
+     /* Treats FD 0 as invalid. FD 0 is technically valid since it's STDIN by default.
+@@ -93,6 +105,18 @@ static inline int vkd3d_native_sync_handle_release(vkd3d_native_sync_handle hand
+     {
+         const uint64_t value = count;
+         int ret = 0;
++#ifdef VKD3D_TITANIA_NATIVE
++        if (handle.is_win32)
++        {
++            if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT)
++                vkd3d_titania_set_event(handle.handle);
++            else if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++                vkd3d_titania_release_semaphore(handle.handle, (int32_t)count);
++            else
++                return -1;
++            return 0;
++        }
++#endif
+         if (write(handle.fd, &value, sizeof(value)) < 0)
+         {
+             ERR("Failed to release eventfd.\n");
+@@ -118,6 +142,10 @@ static inline bool vkd3d_native_sync_handle_acquire(vkd3d_native_sync_handle han
+         return WaitForSingleObject(handle.handle, INFINITE) == WAIT_OBJECT_0;
+ #else
+         uint64_t dummy;
++#ifdef VKD3D_TITANIA_NATIVE
++        if (handle.is_win32)
++            return false;
++#endif
+         return (size_t) read(handle.fd, &dummy, sizeof(dummy)) == sizeof(dummy);
+ #endif
+     }
+@@ -135,6 +163,10 @@ static inline bool vkd3d_native_sync_handle_acquire_timeout(vkd3d_native_sync_ha
+ #else
+         struct pollfd pfd;
+         uint64_t dummy;
++#ifdef VKD3D_TITANIA_NATIVE
++        if (handle.is_win32)
++            return false;
++#endif
+ 
+         pfd.fd = handle.fd;
+         pfd.events = POLLIN;
+@@ -180,17 +212,37 @@ static inline HRESULT vkd3d_native_sync_handle_create(UINT initial,
+         flags |= EFD_SEMAPHORE;
+     if ((handle->fd = eventfd(initial, flags)) < 0)
+         hr = E_OUTOFMEMORY;
++#ifdef VKD3D_TITANIA_NATIVE
++    handle->is_win32 = false;
++#endif
+ #endif
+     handle->type = hr == S_OK ? type : VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE;
+     return hr;
+ }
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++static inline HRESULT vkd3d_native_sync_handle_create_win32_semaphore(UINT initial,
++        UINT max_count, vkd3d_native_sync_handle *handle)
++{
++    HANDLE h = vkd3d_titania_create_semaphore((int32_t)initial, (int32_t)max_count);
++    handle->handle = h;
++    handle->is_win32 = true;
++    handle->type = h ? VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE : VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE;
++    return h ? S_OK : E_OUTOFMEMORY;
++}
++#endif
++
+ static inline void vkd3d_native_sync_handle_destroy(vkd3d_native_sync_handle handle)
+ {
+     if (handle.type != VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE)
+     {
+ #ifdef _WIN32
+         CloseHandle(handle.handle);
++#elif defined(VKD3D_TITANIA_NATIVE)
++        if (handle.is_win32)
++            vkd3d_titania_close_handle(handle.handle);
++        else
++            close(handle.fd);
+ #else
+         close(handle.fd);
+ #endif
+diff --git a/include/private/vkd3d_titania_bridge.h b/include/private/vkd3d_titania_bridge.h
+new file mode 100644
+index 0000000..545e5f5
+--- /dev/null
++++ b/include/private/vkd3d_titania_bridge.h
+@@ -0,0 +1,42 @@
++/*
++ * Internal bridge interface between vkd3d-proton and Titania's host API
++ * (include/titania_d3d_host.h). Pure SysV C ABI; compiled only when
++ * VKD3D_TITANIA_NATIVE is enabled.
++ */
++#ifndef __VKD3D_TITANIA_BRIDGE_H
++#define __VKD3D_TITANIA_BRIDGE_H
++
++#ifdef VKD3D_TITANIA_NATIVE
++
++#include "vkd3d_windows.h"
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifndef VK_VERSION_1_0
++#ifndef VK_NO_PROTOTYPES
++#define VK_NO_PROTOTYPES
++#endif
++#include <vulkan/vulkan_core.h>
++#endif
++
++PFN_vkGetInstanceProcAddr vkd3d_titania_get_vk_gipa(void);
++PFN_vkGetDeviceProcAddr   vkd3d_titania_get_vk_gdpa(void);
++
++HRESULT vkd3d_titania_create_dxgi_factory1(REFIID iid, void **out);
++
++void    vkd3d_titania_set_event(HANDLE event);
++HANDLE  vkd3d_titania_create_semaphore(int32_t init, int32_t max_count);
++void    vkd3d_titania_release_semaphore(HANDLE sem, int32_t count);
++void    vkd3d_titania_close_handle(HANDLE h);
++
++int32_t vkd3d_titania_d3dkmt_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, HANDLE *out_handle);
++int     vkd3d_titania_d3dkmt_open_fd(HANDLE handle, void *meta_out, size_t *meta_sz);
++void    vkd3d_titania_d3dkmt_release_kmt(HANDLE kmt);
++
++bool    vkd3d_titania_get_env(const char *name, char *buf, size_t cap);
++bool    vkd3d_titania_get_exe_name(char *buf, size_t cap);
++
++#endif /* VKD3D_TITANIA_NATIVE */
++
++#endif /* __VKD3D_TITANIA_BRIDGE_H */
+diff --git a/libs/d3d12/meson.build b/libs/d3d12/meson.build
+index 1c7918a..3072b5c 100644
+--- a/libs/d3d12/meson.build
++++ b/libs/d3d12/meson.build
+@@ -4,6 +4,7 @@ if titania_native
+     'titania_entry.c',
+     '../d3d12core/debug.c',
+     '../d3d12core/main.c',
++    '../vkd3d/titania_bridge.c',
+   ]
+   titania_map = join_paths(meson.current_source_dir(), 'titania_vkd3d.map')
+   titania_link_args = [
+diff --git a/libs/d3d12core/main.c b/libs/d3d12core/main.c
+index ac6fdcc..6ead210 100644
+--- a/libs/d3d12core/main.c
++++ b/libs/d3d12core/main.c
+@@ -29,6 +29,10 @@
+ #endif
+ #include "vkd3d_sonames.h"
+ #include "vkd3d.h"
++#ifdef VKD3D_TITANIA_NATIVE
++#include "vkd3d_dxgi1_4.h"
++#include "vkd3d_titania_bridge.h"
++#endif
+ #include "vkd3d_atomic.h"
+ #include "vkd3d_debug.h"
+ #include "vkd3d_threads.h"
+@@ -361,6 +365,8 @@ static void load_modules_once(void)
+                 vulkan_module = NULL;
+             }
+         }
++#elif defined(VKD3D_TITANIA_NATIVE)
++        vulkan_vkGetInstanceProcAddr = vkd3d_titania_get_vk_gipa();
+ #else
+         vulkan_module = dlopen(SONAME_LIBVULKAN, RTLD_LAZY);
+         vulkan_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(vulkan_module, "vkGetInstanceProcAddr");
+@@ -374,17 +380,22 @@ static bool load_modules(void)
+     return vulkan_vkGetInstanceProcAddr != NULL;
+ }
+ 
+-#ifdef _WIN32
+-/* TODO: We need to attempt to dlopen() native DXVK DXGI. */
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
+ static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
+ {
++#ifdef _WIN32
+     IDXCoreAdapter *dxcore_adapter = NULL;
++#endif
+     IDXGIFactory4 *factory = NULL;
+     HRESULT hr;
+ 
+     if (!adapter)
+     {
++#ifdef VKD3D_TITANIA_NATIVE
++        if (FAILED(hr = vkd3d_titania_create_dxgi_factory1(&IID_IDXGIFactory4, (void **)&factory)))
++#else
+         if (FAILED(hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory)))
++#endif
+         {
+             WARN("Failed to create DXGI factory, hr %#x.\n", (int)hr);
+             goto done;
+@@ -396,6 +407,7 @@ static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
+             goto done;
+         }
+     }
++#ifdef _WIN32
+     else if (SUCCEEDED(hr = IUnknown_QueryInterface(adapter, &IID_IDXCoreAdapter, (void **)&dxcore_adapter)))
+     {
+         DXGI_ADAPTER_DESC desc;
+@@ -429,6 +441,7 @@ static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
+         *dxgi_adapter = NULL;
+         goto done;
+     }
++#endif
+     else
+     {
+         if (FAILED(hr = IUnknown_QueryInterface(adapter, &IID_IDXGIAdapter, (void **)dxgi_adapter)))
+@@ -441,8 +454,10 @@ static HRESULT d3d12_get_adapter(IDXGIAdapter **dxgi_adapter, IUnknown *adapter)
+ done:
+     if (factory)
+         IDXGIFactory4_Release(factory);
++#ifdef _WIN32
+     if (dxcore_adapter)
+         IDXCoreAdapter_Release(dxcore_adapter);
++#endif
+ 
+     return hr;
+ }
+@@ -593,6 +608,9 @@ static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance
+         "VK_KHR_xcb_surface",
+         "VK_KHR_xlib_surface",
+         "VK_KHR_wayland_surface",
++#ifdef VKD3D_TITANIA_NATIVE
++        "VK_EXT_headless_surface",
++#endif
+ #endif
+     };
+ 
+@@ -653,11 +671,13 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+     struct vkd3d_instance *instance;
+     HRESULT hr;
+ 
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
++    struct DXGI_ADAPTER_DESC adapter_desc;
++    IDXGIAdapter *dxgi_adapter;
++#endif
+ #ifdef _WIN32
+     char *openvr_extensions, *openxr_extensions;
+-    struct DXGI_ADAPTER_DESC adapter_desc;
+     uint32_t vr_extension_count;
+-    IDXGIAdapter *dxgi_adapter;
+ #endif
+ 
+     static const char * const device_extensions[] =
+@@ -674,7 +694,7 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+     TRACE("adapter %p, minimum_feature_level %#x, iid %s, device %p.\n",
+             adapter, minimum_feature_level, debugstr_guid(iid), device);
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
+     if (FAILED(hr = d3d12_get_adapter(&dxgi_adapter, adapter)))
+         return hr;
+ 
+@@ -684,7 +704,9 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+         goto out_release_adapter;
+     }
+ 
++#ifdef _WIN32
+     passthrough_unix_environment("VKD3D_UNIX_ENV");
++#endif
+ #else
+     /* TODO: We need to attempt to dlopen() native DXVK DXGI and handle this more gracefully. */
+     if (adapter)
+@@ -692,7 +714,11 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+ #endif
+ 
+     if (FAILED(hr = vkd3d_create_instance_global(&instance)))
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
++        goto out_release_adapter;
++#else
+         return hr;
++#endif
+ 
+     memset(&device_create_info, 0, sizeof(device_create_info));
+     device_create_info.minimum_feature_level = minimum_feature_level;
+@@ -706,11 +732,12 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+     if (factory)
+         device_create_info.device_factory_flags = ID3D12DeviceFactory_GetFlags(factory);
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
+     device_create_info.vk_physical_device = d3d12_find_physical_device(instance, vulkan_vkGetInstanceProcAddr, &adapter_desc);
+     device_create_info.parent = (IUnknown *)dxgi_adapter;
+     memcpy(&device_create_info.adapter_luid, &adapter_desc.AdapterLuid, VK_LUID_SIZE);
+-
++#endif
++#ifdef _WIN32
+     openvr_extensions = openvr_device_extensions(&adapter_desc);
+     openxr_extensions = openxr_vulkan_extensions(true);
+     vr_extension_count = parse_extension_list(openvr_extensions, NULL) + parse_extension_list(openxr_extensions, NULL);
+@@ -736,7 +763,8 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+         vkd3d_free((void *)device_create_info.device_extensions);
+     vkd3d_free(openvr_extensions);
+     vkd3d_free(openxr_extensions);
+-
++#endif
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
+ out_release_adapter:
+     IDXGIAdapter_Release(dxgi_adapter);
+ #endif
+diff --git a/libs/vkd3d-common/platform.c b/libs/vkd3d-common/platform.c
+index e93cbf7..d6a8926 100644
+--- a/libs/vkd3d-common/platform.c
++++ b/libs/vkd3d-common/platform.c
+@@ -20,6 +20,9 @@
+ #include "vkd3d_debug.h"
+ 
+ #include "vkd3d_platform.h"
++#ifdef VKD3D_TITANIA_NATIVE
++#include "vkd3d_titania_bridge.h"
++#endif
+ 
+ #include <assert.h>
+ #include <stdio.h>
+@@ -69,6 +72,11 @@ bool vkd3d_get_program_name(char program_name[VKD3D_PATH_MAX])
+ {
+     char *name, *p, *real_path = NULL;
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++    if (vkd3d_titania_get_exe_name(program_name, VKD3D_PATH_MAX))
++        return true;
++#endif
++
+ #ifdef __ANDROID__
+     name = getprogname();
+ #else
+@@ -447,6 +455,11 @@ bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
+     assert(value);
+     assert(value_size > 0);
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++    if (vkd3d_titania_get_env(name, value, value_size))
++        return true;
++#endif
++
+     if ((env_value = getenv(name)))
+     {
+         snprintf(value, value_size, "%s", env_value);
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c97af6a..bcabc39 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -411,9 +411,14 @@ HRESULT vkd3d_create_timeline_semaphore(struct d3d12_device *device, uint64_t in
+ 
+     if (shared)
+     {
++#ifdef VKD3D_TITANIA_NATIVE
++        const VkExternalSemaphoreHandleTypeFlagBits ext_handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
++#else
++        const VkExternalSemaphoreHandleTypeFlagBits ext_handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
++#endif
+         external_semaphore_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
+         external_semaphore_info.pNext = &type_info;
+-        external_semaphore_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
++        external_semaphore_info.handleType = ext_handle_type;
+ 
+         external_semaphore_properties.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+         external_semaphore_properties.pNext = NULL;
+@@ -423,7 +428,7 @@ HRESULT vkd3d_create_timeline_semaphore(struct d3d12_device *device, uint64_t in
+ 
+         if (!(external_semaphore_properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) ||
+             !(external_semaphore_properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) ||
+-            !(external_semaphore_properties.exportFromImportedHandleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT))
++            !(external_semaphore_properties.exportFromImportedHandleTypes & ext_handle_type))
+         {
+             WARN("D3D12-Fence shared timeline semaphores not supported by host.\n");
+             return E_NOTIMPL;
+@@ -431,7 +436,7 @@ HRESULT vkd3d_create_timeline_semaphore(struct d3d12_device *device, uint64_t in
+ 
+         export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+         export_info.pNext = NULL;
+-        export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
++        export_info.handleTypes = ext_handle_type;
+ 
+         type_info.pNext = &export_info;
+     }
+diff --git a/libs/vkd3d/d3dkmt.c b/libs/vkd3d/d3dkmt.c
+index 8fabb24..5cc5379 100644
+--- a/libs/vkd3d/d3dkmt.c
++++ b/libs/vkd3d/d3dkmt.c
+@@ -416,6 +416,420 @@ HRESULT d3d12_device_open_resource_descriptor(struct d3d12_device *device, HANDL
+     return E_INVALIDARG;
+ }
+ 
++#elif defined(VKD3D_TITANIA_NATIVE)
++
++#include "titania_d3d_host.h"
++#include "vkd3d_titania_bridge.h"
++#include <unistd.h>
++
++static void d3d12_fill_d3dkmt_desc(const struct d3d12_resource *resource, struct d3dkmt_d3d12_desc *desc)
++{
++    memset(desc, 0, sizeof(*desc));
++    desc->d3d11.dxgi.size = sizeof(desc->d3d11);
++    desc->d3d11.dxgi.nt_shared = 1;
++    desc->desc1 = resource->desc;
++
++    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
++    {
++        desc->d3d11.dxgi.width = resource->desc.Width;
++        desc->d3d11.dxgi.height = resource->desc.Height;
++        desc->d3d11.dxgi.format = resource->desc.Format;
++
++        if ((resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
++                && resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
++        {
++            desc->d3d11.dxgi.version = 4;
++            desc->d3d11.dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
++            desc->d3d11.d3d11_2d.Width = resource->desc.Width;
++            desc->d3d11.d3d11_2d.Height = resource->desc.Height;
++            desc->d3d11.d3d11_2d.MipLevels = resource->desc.MipLevels;
++            desc->d3d11.d3d11_2d.ArraySize = resource->desc.DepthOrArraySize;
++            desc->d3d11.d3d11_2d.Format = resource->desc.Format;
++            desc->d3d11.d3d11_2d.SampleDesc = resource->desc.SampleDesc;
++            desc->d3d11.d3d11_2d.Usage = D3D11_USAGE_DEFAULT;
++            desc->d3d11.d3d11_2d.BindFlags = D3D11_BIND_RENDER_TARGET;
++            if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++                desc->d3d11.d3d11_2d.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
++            if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++                desc->d3d11.d3d11_2d.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
++            if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++                desc->d3d11.d3d11_2d.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
++            desc->d3d11.d3d11_2d.CPUAccessFlags = 0;
++            desc->d3d11.d3d11_2d.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++        }
++    }
++}
++
++static HRESULT d3d12_decode_shared_meta(const void *meta, size_t size, D3D12_RESOURCE_DESC1 *desc)
++{
++    union d3dkmt_desc d3dkmt;
++
++    if (size == sizeof(struct DxvkSharedTextureMetadata))
++    {
++        struct DxvkSharedTextureMetadata dxvk_meta;
++        memcpy(&dxvk_meta, meta, sizeof(dxvk_meta));
++        memset(desc, 0, sizeof(*desc));
++        desc->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        desc->Width = dxvk_meta.Width;
++        desc->Height = dxvk_meta.Height;
++        desc->DepthOrArraySize = dxvk_meta.ArraySize;
++        desc->MipLevels = dxvk_meta.MipLevels;
++        desc->Format = dxvk_meta.Format;
++        desc->SampleDesc = dxvk_meta.SampleDesc;
++        switch (dxvk_meta.TextureLayout)
++        {
++            case D3D11_TEXTURE_LAYOUT_ROW_MAJOR: desc->Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; break;
++            case D3D11_TEXTURE_LAYOUT_64K_STANDARD_SWIZZLE: desc->Layout = D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE; break;
++            default: desc->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN; break;
++        }
++        if (dxvk_meta.BindFlags & D3D11_BIND_RENDER_TARGET)
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++        if (dxvk_meta.BindFlags & D3D11_BIND_DEPTH_STENCIL)
++        {
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
++            if (!(dxvk_meta.BindFlags & D3D11_BIND_SHADER_RESOURCE))
++                desc->Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
++        }
++        else
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++        if (dxvk_meta.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++        return S_OK;
++    }
++
++    if (size < sizeof(d3dkmt.dxgi) || size > sizeof(d3dkmt))
++        return E_INVALIDARG;
++
++    memset(&d3dkmt, 0, sizeof(d3dkmt));
++    memcpy(&d3dkmt, meta, size);
++
++    if (size == sizeof(d3dkmt.d3d12) && d3dkmt.dxgi.size == sizeof(d3dkmt.d3d11)
++            && (d3dkmt.dxgi.version == 0 || d3dkmt.dxgi.version == 4))
++    {
++        *desc = d3dkmt.d3d12.desc1;
++        return S_OK;
++    }
++
++    if (size == sizeof(d3dkmt.d3d11) && d3dkmt.dxgi.size == sizeof(d3dkmt.d3d11) && d3dkmt.dxgi.version == 4)
++    {
++        if (d3dkmt.d3d11.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++            return E_INVALIDARG;
++
++        memset(desc, 0, sizeof(*desc));
++        desc->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        desc->Width = d3dkmt.d3d11.d3d11_2d.Width;
++        desc->Height = d3dkmt.d3d11.d3d11_2d.Height;
++        desc->DepthOrArraySize = d3dkmt.d3d11.d3d11_2d.ArraySize;
++        desc->MipLevels = d3dkmt.d3d11.d3d11_2d.MipLevels;
++        desc->Format = d3dkmt.d3d11.d3d11_2d.Format;
++        desc->SampleDesc = d3dkmt.d3d11.d3d11_2d.SampleDesc;
++        desc->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++        if (d3dkmt.d3d11.d3d11_2d.BindFlags & D3D11_BIND_RENDER_TARGET)
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++        if (d3dkmt.d3d11.d3d11_2d.BindFlags & D3D11_BIND_DEPTH_STENCIL)
++        {
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
++            if (!(d3dkmt.d3d11.d3d11_2d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
++                desc->Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
++        }
++        else
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++        if (d3dkmt.d3d11.d3d11_2d.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
++            desc->Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++        return S_OK;
++    }
++
++    if (size == sizeof(d3dkmt.d3d9) && d3dkmt.dxgi.size == sizeof(d3dkmt.d3d9) && d3dkmt.dxgi.version == 1)
++    {
++        if (d3dkmt.d3d9.type != D3DRTYPE_TEXTURE && d3dkmt.d3d9.type != D3DRTYPE_SURFACE)
++            return E_INVALIDARG;
++
++        memset(desc, 0, sizeof(*desc));
++        desc->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        desc->Width = d3dkmt.d3d9.type == D3DRTYPE_TEXTURE ? d3dkmt.d3d9.texture.width : d3dkmt.d3d9.surface.width;
++        desc->Height = d3dkmt.d3d9.type == D3DRTYPE_TEXTURE ? d3dkmt.d3d9.texture.height : d3dkmt.d3d9.surface.height;
++        desc->MipLevels = d3dkmt.d3d9.type == D3DRTYPE_TEXTURE ? d3dkmt.d3d9.texture.levels : 1;
++        desc->DepthOrArraySize = (d3dkmt.d3d9.type == D3DRTYPE_TEXTURE && d3dkmt.d3d9.texture.depth) ? d3dkmt.d3d9.texture.depth : 1;
++        desc->Format = d3dkmt.d3d9.dxgi.format;
++        desc->SampleDesc.Count = 1;
++        desc->SampleDesc.Quality = 0;
++        desc->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++        desc->Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++        return S_OK;
++    }
++
++    return E_INVALIDARG;
++}
++
++void d3d12_device_open_kmt(struct d3d12_device *device)
++{
++    (void)device;
++}
++
++void d3d12_device_close_kmt(struct d3d12_device *device)
++{
++    (void)device;
++}
++
++void d3d12_shared_fence_open_export_kmt(struct d3d12_shared_fence *fence, struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkSemaphoreGetFdInfoKHR fd_info;
++    HANDLE kmt = NULL;
++    int fd = -1;
++
++    if (!vk_procs->vkGetSemaphoreFdKHR)
++        return;
++
++    fd_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
++    fd_info.pNext = NULL;
++    fd_info.semaphore = fence->timeline_semaphore;
++    fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
++
++    if (VK_CALL(vkGetSemaphoreFdKHR(device->vk_device, &fd_info, &fd)) == VK_SUCCESS && fd >= 0)
++    {
++        if (vkd3d_titania_d3dkmt_share_fd(fd, TT_D3D_SHARE_SEM_KMT, NULL, 0, &kmt) == 0)
++            fence->kmt_local = (D3DKMT_HANDLE)(uintptr_t)kmt;
++        close(fd);
++    }
++}
++
++void d3d12_shared_fence_close_export_kmt(struct d3d12_shared_fence *fence)
++{
++    if (fence->kmt_local)
++    {
++        vkd3d_titania_d3dkmt_release_kmt((HANDLE)(uintptr_t)fence->kmt_local);
++        fence->kmt_local = 0;
++    }
++}
++
++void d3d12_resource_open_export_kmt(struct d3d12_resource *resource, struct d3d12_device *device,
++        struct vkd3d_memory_allocation *allocation)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkMemoryGetFdInfoKHR fd_info;
++    struct d3dkmt_d3d12_desc desc;
++    HANDLE kmt = NULL;
++    int fd = -1;
++
++    if (!vk_procs->vkGetMemoryFdKHR)
++        return;
++
++    fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
++    fd_info.pNext = NULL;
++    fd_info.memory = allocation->device_allocation.vk_memory;
++    fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++
++    if (VK_CALL(vkGetMemoryFdKHR(device->vk_device, &fd_info, &fd)) == VK_SUCCESS && fd >= 0)
++    {
++        d3d12_fill_d3dkmt_desc(resource, &desc);
++        if (vkd3d_titania_d3dkmt_share_fd(fd, TT_D3D_SHARE_MEM_KMT, &desc, sizeof(desc), &kmt) == 0)
++            resource->kmt_local = (D3DKMT_HANDLE)(uintptr_t)kmt;
++        close(fd);
++    }
++}
++
++void d3d12_resource_close_export_kmt(struct d3d12_resource *resource, struct d3d12_device *device)
++{
++    (void)device;
++    if (resource->kmt_local)
++    {
++        vkd3d_titania_d3dkmt_release_kmt((HANDLE)(uintptr_t)resource->kmt_local);
++        resource->kmt_local = 0;
++    }
++}
++
++HRESULT d3d12_titania_create_shared_handle(struct d3d12_device *device,
++        ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access,
++        const WCHAR *name, HANDLE *handle)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    ID3D12Resource *resource_iface;
++    ID3D12Fence *fence_iface;
++
++    (void)attributes;
++    (void)access;
++    (void)name;
++
++    if (!object || !handle)
++        return E_INVALIDARG;
++
++    if (SUCCEEDED(ID3D12DeviceChild_QueryInterface(object, &IID_ID3D12Resource, (void **)&resource_iface)))
++    {
++        struct d3d12_resource *resource = impl_from_ID3D12Resource(resource_iface);
++        VkMemoryGetFdInfoKHR fd_info;
++        struct d3dkmt_d3d12_desc desc;
++        int32_t st;
++        int fd = -1;
++        VkResult vr;
++
++        if (!(resource->heap_flags & D3D12_HEAP_FLAG_SHARED))
++        {
++            ID3D12Resource_Release(resource_iface);
++            return DXGI_ERROR_INVALID_CALL;
++        }
++        if (!vk_procs->vkGetMemoryFdKHR)
++        {
++            ID3D12Resource_Release(resource_iface);
++            return E_NOTIMPL;
++        }
++
++        fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
++        fd_info.pNext = NULL;
++        fd_info.memory = resource->mem.device_allocation.vk_memory;
++        fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++
++        vr = VK_CALL(vkGetMemoryFdKHR(device->vk_device, &fd_info, &fd));
++        if (vr != VK_SUCCESS || fd < 0)
++        {
++            ID3D12Resource_Release(resource_iface);
++            return E_FAIL;
++        }
++
++        d3d12_fill_d3dkmt_desc(resource, &desc);
++        st = vkd3d_titania_d3dkmt_share_fd(fd, TT_D3D_SHARE_MEM_NT, &desc, sizeof(desc), handle);
++        close(fd);
++        ID3D12Resource_Release(resource_iface);
++        return st == 0 ? S_OK : E_FAIL;
++    }
++
++    if (SUCCEEDED(ID3D12DeviceChild_QueryInterface(object, &IID_ID3D12Fence, (void **)&fence_iface)))
++    {
++        struct d3d12_shared_fence *fence;
++        VkSemaphoreGetFdInfoKHR fd_info;
++        int32_t st;
++        int fd = -1;
++        VkResult vr;
++
++        if (!is_shared_ID3D12Fence(fence_iface))
++        {
++            ID3D12Fence_Release(fence_iface);
++            return DXGI_ERROR_INVALID_CALL;
++        }
++        if (!vk_procs->vkGetSemaphoreFdKHR)
++        {
++            ID3D12Fence_Release(fence_iface);
++            return E_NOTIMPL;
++        }
++
++        fence = shared_impl_from_ID3D12Fence(fence_iface);
++        fd_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
++        fd_info.pNext = NULL;
++        fd_info.semaphore = fence->timeline_semaphore;
++        fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
++
++        vr = VK_CALL(vkGetSemaphoreFdKHR(device->vk_device, &fd_info, &fd));
++        if (vr != VK_SUCCESS || fd < 0)
++        {
++            ID3D12Fence_Release(fence_iface);
++            return E_FAIL;
++        }
++
++        st = vkd3d_titania_d3dkmt_share_fd(fd, TT_D3D_SHARE_SEM_NT, NULL, 0, handle);
++        close(fd);
++        ID3D12Fence_Release(fence_iface);
++        return st == 0 ? S_OK : E_FAIL;
++    }
++
++    return E_NOTIMPL;
++}
++
++HRESULT d3d12_titania_open_shared_handle(struct d3d12_device *device,
++        HANDLE handle, REFIID riid, void **object)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    HRESULT hr;
++
++    if (!handle || !object)
++        return E_INVALIDARG;
++
++    if (IsEqualGUID(riid, &IID_ID3D12Resource))
++    {
++        D3D12_HEAP_PROPERTIES heap_props;
++        struct d3d12_resource *resource;
++        D3D12_RESOURCE_DESC1 desc;
++        union d3dkmt_desc meta_buf;
++        size_t meta_sz = sizeof(meta_buf);
++        int probe_fd;
++
++        memset(&meta_buf, 0, sizeof(meta_buf));
++        probe_fd = vkd3d_titania_d3dkmt_open_fd(handle, &meta_buf, &meta_sz);
++        if (probe_fd < 0)
++        {
++            *object = NULL;
++            return E_INVALIDARG;
++        }
++        close(probe_fd);
++
++        if (FAILED(hr = d3d12_decode_shared_meta(&meta_buf, meta_sz, &desc)))
++        {
++            *object = NULL;
++            return hr;
++        }
++
++        memset(&heap_props, 0, sizeof(heap_props));
++        heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
++        heap_props.CreationNodeMask = 1;
++        heap_props.VisibleNodeMask = 1;
++
++        hr = d3d12_resource_create_committed(device, &desc, &heap_props,
++                D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
++        if (FAILED(hr))
++        {
++            *object = NULL;
++            return hr;
++        }
++
++        return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
++    }
++
++    if (IsEqualGUID(riid, &IID_ID3D12Fence))
++    {
++        VkImportSemaphoreFdInfoKHR import_info;
++        struct d3d12_shared_fence *fence;
++        VkResult vr;
++        int fd;
++
++        if (!vk_procs->vkImportSemaphoreFdKHR)
++            return E_NOTIMPL;
++
++        fd = vkd3d_titania_d3dkmt_open_fd(handle, NULL, NULL);
++        if (fd < 0)
++        {
++            *object = NULL;
++            return E_INVALIDARG;
++        }
++
++        hr = d3d12_shared_fence_create(device, 0, D3D12_FENCE_FLAG_SHARED, &fence);
++        if (FAILED(hr))
++        {
++            close(fd);
++            *object = NULL;
++            return hr;
++        }
++
++        import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
++        import_info.pNext = NULL;
++        import_info.semaphore = fence->timeline_semaphore;
++        import_info.flags = 0;
++        import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
++        import_info.fd = fd;
++
++        vr = VK_CALL(vkImportSemaphoreFdKHR(device->vk_device, &import_info));
++        if (vr != VK_SUCCESS)
++        {
++            close(fd);
++            ID3D12Fence1_Release(&fence->ID3D12Fence_iface);
++            *object = NULL;
++            return E_FAIL;
++        }
++
++        return return_interface(&fence->ID3D12Fence_iface, &IID_ID3D12Fence, riid, object);
++    }
++
++    return E_NOTIMPL;
++}
++
+ #else /* _WIN32 */
+ 
+ void d3d12_device_open_kmt(struct d3d12_device *device)
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index c9d580b..0d1720a 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -101,6 +101,9 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+ #ifdef _WIN32
+     VK_EXTENSION(KHR_EXTERNAL_MEMORY_WIN32, KHR_external_memory_win32),
+     VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_WIN32, KHR_external_semaphore_win32),
++#elif defined(VKD3D_TITANIA_NATIVE)
++    VK_EXTENSION(KHR_EXTERNAL_MEMORY_FD, KHR_external_memory_fd),
++    VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_FD, KHR_external_semaphore_fd),
+ #endif
+     VK_EXTENSION(KHR_INDEX_TYPE_UINT8, KHR_index_type_uint8),
+     VK_EXTENSION(KHR_SHADER_FLOAT_CONTROLS_2, KHR_shader_float_controls2),
+@@ -6945,6 +6948,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
+ 
+     FIXME("Creating shared handle for type of object %p unsupported.\n", object);
+     return E_NOTIMPL;
++#elif defined(VKD3D_TITANIA_NATIVE)
++    return d3d12_titania_create_shared_handle(impl_from_ID3D12Device(iface),
++            object, attributes, access, name, handle);
+ #else
+     FIXME("CreateSharedHandle can only be implemented in native Win32.\n");
+     return E_NOTIMPL;
+@@ -7111,6 +7117,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+ 
+     FIXME("Opening shared handle type %s unsupported\n", debugstr_guid(riid));
+     return E_NOTIMPL;
++#elif defined(VKD3D_TITANIA_NATIVE)
++    return d3d12_titania_open_shared_handle(impl_from_ID3D12Device(iface),
++            handle, riid, object);
+ #else
+     FIXME("OpenSharedhandle can only be implemented in native Win32.\n");
+     return E_NOTIMPL;
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 4184f92..f87f031 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1364,7 +1364,11 @@ static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info
+ 
+     while (next)
+     {
+-        if (next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
++        if (next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR
++#ifdef VKD3D_TITANIA_NATIVE
++                || next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR
++#endif
++        )
+             return true;
+ 
+         next = next->pNext;
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 65073d8..6c6dfa1 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -24,6 +24,10 @@
+ 
+ #include "vkd3d_private.h"
+ #include "vkd3d_d3dkmt.h"
++#ifdef VKD3D_TITANIA_NATIVE
++#include "vkd3d_titania_bridge.h"
++#include <unistd.h>
++#endif
+ #include "vkd3d_rw_spinlock.h"
+ #include "vkd3d_descriptor_debug.h"
+ #include "hashmap.h"
+@@ -760,7 +764,11 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+     if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED))
+     {
+         external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++#ifdef VKD3D_TITANIA_NATIVE
++        external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++#else
+         external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++#endif
+         vk_prepend_struct(image_info, external_info);
+     }
+ 
+@@ -4315,6 +4323,9 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+ 
+ #ifdef _WIN32
+         VkImportMemoryWin32HandleInfoKHR import_info;
++#elif defined(VKD3D_TITANIA_NATIVE)
++        VkImportMemoryFdInfoKHR import_fd_info;
++        int import_fd = -1;
+ #endif
+ 
+         if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
+@@ -4393,6 +4404,30 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+                 export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                 allocate_info.pNext = &export_info;
+             }
++#elif defined(VKD3D_TITANIA_NATIVE)
++            dedicated_requirements.prefersDedicatedAllocation = VK_TRUE;
++
++            if (shared_handle && shared_handle != (HANDLE)(intptr_t)-1)
++            {
++                import_fd = vkd3d_titania_d3dkmt_open_fd(shared_handle, NULL, NULL);
++                if (import_fd < 0)
++                {
++                    hr = E_INVALIDARG;
++                    goto fail;
++                }
++                import_fd_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
++                import_fd_info.pNext = allocate_info.pNext;
++                import_fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++                import_fd_info.fd = import_fd;
++                allocate_info.pNext = &import_fd_info;
++            }
++            else
++            {
++                export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
++                export_info.pNext = allocate_info.pNext;
++                export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++                allocate_info.pNext = &export_info;
++            }
+ #else
+             FIXME("D3D12_HEAP_FLAG_SHARED can only be implemented in native Win32.\n");
+ #endif
+@@ -4431,10 +4466,21 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+         }
+ 
+         if (FAILED(hr = vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, allocation)))
++        {
++#ifdef VKD3D_TITANIA_NATIVE
++            if (import_fd >= 0)
++                close(import_fd);
++#endif
+             goto fail;
++        }
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++        if ((heap_flags & D3D12_HEAP_FLAG_SHARED) && export_info.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
++            d3d12_resource_open_export_kmt(object, device, allocation);
++#else
+         if ((heap_flags & D3D12_HEAP_FLAG_SHARED) && export_info.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+             d3d12_resource_open_export_kmt(object, device, allocation);
++#endif
+ 
+         bind_info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+         bind_info.pNext = NULL;
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 14e8f01..b58896d 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -733,6 +733,9 @@ static HANDLE STDMETHODCALLTYPE dxgi_vk_swap_chain_GetFrameLatencyEvent(IDXGIVkS
+         ERR("Failed to duplicate waitable handle.\n");
+         return NULL;
+     }
++#elif defined(VKD3D_TITANIA_NATIVE)
++    /* shortcut: ABI v1 has no duplicate_handle; return swapchain semaphore handle directly */
++    duplicated_handle = swapchain->frame_latency_event.handle;
+ #else
+     /* Ensure that we don't return fd 0 which would confuse the caller. */
+     fd = dup(swapchain->frame_latency_event.fd);
+@@ -1526,8 +1529,13 @@ static HRESULT dxgi_vk_swap_chain_init_sync_objects(struct dxgi_vk_swap_chain *c
+         INFO("Enabling frame latency handles.\n");
+         chain->frame_latency = 1;
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++        if (FAILED(hr = vkd3d_native_sync_handle_create_win32_semaphore(chain->frame_latency,
++                DXGI_MAX_SWAP_CHAIN_BUFFERS, &chain->frame_latency_event)))
++#else
+         if (FAILED(hr = vkd3d_native_sync_handle_create(chain->frame_latency,
+                 VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE, &chain->frame_latency_event)))
++#endif
+         {
+             WARN("Failed to create frame latency semaphore, hr %#x.\n", (int)hr);
+             return hr;
+diff --git a/libs/vkd3d/titania_bridge.c b/libs/vkd3d/titania_bridge.c
+new file mode 100644
+index 0000000..ab90d83
+--- /dev/null
++++ b/libs/vkd3d/titania_bridge.c
+@@ -0,0 +1,136 @@
++/*
++ * Titania Native-Host vkd3d-proton Bridge (libs/vkd3d/titania_bridge.c).
++ *
++ * Implements tt_vkd3d_init() and routes Vulkan dispatch, DXGI factory lookup,
++ * Win32 sync handles, D3DKMT FD sharing, and Win32 env/exe metadata through
++ * Titania's pure-SysV struct tt_d3d_host_api callback table.
++ */
++#include "titania_d3d_host.h"
++#include "vkd3d_titania_bridge.h"
++
++#include <string.h>
++
++static struct tt_d3d_host_api g_tt_host_api;
++static int g_tt_host_api_ready;
++
++static inline const struct tt_d3d_host_api *tt_host_api(void)
++{
++    if (!__atomic_load_n(&g_tt_host_api_ready, __ATOMIC_ACQUIRE))
++        return NULL;
++    return &g_tt_host_api;
++}
++
++__attribute__((visibility("default")))
++int tt_vkd3d_init(const struct tt_d3d_host_api *api)
++{
++    /* Re-entrancy invariant: NEVER call create_dxgi_factory1() or LoadLibrary() here. */
++    if (!api)
++        return -1;
++    if (api->abi_version != TT_D3D_HOST_ABI_VERSION)
++        return -2;
++    if (api->struct_size < sizeof(*api))
++        return -3;
++    if (!api->vk_host_gipa || !api->vk_host_gdpa)
++        return -4;
++
++    memcpy(&g_tt_host_api, api, sizeof(g_tt_host_api));
++    __atomic_store_n(&g_tt_host_api_ready, 1, __ATOMIC_RELEASE);
++    return 0;
++}
++
++static const tt_d3d_native_init_fn tt_check_init_sig __attribute__((unused)) = tt_vkd3d_init;
++
++PFN_vkGetInstanceProcAddr vkd3d_titania_get_vk_gipa(void)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    return api ? api->vk_host_gipa : NULL;
++}
++
++PFN_vkGetDeviceProcAddr vkd3d_titania_get_vk_gdpa(void)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    return api ? api->vk_host_gdpa : NULL;
++}
++
++HRESULT vkd3d_titania_create_dxgi_factory1(REFIID iid, void **out)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (!api || !api->create_dxgi_factory1)
++        return E_NOTIMPL;
++    return (HRESULT)api->create_dxgi_factory1(iid, out);
++}
++
++void vkd3d_titania_set_event(HANDLE event)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (api && api->set_event && event)
++        api->set_event(event);
++}
++
++HANDLE vkd3d_titania_create_semaphore(int32_t init, int32_t max_count)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (!api || !api->create_semaphore)
++        return NULL;
++    return (HANDLE)api->create_semaphore(init, max_count);
++}
++
++void vkd3d_titania_release_semaphore(HANDLE sem, int32_t count)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (api && api->release_semaphore && sem)
++        api->release_semaphore(sem, count);
++}
++
++void vkd3d_titania_close_handle(HANDLE h)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (api && api->close_handle && h)
++        api->close_handle(h);
++}
++
++int32_t vkd3d_titania_d3dkmt_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, HANDLE *out_handle)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    void *h = NULL;
++    int32_t st;
++
++    if (!api || !api->d3dkmt_share_fd || !out_handle)
++        return (int32_t)0xC0000001u;
++
++    st = api->d3dkmt_share_fd(fd, kind, meta, meta_sz, &h);
++    if (st == 0)
++        *out_handle = (HANDLE)h;
++    return st;
++}
++
++int vkd3d_titania_d3dkmt_open_fd(HANDLE handle, void *meta_out, size_t *meta_sz)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (!api || !api->d3dkmt_open_fd || !handle)
++        return -1;
++    return api->d3dkmt_open_fd(handle, meta_out, meta_sz);
++}
++
++void vkd3d_titania_d3dkmt_release_kmt(HANDLE kmt)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (api && api->d3dkmt_release_kmt && kmt)
++        api->d3dkmt_release_kmt(kmt);
++}
++
++bool vkd3d_titania_get_env(const char *name, char *buf, size_t cap)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (!api || !api->get_env)
++        return false;
++    return api->get_env(name, buf, cap);
++}
++
++bool vkd3d_titania_get_exe_name(char *buf, size_t cap)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (!api || !api->get_exe_name)
++        return false;
++    return api->get_exe_name(buf, cap);
++}
+diff --git a/libs/vkd3d/utils.c b/libs/vkd3d/utils.c
+index c62fb31..3cf3b73 100644
+--- a/libs/vkd3d/utils.c
++++ b/libs/vkd3d/utils.c
+@@ -19,6 +19,9 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++#ifdef VKD3D_TITANIA_NATIVE
++#include "vkd3d_titania_bridge.h"
++#endif
+ 
+ #include <errno.h>
+ 
+@@ -1556,25 +1559,34 @@ HRESULT vkd3d_load_vk_instance_procs(struct vkd3d_vk_instance_procs *procs,
+ 
+ #define COPY_PARENT_PFN(name) procs->name = parent_procs->name;
+ #define LOAD_DEVICE_PFN(name) \
+-    if (!(procs->name = (void *)procs->vkGetDeviceProcAddr(device, #name))) \
++    if (!(procs->name = (void *)pfn_gdpa(device, #name))) \
+     { \
+         ERR("Could not get device proc addr for '" #name "'.\n"); \
+         return E_FAIL; \
+     }
+ #define LOAD_DEVICE_OPTIONAL_PFN(name) \
+-    procs->name = (void *)procs->vkGetDeviceProcAddr(device, #name);
++    procs->name = (void *)pfn_gdpa(device, #name);
+ 
+ HRESULT vkd3d_load_vk_device_procs(struct vkd3d_vk_device_procs *procs,
+         const struct vkd3d_vk_instance_procs *parent_procs, VkDevice device)
+ {
++    PFN_vkGetDeviceProcAddr pfn_gdpa = parent_procs->vkGetDeviceProcAddr;
++
+     memset(procs, 0, sizeof(*procs));
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++    if (vkd3d_titania_get_vk_gdpa())
++        pfn_gdpa = vkd3d_titania_get_vk_gdpa();
++#endif
++
+ #define VK_INSTANCE_PFN       COPY_PARENT_PFN
+ #define VK_INSTANCE_EXT_PFN   COPY_PARENT_PFN
+ #define VK_DEVICE_PFN         LOAD_DEVICE_PFN
+ #define VK_DEVICE_EXT_PFN     LOAD_DEVICE_OPTIONAL_PFN
+ #include "vulkan_procs.h"
+ 
++    procs->vkGetDeviceProcAddr = pfn_gdpa;
++
+     TRACE("Loaded procs for VkDevice %p.\n", device);
+     return S_OK;
+ }
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 058cad1..42283b9 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -138,6 +138,10 @@ struct vkd3d_vulkan_info
+     bool KHR_fragment_shader_barycentric;
+     bool KHR_external_memory_win32;
+     bool KHR_external_semaphore_win32;
++#ifdef VKD3D_TITANIA_NATIVE
++    bool KHR_external_memory_fd;
++    bool KHR_external_semaphore_fd;
++#endif
+     bool KHR_present_wait2;
+     bool KHR_present_id2;
+     bool KHR_present_wait;
+diff --git a/libs/vkd3d/vulkan_procs.h b/libs/vkd3d/vulkan_procs.h
+index af2a893..7dff273 100644
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -264,6 +264,16 @@ VK_DEVICE_EXT_PFN(vkGetSemaphoreWin32HandleKHR)
+ VK_DEVICE_EXT_PFN(vkImportSemaphoreWin32HandleKHR)
+ #endif
+ 
++#ifdef VKD3D_TITANIA_NATIVE
++/* VK_KHR_external_memory_fd */
++VK_DEVICE_EXT_PFN(vkGetMemoryFdKHR)
++VK_DEVICE_EXT_PFN(vkGetMemoryFdPropertiesKHR)
++
++/* VK_KHR_external_semaphore_fd */
++VK_DEVICE_EXT_PFN(vkGetSemaphoreFdKHR)
++VK_DEVICE_EXT_PFN(vkImportSemaphoreFdKHR)
++#endif
++
+ /* VK_EXT_conditional_rendering */
+ VK_DEVICE_EXT_PFN(vkCmdBeginConditionalRenderingEXT)
+ VK_DEVICE_EXT_PFN(vkCmdEndConditionalRenderingEXT)

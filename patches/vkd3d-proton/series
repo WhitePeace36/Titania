@@ -6,5 +6,7 @@
 #   0010-0049: Isolated upstreamable per-optimization patches
 #   0050-0099: Temporary upstream backports / bugfixes (drop on release bump)
 
+0001-titania-native-host-abi.patch
+0002-titania-vulkan-wsi-d3dkmt.patch
 0010-opt-queue-direct-submit-fastpath.patch
 0011-opt-cmdlist-hot-cold-layout.patch
