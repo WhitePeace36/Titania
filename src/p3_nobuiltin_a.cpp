@@ -690,7 +690,7 @@ static WINAPI DWORD tt_WdsGetTempDir(WCHAR *pwszBuf, DWORD cchBuf, DWORD dwFlags
 
 static WINAPI void *tt_WdsSeqAlloc(SIZE_T cb, DWORD dwFlags)
 {
-    if (cb == 0 || dwFlags == 0 || cb > (64u << 20)) {
+    if (cb == 0 || dwFlags == 0) {
         tt_set_last_error(kErrInvalidParameter);
         return nullptr;
     }

@@ -628,23 +628,27 @@ const KnownRate known_rates[] = {
 
 static WINAPI HRESULT tt_MFFrameRateToAverageTimePerFrame(UINT num, UINT den, ULONGLONG *avg)
 {
-    if (!avg) return E_POINTER;
-    for (const auto &k : known_rates) if (k.num == num && k.den == den) { *avg = k.time; return S_OK; }
-    *avg = num ? (ULONGLONG)den * 10000000 / num : 0;
-    return S_OK;
+    if (!avg || !tt_mem_writable(avg, sizeof *avg)) return E_POINTER;
+    ULONGLONG res = num ? (ULONGLONG)den * 10000000 / num : 0;
+    for (const auto &k : known_rates) if (k.num == num && k.den == den) { res = k.time; break; }
+    return tt_poke_copy(avg, &res, sizeof res) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MFAverageTimePerFrameToFrameRate(ULONGLONG avg, UINT *num, UINT *den)
 {
-    if (!num || !den) return E_POINTER;
+    if (!num || !den || !tt_mem_writable(num, sizeof *num) || !tt_mem_writable(den, sizeof *den)) return E_POINTER;
+    UINT out_n = 0, out_d = 0;
+    bool matched = false;
     for (const auto &k : known_rates)
-        if (avg + 30 >= k.time && avg <= k.time + 30) { *num = k.num; *den = k.den; return S_OK; }
-    if (!avg) { *num = *den = 0; return S_OK; }
-    if (avg > 100000000) avg = 100000000;
-    ULONGLONG a = 10000000, b = avg;
-    while (b) { ULONGLONG m = a % b; a = b; b = m; }
-    *num = (UINT)(10000000 / a);
-    *den = (UINT)(avg / a);
+        if (avg + 30 >= k.time && avg <= k.time + 30) { out_n = k.num; out_d = k.den; matched = true; break; }
+    if (!matched && avg) {
+        if (avg > 100000000) avg = 100000000;
+        ULONGLONG a = 10000000, b = avg;
+        while (b) { ULONGLONG m = a % b; a = b; b = m; }
+        out_n = (UINT)(10000000 / a);
+        out_d = (UINT)(avg / a);
+    }
+    if (!tt_poke_copy(num, &out_n, sizeof out_n) || !tt_poke_copy(den, &out_d, sizeof out_d)) return E_POINTER;
     return S_OK;
 }
 
@@ -1409,25 +1413,33 @@ static WINAPI TT_NOSP HRESULT tt_MFCalculateBitmapImageSize(const BITMAPINFOHEAD
 {
     if (!b || !image) return E_POINTER;
     if (size < sizeof *b) return E_INVALIDARG;
-    *image = 0;
-    if (known) *known = FALSE;
-    DWORD h = b->biHeight < 0 ? 0u - (DWORD)b->biHeight : (DWORD)b->biHeight;
+    BITMAPINFOHEADER_ hdr = {};
+    if (!tt_peek_copy(&hdr, b, sizeof hdr)) return E_POINTER;
+    if (!tt_mem_writable(image, sizeof *image) || (known && !tt_mem_writable(known, sizeof *known))) return E_POINTER;
+    UINT img_val = 0;
+    BOOL known_val = FALSE;
+    if (!tt_poke_copy(image, &img_val, sizeof img_val)) return E_POINTER;
+    if (known && !tt_poke_copy(known, &known_val, sizeof known_val)) return E_POINTER;
+    DWORD h = hdr.biHeight < 0 ? 0u - (DWORD)hdr.biHeight : (DWORD)hdr.biHeight;
     GUID sub;
     HRESULT hr = S_OK;
-    if (b->biCompression == 0 || b->biCompression == 3) {   /* BI_RGB, BI_BITFIELDS: DWORD-aligned rows, any bit count */
-        if (b->biWidth < 0 || !b->biBitCount || b->biBitCount > 32) return E_INVALIDARG;
+    if (hdr.biCompression == 0 || hdr.biCompression == 3) {   /* BI_RGB, BI_BITFIELDS: DWORD-aligned rows, any bit count */
+        if (hdr.biWidth < 0 || !hdr.biBitCount || hdr.biBitCount > 32) return E_INVALIDARG;
         uint64_t n = 0;
-        if (!tt_dib_size((uint64_t)b->biWidth, (uint64_t)h, b->biBitCount, nullptr, &n, 0xFFFFFFFFu))
+        if (!tt_dib_size((uint64_t)hdr.biWidth, (uint64_t)h, hdr.biBitCount, nullptr, &n, 0xFFFFFFFFu))
             return (HRESULT)0x80070216;   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
-        *image = (UINT)n;
-    } else if (dib_subtype(b, &sub) && find_format(sub)) {
-        if (b->biWidth < 0) return E_INVALIDARG;
-        hr = tt_MFCalculateImageSize(&sub, (UINT)b->biWidth, h, image);
+        img_val = (UINT)n;
+        if (!tt_poke_copy(image, &img_val, sizeof img_val)) return E_POINTER;
+    } else if (dib_subtype(&hdr, &sub) && find_format(sub)) {
+        if (hdr.biWidth < 0) return E_INVALIDARG;
+        hr = tt_MFCalculateImageSize(&sub, (UINT)hdr.biWidth, h, &img_val);
         if (hr < 0) return hr;
+        if (!tt_poke_copy(image, &img_val, sizeof img_val)) return E_POINTER;
     } else {
         return S_OK;   /* compressed: unknown */
     }
-    if (known) *known = TRUE;
+    known_val = TRUE;
+    if (known && !tt_poke_copy(known, &known_val, sizeof known_val)) return E_POINTER;
     return hr;
 }
 
@@ -1880,11 +1892,16 @@ static uint16_t f32_to_fp16_bits(uint32_t f)
 static WINAPI HRESULT tt_MFConvertFromFP16Array(float *dest, const WORD *src, DWORD count)
 {
     if (!dest || !src) return E_POINTER;
-    for (DWORD i = 0; i < count; i++) {
-        WORD h;
-        memcpy(&h, src + i, sizeof h);
-        uint32_t bits = fp16_to_f32_bits(h);
-        memcpy(dest + i, &bits, sizeof bits);
+    if (!count) return S_OK;
+    if (!tt_probe_read_array(src, count, sizeof(WORD)) || !tt_probe_write_array(dest, count, sizeof(float))) return E_POINTER;
+    WORD sbuf[256];
+    uint32_t dbuf[256];
+    for (DWORD off = 0; off < count; ) {
+        DWORD ch = (count - off) < 256u ? (count - off) : 256u;
+        if (!tt_peek_copy(sbuf, src + off, (size_t)ch * sizeof(WORD))) return E_POINTER;
+        for (DWORD i = 0; i < ch; i++) dbuf[i] = fp16_to_f32_bits(sbuf[i]);
+        if (!tt_poke_copy(dest + off, dbuf, (size_t)ch * sizeof(float))) return E_POINTER;
+        off += ch;
     }
     return S_OK;
 }
@@ -1892,11 +1909,16 @@ static WINAPI HRESULT tt_MFConvertFromFP16Array(float *dest, const WORD *src, DW
 static WINAPI HRESULT tt_MFConvertToFP16Array(WORD *dest, const float *src, DWORD count)
 {
     if (!dest || !src) return E_POINTER;
-    for (DWORD i = 0; i < count; i++) {
-        uint32_t bits;
-        memcpy(&bits, src + i, sizeof bits);
-        WORD h = f32_to_fp16_bits(bits);
-        memcpy(dest + i, &h, sizeof h);
+    if (!count) return S_OK;
+    if (!tt_probe_read_array(src, count, sizeof(float)) || !tt_probe_write_array(dest, count, sizeof(WORD))) return E_POINTER;
+    uint32_t sbuf[256];
+    WORD dbuf[256];
+    for (DWORD off = 0; off < count; ) {
+        DWORD ch = (count - off) < 256u ? (count - off) : 256u;
+        if (!tt_peek_copy(sbuf, src + off, (size_t)ch * sizeof(float))) return E_POINTER;
+        for (DWORD i = 0; i < ch; i++) dbuf[i] = f32_to_fp16_bits(sbuf[i]);
+        if (!tt_poke_copy(dest + off, dbuf, (size_t)ch * sizeof(WORD))) return E_POINTER;
+        off += ch;
     }
     return S_OK;
 }

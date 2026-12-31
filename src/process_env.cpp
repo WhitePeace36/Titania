@@ -4010,51 +4010,53 @@ static char *startup_ansi_dup(const UNICODE_STRING *us, std::atomic<char *> &cac
 static void fill_startup_info(STARTUPINFOA *si, bool wide)
 {
     if (!si || !tt_mem_writable(si, sizeof *si)) return;
-    HANDLE saved_in = si->hStdInput, saved_out = si->hStdOutput, saved_err = si->hStdError;
-    memset(si, 0, sizeof *si);
-    si->cb = sizeof *si;
-    si->wShowWindow = 1;
+    STARTUPINFOA orig = {};
+    if (wide && !tt_peek_copy(&orig, si, sizeof orig)) return;
+    STARTUPINFOA local = {};
+    local.cb = sizeof local;
+    local.wShowWindow = 1;
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
     void *pp_raw = NULL;
     RTL_USER_PROCESS_PARAMETERS pp_snap;
     const RTL_USER_PROCESS_PARAMETERS *pp = (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw &&
                                              tt_peek_copy(&pp_snap, pp_raw, sizeof pp_snap)) ? &pp_snap : NULL;
     if (pp) {
-        si->dwX = pp->StartingX; si->dwY = pp->StartingY;
-        si->dwXSize = pp->CountX; si->dwYSize = pp->CountY;
-        si->dwXCountChars = pp->CountCharsX; si->dwYCountChars = pp->CountCharsY;
-        si->dwFillAttribute = pp->FillAttribute;
-        si->dwFlags = pp->WindowFlags;
-        si->wShowWindow = (WORD)pp->ShowWindowFlags;
+        local.dwX = pp->StartingX; local.dwY = pp->StartingY;
+        local.dwXSize = pp->CountX; local.dwYSize = pp->CountY;
+        local.dwXCountChars = pp->CountCharsX; local.dwYCountChars = pp->CountCharsY;
+        local.dwFillAttribute = pp->FillAttribute;
+        local.dwFlags = pp->WindowFlags;
+        local.wShowWindow = (WORD)pp->ShowWindowFlags;
         if (wide) {
-            si->lpDesktop = (LPSTR)pp->DesktopInfo.Buffer;
-            si->lpTitle = (LPSTR)pp->WindowTitle.Buffer;
-            si->lpReserved = (LPSTR)pp->ShellInfo.Buffer;
+            local.lpDesktop = (LPSTR)pp->DesktopInfo.Buffer;
+            local.lpTitle = (LPSTR)pp->WindowTitle.Buffer;
+            local.lpReserved = (LPSTR)pp->ShellInfo.Buffer;
         } else {
             static std::atomic<char *> desk_a, title_a, res_a;
-            si->lpDesktop = startup_ansi_dup(&pp->DesktopInfo, desk_a);
-            si->lpTitle = startup_ansi_dup(&pp->WindowTitle, title_a);
-            si->lpReserved = startup_ansi_dup(&pp->ShellInfo, res_a);
+            local.lpDesktop = startup_ansi_dup(&pp->DesktopInfo, desk_a);
+            local.lpTitle = startup_ansi_dup(&pp->WindowTitle, title_a);
+            local.lpReserved = startup_ansi_dup(&pp->ShellInfo, res_a);
         }
     }
     if (pp && (pp->WindowFlags & 0x100 /* STARTF_USESTDHANDLES */)) {
-        si->hStdInput = pp->StdInput;
-        si->hStdOutput = pp->StdOutput;
-        si->hStdError = pp->StdError;
+        local.hStdInput = pp->StdInput;
+        local.hStdOutput = pp->StdOutput;
+        local.hStdError = pp->StdError;
     } else if (wide) {
         /* Windows GetStartupInfoW leaves hStd* untouched when STARTF_USESTDHANDLES is clear */
-        si->hStdInput = saved_in;
-        si->hStdOutput = saved_out;
-        si->hStdError = saved_err;
+        local.hStdInput = orig.hStdInput;
+        local.hStdOutput = orig.hStdOutput;
+        local.hStdError = orig.hStdError;
     } else {
-        si->hStdInput = INVALID_HANDLE_VALUE;
-        si->hStdOutput = INVALID_HANDLE_VALUE;
-        si->hStdError = INVALID_HANDLE_VALUE;
+        local.hStdInput = INVALID_HANDLE_VALUE;
+        local.hStdOutput = INVALID_HANDLE_VALUE;
+        local.hStdError = INVALID_HANDLE_VALUE;
     }
     if (pp && pp->RuntimeData.Length) {
-        si->cbReserved2 = pp->RuntimeData.Length;
-        si->lpReserved2 = (BYTE *)pp->RuntimeData.Buffer;
+        local.cbReserved2 = pp->RuntimeData.Length;
+        local.lpReserved2 = (BYTE *)pp->RuntimeData.Buffer;
     }
+    (void)tt_poke_copy(si, &local, sizeof local);
 }
 static WINAPI __attribute__((noinline)) const STARTUPINFOA *startup_info_a_cached(void)
 {

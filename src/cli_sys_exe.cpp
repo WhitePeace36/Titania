@@ -143,12 +143,18 @@ struct EnumSvcProcW {
  * (bug: one call for the size, one for the data: nothing at all when the data grew in between) */
 template <class F> static BOOL read_all(std::vector<BYTE> &buf, F call)
 {
-    for (buf.resize(4096);;) {
+    if (!tt::try_vec_grow(buf, 4096u)) return FALSE;
+    buf.resize(4096u);
+    for (;;) {
         DWORD need = 0;
         if (call(buf.data(), (DWORD)buf.size(), &need)) return TRUE;
         DWORD e = GetLastError_()();
-        if ((e != 122 /* ERROR_INSUFFICIENT_BUFFER */ && e != 234 /* ERROR_MORE_DATA */) || buf.size() > (64u << 20)) return FALSE;
-        buf.resize(buf.size() * 2 + need);   /* (need: of all, or of the services that were left out) */
+        if (e != 122 /* ERROR_INSUFFICIENT_BUFFER */ && e != 234 /* ERROR_MORE_DATA */) return FALSE;
+        size_t next = 0;
+        if (!tt::checked_mul(buf.size(), (size_t)2u, &next) || !tt::checked_add(next, (size_t)need, &next) || next > (size_t)UINT32_MAX)
+            next = (size_t)UINT32_MAX;
+        if (next <= buf.size() || !tt::try_vec_grow(buf, next)) return FALSE;
+        buf.resize(next);   /* (need: of all, or of the services that were left out) */
     }
 }
 /* the services of a type and state; the strings are in buf */

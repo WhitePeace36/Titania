@@ -6516,12 +6516,10 @@ static WINAPI TT_NOSP BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, 
     (void)delay;
     if (__builtin_expect(wc != NULL, 0)) {
         NTSTATUS pst = 0;
-        if (!tt_probe_read_range(wc, 8, &pst)) return ms_bool_fail_nt(pst);
-        ULONG ver = 0; DWORD fl = 0;
-        memcpy(&ver, wc, sizeof ver);
-        memcpy(&fl, (const uint8_t *)wc + 4, sizeof fl);
+        struct { ULONG ver; DWORD fl; } hdr = {};
+        if (!tt_probe_read_val((const decltype(hdr) *)wc, &hdr, &pst)) return ms_bool_fail_nt(pst);
         /* POWER_REQUEST_CONTEXT_VERSION == 0; valid flags are SIMPLE_STRING (1) or DETAILED_STRING (2). */
-        if (ver != 0 || (fl != 1u && fl != 2u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (hdr.ver != 0 || (hdr.fl != 1u && hdr.fl != 2u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     return set_waitable_timer_impl(h, due, period, cb, arg, FALSE, wc != NULL);
 }

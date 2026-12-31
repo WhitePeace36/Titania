@@ -1940,7 +1940,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         DWORD sl = sid_len(shdr);
         if (!tt_mem_readable(p, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         sid_buf local_sid = {};
-        memcpy(local_sid.b, p, sl);
+        if (!tt_peek_copy(local_sid.b, p, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (!sid_valid(local_sid.b) || sid_len(local_sid.b) != sl) {
             tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_);
             return FALSE;

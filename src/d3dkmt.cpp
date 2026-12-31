@@ -8966,7 +8966,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
+    ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     tt::ScopedLock l(g_kmt_ext_lock);
     g_kmt_ctx_prio[a.hContext] = a.Priority;
     return KMT_STATUS_SUCCESS;
@@ -8988,7 +8988,7 @@ static WINAPI NTSTATUS tt_D3DKMTSetContextInProcessSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
+    ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     tt::ScopedLock l(g_kmt_ext_lock);
     g_kmt_ctx_inproc_prio[a.hContext] = a.Priority;
     return KMT_STATUS_SUCCESS;
@@ -8997,16 +8997,16 @@ static WINAPI NTSTATUS tt_D3DKMTGetMemoryBudgetTarget(void *p)
 {
     struct ARG_ { HANDLE hProcess; uint32_t Target; };
     if (!p || !tt_mem_writable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
+    ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     a.Target = __atomic_load_n(&g_kmt_mem_budget_target, __ATOMIC_ACQUIRE);
-    memcpy(p, &a, sizeof a);
+    if (!tt_poke_copy(p, &a, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_D3DKMTSetMemoryBudgetTarget(void *p)
 {
     struct ARG_ { HANDLE hProcess; uint32_t Target; };
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
+    ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     __atomic_store_n(&g_kmt_mem_budget_target, a.Target, __ATOMIC_RELEASE);
     return KMT_STATUS_SUCCESS;
 }
@@ -9014,16 +9014,16 @@ static WINAPI NTSTATUS tt_D3DKMTGetYieldPercentage(void *p)
 {
     struct ARG_ { HANDLE hProcess; uint32_t Pct; };
     if (!p || !tt_mem_writable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
+    ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     a.Pct = __atomic_load_n(&g_kmt_yield_pct, __ATOMIC_ACQUIRE);
-    memcpy(p, &a, sizeof a);
+    if (!tt_poke_copy(p, &a, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_D3DKMTSetYieldPercentage(void *p)
 {
     struct ARG_ { HANDLE hProcess; uint32_t Pct; };
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
+    ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     if (a.Pct > 100u) return KMT_STATUS_INVALID_PARAMETER;
     __atomic_store_n(&g_kmt_yield_pct, a.Pct, __ATOMIC_RELEASE);
     return KMT_STATUS_SUCCESS;
@@ -9031,10 +9031,13 @@ static WINAPI NTSTATUS tt_D3DKMTSetYieldPercentage(void *p)
 static WINAPI NTSTATUS tt_D3DKMTGetDeviceState(void *p)
 {
     if (!p || !tt_mem_writable(p, 16)) return KMT_STATUS_INVALID_PARAMETER;
-    uint32_t *dw = (uint32_t *)p;
+    uint32_t dw[4] = {};
+    if (!tt_peek_copy(dw, p, sizeof dw)) return KMT_STATUS_INVALID_PARAMETER;
     if (dw[1] == 1u /* EXECUTION */) dw[2] = 1u /* ACTIVE */;
     else if (dw[1] == 2u /* PRESENT */) dw[2] = 0u;
     else if (dw[1] == 3u /* RESET */) dw[2] = 0u;
+    else return KMT_STATUS_SUCCESS;
+    if (!tt_poke_copy((uint32_t *)p + 2, &dw[2], sizeof dw[2])) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryClockCalibration(void *p)
@@ -9051,12 +9054,12 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryClockCalibration(void *p)
     static_assert(sizeof(KMT_CLOCK_CAL_) == 40 && offsetof(KMT_CLOCK_CAL_, GpuFrequency) == 16);
     if (!p || !tt_mem_writable(p, sizeof(KMT_CLOCK_CAL_))) return KMT_STATUS_INVALID_PARAMETER;
     KMT_CLOCK_CAL_ c{};
-    memcpy(&c, p, sizeof c);
+    if (!tt_peek_copy(&c, p, sizeof c)) return KMT_STATUS_INVALID_PARAMETER;
     uint64_t t = tt_qpc_fast_100ns();
     c.GpuFrequency = 10000000ull;
     c.GpuClockCounter = t;
     c.CpuClockCounter = t;
-    memcpy(p, &c, sizeof c);
+    if (!tt_poke_copy(p, &c, sizeof c)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_D3DKMTIsFeatureEnabled(void *p)
@@ -9065,7 +9068,7 @@ static WINAPI NTSTATUS tt_D3DKMTIsFeatureEnabled(void *p)
     static_assert(sizeof(KMT_IS_FEAT_) == 12);
     if (!p || !tt_mem_writable(p, sizeof(KMT_IS_FEAT_))) return KMT_STATUS_INVALID_PARAMETER;
     uint32_t zero = 0;
-    memcpy((BYTE *)p + offsetof(KMT_IS_FEAT_, Result), &zero, sizeof zero);
+    if (!tt_poke_copy((BYTE *)p + offsetof(KMT_IS_FEAT_, Result), &zero, sizeof zero)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_D3DKMTReserveGpuVirtualAddress(void *p)
@@ -9087,8 +9090,9 @@ static WINAPI NTSTATUS tt_D3DKMTReserveGpuVirtualAddress(void *p)
     if (!p || !tt_mem_writable(p, sizeof(KMT_RESERVE_VA_))) return KMT_STATUS_INVALID_PARAMETER;
     uint64_t va = __atomic_fetch_add(&g_kmt_next_gpu_va, 0x10000000ull, __ATOMIC_RELAXED);
     uint64_t fence = 0;
-    memcpy((BYTE *)p + offsetof(KMT_RESERVE_VA_, VirtualAddress), &va, sizeof va);
-    memcpy((BYTE *)p + offsetof(KMT_RESERVE_VA_, PagingFenceValue), &fence, sizeof fence);
+    if (!tt_poke_copy((BYTE *)p + offsetof(KMT_RESERVE_VA_, VirtualAddress), &va, sizeof va) ||
+        !tt_poke_copy((BYTE *)p + offsetof(KMT_RESERVE_VA_, PagingFenceValue), &fence, sizeof fence))
+        return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTFreeGpuVirtualAddress(void *p) { return kmt_probe_ok(p, 16); }
@@ -9111,7 +9115,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateContext(void *p)
     static_assert(offsetof(KMT_CREATE_CTX_, hContext) == (TT_64 ? 32 : 28));
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_CTX_))) return KMT_STATUS_INVALID_PARAMETER;
     uint32_t hDev = 0;
-    memcpy(&hDev, p, sizeof hDev);
+    if (!tt_peek_copy(&hDev, p, sizeof hDev)) return KMT_STATUS_ACCESS_VIOLATION;
     uint32_t h = kmt_aux_alloc(1u, hDev);
     if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_CTX_, hContext), &h, sizeof h)) {
         kmt_aux_free(h);
@@ -9123,7 +9127,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateContextVirtual(void *p) { return tt_D3DKMT
 static WINAPI NTSTATUS tt_D3DKMTDestroyContext(void *p)
 {
     if (!p || !tt_mem_readable(p, 4)) return KMT_STATUS_INVALID_PARAMETER;
-    uint32_t h = 0; memcpy(&h, p, 4);
+    uint32_t h = 0; if (!tt_peek_copy(&h, p, 4)) return KMT_STATUS_INVALID_PARAMETER;
     return kmt_aux_free(h) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateHwContext(void *p)
@@ -9140,7 +9144,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateHwContext(void *p)
     static_assert(offsetof(KMT_CREATE_HWCTX_, hHwContext) == (TT_64 ? 32 : 24));
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_HWCTX_))) return KMT_STATUS_INVALID_PARAMETER;
     uint32_t hDev = 0;
-    memcpy(&hDev, p, sizeof hDev);
+    if (!tt_peek_copy(&hDev, p, sizeof hDev)) return KMT_STATUS_ACCESS_VIOLATION;
     uint32_t h = kmt_aux_alloc(2u, hDev);
     if (!tt_poke_copy((BYTE *)p + offsetof(KMT_CREATE_HWCTX_, hHwContext), &h, sizeof h)) {
         kmt_aux_free(h);

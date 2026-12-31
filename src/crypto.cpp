@@ -1761,32 +1761,49 @@ static WINAPI __attribute__((noinline)) BOOL sym_CryptEncrypt(ULONG_PTR kk, ULON
     if (!sym_alg(k->algid) || ((sym_block(k->algid) && k->algid != CALG_RC2_) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
         return fail(NTE_BAD_KEY);
     if (k->algid == CALG_RC2_ && k->key.size() > 16u) return fail(NTE_BAD_KEY);   /* >128-bit RC2 SIMPLEBLOB keys can decrypt/MAC, not encrypt */
-    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
+    DWORD n = 0;
+    if (!l || !tt_mem_writable(l, sizeof *l) || !tt_probe_peek_copy(&n, l, sizeof n)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     obj_lock hl(h.get());
     unsigned b = sym_block(k->algid);
-    DWORD n = *l;
     if (b && fin && n > UINT32_MAX - b) return fail(NTE_BAD_LEN_);
     DWORD need = b && fin ? (n / b + 1) * b : n;
     if (b && !fin && n % b) {
-        if (n <= UINT32_MAX - b) *l = (n / b + 1) * b;
+        if (n <= UINT32_MAX - b) {
+            DWORD want = (n / b + 1) * b;
+            (void)tt_probe_poke_copy(l, &want, sizeof want);
+        }
         return fail(NTE_BAD_DATA_);
     }
-    if (!d) { *l = need; return TRUE; }
-    if (need > bl) { *l = need; return fail(ERROR_MORE_DATA); }
+    if (!d) {
+        if (!tt_probe_poke_copy(l, &need, sizeof need)) return fail(ERROR_INVALID_PARAMETER);
+        return TRUE;
+    }
+    if (need > bl) {
+        if (!tt_probe_poke_copy(l, &need, sizeof need)) return fail(ERROR_INVALID_PARAMETER);
+        return fail(ERROR_MORE_DATA);
+    }
     if (need && !tt_mem_writable(d, need)) return fail(ERROR_INVALID_PARAMETER);
+    tt::TryBuf buf;
+    if (need) {
+        if (!buf.resize(need)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (n && !tt_peek_copy(buf.bytes(), d, n)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    BYTE dummy = 0;
+    BYTE *p = need ? buf.bytes() : &dummy;
     if (h) {
         if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
         if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
-        if (!capi_hash_update(h.get(), d, n)) return fail(NTE_BAD_HASH);
+        if (!capi_hash_update(h.get(), p, n)) return fail(NTE_BAD_HASH);
     }
-    if (!b) rc4_run(k.get(), d, n);
+    if (!b) rc4_run(k.get(), p, n);
     else {
-        if (fin) memset(d + n, (int)(need - n), need - n);   /* PKCS#5 */
-        if (!sym_blocks(k.get(), true, d, need)) return fail(NTE_BAD_ALGID);
+        if (fin) memset(p + n, (int)(need - n), need - n);   /* PKCS#5 */
+        if (!sym_blocks(k.get(), true, p, need)) return fail(NTE_BAD_ALGID);
     }
-    *l = need;
+    if (need && !tt_poke_copy(d, p, need)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_probe_poke_copy(l, &need, sizeof need)) return fail(ERROR_INVALID_PARAMETER);
     if (fin) sym_reset(k.get());
     return TRUE;
 }
@@ -1798,7 +1815,8 @@ static WINAPI __attribute__((noinline)) BOOL sym_CryptDecrypt(ULONG_PTR kk, ULON
     obj_lock kl(k.get());
     if (!sym_alg(k->algid) || ((sym_block(k->algid) && k->algid != CALG_RC2_) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
         return fail(NTE_BAD_KEY);
-    if (!l || !tt_mem_writable(l, sizeof *l) || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
+    DWORD n = 0;
+    if (!l || !tt_mem_writable(l, sizeof *l) || !tt_probe_peek_copy(&n, l, sizeof n) || (!d && n)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     obj_lock hl(h.get());
@@ -1807,27 +1825,34 @@ static WINAPI __attribute__((noinline)) BOOL sym_CryptDecrypt(ULONG_PTR kk, ULON
         if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
     }
     unsigned b = sym_block(k->algid);
-    DWORD n = *l;
     if (fin && !n) return fail(0x80090004 /* NTE_BAD_LEN */);
     if (b && n % b) return fail(NTE_BAD_DATA_);
     if (n && !tt_mem_writable(d, n)) return fail(ERROR_INVALID_PARAMETER);
-    if (!b) rc4_run(k.get(), d, n);
+    tt::TryBuf buf;
+    if (n) {
+        if (!buf.resize(n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_peek_copy(buf.bytes(), d, n)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    BYTE dummy = 0;
+    BYTE *p = n ? buf.bytes() : &dummy;
+    if (!b) rc4_run(k.get(), p, n);
     else {
-        if (!sym_blocks(k.get(), false, d, n)) return fail(NTE_BAD_ALGID);
+        if (!sym_blocks(k.get(), false, p, n)) return fail(NTE_BAD_ALGID);
         if (fin) {   /* strip and check the PKCS#5 padding in constant time */
             if (n < b) { sym_reset(k.get()); return fail(NTE_BAD_DATA_); }
-            unsigned pad = d[n - 1];
+            unsigned pad = p[n - 1];
             unsigned diff = ((pad - 1u) >> 31) | ((b - pad) >> 31);
             for (unsigned i = 0; i < b; i++) {
                 unsigned mask = 0u - ((i - pad) >> 31);
-                diff |= (d[n - 1 - i] ^ pad) & mask;
+                diff |= (p[n - 1 - i] ^ pad) & mask;
             }
             if (diff) { sym_reset(k.get()); return fail(NTE_BAD_DATA_); }
             n -= pad;
         }
     }
-    if (h && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, n))) return fail(NTE_BAD_HASH);
-    *l = n;
+    if (h && (!capi_start(h.get()) || !capi_hash_update(h.get(), p, n))) return fail(NTE_BAD_HASH);
+    if (n && !tt_poke_copy(d, p, n)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_probe_poke_copy(l, &n, sizeof n)) return fail(ERROR_INVALID_PARAMETER);
     if (fin) sym_reset(k.get());
     return TRUE;
 }

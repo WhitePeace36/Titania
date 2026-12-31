@@ -312,7 +312,7 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req, USHORT *machine 
     unsigned seen = 0;
     for (ULONG i = 0; i < n; i++) {
         EXT_PARAM ep;
-        memcpy(&ep, p + i, sizeof ep);
+        if (!tt_peek_copy(&ep, p + i, sizeof ep)) return ST_ACCESS_VIOLATION;
         if (ep.Type & ~0xFFULL) return ST_INVALID_PARAMETER;
         unsigned type = (unsigned)(ep.Type & 0xFF);
         if (type < 32) { if (seen >> type & 1) return ST_INVALID_PARAMETER; seen |= 1u << type; }

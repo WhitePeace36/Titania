@@ -677,47 +677,64 @@ static WINAPI TT_NOSP void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *in
     if (!ptr || !info) return;
     if (!tt_probe_read_range(ptr, 13 * sizeof(USHORT), &st)) return;
     if (!tt_probe_write_range(info, sizeof(CPTABLEINFO_), &st)) return;
-    memset(info, 0, sizeof(*info));
-    if (ptr[1] == 65001) {
-        info->CodePage = 65001;
-        info->MaximumCharacterSize = 4;
-        info->DefaultChar = '?';
-        info->UniDefaultChar = 0xFFFD;
-        info->TransDefaultChar = '?';
-        info->TransUniDefaultChar = '?';
+    USHORT hdr[13] = {};
+    if (!tt_peek_copy(hdr, ptr, sizeof hdr)) return;
+    CPTABLEINFO_ local = {};
+    if (hdr[1] == 65001) {
+        local.CodePage = 65001;
+        local.MaximumCharacterSize = 4;
+        local.DefaultChar = '?';
+        local.UniDefaultChar = 0xFFFD;
+        local.TransDefaultChar = '?';
+        local.TransUniDefaultChar = '?';
+        (void)tt_poke_copy(info, &local, sizeof local);
         return;
     }
-    USHORT hdr_size = ptr[0];
-    if (hdr_size < 13) return;
-    info->CodePage             = ptr[1];
-    info->MaximumCharacterSize = ptr[2];
-    info->DefaultChar          = ptr[3];
-    info->UniDefaultChar       = ptr[4];
-    info->TransDefaultChar     = ptr[5];
-    info->TransUniDefaultChar  = ptr[6];
-    memcpy(info->LeadByte, ptr + 7, sizeof(info->LeadByte));
+    USHORT hdr_size = hdr[0];
+    if (hdr_size < 13) { (void)tt_poke_copy(info, &local, sizeof local); return; }
+    local.CodePage             = hdr[1];
+    local.MaximumCharacterSize = hdr[2];
+    local.DefaultChar          = hdr[3];
+    local.UniDefaultChar       = hdr[4];
+    local.TransDefaultChar     = hdr[5];
+    local.TransUniDefaultChar  = hdr[6];
+    memcpy(local.LeadByte, hdr + 7, sizeof(local.LeadByte));
     USHORT *p = ptr + hdr_size;
-    if (!tt_probe_read_range(p, 258 * sizeof(USHORT), &st)) return;
-    info->WideCharTable  = p + p[0] + 1;
-    info->MultiByteTable = ++p;
+    USHORT p0 = 0;
+    if (!tt_probe_read_range(p, 258 * sizeof(USHORT), &st) || !tt_peek_copy(&p0, p, sizeof p0)) {
+        (void)tt_poke_copy(info, &local, sizeof local);
+        return;
+    }
+    local.WideCharTable  = p + p0 + 1;
+    local.MultiByteTable = ++p;
     p += 256;
-    if (!tt_probe_read_range(p, sizeof(USHORT), &st)) return;
-    USHORT oem_flag = *p;
+    USHORT oem_flag = 0;
+    if (!tt_probe_read_range(p, sizeof(USHORT), &st) || !tt_peek_copy(&oem_flag, p, sizeof oem_flag)) {
+        (void)tt_poke_copy(info, &local, sizeof local);
+        return;
+    }
     p++;
     if (oem_flag) {
-        if (!tt_probe_read_range(p, 257 * sizeof(USHORT), &st)) return;
+        if (!tt_probe_read_range(p, 257 * sizeof(USHORT), &st)) {
+            (void)tt_poke_copy(info, &local, sizeof local);
+            return;
+        }
         p += 256; /* optional OEM glyph table */
     }
-    if (!tt_probe_read_range(p, sizeof(USHORT), &st)) return;
-    USHORT dbcs_cnt = *p;
-    info->DBCSRanges = p;
-    if (dbcs_cnt) {
-        info->DBCSCodePage = 1;
-        info->DBCSOffsets  = p + 1;
-    } else {
-        info->DBCSCodePage = 0;
-        info->DBCSOffsets  = nullptr;
+    USHORT dbcs_cnt = 0;
+    if (!tt_probe_read_range(p, sizeof(USHORT), &st) || !tt_peek_copy(&dbcs_cnt, p, sizeof dbcs_cnt)) {
+        (void)tt_poke_copy(info, &local, sizeof local);
+        return;
     }
+    local.DBCSRanges = p;
+    if (dbcs_cnt) {
+        local.DBCSCodePage = 1;
+        local.DBCSOffsets  = p + 1;
+    } else {
+        local.DBCSCodePage = 0;
+        local.DBCSOffsets  = nullptr;
+    }
+    (void)tt_poke_copy(info, &local, sizeof local);
 }
 
 static WINAPI void tt_RtlInitNlsTables(USHORT *ansi, USHORT *oem, USHORT *casetable, NLSTABLEINFO_ *info)
@@ -1692,7 +1709,7 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     if (!tt_probe_read_range(u.Buffer, n * sizeof(WCHAR), &pst)) return pst;
     NlsScratch<WCHAR, 260> cur;
     if (!cur.alloc(n)) return ST_NO_MEMORY;
-    memcpy(cur.ptr, u.Buffer, n * sizeof(WCHAR));
+    if (!tt_peek_copy(cur.ptr, u.Buffer, n * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
 
     auto ieq_at = [&](size_t pos, const WCHAR *lit, size_t len) -> bool {
         if (pos > n || len > n - pos) return false;
@@ -1736,13 +1753,17 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     if (!tt_probe_write_range(path, sizeof u, &pst)) return pst;
     if (!tt_probe_write_range(u.Buffer, new_bytes, &pst)) return pst;
 
-    if (rep_len != old_len && tail_len)
-        memmove(u.Buffer + dir_pos + rep_len, cur.ptr + dir_pos + old_len, tail_len * sizeof(WCHAR));
-    memcpy(u.Buffer + dir_pos, rep, rep_len * sizeof(WCHAR));
-    if ((size_t)new_bytes + 2u <= u.MaximumLength && tt_probe_write_range(u.Buffer + new_chars, 2, &pst))
-        u.Buffer[new_chars] = 0;
+    if (rep_len != old_len && tail_len &&
+        !tt_poke_copy(u.Buffer + dir_pos + rep_len, cur.ptr + dir_pos + old_len, tail_len * sizeof(WCHAR)))
+        return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(u.Buffer + dir_pos, rep, rep_len * sizeof(WCHAR)))
+        return ST_ACCESS_VIOLATION;
+    if ((size_t)new_bytes + 2u <= u.MaximumLength && tt_probe_write_range(u.Buffer + new_chars, 2, &pst)) {
+        WCHAR nul = 0;
+        (void)tt_poke_copy(u.Buffer + new_chars, &nul, sizeof nul);
+    }
     u.Length = new_bytes;
-    memcpy(path, &u, sizeof u);
+    if (!tt_poke_copy(path, &u, sizeof u)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

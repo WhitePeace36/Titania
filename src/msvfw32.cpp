@@ -387,20 +387,23 @@ static bool dib_stride(int32_t width, uint16_t bpp, size_t *out_stride)
     return true;
 }
 
-static bool dib_dims(const BITMAPINFOHEADER_ *bi, uint32_t *out_w, uint32_t *out_h, bool *out_topdown = nullptr)
+static bool dib_dims(const BITMAPINFOHEADER_ *bi, uint32_t *out_w, uint32_t *out_h, bool *out_topdown = nullptr,
+                     BITMAPINFOHEADER_ *out_hdr = nullptr)
 {
-    if (!bi || !tt_mem_readable(bi, sizeof(BITMAPINFOHEADER_)) || bi->biSize < sizeof(BITMAPINFOHEADER_)) return false;
+    BITMAPINFOHEADER_ h = {};
+    if (!bi || !tt_peek_copy(&h, bi, sizeof h) || h.biSize < sizeof(BITMAPINFOHEADER_)) return false;
     /* codecs read extradata up to biSize (ffmpeg extradata, palettes): a direct ICSendMessage caller may lie */
-    if (bi->biSize > sizeof(BITMAPINFOHEADER_) && !tt_mem_readable(bi, bi->biSize)) return false;
-    if (bi->biWidth <= 0) return false;
-    int64_t h64 = bi->biHeight;
+    if (h.biSize > sizeof(BITMAPINFOHEADER_) && !tt_mem_readable(bi, h.biSize)) return false;
+    if (h.biWidth <= 0) return false;
+    int64_t h64 = h.biHeight;
     if (h64 == 0) return false;
     bool td = h64 < 0;
     uint64_t ah = td ? (uint64_t)(-h64) : (uint64_t)h64;
     if (ah == 0 || ah > (uint64_t)INT32_MAX) return false;
-    *out_w = (uint32_t)bi->biWidth;
+    *out_w = (uint32_t)h.biWidth;
     *out_h = (uint32_t)ah;
     if (out_topdown) *out_topdown = td;
+    if (out_hdr) *out_hdr = h;
     return true;
 }
 
@@ -408,9 +411,10 @@ static bool dib_image_bytes(const BITMAPINFOHEADER_ *bi, size_t *out_bytes, size
                             uint32_t *out_w = nullptr, uint32_t *out_h = nullptr)
 {
     uint32_t w = 0, h = 0;
-    if (!dib_dims(bi, &w, &h)) return false;
+    BITMAPINFOHEADER_ hdr = {};
+    if (!dib_dims(bi, &w, &h, nullptr, &hdr)) return false;
     size_t stride = 0;
-    if (!dib_stride((int32_t)w, bi->biBitCount, &stride)) return false;
+    if (!dib_stride((int32_t)w, hdr.biBitCount, &stride)) return false;
     uint64_t total = 0;
     if (!tt_dib_bytes(stride, h, &total, UINT32_MAX) || total == 0) return false;
     *out_bytes = (size_t)total;

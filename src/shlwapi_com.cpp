@@ -679,10 +679,14 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStr(IUnknown *bag, const WCHAR *name,
 static WINAPI HRESULT tt_SHPropertyBag_ReadBSTR(IUnknown *bag, const WCHAR *name, BSTR *out)
 {
     if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
-    *out = nullptr;
+    BSTR nil = nullptr;
+    if (!tt_probe_poke_copy(out, &nil, sizeof nil)) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = bag_read(bag, name, &v, VT_BSTR);
-    if (!failed(hr)) *out = v.bstrVal;
+    if (!failed(hr) && !tt_probe_poke_copy(out, &v.bstrVal, sizeof v.bstrVal)) {
+        tt_VariantClear(&v);
+        return E_FAIL;
+    }
     return hr;
 }
 static WINAPI HRESULT tt_SHPropertyBag_WriteStr(IUnknown *bag, const WCHAR *name, const WCHAR *s)

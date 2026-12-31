@@ -143,11 +143,19 @@ static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD 
         (sneed && !user_writable(serv, std::min<size_t>((size_t)sneed, (size_t)sl) * sizeof(WCHAR)))) {
         set_wsa(WSAEFAULT); return WSAEFAULT;
     }
-    if (hneed && tt_utf8_to_utf16(h, -1, host, hneed) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (hneed) {
+        WCHAR hw[NI_MAXHOST];
+        if (hneed > NI_MAXHOST || tt_utf8_to_utf16(h, -1, hw, hneed) <= 0 ||
+            !tt_poke_copy(host, hw, (size_t)hneed * sizeof(WCHAR))) {
+            set_wsa(WSAEFAULT); return WSAEFAULT;
+        }
+    }
     if (sneed) {
         WCHAR w[NI_MAXSERV];
-        if (tt_utf8_to_utf16(sv, -1, w, NI_MAXSERV) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-        memcpy(serv, w, std::min<size_t>(sneed, sl) * sizeof(WCHAR));
+        if (tt_utf8_to_utf16(sv, -1, w, NI_MAXSERV) <= 0 ||
+            !tt_poke_copy(serv, w, std::min<size_t>(sneed, sl) * sizeof(WCHAR))) {
+            set_wsa(WSAEFAULT); return WSAEFAULT;
+        }
         if ((DWORD)sneed > sl) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
     }
     return 0;
@@ -168,9 +176,17 @@ static WINAPI int tt_WSAEnumProtocolsA(int *protos, char *buf, DWORD *len)
     int n = fill_protocols(protos, w, &wl);
     if (n < 0) return n;
     DWORD need = (DWORD)(n * WSAPROTOCOL_INFOA_SIZE);
-    if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, len, sizeof cap)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!buf || cap < need) { (void)tt_poke_copy(len, &need, sizeof need); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     if (need && !user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    for (int i = 0; i < n; i++) protocol_w_to_a(&w[i], buf + i * WSAPROTOCOL_INFOA_SIZE);
+    for (int i = 0; i < n; i++) {
+        char tmp[WSAPROTOCOL_INFOA_SIZE] = {};
+        protocol_w_to_a(&w[i], tmp);
+        if (!tt_poke_copy(buf + i * WSAPROTOCOL_INFOA_SIZE, tmp, WSAPROTOCOL_INFOA_SIZE)) {
+            set_wsa(WSAEFAULT); return SOCKET_ERROR;
+        }
+    }
     return n;
 }
 static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
@@ -182,7 +198,9 @@ static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
         set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
     if (tt_WSADuplicateSocketW(h, pid, &w)) return SOCKET_ERROR;
-    protocol_w_to_a(&w, info);
+    char tmp[WSAPROTOCOL_INFOA_SIZE] = {};
+    protocol_w_to_a(&w, tmp);
+    if (!tt_poke_copy(info, tmp, WSAPROTOCOL_INFOA_SIZE)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return 0;
 }
 
@@ -518,22 +536,27 @@ typedef struct { WS_SOCKET_ADDRESS_ LocalAddr, RemoteAddr; INT iSocketType, iPro
 static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, const int *protos, DWORD res_flags, void *async,
                            void *buf, DWORD *len, WCHAR *walias, char *alias, DWORD *alen)
 {
-    if (!type || !len || async || !user_readable(type, sizeof *type) || !user_writable(len, sizeof *len)) {
+    WS_GUID type_snap = {};
+    if (!type || !len || async || !user_readable(type, sizeof *type) || !user_writable(len, sizeof *len) ||
+        !tt_peek_copy(&type_snap, type, sizeof type_snap)) {
         set_wsa(ERROR_INVALID_PARAMETER_);
         return SOCKET_ERROR;
     }
     if (alen && !user_writable(alen, sizeof *alen)) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
     if (ns != 0 && ns != 10 && ns != 11 && ns != 12) { set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }   /* NS_DEFAULT, TCPIP_LOCAL/HOSTS, DNS */
-    int kind = svcid_kind(type);
+    int kind = svcid_kind(&type_snap);
     if (!kind) { set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }
-    uint16_t port = kind == 0x2a8 ? 0 : (uint16_t)(type->Data1 & 0xFFFF);
+    uint16_t port = kind == 0x2a8 ? 0 : (uint16_t)(type_snap.Data1 & 0xFFFF);
     std::vector<std::pair<int, int>> kinds;   /* socket type, protocol */
     bool tcp = kind != 10, udp = kind == 10;
     if (protos) {
         tcp = udp = false;
-        for (size_t i = 0; i < 64; i++) {
-            if (!user_readable(protos + i, sizeof(int))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-            int p = protos[i];
+        for (size_t i = 0; ; i++) {
+            int p = 0;
+            if (!user_readable(protos + i, sizeof(int)) || !tt_peek_copy(&p, protos + i, sizeof p)) {
+                set_wsa(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
             if (!p) break;
             if (p == IPPROTO_TCP) tcp = true;
             if (p == IPPROTO_UDP) udp = true;
@@ -566,14 +589,17 @@ static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, cons
     for (auto &a : addrs) need += (DWORD)(kinds.size() * (sizeof(WS_CSADDR_INFO) + 2 * salen(a)));
     if (alen) {   /* no aliases: an empty multi-string */
         DWORD w = walias ? 4 : 2;
+        DWORD acap = 0;
+        if (!tt_peek_copy(&acap, alen, sizeof acap)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         void *abuf = walias ? (void *)walias : (void *)alias;
-        if (abuf && *alen >= w) {
-            if (!user_writable(abuf, w)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-            memset(abuf, 0, w);
+        if (abuf && acap >= w) {
+            if (!user_writable(abuf, w) || !tt_poke_zero(abuf, w)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         }
-        *alen = w;
+        if (!tt_poke_copy(alen, &w, sizeof w)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     }
-    if (!buf || *len < need) { *len = need; set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, len, sizeof cap)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!buf || cap < need) { (void)tt_poke_copy(len, &need, sizeof need); set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
     if (need && !user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     WS_CSADDR_INFO *ci = (WS_CSADDR_INFO *)buf;
     char *sa = (char *)(ci + n);
@@ -584,12 +610,17 @@ static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, cons
             char *loc = sa, *rem = sa + l; sa += 2 * l;
             sockaddr_storage any = {}; any.ss_family = a.ss_family;
             if (res_flags & 4) { if (a.ss_family == AF_INET6) ((sockaddr_in6 *)&any)->sin6_port = htons(port); else ((sockaddr_in *)&any)->sin_port = htons(port); }
+            char loc_buf[28] = {}, rem_buf[28] = {};
             int ll = l, rl = l;
-            addr_out(&any, (socklen_t)l, loc, &ll); addr_out(&a, (socklen_t)l, rem, &rl);
-            ci[i] = { { loc, l }, { rem, l }, k.first, k.second };
+            addr_out(&any, (socklen_t)l, loc_buf, &ll); addr_out(&a, (socklen_t)l, rem_buf, &rl);
+            WS_CSADDR_INFO item = { { loc, l }, { rem, l }, k.first, k.second };
+            if (!tt_poke_copy(loc, loc_buf, (size_t)l) || !tt_poke_copy(rem, rem_buf, (size_t)l) ||
+                !tt_poke_copy(ci + i, &item, sizeof item)) {
+                set_wsa(WSAEFAULT); return SOCKET_ERROR;
+            }
             i++;
         }
-    *len = need;
+    if (!tt_poke_copy(len, &need, sizeof need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return (int)n;
 }
 static WINAPI int tt_GetAddressByNameA(DWORD ns, WS_GUID *type, char *name, int *protos, DWORD res, void *async, void *buf, DWORD *len, char *alias, DWORD *alen)

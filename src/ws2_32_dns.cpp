@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "iphlpapi_shared.h"
 #include "rpc_server_flag.h"
 #include "util/host_clock.h"
@@ -1828,11 +1829,15 @@ static WINAPI int tt_WSAAddressToStringW(const void *sa, DWORD len, void *info, 
     char buf[64];
     if (int e = address_text(sa, len, buf)) { set_wsa(e); return SOCKET_ERROR; }
     DWORD need = (DWORD)strlen(buf) + 1;
-    DWORD cap = *outlen;
-    if (!out || cap < need) { *outlen = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, outlen, sizeof cap)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!out || cap < need) { (void)tt_poke_copy(outlen, &need, sizeof need); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!user_writable(out, (size_t)need * sizeof(WCHAR))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    for (DWORD i = 0; i < need; i++) out[i] = (WCHAR)(unsigned char)buf[i];
-    *outlen = need;
+    WCHAR wbuf[64];
+    for (DWORD i = 0; i < need; i++) wbuf[i] = (WCHAR)(unsigned char)buf[i];
+    if (!tt_poke_copy(out, wbuf, (size_t)need * sizeof(WCHAR)) || !tt_poke_copy(outlen, &need, sizeof need)) {
+        set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    }
     set_wsa(0);
     return 0;
 }
@@ -1844,11 +1849,13 @@ static WINAPI int tt_WSAAddressToStringA(const void *sa, DWORD len, void *info, 
     char buf[64];
     if (int e = address_text(sa, len, buf)) { set_wsa(e); return SOCKET_ERROR; }
     DWORD need = (DWORD)strlen(buf) + 1;
-    DWORD cap = *outlen;
-    if (!out || cap < need) { *outlen = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, outlen, sizeof cap)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!out || cap < need) { (void)tt_poke_copy(outlen, &need, sizeof need); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!user_writable(out, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    memcpy(out, buf, need);
-    *outlen = need;
+    if (!tt_poke_copy(out, buf, need) || !tt_poke_copy(outlen, &need, sizeof need)) {
+        set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    }
     set_wsa(0);
     return 0;
 }
@@ -1864,22 +1871,36 @@ static WINAPI int tt_WSAStringToAddressA(const char *str, int af, void *info, vo
     if (!out || !len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!str) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!tt_safe_cstrnlen(str, 256, &sn)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    char sbuf[257] = {};
+    if (sn && !tt_peek_copy(sbuf, str, sn)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    int in_len = 0;
+    if (!tt_peek_copy(&in_len, len, sizeof in_len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (af == AF_INET) {
-        if (*len < 16) { *len = 16; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int need = 16;
+        if (in_len < need) { (void)tt_poke_copy(len, &need, sizeof need); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         if (!user_writable(out, 16)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        BYTE *a = (BYTE *)out; memset(a, 0, 16);
+        BYTE a[16] = {};
         USHORT port = 0;
-        if (tt_ipv4_parse_ex_a(str, a + 4, &port)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (tt_ipv4_parse_ex_a(sbuf, a + 4, &port)) {
+            if (!tt_poke_copy(out, a, 16)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+            set_wsa(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         USHORT fam = AF_INET; memcpy(a, &fam, 2); memcpy(a + 2, &port, 2);
-        *len = 16;
+        if (!tt_poke_copy(out, a, 16) || !tt_poke_copy(len, &need, sizeof need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     } else if (af == WS_AF_INET6) {
-        if (*len < 28) { *len = 28; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int need = 28;
+        if (in_len < need) { (void)tt_poke_copy(len, &need, sizeof need); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         if (!user_writable(out, 28)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        BYTE *a = (BYTE *)out; memset(a, 0, 28);
+        BYTE a[28] = {};
         USHORT port = 0; ULONG scope = 0;
-        if (tt_ipv6_parse_ex_a(str, a + 8, &scope, &port)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (tt_ipv6_parse_ex_a(sbuf, a + 8, &scope, &port)) {
+            if (!tt_poke_copy(out, a, 28)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+            set_wsa(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         USHORT fam = WS_AF_INET6; memcpy(a, &fam, 2); memcpy(a + 2, &port, 2); memcpy(a + 24, &scope, 4);
-        *len = 28;
+        if (!tt_poke_copy(out, a, 28) || !tt_poke_copy(len, &need, sizeof need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     } else { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     set_wsa(0);
     return 0;

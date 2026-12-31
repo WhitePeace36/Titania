@@ -462,13 +462,13 @@ static WINAPI ULONG tt_RtlGuidToPropertySetName(const GUID *pguid, WCHAR *oszNam
     if (guid_eq(g, FMTID_SummaryInfo_)) {
         constexpr ULONG len = 19; /* L"\005SummaryInformation" */
         if (!tt_probe_write_range(oszName, (len + 1) * sizeof(WCHAR), &pst)) return 0;
-        memcpy(oszName, SUMMARY_NAME, (len + 1) * sizeof(WCHAR));
+        if (!tt_poke_copy(oszName, SUMMARY_NAME, (len + 1) * sizeof(WCHAR))) return 0;
         return len;
     }
     if (guid_eq(g, FMTID_DocSummaryInfo_) || guid_eq(g, FMTID_UserDefined_)) {
         constexpr ULONG len = 27; /* L"\005DocumentSummaryInformation" */
         if (!tt_probe_write_range(oszName, (len + 1) * sizeof(WCHAR), &pst)) return 0;
-        memcpy(oszName, DOCSUM_NAME, (len + 1) * sizeof(WCHAR));
+        if (!tt_poke_copy(oszName, DOCSUM_NAME, (len + 1) * sizeof(WCHAR))) return 0;
         return len;
     }
 
@@ -488,7 +488,7 @@ static WINAPI ULONG tt_RtlGuidToPropertySetName(const GUID *pguid, WCHAR *oszNam
         out[idx++] = c;
     }
     out[27] = 0;
-    memcpy(oszName, out, sizeof(out));
+    if (!tt_poke_copy(oszName, out, sizeof(out))) return 0;
     return len;
 }
 
@@ -499,20 +499,22 @@ static WINAPI NTSTATUS tt_RtlPropertySetNameToGuid(ULONG cwcName, const WCHAR *o
     if (!tt_probe_write_range(pguid, sizeof(GUID), &pst)) return pst;
     if (cwcName == 0 || cwcName > 256) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(oszName, (size_t)cwcName * sizeof(WCHAR), &pst)) return pst;
+    WCHAR name_buf[256] = {};
+    if (!tt_peek_copy(name_buf, oszName, (size_t)cwcName * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
 
-    if (wcs_ieq_n(oszName, cwcName, SUMMARY_NAME)) {
-        memcpy(pguid, &FMTID_SummaryInfo_, sizeof(GUID));
+    if (wcs_ieq_n(name_buf, cwcName, SUMMARY_NAME)) {
+        if (!tt_poke_copy(pguid, &FMTID_SummaryInfo_, sizeof(GUID))) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
-    if (wcs_ieq_n(oszName, cwcName, DOCSUM_NAME)) {
-        memcpy(pguid, &FMTID_DocSummaryInfo_, sizeof(GUID));
+    if (wcs_ieq_n(name_buf, cwcName, DOCSUM_NAME)) {
+        if (!tt_poke_copy(pguid, &FMTID_DocSummaryInfo_, sizeof(GUID))) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
-    if (cwcName != 27 || oszName[0] != 5) return ST_INVALID_PARAMETER;
+    if (cwcName != 27 || name_buf[0] != 5) return ST_INVALID_PARAMETER;
 
     BYTE b[17] = {};
     for (int i = 0; i < 26; i++) {
-        WCHAR c = ascii_lower(oszName[1 + i]);
+        WCHAR c = ascii_lower(name_buf[1 + i]);
         const char *p = (c > 0 && c < 0x80) ? strchr(PROP_B32, (char)c) : nullptr;
         if (!p) return ST_INVALID_PARAMETER;
         unsigned v = (unsigned)(p - PROP_B32);
@@ -521,7 +523,7 @@ static WINAPI NTSTATUS tt_RtlPropertySetNameToGuid(ULONG cwcName, const WCHAR *o
             if (bit < 136 && ((v >> k) & 1u)) b[bit / 8] |= (BYTE)(1u << (bit % 8));
         }
     }
-    memcpy(pguid, b, sizeof(GUID));
+    if (!tt_poke_copy(pguid, b, sizeof(GUID))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -537,7 +539,7 @@ static WINAPI ULONG tt_PropertyLengthAsVariant(const SERIALIZEDPROPERTYVALUE_ *p
     if (!tt_probe_read_range(pProp, cbProp, &pst)) return 0;
 
     DWORD dwType = 0;
-    memcpy(&dwType, &pProp->dwType, 4);
+    if (!tt_peek_copy(&dwType, &pProp->dwType, 4)) return 0;
     USHORT vt = (USHORT)(dwType & 0xFFFFu);
     const BYTE *d = pProp->rgb;
     ULONG rem = cbProp - 4u;
@@ -561,7 +563,7 @@ static WINAPI ULONG tt_PropertyLengthAsVariant(const SERIALIZEDPROPERTYVALUE_ *p
     case VT_BSTR_: {
         if (rem < 4) return 0;
         DWORD n = 0;
-        memcpy(&n, d, 4);
+        if (!tt_peek_copy(&n, d, 4)) return 0;
         if (n > rem - 4u) return 0;
         uint64_t total = (uint64_t)base + (uint64_t)n;
         return total <= 0x7FFFFFFFull ? (ULONG)total : 0;
@@ -569,7 +571,7 @@ static WINAPI ULONG tt_PropertyLengthAsVariant(const SERIALIZEDPROPERTYVALUE_ *p
     case VT_LPWSTR_: {
         if (rem < 4) return 0;
         DWORD n = 0;
-        memcpy(&n, d, 4);
+        if (!tt_peek_copy(&n, d, 4)) return 0;
         if ((uint64_t)n * 2ull > (uint64_t)(rem - 4u)) return 0;
         uint64_t total = (uint64_t)base + (uint64_t)n * 2ull;
         return total <= 0x7FFFFFFFull ? (ULONG)total : 0;
@@ -613,178 +615,128 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
     if (!tt_probe_read_range(pProp, 4, &pst)) return FALSE;
     if (!tt_probe_write_range(pvar, sizeof(*pvar), &pst)) return FALSE;
 
-    memset(pvar, 0, sizeof(*pvar));
+    if (!tt_poke_zero(pvar, sizeof(*pvar))) return FALSE;
     DWORD dwType = 0;
-    memcpy(&dwType, &pProp->dwType, 4);
-    pvar->vt = (USHORT)(dwType & 0xFFFFu);
+    if (!tt_peek_copy(&dwType, &pProp->dwType, 4)) return FALSE;
+    PROPVARIANT_ local = {};
+    local.vt = (USHORT)(dwType & 0xFFFFu);
     const BYTE *d = pProp->rgb;
 
-    switch (pvar->vt) {
+    switch (local.vt) {
     case VT_EMPTY_: case VT_NULL_:
-        return TRUE;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     case VT_I1_: case VT_UI1_:
-        if (!tt_probe_read_range(d, 1, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
-        pvar->bVal = d[0];
-        return TRUE;
+        if (!tt_probe_read_range(d, 1, &pst) || !tt_peek_copy(&local.bVal, d, 1)) return FALSE;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     case VT_I2_: case VT_UI2_: case VT_BOOL_:
-        if (!tt_probe_read_range(d, 2, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
-        memcpy(&pvar->iVal, d, 2);
-        return TRUE;
+        if (!tt_probe_read_range(d, 2, &pst) || !tt_peek_copy(&local.iVal, d, 2)) return FALSE;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     case VT_I4_: case VT_UI4_: case VT_R4_: case VT_ERROR_: case VT_INT_: case VT_UINT_:
-        if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
-        memcpy(&pvar->lVal, d, 4);
-        return TRUE;
+        if (!tt_probe_read_range(d, 4, &pst) || !tt_peek_copy(&local.lVal, d, 4)) return FALSE;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     case VT_I8_: case VT_UI8_: case VT_R8_: case VT_CY_: case VT_DATE_: case VT_FILETIME_:
-        if (!tt_probe_read_range(d, 8, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
-        memcpy(&pvar->uhVal, d, 8);
-        return TRUE;
+        if (!tt_probe_read_range(d, 8, &pst) || !tt_peek_copy(&local.uhVal, d, 8)) return FALSE;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     case VT_CLSID_: {
-        if (!tt_probe_read_range(d, sizeof(GUID), &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
-        auto *g = static_cast<GUID *>(pma_alloc(pma, sizeof(GUID)));
-        USHORT empty_vt = VT_EMPTY_;
         GUID tmp = {};
-        if (!g || !tt_mem_writable(g, sizeof(GUID)) ||
-            !tt_peek_copy(&tmp, d, sizeof(GUID)) ||
-            !tt_poke_copy(g, &tmp, sizeof(GUID)) ||
-            !tt_poke_copy(&pvar->puuid, &g, sizeof(g))) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        return TRUE;
+        if (!tt_probe_read_range(d, sizeof(GUID), &pst) || !tt_peek_copy(&tmp, d, sizeof(GUID))) return FALSE;
+        auto *g = static_cast<GUID *>(pma_alloc(pma, sizeof(GUID)));
+        if (!g || !tt_mem_writable(g, sizeof(GUID)) || !tt_poke_copy(g, &tmp, sizeof(GUID))) return FALSE;
+        local.puuid = g;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     }
     case VT_LPSTR_: {
-        if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
-        memcpy(&n, d, 4);
-        if (n && !tt_probe_read_range(d + 4, n, &pst)) {
-            pvar->vt = VT_EMPTY_;
-            return FALSE;
-        }
+        if (!tt_probe_read_range(d, 4, &pst) || !tt_peek_copy(&n, d, 4)) return FALSE;
+        if (n && !tt_probe_read_range(d + 4, n, &pst)) return FALSE;
         ULONG alloc_sz = n ? n : 1u;
         auto *s = static_cast<char *>(pma_alloc(pma, alloc_sz));
-        USHORT empty_vt = VT_EMPTY_;
-        if (!s || !tt_mem_writable(s, alloc_sz)) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        if (!propset_guest_memmove(s, d + 4, n)) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
+        if (!s || !tt_mem_writable(s, alloc_sz) || !propset_guest_memmove(s, d + 4, n)) return FALSE;
         char nul = '\0';
-        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul)) ||
-            !tt_poke_copy(&pvar->pszVal, &s, sizeof(s))) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        return TRUE;
+        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul))) return FALSE;
+        local.pszVal = s;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     }
     case VT_LPWSTR_: {
-        if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
-        memcpy(&n, d, 4);
+        if (!tt_probe_read_range(d, 4, &pst) || !tt_peek_copy(&n, d, 4)) return FALSE;
         size_t total_b = 0;
         uint64_t alloc_b64 = (uint64_t)(n ? n : 1u) * (uint64_t)sizeof(WCHAR);
         if (alloc_b64 > UINT32_MAX || !tt::checked_mul((size_t)n, sizeof(WCHAR), &total_b) ||
-            (total_b && !tt_probe_read_range(d + 4, total_b, &pst))) {
-            pvar->vt = VT_EMPTY_;
+            (total_b && !tt_probe_read_range(d + 4, total_b, &pst)))
             return FALSE;
-        }
         ULONG alloc_bytes = (ULONG)alloc_b64;
         auto *s = static_cast<WCHAR *>(pma_alloc(pma, alloc_bytes));
-        USHORT empty_vt = VT_EMPTY_;
-        if (!s || !tt_mem_writable(s, alloc_bytes)) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        if (!propset_guest_memmove(s, d + 4, total_b)) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
+        if (!s || !tt_mem_writable(s, alloc_bytes) || !propset_guest_memmove(s, d + 4, total_b)) return FALSE;
         WCHAR nul = 0;
-        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul)) ||
-            !tt_poke_copy(&pvar->pwszVal, &s, sizeof(s))) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        return TRUE;
+        if (!tt_poke_copy(s + (n ? n - 1 : 0), &nul, sizeof(nul))) return FALSE;
+        local.pwszVal = s;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     }
     case VT_BLOB_: {
-        if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
-        memcpy(&n, d, 4);
-        if (n && !tt_probe_read_range(d + 4, n, &pst)) {
-            pvar->vt = VT_EMPTY_;
-            return FALSE;
-        }
+        if (!tt_probe_read_range(d, 4, &pst) || !tt_peek_copy(&n, d, 4)) return FALSE;
+        if (n && !tt_probe_read_range(d + 4, n, &pst)) return FALSE;
         BYTE *b = n ? static_cast<BYTE *>(pma_alloc(pma, n)) : nullptr;
-        USHORT empty_vt = VT_EMPTY_;
-        if (n && (!b || !tt_mem_writable(b, n))) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        if (!propset_guest_memmove(b, d + 4, n)) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        if (!tt_poke_copy(&pvar->blob.cb, &n, sizeof(n)) ||
-            !tt_poke_copy(&pvar->blob.p, &b, sizeof(b))) {
-            (void)tt_poke_copy(&pvar->vt, &empty_vt, sizeof(empty_vt));
-            return FALSE;
-        }
-        return TRUE;
+        if (n && (!b || !tt_mem_writable(b, n))) return FALSE;
+        if (!propset_guest_memmove(b, d + 4, n)) return FALSE;
+        local.blob.cb = n;
+        local.blob.p = b;
+        return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
     }
     case VT_BSTR_: {
-        if (!tt_probe_read_range(d, 4, &pst)) { pvar->vt = VT_EMPTY_; return FALSE; }
         DWORD n = 0;
-        memcpy(&n, d, 4);
-        if (n && !tt_probe_read_range(d + 4, n, &pst)) {
-            pvar->vt = VT_EMPTY_;
-            return FALSE;
-        }
+        if (!tt_probe_read_range(d, 4, &pst) || !tt_peek_copy(&n, d, 4)) return FALSE;
+        if (n && !tt_probe_read_range(d + 4, n, &pst)) return FALSE;
         if (n == 0) {
-            pvar->pwszVal = nullptr;
-            return TRUE;
+            local.pwszVal = nullptr;
+            return tt_poke_copy(pvar, &local, sizeof(local)) ? TRUE : FALSE;
         }
+        tt::TryBuf staged;
+        if (!staged.resize(n) || !tt_peek_copy(staged.bytes(), d + 4, n)) return FALSE;
+        WCHAR *bstr = nullptr;
         if (CodePage == 1200) {
             UINT wlen = n / 2u;
-            const auto *ws = reinterpret_cast<const WCHAR *>(d + 4);
+            const auto *ws = reinterpret_cast<const WCHAR *>(staged.bytes());
             if (wlen > 0 && ws[wlen - 1] == 0) wlen--;
-            pvar->pwszVal = tt_alloc_bstr(ws, wlen);
-            if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
-            return TRUE;
+            bstr = tt_alloc_bstr(ws, wlen);
+            if (!bstr) return FALSE;
+        } else {
+            if (n > (DWORD)INT_MAX) return FALSE;
+            UINT cp = CodePage ? (UINT)CodePage : 0u;
+            int slen = (int)n;
+            if (slen > 0 && staged.bytes()[slen - 1] == 0) slen--;
+            if (slen == 0) {
+                WCHAR empty = 0;
+                bstr = tt_alloc_bstr(&empty, 0);
+                if (!bstr) return FALSE;
+            } else {
+                tt::KeepLastError keep;
+                API(mb2wc, "kernel32", MultiByteToWideChar, int (WINAPI *MultiByteToWideChar_t)(UINT, DWORD, const char *, int, WCHAR *, int));
+                if (!mb2wc) return FALSE;
+                int wn = mb2wc(cp, 0, staged.data(), slen, nullptr, 0);
+                if (wn <= 0) return FALSE;
+                size_t wbytes = 0;
+                if (!tt::checked_mul((size_t)wn + 1u, sizeof(WCHAR), &wbytes)) return FALSE;
+                WCHAR *tmp = static_cast<WCHAR *>(calloc(1, wbytes));
+                if (!tmp) return FALSE;
+                if (mb2wc(cp, 0, staged.data(), slen, tmp, wn) <= 0) {
+                    free(tmp);
+                    return FALSE;
+                }
+                bstr = tt_alloc_bstr(tmp, (size_t)wn);
+                free(tmp);
+                if (!bstr) return FALSE;
+            }
         }
-        if (n > (DWORD)INT_MAX) { pvar->vt = VT_EMPTY_; return FALSE; }
-        UINT cp = CodePage ? (UINT)CodePage : 0u;
-        int slen = (int)n;
-        if (slen > 0 && d[4 + slen - 1] == 0) slen--;
-        if (slen == 0) {
-            WCHAR empty = 0;
-            pvar->pwszVal = tt_alloc_bstr(&empty, 0);
-            if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
-            return TRUE;
-        }
-        tt::KeepLastError keep;
-        API(mb2wc, "kernel32", MultiByteToWideChar, int (WINAPI *MultiByteToWideChar_t)(UINT, DWORD, const char *, int, WCHAR *, int));
-        if (!mb2wc) { pvar->vt = VT_EMPTY_; return FALSE; }
-        int wn = mb2wc(cp, 0, reinterpret_cast<const char *>(d + 4), slen, nullptr, 0);
-        if (wn <= 0) { pvar->vt = VT_EMPTY_; return FALSE; }
-        size_t wbytes = 0;
-        if (!tt::checked_mul((size_t)wn + 1u, sizeof(WCHAR), &wbytes)) { pvar->vt = VT_EMPTY_; return FALSE; }
-        WCHAR *tmp = static_cast<WCHAR *>(calloc(1, wbytes));
-        if (!tmp) { pvar->vt = VT_EMPTY_; return FALSE; }
-        if (mb2wc(cp, 0, reinterpret_cast<const char *>(d + 4), slen, tmp, wn) <= 0) {
-            free(tmp);
-            pvar->vt = VT_EMPTY_;
+        local.pwszVal = bstr;
+        if (!tt_poke_copy(pvar, &local, sizeof(local))) {
+            tt_SysFreeString(bstr);
             return FALSE;
         }
-        pvar->pwszVal = tt_alloc_bstr(tmp, (size_t)wn);
-        free(tmp);
-        if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
         return TRUE;
     }
     default:
-        pvar->vt = VT_EMPTY_;
         return FALSE;
     }
 }

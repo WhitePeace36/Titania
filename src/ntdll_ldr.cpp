@@ -1484,7 +1484,7 @@ static NTSTATUS ldr_find_resource_ex_internal(ULONG flags, HMODULE h, const ULON
     void *found = nullptr;
     NTSTATUS st = tt_pe_res_locate(&rv, (LPCWSTR)local_path[0], (LPCWSTR)local_path[1],
                                    (WORD)(local_path[2] & 0xFFFFu), level, want_dir, exact_lang, &found);
-    if (!st) *entry = found;
+    if (!st && !tt_poke_copy(entry, &found, sizeof found)) return ST_ACCESS_VIOLATION;
     return st;
 }
 
@@ -1500,7 +1500,8 @@ static WINAPI NTSTATUS tt_LdrFindResourceEx_U(ULONG flags, HMODULE h, const ULON
     if (level > 0) {
         if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
             return path ? pst : ST_ACCESS_VIOLATION;
-        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+        if (!tt_peek_copy(local_path, path, (size_t)level * sizeof(ULONG_PTR)))
+            return ST_ACCESS_VIOLATION;
     }
     return ldr_find_resource_ex_internal(flags, h, local_path, level, entry);
 }
@@ -1516,7 +1517,8 @@ static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULO
     if (level > 0) {
         if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
             return path ? pst : ST_ACCESS_VIOLATION;
-        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+        if (!tt_peek_copy(local_path, path, (size_t)level * sizeof(ULONG_PTR)))
+            return ST_ACCESS_VIOLATION;
     }
     if (!h) return ST_RESOURCE_DATA_NOT_FOUND;
     tt_pe_res_ctx rv;
@@ -1543,7 +1545,7 @@ static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULO
     }
 
     ULONG total = (ULONG)collected.size();
-    *count = total;
+    if (!tt_poke_copy(count, &total, sizeof total)) return ST_ACCESS_VIOLATION;
     if (!entries) {
         if (in_cap > 0) return ST_ACCESS_VIOLATION;
         return total ? ST_INFO_LENGTH_MISMATCH : ST_SUCCESS;
@@ -1554,7 +1556,7 @@ static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULO
         if (__builtin_mul_overflow((size_t)to_copy, sizeof(LDR_ENUM_RESOURCE_ENTRY_), &bytes))
             return ST_INVALID_PARAMETER;
         if (!tt_probe_write_range(entries, bytes, &pst)) return pst;
-        memcpy(entries, collected.data(), bytes);
+        if (!tt_poke_copy(entries, collected.data(), bytes)) return ST_ACCESS_VIOLATION;
     }
     return in_cap < total ? ST_INFO_LENGTH_MISMATCH : ST_SUCCESS;
 }
@@ -1622,13 +1624,14 @@ static WINAPI void tt_LdrDestroyOutOfProcessImage(LDR_OUT_OF_PROCESS_IMAGE_ *ima
 {
     NTSTATUS pst = 0;
     if (!image || !tt_probe_write_range(image, sizeof(LDR_OUT_OF_PROCESS_IMAGE_), &pst)) return;
-    void *buf = image->HeadersBuffer.Buffer;
+    void *buf = nullptr;
+    if (!tt_peek_copy(&buf, &image->HeadersBuffer.Buffer, sizeof buf)) return;
     if (buf && buf != image->HeadersBuffer.StaticBuffer) {
         bool owned = false;
         { tt::ScopedLock l(g_oop_img_lock); owned = (g_oop_img_bufs.erase(buf) != 0); }
         if (owned) tt_heap_free(buf);
     }
-    memset(image, 0, sizeof(*image));
+    (void)tt_poke_zero(image, sizeof(*image));
 }
 
 static WINAPI NTSTATUS tt_LdrFindCreateProcessManifest(ULONG flags, LDR_OUT_OF_PROCESS_IMAGE_ *image,

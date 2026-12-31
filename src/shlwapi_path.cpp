@@ -9,6 +9,8 @@
 #include "user.h"
 #include "util/win_path.h"
 #include <vector>
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 
 using namespace shl;
@@ -949,17 +951,21 @@ static WINAPI BOOL tt_PathIsNetworkPathW(const WCHAR *p) { return is_network_pat
 static WINAPI BOOL tt_PathIsNetworkPathA(const char *p) { if (!p) return FALSE; wstr w = to_w(p); return is_network_path(w.c_str()); }
 static WINAPI BOOL tt_PathFileExistsAndAttributesW(const WCHAR *p, DWORD *attr)
 {
-    if (attr) *attr = INVALID_ATTR;
+    DWORD inv = INVALID_ATTR;
+    if (attr && !tt_poke_copy(attr, &inv, sizeof inv)) return FALSE;
     if (!p) return FALSE;
     DWORD a = file_attr(p);
-    if (attr) *attr = a;
+    if (attr && !tt_poke_copy(attr, &a, sizeof a)) return FALSE;
     return a != INVALID_ATTR;
 }
 static WINAPI BOOL tt_PathFileExistsAndAttributesA(const char *p, DWORD *attr)
 {
-    if (attr) *attr = INVALID_ATTR;
+    DWORD inv = INVALID_ATTR;
+    if (attr && !tt_poke_copy(attr, &inv, sizeof inv)) return FALSE;
     if (!p) return FALSE;
-    wstr w = to_w(p);
+    std::string sp;
+    if (!tt_peek_guest_astr(p, sp)) return FALSE;
+    wstr w = to_w(sp.c_str());
     return tt_PathFileExistsAndAttributesW(w.c_str(), attr);
 }
 static WINAPI BOOL tt_PathFileExistsDefExtW(WCHAR *p, DWORD which) { return file_exists_def_ext(p, which); }

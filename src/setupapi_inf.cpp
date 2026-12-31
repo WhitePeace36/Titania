@@ -3169,14 +3169,23 @@ ustr ini_key(const ustr &line) { return ini_trim(line.substr(0, line.find(u'='))
 ustr ini_value(const ustr &line) { size_t e = line.find(u'='); return e == ustr::npos ? ustr() : ini_trim(line.substr(e + 1)); }
 bool ini_lines(const ustr &file, const ustr &sec, std::vector<ustr> &r)
 {
-    std::vector<WCHAR> b;
-    DWORD n, size = 4096;
-    do {
-        b.assign(size *= 4, 0);
-        n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("GetPrivateProfileSectionW")(wc(sec), b.data(), size, wc(file));
-    } while (n + 2 >= size && size < (64u << 20));
-    if (n + 2 >= size) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-    for (const WCHAR *p = b.data(); *p; p += tt_wcslen(p) + 1) r.push_back(wz(p));
+    tt::TryBuf b;
+    DWORD n = 0, size = 4096;
+    for (;;) {
+        if (size > UINT32_MAX / 4u) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        size *= 4u;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)size, sizeof(WCHAR), &bytes)) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        b.clear();
+        if (!b.resize(bytes)) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        WCHAR *wp = reinterpret_cast<WCHAR *>(b.bytes());
+        n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("GetPrivateProfileSectionW")(wc(sec), wp, size, wc(file));
+        if (n < size - 2u) break;
+    }
+    for (const WCHAR *p = reinterpret_cast<const WCHAR *>(b.bytes()); *p; p += tt_wcslen(p) + 1) {
+        if (!tt::try_vec_grow(r, r.size() + 1)) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        r.push_back(wz(p));
+    }
     return true;
 }
 /* file, section, [key], root, subkey, [flags: 1 delete it from the file, 2 also into a key that is there]. made: the keys of this section */
@@ -7701,19 +7710,20 @@ WINAPI BOOL tt_DoesUserHavePrivilege(const WCHAR *priv_name)
         return FALSE;
     DWORD needed = 0;
     adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 3 /* TokenPrivileges */, nullptr, 0, &needed);
-    if (!needed || needed > (16u << 20)) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok); return FALSE; }
-    std::vector<BYTE> buf(needed);
-    BOOL got = adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 3, buf.data(), needed, &needed);
+    if (!needed) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok); return FALSE; }
+    tt::TryBuf buf;
+    if (!buf.resize(needed)) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok); set_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    BOOL got = adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 3, buf.bytes(), needed, &needed);
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
     if (!got || needed < sizeof(DWORD)) return FALSE;
     DWORD count = 0;
-    memcpy(&count, buf.data(), sizeof(DWORD));
+    memcpy(&count, buf.bytes(), sizeof(DWORD));
     size_t entry_off = sizeof(DWORD);
     for (DWORD i = 0; i < count; i++) {
         size_t end = 0;
         if (!tt::checked_add(entry_off, sizeof(LUID_AND_ATTRIBUTES_), &end) || end > needed) break;
         LUID_AND_ATTRIBUTES_ la = {};
-        memcpy(&la, buf.data() + entry_off, sizeof(la));
+        memcpy(&la, buf.bytes() + entry_off, sizeof(la));
         if (la.Luid.LowPart == luid.LowPart && la.Luid.HighPart == luid.HighPart) return TRUE;
         entry_off = end;
     }

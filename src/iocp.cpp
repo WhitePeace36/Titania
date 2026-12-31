@@ -5886,19 +5886,19 @@ static WINAPI LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
     bool has_name = false;
     if (oa) {
         if (tt_oa_misaligned(oa)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
-        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (!tt_probe_read_val((const IOCP_OA_ *)oa, &oa_copy, &pst)) return (LONG)pst;
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
         if (oa_copy.ObjectName) {
-            if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
             UNICODE_STRING us;
-            memcpy(&us, oa_copy.ObjectName, sizeof us);
+            if (!tt_probe_read_val(oa_copy.ObjectName, &us, &pst)) return (LONG)pst;
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
             if (us.Length & 1) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
                 if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
-                name_u16.resize(us.Length / 2);
-                memcpy(name_u16.data(), us.Buffer, us.Length);
+                if (!tt::try_str_reset_resize(name_u16, us.Length / 2u)) return (LONG)0xC0000017; /* STATUS_NO_MEMORY */
+                tt_peek_fault_vm = 0;
+                if (!tt_probe_peek_copy(name_u16.data(), us.Buffer, us.Length))
+                    return (LONG)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
                 has_name = true;
             }
         }

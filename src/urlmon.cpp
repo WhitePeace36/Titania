@@ -1166,8 +1166,9 @@ HRESULT dup_co_wstr(const WCHAR *s, WCHAR **out)
     return S_OK;
 }
 
-bool type_of_extension(const WCHAR *url, WCHAR *type, DWORD cch)
+bool type_of_extension(const WCHAR *url, std::u16string &out)
 {
+    out.clear();
     if (!url) return false;
     size_t end = 0;
     while (url[end] && url[end] != '?' && url[end] != '#') end++;
@@ -1179,9 +1180,32 @@ bool type_of_extension(const WCHAR *url, WCHAR *type, DWORD cch)
     if (!tt::try_str_reset_resize(ext, ext_len)) return false;
     memcpy(&ext[0], url + dot - 1, ext_len * sizeof(WCHAR));
     auto get = (LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
-    DWORD bytes = cch * sizeof(WCHAR);
-    return get && !get((HANDLE)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (const WCHAR *)ext.c_str(), (const WCHAR *)u"Content Type",
-                       2 /* RRF_RT_REG_SZ */, nullptr, type, &bytes) && type[0];
+    if (!get) return false;
+    DWORD cap_chars = 128;
+    for (;;) {
+        if (!tt::try_str_reset_resize(out, cap_chars)) return false;
+        DWORD bytes = cap_chars * (DWORD)sizeof(WCHAR);
+        LONG rc = get((HANDLE)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (const WCHAR *)ext.c_str(), (const WCHAR *)u"Content Type",
+                      2 /* RRF_RT_REG_SZ */, nullptr, &out[0], &bytes);
+        if (rc == 0) {
+            size_t len = 0;
+            while (len < out.size() && out[len] != 0) len++;
+            out.resize(len);
+            return !out.empty();
+        }
+        if (rc != 234 /* ERROR_MORE_DATA */) {
+            out.clear();
+            return false;
+        }
+        DWORD max_chars = UINT32_MAX / (DWORD)sizeof(WCHAR);
+        DWORD need_chars = bytes / (DWORD)sizeof(WCHAR) + 2u;
+        if (need_chars <= cap_chars) {
+            if (cap_chars > max_chars / 2u) { out.clear(); return false; }
+            need_chars = cap_chars * 2u;
+        }
+        if (need_chars > max_chars) { out.clear(); return false; }
+        cap_chars = need_chars;
+    }
 }
 
 const char16_t *sniff(const BYTE *b, DWORD n, const WCHAR *proposed, DWORD flags)
@@ -11260,10 +11284,10 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
             }
             if (!prop_s.empty()) prop_p = (const WCHAR *)prop_s.c_str();
         }
-        WCHAR reg[128];
+        std::u16string reg;
         if (!buf) {
             if (prop_p) return dup_co_wstr(prop_p, out);
-            return type_of_extension(url_p, reg, sizeof reg / sizeof *reg) ? dup_co_wstr(reg, out) : E_FAIL_;
+            return type_of_extension(url_p, reg) ? dup_co_wstr((const WCHAR *)reg.c_str(), out) : E_FAIL_;
         }
         if (!size) return prop_p ? dup_co_wstr(prop_p, out) : E_FAIL_;
         DWORD scan_len = size < SCAN_MAX ? size : SCAN_MAX;
@@ -11281,8 +11305,8 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
             if (prop_p && (weq(prop_p, TEXT_PLAIN) || weq(prop_p, OCTET))) prop_p = nullptr;
             const char16_t *t = sniff((const BYTE *)buf, scan_len, prop_p, flags);
             if (!t) res = dup_co_wstr(prop_p, out);
-            else if ((t == TEXT_PLAIN || t == OCTET) && type_of_extension(url_p, reg, sizeof reg / sizeof *reg) && !sniffable(reg))
-                res = dup_co_wstr(reg, out);
+            else if ((t == TEXT_PLAIN || t == OCTET) && type_of_extension(url_p, reg) && !sniffable((const WCHAR *)reg.c_str()))
+                res = dup_co_wstr((const WCHAR *)reg.c_str(), out);
             else res = dup_co_wstr((const WCHAR *)t, out);
         }
     }

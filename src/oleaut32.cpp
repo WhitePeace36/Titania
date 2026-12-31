@@ -208,39 +208,56 @@ extern "C" WINAPI UINT tt_SysStringLen(BSTR s) { return tt_SysStringByteLen(s) /
 static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
 {
     if (!old) return FALSE;
-    if (!s && *old && n <= 0x7FFFFFFFu && (size_t)n <= (SIZE_MAX - BSTR_HDR - 2) / 2) {
+    BSTR cur = nullptr;
+    if (!tt_mem_writable(old, sizeof *old) || !tt_peek_copy(&cur, old, sizeof cur)) return FALSE;
+    if (!s && cur && n <= 0x7FFFFFFFu && (size_t)n <= (SIZE_MAX - BSTR_HDR - 2) / 2) {
         size_t need = (size_t)n * 2 + BSTR_HDR + 2;
-        size_t hsz = tt_heap_size((uint8_t *)*old - BSTR_HDR);
+        size_t hsz = tt_heap_size((uint8_t *)cur - BSTR_HDR);
         if (hsz != (size_t)-1 && need <= hsz) {
-            *(DWORD *)((uint8_t *)*old - 4) = n * 2;
-            (*old)[n] = 0;
+            *(DWORD *)((uint8_t *)cur - 4) = n * 2;
+            cur[n] = 0;
             return TRUE;
         }
     }
     /* s may point into *old: Windows reallocates in place, so only the old text from s on carries over
      * (SysReAllocStringLen(&b, b, longer) keeps b's text and must not read past it) */
-    UINT obytes = *old ? tt_SysStringByteLen(*old) : 0;
-    uintptr_t off = s ? (uintptr_t)s - (uintptr_t)*old : 0;
-    bool keep_old = !s && *old;
-    bool inside = s && *old && off <= obytes;
-    BSTR b = tt_SysAllocStringLen((inside || keep_old) ? nullptr : s, n);
+    UINT obytes = 0;
+    if (cur && !tt_peek_copy(&obytes, (const uint8_t *)cur - 4, sizeof obytes)) return FALSE;
+    uintptr_t off = s ? (uintptr_t)s - (uintptr_t)cur : 0;
+    bool keep_old = !s && cur;
+    bool inside = s && cur && off <= obytes;
+    BSTR b = tt_SysAllocStringLen(nullptr, n);
     if (!b) return FALSE;
-    if (inside) { size_t avail = obytes - off; memcpy(b, s, (size_t)n * 2 < avail ? (size_t)n * 2 : avail); }
-    else if (keep_old && obytes) { size_t cp = (size_t)n * 2 < obytes ? (size_t)n * 2 : obytes; memcpy(b, *old, cp); }
-    tt_SysFreeString(*old); *old = b;
+    if (inside) {
+        size_t avail = obytes - off;
+        size_t cp = (size_t)n * 2 < avail ? (size_t)n * 2 : avail;
+        if (cp && !tt_peek_copy(b, s, cp)) { tt_SysFreeString(b); return FALSE; }
+    } else if (keep_old && obytes) {
+        size_t cp = (size_t)n * 2 < obytes ? (size_t)n * 2 : obytes;
+        if (cp && !tt_peek_copy(b, cur, cp)) { tt_SysFreeString(b); return FALSE; }
+    } else if (s && n) {
+        if (!tt_peek_copy(b, s, (size_t)n * 2)) { tt_SysFreeString(b); return FALSE; }
+    }
+    if (!tt_poke_copy(old, &b, sizeof b)) {
+        tt_SysFreeString(b);
+        return FALSE;
+    }
+    tt_SysFreeString(cur);
     return TRUE;
 }
 static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
 {
     if (!old) return FALSE;
+    BSTR cur = nullptr;
+    if (!tt_mem_writable(old, sizeof *old) || !tt_peek_copy(&cur, old, sizeof cur)) return FALSE;
     if (!s) {
-        tt_SysFreeString(*old);
-        *old = nullptr;
+        BSTR nil = nullptr;
+        if (!tt_poke_copy(old, &nil, sizeof nil)) return FALSE;
+        tt_SysFreeString(cur);
         return TRUE;
     }
     size_t n = 0;
-    while (s[n]) n++;
-    if (n > (size_t)0x7FFFFFFFu) return FALSE;
+    if (!tt_safe_cwcsnlen(s, (size_t)0x80000000u, &n) || n > (size_t)0x7FFFFFFFu) return FALSE;
     return tt_SysReAllocStringLen(old, s, (UINT)n);
 }
 static WINAPI HRESULT tt_SysAddRefString(BSTR s)
@@ -351,20 +368,22 @@ struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSeco
 
 static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
 {
-    if (!st || !out || st->wYear > 9999 || st->wMonth > 12 || st->wDay > 31 ||
-        st->wHour > 23 || st->wMinute > 59 || st->wSecond > 59) return FALSE;
+    SYSTEMTIME_ s = {};
+    if (!st || !out || !tt_peek_copy(&s, st, sizeof s) || !tt_mem_writable(out, sizeof *out)) return FALSE;
+    if (s.wYear > 9999 || s.wMonth > 12 || s.wDay > 31 ||
+        s.wHour > 23 || s.wMinute > 59 || s.wSecond > 59) return FALSE;
     /* a two-digit year is 1950..2049 (Windows 1903+ cutoff 49, as VarDateFromStr; 26100: year 29 is 2029) */
-    long year = st->wYear < 100 ? st->wYear + (st->wYear <= 49 ? 2000 : 1900) : st->wYear;
-    unsigned month = st->wMonth;
+    long year = s.wYear < 100 ? s.wYear + (s.wYear <= 49 ? 2000 : 1900) : s.wYear;
+    unsigned month = s.wMonth;
     if (month == 0) { year--; month = 12; }
-    long days = days_from_civil(year, month, 1) + (long)st->wDay - 1 - OLE_EPOCH;
-    double frac = (st->wHour * 3600.0 + st->wMinute * 60.0 + st->wSecond) / 86400.0;
-    *out = days >= 0 ? days + frac : days - frac;
-    return TRUE;
+    long days = days_from_civil(year, month, 1) + (long)s.wDay - 1 - OLE_EPOCH;
+    double frac = (s.wHour * 3600.0 + s.wMinute * 60.0 + s.wSecond) / 86400.0;
+    DATE res = days >= 0 ? days + frac : days - frac;
+    return tt_poke_copy(out, &res, sizeof res) ? TRUE : FALSE;
 }
 static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
 {
-    if (!st || !(v >= -657434.0 && v < 2958466.0)) return FALSE;   /* 100-01-01 .. 9999-12-31; rejects NaN/Inf */
+    if (!st || !tt_mem_writable(st, sizeof *st) || !(v >= -657434.0 && v < 2958466.0)) return FALSE;   /* 100-01-01 .. 9999-12-31; rejects NaN/Inf */
     double ip = trunc(v), frac = fabs(v - ip);
     long long ms = (long long)(frac * 86400000.0 + 0.5);
     long secs = (long)(ms / 1000), days = (long)ip;
@@ -372,11 +391,12 @@ static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
     long y; unsigned m, d;
     civil_from_days(days + OLE_EPOCH, &y, &m, &d);
     if (y < 100 || y > 9999) return FALSE;
-    st->wYear = (WORD)y; st->wMonth = (WORD)m; st->wDay = (WORD)d;
-    st->wDayOfWeek = (WORD)(((days + OLE_EPOCH) % 7 + 11) % 7);   /* 1970-01-01 was a Thursday */
-    st->wHour = (WORD)(secs / 3600); st->wMinute = (WORD)(secs / 60 % 60); st->wSecond = (WORD)(secs % 60);
-    st->wMilliseconds = 0;
-    return TRUE;
+    SYSTEMTIME_ out_st = {};
+    out_st.wYear = (WORD)y; out_st.wMonth = (WORD)m; out_st.wDay = (WORD)d;
+    out_st.wDayOfWeek = (WORD)(((days + OLE_EPOCH) % 7 + 11) % 7);   /* 1970-01-01 was a Thursday */
+    out_st.wHour = (WORD)(secs / 3600); out_st.wMinute = (WORD)(secs / 60 % 60); out_st.wSecond = (WORD)(secs % 60);
+    out_st.wMilliseconds = 0;
+    return tt_poke_copy(st, &out_st, sizeof out_st) ? TRUE : FALSE;
 }
 static WINAPI INT tt_DosDateTimeToVariantTime(USHORT dd, USHORT dt, DATE *out)
 {
@@ -386,19 +406,21 @@ static WINAPI INT tt_DosDateTimeToVariantTime(USHORT dd, USHORT dt, DATE *out)
     long hour = dt >> 11;
     long minute = (dt >> 5) & 63;
     long second = (dt & 31) * 2;
-    if (!out || year > 2099 || month > 12 || hour > 23 || minute > 59 || second > 59) return FALSE;
+    if (!out || !tt_mem_writable(out, sizeof *out) || year > 2099 || month > 12 || hour > 23 || minute > 59 || second > 59) return FALSE;
     if (month == 0) { year--; month = 12; }
     long days = days_from_civil(year, (unsigned)month, 1) + day - 1 - OLE_EPOCH;
     double frac = (hour * 3600.0 + minute * 60.0 + second) / 86400.0;
-    *out = days >= 0 ? days + frac : days - frac;
-    return TRUE;
+    DATE res = days >= 0 ? days + frac : days - frac;
+    return tt_poke_copy(out, &res, sizeof res) ? TRUE : FALSE;
 }
 static WINAPI TT_NOSP INT tt_VariantTimeToDosDateTime(DATE v, USHORT *dd, USHORT *dt)
 {
     SYSTEMTIME_ st;
     if (!tt_VariantTimeToSystemTime(v, &st) || st.wYear < 1980 || st.wYear > 2099) return FALSE;
-    if (dd) *dd = (USHORT)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
-    if (dt) *dt = (USHORT)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
+    USHORT dv = (USHORT)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
+    USHORT tv = (USHORT)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
+    if (dd && !tt_poke_copy(dd, &dv, sizeof dv)) return FALSE;
+    if (dt && !tt_poke_copy(dt, &tv, sizeof tv)) return FALSE;
     return TRUE;
 }
 

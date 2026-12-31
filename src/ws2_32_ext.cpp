@@ -116,7 +116,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     char *sbuf = nullptr;
     if (sendbuf && sendlen) {
         if (!(sbuf = (char *)malloc(sendlen))) { set_wsa(WSAENOBUFS); return FALSE; }
-        if (!tt_poke_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
+        if (!tt_peek_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
     }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     /* an IPv6 address for an IPv4 socket: the transport refuses the address (Win11: WSAEADDRNOTAVAIL, the host's EAFNOSUPPORT) */
@@ -1232,8 +1232,12 @@ static WINAPI __attribute__((noinline, cold)) int wsa_enum_network_events_slow(S
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
     if (flushed && ev) reset_ev(ev);   /* flush_deferred_locked may have re-signaled ev for events just consumed above */
     pthread_mutex_unlock(&r.s->m);
-    ne->lNetworkEvents = got;
-    for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
+    if (!tt_poke_copy(&ne->lNetworkEvents, &got, sizeof got)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    for (int i = 0; i < 10; i++)
+        if (((got >> i) & 1) && !tt_poke_copy(&ne->iErrorCode[i], &errs[i], sizeof errs[i])) {   /* the codes of events not reported stay as the caller left them (Windows) */
+            set_wsa(WSAEFAULT);
+            return SOCKET_ERROR;
+        }
     return 0;
 }
 static WINAPI TT_NOSP int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne)
@@ -1260,7 +1264,11 @@ static WINAPI TT_NOSP int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWOR
             };
             if (!ev) {
                 if (empty_now()) {
-                    ne->lNetworkEvents = 0;
+                    if (!tt_poke<false>(&ne->lNetworkEvents, (LONG)0)) {
+                        r.release();
+                        set_wsa(WSAEFAULT);
+                        return SOCKET_ERROR;
+                    }
                     r.release();
                     return 0;
                 }
@@ -1274,7 +1282,11 @@ static WINAPI TT_NOSP int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWOR
                     }
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
                     if (__builtin_expect(empty_now(), 1)) {
-                        ne->lNetworkEvents = 0;
+                        if (!tt_poke<false>(&ne->lNetworkEvents, (LONG)0)) {
+                            r.release();
+                            set_wsa(WSAEFAULT);
+                            return SOCKET_ERROR;
+                        }
                         r.release();
                         return 0;
                     }
