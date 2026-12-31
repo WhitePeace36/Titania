@@ -102,13 +102,14 @@ CLI_API(kernel32, GetTempPathW, DWORD, (DWORD, WCHAR *))
 CLI_API(kernel32, SetEndOfFile, BOOL, (HANDLE))
 CLI_API(kernel32, FormatMessageW, DWORD, (DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))
 CLI_API(kernel32, CompareStringW, int, (DWORD, DWORD, const WCHAR *, int, const WCHAR *, int))
+CLI_API(kernel32, SetConsoleMode, BOOL, (HANDLE, DWORD))
 constexpr DWORD CMD_CON_OUT_MODE = 0x7u;   /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING */
 HANDLE con_out_handle = nullptr;
 DWORD con_out_orig_mode = 0;
 bool con_out_is_console = false;
 void set_con_mode(HANDLE h, DWORD mode)
 {
-    static auto fn = (BOOL (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "SetConsoleMode");
+    auto fn = SetConsoleMode_();
     if (fn && h && h != BAD) fn(h, mode);
 }
 

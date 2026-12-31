@@ -13,17 +13,17 @@
 #include <vector>
 #include <new>
 
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
-static void set_error(DWORD e) { k32<void (WINAPI *)(DWORD)>("SetLastError")(e); }
+#define K32_API(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "kernel32", "" name); })
+#define U32_API(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "user32", "" name); })
+static void set_error(DWORD e) { ((void (WINAPI *)(DWORD))K32_API("SetLastError"))(e); }
 constexpr DWORD ERROR_INVALID_WINDOW_HANDLE_ = 1400, ERROR_ACCESS_DENIED_ = 5;
 
 /* CloseWindow minimizes (it never destroys) */
 static WINAPI BOOL tt_CloseWindow(HWND h)
 {
-    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }   /* another process' window */
-    u32<BOOL (WINAPI *)(HWND, int)>("ShowWindow")(h, 6 /* SW_MINIMIZE */);
+    ((BOOL (WINAPI *)(HWND, int))U32_API("ShowWindow"))(h, 6 /* SW_MINIMIZE */);
     return TRUE;
 }
 
@@ -33,15 +33,15 @@ static WINAPI BOOL tt_CloseWindow(HWND h)
 static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
 {
     if (!tt_window_get(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
-    auto metric = u32<int (WINAPI *)(int)>("GetSystemMetrics");
+    auto metric = (int (WINAPI *)(int))U32_API("GetSystemMetrics");
     int dx = metric(68 /* SM_CXDRAG */), dy = metric(69 /* SM_CYDRAG */);
-    auto peek = u32<BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>("PeekMessageW");
-    auto get_capture = u32<HWND (WINAPI *)(void)>("GetCapture");
-    auto get_ks = u32<SHORT (WINAPI *)(int)>("GetKeyState");
-    auto get_aks = u32<SHORT (WINAPI *)(int)>("GetAsyncKeyState");
+    auto peek = (BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT))U32_API("PeekMessageW");
+    auto get_capture = (HWND (WINAPI *)(void))U32_API("GetCapture");
+    auto get_ks = (SHORT (WINAPI *)(int))U32_API("GetKeyState");
+    auto get_aks = (SHORT (WINAPI *)(int))U32_API("GetAsyncKeyState");
     auto lbutton_down = [&]() { return ((get_ks(0x01 /* VK_LBUTTON */) | get_aks(0x01)) & 0x8000) != 0; };
     if (!lbutton_down()) return FALSE;   /* Win11: DragDetect returns FALSE immediately if VK_LBUTTON is not down (win.c:13687) */
-    u32<HWND (WINAPI *)(HWND)>("SetCapture")(h);
+    ((HWND (WINAPI *)(HWND))U32_API("SetCapture"))(h);
     BOOL result = FALSE;
     for (bool done = false; !done; ) {
         MSG m;
@@ -54,9 +54,9 @@ static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
         }
         if (done || get_capture() != h || !lbutton_down() || tt_user_quit_pending() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
             break;
-        u32<BOOL (WINAPI *)(void)>("WaitMessage")();
+        ((BOOL (WINAPI *)(void))U32_API("WaitMessage"))();
     }
-    if (get_capture() == h) u32<BOOL (WINAPI *)(void)>("ReleaseCapture")();
+    if (get_capture() == h) ((BOOL (WINAPI *)(void))U32_API("ReleaseCapture"))();
     return result;
 }
 
@@ -82,7 +82,7 @@ static WINAPI HANDLE tt_OpenDesktopA(LPCSTR name, DWORD flags, BOOL inherit, DWO
         w = tt_acp2w(name, (int)nlen);   /* the ANSI code page (bug: UTF-8) */
         if (!w) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     }
-    HANDLE h = u32<HANDLE (WINAPI *)(const WCHAR *, DWORD, BOOL, DWORD)>("OpenDesktopW")(w, flags, inherit, access);
+    HANDLE h = ((HANDLE (WINAPI *)(const WCHAR *, DWORD, BOOL, DWORD))U32_API("OpenDesktopW"))(w, flags, inherit, access);
     free(w);
     return h;
 }
@@ -93,7 +93,7 @@ typedef BOOL (WINAPI *wndenum_t)(HWND, LPARAM);
 static bool desktop_name(HANDLE d, WCHAR *buf, DWORD len)
 {
     DWORD need = 0;
-    auto info = u32<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("GetUserObjectInformationW");
+    auto info = (BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *))U32_API("GetUserObjectInformationW");
     WCHAR type[32];
     if (!info(d, 3 /* UOI_TYPE */, type, sizeof type, &need) || std::u16string((const char16_t *)type) != u"Desktop") return false;
     return info(d, 2 /* UOI_NAME */, buf, len, &need);
@@ -104,12 +104,12 @@ static WINAPI BOOL tt_EnumDesktopWindows(HANDLE desk, wndenum_t fn, LPARAM lp)
     if (desk) {
         WCHAR name[64], mine[64];
         if (!desktop_name(desk, name, sizeof name)) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
-        HANDLE cur = u32<HANDLE (WINAPI *)(DWORD)>("GetThreadDesktop")(k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")());
+        HANDLE cur = ((HANDLE (WINAPI *)(DWORD))U32_API("GetThreadDesktop"))(((DWORD (WINAPI *)(void))K32_API("GetCurrentThreadId"))());
         if (!desktop_name(cur, mine, sizeof mine) || strcasecmp(tt::U8(name), tt::U8(mine))) other_desk = true;
     }
     if (!fn) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (other_desk) return TRUE;   /* no windows on it */
-    return u32<BOOL (WINAPI *)(wndenum_t, LPARAM)>("EnumWindows")(fn, lp);
+    return ((BOOL (WINAPI *)(wndenum_t, LPARAM))U32_API("EnumWindows"))(fn, lp);
 }
 
 /* ShutdownBlockReasonCreate/Destroy/Query: a reason string per window of this process, shown by Windows
@@ -129,7 +129,7 @@ extern "C" void tt_user32_more_window_destroyed(HWND h)
 }
 static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
 {
-    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
     if (!reason) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t rlen = 0;
@@ -149,7 +149,7 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
 }
 static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
 {
-    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
     tt::ScopedLock l(sbr_lock);
     BOOL ok = sbr && sbr->erase(h) ? TRUE : FALSE;
@@ -159,7 +159,7 @@ static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
 /* buf NULL: *len gets the length with the terminator; too small: ERROR_INSUFFICIENT_BUFFER and the length */
 static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
 {
-    if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
+    if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!len) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(len, sizeof(DWORD)) || !tt_mem_writable(len, sizeof(DWORD))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
     DWORD cap = 0;

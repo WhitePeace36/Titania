@@ -34,7 +34,7 @@
 void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);   /* file_path.cpp */
 void tt_link_mark_drop(const char *path, const struct stat *ls);   /* file_path.cpp */
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define FO_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 extern bool tt_drive_root_path(const char *u);   /* file_path.cpp */
 extern bool tt_prefix_link(const char *u);       /* file_path.cpp */
 extern DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
@@ -53,7 +53,7 @@ static WINAPI HWND tt_GetDlgItem(HWND dlg, int id)
 {
     if (!tt_window_get(dlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     typedef HWND (WINAPI *gw_t)(HWND, UINT);
-    auto gw = api<gw_t>("user32", "GetWindow");
+    auto gw = (gw_t)FO_API("user32", "GetWindow");
     /* Windows GetDlgItem searches ONLY direct children of dlg (never grandchildren, even WS_EX_CONTROLPARENT) */
     for (HWND h = gw(dlg, 5 /* GW_CHILD */); h; h = gw(h, 2 /* GW_HWNDNEXT */)) {
         tt_window *w = tt_window_get(h);
@@ -64,20 +64,20 @@ static WINAPI HWND tt_GetDlgItem(HWND dlg, int id)
 }
 typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
 static WINAPI LRESULT tt_SendDlgItemMessageW(HWND dlg, int id, UINT m, WPARAM w, LPARAM l)
-{ HWND h = tt_GetDlgItem(dlg, id); return h ? api<send_t>("user32", "SendMessageW")(h, m, w, l) : 0; }
+{ HWND h = tt_GetDlgItem(dlg, id); return h ? ((send_t)FO_API("user32", "SendMessageW"))(h, m, w, l) : 0; }
 static WINAPI LRESULT tt_SendDlgItemMessageA(HWND dlg, int id, UINT m, WPARAM w, LPARAM l)
-{ HWND h = tt_GetDlgItem(dlg, id); return h ? api<send_t>("user32", "SendMessageA")(h, m, w, l) : 0; }
+{ HWND h = tt_GetDlgItem(dlg, id); return h ? ((send_t)FO_API("user32", "SendMessageA"))(h, m, w, l) : 0; }
 static WINAPI BOOL tt_SetDlgItemTextW(HWND dlg, int id, LPCWSTR s)
-{ typedef BOOL (WINAPI *swt_t)(HWND, LPCWSTR); HWND h = tt_GetDlgItem(dlg, id); return h ? api<swt_t>("user32", "SetWindowTextW")(h, s) : FALSE; }
+{ typedef BOOL (WINAPI *swt_t)(HWND, LPCWSTR); HWND h = tt_GetDlgItem(dlg, id); return h ? ((swt_t)FO_API("user32", "SetWindowTextW"))(h, s) : FALSE; }
 static WINAPI BOOL tt_SetDlgItemTextA(HWND dlg, int id, LPCSTR s)
-{ typedef BOOL (WINAPI *swt_t)(HWND, LPCSTR); HWND h = tt_GetDlgItem(dlg, id); return h ? api<swt_t>("user32", "SetWindowTextA")(h, s) : FALSE; }
+{ typedef BOOL (WINAPI *swt_t)(HWND, LPCSTR); HWND h = tt_GetDlgItem(dlg, id); return h ? ((swt_t)FO_API("user32", "SetWindowTextA"))(h, s) : FALSE; }
 static WINAPI UINT tt_GetDlgItemTextW(HWND dlg, int id, LPWSTR b, int n)
 {
     typedef int (WINAPI *gwt_t)(HWND, LPWSTR, int);
     WCHAR z = 0;
     if (b && n > 0 && !tt_poke_copy(b, &z, sizeof z)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     HWND h = tt_GetDlgItem(dlg, id);
-    return h ? (UINT)api<gwt_t>("user32", "GetWindowTextW")(h, b, n) : 0;
+    return h ? (UINT)((gwt_t)FO_API("user32", "GetWindowTextW"))(h, b, n) : 0;
 }
 static WINAPI UINT tt_GetDlgItemTextA(HWND dlg, int id, LPSTR b, int n)
 {
@@ -85,7 +85,7 @@ static WINAPI UINT tt_GetDlgItemTextA(HWND dlg, int id, LPSTR b, int n)
     char z = 0;
     if (b && n > 0 && !tt_poke_copy(b, &z, sizeof z)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     HWND h = tt_GetDlgItem(dlg, id);
-    return h ? (UINT)api<gwt_t>("user32", "GetWindowTextA")(h, b, n) : 0;
+    return h ? (UINT)((gwt_t)FO_API("user32", "GetWindowTextA"))(h, b, n) : 0;
 }
 static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
 {
@@ -124,7 +124,7 @@ static WINAPI BOOL tt_SetDlgItemInt(HWND dlg, int id, UINT v, BOOL sign)
 static WINAPI BOOL tt_CheckDlgButton(HWND dlg, int id, UINT check)
 {
     HWND h = tt_GetDlgItem(dlg, id);   /* no such item: FALSE with GetDlgItem's error */
-    return h && api<send_t>("user32", "SendMessageW")(h, 0x00F1 /* BM_SETCHECK */, check, 0) == 0;
+    return h && ((send_t)FO_API("user32", "SendMessageW"))(h, 0x00F1 /* BM_SETCHECK */, check, 0) == 0;
 }
 static WINAPI UINT tt_IsDlgButtonChecked(HWND dlg, int id) { return (UINT)tt_SendDlgItemMessageW(dlg, id, 0x00F0 /* BM_GETCHECK */, 0, 0); }
 
@@ -293,32 +293,19 @@ static const WCHAR *W(const ws &s) { return (const WCHAR *)s.c_str(); }
 static ws S(const char16_t *s) { return ws(s); }
 typedef struct { DWORD attr, times[6], size_hi, size_lo, r0, r1; WCHAR name[260], alt[14]; } find_data;
 struct k32 {
-    DWORD (WINAPI *GetFileAttributesW)(LPCWSTR);
-    BOOL (WINAPI *SetFileAttributesW)(LPCWSTR, DWORD);
-    BOOL (WINAPI *DeleteFileW)(LPCWSTR);
-    BOOL (WINAPI *RemoveDirectoryW)(LPCWSTR);
-    BOOL (WINAPI *CreateDirectoryW)(LPCWSTR, void *);
-    BOOL (WINAPI *MoveFileExW)(LPCWSTR, LPCWSTR, DWORD);
-    HANDLE (WINAPI *FindFirstFileW)(LPCWSTR, find_data *);
-    BOOL (WINAPI *FindNextFileW)(HANDLE, find_data *);
-    BOOL (WINAPI *FindClose)(HANDLE);
-    DWORD (WINAPI *GetFullPathNameW)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    int (WINAPI *MessageBoxW)(HWND, LPCWSTR, LPCWSTR, UINT);
+    static auto GetFileAttributesW() { return (DWORD (WINAPI *)(LPCWSTR))FO_API("kernel32", "GetFileAttributesW"); }
+    static auto SetFileAttributesW() { return (BOOL (WINAPI *)(LPCWSTR, DWORD))FO_API("kernel32", "SetFileAttributesW"); }
+    static auto DeleteFileW() { return (BOOL (WINAPI *)(LPCWSTR))FO_API("kernel32", "DeleteFileW"); }
+    static auto RemoveDirectoryW() { return (BOOL (WINAPI *)(LPCWSTR))FO_API("kernel32", "RemoveDirectoryW"); }
+    static auto CreateDirectoryW() { return (BOOL (WINAPI *)(LPCWSTR, void *))FO_API("kernel32", "CreateDirectoryW"); }
+    static auto MoveFileExW() { return (BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD))FO_API("kernel32", "MoveFileExW"); }
+    static auto FindFirstFileW() { return (HANDLE (WINAPI *)(LPCWSTR, find_data *))FO_API("kernel32", "FindFirstFileW"); }
+    static auto FindNextFileW() { return (BOOL (WINAPI *)(HANDLE, find_data *))FO_API("kernel32", "FindNextFileW"); }
+    static auto FindClose() { return (BOOL (WINAPI *)(HANDLE))FO_API("kernel32", "FindClose"); }
+    static auto GetFullPathNameW() { return (DWORD (WINAPI *)(LPCWSTR, DWORD, LPWSTR, LPWSTR *))FO_API("kernel32", "GetFullPathNameW"); }
+    static auto MessageBoxW() { return (int (WINAPI *)(HWND, LPCWSTR, LPCWSTR, UINT))FO_API("user32", "MessageBoxW"); }
 };
-static const k32 &K()
-{
-    static const k32 t = {
-        api<DWORD (WINAPI *)(LPCWSTR)>("kernel32", "GetFileAttributesW"), api<BOOL (WINAPI *)(LPCWSTR, DWORD)>("kernel32", "SetFileAttributesW"),
-        api<BOOL (WINAPI *)(LPCWSTR)>("kernel32", "DeleteFileW"), api<BOOL (WINAPI *)(LPCWSTR)>("kernel32", "RemoveDirectoryW"),
-        api<BOOL (WINAPI *)(LPCWSTR, void *)>("kernel32", "CreateDirectoryW"),
-        api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD)>("kernel32", "MoveFileExW"),
-        api<HANDLE (WINAPI *)(LPCWSTR, find_data *)>("kernel32", "FindFirstFileW"), api<BOOL (WINAPI *)(HANDLE, find_data *)>("kernel32", "FindNextFileW"),
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose"), api<DWORD (WINAPI *)(LPCWSTR, DWORD, LPWSTR, LPWSTR *)>("kernel32", "GetFullPathNameW"),
-        api<int (WINAPI *)(HWND, LPCWSTR, LPCWSTR, UINT)>("user32", "MessageBoxW"),
-    };
-    return t;
-}
-static DWORD attrs(const ws &p) { return K().GetFileAttributesW(W(p)); }
+static DWORD attrs(const ws &p) { return k32::GetFileAttributesW()(W(p)); }
 static bool is_dir_attr(DWORD a) { return a != NO_ATTR && (a & FA_DIR); }
 /* a double-NUL list copied in a single fault-safe pass ("" alone is empty) */
 static bool read_list_w(const void *l, std::vector<ws> &out)
@@ -388,13 +375,13 @@ static bool read_list_a(const void *l, WCHAR **out)
 static ws full(const ws &p)
 {
     WCHAR buf[1024];
-    DWORD n = K().GetFullPathNameW(W(p), 1024, buf, nullptr);
+    DWORD n = k32::GetFullPathNameW()(W(p), 1024, buf, nullptr);
     if (!n) return p;
     if (n < 1024) return ws((const char16_t *)buf, n);
     for (int tries = 0; tries < 4; tries++) {
         ws out;
         if (!tt::try_str_reset_resize(out, n)) return p;
-        DWORD m = K().GetFullPathNameW(W(p), n, (WCHAR *)&out[0], nullptr);
+        DWORD m = k32::GetFullPathNameW()(W(p), n, (WCHAR *)&out[0], nullptr);
         if (!m) return p;
         if (m < n) { out.resize(m); return out; }
         n = m;
@@ -591,7 +578,7 @@ static int test_answer()
     if (!h || h[0] != '1') return 0;
     char *v = tt_env_get("TITANIA_TEST_FILEOP_ANSWERS");
     int r = !v || !*v ? 0 : v[0] == 'y' ? 6 : v[0] == 'n' ? 7 : 2;
-    if (r) api<BOOL (WINAPI *)(LPCSTR, LPCSTR)>("kernel32", "SetEnvironmentVariableA")("TITANIA_TEST_FILEOP_ANSWERS", v + 1);
+    if (r) ((BOOL (WINAPI *)(LPCSTR, LPCSTR))FO_API("kernel32", "SetEnvironmentVariableA"))("TITANIA_TEST_FILEOP_ANSWERS", v + 1);
     free(v);
     return r;
 }
@@ -599,8 +586,8 @@ static int test_answer()
 static int confirm_box(op_state &o, const ws &text)
 {
     if (int r = test_answer()) return r;
-    if (!K().MessageBoxW) return 2 /* IDCANCEL */;
-    return K().MessageBoxW(o.req->hwnd, W(text), (const WCHAR *)u"Confirm", 0x33 /* MB_YESNOCANCEL | MB_ICONWARNING */);
+    if (!k32::MessageBoxW()) return 2 /* IDCANCEL */;
+    return k32::MessageBoxW()(o.req->hwnd, W(text), (const WCHAR *)u"Confirm", 0x33 /* MB_YESNOCANCEL | MB_ICONWARNING */);
 }
 static int ask(op_state &o, const ws &text)
 {
@@ -645,16 +632,16 @@ static DWORD list_error(op_state &o, const ws &dir, DWORD e) { return fail(o, di
 template <class F> static DWORD each_child(op_state &o, const ws &dir, F fn)
 {
     find_data fd;
-    HANDLE h = K().FindFirstFileW(W(join(dir, u"*")), &fd);
+    HANDLE h = k32::FindFirstFileW()(W(join(dir, u"*")), &fd);
     DWORD end = last_error();
     if (h == INVALID_HANDLE_VALUE) return end == ERROR_FILE_NOT_FOUND ? 0 : list_error(o, dir, end);
     std::vector<std::pair<ws, DWORD>> kids;   /* listed first: the walk changes the folder */
     do {
         ws n((const char16_t *)fd.name);
         if (n != u"." && n != u"..") kids.push_back({n, fd.attr});
-    } while (K().FindNextFileW(h, &fd));
+    } while (k32::FindNextFileW()(h, &fd));
     end = last_error();
-    K().FindClose(h);
+    k32::FindClose()(h);
     if (tt_find_broke_off(end)) return list_error(o, dir, end);
     for (auto &k : kids) if (no_windows_name(k.first)) return fail(o, join(dir, k.first), ERROR_INVALID_NAME_);
     for (auto &k : kids) if (DWORD e = fn(join(dir, k.first), k.second)) return e;
@@ -713,32 +700,32 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
         /* a link: the link only, by what it is now (RemoveDirectory for one to a folder or a Windows-made directory link,
          * DeleteFile for another dangling one: a walk may have moved its target away, e.g. a link to a sibling in a move
          * to another file system) */
-        BOOL ok = is_dir_attr(attrs(p)) ? K().RemoveDirectoryW(W(p)) : K().DeleteFileW(W(p));
+        BOOL ok = is_dir_attr(attrs(p)) ? k32::RemoveDirectoryW()(W(p)) : k32::DeleteFileW()(W(p));
         return ok ? 0 : fail(o, p, last_error());
     }
     if (is_dir_attr(a)) {
         if (walk_refused(o, u)) return fail(o, p, ERROR_ACCESS_DENIED);
         const bool out = left_out(o, p);   /* goes if it is empty */
         if (!out) if (DWORD e = each_child(o, p, [&](const ws &c, DWORD ca) { return delete_item(o, c, ca); })) return e;
-        if (a & FA_RO) K().SetFileAttributesW(W(p), a & ~FA_RO);
+        if (a & FA_RO) k32::SetFileAttributesW()(W(p), a & ~FA_RO);
         tt_shortcuts_changed_unix(nullptr);
-        if (K().RemoveDirectoryW(W(p))) return 0;
+        if (k32::RemoveDirectoryW()(W(p))) return 0;
         const DWORD e = last_error();
-        if (out && (a & FA_RO)) K().SetFileAttributesW(W(p), a);
+        if (out && (a & FA_RO)) k32::SetFileAttributesW()(W(p), a);
         return out || (!o.denied.empty() && e == 145 /* ERROR_DIR_NOT_EMPTY: one of those is in it */) ? 0 : fail(o, p, e);
     }
     /* links unlink directly without clearing the target's read-only bit (review 590 L2, rev-601 L2-R:
      * live file symlinks do not set FA_REPARSE, so check lstat !S_ISLNK as move_item does) */
-    if (K().DeleteFileW(W(p))) return 0;
+    if (k32::DeleteFileW()(W(p))) return 0;
     DWORD e = last_error();
     if (a != NO_ATTR && (a & FA_RO) && !(a & FA_REPARSE)) {
         std::string up = ux(p);
         struct stat pst;
         if (!up.empty() && !lstat(up.c_str(), &pst) && S_ISREG(pst.st_mode)) {
-            K().SetFileAttributesW(W(p), a & ~FA_RO);
-            if (K().DeleteFileW(W(p))) return 0;
+            k32::SetFileAttributesW()(W(p), a & ~FA_RO);
+            if (k32::DeleteFileW()(W(p))) return 0;
             e = last_error();
-            K().SetFileAttributesW(W(p), a);
+            k32::SetFileAttributesW()(W(p), a);
         }
     }
     return fail(o, p, e);
@@ -946,7 +933,7 @@ static DWORD trash_item(op_state &o, const ws &p)
     DWORD e = (DWORD)-1;
     if (w) {
         bool dir = is_dir_attr(attrs(p));
-        e = K().MoveFileExW(W(p), w, 0) ? 0 : last_error();
+        e = k32::MoveFileExW()(W(p), w, 0) ? 0 : last_error();
         if (!e && dir) tt_shortcuts_changed_unix(nullptr);
         free(w);
     }
@@ -1036,7 +1023,7 @@ static DWORD copy_dir(op_state &o, const ws &src, DWORD a, ws target, bool top)
     DWORD ta = attrs(target);
     if (ta != NO_ATTR && !(ta & FA_DIR)) return fail(o, target, DE_FLDDESTISFILE);
     if (ta != NO_ATTR && top && (o.f & FOF_RENAMEONCOLLISION)) { collide(o, src, target, false, true); ta = NO_ATTR; }
-    if (ta == NO_ATTR && !K().CreateDirectoryW(W(target), nullptr)) return fail(o, target, last_error());
+    if (ta == NO_ATTR && !k32::CreateDirectoryW()(W(target), nullptr)) return fail(o, target, last_error());
     tt_shortcuts_changed_unix(nullptr);
     struct stat st;
     if (top && !stat(ux(target).c_str(), &st)) { o.top_dev = st.st_dev; o.top_ino = st.st_ino; }
@@ -1046,7 +1033,7 @@ static DWORD copy_dir(op_state &o, const ws &src, DWORD a, ws target, bool top)
         if (o.top_ino && is_dir_attr(ca) && !lstat(ux(c).c_str(), &cs) && cs.st_dev == o.top_dev && cs.st_ino == o.top_ino) return 0;
         return copy_item(o, c, ca, join(target, leaf(c)), false, false);
     });
-    if (ta == NO_ATTR) K().SetFileAttributesW(W(target), a & 0x27 /* RO HIDDEN SYSTEM ARCHIVE */);
+    if (ta == NO_ATTR) k32::SetFileAttributesW()(W(target), a & 0x27 /* RO HIDDEN SYSTEM ARCHIVE */);
     return e;
 }
 static DWORD copy_file(op_state &o, const ws &src, ws target)
@@ -1065,7 +1052,7 @@ static DWORD copy_file(op_state &o, const ws &src, ws target)
                 if (unlink(ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
                 tt_link_mark_drop(ut.c_str(), &st);   /* a replaced link's mark goes with it */
             } else if (S_ISREG(st.st_mode) && (ta = attrs(target)) != NO_ATTR && (ta & FA_RO)) {
-                K().SetFileAttributesW(W(target), ta & ~FA_RO);
+                k32::SetFileAttributesW()(W(target), ta & ~FA_RO);
             }
         }
     }
@@ -1088,14 +1075,14 @@ static DWORD move_children(op_state &o, const ws &src, DWORD a, const ws &target
     if (walk_refused(o, ux(src))) return fail(o, src, ERROR_ACCESS_DENIED);
     DWORD e = each_child(o, src, [&](const ws &c, DWORD ca) { return move_item(o, c, ca, join(target, leaf(c)), false); });
     if (e == DE_ACCESSDENIEDSRC) {
-        if (a & FA_RO) K().SetFileAttributesW(W(src), a & ~FA_RO);
-        if (K().RemoveDirectoryW(W(src))) { o.failed.clear(); return 0; }   /* it was empty: nothing stayed behind */
-        if (a & FA_RO) K().SetFileAttributesW(W(src), a);
+        if (a & FA_RO) k32::SetFileAttributesW()(W(src), a & ~FA_RO);
+        if (k32::RemoveDirectoryW()(W(src))) { o.failed.clear(); return 0; }   /* it was empty: nothing stayed behind */
+        if (a & FA_RO) k32::SetFileAttributesW()(W(src), a);
     }
     if (e) return e;
-    if (a & FA_RO) K().SetFileAttributesW(W(src), a & ~FA_RO);
+    if (a & FA_RO) k32::SetFileAttributesW()(W(src), a & ~FA_RO);
     tt_shortcuts_changed_unix(nullptr);
-    if (K().RemoveDirectoryW(W(src))) return 0;
+    if (k32::RemoveDirectoryW()(W(src))) return 0;
     e = last_error();
     return o.aborted && e == 145 /* ERROR_DIR_NOT_EMPTY: the user skipped some */ ? 0 : fail(o, src, e);
 }
@@ -1117,10 +1104,10 @@ static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
         if (ta == NO_ATTR && dir_link(ut) && !lstat(ut.c_str(), &tst) && !unlink(ut.c_str()))   /* a dangling link: the rename would not replace it (L7) */
             tt_link_mark_drop(ut.c_str(), &tst);
         if (ta != NO_ATTR && !(ta & FA_DIR) && (ta & FA_RO) && !ut.empty() && !lstat(ut.c_str(), &tst) && S_ISREG(tst.st_mode))
-            K().SetFileAttributesW(W(target), ta & ~FA_RO);
+            k32::SetFileAttributesW()(W(target), ta & ~FA_RO);
     }
     if (dir || link) tt_shortcuts_changed_unix(nullptr);
-    if (K().MoveFileExW(W(src), W(target), (dir || link ? 0 : 2 /* COPY_ALLOWED */) | (attrs(target) != NO_ATTR ? 1 /* REPLACE_EXISTING */ : 0))) {
+    if (k32::MoveFileExW()(W(src), W(target), (dir || link ? 0 : 2 /* COPY_ALLOWED */) | (attrs(target) != NO_ATTR ? 1 /* REPLACE_EXISTING */ : 0))) {
         if (o.f & FOF_NOCOPYSECURITYATTRIBS) strip_sd(ux(target));
         return 0;
     }
@@ -1131,9 +1118,9 @@ static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
     /* a folder is made there and its items moved one by one (review 227 H2: FOF_NORECURSION is no move flag, and
      * nothing that was not moved is deleted: each file goes only once its copy is complete, a skipped one stays) */
     bool made = !is_dir_attr(attrs(target));
-    if (made && !K().CreateDirectoryW(W(target), nullptr)) return fail(o, target, last_error());
+    if (made && !k32::CreateDirectoryW()(W(target), nullptr)) return fail(o, target, last_error());
     e = move_children(o, src, a, target);
-    if (made) K().SetFileAttributesW(W(target), a & 0x27 /* RO HIDDEN SYSTEM ARCHIVE */);
+    if (made) k32::SetFileAttributesW()(W(target), a & 0x27 /* RO HIDDEN SYSTEM ARCHIVE */);
     return e;
 }
 
@@ -1166,7 +1153,7 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     find_data fd;
     DWORD granted;
     if (func != FO_MOVE && tt_file_xattr_access_check(ux(d).c_str(), true, 1 /* FILE_LIST_DIRECTORY */, &granted)) return fail(o, d, ERROR_ACCESS_DENIED);
-    HANDLE h = K().FindFirstFileW(W(p), &fd);
+    HANDLE h = k32::FindFirstFileW()(W(p), &fd);
     DWORD end = last_error();
     if (h == INVALID_HANDLE_VALUE && end == ERROR_ACCESS_DENIED) return fail(o, d, end);   /* (5, not 78h: q1440.op.COPY.star.top_folder_denied_*) */
     if (h == INVALID_HANDLE_VALUE) return tt_find_broke_off(end) ? list_error(o, d, end) : 0;
@@ -1180,11 +1167,11 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
             std::string u = ux(c);
             refused = host_protected(o, u) ? ERROR_ACCESS_DENIED : mount_root(u) ? DE_ROOTDIR : 0;
         }
-        if (refused) { K().FindClose(h); return refused; }
+        if (refused) { k32::FindClose()(h); return refused; }
         out.push_back({c, fd.attr, true});
-    } while (K().FindNextFileW(h, &fd));
+    } while (k32::FindNextFileW()(h, &fd));
     end = last_error();
-    K().FindClose(h);
+    k32::FindClose()(h);
     return tt_find_broke_off(end) ? list_error(o, d, end) : 0;
 }
 static DWORD make_dirs(op_state &o, const ws &d, bool asked)
@@ -1196,7 +1183,7 @@ static DWORD make_dirs(op_state &o, const ws &d, bool asked)
     }
     ws p = parent(d);
     if (!p.empty() && p != d) if (DWORD e = make_dirs(o, p, true)) return e;
-    if (K().CreateDirectoryW(W(d), nullptr) || tt_get_last_error() == ERROR_ALREADY_EXISTS) return 0;
+    if (k32::CreateDirectoryW()(W(d), nullptr) || tt_get_last_error() == ERROR_ALREADY_EXISTS) return 0;
     return fail(o, d, last_error());
 }
 static DWORD run_delete(op_state &o, const std::vector<std::vector<item>> &all)
@@ -1246,7 +1233,7 @@ static DWORD run_rename(op_state &o, const std::vector<ws> &from, const std::vec
         if (!dir && (ta & FA_DIR)) return DE_FILEDESTISFLD;
         if (dir && !(ta & FA_DIR)) return DE_FLDDESTISFILE;
     } else if (ta != NO_ATTR) {   /* the same entry: a change of case */
-        return K().MoveFileExW(W(it.path), W(target), 0) ? 0 : fail(o, it.path, last_error());
+        return k32::MoveFileExW()(W(it.path), W(target), 0) ? 0 : fail(o, it.path, last_error());
     }
     return move_item(o, it.path, it.attr, target, true);
 }
@@ -1297,7 +1284,7 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
             if (same_file(us, ut)) {
                 if (func == FO_COPY && (o.f & FOF_RENAMEONCOLLISION)) copy_of = true;
                 else if (func == FO_MOVE && leaf(it.path) != leaf(target)) {   /* only the case changes */
-                    if (!K().MoveFileExW(W(it.path), W(target), 0)) return fail(o, it.path, last_error());
+                    if (!k32::MoveFileExW()(W(it.path), W(target), 0)) return fail(o, it.path, last_error());
                     continue;
                 } else return fail(o, it.path, dir ? DE_DESTSAMETREE : DE_SAMEFILE);
             }
@@ -1371,11 +1358,11 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
         if (bad_source == ERROR_FILE_NOT_FOUND && r != ERR_CANCELLED) r = bad_source;
     }
     if (r == ERR_CANCELLED) o.aborted = true;
-    if (r && r != ERR_CANCELLED && !(o.f & FOF_NOERRORUI) && K().MessageBoxW) {
+    if (r && r != ERR_CANCELLED && !(o.f & FOF_NOERRORUI) && k32::MessageBoxW()) {
         char msg[64]; snprintf(msg, sizeof msg, " (error 0x%X).", (unsigned)r);
         ws m = u"Cannot complete the operation" + (o.failed.empty() ? ws() : u" on \"" + o.failed + u"\"");
         for (const char *c = msg; *c; c++) m += (char16_t)*c;
-        K().MessageBoxW(snap.hwnd, W(m), (const WCHAR *)u"Error", 0x10 /* MB_ICONERROR */);
+        k32::MessageBoxW()(snap.hwnd, W(m), (const WCHAR *)u"Error", 0x10 /* MB_ICONERROR */);
     }
     BOOL aborted_v = o.aborted ? TRUE : FALSE;
     void *maps_h = (o.f & FOF_WANTMAPPINGHANDLE) ? build_mappings(o.maps, ansi) : nullptr;

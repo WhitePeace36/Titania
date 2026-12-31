@@ -26,8 +26,9 @@ namespace tt_user32 { bool xproc_print_window(HWND h, HDC dc, UINT flags); std::
 #define WM_COMMAND_ 0x0111
 #define WM_SYSCOMMAND_ 0x0112
 
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
+#define K32_API(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "kernel32", "" name); })
+#define U32_API(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "user32", "" name); })
+#define GDI_API(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "gdi32", "" name); })
 
 /* ------------------------------------------------------------------ resources */
 
@@ -36,11 +37,11 @@ template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("us
 #define RT_ACCELERATOR_ ((LPCWSTR)(ULONG_PTR)9)
 static const void *resource(HINSTANCE inst, LPCWSTR name, LPCWSTR type, DWORD *size)
 {
-    HANDLE r = k32<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR)>("FindResourceW")((HMODULE)inst, name, type);
+    HANDLE r = ((HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR))K32_API("FindResourceW"))((HMODULE)inst, name, type);
     if (!r) return nullptr;
-    HANDLE g = k32<HANDLE (WINAPI *)(HMODULE, HANDLE)>("LoadResource")((HMODULE)inst, r);
-    if (size) *size = k32<DWORD (WINAPI *)(HMODULE, HANDLE)>("SizeofResource")((HMODULE)inst, r);
-    return g ? k32<void *(WINAPI *)(HANDLE)>("LockResource")(g) : nullptr;
+    HANDLE g = ((HANDLE (WINAPI *)(HMODULE, HANDLE))K32_API("LoadResource"))((HMODULE)inst, r);
+    if (size) *size = ((DWORD (WINAPI *)(HMODULE, HANDLE))K32_API("SizeofResource"))((HMODULE)inst, r);
+    return g ? ((void *(WINAPI *)(HANDLE))K32_API("LockResource"))(g) : nullptr;
 }
 /* a string table bundle holds 16 counted strings; string id n is entry n % 16 of bundle n / 16 + 1 */
 static const WCHAR *find_string(HINSTANCE inst, UINT id, int *len)
@@ -231,7 +232,7 @@ static int translate_accel(HWND h, HANDLE ha, MSG *m, bool ansi)
         else if (wp > 0xFFu) return 0;
     }
     typedef SHORT (WINAPI *gks_t)(int);
-    static gks_t gks = u32<gks_t>("GetKeyState");
+    gks_t gks = (gks_t)U32_API("GetKeyState");
     BYTE mods = (BYTE)(((gks(0x10) & 0x8000) ? 0x04 : 0) | ((gks(0x11) & 0x8000) ? 0x08 : 0) | ((gks(0x12) & 0x8000) ? 0x10 : 0));   /* FSHIFT FCONTROL FALT */
     int cmd = -1;
     {   /* the command is picked under the lock, sent without it */
@@ -246,7 +247,7 @@ static int translate_accel(HWND h, HANDLE ha, MSG *m, bool ansi)
     }
     if (cmd < 0) return 0;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-    static sm_t sm = u32<sm_t>("SendMessageW");
+    sm_t sm = (sm_t)U32_API("SendMessageW");
     if ((cmd & 0xFFF0) >= 0xF000) sm(h, WM_SYSCOMMAND_, (WPARAM)(DWORD)cmd, 0);
     else sm(h, WM_COMMAND_, (WPARAM)((DWORD)cmd | (1u << 16)), 0);
     return 1;
@@ -372,7 +373,7 @@ extern "C" void tt_gdi_lock_update_changed(HWND hwnd);   /* places the DCs in us
 static void redraw_all(HWND h)
 {
     typedef BOOL (WINAPI *rw_t)(HWND, const RECT *, HANDLE, UINT);
-    u32<rw_t>("RedrawWindow")(h, nullptr, nullptr, 0x1 | 0x4 | 0x80 | 0x400 /* INVALIDATE | ERASE | ALLCHILDREN | FRAME */);
+    ((rw_t)U32_API("RedrawWindow"))(h, nullptr, nullptr, 0x1 | 0x4 | 0x80 | 0x400 /* INVALIDATE | ERASE | ALLCHILDREN | FRAME */);
 }
 /* the window region in the surface buffer's pixels (the surface starts at the client-side frame inset) */
 extern pthread_mutex_t tt_wrgn_lock;   /* user32.cpp: w->wrgn is read by other threads' hit tests */
@@ -790,10 +791,10 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside
      * the dirty rectangle or a smaller source, added white to everything below the window). Not a child's: its pixels
      * live in the parent's surface (bug: a black block over the parent) */
-    if (!(__atomic_fetch_or(&w->ulw_flags, ULW_F_DRAWN, __ATOMIC_ACQ_REL) & ULW_F_DRAWN) && w->ulw_pixel_alpha && !tt_is_child(w)) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
-    BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
-                                                          (spt ? spt_v.x : 0) + d.left, (spt ? spt_v.y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
-    u32<rdc_t>("ReleaseDC")(h, wdc);   /* presents */
+    if (!(__atomic_fetch_or(&w->ulw_flags, ULW_F_DRAWN, __ATOMIC_ACQ_REL) & ULW_F_DRAWN) && w->ulw_pixel_alpha && !tt_is_child(w)) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))GDI_API("PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
+    BOOL r = ((blt_t)GDI_API("BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
+                                        (spt ? spt_v.x : 0) + d.left, (spt ? spt_v.y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
+    ((rdc_t)U32_API("ReleaseDC"))(h, wdc);   /* presents */
     return r;
 }
 static WINAPI BOOL tt_UpdateLayeredWindow(HWND h, HDC dst, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, void *blend, DWORD flags)
@@ -822,7 +823,7 @@ static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
         if (!r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         pixman_region32_init(r);
         if (!tt_gdi_region_get(rgn, r)) { pixman_region32_fini(r); free(r); return 0; }
-        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(rgn);
+        ((BOOL (WINAPI *)(HANDLE))GDI_API("DeleteObject"))(rgn);
     }
     pthread_mutex_lock(&tt_wrgn_lock);   /* another thread's hit test may be reading the old one */
     pixman_region32_t *old = w->wrgn;
@@ -867,7 +868,7 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)
 {
-    auto gdw = u32<HWND (WINAPI *)(void)>("GetDesktopWindow");
+    auto gdw = (HWND (WINAPI *)(void))U32_API("GetDesktopWindow");
     if (gdw && h == gdw()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_window *w = tt_window_get(h);
     if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -877,7 +878,7 @@ static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)
 }
 static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a)
 {
-    auto gdw = u32<HWND (WINAPI *)(void)>("GetDesktopWindow");
+    auto gdw = (HWND (WINAPI *)(void))U32_API("GetDesktopWindow");
     if (gdw && h == gdw()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     tt_window *w = tt_window_get(h);
     if (!w) {
@@ -938,7 +939,7 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef HBRUSH (WINAPI *gscb_t)(int);
     typedef int (WINAPI *fr_t)(HDC, const RECT *, HBRUSH);
-    auto pGot = (got_t)tt_builtin_lookup("gdi32", "GetObjectType");
+    auto pGot = (got_t)GDI_API("GetObjectType");
     DWORD dctype = pGot ? pGot((HANDLE)dc) : 0;
     if ((flags & 2u /* PW_RENDERFULLCONTENT */) && (dctype == 4 /* OBJ_METADC */ || dctype == 12 /* OBJ_ENHMETADC */))
         return FALSE;
@@ -947,7 +948,7 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
         return tt_user32::xproc_print_window(h, dc, flags) ? TRUE : FALSE;
     }
     bool client_only = (flags & 1u /* PW_CLIENTONLY */) != 0;
-    bool vis = u32<isvis_t>("IsWindowVisible")(h) != 0;
+    bool vis = ((isvis_t)U32_API("IsWindowVisible"))(h) != 0;
     RECT pr = client_only ? tt_rect_load(&w->client) : tt_rect_load(&w->rect);
     int rw = pr.right - pr.left;
     int rh = pr.bottom - pr.top;
@@ -955,25 +956,25 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
     if (rh < 0) rh = 0;
     if (w->minimized) {
         if (flags == 3u /* PW_CLIENTONLY | PW_RENDERFULLCONTENT */) return FALSE;
-        u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0400 /* RDW_INVALIDATE | RDW_FRAME */);
-        u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
+        ((rdw_t)U32_API("RedrawWindow"))(h, nullptr, nullptr, 0x0001 | 0x0400 /* RDW_INVALIDATE | RDW_FRAME */);
+        ((sm_t)U32_API("SendMessageW"))(h, 0x000F /* WM_PAINT */, 0, 0);
         if (!client_only && rw > 0 && rh > 0) {
             RECT r = { 0, 0, rw, rh };
-            HBRUSH br = u32<gscb_t>("GetSysColorBrush")(15 /* COLOR_BTNFACE */);
-            if (br) u32<fr_t>("FillRect")(dc, &r, br);
+            HBRUSH br = ((gscb_t)U32_API("GetSysColorBrush"))(15 /* COLOR_BTNFACE */);
+            if (br) ((fr_t)U32_API("FillRect"))(dc, &r, br);
         }
         return TRUE;
     }
     if (!vis) {
         tt_window_clear_erase(w);
-        u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0020 | 0x0400 /* RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME */);
-        u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
-        auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");
+        ((rdw_t)U32_API("RedrawWindow"))(h, nullptr, nullptr, 0x0001 | 0x0020 | 0x0400 /* RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME */);
+        ((sm_t)U32_API("SendMessageW"))(h, 0x000F /* WM_PAINT */, 0, 0);
+        auto pPb = (pb_t)GDI_API("PatBlt");
         if (rw > 0 && rh > 0 && pPb) pPb(dc, 0, 0, rw, rh, 0x00000042 /* BLACKNESS */);
         return TRUE;
     }
-    u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
-    u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
+    ((rdw_t)U32_API("RedrawWindow"))(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
+    ((sm_t)U32_API("SendMessageW"))(h, 0x000F /* WM_PAINT */, 0, 0);
     w = tt_window_get(h);
     if (w && dctype != 4 && dctype != 12 && rw > 0 && rh > 0) {
         bool ulw_drawn = (w->exstyle & WS_EX_LAYERED_) &&
@@ -981,42 +982,42 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
                          (__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & ULW_F_DRAWN) != 0;
         bool no_redir = tt_window_draws_nowhere(w) || foreign_parent_nrb(w);
         if (no_redir && !((flags & 2u /* PW_RENDERFULLCONTENT */) && ulw_drawn)) {
-            auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");
+            auto pPb = (pb_t)GDI_API("PatBlt");
             if (pPb) pPb(dc, 0, 0, rw, rh, 0x00000042 /* BLACKNESS */);
         } else if (ulw_drawn) {
             HDC src = tt_gdi_ulw_dc(h, false);
             if (src) {
-                auto pBb = (bb_t)tt_builtin_lookup("gdi32", "BitBlt");
+                auto pBb = (bb_t)GDI_API("BitBlt");
                 if (pBb) {
                     RECT wc = tt_rect_load(&w->client);
                     pBb(dc, 0, 0, rw, rh, src, client_only ? wc.left : 0, client_only ? wc.top : 0, 0x00CC0020 /* SRCCOPY */);
                 }
-                u32<rdc_t>("ReleaseDC")(h, src);
+                ((rdc_t)U32_API("ReleaseDC"))(h, src);
             }
         } else {
-            HDC src = client_only ? u32<gdc_t>("GetDC")(h) : u32<gdc_t>("GetWindowDC")(h);
+            HDC src = client_only ? ((gdc_t)U32_API("GetDC"))(h) : ((gdc_t)U32_API("GetWindowDC"))(h);
             if (src) {
                 if (!client_only) {
                     /* Fill NC border in target DC before blitting if headless GetWindowDC leaves frame blank */
                     RECT r = { 0, 0, rw, rh };
-                    HBRUSH br = u32<gscb_t>("GetSysColorBrush")(15 /* COLOR_BTNFACE */);
-                    if (br) u32<fr_t>("FillRect")(dc, &r, br);
+                    HBRUSH br = ((gscb_t)U32_API("GetSysColorBrush"))(15 /* COLOR_BTNFACE */);
+                    if (br) ((fr_t)U32_API("FillRect"))(dc, &r, br);
                 }
-                auto pBb = (bb_t)tt_builtin_lookup("gdi32", "BitBlt");
+                auto pBb = (bb_t)GDI_API("BitBlt");
                 if (pBb) {
                     if (client_only) pBb(dc, 0, 0, rw, rh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
                     else {
                         /* Blit full window DC (or client area into its NC offset) */
-                        HDC cdc = u32<gdc_t>("GetDC")(h);
+                        HDC cdc = ((gdc_t)U32_API("GetDC"))(h);
                         if (cdc) {
                             RECT wc = tt_rect_load(&w->client);
                             int cw = wc.right - wc.left, ch = wc.bottom - wc.top;
                             if (cw > 0 && ch > 0) pBb(dc, wc.left, wc.top, cw, ch, cdc, 0, 0, 0x00CC0020 /* SRCCOPY */);
-                            u32<rdc_t>("ReleaseDC")(h, cdc);
+                            ((rdc_t)U32_API("ReleaseDC"))(h, cdc);
                         }
                     }
                 }
-                u32<rdc_t>("ReleaseDC")(h, src);
+                ((rdc_t)U32_API("ReleaseDC"))(h, src);
             }
         }
     }
@@ -1042,7 +1043,7 @@ extern "C" bool tt_is_window_update_locked(HWND h)
 }
 static WINAPI BOOL tt_LockWindowUpdate(HWND h)
 {
-    auto set_error = k32<void (WINAPI *)(DWORD)>("SetLastError");
+    auto set_error = (void (WINAPI *)(DWORD))K32_API("SetLastError");
     pthread_mutex_lock(&lock_update_lock);
     if (!h) {
         HWND was = locked_window;
@@ -1052,7 +1053,7 @@ static WINAPI BOOL tt_LockWindowUpdate(HWND h)
         if (!ww) { set_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
         tt_gdi_lock_update_changed(was);
         if (!tt_window_is_unredirected_layered(ww))
-            u32<BOOL (WINAPI *)(HWND, const RECT *, void *, UINT)>("RedrawWindow")(was, nullptr, nullptr, 0x0001 | 0x0004 | 0x0080 | 0x0400);   /* INVALIDATE|ERASE|ALLCHILDREN|FRAME */
+            ((BOOL (WINAPI *)(HWND, const RECT *, void *, UINT))U32_API("RedrawWindow"))(was, nullptr, nullptr, 0x0001 | 0x0004 | 0x0080 | 0x0400);   /* INVALIDATE|ERASE|ALLCHILDREN|FRAME */
         return TRUE;
     }
     if (!tt_window_get(h)) { pthread_mutex_unlock(&lock_update_lock); set_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }

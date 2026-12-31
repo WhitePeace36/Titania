@@ -11,6 +11,7 @@
  *   - printui (1 export): PrintUIEntryW command-line printer administration.
  */
 #include "print_internal.h"
+#define WS_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 extern bool tt_printer_merge_devmode(const WCHAR *name, const tt_devmodew *in, tt_devmodew *out);
 #include "com.h"
 #include "fingerprint.h"
@@ -3618,7 +3619,7 @@ WINAPI BOOL lmon_xcv_open(LPCWSTR obj, DWORD access, HANDLE *ph)
 {
     (void)obj; (void)access;
     typedef BOOL (WINAPI *open_t)(LPWSTR, HANDLE *, void *);
-    auto fn = (open_t)tt_builtin_lookup("winspool.drv", "OpenPrinterW");
+    auto fn = (open_t)WS_API("winspool.drv", "OpenPrinterW");
     return fn ? fn(nullptr, ph, nullptr) : FALSE;
 }
 WINAPI DWORD lmon_xcv_data(HANDLE hXcv, LPCWSTR name, BYTE *inb, DWORD cbin, BYTE *outb, DWORD cbout, DWORD *need)
@@ -3630,7 +3631,7 @@ WINAPI DWORD lmon_xcv_data(HANDLE hXcv, LPCWSTR name, BYTE *inb, DWORD cbin, BYT
 WINAPI BOOL lmon_xcv_close(HANDLE hXcv)
 {
     typedef BOOL (WINAPI *close_t)(HANDLE);
-    auto fn = (close_t)tt_builtin_lookup("winspool.drv", "ClosePrinter");
+    auto fn = (close_t)WS_API("winspool.drv", "ClosePrinter");
     return fn ? fn(hXcv) : FALSE;
 }
 
@@ -3681,21 +3682,21 @@ static WINAPI BOOL tt_InitializePrintProvidor(void *pProv, DWORD cbProv, LPWSTR 
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     ensure_spooler_defaults();
-    void *ws_open = tt_builtin_lookup("winspool.drv", "OpenPrinterW");
-    void *ws_getprn = tt_builtin_lookup("winspool.drv", "GetPrinterW");
-    void *ws_enumprn = tt_builtin_lookup("winspool.drv", "EnumPrintersW");
-    void *ws_getdrv = tt_builtin_lookup("winspool.drv", "GetPrinterDriverW");
-    void *ws_startdoc = tt_builtin_lookup("winspool.drv", "StartDocPrinterW");
-    void *ws_startpg = tt_builtin_lookup("winspool.drv", "StartPagePrinter");
-    void *ws_write = tt_builtin_lookup("winspool.drv", "WritePrinter");
-    void *ws_endpg = tt_builtin_lookup("winspool.drv", "EndPagePrinter");
-    void *ws_abort = tt_builtin_lookup("winspool.drv", "AbortPrinter");
-    void *ws_enddoc = tt_builtin_lookup("winspool.drv", "EndDocPrinter");
-    void *ws_addjob = tt_builtin_lookup("winspool.drv", "AddJobW");
-    void *ws_sched = tt_builtin_lookup("winspool.drv", "ScheduleJob");
-    void *ws_close = tt_builtin_lookup("winspool.drv", "ClosePrinter");
-    void *ws_getform = tt_builtin_lookup("winspool.drv", "GetFormW");
-    void *ws_enumforms = tt_builtin_lookup("winspool.drv", "EnumFormsW");
+    void *ws_open = WS_API("winspool.drv", "OpenPrinterW");
+    void *ws_getprn = WS_API("winspool.drv", "GetPrinterW");
+    void *ws_enumprn = WS_API("winspool.drv", "EnumPrintersW");
+    void *ws_getdrv = WS_API("winspool.drv", "GetPrinterDriverW");
+    void *ws_startdoc = WS_API("winspool.drv", "StartDocPrinterW");
+    void *ws_startpg = WS_API("winspool.drv", "StartPagePrinter");
+    void *ws_write = WS_API("winspool.drv", "WritePrinter");
+    void *ws_endpg = WS_API("winspool.drv", "EndPagePrinter");
+    void *ws_abort = WS_API("winspool.drv", "AbortPrinter");
+    void *ws_enddoc = WS_API("winspool.drv", "EndDocPrinter");
+    void *ws_addjob = WS_API("winspool.drv", "AddJobW");
+    void *ws_sched = WS_API("winspool.drv", "ScheduleJob");
+    void *ws_close = WS_API("winspool.drv", "ClosePrinter");
+    void *ws_getform = WS_API("winspool.drv", "GetFormW");
+    void *ws_enumforms = WS_API("winspool.drv", "EnumFormsW");
 
     void *slots[] = {
         ws_open, (void *)tt_SetJobW, (void *)tt_GetJobW, (void *)tt_EnumJobsW,
@@ -3925,13 +3926,13 @@ static WINAPI void tt_PrintUIEntryW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmdline,
     if (printer_name.empty()) return;
     if (set_def) {
         typedef BOOL (WINAPI *sdp_t)(LPCWSTR);
-        auto fn = (sdp_t)tt_builtin_lookup("winspool.drv", "SetDefaultPrinterW");
+        auto fn = (sdp_t)WS_API("winspool.drv", "SetDefaultPrinterW");
         if (fn) fn(printer_name.c_str());
     } else if (del_local || props) {
         typedef BOOL (WINAPI *op_t)(LPWSTR, HANDLE *, void *);
         typedef BOOL (WINAPI *cp_t)(HANDLE);
-        auto op = (op_t)tt_builtin_lookup("winspool.drv", "OpenPrinterW");
-        auto cp = (cp_t)tt_builtin_lookup("winspool.drv", "ClosePrinter");
+        auto op = (op_t)WS_API("winspool.drv", "OpenPrinterW");
+        auto cp = (cp_t)WS_API("winspool.drv", "ClosePrinter");
         tt::GuestScratch<HANDLE> h_sc;
         size_t nbytes = (printer_name.size() + 1) * sizeof(WCHAR);
         WCHAR *name_g = (WCHAR *)tt_heap_alloc(nbytes, false);
@@ -3984,52 +3985,44 @@ static WINAPI DWORD tt_GetPrintProcessorCapabilities(LPWSTR pValueName, DWORD dw
 
 /* ================================================================== spoolss extensions (+131 -> 151/151) */
 
-namespace {
-template <typename Fn>
-static Fn ws_drv_fn(const char *name)
-{
-    return (Fn)tt_builtin_lookup("winspool.drv", name);
-}
-} /* anonymous namespace */
-
 static WINAPI BOOL spl_AbortPrinter(HANDLE h)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("AbortPrinter");
+    auto fn = (BOOL (WINAPI *)(HANDLE))WS_API("winspool.drv", "AbortPrinter");
     return fn ? fn(h) : FALSE;
 }
 static WINAPI BOOL spl_AddJobW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD)>("AddJobW");
+    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD))WS_API("winspool.drv", "AddJobW");
     return fn ? fn(h, lvl, buf, cb, need) : FALSE;
 }
 static WINAPI BOOL spl_ClosePrinter(HANDLE h)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("ClosePrinter");
+    auto fn = (BOOL (WINAPI *)(HANDLE))WS_API("winspool.drv", "ClosePrinter");
     return fn ? fn(h) : FALSE;
 }
 static WINAPI BOOL spl_EndDocPrinter(HANDLE h)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("EndDocPrinter");
+    auto fn = (BOOL (WINAPI *)(HANDLE))WS_API("winspool.drv", "EndDocPrinter");
     return fn ? fn(h) : FALSE;
 }
 static WINAPI BOOL spl_EndPagePrinter(HANDLE h)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("EndPagePrinter");
+    auto fn = (BOOL (WINAPI *)(HANDLE))WS_API("winspool.drv", "EndPagePrinter");
     return fn ? fn(h) : FALSE;
 }
 static WINAPI BOOL spl_EnumFormsW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD, LPDWORD)>("EnumFormsW");
+    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD, LPDWORD))WS_API("winspool.drv", "EnumFormsW");
     return fn ? fn(h, lvl, buf, cb, need, ret) : FALSE;
 }
 static WINAPI BOOL spl_EnumPrintersW(DWORD flags, LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(DWORD, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD, LPDWORD)>("EnumPrintersW");
+    auto fn = (BOOL (WINAPI *)(DWORD, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD, LPDWORD))WS_API("winspool.drv", "EnumPrintersW");
     return fn ? fn(flags, name, lvl, buf, cb, need, ret) : FALSE;
 }
 static WINAPI BOOL spl_GetFormW(HANDLE h, LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD)>("GetFormW");
+    auto fn = (BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD))WS_API("winspool.drv", "GetFormW");
     return fn ? fn(h, name, lvl, buf, cb, need) : FALSE;
 }
 /* Windows' spoolss hands the server's name to RPC unread: an unreadable one raises (own-tests wave_869:398, x64;
@@ -4045,12 +4038,12 @@ static WINAPI BOOL spl_GetPrinterDriverDirectoryW(LPWSTR srv, LPWSTR env, DWORD 
 }
 static WINAPI BOOL spl_GetPrinterW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD)>("GetPrinterW");
+    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD))WS_API("winspool.drv", "GetPrinterW");
     return fn ? fn(h, lvl, buf, cb, need) : FALSE;
 }
 static WINAPI BOOL spl_GetPrinterDriverW(HANDLE h, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD)>("GetPrinterDriverW");
+    auto fn = (BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD))WS_API("winspool.drv", "GetPrinterDriverW");
     return fn ? fn(h, env, lvl, buf, cb, need) : FALSE;
 }
 static WINAPI BOOL spl_GetPrinterDriverExW(HANDLE h, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need,
@@ -4064,7 +4057,7 @@ static WINAPI BOOL spl_GetPrinterDriverExW(HANDLE h, LPWSTR env, DWORD lvl, LPBY
 }
 static WINAPI BOOL spl_OpenPrinterW(LPWSTR name, HANDLE *ph, void *def)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(LPWSTR, HANDLE *, void *)>("OpenPrinterW");
+    auto fn = (BOOL (WINAPI *)(LPWSTR, HANDLE *, void *))WS_API("winspool.drv", "OpenPrinterW");
     return fn ? fn(name, ph, def) : FALSE;
 }
 static WINAPI BOOL spl_OpenPrinterExW(LPWSTR name, HANDLE *ph, void *def, void *client_info)
@@ -4078,22 +4071,22 @@ static WINAPI BOOL spl_OpenPrinterPortW(LPWSTR name, HANDLE *ph, void *def)
 }
 static WINAPI BOOL spl_ScheduleJob(HANDLE h, DWORD job_id)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD)>("ScheduleJob");
+    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD))WS_API("winspool.drv", "ScheduleJob");
     return fn ? fn(h, job_id) : FALSE;
 }
 static WINAPI DWORD spl_StartDocPrinterW(HANDLE h, DWORD lvl, LPBYTE di)
 {
-    auto fn = ws_drv_fn<DWORD (WINAPI *)(HANDLE, DWORD, LPBYTE)>("StartDocPrinterW");
+    auto fn = (DWORD (WINAPI *)(HANDLE, DWORD, LPBYTE))WS_API("winspool.drv", "StartDocPrinterW");
     return fn ? fn(h, lvl, di) : 0;
 }
 static WINAPI BOOL spl_StartPagePrinter(HANDLE h)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("StartPagePrinter");
+    auto fn = (BOOL (WINAPI *)(HANDLE))WS_API("winspool.drv", "StartPagePrinter");
     return fn ? fn(h) : FALSE;
 }
 static WINAPI BOOL spl_WritePrinter(HANDLE h, void *buf, DWORD cb, LPDWORD written)
 {
-    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, LPDWORD)>("WritePrinter");
+    auto fn = (BOOL (WINAPI *)(HANDLE, void *, DWORD, LPDWORD))WS_API("winspool.drv", "WritePrinter");
     return fn ? fn(h, buf, cb, written) : FALSE;
 }
 static WINAPI HANDLE spl_AddPrinterExW(LPWSTR name, DWORD lvl, LPBYTE prn, void *client_info, DWORD client_lvl)
@@ -5329,7 +5322,7 @@ static WINAPI BOOL pui_ConnectToPrinterPropertyPage(HWND hwnd, DWORD flags)
 }
 static WINAPI LONG pui_DocumentPropertiesWrap(HWND hwnd, HANDLE h, LPWSTR dev, void *dm_out, void *dm_in, DWORD mode)
 {
-    auto fn = ws_drv_fn<LONG (WINAPI *)(HWND, HANDLE, LPWSTR, void *, void *, DWORD)>("DocumentPropertiesW");
+    auto fn = (LONG (WINAPI *)(HWND, HANDLE, LPWSTR, void *, void *, DWORD))WS_API("winspool.drv", "DocumentPropertiesW");
     return fn ? fn(hwnd, h, dev, dm_out, dm_in, mode) : -1;
 }
 static WINAPI DWORD pui_PnPInterface(DWORD cmd, void *ctx)
@@ -5545,7 +5538,7 @@ static WINAPI LONG tt_AdvancedSetupDialog(HWND hwnd, HANDLE hinst, void *dm_in, 
 static WINAPI void tt_DeviceMode(HWND hwnd, HANDLE hmod, LPSTR dev, LPSTR port)
 {
     (void)hmod; (void)port;
-    auto open = ws_drv_fn<BOOL (WINAPI *)(LPSTR, HANDLE *, void *)>("OpenPrinterA");
+    auto open = (BOOL (WINAPI *)(LPSTR, HANDLE *, void *))WS_API("winspool.drv", "OpenPrinterA");
     if (!dev) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return; }   /* not the print server */
     tt::GuestScratch<HANDLE> hp_sc;
     if (!hp_sc) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return; }

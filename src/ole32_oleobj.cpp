@@ -21,7 +21,7 @@
 
 using namespace tt_stg;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define OO_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 namespace ttole {
 struct IPersistStorage : tt::IUnknown {
@@ -84,7 +84,7 @@ constexpr DWORD CLSCTX_INPROC_SERVER_ = 1, CLSCTX_INPROC_HANDLER_ = 2;
 HRESULT create(const GUID &clsid, const GUID &iid, void **out)
 {
     typedef HRESULT (WINAPI *cci_t)(const GUID *, void *, DWORD, const GUID *, void **);
-    static const cci_t cci = api<cci_t>("ole32", "CoCreateInstance");
+    const cci_t cci = (cci_t)OO_API("ole32", "CoCreateInstance");
     /* in-process only, as Windows: a local server starts when the object runs (OleRun, DoVerb), not
      * because a document names its class */
     return cci(&clsid, nullptr, CLSCTX_INPROC_SERVER_ | CLSCTX_INPROC_HANDLER_, &iid, out);
@@ -114,7 +114,7 @@ HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
     if (render == OLERENDER_FORMAT && !fmt) return E_INVALIDARG;
     if (render == OLERENDER_FORMAT && !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     if (!tt_probe_com_slots(obj, {0}, false)) return E_POINTER;
-    HRESULT hr = api<HRESULT (WINAPI *)(tt::IUnknown *)>("ole32", "OleRun")(obj);
+    HRESULT hr = ((HRESULT (WINAPI *)(tt::IUnknown *))OO_API("ole32", "OleRun"))(obj);
     if (hr < 0) return hr;
     IOleCache *c = nullptr;
     GUID giid = IID_IOleCache;
@@ -138,7 +138,7 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     GUID gunk = IID_IUnknown;
     HRESULT hr = create(clsid, gunk, (void **)&obj);
     /* a stored object whose class is not here: the default handler shows its cached picture; without any class: an error */
-    if (hr < 0 && load && !(clsid == GUID{})) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &gunk, (void **)&obj);
+    if (hr < 0 && load && !(clsid == GUID{})) hr = ((HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **))OO_API("ole32", "OleCreateDefaultHandler"))(&clsid, nullptr, &gunk, (void **)&obj);
     if (hr < 0) return hr;
     if (!obj) return (HRESULT)0x8000FFFF;
     tt::CallRefs refs;
@@ -258,14 +258,14 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
     if (!tt_probe_com_slots(stg, {15}, false)) return E_POINTER;
     typedef HRESULT (WINAPI *gcf_t)(const WCHAR *, GUID *);
     GUID c;
-    HRESULT hr = api<gcf_t>("ole32", "GetClassFile")(file, &c);
+    HRESULT hr = ((gcf_t)OO_API("ole32", "GetClassFile"))(file, &c);
     if (hr < 0) return hr;
     typedef HRESULT (WINAPI *isf_t)(const WCHAR *);
-    if (api<isf_t>("ole32", "StgIsStorageFile")(file) == S_OK) {
+    if (((isf_t)OO_API("ole32", "StgIsStorageFile"))(file) == S_OK) {
         /* a compound document: its contents become the embedding */
         IStorage *src = nullptr;
         typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
-        if ((hr = api<oss_t>("ole32", "StgOpenStorage")(file, nullptr, 0x10000 | 0x40 /* TRANSACTED | SHARE_DENY_NONE */, nullptr, 0, &src)) < 0) return hr;
+        if ((hr = ((oss_t)OO_API("ole32", "StgOpenStorage"))(file, nullptr, 0x10000 | 0x40 /* TRANSACTED | SHARE_DENY_NONE */, nullptr, 0, &src)) < 0) return hr;
         tt::CallRefs refs;
         if (src) refs.hold(src, safe_rel);
         void *copy_fn_ptr = nullptr;

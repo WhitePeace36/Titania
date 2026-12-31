@@ -34,6 +34,7 @@ extern bool tt_is_builtin_dll(const char *lname);
 bool tt_builtin_image_at(const char *unix_path);   /* builtin_programs.cpp */
 bool tt_builtin_named_file(const char *unix_path);
 namespace tt_loader { bool in_system_dir(const char *unix_path); }   /* loader.cpp */
+#define VER_K32(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "kernel32", "" name); })
 namespace {
 /* ---- reading RT_VERSION from a PE file via pread (headers + resource directory + RT_VERSION block only) */
 bool pread_all(int fd, void *buf, size_t n, uint64_t off)
@@ -396,18 +397,18 @@ bool block_of(LPCWSTR file, tt::TryBuf &out, bool allow_loaded = true)
         typedef void *(WINAPI *lkr_t)(HANDLE);
         typedef DWORD (WINAPI *sr_t)(HMODULE, HANDLE);
         typedef BOOL (WINAPI *fl_t)(HMODULE);
-        auto gmhex = (gmhex_t)tt_builtin_lookup("kernel32", "GetModuleHandleExW");
+        auto gmhex = (gmhex_t)VER_K32("GetModuleHandleExW");
         HMODULE hm = nullptr;
         DWORD saved_redir = tt_wow64_fsredir_off;
         tt_wow64_fsredir_off = 0;
         BOOL found = gmhex && gmhex(0, file, &hm);
         tt_wow64_fsredir_off = saved_redir;
         if (found && hm) {
-            auto frex = (frex_t)tt_builtin_lookup("kernel32", "FindResourceExW");
-            auto lr = (lr_t)tt_builtin_lookup("kernel32", "LoadResource");
-            auto lkr = (lkr_t)tt_builtin_lookup("kernel32", "LockResource");
-            auto sr = (sr_t)tt_builtin_lookup("kernel32", "SizeofResource");
-            auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+            auto frex = (frex_t)VER_K32("FindResourceExW");
+            auto lr = (lr_t)VER_K32("LoadResource");
+            auto lkr = (lkr_t)VER_K32("LockResource");
+            auto sr = (sr_t)VER_K32("SizeofResource");
+            auto fl = (fl_t)VER_K32("FreeLibrary");
             HANDLE hr = frex ? frex(hm, (LPCWSTR)(uintptr_t)16 /* RT_VERSION */, (LPCWSTR)(uintptr_t)1, 0) : nullptr;
             HANDLE hg = hr && lr ? lr(hm, hr) : nullptr;
             const void *ptr = hg && lkr ? lkr(hg) : nullptr;
@@ -447,7 +448,7 @@ bool block_of(LPCWSTR file, tt::TryBuf &out, bool allow_loaded = true)
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-        auto sp = (sp_t)tt_builtin_lookup("kernel32", "SearchPathW");
+        auto sp = (sp_t)VER_K32("SearchPathW");
         std::u16string full;
         if (sp && ver_query_path_w([&](WCHAR *b, DWORD cap) { return sp(nullptr, file, nullptr, cap, b, nullptr); }, full)) {
             std::string fu = tt_u16_to_utf8(full);
@@ -730,7 +731,7 @@ static bool file_of_windows(LPCWSTR file)
         "winsqlite3.dll", "wuapi.dll", "wuaueng.dll", "xolehlp.dll",
     };
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    auto gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    auto gfp = (gfp_t)VER_K32("GetFullPathNameW");
     std::u16string full;
     if (!gfp || !ver_query_path_w([&](WCHAR *b, DWORD cap) { return gfp(file, cap, b, nullptr); }, full))
         return false;
@@ -843,9 +844,9 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **bloc
     }
     const WCHAR *p = win_w.get();
     const DWORD n = version_info_size(p, nullptr);
-    void *b = n ? ((void *(WINAPI *)(UINT, SIZE_T))tt_builtin_lookup("kernel32", "LocalAlloc"))(0, n) : nullptr;
+    void *b = n ? ((void *(WINAPI *)(UINT, SIZE_T))VER_K32("LocalAlloc"))(0, n) : nullptr;
     if (!b || !info_told(p, n, b, nullptr)) {
-        if (b) ((void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "LocalFree"))(b);
+        if (b) ((void *(WINAPI *)(void *))VER_K32("LocalFree"))(b);
         tt_set_last_error(1812);
         return FALSE;
     }
@@ -1074,7 +1075,7 @@ static std::u16string ver_lang_lookup(DWORD lang)
     for (const auto &e : exact) if (e.id == id) return e.name;
     const DWORD sub = id >> 10, type = sub == 0 || sub == 0x1F ? 0x1001 /* LOCALE_SENGLISHLANGUAGENAME */ : 2 /* LOCALE_SLANGUAGE */;
     typedef int (WINAPI *gli_t)(DWORD, DWORD, LPWSTR, int);
-    static gli_t gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    gli_t gli = (gli_t)VER_K32("GetLocaleInfoW");
     const DWORD kept = tt_get_last_error();
     WCHAR b[128];
     int n = id & 0x3FF || id == 0x0800 || id == 0x0C00 /* the user's */ ? gli(id, type, b, 128) : 0;
@@ -1153,16 +1154,15 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         !tt_peek_guest_wstr(szAppDir, wapp, true))
         return 0;
     std::string fn = tt_u16_to_utf8(wfn);
-    auto get_dir = [](const char *api_name, const char *fallback) -> std::string {
-        typedef UINT (WINAPI *gd_t)(LPWSTR, UINT);
-        auto p = (gd_t)tt_builtin_lookup("kernel32", api_name);
+    typedef UINT (WINAPI *gd_t)(LPWSTR, UINT);
+    auto get_dir = [](gd_t p, const char *fallback) -> std::string {
         std::u16string dir;
         if (p && ver_query_path_w([&](WCHAR *b, DWORD cap) -> DWORD { return p(b, (UINT)cap); }, dir))
             return tt_u16_to_utf8(dir);
         return fallback;
     };
-    std::string win_dir = !wwin.empty() ? tt_u16_to_utf8(wwin) : get_dir("GetWindowsDirectoryW", "C:\\windows");
-    std::string sys_dir = get_dir("GetSystemDirectoryW", "C:\\windows\\system32");
+    std::string win_dir = !wwin.empty() ? tt_u16_to_utf8(wwin) : get_dir((gd_t)VER_K32("GetWindowsDirectoryW"), "C:\\windows");
+    std::string sys_dir = get_dir((gd_t)VER_K32("GetSystemDirectoryW"), "C:\\windows\\system32");
     std::string app_dir = !wapp.empty() ? tt_u16_to_utf8(wapp) : "";
     bool shared = (uFlags & 1u /* VFFF_ISSHAREDFILE */) != 0;
     std::string dest = shared ? sys_dir : app_dir;
@@ -1173,7 +1173,7 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     if (!app_dir.empty()) search.push_back(app_dir);
     {
         typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
-        auto p = (gcd_t)tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
+        auto p = (gcd_t)VER_K32("GetCurrentDirectoryW");
         std::u16string cwd;
         if (p && ver_query_path_w([&](WCHAR *b, DWORD cap) { return p(cap, b); }, cwd))
             search.push_back(tt_u16_to_utf8(cwd));
@@ -1361,7 +1361,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     };
     typedef DWORD (WINAPI *attr_t)(LPCWSTR);
     const tt::U16 dst_w(dst_win.c_str());
-    DWORD attr = ((attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(dst_w.c_str());
+    DWORD attr = ((attr_t)VER_K32("GetFileAttributesW"))(dst_w.c_str());
     tt_set_last_error(kept);
     if (attr != ~0u && (attr & 0x11 /* a file, FILE_ATTRIBUTE_READONLY */) == 1) { close(sfd); free(src_u); free(dst_u); return no_temp(VIF_WRITEPROT_); }
 
@@ -1407,8 +1407,8 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         typedef HANDLE (WINAPI *create_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *close_t)(HANDLE);
         auto opens = [&](DWORD access, DWORD share) {
-            HANDLE h = ((create_t)tt_builtin_lookup("kernel32", "CreateFileW"))(dst_w.c_str(), access, share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
-            return h != INVALID_HANDLE_VALUE && ((close_t)tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+            HANDLE h = ((create_t)VER_K32("CreateFileW"))(dst_w.c_str(), access, share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+            return h != INVALID_HANDLE_VALUE && ((close_t)VER_K32("CloseHandle"))(h);
         };
         VerInstallMeta sm, dm;
         /* (the version of a file held without sharing cannot be read) */
@@ -1440,7 +1440,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         /* by kernel32's own rules, in one step: the old file is there until the new one is */
         typedef BOOL (WINAPI *move_t)(LPCWSTR, LPCWSTR, DWORD);
         const tt::U16 tmp_w(join_utf8(dst_dir_u8, tmp_name).c_str());
-        if (other || !((move_t)tt_builtin_lookup("kernel32", "MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+        if (other || !((move_t)VER_K32("MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
             DWORD e = other ? 0 : tt_get_last_error();
             /* (5: a loaded program file; the folder itself can be written) */
             if (e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */) ret = VIF_FILEINUSE_;
@@ -1454,7 +1454,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
                 (stat(dst_u, &dst_st) != 0 || cst.st_dev != dst_st.st_dev || cst.st_ino != dst_st.st_ino)) {
                 const tt::U16 cur_w(cur_win.c_str());
                 typedef BOOL (WINAPI *del_t)(LPCWSTR);
-                if (!((del_t)tt_builtin_lookup("kernel32", "DeleteFileW"))(cur_w.c_str()))
+                if (!((del_t)VER_K32("DeleteFileW"))(cur_w.c_str()))
                     ret = VIF_CANNOTDELETECUR_;
             }
             free(cur_u);

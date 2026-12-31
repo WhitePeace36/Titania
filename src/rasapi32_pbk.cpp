@@ -54,12 +54,14 @@ bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::str
 bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n);
 void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix);
 
+#define PBK_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+
 namespace pbk {
 namespace {
 bool same_name(const char16_t *a, const WCHAR *b)
 {
     typedef int (WINAPI *cso_t)(const WCHAR *, int, const WCHAR *, int, BOOL);
-    static const cso_t cso = (cso_t)tt_builtin_lookup("kernel32", "CompareStringOrdinal");
+    const cso_t cso = (cso_t)PBK_API("kernel32", "CompareStringOrdinal");
     return cso((const WCHAR *)a, -1, b, -1, TRUE) == 2 /* CSTR_EQUAL */;
 }
 std::string trim(const char *s, size_t n)
@@ -175,7 +177,7 @@ bool not_a_file(const char *path)
 void make_dirs(const file &f)
 {
     typedef BOOL (WINAPI *cd_t)(const WCHAR *, void *);
-    static const cd_t cd = (cd_t)tt_builtin_lookup("kernel32", "CreateDirectoryW");
+    const cd_t cd = (cd_t)PBK_API("kernel32", "CreateDirectoryW");
     for (size_t i = 3; i < f.path.size(); i++)
         if (f.path[i] == u'\\') cd((const WCHAR *)f.path.substr(0, i).c_str(), nullptr);
 }
@@ -183,8 +185,8 @@ bool folder(const GUID &rfid, std::u16string *out)
 {
     typedef LONG (WINAPI *gkf_t)(const GUID *, DWORD, HANDLE, WCHAR **);
     typedef void (WINAPI *ctmf_t)(void *);
-    static const gkf_t gkf = (gkf_t)tt_builtin_lookup("shell32", "SHGetKnownFolderPath");
-    static const ctmf_t ctmf = (ctmf_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+    const gkf_t gkf = (gkf_t)PBK_API("shell32", "SHGetKnownFolderPath");
+    const ctmf_t ctmf = (ctmf_t)PBK_API("ole32", "CoTaskMemFree");
     WCHAR *p = nullptr;
     if (!gkf || !ctmf || gkf(&rfid, 0, nullptr, &p) != 0 || !p) return false;
     bool ok = p[0] != 0;
@@ -316,7 +318,7 @@ DWORD books(const WCHAR *path, std::vector<file> *out)
         return 0;
     }
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    static const gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    const gfpn_t gfpn = (gfpn_t)PBK_API("kernel32", "GetFullPathNameW");
     std::vector<WCHAR> full(32768);
     DWORD n = gfpn(path, (DWORD)full.size(), full.data(), nullptr);
     if (!n || n >= full.size()) return ERROR_CANNOT_OPEN_PHONEBOOK;
@@ -509,7 +511,7 @@ secret::~secret() { wipe(user); wipe(password); wipe(domain); wipe(psk); wipe(ca
 bool secret_get(bool all_users, DWORD uid, secret *s)
 {
     typedef BOOL (WINAPI *unprot_t)(blob *, WCHAR **, blob *, void *, void *, DWORD, blob *);
-    static const unprot_t unprot = (unprot_t)tt_builtin_lookup("crypt32", "CryptUnprotectData");
+    const unprot_t unprot = (unprot_t)PBK_API("crypt32", "CryptUnprotectData");
     std::string stored;
     if (!tt_reg_private_blob_get(scope(all_users), record_name(all_users, uid).c_str(), &stored) ||
         stored.size() > UINT32_MAX)
@@ -564,7 +566,7 @@ bool secret_get(bool all_users, DWORD uid, secret *s)
 DWORD secret_put(bool all_users, DWORD uid, const secret &s)
 {
     typedef BOOL (WINAPI *prot_t)(blob *, const WCHAR *, blob *, void *, void *, DWORD, blob *);
-    static const prot_t prot = (prot_t)tt_builtin_lookup("crypt32", "CryptProtectData");
+    const prot_t prot = (prot_t)PBK_API("crypt32", "CryptProtectData");
     std::u16string name = record_name(all_users, uid);
     if (!s.have) return tt_reg_private_blob_set(scope(all_users), name.c_str(), nullptr, 0) ? 0 : ERROR_CANNOT_WRITE_PHONEBOOK;
     const std::u16string *w[5] = { &s.user, &s.password, &s.domain, &s.psk, &s.callback };

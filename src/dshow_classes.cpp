@@ -11,6 +11,7 @@
  * (never an anonymous namespace, avoiding GCC IPA devirtualization across COM boundaries).
  */
 #include "dshow.h"
+#define DS_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "mf_ffmpeg.h"
 #include "util/ascii.h"
 #include "util/asf_bitrate.h"
@@ -557,7 +558,7 @@ static HRESULT co_create_helper(const GUID &clsid, const GUID &iid, void **out)
     HRESULT hr = tt_com_create(clsid, iid, out);
     if (hr == REGDB_E_CLASSNOTREG) {
         typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-        auto fn = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+        auto fn = (cci_t)DS_API("ole32", "CoCreateInstance");
         if (fn) {
             tt::StackGuid g_clsid(clsid), g_iid(iid);
             if (!g_clsid || !g_iid) return E_OUTOFMEMORY;
@@ -572,7 +573,7 @@ static HRESULT co_create_agg_via_ole32(const GUID &clsid, tt::IUnknown *outer, c
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
     typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-    auto fn = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+    auto fn = (cci_t)DS_API("ole32", "CoCreateInstance");
     if (fn) {
         tt::StackGuid g_clsid(clsid), g_iid(iid);
         if (!g_clsid || !g_iid) return E_OUTOFMEMORY;
@@ -1858,10 +1859,10 @@ static SAFEARRAY *make_byte_safearray(const std::shared_ptr<tt::TryBuf> &bytes)
     typedef HRESULT (WINAPI *saad_t)(SAFEARRAY *, void **);
     typedef HRESULT (WINAPI *sauad_t)(SAFEARRAY *);
     typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
-    auto fn_create = (sacv_t)tt_builtin_lookup("oleaut32", "SafeArrayCreateVector");
-    auto fn_access = (saad_t)tt_builtin_lookup("oleaut32", "SafeArrayAccessData");
-    auto fn_unaccess = (sauad_t)tt_builtin_lookup("oleaut32", "SafeArrayUnaccessData");
-    auto fn_destroy = (sad_t)tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
+    auto fn_create = (sacv_t)DS_API("oleaut32", "SafeArrayCreateVector");
+    auto fn_access = (saad_t)DS_API("oleaut32", "SafeArrayAccessData");
+    auto fn_unaccess = (sauad_t)DS_API("oleaut32", "SafeArrayUnaccessData");
+    auto fn_destroy = (sad_t)DS_API("oleaut32", "SafeArrayDestroy");
     if (!fn_create || !fn_access || !fn_unaccess || !fn_destroy) return nullptr;
     size_t sz = bytes ? bytes->size() : 0u;
     if (sz > UINT32_MAX) return nullptr;
@@ -1892,12 +1893,12 @@ static HRESULT read_byte_safearray(SAFEARRAY *psa, std::shared_ptr<tt::TryBuf> *
     typedef HRESULT (WINAPI *sagbnd_t)(SAFEARRAY *, UINT, LONG *);
     typedef HRESULT (WINAPI *saad_t)(SAFEARRAY *, void **);
     typedef HRESULT (WINAPI *sauad_t)(SAFEARRAY *);
-    auto fn_dim = (sagdim_t)tt_builtin_lookup("oleaut32", "SafeArrayGetDim");
-    auto fn_elsz = (sagelsz_t)tt_builtin_lookup("oleaut32", "SafeArrayGetElemsize");
-    auto fn_lb = (sagbnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetLBound");
-    auto fn_ub = (sagbnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetUBound");
-    auto fn_access = (saad_t)tt_builtin_lookup("oleaut32", "SafeArrayAccessData");
-    auto fn_unaccess = (sauad_t)tt_builtin_lookup("oleaut32", "SafeArrayUnaccessData");
+    auto fn_dim = (sagdim_t)DS_API("oleaut32", "SafeArrayGetDim");
+    auto fn_elsz = (sagelsz_t)DS_API("oleaut32", "SafeArrayGetElemsize");
+    auto fn_lb = (sagbnd_t)DS_API("oleaut32", "SafeArrayGetLBound");
+    auto fn_ub = (sagbnd_t)DS_API("oleaut32", "SafeArrayGetUBound");
+    auto fn_access = (saad_t)DS_API("oleaut32", "SafeArrayAccessData");
+    auto fn_unaccess = (sauad_t)DS_API("oleaut32", "SafeArrayUnaccessData");
     if (!fn_dim || !fn_elsz || !fn_lb || !fn_ub || !fn_access || !fn_unaccess) return E_FAIL;
     if (fn_dim(psa) != 1 || fn_elsz(psa) != 1) return E_INVALIDARG;
     LONG lb = 0, ub = -1;
@@ -1974,8 +1975,8 @@ static bool reg_subkey_exists_hkcr(const std::u16string &subkey)
 {
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto fn_open = (open_t)DS_API("advapi32", "RegOpenKeyExW");
+    auto fn_close = (close_t)DS_API("advapi32", "RegCloseKey");
     if (!fn_open || !fn_close) return true;
     HANDLE hk = nullptr;
     if (fn_open((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */,
@@ -1990,9 +1991,9 @@ static void reg_write_prop_hkcr(const std::u16string &subkey, const PropEntry &e
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *setval_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto fn_create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto fn_set = (setval_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto fn_create = (create_t)DS_API("advapi32", "RegCreateKeyExW");
+    auto fn_set = (setval_t)DS_API("advapi32", "RegSetValueExW");
+    auto fn_close = (close_t)DS_API("advapi32", "RegCloseKey");
     if (!fn_create || !fn_set || !fn_close) return;
     HANDLE hk = nullptr;
     if (fn_create((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */,
@@ -2018,9 +2019,9 @@ static bool reg_read_prop_hkcr(const std::u16string &subkey, const std::u16strin
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto fn_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto fn_open = (open_t)DS_API("advapi32", "RegOpenKeyExW");
+    auto fn_query = (query_t)DS_API("advapi32", "RegQueryValueExW");
+    auto fn_close = (close_t)DS_API("advapi32", "RegCloseKey");
     if (!fn_open || !fn_query || !fn_close) return false;
     HANDLE hk = nullptr;
     if (fn_open((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */,
@@ -2288,7 +2289,7 @@ public:
         if (!right || !tt_probe_com_iface(right, 23, true)) return E_INVALIDARG;
         if (only_if_not_generic) return (HRESULT)0x800401E2u; /* MK_E_NEEDGENERIC */
         typedef HRESULT (WINAPI *cgc_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **);
-        auto fn = (cgc_t)tt_builtin_lookup("ole32", "CreateGenericComposite");
+        auto fn = (cgc_t)DS_API("ole32", "CreateGenericComposite");
         if (!fn) return E_FAIL;
         AddRef();
         HRESULT hr = E_FAIL;
@@ -2366,7 +2367,7 @@ public:
             return (HRESULT)0x000401E5u; /* MK_S_HIM */
         }
         typedef HRESULT (WINAPI *mrp_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **, BOOL);
-        auto fn = (mrp_t)tt_builtin_lookup("ole32", "MonikerRelativePathTo");
+        auto fn = (mrp_t)DS_API("ole32", "MonikerRelativePathTo");
         HRESULT hr = (HRESULT)0x800401E8u /* MK_E_NOTBINDABLE */;
         if (fn) { tt::AppCall app; hr = fn(this, other, out, TRUE); }
         return hr;
@@ -2432,7 +2433,7 @@ public:
                 std::vector<DsDev> ds_devs;
                 typedef BOOL (WINAPI *ds_cb_t)(const GUID *, const WCHAR *, const WCHAR *, void *);
                 typedef HRESULT (WINAPI *ds_enum_t)(ds_cb_t, void *);
-                if (auto fn = (ds_enum_t)tt_builtin_lookup("dsound", "DirectSoundEnumerateW"))
+                if (auto fn = (ds_enum_t)DS_API("dsound", "DirectSoundEnumerateW"))
                     fn(&DsEnum::cb, &ds_devs);
                 bool ds_prefix = inst.size() >= 12 && u16_ieq(inst.substr(0, 12), u"DirectSound:");
                 size_t ds_off = ds_prefix ? 12 : 0;
@@ -2486,9 +2487,9 @@ public:
                     typedef UINT (WINAPI *num_t)(void);
                     typedef UINT (WINAPI *caps_t)(UINT_PTR, WO_CAPS *, UINT);
                     typedef UINT (WINAPI *msg_t)(HANDLE, UINT, DWORD_PTR, DWORD_PTR);
-                    auto fn_num = (num_t)tt_builtin_lookup("winmm", "waveOutGetNumDevs");
-                    auto fn_caps = (caps_t)tt_builtin_lookup("winmm", "waveOutGetDevCapsW");
-                    auto fn_msg = (msg_t)tt_builtin_lookup("winmm", "waveOutMessage");
+                    auto fn_num = (num_t)DS_API("winmm", "waveOutGetNumDevs");
+                    auto fn_caps = (caps_t)DS_API("winmm", "waveOutGetDevCapsW");
+                    auto fn_msg = (msg_t)DS_API("winmm", "waveOutMessage");
                     bool is_wave_ep = inst.size() > 5 && u16_ieq(inst.substr(0, 5), u"wave:");
                     std::u16string ep_want = is_wave_ep ? inst.substr(5) : std::u16string();
                     UINT n = fn_num ? fn_num() : 0;
@@ -2524,9 +2525,9 @@ public:
                 typedef UINT (WINAPI *num_t)(void);
                 typedef UINT (WINAPI *caps_t)(UINT_PTR, WI_CAPS *, UINT);
                 typedef UINT (WINAPI *msg_t)(HANDLE, UINT, DWORD_PTR, DWORD_PTR);
-                auto fn_num = (num_t)tt_builtin_lookup("winmm", "waveInGetNumDevs");
-                auto fn_caps = (caps_t)tt_builtin_lookup("winmm", "waveInGetDevCapsW");
-                auto fn_msg = (msg_t)tt_builtin_lookup("winmm", "waveInMessage");
+                auto fn_num = (num_t)DS_API("winmm", "waveInGetNumDevs");
+                auto fn_caps = (caps_t)DS_API("winmm", "waveInGetDevCapsW");
+                auto fn_msg = (msg_t)DS_API("winmm", "waveInMessage");
                 bool is_wave_ep = inst.size() > 5 && u16_ieq(inst.substr(0, 5), u"wave:");
                 std::u16string ep_want = is_wave_ep ? inst.substr(5) : std::u16string();
                 UINT n = fn_num ? fn_num() : 0;
@@ -2566,8 +2567,8 @@ public:
                     struct MO_CAPS { WORD wMid, wPid; UINT ver; WCHAR szPname[32]; WORD tech, voices, notes, mask; DWORD sup; };
                     typedef UINT (WINAPI *num_t)(void);
                     typedef UINT (WINAPI *caps_t)(UINT_PTR, MO_CAPS *, UINT);
-                    auto fn_num = (num_t)tt_builtin_lookup("winmm", "midiOutGetNumDevs");
-                    auto fn_caps = (caps_t)tt_builtin_lookup("winmm", "midiOutGetDevCapsW");
+                    auto fn_num = (num_t)DS_API("winmm", "midiOutGetNumDevs");
+                    auto fn_caps = (caps_t)DS_API("winmm", "midiOutGetDevCapsW");
                     UINT n = fn_num ? fn_num() : 0;
                     for (UINT i = 0; i < n && i < 64 && fn_caps; ++i) {
                         MO_CAPS caps{};
@@ -2592,10 +2593,10 @@ public:
                 typedef HANDLE (WINAPI *icopen_t)(DWORD, DWORD, UINT);
                 typedef LRESULT (WINAPI *icgetinfo_t)(HANDLE, ICINFO_P *, DWORD);
                 typedef LRESULT (WINAPI *icclose_t)(HANDLE);
-                auto fn_icinfo = (icinfo_t)tt_builtin_lookup("msvfw32", "ICInfo");
-                auto fn_icopen = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
-                auto fn_icgetinfo = (icgetinfo_t)tt_builtin_lookup("msvfw32", "ICGetInfo");
-                auto fn_icclose = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
+                auto fn_icinfo = (icinfo_t)DS_API("msvfw32", "ICInfo");
+                auto fn_icopen = (icopen_t)DS_API("msvfw32", "ICOpen");
+                auto fn_icgetinfo = (icgetinfo_t)DS_API("msvfw32", "ICGetInfo");
+                auto fn_icclose = (icclose_t)DS_API("msvfw32", "ICClose");
                 if (fn_icinfo) {
                     for (DWORD idx = 0; idx < 256; ++idx) {
                         ICINFO_P info{};
@@ -2724,7 +2725,7 @@ HRESULT WINAPI MemPropertyBag::Read(const WCHAR *name, VARIANT *var, tt::IUnknow
 
     if (owner_ && owner_->is_dmo_) {
         typedef HRESULT (WINAPI *dmo_name_t)(const GUID *, WCHAR *);
-        auto fn_name = (dmo_name_t)tt_builtin_lookup("msdmo", "DMOGetName");
+        auto fn_name = (dmo_name_t)DS_API("msdmo", "DMOGetName");
         WCHAR buf[128] = {};
         if (!fn_name || fn_name(&owner_->target_clsid_, buf) < 0) return E_FAIL;
         if (u16_ieq(k, u"FriendlyName")) {
@@ -3096,10 +3097,10 @@ static void collect_vfw_video_compressors(const GUID &cat, std::vector<DeviceMon
     typedef HANDLE (WINAPI *icopen_t)(DWORD, DWORD, UINT);
     typedef LRESULT (WINAPI *icgetinfo_t)(HANDLE, ICINFO_L *, DWORD);
     typedef LRESULT (WINAPI *icclose_t)(HANDLE);
-    auto fn_icinfo = (icinfo_t)tt_builtin_lookup("msvfw32", "ICInfo");
-    auto fn_icopen = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
-    auto fn_icgetinfo = (icgetinfo_t)tt_builtin_lookup("msvfw32", "ICGetInfo");
-    auto fn_icclose = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
+    auto fn_icinfo = (icinfo_t)DS_API("msvfw32", "ICInfo");
+    auto fn_icopen = (icopen_t)DS_API("msvfw32", "ICOpen");
+    auto fn_icgetinfo = (icgetinfo_t)DS_API("msvfw32", "ICGetInfo");
+    auto fn_icclose = (icclose_t)DS_API("msvfw32", "ICClose");
     if (!fn_icinfo) return;
     constexpr DWORD kICTYPE_VIDEO = 0x63646976u; /* 'vidc' */
     std::u16string cat_s = guid_to_u16(cat);
@@ -3148,7 +3149,7 @@ static void collect_vfw_video_compressors(const GUID &cat, std::vector<DeviceMon
 static void collect_dmo_monikers(const GUID &dmo_cat, std::vector<DeviceMonikerImpl *> &out)
 {
     typedef HRESULT (WINAPI *dmo_enum_t)(const GUID *, DWORD, DWORD, const void *, DWORD, const void *, IEnumDMO_devenum **);
-    auto fn_enum = (dmo_enum_t)tt_builtin_lookup("msdmo", "DMOEnum");
+    auto fn_enum = (dmo_enum_t)DS_API("msdmo", "DMOEnum");
     if (!fn_enum) return;
     IEnumDMO_devenum *en = nullptr;
     if (fn_enum(&dmo_cat, 0, 0, nullptr, 0, nullptr, &en) < 0 || !en) return;
@@ -3182,7 +3183,7 @@ static void purge_auto_cm_keys_for_cat(const GUID &cat)
     g_cm_reg_keys.resize(w);
     pthread_mutex_unlock(&g_cm_reg_lock);
     typedef LONG (WINAPI *del_t)(HANDLE, const WCHAR *);
-    auto fn_del = (del_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto fn_del = (del_t)DS_API("advapi32", "RegDeleteKeyW");
     if (!fn_del) return;
     for (const auto &k : to_del)
         fn_del((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, (const WCHAR *)k.c_str());
@@ -3192,8 +3193,8 @@ static void collect_reg_sw_instances(const GUID &cat, std::vector<DeviceMonikerI
 {
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *close_t)(HANDLE);
-    auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto fn_open = (open_t)DS_API("advapi32", "RegOpenKeyExW");
+    auto fn_close = (close_t)DS_API("advapi32", "RegCloseKey");
     if (!fn_open || !fn_close) return;
     std::u16string cat_s = guid_to_u16(cat);
     std::u16string inst_key = u"CLSID\\" + cat_s + u"\\Instance";
@@ -3506,9 +3507,9 @@ static bool vfw_decompress_query_ex(DWORD fcc, const BITMAPINFOHEADER_ *in_bih, 
     typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
     typedef LONG_PTR (WINAPI *icsend_t)(void *, UINT, uintptr_t, uintptr_t);
     typedef LONG_PTR (WINAPI *icclose_t)(void *);
-    auto fn_open = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
-    auto fn_send = (icsend_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
-    auto fn_close = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
+    auto fn_open = (icopen_t)DS_API("msvfw32", "ICOpen");
+    auto fn_send = (icsend_t)DS_API("msvfw32", "ICSendMessage");
+    auto fn_close = (icclose_t)DS_API("msvfw32", "ICClose");
     if (!fn_open || !fn_send || !fn_close) return false;
     void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 2 /* ICMODE_DECOMPRESS */);
     if (!hic) return false;
@@ -3804,9 +3805,9 @@ public:
                     typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
                     typedef LONG_PTR (WINAPI *icsend_t)(void *, UINT, uintptr_t, uintptr_t);
                     typedef LONG_PTR (WINAPI *icclose_t)(void *);
-                    auto fn_open = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
-                    auto fn_send = (icsend_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
-                    auto fn_close = (icclose_t)tt_builtin_lookup("msvfw32", "ICClose");
+                    auto fn_open = (icopen_t)DS_API("msvfw32", "ICOpen");
+                    auto fn_send = (icsend_t)DS_API("msvfw32", "ICSendMessage");
+                    auto fn_close = (icclose_t)DS_API("msvfw32", "ICClose");
                     if (fn_open && fn_send && fn_close) {
                         VfwBuf bih;
                         if (!vfw_format_copy(&snap, bih)) return S_FALSE;
@@ -5197,12 +5198,12 @@ public:
         if (acm_has_ && acm_in_fmt_ == in_fmt && acm_out_fmt_ == out_fmt)
             return true;
         acm_close_locked();
-        auto fn_open = (acm_open_t)tt_builtin_lookup("msacm32", "acmStreamOpen");
-        acm_close_fn_ = (acm_close_t)tt_builtin_lookup("msacm32", "acmStreamClose");
-        acm_prep_fn_ = (acm_hdr_t)tt_builtin_lookup("msacm32", "acmStreamPrepareHeader");
-        acm_conv_fn_ = (acm_hdr_t)tt_builtin_lookup("msacm32", "acmStreamConvert");
-        acm_unprep_fn_ = (acm_hdr_t)tt_builtin_lookup("msacm32", "acmStreamUnprepareHeader");
-        acm_reset_fn_ = (acm_reset_t)tt_builtin_lookup("msacm32", "acmStreamReset");
+        auto fn_open = (acm_open_t)DS_API("msacm32", "acmStreamOpen");
+        acm_close_fn_ = (acm_close_t)DS_API("msacm32", "acmStreamClose");
+        acm_prep_fn_ = (acm_hdr_t)DS_API("msacm32", "acmStreamPrepareHeader");
+        acm_conv_fn_ = (acm_hdr_t)DS_API("msacm32", "acmStreamConvert");
+        acm_unprep_fn_ = (acm_hdr_t)DS_API("msacm32", "acmStreamUnprepareHeader");
+        acm_reset_fn_ = (acm_reset_t)DS_API("msacm32", "acmStreamReset");
         if (!fn_open || !acm_close_fn_ || !acm_prep_fn_ || !acm_conv_fn_ || !acm_unprep_fn_)
             return false;
         HANDLE has = nullptr;
@@ -5388,9 +5389,9 @@ public:
         typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
         if (state_ == State_Stopped || in_bih.size() < sizeof(BITMAPINFOHEADER_)) return false;
         vfw_in_ = std::move(in_bih);
-        auto fn_open = (icopen_t)tt_builtin_lookup("msvfw32", "ICOpen");
-        vfw_send_ = (vfw_send_t)tt_builtin_lookup("msvfw32", "ICSendMessage");
-        vfw_close_ = (vfw_close_t)tt_builtin_lookup("msvfw32", "ICClose");
+        auto fn_open = (icopen_t)DS_API("msvfw32", "ICOpen");
+        vfw_send_ = (vfw_send_t)DS_API("msvfw32", "ICSendMessage");
+        vfw_close_ = (vfw_close_t)DS_API("msvfw32", "ICClose");
         const auto *bi = (const BITMAPINFOHEADER_ *)vfw_in_.data();
         DWORD fcc = bi->biCompression ? bi->biCompression : in_sub_d1;
         if (!fn_open || !vfw_send_ || !vfw_close_ || !fcc) return false;
@@ -9018,7 +9019,7 @@ public:
             };
             struct DmoPartialMt { GUID type, subtype; };
             typedef HRESULT (WINAPI *dmo_get_types_t)(const GUID *, ULONG, ULONG *, DmoPartialMt *, ULONG, ULONG *, DmoPartialMt *);
-            auto fn_dmo_types = (cInputTypes || cOutputTypes) ? (dmo_get_types_t)tt_builtin_lookup("msdmo", "DMOGetTypes") : nullptr;
+            auto fn_dmo_types = (cInputTypes || cOutputTypes) ? (dmo_get_types_t)DS_API("msdmo", "DMOGetTypes") : nullptr;
             auto dmo_types_match = [&](const DmoPartialMt *mts, ULONG n_mts, const std::vector<GUID> &want) {
                 for (size_t i = 0; i + 1 < want.size(); i += 2) {
                     for (ULONG j = 0; j < n_mts; ++j) {
@@ -9043,7 +9044,7 @@ public:
                 append_dmo(kDmoCats[d.cat_idx], d.clsid);
             }
             typedef HRESULT (WINAPI *dmo_enum_t)(const GUID *, DWORD, DWORD, const void *, DWORD, const void *, IEnumDMO_ds **);
-            auto fn_dmo_enum = (dmo_enum_t)tt_builtin_lookup("msdmo", "DMOEnum");
+            auto fn_dmo_enum = (dmo_enum_t)DS_API("msdmo", "DMOEnum");
             if (fn_dmo_enum) {
                 const void *pin = in_types.empty() ? nullptr : in_types.data();
                 const void *pout = out_types.empty() ? nullptr : out_types.data();
@@ -9921,7 +9922,7 @@ public:
             s->apc_data_ = 0;
             s->apc_thread_ = nullptr;
             typedef DWORD (WINAPI *quapc_t)(void *, HANDLE, ULONG_PTR);
-            auto quapc = (quapc_t)tt_builtin_lookup("kernel32", "QueueUserAPC");
+            auto quapc = (quapc_t)DS_API("kernel32", "QueueUserAPC");
             if (quapc) quapc(fn, th, data);
             if (ds::w32.CloseHandle) ds::w32.CloseHandle(th);
         }
@@ -9990,7 +9991,7 @@ public:
         HANDLE apc_th = nullptr;
         if (apc) {
             typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
-            auto open_th = (ot_t)tt_builtin_lookup("kernel32", "OpenThread");
+            auto open_th = (ot_t)DS_API("kernel32", "OpenThread");
             if (!open_th || !ds::w32.GetCurrentThreadId) return E_FAIL;
             apc_th = open_th(0x0010u /* THREAD_SET_CONTEXT */, FALSE, ds::w32.GetCurrentThreadId());
             if (!apc_th) return E_FAIL;
@@ -12322,7 +12323,7 @@ public:
             pthread_mutex_unlock(&lock_);
             if (!dd) {
                 typedef HRESULT (WINAPI *ddc_t)(const GUID *, tt::IUnknown **, tt::IUnknown *);
-                auto fn = (ddc_t)tt_builtin_lookup("ddraw", "DirectDrawCreate");
+                auto fn = (ddc_t)DS_API("ddraw", "DirectDrawCreate");
                 tt::IUnknown *raw_dd = nullptr;
                 if (fn && fn(nullptr, &raw_dd, nullptr) >= 0 && raw_dd) {
                     if (reinterpret_cast<IDD7_VMR *>(raw_dd)->SetCooperativeLevel(nullptr, 0x8u /* DDSCL_NORMAL */) >= 0) {
@@ -12434,7 +12435,7 @@ HRESULT WINAPI AMDDStreamAMS::Initialize(tt::IUnknown *src, DWORD, const GUID &p
         pthread_mutex_unlock(&owner_->lock_);
     } else if (purpose == MSPID_PrimaryVideo) {
         typedef HRESULT (WINAPI *ddc_t)(const GUID *, tt::IUnknown **, tt::IUnknown *);
-        auto fn = (ddc_t)tt_builtin_lookup("ddraw", "DirectDrawCreate");
+        auto fn = (ddc_t)DS_API("ddraw", "DirectDrawCreate");
         tt::IUnknown *dd = nullptr;
         if (fn && fn(nullptr, &dd, nullptr) >= 0 && dd) {
             if (reinterpret_cast<IDD7_VMR *>(dd)->SetCooperativeLevel(nullptr, 0x8u /* DDSCL_NORMAL */) >= 0) {
@@ -14284,7 +14285,7 @@ public:
     {
         if (hfile_ != INVALID_HANDLE_VALUE) {
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            if (auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle")) ch(hfile_);
+            if (auto ch = (ch_t)DS_API("kernel32", "CloseHandle")) ch(hfile_);
             hfile_ = INVALID_HANDLE_VALUE;
         }
         mt_.reset();
@@ -14294,7 +14295,7 @@ public:
     {
         if (state_ == State_Stopped && !file_.empty() && hfile_ == INVALID_HANDLE_VALUE) {
             typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-            if (auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW")) {
+            if (auto cf = (cf_t)DS_API("kernel32", "CreateFileW")) {
                 DWORD disp = (mode_ & 1u) ? 2u /* CREATE_ALWAYS */ : 4u /* OPEN_ALWAYS */;
                 HANDLE h = cf((const WCHAR *)file_.c_str(), 0x40000000u /* GENERIC_WRITE */,
                               3u /* FILE_SHARE_READ | FILE_SHARE_WRITE */, nullptr, disp, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -14327,7 +14328,7 @@ public:
         complete_sent_ = false;
         if (h != INVALID_HANDLE_VALUE) {
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            if (auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle")) ch(h);
+            if (auto ch = (ch_t)DS_API("kernel32", "CloseHandle")) ch(h);
         }
         if (in_ && in_->connected() && !in_->alloc_) return (HRESULT)0x8004020Au /* VFW_E_NO_ALLOCATOR */;
         return S_OK;
@@ -14380,7 +14381,7 @@ public:
             if (hfile_ != INVALID_HANDLE_VALUE && to_write > 0) {
                 if (has_pos) {
                     typedef BOOL (WINAPI *sfp_t)(HANDLE, LONGLONG, LONGLONG *, DWORD);
-                    if (auto sfp = (sfp_t)tt_builtin_lookup("kernel32", "SetFilePointerEx")) sfp(hfile_, start, nullptr, 0 /* FILE_BEGIN */);
+                    if (auto sfp = (sfp_t)DS_API("kernel32", "SetFilePointerEx")) sfp(hfile_, start, nullptr, 0 /* FILE_BEGIN */);
                 }
                 DWORD wr = 0;
                 tt_file_write_host(hfile_, gbuf, to_write, &wr, nullptr);
@@ -15823,10 +15824,10 @@ public:
         typedef BOOL (WINAPI *gfs_t)(HANDLE, LONGLONG *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
         typedef DWORD (WINAPI *gle_t)(void);
-        auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-        auto gfs = (gfs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-        auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+        auto cf = (cf_t)DS_API("kernel32", "CreateFileW");
+        auto gfs = (gfs_t)DS_API("kernel32", "GetFileSizeEx");
+        auto ch = (ch_t)DS_API("kernel32", "CloseHandle");
+        auto gle = (gle_t)DS_API("kernel32", "GetLastError");
         if (!cf || !ch) return E_FAIL;
         HANDLE hsrc = cf((const WCHAR *)a.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
         if (hsrc == INVALID_HANDLE_VALUE) {
@@ -15834,7 +15835,7 @@ public:
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
         auto close_h = [](void *h) {
-            auto fn = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto fn = (BOOL (WINAPI *)(HANDLE))DS_API("kernel32", "CloseHandle");
             if (fn && h && h != INVALID_HANDLE_VALUE) fn((HANDLE)h);
         };
         tt::CallRefs hrefs;
@@ -17081,7 +17082,7 @@ static bool win_file_exists(const std::u16string &path)
 {
     if (path.empty()) return false;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    auto fn = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto fn = (gfa_t)DS_API("kernel32", "GetFileAttributesW");
     if (!fn) return true;
     std::vector<WCHAR> w(path.size() + 1, 0);
     for (size_t i = 0; i < path.size(); ++i) w[i] = (WCHAR)path[i];
@@ -17179,8 +17180,8 @@ static bool asf_read_file_head(const std::u16string &path, std::vector<BYTE> &bu
 {
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto fn_cfw = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto fn_cfw = (cfw_t)DS_API("kernel32", "CreateFileW");
+    auto fn_ch = (ch_t)DS_API("kernel32", "CloseHandle");
     if (!fn_cfw || !fn_ch) return false;
     std::vector<WCHAR> w(path.size() + 1, 0);
     for (size_t i = 0; i < path.size(); ++i) w[i] = (WCHAR)path[i];
@@ -17587,7 +17588,7 @@ public:
             { tt::UnwindLock l(lock_); rdr = wm_reader_; }
             if (!rdr) {
                 typedef HRESULT (WINAPI *wmcr_t)(tt::IUnknown *, DWORD, tt::IUnknown **);
-                auto fn = (wmcr_t)tt_builtin_lookup("wmvcore", "WMCreateReader");
+                auto fn = (wmcr_t)DS_API("wmvcore", "WMCreateReader");
                 tt::IUnknown *raw = nullptr;
                 if (fn && fn(nullptr, 0, &raw) >= 0 && raw) {
                     rdr = make_com_shared(raw, false);
@@ -19338,8 +19339,8 @@ public:
         if (dib_sz > (uint64_t)INT32_MAX) return E_OUTOFMEMORY;
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
-        auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-        auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        auto cf = (cf_t)DS_API("kernel32", "CreateFileW");
+        auto ch = (ch_t)DS_API("kernel32", "CloseHandle");
         if (!cf || !ch) return E_FAIL;
         HANDLE h = cf((const WCHAR *)path.c_str(), 0x40000000u, 0, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
         if (h == INVALID_HANDLE_VALUE) return E_FAIL;
@@ -19740,9 +19741,9 @@ static double wmp_probe_mp3_duration(const std::u16string &url)
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto fn_cfw = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_gfs = (gfs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_ch  = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto fn_cfw = (cfw_t)DS_API("kernel32", "CreateFileW");
+    auto fn_gfs = (gfs_t)DS_API("kernel32", "GetFileSizeEx");
+    auto fn_ch  = (ch_t)DS_API("kernel32", "CloseHandle");
     if (!fn_cfw || !fn_gfs || !fn_ch) return 0.0;
     HANDLE h = fn_cfw((const WCHAR *)url.c_str(), 0x80000000u /* GENERIC_READ */, 7 /* SHARE_ALL */,
                       nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -21133,9 +21134,9 @@ static void wmp_default_extent(SIZE *sz)
     typedef HDC (WINAPI *getdc_t)(HWND);
     typedef int (WINAPI *reldc_t)(HWND, HDC);
     typedef int (WINAPI *gdc_t)(HDC, int);
-    auto fn_getdc = (getdc_t)tt_builtin_lookup("user32", "GetDC");
-    auto fn_reldc = (reldc_t)tt_builtin_lookup("user32", "ReleaseDC");
-    auto fn_gdc = (gdc_t)tt_builtin_lookup("gdi32", "GetDeviceCaps");
+    auto fn_getdc = (getdc_t)DS_API("user32", "GetDC");
+    auto fn_reldc = (reldc_t)DS_API("user32", "ReleaseDC");
+    auto fn_gdc = (gdc_t)DS_API("gdi32", "GetDeviceCaps");
     int dx = 96, dy = 96;
     if (fn_getdc && fn_reldc && fn_gdc) {
         HDC hdc = fn_getdc(nullptr);
@@ -21163,9 +21164,9 @@ static HWND wmp_create_host_window(HWND parent, const RECT &rc)
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     typedef WORD (WINAPI *reg_t)(const void *);
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *);
-    auto fn_dwp = (dwp_t)tt_builtin_lookup("user32", "DefWindowProcW");
-    auto fn_reg = (reg_t)tt_builtin_lookup("user32", "RegisterClassW");
-    auto fn_cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    auto fn_dwp = (dwp_t)DS_API("user32", "DefWindowProcW");
+    auto fn_reg = (reg_t)DS_API("user32", "RegisterClassW");
+    auto fn_cw = (cw_t)DS_API("user32", "CreateWindowExW");
     if (!fn_dwp || !fn_reg || !fn_cw) return nullptr;
     static const WCHAR k_cls[] = { 'A','T','L',':','W','M','P','H','o','s','t',0 };
     struct WNDCLASSW_ {
@@ -21290,7 +21291,7 @@ public:
         pthread_mutex_unlock(&lock_);
         if (h) {
             typedef BOOL (WINAPI *dw_t)(HWND);
-            auto fn = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+            auto fn = (dw_t)DS_API("user32", "DestroyWindow");
             if (fn) fn(h);
         }
     }
@@ -22619,7 +22620,7 @@ HRESULT WINAPI WmpInPlaceTearOff::InPlaceDeactivate()
     pthread_mutex_unlock(&owner_->lock_);
     if (h) {
         typedef BOOL (WINAPI *dw_t)(HWND);
-        auto fn = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+        auto fn = (dw_t)DS_API("user32", "DestroyWindow");
         if (fn) fn(h);
     }
     tt::CallRefs refs;
@@ -22646,7 +22647,7 @@ HRESULT WINAPI WmpInPlaceTearOff::SetObjectRects(const RECT *lprcPosRect, const 
     pthread_mutex_unlock(&owner_->lock_);
     if (!h) return E_UNEXPECTED;
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
-    auto fn = (swp_t)tt_builtin_lookup("user32", "SetWindowPos");
+    auto fn = (swp_t)DS_API("user32", "SetWindowPos");
     if (fn) fn(h, nullptr, r.left, r.top, clamp_rect_dim(r.left, r.right), clamp_rect_dim(r.top, r.bottom), 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */);
     return S_OK;
 }
@@ -23072,7 +23073,7 @@ HRESULT WINAPI WmpOleObjectTearOff::Close(DWORD)
 HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site, LONG, HWND parent, const void *pos_void)
 {
     typedef BOOL (WINAPI *sw_t)(HWND, int);
-    auto fn_sw = (sw_t)tt_builtin_lookup("user32", "ShowWindow");
+    auto fn_sw = (sw_t)DS_API("user32", "ShowWindow");
     if (verb == -3 /* OLEIVERB_HIDE */) {
         HWND h = nullptr;
         { tt::ScopedLock l(owner_->lock_); h = owner_->hwnd_; }
@@ -23216,7 +23217,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
         }
         if (dup_h) {
             typedef BOOL (WINAPI *dw_t)(HWND);
-            auto fn_dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+            auto fn_dw = (dw_t)DS_API("user32", "DestroyWindow");
             if (fn_dw) fn_dw(dup_h);
             if (show_h && fn_sw) fn_sw(show_h, 5 /* SW_SHOW */);
         }
@@ -23712,8 +23713,8 @@ static WINAPI HRESULT tt_KsSynchronousDeviceControl(HANDLE Handle, ULONG IoContr
     if (OutLength > 0 && (!OutBuffer || !tt_mem_writable(OutBuffer, OutLength))) return E_POINTER;
     typedef BOOL (WINAPI *dio_t)(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
     typedef DWORD (WINAPI *gle_t)(void);
-    auto dio = (dio_t)tt_builtin_lookup("kernel32", "DeviceIoControl");
-    auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+    auto dio = (dio_t)DS_API("kernel32", "DeviceIoControl");
+    auto gle = (gle_t)DS_API("kernel32", "GetLastError");
     if (!dio) return E_NOTIMPL;
     DWORD br = 0;
     if (dio(Handle, IoControl, InBuffer, InLength, OutBuffer, OutLength, &br, nullptr)) {

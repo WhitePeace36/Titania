@@ -20,7 +20,7 @@
 
 using namespace cr;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define CK_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 namespace {
 constexpr DWORD ACQ_CACHE = 1, ACQ_USE_PROV_INFO = 2, ACQ_COMPARE_KEY = 4, ACQ_SILENT = 0x40, ACQ_ALLOW_NCRYPT = 0x10000, ACQ_PREFER_NCRYPT = 0x20000,
@@ -70,7 +70,7 @@ static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, D
     if (spec_out && !tt_mem_writable(spec_out, sizeof *spec_out)) return fail(E_ACCESS_VIOLATION);
     if (caller_free && !tt_mem_writable(caller_free, sizeof *caller_free)) return fail(E_ACCESS_VIOLATION);
     DWORD ncmode = flags & (ACQ_ALLOW_NCRYPT | ACQ_PREFER_NCRYPT | ACQ_ONLY_NCRYPT);
-    getprop_t getprop = api<getprop_t>("crypt32", "CertGetCertificateContextProperty");
+    getprop_t getprop = (getprop_t)CK_API("crypt32", "CertGetCertificateContextProperty");
     /* a cached key context comes back as is (the certificate owns it) */
     BYTE kc[64]; DWORD kl = sizeof kc;
     if (!(flags & ACQ_USE_PROV_INFO) && getprop(c, 5 /* CERT_KEY_CONTEXT */, kc, &kl) && kl >= sizeof(KEY_CONTEXT)) {
@@ -96,14 +96,14 @@ static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, D
     } else {
         ULONG_PTR prov = 0;
         DWORD af = (machine ? 0x20 : 0) | ((flags & ACQ_SILENT) || (kpi->dwFlags & 0x40) ? 0x40 : 0);
-        if (!api<acquire_t>("advapi32", "CryptAcquireContextW")(&prov, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, af)) return FALSE;
+        if (!((acquire_t)CK_API("advapi32", "CryptAcquireContextW"))(&prov, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, af)) return FALSE;
         EVP_PKEY *k = capi_prov_key(prov, spec);
-        if (!k) { api<release_t>("advapi32", "CryptReleaseContext")(prov, 0); return fail(NTE_NO_KEY_); }
+        if (!k) { ((release_t)CK_API("advapi32", "CryptReleaseContext"))(prov, 0); return fail(NTE_NO_KEY_); }
         EVP_PKEY_free(k);
         if (ncmode & (ACQ_PREFER_NCRYPT | ACQ_ONLY_NCRYPT)) {   /* the same key as an NCrypt handle */
             ULONG_PTR nk = 0;
-            LONG r = api<translate_t>("ncrypt", "NCryptTranslateHandle")(nullptr, &nk, prov, 0, spec, 0);
-            api<release_t>("advapi32", "CryptReleaseContext")(prov, 0);
+            LONG r = ((translate_t)CK_API("ncrypt", "NCryptTranslateHandle"))(nullptr, &nk, prov, 0, spec, 0);
+            ((release_t)CK_API("advapi32", "CryptReleaseContext"))(prov, 0);
             if (r) return fail((DWORD)r);
             h = nk; spec = NCRYPT_KEY_SPEC;
         } else h = prov;
@@ -113,13 +113,13 @@ static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, D
         bool ok = k && spki_matches(k, c);
         if (k) EVP_PKEY_free(k);
         if (!ok) {
-            if (spec == NCRYPT_KEY_SPEC) api<ncfree_t>("ncrypt", "NCryptFreeObject")(h); else api<release_t>("advapi32", "CryptReleaseContext")(h, 0);
+            if (spec == NCRYPT_KEY_SPEC) ((ncfree_t)CK_API("ncrypt", "NCryptFreeObject"))(h); else ((release_t)CK_API("advapi32", "CryptReleaseContext"))(h, 0);
             return fail(0x80090015 /* NTE_BAD_PUBLIC_KEY */);
         }
     }
     if ((flags & ACQ_CACHE) || (kpi->dwFlags & 0x1 /* CERT_SET_KEY_CONTEXT_PROP_ID */)) {   /* the certificate keeps (and later releases) the handle */
         KEY_CONTEXT k = { sizeof(KEY_CONTEXT), h, spec };
-        api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(c, 5, 0, &k);
+        ((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(c, 5, 0, &k);
         if (caller_free) *caller_free = FALSE;
     } else if (caller_free) *caller_free = TRUE;
     *out = h;
@@ -326,7 +326,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     std::vector<WCHAR> cont, pname;
     KEY_PROV_INFO made = {};
     if (!h) {
-        acquire_t acq = api<acquire_t>("advapi32", "CryptAcquireContextW");
+        acquire_t acq = (acquire_t)CK_API("advapi32", "CryptAcquireContextW");
         if (kpi) {
             if (kpi->dwProvType == 0) {
                 DWORD err = 0;
@@ -349,8 +349,8 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
             EVP_PKEY *k = capi_prov_key(h, spec);
             if (!k) {   /* no key of this spec yet: make one */
                 ULONG_PTR key = 0;
-                if (!api<BOOL (WINAPI *)(ULONG_PTR, DWORD, DWORD, ULONG_PTR *)>("advapi32", "CryptGenKey")(h, spec, (2048u << 16) | 1, &key)) { api<release_t>("advapi32", "CryptReleaseContext")(h, 0); return nullptr; }
-                api<BOOL (WINAPI *)(ULONG_PTR)>("advapi32", "CryptDestroyKey")(key);
+                if (!((BOOL (WINAPI *)(ULONG_PTR, DWORD, DWORD, ULONG_PTR *))CK_API("advapi32", "CryptGenKey"))(h, spec, (2048u << 16) | 1, &key)) { ((release_t)CK_API("advapi32", "CryptReleaseContext"))(h, 0); return nullptr; }
+                ((BOOL (WINAPI *)(ULONG_PTR))CK_API("advapi32", "CryptDestroyKey"))(key);
             } else EVP_PKEY_free(k);
         }
     } else {
@@ -359,7 +359,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
             /* Windows queries PP_CONTAINER/PP_NAME/PP_PROVTYPE to attach CERT_KEY_PROV_INFO_PROP_ID;
              * an ephemeral CRYPT_VERIFYCONTEXT handle has no container and fails unless NO_KEY_INFO is set. */
             typedef BOOL (WINAPI *gpp_t)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD);
-            gpp_t gpp = api<gpp_t>("advapi32", "CryptGetProvParam");
+            gpp_t gpp = (gpp_t)CK_API("advapi32", "CryptGetProvParam");
             auto get_prov_str = [&](DWORD param, std::string &out) -> bool {
                 DWORD len = 0;
                 if (!gpp || !gpp(h, param, nullptr, &len, 0)) return false;
@@ -395,7 +395,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
         }
     }
     EVP_PKEY *k = key_of_handle(h, spec);
-    auto cleanup = [&]() { if (own_prov) { if (ncrypt_is_key(h)) api<ncfree_t>("ncrypt", "NCryptFreeObject")(h); else api<release_t>("advapi32", "CryptReleaseContext")(h, 0); } };
+    auto cleanup = [&]() { if (own_prov) { if (ncrypt_is_key(h)) ((ncfree_t)CK_API("ncrypt", "NCryptFreeObject"))(h); else ((release_t)CK_API("advapi32", "CryptReleaseContext"))(h, 0); } };
     if (!k) { cleanup(); return (const CERT_CONTEXT *)(intptr_t)fail(NTE_NO_KEY_); }
     std::vector<BYTE> spki_der;
     spki_of_pkey(k, spki_der);
@@ -432,7 +432,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     }
     if (!ok) { cleanup(); return (const CERT_CONTEXT *)(intptr_t)fail(err); }
     const CERT_CONTEXT *c = cert_create(cert.data(), cert.size());
-    if (c && kpi && !(flags & 2 /* CERT_CREATE_SELFSIGN_NO_KEY_INFO */)) api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(c, 2, 0, kpi);
+    if (c && kpi && !(flags & 2 /* CERT_CREATE_SELFSIGN_NO_KEY_INFO */)) ((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(c, 2, 0, kpi);
     cleanup();
     return c;
 }
@@ -528,7 +528,7 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
     PKCS12_free(p12);
     void *s = store_new_memory();
     typedef BOOL (WINAPI *addenc_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
-    addenc_t addenc = api<addenc_t>("crypt32", "CertAddEncodedCertificateToStore");
+    addenc_t addenc = (addenc_t)CK_API("crypt32", "CertAddEncodedCertificateToStore");
     const CERT_CONTEXT *lc = nullptr;
     auto add = [&](X509 *x, const CERT_CONTEXT **out) {
         unsigned char *d = NULL; int l = i2d_X509(x, &d);
@@ -538,7 +538,7 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
     if (leaf) add(leaf, &lc);
     for (int i = 0; ca && i < sk_X509_num(ca); i++) add(sk_X509_value(ca, i), nullptr);
     BOOL ok = TRUE;
-    if (lc && !friendly.empty()) { std::vector<WCHAR> w = u2w(friendly); BLOB fb = { (DWORD)w.size() * 2, (BYTE *)w.data() }; api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 11, 0, &fb); }
+    if (lc && !friendly.empty()) { std::vector<WCHAR> w = u2w(friendly); BLOB fb = { (DWORD)w.size() * 2, (BYTE *)w.data() }; ((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(lc, 11, 0, &fb); }
     if (key && lc) {
         bool exportable = flags & 1, machine = flags & 0x20;
         bool cng = (flags & 0x300) || !EVP_PKEY_is_a(key, "RSA");
@@ -548,13 +548,13 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
             /* the key lives only in this process: an ephemeral CryptoAPI key (CRYPT_VERIFYCONTEXT) as AT_KEYEXCHANGE in
              * the certificate's CERT_KEY_CONTEXT, which owns the provider (Windows; Wine's store.c) */
             ULONG_PTR prov = 0;
-            if (api<acquire_t>("advapi32", "CryptAcquireContextW")(&prov, nullptr, nullptr, 24 /* PROV_RSA_AES */, 0xF0000000 /* CRYPT_VERIFYCONTEXT */) &&
+            if (((acquire_t)CK_API("advapi32", "CryptAcquireContextW"))(&prov, nullptr, nullptr, 24 /* PROV_RSA_AES */, 0xF0000000 /* CRYPT_VERIFYCONTEXT */) &&
                 capi_import_pkey(prov, key, 1 /* AT_KEYEXCHANGE */, exportable, &err)) {
                 KEY_CONTEXT kc = { sizeof kc, prov, 1 };
-                if (api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 5 /* CERT_KEY_CONTEXT_PROP_ID */, 0, &kc)) prov = 0;
+                if (((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(lc, 5 /* CERT_KEY_CONTEXT_PROP_ID */, 0, &kc)) prov = 0;
                 else { err = tt_get_last_error(); ok = FALSE; }
             } else ok = FALSE;
-            if (prov) api<release_t>("advapi32", "CryptReleaseContext")(prov, 0);
+            if (prov) ((release_t)CK_API("advapi32", "CryptReleaseContext"))(prov, 0);
         } else if (flags & 0x8000 /* PKCS12_NO_PERSIST_KEY */) {
             /* CNG asked for (or not RSA): an NCrypt key handle on the certificate */
             ULONG_PTR prov = 0, nk = 0;
@@ -567,34 +567,34 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
             typedef LONG (WINAPI *set_t)(ULONG_PTR, const WCHAR *, BYTE *, DWORD, DWORD);
             std::vector<WCHAR> ep = u2w("Export Policy");
             DWORD pol = exportable ? 3 : 0;   /* CRYPT_EXPORTABLE: NCRYPT_ALLOW_EXPORT | NCRYPT_ALLOW_PLAINTEXT_EXPORT */
-            if (l > 0 && !api<open_t>("ncrypt", "NCryptOpenStorageProvider")(&prov, nullptr, 0) &&
-                !api<imp_t>("ncrypt", "NCryptImportKey")(prov, 0, t.data(), nullptr, &nk, der, (DWORD)l, 0x400 /* NCRYPT_DO_NOT_FINALIZE */) &&
-                !api<set_t>("ncrypt", "NCryptSetProperty")(nk, ep.data(), (BYTE *)&pol, 4, 0) &&
-                !api<LONG (WINAPI *)(ULONG_PTR, DWORD)>("ncrypt", "NCryptFinalizeKey")(nk, 0)) {
-                if (!api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, (const void *)nk)) {
+            if (l > 0 && !((open_t)CK_API("ncrypt", "NCryptOpenStorageProvider"))(&prov, nullptr, 0) &&
+                !((imp_t)CK_API("ncrypt", "NCryptImportKey"))(prov, 0, t.data(), nullptr, &nk, der, (DWORD)l, 0x400 /* NCRYPT_DO_NOT_FINALIZE */) &&
+                !((set_t)CK_API("ncrypt", "NCryptSetProperty"))(nk, ep.data(), (BYTE *)&pol, 4, 0) &&
+                !((LONG (WINAPI *)(ULONG_PTR, DWORD))CK_API("ncrypt", "NCryptFinalizeKey"))(nk, 0)) {
+                if (!((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, (const void *)nk)) {
                     err = tt_get_last_error();
-                    api<ncfree_t>("ncrypt", "NCryptFreeObject")(nk);
+                    ((ncfree_t)CK_API("ncrypt", "NCryptFreeObject"))(nk);
                     ok = FALSE;
                 }
-            } else { if (nk) api<ncfree_t>("ncrypt", "NCryptFreeObject")(nk); ok = FALSE; }
+            } else { if (nk) ((ncfree_t)CK_API("ncrypt", "NCryptFreeObject"))(nk); ok = FALSE; }
             if (der) { OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der); }
-            if (prov) api<ncfree_t>("ncrypt", "NCryptFreeObject")(prov);
+            if (prov) ((ncfree_t)CK_API("ncrypt", "NCryptFreeObject"))(prov);
         } else if (cng) {
             std::vector<WCHAR> pn = u2w("Microsoft Software Key Storage Provider");
             if (ncrypt_store_pkey(pn.data(), cont.data(), key, machine, exportable, &err)) {
                 KEY_PROV_INFO k = { cont.data(), pn.data(), 0, machine ? 0x20u : 0u, 0, nullptr, 0 };
-                api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 2, 0, &k);
+                ((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(lc, 2, 0, &k);
             } else ok = FALSE;
         } else {
             /* PROV_RSA_AES (24) supports SHA-256 signing; PROV_RSA_FULL (1) only hashes MD5/SHA-1 */
             std::vector<WCHAR> pn = u2w("Microsoft Enhanced RSA and AES Cryptographic Provider");
             ULONG_PTR prov = 0;
-            if (api<acquire_t>("advapi32", "CryptAcquireContextW")(&prov, cont.data(), pn.data(), 24, 8 | (machine ? 0x20 : 0)) &&
+            if (((acquire_t)CK_API("advapi32", "CryptAcquireContextW"))(&prov, cont.data(), pn.data(), 24, 8 | (machine ? 0x20 : 0)) &&
                 capi_import_pkey(prov, key, 1 /* AT_KEYEXCHANGE */, exportable, &err)) {
                 KEY_PROV_INFO k = { cont.data(), pn.data(), 24, machine ? 0x20u : 0u, 0, nullptr, 1 };
-                api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 2, 0, &k);
+                ((setprop_t)CK_API("crypt32", "CertSetCertificateContextProperty"))(lc, 2, 0, &k);
             } else ok = FALSE;
-            if (prov) api<release_t>("advapi32", "CryptReleaseContext")(prov, 0);
+            if (prov) ((release_t)CK_API("advapi32", "CryptReleaseContext"))(prov, 0);
         }
         if (!ok && !err) err = NTE_FAIL_;
         if (!ok) tt_set_last_error(err);
@@ -629,16 +629,16 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
                     DWORD pol = 0, r = 0;
                     std::vector<WCHAR> pn = u2w("Export Policy");
                     /* NCRYPT_ALLOW_EXPORT_FLAG: the PFX holds the key encrypted (bug: asked for plaintext export) */
-                    exportable = !api<LONG (WINAPI *)(ULONG_PTR, const WCHAR *, BYTE *, DWORD, DWORD *, DWORD)>("ncrypt", "NCryptGetProperty")(h, pn.data(), (BYTE *)&pol, 4, &r, 0) && (pol & 1);
+                    exportable = !((LONG (WINAPI *)(ULONG_PTR, const WCHAR *, BYTE *, DWORD, DWORD *, DWORD))CK_API("ncrypt", "NCryptGetProperty"))(h, pn.data(), (BYTE *)&pol, 4, &r, 0) && (pol & 1);
                 } else {
                     ULONG_PTR uk = 0; DWORD perm = 0, pl = 4;
-                    exportable = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, ULONG_PTR *)>("advapi32", "CryptGetUserKey")(h, spec, &uk) &&
-                                 api<BOOL (WINAPI *)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD)>("advapi32", "CryptGetKeyParam")(uk, 6 /* KP_PERMISSIONS */, (BYTE *)&perm, &pl, 0) && (perm & 4);
-                    if (uk) api<BOOL (WINAPI *)(ULONG_PTR)>("advapi32", "CryptDestroyKey")(uk);
+                    exportable = ((BOOL (WINAPI *)(ULONG_PTR, DWORD, ULONG_PTR *))CK_API("advapi32", "CryptGetUserKey"))(h, spec, &uk) &&
+                                 ((BOOL (WINAPI *)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD))CK_API("advapi32", "CryptGetKeyParam"))(uk, 6 /* KP_PERMISSIONS */, (BYTE *)&perm, &pl, 0) && (perm & 4);
+                    if (uk) ((BOOL (WINAPI *)(ULONG_PTR))CK_API("advapi32", "CryptDestroyKey"))(uk);
                 }
                 if (exportable) { key = key_of_handle(h, spec == NCRYPT_KEY_SPEC ? 0 : spec); has_key = key != nullptr; }
                 else if (flags & 2 /* REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY */) { ok = FALSE; err = NTE_BAD_KEY_; }
-                if (fr) { if (spec == NCRYPT_KEY_SPEC) api<ncfree_t>("ncrypt", "NCryptFreeObject")(h); else api<release_t>("advapi32", "CryptReleaseContext")(h, 0); }
+                if (fr) { if (spec == NCRYPT_KEY_SPEC) ((ncfree_t)CK_API("ncrypt", "NCryptFreeObject"))(h); else ((release_t)CK_API("advapi32", "CryptReleaseContext"))(h, 0); }
             } else if (flags & 1 /* REPORT_NO_PRIVATE_KEY */) { ok = FALSE; err = NTE_NO_KEY_; }
         }
         if (has_key) {

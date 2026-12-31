@@ -213,36 +213,36 @@ static inline void vec3_transform_coord(D3DVECTOR3_ &o, const D3DVECTOR3_ &v, co
 }
 
 /* SafeArray helpers via oleaut32 */
-template <class F> static inline F dx8_oa(const char *n) { return (F)tt_builtin_lookup("oleaut32", n); }
+#define DX8_OA(name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "oleaut32", "" name); })
 
 static HRESULT sa_access(SAFEARRAY_ *sa, void **pp)
 {
     typedef HRESULT (WINAPI *fn_t)(SAFEARRAY_ *, void **);
-    auto fn = dx8_oa<fn_t>("SafeArrayAccessData");
+    auto fn = (fn_t)DX8_OA("SafeArrayAccessData");
     return fn ? fn(sa, pp) : E_FAIL;
 }
 static HRESULT sa_unaccess(SAFEARRAY_ *sa)
 {
     typedef HRESULT (WINAPI *fn_t)(SAFEARRAY_ *);
-    auto fn = dx8_oa<fn_t>("SafeArrayUnaccessData");
+    auto fn = (fn_t)DX8_OA("SafeArrayUnaccessData");
     return fn ? fn(sa) : E_FAIL;
 }
 static SAFEARRAY_ *sa_create_vec(USHORT vt, LONG lbound, ULONG count)
 {
     typedef SAFEARRAY_ *(WINAPI *fn_t)(USHORT, LONG, ULONG);
-    auto fn = dx8_oa<fn_t>("SafeArrayCreateVector");
+    auto fn = (fn_t)DX8_OA("SafeArrayCreateVector");
     return fn ? fn(vt, lbound, count) : nullptr;
 }
 static HRESULT sa_redim(SAFEARRAY_ *sa, const SAFEARRAYBOUND_ *b)
 {
     typedef HRESULT (WINAPI *fn_t)(SAFEARRAY_ *, const SAFEARRAYBOUND_ *);
-    auto fn = dx8_oa<fn_t>("SafeArrayRedim");
+    auto fn = (fn_t)DX8_OA("SafeArrayRedim");
     return fn ? fn(sa, b) : E_FAIL;
 }
 static HRESULT sa_destroy(SAFEARRAY_ *sa)
 {
     typedef HRESULT (WINAPI *fn_t)(SAFEARRAY_ *);
-    auto fn = dx8_oa<fn_t>("SafeArrayDestroy");
+    auto fn = (fn_t)DX8_OA("SafeArrayDestroy");
     return fn ? fn(sa) : E_FAIL;
 }
 

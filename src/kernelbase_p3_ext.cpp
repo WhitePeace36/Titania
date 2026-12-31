@@ -2958,9 +2958,10 @@ static void load_intl_reg_overrides_once(void)
     typedef LONG (WINAPI *open_t)(HKEY, LPCWSTR, DWORD, DWORD, HKEY *);
     typedef LONG (WINAPI *query_t)(HKEY, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HKEY);
-    static open_t pOpen = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    static query_t pQuery = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    static close_t pClose = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    static void *s_open = nullptr, *s_query = nullptr, *s_close = nullptr;
+    open_t pOpen = (open_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
+    query_t pQuery = (query_t)tt_cached_builtin(&s_query, "advapi32", "RegQueryValueExW");
+    close_t pClose = (close_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
     std::vector<std::pair<DWORD, std::u16string>> found;
     if (pOpen && pQuery && pClose) {
         HKEY hk = nullptr;
@@ -3033,9 +3034,10 @@ static void write_intl_reg_override(DWORD lctype, const std::u16string &val)
     typedef LONG (WINAPI *create_t)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HKEY *, DWORD *);
     typedef LONG (WINAPI *set_t)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HKEY);
-    static create_t pCreate = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    static set_t pSet = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    static close_t pClose = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    static void *s_create = nullptr, *s_set = nullptr, *s_close = nullptr;
+    create_t pCreate = (create_t)tt_cached_builtin(&s_create, "advapi32", "RegCreateKeyExW");
+    set_t pSet = (set_t)tt_cached_builtin(&s_set, "advapi32", "RegSetValueExW");
+    close_t pClose = (close_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
     if (pCreate && pSet && pClose) {
         HKEY hk = nullptr;
         if (pCreate((HKEY)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */,

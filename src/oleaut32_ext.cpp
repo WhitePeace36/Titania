@@ -59,7 +59,16 @@ WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lci
 
 namespace {
 
-template <class F> F ext_api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define EXT_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
+/* Kept for untouched CreateTypeInfoView call sites (lines 6027/6203); content-checked so it can never alias. */
+template <class F> static inline F ext_api(const char *dll, const char *n)
+{
+    if (!strcmp(dll, "oleaut32")) {
+        if (!strcmp(n, "GetErrorInfo")) return (F)EXT_API("oleaut32", "GetErrorInfo");
+        if (!strcmp(n, "DispCallFunc")) return (F)EXT_API("oleaut32", "DispCallFunc");
+    }
+    return (F)tt_builtin_lookup(dll, n);
+}
 
 struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
 struct UDATE_ { SYSTEMTIME_ st; USHORT wDayOfYear; };
@@ -95,7 +104,7 @@ unsigned day_of_year(long y, unsigned m, unsigned d)
 std::u16string get_locale_str(LCID lcid, DWORD lctype, const char16_t *fallback)
 {
     WCHAR buf[128] = {};
-    auto gli = ext_api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+    auto gli = (int (WINAPI *)(LCID, DWORD, WCHAR *, int))EXT_API("kernel32", "GetLocaleInfoW");
     int n = gli ? gli(lcid, lctype, buf, 128) : 0;
     if (n > 1) return std::u16string((const char16_t *)buf, (size_t)(n - 1));
     return fallback ? std::u16string(fallback) : std::u16string();
@@ -548,7 +557,7 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out, int
         if (c == 'q') { app_num((ud.st.wMonth - 1) / 3 + 1, 1); p++; last = 'q'; continue; }
         if (c == 'c') {
             p++;
-            auto vbdate = ext_api<HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *)>("oleaut32", "VarBstrFromDate");
+            auto vbdate = (HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *))EXT_API("oleaut32", "VarBstrFromDate");
             BSTR ds = nullptr;
             if (vbdate && vbdate(dt, lcid, 0, &ds) == S_OK && ds) {
                 res.append((const char16_t *)ds);
@@ -855,7 +864,7 @@ static WINAPI HRESULT tt_VarFormatDateTime(VARIANT *pvarIn, int iNamedFormat, UL
     if (hr < 0) return hr;
 
     BSTR out = nullptr;
-    auto vbdate = ext_api<HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *)>("oleaut32", "VarBstrFromDate");
+    auto vbdate = (HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *))EXT_API("oleaut32", "VarBstrFromDate");
     if (iNamedFormat == 0 /* vbGeneralDate */) {
         hr = vbdate ? vbdate(dv.date, 0x0400, dwFlags, &out) : E_FAIL;
     } else if (iNamedFormat == 1 /* vbLongDate */) {
@@ -1219,7 +1228,7 @@ static pthread_once_t g_gdip_once = PTHREAD_ONCE_INIT;
 static ULONG_PTR g_gdip_tok = 0;
 static void init_gdip_once(void)
 {
-    auto gstart = ext_api<int (WINAPI *)(ULONG_PTR *, const void *, void *)>("gdiplus", "GdiplusStartup");
+    auto gstart = (int (WINAPI *)(ULONG_PTR *, const void *, void *))EXT_API("gdiplus", "GdiplusStartup");
     if (gstart) {
         struct { UINT32 ver; void *cb; BOOL sup_bg, sup_ext; } inp = { 1, nullptr, FALSE, FALSE };
         gstart(&g_gdip_tok, &inp, nullptr);
@@ -1233,14 +1242,14 @@ static HANDLE gdip_bitmap_to_dib(void *bmp)
 {
     struct LockData { UINT w, h; INT stride; INT fmt; void *scan0; UINT_PTR reserved; };
     struct Rect { INT x, y, w, h; };
-    auto gfmt = ext_api<int (WINAPI *)(void *, INT *)>("gdiplus", "GdipGetImagePixelFormat");
-    auto gw = ext_api<int (WINAPI *)(void *, UINT *)>("gdiplus", "GdipGetImageWidth");
-    auto gh = ext_api<int (WINAPI *)(void *, UINT *)>("gdiplus", "GdipGetImageHeight");
-    auto gps = ext_api<int (WINAPI *)(void *, INT *)>("gdiplus", "GdipGetImagePaletteSize");
-    auto gp = ext_api<int (WINAPI *)(void *, UINT *, INT)>("gdiplus", "GdipGetImagePalette");
-    auto lock = ext_api<int (WINAPI *)(void *, const Rect *, UINT, INT, LockData *)>("gdiplus", "GdipBitmapLockBits");
-    auto unlock = ext_api<int (WINAPI *)(void *, LockData *)>("gdiplus", "GdipBitmapUnlockBits");
-    auto cds = ext_api<HANDLE (WINAPI *)(HANDLE, const void *, UINT, void **, HANDLE, DWORD)>("gdi32", "CreateDIBSection");
+    auto gfmt = (int (WINAPI *)(void *, INT *))EXT_API("gdiplus", "GdipGetImagePixelFormat");
+    auto gw = (int (WINAPI *)(void *, UINT *))EXT_API("gdiplus", "GdipGetImageWidth");
+    auto gh = (int (WINAPI *)(void *, UINT *))EXT_API("gdiplus", "GdipGetImageHeight");
+    auto gps = (int (WINAPI *)(void *, INT *))EXT_API("gdiplus", "GdipGetImagePaletteSize");
+    auto gp = (int (WINAPI *)(void *, UINT *, INT))EXT_API("gdiplus", "GdipGetImagePalette");
+    auto lock = (int (WINAPI *)(void *, const Rect *, UINT, INT, LockData *))EXT_API("gdiplus", "GdipBitmapLockBits");
+    auto unlock = (int (WINAPI *)(void *, LockData *))EXT_API("gdiplus", "GdipBitmapUnlockBits");
+    auto cds = (HANDLE (WINAPI *)(HANDLE, const void *, UINT, void **, HANDLE, DWORD))EXT_API("gdi32", "CreateDIBSection");
     INT fmt = 0;
     UINT w = 0, h = 0;
     if (!gfmt || !gw || !gh || !gps || !gp || !lock || !unlock || !cds) return nullptr;
@@ -1293,7 +1302,7 @@ static HANDLE gdip_bitmap_to_dib(void *bmp)
     }
     unlock(bmp, &d);
     if (hbm && !bits) {
-        auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
         if (del) del(hbm);
         hbm = nullptr;
     }
@@ -1370,7 +1379,7 @@ static HRESULT stdole_typeinfo(const GUID &iid, UINT index, ITypeInfo **out)
     if (index) return DISP_E_BADINDEX;
     static const GUID LIBID_StdOle_ = { 0x00020430, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     void ***tl = nullptr;   /* ITypeLib, called through its vtable: Release 2, GetTypeInfoOfGuid 6 */
-    auto load = ext_api<HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, void ****)>("oleaut32", "LoadRegTypeLib");
+    auto load = (HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, void ****))EXT_API("oleaut32", "LoadRegTypeLib");
     HRESULT hr = load ? load(&LIBID_StdOle_, 2, 0, 0, &tl) : E_FAIL;
     if (hr < 0 || !tl) return hr < 0 ? hr : E_FAIL;
     hr = ((HRESULT (WINAPI *)(void *, const GUID &, ITypeInfo **))(*tl)[6])(tl, iid, out);
@@ -1478,7 +1487,7 @@ static void hfont_free_locked(HfontItem **pp)
 {
     HfontItem *it = *pp;
     *pp = it->next;
-    auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+    auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
     if (del) del(it->h);
     delete it;
 }
@@ -1488,12 +1497,12 @@ static HANDLE hfont_acquire(const LOGFONTW_ &lf)
     tt::ScopedLock l(g_hfont_lock);
     for (HfontItem *it = g_hfonts; it; it = it->next)
         if (!memcmp(&it->lf, &lf, sizeof(lf))) { it->int_refs++; it->total_refs++; return it->h; }
-    auto cfi = ext_api<HANDLE (WINAPI *)(const LOGFONTW_ *)>("gdi32", "CreateFontIndirectW");
+    auto cfi = (HANDLE (WINAPI *)(const LOGFONTW_ *))EXT_API("gdi32", "CreateFontIndirectW");
     HANDLE h = cfi ? cfi(&lf) : nullptr;
     if (!h) return nullptr;
     HfontItem *it = new (std::nothrow) HfontItem{ g_hfonts, h, lf, 1, 1 };
     if (!it) {
-        auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
         if (del) del(h);
         return nullptr;
     }
@@ -1739,10 +1748,10 @@ struct OleFontImpl final : IFont_ {
             if (!hf) return E_FAIL;
             hfont_pin(hf);   /* keeps the HFONT while it is used outside the lock (H10) */
         }
-        auto cdc = ext_api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreateCompatibleDC");
-        auto sel = ext_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("gdi32", "SelectObject");
-        auto gtm = ext_api<BOOL (WINAPI *)(HANDLE, void *)>("gdi32", "GetTextMetricsW");
-        auto ddc = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteDC");
+        auto cdc = (HANDLE (WINAPI *)(HANDLE))EXT_API("gdi32", "CreateCompatibleDC");
+        auto sel = (HANDLE (WINAPI *)(HANDLE, HANDLE))EXT_API("gdi32", "SelectObject");
+        auto gtm = (BOOL (WINAPI *)(HANDLE, void *))EXT_API("gdi32", "GetTextMetricsW");
+        auto ddc = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteDC");
         BOOL ok = FALSE;
         if (cdc && sel && gtm && ddc) {
             HANDLE dc = cdc(nullptr);
@@ -2153,10 +2162,10 @@ struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColo
 static std::vector<uint8_t> packed_dib(HANDLE hbm, UINT max_bpp = 0)
 {
     BITMAP_ bm = {};
-    auto go = ext_api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
-    auto cdc = ext_api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreateCompatibleDC");
-    auto gdb = ext_api<int (WINAPI *)(HANDLE, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits");
-    auto ddc = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteDC");
+    auto go = (int (WINAPI *)(HANDLE, int, void *))EXT_API("gdi32", "GetObjectW");
+    auto cdc = (HANDLE (WINAPI *)(HANDLE))EXT_API("gdi32", "CreateCompatibleDC");
+    auto gdb = (int (WINAPI *)(HANDLE, HANDLE, UINT, UINT, void *, void *, UINT))EXT_API("gdi32", "GetDIBits");
+    auto ddc = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteDC");
     if (!hbm || !go || !cdc || !gdb || !ddc || go(hbm, (int)sizeof(bm), &bm) <= 0) return {};
     int64_t w = bm.bmWidth, h = bm.bmHeight < 0 ? -(int64_t)bm.bmHeight : bm.bmHeight;
     if (w <= 0 || h <= 0 || w > INT32_MAX || h > INT32_MAX) return {};
@@ -2228,17 +2237,17 @@ struct OlePictureImpl final : IPicture_ {
     {
         if (!own) return;
         if (desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
-            auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
             if (del) del(desc.bmp.hbitmap);
             if (desc.bmp.hpal && del) del(desc.bmp.hpal);
         } else if (desc.picType == PICTYPE_ICON && desc.icon.hicon) {
-            auto di = ext_api<BOOL (WINAPI *)(HANDLE)>("user32", "DestroyIcon");
+            auto di = (BOOL (WINAPI *)(HANDLE))EXT_API("user32", "DestroyIcon");
             if (di) di(desc.icon.hicon);
         } else if (desc.picType == PICTYPE_METAFILE && desc.wmf.hmeta) {
-            auto dmf = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile");
+            auto dmf = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteMetaFile");
             if (dmf) dmf(desc.wmf.hmeta);
         } else if (desc.picType == PICTYPE_ENHMETAFILE && desc.emf.hemf) {
-            auto de = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteEnhMetaFile");
+            auto de = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteEnhMetaFile");
             if (de) de(desc.emf.hemf);
         }
         desc.picType = PICTYPE_NONE;
@@ -2251,7 +2260,7 @@ struct OlePictureImpl final : IPicture_ {
         /* 1 pixel at 96 DPI = 2540 / 96 himetric units, rounded as MulDiv */
         if (desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
             BITMAP_ bm = {};
-            auto go = ext_api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
+            auto go = (int (WINAPI *)(HANDLE, int, void *))EXT_API("gdi32", "GetObjectW");
             if (go && go(desc.bmp.hbitmap, (int)sizeof(bm), &bm) > 0) {
                 px_w = bm.bmWidth;
                 px_h = bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
@@ -2260,9 +2269,9 @@ struct OlePictureImpl final : IPicture_ {
             }
         } else if (desc.picType == PICTYPE_ICON && desc.icon.hicon) {
             ICONINFO_ ii = {};
-            auto gii = ext_api<BOOL (WINAPI *)(HANDLE, ICONINFO_ *)>("user32", "GetIconInfo");
-            auto go = ext_api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
-            auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            auto gii = (BOOL (WINAPI *)(HANDLE, ICONINFO_ *))EXT_API("user32", "GetIconInfo");
+            auto go = (int (WINAPI *)(HANDLE, int, void *))EXT_API("gdi32", "GetObjectW");
+            auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
             if (gii && gii(desc.icon.hicon, &ii)) {
                 BITMAP_ bm = {};
                 HANDLE hb = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
@@ -2281,7 +2290,7 @@ struct OlePictureImpl final : IPicture_ {
         } else if (desc.picType == PICTYPE_ENHMETAFILE && desc.emf.hemf) {
             /* the header's frame (in himetric already), signed as stored */
             uint8_t hdr[88] = {};
-            auto gh = ext_api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileHeader");
+            auto gh = (UINT (WINAPI *)(HANDLE, UINT, void *))EXT_API("gdi32", "GetEnhMetaFileHeader");
             if (gh && gh(desc.emf.hemf, sizeof hdr, hdr) >= 24 + 16) {
                 int32_t f[4];
                 memcpy(f, hdr + 24, sizeof f);
@@ -2319,7 +2328,7 @@ struct OlePictureImpl final : IPicture_ {
                 uint64_t hdr_total = 14ull + (uint64_t)biSize + pal_entries * 4ull;
                 if ((biCompression == 0 /* BI_RGB */ || (biCompression == 1 /* BI_RLE8 */ && bpp == 8) || (biCompression == 2 /* BI_RLE4 */ && bpp == 4)) &&
                     valid_bpp && w > 0 && ah > 0 && ah <= INT32_MAX && hdr_total <= (uint64_t)sz) {
-                    auto cds = ext_api<HANDLE (WINAPI *)(HANDLE, const void *, UINT, void **, HANDLE, DWORD)>("gdi32", "CreateDIBSection");
+                    auto cds = (HANDLE (WINAPI *)(HANDLE, const void *, UINT, void **, HANDLE, DWORD))EXT_API("gdi32", "CreateDIBSection");
                     void *bits = nullptr;
                     HANDLE hbm = nullptr;
                     if (biCompression == 0) {
@@ -2391,7 +2400,7 @@ struct OlePictureImpl final : IPicture_ {
                         return S_OK;
                     }
                     if (hbm) {
-                        auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+                        auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
                         if (del) del(hbm);
                     }
                 }
@@ -2407,7 +2416,7 @@ struct OlePictureImpl final : IPicture_ {
                 memcpy(&bytes_in_res, data + 6 + 8, 4);
                 memcpy(&img_off, data + 6 + 12, 4);
                 if (img_off <= sz && bytes_in_res <= sz - img_off && bytes_in_res >= 16) {
-                    auto cifr = ext_api<HANDLE (WINAPI *)(BYTE *, DWORD, BOOL, DWORD, int, int, UINT)>("user32", "CreateIconFromResourceEx");
+                    auto cifr = (HANDLE (WINAPI *)(BYTE *, DWORD, BOOL, DWORD, int, int, UINT))EXT_API("user32", "CreateIconFromResourceEx");
                     if (cifr) {
                         HANDLE hi = cifr((BYTE *)raw_data.data() + img_off, bytes_in_res, data[2] == 1, 0x00030000, 0, 0, 0);
                         if (hi) {
@@ -2425,7 +2434,7 @@ struct OlePictureImpl final : IPicture_ {
         /* 3. EMF (record type 1, signature " EMF" at offset 40) */
         if (sz >= 88 && data[0] == 1 && data[1] == 0 && data[2] == 0 && data[3] == 0 &&
             memcmp(data + 40, " EMF", 4) == 0) {
-            auto semf = ext_api<HANDLE (WINAPI *)(UINT, const BYTE *)>("gdi32", "SetEnhMetaFileBits");
+            auto semf = (HANDLE (WINAPI *)(UINT, const BYTE *))EXT_API("gdi32", "SetEnhMetaFileBits");
             if (semf) {
                 HANDLE he = semf((UINT)sz, data);
                 if (he) {
@@ -2445,7 +2454,7 @@ struct OlePictureImpl final : IPicture_ {
             uint16_t inch;
             memcpy(box, data + 6, sizeof box);
             memcpy(&inch, data + 14, sizeof inch);
-            auto smf = ext_api<HANDLE (WINAPI *)(UINT, const BYTE *)>("gdi32", "SetMetaFileBitsEx");
+            auto smf = (HANDLE (WINAPI *)(UINT, const BYTE *))EXT_API("gdi32", "SetMetaFileBitsEx");
             HANDLE hm = inch && smf ? smf((UINT)(sz - 22), data + 22) : nullptr;
             if (hm) {
                 desc.picType = PICTYPE_METAFILE;
@@ -2460,10 +2469,10 @@ struct OlePictureImpl final : IPicture_ {
         }
 
         /* 5. Fallback via GDI+ (PNG / JPEG / GIF / TIFF) */
-        auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
-        auto gcb = ext_api<int (WINAPI *)(IStream_ *, void **)>("gdiplus", "GdipCreateBitmapFromStream");
-        auto gch = ext_api<int (WINAPI *)(void *, HANDLE *, DWORD)>("gdiplus", "GdipCreateHBITMAPFromBitmap");
-        auto gdi = ext_api<int (WINAPI *)(void *)>("gdiplus", "GdipDisposeImage");
+        auto csohg = (HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))EXT_API("ole32", "CreateStreamOnHGlobal");
+        auto gcb = (int (WINAPI *)(IStream_ *, void **))EXT_API("gdiplus", "GdipCreateBitmapFromStream");
+        auto gch = (int (WINAPI *)(void *, HANDLE *, DWORD))EXT_API("gdiplus", "GdipCreateHBITMAPFromBitmap");
+        auto gdi = (int (WINAPI *)(void *))EXT_API("gdiplus", "GdipDisposeImage");
         if (csohg && gcb && gch && gdi) {
             pthread_once(&g_gdip_once, init_gdip_once);
             HANDLE hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, sz);
@@ -2567,10 +2576,10 @@ struct OlePictureImpl final : IPicture_ {
         if (!hDC || !cx || !cy || !cxSrc || !cySrc) return (HRESULT)0x800A017C; /* CTL_E_INVALIDPROPERTYVALUE */
         tt::ScopedLock l(lock);
         if (desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
-            auto cdc = ext_api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreateCompatibleDC");
-            auto sel = ext_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("gdi32", "SelectObject");
-            auto sblt = ext_api<BOOL (WINAPI *)(HANDLE, int, int, int, int, HANDLE, int, int, int, int, DWORD)>("gdi32", "StretchBlt");
-            auto ddc = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteDC");
+            auto cdc = (HANDLE (WINAPI *)(HANDLE))EXT_API("gdi32", "CreateCompatibleDC");
+            auto sel = (HANDLE (WINAPI *)(HANDLE, HANDLE))EXT_API("gdi32", "SelectObject");
+            auto sblt = (BOOL (WINAPI *)(HANDLE, int, int, int, int, HANDLE, int, int, int, int, DWORD))EXT_API("gdi32", "StretchBlt");
+            auto ddc = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteDC");
             if (!cdc || !sel || !sblt || !ddc) return E_FAIL;
             HANDLE mdc = cdc(hDC);
             if (!mdc) return E_FAIL;
@@ -2587,7 +2596,7 @@ struct OlePictureImpl final : IPicture_ {
             return S_OK;
         }
         if (desc.picType == PICTYPE_ICON && desc.icon.hicon) {
-            auto di = ext_api<BOOL (WINAPI *)(HANDLE, int, int, HANDLE, int, int, UINT, HANDLE, UINT)>("user32", "DrawIconEx");
+            auto di = (BOOL (WINAPI *)(HANDLE, int, int, HANDLE, int, int, UINT, HANDLE, UINT))EXT_API("user32", "DrawIconEx");
             if (di) di(hDC, (int)x, (int)y, desc.icon.hicon, (int)cx, (int)cy, 0, nullptr, 3 /* DI_NORMAL */);
             return S_OK;
         }
@@ -2611,7 +2620,7 @@ struct OlePictureImpl final : IPicture_ {
             bmp = (UINT)(uintptr_t)desc.bmp.hbitmap;
             cur_dc = hDCIn;
             if (hDCIn && desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
-                auto sel = ext_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("gdi32", "SelectObject");
+                auto sel = (HANDLE (WINAPI *)(HANDLE, HANDLE))EXT_API("gdi32", "SelectObject");
                 if (sel) sel(hDCIn, desc.bmp.hbitmap);
             }
         }
@@ -2661,8 +2670,8 @@ struct OlePictureImpl final : IPicture_ {
                     /* ICO: one entry. A colour icon's image is its colour DIB (Windows saves 4bpp max) with doubled
                        height followed by the AND mask's bits; a monochrome icon's mask bitmap (2h rows) already is one */
                     ICONINFO_ ii = {};
-                    auto gii = ext_api<BOOL (WINAPI *)(HANDLE, ICONINFO_ *)>("user32", "GetIconInfo");
-                    auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+                    auto gii = (BOOL (WINAPI *)(HANDLE, ICONINFO_ *))EXT_API("user32", "GetIconInfo");
+                    auto del = (BOOL (WINAPI *)(HANDLE))EXT_API("gdi32", "DeleteObject");
                     if (!gii || !gii(desc.icon.hicon, &ii)) return E_FAIL;
                     std::vector<uint8_t> image = packed_dib(ii.hbmColor ? ii.hbmColor : ii.hbmMask, ii.hbmColor ? 4 : 0);
                     std::vector<uint8_t> mask = ii.hbmColor ? packed_dib(ii.hbmMask) : std::vector<uint8_t>();
@@ -2707,7 +2716,7 @@ struct OlePictureImpl final : IPicture_ {
         }
         if (!buf && emf) {
             if (!fSaveMemCopy) return E_FAIL;
-            auto gb = ext_api<UINT (WINAPI *)(HANDLE, UINT, uint8_t *)>("gdi32", "GetEnhMetaFileBits");
+            auto gb = (UINT (WINAPI *)(HANDLE, UINT, uint8_t *))EXT_API("gdi32", "GetEnhMetaFileBits");
             buf_sz = gb ? gb(emf, 0, nullptr) : 0;
             if (buf_sz && !(buf = (uint8_t *)tt_heap_alloc(buf_sz, false))) return E_OUTOFMEMORY;
             if (buf_sz) buf_sz = gb(emf, (UINT)buf_sz, buf);
@@ -3063,7 +3072,7 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 {
     if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
     tt::SelfPin<tt::IUnknown> self_pin(static_cast<IPicture_ *>(o));
-    auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
+    auto csohg = (HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))EXT_API("ole32", "CreateStreamOnHGlobal");
     if (!csohg) return E_FAIL;
     IStream_ *mem = nullptr;
     HRESULT hr = csohg(nullptr, TRUE, &mem);
@@ -3103,7 +3112,7 @@ HRESULT WINAPI OlePicPersistTearOff::GetSizeMax(uint64_t *pcbSize)
     }
     if (raw_sz) { *pcbSize = 8 + raw_sz; return S_OK; }
     /* no file data: the size of what Save would write */
-    auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
+    auto csohg = (HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))EXT_API("ole32", "CreateStreamOnHGlobal");
     IStream_ *mem = nullptr;
     HRESULT hr = csohg ? csohg(nullptr, TRUE, &mem) : E_FAIL;
     if (hr < 0) return hr;
@@ -3255,9 +3264,9 @@ static WINAPI HRESULT tt_OleLoadPicture(IStream_ *lpstream, LONG lSize, BOOL fRu
 static HRESULT load_picture_file(const WCHAR *path, const GUID &iid, void **out, DWORD *err)
 {
     *err = 0;
-    auto cf = ext_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto ch = ext_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    auto gle = ext_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+    auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))EXT_API("kernel32", "CreateFileW");
+    auto ch = (BOOL (WINAPI *)(HANDLE))EXT_API("kernel32", "CloseHandle");
+    auto gle = (DWORD (WINAPI *)(void))EXT_API("kernel32", "GetLastError");
     if (!cf || !ch || !gle) return E_FAIL;
     HANDLE f = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (f == (HANDLE)(intptr_t)-1) { *err = gle(); return E_FAIL; }
@@ -3342,7 +3351,7 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
     }
 
     tt::UnwindUndo pic_u(pic, [](void *p) { tt::com_release_safe(static_cast<IPicture_ *>(p)); });
-    auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
+    auto csohg = (HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))EXT_API("ole32", "CreateStreamOnHGlobal");
     if (!csohg) { pic_u.end(); { tt::AppCall app; pic->Release(); } return E_FAIL; }
     IStream_ *stm = nullptr;
     hr = csohg(nullptr, TRUE, &stm);
@@ -3372,7 +3381,7 @@ static WINAPI HANDLE tt_OleIconToCursor(HANDLE hinstExe, HANDLE hIcon)
 {
     (void)hinstExe;
     if (!hIcon) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
-    auto ci = ext_api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage");
+    auto ci = (HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT))EXT_API("user32", "CopyImage");
     if (!ci) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
     HANDLE r = ci(hIcon, 2 /* IMAGE_CURSOR */, 0, 0, 0);
     if (!r) tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */);
@@ -3386,7 +3395,7 @@ static WINAPI HRESULT tt_OleCreatePropertyFrameIndirect(OCPFIPARAMS_ *lpParams)
     if (lpParams->cObjects && (!lpParams->lplpUnk || !tt_probe_read_array(lpParams->lplpUnk, lpParams->cObjects, sizeof(IUnknown *)))) return E_POINTER;
     if (lpParams->cPages && (!lpParams->lpPages || !tt_probe_read_array(lpParams->lpPages, lpParams->cPages, sizeof(GUID)))) return E_POINTER;
     /* Instantiate and release requested property pages if registered, without blocking on modal UI in headless mode */
-    auto cci = ext_api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    auto cci = (HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **))EXT_API("ole32", "CoCreateInstance");
     ULONG created = 0;
     if (cci && lpParams->cPages && lpParams->lpPages) {
         static const GUID IID_IPropertyPage_ = { 0xB196B28D, 0xBAB4, 0x101A, { 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07 } };
@@ -3853,7 +3862,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
                         return hr;
                     }
                 }
-                auto dcf = ext_api<HRESULT (WINAPI *)(void *, ULONG_PTR, int, VARTYPE, UINT, VARTYPE *, VARIANT **, VARIANT *)>("oleaut32", "DispCallFunc");
+                auto dcf = (HRESULT (WINAPI *)(void *, ULONG_PTR, int, VARTYPE, UINT, VARTYPE *, VARIANT **, VARIANT *))EXT_API("oleaut32", "DispCallFunc");
                 HRESULT hr = dcf ? dcf(pvInstance, (ULONG_PTR)(m.iMeth * sizeof(void *)), m.cc, m.vtReturn, n,
                                        n ? vts : nullptr, n ? argp : nullptr, &dst->call_ret) : E_FAIL;
                 if (hr >= 0 && pVarResult) {

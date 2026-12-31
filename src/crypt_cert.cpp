@@ -19,7 +19,7 @@
 
 using namespace cr;
 
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define CC_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
 namespace {
 typedef const CERT_CONTEXT *(WINAPI *enum_cert_t)(void *, const CERT_CONTEXT *);
@@ -29,10 +29,7 @@ typedef BOOL (WINAPI *getprop_t)(const void *, DWORD, void *, DWORD *);
 /* function-local statics are not thread-safe here: cache with atomics */
 enum_cert_t enum_certs()
 {
-    static enum_cert_t f;
-    enum_cert_t p = __atomic_load_n(&f, __ATOMIC_ACQUIRE);
-    if (!p) { p = api<enum_cert_t>("crypt32", "CertEnumCertificatesInStore"); __atomic_store_n(&f, p, __ATOMIC_RELEASE); }
-    return p;
+    return (enum_cert_t)CC_API("crypt32", "CertEnumCertificatesInStore");
 }
 bool get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &v) { return cert_get_prop(c, id, v); }
 bool blob_eq(const BLOB &a, const BLOB &b)
@@ -630,12 +627,12 @@ static WINAPI BOOL tt_CertSetEnhancedKeyUsage(const CERT_CONTEXT *c, const USAGE
 {
     typedef BOOL (WINAPI *set_t)(const CERT_CONTEXT *, DWORD, DWORD, const void *);
     if (!c) return fail(E_INVALIDARG_);
-    if (!u) return api<set_t>("crypt32", "CertSetCertificateContextProperty")(c, 9, 0, nullptr);
+    if (!u) return ((set_t)CC_API("crypt32", "CertSetCertificateContextProperty"))(c, 9, 0, nullptr);
     if (!tt_mem_readable(u, sizeof *u)) return fail(E_INVALIDARG_);
     std::vector<BYTE> d; DWORD err;
     if (!encode(x509_type(36), u, d, &err)) return fail(err);
     BLOB b = { (DWORD)d.size(), d.data() };
-    return api<set_t>("crypt32", "CertSetCertificateContextProperty")(c, 9, 0, &b);
+    return ((set_t)CC_API("crypt32", "CertSetCertificateContextProperty"))(c, 9, 0, &b);
 }
 static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
 {
@@ -1015,7 +1012,7 @@ static WINAPI BOOL tt_CryptHashCertificate(ULONG_PTR prov, DWORD algid, DWORD fl
 {
     if (prov) {
         DWORD sz = 0;
-        auto gp = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD)>("advapi32", "CryptGetProvParam");
+        auto gp = (BOOL (WINAPI *)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD))CC_API("advapi32", "CryptGetProvParam");
         if (!gp || !gp(prov, 4 /* PP_NAME */, nullptr, &sz, 0)) return fail(ERROR_INVALID_PARAMETER);
     }
     if (flags) return fail(ERROR_INVALID_PARAMETER);
@@ -1101,7 +1098,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, cons
     }
     if (algid) memcpy(blob + 4, &algid, 4);
     typedef BOOL (WINAPI *import_t)(ULONG_PTR, const BYTE *, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
-    BOOL r = api<import_t>("advapi32", "CryptImportKey")(prov, blob, size, 0, 0, key);
+    BOOL r = ((import_t)CC_API("advapi32", "CryptImportKey"))(prov, blob, size, 0, 0, key);
     tt_heap_free(blob);
     return r;
 }
@@ -1154,10 +1151,10 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, D
     if (!alg) return fail(ERROR_FILE_NOT_FOUND);
     void *h = nullptr;
     std::vector<WCHAR> wa = u2w(alg), wb = u2w(btype);
-    LONG st = api<open_t>("bcrypt", "BCryptOpenAlgorithmProvider")(&h, wa.data(), nullptr, 0);
+    LONG st = ((open_t)CC_API("bcrypt", "BCryptOpenAlgorithmProvider"))(&h, wa.data(), nullptr, 0);
     if (st) return fail((DWORD)st);
-    st = api<imp_t>("bcrypt", "BCryptImportKeyPair")(h, nullptr, wb.data(), key, blob.data(), (ULONG)blob.size(), 0);
-    api<close_t>("bcrypt", "BCryptCloseAlgorithmProvider")(h, 0);   /* the key keeps what it needs */
+    st = ((imp_t)CC_API("bcrypt", "BCryptImportKeyPair"))(h, nullptr, wb.data(), key, blob.data(), (ULONG)blob.size(), 0);
+    ((close_t)CC_API("bcrypt", "BCryptCloseAlgorithmProvider"))(h, 0);   /* the key keeps what it needs */
     if (st) return fail((DWORD)st);
     return TRUE;
 }
@@ -1243,7 +1240,7 @@ bool issuer_matches(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
             if (a->KeyId.cbData) {
                 BYTE buf[64]; DWORD l = sizeof buf;
                 typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
-                ok = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(cand, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
+                ok = ((gp_t)CC_API("crypt32", "CertGetCertificateContextProperty"))(cand, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
             } else if (a->AuthorityCertSerialNumber.cbData) ok = int_eq(a->AuthorityCertSerialNumber, cci.SerialNumber);
             tt_heap_free(a);
             return ok;
@@ -1300,7 +1297,7 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
     }
     case 9: { DWORD spec = 0, want_spec = 0; DWORD l = 4; typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
               return para && tt_peek_copy(&want_spec, para, sizeof want_spec) &&
-                     api<gp_t>("crypt32", "CertGetCertificateContextProperty")(c, 6, &spec, &l) && spec == want_spec; }
+                     ((gp_t)CC_API("crypt32", "CertGetCertificateContextProperty"))(c, 6, &spec, &l) && spec == want_spec; }
     case 10: return match_eku(c, fflags, (const USAGE *)para);
     case 11: { CERT_INFO w{}; return para && tt_peek_copy(&w, para, sizeof w) && name_eq(w.Issuer, ci->Issuer) && int_eq(w.SerialNumber, ci->SerialNumber); }
     case 12: { const CERT_CONTEXT *s = (const CERT_CONTEXT *)para; return s && issuer_matches(s, c); }
@@ -1481,7 +1478,7 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
 {
     (void)enc;
     if (type > 3) { if (prev) crl_free(prev); return (const CRL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
-    enum_crl_t en = api<enum_crl_t>("crypt32", "CertEnumCRLsInStore");
+    enum_crl_t en = (enum_crl_t)CC_API("crypt32", "CertEnumCRLsInStore");
     const CRL_CONTEXT *c = prev;
     while ((c = en(s, c))) {
         bool m = false;
@@ -1506,7 +1503,7 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
                         if (a->KeyId.cbData) {
                             BYTE buf[64]; DWORD l = sizeof buf;
                             typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
-                            m = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(iss, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
+                            m = ((gp_t)CC_API("crypt32", "CertGetCertificateContextProperty"))(iss, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
                         } else if (a->AuthorityCertSerialNumber.cbData) {
                             m = int_eq(a->AuthorityCertSerialNumber, ici.SerialNumber);
                         }
@@ -1670,8 +1667,8 @@ static WINAPI BOOL tt_CertVerifyCRLRevocation(DWORD enc, const CERT_INFO *subjec
 static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CTL_CONTEXT *prev)
 {
     (void)enc; (void)fflags;
-    enum_ctl_t en = api<enum_ctl_t>("crypt32", "CertEnumCTLsInStore");
-    if (type > 5) { if (prev) api<BOOL (WINAPI *)(const CTL_CONTEXT *)>("crypt32", "CertFreeCTLContext")(prev); return (const CTL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    enum_ctl_t en = (enum_ctl_t)CC_API("crypt32", "CertEnumCTLsInStore");
+    if (type > 5) { if (prev) ((BOOL (WINAPI *)(const CTL_CONTEXT *))CC_API("crypt32", "CertFreeCTLContext"))(prev); return (const CTL_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
     const CTL_CONTEXT *c = prev;
     typedef BOOL (WINAPI *gp_t)(const CTL_CONTEXT *, DWORD, void *, DWORD *);
     while ((c = en(s, c))) {
@@ -1680,7 +1677,7 @@ static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD
         case 0: m = true; break;
         case 1: case 2: {   /* SHA1 / MD5 hash */
             BLOB b{}; BYTE h[20]; DWORD l = sizeof h;
-            m = para && tt_peek_copy(&b, para, sizeof b) && api<gp_t>("crypt32", "CertGetCTLContextProperty")(c, type == 1 ? 3 : 4, h, &l) &&
+            m = para && tt_peek_copy(&b, para, sizeof b) && ((gp_t)CC_API("crypt32", "CertGetCTLContextProperty"))(c, type == 1 ? 3 : 4, h, &l) &&
                 l == b.cbData && (!l || (b.pbData && tt_mem_readable(b.pbData, l) && !memcmp(h, b.pbData, l)));
             break;
         }
