@@ -132,11 +132,8 @@ constexpr int16_t NPERR_INVALID_INSTANCE_     = 2;
 constexpr int16_t NPERR_INVALID_FUNCTABLE_    = 3;
 constexpr int16_t NPERR_INVALID_PARAM_        = 9;
 
-template <class Fn>
-Fn api_web(const char *dll, const char *name)
-{
-    return (Fn)tt_builtin_lookup(dll, name);
-}
+#define API_WEB(dll, name, ...) \
+    ({ static void *tt_cached_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 
 bool read_guest_wstr_web(const WCHAR *p, std::u16string &out)
 {
@@ -153,7 +150,7 @@ bool acp_to_u16_web(const std::string &a, std::u16string &out)
     out.clear();
     if (a.empty()) return true;
     if (a.size() > (size_t)INT_MAX) return false;
-    auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+    auto mb2wc = API_WEB("kernel32", "MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
     if (!mb2wc) return false;
     int need = mb2wc(0, 0, a.c_str(), (int)a.size(), nullptr, 0);
     if (need <= 0) return false;
@@ -426,7 +423,7 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         constexpr size_t kMaxBstrChars = (UINT32_MAX - 6u) / 2u;
         if (!len) return tt_alloc_bstr(nullptr, 0);
         if (len > kMaxBstrChars) return nullptr;
-        auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+        auto mb2wc = API_WEB("kernel32", "MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
         if (mb2wc) {
             int need = mb2wc(0, 0, data, (int)len, nullptr, 0);
             if (need > 0 && (size_t)need <= kMaxBstrChars) {
@@ -517,7 +514,7 @@ public:
         UINT len = byte_len / sizeof(WCHAR);
         if (len == 0) return S_OK;
         if (!tt_probe_read_array(Text, len, sizeof(WCHAR))) return E_INVALIDARG_;
-        auto wc2mb = api_web<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
+        auto wc2mb = API_WEB("kernel32", "WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
         if (!wc2mb) return E_FAIL_;
         constexpr size_t CHUNK_W = 32768u;
         WCHAR *wsnap = (WCHAR *)malloc((CHUNK_W + 1u) * sizeof(WCHAR));
@@ -759,8 +756,8 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (h) {
-            auto cio = api_web<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "CancelIoEx");
-            auto ch = api_web<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto cio = API_WEB("kernel32", "CancelIoEx", BOOL (WINAPI *)(HANDLE, void *));
+            auto ch = API_WEB("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
             pthread_mutex_lock(&lock_);
             for (;;) {
                 io_.drop_ended([](pid_t) {});
@@ -908,27 +905,27 @@ static LONG g_ie_elev_epoch = 0;
 
 static WINAPI HRESULT tt_iertutil_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR dwReserved, void **ppURI)
 {
-    auto fn = api_web<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, void **)>("urlmon", "CreateUri");
+    auto fn = API_WEB("urlmon", "CreateUri", HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, void **));
     return fn ? fn(pwzURI, dwFlags, dwReserved, ppURI) : E_FAIL_;
 }
 
 static WINAPI HRESULT tt_iertutil_CreateUriWithFragment(const WCHAR *pwzURI, const WCHAR *pwzFragment,
                                                         DWORD dwFlags, ULONG_PTR dwReserved, void **ppURI)
 {
-    auto fn = api_web<HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, ULONG_PTR, void **)>("urlmon", "CreateUriWithFragment");
+    auto fn = API_WEB("urlmon", "CreateUriWithFragment", HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, ULONG_PTR, void **));
     return fn ? fn(pwzURI, pwzFragment, dwFlags, dwReserved, ppURI) : E_FAIL_;
 }
 
 static WINAPI HRESULT tt_iertutil_CreateIUriBuilder(void *pIUri, DWORD dwFlags, ULONG_PTR dwReserved, void **ppIUriBuilder)
 {
-    auto fn = api_web<HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, void **)>("urlmon", "CreateIUriBuilder");
+    auto fn = API_WEB("urlmon", "CreateIUriBuilder", HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, void **));
     return fn ? fn(pIUri, dwFlags, dwReserved, ppIUriBuilder) : E_FAIL_;
 }
 
 static WINAPI HRESULT tt_iertutil_PrivateCoInternetCombineIUri(void *pBaseUri, void *pRelativeUri, DWORD dwCombineFlags,
                                                                void **ppCombinedUri, ULONG_PTR dwReserved)
 {
-    auto fn = api_web<HRESULT (WINAPI *)(void *, void *, DWORD, void **, ULONG_PTR)>("urlmon", "CoInternetCombineIUri");
+    auto fn = API_WEB("urlmon", "CoInternetCombineIUri", HRESULT (WINAPI *)(void *, void *, DWORD, void **, ULONG_PTR));
     return fn ? fn(pBaseUri, pRelativeUri, dwCombineFlags, ppCombinedUri, dwReserved) : E_FAIL_;
 }
 
@@ -936,7 +933,7 @@ static WINAPI HRESULT tt_iertutil_PrivateCoInternetParseIUri(void *pIUri, DWORD 
                                                              WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult,
                                                              ULONG_PTR dwReserved)
 {
-    auto fn = api_web<HRESULT (WINAPI *)(void *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, ULONG_PTR)>("urlmon", "CoInternetParseIUri");
+    auto fn = API_WEB("urlmon", "CoInternetParseIUri", HRESULT (WINAPI *)(void *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, ULONG_PTR));
     return fn ? fn(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved) : E_FAIL_;
 }
 
@@ -1080,7 +1077,7 @@ static WINAPI HRESULT tt_iertutil_PrivateCoInternetCanonicalizeIUri(void *uri, D
     }
     if (hr < 0 || !raw) { if (raw) tt_SysFreeString(raw); return hr < 0 ? hr : E_FAIL_; }
     using fn_cu = HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, void **);
-    auto pCU = api_web<fn_cu>("urlmon", "CreateUri");
+    auto pCU = API_WEB("urlmon", "CreateUri", fn_cu);
     hr = pCU ? pCU(reinterpret_cast<const WCHAR *>(raw), flags ? flags : 0x00000100u /* Uri_CREATE_CANONICALIZE */, 0, out) : E_NOTIMPL;
     tt_SysFreeString(raw);
     return hr;
@@ -1153,7 +1150,7 @@ static WINAPI HRESULT tt_iertutil_UriFromHostAndScheme(const WCHAR *pszHost, DWO
     uri.append(hs);
     uri.push_back(u'/');
     using fn_cu = HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, void **);
-    auto pCU = api_web<fn_cu>("urlmon", "CreateUri");
+    auto pCU = API_WEB("urlmon", "CreateUri", fn_cu);
     return pCU ? pCU(reinterpret_cast<const WCHAR *>(uri.c_str()), dwFlags, 0, ppUri) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_iertutil_IUriBuilderInternalCreateDomain(void *b, DWORD, WCHAR **out)
@@ -1361,7 +1358,7 @@ static WINAPI HRESULT tt_IEGetWriteableHKCU(HANDLE *pkey)
 {
     if (!pkey || !tt_mem_writable(pkey, sizeof(HANDLE))) return E_INVALIDARG_;
     *pkey = nullptr;
-    auto regopen = api_web<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    auto regopen = API_WEB("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *));
     if (!regopen) return E_FAIL_;
     const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
     LONG r = regopen(hkcu, nullptr, 0, 0x02000000u /* MAXIMUM_ALLOWED */, pkey);
@@ -1370,8 +1367,8 @@ static WINAPI HRESULT tt_IEGetWriteableHKCU(HANDLE *pkey)
 
 static WINAPI HRESULT tt_IERefreshElevationPolicy()
 {
-    auto regopen = api_web<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto regclose = api_web<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    auto regopen = API_WEB("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *));
+    auto regclose = API_WEB("advapi32", "RegCloseKey", LONG (WINAPI *)(HANDLE));
     if (regopen && regclose) {
         HANDLE hk = nullptr;
         const HANDLE hklm = (HANDLE)(ULONG_PTR)0x80000002u;
@@ -1400,9 +1397,9 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, const char *lpcstrUrl,
                             (target[n - 2] == 'r' || target[n - 2] == 'R') &&
                             (target[n - 1] == 'l' || target[n - 1] == 'L'));
         if (is_url_file) {
-            auto cf = api_web<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-            auto rf = api_web<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-            auto ch = api_web<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto cf = API_WEB("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+            auto rf = API_WEB("kernel32", "ReadFile", BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
+            auto ch = API_WEB("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
             if (cf && rf && ch) {
                 HANDLE hf = cf((const WCHAR *)target.c_str(), 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
                 if (hf != (HANDLE)(LONG_PTR)-1) {
@@ -1442,7 +1439,7 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, const char *lpcstrUrl,
         }
     }
 
-    auto shellex = api_web<HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int)>("shell32", "ShellExecuteW");
+    auto shellex = API_WEB("shell32", "ShellExecuteW", HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int));
     if (shellex) {
         static const char16_t kOpen[] = u"open";
         shellex(hWnd, (const WCHAR *)kOpen, (const WCHAR *)target.c_str(), nullptr, nullptr, nShowCmd ? nShowCmd : 1);
@@ -1519,9 +1516,9 @@ static bool read_local_html_file(const std::u16string &url_or_path, std::u16stri
 {
     std::u16string path;
     if (!tt_file_url_to_win_path(url_or_path, &path) || path.empty()) path = url_or_path;
-    auto cf = api_web<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-    auto rf = api_web<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-    auto ch = api_web<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto cf = API_WEB("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    auto rf = API_WEB("kernel32", "ReadFile", BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
+    auto ch = API_WEB("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (!cf || !rf || !ch) return false;
     HANDLE h = cf(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */, 7u, nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1 || !h) return false;
@@ -1661,7 +1658,7 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
     static constexpr GUID kIID_Doc2 = { 0x332C4425, 0x26CB, 0x11D0, { 0xB4,0x83,0x00,0xC0,0x4F,0xD9,0x01,0x19 } };
     static constexpr GUID kIID_PSI  = { 0x7FD52380, 0x4E07, 0x101B, { 0xAE,0x2D,0x08,0x00,0x2B,0x2E,0xC7,0x13 } };
 
-    auto cci = api_web<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    auto cci = API_WEB("ole32", "CoCreateInstance", HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **));
     if (!cci) return E_FAIL_;
     tt::IUnknown *doc = nullptr;
     HRESULT hr = cci(&kCLSID_HTMLDoc, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &kIID_Doc2, reinterpret_cast<void **>(&doc));
@@ -1697,14 +1694,14 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
     if (win && arg_in) mshtml_dispex_set_prop(win, u"dialogArguments", arg_in);
 
     /* Create Win32 host window */
-    auto cw = api_web<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>("user32", "CreateWindowExW");
-    auto dw = api_web<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
-    auto ew = api_web<BOOL (WINAPI *)(HWND, BOOL)>("user32", "EnableWindow");
-    auto sw = api_web<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow");
-    auto pm = api_web<BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");
-    auto tm = api_web<BOOL (WINAPI *)(const void *)>("user32", "TranslateMessage");
-    auto dm = api_web<LRESULT (WINAPI *)(const void *)>("user32", "DispatchMessageW");
-    auto isw = api_web<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+    auto cw = API_WEB("user32", "CreateWindowExW", HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *));
+    auto dw = API_WEB("user32", "DestroyWindow", BOOL (WINAPI *)(HWND));
+    auto ew = API_WEB("user32", "EnableWindow", BOOL (WINAPI *)(HWND, BOOL));
+    auto sw = API_WEB("user32", "ShowWindow", BOOL (WINAPI *)(HWND, int));
+    auto pm = API_WEB("user32", "PeekMessageW", BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT));
+    auto tm = API_WEB("user32", "TranslateMessage", BOOL (WINAPI *)(const void *));
+    auto dm = API_WEB("user32", "DispatchMessageW", LRESULT (WINAPI *)(const void *));
+    auto isw = API_WEB("user32", "IsWindow", BOOL (WINAPI *)(HWND));
 
     HWND dlg = cw ? cw(0, reinterpret_cast<const WCHAR *>(u"STATIC"), reinterpret_cast<const WCHAR *>(u"HTML Dialog"),
                        0x10CF0000u /* WS_OVERLAPPEDWINDOW | WS_VISIBLE */,
@@ -1714,11 +1711,11 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
     if (modal && hwndParent && ew) { ew(hwndParent, FALSE); disabled_parent = true; }
     tt::UnwindUndo parent_u(disabled_parent ? hwndParent : nullptr, [](void *p) {
         if (!p) return;
-        if (auto fn = api_web<BOOL (WINAPI *)(HWND, BOOL)>("user32", "EnableWindow")) fn(static_cast<HWND>(p), TRUE);
+        if (auto fn = API_WEB("user32", "EnableWindow", BOOL (WINAPI *)(HWND, BOOL))) fn(static_cast<HWND>(p), TRUE);
     });
     tt::UnwindUndo dlg_u(dlg, [](void *p) {
         if (!p) return;
-        if (auto fn = api_web<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) fn(static_cast<HWND>(p));
+        if (auto fn = API_WEB("user32", "DestroyWindow", BOOL (WINAPI *)(HWND))) fn(static_cast<HWND>(p));
     });
     if (dlg && sw && nCmdShow == 0 /* SW_HIDE */) sw(dlg, 0);
 
@@ -1727,14 +1724,14 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
         using fn_sac = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
         using fn_sad = HRESULT (WINAPI *)(SAFEARRAY *);
         using fn_sap = HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *);
-        auto sac = api_web<fn_sac>("oleaut32", "SafeArrayCreateVector");
-        auto sad = api_web<fn_sad>("oleaut32", "SafeArrayDestroy");
-        auto sap = api_web<fn_sap>("oleaut32", "SafeArrayPutElement");
+        auto sac = API_WEB("oleaut32", "SafeArrayCreateVector", fn_sac);
+        auto sad = API_WEB("oleaut32", "SafeArrayDestroy", fn_sad);
+        auto sap = API_WEB("oleaut32", "SafeArrayPutElement", fn_sap);
         if (sac && sad && sap) {
             SAFEARRAY *sa = sac(VT_VARIANT, 0, 1);
             if (sa) {
                 tt::UnwindUndo sa_u(sa, [](void *p) {
-                    if (auto fn = api_web<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+                    if (auto fn = API_WEB("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(SAFEARRAY *)))
                         fn(static_cast<SAFEARRAY *>(p));
                 });
                 VARIANT v{}; tt_VariantInit(&v);
@@ -1780,7 +1777,7 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
         for (int spin = 0; spin < 64; spin++) {
             while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
                 if (msg.m == 0x0012u /* WM_QUIT */) {
-                    if (auto pqm = api_web<void (WINAPI *)(int)>("user32", "PostQuitMessage"))
+                    if (auto pqm = API_WEB("user32", "PostQuitMessage", void (WINAPI *)(int)))
                         pqm((int)msg.w);
                     spin = 64;
                     break;
@@ -1817,7 +1814,7 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
         if (!read_guest_wstr_web(pchOptions, opts)) return E_INVALIDARG_;
     }
 
-    auto cbc = api_web<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+    auto cbc = API_WEB("ole32", "CreateBindCtx", HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **));
     ttcom::IBindCtx *bc = nullptr;
     if (cbc) cbc(0, &bc);
     tt::CallRefs refs;
@@ -1885,7 +1882,7 @@ static WINAPI HRESULT tt_RunHTMLApplication(HINSTANCE hinst, HINSTANCE hPrevInst
     if (path.empty()) return S_OK;
     std::u16string wpath;
     if (!acp_to_u16_web(path, wpath)) return E_INVALIDARG_;
-    auto gfa = api_web<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto gfa = API_WEB("kernel32", "GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
     if (gfa && gfa(reinterpret_cast<const WCHAR *>(wpath.c_str())) == 0xFFFFFFFFu)
         return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     return host_html_doc_window(nullptr, wpath, nullptr, nullptr, false, 800, 600, nCmdShow);
@@ -1941,7 +1938,7 @@ static WINAPI HRESULT tt_GetFontFallbackLanguageList(const WCHAR *lang, SIZE_T b
 
     std::u16string tag, norm;
     if (!lang) {
-        auto gudl = api_web<int (WINAPI *)(WCHAR *, int)>("kernel32", "GetUserDefaultLocaleName");
+        auto gudl = API_WEB("kernel32", "GetUserDefaultLocaleName", int (WINAPI *)(WCHAR *, int));
         WCHAR loc[128] = {};
         if (gudl && gudl(loc, 128) > 0 && loc[0] && read_guest_wstr_web(loc, tag) &&
             normalize_and_validate_bcp47(tag, norm)) {
@@ -1976,7 +1973,7 @@ static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
     WCHAR sep = delim ? delim : (WCHAR)';';
     std::u16string joined;
 
-    auto gupul = api_web<BOOL (WINAPI *)(DWORD, ULONG *, WCHAR *, ULONG *)>("kernel32", "GetUserPreferredUILanguages");
+    auto gupul = API_WEB("kernel32", "GetUserPreferredUILanguages", BOOL (WINAPI *)(DWORD, ULONG *, WCHAR *, ULONG *));
     if (gupul) {
         ULONG num = 0, cch = 0;
         if (gupul(0x00000008 /* MUI_LANGUAGE_NAME */, &num, nullptr, &cch) && cch > 1) {
@@ -2000,7 +1997,7 @@ static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
     }
 
     if (joined.empty()) {
-        auto gudl = api_web<int (WINAPI *)(WCHAR *, int)>("kernel32", "GetUserDefaultLocaleName");
+        auto gudl = API_WEB("kernel32", "GetUserDefaultLocaleName", int (WINAPI *)(WCHAR *, int));
         WCHAR loc[128] = {};
         if (gudl && gudl(loc, 128) > 0 && loc[0]) {
             std::u16string raw, norm;
@@ -2010,7 +2007,7 @@ static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
     }
     if (joined.empty()) joined = u"en-US";
 
-    auto wcs = api_web<HRESULT (WINAPI *)(const WCHAR *, uint32_t, void **)>("combase", "WindowsCreateString");
+    auto wcs = API_WEB("combase", "WindowsCreateString", HRESULT (WINAPI *)(const WCHAR *, uint32_t, void **));
     if (!wcs) return E_FAIL_;
     return wcs((const WCHAR *)joined.c_str(), (uint32_t)joined.size(), langs);
 }
@@ -2032,7 +2029,7 @@ HRESULT bcp47_make_hstr(const std::u16string &s, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    auto wcs = api_web<HRESULT (WINAPI *)(const WCHAR *, uint32_t, void **)>("combase", "WindowsCreateString");
+    auto wcs = API_WEB("combase", "WindowsCreateString", HRESULT (WINAPI *)(const WCHAR *, uint32_t, void **));
     if (!wcs) return E_FAIL_;
     return wcs((const WCHAR *)s.c_str(), (uint32_t)s.size(), out);
 }
@@ -2043,7 +2040,7 @@ bool bcp47_read_hstr(void *h, std::u16string &out)
     if (!h) return true;
     constexpr size_t HSTR_HDR_MIN = TT_64 ? 24u : 20u;
     if (!tt_mem_readable(h, HSTR_HDR_MIN)) return false;
-    auto raw = api_web<const WCHAR *(WINAPI *)(void *, uint32_t *)>("combase", "WindowsGetStringRawBuffer");
+    auto raw = API_WEB("combase", "WindowsGetStringRawBuffer", const WCHAR *(WINAPI *)(void *, uint32_t *));
     if (!raw) return false;
     uint32_t len = 0;
     const WCHAR *p = raw(h, &len);
@@ -2078,7 +2075,7 @@ std::u16string bcp47_default_user_lang()
         pthread_mutex_unlock(&g_bcp47_lock);
         if (!c.empty()) return c;
     }
-    auto gudl = api_web<int (WINAPI *)(WCHAR *, int)>("kernel32", "GetUserDefaultLocaleName");
+    auto gudl = API_WEB("kernel32", "GetUserDefaultLocaleName", int (WINAPI *)(WCHAR *, int));
     WCHAR loc[128] = {};
     if (gudl && gudl(loc, 128) > 0 && loc[0]) {
         std::u16string raw, norm;
@@ -2090,7 +2087,7 @@ std::u16string bcp47_default_user_lang()
 
 bool bcp47_lcid_to_tag(DWORD lcid, std::u16string &out)
 {
-    auto l2n = api_web<int (WINAPI *)(DWORD, WCHAR *, int, DWORD)>("kernel32", "LCIDToLocaleName");
+    auto l2n = API_WEB("kernel32", "LCIDToLocaleName", int (WINAPI *)(DWORD, WCHAR *, int, DWORD));
     if (l2n) {
         WCHAR buf[128] = {};
         if (l2n(lcid, buf, 128, 0) > 0 && buf[0]) {
@@ -2222,7 +2219,7 @@ static WINAPI HRESULT tt_LcidFromBcp47(void *tag, DWORD *lcid)
     *lcid = 0;
     std::u16string raw, norm;
     if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
-    auto n2l = api_web<DWORD (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "LocaleNameToLCID");
+    auto n2l = API_WEB("kernel32", "LocaleNameToLCID", DWORD (WINAPI *)(const WCHAR *, DWORD));
     if (n2l) {
         DWORD v = n2l((const WCHAR *)norm.c_str(), 0);
         if (v) { *lcid = v; return S_OK; }
@@ -2625,7 +2622,7 @@ static WINAPI HRESULT tt_GetClosestMatchingUserLanguage(void *candidates, void *
         void *user_h = nullptr;
         if (tt_GetUserLanguages(u';', &user_h) == S_OK && user_h) {
             bcp47_read_hstr(user_h, user_list);
-            auto del = api_web<HRESULT (WINAPI *)(void *)>("combase", "WindowsDeleteString");
+            auto del = API_WEB("combase", "WindowsDeleteString", HRESULT (WINAPI *)(void *));
             if (del) del(user_h);
         }
     }

@@ -85,25 +85,22 @@ struct ACTRL_OVERLAPPED_M_ {
     HANDLE hEvent;
 };
 
-template <typename Fn>
-static Fn adv_fn(const char *name)
-{
-    return (Fn)tt_builtin_lookup("advapi32", name);
-}
+#define ADV_FN(name, ...) \
+    ({ static void *tt_cached_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cached_slot_, "advapi32", "" name); })
 
 static bool probe_sd_parts(void *sd, DWORD &si, void *&owner, void *&group, void *&dacl, void *&sacl, DWORD &err_out)
 {
     owner = group = dacl = sacl = nullptr;
     err_out = ERR_SUCCESS_;
     if (!sd) { err_out = ERR_INVALID_PARAMETER_; return false; }
-    auto is_valid = adv_fn<BOOL (WINAPI *)(void *)>("IsValidSecurityDescriptor");
+    auto is_valid = ADV_FN("IsValidSecurityDescriptor", BOOL (WINAPI *)(void *));
     if (!is_valid || !is_valid(sd)) { err_out = ERR_INVALID_SD_; return false; }
 
-    auto get_owner = adv_fn<BOOL (WINAPI *)(void *, void **, BOOL *)>("GetSecurityDescriptorOwner");
-    auto get_group = adv_fn<BOOL (WINAPI *)(void *, void **, BOOL *)>("GetSecurityDescriptorGroup");
-    auto get_dacl  = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorDacl");
-    auto get_sacl  = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorSacl");
-    auto get_ctrl  = adv_fn<BOOL (WINAPI *)(void *, WORD *, DWORD *)>("GetSecurityDescriptorControl");
+    auto get_owner = ADV_FN("GetSecurityDescriptorOwner", BOOL (WINAPI *)(void *, void **, BOOL *));
+    auto get_group = ADV_FN("GetSecurityDescriptorGroup", BOOL (WINAPI *)(void *, void **, BOOL *));
+    auto get_dacl  = ADV_FN("GetSecurityDescriptorDacl", BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *));
+    auto get_sacl  = ADV_FN("GetSecurityDescriptorSacl", BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *));
+    auto get_ctrl  = ADV_FN("GetSecurityDescriptorControl", BOOL (WINAPI *)(void *, WORD *, DWORD *));
 
     BOOL def = FALSE, pres = FALSE;
     if ((si & OWNER_SI_) && get_owner) get_owner(sd, &owner, &def);
@@ -133,7 +130,7 @@ static DWORD alist_to_dacl_sd(void *al, bool is_sacl, void **sd_out, void **acl_
     *sd_out = nullptr;
     *acl_out = nullptr;
     if (!al) return ERR_INVALID_PARAMETER_;
-    auto conv = adv_fn<DWORD (WINAPI *)(void *, void *, const WCHAR *, const WCHAR *, void **)>("ConvertAccessToSecurityDescriptorW");
+    auto conv = ADV_FN("ConvertAccessToSecurityDescriptorW", DWORD (WINAPI *)(void *, void *, const WCHAR *, const WCHAR *, void **));
     if (!conv) return ERR_CALL_NOT_IMPL_;
     void *sd = nullptr;
     DWORD err = conv(is_sacl ? nullptr : al, is_sacl ? al : nullptr, nullptr, nullptr, &sd);
@@ -142,10 +139,10 @@ static DWORD alist_to_dacl_sd(void *al, bool is_sacl, void **sd_out, void **acl_
     BOOL pres = FALSE, def = FALSE;
     void *acl = nullptr;
     if (is_sacl) {
-        auto gs = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorSacl");
+        auto gs = ADV_FN("GetSecurityDescriptorSacl", BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *));
         if (gs) gs(sd, &pres, &acl, &def);
     } else {
-        auto gd = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorDacl");
+        auto gd = ADV_FN("GetSecurityDescriptorDacl", BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *));
         if (gd) gd(sd, &pres, &acl, &def);
     }
     *sd_out = sd;
@@ -159,7 +156,7 @@ static void record_ov(void *ov)
     ACTRL_OVERLAPPED_M_ tmp = {};
     memcpy(&tmp, ov, sizeof(tmp));
     if (tmp.hEvent) {
-        auto se = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+        static void *se_slot_; auto se = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&se_slot_, "kernel32", "SetEvent");
         if (se) se(tmp.hEvent);
     }
 }
@@ -168,32 +165,32 @@ static void record_ov(void *ov)
 
 static WINAPI DWORD tt_ntmarta_GetExplicitEntriesFromAclW(void *acl, ULONG *cnt, void **entries)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(void *, ULONG *, void **)>("GetExplicitEntriesFromAclW");
+    auto fn = ADV_FN("GetExplicitEntriesFromAclW", DWORD (WINAPI *)(void *, ULONG *, void **));
     return fn ? fn(acl, cnt, entries) : ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_ntmarta_SetEntriesInAclW(ULONG cnt, void *entries, void *old_acl, void **new_acl)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(ULONG, void *, void *, void **)>("SetEntriesInAclW");
+    auto fn = ADV_FN("SetEntriesInAclW", DWORD (WINAPI *)(ULONG, void *, void *, void **));
     return fn ? fn(cnt, entries, old_acl, new_acl) : ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_ntmarta_GetSecurityInfo(HANDLE h, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(HANDLE, int, DWORD, void **, void **, void **, void **, void **)>("GetSecurityInfo");
+    auto fn = ADV_FN("GetSecurityInfo", DWORD (WINAPI *)(HANDLE, int, DWORD, void **, void **, void **, void **, void **));
     return fn ? fn(h, type, si, o, g, d, s, sd) : ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_ntmarta_SetSecurityInfo(HANDLE h, int type, DWORD si, void *o, void *g, void *d, void *s)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(HANDLE, int, DWORD, void *, void *, void *, void *)>("SetSecurityInfo");
+    auto fn = ADV_FN("SetSecurityInfo", DWORD (WINAPI *)(HANDLE, int, DWORD, void *, void *, void *, void *));
     return fn ? fn(h, type, si, o, g, d, s) : ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_ntmarta_GetNamedSecurityInfoW(const WCHAR *name, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(const WCHAR *, int, DWORD, void **, void **, void **, void **, void **)>("GetNamedSecurityInfoW");
+    auto fn = ADV_FN("GetNamedSecurityInfoW", DWORD (WINAPI *)(const WCHAR *, int, DWORD, void **, void **, void **, void **, void **));
     return fn ? fn(name, type, si, o, g, d, s, sd) : ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_ntmarta_SetNamedSecurityInfoW(WCHAR *name, int type, DWORD si, void *o, void *g, void *d, void *s)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(WCHAR *, int, DWORD, void *, void *, void *, void *)>("SetNamedSecurityInfoW");
+    auto fn = ADV_FN("SetNamedSecurityInfoW", DWORD (WINAPI *)(WCHAR *, int, DWORD, void *, void *, void *, void *));
     return fn ? fn(name, type, si, o, g, d, s) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -292,7 +289,7 @@ static WINAPI DWORD tt_AccConvertAccessMaskToActrlAccess(DWORD mask, int type, B
 
 static WINAPI DWORD tt_AccConvertAccessToSecurityDescriptor(void *access, void *audit, const WCHAR *o, const WCHAR *g, void **sd)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(void *, void *, const WCHAR *, const WCHAR *, void **)>("ConvertAccessToSecurityDescriptorW");
+    auto fn = ADV_FN("ConvertAccessToSecurityDescriptorW", DWORD (WINAPI *)(void *, void *, const WCHAR *, const WCHAR *, void **));
     return fn ? fn(access, audit, o, g, sd) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -312,12 +309,12 @@ static WINAPI DWORD tt_AccConvertAccessToSD(int type, DWORD si, void *access, vo
     if (err != ERR_SUCCESS_) return err;
     if (!sr_sd) return ERR_INVALID_PARAMETER_;
 
-    auto get_ctrl  = adv_fn<BOOL (WINAPI *)(void *, WORD *, DWORD *)>("GetSecurityDescriptorControl");
-    auto get_owner = adv_fn<BOOL (WINAPI *)(void *, void **, BOOL *)>("GetSecurityDescriptorOwner");
-    auto get_group = adv_fn<BOOL (WINAPI *)(void *, void **, BOOL *)>("GetSecurityDescriptorGroup");
-    auto get_dacl  = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorDacl");
-    auto get_sacl  = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorSacl");
-    auto get_len   = adv_fn<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength");
+    auto get_ctrl  = ADV_FN("GetSecurityDescriptorControl", BOOL (WINAPI *)(void *, WORD *, DWORD *));
+    auto get_owner = ADV_FN("GetSecurityDescriptorOwner", BOOL (WINAPI *)(void *, void **, BOOL *));
+    auto get_group = ADV_FN("GetSecurityDescriptorGroup", BOOL (WINAPI *)(void *, void **, BOOL *));
+    auto get_dacl  = ADV_FN("GetSecurityDescriptorDacl", BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *));
+    auto get_sacl  = ADV_FN("GetSecurityDescriptorSacl", BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *));
+    auto get_len   = ADV_FN("GetSecurityDescriptorLength", DWORD (WINAPI *)(void *));
 
     WORD ctrl = 0;
     DWORD rev = 0;
@@ -392,12 +389,12 @@ static DWORD acl_to_access_impl(void *acl, void **access)
     if (!access || !tt_probe_out_ptr(access)) return ERR_INVALID_PARAMETER_;
     *access = nullptr;
     if (acl) {
-        auto valid_acl = adv_fn<BOOL (WINAPI *)(void *)>("IsValidAcl");
+        auto valid_acl = ADV_FN("IsValidAcl", BOOL (WINAPI *)(void *));
         if (!valid_acl || !valid_acl(acl)) return ERR_INVALID_ACL_;
     }
-    auto init_sd  = adv_fn<BOOL (WINAPI *)(void *, DWORD)>("InitializeSecurityDescriptor");
-    auto set_dacl = adv_fn<BOOL (WINAPI *)(void *, BOOL, void *, BOOL)>("SetSecurityDescriptorDacl");
-    auto sd2acc   = adv_fn<DWORD (WINAPI *)(HANDLE, int, void *, void **, void **, void **, void **)>("ConvertSecurityDescriptorToAccessW");
+    auto init_sd  = ADV_FN("InitializeSecurityDescriptor", BOOL (WINAPI *)(void *, DWORD));
+    auto set_dacl = ADV_FN("SetSecurityDescriptorDacl", BOOL (WINAPI *)(void *, BOOL, void *, BOOL));
+    auto sd2acc   = ADV_FN("ConvertSecurityDescriptorToAccessW", DWORD (WINAPI *)(HANDLE, int, void *, void **, void **, void **, void **));
     if (!init_sd || !set_dacl || !sd2acc) return ERR_CALL_NOT_IMPL_;
     BYTE sd_buf[64] = {};
     if (!init_sd(sd_buf, 1) || !set_dacl(sd_buf, TRUE, acl, FALSE)) return ERR_INVALID_ACL_;
@@ -414,7 +411,7 @@ static WINAPI DWORD tt_AccConvertAclToAccess(void *acl, void *p2, void **access)
 
 static WINAPI DWORD tt_AccConvertSDToAccess(int type, void *sd, void **access, void **audit, void **o, void **g)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(HANDLE, int, void *, void **, void **, void **, void **)>("ConvertSecurityDescriptorToAccessW");
+    auto fn = ADV_FN("ConvertSecurityDescriptorToAccessW", DWORD (WINAPI *)(HANDLE, int, void *, void **, void **, void **, void **));
     return fn ? fn(nullptr, type, sd, access, audit, o, g) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -469,7 +466,7 @@ static bool resolve_trustee_to_sid(const void *trustee, HeapBuf<BYTE> &out_sid)
     }
     if (tr.TrusteeForm == 1 /* TRUSTEE_IS_NAME */) {
         if (!tr.ptstrName) return false;
-        auto fn = adv_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *)>("LookupAccountNameW");
+        auto fn = ADV_FN("LookupAccountNameW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *));
         if (!fn) return false;
         DWORD slen = 0, dlen = 0;
         int use = 0;
@@ -492,7 +489,7 @@ static WINAPI DWORD tt_AccGetAccessForTrustee(void *al, void *trustee, void *p3,
     void *sd = nullptr, *dacl = nullptr;
     DWORD err = alist_to_dacl_sd(al, false, &sd, &dacl);
     if (err != ERR_SUCCESS_) return err;
-    auto eff_fn = adv_fn<DWORD (WINAPI *)(void *, void *, DWORD *)>("GetEffectiveRightsFromAclW");
+    auto eff_fn = ADV_FN("GetEffectiveRightsFromAclW", DWORD (WINAPI *)(void *, void *, DWORD *));
     DWORD allow_m = 0;
     err = eff_fn ? eff_fn(dacl, trustee, &allow_m) : ERR_CALL_NOT_IMPL_;
     if (err != ERR_SUCCESS_) {
@@ -547,7 +544,7 @@ static WINAPI DWORD tt_AccGetExplicitEntries(void *al, void *p2, void *p3, void 
 static WINAPI DWORD tt_AccGetInheritanceSource(
     WCHAR *name, int type, DWORD si, BOOL container, GUID **guids, DWORD guid_cnt, void *acl, void *pfn, void *gm, void *out)
 {
-    auto fn = adv_fn<DWORD (WINAPI *)(WCHAR *, int, DWORD, BOOL, GUID **, DWORD, void *, void *, void *, void *)>("GetInheritanceSourceW");
+    auto fn = ADV_FN("GetInheritanceSourceW", DWORD (WINAPI *)(WCHAR *, int, DWORD, BOOL, GUID **, DWORD, void *, void *, void *, void *));
     return fn ? fn(name, type, si, container, guids, guid_cnt, acl, pfn, gm, out) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -555,7 +552,7 @@ static WINAPI DWORD tt_AccLookupAccountName(const WCHAR *sys, const WCHAR *name,
 {
     if (!name || !slen || !use || !tt_probe_write_obj(slen) || !tt_probe_write_obj(use))
         return ERR_INVALID_PARAMETER_;
-    auto fn = adv_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *)>("LookupAccountNameW");
+    auto fn = ADV_FN("LookupAccountNameW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *));
     if (!fn) return ERR_CALL_NOT_IMPL_;
     size_t dom_cap = 64;
     HeapBuf<WCHAR> dom;
@@ -584,7 +581,7 @@ static WINAPI DWORD tt_AccLookupAccountSid(const WCHAR *sys, void *sid, void *p3
         return ERR_INVALID_PARAMETER_;
     if (out_use && !tt_probe_write_obj(out_use)) return ERR_INVALID_PARAMETER_;
     *out_name = nullptr;
-    auto fn = adv_fn<BOOL (WINAPI *)(const WCHAR *, void *, WCHAR *, DWORD *, WCHAR *, DWORD *, int *)>("LookupAccountSidW");
+    auto fn = ADV_FN("LookupAccountSidW", BOOL (WINAPI *)(const WCHAR *, void *, WCHAR *, DWORD *, WCHAR *, DWORD *, int *));
     if (!fn) return ERR_CALL_NOT_IMPL_;
 
     DWORD nlen = 0, dlen = 0;
@@ -713,7 +710,7 @@ static WINAPI DWORD tt_AccSetEntriesInAList(ULONG cnt, void *entries, ULONG merg
 static WINAPI DWORD tt_AccTreeResetNamedSecurityInfo(
     WCHAR *name, int type, DWORD si, void *o, void *g, void *d, void *s, BOOL keep, void *fn, int prog, void *args)
 {
-    auto wfn = adv_fn<DWORD (WINAPI *)(WCHAR *, int, DWORD, void *, void *, void *, void *, BOOL, void *, int, void *)>("TreeResetNamedSecurityInfoW");
+    auto wfn = ADV_FN("TreeResetNamedSecurityInfoW", DWORD (WINAPI *)(WCHAR *, int, DWORD, void *, void *, void *, void *, BOOL, void *, int, void *));
     return wfn ? wfn(name, type, si, o, g, d, s, keep, fn, prog, args) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -785,7 +782,7 @@ static WINAPI DWORD tt_AccProvGetAllRights(const WCHAR *o, int t, const WCHAR *p
     if (!o) return ERR_INVALID_PARAMETER_;
     DWORD si = (a ? DACL_SI_ : 0u) | (au ? SACL_SI_ : 0u) | (ow ? OWNER_SI_ : 0u) | (gr ? GROUP_SI_ : 0u);
     if (!si) si = DACL_SI_;
-    auto fn = adv_fn<DWORD (WINAPI *)(const WCHAR *, int, DWORD, const WCHAR *, const WCHAR *, void **, void **, void **, void **)>("GetNamedSecurityInfoExW");
+    auto fn = ADV_FN("GetNamedSecurityInfoExW", DWORD (WINAPI *)(const WCHAR *, int, DWORD, const WCHAR *, const WCHAR *, void **, void **, void **, void **));
     return fn ? fn(o, t, si, nullptr, p, a, au, ow, gr) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -794,7 +791,7 @@ static WINAPI DWORD tt_AccProvHandleGetAllRights(HANDLE h, int t, const WCHAR *p
     if (!h) return ERR_INVALID_HANDLE_;
     DWORD si = (a ? DACL_SI_ : 0u) | (au ? SACL_SI_ : 0u) | (ow ? OWNER_SI_ : 0u) | (gr ? GROUP_SI_ : 0u);
     if (!si) si = DACL_SI_;
-    auto fn = adv_fn<DWORD (WINAPI *)(HANDLE, int, DWORD, const WCHAR *, const WCHAR *, void **, void **, void **, void **)>("GetSecurityInfoExW");
+    auto fn = ADV_FN("GetSecurityInfoExW", DWORD (WINAPI *)(HANDLE, int, DWORD, const WCHAR *, const WCHAR *, void **, void **, void **, void **));
     return fn ? fn(h, t, si, nullptr, p, a, au, ow, gr) : ERR_CALL_NOT_IMPL_;
 }
 
@@ -804,7 +801,7 @@ static WINAPI DWORD tt_AccProvGetTrusteesAccess(const WCHAR *o, int t, void *tr,
     void *dacl = nullptr, *sd = nullptr;
     DWORD err = tt_ntmarta_GetNamedSecurityInfoW(o, t, DACL_SI_, nullptr, nullptr, &dacl, nullptr, &sd);
     if (err != ERR_SUCCESS_) return err;
-    auto eff = adv_fn<DWORD (WINAPI *)(void *, void *, DWORD *)>("GetEffectiveRightsFromAclW");
+    auto eff = ADV_FN("GetEffectiveRightsFromAclW", DWORD (WINAPI *)(void *, void *, DWORD *));
     err = eff ? eff(dacl, tr, m) : ERR_CALL_NOT_IMPL_;
     if (sd) tt_LocalFree(sd);
     return err;
@@ -817,7 +814,7 @@ static WINAPI DWORD tt_AccProvHandleGetTrusteesAccess(HANDLE h, int t, void *tr,
     void *dacl = nullptr, *sd = nullptr;
     DWORD err = tt_ntmarta_GetSecurityInfo(h, t, DACL_SI_, nullptr, nullptr, &dacl, nullptr, &sd);
     if (err != ERR_SUCCESS_) return err;
-    auto eff = adv_fn<DWORD (WINAPI *)(void *, void *, DWORD *)>("GetEffectiveRightsFromAclW");
+    auto eff = ADV_FN("GetEffectiveRightsFromAclW", DWORD (WINAPI *)(void *, void *, DWORD *));
     err = eff ? eff(dacl, tr, m) : ERR_CALL_NOT_IMPL_;
     if (sd) tt_LocalFree(sd);
     return err;
@@ -887,7 +884,7 @@ static DWORD check_audited_from_sacl(void *sacl, void *tr, DWORD m, BOOL *s, BOO
     if (!tr || !s || !f || !tt_probe_write_obj(s) || !tt_probe_write_obj(f)) return ERR_INVALID_PARAMETER_;
     *s = FALSE;
     *f = FALSE;
-    auto fn = adv_fn<DWORD (WINAPI *)(void *, void *, DWORD *, DWORD *)>("GetAuditedPermissionsFromAclW");
+    auto fn = ADV_FN("GetAuditedPermissionsFromAclW", DWORD (WINAPI *)(void *, void *, DWORD *, DWORD *));
     if (!fn) return ERR_CALL_NOT_IMPL_;
     DWORD succ = 0, fail = 0;
     DWORD err = fn(sacl, tr, &succ, &fail);
@@ -987,14 +984,14 @@ static WINAPI DWORD tt_AccProvHandleRevokeAuditRights(HANDLE h, int t, const WCH
 static WINAPI DWORD tt_AccProvSetAccessRights(const WCHAR *o, int t, DWORD si, void *ow, void *gr, void *a, void *au, void *ov)
 {
     if (!o) return ERR_INVALID_PARAMETER_;
-    auto fn = adv_fn<DWORD (WINAPI *)(const WCHAR *, int, DWORD, const WCHAR *, void *, void *, const WCHAR *, const WCHAR *, void *)>("SetNamedSecurityInfoExW");
+    auto fn = ADV_FN("SetNamedSecurityInfoExW", DWORD (WINAPI *)(const WCHAR *, int, DWORD, const WCHAR *, void *, void *, const WCHAR *, const WCHAR *, void *));
     return fn ? fn(o, t, si, nullptr, a, au, (const WCHAR *)ow, (const WCHAR *)gr, ov) : ERR_CALL_NOT_IMPL_;
 }
 
 static WINAPI DWORD tt_AccProvHandleSetAccessRights(HANDLE h, int t, DWORD si, void *ow, void *gr, void *a, void *au, void *ov)
 {
     if (!h) return ERR_INVALID_HANDLE_;
-    auto fn = adv_fn<DWORD (WINAPI *)(HANDLE, int, DWORD, const WCHAR *, void *, void *, const WCHAR *, const WCHAR *, void *)>("SetSecurityInfoExW");
+    auto fn = ADV_FN("SetSecurityInfoExW", DWORD (WINAPI *)(HANDLE, int, DWORD, const WCHAR *, void *, void *, const WCHAR *, const WCHAR *, void *));
     return fn ? fn(h, t, si, nullptr, a, au, (const WCHAR *)ow, (const WCHAR *)gr, ov) : ERR_CALL_NOT_IMPL_;
 }
 

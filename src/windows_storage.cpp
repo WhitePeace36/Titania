@@ -64,6 +64,8 @@ template <class T>
 using HKEY_ws = void *;
 WINAPI long tt_com_apartment(void); /* src/misc.cpp */
 
+#define WS_BUILTIN(dll, name) \
+    ({ static void *tt_cached_slot_; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 #define WS_FN(dll, name, ...) \
     using name##_t = __VA_ARGS__; \
     static void *name##_slot_; \
@@ -1037,7 +1039,7 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
 
 static bool ws_has_package_identity()
 {
-    auto pkg_fn = (LONG (WINAPI *)(UINT32 *, WCHAR *))tt_builtin_lookup("kernelbase", "GetCurrentPackageFullName");
+    auto pkg_fn = (LONG (WINAPI *)(UINT32 *, WCHAR *))WS_BUILTIN("kernelbase", "GetCurrentPackageFullName");
     if (!pkg_fn) return false;
     UINT32 plen = 0;
     LONG pr = pkg_fn(&plen, nullptr);
@@ -1102,7 +1104,7 @@ static bool resolve_app_uri(const std::u16string &raw, std::u16string &out_win_p
         size_t slash = body.find(u'/');
         if (slash == std::u16string::npos) return false;
         rel = body.substr(slash + 1);
-        auto gmf = (DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+        auto gmf = (DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD))WS_BUILTIN("kernel32", "GetModuleFileNameW");
         if (!gmf) return false;
         std::vector<WCHAR> mbuf;
         size_t cap = 512;
@@ -1129,7 +1131,7 @@ static bool resolve_app_uri(const std::u16string &raw, std::u16string &out_win_p
         std::u16string bucket;
         for (char16_t c : bucket_raw) bucket.push_back((c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c);
         if (bucket == u"temp") {
-            auto gtp = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetTempPathW");
+            auto gtp = (DWORD (WINAPI *)(DWORD, WCHAR *))WS_BUILTIN("kernel32", "GetTempPathW");
             if (!gtp) return false;
             DWORD need = gtp(0, nullptr);
             if (!need) return false;
@@ -1149,7 +1151,7 @@ static bool resolve_app_uri(const std::u16string &raw, std::u16string &out_win_p
         } else if (bucket == u"local" || bucket == u"roaming" || bucket == u"localcache") {
             static const GUID kLocalAppData = { 0xf1b32785, 0x6fba, 0x4fcf, { 0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91 } };
             static const GUID kRoamingAppData = { 0x3eb685db, 0x65f9, 0x4cf6, { 0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d } };
-            auto gkf = (HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **))tt_builtin_lookup("shell32", "SHGetKnownFolderPath");
+            auto gkf = (HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **))WS_BUILTIN("shell32", "SHGetKnownFolderPath");
             if (!gkf) return false;
             WCHAR *kf = nullptr;
             if (FAILED(gkf(bucket == u"roaming" ? &kRoamingAppData : &kLocalAppData, 0, nullptr, &kf)) || !kf)
@@ -1195,15 +1197,15 @@ static HRESULT ws_http_fetch_to_ras(const std::u16string &url, IRandomAccessStre
         WCHAR *lpszUrlPath; DWORD dwUrlPathLength;
         WCHAR *lpszExtraInfo; DWORD dwExtraInfoLength;
     };
-    auto pCrack = (BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, UrlCompW_ *))tt_builtin_lookup("winhttp", "WinHttpCrackUrl");
-    auto pOpen = (HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("winhttp", "WinHttpOpen");
-    auto pConn = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, DWORD))tt_builtin_lookup("winhttp", "WinHttpConnect");
-    auto pReq = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD))tt_builtin_lookup("winhttp", "WinHttpOpenRequest");
-    auto pSend = (BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR))tt_builtin_lookup("winhttp", "WinHttpSendRequest");
-    auto pRecv = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("winhttp", "WinHttpReceiveResponse");
-    auto pQry = (BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR *, void *, DWORD *, DWORD *))tt_builtin_lookup("winhttp", "WinHttpQueryHeaders");
-    auto pRead = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *))tt_builtin_lookup("winhttp", "WinHttpReadData");
-    auto pClose = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("winhttp", "WinHttpCloseHandle");
+    auto pCrack = (BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, UrlCompW_ *))WS_BUILTIN("winhttp", "WinHttpCrackUrl");
+    auto pOpen = (HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD))WS_BUILTIN("winhttp", "WinHttpOpen");
+    auto pConn = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, DWORD))WS_BUILTIN("winhttp", "WinHttpConnect");
+    auto pReq = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD))WS_BUILTIN("winhttp", "WinHttpOpenRequest");
+    auto pSend = (BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR))WS_BUILTIN("winhttp", "WinHttpSendRequest");
+    auto pRecv = (BOOL (WINAPI *)(HANDLE, void *))WS_BUILTIN("winhttp", "WinHttpReceiveResponse");
+    auto pQry = (BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR *, void *, DWORD *, DWORD *))WS_BUILTIN("winhttp", "WinHttpQueryHeaders");
+    auto pRead = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *))WS_BUILTIN("winhttp", "WinHttpReadData");
+    auto pClose = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("winhttp", "WinHttpCloseHandle");
     if (!pCrack || !pOpen || !pConn || !pReq || !pSend || !pRecv || !pRead || !pClose) return E_FAIL;
 
     size_t ucap = 0;
@@ -1241,8 +1243,8 @@ static HRESULT ws_http_fetch_to_ras(const std::u16string &url, IRandomAccessStre
                     if (!raw_ct.empty()) out_ct = std::move(raw_ct);
                 }
             }
-            auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
-            auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
+            auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))WS_BUILTIN("ole32", "CreateStreamOnHGlobal");
+            auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOverStream");
             tt::IUnknown *stm = nullptr;
             if (create_hglob && create_ras && SUCCEEDED(create_hglob(nullptr, TRUE, &stm)) && stm) {
                 auto *srw = static_cast<IStmRW_ws *>(stm);
@@ -1347,7 +1349,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else if (!file_path.empty()) {
             auto create_on_file = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))
-                tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
+                WS_BUILTIN("shcore", "CreateRandomAccessStreamOnFile");
             if (!create_on_file) {
                 auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_FAIL);
                 if (!res_op) return E_OUTOFMEMORY;
@@ -1425,8 +1427,8 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
-        auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
+        auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))WS_BUILTIN("ole32", "CreateStreamOnHGlobal");
+        auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOverStream");
         if (!create_hglob || !create_ras) return E_FAIL;
         tt::IUnknown *stm = nullptr;
         HRESULT hr = create_hglob(nullptr, TRUE, &stm);
@@ -1474,7 +1476,7 @@ struct RasRefFactory final : tt::IActivationFactory {
             const WCHAR *buf = tt_hstring_buffer(hp, &len);
             std::u16string path;
             if (buf && len) path.assign((const char16_t *)buf, len);
-            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
             if (del) del(hp);
             if (path.empty()) return E_INVALIDARG;
             std::u16string ct = ws_content_type_for_path(path);
@@ -1510,7 +1512,7 @@ struct RasRefFactory final : tt::IActivationFactory {
             const WCHAR *buf = tt_hstring_buffer(hu, &len);
             std::u16string raw;
             if (buf && len) raw.assign((const char16_t *)buf, len);
-            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
             if (del) del(hu);
             if (raw.empty()) return E_INVALIDARG;
             std::u16string win_path;
@@ -1703,7 +1705,7 @@ static WINAPI HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const 
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
     if (outer && *riid != IID_IUnknown) return CLASS_E_NOAGGREGATION_;
-    auto fn = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("ole32", "CoCreateInstance");
+    auto fn = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))WS_BUILTIN("ole32", "CoCreateInstance");
     if (!fn) return E_FAIL;
     return fn(&clsid, outer, 1 /* CLSCTX_INPROC_SERVER */, riid, ppv);
 }
@@ -1898,7 +1900,7 @@ static bool ws_extract_storage_item_path(tt::IInspectable *obj, std::u16string &
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(hp, &len);
     if (buf && len) out.assign((const char16_t *)buf, len);
-    auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+    auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
     if (del) del(hp);
     return !out.empty();
 }
@@ -2250,8 +2252,8 @@ struct StorageItemObj final : IStorageItem_ws {
             if (shnd) {
                 if (!tt::com_addref_safe(shnd)) return E_FAIL;
                 refs.hold(shnd, [](void *x) { tt::com_release_safe(static_cast<IStreamedFileDataRequestedHandler_ws *>(x)); });
-                auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
-                auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
+                auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))WS_BUILTIN("ole32", "CreateStreamOnHGlobal");
+                auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOverStream");
                 tt::IUnknown *hstm = nullptr;
                 IRandomAccessStream_ *ras = nullptr;
                 HRESULT hr = (create_hglob && create_ras) ? create_hglob(nullptr, TRUE, &hstm) : E_FAIL;
@@ -2290,7 +2292,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 HRESULT hr = E_FAIL;
                 if ((tt_file_url_to_win_path(ob->suri, &ob->wp, nullptr, &is_file) && is_file && !ob->wp.empty()) ||
                     resolve_app_uri(ob->suri, ob->wp)) {
-                    auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
+                    auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOnFile");
                     hr = open_fn ? open_fn((const WCHAR *)ob->wp.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
                 } else if (ob->lo.rfind(u"http://", 0) == 0 || ob->lo.rfind(u"https://", 0) == 0) {
                     std::u16string ct;
@@ -2302,7 +2304,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(SUCCEEDED(hr) ? ras : nullptr, hr, IID_IAsyncOp_Ras_ws,
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStream>"));
             }
-            auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
+            auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOnFile");
             tt::IInspectable *ras = nullptr;
             HRESULT hr = open_fn ? open_fn((const WCHAR *)ob->cur.c_str(), (DWORD)accessMode, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
             if (ras) refs.hold(ras, [](void *x) { tt::com_release_safe(static_cast<tt::IInspectable *>(x)); });
@@ -2318,7 +2320,7 @@ struct StorageItemObj final : IStorageItem_ws {
             {
                 std::u16string cur;
                 { tt::ScopedLock lk(p->mu); cur = p->path; }
-                auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
+                auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOnFile");
                 hr = open_fn ? open_fn((const WCHAR *)cur.c_str(), 1u /* ReadWrite */, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
             }
             StorageStreamTransactionWsObj *tx = (SUCCEEDED(hr) && ras) ? new (std::nothrow) StorageStreamTransactionWsObj(ras) : nullptr;
@@ -2354,7 +2356,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 ? tt_win_unique_sibling_path(dst_dir, desired, false)
                 : (dst_dir.back() == u'\\' || dst_dir.back() == u'/' ? dst_dir + desired : dst_dir + u"\\" + desired);
             if (is_move) {
-                auto mv = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "MoveFileExW");
+                auto mv = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))WS_BUILTIN("kernel32", "MoveFileExW");
                 HRESULT hr = E_FAIL;
                 if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? 1u : 0u)) {
                     size_t sep = dst_path.find_last_of(u"\\/");
@@ -2373,7 +2375,7 @@ struct StorageItemObj final : IStorageItem_ws {
             auto cp = tt_copy_file_over;
             if (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? FALSE : TRUE)) {
                 struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
-                auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+                auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
                 DWORD a = 0x20u; int64_t cr = 0;
                 if (gx && gx((const WCHAR *)dst_path.c_str(), 0, &fad)) {
                     a = fad.attrs; cr = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
@@ -2428,7 +2430,7 @@ struct StorageItemObj final : IStorageItem_ws {
             std::u16string dst_path, src_path;
             if (!ws_extract_storage_item_path(dst, dst_path)) return E_INVALIDARG;
             { tt::ScopedLock lk(p->mu); src_path = p->path; }
-            auto mv = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "MoveFileExW");
+            auto mv = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))WS_BUILTIN("kernel32", "MoveFileExW");
             HRESULT hr = E_FAIL;
             if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), 1u)) {
                 size_t sep = dst_path.find_last_of(u"\\/");
@@ -2470,8 +2472,8 @@ struct StorageItemObj final : IStorageItem_ws {
             { tt::ScopedLock lk(p->mu); dir = p->path; }
             std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, false) : join_dir(dir, child);
             DWORD disp = (opt == 1) ? 2u : (opt == 3) ? 4u : 1u;
-            auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))WS_BUILTIN("kernel32", "CreateFileW");
+            auto ch = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "CloseHandle");
             HANDLE h = cf ? cf((const WCHAR *)full.c_str(), 0xC0000000u, 7u, nullptr, disp, 0x80u, nullptr) : (HANDLE)(intptr_t)-1;
             if (!h || h == (HANDLE)(intptr_t)-1) {
                 DWORD e = tt_get_last_error();
@@ -2502,12 +2504,12 @@ struct StorageItemObj final : IStorageItem_ws {
             { tt::ScopedLock lk(p->mu); dir = p->path; }
             std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, true) : join_dir(dir, child);
             if (opt == 1) tt_win_delete_dir_tree(full);
-            auto cd = (BOOL (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateDirectoryW");
+            auto cd = (BOOL (WINAPI *)(const WCHAR *, void *))WS_BUILTIN("kernel32", "CreateDirectoryW");
             BOOL ok = cd ? cd((const WCHAR *)full.c_str(), nullptr) : FALSE;
             DWORD err = ok ? 0 : tt_get_last_error();
             bool open_existing_dir = false;
             if (!ok && opt == 3 && err == 183) {
-                auto ga = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+                auto ga = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
                 DWORD a = ga ? ga((const WCHAR *)full.c_str()) : 0xFFFFFFFFu;
                 open_existing_dir = (a != 0xFFFFFFFFu && (a & 0x10u) != 0);
             }
@@ -2541,7 +2543,7 @@ struct StorageItemObj final : IStorageItem_ws {
                                 : (want_kind == 2) ? u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"
                                                    : u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.IStorageItem>";
             struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
-            auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+            auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
             if (!gx || !gx((const WCHAR *)full.c_str(), 0, &fad)) {
                 DWORD e = tt_get_last_error();
                 return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, cls));
@@ -2571,9 +2573,9 @@ struct StorageItemObj final : IStorageItem_ws {
                 WCHAR fileName[260];
                 WCHAR altName[14];
             };
-            auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
-            auto fn = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "FindNextFileW");
-            auto fc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
+            auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))WS_BUILTIN("kernel32", "FindFirstFileW");
+            auto fn = (BOOL (WINAPI *)(HANDLE, void *))WS_BUILTIN("kernel32", "FindNextFileW");
+            auto fc = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "FindClose");
             std::vector<tt::IInspectable *> found;
             if (ff && fn && fc) {
                 std::u16string pat = join_dir(dir, u"*");
@@ -2708,7 +2710,7 @@ struct StorageItemObj final : IStorageItem_ws {
         std::u16string new_path = (option == 0)
             ? tt_win_unique_sibling_path(parent, desired, is_folder)
             : (parent.empty() ? desired : (parent + u"\\" + desired));
-        auto move_ex = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "MoveFileExW");
+        auto move_ex = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))WS_BUILTIN("kernel32", "MoveFileExW");
         HRESULT res_hr = E_FAIL;
         if (move_ex) {
             DWORD flags = (option == 1 /* ReplaceExisting */) ? 1u /* MOVEFILE_REPLACE_EXISTING */ : 0u;
@@ -2740,7 +2742,7 @@ struct StorageItemObj final : IStorageItem_ws {
             if (tt_win_delete_dir_tree(cur_path)) res_hr = S_OK;
             else { DWORD err = tt_get_last_error(); res_hr = hr_from_win32(err ? err : 2); }
         } else {
-            auto del_file = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "DeleteFileW");
+            auto del_file = (BOOL (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "DeleteFileW");
             if (del_file && del_file((const WCHAR *)cur_path.c_str())) res_hr = S_OK;
             else { DWORD err = tt_get_last_error(); res_hr = hr_from_win32(err ? err : 2); }
         }
@@ -2753,7 +2755,7 @@ struct StorageItemObj final : IStorageItem_ws {
         std::u16string cur_path;
         { tt::ScopedLock lk(mu); cur_path = path; }
         struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
-        auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+        auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
         if (!get_attr_ex || !get_attr_ex((const WCHAR *)cur_path.c_str(), 0, &fad)) {
             DWORD err = tt_get_last_error();
             return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(
@@ -2838,7 +2840,7 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
         if (FAILED(hr)) return hr;
         hr = tt_hstring_create(items[i].second.c_str(), &cur->Metadata);
         if (FAILED(hr)) {
-            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
             if (del && cur->Token) del(cur->Token);
             cur->Token = nullptr;
         }
@@ -2872,7 +2874,7 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
         size_t bytes = 0;
         if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_mem_writable(out, bytes))
             return E_POINTER;
-        auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+        auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
         size_t start = 0, take = 0;
         {
             tt::ScopedLock lk(mu);
@@ -2940,7 +2942,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         if (FAILED(hr)) return hr;
         hr = tt_hstring_create(items[index].second.c_str(), &item->Metadata);
         if (FAILED(hr)) {
-            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
             if (del && item->Token) del(item->Token);
             item->Token = nullptr;
         }
@@ -2981,7 +2983,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         }
         if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
         if (!cap || start == items.size()) return S_OK;
-        auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+        auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
         uint32_t n = 0;
         for (size_t i = start; i < items.size() && n < cap; ++i, ++n) {
             out[n].Token = nullptr; out[n].Metadata = nullptr;
@@ -3034,7 +3036,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(hp, &len);
         if (buf && len) out.assign((const char16_t *)buf, len);
-        auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+        auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
         if (del) del(hp);
         return !out.empty();
     }
@@ -3068,7 +3070,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
                             : (want_kind == 2) ? u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"
                                                : u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.IStorageItem>";
         struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
-        auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+        auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
         if (!get_attr_ex || !get_attr_ex((const WCHAR *)path.c_str(), 0, &fad)) {
             DWORD err = tt_get_last_error();
             return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(err ? err : 2), op_iid, cls));
@@ -3325,8 +3327,8 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        auto create_item = (HRESULT (WINAPI *)(const void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHCreateItemFromIDList");
-        auto il_free = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree");
+        auto create_item = (HRESULT (WINAPI *)(const void *, const GUID *, void **))WS_BUILTIN("shell32", "SHCreateItemFromIDList");
+        auto il_free = (void (WINAPI *)(void *))WS_BUILTIN("shell32", "ILFree");
         auto *items = new (std::nothrow) std::vector<IShellItem_ws *>;
         if (!items) return E_OUTOFMEMORY;
         refs.hold(items, [](void *p) { delete static_cast<std::vector<IShellItem_ws *> *>(p); });
@@ -3481,7 +3483,7 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
-        auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+        auto fn = (HRESULT (WINAPI *)(const GUID *, void **))WS_BUILTIN("propsys", "PSCreateMemoryPropertyStore");
         return fn ? fn(riid, ppv) : E_FAIL;
     }
     HRESULT WINAPI GetPropertyDescriptionList(const void *keyType, const GUID *riid, void **ppv) override
@@ -3491,7 +3493,7 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
         if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
         if (keyType && !tt_mem_readable(keyType, sizeof(PROPERTYKEY_ws))) return E_INVALIDARG;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, const GUID *, void **))
-            tt_builtin_lookup("propsys", "PSGetPropertyDescriptionListFromString");
+            WS_BUILTIN("propsys", "PSGetPropertyDescriptionListFromString");
         return fn ? fn((const WCHAR *)u"prop:", riid, ppv) : E_FAIL;
     }
     HRESULT WINAPI GetAttributes(DWORD, ULONG, ULONG *psfgaoAttribs) override
@@ -3542,7 +3544,7 @@ struct TaskAddDocObj final : IRunnableTask_ws {
     {
         state.store(1 /* RUNNING */, std::memory_order_release);
         if (!path.empty()) {
-            auto add_fn = (void (WINAPI *)(UINT, const void *))tt_builtin_lookup("shell32", "SHAddToRecentDocs");
+            auto add_fn = (void (WINAPI *)(UINT, const void *))WS_BUILTIN("shell32", "SHAddToRecentDocs");
             if (add_fn) add_fn(3 /* SHARD_PATHW */, path.c_str());
         }
         state.store(4 /* FINISHED */, std::memory_order_release);
@@ -3670,7 +3672,7 @@ static void ensure_ws_critical_sections(WsGlobals *g)
     if (!g || g_ws_cs_init.load(std::memory_order_acquire) == 2) return;
     tt::ScopedLock lk(g_ws_state_mu);
     if (g_ws_cs_init.load(std::memory_order_relaxed) == 2) return;
-    auto init_cs = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "InitializeCriticalSection");
+    auto init_cs = (void (WINAPI *)(void *))WS_BUILTIN("kernel32", "InitializeCriticalSection");
     if (init_cs) {
         init_cs(g->csIconCache);
         init_cs(g->csSCN);
@@ -3684,7 +3686,7 @@ static DWORD *ensure_ws_tls_slot(DWORD *slot)
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
         tt::ScopedLock lk(g_ws_state_mu);
         if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0xFFFFFFFFu) {
-            auto tls_alloc = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "TlsAlloc");
+            auto tls_alloc = (DWORD (WINAPI *)(void))WS_BUILTIN("kernel32", "TlsAlloc");
             if (tls_alloc) __atomic_store_n(slot, tls_alloc(), __ATOMIC_RELEASE);
         }
     }
@@ -3700,7 +3702,7 @@ static WINAPI HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, c
     if (!read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
 
     struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
-    auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
     if (!get_attr_ex || !get_attr_ex((const WCHAR *)path.c_str(), 0 /* GetFileExInfoStandard */, &fad)) {
         DWORD err = tt_get_last_error();
         return hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
@@ -3790,7 +3792,7 @@ static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, 
         return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, op_iid, op_cls));
     }
     struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
-    auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
     if (!gx || !gx((const WCHAR *)full.c_str(), 0, &fad)) {
         DWORD e = tt_get_last_error();
         return ws_publish_com(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, op_cls));
@@ -3872,7 +3874,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             uint32_t len = 0;
             const WCHAR *buf = tt_hstring_buffer(hu, &len);
             if (buf && len) raw.assign((const char16_t *)buf, len);
-            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
             if (del) del(hu);
             return raw.empty() ? E_INVALIDARG : S_OK;
         }
@@ -3897,7 +3899,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             hr = tt_hstring_create(win_path.c_str(), &hp);
             if (FAILED(hr) || !hp) return FAILED(hr) ? hr : E_OUTOFMEMORY;
             hr = get_storage_item_from_path_async(hp, false, op);
-            auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
             if (del) del(hp);
             return hr;
         }
@@ -4097,7 +4099,7 @@ static WINAPI HRESULT tt_ws_DllGetClassObject(const GUID *clsid, const GUID *rii
     *ppv = nullptr;
     if (!clsid || !riid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(riid, sizeof(*riid)))
         return E_INVALIDARG;
-    auto sh_gco = (HRESULT (WINAPI *)(const GUID *, const GUID *, void **))tt_builtin_lookup("shell32", "DllGetClassObject");
+    auto sh_gco = (HRESULT (WINAPI *)(const GUID *, const GUID *, void **))WS_BUILTIN("shell32", "DllGetClassObject");
     if (sh_gco) {
         HRESULT hr = sh_gco(clsid, riid, ppv);
         if (SUCCEEDED(hr)) return hr;
@@ -4583,8 +4585,8 @@ static WINAPI HRESULT tt_ws_GetFindDataForPath(const WCHAR *pszPath, void *pfd)
     size_t len = 0;
     if (!pszPath || !tt_safe_wcsnlen(pszPath, 32768, &len) || len == 0 || len == 32768) return E_INVALIDARG;
     if (!pfd || !tt_mem_writable(pfd, 592 /* sizeof(WIN32_FIND_DATAW) */)) return E_POINTER;
-    auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
-    auto fc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
+    auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))WS_BUILTIN("kernel32", "FindFirstFileW");
+    auto fc = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "FindClose");
     if (!ff || !fc) return E_FAIL;
     std::u16string path_copy((const char16_t *)pszPath, len);
     HANDLE h = ff((const WCHAR *)path_copy.c_str(), pfd);
@@ -5053,7 +5055,7 @@ static WINAPI HRESULT tt_ws_STORAGE_GetShellItemFromStorageItem(tt::IUnknown *pS
     const WCHAR *buf = tt_hstring_buffer(hp, &len);
     std::u16string path;
     if (buf && len) path.assign((const char16_t *)buf, len);
-    auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
+    auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
     if (del) del(hp);
     if (path.empty()) return E_INVALIDARG;
     return tt_ws_SHCreateItemFromParsingName((const WCHAR *)path.c_str(), nullptr, &iid, ppv);
@@ -5166,7 +5168,7 @@ static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForToken(const WC
     *pfAccess = FALSE;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
-    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
     if (get_attr && get_attr((const WCHAR *)path.c_str()) != 0xFFFFFFFFu) *pfAccess = TRUE;
     return S_OK;
 }
@@ -5207,7 +5209,7 @@ static WINAPI HRESULT tt_ws_GetFindDataFromFileInformationByHandle(HANDLE hFile,
         DWORD nLinks;
         DWORD idxHi, idxLo;
     } bhfi = {};
-    auto get_info = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "GetFileInformationByHandle");
+    auto get_info = (BOOL (WINAPI *)(HANDLE, void *))WS_BUILTIN("kernel32", "GetFileInformationByHandle");
     if (!get_info || !get_info(hFile, &bhfi)) {
         DWORD err = tt_get_last_error();
         return tt_windows_storage::hr_from_win32(err ? err : ERROR_INVALID_HANDLE);
@@ -5315,7 +5317,7 @@ static WINAPI HRESULT tt_ws_StorageItemHelpers_IsSupportedRemovablePath(const WC
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.size() < 2 || path[1] != u':') return E_INVALIDARG;
     WCHAR root[4] = { (WCHAR)path[0], (WCHAR)u':', (WCHAR)u'\\', 0 };
-    auto get_dt = (UINT (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetDriveTypeW");
+    auto get_dt = (UINT (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetDriveTypeW");
     if (get_dt && get_dt(root) == 2 /* DRIVE_REMOVABLE */) *pfSupported = TRUE;
     return S_OK;
 }
@@ -5329,7 +5331,7 @@ static WINAPI BOOL tt_ws_HideExtension(const WCHAR *pszPath)
     std::u16string ext = tt_windows_storage::lower_u16(path.substr(dot));
     if (ext == u".lnk" || ext == u".pif" || ext == u".url") return TRUE;
     DWORD hide = 1, cb = sizeof(hide), type = 0;
-    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))WS_BUILTIN("advapi32", "RegGetValueW");
     if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */,
                          (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
                          (const WCHAR *)u"HideFileExt", 0x10 /* RRF_RT_REG_DWORD */, &type, &hide, &cb) == 0) {
@@ -5371,7 +5373,7 @@ static WINAPI BOOL tt_ws_NeverProvidedByJunction(const WCHAR *pszPath)
 {
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return FALSE;
-    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
     if (!get_attr) return TRUE;
     DWORD a = get_attr((const WCHAR *)path.c_str());
     if (a == 0xFFFFFFFFu) return TRUE;
@@ -5409,8 +5411,8 @@ static WINAPI HRESULT tt_ws_GetInfoForFileInUse(const WCHAR *pszPath, void *pInf
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (!pInfo || !tt_mem_writable(pInfo, sizeof(void *))) return E_POINTER;
     *(void **)pInfo = nullptr;
-    auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
-    auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))WS_BUILTIN("kernel32", "CreateFileW");
+    auto ch = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "CloseHandle");
     if (!cf || !ch) return E_FAIL;
     HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000u /* GENERIC_READ */, 0 /* exclusive */, nullptr, 3 /* OPEN_EXISTING */, 0x80u, nullptr);
     if (h == (HANDLE)(intptr_t)-1) {
@@ -5426,7 +5428,7 @@ static WINAPI HRESULT tt_ws_GetCachedFileUpdateInformation(const WCHAR *pszPath,
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (!pInfo || !tt_mem_writable(pInfo, sizeof(DWORD))) return E_POINTER;
     *(DWORD *)pInfo = 0;
-    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
     if (!get_attr || get_attr((const WCHAR *)path.c_str()) == 0xFFFFFFFFu) {
         DWORD err = tt_get_last_error();
         return tt_windows_storage::hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
@@ -5442,7 +5444,7 @@ static WINAPI HRESULT tt_ws_CheckSmartScreenWithAltFile(HWND hwnd, const WCHAR *
         std::u16string alt;
         if (!tt_windows_storage::read_wstr(pszAltFile, alt)) return E_INVALIDARG;
     }
-    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    auto get_attr = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
     if (get_attr && get_attr((const WCHAR *)file.c_str()) == 0xFFFFFFFFu) {
         DWORD err = tt_get_last_error();
         return tt_windows_storage::hr_from_win32(err ? err : 2 /* ERROR_FILE_NOT_FOUND */);
@@ -5600,7 +5602,7 @@ static WINAPI HRESULT tt_ws_STORAGE_MakeDestinationItem(tt::IUnknown *pItem, tt:
 static WINAPI BOOL tt_ws_AssocShouldProcessUseAppToAppLaunching(DWORD dwFlags)
 {
     UINT32 len = 0;
-    auto get_pkg = (LONG (WINAPI *)(UINT32 *, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentPackageFullName");
+    auto get_pkg = (LONG (WINAPI *)(UINT32 *, WCHAR *))WS_BUILTIN("kernel32", "GetCurrentPackageFullName");
     if (get_pkg && get_pkg(&len, nullptr) == 122 /* ERROR_INSUFFICIENT_BUFFER */) return (dwFlags & 1u) != 0;
     return FALSE;
 }
@@ -5622,7 +5624,7 @@ static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **
     WCHAR *buf = sbo;
     std::vector<WCHAR> heap_buf;
     DWORD cb = sizeof(sbo), type = 0;
-    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))WS_BUILTIN("advapi32", "RegGetValueW");
     LONG rc = reg_gv ? reg_gv((HKEY_ws)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)sub.c_str(),
                               (const WCHAR *)u"ProgId", 2 /* RRF_RT_REG_SZ */, &type, buf, &cb) : -1;
     while (reg_gv && rc == 234 /* ERROR_MORE_DATA */ && cb > 0) {
@@ -5693,7 +5695,7 @@ static WINAPI HRESULT tt_ws_RegistryVerbs_GetHandlerMultiSelectModel(HKEY_ws hke
     if (pszVerb && !tt_windows_storage::read_wstr(pszVerb, sub, 256)) return E_INVALIDARG;
     WCHAR val[64] = {};
     DWORD cb = sizeof(val), type = 0;
-    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))WS_BUILTIN("advapi32", "RegGetValueW");
     if (reg_gv && reg_gv(hkey, sub.empty() ? nullptr : (const WCHAR *)sub.c_str(),
                          (const WCHAR *)u"MultiSelectModel", 2 /* RRF_RT_REG_SZ */, &type, val, &cb) == 0 && val[0]) {
         std::u16string lo = tt_windows_storage::lower_u16((const char16_t *)val);
@@ -5729,12 +5731,12 @@ static WINAPI BOOL tt_ws_IsNameListedUnderKey(const WCHAR *pszName, HKEY_ws hkey
 {
     std::u16string name;
     if (!hkey || !tt_windows_storage::read_wstr(pszName, name, 256) || name.empty()) return FALSE;
-    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))WS_BUILTIN("advapi32", "RegGetValueW");
     DWORD cb = 0;
     if (reg_gv && reg_gv(hkey, nullptr, (const WCHAR *)name.c_str(), 0xFFFF /* RRF_RT_ANY */, nullptr, nullptr, &cb) == 0)
         return TRUE;
-    auto reg_open = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, DWORD, DWORD, HKEY_ws *))tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto reg_close = (LONG (WINAPI *)(HKEY_ws))tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto reg_open = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, DWORD, DWORD, HKEY_ws *))WS_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto reg_close = (LONG (WINAPI *)(HKEY_ws))WS_BUILTIN("advapi32", "RegCloseKey");
     HKEY_ws sub = nullptr;
     if (reg_open && reg_open(hkey, (const WCHAR *)name.c_str(), 0, 0x20019 /* KEY_READ */, &sub) == 0 && sub) {
         if (reg_close) reg_close(sub);
@@ -5812,7 +5814,7 @@ static WINAPI BOOL tt_ws_IsLibraryCreatedByPolicy(const WCHAR *pszPath)
 static WINAPI BOOL tt_ws_IsLibraryPolicyEnabled(DWORD dwPolicy)
 {
     DWORD val = 0, cb = sizeof(val), type = 0;
-    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto reg_gv = (LONG (WINAPI *)(HKEY_ws, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))WS_BUILTIN("advapi32", "RegGetValueW");
     if (reg_gv && reg_gv((HKEY_ws)(uintptr_t)0x80000002u /* HKLM */,
                          (const WCHAR *)u"Software\\Policies\\Microsoft\\Windows\\Explorer",
                          (const WCHAR *)u"EnableLibraryPolicies", 0x10 /* RRF_RT_REG_DWORD */, &type, &val, &cb) == 0) {
@@ -6018,7 +6020,7 @@ static WINAPI HRESULT tt_ws_CPrivateProfileCache_Save(const WCHAR *pszFile)
 {
     std::u16string file;
     if (pszFile && !tt_windows_storage::read_wstr(pszFile, file)) return E_INVALIDARG;
-    auto wp = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))tt_builtin_lookup("kernel32", "WritePrivateProfileStringW");
+    auto wp = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *))WS_BUILTIN("kernel32", "WritePrivateProfileStringW");
     if (wp && !file.empty()) wp(nullptr, nullptr, nullptr, (const WCHAR *)file.c_str());
     return S_OK;
 }
@@ -6067,7 +6069,7 @@ static WINAPI int tt_ws_SHSysErrorMessageBox(HWND hwnd, const WCHAR *pszTitle, U
         if (!tt_windows_storage::read_wstr(pszArg, a, 1024)) return 0;
     }
     WCHAR msg[256] = {};
-    auto fm = (DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))tt_builtin_lookup("kernel32", "FormatMessageW");
+    auto fm = (DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))WS_BUILTIN("kernel32", "FormatMessageW");
     if (fm) fm(0x1000u /* FORMAT_MESSAGE_FROM_SYSTEM */ | 0x200u /* IGNORE_INSERTS */, nullptr, dwErr, 0, msg, 256, nullptr);
     return 1 /* IDOK */;
 }

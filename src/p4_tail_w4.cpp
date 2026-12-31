@@ -77,11 +77,8 @@ static inline void w4_hold_com(tt::CallRefs &refs, T *p)
     });
 }
 
-template <typename Fn>
-static inline Fn w4_api(const char *dll, const char *name)
-{
-    return (Fn)tt_builtin_lookup(dll, name);
-}
+#define W4_API(dll, name, ...) \
+    ({ static void *tt_cached_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 
 static inline std::string w4_acp_to_u8(const std::string &s)
 {
@@ -291,7 +288,7 @@ static HRESULT wminet_bless_impl(tt::IUnknown *pUnk, BSTR strUser, BSTR strPassw
     if (strAuthority && !tt_safe_cwcsnlen(strAuthority, SIZE_MAX, nullptr)) return E_INVALIDARG;
     if (impLevel > 4u || authLevel > 6u) return E_INVALIDARG;
     typedef HRESULT (WINAPI *set_blanket_t)(void *, DWORD, DWORD, LPCWSTR, DWORD, DWORD, void *, DWORD);
-    auto fn = w4_api<set_blanket_t>("ole32", "CoSetProxyBlanket");
+    auto fn = W4_API("ole32", "CoSetProxyBlanket", set_blanket_t);
     if (fn) {
         HRESULT hr = fn(pUnk, 0xFFFFFFFFu /* RPC_C_AUTHN_DEFAULT */,
                         0xFFFFFFFFu /* RPC_C_AUTHZ_DEFAULT */,
@@ -1368,8 +1365,8 @@ static WINAPI HRESULT tt_wminet_ResetSecurity(HANDLE hToken)
     if (!hToken) return S_OK;
     typedef BOOL (WINAPI *set_tt_t)(HANDLE *, HANDLE);
     typedef BOOL (WINAPI *close_h_t)(HANDLE);
-    auto set_tt = w4_api<set_tt_t>("advapi32", "SetThreadToken");
-    auto close_h = w4_api<close_h_t>("kernel32", "CloseHandle");
+    auto set_tt = W4_API("advapi32", "SetThreadToken", set_tt_t);
+    auto close_h = W4_API("kernel32", "CloseHandle", close_h_t);
     BOOL ok = set_tt ? set_tt(nullptr, hToken) : TRUE;
     DWORD err = ok ? 0u : tt_get_last_error();
     if (close_h) close_h(hToken);
@@ -1384,15 +1381,15 @@ static WINAPI HRESULT tt_wminet_SetSecurity(BOOL *pNeedToReset, HANDLE *pHandle)
     typedef HANDLE (WINAPI *cur_thr_t)(void);
     typedef BOOL (WINAPI *open_tt_t)(HANDLE, DWORD, BOOL, HANDLE *);
     typedef BOOL (WINAPI *set_tt_t)(HANDLE *, HANDLE);
-    auto cur_thr = w4_api<cur_thr_t>("kernel32", "GetCurrentThread");
-    auto open_tt = w4_api<open_tt_t>("advapi32", "OpenThreadToken");
-    auto set_tt = w4_api<set_tt_t>("advapi32", "SetThreadToken");
+    auto cur_thr = W4_API("kernel32", "GetCurrentThread", cur_thr_t);
+    auto open_tt = W4_API("advapi32", "OpenThreadToken", open_tt_t);
+    auto set_tt = W4_API("advapi32", "SetThreadToken", set_tt_t);
     if (!cur_thr || !open_tt) return S_OK;
     HANDLE tok = nullptr;
     if (open_tt(cur_thr(), 0x000Cu /* TOKEN_IMPERSONATE | TOKEN_QUERY */, TRUE, &tok) && tok) {
         if (set_tt && !set_tt(nullptr, nullptr)) {
             DWORD err = tt_get_last_error();
-            auto close_h = w4_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto close_h = W4_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
             if (close_h) close_h(tok);
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
@@ -1444,8 +1441,8 @@ static WINAPI DWORD tt_wminet_VerifyClientKey(void)
 {
     typedef LONG (WINAPI *reg_open_t)(HKEY, LPCWSTR, DWORD, DWORD, HKEY *);
     typedef LONG (WINAPI *reg_close_t)(HKEY);
-    auto ropen = w4_api<reg_open_t>("advapi32", "RegOpenKeyExW");
-    auto rclose = w4_api<reg_close_t>("advapi32", "RegCloseKey");
+    auto ropen = W4_API("advapi32", "RegOpenKeyExW", reg_open_t);
+    auto rclose = W4_API("advapi32", "RegCloseKey", reg_close_t);
     if (ropen && rclose) {
         HKEY hk = nullptr;
         if (ropen((HKEY)(uintptr_t)0x80000002u /* HKLM */,
@@ -2778,7 +2775,7 @@ static HRESULT wia_write_mdtc_file_impl(MINIDRV_TRANSFER_CONTEXT_ *pmdtc)
     if (tc.lItemSize == 0) return S_OK;
     if (!tc.pTransferBuffer || !tt_mem_readable(tc.pTransferBuffer, (size_t)tc.lItemSize)) return E_INVALIDARG;
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    auto wf = w4_api<wf_t>("kernel32", "WriteFile");
+    auto wf = W4_API("kernel32", "WriteFile", wf_t);
     if (!wf) return E_FAIL;
     size_t off = 0, total = (size_t)tc.lItemSize;
     while (off < total) {
@@ -2948,7 +2945,7 @@ static bool atm_dc_live(HDC hDC)
 {
     if (!hDC) return false;
     typedef DWORD (WINAPI *got_t)(HGDIOBJ);
-    auto got = w4_api<got_t>("gdi32", "GetObjectType");
+    auto got = W4_API("gdi32", "GetObjectType", got_t);
     if (!got) return true;
     DWORD saved = tt_get_last_error();
     DWORD t = got(hDC);
@@ -2961,7 +2958,7 @@ static HGDIOBJ atm_dc_cur_font(HDC hDC)
 {
     if (!hDC) return nullptr;
     typedef HGDIOBJ (WINAPI *gco_t)(HDC, UINT);
-    auto gco = w4_api<gco_t>("gdi32", "GetCurrentObject");
+    auto gco = W4_API("gdi32", "GetCurrentObject", gco_t);
     if (!gco) return nullptr;
     DWORD saved = tt_get_last_error();
     HGDIOBJ f = gco(hDC, 6u /* OBJ_FONT */);
@@ -3040,7 +3037,7 @@ static std::string atm_dc_menu_name(HDC hDC)
     }
     if (hDC) {
         typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
-        auto gtfw = w4_api<gtfw_t>("gdi32", "GetTextFaceW");
+        auto gtfw = W4_API("gdi32", "GetTextFaceW", gtfw_t);
         if (gtfw) {
             WCHAR face[128] = {0};
             if (gtfw(hDC, 128, face) > 0 && face[0]) {
@@ -3478,13 +3475,13 @@ static WINAPI HGDIOBJ tt_ATMSelectObject(HDC hDC, HGDIOBJ hObj, DWORD dwFlags)
     HGDIOBJ prev = nullptr;
     if (hObj) {
         typedef HGDIOBJ (WINAPI *sel_t)(HDC, HGDIOBJ);
-        auto sel = w4_api<sel_t>("gdi32", "SelectObject");
+        auto sel = W4_API("gdi32", "SelectObject", sel_t);
         if (sel) prev = sel(hDC, hObj);
     }
     HGDIOBJ cur_font = (hObj && prev) ? atm_dc_cur_font(hDC) : nullptr;
     std::string face;
     typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
-    auto gtfw = w4_api<gtfw_t>("gdi32", "GetTextFaceW");
+    auto gtfw = W4_API("gdi32", "GetTextFaceW", gtfw_t);
     if (gtfw) {
         WCHAR buf[128] = {0};
         if (gtfw(hDC, 128, buf) > 0 && buf[0]) {
@@ -3686,7 +3683,7 @@ static WINAPI int tt_ATMGetNtmFieldsA(HDC hDC, void *lpNtm, int nSize)
     if (!hDC || !lpNtm || nSize <= 0 || !tt_mem_writable(lpNtm, (size_t)nSize)) return ATM_BADPARM_;
     memset(lpNtm, 0, (size_t)nSize);
     typedef BOOL (WINAPI *gtm_t)(HDC, void *);
-    auto gtm = w4_api<gtm_t>("gdi32", "GetTextMetricsA");
+    auto gtm = W4_API("gdi32", "GetTextMetricsA", gtm_t);
     if (gtm && nSize >= 56) gtm(hDC, lpNtm);
     return ATM_NOERR_;
 }
@@ -3701,7 +3698,7 @@ static WINAPI int tt_ATMGetNtmFieldsW(HDC hDC, void *lpNtm, int nSize)
     if (!hDC || !lpNtm || nSize <= 0 || !tt_mem_writable(lpNtm, (size_t)nSize)) return ATM_BADPARM_;
     memset(lpNtm, 0, (size_t)nSize);
     typedef BOOL (WINAPI *gtm_t)(HDC, void *);
-    auto gtm = w4_api<gtm_t>("gdi32", "GetTextMetricsW");
+    auto gtm = W4_API("gdi32", "GetTextMetricsW", gtm_t);
     if (gtm && nSize >= 60) gtm(hDC, lpNtm);
     return ATM_NOERR_;
 }
@@ -3825,7 +3822,7 @@ static WINAPI int tt_ATMXYShowTextA(HDC hDC, int x, int y, LPCSTR lpStr, int cbS
     if (!hDC || !lpStr || cbStr < 0 || !tt_mem_readable(lpStr, (size_t)cbStr)) return ATM_BADPARM_;
     if (lpDx && cbStr > 0 && !tt_probe_read_array(lpDx, (size_t)cbStr, sizeof(int))) return ATM_BADPARM_;
     typedef BOOL (WINAPI *eto_a_t)(HDC, int, int, UINT, const void *, LPCSTR, UINT, const int *);
-    auto eto = w4_api<eto_a_t>("gdi32", "ExtTextOutA");
+    auto eto = W4_API("gdi32", "ExtTextOutA", eto_a_t);
     if (eto) eto(hDC, x, y, 0, nullptr, lpStr, (UINT)cbStr, lpDx);
     return ATM_NOERR_;
 }
@@ -3840,7 +3837,7 @@ static WINAPI int tt_ATMXYShowTextW(HDC hDC, int x, int y, LPCWSTR lpStr, int cb
     if (!hDC || !lpStr || cbStr < 0 || !tt_probe_read_array(lpStr, (size_t)cbStr, sizeof(WCHAR))) return ATM_BADPARM_;
     if (lpDx && cbStr > 0 && !tt_probe_read_array(lpDx, (size_t)cbStr, sizeof(int))) return ATM_BADPARM_;
     typedef BOOL (WINAPI *eto_w_t)(HDC, int, int, UINT, const void *, LPCWSTR, UINT, const int *);
-    auto eto = w4_api<eto_w_t>("gdi32", "ExtTextOutW");
+    auto eto = W4_API("gdi32", "ExtTextOutW", eto_w_t);
     if (eto) eto(hDC, x, y, 0, nullptr, lpStr, (UINT)cbStr, lpDx);
     return ATM_NOERR_;
 }
@@ -3853,7 +3850,7 @@ static WINAPI int tt_ATMBBoxBaseXYShowTextA(HDC hDC, int x, int y, LPCSTR lpStr,
     if (r == ATM_NOERR_ && lpBBox) {
         int32_t sz[2] = { cbStr * 8, 16 };
         typedef BOOL (WINAPI *gte_a_t)(HDC, LPCSTR, int, int32_t *);
-        auto gte = w4_api<gte_a_t>("gdi32", "GetTextExtentPoint32A");
+        auto gte = W4_API("gdi32", "GetTextExtentPoint32A", gte_a_t);
         if (gte) gte(hDC, lpStr, cbStr, sz);
         lpBBox[0] = x; lpBBox[1] = y; lpBBox[2] = x + sz[0]; lpBBox[3] = y + sz[1];
     }
@@ -3874,7 +3871,7 @@ static WINAPI int tt_ATMBBoxBaseXYShowTextW(HDC hDC, int x, int y, LPCWSTR lpStr
     if (r == ATM_NOERR_ && lpBBox) {
         int32_t sz[2] = { cbStr * 8, 16 };
         typedef BOOL (WINAPI *gte_w_t)(HDC, LPCWSTR, int, int32_t *);
-        auto gte = w4_api<gte_w_t>("gdi32", "GetTextExtentPoint32W");
+        auto gte = W4_API("gdi32", "GetTextExtentPoint32W", gte_w_t);
         if (gte) gte(hDC, lpStr, cbStr, sz);
         lpBBox[0] = x; lpBBox[1] = y; lpBBox[2] = x + sz[0]; lpBBox[3] = y + sz[1];
     }
@@ -4830,7 +4827,7 @@ static HRESULT inetcomm_create_clsid(const GUID &clsid, const GUID &iid, void **
 {
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     typedef HRESULT (WINAPI *dgco_t)(const GUID *, const GUID *, void **);
-    auto dgco = w4_api<dgco_t>("inetcomm", "DllGetClassObject");
+    auto dgco = W4_API("inetcomm", "DllGetClassObject", dgco_t);
     if (!dgco) return E_FAIL;
     IClassFactory_w4 *cf = nullptr;
     HRESULT hr = dgco(&clsid, &kIID_IClassFactory_w4, (void **)&cf);
@@ -5298,7 +5295,7 @@ static WINAPI HRESULT tt_CreateIMAPTransport2(void **ppTransport)
 {
     if (!tt_probe_out_ptr(ppTransport)) return E_POINTER;
     typedef HRESULT (WINAPI *cimap_t)(void **);
-    auto fn = w4_api<cimap_t>("inetcomm", "CreateIMAPTransport");
+    auto fn = W4_API("inetcomm", "CreateIMAPTransport", cimap_t);
     if (fn) return fn(ppTransport);
     return inetcomm_create_clsid(kCLSID_IIMAPTransport_w4, kIID_IUnknown_w4, ppTransport);
 }
@@ -5338,7 +5335,7 @@ static WINAPI HRESULT tt_MimeOleCreateByteStream(void **ppStream)
 {
     if (!tt_probe_out_ptr(ppStream)) return E_POINTER;
     typedef HRESULT (WINAPI *cvstm_t)(void **);
-    auto fn = w4_api<cvstm_t>("inetcomm", "MimeOleCreateVirtualStream");
+    auto fn = W4_API("inetcomm", "MimeOleCreateVirtualStream", cvstm_t);
     return fn ? fn(ppStream) : E_FAIL;
 }
 
@@ -5377,7 +5374,7 @@ static WINAPI HRESULT tt_MimeOleCreateHashTable(DWORD dwSize, BOOL fDupeKeys, vo
 static WINAPI HRESULT tt_MimeOleSetDefaultCharset(HANDLE hCharset)
 {
     typedef HRESULT (WINAPI *get_intl_t)(void **);
-    auto fn = w4_api<get_intl_t>("inetcomm", "MimeOleGetInternat");
+    auto fn = W4_API("inetcomm", "MimeOleGetInternat", get_intl_t);
     if (!fn) return E_FAIL;
     IMimeInternational_w4 *intl = nullptr;
     HRESULT hr = fn((void **)&intl);
@@ -5393,7 +5390,7 @@ static WINAPI HRESULT tt_MimeOleGetCodePageCharset(UINT cpiCodePage, DWORD ctCse
 {
     if (!tt_probe_out_ptr((void **)phCharset)) return E_POINTER;
     typedef HRESULT (WINAPI *get_intl_t)(void **);
-    auto fn = w4_api<get_intl_t>("inetcomm", "MimeOleGetInternat");
+    auto fn = W4_API("inetcomm", "MimeOleGetInternat", get_intl_t);
     if (!fn) return E_FAIL;
     IMimeInternational_w4 *intl = nullptr;
     HRESULT hr = fn((void **)&intl);
@@ -5409,7 +5406,7 @@ static WINAPI HRESULT tt_MimeOleGetCodePageInfo(HANDLE hCharset, CODEPAGEINFO_W4
 {
     if (!tt_probe_write_obj(pCodePageInfo)) return E_POINTER;
     typedef HRESULT (WINAPI *gci_t)(HANDLE, INETCSETINFO_W4_ *);
-    auto gci = w4_api<gci_t>("inetcomm", "MimeOleGetCharsetInfo");
+    auto gci = W4_API("inetcomm", "MimeOleGetCharsetInfo", gci_t);
     if (!gci) return E_FAIL;
     INETCSETINFO_W4_ ci{};
     HRESULT hr = gci(hCharset, &ci);
@@ -5762,9 +5759,9 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     typedef HANDLE (WINAPI *cfa_t)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cfa = w4_api<cfa_t>("kernel32", "CreateFileA");
-    auto rf = w4_api<rf_t>("kernel32", "ReadFile");
-    auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
+    auto cfa = W4_API("kernel32", "CreateFileA", cfa_t);
+    auto rf = W4_API("kernel32", "ReadFile", rf_t);
+    auto ch = W4_API("kernel32", "CloseHandle", ch_t);
     if (!cfa || !rf || !ch) return E_FAIL;
     tt::CallRefs refs;
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -5778,7 +5775,7 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     if (!h || h == INVALID_HANDLE_VALUE)
         return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
     refs.hold(h, [](void *p) {
-        auto c = w4_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto c = W4_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
         if (c) c((HANDLE)p);
     });
     IStream_w4 *stm = nullptr;
@@ -5814,7 +5811,7 @@ static WINAPI HRESULT tt_MimeOleFileTimeToInetDate(const FILETIME_W4_ *pft, LPST
     if (!tt_probe_read_obj(pft) || !pszDate || cchMax == 0 || !tt_mem_writable(pszDate, cchMax))
         return E_INVALIDARG;
     typedef BOOL (WINAPI *ft2st_t)(const FILETIME_W4_ *, SYSTEMTIME_W4_ *);
-    auto fn = w4_api<ft2st_t>("kernel32", "FileTimeToSystemTime");
+    auto fn = W4_API("kernel32", "FileTimeToSystemTime", ft2st_t);
     if (!fn) return E_FAIL;
     SYSTEMTIME_W4_ st{};
     if (!fn(pft, &st)) return E_INVALIDARG;
@@ -6411,7 +6408,7 @@ static WINAPI HRESULT tt_MimeOleGetCertsFromThumbprints(void *rgThumbprint, void
         if (res.rgcs && !tt_probe_write_array(res.rgcs, res.cEntries, sizeof(DWORD))) return E_INVALIDARG;
         if (res.rgpCert && !tt_probe_write_array(res.rgpCert, res.cEntries, sizeof(void *))) return E_INVALIDARG;
         typedef const void *(WINAPI *find_cert_t)(void *, DWORD, DWORD, DWORD, const void *, const void *);
-        auto find_cert = w4_api<find_cert_t>("crypt32", "CertFindCertificateInStore");
+        auto find_cert = W4_API("crypt32", "CertFindCertificateInStore", find_cert_t);
         const auto *tbs = static_cast<const ThumbBlob_ *>(rgThumbprint);
         const void *const *stores = static_cast<const void *const *>(rghCertStore);
         for (DWORD i = 0; i < res.cEntries; i++) {
@@ -6556,7 +6553,7 @@ static WINAPI HRESULT tt_HrAthGetFileName(void *pOfn, BOOL fOpen)
     memcpy(&cb, pOfn, sizeof(DWORD));
     if (cb < 40u || !tt_mem_writable(pOfn, cb)) return E_INVALIDARG;
     typedef BOOL (WINAPI *ofn_t)(void *);
-    auto fn = w4_api<ofn_t>("comdlg32", fOpen ? "GetOpenFileNameA" : "GetSaveFileNameA");
+    auto fn = fOpen ? W4_API("comdlg32", "GetOpenFileNameA", ofn_t) : W4_API("comdlg32", "GetSaveFileNameA", ofn_t);
     if (!fn) return S_FALSE;
     return fn(pOfn) ? S_OK : S_FALSE;
 }
@@ -6568,7 +6565,7 @@ static WINAPI HRESULT tt_HrAthGetFileNameW(void *pOfn, BOOL fOpen)
     memcpy(&cb, pOfn, sizeof(DWORD));
     if (cb < 40u || !tt_mem_writable(pOfn, cb)) return E_INVALIDARG;
     typedef BOOL (WINAPI *ofn_t)(void *);
-    auto fn = w4_api<ofn_t>("comdlg32", fOpen ? "GetOpenFileNameW" : "GetSaveFileNameW");
+    auto fn = fOpen ? W4_API("comdlg32", "GetOpenFileNameW", ofn_t) : W4_API("comdlg32", "GetSaveFileNameW", ofn_t);
     if (!fn) return S_FALSE;
     return fn(pOfn) ? S_OK : S_FALSE;
 }
@@ -6659,7 +6656,7 @@ static WINAPI HRESULT tt_HrAttachDataFromFile(void *pMsg, LPCWSTR pszFileName, v
         if (tt::try_str_reserve(g_last_open_dir, sl)) g_last_open_dir.assign(wp, 0, sl);
     }
     typedef BOOL (WINAPI *gfa_t)(LPCWSTR, int, void *);
-    auto gfa = w4_api<gfa_t>("kernel32", "GetFileAttributesExW");
+    auto gfa = W4_API("kernel32", "GetFileAttributesExW", gfa_t);
     if (gfa) {
         struct { DWORD attr; FILETIME_W4_ c, a, w; DWORD hi, lo; } fi{};
         if (gfa((LPCWSTR)wp.c_str(), 0, &fi))
@@ -6712,7 +6709,7 @@ static WINAPI HRESULT tt_HrGetAttachIcon(void *pMsg, HANDLE hAttach, BOOL fLarge
     if (!tt_probe_write_obj(phIcon)) return E_POINTER;
     *phIcon = nullptr;
     typedef HICON (WINAPI *li_t)(HINSTANCE, LPCWSTR);
-    auto fn = w4_api<li_t>("user32", "LoadIconW");
+    auto fn = W4_API("user32", "LoadIconW", li_t);
     HICON hi = fn ? fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDI_APPLICATION */) : nullptr;
     if (!hi) return E_FAIL;
     if (!tt_probe_poke_copy(phIcon, &hi, sizeof(hi))) return E_POINTER;
@@ -6740,7 +6737,7 @@ static WINAPI HRESULT tt_HrGetDisplayNameWithSizeForFile(LPCWSTR pszPathName, LP
     if (fShowSize) {
         uint64_t sz = 0;
         typedef BOOL (WINAPI *gfa_t)(LPCWSTR, int, void *);
-        auto gfa = w4_api<gfa_t>("kernel32", "GetFileAttributesExW");
+        auto gfa = W4_API("kernel32", "GetFileAttributesExW", gfa_t);
         if (gfa) {
             struct { DWORD attr; FILETIME_W4_ c, a, w; DWORD hi, lo; } fi{};
             if (gfa((LPCWSTR)wp.c_str(), 0, &fi))
@@ -6761,7 +6758,7 @@ static bool hr_get_last_open_dir_u16(std::u16string &dir)
     { tt::ScopedLock lk(g_ic_mu); dir = g_last_open_dir; }
     if (!dir.empty()) return true;
     typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
-    auto gcd = w4_api<gcd_t>("kernel32", "GetCurrentDirectoryW");
+    auto gcd = W4_API("kernel32", "GetCurrentDirectoryW", gcd_t);
     if (!gcd) return true;
     WCHAR sbo[512] = {0};
     DWORD n = gcd(512u, sbo);
@@ -6806,12 +6803,12 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     typedef BOOL (WINAPI *dfw_t)(LPCWSTR);
     typedef BOOL (WINAPI *mfe_t)(LPCWSTR, LPCWSTR, DWORD);
-    auto gtp = w4_api<gtp_t>("kernel32", "GetTempPathW");
-    auto cfw = w4_api<cfw_t>("kernel32", "CreateFileW");
-    auto wf = w4_api<wf_t>("kernel32", "WriteFile");
-    auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
-    auto dfw = w4_api<dfw_t>("kernel32", "DeleteFileW");
-    auto mfe = w4_api<mfe_t>("kernel32", "MoveFileExW");
+    auto gtp = W4_API("kernel32", "GetTempPathW", gtp_t);
+    auto cfw = W4_API("kernel32", "CreateFileW", cfw_t);
+    auto wf = W4_API("kernel32", "WriteFile", wf_t);
+    auto ch = W4_API("kernel32", "CloseHandle", ch_t);
+    auto dfw = W4_API("kernel32", "DeleteFileW", dfw_t);
+    auto mfe = W4_API("kernel32", "MoveFileExW", mfe_t);
     if (!gtp || !cfw || !wf || !ch || !dfw || !mfe) return E_FAIL;
 
     struct SaveAttachState {

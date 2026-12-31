@@ -39,6 +39,9 @@
 
 using namespace cr;
 
+#define WT_BUILTIN(dll, name) \
+    ({ static void *tt_cached_slot_; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
+
 namespace {
 
 constexpr DWORD MAX_PATH_ = 260;
@@ -1307,7 +1310,7 @@ static WINAPI BOOL wt_add_cert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cid
         s = &pas_cnt[cidx];
     }
     typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
-    const CERT_CONTEXT *dup = ((dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext"))(cert);
+    const CERT_CONTEXT *dup = ((dup_t)WT_BUILTIN("crypt32", "CertDuplicateCertificateContext"))(cert);
     if (!dup) return fail(ERROR_INVALID_PARAMETER);
     PROV_CERT pc{};
     pc.cbStruct = sizeof pc;
@@ -1334,8 +1337,8 @@ void *load_provider_from_reg(const std::string &guid_str, const char *stage,
                              std::vector<std::pair<std::string, HANDLE>> &loaded_mods)
 {
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\") + stage + "\\" + guid_str);
-    auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (reg_open_t)WT_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rclose = (reg_close_t)WT_BUILTIN("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, path.data(), 0, 0x20019 /* KEY_READ */, &k) != 0) return nullptr;
     WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
@@ -1352,15 +1355,15 @@ void *load_provider_from_reg(const std::string &guid_str, const char *stage,
     }
     if (!mod) {
         typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
-        mod = ((loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW"))(dll);
+        mod = ((loadlib_t)WT_BUILTIN("kernel32", "LoadLibraryW"))(dll);
         if (!mod) return nullptr;
         fresh = true;
     }
     typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
     std::string fn8 = w2u(fn);
-    void *p = ((getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress"))(mod, fn8.c_str());
+    void *p = ((getproc_t)WT_BUILTIN("kernel32", "GetProcAddress"))(mod, fn8.c_str());
     if (!p) {
-        if (fresh) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary"))(mod);
+        if (fresh) ((BOOL (WINAPI *)(HANDLE))WT_BUILTIN("kernel32", "FreeLibrary"))(mod);
         return nullptr;
     }
     if (fresh) loaded_mods.emplace_back(std::move(dll8), mod);
@@ -1387,7 +1390,7 @@ bool write_provider_reg(tt::RegSet &reg, const std::string &guid_str, const char
 LONG delete_provider_reg(const std::string &guid_str, const char *stage)
 {
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\") + stage + "\\" + guid_str);
-    auto rdel = (reg_delete_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto rdel = (reg_delete_t)WT_BUILTIN("advapi32", "RegDeleteKeyW");
     return rdel((HANDLE)(ULONG_PTR)0x80000002, path.data());
 }
 
@@ -1569,7 +1572,7 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
     }
     if (!has_known) {
         typedef BOOL (WINAPI *ret_subj_t)(const WCHAR *, HANDLE, GUID_ *);
-        auto fn_ret = (ret_subj_t)tt_builtin_lookup("crypt32", "CryptSIPRetrieveSubjectGuid");
+        auto fn_ret = (ret_subj_t)WT_BUILTIN("crypt32", "CryptSIPRetrieveSubjectGuid");
         if (!fn_ret || !fn_ret(fi_path, fi_hFile, &subj))
             return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
@@ -1579,7 +1582,7 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
     if (pds_msg.pPDSip && tt_mem_writable(pds_msg.pPDSip, sizeof(PROVDATA_SIP_)))
         tt_poke_copy(&((PROVDATA_SIP_ *)pds_msg.pPDSip)->gSubject, &subj, sizeof subj);
     typedef BOOL (WINAPI *sip_load_t)(const GUID_ *, DWORD, void *);
-    auto fn_load = (sip_load_t)tt_builtin_lookup("crypt32", "CryptSIPLoad");
+    auto fn_load = (sip_load_t)WT_BUILTIN("crypt32", "CryptSIPLoad");
     SIP_DISPATCH_LOCAL_ disp{};
     disp.cbSize = sizeof(disp);
     if (!fn_load || !fn_load(&subj, 0, &disp))
@@ -1789,7 +1792,7 @@ static WINAPI BOOL tt_OpenPersonalTrustDBDialogEx(HWND hwndParent, DWORD dwFlags
     }
     if (hwndParent) {
         typedef BOOL (WINAPI *is_window_t)(HWND);
-        auto fn_is_win = (is_window_t)tt_builtin_lookup("user32", "IsWindow");
+        auto fn_is_win = (is_window_t)WT_BUILTIN("user32", "IsWindow");
         if (fn_is_win && !fn_is_win(hwndParent)) return fail(ERROR_INVALID_WINDOW_HANDLE_);
     }
     if (dwFlags & WT_TRUSTDBDIALOG_NO_UI_FLAG_) {
@@ -1819,9 +1822,9 @@ static WINAPI BOOL tt_AddPersonalTrustDBPages(void *lpv, DWORD dwPurpose, void *
 /* ---- Wintrust policy flags, action registration & WTHelper* ---- */
 static WINAPI BOOL tt_WintrustSetRegPolicyFlags(DWORD flags)
 {
-    auto rcreate = (reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rcreate = (reg_create_t)WT_BUILTIN("advapi32", "RegCreateKeyExW");
+    auto rset = (reg_set_t)WT_BUILTIN("advapi32", "RegSetValueExW");
+    auto rclose = (reg_close_t)WT_BUILTIN("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
     LONG r = rcreate((HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, (const WCHAR *)REG_SW_PUBLISHING, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
     if (r == 0) {
@@ -1837,9 +1840,9 @@ static WINAPI void tt_WintrustGetRegPolicyFlags(DWORD *pdwPolicyFlags)
 {
     if (!pdwPolicyFlags || !tt_mem_writable(pdwPolicyFlags, sizeof *pdwPolicyFlags)) return;
     *pdwPolicyFlags = WTPF_DEFAULT_STATE;
-    auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (reg_open_t)WT_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rquery = (reg_query_t)WT_BUILTIN("advapi32", "RegQueryValueExW");
+    auto rclose = (reg_close_t)WT_BUILTIN("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
     LONG r = ropen((HANDLE)(ULONG_PTR)0x80000001 /* HKCU */, (const WCHAR *)REG_SW_PUBLISHING, 0, 0x20019 /* KEY_READ */, &k);
     if (r == 0) {
@@ -1945,8 +1948,8 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
         return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\Usages\\") + oid_str);
-    auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (reg_open_t)WT_BUILTIN("advapi32", "RegOpenKeyExW");
+    auto rclose = (reg_close_t)WT_BUILTIN("advapi32", "RegCloseKey");
     if (!ropen || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
 
     HANDLE k = nullptr;
@@ -1999,9 +2002,9 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
         typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
         typedef BOOL (WINAPI *freelib_t)(HANDLE);
         typedef BOOL (WINAPI *defusage_cb_t)(const char *, CRYPT_PROVIDER_DEFUSAGE_ *);
-        auto fn_load = (loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW");
-        auto fn_proc = (getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress");
-        auto fn_free = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+        auto fn_load = (loadlib_t)WT_BUILTIN("kernel32", "LoadLibraryW");
+        auto fn_proc = (getproc_t)WT_BUILTIN("kernel32", "GetProcAddress");
+        auto fn_free = (freelib_t)WT_BUILTIN("kernel32", "FreeLibrary");
         if (fn_load && fn_proc) {
             HANDLE mod = fn_load(dll_w);
             if (!mod) return fail(ERROR_MOD_NOT_FOUND);
@@ -2016,7 +2019,7 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
             dll_u.clear(); dll_u.shrink_to_fit();
             fn_u.clear(); fn_u.shrink_to_fit();
             tt::UnwindUndo mod_undo(mod, [](void *p) {
-                if (auto f = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary")) f((HANDLE)p);
+                if (auto f = (freelib_t)WT_BUILTIN("kernel32", "FreeLibrary")) f((HANDLE)p);
             }, false);
             /* Invoke guest callback unlocked */
             BOOL ok;
@@ -2216,7 +2219,7 @@ static WINAPI BOOL tt_WTHelperCertIsSelfSigned(DWORD dwEncoding, CERT_INFO *pCer
         !tt_mem_readable(ci.Subject.pbData, ci.Subject.cbData))
         return FALSE;
     typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
-    auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
+    auto pcmp = (cmp_t)WT_BUILTIN("crypt32", "CertCompareCertificateName");
     if (!pcmp || !pcmp(dwEncoding ? dwEncoding : 1, &ci.Issuer, &ci.Subject)) return FALSE;
 
     /* Check AKI against SKI / SerialNumber when present so reissued/cross-signed certs aren't misclassified */
@@ -2430,7 +2433,7 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
     if (action == 1) {
         typedef BOOL (WINAPI *enum_oid_cb_t)(const void *, void *);
         typedef BOOL (WINAPI *enum_oid_t)(DWORD, DWORD, void *, enum_oid_cb_t);
-        auto fn_enum = (enum_oid_t)tt_builtin_lookup("crypt32", "CryptEnumOIDInfo");
+        auto fn_enum = (enum_oid_t)WT_BUILTIN("crypt32", "CryptEnumOIDInfo");
         if (!fn_enum) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         std::vector<const void *> list;
         fn_enum(7 /* CRYPT_ENHKEY_USAGE_OID_GROUP_ID */, 0, &list, collect_known_usage_cb);
@@ -2505,7 +2508,7 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
     }
 
     typedef BOOL (WINAPI *get_prop_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
-    auto fn_get_prop = (get_prop_t)tt_builtin_lookup("crypt32", "CertGetCertificateContextProperty");
+    auto fn_get_prop = (get_prop_t)WT_BUILTIN("crypt32", "CertGetCertificateContextProperty");
 
     std::vector<MatchedCertChain> matches;
     void *hstore = system_store_open("MY");
@@ -2639,7 +2642,7 @@ static void init_reg_entry(CRYPT_TRUST_REG_ENTRY_ &e, const WCHAR *dll, const WC
 static bool register_sip_guid(const GUID_ &guid, const WCHAR *magic_num)
 {
     typedef BOOL (WINAPI *sip_add_t)(SIP_ADD_NEWPROVIDER_WT_ *);
-    auto fn_add = (sip_add_t)tt_builtin_lookup("crypt32", "CryptSIPAddProvider");
+    auto fn_add = (sip_add_t)WT_BUILTIN("crypt32", "CryptSIPAddProvider");
     if (!fn_add) return false;
     GUID_ g = guid;
     SIP_ADD_NEWPROVIDER_WT_ p{};
@@ -2658,7 +2661,7 @@ static bool register_sip_guid(const GUID_ &guid, const WCHAR *magic_num)
 static void unregister_sip_guid(const GUID_ &guid)
 {
     typedef BOOL (WINAPI *sip_rem_t)(GUID_ *);
-    auto fn_rem = (sip_rem_t)tt_builtin_lookup("crypt32", "CryptSIPRemoveProvider");
+    auto fn_rem = (sip_rem_t)WT_BUILTIN("crypt32", "CryptSIPRemoveProvider");
     if (!fn_rem) return;
     GUID_ g = guid;
     fn_rem(&g);
@@ -2740,7 +2743,7 @@ static constexpr GUID_ GUID_SIP_CTL     = { 0x9BA61D3F, 0xE73A, 0x11D0, { 0x8C,0
 static WINAPI LONG tt_mscat32DllRegisterServer(void)
 {
     typedef BOOL (WINAPI *reg_oid_t)(DWORD, const char *, const char *, const WCHAR *, const char *);
-    auto fn_reg = (reg_oid_t)tt_builtin_lookup("crypt32", "CryptRegisterOIDFunction");
+    auto fn_reg = (reg_oid_t)WT_BUILTIN("crypt32", "CryptRegisterOIDFunction");
     if (fn_reg) {
         const WCHAR *dll = (const WCHAR *)u"WINTRUST.DLL";
         fn_reg(1 /* X509_ASN_ENCODING */, "CryptDllEncodeObject", OID_CAT_NAMEVALUE, dll, "WVTAsn1CatNameValueEncode");
@@ -2756,7 +2759,7 @@ static WINAPI LONG tt_mscat32DllUnregisterServer(void)
 {
     DWORD saved = tt_get_last_error();
     typedef BOOL (WINAPI *unreg_oid_t)(DWORD, const char *, const char *);
-    auto fn_unreg = (unreg_oid_t)tt_builtin_lookup("crypt32", "CryptUnregisterOIDFunction");
+    auto fn_unreg = (unreg_oid_t)WT_BUILTIN("crypt32", "CryptUnregisterOIDFunction");
     if (fn_unreg) {
         fn_unreg(1, "CryptDllEncodeObject", OID_CAT_NAMEVALUE);
         fn_unreg(1, "CryptDllDecodeObject", OID_CAT_NAMEVALUE);
@@ -3353,7 +3356,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     }
     close(dirfd);
     invalidate_cat_dir_cache(unix_dir);
-    if (auto sfa = (BOOL (WINAPI *)(const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "SetFileAttributesW"))
+    if (auto sfa = (BOOL (WINAPI *)(const WCHAR *, DWORD))WT_BUILTIN("kernel32", "SetFileAttributesW"))
         sfa(win_full_w.data(), 4 /* FILE_ATTRIBUTE_SYSTEM */);
 
     cat_info *ci = new (std::nothrow) cat_info();
@@ -4470,9 +4473,9 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto fn_create = (create_file_t)WT_BUILTIN("kernel32", "CreateFileW");
+    auto fn_size = (get_size_ex_t)WT_BUILTIN("kernel32", "GetFileSizeEx");
+    auto fn_close = (close_handle_t)WT_BUILTIN("kernel32", "CloseHandle");
     if (!fn_create || !fn_size || !fn_close) {
         tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return nullptr;
@@ -4901,7 +4904,7 @@ static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
     }
     if (cdf->owned_hfile && cdf->owned_hfile != (HANDLE)(intptr_t)-1) {
         typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-        auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        auto fn_close = (close_handle_t)WT_BUILTIN("kernel32", "CloseHandle");
         if (fn_close) fn_close(cdf->owned_hfile);
     }
     tt::kill_magic(cdf->magic);
@@ -7267,7 +7270,7 @@ static WINAPI const void *tt_WTHelperCertFindIssuerCertificate(const void *pChil
         return nullptr;
     }
     typedef const void *(WINAPI *get_issuer_t)(void *, const void *, const void *, DWORD *);
-    auto pGetIssuer = (get_issuer_t)tt_builtin_lookup("crypt32", "CertGetIssuerCertificateFromStore");
+    auto pGetIssuer = (get_issuer_t)WT_BUILTIN("crypt32", "CertGetIssuerCertificateFromStore");
     if (pGetIssuer) {
         for (DWORD i = 0; i < chStores; i++) {
             void *store = nullptr;
@@ -7296,8 +7299,8 @@ static WINAPI LONG tt_WTHelperGetFileHash(const WCHAR *pwszFilename, DWORD dwFla
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto pCreateFileW = (cfw_t)WT_BUILTIN("kernel32", "CreateFileW");
+    auto pCloseHandle = (ch_t)WT_BUILTIN("kernel32", "CloseHandle");
     if (!pCreateFileW || !pCloseHandle) return ERROR_NOT_SUPPORTED;
     HANDLE hf = pCreateFileW(reinterpret_cast<const WCHAR *>(fn_w.c_str()), 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
                              nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
@@ -7329,9 +7332,9 @@ static BOOL is_chained_to_ms_impl(const void *pCertContext, void *hAdditionalSto
     typedef BOOL (WINAPI *get_chain_t)(void *, const void *, void *, void *, const void *, DWORD, void *, const void **);
     typedef BOOL (WINAPI *verify_pol_t)(const char *, const void *, const void *, void *);
     typedef void (WINAPI *free_chain_t)(const void *);
-    auto pGetChain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
-    auto pVerifyPol = (verify_pol_t)tt_builtin_lookup("crypt32", "CertVerifyCertificateChainPolicy");
-    auto pFreeChain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    auto pGetChain = (get_chain_t)WT_BUILTIN("crypt32", "CertGetCertificateChain");
+    auto pVerifyPol = (verify_pol_t)WT_BUILTIN("crypt32", "CertVerifyCertificateChainPolicy");
+    auto pFreeChain = (free_chain_t)WT_BUILTIN("crypt32", "CertFreeCertificateChain");
     if (!pGetChain || !pVerifyPol || !pFreeChain) return FALSE;
     CHAIN_PARA_ cp = {};
     cp.cbSize = sizeof(cp);
@@ -7363,9 +7366,9 @@ static WINAPI BOOL tt_WTHelperIsChainedToMicrosoftFromStateData(HANDLE hWVTState
     typedef void *(WINAPI *prov_data_t)(HANDLE);
     typedef void *(WINAPI *get_sgnr_t)(void *, DWORD, BOOL, DWORD);
     typedef void *(WINAPI *get_cert_t)(void *, DWORD);
-    auto pProvData = (prov_data_t)tt_builtin_lookup("wintrust", "WTHelperProvDataFromStateData");
-    auto pGetSgnr = (get_sgnr_t)tt_builtin_lookup("wintrust", "WTHelperGetProvSignerFromChain");
-    auto pGetCert = (get_cert_t)tt_builtin_lookup("wintrust", "WTHelperGetProvCertFromChain");
+    auto pProvData = (prov_data_t)WT_BUILTIN("wintrust", "WTHelperProvDataFromStateData");
+    auto pGetSgnr = (get_sgnr_t)WT_BUILTIN("wintrust", "WTHelperGetProvSignerFromChain");
+    auto pGetCert = (get_cert_t)WT_BUILTIN("wintrust", "WTHelperGetProvCertFromChain");
     if (!pProvData || !pGetSgnr || !pGetCert) return FALSE;
     void *pd = pProvData(hWVTStateData);
     if (!pd) return fail(ERROR_INVALID_PARAMETER);
@@ -7397,7 +7400,7 @@ static WINAPI BOOL tt_TrustDecode(void *pfnAlloc, DWORD dwEncoding, const char *
     if (!pbEncoded || !cbEncoded || !tt_mem_readable(pbEncoded, cbEncoded)) return fail(ERROR_INVALID_PARAMETER);
     if (pfnAlloc && !tt_code_callable(pfnAlloc)) return fail(ERROR_INVALID_PARAMETER);
     typedef BOOL (WINAPI *dec_ex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, void *, DWORD *);
-    auto pDec = (dec_ex_t)tt_builtin_lookup("crypt32", "CryptDecodeObjectEx");
+    auto pDec = (dec_ex_t)WT_BUILTIN("crypt32", "CryptDecodeObjectEx");
     if (!pDec) return fail(ERROR_NOT_SUPPORTED);
     DWORD dec_flags = dwFlags & ~0x8000u /* strip CRYPT_DECODE_ALLOC_FLAG */;
     DWORD need = 0;
@@ -7460,8 +7463,8 @@ static WINAPI BOOL tt_TrustOpenStores(void *hProv, DWORD *pdwStores, void **pahS
     }
     typedef void *(WINAPI *open_sys_t)(ULONG_PTR, const WCHAR *);
     typedef BOOL (WINAPI *close_st_t)(void *, DWORD);
-    auto pOpenSys = (open_sys_t)tt_builtin_lookup("crypt32", "CertOpenSystemStoreW");
-    auto pCloseSt = (close_st_t)tt_builtin_lookup("crypt32", "CertCloseStore");
+    auto pOpenSys = (open_sys_t)WT_BUILTIN("crypt32", "CertOpenSystemStoreW");
+    auto pCloseSt = (close_st_t)WT_BUILTIN("crypt32", "CertCloseStore");
     if (!pOpenSys || !pCloseSt) { *pdwStores = 0; return TRUE; }
     static const char16_t *const kStoreNames[] = { u"ROOT", u"TRUST", u"CA", u"MY" };
     void *opened[4] = {};
@@ -7519,8 +7522,8 @@ static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fi
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto pCreateFileW = (cfw_t)WT_BUILTIN("kernel32", "CreateFileW");
+    auto pCloseHandle = (ch_t)WT_BUILTIN("kernel32", "CloseHandle");
     if (!pCreateFileW || !pCloseHandle) {
         tt_set_last_error(ERROR_NOT_SUPPORTED_);
         return 0;
@@ -7732,9 +7735,9 @@ static WINAPI BOOL tt_WTConvertCertCtxToChainInfo(const void *pCert, void *pChai
     typedef BOOL (WINAPI *get_chain_t)(void *, const void *, void *, void *, const void *, DWORD, void *, const void **);
     typedef void (WINAPI *free_chain_t)(const void *);
     typedef const CERT_CONTEXT *(WINAPI *dup_cert_t)(const CERT_CONTEXT *);
-    auto pGetChain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
-    auto pFreeChain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
-    auto pDupCert = (dup_cert_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+    auto pGetChain = (get_chain_t)WT_BUILTIN("crypt32", "CertGetCertificateChain");
+    auto pFreeChain = (free_chain_t)WT_BUILTIN("crypt32", "CertFreeCertificateChain");
+    auto pDupCert = (dup_cert_t)WT_BUILTIN("crypt32", "CertDuplicateCertificateContext");
     if (!pGetChain || !pFreeChain) {
         tt_set_last_error(ERROR_NOT_SUPPORTED_);
         return FALSE;

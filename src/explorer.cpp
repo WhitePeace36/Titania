@@ -38,7 +38,8 @@
 #include <new>
 
 namespace {
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define EXPL_FN(dll, name, ...) \
+    ({ static void *tt_cached_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 template <class T> static inline HRESULT publish_com(T **out, T *obj)
 {
     if (!obj) return E_OUTOFMEMORY;
@@ -372,12 +373,12 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT n, DWORD, LONG *ids) override { if (!exp_fill_unknown_ids(n, ids)) return E_POINTER; return DISP_E_UNKNOWNNAME_; } \
     HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, void *, VAR *, void *, UINT *) override { return DISP_E_MEMBERNOTFOUND_; }
 
-HWND desktop(void) { return fn<HWND (WINAPI *)(void)>("user32", "GetDesktopWindow")(); }
+HWND desktop(void) { return EXPL_FN("user32", "GetDesktopWindow", HWND (WINAPI *)(void))(); }
 WCHAR *bstr_of(const VAR &v) { return v.vt == VT_BSTR ? v.bstr : nullptr; }
 
 static WCHAR *exp_alloc_bstr(const std::u16string &s)
 {
-    auto fn_a = fn<WCHAR *(WINAPI *)(const WCHAR *, UINT)>("oleaut32", "SysAllocStringLen");
+    auto fn_a = EXPL_FN("oleaut32", "SysAllocStringLen", WCHAR *(WINAPI *)(const WCHAR *, UINT));
     return fn_a ? fn_a(reinterpret_cast<const WCHAR *>(s.data()), (UINT)s.size()) : nullptr;
 }
 static HRESULT exp_poke_bstr(WCHAR **dst, const std::u16string &s)
@@ -386,7 +387,7 @@ static HRESULT exp_poke_bstr(WCHAR **dst, const std::u16string &s)
     WCHAR *b = exp_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
     if (!tt_probe_poke_copy(dst, &b, sizeof b)) {
-        auto fn_f = fn<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
+        auto fn_f = EXPL_FN("oleaut32", "SysFreeString", void (WINAPI *)(WCHAR *));
         if (fn_f) fn_f(b);
         return E_POINTER;
     }
@@ -401,7 +402,7 @@ static HRESULT exp_poke_bstr_opt(WCHAR **dst, const std::u16string &s)
         return s.empty() ? S_FALSE : E_OUTOFMEMORY;
     }
     if (!tt_poke_copy(dst, &b, sizeof b)) {
-        auto fn_f = fn<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
+        auto fn_f = EXPL_FN("oleaut32", "SysFreeString", void (WINAPI *)(WCHAR *));
         if (fn_f) fn_f(b);
         return E_POINTER;
     }
@@ -448,7 +449,7 @@ public:
         if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
         *o = nullptr;
         static constexpr GUID kCLSID_Shell = { 0x13709620, 0xC279, 0x11CE, { 0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
-        auto cci = fn<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+        auto cci = EXPL_FN("ole32", "CoCreateInstance", HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **));
         if (!cci) return E_FAIL;
         IShellDispatch2_ *sh = nullptr;
         HRESULT hr = cci(&kCLSID_Shell, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellDispatch_, (void **)&sh);
@@ -510,12 +511,12 @@ public:
             r->vt = 11 /* VT_BOOL */; r->i2 = -1; return S_OK;
         }
         if (exp_ieq_ascii(nm, "DoubleClickTime")) {
-            auto gdct = fn<UINT (WINAPI *)()>("user32", "GetDoubleClickTime");
+            auto gdct = EXPL_FN("user32", "GetDoubleClickTime", UINT (WINAPI *)());
             r->vt = VT_I4; r->i4 = gdct ? (int32_t)gdct() : 500; return S_OK;
         }
         if (exp_ieq_ascii(nm, "ProcessorArchitecture") || exp_ieq_ascii(nm, "ProcessorLevel")) {
             struct SysInfo { WORD arch, res; DWORD pagesz; void *min_a, *max_a; uintptr_t mask; DWORD nproc, type, gran; WORD level, rev; } si{};
-            auto gsi = fn<void (WINAPI *)(void *)>("kernel32", "GetSystemInfo");
+            auto gsi = EXPL_FN("kernel32", "GetSystemInfo", void (WINAPI *)(void *));
             if (gsi) gsi(&si);
             r->vt = VT_I4;
             r->i4 = exp_ieq_ascii(nm, "ProcessorArchitecture") ? (int32_t)si.arch : (int32_t)si.level;
@@ -524,7 +525,7 @@ public:
         if (exp_ieq_ascii(nm, "PhysicalMemoryInstalled")) {
             struct MemStatEx { DWORD len, load; uint64_t tot_phys, av_phys, tot_pf, av_pf, tot_v, av_v, av_ext; } ms{};
             ms.len = sizeof ms;
-            auto gms = fn<BOOL (WINAPI *)(void *)>("kernel32", "GlobalMemoryStatusEx");
+            auto gms = EXPL_FN("kernel32", "GlobalMemoryStatusEx", BOOL (WINAPI *)(void *));
             if (gms) gms(&ms);
             double d = (double)ms.tot_phys;
             r->vt = 5 /* VT_R8 */; memcpy(&r->i8, &d, sizeof d); return S_OK;
@@ -537,10 +538,10 @@ public:
         if (r) { memset(r, 0, sizeof *r); r->vt = 11 /* VT_BOOL */; r->i2 = 0; }
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
-        auto oscm = fn<HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("advapi32", "OpenSCManagerW");
-        auto osvc = fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("advapi32", "OpenServiceW");
-        auto start = fn<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("advapi32", "StartServiceW");
-        auto close = fn<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseServiceHandle");
+        auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
+        auto osvc = EXPL_FN("advapi32", "OpenServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD));
+        auto start = EXPL_FN("advapi32", "StartServiceW", BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **));
+        auto close = EXPL_FN("advapi32", "CloseServiceHandle", BOOL (WINAPI *)(HANDLE));
         if (oscm && osvc && start && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
             if (mgr) {
@@ -560,10 +561,10 @@ public:
         if (r) { memset(r, 0, sizeof *r); r->vt = 11 /* VT_BOOL */; r->i2 = 0; }
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
-        auto oscm = fn<HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("advapi32", "OpenSCManagerW");
-        auto osvc = fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("advapi32", "OpenServiceW");
-        auto ctrl = fn<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("advapi32", "ControlService");
-        auto close = fn<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseServiceHandle");
+        auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
+        auto osvc = EXPL_FN("advapi32", "OpenServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD));
+        auto ctrl = EXPL_FN("advapi32", "ControlService", BOOL (WINAPI *)(HANDLE, DWORD, void *));
+        auto close = EXPL_FN("advapi32", "CloseServiceHandle", BOOL (WINAPI *)(HANDLE));
         if (oscm && osvc && ctrl && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1);
             if (mgr) {
@@ -585,10 +586,10 @@ public:
         r->vt = 11 /* VT_BOOL */; r->i2 = 0;
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
-        auto oscm = fn<HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("advapi32", "OpenSCManagerW");
-        auto osvc = fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("advapi32", "OpenServiceW");
-        auto qst = fn<BOOL (WINAPI *)(HANDLE, void *)>("advapi32", "QueryServiceStatus");
-        auto close = fn<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseServiceHandle");
+        auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
+        auto osvc = EXPL_FN("advapi32", "OpenServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD));
+        auto qst = EXPL_FN("advapi32", "QueryServiceStatus", BOOL (WINAPI *)(HANDLE, void *));
+        auto close = EXPL_FN("advapi32", "CloseServiceHandle", BOOL (WINAPI *)(HANDLE));
         if (oscm && osvc && qst && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1);
             if (mgr) {
@@ -610,9 +611,9 @@ public:
         r->vt = 11 /* VT_BOOL */; r->i2 = 0;
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
-        auto oscm = fn<HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("advapi32", "OpenSCManagerW");
-        auto osvc = fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("advapi32", "OpenServiceW");
-        auto close = fn<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseServiceHandle");
+        auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
+        auto osvc = EXPL_FN("advapi32", "OpenServiceW", HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD));
+        auto close = EXPL_FN("advapi32", "CloseServiceHandle", BOOL (WINAPI *)(HANDLE));
         if (oscm && osvc && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1);
             if (mgr) {
@@ -636,13 +637,13 @@ private:
         if (!file || !exp_read_wstr(file, sf) || sf.empty()) return E_INVALIDARG;
         if (!exp_read_wstr(args, sa) || !exp_read_wstr(dir, sd) || !exp_read_wstr(verb, sv)) return E_INVALIDARG;
         typedef HINSTANCE (WINAPI *se_t)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int);
-        HINSTANCE r = fn<se_t>("shell32", "ShellExecuteW")(nullptr,
+        HINSTANCE r = EXPL_FN("shell32", "ShellExecuteW", se_t)(nullptr,
             sv.empty() ? nullptr : (const WCHAR *)sv.c_str(),
             (const WCHAR *)sf.c_str(),
             sa.empty() ? nullptr : (const WCHAR *)sa.c_str(),
             sd.empty() ? nullptr : (const WCHAR *)sd.c_str(), show);
         if ((uintptr_t)r > 32) return S_OK;
-        DWORD e = fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
+        DWORD e = EXPL_FN("kernel32", "GetLastError", DWORD (WINAPI *)(void))();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFF)) : E_FAIL;
     }
 };
@@ -732,7 +733,7 @@ public:
     {
         std::vector<BYTE> copy;
         if (pidl) {
-            auto ilsz = fn<UINT (WINAPI *)(const void *)>("shell32", "ILGetSize");
+            auto ilsz = EXPL_FN("shell32", "ILGetSize", UINT (WINAPI *)(const void *));
             UINT sz = ilsz ? ilsz(pidl) : 0;
             if (sz >= 2 && tt_mem_readable(pidl, sz)) {
                 copy.resize(sz);
@@ -781,14 +782,14 @@ public:
         for (const auto &b : items) ptrs.push_back(b.data());
         WORD empty_pidl = 0;
         if (req == IID_IDataObject_ || req == IID_IUnknown) {
-            auto scdo = fn<HRESULT (WINAPI *)(const void *, UINT, const void *const *, void *, const GUID *, void **)>("shell32", "SHCreateDataObject");
+            auto scdo = EXPL_FN("shell32", "SHCreateDataObject", HRESULT (WINAPI *)(const void *, UINT, const void *const *, void *, const GUID *, void **));
             if (scdo) {
                 return scdo(&empty_pidl, (UINT)ptrs.size(), ptrs.empty() ? nullptr : ptrs.data(), nullptr, &req, out);
             }
         }
         if (req == IID_IContextMenu_) {
-            auto dfm = fn<HRESULT (WINAPI *)(const void *, HWND, UINT, const void *const *, void *, void *, UINT, const void *, void **)>("shell32", "CDefFolderMenu_Create2");
-            auto shgdf = fn<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
+            auto dfm = EXPL_FN("shell32", "CDefFolderMenu_Create2", HRESULT (WINAPI *)(const void *, HWND, UINT, const void *const *, void *, void *, UINT, const void *, void **));
+            auto shgdf = EXPL_FN("shell32", "SHGetDesktopFolder", HRESULT (WINAPI *)(void **));
             if (dfm && shgdf) {
                 void *psf = nullptr;
                 HRESULT hr = shgdf(&psf);
@@ -854,7 +855,7 @@ public:
     {
         if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
         *s = nullptr;
-        auto csoh = fn<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal");
+        auto csoh = EXPL_FN("ole32", "CreateStreamOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, void **));
         return csoh ? csoh(nullptr, TRUE, s) : E_FAIL;
     }
     HRESULT WINAPI GetControlWindow(UINT, HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_POINTER; *h = nullptr; return E_FAIL; }
@@ -892,7 +893,7 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 VAR tmp = v;
                 delete this;
-                auto vc = fn<HRESULT (WINAPI *)(VAR *)>("oleaut32", "VariantClear");
+                auto vc = EXPL_FN("oleaut32", "VariantClear", HRESULT (WINAPI *)(VAR *));
                 if (vc) { tt::AppCall app; vc(&tmp); }
             }
         }
@@ -1047,7 +1048,7 @@ public:
         if (!exp_read_wstr(prop, *kp) || kp->empty()) { delete kp; return E_INVALIDARG; }
         auto *box = new (std::nothrow) ExpVarBox();
         if (!box) { delete kp; return E_OUTOFMEMORY; }
-        auto vcopy = fn<HRESULT (WINAPI *)(VAR *, const VAR *)>("oleaut32", "VariantCopy");
+        auto vcopy = EXPL_FN("oleaut32", "VariantCopy", HRESULT (WINAPI *)(VAR *, const VAR *));
         if (vcopy) {
             HRESULT hr;
             {
@@ -1085,7 +1086,7 @@ public:
             if (it != props_.end() && it->second) { box = it->second; box->grab(); }
         }
         if (!box) return S_OK; /* VT_EMPTY per Win11 IWebBrowserApp::GetProperty */
-        auto vcopy = fn<HRESULT (WINAPI *)(VAR *, const VAR *)>("oleaut32", "VariantCopy");
+        auto vcopy = EXPL_FN("oleaut32", "VariantCopy", HRESULT (WINAPI *)(VAR *, const VAR *));
         HRESULT hr = S_OK;
         if (vcopy) {
             tt::UnwindUndo undo_box(box, [](void *p) { static_cast<ExpVarBox *>(p)->drop(); });
@@ -1177,12 +1178,12 @@ static bool extract_pidl_bytes(const VAR *v, std::vector<uint8_t> *out)
     VAR sv{};
     if (!v || !tt_peek_copy(&sv, v, sizeof sv)) return false;
     if (sv.vt != (0x2000 /* VT_ARRAY */ | 17 /* VT_UI1 */) || !sv.p) return false;
-    auto dim = fn<UINT (WINAPI *)(void *)>("oleaut32", "SafeArrayGetDim");
-    auto esz = fn<UINT (WINAPI *)(void *)>("oleaut32", "SafeArrayGetElemsize");
-    auto lb = fn<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-    auto ub = fn<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
-    auto acc = fn<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayAccessData");
-    auto unacc = fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
+    auto dim = EXPL_FN("oleaut32", "SafeArrayGetDim", UINT (WINAPI *)(void *));
+    auto esz = EXPL_FN("oleaut32", "SafeArrayGetElemsize", UINT (WINAPI *)(void *));
+    auto lb = EXPL_FN("oleaut32", "SafeArrayGetLBound", HRESULT (WINAPI *)(void *, UINT, LONG *));
+    auto ub = EXPL_FN("oleaut32", "SafeArrayGetUBound", HRESULT (WINAPI *)(void *, UINT, LONG *));
+    auto acc = EXPL_FN("oleaut32", "SafeArrayAccessData", HRESULT (WINAPI *)(void *, void **));
+    auto unacc = EXPL_FN("oleaut32", "SafeArrayUnaccessData", HRESULT (WINAPI *)(void *));
     if (!dim || !esz || !lb || !ub || !acc || !unacc) return false;
     if (dim(sv.p) != 1 || esz(sv.p) != 1) return false;
     LONG lo = 0, hi = -1;
@@ -1582,9 +1583,9 @@ int tt_explorer_main(void)
             return 0;
         }
     }
-    const WCHAR *cl = fn<const WCHAR *(WINAPI *)(void)>("kernel32", "GetCommandLineW")();
+    const WCHAR *cl = EXPL_FN("kernel32", "GetCommandLineW", const WCHAR *(WINAPI *)(void))();
     int argc = 0;
-    WCHAR **argv = fn<WCHAR **(WINAPI *)(const WCHAR *, int *)>("shell32", "CommandLineToArgvW")(cl, &argc);
+    WCHAR **argv = EXPL_FN("shell32", "CommandLineToArgvW", WCHAR **(WINAPI *)(const WCHAR *, int *))(cl, &argc);
     bool embedding = false;
     const WCHAR *open = nullptr;
     for (int i = 1; argv && i < argc; i++) {
@@ -1595,15 +1596,15 @@ int tt_explorer_main(void)
     if (!embedding) {   /* "explorer.exe <path>": open it with the desktop's handler */
         if (open) {
             typedef HINSTANCE (WINAPI *se_t)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int);
-            fn<se_t>("shell32", "ShellExecuteW")(nullptr, nullptr, open, nullptr, nullptr, 1);
+            EXPL_FN("shell32", "ShellExecuteW", se_t)(nullptr, nullptr, open, nullptr, nullptr, 1);
         }
         return 1;   /* Explorer's exit code for a path it opened */
     }
-    fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 2 /* COINIT_APARTMENTTHREADED */);
+    EXPL_FN("ole32", "CoInitializeEx", HRESULT (WINAPI *)(void *, DWORD))(nullptr, 2 /* COINIT_APARTMENTTHREADED */);
     typedef HRESULT (WINAPI *reg_t)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *);
     typedef HRESULT (WINAPI *revoke_t)(DWORD);
-    reg_t reg = fn<reg_t>("ole32", "CoRegisterClassObject");
-    revoke_t revoke = fn<revoke_t>("ole32", "CoRevokeClassObject");
+    reg_t reg = EXPL_FN("ole32", "CoRegisterClassObject", reg_t);
+    revoke_t revoke = EXPL_FN("ole32", "CoRevokeClassObject", revoke_t);
     DWORD cookie = 0;
     LONG before = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE);
     HRESULT hr = reg(&CLSID_ShellWindows_, &factory, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie);
@@ -1612,12 +1613,12 @@ int tt_explorer_main(void)
     { extern void tt_prefix_live_passive(void); tt_prefix_live_passive(); }
     LONG own = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) - before;   /* the registration's references */
     typedef UINT_PTR (WINAPI *settimer_t)(HWND, UINT_PTR, UINT, void *);
-    fn<settimer_t>("user32", "SetTimer")(nullptr, 0, 1000, nullptr);
+    EXPL_FN("user32", "SetTimer", settimer_t)(nullptr, 0, 1000, nullptr);
     struct MSG_ { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; LONG x, y; DWORD priv; };
     tt::GuestScratch<MSG_> msg;
     if (!msg) {
         if (cookie) revoke(cookie);
-        fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        EXPL_FN("ole32", "CoUninitialize", void (WINAPI *)(void))();
         return 2;
     }
     tt::UnwindUndo free_msg(msg.heap ? (void *)msg.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); }, false);
@@ -1625,16 +1626,16 @@ int tt_explorer_main(void)
     typedef BOOL (WINAPI *pm_t)(MSG_ *, HWND, UINT, UINT, UINT);
     auto busy = [&](LONG reg_refs) { return __atomic_load_n(&live, __ATOMIC_ACQUIRE) > 0 || __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) > reg_refs; };
     int idle = 0;
-    while (fn<gm_t>("user32", "GetMessageW")(msg.get(), nullptr, 0, 0) > 0) {
+    while (EXPL_FN("user32", "GetMessageW", gm_t)(msg.get(), nullptr, 0, 0) > 0) {
         if (msg->m == 0x0113 /* WM_TIMER */ && !msg->h) {
             idle = busy(own) ? 0 : idle + 1;
             if (idle < 10) continue;
             /* bug (review 103 F12): the loop ended first and revoked after; an activation in between got a
              * class object of a server on its way out. Revoke, run what arrived meanwhile, look again. */
             revoke(cookie); cookie = 0;
-            while (fn<pm_t>("user32", "PeekMessageW")(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-                fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(msg.get());
-                fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(msg.get());
+            while (EXPL_FN("user32", "PeekMessageW", pm_t)(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                EXPL_FN("user32", "TranslateMessage", BOOL (WINAPI *)(const MSG_ *))(msg.get());
+                EXPL_FN("user32", "DispatchMessageW", LRESULT (WINAPI *)(const MSG_ *))(msg.get());
             }
             if (!busy(0)) break;
             before = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE);
@@ -1643,10 +1644,10 @@ int tt_explorer_main(void)
             idle = 0;
             continue;
         }
-        fn<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage")(msg.get());
-        fn<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW")(msg.get());
+        EXPL_FN("user32", "TranslateMessage", BOOL (WINAPI *)(const MSG_ *))(msg.get());
+        EXPL_FN("user32", "DispatchMessageW", LRESULT (WINAPI *)(const MSG_ *))(msg.get());
     }
     if (cookie) revoke(cookie);
-    fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+    EXPL_FN("ole32", "CoUninitialize", void (WINAPI *)(void))();
     return 0;
 }

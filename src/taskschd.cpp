@@ -475,7 +475,8 @@ TT_GUID(IID_IPrincipal_, 0xd98d51e5, 0xc9b4, 0x496a, 0xa9, 0xc1, 0x18, 0x98, 0x0
 enum { TASK_STATE_UNKNOWN, TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING };
 const char *const DEFAULT_SDDL = "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)";
 
-template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define TS_FN(dll, name, ...) \
+    ({ static void *tt_cached_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 std::string u8(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 BSTR bstr(const std::string &s) { tt::U16 w(s.c_str()); return tt_SysAllocString(w.c_str()); }
 template <class T> bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof(*p)); }
@@ -590,7 +591,7 @@ bool valid_sddl(const std::string &sd)
     for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
     if (sd.find(':') == std::string::npos) return false;
     typedef BOOL (WINAPI *cvt_t)(const char *, DWORD, void **, ULONG *);
-    cvt_t cvt = fn<cvt_t>("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+    cvt_t cvt = TS_FN("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA", cvt_t);
     if (!cvt) return false;
     void *raw = nullptr; ULONG len = 0;
     if (!cvt(sd.c_str(), 1 /* SDDL_REVISION_1 */, &raw, &len)) return false;
@@ -600,7 +601,7 @@ bool valid_sddl(const std::string &sd)
 std::string new_guid(void)
 {
     GUID g;
-    fn<HRESULT (WINAPI *)(GUID *)>("ole32", "CoCreateGuid")(&g);
+    TS_FN("ole32", "CoCreateGuid", HRESULT (WINAPI *)(GUID *))(&g);
     char b[48];
     snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4],
              g.d4[5], g.d4[6], g.d4[7]);
@@ -609,7 +610,7 @@ std::string new_guid(void)
 std::string computer_name(void)
 {
     WCHAR b[64]; DWORD n = 64;
-    if (!fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW")(b, &n)) return tt_fp::computer_name();
+    if (!TS_FN("kernel32", "GetComputerNameW", BOOL (WINAPI *)(WCHAR *, DWORD *))(b, &n)) return tt_fp::computer_name();
     return u8(b);
 }
 
@@ -624,10 +625,10 @@ HRESULT disp_typeinfo(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
     if (!ti) {
         TsTypeLib *tl = __atomic_load_n(&type_lib, __ATOMIC_ACQUIRE);
         if (!tl) {
-            HRESULT hr = fn<HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, TsTypeLib **)>("oleaut32", "LoadRegTypeLib")(&LIBID_TaskScheduler_, 1, 0, 0, &tl);
+            HRESULT hr = TS_FN("oleaut32", "LoadRegTypeLib", HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, TsTypeLib **))(&LIBID_TaskScheduler_, 1, 0, 0, &tl);
             if (hr < 0) {   /* not registered (a key someone deleted): the library of the stub DLL on the search path */
                 static const WCHAR dll[] = { 't', 'a', 's', 'k', 's', 'c', 'h', 'd', '.', 'd', 'l', 'l', 0 };
-                hr = fn<HRESULT (WINAPI *)(const WCHAR *, DWORD, TsTypeLib **)>("oleaut32", "LoadTypeLibEx")(dll, 2 /* REGKIND_NONE */, &tl);
+                hr = TS_FN("oleaut32", "LoadTypeLibEx", HRESULT (WINAPI *)(const WCHAR *, DWORD, TsTypeLib **))(dll, 2 /* REGKIND_NONE */, &tl);
             }
             if (hr < 0) return hr;
             TsTypeLib *prev = nullptr;
@@ -674,7 +675,7 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
         if (hr < 0) return hr;
         refs.hold(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        return fn<HRESULT (WINAPI *)(tt::IUnknown *, WCHAR **, UINT, DISPID *)>("oleaut32", "DispGetIDsOfNames")(ti, names, n, ids);
+        return TS_FN("oleaut32", "DispGetIDsOfNames", HRESULT (WINAPI *)(tt::IUnknown *, WCHAR **, UINT, DISPID *))(ti, names, n, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
@@ -690,7 +691,7 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
         if (hr < 0) return hr;
         refs.hold(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        return fn<HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *)>("oleaut32", "DispInvoke")(
+        return TS_FN("oleaut32", "DispInvoke", HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *))(
             self, ti, id, flags, dp, res, ei, argerr);
     }
 };
@@ -2971,11 +2972,11 @@ HRESULT ts::check_logon_creds(const std::string &user, bool has_pw, const std::s
     std::u16string wp = tt_utf8_to_u16(pw);
     tt_wipe_on_exit<std::u16string> wipe_wp{ wp };
     tt::U16 wu(uname.c_str()), wd(dom.c_str());
-    auto lu = fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "LogonUserW");
+    auto lu = TS_FN("advapi32", "LogonUserW", BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD, HANDLE *));
     HANDLE tok = nullptr;
     if (!lu || !lu(wu.c_str(), dom.empty() ? nullptr : wd.c_str(), (const WCHAR *)wp.c_str(), 4 /* LOGON32_LOGON_BATCH */, 0, &tok))
         return TS_HR_WIN32(1326 /* ERROR_LOGON_FAILURE */);
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(tok);
+    TS_FN("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(tok);
     return S_OK;
 }
 static bool other_user(const std::string &user)

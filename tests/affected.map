@@ -27684,3 +27684,13 @@ src/difxapi.cpp                        ^test_sib_cxa_api_hdrs_1440\b
 src/setupapi_inf.cpp                   ^test_sib_cxa_api_hdrs_1440\b
 src/msi_remote.cpp                     ^test_sib_cxa_api_hdrs_1440\b
 tests/test_sib_cxa_api_hdrs_1440.c     ^test_sib_cxa_api_hdrs_1440\b
+src/taskschd.cpp                       ^test_sib_cxa_api_ext1_1440\b
+src/windows_storage.cpp                ^test_sib_cxa_api_ext1_1440\b
+src/p2_web_ext.cpp                     ^test_sib_cxa_api_ext1_1440\b
+src/p4_tail_w4.cpp                     ^test_sib_cxa_api_ext1_1440\b
+src/p4_com_classes.cpp                 ^test_sib_cxa_api_ext1_1440\b
+src/wintrust_cat.cpp                   ^test_sib_cxa_api_ext1_1440\b
+src/explorer.cpp                       ^test_sib_cxa_api_ext1_1440\b
+src/ntmarta.cpp                        ^test_sib_cxa_api_ext1_1440\b
+src/util/reg_set.h                     ^test_sib_cxa_api_ext1_1440\b
+tests/test_sib_cxa_api_ext1_1440.c     ^test_sib_cxa_api_ext1_1440\b

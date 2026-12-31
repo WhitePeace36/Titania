@@ -390,11 +390,8 @@ TT_GUID(CLSID_DirectX8_,               0xE7FF1300, 0x96A5, 0x11D3, 0xAC, 0x85, 0
 
 /* ================================================================== Helpers */
 
-template <typename Fn>
-static inline Fn lookup_fn(const char *dll, const char *name)
-{
-    return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
-}
+#define LOOKUP_FN(dll, name, ...) \
+    ({ static void *tt_cached_slot_; reinterpret_cast<__VA_ARGS__>(tt_cached_builtin(&tt_cached_slot_, "" dll, "" name)); })
 
 template <typename T>
 class ComBox {
@@ -940,8 +937,8 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
         if (bytes > 0 && (!sa.pvData || !tt_mem_readable(sa.pvData, bytes))) return E_INVALIDARG;
         using fn_create_vec = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
         using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
-        auto sa_create_vec = lookup_fn<fn_create_vec>("oleaut32", "SafeArrayCreateVector");
-        auto sa_destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+        auto sa_create_vec = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_create_vec);
+        auto sa_destroy = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_destroy);
         if (!sa_create_vec || !sa_destroy) return E_FAIL;
         SAFEARRAY *copy = sa_create_vec(elem, sa.rgsabound[0].lLbound, sa.rgsabound[0].cElements);
         if (!copy) return E_OUTOFMEMORY;
@@ -1426,7 +1423,7 @@ static SharedBox<DxDiagNode> build_dxdiag_tree()
     std::string host = "DESKTOP-PC";
     {
         typedef BOOL (WINAPI *fn_get_comp_name)(WCHAR *, DWORD *);
-        auto fn = lookup_fn<fn_get_comp_name>("kernel32", "GetComputerNameW");
+        auto fn = LOOKUP_FN("kernel32", "GetComputerNameW", fn_get_comp_name);
         if (fn) {
             WCHAR wbuf[256];
             DWORD sz = 256;
@@ -1913,12 +1910,12 @@ static std::u16string gameux_extract_gdf_guid(const std::u16string &gdf_path)
     using fn_load_res = HANDLE (WINAPI *)(HMODULE, HANDLE);
     using fn_lock_res = const void *(WINAPI *)(HANDLE);
     using fn_size_res = DWORD (WINAPI *)(HMODULE, HANDLE);
-    auto pLoad = lookup_fn<fn_load_ex>("kernel32", "LoadLibraryExW");
-    auto pFree = lookup_fn<fn_free_lib>("kernel32", "FreeLibrary");
-    auto pFind = lookup_fn<fn_find_res>("kernel32", "FindResourceW");
-    auto pLRes = lookup_fn<fn_load_res>("kernel32", "LoadResource");
-    auto pLock = lookup_fn<fn_lock_res>("kernel32", "LockResource");
-    auto pSize = lookup_fn<fn_size_res>("kernel32", "SizeofResource");
+    auto pLoad = LOOKUP_FN("kernel32", "LoadLibraryExW", fn_load_ex);
+    auto pFree = LOOKUP_FN("kernel32", "FreeLibrary", fn_free_lib);
+    auto pFind = LOOKUP_FN("kernel32", "FindResourceW", fn_find_res);
+    auto pLRes = LOOKUP_FN("kernel32", "LoadResource", fn_load_res);
+    auto pLock = LOOKUP_FN("kernel32", "LockResource", fn_lock_res);
+    auto pSize = LOOKUP_FN("kernel32", "SizeofResource", fn_size_res);
     if (!pLoad || !pFree || !pFind || !pLRes || !pLock || !pSize) return {};
     HMODULE hm = pLoad((const WCHAR *)gdf_path.c_str(), nullptr, 2 /* LOAD_LIBRARY_AS_DATAFILE */);
     if (!hm) return {};
@@ -1979,7 +1976,7 @@ static std::u16string gameux_build_stats_path(const std::u16string &gdf_path)
     if (guid.empty()) return {};
     static const GUID kFolderIdLocalAppData = { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } };
     using fn_shgkfp = HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **);
-    auto pShgkfp = lookup_fn<fn_shgkfp>("shell32", "SHGetKnownFolderPath");
+    auto pShgkfp = LOOKUP_FN("shell32", "SHGetKnownFolderPath", fn_shgkfp);
     WCHAR *base = nullptr;
     if (!pShgkfp || pShgkfp(&kFolderIdLocalAppData, 0, nullptr, &base) != S_OK || !base || !base[0]) {
         if (base) tt_CoTaskMemFree(base);
@@ -2045,8 +2042,8 @@ static bool gameux_load_stats_file(const std::u16string &sfile, GameStatsData &o
     if (sfile.empty()) return false;
     using fn_cf = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     using fn_ch = BOOL (WINAPI *)(HANDLE);
-    auto pCf = lookup_fn<fn_cf>("kernel32", "CreateFileW");
-    auto pCh = lookup_fn<fn_ch>("kernel32", "CloseHandle");
+    auto pCf = LOOKUP_FN("kernel32", "CreateFileW", fn_cf);
+    auto pCh = LOOKUP_FN("kernel32", "CloseHandle", fn_ch);
     if (!pCf || !pCh) return false;
     HANDLE h = pCf((const WCHAR *)sfile.c_str(), 0x80000000u /* GENERIC_READ */,
                    3 /* FILE_SHARE_READ|WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
@@ -2121,7 +2118,7 @@ static bool gameux_load_stats_file(const std::u16string &sfile, GameStatsData &o
 static void gameux_ensure_dirs(const std::u16string &file_path)
 {
     using fn_mkdir = BOOL (WINAPI *)(const WCHAR *, void *);
-    auto pMkdir = lookup_fn<fn_mkdir>("kernel32", "CreateDirectoryW");
+    auto pMkdir = LOOKUP_FN("kernel32", "CreateDirectoryW", fn_mkdir);
     if (!pMkdir) return;
     for (size_t i = 3; i < file_path.size(); i++) {
         if (file_path[i] == u'\\') {
@@ -2515,7 +2512,7 @@ public:
         if (sfile.empty()) sfile = gameux_build_stats_path(gdf);
         if (!sfile.empty()) {
             using fn_del = BOOL (WINAPI *)(const WCHAR *);
-            if (auto pDel = lookup_fn<fn_del>("kernel32", "DeleteFileW"))
+            if (auto pDel = LOOKUP_FN("kernel32", "DeleteFileW", fn_del))
                 pDel((const WCHAR *)sfile.c_str());
         }
         return S_OK;
@@ -5308,12 +5305,12 @@ public:
             using fn_ua = HRESULT (WINAPI *)(SAFEARRAY *);
             using fn_cv = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
             using fn_ds = HRESULT (WINAPI *)(SAFEARRAY *);
-            auto lb = lookup_fn<fn_lb>("oleaut32", "SafeArrayGetLBound");
-            auto ub = lookup_fn<fn_ub>("oleaut32", "SafeArrayGetUBound");
-            auto ac = lookup_fn<fn_ac>("oleaut32", "SafeArrayAccessData");
-            auto ua = lookup_fn<fn_ua>("oleaut32", "SafeArrayUnaccessData");
-            auto cv = lookup_fn<fn_cv>("oleaut32", "SafeArrayCreateVector");
-            auto ds = lookup_fn<fn_ds>("oleaut32", "SafeArrayDestroy");
+            auto lb = LOOKUP_FN("oleaut32", "SafeArrayGetLBound", fn_lb);
+            auto ub = LOOKUP_FN("oleaut32", "SafeArrayGetUBound", fn_ub);
+            auto ac = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_ac);
+            auto ua = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_ua);
+            auto cv = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_cv);
+            auto ds = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_ds);
             if (!lb || !ub || !ac || !ua || !cv || !ds) return E_FAIL;
             std::vector<uint8_t> bytes;
             auto append_sa = [&](SAFEARRAY *sa) -> HRESULT {
@@ -5418,10 +5415,10 @@ public:
             using fn_ua = HRESULT (WINAPI *)(SAFEARRAY *);
             using fn_cv = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
             using fn_ds = HRESULT (WINAPI *)(SAFEARRAY *);
-            auto ac = lookup_fn<fn_ac>("oleaut32", "SafeArrayAccessData");
-            auto ua = lookup_fn<fn_ua>("oleaut32", "SafeArrayUnaccessData");
-            auto cv = lookup_fn<fn_cv>("oleaut32", "SafeArrayCreateVector");
-            auto ds = lookup_fn<fn_ds>("oleaut32", "SafeArrayDestroy");
+            auto ac = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_ac);
+            auto ua = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_ua);
+            auto cv = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_cv);
+            auto ds = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_ds);
             if (!ac || !ua || !cv || !ds) return E_FAIL;
             size_t take = std::min((size_t)length, raw.size() - pos);
             SAFEARRAY *sa = cv(VT_UI1, 0, (ULONG)take);
@@ -5444,12 +5441,12 @@ public:
             using fn_ua = HRESULT (WINAPI *)(SAFEARRAY *);
             using fn_cv = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
             using fn_ds = HRESULT (WINAPI *)(SAFEARRAY *);
-            auto lb = lookup_fn<fn_lb>("oleaut32", "SafeArrayGetLBound");
-            auto ub = lookup_fn<fn_ub>("oleaut32", "SafeArrayGetUBound");
-            auto ac = lookup_fn<fn_ac>("oleaut32", "SafeArrayAccessData");
-            auto ua = lookup_fn<fn_ua>("oleaut32", "SafeArrayUnaccessData");
-            auto cv = lookup_fn<fn_cv>("oleaut32", "SafeArrayCreateVector");
-            auto ds = lookup_fn<fn_ds>("oleaut32", "SafeArrayDestroy");
+            auto lb = LOOKUP_FN("oleaut32", "SafeArrayGetLBound", fn_lb);
+            auto ub = LOOKUP_FN("oleaut32", "SafeArrayGetUBound", fn_ub);
+            auto ac = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_ac);
+            auto ua = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_ua);
+            auto cv = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_cv);
+            auto ds = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_ds);
             if (!lb || !ub || !ac || !ua || !cv || !ds) return E_FAIL;
             LONG l = 0, u = -1;
             if (lb(cur_pin->v.parray, 1, &l) < 0 || ub(cur_pin->v.parray, 1, &u) < 0) return E_INVALIDARG;
@@ -7867,9 +7864,9 @@ public:
         using fn_create = SAFEARRAY *(WINAPI *)(VARTYPE, UINT, const SAFEARRAYBOUND *);
         using fn_put = HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *);
         using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
-        auto sa_create = lookup_fn<fn_create>("oleaut32", "SafeArrayCreate");
-        auto sa_put = lookup_fn<fn_put>("oleaut32", "SafeArrayPutElement");
-        auto sa_destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+        auto sa_create = LOOKUP_FN("oleaut32", "SafeArrayCreate", fn_create);
+        auto sa_put = LOOKUP_FN("oleaut32", "SafeArrayPutElement", fn_put);
+        auto sa_destroy = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_destroy);
         if (!sa_create || !sa_put || !sa_destroy) return E_FAIL;
 
         pthread_mutex_lock(&mu_);
@@ -7977,7 +7974,7 @@ public:
         SAFEARRAY *sa = sa_create(VT_VARIANT, 2, bounds);
         if (!sa) return fail(E_OUTOFMEMORY);
         tt::UnwindUndo sa_u(sa, [](void *p) {
-            if (auto fn = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+            if (auto fn = LOOKUP_FN("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(SAFEARRAY *)))
                 fn(static_cast<SAFEARRAY *>(p));
         });
         for (size_t r = 0; r < ctx->snap.size(); r++) {
@@ -10247,10 +10244,10 @@ public:
             using fn_gfa = DWORD (WINAPI *)(const WCHAR *);
             using fn_del = BOOL (WINAPI *)(const WCHAR *);
             using fn_gle = DWORD (WINAPI *)(void);
-            auto gfa = lookup_fn<fn_gfa>("kernel32", "GetFileAttributesW");
-            auto del_f = lookup_fn<fn_del>("kernel32", "DeleteFileW");
-            auto del_d = lookup_fn<fn_del>("kernel32", "RemoveDirectoryW");
-            auto gle = lookup_fn<fn_gle>("kernel32", "GetLastError");
+            auto gfa = LOOKUP_FN("kernel32", "GetFileAttributesW", fn_gfa);
+            auto del_f = LOOKUP_FN("kernel32", "DeleteFileW", fn_del);
+            auto del_d = LOOKUP_FN("kernel32", "RemoveDirectoryW", fn_del);
+            auto gle = LOOKUP_FN("kernel32", "GetLastError", fn_gle);
             if (gfa) {
                 DWORD attr = gfa(reinterpret_cast<const WCHAR *>(path.c_str()));
                 if (attr != 0xFFFFFFFFu) {
@@ -10333,10 +10330,10 @@ class ADOStreamObj final : public tt::Com<ADOStreamObj, _Stream_> {
         typedef HRESULT (WINAPI *fn_access)(SAFEARRAY *, void **);
         typedef HRESULT (WINAPI *fn_unaccess)(SAFEARRAY *);
         typedef HRESULT (WINAPI *fn_destroy)(SAFEARRAY *);
-        auto create_vec = lookup_fn<fn_create_vec>("oleaut32", "SafeArrayCreateVector");
-        auto access = lookup_fn<fn_access>("oleaut32", "SafeArrayAccessData");
-        auto unaccess = lookup_fn<fn_unaccess>("oleaut32", "SafeArrayUnaccessData");
-        auto destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+        auto create_vec = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_create_vec);
+        auto access = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_access);
+        auto unaccess = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_unaccess);
+        auto destroy = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_destroy);
         if (!create_vec || !access || !unaccess || !destroy) return E_UNEXPECTED_;
         if (len > 0x7FFFFFFFu) return E_OUTOFMEMORY;
         SAFEARRAY *psa = create_vec(VT_UI1, 0, (ULONG)len);
@@ -10702,8 +10699,8 @@ public:
             return tt_save_file(reinterpret_cast<const WCHAR *>(path.c_str()), snap.data(), snap.size(), 0, true) ? AD_ERR_WRITEFILE_ : S_OK;
         typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *fn_close)(HANDLE);
-        auto create_f = lookup_fn<fn_create>("kernel32", "CreateFileW");
-        auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
+        auto create_f = LOOKUP_FN("kernel32", "CreateFileW", fn_create);
+        auto close_f = LOOKUP_FN("kernel32", "CloseHandle", fn_close);
         if (!create_f || !close_f) return AD_ERR_WRITEFILE_;
         HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x40000000u /* GENERIC_WRITE */,
                             0, nullptr, 1u /* CREATE_NEW */, 0x80u, nullptr);
@@ -10730,8 +10727,8 @@ public:
 
         typedef HANDLE (WINAPI *fn_create)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *fn_close)(HANDLE);
-        auto create_f = lookup_fn<fn_create>("kernel32", "CreateFileW");
-        auto close_f = lookup_fn<fn_close>("kernel32", "CloseHandle");
+        auto create_f = LOOKUP_FN("kernel32", "CreateFileW", fn_create);
+        auto close_f = LOOKUP_FN("kernel32", "CloseHandle", fn_close);
         if (!create_f || !close_f) return AD_ERR_READFILE_;
         HANDLE h = create_f(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */,
                             1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
@@ -12411,10 +12408,10 @@ public:
             using fn_access = HRESULT (WINAPI *)(SAFEARRAY *, void **);
             using fn_unaccess = HRESULT (WINAPI *)(SAFEARRAY *);
             using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
-            auto create_vec = lookup_fn<fn_create_vec>("oleaut32", "SafeArrayCreateVector");
-            auto access = lookup_fn<fn_access>("oleaut32", "SafeArrayAccessData");
-            auto unaccess = lookup_fn<fn_unaccess>("oleaut32", "SafeArrayUnaccessData");
-            auto destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+            auto create_vec = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_create_vec);
+            auto access = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_access);
+            auto unaccess = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_unaccess);
+            auto destroy = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_destroy);
             if (!create_vec || !access || !unaccess) return E_FAIL;
             SAFEARRAY *sa = create_vec(VT_UI1, 0, (ULONG)cbSrcLength);
             if (!sa) return E_OUTOFMEMORY;
@@ -12501,10 +12498,10 @@ public:
                 using fn_ubound = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
                 using fn_access = HRESULT (WINAPI *)(SAFEARRAY *, void **);
                 using fn_unaccess = HRESULT (WINAPI *)(SAFEARRAY *);
-                auto get_lb = lookup_fn<fn_lbound>("oleaut32", "SafeArrayGetLBound");
-                auto get_ub = lookup_fn<fn_ubound>("oleaut32", "SafeArrayGetUBound");
-                auto access = lookup_fn<fn_access>("oleaut32", "SafeArrayAccessData");
-                auto unaccess = lookup_fn<fn_unaccess>("oleaut32", "SafeArrayUnaccessData");
+                auto get_lb = LOOKUP_FN("oleaut32", "SafeArrayGetLBound", fn_lbound);
+                auto get_ub = LOOKUP_FN("oleaut32", "SafeArrayGetUBound", fn_ubound);
+                auto access = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_access);
+                auto unaccess = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_unaccess);
                 if (!sv.parray || !tt_mem_readable(sv.parray, sizeof(SAFEARRAY)) ||
                     !get_lb || !get_ub || !access || !unaccess) return E_FAIL;
                 LONG lb = 0, ub = -1;
@@ -12777,7 +12774,7 @@ public:
                 if (sa) {
                     if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) return E_INVALIDARG;
                     using fn_copy = HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAY **);
-                    auto sa_copy = lookup_fn<fn_copy>("oleaut32", "SafeArrayCopy");
+                    auto sa_copy = LOOKUP_FN("oleaut32", "SafeArrayCopy", fn_copy);
                     if (!sa_copy) return E_FAIL;
                     HRESULT hr = sa_copy(sa, &copy);
                     if (hr < 0) return hr;
@@ -12791,7 +12788,7 @@ public:
                         SAFEARRAY *null_sa = nullptr;
                         (void)tt_probe_poke_copy(pDst, &null_sa, sizeof(null_sa));
                         using fn_d = HRESULT (WINAPI *)(SAFEARRAY *);
-                        if (auto sa_destroy = lookup_fn<fn_d>("oleaut32", "SafeArrayDestroy"))
+                        if (auto sa_destroy = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_d))
                             sa_destroy(copy);
                     }
                     return E_INVALIDARG;
@@ -12921,8 +12918,8 @@ public:
             if (v.vt == (VT_ARRAY | VT_UI1) && wDstType == 128 && v.parray &&
                 tt_mem_readable(v.parray, sizeof(SAFEARRAY))) {
                 using fn_bound = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
-                auto get_lb = lookup_fn<fn_bound>("oleaut32", "SafeArrayGetLBound");
-                auto get_ub = lookup_fn<fn_bound>("oleaut32", "SafeArrayGetUBound");
+                auto get_lb = LOOKUP_FN("oleaut32", "SafeArrayGetLBound", fn_bound);
+                auto get_ub = LOOKUP_FN("oleaut32", "SafeArrayGetUBound", fn_bound);
                 LONG lb = 0, ub = -1;
                 if (get_lb && get_ub && get_lb(v.parray, 1, &lb) >= 0 && get_ub(v.parray, 1, &ub) >= 0) {
                     int64_t diff = (ub >= lb) ? ((int64_t)ub - (int64_t)lb + 1) : 0;
@@ -14793,7 +14790,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             pthread_mutex_unlock(&mu);
             if (!cur || !cur->ptr) {
                 using fn_ca = HRESULT (WINAPI *)(IUnknown **, UINT32);
-                auto pCreate = lookup_fn<fn_ca>("mfplat", "MFCreateAttributes");
+                auto pCreate = LOOKUP_FN("mfplat", "MFCreateAttributes", fn_ca);
                 if (!pCreate) return E_NOTIMPL;
                 IUnknown *na = nullptr;
                 HRESULT hr = pCreate(&na, 0);
@@ -14849,8 +14846,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (p_->has_prop_store_ && idx == 0) {
                 using create_t = HRESULT (WINAPI *)(IUnknown **);
                 using init_t = HRESULT (WINAPI *)(IUnknown *, const DMO_MEDIA_TYPE_ *);
-                auto pCreate = lookup_fn<create_t>("mfplat", "MFCreateMediaType");
-                auto pInit = lookup_fn<init_t>("mfplat", "MFInitMediaTypeFromAMMediaType");
+                auto pCreate = LOOKUP_FN("mfplat", "MFCreateMediaType", create_t);
+                auto pInit = LOOKUP_FN("mfplat", "MFInitMediaTypeFromAMMediaType", init_t);
                 if (pCreate && pInit) {
                     DMO_MEDIA_TYPE_ dmt = {};
                     HRESULT hr = make_aec_default_dmo_mt(&dmt);
@@ -14889,7 +14886,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             AecWfx_ w = {};
             if (p_->has_prop_store_ && type) {
                 using to_wfx_t = HRESULT (WINAPI *)(IUnknown *, AecWfx_ **, UINT *, UINT);
-                auto pToWfx = lookup_fn<to_wfx_t>("mfplat", "MFCreateWaveFormatExFromMFMediaType");
+                auto pToWfx = LOOKUP_FN("mfplat", "MFCreateWaveFormatExFromMFMediaType", to_wfx_t);
                 if (!pToWfx) return E_FAIL;
                 AecWfx_ *pw = nullptr;
                 UINT sz = 0;
@@ -15042,8 +15039,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (!smp) {
                 using fn_cs = HRESULT (WINAPI *)(IUnknown **);
                 using fn_cmb = HRESULT (WINAPI *)(DWORD, IMFMediaBuffer_m **);
-                auto pCS = lookup_fn<fn_cs>("mfplat", "MFCreateSample");
-                auto pCMB = lookup_fn<fn_cmb>("mfplat", "MFCreateMemoryBuffer");
+                auto pCS = LOOKUP_FN("mfplat", "MFCreateSample", fn_cs);
+                auto pCMB = LOOKUP_FN("mfplat", "MFCreateMemoryBuffer", fn_cmb);
                 if (!pCS || !pCMB) return E_OUTOFMEMORY;
                 pthread_mutex_lock(&p_->mu_);
                 DWORD need = (DWORD)std::max<size_t>(p_->queued_.size(), 1u);
@@ -16064,7 +16061,7 @@ public:
         if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return E_INVALIDARG;
         *phKey = nullptr;
         using reg_create_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-        auto pCreate = lookup_fn<reg_create_t>("advapi32", "RegCreateKeyExW");
+        auto pCreate = LOOKUP_FN("advapi32", "RegCreateKeyExW", reg_create_t);
         if (!pCreate) return E_FAIL;
         HANDLE hk = nullptr;
         DWORD sam = dwDesiredAccess ? dwDesiredAccess : 0x20019u /* KEY_READ */;
@@ -16494,7 +16491,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!h) {
             using fn_ce = HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *);
-            auto fn = lookup_fn<fn_ce>("kernel32", "CreateEventW");
+            auto fn = LOOKUP_FN("kernel32", "CreateEventW", fn_ce);
             HANDLE created = fn ? fn(nullptr, TRUE, has_q ? TRUE : FALSE, nullptr) : nullptr;
             if (!created) return E_OUTOFMEMORY;
             tt::Ref obj = tt::handle(created, TT_OBJ_EVENT);
@@ -16530,7 +16527,7 @@ public:
         if (m != Mode::Win32Ev) return (m == Mode::None) ? S_FALSE : SPERR_ALREADY_INITIALIZED_;
         if (!h) return S_FALSE;
         using fn_w = DWORD (WINAPI *)(HANDLE, DWORD);
-        auto fn = lookup_fn<fn_w>("kernel32", "WaitForSingleObject");
+        auto fn = LOOKUP_FN("kernel32", "WaitForSingleObject", fn_w);
         if (!fn) return S_FALSE;
         return fn(h, ms) == 0 ? S_OK : S_FALSE;
     }
@@ -16590,7 +16587,7 @@ public:
         if (!should_notify) return;
         if (m == Mode::WindowMsg && hwnd) {
             using fn_pm = BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM);
-            if (auto pm = lookup_fn<fn_pm>("user32", "PostMessageW")) pm(hwnd, msg, wp, lp);
+            if (auto pm = LOOKUP_FN("user32", "PostMessageW", fn_pm)) pm(hwnd, msg, wp, lp);
         } else if (m == Mode::CbFn && cb_fn && tt_code_callable(cb_fn)) {
             using fn_cb = void (WINAPI *)(WPARAM, LPARAM);
             tt::AppCall app;
@@ -18538,10 +18535,10 @@ public:
             using fn_b = HRESULT (WINAPI *)(void *, UINT, LONG *);
             using fn_a = HRESULT (WINAPI *)(void *, void **);
             using fn_u = HRESULT (WINAPI *)(void *);
-            auto lb_fn = lookup_fn<fn_b>("oleaut32", "SafeArrayGetLBound");
-            auto ub_fn = lookup_fn<fn_b>("oleaut32", "SafeArrayGetUBound");
-            auto ac_fn = lookup_fn<fn_a>("oleaut32", "SafeArrayAccessData");
-            auto ua_fn = lookup_fn<fn_u>("oleaut32", "SafeArrayUnaccessData");
+            auto lb_fn = LOOKUP_FN("oleaut32", "SafeArrayGetLBound", fn_b);
+            auto ub_fn = LOOKUP_FN("oleaut32", "SafeArrayGetUBound", fn_b);
+            auto ac_fn = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_a);
+            auto ua_fn = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_u);
             LONG lb = 0, ub = -1;
             if (!lb_fn || !ub_fn || !ac_fn || !ua_fn ||
                 lb_fn(v.parray, 1, &lb) < 0 || ub_fn(v.parray, 1, &ub) < 0) {
@@ -18595,10 +18592,10 @@ public:
         using fn_a = HRESULT (WINAPI *)(void *, void **);
         using fn_u = HRESULT (WINAPI *)(void *);
         using fn_d = HRESULT (WINAPI *)(void *);
-        auto cv = lookup_fn<fn_cv>("oleaut32", "SafeArrayCreateVector");
-        auto ac = lookup_fn<fn_a>("oleaut32", "SafeArrayAccessData");
-        auto ua = lookup_fn<fn_u>("oleaut32", "SafeArrayUnaccessData");
-        auto ds = lookup_fn<fn_d>("oleaut32", "SafeArrayDestroy");
+        auto cv = LOOKUP_FN("oleaut32", "SafeArrayCreateVector", fn_cv);
+        auto ac = LOOKUP_FN("oleaut32", "SafeArrayAccessData", fn_a);
+        auto ua = LOOKUP_FN("oleaut32", "SafeArrayUnaccessData", fn_u);
+        auto ds = LOOKUP_FN("oleaut32", "SafeArrayDestroy", fn_d);
         if (!cv || !ac || !ua || !ds) return E_FAIL;
         void *sa = cv(VT_UI1, 0, cb2);
         if (!sa) return E_OUTOFMEMORY;
@@ -20245,7 +20242,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         pthread_mutex_unlock(&mu_);
         if (ev) return ev;
         typedef HANDLE (WINAPI *ce_fn)(void *, BOOL, BOOL, const WCHAR *);
-        auto fn = lookup_fn<ce_fn>("kernel32", "CreateEventW");
+        auto fn = LOOKUP_FN("kernel32", "CreateEventW", ce_fn);
         HANDLE created = fn ? fn(nullptr, TRUE, TRUE, nullptr) : nullptr;
         if (!created) return nullptr;
         tt::Ref obj = tt::handle(created, TT_OBJ_EVENT);
@@ -20590,7 +20587,7 @@ public:
     {
         if (id != (UINT)-1) {
             typedef UINT (WINAPI *nd_fn)();
-            if (auto fn = lookup_fn<nd_fn>("winmm", is_in_ ? "waveInGetNumDevs" : "waveOutGetNumDevs")) {
+            if (auto fn = is_in_ ? LOOKUP_FN("winmm", "waveInGetNumDevs", nd_fn) : LOOKUP_FN("winmm", "waveOutGetNumDevs", nd_fn)) {
                 if (id >= fn()) return E_INVALIDARG;
             }
         }
@@ -21257,7 +21254,7 @@ class SpVoiceObj final : public ISpVoice_ {
     }
     static DWORD cur_tid()
     {
-        auto fn = lookup_fn<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+        auto fn = LOOKUP_FN("kernel32", "GetCurrentThreadId", DWORD (WINAPI *)(void));
         return fn ? fn() : 0;
     }
     static void undo_joining(void *p)
@@ -21389,8 +21386,8 @@ class SpVoiceObj final : public ISpVoice_ {
                 lk.reset();
                 using fn_wfso = DWORD (WINAPI *)(HANDLE, DWORD);
                 using fn_ch = BOOL (WINAPI *)(HANDLE);
-                auto wfso = lookup_fn<fn_wfso>("kernel32", "WaitForSingleObject");
-                auto ch = lookup_fn<fn_ch>("kernel32", "CloseHandle");
+                auto wfso = LOOKUP_FN("kernel32", "WaitForSingleObject", fn_wfso);
+                auto ch = LOOKUP_FN("kernel32", "CloseHandle", fn_ch);
                 DWORD me_tid = cur_tid();
                 if (wfso && (!me_tid || me_tid != wtid) && (!me_fid || me_fid != wfid) && !tt_process_only_exiter())
                     wfso(h, 0xFFFFFFFFu);
@@ -21590,8 +21587,8 @@ class SpVoiceObj final : public ISpVoice_ {
         }
         using fn_coinit = HRESULT (WINAPI *)(void *, DWORD);
         using fn_couninit = void (WINAPI *)(void);
-        auto co_init = lookup_fn<fn_coinit>("ole32", "CoInitializeEx");
-        auto co_uninit = lookup_fn<fn_couninit>("ole32", "CoUninitialize");
+        auto co_init = LOOKUP_FN("ole32", "CoInitializeEx", fn_coinit);
+        auto co_uninit = LOOKUP_FN("ole32", "CoUninitialize", fn_couninit);
         bool did_co = (co_init && co_init(nullptr, 0 /* COINIT_MULTITHREADED */) >= 0);
 
         HRESULT hr = execute_speak_job(job);
@@ -22104,7 +22101,7 @@ public:
     {
         drain_retired_sp_cancel();
         if (worker_) {
-            auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto ch = LOOKUP_FN("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
             if (ch) ch(worker_);
             worker_ = nullptr;
         }
@@ -22395,7 +22392,7 @@ public:
                 if (destroy_self) destroy(this);
                 return E_OUTOFMEMORY;
             }
-            auto gtid = lookup_fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
+            auto gtid = LOOKUP_FN("kernel32", "GetThreadId", DWORD (WINAPI *)(HANDLE));
             DWORD wtid = gtid ? gtid(h) : 0;
             HANDLE stale_h = nullptr;
             bool destroy_self = false;
@@ -22417,8 +22414,8 @@ public:
             }
             if (destroy_self) destroy(this);
             if (stale_h) {
-                auto wfso = lookup_fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-                auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+                auto wfso = LOOKUP_FN("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD));
+                auto ch = LOOKUP_FN("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
                 if (wfso && !tt_process_only_exiter()) wfso(stale_h, 0xFFFFFFFFu);
                 if (ch) ch(stale_h);
             }
