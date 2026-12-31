@@ -608,14 +608,30 @@ static void test_wayland(UINT scale, const char *how)
     HRESULT (WINAPI *pGetScaleFactorForMonitor)(HMONITOR, int *) = (void *)GetProcAddress(LoadLibraryA("shcore.dll"), "GetScaleFactorForMonitor");
     CHECK(pGetScaleFactorForMonitor && pGetScaleFactorForMonitor(mon, &sf) == S_OK && sf == (int)(d * 100 / 96));
     /* a window: the size asked for, its DPI the same as the monitor's */
+    nc_nccreate_res = TRUE; nc_nccreate_gle = 0;
     HWND h = CreateWindowW(L"DpiTest", L"wl", WS_POPUP | WS_VISIBLE, 40, 30, 300, 200, 0, 0, GetModuleHandleW(NULL), NULL);
+    /* Win11 26100 (p8s5): EnableNonClientDpiScaling succeeds only during WM_NCCREATE for PMv1 top-level;
+     * h is unaware or PMv2, so both WM_NCCREATE and post-create fail without modifying LastError. */
+    CHECK(!nc_nccreate_res && nc_nccreate_gle == 0xdeadbeef);
     MSG m; DWORD t0 = GetTickCount();
     while (GetTickCount() - t0 < 300) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
     RECT wr; GetWindowRect(h, &wr);
     CHECK(wr.right - wr.left == 300 && wr.bottom - wr.top == 200);
     CHECK(GetDpiForWindow(h) == d);
-    if (GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(h)) == DPI_AWARENESS_PER_MONITOR_AWARE)
-        CHECK(EnableNonClientDpiScaling(h));
+    SetLastError(0xdeadbeef);
+    CHECK(!EnableNonClientDpiScaling(h) && GetLastError() == 0xdeadbeef);
+    if (GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(h)) == DPI_AWARENESS_PER_MONITOR_AWARE) {
+        DPI_AWARENESS_CONTEXT prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        CHECK(prev != NULL);
+        nc_nccreate_res = FALSE; nc_nccreate_gle = 0;
+        HWND h1 = CreateWindowW(L"DpiTest", L"wl-pmv1", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, 0, 0, GetModuleHandleW(NULL), NULL);
+        CHECK(h1 != NULL && GetDpiForWindow(h1) == d);
+        CHECK(nc_nccreate_res);
+        SetLastError(0xdeadbeef);
+        CHECK(!EnableNonClientDpiScaling(h1) && GetLastError() == 0xdeadbeef);
+        if (h1) DestroyWindow(h1);
+        if (prev) SetThreadDpiAwarenessContext(prev);
+    }
     POINT pt = { wr.left + 10, wr.top + 10 };
     CHECK(pLogicalToPhysicalPointForPerMonitorDPI(h, &pt) && pt.x == (aware ? wr.left + 10 : (LONG)((wr.left + 10) * scale)));
     /* the pointer, as the compositor hands it to Titania (window coordinates): the cursor and the
