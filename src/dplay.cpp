@@ -2718,18 +2718,16 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
+        DWORD cand_id = has_host ? new_id : s->next_id;
+        if (s->players.find(cand_id) != s->players.end()) return DPERR_INVALIDPARAMS_;
         size_t n_notify = 0;
         for (const auto &kv : s->players) {
             if (!kv.second.is_local || kv.second.is_sysplayer) continue;
             n_notify++;
         }
-        if ((n_notify && (!tt::try_vec_grow(staged, n_notify) ||
-                          !tt::try_vec_grow(evs, n_notify) ||
-                          !tt::try_deque_push_n_ok(s->inbox, n_notify))) ||
-            !tt::try_alloc_probe(sizeof(decltype(s->players)::value_type) + sizeof(void *) * 4u + 64u))
+        if (n_notify && (!tt::try_vec_grow(staged, n_notify) || !tt::try_vec_grow(evs, n_notify)))
             return E_OUTOFMEMORY;
-        if (!has_host) new_id = s->next_id++;
-        p.id = new_id;
+        p.id = cand_id;
         p.tcp_port_be = s->listen_port_be;
         p.udp_port_be = s->udp_port_be;
         /* Win11: notify existing local players with current player count BEFORE incrementing cur_players. */
@@ -2742,7 +2740,7 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
             m.from = 0 /* DPID_SYSMSG */;
             m.to = kv.first;
             m.player_type = 1 /* DPPLAYERTYPE_PLAYER */;
-            m.target_id = new_id;
+            m.target_id = cand_id;
             m.cur_players = msg_cur_players;
             m.flags = p.flags;
             if (!tt::try_vec_grow(m.body, p.data.size()) ||
@@ -2761,11 +2759,16 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
             staged.push_back(std::move(m));
             if (kv.second.event) evs.push_back(kv.second.event);
         }
-        if (oom) {
+        if (oom ||
+            (n_notify && !tt::try_deque_push_n_ok(s->inbox, n_notify)) ||
+            !tt::try_alloc_probe(sizeof(decltype(s->players)::value_type) + sizeof(void *) * 4u + 64u)) {
             l.unlock();
             return E_OUTOFMEMORY;
         }
+        if (!has_host) s->next_id++;
+        new_id = cand_id;
         for (auto &m : staged) s->inbox.push_back(std::move(m));
+        staged.clear();
         s->players.emplace(new_id, std::move(p));
         s->cur_players++;
     }
@@ -2778,6 +2781,14 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
                 dropped = std::move(it->second);
                 s->players.erase(it);
                 if (s->cur_players > 0) s->cur_players--;
+                for (auto mit = s->inbox.begin(); mit != s->inbox.end(); ) {
+                    if (mit->kind == DP4Obj::MsgKind::CreatePlayerOrGroup && mit->target_id == new_id) {
+                        if (staged.size() < staged.capacity()) staged.push_back(std::move(*mit));
+                        mit = s->inbox.erase(mit);
+                    } else {
+                        ++mit;
+                    }
+                }
             }
         }
         return DPERR_INVALIDPARAMS_;

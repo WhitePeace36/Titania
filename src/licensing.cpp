@@ -1485,11 +1485,28 @@ static WINAPI HRESULT tt_SLGenerateOfflineInstallationIdEx(HSLC hSLC, const SLID
     memcpy(buf, iid.data(), iid.size() * sizeof(WCHAR));
     buf[iid.size()] = 0;
 
+    std::u16string old_iid;
+    bool stored = false;
     pthread_mutex_lock(&sl_lock);
-    sl_offline_iids[sku_id] = std::move(iid);
+    auto it = sl_offline_iids.find(sku_id);
+    if (it != sl_offline_iids.end()) {
+        old_iid = std::move(it->second);
+        it->second = std::move(iid);
+        stored = true;
+    } else if (tt::try_hash_insert_probe(sl_offline_iids)) {
+        sl_offline_iids.emplace(sku_id, std::move(iid));
+        stored = true;
+    }
     pthread_mutex_unlock(&sl_lock);
+    if (!stored) {
+        tt_heap_free(buf);
+        return E_OUTOFMEMORY;
+    }
 
-    store_ptr(ppwszInstallationId, buf);
+    if (!store_ptr(ppwszInstallationId, buf)) {
+        tt_heap_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1520,11 +1537,23 @@ static WINAPI HRESULT tt_SLDepositOfflineConfirmationIdEx(HSLC hSLC, const SLID 
     if (iid.empty() || cid.empty()) return E_INVALIDARG;
     if (!(sku_id == WINDOWS_PRO_SKU_ID)) return SL_E_VALUE_NOT_FOUND;
 
+    std::u16string old_iid, old_cid;
+    bool stored = false;
     pthread_mutex_lock(&sl_lock);
-    sl_offline_iids[sku_id] = std::move(iid);
-    sl_offline_cids[sku_id] = std::move(cid);
+    auto iit = sl_offline_iids.find(sku_id);
+    auto cit = sl_offline_cids.find(sku_id);
+    bool need_i = (iit == sl_offline_iids.end());
+    bool need_c = (cit == sl_offline_cids.end());
+    if ((!need_i || tt::try_hash_insert_probe(sl_offline_iids)) &&
+        (!need_c || tt::try_hash_insert_probe(sl_offline_cids))) {
+        if (need_i) sl_offline_iids.emplace(sku_id, std::move(iid));
+        else { old_iid = std::move(iit->second); iit->second = std::move(iid); }
+        if (need_c) sl_offline_cids.emplace(sku_id, std::move(cid));
+        else { old_cid = std::move(cit->second); cit->second = std::move(cid); }
+        stored = true;
+    }
     pthread_mutex_unlock(&sl_lock);
-    return S_OK;
+    return stored ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_SLDepositOfflineConfirmationId(HSLC hSLC, const SLID *pProductSkuId,
@@ -2021,8 +2050,10 @@ static WINAPI HRESULT tt_SLGetInstalledSAMLicenseApplications(UINT *pnReturnedAp
     UINT out_bytes = 0;
     HRESULT hr = sl_return_blob(SL_DATA_BINARY, ids.data(), bytes, nullptr, &out_bytes, &buf);
     if (hr < 0) return hr;
-    store_u32(pnReturnedAppIds, (UINT)ids.size());
-    store_ptr(ppReturnedAppIds, buf);
+    if (!store_u32(pnReturnedAppIds, (UINT)ids.size()) || !store_ptr(ppReturnedAppIds, buf)) {
+        tt_heap_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2522,20 +2553,32 @@ static WINAPI HRESULT tt_AmsiInitialize(LPCWSTR appName, HAMSICONTEXT *amsiConte
 
     pthread_mutex_lock(&amsi_lock);
     uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = amsi_next_ctx++;
-        if (id == 0) id = amsi_next_ctx++;
-        uintptr_t cand = (uintptr_t)(0x414D0000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x41000000u | (id & 0x00FFFFFFu));
-        if (cand && amsi_contexts.find(cand) == amsi_contexts.end()) {
-            amsi_contexts.emplace(cand, AmsiContext{ std::move(name), {} });
-            token = cand;
-            break;
+    if (tt::try_hash_insert_probe(amsi_contexts)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = amsi_next_ctx++;
+            if (id == 0) id = amsi_next_ctx++;
+            uintptr_t cand = (uintptr_t)(0x414D0000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x41000000u | (id & 0x00FFFFFFu));
+            if (cand && amsi_contexts.find(cand) == amsi_contexts.end()) {
+                amsi_contexts.emplace(cand, AmsiContext{ std::move(name), {} });
+                token = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&amsi_lock);
     if (!token) return E_OUTOFMEMORY;
-    store_ptr(amsiContext, (HAMSICONTEXT)token);
+    if (!store_ptr(amsiContext, (HAMSICONTEXT)token)) {
+        AmsiContext dropped;
+        pthread_mutex_lock(&amsi_lock);
+        auto it = amsi_contexts.find(token);
+        if (it != amsi_contexts.end()) {
+            dropped = std::move(it->second);
+            amsi_contexts.erase(it);
+        }
+        pthread_mutex_unlock(&amsi_lock);
+        return E_POINTER;
+    }
     TT_TRACE("amsi: AmsiInitialize -> %p\n", (void *)token);
     return S_OK;
 }
@@ -2561,20 +2604,28 @@ static WINAPI HRESULT tt_AmsiOpenSession(HAMSICONTEXT amsiContext, HAMSISESSION 
         return E_INVALIDARG;
     }
     uintptr_t token = 0;
-    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
-        uint32_t id = amsi_next_sess++;
-        if (id == 0) id = amsi_next_sess++;
-        uintptr_t cand = (uintptr_t)(0x41530000u ^ (id & 0xFFFFu));
-        if (id > 0xFFFFu) cand = (uintptr_t)(0x42000000u | (id & 0x00FFFFFFu));
-        if (cand && it->second.sessions.find(cand) == it->second.sessions.end()) {
-            it->second.sessions.insert(cand);
-            token = cand;
-            break;
+    if (tt::try_hash_insert_probe(it->second.sessions)) {
+        for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+            uint32_t id = amsi_next_sess++;
+            if (id == 0) id = amsi_next_sess++;
+            uintptr_t cand = (uintptr_t)(0x41530000u ^ (id & 0xFFFFu));
+            if (id > 0xFFFFu) cand = (uintptr_t)(0x42000000u | (id & 0x00FFFFFFu));
+            if (cand && it->second.sessions.find(cand) == it->second.sessions.end()) {
+                it->second.sessions.insert(cand);
+                token = cand;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&amsi_lock);
     if (!token) return E_OUTOFMEMORY;
-    store_ptr(amsiSession, (HAMSISESSION)token);
+    if (!store_ptr(amsiSession, (HAMSISESSION)token)) {
+        pthread_mutex_lock(&amsi_lock);
+        auto cit = amsi_contexts.find((uintptr_t)amsiContext);
+        if (cit != amsi_contexts.end()) cit->second.sessions.erase(token);
+        pthread_mutex_unlock(&amsi_lock);
+        return E_POINTER;
+    }
     TT_TRACE("amsi: AmsiOpenSession(%p) -> %p\n", amsiContext, (void *)token);
     return S_OK;
 }

@@ -25162,13 +25162,23 @@ static WINAPI HRESULT tt_appx_GetNotificationPayloadForUser(const WCHAR *userSid
     std::u16string sid, type;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
+    std::u16string k1, k2;
+    if (!tt::try_str_reserve(k1, sid.size() + 1u + type.size()) ||
+        !tt::try_str_reserve(k2, 1u + type.size()))
+        return E_OUTOFMEMORY;
+    for (char16_t ch : sid) k1.push_back((ch >= u'A' && ch <= u'Z') ? (char16_t)(ch + 32) : ch);
+    k1.push_back(u'|');
+    k2.push_back(u'|');
+    for (char16_t ch : type) {
+        char16_t lo = (ch >= u'A' && ch <= u'Z') ? (char16_t)(ch + 32) : ch;
+        k1.push_back(lo);
+        k2.push_back(lo);
+    }
     std::u16string found;
     bool oom = false;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
-            std::u16string k1 = tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(type);
-            std::u16string k2 = u"|" + tt_u16_ascii_lower(type);
             auto it = tt_winrt_ext::g_appx_state->notif_payloads.find(k1);
             if (it == tt_winrt_ext::g_appx_state->notif_payloads.end())
                 it = tt_winrt_ext::g_appx_state->notif_payloads.find(k2);

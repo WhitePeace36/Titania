@@ -2174,6 +2174,7 @@ static WINAPI LONG tt_JetBeginSessionW(ULONG_PTR instance, ULONG_PTR *psesid, co
         return JET_errInvalidParameter;
     std::unique_ptr<EseSession> ses(new (std::nothrow) EseSession());
     if (!ses) return JET_errOutOfMemory;
+    EseSession *raw = ses.get();
     ULONG_PTR h = 0;
     {
         tt::ScopedWrLock lk(g_ese_lock);
@@ -2193,7 +2194,7 @@ static WINAPI LONG tt_JetBeginSessionW(ULONG_PTR instance, ULONG_PTR *psesid, co
         {
             tt::ScopedWrLock lk(g_ese_lock);
             auto it = g_sessions.find(h);
-            if (it != g_sessions.end()) {
+            if (it != g_sessions.end() && it->second.get() == raw) {
                 drop = std::move(it->second);
                 g_sessions.erase(it);
             }
@@ -3874,13 +3875,13 @@ static WINAPI LONG tt_JetDupSession(ULONG_PTR sesid, ULONG_PTR *psesid)
     if (!tt_poke(psesid, zero)) return JET_errInvalidParameter;
     std::unique_ptr<EseSession> ns(new (std::nothrow) EseSession());
     if (!ns) return JET_errOutOfMemory;
+    EseSession *raw = ns.get();
     ULONG_PTR h = 0;
     {
         tt::ScopedWrLock lk(g_ese_lock);
         EseSession *src = find_session(sesid);
         if (!src) return JET_errInvalidSesid;
-        if (!tt::try_str_reserve(ns->user, src->user.size()) ||
-            !tt::try_alloc_probe(sizeof(decltype(g_sessions)::value_type) + sizeof(void *) * 4u + 64u))
+        if (!tt::try_str_reserve(ns->user, src->user.size()))
             return JET_errOutOfMemory;
         ns->user = src->user;
         for (const auto &kv : src->open_dbs) {
@@ -3891,6 +3892,8 @@ static WINAPI LONG tt_JetDupSession(ULONG_PTR sesid, ULONG_PTR *psesid)
             kcopy = kv.second;
             ns->open_dbs.emplace(kv.first, std::move(kcopy));
         }
+        if (!tt::try_alloc_probe(sizeof(decltype(g_sessions)::value_type) + sizeof(void *) * 4u + 64u))
+            return JET_errOutOfMemory;
         ns->handle = g_next_ses++;
         ns->inst_handle = src->inst_handle;
         ns->next_dbid = src->next_dbid;
@@ -3902,7 +3905,7 @@ static WINAPI LONG tt_JetDupSession(ULONG_PTR sesid, ULONG_PTR *psesid)
         {
             tt::ScopedWrLock lk(g_ese_lock);
             auto it = g_sessions.find(h);
-            if (it != g_sessions.end()) {
+            if (it != g_sessions.end() && it->second.get() == raw) {
                 drop = std::move(it->second);
                 g_sessions.erase(it);
             }
