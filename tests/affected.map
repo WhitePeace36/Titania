@@ -26671,3 +26671,5 @@ src/rtworkq.cpp                       ^test_h63_p1_perf_1440\b
 src/dshow_classes.cpp                 ^test_h63_p1_perf_1440\b
 src/shlwapi.cpp                       ^test_h63_p1_perf_1440\b
 tests/test_h63_p1_perf_1440.c         ^test_h63_p1_perf_1440\b
+src/d3dkmt.cpp                         ^test_h64_wsi_d3dkmt_1440\b
+tests/test_h64_wsi_d3dkmt_1440.c       ^test_h64_wsi_d3dkmt_1440\b
