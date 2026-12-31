@@ -784,8 +784,7 @@ public:
     }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp || !tt_poke_zero(pp, sizeof(*pp))) return E_POINTER;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = iid_;
@@ -793,7 +792,7 @@ public:
         ta->memidConstructor = -1;
         ta->memidDestructor = -1;
         ta->cbAlignment = 4;
-        *pp = ta;
+        if (!tt_poke_copy(pp, &ta, sizeof ta)) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }

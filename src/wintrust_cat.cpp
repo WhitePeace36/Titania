@@ -6802,7 +6802,8 @@ static WINAPI BOOL tt_WVTAsn1SealingTimestampAttributeDecode(DWORD enc, const ch
 static WINAPI BOOL tt_MsCatConstructHashTag(DWORD cbDigest, BYTE *pbDigest, WCHAR **ppwszHashTag)
 {
     if (!ppwszHashTag || !tt_mem_writable(ppwszHashTag, sizeof(WCHAR *))) return fail(ERROR_INVALID_PARAMETER);
-    *ppwszHashTag = nullptr;
+    WCHAR *zptr = nullptr;
+    if (!tt_poke_copy(ppwszHashTag, &zptr, sizeof zptr)) return fail(ERROR_INVALID_PARAMETER);
     if (!cbDigest || !pbDigest || !tt_mem_readable(pbDigest, cbDigest))
         return fail(ERROR_INVALID_PARAMETER);
     size_t chars = 0, out_bytes = 0;
@@ -6813,12 +6814,25 @@ static WINAPI BOOL tt_MsCatConstructHashTag(DWORD cbDigest, BYTE *pbDigest, WCHA
     WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, out_bytes);
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
     static const char hex[] = "0123456789ABCDEF";
-    for (DWORD i = 0; i < cbDigest; i++) {
-        out[i * 2] = (WCHAR)hex[pbDigest[i] >> 4];
-        out[i * 2 + 1] = (WCHAR)hex[pbDigest[i] & 0x0Fu];
+    BYTE chunk[512];
+    for (DWORD off = 0; off < cbDigest; ) {
+        DWORD step = cbDigest - off;
+        if (step > sizeof(chunk)) step = (DWORD)sizeof(chunk);
+        if (!tt_peek_copy(chunk, pbDigest + off, step)) {
+            tt_LocalFree(out);
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+        for (DWORD i = 0; i < step; i++) {
+            out[(off + i) * 2] = (WCHAR)hex[chunk[i] >> 4];
+            out[(off + i) * 2 + 1] = (WCHAR)hex[chunk[i] & 0x0Fu];
+        }
+        off += step;
     }
     out[cbDigest * 2] = 0;
-    *ppwszHashTag = out;
+    if (!tt_poke_copy(ppwszHashTag, &out, sizeof out)) {
+        tt_LocalFree(out);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return TRUE;
 }
 
@@ -7047,14 +7061,12 @@ static WINAPI BOOL tt_TrustDecode(void *pfnAlloc, DWORD dwEncoding, const char *
                                   void **ppvStructInfo, DWORD *pcbStructInfo, DWORD dwReserved)
 {
     (void)dwReserved;
-    if (ppvStructInfo) {
-        if (!tt_mem_writable(ppvStructInfo, sizeof(void *))) return fail(ERROR_INVALID_PARAMETER);
-        *ppvStructInfo = nullptr;
-    }
-    if (pcbStructInfo) {
-        if (!tt_mem_writable(pcbStructInfo, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-        *pcbStructInfo = 0;
-    }
+    void *zptr = nullptr;
+    DWORD zcb = 0;
+    if (ppvStructInfo && !tt_poke_copy(ppvStructInfo, &zptr, sizeof zptr))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (pcbStructInfo && !tt_poke_copy(pcbStructInfo, &zcb, sizeof zcb))
+        return fail(ERROR_INVALID_PARAMETER);
     if (!pbEncoded || !cbEncoded || !tt_mem_readable(pbEncoded, cbEncoded)) return fail(ERROR_INVALID_PARAMETER);
     if (pfnAlloc && !tt_code_callable(pfnAlloc)) return fail(ERROR_INVALID_PARAMETER);
     typedef BOOL (WINAPI *dec_ex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, void *, DWORD *);
@@ -7065,7 +7077,8 @@ static WINAPI BOOL tt_TrustDecode(void *pfnAlloc, DWORD dwEncoding, const char *
     if (!pDec(dwEncoding, lpszStructType, pbEncoded, cbEncoded, dec_flags, nullptr, nullptr, &need) || need == 0)
         return FALSE;
     if (!ppvStructInfo) {
-        if (pcbStructInfo) *pcbStructInfo = need;
+        if (pcbStructInfo && !tt_poke_copy(pcbStructInfo, &need, sizeof need))
+            return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
     void *buf = nullptr;
@@ -7083,8 +7096,15 @@ static WINAPI BOOL tt_TrustDecode(void *pfnAlloc, DWORD dwEncoding, const char *
         if (!pfnAlloc) tt_LocalFree(buf);
         return fail(err);
     }
-    *ppvStructInfo = buf;
-    if (pcbStructInfo) *pcbStructInfo = out_cb;
+    if (pcbStructInfo && !tt_poke_copy(pcbStructInfo, &out_cb, sizeof out_cb)) {
+        if (!pfnAlloc) tt_LocalFree(buf);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (!tt_poke_copy(ppvStructInfo, &buf, sizeof buf)) {
+        if (pcbStructInfo) (void)tt_poke_copy(pcbStructInfo, &zcb, sizeof zcb);
+        if (!pfnAlloc) tt_LocalFree(buf);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return TRUE;
 }
 

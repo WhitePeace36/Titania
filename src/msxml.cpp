@@ -557,14 +557,14 @@ struct MsxTypeInfo final : ITypeInfo {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
-        if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_POINTER;
+        if (!ppTypeAttr || !tt_poke_zero(ppTypeAttr, sizeof(*ppTypeAttr))) return E_POINTER;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
-        if (!ta) { *ppTypeAttr = nullptr; return E_OUTOFMEMORY; }
+        if (!ta) return E_OUTOFMEMORY;
         ta->guid = iid;
         ta->typekind = tkind;
         ta->cbAlignment = (WORD)sizeof(void *);
         ta->wTypeFlags = (tkind == 5 /* TKIND_COCLASS */) ? 0x0002 : (0x0040 | 0x1000);
-        *ppTypeAttr = ta;
+        if (!tt_poke_copy(ppTypeAttr, &ta, sizeof ta)) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **p) override
@@ -866,7 +866,8 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
         if (id >= COLL_BASE) {
-            *out = NULL;
+            BSTR zero = NULL;
+            if (!tt_poke_copy(out, &zero, sizeof zero)) return E_POINTER;
             LONG len = 0;
             if (owner->get_length(&len) >= 0 && id - COLL_BASE < len) {
                 char buf[32];
@@ -874,8 +875,9 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
                 WCHAR *w = tt_u2w(buf, -1);
                 BSTR b = w ? tt_SysAllocString(w) : NULL;
                 free(w);
-                *out = b;
-                return b ? S_OK : E_OUTOFMEMORY;
+                if (!b) return E_OUTOFMEMORY;
+                if (!tt_poke_copy(out, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
+                return S_OK;
             }
             return DISP_E_MEMBERNOTFOUND;
         }

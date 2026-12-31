@@ -1692,17 +1692,12 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 
 static const char16_t kActiveSetupKey[] = u"SOFTWARE\\Microsoft\\Active Setup\\Installed Components";
 
-WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
+static LONG set_per_user_sec_values_w_snap(const PERUSERSECTIONW_ &s)
 {
-    if (!pu || !tt_mem_readable(pu, sizeof(*pu))) {
-        ULONG_PTR info[2] = { 0, (ULONG_PTR)pu };
-        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-        return HR_E_INVALIDARG;
-    }
     ustr guid;
     size_t n = 0;
-    while (n < 59 && pu->szGUID[n]) n++;
-    guid.assign((const char16_t *)pu->szGUID, n);
+    while (n < 59 && s.szGUID[n]) n++;
+    guid.assign((const char16_t *)s.szGUID, n);
     if (guid.empty()) return HR_S_OK;
 
     auto reg_create = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)>("RegCreateKeyExW");
@@ -1733,9 +1728,9 @@ WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
         out.assign((const char16_t *)buf.data(), len);
         return true;
     };
-    auto set_ustr = [&](const char16_t *vname, const ustr &s) {
+    auto set_ustr = [&](const char16_t *vname, const ustr &sv) {
         reg_set(gkey, vname ? (const WCHAR *)vname : nullptr, 0, 1 /* REG_SZ */,
-                (const BYTE *)s.c_str(), (DWORD)((s.size() + 1) * sizeof(WCHAR)));
+                (const BYTE *)sv.c_str(), (DWORD)((sv.size() + 1) * sizeof(WCHAR)));
     };
     auto set_sz = [&](const char16_t *vname, const WCHAR *arr, size_t cap) {
         size_t l = 0;
@@ -1743,11 +1738,11 @@ WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
         if (l > 0) set_ustr(vname, ustr((const char16_t *)arr, l));
     };
     bool do_rollback = false;
-    if (pu->bRollback) {
+    if (s.bRollback) {
         ustr old_ver, old_disp, old_loc, old_stub;
         if (get_sz(u"Version", old_ver) && !old_ver.empty()) {
-            size_t vl = 0; while (vl < 32 && pu->szVersion[vl]) vl++;
-            ustr new_ver((const char16_t *)pu->szVersion, vl);
+            size_t vl = 0; while (vl < 32 && s.szVersion[vl]) vl++;
+            ustr new_ver((const char16_t *)s.szVersion, vl);
             auto parse_ver = [](const ustr &v, DWORD p[4]) {
                 p[0] = p[1] = p[2] = p[3] = 0;
                 int idx = 0;
@@ -1770,30 +1765,49 @@ WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
         }
     }
     if (do_rollback) {
-        set_sz(u"RealStubPath", pu->szStub, MAX_PATH_ * 4);
+        set_sz(u"RealStubPath", s.szStub, MAX_PATH_ * 4);
         set_ustr(u"StubPath", ustr(u"rundll32.exe advpack.dll,UserInstStubWrapper ") + guid);
     } else {
-        set_sz(u"StubPath", pu->szStub, MAX_PATH_ * 4);
+        set_sz(u"StubPath", s.szStub, MAX_PATH_ * 4);
     }
-    set_sz(u"Version", pu->szVersion, 32);
-    set_sz(u"Locale", pu->szLocale, 10);
-    set_sz(u"ComponentID", pu->szCompID, 128);
-    set_sz(nullptr, pu->szDispName, 128);
-    DWORD inst = pu->dwIsInstalled;
+    set_sz(u"Version", s.szVersion, 32);
+    set_sz(u"Locale", s.szLocale, 10);
+    set_sz(u"ComponentID", s.szCompID, 128);
+    set_sz(nullptr, s.szDispName, 128);
+    DWORD inst = s.dwIsInstalled;
     reg_set(gkey, (const WCHAR *)u"IsInstalled", 0, 4 /* REG_DWORD */, (const BYTE *)&inst, sizeof(DWORD));
     reg_close(gkey);
     reg_close(setup);
     return HR_S_OK;
 }
 
-WINAPI LONG tt_SetPerUserSecValuesA(PERUSERSECTIONA_ *pu)
+WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
 {
-    if (!pu || !tt_mem_readable(pu, sizeof(*pu))) {
+    PERUSERSECTIONW_ *raw = (PERUSERSECTIONW_ *)malloc(sizeof(*raw));
+    if (!raw) return HR_E_OUTOFMEMORY;
+    if (!pu || !tt_peek_copy(raw, pu, sizeof(*raw))) {
+        free(raw);
         ULONG_PTR info[2] = { 0, (ULONG_PTR)pu };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         return HR_E_INVALIDARG;
     }
-    PERUSERSECTIONW_ w = {};
+    tt::Malloc<PERUSERSECTIONW_> snap(raw);
+    return set_per_user_sec_values_w_snap(*snap.get());
+}
+
+WINAPI LONG tt_SetPerUserSecValuesA(PERUSERSECTIONA_ *pu)
+{
+    PERUSERSECTIONA_ *raw = (PERUSERSECTIONA_ *)malloc(sizeof(*raw));
+    if (!raw) return HR_E_OUTOFMEMORY;
+    if (!pu || !tt_peek_copy(raw, pu, sizeof(*raw))) {
+        free(raw);
+        ULONG_PTR info[2] = { 0, (ULONG_PTR)pu };
+        tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+        return HR_E_INVALIDARG;
+    }
+    tt::Malloc<PERUSERSECTIONA_> pa(raw);
+    tt::Malloc<PERUSERSECTIONW_> pw((PERUSERSECTIONW_ *)calloc(1, sizeof(PERUSERSECTIONW_)));
+    if (!pw) return HR_E_OUTOFMEMORY;
     auto cvt = [](const char *src, size_t cap, WCHAR *dst) {
         size_t n = 0;
         while (n < cap && src[n]) n++;
@@ -1802,15 +1816,17 @@ WINAPI LONG tt_SetPerUserSecValuesA(PERUSERSECTIONA_ *pu)
         memcpy(dst, u.c_str(), cp * sizeof(WCHAR));
         dst[cp] = 0;
     };
-    cvt(pu->szGUID, 59, w.szGUID);
-    cvt(pu->szDispName, 128, w.szDispName);
-    cvt(pu->szLocale, 10, w.szLocale);
-    cvt(pu->szStub, MAX_PATH_ * 4, w.szStub);
-    cvt(pu->szVersion, 32, w.szVersion);
-    cvt(pu->szCompID, 128, w.szCompID);
-    w.dwIsInstalled = pu->dwIsInstalled;
-    w.bRollback = pu->bRollback;
-    return tt_SetPerUserSecValuesW(&w);
+    const PERUSERSECTIONA_ &a = *pa.get();
+    PERUSERSECTIONW_ &w = *pw.get();
+    cvt(a.szGUID, 59, w.szGUID);
+    cvt(a.szDispName, 128, w.szDispName);
+    cvt(a.szLocale, 10, w.szLocale);
+    cvt(a.szStub, MAX_PATH_ * 4, w.szStub);
+    cvt(a.szVersion, 32, w.szVersion);
+    cvt(a.szCompID, 128, w.szCompID);
+    w.dwIsInstalled = a.dwIsInstalled;
+    w.bRollback = a.bRollback;
+    return set_per_user_sec_values_w_snap(w);
 }
 
 WINAPI LONG tt_advpack_user_inst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT show)

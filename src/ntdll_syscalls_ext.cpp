@@ -4256,14 +4256,15 @@ static WINAPI NTSTATUS tt_RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *
     if (!::tt_ntdll_hooked_qip(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr, &r))
         r = tt_nt_query_info_process_internal(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr);
     if (r) return r;
-    *is_wow64 = peb32 ? 1 : 0;
+    BOOLEAN is_w = peb32 ? 1 : 0;
+    if (!tt_probe_write_val(is_wow64, is_w, &st)) return st;
     if (peb32 && info) {
         WOW64INFO_ wi{};
         wi.NativeSystemPageSize = 4096;
         wi.CpuFlags = 1 /* WOW64_CPUFLAGS_MSFT64 */;
         wi.NativeMachineType = 0x8664;
         wi.EmulatedMachineType = 0x014C;
-        memcpy(info, &wi, sizeof wi);
+        if (!tt_probe_write_val(info, wi, &st)) return st;
     }
     return ST_OK;
 }

@@ -6225,18 +6225,19 @@ public:
         HRESULT WINAPI CreateExecuteBuffer(void *desc_raw, void **out, void *outer) override
         {
             if (!tt_probe_out_ptr(out)) return E_POINTER;
-            *out = nullptr;
+            void *zero = nullptr;
+            if (!tt_poke_copy(out, &zero, sizeof zero)) return E_POINTER;
             if (outer) return CLASS_E_NOAGGREGATION;
-            if (!desc_raw || !tt_mem_readable(desc_raw, sizeof(D3DExecBufDesc_))) return E_INVALIDARG;
             D3DExecBufDesc_ d{};
-            memcpy(&d, desc_raw, sizeof(d));
+            if (!desc_raw || !tt_peek_copy(&d, desc_raw, sizeof d)) return E_INVALIDARG;
             if (d.dwSize < sizeof(D3DExecBufDesc_)) return E_INVALIDARG;
             size_t sz = d.dwBufferSize ? (size_t)d.dwBufferSize : 64u;
             BYTE *raw = (BYTE *)calloc(1, sz);
             if (!raw) return E_OUTOFMEMORY;
             auto *eb = new (std::nothrow) D3DExecBufImpl(raw, sz, d.dwCaps ? d.dwCaps : 1u);
             if (!eb) { free(raw); return E_OUTOFMEMORY; }
-            *out = eb;
+            void *res = eb;
+            if (!tt_poke_copy(out, &res, sizeof res)) { eb->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI GetStats(void *st) override { return p->fill_stats(st); }

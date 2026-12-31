@@ -4401,7 +4401,8 @@ static WINAPI HRESULT tt_MFCreateASFSplitter(IMFASFSplitter_ **out)
     if (!probe_out_ptr((void **)out)) return E_POINTER;
     Splitter *s = new (std::nothrow) Splitter;
     if (!s) return E_OUTOFMEMORY;
-    *out = s;
+    IMFASFSplitter_ *res = s;
+    if (!tt_poke_copy(out, &res, sizeof res)) { s->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFMultiplexer(IMFASFMultiplexer_ **out)
@@ -4410,7 +4411,8 @@ static WINAPI HRESULT tt_MFCreateASFMultiplexer(IMFASFMultiplexer_ **out)
     if (!probe_out_ptr((void **)out)) return E_POINTER;
     Multiplexer *m = new (std::nothrow) Multiplexer;
     if (!m) return E_OUTOFMEMORY;
-    *out = m;
+    IMFASFMultiplexer_ *res = m;
+    if (!tt_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFIndexer(IMFASFIndexer_ **out)
@@ -4419,7 +4421,8 @@ static WINAPI HRESULT tt_MFCreateASFIndexer(IMFASFIndexer_ **out)
     if (!probe_out_ptr((void **)out)) return E_POINTER;
     Indexer *ix = new (std::nothrow) Indexer;
     if (!ix) return E_OUTOFMEMORY;
-    *out = ix;
+    IMFASFIndexer_ *res = ix;
+    if (!tt_poke_copy(out, &res, sizeof res)) { ix->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFIndexerByteStream(IMFByteStream_ *content, QWORD index_offset, IMFByteStream_ **out)

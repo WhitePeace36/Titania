@@ -4973,10 +4973,10 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     extern bool tt_pipe_is_dir(const tt_object *o);
     if (o && tt_pipe_is_dir(o.get())) {   /* sweep130 pipedir.*: the device itself ("\\\\.\\pipe") fails, a bad buffer raises */
         if (tt_pipe_dir_no_slash_has(o.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt_mem_writable(fi, sizeof(*fi))) { o = tt::Ref(); tt_raise_av(true, fi); return FALSE; }
-        memset(fi, 0, sizeof(*fi));
-        fi->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-        fi->nNumberOfLinks = 1;
+        BY_HANDLE_FILE_INFORMATION out{};
+        out.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        out.nNumberOfLinks = 1;
+        if (!fi || !tt_poke_copy(fi, &out, sizeof out)) { o = tt::Ref(); tt_raise_av(true, fi); return FALSE; }
         return TRUE;
     }
     if (fd < 0) {

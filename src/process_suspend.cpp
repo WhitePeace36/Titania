@@ -4252,12 +4252,11 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_exit_code_thread_slow_ms(
         if (tt_thread_obj_remote(o.get())) { DWORD c; out = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; }
         else out = __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE) ? __atomic_load_n(&o->u.thread.t->exit_code, __ATOMIC_RELAXED) : STILL_ACTIVE;
     }
-    if (!code || !tt_mem_writable(code, sizeof *code)) {
+    if (!code || !tt_poke_copy(code, &out, sizeof out)) {
         ULONG_PTR ei[2] = { 1, (ULONG_PTR)code };
         tt_RaiseException(0xC0000005u, 0, 2, ei);
         return FALSE;
     }
-    *code = out;
     return TRUE;
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)

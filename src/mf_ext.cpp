@@ -1771,7 +1771,8 @@ static WINAPI HRESULT tt_MFGetAdaptersAddresses(ULONG family, void **out)
 {
     if (!out) return E_POINTER;
     if (!tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = nullptr;
+    void *zero = nullptr;
+    if (!tt_poke_copy(out, &zero, sizeof zero)) return E_INVALIDARG;
     typedef ULONG (WINAPI *gaa_t)(ULONG, ULONG, void *, void *, ULONG *);
     static const gaa_t gaa = (gaa_t)tt_mfx_fn("iphlpapi", "GetAdaptersAddresses");
     if (!gaa) return E_FAIL;
@@ -1782,7 +1783,10 @@ static WINAPI HRESULT tt_MFGetAdaptersAddresses(ULONG family, void **out)
         memset(buf, 0, size);
         ULONG want = size;
         ULONG r = gaa(family, 0, nullptr, buf, &want);
-        if (!r) { *out = buf; return S_OK; }
+        if (!r) {
+            if (!tt_poke_copy(out, &buf, sizeof buf)) { tt_CoTaskMemFree(buf); return E_INVALIDARG; }
+            return S_OK;
+        }
         tt_CoTaskMemFree(buf);
         if (r != 111 /* ERROR_BUFFER_OVERFLOW */ || want <= size) return hresult_from_win32(r);
         size = want;
@@ -4478,24 +4482,32 @@ public:
     HRESULT WINAPI Setup(UINT32 stage, UINT32 cbIn, const BYTE *pbIn, UINT32 *pcbOut, BYTE **ppbOut) override
     {
         if (cbIn && (!pbIn || !tt_mem_readable(pbIn, cbIn))) return E_INVALIDARG;
-        if (pcbOut) {
-            if (!tt_mem_writable(pcbOut, sizeof *pcbOut)) return E_POINTER;
-            *pcbOut = 0;
-        }
-        if (ppbOut) {
-            if (!tt_mem_writable(ppbOut, sizeof *ppbOut)) return E_POINTER;
-            *ppbOut = nullptr;
-        }
+        UINT32 zsz = 0;
+        BYTE *zptr = nullptr;
+        if (pcbOut && !tt_poke_copy(pcbOut, &zsz, sizeof zsz)) return E_POINTER;
+        if (ppbOut && !tt_poke_copy(ppbOut, &zptr, sizeof zptr)) return E_POINTER;
         if (pcbOut && ppbOut) {
             BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(sizeof id_);
             if (!buf) return E_OUTOFMEMORY;
             uint64_t h1 = tt_fnv1a_64_update(tt_fnv1a_64(id_, sizeof id_), &stage, sizeof stage);
-            if (cbIn) h1 = tt_fnv1a_64_update(h1, pbIn, cbIn);
+            for (UINT32 off = 0; off < cbIn; ) {
+                BYTE tmp[512];
+                UINT32 step = cbIn - off;
+                if (step > sizeof tmp) step = (UINT32)sizeof tmp;
+                if (!tt_peek_copy(tmp, pbIn + off, step)) { tt_CoTaskMemFree(buf); return E_INVALIDARG; }
+                h1 = tt_fnv1a_64_update(h1, tmp, step);
+                off += step;
+            }
             uint64_t h2 = tt_fnv1a_64_update(h1, id_, sizeof id_);
             memcpy(buf, &h1, 8);
             memcpy(buf + 8, &h2, 8);
-            *pcbOut = (UINT32)sizeof id_;
-            *ppbOut = buf;
+            UINT32 out_sz = (UINT32)sizeof id_;
+            if (!tt_poke_copy(pcbOut, &out_sz, sizeof out_sz)) { tt_CoTaskMemFree(buf); return E_POINTER; }
+            if (!tt_poke_copy(ppbOut, &buf, sizeof buf)) {
+                (void)tt_poke_copy(pcbOut, &zsz, sizeof zsz);
+                tt_CoTaskMemFree(buf);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }

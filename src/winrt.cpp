@@ -94,13 +94,20 @@ HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids
 {
     if (!count || !out || !tt_mem_writable(count, sizeof *count) || !tt_mem_writable(out, sizeof *out))
         return E_POINTER;
-    *count = 0;
-    *out = nullptr;
+    ULONG zc = 0;
+    GUID *zp = nullptr;
+    if (!tt_poke_copy(count, &zc, sizeof zc) || !tt_poke_copy(out, &zp, sizeof zp))
+        return E_POINTER;
     GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * (n ? n : 1));
     if (!g) return E_OUTOFMEMORY;
     for (size_t i = 0; i < n; i++) g[i] = *iids[i];
-    *count = (ULONG)n;
-    *out = g;
+    ULONG cn = (ULONG)n;
+    if (!tt_poke_copy(count, &cn, sizeof cn)) { tt_CoTaskMemFree(g); return E_POINTER; }
+    if (!tt_poke_copy(out, &g, sizeof g)) {
+        (void)tt_poke_copy(count, &zc, sizeof zc);
+        tt_CoTaskMemFree(g);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI tt_winrt_iid1(ULONG *count, GUID **out, const GUID *iid) { return tt_winrt_iids_n(count, out, &iid, 1); }

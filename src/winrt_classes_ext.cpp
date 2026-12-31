@@ -24474,7 +24474,8 @@ static WINAPI HRESULT tt_appx_CheckComCallerHasCapabilities(const WCHAR *const *
 static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCHAR *userSid, uint32_t *packageCount, void **packages)
 {
     if (!tt_probe_write_obj(packageCount) || !tt_probe_out_ptr(packages)) return E_POINTER;
-    *packageCount = 0u;
+    uint32_t zc = 0;
+    if (!tt_poke_copy(packageCount, &zc, sizeof zc)) return E_POINTER;
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     std::vector<std::u16string> pending;
@@ -24500,8 +24501,14 @@ static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCH
             return E_OUTOFMEMORY;
         }
     }
-    *packageCount = (uint32_t)pending.size();
-    *packages = arr;
+    uint32_t cnt = (uint32_t)pending.size();
+    void *out_arr = arr;
+    if (!tt_poke_copy(packageCount, &cnt, sizeof cnt) || !tt_poke_copy(packages, &out_arr, sizeof out_arr)) {
+        (void)tt_poke_copy(packageCount, &zc, sizeof zc);
+        for (size_t j = 0; j < pending.size(); j++) tt_CoTaskMemFree(arr[j]);
+        tt_CoTaskMemFree(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -24919,7 +24926,8 @@ static WINAPI HRESULT tt_appx_DeleteApplicabilityInfoArray(uint32_t count, void 
 static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePath, uint32_t *count, WCHAR ***packageNames)
 {
     if (!tt_probe_write_obj(count) || !tt_probe_out_ptr((void **)packageNames)) return E_POINTER;
-    *count = 0u;
+    uint32_t zc = 0;
+    if (!tt_poke_copy(count, &zc, sizeof zc)) return E_POINTER;
     std::u16string path;
     if (!tt_read_guest_wstr(bundlePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
     auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
@@ -24937,8 +24945,13 @@ static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePat
     if (!arr) return E_OUTOFMEMORY;
     arr[0] = tt_co_wcsdup_alloc((const WCHAR *)path.c_str());
     if (!arr[0]) { tt_CoTaskMemFree(arr); return E_OUTOFMEMORY; }
-    *count = 1u;
-    *packageNames = arr;
+    uint32_t one = 1u;
+    if (!tt_poke_copy(count, &one, sizeof one) || !tt_poke_copy(packageNames, &arr, sizeof arr)) {
+        (void)tt_poke_copy(count, &zc, sizeof zc);
+        tt_CoTaskMemFree(arr[0]);
+        tt_CoTaskMemFree(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

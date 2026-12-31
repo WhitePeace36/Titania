@@ -3080,17 +3080,32 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextFunctionProperty(ULONG table, const
         val = it->second;
     }
     ULONG need = val ? (ULONG)val->size() : 0;
-    BYTE *dst = *ppbval;
+    BYTE *dst = nullptr;
+    if (!tt_peek_copy(&dst, ppbval, sizeof dst)) return ST_INVALID_PARAMETER;
+    bool alloced = false;
     if (dst) {
-        if (*pcbval < need) { *pcbval = need; return ST_BUFFER_TOO_SMALL; }
-        if (need && !tt_mem_writable(dst, need)) return ST_INVALID_PARAMETER;
+        ULONG cap = 0;
+        if (!tt_peek_copy(&cap, pcbval, sizeof cap)) return ST_INVALID_PARAMETER;
+        if (cap < need) { (void)tt_poke_copy(pcbval, &need, sizeof need); return ST_BUFFER_TOO_SMALL; }
+        if (need && !tt_poke_copy(dst, val->data(), need)) return ST_INVALID_PARAMETER;
     } else {
         dst = (BYTE *)tt_heap_alloc(need ? need : 1, true);
         if (!dst) return ST_NO_MEMORY;
+        alloced = true;
+        if (need) memcpy(dst, val->data(), need);
     }
-    if (need) memcpy(dst, val->data(), need);
-    *pcbval = need;
-    *ppbval = dst;
+    if (!tt_poke_copy(pcbval, &need, sizeof need)) {
+        if (alloced) tt_heap_free(dst);
+        return ST_INVALID_PARAMETER;
+    }
+    if (!tt_poke_copy(ppbval, &dst, sizeof dst)) {
+        if (alloced) {
+            ULONG z = 0;
+            (void)tt_poke_copy(pcbval, &z, sizeof z);
+            tt_heap_free(dst);
+        }
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 

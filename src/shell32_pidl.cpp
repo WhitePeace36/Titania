@@ -2783,22 +2783,29 @@ static WINAPI HRESULT tt_SHParseDisplayName(const WCHAR *name, void *pbc, void *
 static WINAPI HRESULT tt_SHILCreateFromPath(const WCHAR *pszPath, void **ppidl, DWORD *rgfInOut)
 {
     if (!ppidl || !tt_shell::can_write(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
-    *ppidl = nullptr;
+    void *zero = nullptr;
+    if (!tt_poke_copy(ppidl, &zero, sizeof zero)) return E_INVALIDARG;
     if (!pszPath) return E_INVALIDARG;
     wstr path;
     if (!safe_read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (path.size() >= 2 && path[0] == u':' && path[1] == u':') {   /* "::{CLSID}": a shell folder, parsed like SHParseDisplayName */
-        bool attrs = rgfInOut && tt_shell::can_write(rgfInOut, sizeof(*rgfInOut)) && *rgfInOut;
-        return tt_SHParseDisplayName(path.c_str(), nullptr, ppidl, attrs ? *rgfInOut : 0, attrs ? rgfInOut : nullptr);
+        DWORD in_rgf = 0;
+        bool attrs = rgfInOut && tt_shell::can_write(rgfInOut, sizeof(*rgfInOut)) &&
+                     tt_peek_copy(&in_rgf, rgfInOut, sizeof in_rgf) && in_rgf;
+        return tt_SHParseDisplayName(path.c_str(), nullptr, ppidl, attrs ? in_rgf : 0, attrs ? rgfInOut : nullptr);
     }
     wstr full = full_path_w(path.c_str());
     if (get_file_attrs_w(full) == 0xFFFFFFFFu) return (HRESULT)0x80070002;
     tt_shell::Pidl ids = tt_shell::pidl_for_path(full);
     void *p = tt_shell::pidl_dup(ids);
     if (!p) return ids.empty() ? E_INVALIDARG : E_OUTOFMEMORY;
-    *ppidl = p;
-    if (rgfInOut && tt_shell::can_write(rgfInOut, sizeof(*rgfInOut)) && *rgfInOut)
-        *rgfInOut &= tt_shell::attributes(tt_shell::walk(tt_shell::Loc(), p), *rgfInOut);
+    if (!tt_poke_copy(ppidl, &p, sizeof p)) { sh_free_mem(p); return E_INVALIDARG; }
+    DWORD rgf = 0;
+    if (rgfInOut && tt_shell::can_write(rgfInOut, sizeof(*rgfInOut)) &&
+        tt_peek_copy(&rgf, rgfInOut, sizeof rgf) && rgf) {
+        rgf &= tt_shell::attributes(tt_shell::walk(tt_shell::Loc(), p), rgf);
+        (void)tt_poke_copy(rgfInOut, &rgf, sizeof rgf);
+    }
     return S_OK;
 }
 

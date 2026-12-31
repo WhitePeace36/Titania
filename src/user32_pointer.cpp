@@ -2432,9 +2432,21 @@ static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_feedback_xwin_bod
 
 static WINAPI __attribute__((noinline, cold)) BOOL get_feedback_ancestor_body(tt_window *w, UINT32 type, void *config)
 {
-    for (int depth = 1; w && depth < 100; depth++) {   /* bounded: a racing SetParent could show a cycle */
+    tt_window *seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<tt_window *> seen_ov;
+    auto visit = [&](tt_window *x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        for (tt_window *s : seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+        seen_ov.push_back(x);
+        return true;
+    };
+    if (w) (void)visit(w);
+    while (w) {
         w = tt_is_child(w) ? tt_window_get(w->parent) : nullptr;
-        if (!w) break;
+        if (!w || !visit(w)) break;
         uint32_t f = __atomic_load_n(&w->feedback, __ATOMIC_ACQUIRE);
         if (f & (1u << type)) {
             BOOL on = (f >> (16 + type)) & 1;
@@ -2654,12 +2666,24 @@ static __attribute__((noinline)) BOOL get_gesture_config_body(HWND h, DWORD rese
     std::unique_ptr<GestureConfig_[]> list(count ? new (std::nothrow) GestureConfig_[count] : nullptr);
     if (count && !list) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (count && !tt_peek_copy(list.get(), cfg, bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    HWND seen_sbo[64];
+    std::vector<HWND> seen_ov;
     pthread_mutex_lock(&gesture_lock);
     for (UINT i = 0; i < count; i++) {
         GestureConfig_ &g = list[i];
         g.dwWant = 0; g.dwBlock = 0;
+        size_t seen_n = 0;
+        seen_ov.clear();
+        auto visit = [&](HWND x) -> bool {
+            for (size_t j = 0; j < seen_n; j++) if (seen_sbo[j] == x) return false;
+            for (HWND s : seen_ov) if (s == x) return false;
+            if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+            if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+            seen_ov.push_back(x);
+            return true;
+        };
         HWND cur = h;
-        for (int depth = 0; cur && depth < 100; depth++) {   /* bounded: a racing SetParent could show a cycle */
+        while (cur && visit(cur)) {
             bool found = false;
             for (const auto &e : gesture_cfgs) {
                 if (e.hwnd == cur) {

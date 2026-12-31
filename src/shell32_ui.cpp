@@ -1838,8 +1838,7 @@ public:
     }
     HRESULT WINAPI Item(int idx, void **ppidl) override
     {
-        if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
-        *ppidl = nullptr;
+        if (!ppidl || !tt_poke_zero(ppidl, sizeof(*ppidl))) return E_POINTER;
         std::vector<uint8_t> bytes;
         bool has_list = false;
         {
@@ -1851,7 +1850,7 @@ public:
             void *dup = tt_CoTaskMemAlloc(bytes.size());
             if (!dup) return E_OUTOFMEMORY;
             memcpy(dup, bytes.data(), bytes.size());
-            *ppidl = dup;
+            if (!tt_poke_copy(ppidl, &dup, sizeof dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
             return S_OK;
         }
         return has_list ? E_INVALIDARG : E_FAIL;   /* Win11 26100: E_FAIL before view window exists */
@@ -2342,8 +2341,7 @@ public:
     }
     HRESULT WINAPI GetObject(void **ppidl, UINT uItem) override
     {
-        if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
-        *ppidl = nullptr;
+        if (!ppidl || !tt_poke_zero(ppidl, sizeof(*ppidl))) return E_POINTER;
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock l(view_mtx_);
@@ -2353,7 +2351,7 @@ public:
         void *dup = tt_CoTaskMemAlloc(bytes.size());
         if (!dup) return E_OUTOFMEMORY;
         memcpy(dup, bytes.data(), bytes.size());
-        *ppidl = dup;
+        if (!tt_poke_copy(ppidl, &dup, sizeof dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RemoveObject(void *pidl, UINT *puItem) override

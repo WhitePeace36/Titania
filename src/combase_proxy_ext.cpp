@@ -546,8 +546,10 @@ static WINAPI HRESULT tt_CoQueryAuthenticationServices(DWORD *pcAuthSvc, SOLE_AU
         !tt_probe_write_range(asAuthSvc, sizeof(void *), &st)) {
         return E_INVALIDARG;
     }
-    *pcAuthSvc = 0;
-    *asAuthSvc = nullptr;
+    DWORD zcnt = 0;
+    SOLE_AUTHENTICATION_SERVICE_ *zptr = nullptr;
+    if (!tt_poke_copy(pcAuthSvc, &zcnt, sizeof zcnt) || !tt_poke_copy(asAuthSvc, &zptr, sizeof zptr))
+        return E_INVALIDARG;
 
     constexpr DWORD k_count = 2;
     SOLE_AUTHENTICATION_SERVICE_ *arr = (SOLE_AUTHENTICATION_SERVICE_ *)tt_CoTaskMemAlloc(k_count * sizeof(*arr));
@@ -565,8 +567,16 @@ static WINAPI HRESULT tt_CoQueryAuthenticationServices(DWORD *pcAuthSvc, SOLE_AU
     arr[1].pPrincipalName = nullptr;
     arr[1].hr             = S_OK;
 
-    *pcAuthSvc = k_count;
-    *asAuthSvc = arr;
+    DWORD cnt = k_count;
+    if (!tt_poke_copy(pcAuthSvc, &cnt, sizeof cnt)) {
+        tt_CoTaskMemFree(arr);
+        return E_INVALIDARG;
+    }
+    if (!tt_poke_copy(asAuthSvc, &arr, sizeof arr)) {
+        (void)tt_poke_copy(pcAuthSvc, &zcnt, sizeof zcnt);
+        tt_CoTaskMemFree(arr);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

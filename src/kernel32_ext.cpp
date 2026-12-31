@@ -6567,7 +6567,11 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         struct sysinfo si;
         uint64_t avail = !sysinfo(&si) ? (uint64_t)si.freeram * (uint64_t)si.mem_unit : (1ull << 30);
         APP_MEMORY_INFORMATION_ ami = { avail, priv, peak, tot };
-        memcpy(info, &ami, sizeof ami);
+        if (!tt_poke_copy(info, &ami, sizeof ami)) {
+            ULONG_PTR ei[2] = { 1, (ULONG_PTR)info };
+            tt_RaiseException(0xC0000005u, 0, 2, ei);
+            return FALSE;
+        }
         return TRUE;
     }
     if (cls == 3 /* ProcessInPrivateInfo */) {

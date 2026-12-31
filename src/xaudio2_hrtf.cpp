@@ -233,16 +233,16 @@ public:
 
     HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
-        if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+        if (!p) return E_OUTOFMEMORY;
         memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
         p->clsid = CLSID_HrtfApo_;
         static const char name[] = "HrtfApo";
         for (int i = 0; name[i]; i++) p->FriendlyName[i] = (WCHAR)name[i];
         p->MajorVersion = 1; p->Flags = XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH;
         p->MinInputBufferCount = p->MaxInputBufferCount = p->MinOutputBufferCount = p->MaxOutputBufferCount = 1;
-        *out = p;
+        if (!tt_poke_copy(out, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     /* as CXAPOBase: a format that does not fit gets the nearest one (float32, this side's channels, the other side's

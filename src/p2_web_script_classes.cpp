@@ -1354,8 +1354,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
-        if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_INVALIDARG;
-        *ppTypeAttr = nullptr;
+        if (!ppTypeAttr || !tt_poke_zero(ppTypeAttr, sizeof(*ppTypeAttr))) return E_INVALIDARG;
         auto *a = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!a) return E_OUTOFMEMORY;
         a->guid = clsid_;
@@ -1364,7 +1363,7 @@ public:
         a->memidDestructor = -1;
         a->typekind = typekind_;
         a->cbAlignment = 4;
-        *ppTypeAttr = a;
+        if (!tt_poke_copy(ppTypeAttr, &a, sizeof a)) { tt_heap_free(a); return E_INVALIDARG; }
         return S_OK;
     }
     struct EmptyTypeComp final : public ITypeComp {
@@ -8643,8 +8642,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!pp || !tt_poke_zero(pp, sizeof(*pp))) return E_INVALIDARG;
         auto *a = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!a) return E_OUTOFMEMORY;
         a->guid = IID_IDispatch_;
@@ -8654,7 +8652,7 @@ public:
         a->cFuncs = 7;
         a->cbSizeVft = (WORD)(sizeof(void *) * 7);
         a->cbAlignment = 4;
-        *pp = a;
+        if (!tt_poke_copy(pp, &a, sizeof a)) { tt_heap_free(a); return E_INVALIDARG; }
         return S_OK;
     }
     struct DispatchBaseTypeComp final : public ITypeComp {

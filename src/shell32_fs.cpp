@@ -796,26 +796,50 @@ static WINAPI BOOL tt_RegenerateUserEnvironment(void **ppEnv, BOOL bSetCurrentEn
 {
     if (ppEnv) {
         if (!tt_mem_writable(ppEnv, sizeof(*ppEnv))) return FALSE;
+        void *zptr = nullptr;
+        if (!tt_poke_copy(ppEnv, &zptr, sizeof zptr)) return FALSE;
         auto get_env = TT_BUILTIN_FN("kernel32", GetEnvironmentStringsW, WCHAR *);
         auto free_env = TT_BUILTIN_FN("kernel32", FreeEnvironmentStringsW, BOOL, WCHAR *);
         if (get_env && free_env) {
             WCHAR *src = get_env();
             if (src) {
-                size_t n = 0;
-                while (!(src[n] == 0 && src[n + 1] == 0) && n < 262144) n++;
-                size_t bytes = (n + 2) * sizeof(WCHAR);
-                WCHAR *copy = (WCHAR *)tt_heap_alloc(bytes, false);
-                if (copy) {
-                    memcpy(copy, src, n * sizeof(WCHAR));
-                    copy[n] = 0;
-                    copy[n + 1] = 0;
+                std::vector<WCHAR> buf;
+                size_t pos = 0;
+                bool prev_nul = false;
+                bool ok = true;
+                for (;;) {
+                    uintptr_t addr = (uintptr_t)(src + pos);
+                    size_t page_rem = (4096u - (addr & 4095u)) / sizeof(WCHAR);
+                    size_t step = page_rem ? (page_rem < 256u ? page_rem : 256u) : 1u;
+                    WCHAR tmp[256];
+                    if (!tt_peek_copy(tmp, src + pos, step * sizeof(WCHAR))) { ok = false; break; }
+                    size_t take = step;
+                    bool done = false;
+                    for (size_t i = 0; i < step; i++) {
+                        if (tmp[i] == 0 && prev_nul) { take = i + 1; done = true; break; }
+                        prev_nul = (tmp[i] == 0);
+                    }
+                    size_t need = 0;
+                    if (!tt::checked_add(buf.size(), take, &need) || !tt::try_vec_grow(buf, need)) { ok = false; break; }
+                    buf.insert(buf.end(), tmp, tmp + take);
+                    pos += take;
+                    if (done) break;
                 }
                 free_env(src);
-                *ppEnv = copy;
-                return copy != nullptr ? TRUE : FALSE;
+                if (!ok) return FALSE;
+                size_t bytes = 0;
+                if (!tt::checked_mul(buf.size(), sizeof(WCHAR), &bytes)) return FALSE;
+                WCHAR *copy = (WCHAR *)tt_heap_alloc(bytes, false);
+                if (!copy) return FALSE;
+                memcpy(copy, buf.data(), bytes);
+                void *out = copy;
+                if (!tt_poke_copy(ppEnv, &out, sizeof out)) {
+                    tt_heap_free(copy);
+                    return FALSE;
+                }
+                return TRUE;
             }
         }
-        *ppEnv = nullptr;
     }
     (void)bSetCurrentEnv;
     return TRUE;

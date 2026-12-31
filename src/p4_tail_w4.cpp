@@ -1926,7 +1926,8 @@ static WINAPI HRESULT tt_wiasGetChangedValueStr(BYTE *pWiasContext, WIA_PROPERTY
 static WINAPI HRESULT tt_wiasGetChildrenContexts(BYTE *pParentContext, ULONG *pulNumChildren, BYTE ***pppChildren)
 {
     if (!tt_probe_write_obj(pulNumChildren) || !tt_probe_out_ptr((void **)pppChildren)) return E_POINTER;
-    *pulNumChildren = 0;
+    ULONG zc = 0;
+    if (!tt_poke_copy(pulNumChildren, &zc, sizeof zc)) return E_POINTER;
     std::vector<BYTE *> kids;
     {
         tt::ScopedLock lk(g_wia_mu);
@@ -1938,8 +1939,13 @@ static WINAPI HRESULT tt_wiasGetChildrenContexts(BYTE *pParentContext, ULONG *pu
     BYTE **arr = (BYTE **)tt_CoTaskMemAlloc(kids.size() * sizeof(BYTE *));
     if (!arr) return E_OUTOFMEMORY;
     memcpy(arr, kids.data(), kids.size() * sizeof(BYTE *));
-    *pulNumChildren = (ULONG)kids.size();
-    *pppChildren = arr;
+    ULONG cnt = (ULONG)kids.size();
+    if (!tt_poke_copy(pulNumChildren, &cnt, sizeof cnt)) { tt_CoTaskMemFree(arr); return E_POINTER; }
+    if (!tt_poke_copy(pppChildren, &arr, sizeof arr)) {
+        (void)tt_poke_copy(pulNumChildren, &zc, sizeof zc);
+        tt_CoTaskMemFree(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2317,8 +2323,18 @@ static WINAPI HRESULT tt_wiasReadPropBin(BYTE *pWiasContext, ULONG propid, BYTE 
             memcpy(b_old, ob.data(), ob.size());
         }
     }
-    *ppbVal = b_cur;
-    if (ppbValOld) *ppbValOld = b_old;
+    if (!tt_poke_copy(ppbVal, &b_cur, sizeof b_cur)) {
+        if (b_cur) tt_CoTaskMemFree(b_cur);
+        if (b_old) tt_CoTaskMemFree(b_old);
+        return E_POINTER;
+    }
+    if (ppbValOld && !tt_poke_copy(ppbValOld, &b_old, sizeof b_old)) {
+        BYTE *zptr = nullptr;
+        (void)tt_poke_copy(ppbVal, &zptr, sizeof zptr);
+        if (b_cur) tt_CoTaskMemFree(b_cur);
+        if (b_old) tt_CoTaskMemFree(b_old);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -4144,7 +4160,8 @@ public:
     HRESULT WINAPI Save(BYTE **ppbDest, ULONG *pulSize) override
     {
         if (!tt_probe_out_ptr((void **)ppbDest) || !tt_probe_write_obj(pulSize)) return E_POINTER;
-        *pulSize = 0;
+        ULONG zsz = 0;
+        if (!tt_poke_copy(pulSize, &zsz, sizeof zsz)) return E_POINTER;
         std::vector<std::pair<ULONG, ULONG>> snap;
         {
             tt::ScopedLock lk(mu_);
@@ -4162,8 +4179,12 @@ public:
             memcpy(buf + i * 8u, &snap[i].first, 4);
             memcpy(buf + i * 8u + 4u, &snap[i].second, 4);
         }
-        *ppbDest = buf;
-        *pulSize = bytes;
+        if (!tt_poke_copy(pulSize, &bytes, sizeof bytes)) { tt_CoTaskMemFree(buf); return E_POINTER; }
+        if (!tt_poke_copy(ppbDest, &buf, sizeof buf)) {
+            (void)tt_poke_copy(pulSize, &zsz, sizeof zsz);
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Load(const BYTE *pbSrc, ULONG ulSize) override

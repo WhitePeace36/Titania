@@ -5233,7 +5233,10 @@ struct PStoreImpl final : IPStore_sat {
             !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)) ||
             !tt_mem_writable(pcb, sizeof(DWORD)) || !tt_mem_writable(ppb, sizeof(BYTE *)))
             return E_INVALIDARG;
-        *pcb = 0; *ppb = nullptr;
+        DWORD zcb = 0;
+        BYTE *zpb = nullptr;
+        if (!tt_poke_copy(pcb, &zcb, sizeof zcb) || !tt_poke_copy(ppb, &zpb, sizeof zpb))
+            return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
         tt::ScopedLock lk2(g_pstore_mu);
         auto it = g_pstore_items.find(k);
@@ -5245,8 +5248,13 @@ struct PStoreImpl final : IPStore_sat {
         BYTE *out = (BYTE *)tt_CoTaskMemAlloc(data.size() ? data.size() : 1);
         if (!out) return E_OUTOFMEMORY;
         if (!data.empty()) memcpy(out, data.data(), data.size());
-        *pcb = (DWORD)data.size();
-        *ppb = out;
+        DWORD sz = (DWORD)data.size();
+        if (!tt_poke_copy(pcb, &sz, sizeof sz)) { tt_CoTaskMemFree(out); return E_INVALIDARG; }
+        if (!tt_poke_copy(ppb, &out, sizeof out)) {
+            (void)tt_poke_copy(pcb, &zcb, sizeof zcb);
+            tt_CoTaskMemFree(out);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI WriteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD cb, BYTE *pb, void *, DWORD, DWORD) override {

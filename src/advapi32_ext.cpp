@@ -1059,7 +1059,11 @@ static WINAPI BOOL tt_ConvertToAutoInheritPrivateObjectSecurity(SD_ *parent, SD_
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    *out = nullptr;
+    void *zero = nullptr;
+    if (!tt_poke_copy(out, &zero, sizeof zero)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     NTSTATUS pst = 0;
     sd_snap cur_v;
     bool bad_acl = false;
@@ -1086,7 +1090,10 @@ static WINAPI BOOL tt_ConvertToAutoInheritPrivateObjectSecurity(SD_ *parent, SD_
         has_parent = true;
     }
     GENERIC_MAPPING_ gm{};
-    memcpy(&gm, mapping, sizeof gm);
+    if (!tt_peek_copy(&gm, mapping, sizeof gm)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
 
     /* Compute inheritable ACEs from parent DACL and SACL so matching ACEs get INHERITED_ACE (0x10). */
     std::vector<BYTE> par_dacl_inh, par_sacl_inh;
@@ -1147,7 +1154,11 @@ static WINAPI BOOL tt_ConvertToAutoInheritPrivateObjectSecurity(SD_ *parent, SD_
     void *mem = tt_heap_alloc(blob.size(), false);
     if (!mem) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     memcpy(mem, blob.data(), blob.size());
-    *out = mem;
+    if (!tt_poke_copy(out, &mem, sizeof mem)) {
+        tt_heap_free(mem);
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1930,7 +1941,10 @@ static WINAPI BOOL tt_AccessCheckAndAuditAlarmW(const WCHAR *subsys, void *handl
         return FALSE;
     }
     GENERIC_MAPPING_ gm{};
-    memcpy(&gm, mapping, sizeof gm);
+    if (!tt_peek_copy(&gm, mapping, sizeof gm)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     DWORD g = 0;
     DWORD err = object_access_tok(v, desired, &gm, &g, -6, false /* generic rights in an ACE grant nothing, as in AccessCheck */);
     if (err == 0) {
@@ -2118,10 +2132,11 @@ static WINAPI LONG tt_LsaGetUserName(LSA_US_ **user_out, LSA_US_ **domain_out)
     ub->Length = (WORD)(u.size() * sizeof(WCHAR));
     ub->MaximumLength = (WORD)((u.size() + 1) * sizeof(WCHAR));
 
+    LSA_US_ *db = nullptr;
     if (domain_out) {
         std::u16string d = get_computer_name_u16();
         size_t dsz = sizeof(LSA_US_) + (d.size() + 1) * sizeof(WCHAR);
-        auto *db = (LSA_US_ *)tt_heap_alloc(dsz, true);
+        db = (LSA_US_ *)tt_heap_alloc(dsz, true);
         if (!db) { tt_heap_free(ub); return ST_NO_MEMORY_; }
         WCHAR *dp = (WCHAR *)(db + 1);
         memcpy(dp, d.data(), d.size() * sizeof(WCHAR));
@@ -2129,9 +2144,21 @@ static WINAPI LONG tt_LsaGetUserName(LSA_US_ **user_out, LSA_US_ **domain_out)
         db->Buffer = dp;
         db->Length = (WORD)(d.size() * sizeof(WCHAR));
         db->MaximumLength = (WORD)((d.size() + 1) * sizeof(WCHAR));
-        *domain_out = db;
+        if (!tt_poke_copy(domain_out, &db, sizeof db)) {
+            tt_heap_free(db);
+            tt_heap_free(ub);
+            return ST_INVALID_PARAMETER_;
+        }
     }
-    *user_out = ub;
+    if (!tt_poke_copy(user_out, &ub, sizeof ub)) {
+        if (domain_out) {
+            LSA_US_ *z = nullptr;
+            (void)tt_poke_copy(domain_out, &z, sizeof z);
+            tt_heap_free(db);
+        }
+        tt_heap_free(ub);
+        return ST_INVALID_PARAMETER_;
+    }
     tt_set_last_error(0);
     return ST_SUCCESS_;
 }
@@ -2142,13 +2169,19 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
     /* PolicyDnsDomainInformationInt is refused before the handle and the output are touched */
     if (info_class == 13) return ST_INVALID_PARAMETER_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
-    *buf_out = nullptr;
+    void *zero = nullptr;
+    if (!tt_poke_copy(buf_out, &zero, sizeof zero)) return ST_INVALID_PARAMETER_;
     /* query classes: 1..16 less PolicyModification (9), PolicyAuditFullSet/Query (10/11) */
     if (info_class < 1 || info_class > 16 || (info_class >= 9 && info_class <= 11)) return ST_INVALID_PARAMETER_;
     DWORD req = (info_class == 1 || info_class == 2) ? LSA_POL_VIEW_AUDIT_INFO_ :
                 info_class == 4 ? LSA_POL_GET_PRIVATE_INFO_ : LSA_POL_VIEW_LOCAL_INFO_;
     LONG st = lsa_check_policy_ext(pol, req);
     if (st) return st;
+
+    auto publish = [&](void *p) -> LONG {
+        if (!tt_poke_copy(buf_out, &p, sizeof p)) { tt_heap_free(p); return ST_INVALID_PARAMETER_; }
+        return ST_SUCCESS_;
+    };
 
     switch (info_class) {
     case 1: { /* PolicyAuditLogInformation */
@@ -2168,8 +2201,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->MaximumLogSize = max_sz;
         p->AuditRetentionPeriod = ret;
         p->AuditLogFullShutdownInProgress = shut ? TRUE : FALSE;
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 2: { /* PolicyAuditEventsInformation */
         bool enabled = false;
@@ -2188,8 +2220,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->EventAuditingOptions = (DWORD *)(p + 1);
         for (ULONG i = 0; i < cnt && i < opts.size(); i++)
             p->EventAuditingOptions[i] = opts[i];
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 3: { /* PolicyPrimaryDomainInformation */
         std::u16string wg = u"WORKGROUP";
@@ -2203,8 +2234,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->Name.Length = (WORD)(wg.size() * sizeof(WCHAR));
         p->Name.MaximumLength = (WORD)((wg.size() + 1) * sizeof(WCHAR));
         p->Sid = nullptr; /* standalone machine: NULL primary domain SID */
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 5: /* PolicyAccountDomainInformation */
     case 14: { /* PolicyLocalAccountDomainInformation: the same on a workgroup machine */
@@ -2223,8 +2253,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->DomainName.Length = (WORD)(comp.size() * sizeof(WCHAR));
         p->DomainName.MaximumLength = (WORD)((comp.size() + 1) * sizeof(WCHAR));
         p->DomainSid = sp;
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 6: { /* PolicyLsaServerRoleInformation */
         DWORD role = 0;
@@ -2235,8 +2264,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         auto *p = (POLICY_LSA_SERVER_ROLE_INFO_ *)tt_heap_alloc(sizeof(POLICY_LSA_SERVER_ROLE_INFO_), true);
         if (!p) return ST_NO_MEMORY_;
         p->LsaServerRole = role;
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 4:    /* PolicyPdAccountInformation: empty UNICODE_STRING */
     case 7:    /* PolicyReplicaSourceInformation: no replica source, two empty strings */
@@ -2244,8 +2272,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
     case 16: { /* PolicyMachineAccountInformation2: + a zero ObjectGuid */
         void *p = tt_heap_alloc(32, true);
         if (!p) return ST_NO_MEMORY_;
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 8: { /* PolicyDefaultQuotaInformation */
         auto *p = (POLICY_DEFAULT_QUOTA_INFO_ *)tt_heap_alloc(sizeof(POLICY_DEFAULT_QUOTA_INFO_), true);
@@ -2256,8 +2283,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->MaximumWorkingSetSize = 1413120u;
         p->PagefileLimit = 0;
         p->TimeLimit = 0;
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     case 12: { /* PolicyDnsDomainInformation */
         std::u16string wg = u"WORKGROUP";
@@ -2270,8 +2296,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->Name.Buffer = wp;
         p->Name.Length = (WORD)(wg.size() * sizeof(WCHAR));
         p->Name.MaximumLength = (WORD)((wg.size() + 1) * sizeof(WCHAR));
-        *buf_out = p;
-        return ST_SUCCESS_;
+        return publish(p);
     }
     default:
         return ST_INVALID_INFO_CLASS_;

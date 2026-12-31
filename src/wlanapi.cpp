@@ -2407,9 +2407,13 @@ static WINAPI DWORD tt_WlanGetProfile(HANDLE hClientHandle, const GUID *pInterfa
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
     memcpy(out, xml.data(), xml.size() * sizeof(WCHAR));
     out[xml.size()] = 0;
-    *pstrProfileXml = out;
-    if (pdwFlags) *pdwFlags = flags;
-    if (pdwGrantedAccess) *pdwGrantedAccess = 0x001F0003; /* WLAN_WRITE_ACCESS */
+    DWORD granted = 0x001F0003; /* WLAN_WRITE_ACCESS */
+    if ((pdwFlags && !tt_poke_copy(pdwFlags, &flags, sizeof flags)) ||
+        (pdwGrantedAccess && !tt_poke_copy(pdwGrantedAccess, &granted, sizeof granted)) ||
+        !tt_poke_copy(pstrProfileXml, &out, sizeof out)) {
+        wlan_free(out);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 

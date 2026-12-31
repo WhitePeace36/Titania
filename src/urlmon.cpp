@@ -5145,11 +5145,11 @@ public:
     {
         (void)urlZoneReg;
         if (!guidKey || !ppPolicy || !pcbPolicy) return E_INVALIDARG_;
-        if (!tt_mem_readable(guidKey, sizeof(GUID)) || !tt_mem_writable(ppPolicy, sizeof(BYTE *)) || !tt_mem_writable(pcbPolicy, sizeof(DWORD)))
+        if (!tt_mem_readable(guidKey, sizeof(GUID)) ||
+            !tt_poke_zero(ppPolicy, sizeof(*ppPolicy)) ||
+            !tt_poke_zero(pcbPolicy, sizeof(*pcbPolicy)))
             return E_POINTER;
-        *ppPolicy = nullptr;
         DWORD zero = 0;
-        memcpy(pcbPolicy, &zero, sizeof zero);
         if (dwZone > URLZONE_UNTRUSTED_) return E_INVALIDARG_;
 
         GUID k;
@@ -5171,9 +5171,13 @@ public:
         BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(found.size() ? found.size() : 1);
         if (!buf) return E_OUTOFMEMORY_;
         if (found.size()) memcpy(buf, found.data(), found.size());
-        *ppPolicy = buf;
         DWORD sz = (DWORD)found.size();
-        memcpy(pcbPolicy, &sz, sizeof sz);
+        if (!tt_poke_copy(pcbPolicy, &sz, sizeof sz)) { tt_CoTaskMemFree(buf); return E_POINTER; }
+        if (!tt_poke_copy(ppPolicy, &buf, sizeof buf)) {
+            (void)tt_poke_copy(pcbPolicy, &zero, sizeof zero);
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -7970,15 +7974,20 @@ class NsBindSink final : public IInternetProtocolSink_um {
         {
             if (ulStringType == 2 /* BINDSTRING_ACCEPT_MIMES */) {
                 if (!ppwzStr || !pcElFetched || cEl == 0 ||
-                    !tt_mem_writable(ppwzStr, sizeof(WCHAR *)) || !tt_mem_writable(pcElFetched, sizeof(ULONG)))
+                    !tt_poke_zero(ppwzStr, sizeof(*ppwzStr)) ||
+                    !tt_poke_zero(pcElFetched, sizeof(*pcElFetched)))
                     return E_INVALIDARG_;
-                *ppwzStr = nullptr;
-                *pcElFetched = 0;
+                ULONG zcnt = 0;
                 WCHAR *s = (WCHAR *)tt_CoTaskMemAlloc(4 * sizeof(WCHAR));
                 if (!s) return E_OUTOFMEMORY_;
                 s[0] = '*'; s[1] = '/'; s[2] = '*'; s[3] = 0;
-                *ppwzStr = s;
-                *pcElFetched = 1;
+                ULONG fetched = 1;
+                if (!tt_poke_copy(pcElFetched, &fetched, sizeof fetched)) { tt_CoTaskMemFree(s); return E_INVALIDARG_; }
+                if (!tt_poke_copy(ppwzStr, &s, sizeof s)) {
+                    (void)tt_poke_copy(pcElFetched, &zcnt, sizeof zcnt);
+                    tt_CoTaskMemFree(s);
+                    return E_INVALIDARG_;
+                }
                 return S_OK;
             }
             return E_NOINTERFACE;
@@ -14441,10 +14450,9 @@ static WINAPI HRESULT tt_GetComponentIDFromCLSSPEC(uCLSSPEC_ *pClassspec, char *
 {
     if (!pClassspec || !ppszComponentID) return E_INVALIDARG_;
     if (!tt_mem_readable(pClassspec, sizeof(uCLSSPEC_))) return E_POINTER;
-    if (!tt_mem_writable(ppszComponentID, sizeof(*ppszComponentID))) return E_POINTER;
-    *ppszComponentID = nullptr;
+    if (!tt_poke_zero(ppszComponentID, sizeof(*ppszComponentID))) return E_POINTER;
     uCLSSPEC_ spec = {};
-    memcpy(&spec, pClassspec, sizeof spec);
+    if (!tt_peek_copy(&spec, pClassspec, sizeof spec)) return E_POINTER;
     std::string id;
     if (spec.tyspec == 0 /* TYSPEC_CLSID */) {
         id = tt_guid_format_a(spec.tagged_union.clsid, true, true);
@@ -14459,7 +14467,7 @@ static WINAPI HRESULT tt_GetComponentIDFromCLSSPEC(uCLSSPEC_ *pClassspec, char *
     char *out = (char *)tt_CoTaskMemAlloc(id.size() + 1);
     if (!out) return E_OUTOFMEMORY_;
     memcpy(out, id.c_str(), id.size() + 1);
-    *ppszComponentID = out;
+    if (!tt_poke_copy(ppszComponentID, &out, sizeof out)) { tt_CoTaskMemFree(out); return E_POINTER; }
     return S_OK;
 }
 
@@ -14467,8 +14475,7 @@ static WINAPI HRESULT tt_GetMarkOfTheWeb(const char *pszUrl, const char *pszFile
 {
     (void)pszFile; (void)dwFlags;
     if (!pszUrl || !ppszMark) return E_INVALIDARG_;
-    if (!tt_mem_writable(ppszMark, sizeof(*ppszMark))) return E_POINTER;
-    *ppszMark = nullptr;
+    if (!tt_poke_zero(ppszMark, sizeof(*ppszMark))) return E_POINTER;
     std::string url;
     if (!read_guest_astr(pszUrl, url) || url.empty() || url.size() > 9999) return E_INVALIDARG_;
     char hdr[64];
@@ -14477,7 +14484,7 @@ static WINAPI HRESULT tt_GetMarkOfTheWeb(const char *pszUrl, const char *pszFile
     char *out = (char *)tt_CoTaskMemAlloc(mark.size() + 1);
     if (!out) return E_OUTOFMEMORY_;
     memcpy(out, mark.c_str(), mark.size() + 1);
-    *ppszMark = out;
+    if (!tt_poke_copy(ppszMark, &out, sizeof out)) { tt_CoTaskMemFree(out); return E_POINTER; }
     return S_OK;
 }
 

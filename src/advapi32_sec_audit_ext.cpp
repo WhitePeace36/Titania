@@ -777,7 +777,11 @@ static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *gu
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    *ppsz_name = nullptr;
+    char *zero = nullptr;
+    if (!tt_poke_copy(ppsz_name, &zero, sizeof zero)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     typedef BOOLEAN (WINAPI *wfn_t)(const GUID_S_ *, WCHAR **);
     auto wfn = lookup_api<wfn_t>("sechost", w_export);
     if (!wfn) {
@@ -797,7 +801,11 @@ static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *gu
         return FALSE;
     }
     memcpy(out, ansi.c_str(), ansi.size() + 1);
-    *ppsz_name = out;
+    if (!tt_poke_copy(ppsz_name, &out, sizeof out)) {
+        tt_heap_free(out);
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     return TRUE;
 }
 

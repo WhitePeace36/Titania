@@ -4133,13 +4133,12 @@ extern "C" WINAPI NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void
         const alg_desc *d = kind == 8 ? nullptr : alg_find(n);
         if (kind == 8 ? n != "ML-KEM" : (!d || d->cls != kind)) return ST_NOT_SUPPORTED;
     }
-    if (!out || !tt_mem_writable(out, sizeof *out)) {
+    const void *t = &bcp_tables[kind - 1];
+    if (!out || !tt_poke_copy(out, &t, sizeof t)) {
         ULONG_PTR info[2] = { 1, (ULONG_PTR)out };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         return ST_INVALID_PARAMETER;
     }
-    const void *t = &bcp_tables[kind - 1];
-    memcpy(out, &t, sizeof t);
     return ST_OK;
 }
 

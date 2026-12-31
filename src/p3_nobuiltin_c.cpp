@@ -5118,7 +5118,8 @@ static WINAPI DWORD tt_SetStringInBlob(HBLOB hBlob, const char *pOwnerName, cons
 static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, const char **ppString)
 {
     if (!ppString || !tt_mem_writable(ppString, sizeof(*ppString))) return NMERR_INVALID_PARAMETER_;
-    *ppString = nullptr;
+    const char *zptr = nullptr;
+    if (!tt_poke_copy(ppString, &zptr, sizeof zptr)) return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag, val;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5134,18 +5135,36 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
     if (!gstr) return NMERR_OUT_OF_MEMORY_;
     if (!val.empty()) memcpy(gstr, val.data(), val.size());
     gstr[val.size()] = '\0';
-    bool ok = false;
+    DWORD reg_err = NMERR_SUCCESS_;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
-        if (npp_valid_blob_locked(s, hBlob, &b)) {
-            b->guest_ptrs.push_back(gstr);
-            ok = true;
-        }
+        if (!npp_valid_blob_locked(s, hBlob, &b)) reg_err = NMERR_INVALID_BLOB_;
+        else if (!tt::try_vec_grow(b->guest_ptrs, b->guest_ptrs.size() + 1u)) reg_err = NMERR_OUT_OF_MEMORY_;
+        else b->guest_ptrs.push_back(gstr);
     }
-    if (!ok) { tt_heap_free(gstr); return NMERR_INVALID_BLOB_; }
-    *ppString = gstr;
+    if (reg_err != NMERR_SUCCESS_) { tt_heap_free(gstr); return reg_err; }
+    const char *res = gstr;
+    if (!tt_poke_copy(ppString, &res, sizeof res)) {
+        bool owned = false;
+        {
+            NppToolsState &s = npp_state();
+            tt::ScopedLock lk(s.mu);
+            NppBlobObj *b = nullptr;
+            if (npp_valid_blob_locked(s, hBlob, &b)) {
+                for (size_t i = b->guest_ptrs.size(); i-- > 0; ) {
+                    if (b->guest_ptrs[i] == (void *)gstr) {
+                        b->guest_ptrs.erase(b->guest_ptrs.begin() + (ptrdiff_t)i);
+                        owned = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (owned) tt_heap_free(gstr);
+        return NMERR_INVALID_PARAMETER_;
+    }
     return NMERR_SUCCESS_;
 }
 
@@ -5154,8 +5173,10 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     if (!pStringCount || !ppStringArray ||
         !tt_mem_writable(pStringCount, sizeof(*pStringCount)) ||
         !tt_mem_writable(ppStringArray, sizeof(*ppStringArray))) return NMERR_INVALID_PARAMETER_;
-    *pStringCount = 0;
-    *ppStringArray = nullptr;
+    WORD zcnt = 0;
+    const char **zarr = nullptr;
+    if (!tt_poke_copy(pStringCount, &zcnt, sizeof zcnt) || !tt_poke_copy(ppStringArray, &zarr, sizeof zarr))
+        return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5179,6 +5200,7 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     auto **arr = (const char **)tt_heap_alloc(arr_bytes ? arr_bytes : sizeof(const char *), true);
     if (!arr) return NMERR_OUT_OF_MEMORY_;
     std::vector<void *> owned;
+    if (!tt::try_vec_grow(owned, vals.size() + 1u)) { tt_heap_free(arr); return NMERR_OUT_OF_MEMORY_; }
     owned.push_back(arr);
     for (size_t i = 0; i < vals.size(); i++) {
         char *gs = (char *)tt_heap_alloc(vals[i].size() + 1u, false);
@@ -5191,22 +5213,46 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
         arr[i] = gs;
         owned.push_back(gs);
     }
-    bool ok = false;
+    DWORD reg_err = NMERR_SUCCESS_;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
-        if (npp_valid_blob_locked(s, hBlob, &b)) {
-            for (void *p : owned) b->guest_ptrs.push_back(p);
-            ok = true;
-        }
+        size_t need = 0;
+        if (!npp_valid_blob_locked(s, hBlob, &b)) reg_err = NMERR_INVALID_BLOB_;
+        else if (!tt::checked_add(b->guest_ptrs.size(), owned.size(), &need) || !tt::try_vec_grow(b->guest_ptrs, need))
+            reg_err = NMERR_OUT_OF_MEMORY_;
+        else for (void *p : owned) b->guest_ptrs.push_back(p);
     }
-    if (!ok) {
+    if (reg_err != NMERR_SUCCESS_) {
         for (void *p : owned) tt_heap_free(p);
-        return NMERR_INVALID_BLOB_;
+        return reg_err;
     }
-    *pStringCount = (WORD)vals.size();
-    *ppStringArray = arr;
+    WORD cnt = (WORD)vals.size();
+    if (!tt_poke_copy(pStringCount, &cnt, sizeof cnt) || !tt_poke_copy(ppStringArray, &arr, sizeof arr)) {
+        (void)tt_poke_copy(pStringCount, &zcnt, sizeof zcnt);
+        std::vector<void *> to_free;
+        {
+            NppToolsState &s = npp_state();
+            tt::ScopedLock lk(s.mu);
+            NppBlobObj *b = nullptr;
+            if (npp_valid_blob_locked(s, hBlob, &b)) {
+                (void)tt::try_vec_grow(to_free, owned.size());
+                for (void *p : owned) {
+                    for (size_t i = b->guest_ptrs.size(); i-- > 0; ) {
+                        if (b->guest_ptrs[i] == p) {
+                            b->guest_ptrs.erase(b->guest_ptrs.begin() + (ptrdiff_t)i);
+                            if (to_free.size() < to_free.capacity()) to_free.push_back(p);
+                            else tt_heap_free(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (void *p : to_free) tt_heap_free(p);
+        return NMERR_INVALID_PARAMETER_;
+    }
     return NMERR_SUCCESS_;
 }
 
@@ -5499,7 +5545,14 @@ static WINAPI DWORD tt_GetNPPEtypeSapFilter(HBLOB hBlob, WORD *pnSaps, WORD *pnE
         !tt_mem_writable(lppSapTable, sizeof(*lppSapTable)) || !tt_mem_writable(lppEtypeTable, sizeof(*lppEtypeTable)) ||
         !tt_mem_writable(pFilterFlags, sizeof(*pFilterFlags)))
         return NMERR_INVALID_PARAMETER_;
-    *pnSaps = 0; *pnEtypes = 0; *lppSapTable = nullptr; *lppEtypeTable = nullptr; *pFilterFlags = 0;
+    WORD zw = 0;
+    BYTE *zb = nullptr;
+    WORD *ze = nullptr;
+    DWORD zd = 0;
+    if (!tt_poke_copy(pnSaps, &zw, sizeof zw) || !tt_poke_copy(pnEtypes, &zw, sizeof zw) ||
+        !tt_poke_copy(lppSapTable, &zb, sizeof zb) || !tt_poke_copy(lppEtypeTable, &ze, sizeof ze) ||
+        !tt_poke_copy(pFilterFlags, &zd, sizeof zd))
+        return NMERR_INVALID_PARAMETER_;
     std::vector<uint8_t> saps;
     std::vector<uint16_t> etypes;
     DWORD flags = 0;
@@ -5525,11 +5578,21 @@ static WINAPI DWORD tt_GetNPPEtypeSapFilter(HBLOB hBlob, WORD *pnSaps, WORD *pnE
         if (!ge) { if (gs) tt_heap_free(gs); return NMERR_OUT_OF_MEMORY_; }
         memcpy(ge, etypes.data(), etypes.size() * sizeof(WORD));
     }
-    *pnSaps = (WORD)saps.size();
-    *pnEtypes = (WORD)etypes.size();
-    *lppSapTable = gs;
-    *lppEtypeTable = ge;
-    *pFilterFlags = flags;
+    WORD ns = (WORD)saps.size(), ne = (WORD)etypes.size();
+    if (!tt_poke_copy(pnSaps, &ns, sizeof ns) ||
+        !tt_poke_copy(pnEtypes, &ne, sizeof ne) ||
+        !tt_poke_copy(pFilterFlags, &flags, sizeof flags) ||
+        !tt_poke_copy(lppSapTable, &gs, sizeof gs) ||
+        !tt_poke_copy(lppEtypeTable, &ge, sizeof ge)) {
+        (void)tt_poke_copy(pnSaps, &zw, sizeof zw);
+        (void)tt_poke_copy(pnEtypes, &zw, sizeof zw);
+        (void)tt_poke_copy(pFilterFlags, &zd, sizeof zd);
+        (void)tt_poke_copy(lppSapTable, &zb, sizeof zb);
+        (void)tt_poke_copy(lppEtypeTable, &ze, sizeof ze);
+        if (gs) tt_heap_free(gs);
+        if (ge) tt_heap_free(ge);
+        return NMERR_INVALID_PARAMETER_;
+    }
     return NMERR_SUCCESS_;
 }
 
@@ -5791,8 +5854,10 @@ static WINAPI DWORD tt_MarshalBlob(HBLOB hBlob, DWORD *pSize, BYTE **ppBuffer)
 {
     if (!pSize || !ppBuffer || !tt_mem_writable(pSize, sizeof(*pSize)) || !tt_mem_writable(ppBuffer, sizeof(*ppBuffer)))
         return NMERR_INVALID_PARAMETER_;
-    *pSize = 0;
-    *ppBuffer = nullptr;
+    DWORD zsz = 0;
+    BYTE *zbuf = nullptr;
+    if (!tt_poke_copy(pSize, &zsz, sizeof zsz) || !tt_poke_copy(ppBuffer, &zbuf, sizeof zbuf))
+        return NMERR_INVALID_PARAMETER_;
     std::vector<uint8_t> wire;
     {
         NppToolsState &s = npp_state();
@@ -5804,8 +5869,13 @@ static WINAPI DWORD tt_MarshalBlob(HBLOB hBlob, DWORD *pSize, BYTE **ppBuffer)
     BYTE *gbuf = (BYTE *)tt_heap_alloc(wire.size(), false);
     if (!gbuf) return NMERR_OUT_OF_MEMORY_;
     memcpy(gbuf, wire.data(), wire.size());
-    *pSize = (DWORD)wire.size();
-    *ppBuffer = gbuf;
+    DWORD sz = (DWORD)wire.size();
+    if (!tt_poke_copy(pSize, &sz, sizeof sz)) { tt_heap_free(gbuf); return NMERR_INVALID_PARAMETER_; }
+    if (!tt_poke_copy(ppBuffer, &gbuf, sizeof gbuf)) {
+        (void)tt_poke_copy(pSize, &zsz, sizeof zsz);
+        tt_heap_free(gbuf);
+        return NMERR_INVALID_PARAMETER_;
+    }
     return NMERR_SUCCESS_;
 }
 
