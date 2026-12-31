@@ -728,6 +728,62 @@ static void test_h62_dlk_01_loader_suspend_and_plain(void)
     if (rt) CHECK(rt(51, 0) == 0);
 }
 
+static jmp_buf g_dllmain_jmp;
+static volatile LONG g_dllmain_veh_armed;
+
+static LONG CALLBACK dllmain_longjmp_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        InterlockedCompareExchange(&g_dllmain_veh_armed, 0, 1) == 1) {
+        longjmp(g_dllmain_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void test_h62_dlk_01_dllmain_unwind_nosuspend(void)
+{
+    region_test_fn rt = get_region_test();
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ldr_enum_fn_t fn_enum = nt ? (ldr_enum_fn_t)(void *)GetProcAddress(nt, "LdrEnumerateLoadedModules") : NULL;
+    CHECK(rt != NULL);
+    if (!rt) return;
+
+    /* 1. Normal SEH catch inside LoadLibraryA(k32conf_584_fault.dll) -> ERROR_DLL_INIT_FAILED, tt_nosuspend == 0. */
+    HMODULE h_fail = LoadLibraryA("k32conf_584_fault.dll");
+    CHECK(h_fail == NULL && GetLastError() == ERROR_DLL_INIT_FAILED);
+    CHECK(rt(51, 0) == 0);
+
+    /* 2. VEH longjmp straight out of DllMain during LoadLibraryA -> tt_undo_take(at_end=true)
+     *    must NOT underflow tt_nosuspend to -1, and must release tt_loader_cm cleanly. */
+    PVOID veh = AddVectoredExceptionHandler(1, dllmain_longjmp_veh);
+    CHECK(veh != NULL);
+    if (veh) {
+        int jumped = 0;
+        if (setjmp(g_dllmain_jmp) == 0) {
+            InterlockedExchange(&g_dllmain_veh_armed, 1);
+            HMODULE hm = LoadLibraryA("k32conf_584_fault.dll");
+            InterlockedExchange(&g_dllmain_veh_armed, 0);
+            if (hm) FreeLibrary(hm);
+        } else {
+            jumped = 1;
+        }
+        RemoveVectoredExceptionHandler(veh);
+        CHECK(jumped == 1);
+        CHECK(rt(51, 0) == 0);
+        if (fn_enum) {
+            int seen = 0;
+            CHECK(fn_enum(0, dlk02_verify_cb, &seen) == 0 && seen > 0);
+        }
+        CHECK(rt(51, 0) == 0);
+        HMODULE hv = LoadLibraryW(L"version.dll");
+        CHECK(hv != NULL);
+        if (hv) CHECK(FreeLibrary(hv));
+        CHECK(rt(51, 0) == 0);
+        check_self_suspendable();
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--exit-parked-ldr") == 0)
@@ -738,6 +794,7 @@ int main(int argc, char **argv)
     test_h62_dlk_01_same_thread_region_nosuspend();
     test_h62_dlk_01_cross_thread_loader_lock();
     test_h62_dlk_01_loader_suspend_and_plain();
+    test_h62_dlk_01_dllmain_unwind_nosuspend();
     test_h62_dlk_01_d2d_callmutex_fiber();
     test_h62_dlk_01_exit_parked_fiber_loader_lock();
     test_h62_dlk_02_opc_fiber_migration();

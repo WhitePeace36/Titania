@@ -1446,8 +1446,9 @@ struct NodeUnk;
 
 extern "C" void tt_msx_misc_unlock_unwind(void *v)
 {
-    if (!v) return;
-    static_cast<tt::CallMutex *>(v)->unlock();
+    auto *m = static_cast<tt::CallMutex *>(v);
+    if (!m || !m->owned_by_self()) return;
+    m->unlock();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (tt_nosuspend > 0) tt_nosuspend_leave();
 }
@@ -3607,7 +3608,7 @@ static void doc_unlock_unpin_pop(Document *d, unsigned at)
 extern "C" void tt_msx_doc_unlock_unwind(void *p)
 {
     Document *d = (Document *)p;
-    if (!d) return;
+    if (!d || !d->mu.owned_by_self()) return;
     d->mu.unlock();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (tt_nosuspend > 0) tt_nosuspend_leave();

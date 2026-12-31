@@ -147,7 +147,7 @@ tt::CallMutex tt_loader_cm;
 pid_t tt_loader_owner_tid;
 extern "C" void tt_loader_unlock_unwind(void *v)
 {
-    if (!v) return;
+    if (!v || !tt_loader_cm.owned_by_self()) return;
     tt::loader_clear_tid_if_last();
     tt_loader_cm.unlock();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);

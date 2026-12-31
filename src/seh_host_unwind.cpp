@@ -441,14 +441,17 @@ void tt_undo_thread_ended(tt_thread *t)
     auto &undos = *(tt_undo_list *)((intptr_t)&tt_undos + there);
     auto &pins = *(tt_pin_list *)((intptr_t)&tt_pins + there);
     auto &fiber_tls = *(tt_fiber_tls **)((intptr_t)&tt_cur_fiber_tls + there);
+    auto &fiber_id = *(uint64_t *)((intptr_t)&tt_cur_fiber_id + there);
     if (!undos.cap || undos.top == undos.e) return;
     tt_nosuspend_enter();
     if (!self) {
         std::swap(tt_pins, pins);
         std::swap(tt_cur_fiber_tls, fiber_tls);
+        std::swap(tt_cur_fiber_id, fiber_id);
     }
     run_at_end(undos);
     if (!self) {
+        std::swap(tt_cur_fiber_id, fiber_id);
         std::swap(tt_cur_fiber_tls, fiber_tls);
         std::swap(tt_pins, pins);
     }
@@ -561,9 +564,18 @@ extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
 #if !TT_64
     tt_undo_unlink(&e, below);
 #endif
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    e.undo(e.obj);
-    if (e.at_end) tt_nosuspend_leave();
+    if (e.at_end) {
+        const int saved_ns = tt_nosuspend;
+        tt_nosuspend = saved_ns + 64;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        e.undo(e.obj);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_nosuspend = saved_ns;
+        tt_nosuspend_leave();
+    } else {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        e.undo(e.obj);
+    }
 }
 /* Runs the entries whose frame lies below sp, or below that of a newer entry, on this stack, the newest first (bug: the first
  * entry of a call further out ended the search), and with self those that this object made at the same frame: it is being made
