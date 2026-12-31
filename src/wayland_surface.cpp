@@ -2244,7 +2244,8 @@ void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool d
             dlg.owned.push_back(ww);
         }
     } else if (it != dlg.owned.end()) {
-        dlg.owned.erase(it);
+        *it = dlg.owned.back();
+        dlg.owned.pop_back();
     }
     ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
     if (wl.ok) apply_dialog(ww);

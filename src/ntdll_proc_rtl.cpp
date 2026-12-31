@@ -26,6 +26,7 @@
 #include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -1448,26 +1449,60 @@ static inline void rcu_domain_release(RcuDomain *d)
 }
 
 static RcuDomain *g_rcu_retired_head = nullptr;
+static void rcu_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_rcu_domain_drain_hook, rcu_drain_retired)
+
+static void rcu_repush_retired(void *p)
+{
+    auto *list = static_cast<RcuDomain *>(p);
+    if (!list) return;
+    RcuDomain *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    RcuDomain *head = __atomic_load_n(&g_rcu_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_rcu_retired_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rcu_domain_drain_hook);
+}
 
 static WINAPI __attribute__((noinline, cold)) void rcu_drain_retired_slow(void)
 {
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    RcuDomain *list = __atomic_exchange_n(&g_rcu_retired_head, (RcuDomain *)nullptr, __ATOMIC_ACQ_REL);
-    if (!list) return;
-    if (!rcu_wait_lookups_quiesce()) return;
-    while (list) {
-        RcuDomain *nx = list->next_retired;
-        if (rcu_domain_is_idle(list))
-            delete list;
-        list = nx;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_rcu_domain_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, rcu_repush_retired, /*at_end=*/true);
+    RcuDomain *list = nullptr;
+    {
+        tt::NoSuspend ns;
+        list = __atomic_exchange_n(&g_rcu_retired_head, (RcuDomain *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    if (!list) { repush.end(); return; }
+    if (!rcu_wait_lookups_quiesce()) {
+        tt::NoSuspend ns;
+        repush.held(nullptr);
+        rcu_repush_retired(list);
+        repush.end();
+        return;
+    }
+    while (list) {
+        RcuDomain *cur = list;
+        {
+            tt::NoSuspend ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        if (rcu_domain_is_idle(cur))
+            delete cur;
+    }
+    repush.end();
 }
 static void rcu_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_rcu_retired_head, __ATOMIC_ACQUIRE), 1)) return;
     rcu_drain_retired_slow();
 }
-TT_RETIRE_DRAIN_HOOK(g_rcu_domain_drain_hook, rcu_drain_retired)
 
 static void rcu_domain_retire(RcuDomain *d)
 {

@@ -25,6 +25,7 @@
 #include "util/guest_raise.h"
 #include "util/peek_len.h"
 #include "util/named_object.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include "util/code_ptr.h"
@@ -6404,17 +6405,72 @@ struct KmFlushTok {
 };
 static km_queue *g_km_queue_retired_head = nullptr;
 static KmFlushTok *g_km_tok_retired_head = nullptr;
+static void km_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_km_drain_hook, km_drain_retired)
+static void km_repush_queues(void *p)
+{
+    auto *list = static_cast<km_queue *>(p);
+    if (!list) return;
+    km_queue *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    km_queue *h = __atomic_load_n(&g_km_queue_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_km_queue_retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_km_drain_hook);
+}
+static void km_repush_toks(void *p)
+{
+    auto *list = static_cast<KmFlushTok *>(p);
+    if (!list) return;
+    KmFlushTok *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    KmFlushTok *h = __atomic_load_n(&g_km_tok_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_km_tok_retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_km_drain_hook);
+}
 static void km_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_km_queue_retired_head, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_km_tok_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    km_queue *qlist = __atomic_exchange_n(&g_km_queue_retired_head, (km_queue *)nullptr, __ATOMIC_ACQ_REL);
-    while (qlist) { km_queue *nx = qlist->next_retired; delete qlist; qlist = nx; }
-    KmFlushTok *tlist = __atomic_exchange_n(&g_km_tok_retired_head, (KmFlushTok *)nullptr, __ATOMIC_ACQ_REL);
-    while (tlist) { KmFlushTok *nx = tlist->next_retired; delete tlist; tlist = nx; }
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_km_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_q(nullptr, km_repush_queues, /*at_end=*/true);
+    tt::UnwindUndo repush_t(nullptr, km_repush_toks, /*at_end=*/true);
+    km_queue *qlist = nullptr;
+    KmFlushTok *tlist = nullptr;
+    {
+        tt::NoSuspend ns;
+        qlist = __atomic_exchange_n(&g_km_queue_retired_head, (km_queue *)nullptr, __ATOMIC_ACQ_REL);
+        repush_q.held(qlist);
+        tlist = __atomic_exchange_n(&g_km_tok_retired_head, (KmFlushTok *)nullptr, __ATOMIC_ACQ_REL);
+        repush_t.held(tlist);
+    }
+    while (qlist) {
+        km_queue *cur = qlist;
+        {
+            tt::NoSuspend ns;
+            qlist = cur->next_retired;
+            repush_q.held(qlist);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush_q.end();
+    while (tlist) {
+        KmFlushTok *cur = tlist;
+        {
+            tt::NoSuspend ns;
+            tlist = cur->next_retired;
+            repush_t.held(tlist);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush_t.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_km_drain_hook, km_drain_retired)
 static void km_queue_retire(km_queue *k)
 {
     km_queue *h = __atomic_load_n(&g_km_queue_retired_head, __ATOMIC_RELAXED);

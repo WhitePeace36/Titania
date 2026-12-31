@@ -1411,24 +1411,50 @@ void HostSlots::retire_waiter(Waiter *w)
     while (!__atomic_compare_exchange_n(&g_retired_http_waiters, &head, w, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_http_waiter_drain_hook);
 }
+static void repush_retired_http_waiters(void *p)
+{
+    auto *list = static_cast<HostSlots::Waiter *>(p);
+    if (!list) return;
+    HostSlots::Waiter *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    HostSlots::Waiter *head = __atomic_load_n(&g_retired_http_waiters, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_http_waiters, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_http_waiter_drain_hook);
+}
 void HostSlots::drain_retired_waiters()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_http_waiters, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    Waiter *list = __atomic_exchange_n(&g_retired_http_waiters, (Waiter *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_http_waiter_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_http_waiters, /*at_end=*/true);
+    Waiter *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_http_waiters, (Waiter *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
     while (list) {
-        Waiter *next = list->next_retired;
-        HostSlots *hs = list->owner;
-        if (hs && !list->origin.empty()) {
+        Waiter *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        HostSlots *hs = cur->owner;
+        if (hs && !cur->origin.empty()) {
             tt::ScopedLock lk(hs->mu);
-            auto it = hs->origins.find(list->origin);
+            auto it = hs->origins.find(cur->origin);
             if (it != hs->origins.end() && it->second.active == 0 && !it->second.head)
                 hs->origins.erase(it);
         }
-        pthread_cond_destroy(&list->cv);
-        delete list;
-        list = next;
+        pthread_cond_destroy(&cur->cv);
+        delete cur;
     }
+    repush.end();
 }
 static void http_drain_retired_waiters() { HostSlots::drain_retired_waiters(); }
 HostSlots &host_slots()

@@ -5467,8 +5467,13 @@ static bool iocp_unregister_named_if_last(tt_object *o)
         tt::ScopedLock l(iocp_name_lock);
         if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return false;
         auto &v = named_iocps();
-        for (auto it = v.begin(); it != v.end(); ++it) {
-            if (it->obj == o) { drop = it->obj; v.erase(it); break; }
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i].obj == o) {
+                drop = v[i].obj;
+                if (i + 1 < v.size()) v[i] = std::move(v.back());
+                v.pop_back();
+                break;
+            }
         }
     }
     if (drop) tt_object_release(drop);
@@ -6140,8 +6145,13 @@ bool wcp_unregister_named_if_last(tt_object *o)
         tt::ScopedLock l(wcp_name_lock);
         if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return false;
         auto &v = named_wcps();
-        for (auto it = v.begin(); it != v.end(); ++it) {
-            if (it->obj == o) { drop = it->obj; v.erase(it); break; }
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i].obj == o) {
+                drop = v[i].obj;
+                if (i + 1 < v.size()) v[i] = std::move(v.back());
+                v.pop_back();
+                break;
+            }
         }
     }
     if (drop) tt_object_release(drop);

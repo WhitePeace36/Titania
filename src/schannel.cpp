@@ -3760,18 +3760,47 @@ TT_NOSP WINAPI __attribute__((noinline)) bool tls_ready(const SecHandle &h, bool
     }
     return tls_ready_slow(c.get(), seal, t);
 }
+static void tls_scratch_drain_hook(void);
+TT_RETIRE_DRAIN_HOOK(g_tls_scratch_drain_hook, tls_scratch_drain_hook)
+static void tls_scratch_repush_retired(void *p)
+{
+    auto *list = static_cast<RecScratch *>(p);
+    if (!list) return;
+    RecScratch *tail = list;
+    while (tail->retired_next) tail = tail->retired_next;
+    RecScratch *head = g_retired_scratch.load(std::memory_order_relaxed);
+    do {
+        tail->retired_next = head;
+    } while (!g_retired_scratch.compare_exchange_weak(head, list, std::memory_order_release, std::memory_order_relaxed));
+    tt_retire_drain_mark(&g_tls_scratch_drain_hook);
+}
 WINAPI __attribute__((noinline, cold)) void tls_scratch_drain_retired()
 {
-    if (__builtin_expect(tt_unwind_ending || tt_nosuspend, 0)) return;
-    RecScratch *list = g_retired_scratch.exchange(nullptr, std::memory_order_acquire);
-    while (list) {
-        RecScratch *next = list->retired_next;
-        free(list);
-        list = next;
+    if (__builtin_expect(g_retired_scratch.load(std::memory_order_acquire) == nullptr, 1)) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_tls_scratch_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, tls_scratch_repush_retired, /*at_end=*/true);
+    RecScratch *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = g_retired_scratch.exchange(nullptr, std::memory_order_acq_rel);
+        repush.held(list);
+    }
+    while (list) {
+        RecScratch *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->retired_next;
+            repush.held(list);
+            cur->retired_next = nullptr;
+        }
+        free(cur);
+    }
+    repush.end();
 }
 static void tls_scratch_drain_hook(void) { tls_scratch_drain_retired(); }
-TT_RETIRE_DRAIN_HOOK(g_tls_scratch_drain_hook, tls_scratch_drain_hook)
 static void tls_scratch_wipe_retire(void *p)
 {
     RecScratch *rs = (RecScratch *)p;

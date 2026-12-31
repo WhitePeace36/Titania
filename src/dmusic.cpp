@@ -5788,12 +5788,21 @@ public:
                 mark_spawn_drain();
                 return;
             }
-            PlayerSpawnToken *list = __atomic_exchange_n(&retired_head, (PlayerSpawnToken *)nullptr, __ATOMIC_ACQ_REL);
+            tt::UnwindUndo repush(nullptr, [](void *q) { retire_spawn_token_list(static_cast<PlayerSpawnToken *>(q)); }, /*at_end=*/true);
+            PlayerSpawnToken *list = nullptr;
+            {
+                tt::NoSuspend ns;
+                list = __atomic_exchange_n(&retired_head, (PlayerSpawnToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
             while (list) {
                 PlayerSpawnToken *cur = list;
-                list = cur->next_retired;
-                cur->next_retired = nullptr;
-                tt::UnwindUndo rest(list, [](void *q) { retire_spawn_token_list(static_cast<PlayerSpawnToken *>(q)); }, /*at_end=*/true);
+                {
+                    tt::NoSuspend ns;
+                    list = cur->next_retired;
+                    repush.held(list);
+                    cur->next_retired = nullptr;
+                }
                 DirectMusicPerformanceObj *s = cur->self;
                 PlayerStart *p = cur->ps;
                 HANDLE st = cur->stale;
@@ -5805,8 +5814,8 @@ public:
                 if (st_obj) tt_object_release(st_obj);
                 if (wref && s) s->drop_life_ref(/*host_only=*/true);
                 if (sref && s) s->drop_life_ref(/*host_only=*/true);
-                rest.end();
             }
+            repush.end();
         }
     };
 private:
