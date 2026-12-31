@@ -942,7 +942,7 @@ inline bool ht_peek_le(const LIST_ENTRY_ *p, LIST_ENTRY_ *out)
 {
     return p && tt_peek_copy(out, p, sizeof(*out));
 }
-inline bool ht_list_insert_before(LIST_ENTRY_ *pos, LIST_ENTRY_ *n)
+inline WINAPI __attribute__((always_inline)) bool ht_list_insert_before(LIST_ENTRY_ *pos, LIST_ENTRY_ *n)
 {
     LIST_ENTRY_ pos_le = {};
     if (!ht_peek_le(pos, &pos_le) || !pos_le.Blink) return false;

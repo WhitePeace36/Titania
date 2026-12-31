@@ -43,6 +43,9 @@
 #include <dirent.h>
 #include <deque>
 #include <unordered_map>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <vector>
 #include <algorithm>
 #include <climits>
@@ -93,6 +96,7 @@ bool slot_alive_as(uint64_t w, uint32_t tag)
     return tag ? tt_proc_alive_tag((pid_t)pid, tag) : tt_pid_alive((pid_t)pid);
 }
 bool slot_alive(int i, uint64_t w) { return slot_alive_as(w, __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE)); }
+static WINAPI __attribute__((noinline, cold)) bool slot_alive_ms(int i, uint64_t w) { return slot_alive(i, w); }
 /* Header slot 0: word = namespace cookie; tid = high-water mark (1 + max ever allocated slot, 0 = legacy unknown -> TT_XWIN_MAX). */
 int table_hi()
 {
@@ -155,10 +159,8 @@ void claim_table(uint64_t cookie)
     }
 }
 
-bool table_ready()
+static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
 {
-    int s = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE);
-    if (s) return s > 0;
     tt::ScopedLock l(table_lock);
     if (table_state) return table_state > 0;
     char name[96]; uint64_t cookie = 0;
@@ -179,6 +181,12 @@ bool table_ready()
     claim_table(cookie);
     __atomic_store_n(&table_state, 1, __ATOMIC_RELEASE);
     return true;
+}
+inline bool table_ready()
+{
+    int s = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s != 0, 1)) return s > 0;
+    return table_ready_slow();
 }
 const int RESERVED_DESKTOP = 16;   /* GetDesktopWindow() is 0x10010 in every process */
 }
@@ -392,23 +400,27 @@ void tt_xwin_free(HWND h)
         __atomic_store_n(&free_hint, i, __ATOMIC_RELAXED);
 }
 
-WINAPI pid_t tt_xwin_owner(HWND h, uint32_t *tid)
+WINAPI TT_NOSP pid_t tt_xwin_owner(HWND h, uint32_t *tid)
 {
     int i = tt_xwin_index(h);
     if (i <= 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     uint32_t pid = (uint32_t)w, gen = (uint32_t)(w >> 32) & 0xFFFF;
-    if (!pid || (w & PENDING) || pid == tt_self_pid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !slot_alive(i, w)) return 0;
+    if (!pid || (w & PENDING) || pid == tt_self_pid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !slot_alive_ms(i, w)) return 0;
     if (tid) *tid = __atomic_load_n(&table[i].tid, __ATOMIC_ACQUIRE);
     return (pid_t)pid;
 }
 
-bool tt_xwin_query(HWND h, tt_xwin_info *info)
+static WINAPI __attribute__((noinline, cold)) bool xwin_query_broker_slow(pid_t pid, HWND h, tt_xwin_info *info)
+{
+    return tt_hbroker_window_info(pid, (uint32_t)(uintptr_t)h, info, sizeof *info);
+}
+
+WINAPI TT_NOSP bool tt_xwin_query(HWND h, tt_xwin_info *info)
 {
     pid_t pid = tt_xwin_owner(h, NULL);
     if (!pid) return false;
-    bool ok = tt_hbroker_window_info(pid, (uint32_t)(uintptr_t)h, info, sizeof *info);
-    return ok;
+    return xwin_query_broker_slow(pid, h, info);
 }
 
 /* hbroker.cpp, on its listener thread (native: no TEB) */

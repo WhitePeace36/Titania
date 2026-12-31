@@ -3065,7 +3065,7 @@ static inline __attribute__((always_inline)) bool shown_on_screen_fast(const tt_
     return w == nullptr || w->visible;
 }
 /* another process's window (xwindow.cpp): what its owner says about it */
-WINAPI bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
+WINAPI TT_NOSP bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
 static WINAPI __attribute__((noinline, cold)) BOOL is_window_foreign(HWND h) { return tt_xwin_owner(h, NULL) != 0; }
 static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_window_visible_slow(HWND h)
 {

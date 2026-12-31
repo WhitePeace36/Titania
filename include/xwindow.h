@@ -41,7 +41,7 @@ struct tt_xwin_info {
     uint64_t id, userdata, instance;   /* GWLP_ID, GWLP_USERDATA, GWLP_HINSTANCE: readable from other processes */
 };
 static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "one layout for 32- and 64-bit processes");
-bool tt_xwin_query(HWND h, tt_xwin_info *info);  /* another process's window (asks its owner) */
+WINAPI bool tt_xwin_query(HWND h, tt_xwin_info *info);  /* another process's window (asks its owner) */
 bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers for our own windows */
 
 /* Presentation into another process's window. The presenting process opens a channel to the

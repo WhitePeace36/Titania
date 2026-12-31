@@ -5495,7 +5495,7 @@ inline bool mem_out(void *p, size_t n)
         if ((a | 4095u) >= last) return true;
     }
 }
-template <class T> inline bool out_ok(T *p) { return !p || mem_out(p, sizeof(T)); }          /* an optional output */
+template <class T> inline __attribute__((always_inline)) bool out_ok(T *p) { return !p || mem_out(p, sizeof(T)); }          /* an optional output */
 /* Program memory touched with the registry lock held: another thread may unmap or protect it after the check, and a fault the program's
  * handler unwinds from would leave the lock (and in a write the hive's flock) held for ever. So these report it: false. */
 inline bool put_u32(void *p, uint32_t v) { return !p || tt_poke((uint32_t *)p, v); }   /* p: optional */

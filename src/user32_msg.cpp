@@ -2296,7 +2296,7 @@ static void purge_materialized_timer_locked(struct tt_msgq *q, HWND h, UINT_PTR 
         internal_left_locked(q, QS_TIMER_);
 }
 /* the queue-lock work of SetTimer / KillTimer: no TEB, no LastError (err), so that window_timer can run on the Wayland thread */
-static UINT_PTR timer_set_q(struct tt_msgq *q, tt_window *tw, HWND h, UINT_PTR id, UINT ms, void *proc, bool sys, DWORD *err)
+static WINAPI __attribute__((noinline)) UINT_PTR timer_set_q(struct tt_msgq *q, tt_window *tw, HWND h, UINT_PTR id, UINT ms, void *proc, bool sys, DWORD *err)
 {
     msgq_lock(q);
     if (tw && __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) {
@@ -2351,7 +2351,7 @@ static UINT_PTR timer_set_q(struct tt_msgq *q, tt_window *tw, HWND h, UINT_PTR i
     tt_thread_wake_msg(q->owner);
     return id ? id : 1;
 }
-WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
+WINAPI TT_NOSP UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
 {
     if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2375,14 +2375,14 @@ WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG 
             return 0;
         }
     }
-    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
+    queue_ref ref(tw ? tw->thread : ensure_thread_ms());
     if (ref.q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
     DWORD err = 0;
     UINT_PTR r = timer_set_q(ref.q, tw, h, id, ms, proc, sys, &err);
     if (!r) tt_set_last_error(err);
     return r;
 }
-static bool timer_kill_q(struct tt_msgq *q, HWND h, UINT_PTR id, bool sys)
+static WINAPI __attribute__((noinline)) bool timer_kill_q(struct tt_msgq *q, HWND h, UINT_PTR id, bool sys)
 {
     msgq_lock(q);
     bool removed = false;
@@ -2415,7 +2415,7 @@ bool tt_user32::window_timer(HWND h, UINT_PTR id, UINT ms, void *proc, bool sys,
     DWORD err;
     return timer_set_q(ref.q, tw, h, id, ms < 10 ? 10 : ms > 0x7FFFFFFFu ? 0x7FFFFFFFu : ms, proc, sys, &err) != 0;
 }
-WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
+WINAPI TT_NOSP BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
 {
     tt_window *tw = nullptr;
     if (h) {
@@ -2425,7 +2425,7 @@ WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
             return FALSE;
         }
     }
-    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
+    queue_ref ref(tw ? tw->thread : ensure_thread_ms());
     if (ref.q == &dead_queue) return FALSE;
     return timer_kill_q(ref.q, h, id, sys) ? TRUE : FALSE;
 }

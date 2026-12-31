@@ -50,7 +50,7 @@ uintptr_t tt_write_watch_min = ~(uintptr_t)0;
 uintptr_t tt_write_watch_max = 0;
 
 namespace {
-static inline bool ww_bounds_may_overlap(uintptr_t lo, uintptr_t hi)
+static inline __attribute__((always_inline)) bool ww_bounds_may_overlap(uintptr_t lo, uintptr_t hi)
 {
     if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1)) return false;
     uintptr_t wmin = __atomic_load_n(&tt_write_watch_min, __ATOMIC_ACQUIRE);

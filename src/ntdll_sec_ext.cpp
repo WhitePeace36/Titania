@@ -130,7 +130,7 @@ static BYTE *acl_end_snap(ACL_ *acl, const ACL_ &hdr, bool *fault = nullptr)
     return p;
 }
 
-static bool acl_snap_ok(const ACL_ *acl, const ACL_ &h, NTSTATUS *st)
+static WINAPI TT_NOSP __attribute__((noinline)) bool acl_snap_ok(const ACL_ *acl, const ACL_ &h, NTSTATUS *st)
 {
     if (h.AclSize < sizeof(ACL_)) { if (st) *st = ST_INVALID_ACL; return false; }
     std::vector<BYTE> asnap;
@@ -954,6 +954,28 @@ static WINAPI BOOLEAN tt_RtlValidSecurityDescriptor(const SD_ *sd)
     return sd_copy(v, sd, &st, nullptr, SD_ANY_OFFSET) ? TRUE : FALSE;
 }
 
+static inline __attribute__((always_inline)) bool rel_sd_check_sid(const SD_ *sd, ULONG len, DWORD off)
+{
+    if (!off) return true;
+    if (off < sizeof(SD_REL_) || (off & 3u) || off > len || 8u > len - off) return false;
+    BYTE b[2] = {};
+    if (!tt_peek_copy(b, (const BYTE *)sd + off, 2)) return false;
+    if (b[0] != 1 || b[1] > 15) return false;
+    DWORD sl = 8u + (DWORD)b[1] * 4u;
+    return sl <= len - off;
+}
+
+static WINAPI TT_NOSP __attribute__((noinline)) bool rel_sd_check_acl(const SD_ *sd, ULONG len, DWORD off, NTSTATUS *st)
+{
+    if (!off) return true;
+    if (off < sizeof(SD_REL_) || (off & 3u) || off > len || sizeof(ACL_) > len - off) return false;
+    const ACL_ *a = (const ACL_ *)((const BYTE *)sd + off);
+    ACL_ h = {};
+    if (!tt_peek_copy(&h, a, sizeof(h))) return false;
+    if (h.AclSize < sizeof(ACL_) || h.AclSize > len - off) return false;
+    return acl_snap_ok(a, h, st);
+}
+
 static WINAPI TT_NOSP BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG len, DWORD info)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -965,27 +987,9 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *s
     if (r->Revision != 1 || !(r->Control & SE_SELF_RELATIVE_)) return FALSE;
     if ((info & 1u /* OWNER_SECURITY_INFORMATION */) && !r->Owner) return FALSE;
     if ((info & 2u /* GROUP_SECURITY_INFORMATION */) && !r->Group) return FALSE;
-    auto check_sid = [&](DWORD off) -> bool {
-        if (!off) return true;
-        if (off < sizeof(SD_REL_) || (off & 3u) || off > len || 8u > len - off) return false;
-        BYTE b[2] = {};
-        if (!tt_peek_copy(b, (const BYTE *)sd + off, 2)) return false;
-        if (b[0] != 1 || b[1] > 15) return false;
-        DWORD sl = 8u + (DWORD)b[1] * 4u;
-        return sl <= len - off;
-    };
-    auto check_acl = [&](DWORD off) -> bool {
-        if (!off) return true;
-        if (off < sizeof(SD_REL_) || (off & 3u) || off > len || sizeof(ACL_) > len - off) return false;
-        const ACL_ *a = (const ACL_ *)((const BYTE *)sd + off);
-        ACL_ h = {};
-        if (!tt_peek_copy(&h, a, sizeof(h))) return false;
-        if (h.AclSize < sizeof(ACL_) || h.AclSize > len - off) return false;
-        return acl_snap_ok(a, h, &st);
-    };
-    if (!check_sid(r->Owner) || !check_sid(r->Group)) return FALSE;
-    if ((r->Control & SE_SACL_PRESENT_) && !check_acl(r->Sacl)) return FALSE;
-    if ((r->Control & SE_DACL_PRESENT_) && !check_acl(r->Dacl)) return FALSE;
+    if (!rel_sd_check_sid(sd, len, r->Owner) || !rel_sd_check_sid(sd, len, r->Group)) return FALSE;
+    if ((r->Control & SE_SACL_PRESENT_) && !rel_sd_check_acl(sd, len, r->Sacl, &st)) return FALSE;
+    if ((r->Control & SE_DACL_PRESENT_) && !rel_sd_check_acl(sd, len, r->Dacl, &st)) return FALSE;
     return TRUE;
 }
 

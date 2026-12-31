@@ -848,6 +848,11 @@ static inline __attribute__((always_inline)) void msgq_region_leave(void)
             msgq_nosuspend_leave_slow();
     }
 }
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+static inline __attribute__((always_inline)) tt_thread *ensure_thread_ms(void)
+{
+    return __builtin_expect(tt_thread_has_teb_ms(), 1) ? tt_current() : tt_ensure_thread_slow();
+}
 /* A no-suspend region as long as it lives, except where its holder calls the program (calls_out): a thread ended in between left
  * its counts raised, and the queue, or those of all ended threads, was never freed */
 struct queue_ref {
@@ -856,7 +861,7 @@ struct queue_ref {
     /* the calling thread's own queue cannot be retired while it runs: no counting (review 99 N1) */
     explicit queue_ref(tt_thread *t, bool calls_out = false) : held(false), region(false)
     {
-        if (tt_thread_has_teb() && tt_current() == t) { q = queue_of(t); return; }
+        if (tt_thread_has_teb_ms() && tt_current() == t) { q = queue_of(t); return; }
         tt_nosuspend_enter();
         __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
         q = queue_of(t);

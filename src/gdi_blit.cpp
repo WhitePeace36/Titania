@@ -68,7 +68,13 @@ static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_pa
     gdi_end(dc, &ch);
     return TRUE;
 }
-static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p, bool allow_unlock = false)
+static WINAPI __attribute__((noinline)) DWORD gdi_get_sys_color_ms(int idx)
+{
+    typedef DWORD (WINAPI *gsc_t)(int);
+    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+    return gsc ? gsc(idx) : 0xFFFFFF;
+}
+static WINAPI __attribute__((noinline)) BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p, bool allow_unlock = false)
 {
     if (!dc->surface || dc_no_draw(dc)) return TRUE;
     RECT d = gdi_rect_to_dev(dc, lr);
@@ -86,9 +92,7 @@ static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p, bool allow_
 static bool paint_for_brush(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p)
 {
     if ((uintptr_t)hb <= 31 && hb) {
-        typedef DWORD (WINAPI *gsc_t)(int);
-        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-        *p = gdi_paint(); p->color = gdi_pixel(gsc ? gsc((int)(uintptr_t)hb - 1) : 0xFFFFFF); p->rop2 = 13;
+        *p = gdi_paint(); p->color = gdi_pixel(gdi_get_sys_color_ms((int)(uintptr_t)hb - 1)); p->rop2 = 13;
         return true;
     }
     /* Windows selects the brush in and back out: a selected brush deleted meanwhile goes with the first step, the
@@ -107,9 +111,7 @@ static void mf_fill_rects(gdi_dc *dc, HGDIOBJ hb, const RECT *r, int n)
 {
     HGDIOBJ prev = dc->s.brush, temp = nullptr;
     if (hb && (uintptr_t)hb <= 32) {   /* system color index + 1 */
-        typedef DWORD (WINAPI *gsc_t)(int);
-        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-        hb = temp = tt_CreateSolidBrush(gsc ? gsc((int)((uintptr_t)hb - 1)) : 0xFFFFFF);
+        hb = temp = tt_CreateSolidBrush(gdi_get_sys_color_ms((int)((uintptr_t)hb - 1)));
     }
     if (gdi_obj *bo = gdi_get(hb, G_BRUSH)) {
         for (int i = 0; i < n; i++) {
@@ -186,9 +188,7 @@ static WINAPI __attribute__((noinline, cold)) int fill_rect_slow(HDC h, LONG l, 
                 gdi_paint p;
                 bool ok = false;
                 if (syscol) {
-                    typedef DWORD (WINAPI *gsc_t)(int);
-                    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-                    p = gdi_paint(); p.color = gdi_pixel(gsc ? gsc((int)(uintptr_t)hb - 1) : 0xFFFFFF); p.rop2 = 13;
+                    p = gdi_paint(); p.color = gdi_pixel(gdi_get_sys_color_ms((int)(uintptr_t)hb - 1)); p.rop2 = 13;
                     ok = true;
                 } else {
                     HGDIOBJ old = dc->s.brush; int rop = dc->s.rop2;
@@ -244,7 +244,7 @@ int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
     }
     return fill_rect_slow(h, rc.left, rc.top, rc.right, rc.bottom, hb);
 }
-static inline WINAPI bool paint_for_brush_shared(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p, bool *paint_ok)
+static WINAPI __attribute__((noinline)) bool paint_for_brush_shared(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p, bool *paint_ok)
 {
     bool syscol = (uintptr_t)hb <= 31 && hb != nullptr;
     gdi_obj *cur = syscol ? nullptr : gdi_get_shared(dc->s.brush);
@@ -252,9 +252,7 @@ static inline WINAPI bool paint_for_brush_shared(gdi_dc *dc, HGDIOBJ hb, gdi_pai
     if (cur && cur->doomed && nb && nb != cur) return false;
     if (!syscol && !gdi_brush_shared_safe(hb ? hb : dc->s.brush)) return false;
     if (syscol) {
-        typedef DWORD (WINAPI *gsc_t)(int);
-        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-        *p = gdi_paint(); p->color = gdi_pixel(gsc ? gsc((int)(uintptr_t)hb - 1) : 0xFFFFFF); p->rop2 = 13;
+        *p = gdi_paint(); p->color = gdi_pixel(gdi_get_sys_color_ms((int)(uintptr_t)hb - 1)); p->rop2 = 13;
         *paint_ok = true;
         return true;
     }
@@ -265,31 +263,27 @@ static inline WINAPI bool paint_for_brush_shared(gdi_dc *dc, HGDIOBJ hb, gdi_pai
     dc->s.brush = old; dc->s.rop2 = rop;
     return true;
 }
-WINAPI TT_NOSP int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
+static WINAPI __attribute__((noinline)) int frame_rect_shared_dc(gdi_dc *dc, const RECT *rc, HGDIOBJ hb)
 {
-    const RECT rc = rect_arg(r);
-    {
-        memdc_shared_lock ml(h);
-        if (gdi_dc *dc = ml.dc) {
-            if (rc.right < rc.left || rc.bottom < rc.top) return 0;
-            double x, top, bottom;
-            gdi_lp_to_dp(dc, rc.left, rc.top, &x, &top);
-            gdi_lp_to_dp(dc, rc.left, rc.bottom, &x, &bottom);
-            if (bottom < top) return 0;
-            gdi_paint p; bool ok = false;
-            if (paint_for_brush_shared(dc, hb, &p, &ok)) {
-                if (ok) {
-                    const LONG w = wrap_sub(rc.right, rc.left), side = wrap_sub(wrap_sub(rc.bottom, rc.top), 2);
-                    const RECT boxes[4] = { { rc.left, rc.top, w, 1 }, { rc.left, wrap_sub(rc.bottom, 1), w, 1 }, { rc.left, wrap_sub(rc.top, -1), 1, side }, { wrap_sub(rc.right, 1), wrap_sub(rc.top, -1), 1, side } };
-                    for (const RECT &b : boxes) {
-                        const RECT s = { b.left, b.top, wrap_sub(b.left, -b.right), wrap_sub(b.top, -b.bottom) };
-                        fill_rect_with(dc, &s, &p, false);
-                    }
-                }
-                return 1;
-            }
+    double x, top, bottom;
+    gdi_lp_to_dp(dc, rc->left, rc->top, &x, &top);
+    gdi_lp_to_dp(dc, rc->left, rc->bottom, &x, &bottom);
+    if (bottom < top) return 0;
+    gdi_paint p; bool ok = false;
+    if (!paint_for_brush_shared(dc, hb, &p, &ok)) return -1;
+    if (ok) {
+        const LONG w = wrap_sub(rc->right, rc->left), side = wrap_sub(wrap_sub(rc->bottom, rc->top), 2);
+        const RECT boxes[4] = { { rc->left, rc->top, w, 1 }, { rc->left, wrap_sub(rc->bottom, 1), w, 1 }, { rc->left, wrap_sub(rc->top, -1), 1, side }, { wrap_sub(rc->right, 1), wrap_sub(rc->top, -1), 1, side } };
+        for (const RECT &b : boxes) {
+            const RECT s = { b.left, b.top, wrap_sub(b.left, -b.right), wrap_sub(b.top, -b.bottom) };
+            fill_rect_with(dc, &s, &p, false);
         }
     }
+    return 1;
+}
+static WINAPI __attribute__((noinline, cold)) int frame_rect_slow(HDC h, LONG l, LONG t, LONG r, LONG b, HGDIOBJ hb)
+{
+    const RECT rc = { l, t, r, b };
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC || rc.right < rc.left || rc.bottom < rc.top) return 0;
     double x, top, bottom;
@@ -302,11 +296,33 @@ WINAPI TT_NOSP int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
     if (dc->mf) { mf_fill_rects(dc, hb, boxes, 4); return 1; }
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return 1;
-    for (const RECT &b : boxes) {
-        const RECT s = { b.left, b.top, wrap_sub(b.left, -b.right), wrap_sub(b.top, -b.bottom) };
+    for (const RECT &bx : boxes) {
+        const RECT s = { bx.left, bx.top, wrap_sub(bx.left, -bx.right), wrap_sub(bx.top, -bx.bottom) };
         fill_rect_with(dc, &s, &p);
     }
     return 1;
+}
+WINAPI TT_NOSP int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
+{
+    const RECT rc = rect_arg(r);
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (rc.right < rc.left || rc.bottom < rc.top) return 0;
+            int res = frame_rect_shared_dc(dc, &rc, hb);
+            if (res >= 0) return res;
+        }
+    }
+    return frame_rect_slow(h, rc.left, rc.top, rc.right, rc.bottom, hb);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL invert_rect_slow(HDC h, LONG l, LONG t, LONG r, LONG b)
+{
+    const RECT rc = { l, t, r, b };
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->mf) { tt_mf_patblt(dc, rc.left, rc.top, wrap_sub(rc.right, rc.left), wrap_sub(rc.bottom, rc.top), 0x00550009 /* DSTINVERT */); return TRUE; }
+    gdi_paint p; p.color = 0; p.rop2 = 6;   /* R2_NOT */
+    return fill_rect_with(dc, &rc, &p, true);
 }
 static WINAPI TT_NOSP BOOL tt_InvertRect(HDC h, const RECT *r)
 {
@@ -318,13 +334,9 @@ static WINAPI TT_NOSP BOOL tt_InvertRect(HDC h, const RECT *r)
             return fill_rect_with(dc, &rc, &p, false);
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (dc->mf) { tt_mf_patblt(dc, rc.left, rc.top, wrap_sub(rc.right, rc.left), wrap_sub(rc.bottom, rc.top), 0x00550009 /* DSTINVERT */); return TRUE; }
-    gdi_paint p; p.color = 0; p.rop2 = 6;   /* R2_NOT */
-    return fill_rect_with(dc, &rc, &p, true);
+    return invert_rect_slow(h, rc.left, rc.top, rc.right, rc.bottom);
 }
-static BOOL draw_focus_rect_dc(gdi_dc *dc, const RECT &rc)
+static WINAPI __attribute__((noinline)) BOOL draw_focus_rect_dc(gdi_dc *dc, const RECT &rc)
 {
     RECT d = gdi_rect_to_dev(dc, &rc);
     int ox = dc->origin.x, oy = dc->origin.y;
@@ -339,6 +351,13 @@ static BOOL draw_focus_rect_dc(gdi_dc *dc, const RECT &rc)
     gdi_end(dc, &ch);
     return TRUE;
 }
+static WINAPI __attribute__((noinline, cold)) BOOL draw_focus_rect_slow(HDC h, LONG l, LONG t, LONG r, LONG b)
+{
+    const RECT rc = { l, t, r, b };
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    return draw_focus_rect_dc(dc, rc);
+}
 static WINAPI TT_NOSP BOOL tt_DrawFocusRect(HDC h, const RECT *r)
 {
     const RECT rc = rect_arg(r);
@@ -346,11 +365,9 @@ static WINAPI TT_NOSP BOOL tt_DrawFocusRect(HDC h, const RECT *r)
         memdc_shared_lock ml(h);
         if (gdi_dc *dc = ml.dc) return draw_focus_rect_dc(dc, rc);
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
-    return draw_focus_rect_dc(dc, rc);
+    return draw_focus_rect_slow(h, rc.left, rc.top, rc.right, rc.bottom);
 }
-static BOOL fill_region_logical(gdi_dc *dc, const pixman_region32_t *log_rgn, gdi_paint *p)
+static WINAPI __attribute__((noinline)) BOOL fill_region_logical(gdi_dc *dc, const pixman_region32_t *log_rgn, gdi_paint *p)
 {
     if (!(dc->s.layout & 1) && dc->s.mapmode == 1 && !dc->s.wnd_org.x && !dc->s.wnd_org.y &&
         !dc->s.vp_org.x && !dc->s.vp_org.y && dc->s.world.m11 == 1.0f && dc->s.world.m22 == 1.0f &&
@@ -386,7 +403,7 @@ static BOOL fill_rgn_locked(gdi_dc *dc, gdi_region *r, HGDIOBJ hb)
     p.rop2 = dc->s.rop2;
     return fill_region_logical(dc, &r->r, &p);   /* region coordinates are logical units */
 }
-static WINAPI BOOL fill_rgn_shared(gdi_dc *dc, HGDIOBJ rgn, HGDIOBJ hb, BOOL *res_out)
+static WINAPI __attribute__((noinline)) BOOL fill_rgn_shared(gdi_dc *dc, HGDIOBJ rgn, HGDIOBJ hb, BOOL *res_out)
 {
     gdi_region *r = static_cast<gdi_region *>(gdi_get_shared(rgn, G_REGION));
     if (!r) { *res_out = FALSE; return TRUE; }
@@ -403,6 +420,13 @@ static WINAPI BOOL fill_rgn_shared(gdi_dc *dc, HGDIOBJ rgn, HGDIOBJ hb, BOOL *re
     *res_out = ok;
     return TRUE;
 }
+static WINAPI __attribute__((noinline, cold)) BOOL fill_rgn_slow(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!r) return FALSE;
+    return fill_rgn_locked(dc, r, hb);
+}
 static WINAPI TT_NOSP BOOL tt_FillRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
 {
     if (!rgn || !hb) return FALSE;
@@ -413,10 +437,15 @@ static WINAPI TT_NOSP BOOL tt_FillRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
             if (fill_rgn_shared(dc, rgn, hb, &res)) return res;
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return fill_rgn_slow(h, rgn, hb);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL paint_rgn_slow(HDC h, HGDIOBJ rgn)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->s.brush) return FALSE;
+    gdi_region *r = get_region(rgn);
     if (!r) return FALSE;
-    return fill_rgn_locked(dc, r, hb);
+    return fill_rgn_locked(dc, r, dc->s.brush);
 }
 static WINAPI TT_NOSP BOOL tt_PaintRgn(HDC h, HGDIOBJ rgn)
 {
@@ -430,11 +459,14 @@ static WINAPI TT_NOSP BOOL tt_PaintRgn(HDC h, HGDIOBJ rgn)
             if (fill_rgn_shared(dc, rgn, hb, &res)) return res;
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->s.brush) return FALSE;
-    gdi_region *r = get_region(rgn);
-    if (!r) return FALSE;
-    return fill_rgn_locked(dc, r, dc->s.brush);
+    return paint_rgn_slow(h, rgn);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL invert_rgn_slow(HDC h, HGDIOBJ rgn)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc || !r) return FALSE;
+    gdi_paint p; p.rop2 = 6;
+    return fill_region_logical(dc, &r->r, &p);
 }
 static WINAPI TT_NOSP BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
 {
@@ -453,12 +485,9 @@ static WINAPI TT_NOSP BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
             }
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc || !r) return FALSE;
-    gdi_paint p; p.rop2 = 6;
-    return fill_region_logical(dc, &r->r, &p);
+    return invert_rgn_slow(h, rgn);
 }
-static BOOL frame_rgn_dc(gdi_dc *dc, gdi_region *r, gdi_paint *p, int w, int hh)
+static WINAPI __attribute__((noinline)) BOOL frame_rgn_dc(gdi_dc *dc, gdi_region *r, gdi_paint *p, int w, int hh)
 {
     /* the frame: the region minus itself shrunk by (w, h) in every direction */
     pixman_region32_t in, s;
@@ -470,6 +499,14 @@ static BOOL frame_rgn_dc(gdi_dc *dc, gdi_region *r, gdi_paint *p, int w, int hh)
     BOOL ok = fill_region_logical(dc, &frame, p);
     pixman_region32_fini(&in); pixman_region32_fini(&frame);
     return ok;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL frame_rgn_slow(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, int hh)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!r || w <= 0 || hh <= 0) return FALSE;
+    gdi_paint p;
+    return paint_for_brush(dc, hb, &p) ? frame_rgn_dc(dc, r, &p, w, hh) : TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, int hh)
 {
@@ -487,11 +524,7 @@ static WINAPI TT_NOSP BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, in
             }
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!r || w <= 0 || hh <= 0) return FALSE;
-    gdi_paint p;
-    return paint_for_brush(dc, hb, &p) ? frame_rgn_dc(dc, r, &p, w, hh) : TRUE;
+    return frame_rgn_slow(h, rgn, hb, w, hh);
 }
 
 /* ------------------------------------------------------------------ blits */
