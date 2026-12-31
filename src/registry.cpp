@@ -3034,50 +3034,87 @@ bool compact(int hive)
 }
 
 /* Dedicated background compactor thread (PH1-ION-01): runs compact(hive) off game/caller threads. */
+extern "C" volatile int tt_process_exiting;
 struct RegBgCompact {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    pthread_t thr = {};
+    pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
     bool started = false;
     bool stop = false;
+    uint32_t busy_mask = 0;    /* bit h set while bg_compact_main is compacting hive h */
     bool want[2] = {};
     uint32_t queued[2] = {};   /* atomic fast-path gate mirroring want[h] */
 } reg_bg;
+
+static void bg_compact_atfork_child()
+{
+    reg_bg.mu = PTHREAD_MUTEX_INITIALIZER;
+    reg_bg.cv = PTHREAD_COND_INITIALIZER;
+    reg_bg.done_cv = PTHREAD_COND_INITIALIZER;
+    reg_bg.started = false;
+    reg_bg.stop = false;
+    reg_bg.busy_mask = 0;
+    reg_bg.want[0] = reg_bg.want[1] = false;
+    __atomic_store_n(&reg_bg.queued[0], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&reg_bg.queued[1], 0u, __ATOMIC_RELEASE);
+}
 
 static void *bg_compact_main(void *)
 {
     pthread_mutex_lock(&reg_bg.mu);
     for (;;) {
+        if (reg_bg.stop || __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
         int h = reg_bg.want[0] ? 0 : reg_bg.want[1] ? 1 : -1;
         if (h < 0) {
-            if (reg_bg.stop) break;
             pthread_cond_wait(&reg_bg.cv, &reg_bg.mu);
             continue;
         }
         reg_bg.want[h] = false;
         __atomic_store_n(&reg_bg.queued[h], 0u, __ATOMIC_RELEASE);
+        reg_bg.busy_mask |= (1u << h);
         pthread_mutex_unlock(&reg_bg.mu);
         {
             RegLock l;
             Txn t(h);
-            if (full(reg.hv[h]) && !compact(h))
+            if (!__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && full(reg.hv[h]) && !compact(h))
                 reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
         }
         pthread_mutex_lock(&reg_bg.mu);
+        reg_bg.busy_mask &= ~(1u << h);
+        if (!reg_bg.busy_mask) pthread_cond_broadcast(&reg_bg.done_cv);
     }
+    reg_bg.started = false;
+    pthread_cond_broadcast(&reg_bg.done_cv);
     pthread_mutex_unlock(&reg_bg.mu);
     return nullptr;
 }
 
 static bool schedule_compact(int hive)
 {
+    if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) return false;
     if (__atomic_load_n(&reg_bg.queued[hive], __ATOMIC_ACQUIRE)) return true;
+    static pthread_once_t bg_fork_once = PTHREAD_ONCE_INIT;
+    pthread_once(&bg_fork_once, [] { pthread_atfork(nullptr, nullptr, bg_compact_atfork_child); });
     pthread_mutex_lock(&reg_bg.mu);
-    if (reg_bg.stop) { pthread_mutex_unlock(&reg_bg.mu); return false; }
+    if (reg_bg.stop || __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&reg_bg.mu);
+        return false;
+    }
     if (!reg_bg.started) {
         pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 512 << 10);
-        bool ok = pthread_create(&reg_bg.thr, &a, bg_compact_main, nullptr) == 0;
+        sigset_t all, prev;
+        sigfillset(&all);
+        sigdelset(&all, SIGSEGV);
+        sigdelset(&all, SIGBUS);
+        sigdelset(&all, SIGFPE);
+        sigdelset(&all, SIGILL);
+        sigdelset(&all, SIGABRT);
+        pthread_sigmask(SIG_SETMASK, &all, &prev);
+        pthread_t thr;
+        bool ok = pthread_create(&thr, &a, bg_compact_main, nullptr) == 0;
+        pthread_sigmask(SIG_SETMASK, &prev, nullptr);
         pthread_attr_destroy(&a);
         if (!ok) { pthread_mutex_unlock(&reg_bg.mu); return false; }
         reg_bg.started = true;
@@ -3089,23 +3126,24 @@ static bool schedule_compact(int hive)
     return true;
 }
 
-static void stop_bg_compact()
+static uint32_t stop_bg_compact()
 {
-    pthread_t thr = {};
-    bool join = false;
+    struct timespec dl = {};
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += 1;
     pthread_mutex_lock(&reg_bg.mu);
     reg_bg.stop = true;
     reg_bg.want[0] = reg_bg.want[1] = false;
     __atomic_store_n(&reg_bg.queued[0], 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&reg_bg.queued[1], 0u, __ATOMIC_RELEASE);
-    if (reg_bg.started) {
-        thr = reg_bg.thr;
-        reg_bg.started = false;
-        join = true;
-        pthread_cond_broadcast(&reg_bg.cv);
+    pthread_cond_broadcast(&reg_bg.cv);
+    while (reg_bg.busy_mask != 0) {
+        if (pthread_cond_clockwait(&reg_bg.done_cv, &reg_bg.mu, CLOCK_MONOTONIC, &dl) == ETIMEDOUT)
+            break;
     }
+    uint32_t still_busy = reg_bg.busy_mask;
     pthread_mutex_unlock(&reg_bg.mu);
-    if (join) pthread_join(thr, nullptr);
+    return still_busy;
 }
 
 /* ------------------------------------------------------------------ defaults */
@@ -8257,6 +8295,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     if (save_err) return save_file_error(path, save_err);
     if (r) return r;
     if (there) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
+    if (in_use(path, false)) { destroy_children(&tree); return 32 /* ERROR_SHARING_VIOLATION */; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *mf = mount_files(true);
     if (!mf) { destroy_children(&tree); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -9364,7 +9403,7 @@ static bool own_format(int hive)
 void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
-    stop_bg_compact();
+    const uint32_t bg_busy = stop_bg_compact();
     RegLock l;
     bool need_compact[2] = {}, urgent[2] = {};
     for (int h = 0; h < 2; h++) {
@@ -9408,7 +9447,7 @@ void tt_registry_save(void)
         reg.gen_fd = -1;
     }
     for (int h = 0; h < 2; h++) {
-        if (!need_compact[h] || (!last_proc && !urgent[h])) continue;
+        if ((bg_busy & (1u << h)) || !need_compact[h] || (!last_proc && !urgent[h])) continue;
         const bool foreign = reg.hv[h].logged && !own_format(h);
         Txn t(h);
         if (log_has_changes(h) || (foreign && !own_format(h))) {

@@ -1669,7 +1669,7 @@ void group_remove(item_owner *o, bool plain = false)
         if (plain) tt_mutex_unlock_plain(&o->group->lock); else pthread_mutex_unlock(&o->group->lock);
         o->group = nullptr;
     }
-    if (o->owner_group) { cleanup_group *g = o->owner_group; o->owner_group = nullptr; group_unref(g); }
+    if (o->owner_group) { cleanup_group *g = o->owner_group; o->owner_group = nullptr; group_unref(g, plain); }
 }
 
 /* TP_CALLBACK_ENVIRON v1 / v3 */

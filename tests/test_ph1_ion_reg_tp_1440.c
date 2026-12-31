@@ -223,9 +223,14 @@ static void test_ph1_ion_01_registry(void)
         for (int i = 0; i < 2; i++) app_readers[i] = CreateThread(NULL, 0, reg_reader_thread, NULL, 0, NULL);
         WaitForSingleObject(g_reg_reader_ready, 5000);
         HKEY appk = NULL;
-        LONG ar = RegLoadAppKeyW(app_path, &appk, KEY_ALL_ACCESS, 0, 0);
+        LONG ar = RegLoadAppKeyW(app_path, &appk, KEY_ALL_ACCESS, REG_PROCESS_APPKEY, 0);
         CHECK(ar == ERROR_SUCCESS && appk != NULL, "RegLoadAppKeyW create err=%ld", (long)ar);
         if (ar == ERROR_SUCCESS && appk) {
+            /* Exclusive app hive rejects second open with ERROR_SHARING_VIOLATION (32). */
+            HKEY dupk = NULL;
+            LONG dr = RegLoadAppKeyW(app_path, &dupk, KEY_READ, 0, 0);
+            CHECK(dr == ERROR_SHARING_VIOLATION && dupk == NULL, "RegLoadAppKeyW dup err=%ld", (long)dr);
+            if (dupk) RegCloseKey(dupk);
             DWORD av = 0xCAFEu;
             CHECK(RegSetValueExW(appk, L"AppVal", 0, REG_DWORD, (const BYTE *)&av, sizeof av) == ERROR_SUCCESS,
                   "set AppVal in app hive");
@@ -405,6 +410,22 @@ static void test_ph1_ion_02_batched_pin_drain(void)
     CloseThreadpoolCleanupGroup(cg);
     DestroyThreadpoolEnvironment(&env);
     CHECK(g_tp_cancel_cnt == 200, "cleanup group cancel callbacks=%ld (expected 200)", (long)g_tp_cancel_cnt);
+
+    /* Review regression: close cleanup group while members still own group refs (70 groups > TP_PIN_FREE_BATCH). */
+    for (int i = 0; i < 70; i++) {
+        PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+        CHECK(g != NULL, "group %d", i);
+        TP_CALLBACK_ENVIRON ge;
+        InitializeThreadpoolEnvironment(&ge);
+        SetThreadpoolCallbackCleanupGroup(&ge, g, NULL);
+        PTP_WORK w = CreateThreadpoolWork(tp_sub_cb, (PVOID)&g_tp_churn_ran, &ge);
+        CHECK(w != NULL, "group member %d", i);
+        SubmitThreadpoolWork(w);
+        WaitForThreadpoolWorkCallbacks(w, FALSE);
+        CloseThreadpoolWork(w);
+        CloseThreadpoolCleanupGroup(g);
+        DestroyThreadpoolEnvironment(&ge);
+    }
 }
 
 /* ==================== PH1-ION-08: timer_arm & TrySubmit ActCtx ==================== */
@@ -645,9 +666,60 @@ static void test_ph1_ion_08_trysubmit_actctx(void)
     DeleteFileW(man_path);
 }
 
-int main(void)
+static void test_bg_compact_exit_race(void)
 {
+    /* Review regression: child triggers >1 MiB bg compaction and exits immediately so
+     * tt_registry_save() -> stop_bg_compact() races with active detached bg_compact_main. */
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+    CHECK(GetModuleFileNameW(NULL, exe, MAX_PATH) > 0, "GetModuleFileNameW");
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --bg-exit-child", exe);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    CHECK(CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "spawn bg-exit-child");
+    if (pi.hProcess) {
+        CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0, "bg-exit-child exited cleanly");
+        DWORD ec = 99;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CHECK(ec == 0, "bg-exit-child exit code=%lu", (unsigned long)ec);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    HKEY k = NULL;
+    DWORD got = 0, type = 0, cb = sizeof got;
+    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaPH1ExitChild", 0, KEY_READ, &k) == ERROR_SUCCESS,
+          "open child key after exit");
+    if (k) {
+        CHECK(RegQueryValueExW(k, L"Survived", NULL, &type, (BYTE *)&got, &cb) == ERROR_SUCCESS && got == 0xBEEFu,
+              "child value Survived=0x%lx", (unsigned long)got);
+        RegCloseKey(k);
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaPH1ExitChild");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--bg-exit-child") == 0) {
+        HKEY k = NULL;
+        DWORD disp = 0;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaPH1ExitChild", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) != ERROR_SUCCESS)
+            return 2;
+        DWORD v = 0xBEEFu;
+        RegSetValueExW(k, L"Survived", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+        static BYTE big[300 << 10];
+        for (int i = 0; i < 4; i++) {
+            big[0] = (BYTE)i;
+            RegSetValueExW(k, L"Big", 0, REG_BINARY, big, sizeof big);
+        }
+        RegDeleteValueW(k, L"Big");
+        RegCloseKey(k);
+        return 0; /* exit immediately while detached bg_compact_main is active */
+    }
+
     test_ph1_ion_01_registry();
+    test_bg_compact_exit_race();
     test_ph1_ion_02_batched_pin_drain();
     test_ph1_ion_08_timer_arm_due_gen();
     test_ph1_ion_08_trysubmit_actctx();
