@@ -1193,7 +1193,8 @@ WINAPI void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool count
     if (plain) tt_mutex_lock_plain(&p->lock); else pthread_mutex_lock(&p->lock);
     /* a fire counted before a cancel (review 235 L3), or a simple callback on an already-closed pool (WNN-2): dropped here */
     if ((p->closed && (o->kind == 'S' || o->kind == 'P')) ||
-        (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && !__atomic_load_n(&o->due, __ATOMIC_ACQUIRE))))) {
+        (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && !__atomic_load_n(&o->due, __ATOMIC_ACQUIRE)))) ||
+        !tt::try_deque_push_ok(p->jobs)) {
         if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
         HMODULE last = race_of_job(o, arg);
         if (last) last = race_give(last);
@@ -1642,10 +1643,14 @@ void *timer_main(void *)
             /* A periodic timer whose last callback still waits for a thread: this period is dropped, as on Windows (sweep214
              * periodic.*; bug: all missed ones were called one after another once a thread was free, also after the stop). */
             if (!t->period_ms || !__atomic_load_n(&t->owner->due, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&t->owner->due, true, __ATOMIC_RELEASE);
-                /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
-                __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
-                fire.push_back(t->owner);
+                if (!tt::try_vec_grow(fire, fire.size() + 1)) {
+                    if (!fire.empty()) break;
+                } else {
+                    __atomic_store_n(&t->owner->due, true, __ATOMIC_RELEASE);
+                    /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
+                    __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
+                    fire.push_back(t->owner);
+                }
             } else if (__atomic_load_n(&tt_tp_starved, __ATOMIC_RELAXED)) kick = true;   /* it waits for a thread */
             if (t->period_ms) {
                 int64_t period_ns = (int64_t)t->period_ms * 1000000LL;
@@ -3371,9 +3376,11 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
     p->closed = true;
     for (auto it = p->jobs.begin(); it != p->jobs.end();) {
         if (it->owner == &simple_owner) {
+            if (!tt::try_vec_grow(dropped_args, dropped_args.size() + 1)) break;
             dropped_args.push_back(it->arg);
             it = p->jobs.erase(it);
         } else if (it->owner->kind == 'P') {
+            if (!tt::try_vec_grow(dropped_owned, dropped_owned.size() + 1)) break;
             dropped_owned.push_back({ it->owner, it->arg });
             it = p->jobs.erase(it);
         } else {
@@ -3629,6 +3636,11 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         bool retry = false;
         pthread_mutex_lock(&g->lock);
         while (g->members_head) {
+            if (!tt::try_vec_grow(bs->items, bs->items.size() + 1)) {
+                if (!bs->items.empty()) break;
+                retry = true;
+                break;
+            }
             item_owner *o = g->members_head;
             int claim = group_claim(o);
             if (claim == CLAIM_RETRY) { retry = true; break; }

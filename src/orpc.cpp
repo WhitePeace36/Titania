@@ -364,6 +364,7 @@ struct Job {
     LONG refs;              /* 1 for async (worker), 2 for sync (caller + worker) */
     uint32_t state;         /* 0: pending, 1: done (S_OK), 2: disconnected */
     bool async;             /* async: nobody waits, drain/apartment_ended holds the sole ref */
+    Job *next_retired = nullptr;
     void complete(uint32_t st)
     {
         __atomic_store_n(&state, st, __ATOMIC_RELEASE);
@@ -377,7 +378,61 @@ struct Job {
 struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::deque<Job *> q; bool dead; int users;
              int waits;            /* rpc() waits of the apartment's thread polling efd (nested calls) */
              bool free_pending;     /* ended inside such a wait: the outermost one frees it */
-             WPARAM seq; };         /* the last queued job's number (its WM_ORPC's wParam) */
+             WPARAM seq;            /* the last queued job's number (its WM_ORPC's wParam) */
+             tt_thread *owner = nullptr;
+             Apt *next_retired = nullptr; };
+static inline bool apt_owner_finished(const Apt *a)
+{
+    return a && a->owner && __atomic_load_n(&a->owner->finished, __ATOMIC_ACQUIRE) != 0;
+}
+struct TConn;
+Job *g_retired_jobs = nullptr;
+Apt *g_retired_apts = nullptr;
+TConn *g_retired_tconns = nullptr;
+void orpc_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_orpc_retire_drain_hook, orpc_drain_retired)
+void retire_job_at_end(Job *jb)
+{
+    Job *h = __atomic_load_n(&g_retired_jobs, __ATOMIC_RELAXED);
+    do { jb->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_jobs, &h, jb, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+}
+void retire_apt_at_end(Apt *a)
+{
+    Apt *h = __atomic_load_n(&g_retired_apts, __ATOMIC_RELAXED);
+    do { a->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_apts, &h, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+}
+void apt_wait_leave_end(void *p)
+{
+    if (!tt_unwind_ending || !p) return;
+    Apt *ap = (Apt *)p;
+    bool retire = false;
+    bool clear_wake = false;
+    int efd = -1;
+    bool owner_gone = apt_owner_finished(ap);
+    {
+        tt::PlainLock lk(ap->lock);
+        if (owner_gone) {
+            ap->dead = true;
+            for (Job *qj : ap->q) if (qj && !qj->async) qj->complete(2);
+        }
+        if (!--ap->waits) {
+            retire = ap->free_pending;
+            clear_wake = !ap->free_pending;
+            efd = ap->efd;
+        }
+    }
+    if (clear_wake && efd >= 0 && tt_thread_has_teb()) {
+        if (tt_thread *cur = tt_current()) {
+            int expected = efd + 1;
+            __atomic_compare_exchange_n(&cur->msg_wake_fd1, &expected, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+        }
+    }
+    if (retire) retire_apt_at_end(ap);
+}
 pthread_rwlock_t apts_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<long, Apt *> apts;
 __thread Apt *my_apt;
@@ -397,8 +452,23 @@ void efd_drain(int fd) { if (fd < 0) return; uint64_t v; ssize_t r; do { r = rea
 void drain(Apt *a, bool all, WPARAM upto = 0)
 {
     if (all) efd_drain(a->efd);
-    tt::UnwindUndo waits_undo(a, [](void *p) { Apt *ap = (Apt *)p; if (!--ap->waits && ap->free_pending) apt_free(ap); });
-    a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
+    tt::UnwindUndo waits_undo(nullptr, [](void *p) {
+        if (!p) return;
+        Apt *ap = (Apt *)p;
+        bool do_free = false;
+        {
+            tt::ScopedLock lk(ap->lock);
+            if (!--ap->waits && ap->free_pending) do_free = true;
+        }
+        if (do_free) apt_free(ap);
+    });
+    tt::UnwindUndo waits_end(nullptr, apt_wait_leave_end, /*at_end=*/true);
+    {
+        tt::ScopedLock lk(a->lock);
+        a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
+        waits_undo.held(a);
+        waits_end.held(a);
+    }
     for (;;) {
         Job *j = nullptr;
         {
@@ -408,14 +478,31 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
         }
         {
             tt::UnwindUndo job_undo(j, [](void *p) { Job *jb = (Job *)p; if (!jb->async) jb->complete(1); jb->unref(); });
+            tt::UnwindUndo job_end(j, [](void *p) {
+                if (!tt_unwind_ending || !p) return;
+                Job *jb = (Job *)p;
+                if (!jb->async) jb->complete(2);
+                if (__atomic_sub_fetch(&jb->refs, 1, __ATOMIC_ACQ_REL) == 0)
+                    retire_job_at_end(jb);
+            }, /*at_end=*/true);
             j->fn(j->arg);
-            job_undo.end();
+            {
+                tt::NoStop ns;
+                job_end.end();
+                job_undo.end();
+            }
         }
         if (!j->async) j->complete(1);
         j->unref();
     }
-    waits_undo.end();
-    if (!--a->waits && a->free_pending) apt_free(a);
+    bool do_free = false;
+    {
+        tt::ScopedLock lk(a->lock);
+        waits_end.end();
+        waits_undo.end();
+        if (!--a->waits && a->free_pending) do_free = true;
+    }
+    if (do_free) apt_free(a);
 }
 LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -441,8 +528,10 @@ Apt *sta_here(void)
     int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     Apt *a = new (std::nothrow) Apt{ id, nullptr, efd, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
     if (!a) { if (efd >= 0) close(efd); return nullptr; }
+    if (tt_thread *me = tt_current()) { tt_thread_ref(me); a->owner = me; }
     tt::UnwindUndo a_undo(a, [](void *p) {
         auto *x = static_cast<Apt *>(p);
+        if (x->owner) tt_thread_unref(x->owner);
         if (x->efd >= 0) close(x->efd);
         delete x;
     });
@@ -464,6 +553,7 @@ Apt *sta_here(void)
             l.unlock();
             if (a->hwnd) fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
             a_undo.end();
+            if (a->owner) tt_thread_unref(a->owner);
             if (a->efd >= 0) close(a->efd);
             delete a;
             return nullptr;
@@ -494,6 +584,7 @@ void apt_free(Apt *a)
         else if (spin < 128) sched_yield();
         else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
     }
+    if (a->owner) tt_thread_unref(a->owner);
     close(a->efd);
     pthread_mutex_destroy(&a->lock);
     pthread_cond_destroy(&a->cond);
@@ -518,7 +609,7 @@ Apt *apt_find_enter(long apt)
 {
     tt::ScopedRdLock l(apts_lock);
     auto it = apts.find(apt);
-    if (it == apts.end() || it->second->dead) return nullptr;
+    if (it == apts.end() || it->second->dead || apt_owner_finished(it->second)) return nullptr;
     apt_enter(it->second);
     return it->second;
 }
@@ -533,17 +624,20 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 1, 0, true };
     if (!j) { apt_leave(a); return false; }
-    bool dead;
+    bool dead, oom = false;
     WPARAM seq = 0;
     {
         tt::ScopedLock lk(a->lock);
-        dead = a->dead;
-        if (!dead) { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+        dead = a->dead || apt_owner_finished(a);
+        if (!dead) {
+            if (!tt::try_deque_push_ok(a->q)) oom = true;
+            else { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+        }
     }
-    if (!dead) { efd_signal(a->efd); post(a->hwnd, WM_ORPC, seq, 0); }
+    if (!dead && !oom) { efd_signal(a->efd); post(a->hwnd, WM_ORPC, seq, 0); }
     else j->unref();
     apt_leave(a);
-    return !dead;
+    return !dead && !oom;
 }
 /* runs fn on apartment apt's thread (now when that is us or the MTA), waiting for it */
 HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nullptr)
@@ -556,18 +650,22 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     /* Heap-allocated refcounted Job: survives TerminateThread on the caller without stack UAF or a->users deadlock. */
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 2, 0, false };
     if (!j) { apt_leave(a); return E_OUTOFMEMORY; }
-    bool dead;
+    bool dead, oom = false;
     WPARAM seq = 0;
     {
         tt::ScopedLock lk(a->lock);
-        dead = a->dead;
-        if (!dead) { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+        dead = a->dead || apt_owner_finished(a);
+        if (!dead) {
+            if (!tt::try_deque_push_ok(a->q)) oom = true;
+            else { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+        }
     }
-    if (!dead) {
+    if (!dead && !oom) {
         efd_signal(a->efd);
         post(a->hwnd, WM_ORPC, seq, 0);
     }
     apt_leave(a);
+    if (oom) { delete j; return E_OUTOFMEMORY; }
     if (dead) { delete j; return RPC_E_DISCONNECTED_; }
     uint32_t st;
     while ((st = __atomic_load_n(&j->state, __ATOMIC_ACQUIRE)) == 0)
@@ -833,7 +931,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
         if (!have && !e->disconnected) {
             bool reuse_id = (iid == IID_IUnknown && itf == e->identity);
             ExportItf *ei = new (std::nothrow) ExportItf{ iid, reuse_id ? e->identity : itf, d, nullptr, !reuse_id, extconn };
-            if (!ei) { *hr = E_OUTOFMEMORY; }
+            if (!ei || !tt::try_vec_grow(e->itfs, e->itfs.size() + 1)) { delete ei; *hr = E_OUTOFMEMORY; }
             else {
                 e->itfs.push_back(ei);
                 if (!reuse_id) { dup = nullptr; dup_undo.end(); }
@@ -887,6 +985,7 @@ void watch_client(DWORD pid)
         int fd = (int)syscall(434 /* pidfd_open */, (pid_t)pid, 0);
         if (fd >= 0) {
             fcntl(fd, F_SETFD, FD_CLOEXEC);
+            if (!tt::try_vec_grow(watches, watches.size() + 1)) { close(fd); return; }
             watches.push_back({ pid, fd });
             efd_signal(wake_fd);
             return;
@@ -983,14 +1082,116 @@ bool ensure_server(void)
 
 /* ------------------------------------------------------------------ the client side: connections */
 
-struct TConn { DWORD pid; Conn c; bool busy = false; };
+struct TConn { DWORD pid; Conn c; bool busy = false; bool dead = false; LONG refs = 1; TConn *next_retired = nullptr; };
 struct TConns { std::vector<TConn *> v; tt::TryBuf buf; bool buf_busy = false; };
+void retire_tconn_at_end(TConn *c)
+{
+    TConn *h = __atomic_load_n(&g_retired_tconns, __ATOMIC_RELAXED);
+    do { c->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_tconns, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+}
+void tconn_unref(TConn *c)
+{
+    if (!c) return;
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (c->c.fd >= 0) close(c->c.fd);
+        delete c;
+    }
+}
+void orpc_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_jobs, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_apts, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_tconns, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_jobs(nullptr, [](void *p) {
+        auto *rem = static_cast<Job *>(p);
+        if (!rem) return;
+        Job *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        Job *h = __atomic_load_n(&g_retired_jobs, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_jobs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_apts(nullptr, [](void *p) {
+        auto *rem = static_cast<Apt *>(p);
+        if (!rem) return;
+        Apt *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        Apt *h = __atomic_load_n(&g_retired_apts, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_apts, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_conns(nullptr, [](void *p) {
+        auto *rem = static_cast<TConn *>(p);
+        if (!rem) return;
+        TConn *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        TConn *h = __atomic_load_n(&g_retired_tconns, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_tconns, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_orpc_retire_drain_hook);
+    }, /*at_end=*/true);
+    Job *jlist = nullptr;
+    Apt *alist = nullptr;
+    TConn *clist = nullptr;
+    {
+        tt::NoStop ns;
+        jlist = __atomic_exchange_n(&g_retired_jobs, (Job *)nullptr, __ATOMIC_ACQ_REL);
+        repush_jobs.held(jlist);
+        alist = __atomic_exchange_n(&g_retired_apts, (Apt *)nullptr, __ATOMIC_ACQ_REL);
+        repush_apts.held(alist);
+        clist = __atomic_exchange_n(&g_retired_tconns, (TConn *)nullptr, __ATOMIC_ACQ_REL);
+        repush_conns.held(clist);
+    }
+    while (jlist) {
+        Job *cur = jlist;
+        {
+            tt::NoStop ns;
+            jlist = cur->next_retired;
+            repush_jobs.held(jlist);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush_jobs.end();
+    while (clist) {
+        TConn *cur = clist;
+        {
+            tt::NoStop ns;
+            clist = cur->next_retired;
+            repush_conns.held(clist);
+            cur->next_retired = nullptr;
+        }
+        if (cur->c.fd >= 0) close(cur->c.fd);
+        delete cur;
+    }
+    repush_conns.end();
+    while (alist) {
+        Apt *cur = alist;
+        {
+            tt::NoStop ns;
+            alist = cur->next_retired;
+            repush_apts.held(alist);
+            cur->next_retired = nullptr;
+        }
+        apt_free(cur);
+    }
+    repush_apts.end();
+}
 pthread_key_t tconn_key;
 pthread_once_t tconn_once = PTHREAD_ONCE_INIT;
 void tconns_free(void *p)
 {
     TConns *t = (TConns *)p;
-    for (TConn *c : t->v) { close(c->c.fd); delete c; }
+    for (TConn *c : t->v) tconn_unref(c);
     delete t;
 }
 void tconn_init(void) { pthread_key_create(&tconn_key, tconns_free); }
@@ -1006,6 +1207,13 @@ TConn *conn_to(DWORD pid)
     if (!com_ok()) return nullptr;
     TConns *t = tconns_here();
     if (!t) return nullptr;
+    for (size_t i = 0; i < t->v.size(); ) {
+        if (__atomic_load_n(&t->v[i]->dead, __ATOMIC_ACQUIRE)) {
+            TConn *dc = t->v[i];
+            t->v[i] = t->v.back(); t->v.pop_back();
+            tconn_unref(dc);
+        } else ++i;
+    }
     for (TConn *c : t->v) if (c->pid == pid && !c->busy) return c;
     struct sockaddr_un sa;
     if (!sock_addr(pid, &sa)) return nullptr;
@@ -1019,22 +1227,27 @@ TConn *conn_to(DWORD pid)
     TConn *c = new (std::nothrow) TConn{ pid, {} };
     if (!c) { close(fd); return nullptr; }
     c->c.fd = fd;
+    if (!tt::try_vec_grow(t->v, t->v.size() + 1)) { close(fd); delete c; return nullptr; }
     t->v.push_back(c);
     return c;
 }
 void conn_drop(TConn *c)
 {
+    if (!c) return;
+    __atomic_store_n(&c->dead, true, __ATOMIC_RELEASE);
     TConns *t = (TConns *)pthread_getspecific(tconn_key);
     if (!t) return;
-    for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { close(c->c.fd); delete c; t->v[i] = t->v.back(); t->v.pop_back(); return; }
+    for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { t->v[i] = t->v.back(); t->v.pop_back(); tconn_unref(c); return; }
 }
 void conn_release(TConn *c)
 {
     if (!c) return;
     c->busy = false;
     TConns *t = (TConns *)pthread_getspecific(tconn_key);
-    if (!t) return;
-    for (TConn *o : t->v) if (o != c && o->pid == c->pid && !o->busy) { conn_drop(c); return; }
+    if (t) {
+        for (TConn *o : t->v) if (o != c && o->pid == c->pid && !o->busy && !__atomic_load_n(&o->dead, __ATOMIC_ACQUIRE)) { conn_drop(c); break; }
+    }
+    tconn_unref(c);
 }
 struct ConnGuard {
     TConn *c = nullptr;
@@ -1164,9 +1377,28 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
         return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
     TConn *c = conn_to(pid);
     if (!c) return RPC_S_SERVER_UNAVAILABLE_;
-    tt::UnwindUndo conn_undo(c, [](void *p) { conn_drop((TConn *)p); });
-    c->busy = true;
-    if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_undo.end(); conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
+    tt::UnwindUndo conn_undo(nullptr, [](void *p) { if (p) { conn_drop((TConn *)p); tconn_unref((TConn *)p); } });
+    tt::UnwindUndo conn_end(nullptr, [](void *p) {
+        if (!tt_unwind_ending || !p) return;
+        TConn *tc = (TConn *)p;
+        __atomic_store_n(&tc->dead, true, __ATOMIC_RELEASE);
+        int fd = __atomic_load_n(&tc->c.fd, __ATOMIC_ACQUIRE);
+        if (fd >= 0) shutdown(fd, SHUT_RDWR);
+        if (__atomic_sub_fetch(&tc->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_tconn_at_end(tc);
+    }, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+        c->busy = true;
+        conn_undo.held(c);
+        conn_end.held(c);
+    }
+    if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) {
+        { tt::NoStop ns; conn_end.end(); conn_undo.end(); }
+        conn_drop(c); tconn_unref(c);
+        return RPC_S_SERVER_UNAVAILABLE_;
+    }
     Apt *a = sta_for_wait();   /* bug (SCM-1): one that had exported nothing handled no sent messages */
     if (a && c->c.buf.size() == c->c.used) {
         /* Windows' modal loop: incoming COM calls and messages other threads send to this thread's windows
@@ -1174,34 +1406,57 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
          * message wakes the apartment's eventfd too (tt_thread_wake). */
         tt_thread *me = tt_current();
         tt::UnwindUndo wait_undo(nullptr, [](void *p) {
+            if (!p) return;
             Apt *ap = (Apt *)p;
             tt_thread *cur = tt_current();
-            if (!--ap->waits) {
-                if (cur && !ap->free_pending) __atomic_store_n(&cur->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
-                if (ap->free_pending) apt_free(ap);
+            bool do_free = false, clear_wake = false;
+            {
+                tt::ScopedLock lk(ap->lock);
+                if (!--ap->waits) {
+                    clear_wake = !ap->free_pending;
+                    do_free = ap->free_pending;
+                }
             }
+            if (clear_wake && cur) __atomic_store_n(&cur->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+            if (do_free) apt_free(ap);
         });
-        if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
-        a->waits++;
-        wait_undo.held(a);
+        tt::UnwindUndo wait_end(nullptr, apt_wait_leave_end, /*at_end=*/true);
+        {
+            tt::ScopedLock lk(a->lock);
+            if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
+            a->waits++;
+            wait_undo.held(a);
+            wait_end.held(a);
+        }
         pump_sent();   /* those sent before the eventfd was set woke nobody */
         for (;;) {
             /* an incoming call may end the apartment (CoUninitialize): its eventfd is not polled then, and
              * the record stays until this wait is over (review 103 R4) */
-            bool live = !a->free_pending;
+            bool live = !__atomic_load_n(&a->free_pending, __ATOMIC_ACQUIRE);
             pollfd pf[2] = { { c->c.fd, POLLIN, 0 }, { live ? a->efd : -1, POLLIN, 0 } };
             if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
             if (live && pf[1].revents) { drain(a, true); pump_sent(); }
             if (pf[0].revents) break;
         }
-        wait_undo.end();
-        if (!--a->waits) {
-            if (me && !a->free_pending) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
-            if (a->free_pending) apt_free(a);
+        bool do_free = false, clear_wake = false;
+        {
+            tt::ScopedLock lk(a->lock);
+            wait_end.end();
+            wait_undo.end();
+            if (!--a->waits) {
+                clear_wake = !a->free_pending;
+                do_free = a->free_pending;
+            }
         }
+        if (clear_wake && me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+        if (do_free) apt_free(a);
     }
-    if (!read_msg(c->c, rh, rr)) { conn_undo.end(); conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
-    conn_undo.end();
+    if (!read_msg(c->c, rh, rr)) {
+        { tt::NoStop ns; conn_end.end(); conn_undo.end(); }
+        conn_drop(c); tconn_unref(c);
+        return RPC_S_SERVER_UNAVAILABLE_;
+    }
+    { tt::NoStop ns; conn_end.end(); conn_undo.end(); }
     if (used && rh->status >= 0) *used = c;
     else {
         conn_release(c);
@@ -3496,7 +3751,12 @@ void orpc::apartment_ended(long apt)
         my_apt = nullptr;
         tt_thread *me = tt_current();
         if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
-        if (a->waits) { a->free_pending = true; return; }   /* inside an incoming call: the outer rpc() wait frees it */
+        bool defer_free = false;
+        {
+            tt::ScopedLock lk(a->lock);
+            if (a->waits) { __atomic_store_n(&a->free_pending, true, __ATOMIC_RELEASE); defer_free = true; }
+        }
+        if (defer_free) return;   /* inside an incoming call: the outer rpc() wait frees it */
         apt_free(a);
     }
 }

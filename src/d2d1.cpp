@@ -27,6 +27,9 @@
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/nosuspend.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -583,10 +586,12 @@ static void submit_batch_cleanup(void *p)
         tt::IUnknown *o = b->owners[b->owner_i++];
         if (o && !tt_unwind_ending) o->Release();
     }
-    if (b->counted && b->dev) {
-        b->counted = false;
+    if (b->dev) {
         tt::ScopedLock ql(b->dev->q_mu);
-        if (b->dev->active_submits) b->dev->active_submits--;
+        if (b->counted) {
+            b->counted = false;
+            if (b->dev->active_submits) b->dev->active_submits--;
+        }
         if (b->dev->active_submits == 0 && !b->dev->has_cmds && !b->dev->mask_retire.empty())
             b->retire.swap(b->dev->mask_retire);
     }
@@ -601,6 +606,60 @@ static void submit_batch_cleanup(void *p)
     }
     again.end();
     delete b;
+}
+static SubmitBatch *g_d2d_retired_batches = nullptr;
+static void d2d_drain_retired_batches();
+TT_RETIRE_DRAIN_HOOK(g_d2d_batch_drain_hook, d2d_drain_retired_batches)
+static void submit_batch_retire_at_end(void *p)
+{
+    if (!tt_unwind_ending || !p) return;
+    auto *b = static_cast<SubmitBatch *>(p);
+    if (b->counted && b->dev) {
+        tt::PlainLock ql(b->dev->q_mu);
+        if (b->counted) {
+            b->counted = false;
+            if (b->dev->active_submits) b->dev->active_submits--;
+        }
+    }
+    SubmitBatch *h = __atomic_load_n(&g_d2d_retired_batches, __ATOMIC_RELAXED);
+    do { b->next = h; }
+    while (!__atomic_compare_exchange_n(&g_d2d_retired_batches, &h, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_d2d_batch_drain_hook);
+}
+static void d2d_drain_retired_batches()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_d2d_retired_batches, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_d2d_batch_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<SubmitBatch *>(p);
+        if (!rem) return;
+        SubmitBatch *tail = rem;
+        while (tail->next) tail = tail->next;
+        SubmitBatch *h = __atomic_load_n(&g_d2d_retired_batches, __ATOMIC_RELAXED);
+        do { tail->next = h; }
+        while (!__atomic_compare_exchange_n(&g_d2d_retired_batches, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_d2d_batch_drain_hook);
+    }, /*at_end=*/true);
+    SubmitBatch *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_d2d_retired_batches, (SubmitBatch *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        SubmitBatch *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            repush.held(list);
+            cur->next = nullptr;
+        }
+        submit_batch_cleanup(cur);
+    }
+    repush.end();
 }
 void d2d_drop_submit_queue(SubmitBatch *head)
 {
@@ -764,6 +823,7 @@ void Device::submit()
         for (;;) {
             SubmitBatch *b = nullptr;
             tt::UnwindUndo bu(nullptr, submit_batch_cleanup);
+            tt::UnwindUndo bu_end(nullptr, submit_batch_retire_at_end, /*at_end=*/true);
             {
                 OwnCtxLock cl(this);
                 {
@@ -776,6 +836,7 @@ void Device::submit()
                         b->dev = this;
                         AddRef();
                         bu.held(b);
+                        bu_end.held(b);
                     }
                 }
                 if (!b) break;
@@ -853,7 +914,11 @@ void Device::submit()
                     d3d::swap_state(ctx1, b->prev_state, nullptr);
                 }
             }
-            bu.end();
+            {
+                tt::NoStop ns;
+                bu_end.end();
+                bu.end();
+            }
             submit_batch_cleanup(b);
         }
     }

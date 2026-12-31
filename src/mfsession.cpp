@@ -36,6 +36,7 @@
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include "util/str_conv.h"
+#include "util/com_cold.h"
 #include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
 #include "util/win_id.h"
@@ -3681,6 +3682,7 @@ struct SessionAnchor {
 
 /* routes one event generator's events to the session */
 class EventListener final : public tt::Com<EventListener, IMFAsyncCallback_> {
+    LONG own_refs_ = 1;
 public:
     SessionAnchor *anchor;
     IMFMediaEventGenerator_ *gen;
@@ -3692,6 +3694,14 @@ public:
     std::deque<IMFMediaEvent_ *> parked_events; /* kind==2 sample requests buffered while parked */
     EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k);
     ~EventListener();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     static void end_rearm_undo(void *p);
     void stop() { tt::ScopedLock lk(anchor->lock); stopped = true; generation++; }
     bool is_stopped_or_stale(uint64_t ev_gen) const { tt::ScopedLock lk(anchor->lock); return stopped || generation != ev_gen; }
@@ -6056,12 +6066,30 @@ EventListener::EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k
     a->addref();
     g->AddRef();
 }
-EventListener::~EventListener()
+EventListener::~EventListener() = default;
+[[gnu::noinline, gnu::cold]] void EventListener::destroy(void *p)
 {
-    for (auto *pe : parked_events) pe->Release();
-    parked_events.clear();
-    gen->Release();
-    anchor->release();
+    auto *self = static_cast<EventListener *>(p);
+    if (!self || tt_unwind_ending) return;
+    tt::UnwindUndo retry(self, destroy, false, true);
+    while (!self->parked_events.empty()) {
+        IMFMediaEvent_ *pe = self->parked_events.back();
+        self->parked_events.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (pe) tt::com_release_safe(pe);
+    }
+    if (IMFMediaEventGenerator_ *g = self->gen) {
+        self->gen = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::com_release_safe(g);
+    }
+    if (SessionAnchor *a = self->anchor) {
+        self->anchor = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        a->release();
+    }
+    retry.end();
+    delete self;
 }
 HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
 {

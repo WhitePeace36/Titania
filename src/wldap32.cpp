@@ -1346,25 +1346,64 @@ static void ldap_drain_retired_sessions()
     if (__builtin_expect(!__atomic_load_n(&g_retired_sessions, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_tls_pending, __ATOMIC_ACQUIRE), 1))
         return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_ldap_sess_drain_hook);
         return;
     }
-    StartTlsPending *tp = __atomic_exchange_n(&g_retired_tls_pending, (StartTlsPending *)nullptr, __ATOMIC_ACQ_REL);
+    tt::UnwindUndo repush_tp(nullptr, [](void *p) {
+        auto *rem = static_cast<StartTlsPending *>(p);
+        if (!rem) return;
+        StartTlsPending *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_ls(nullptr, [](void *p) {
+        auto *rem = static_cast<LdapSession *>(p);
+        if (!rem) return;
+        LdapSession *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ldap_sess_drain_hook);
+    }, /*at_end=*/true);
+    StartTlsPending *tp = nullptr;
+    LdapSession *ls = nullptr;
+    {
+        tt::NoStop ns;
+        tp = __atomic_exchange_n(&g_retired_tls_pending, (StartTlsPending *)nullptr, __ATOMIC_ACQ_REL);
+        repush_tp.held(tp);
+        ls = __atomic_exchange_n(&g_retired_sessions, (LdapSession *)nullptr, __ATOMIC_ACQ_REL);
+        repush_ls.held(ls);
+    }
     while (tp) {
-        StartTlsPending *nx = tp->next_retired;
-        if (tp->fd >= 0) close(tp->fd);
-        if (tp->ssl) SSL_free(tp->ssl);
-        if (tp->ctx) SSL_CTX_free(tp->ctx);
-        delete tp;
-        tp = nx;
+        StartTlsPending *cur = tp;
+        {
+            tt::NoStop ns;
+            tp = cur->next_retired;
+            repush_tp.held(tp);
+            cur->next_retired = nullptr;
+        }
+        if (cur->fd >= 0) close(cur->fd);
+        if (cur->ssl) SSL_free(cur->ssl);
+        if (cur->ctx) SSL_CTX_free(cur->ctx);
+        delete cur;
     }
-    LdapSession *ls = __atomic_exchange_n(&g_retired_sessions, (LdapSession *)nullptr, __ATOMIC_ACQ_REL);
+    repush_tp.end();
     while (ls) {
-        LdapSession *nx = ls->next_retired;
-        session_destroy_final(ls, /*flush_tls=*/false);
-        ls = nx;
+        LdapSession *cur = ls;
+        {
+            tt::NoStop ns;
+            ls = cur->next_retired;
+            repush_ls.held(ls);
+            cur->next_retired = nullptr;
+        }
+        session_destroy_final(cur, /*flush_tls=*/false);
     }
+    repush_ls.end();
 }
 
 static void session_unref_at_end(void *p)

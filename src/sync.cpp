@@ -27,6 +27,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/handle_rights.h"
 #include "util/io_threads.h"
@@ -3480,31 +3481,72 @@ static WINAPI __attribute__((noinline, cold)) void sync_multi_free_ms(sync_multi
     }
     free(mr);
 }
+static void sync_drain_retired_objs(void);
+TT_RETIRE_DRAIN_HOOK(g_sync_obj_drain_hook, sync_drain_retired_objs)
 static void sync_drain_retired_objs(void)
 {
-    if (__builtin_expect(__atomic_load_n(&sync_retired_objs, __ATOMIC_ACQUIRE) != nullptr, 0)) {
-        tt_object *list = __atomic_exchange_n(&sync_retired_objs, (tt_object *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) {
-            tt_object *next = list->own_next;
-            list->own_next = nullptr;
-            tt_object_release(list);
-            list = next;
-        }
+    if (__builtin_expect(!__atomic_load_n(&sync_retired_objs, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&sync_retired_multi, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_sync_obj_drain_hook);
+        return;
     }
-    if (__builtin_expect(__atomic_load_n(&sync_retired_multi, __ATOMIC_ACQUIRE) != nullptr, 0)) {
-        sync_multi_refs *ml = __atomic_exchange_n(&sync_retired_multi, (sync_multi_refs *)nullptr, __ATOMIC_ACQ_REL);
-        while (ml) {
-            sync_multi_refs *next = ml->next;
-            ml->next = nullptr;
-            DWORD n = __atomic_load_n(&ml->count, __ATOMIC_ACQUIRE);
-            for (DWORD i = 0; i < n; i++)
-                if (ml->objs[i]) tt_object_release(ml->objs[i]);
-            sync_multi_free_ms(ml);
-            ml = next;
-        }
+    tt::UnwindUndo repush_objs(nullptr, [](void *p) {
+        auto *rem = static_cast<tt_object *>(p);
+        if (!rem) return;
+        tt_object *tail = rem;
+        while (tail->own_next) tail = tail->own_next;
+        tt_object *h = __atomic_load_n(&sync_retired_objs, __ATOMIC_RELAXED);
+        do { tail->own_next = h; }
+        while (!__atomic_compare_exchange_n(&sync_retired_objs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_sync_obj_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_multi(nullptr, [](void *p) {
+        auto *rem = static_cast<sync_multi_refs *>(p);
+        if (!rem) return;
+        sync_multi_refs *tail = rem;
+        while (tail->next) tail = tail->next;
+        sync_multi_refs *h = __atomic_load_n(&sync_retired_multi, __ATOMIC_RELAXED);
+        do { tail->next = h; }
+        while (!__atomic_compare_exchange_n(&sync_retired_multi, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_sync_obj_drain_hook);
+    }, /*at_end=*/true);
+    tt_object *list = nullptr;
+    sync_multi_refs *ml = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&sync_retired_objs, (tt_object *)nullptr, __ATOMIC_ACQ_REL);
+        repush_objs.held(list);
+        ml = __atomic_exchange_n(&sync_retired_multi, (sync_multi_refs *)nullptr, __ATOMIC_ACQ_REL);
+        repush_multi.held(ml);
     }
+    while (list) {
+        tt_object *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->own_next;
+            repush_objs.held(list);
+            cur->own_next = nullptr;
+        }
+        tt_object_release(cur);
+    }
+    repush_objs.end();
+    while (ml) {
+        sync_multi_refs *cur = ml;
+        {
+            tt::NoStop ns;
+            ml = cur->next;
+            repush_multi.held(ml);
+            cur->next = nullptr;
+        }
+        DWORD n = __atomic_load_n(&cur->count, __ATOMIC_ACQUIRE);
+        for (DWORD i = 0; i < n; i++)
+            if (cur->objs[i]) tt_object_release(cur->objs[i]);
+        sync_multi_free_ms(cur);
+    }
+    repush_multi.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_sync_obj_drain_hook, sync_drain_retired_objs)
 /* Safe inside at_end=true / tt_nosuspend: drops non-last ref atomically, or retires exclusive last ref via own_next. */
 static void sync_retire_obj_one(tt_object *o)
 {

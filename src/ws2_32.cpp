@@ -2555,6 +2555,11 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
         ssize_t r = recvmsg_no_ww(nfd, &fm, MSG_DONTWAIT);
         if (r >= 0) { update_interest(as); pthread_mutex_unlock(&as->m); op->done = (size_t)r; *st = 0; return 1; }
         if (errno != EAGAIN) { int e = errno; update_interest(as); pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
+        if (!tt::try_vec_grow(s->accepted_ops, s->accepted_ops.size() + 1)) {
+            pthread_mutex_unlock(&as->m);
+            *st = errno_status(ENOBUFS);
+            return 1;
+        }
         op->tracked = true;
         s->accepted_ops.push_back(op);
         if (!as->rq.push_back(op)) {
@@ -3603,8 +3608,17 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             }
             pthread_mutex_unlock(&as->m);
         }
+        if (found) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) {
+                /* keep tracked=false and finish inline? no: avoid abort under lock */
+                op->tracked = false;
+                it = ls->accepted_ops.erase(it);
+                continue;
+            }
+            op->tracked = false;
+            out.push_back(op);
+        }
         it = ls->accepted_ops.erase(it);
-        if (found) { op->tracked = false; out.push_back(op); }
     }
 }
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
@@ -3616,7 +3630,11 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     pthread_mutex_lock(&s->m);
     for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
-            if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
+            if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) {
+                if (!tt::try_vec_grow(c, c.size() + 1)) break;
+                c.push_back(*it);
+                it = q->erase(it);
+            } else ++it;
     qlen_store_wake(s, &s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
     qlen_store_wake(s, &s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
     if (s->wq.empty()) {
@@ -3646,8 +3664,10 @@ void tt_sock_cancel_thread(tt_thread *t)
     std::vector<tt_object *> snap;
     {
         tt::ScopedLock l(sh.m);
-        for (const issuer_entry &e : sh.entries)
-            if (e.issuer == t->serial && tt_object_try_ref(e.owner)) snap.push_back(e.owner);
+        for (const issuer_entry &e : sh.entries) {
+            if (e.issuer == t->serial && tt::try_vec_grow(snap, snap.size() + 1) && tt_object_try_ref(e.owner))
+                snap.push_back(e.owner);
+        }
     }
     for (tt_object *o : snap) {
         /* Win11 (Vista+): overlapped I/O on an IOCP-bound socket survives thread exit (only non-IOCP I/O cancels). */

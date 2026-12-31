@@ -323,18 +323,92 @@ void tell_guesses();
 bool test_no_thread;   /* hook 21: the next thread cannot be started */
 bool test_thread_fails() { return __builtin_expect(__atomic_load_n(&test_no_thread, __ATOMIC_RELAXED), 0) && __atomic_exchange_n(&test_no_thread, false, __ATOMIC_ACQ_REL); }
 
+struct AudioRetireNode {
+    AudioRetireNode *next = nullptr;
+    void (*cleanup)(AudioRetireNode *) = nullptr;
+};
+AudioRetireNode *g_audio_retire_items = nullptr;
+
+void nq_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_audio_nq_drain_hook, nq_drain_retired)
+
+void audio_retire_item_at_end(void *p)
+{
+    if (!tt_unwind_ending || !p) return;
+    auto *n = static_cast<AudioRetireNode *>(p);
+    AudioRetireNode *h = __atomic_load_n(&g_audio_retire_items, __ATOMIC_RELAXED);
+    do { n->next = h; }
+    while (!__atomic_compare_exchange_n(&g_audio_retire_items, &h, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_audio_nq_drain_hook);
+}
+
 void nq_drain_retired(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&nq.retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&nq.retired, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_audio_retire_items, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_audio_nq_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_jobs(nullptr, [](void *p) {
+        auto *rem = static_cast<Job *>(p);
+        if (!rem) return;
+        Job *tail = rem;
+        while (tail->next) tail = tail->next;
+        {
+            tt::PlainLock l(nq.lock);
+            tail->next = nq.retired;
+            __atomic_store_n(&nq.retired, rem, __ATOMIC_RELEASE);
+        }
+        tt_retire_drain_mark(&g_audio_nq_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_items(nullptr, [](void *p) {
+        auto *rem = static_cast<AudioRetireNode *>(p);
+        if (!rem) return;
+        AudioRetireNode *tail = rem;
+        while (tail->next) tail = tail->next;
+        AudioRetireNode *h = __atomic_load_n(&g_audio_retire_items, __ATOMIC_RELAXED);
+        do { tail->next = h; }
+        while (!__atomic_compare_exchange_n(&g_audio_retire_items, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_audio_nq_drain_hook);
+    }, /*at_end=*/true);
     Job *ret = nullptr;
+    AudioRetireNode *items = nullptr;
     {
         tt::ScopedLock l(nq.lock);
         ret = nq.retired;
         __atomic_store_n(&nq.retired, (Job *)nullptr, __ATOMIC_RELAXED);
+        repush_jobs.held(ret);
     }
-    while (ret) { Job *nx = ret->next; delete ret; ret = nx; }
+    {
+        tt::NoStop ns;
+        items = __atomic_exchange_n(&g_audio_retire_items, (AudioRetireNode *)nullptr, __ATOMIC_ACQ_REL);
+        repush_items.held(items);
+    }
+    while (ret) {
+        Job *cur = ret;
+        {
+            tt::NoStop ns;
+            ret = cur->next;
+            repush_jobs.held(ret);
+            cur->next = nullptr;
+        }
+        delete cur;
+    }
+    repush_jobs.end();
+    while (items) {
+        AudioRetireNode *cur = items;
+        {
+            tt::NoStop ns;
+            items = cur->next;
+            repush_items.held(items);
+            cur->next = nullptr;
+        }
+        if (cur->cleanup) cur->cleanup(cur);
+    }
+    repush_items.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_audio_nq_drain_hook, nq_drain_retired)
 
 static void audio_mta_defer_drop(void *p)
 {
@@ -426,7 +500,13 @@ DWORD WINAPI notify_main(void *)
             if (do_guess) tell_guesses();
         }
         if (exiting) break;
-        j->run();
+        {
+            bool nq_pinned = tt_pin_add(&nq);
+            tt::UnwindUndo pin_u(nq_pinned ? (void *)&nq : nullptr, [](void *p) { if (p) tt_pin_drop(p); });
+            j->run();
+            pin_u.end();
+            if (nq_pinned) tt_pin_drop(&nq);
+        }
         {
             tt::ScopedLock l(nq.lock);
             nq.busy = false;
@@ -602,6 +682,36 @@ template <class T> void drain_audio_boxes(void *p)
     }
     self.end();
 }
+
+template <class T> struct AudioCbState : AudioRetireNode {
+    std::vector<tt::ComBoxNode<T> *> cbs;
+    void *extra1 = nullptr;
+    void (*drop1)(void *) = nullptr;
+    void *extra2 = nullptr;
+    void (*drop2)(void *) = nullptr;
+    static void run_cleanup(AudioRetireNode *rn)
+    {
+        auto *st = static_cast<AudioCbState<T> *>(rn);
+        if (!st || tt_unwind_ending) return;
+        tt::UnwindUndo retry(st, [](void *p) { run_cleanup(static_cast<AudioRetireNode *>(p)); }, false);
+        drain_audio_boxes<T>(&st->cbs);
+        if (void *e2 = st->extra2) {
+            auto fn = st->drop2;
+            st->extra2 = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (fn) fn(e2);
+        }
+        if (void *e1 = st->extra1) {
+            auto fn = st->drop1;
+            st->extra1 = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (fn) fn(e1);
+        }
+        retry.end();
+        delete st;
+    }
+    static void unwind_cleanup(void *p) { run_cleanup(static_cast<AudioRetireNode *>(p)); }
+};
 
 static WCHAR *audio_stage_u16(const std::u16string &s)
 {
@@ -1734,24 +1844,26 @@ template <class F> void session_notify(Session *s, F f)
     }
     session_addref(s);
     if (!notify_post([s, f]() {
-        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); });
-        auto *cbs = new (std::nothrow) std::vector<tt::ComBoxNode<IAudioSessionEvents> *>();
-        if (!cbs) { s_undo.end(); session_release(s); return; }
-        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionEvents>);
-        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, false);
+        auto *st = new (std::nothrow) AudioCbState<IAudioSessionEvents>();
+        if (!st) { session_release(s); return; }
+        st->cleanup = AudioCbState<IAudioSessionEvents>::run_cleanup;
+        st->extra1 = s;
+        st->drop1 = [](void *p) { session_release(static_cast<Session *>(p)); };
+        tt::UnwindUndo st_undo(st, AudioCbState<IAudioSessionEvents>::unwind_cleanup, false);
+        tt::UnwindUndo st_end(st, audio_retire_item_at_end, /*at_end=*/true);
         {
             tt::ScopedLock l(sess_lock);
-            if (tt::try_vec_grow(*cbs, s->events.size())) {
-                for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
+            if (tt::try_vec_grow(st->cbs, s->events.size())) {
+                for (auto *b : s->events) { b->pin(); st->cbs.push_back(b); }
             }
         }
-        for (auto *b : *cbs) { tt::AppCall app; f(b->ptr); }
-        cbs_undo.end();
-        drain_audio_boxes<IAudioSessionEvents>(cbs);
-        cbs_del.end();
-        delete cbs;
-        s_undo.end();
-        session_release(s);
+        for (auto *b : st->cbs) { tt::AppCall app; f(b->ptr); }
+        {
+            tt::NoStop ns;
+            st_end.end();
+            st_undo.end();
+        }
+        AudioCbState<IAudioSessionEvents>::run_cleanup(st);
     })) session_release(s);
 }
 void session_volume_changed(Session *s, const GUID *ctx)
@@ -1844,7 +1956,8 @@ public:
             }
         }
         tt::ScopedLock cl(g_clients_lock);
-        g_clients.push_back(this);
+        if (tt::try_vec_grow(g_clients, g_clients.size() + 1))
+            g_clients.push_back(this);
     }
     ~AudioClient()
     {
@@ -2481,6 +2594,11 @@ private:
             {
                 tt::ScopedLock sl(sess_lock);
                 if (!follow_default() || device() == cur_d || tries == 3) {
+                    if (!tt::try_vec_grow(cand->clients, cand->clients.size() + 1)) {
+                        sl.unlock();
+                        session_release(cand);
+                        break;
+                    }
                     session_ = cand;
                     __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
                     cand->clients.push_back(this);
@@ -4148,34 +4266,35 @@ void notify_session_created(Device *d, Session *s)
 {
     session_addref(s);
     if (!notify_post([d, s]() {
-        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); });
-        auto *cbs = new (std::nothrow) std::vector<tt::ComBoxNode<IAudioSessionNotification> *>();
-        if (!cbs) { s_undo.end(); session_release(s); return; }
-        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionNotification>);
-        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionNotification>, false);
+        auto *st = new (std::nothrow) AudioCbState<IAudioSessionNotification>();
+        if (!st) { session_release(s); return; }
+        st->cleanup = AudioCbState<IAudioSessionNotification>::run_cleanup;
+        st->extra1 = s;
+        st->drop1 = [](void *p) { session_release(static_cast<Session *>(p)); };
+        st->drop2 = [](void *p) { static_cast<SessionControl *>(p)->Release(); };
+        tt::UnwindUndo st_undo(st, AudioCbState<IAudioSessionNotification>::unwind_cleanup, false);
+        tt::UnwindUndo st_end(st, audio_retire_item_at_end, /*at_end=*/true);
         {
             tt::ScopedLock l(sess_lock);
             size_t want = 0;
             for (const auto &p : sess_cbs) if (p.first == d) want++;
-            if (want && tt::try_vec_grow(*cbs, want)) {
-                for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+            if (want && tt::try_vec_grow(st->cbs, want)) {
+                for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); st->cbs.push_back(p.second); }
             }
         }
-        if (!cbs->empty()) {
+        if (!st->cbs.empty()) {
             SessionControl *ctl = new (std::nothrow) SessionControl(s);
             if (ctl) {
-                tt::UnwindUndo ctl_undo(ctl, [](void *p) { static_cast<SessionControl *>(p)->Release(); });
-                for (auto *b : *cbs) { tt::AppCall app; b->ptr->OnSessionCreated(static_cast<IAudioSessionControl *>(ctl)); }
-                ctl_undo.end();
-                ctl->Release();
+                st->extra2 = ctl;
+                for (auto *b : st->cbs) { tt::AppCall app; b->ptr->OnSessionCreated(static_cast<IAudioSessionControl *>(ctl)); }
             }
         }
-        cbs_undo.end();
-        drain_audio_boxes<IAudioSessionNotification>(cbs);
-        cbs_del.end();
-        delete cbs;
-        s_undo.end();
-        session_release(s);
+        {
+            tt::NoStop ns;
+            st_end.end();
+            st_undo.end();
+        }
+        AudioCbState<IAudioSessionNotification>::run_cleanup(st);
     })) session_release(s);
 }
 
@@ -4318,15 +4437,16 @@ void post_volume_event(Device *d, const GUID &ctx)
         if (!any) return;
     }
     notify_post([d, ctx]() {
-        auto *cbs = new (std::nothrow) std::vector<tt::ComBoxNode<IAudioEndpointVolumeCallback> *>();
-        if (!cbs) return;
-        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioEndpointVolumeCallback>);
-        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioEndpointVolumeCallback>, false);
+        auto *st = new (std::nothrow) AudioCbState<IAudioEndpointVolumeCallback>();
+        if (!st) return;
+        st->cleanup = AudioCbState<IAudioEndpointVolumeCallback>::run_cleanup;
+        tt::UnwindUndo st_undo(st, AudioCbState<IAudioEndpointVolumeCallback>::unwind_cleanup, false);
+        tt::UnwindUndo st_end(st, audio_retire_item_at_end, /*at_end=*/true);
         pthread_mutex_lock(&be.lock);
         size_t want = 0;
         for (auto &p : be.vol_cbs) if (p.first == d) want++;
-        if (want && tt::try_vec_grow(*cbs, want)) {
-            for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+        if (want && tt::try_vec_grow(st->cbs, want)) {
+            for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); st->cbs.push_back(p.second); }
         }
         pthread_mutex_unlock(&be.lock);
         unsigned char buf[sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + 32 * sizeof(float)];
@@ -4338,11 +4458,13 @@ void post_volume_event(Device *d, const GUID &ctx)
         n->fMasterVolume = scalar_of(vol_max(d->vol));
         for (unsigned c = 0; c < d->vol.channels; c++) n->afChannelVolumes[c] = scalar_of(d->vol.v[c]);
         pthread_mutex_unlock(&be.vlock);
-        for (auto *b : *cbs) { tt::AppCall app; b->ptr->OnNotify(n); }
-        cbs_undo.end();
-        drain_audio_boxes<IAudioEndpointVolumeCallback>(cbs);
-        cbs_del.end();
-        delete cbs;
+        for (auto *b : st->cbs) { tt::AppCall app; b->ptr->OnNotify(n); }
+        {
+            tt::NoStop ns;
+            st_end.end();
+            st_undo.end();
+        }
+        AudioCbState<IAudioEndpointVolumeCallback>::run_cleanup(st);
     });
 }
 
@@ -6322,7 +6444,7 @@ public:
         }, /*at_end=*/true);
         {
             tt::ScopedLock l(nq.lock);
-            if (nq.busy && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
+            if (nq.busy && tt_pin_count(&nq) == 0) {
                 uint64_t cur = nq.seq;
                 nq.drain_waiters++;
                 drain_undo.held((void *)1);

@@ -18,6 +18,7 @@
  */
 #include "audio_be.h"
 #include "util/leaf.h"
+#include "util/try_alloc.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -369,6 +370,7 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
     unsigned np = parse_positions(spa_dict_lookup(props, SPA_KEY_AUDIO_POSITION), pos);
     if (np) { n->channels = np > 8 ? 8 : np; n->mask = mask_of(pos, n->channels); }
     else n->mask = be_default_mask(n->channels);
+    if (!tt::try_vec_grow(nodes, nodes.size() + 1)) { delete n; return; }
     nodes.push_back(n);
     report(n);
     n->proxy = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
@@ -1045,6 +1047,11 @@ public:
         if (!ps) return nullptr;
         PwStream *s = new (std::nothrow) PwStream(capture, f, period, low_latency);
         if (!s || !s->init_ring()) {
+            delete s;
+            pw.p_pw_stream_destroy(ps);
+            return nullptr;
+        }
+        if (!tt::try_vec_grow(active_streams, active_streams.size() + 1)) {
             delete s;
             pw.p_pw_stream_destroy(ps);
             return nullptr;

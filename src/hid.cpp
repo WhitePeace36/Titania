@@ -31,6 +31,7 @@
 #include "util/io_threads.h"
 #include "util/leaf.h"
 #include "util/mem_block.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/steam_input_filter.h"
@@ -2449,15 +2450,39 @@ static void hid_retire_sync(tt_hidh::sync *s)
 static void hid_drain_deferred_syncs()
 {
     if (__builtin_expect(!__atomic_load_n(&g_hid_deferred_syncs, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    tt_hidh::sync *list = __atomic_exchange_n(&g_hid_deferred_syncs, (tt_hidh::sync *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        tt_hidh::sync *next = list->next_drop;
-        tt_object *drop = list->obj;
-        delete list;
-        if (drop) tt_object_release(drop);
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_hid_sync_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<tt_hidh::sync *>(p);
+        if (!rem) return;
+        tt_hidh::sync *tail = rem;
+        while (tail->next_drop) tail = tail->next_drop;
+        tt_hidh::sync *h = __atomic_load_n(&g_hid_deferred_syncs, __ATOMIC_RELAXED);
+        do { tail->next_drop = h; }
+        while (!__atomic_compare_exchange_n(&g_hid_deferred_syncs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_hid_sync_drain_hook);
+    }, /*at_end=*/true);
+    tt_hidh::sync *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_hid_deferred_syncs, (tt_hidh::sync *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        tt_hidh::sync *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_drop;
+            repush.held(list);
+            cur->next_drop = nullptr;
+        }
+        tt_object *drop = cur->obj;
+        delete cur;
+        if (drop) tt_object_release(drop);
+    }
+    repush.end();
 }
 static void hid_sync_undo(void *p)
 {

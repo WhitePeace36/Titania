@@ -908,8 +908,23 @@ static inline HRESULT hnet_poke_new(I **out, T *obj)
 
 /* ---- snapshot IEnumVARIANT over IDispatch* items ---- */
 class DispatchEnum final : public tt::Com<DispatchEnum, IEnumVARIANT> {
+    LONG own_refs_ = 1;
     std::vector<IDispatch *> items_;
     size_t pos_ = 0;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DispatchEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->items_.empty()) {
+            IDispatch *d = self->items_.back();
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (d) tt::com_release_safe(d);
+        }
+        retry.end();
+        delete self;
+    }
 public:
     /* takes over the caller's reference on every item (a freshly built snapshot) */
     explicit DispatchEnum(std::vector<IDispatch *> &&items) : items_(std::move(items)) {}
@@ -918,7 +933,14 @@ public:
     {
         for (IDispatch *d : items_) d->AddRef();
     }
-    ~DispatchEnum() { for (IDispatch *d : items_) d->Release(); }
+    ~DispatchEnum() = default;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_fw }); }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
     {

@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/com_cold.h"
 #include "util/unwind_undo.h"
 #include "util/com_box.h"
 #include <memory>
@@ -2648,7 +2649,26 @@ public:
         if (it == g_live_objs.end()) return {};
         return it->second->try_addref() ? tt::ComPtr<SWbemObject>(it->second) : tt::ComPtr<SWbemObject>();
     }
-    ~SWbemObject() { unpublish(); obj_->Release(); if (svc_) svc_->Release(); pthread_mutex_destroy(&dyn_lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SWbemObject *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IWbemClassObject *o = self->obj_) {
+            self->obj_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(o);
+        }
+        if (IWbemServices *s = self->svc_) {
+            self->svc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+        }
+        retry.end();
+        delete self;
+    }
+    ~SWbemObject() { unpublish(); pthread_mutex_destroy(&dyn_lock_); }
     IWbemClassObject *inner() const { return obj_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2669,10 +2689,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unpublish();
-            delete this;
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -3213,9 +3230,29 @@ HRESULT WINAPI SWbemObject::get_Methods_(ISWbemMethodSet **m)
 /* ------------------------------------------------------------------ ISWbemObjectSet */
 
 class SWbemObjectSet final : public tt::Com<SWbemObjectSet, ISWbemObjectSet> {
+    LONG own_refs_ = 1;
     std::vector<IWbemClassObject *> objs_;
     IWbemServices *svc_ = nullptr;
     HRESULT err_ = S_OK;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SWbemObjectSet *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->objs_.empty()) {
+            IWbemClassObject *o = self->objs_.back();
+            self->objs_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (o) tt::com_release_safe(o);
+        }
+        if (IWbemServices *s = self->svc_) {
+            self->svc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+        }
+        retry.end();
+        delete self;
+    }
 public:
     explicit SWbemObjectSet(IEnumWbemClassObject *en, IWbemServices *svc = nullptr) : svc_(svc)
     {
@@ -3230,7 +3267,14 @@ public:
             if (hr == WBEM_S_FALSE) break;
         }
     }
-    ~SWbemObjectSet() { for (auto *o : objs_) o->Release(); if (svc_) svc_->Release(); }
+    ~SWbemObjectSet() = default;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemObjectSet, &IID_IDispatch_ }); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -3850,6 +3894,7 @@ public:
 };
 
 class SWbemEventSource final : public tt::Com<SWbemEventSource, ISWbemEventSource> {
+    LONG own_refs_ = 1;
     IEnumWbemClassObject *en_;
     IWbemServices *svc_;
     static const disp_entry *disp_tab(size_t *n)
@@ -3857,13 +3902,38 @@ class SWbemEventSource final : public tt::Com<SWbemEventSource, ISWbemEventSourc
         static const disp_entry t[] = { { "NextEvent", 1 }, { "Security_", 2 } };
         *n = 2; return t;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SWbemEventSource *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IEnumWbemClassObject *e = self->en_) {
+            self->en_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(e);
+        }
+        if (IWbemServices *s = self->svc_) {
+            self->svc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(s);
+        }
+        retry.end();
+        delete self;
+    }
 public:
     SWbemEventSource(IEnumWbemClassObject *en, IWbemServices *svc) : en_(en), svc_(svc)
     {
         if (en_) en_->AddRef();
         if (svc_) svc_->AddRef();
     }
-    ~SWbemEventSource() { if (en_) en_->Release(); if (svc_) svc_->Release(); }
+    ~SWbemEventSource() = default;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemEventSource, &IID_IDispatch_ }); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { size_t n = 0; const auto *t = disp_tab(&n); return make_wbem_typeinfo(i, IID_ISWbemEventSource, "ISWbemEventSource", t, n, ti); }

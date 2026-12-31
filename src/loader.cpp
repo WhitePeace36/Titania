@@ -30,6 +30,8 @@
 #include "util/diag_ring.h"
 #include "util/guest_copy.h"
 #include "util/stack_room.h"
+#include "util/nosuspend.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include <unordered_map>
@@ -8982,7 +8984,17 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         const char *prev_dir = nullptr;
         DWORD prev_flags = 0;
         NTSTATUS prev_img = 0;
+        LoadSlowUndo *next_retired = nullptr;
     };
+    static LoadSlowUndo *g_retired_load_slow_undos = nullptr;
+    while (LoadSlowUndo *rlist = __atomic_exchange_n(&g_retired_load_slow_undos, (LoadSlowUndo *)nullptr, __ATOMIC_ACQ_REL)) {
+        while (rlist) {
+            LoadSlowUndo *cur = rlist;
+            rlist = cur->next_retired;
+            if (cur->has_cs) free(cur->dir);
+            delete cur;
+        }
+    }
     auto *su = new (std::nothrow) LoadSlowUndo{};
     if (!su) { pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (call_save) {
@@ -8993,9 +9005,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         su->prev_img = call_save->prev_img;
     }
     tt::UnwindUndo slow_undo(su, [](void *p) {
+        if (!p || tt_unwind_ending) return;
         auto *s = (LoadSlowUndo *)p;
-        if (s->unsettled) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-        if (s->lock_held) tt_mutex_unlock_unwind(&tt_loader_lock);
+        if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
+            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_exchange_n(&s->lock_held, false, __ATOMIC_ACQ_REL))
+            tt_mutex_unlock_unwind(&tt_loader_lock);
         if (s->has_cs) {
             load_dir = s->prev_dir;
             load_flags = s->prev_flags;
@@ -9004,11 +9019,23 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
         delete s;
     });
+    tt::UnwindUndo slow_end(su, [](void *p) {
+        if (!p || !tt_unwind_ending) return;
+        auto *s = (LoadSlowUndo *)p;
+        if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
+            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_exchange_n(&s->lock_held, false, __ATOMIC_ACQ_REL))
+            tt_mutex_unlock_unwind(&tt_loader_lock);
+        LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
+        do { s->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }, /*at_end=*/true);
     struct SlowUndoFree {
         LoadSlowUndo *su;
         tt::UnwindUndo &u;
-        ~SlowUndoFree() { u.end(); delete su; }
-    } su_guard{ su, slow_undo };
+        tt::UnwindUndo &u_end;
+        ~SlowUndoFree() { { tt::NoStop ns; u_end.end(); u.end(); } delete su; }
+    } su_guard{ su, slow_undo, slow_end };
     if (keep_locked) *keep_locked = true;
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
@@ -9379,8 +9406,11 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
-            __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
-            su->unsettled = true;
+            {
+                tt::NoStop ns;
+                __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
+                __atomic_store_n(&su->unsettled, true, __ATOMIC_RELEASE);
+            }
             m = builtin_module(blname, ags_file, dependency);
             bool had_ags = ags_file != nullptr;
             free(ags_file);
@@ -9416,9 +9446,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
          * ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         else if (!strcmp(lname, "gdi32")) ensure_fwd_target("win32u");
     }
-    if (new_builtin) { su->unsettled = false; __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }
-    su->lock_held = false;
-    if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
+    if (new_builtin) {
+        tt::NoStop ns;
+        if (__atomic_exchange_n(&su->unsettled, false, __ATOMIC_ACQ_REL))
+            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    }
+    {
+        tt::NoStop ns;
+        __atomic_store_n(&su->lock_held, false, __ATOMIC_RELEASE);
+        if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
+    }
     /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
      * before its DComp device: review 107 R-L7). For a load-time import (before processes_attached), defer until
      * tt_process_attach_all finishes and releases tt_loader_lock (GFX-22). */

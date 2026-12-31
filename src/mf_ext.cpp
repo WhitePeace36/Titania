@@ -40,6 +40,7 @@
 #include "util/fnv1a.h"
 #include "util/live_com.h"
 #include "util/try_alloc.h"
+#include "util/com_cold.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include <pthread.h>
@@ -3174,6 +3175,7 @@ public:
 
 /* credentials by (URL, realm), compared case-insensitively */
 class CredentialCache final : public tt::Com<CredentialCache, IMFNetCredentialCache_> {
+    LONG own_refs_ = 1;
     struct Entry { std::u16string url, realm; NetCredential *cred; DWORD options; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> entries_;
@@ -3187,8 +3189,29 @@ class CredentialCache final : public tt::Com<CredentialCache, IMFNetCredentialCa
         return true;
     }
     Entry *find(IMFNetCredential_ *c) { for (Entry &e : entries_) if (static_cast<IMFNetCredential_ *>(e.cred) == c) return &e; return nullptr; }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CredentialCache *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->entries_.empty()) {
+            NetCredential *c = self->entries_.back().cred;
+            self->entries_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (c) c->Release();
+        }
+        retry.end();
+        delete self;
+    }
 public:
-    ~CredentialCache() { for (Entry &e : entries_) e.cred->Release(); pthread_mutex_destroy(&lock_); }
+    ~CredentialCache() { pthread_mutex_destroy(&lock_); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFNetCredentialCache }); }
     HRESULT WINAPI GetCredential(const WCHAR *url, const WCHAR *realm, DWORD flags, IMFNetCredential_ **cred, DWORD *req) override
     {

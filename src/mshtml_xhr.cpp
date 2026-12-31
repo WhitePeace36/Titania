@@ -14,10 +14,14 @@
 #include "util/peek_len.h"
 #include "util/take_msg.h"
 #include "http.h"
+void tt_http_cancel_plain(tt_http_req *r); /* http.cpp: plain-lock cancel for at_end=true unwinds */
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/locked_copy.h"
+#include "util/nosuspend.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 
 #include <climits>
@@ -1393,6 +1397,93 @@ static void snapshot_http_headers(tt_http_req *r, HttpHeaderSnap &out)
 
 /* ================================================================== HtmlXhrObj */
 
+struct MshtmlSendGuard {
+    pthread_mutex_t *mu = nullptr;
+    unsigned *gen_ptr = nullptr;
+    bool *in_flight_ptr = nullptr;
+    tt_http_req **cur_req_ptr = nullptr;
+    int *ready_state_ptr = nullptr;
+    unsigned gen = 0;
+    tt_http_req *req = nullptr;
+    tt::TryBuf *body = nullptr;
+    bool cleared = false;
+    MshtmlSendGuard *next_retired = nullptr;
+};
+
+static MshtmlSendGuard *g_mshtml_retired_send_guards = nullptr;
+static void mshtml_drain_retired_send_guards();
+TT_RETIRE_DRAIN_HOOK(g_mshtml_send_drain_hook, mshtml_drain_retired_send_guards)
+
+static void mshtml_drain_retired_send_guards()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_mshtml_send_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<MshtmlSendGuard *>(p);
+        if (!rem) return;
+        MshtmlSendGuard *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        MshtmlSendGuard *h = __atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_mshtml_retired_send_guards, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_mshtml_send_drain_hook);
+    }, /*at_end=*/true);
+    MshtmlSendGuard *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_mshtml_retired_send_guards, (MshtmlSendGuard *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        MshtmlSendGuard *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        if (cur->req) {
+            tt_http_stop(cur->req);
+            delete cur->req;
+        }
+        delete cur->body;
+        delete cur;
+    }
+    repush.end();
+}
+
+static void mshtml_send_guard_unwind(void *p)
+{
+    auto *s = static_cast<MshtmlSendGuard *>(p);
+    if (!s) return;
+    if (!s->cleared) {
+        tt::PlainLock l(*s->mu);
+        if (*s->gen_ptr == s->gen) {
+            *s->cur_req_ptr = nullptr;
+            *s->in_flight_ptr = false;
+            if (s->ready_state_ptr) *s->ready_state_ptr = 0;
+        }
+        s->cleared = true;
+    }
+    if (tt_unwind_ending) {
+        if (s->req) tt_http_cancel_plain(s->req);
+        MshtmlSendGuard *h = __atomic_load_n(&g_mshtml_retired_send_guards, __ATOMIC_RELAXED);
+        do { s->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_mshtml_retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_mshtml_send_drain_hook);
+        return;
+    }
+    if (s->req) {
+        tt_http_stop(s->req);
+        delete s->req;
+    }
+    delete s->body;
+    delete s;
+}
+
 class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -2129,13 +2220,25 @@ public:
         tt_http_req *r = new (std::nothrow) tt_http_req();
         if (!r) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
 
+        mshtml_drain_retired_send_guards();
+        auto *sg = new (std::nothrow) MshtmlSendGuard();
+        if (!sg) { delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
+        sg->mu = &mu_;
+        sg->gen_ptr = &gen_;
+        sg->in_flight_ptr = &in_flight_;
+        sg->cur_req_ptr = &cur_req_;
+        sg->ready_state_ptr = &ready_state_;
+        sg->req = r;
+        sg->body = body_data;
+        tt::UnwindUndo send_end_undo(nullptr, mshtml_send_guard_unwind, /*at_end=*/true);
+
         /* Snapshot request config & claim in_flight_ under mu_, then start HTTP off-lock. */
         unsigned my_gen = 0;
         for (;;) {
             bool need_wnd = false;
             {
                 tt::ScopedLock l(mu_);
-                if (ready_state_ != 1 || in_flight_) { delete r; body_u.end(); delete body_data; return E_FAIL; }
+                if (ready_state_ != 1 || in_flight_) { delete sg; delete r; body_u.end(); delete body_data; return E_FAIL; }
                 as = async_mode_;
                 if (as && !w) {
                     need_wnd = true;
@@ -2152,12 +2255,15 @@ public:
                     }
                     in_flight_ = true;
                     my_gen = gen_;
+                    sg->gen = my_gen;
+                    send_end_undo.held(sg);
+                    body_u.end();
                     break;
                 }
             }
             if (need_wnd) {
                 w = mshtml_thread_window();
-                if (!w) { delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
+                if (!w) { delete sg; delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
             }
         }
 
@@ -2178,21 +2284,29 @@ public:
             {
                 tt::ScopedLock l(mu_);
                 if (gen_ == my_gen) in_flight_ = false;
+                sg->cleared = true;
+                send_end_undo.end();
             }
+            delete sg;
             delete r;
-            body_u.end();
             delete body_data;
             return (HRESULT)0x800C0005u /* INET_E_RESOURCE_NOT_FOUND */;
         }
         if (body_data->size() > 0) tt_http_write(r, body_data->data(), body_data->size());
-        body_u.end();
+        {
+            tt::NoStop ns;
+            sg->body = nullptr;
+        }
         delete body_data;
         body_data = nullptr;
 
         {
             tt::ScopedLock l(mu_);
             if (gen_ != my_gen) {
+                sg->cleared = true;
+                send_end_undo.end();
                 l.unlock();
+                delete sg;
                 tt_http_stop(r);
                 delete r;
                 return kEAbort;
@@ -2212,12 +2326,20 @@ public:
                     apt_worker_register(w, slot);
                     if (pthread_create(&th, nullptr, worker_proc, j) == 0) {
                         pthread_detach(th);
+                        sg->cleared = true;
+                        sg->req = nullptr;
+                        send_end_undo.end();
+                        l.unlock();
+                        delete sg;
                         return S_OK;
                     }
                     __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
                     cur_req_ = nullptr;
                     in_flight_ = false;
+                    sg->cleared = true;
+                    send_end_undo.end();
                     l.unlock();
+                    delete sg;
                     apt_worker_unregister(w, slot);
                     slot->release();
                     delete j;
@@ -2227,7 +2349,10 @@ public:
                 }
                 cur_req_ = nullptr;
                 in_flight_ = false;
+                sg->cleared = true;
+                send_end_undo.end();
                 l.unlock();
+                delete sg;
                 if (slot) slot->release();
                 delete j;
                 tt_http_stop(r);
@@ -2235,38 +2360,6 @@ public:
                 return E_OUTOFMEMORY;
             }
         }
-
-        /* Synchronous transfer: guard cur_req_/in_flight_/r against guest SEH unwind in onreadystatechange */
-        struct SyncSendGuard {
-            HtmlXhrObj *self;
-            tt_http_req *req;
-            unsigned gen;
-        };
-        auto *sg = new (std::nothrow) SyncSendGuard{ this, r, my_gen };
-        if (!sg) {
-            {
-                tt::ScopedLock l(mu_);
-                if (gen_ == my_gen) { cur_req_ = nullptr; in_flight_ = false; }
-            }
-            tt_http_stop(r);
-            delete r;
-            return E_OUTOFMEMORY;
-        }
-        tt::UnwindUndo send_undo(sg, [](void *p) {
-            if (!p || tt_unwind_ending) return;
-            auto *s = static_cast<SyncSendGuard *>(p);
-            {
-                tt::ScopedLock l(s->self->mu_);
-                if (s->self->gen_ == s->gen) {
-                    s->self->cur_req_ = nullptr;
-                    s->self->in_flight_ = false;
-                    s->self->ready_state_ = 0;
-                }
-            }
-            tt_http_stop(s->req);
-            delete s->req;
-            delete s;
-        });
 
         HRESULT hr = S_OK;
         if (!tt_http_wait_headers(r)) {
@@ -2293,8 +2386,6 @@ public:
             tt::ScopedLock l(mu_);
             if (gen_ == my_gen && hr >= 0) resp_body_.swap(body);
         }
-        send_undo.end();
-        delete sg;
         bool live = false;
         {
             tt::ScopedLock l(mu_);
@@ -2304,7 +2395,10 @@ public:
                 in_flight_ = false;
                 ready_state_ = (hr >= 0) ? 4 : 0;
             }
+            sg->cleared = true;
+            send_end_undo.end();
         }
+        delete sg;
         tt_http_stop(r);
         delete r;
         if (!live) return kEAbort;
@@ -2899,11 +2993,22 @@ public:
 
         tt_http_req *r = new (std::nothrow) tt_http_req();
         if (!r) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
+        mshtml_drain_retired_send_guards();
+        auto *sg = new (std::nothrow) MshtmlSendGuard();
+        if (!sg) { delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
+        sg->mu = &mu_;
+        sg->gen_ptr = &gen_;
+        sg->in_flight_ptr = &in_flight_;
+        sg->cur_req_ptr = &cur_req_;
+        sg->ready_state_ptr = nullptr;
+        sg->req = r;
+        sg->body = body_data;
+        tt::UnwindUndo send_end_undo(nullptr, mshtml_send_guard_unwind, /*at_end=*/true);
 
         unsigned my_gen = 0;
         {
             tt::ScopedLock l(mu_);
-            if (!opened_ || in_flight_) { delete r; body_u.end(); delete body_data; return E_FAIL; }
+            if (!opened_ || in_flight_) { delete sg; delete r; body_u.end(); delete body_data; return E_FAIL; }
             r->method = method_;
             r->url = url_;
             if (timeout_ms_ > 0) {
@@ -2913,6 +3018,9 @@ public:
             }
             in_flight_ = true;
             my_gen = gen_;
+            sg->gen = my_gen;
+            send_end_undo.held(sg);
+            body_u.end();
         }
 
         r->agent = "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0)";
@@ -2926,20 +3034,28 @@ public:
             {
                 tt::ScopedLock l(mu_);
                 if (gen_ == my_gen) in_flight_ = false;
+                sg->cleared = true;
+                send_end_undo.end();
             }
+            delete sg;
             delete r;
-            body_u.end();
             delete body_data;
             return (HRESULT)0x800C0005u;
         }
         if (body_data->size() > 0 && r->method == "POST") tt_http_write(r, body_data->data(), body_data->size());
-        body_u.end();
+        {
+            tt::NoStop ns;
+            sg->body = nullptr;
+        }
         delete body_data;
         body_data = nullptr;
 
         tt::ScopedLock l(mu_);
         if (gen_ != my_gen) {
+            sg->cleared = true;
+            send_end_undo.end();
             l.unlock();
+            delete sg;
             tt_http_stop(r);
             delete r;
             return kEAbort;
@@ -2958,12 +3074,20 @@ public:
             apt_worker_register(w, slot);
             if (pthread_create(&th, nullptr, worker_proc, j) == 0) {
                 pthread_detach(th);
+                sg->cleared = true;
+                sg->req = nullptr;
+                send_end_undo.end();
+                l.unlock();
+                delete sg;
                 return S_OK;
             }
             __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
             cur_req_ = nullptr;
             in_flight_ = false;
+            sg->cleared = true;
+            send_end_undo.end();
             l.unlock();
+            delete sg;
             apt_worker_unregister(w, slot);
             slot->release();
             delete j;
@@ -2973,7 +3097,10 @@ public:
         }
         cur_req_ = nullptr;
         in_flight_ = false;
+        sg->cleared = true;
+        send_end_undo.end();
         l.unlock();
+        delete sg;
         if (slot) slot->release();
         delete j;
         tt_http_stop(r);

@@ -10,6 +10,7 @@
 #include "util/io_threads.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
+#include "util/nosuspend.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nt_io.h"
@@ -1407,38 +1408,52 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
     w->refs.store(3, std::memory_order_relaxed);
     std::vector<nsp_waiter *> dead;
     bool attached = false;
+    bool oom = false;
     {
-        tt::ScopedLock lk(rnr_lock);
-        if (rnr_lookup *l = rnr_get(h)) {
-            size_t wr = 0;
-            for (size_t i = 0; i < l->waiters.size(); i++) {
-                if (l->waiters[i]->done.load(std::memory_order_acquire) != 0)
-                    dead.push_back(l->waiters[i]);
-                else
-                    l->waiters[wr++] = l->waiters[i];
+        tt::NoSuspend ns;
+        {
+            tt::ScopedLock lk(rnr_lock);
+            if (rnr_lookup *l = rnr_get(h)) {
+                size_t wr = 0;
+                for (size_t i = 0; i < l->waiters.size(); i++) {
+                    if (l->waiters[i]->done.load(std::memory_order_acquire) != 0) {
+                        if (tt::try_vec_grow(dead, dead.size() + 1))
+                            dead.push_back(l->waiters[i]);
+                        else
+                            l->waiters[wr++] = l->waiters[i];
+                    } else {
+                        l->waiters[wr++] = l->waiters[i];
+                    }
+                }
+                l->waiters.resize(wr);
+                if (!tt::try_vec_grow(l->waiters, l->waiters.size() + 1)) {
+                    oom = true;
+                } else {
+                    if (w->type == 2 || w->type == 3 || w->type == 4) {
+                        w->counted = true;
+                        __atomic_add_fetch(&g_nsp_waiters_active, 1u, __ATOMIC_SEQ_CST);
+                    }
+                    l->waiters.push_back(w);
+                    attached = true;
+                }
             }
-            l->waiters.resize(wr);
-            if (w->type == 2 || w->type == 3 || w->type == 4) {
-                w->counted = true;
-                __atomic_add_fetch(&g_nsp_waiters_active, 1u, __ATOMIC_SEQ_CST);
+        }
+        if (attached) {
+            tt_iphlp_on_addr_change(nsp_addr_changed, w);
+            /* If WSALookupServiceEnd cancelled w before tt_iphlp_on_addr_change registered it, remove & drop hook ref */
+            if (w->done.load(std::memory_order_acquire) != 0) {
+                if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
             }
-            l->waiters.push_back(w);
-            attached = true;
+            nsp_waiter_release(w);
         }
     }
     for (nsp_waiter *p : dead) nsp_waiter_release(p);
     if (!attached) {
         w->refs.store(1, std::memory_order_relaxed);
         nsp_waiter_release(w);
-        set_wsa(WSA_INVALID_HANDLE);
+        set_wsa(oom ? WSAENOBUFS : WSA_INVALID_HANDLE);
         return SOCKET_ERROR;
     }
-    tt_iphlp_on_addr_change(nsp_addr_changed, w);
-    /* If WSALookupServiceEnd cancelled w before tt_iphlp_on_addr_change registered it, remove & drop hook ref */
-    if (w->done.load(std::memory_order_acquire) != 0) {
-        if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
-    }
-    nsp_waiter_release(w);
     set_wsa(WSA_IO_PENDING);
     return SOCKET_ERROR;
 }

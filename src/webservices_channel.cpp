@@ -1670,6 +1670,7 @@ static std::u16string netpipe_win32_name(const std::string &host, const std::str
 struct PipeIoStage {
     void *alloc_base;
     HANDLE hPipe;
+    tt_object *pipeObj;
     tt_object *abandonPipeObj;
     WsOverlapped ov;
     DWORD done;
@@ -1683,6 +1684,7 @@ static PipeIoStage *pipe_io_stage_alloc(size_t buf_cap, BYTE **buf_out = nullptr
     if (!base) return nullptr;
     auto *st = reinterpret_cast<PipeIoStage *>(base + meta_off);
     st->alloc_base = base;
+    st->pipeObj = nullptr;
     if (buf_out) *buf_out = base;
     return st;
 }
@@ -1691,22 +1693,72 @@ static PipeIoStage *g_retired_pipe_stages = nullptr;
 static void ws_drain_retired_pipe_stages();
 TT_RETIRE_DRAIN_HOOK(g_ws_pipe_stage_drain_hook, ws_drain_retired_pipe_stages)
 
+static void pipe_io_stage_cleanup(void *raw) {
+    auto *st = static_cast<PipeIoStage *>(raw);
+    if (!st) return;
+    if (st->pending) {
+        st->pending = false;
+        bool same = false;
+        if (st->pipeObj) {
+            tt_object *cur = tt_handle_get(st->hPipe, TT_OBJ_FILE);
+            if (cur) {
+                same = (cur == st->pipeObj);
+                tt_object_release(cur);
+            }
+        }
+        if (same) {
+            const auto &k = ws_k32();
+            if (k.CancelIoEx) k.CancelIoEx(st->hPipe, &st->ov);
+            if (k.GetOverlappedResult) k.GetOverlappedResult(st->hPipe, &st->ov, &st->done, TRUE);
+        }
+    }
+    void *base = st->alloc_base;
+    HANDLE hp = st->hPipe;
+    tt_object *pobj = st->pipeObj;
+    st->pipeObj = nullptr;
+    tt_object *ab = st->abandonPipeObj;
+    st->abandonPipeObj = nullptr;
+    tt_heap_free(base);
+    if (ab) {
+        tt_handle_close_if(hp, ab);
+        tt_object_release(ab);
+    }
+    if (pobj) tt_object_release(pobj);
+}
+
 static void ws_drain_retired_pipe_stages() {
     if (__builtin_expect(!__atomic_load_n(&g_retired_pipe_stages, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    PipeIoStage *list = __atomic_exchange_n(&g_retired_pipe_stages, (PipeIoStage *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        PipeIoStage *next = list->next_retired;
-        void *base = list->alloc_base;
-        HANDLE hp = list->hPipe;
-        tt_object *ab = list->abandonPipeObj;
-        tt_heap_free(base);
-        if (ab) {
-            tt_handle_close_if(hp, ab);
-            tt_object_release(ab);
-        }
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, [](void *p) {
+        auto *rem = static_cast<PipeIoStage *>(p);
+        if (!rem) return;
+        PipeIoStage *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        PipeIoStage *head = __atomic_load_n(&g_retired_pipe_stages, __ATOMIC_RELAXED);
+        do { tail->next_retired = head; }
+        while (!__atomic_compare_exchange_n(&g_retired_pipe_stages, &head, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
+    }, /*at_end=*/true);
+    PipeIoStage *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_pipe_stages, (PipeIoStage *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        PipeIoStage *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        pipe_io_stage_cleanup(cur);
+    }
+    repush.end();
 }
 
 static void pipe_io_stage_retire_at_end(void *raw) {
@@ -1716,26 +1768,6 @@ static void pipe_io_stage_retire_at_end(void *raw) {
     do { st->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_pipe_stages, &head, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_ws_pipe_stage_drain_hook);
-}
-
-static void pipe_io_stage_cleanup(void *raw) {
-    auto *st = static_cast<PipeIoStage *>(raw);
-    if (!st) return;
-    if (st->pending) {
-        const auto &k = ws_k32();
-        if (k.CancelIoEx) k.CancelIoEx(st->hPipe, &st->ov);
-        if (k.GetOverlappedResult) k.GetOverlappedResult(st->hPipe, &st->ov, &st->done, TRUE);
-        st->pending = false;
-    }
-    void *base = st->alloc_base;
-    HANDLE hp = st->hPipe;
-    tt_object *ab = st->abandonPipeObj;
-    st->abandonPipeObj = nullptr;
-    tt_heap_free(base);
-    if (ab) {
-        tt_handle_close_if(hp, ab);
-        tt_object_release(ab);
-    }
 }
 
 static bool pipe_wait_ov(HANDLE hPipe, WsOverlapped *ov, HANDLE opEv, HANDLE wakeEv, int64_t deadline,
@@ -1770,6 +1802,7 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
     auto *st = pipe_io_stage_alloc(stage_cap, &stage_buf);
     if (!st) return false;
     st->hPipe = hPipe;
+    st->pipeObj = tt_handle_get(hPipe, TT_OBJ_FILE);
     st->abandonPipeObj = nullptr;
     st->pending = false;
     st->next_retired = nullptr;
@@ -1798,9 +1831,16 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
         if (done == 0 || done > chunk) { res = false; break; }
         sent += done;
     }
-    st_end.end();
-    st_undo.end();
+    tt_object *dropPipe = nullptr;
+    {
+        tt::NoStop ns;
+        dropPipe = st->pipeObj;
+        st->pipeObj = nullptr;
+        st_end.end();
+        st_undo.end();
+    }
     tt_heap_free(st->alloc_base);
+    if (dropPipe) tt_object_release(dropPipe);
     return res;
 }
 
@@ -1815,6 +1855,7 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
     auto *st = pipe_io_stage_alloc(stage_cap, &stage_buf);
     if (!st) return -1;
     st->hPipe = hPipe;
+    st->pipeObj = tt_handle_get(hPipe, TT_OBJ_FILE);
     st->abandonPipeObj = nullptr;
     st->pending = false;
     st->next_retired = nullptr;
@@ -1856,9 +1897,16 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
         if (done) memcpy(buf, stage_buf, done);
         ret = (ssize_t)done;
     }
-    st_end.end();
-    st_undo.end();
+    tt_object *dropPipe = nullptr;
+    {
+        tt::NoStop ns;
+        dropPipe = st->pipeObj;
+        st->pipeObj = nullptr;
+        st_end.end();
+        st_undo.end();
+    }
     tt_heap_free(st->alloc_base);
+    if (dropPipe) tt_object_release(dropPipe);
     return ret;
 }
 
@@ -6397,6 +6445,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                 acceptHr = E_OUTOFMEMORY;
             } else {
                 st->hPipe = hPipe;
+                st->pipeObj = tt_handle_get(hPipe, TT_OBJ_FILE);
                 st->abandonPipeObj = tt_handle_get(hPipe, TT_OBJ_FILE);
                 st->ov = {};
                 st->ov.hEvent = opEv;
@@ -6437,15 +6486,19 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                 }
                 if (!ok && SUCCEEDED(acceptHr)) acceptHr = WS_E_OPERATION_ABORTED;
                 tt_object *dropPipe = nullptr;
+                tt_object *dropPin = nullptr;
                 {
                     tt::NoStop ns;
                     dropPipe = st->abandonPipeObj;
                     st->abandonPipeObj = nullptr;
+                    dropPin = st->pipeObj;
+                    st->pipeObj = nullptr;
                     st_end.end();
                     st_undo.end();
                 }
                 tt_heap_free(st->alloc_base);
                 if (dropPipe) tt_object_release(dropPipe);
+                if (dropPin) tt_object_release(dropPin);
             }
         }
         k.CloseHandle(opEv);

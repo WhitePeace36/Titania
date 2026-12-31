@@ -2286,9 +2286,31 @@ public:
 };
 
 class EnumUnknown final : public tt::Com<EnumUnknown, IEnumUnknown_> {
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<EnumUnknown *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->items.empty()) {
+            tt::IUnknown *u = self->items.back();
+            self->items.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (u) tt::com_release_safe(u);
+        }
+        retry.end();
+        delete self;
+    }
 public:
     std::vector<tt::IUnknown *> items; size_t pos = 0;
-    ~EnumUnknown() { for (auto *u : items) u->Release(); }
+    ~EnumUnknown() = default;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
     HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
     {

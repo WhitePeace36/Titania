@@ -4322,6 +4322,7 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
         for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
             xpw_deferred *qd = *it;
             if (qd->ov && (!ovp || qd->ov == (OVERLAPPED_ *)ovp) && (!only_serial || qd->issuer == only_serial)) {
+                if (!tt::try_vec_grow(local_done, local_done.size() + 1)) break;
                 it = p->xpw_q.erase(it);
                 local_done.push_back({ qd->o, qd->ov, (NTSTATUS)cst, 0, qd->apc, qd->apc_thread, true });
                 delete qd;
@@ -4507,6 +4508,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
     {
         tt::ScopedLock l(p->fd_lock);
         if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) return false;
+        if (!tt::try_deque_push_ok(p->xpw_q)) return false;
         p->xpw_q.push_back(d);
         __atomic_store_n(&p->xpw_busy, 1u, __ATOMIC_RELEASE);
         if (!p->xpw) {
@@ -5006,6 +5008,7 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
             for (auto it = rqs.begin(); it != rqs.end(); ) {
                 pipe_pr *r = *it;
                 if (r->reader_obj == o && (!ovp || r->ov == (OVERLAPPED_ *)ovp) && (!only_serial || r->issuer == only_serial)) {
+                    if (!tt::try_vec_grow(done.items, done.items.size() + 1)) break;
                     it = rqs.erase(it);
                     done.items.push_back({ r->reader_obj, r->ov, (NTSTATUS)status, 0, r->apc, r->apc_thread, false });
                     delete r;
@@ -5017,6 +5020,7 @@ bool tt_pipe_cancel_conn(tt_object *o, void *ovp, tt_thread *only, DWORD status)
             for (auto it = wqs.begin(); it != wqs.end(); ) {
                 pipe_pw *w = *it;
                 if (w->ov && w->writer_obj == o && (!ovp || w->ov == (OVERLAPPED_ *)ovp) && (!only_serial || w->issuer == only_serial)) {
+                    if (!tt::try_vec_grow(done.items, done.items.size() + 1)) break;
                     pipe_pw_dec_bytes(c->dir[wr_dir], w->len - w->off);
                     it = dq_erase_pw(c->dir[wr_dir], it);
                     done.items.push_back({ w->writer_obj, w->ov, (NTSTATUS)status, 0, w->apc, w->apc_thread, true });
@@ -5527,7 +5531,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     }
                     uint64_t used = conn_sock_used(sl, d);
                     if (!dq.reads.empty() && used == 0 && dq.writes.empty()) {
-                        while (!dq.reads.empty() && woff < n) {
+                        while (!dq.reads.empty() && woff < n && tt::try_vec_grow(done.items, done.items.size() + 1)) {
                             pipe_pr *pr = dq.reads.front();
                             tt_pipe *rp = pr->reader_obj->u.file.pipe;
                             if (pr->n == 0) {

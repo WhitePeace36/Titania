@@ -27,6 +27,7 @@
 #include "util/fd_sync.h"
 #include "util/runtime_exe.h"
 #include "util/flock_ns.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
@@ -4130,6 +4131,7 @@ struct disp_state {
     int stop_fd = -1;
     int ls = -1;
     std::string sun_path;
+    char sun_path_buf[sizeof(sockaddr_un::sun_path)] = {};
     std::vector<std::pair<std::string, void *>> table;
     std::vector<running *> active;
     std::vector<running *> retired;
@@ -4237,6 +4239,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     if (!proc_control_addr((DWORD)getpid(), tt_proc_start(getpid()), &a, &al)) tt_log("service %s: no private runtime directory: it cannot be controlled\n", me_c);
     else if ((d->ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) >= 0) {
         d->sun_path = a.sun_path;
+        snprintf(d->sun_path_buf, sizeof(d->sun_path_buf), "%s", a.sun_path);
         unlink(d->sun_path.c_str());   /* (the name is this process's alone: at most a file from before a reboot) */
         mode_t um = umask(077);
         bool bound = !bind(d->ls, (sockaddr *)&a, al);
@@ -4247,6 +4250,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             if (bound) unlink(d->sun_path.c_str());
             d->ls = -1;
             d->sun_path.clear();
+            d->sun_path_buf[0] = '\0';
         }
     }
     if (DWORD err = disp_start_service(d, std::string(me_c), svc_type, true)) {
@@ -4270,11 +4274,28 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             tt::ScopedLock dl(ds->lock);
             old_ls = ds->ls; ds->ls = -1;
             sp = std::move(ds->sun_path);
+            ds->sun_path_buf[0] = '\0';
             old_sfd = ds->stop_fd; ds->stop_fd = -1;
         }
         if (old_ls >= 0) { if (!sp.empty()) unlink(sp.c_str()); close(old_ls); }
         if (old_sfd >= 0) close(old_sfd);
     });
+    tt::UnwindUndo disp_end(d, [](void *p) {
+        if (!tt_unwind_ending || !p) return;
+        auto *ds = (disp_state *)p;
+        int old_ls = -1, old_sfd = -1;
+        char sp[sizeof(ds->sun_path_buf)];
+        sp[0] = '\0';
+        {
+            tt::PlainLock dl(ds->lock);
+            old_ls = ds->ls; ds->ls = -1;
+            old_sfd = ds->stop_fd; ds->stop_fd = -1;
+            memcpy(sp, ds->sun_path_buf, sizeof(sp));
+            ds->sun_path_buf[0] = '\0';
+        }
+        if (old_ls >= 0) { if (sp[0]) unlink(sp); close(old_ls); }
+        if (old_sfd >= 0) close(old_sfd);
+    }, /*at_end=*/true);
     /* control and shared-process start requests until every started service reports SERVICE_STOPPED */
     while (has_active()) {
         int sfd = __atomic_load_n(&d->stop_fd, __ATOMIC_RELAXED);
@@ -4282,7 +4303,12 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         int n;
         { tt_known_wait known; n = tt_poll_eintr(p, 2, sfd < 0 ? 200 : -1); }
         if (n <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
-        if (p[0].revents & ~POLLIN) { if (!d->sun_path.empty()) unlink(d->sun_path.c_str()); d->ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
+        if (p[0].revents & ~POLLIN) {
+            tt::ScopedLock dl(d->lock);
+            if (d->sun_path_buf[0]) { unlink(d->sun_path_buf); d->sun_path_buf[0] = '\0'; }
+            d->sun_path.clear();
+            d->ls = -1;
+        }   /* closed under us: always "ready", and not ours to close any more */
         if (p[1].revents & ~POLLIN) __atomic_store_n(&d->stop_fd, -1, __ATOMIC_RELAXED);   /* the same: not ours to write to */
         if (sfd >= 0 && (p[1].revents & POLLIN)) { uint64_t v; (void)tt_read_some_fd(sfd, &v, sizeof v); }
         if (!has_active()) break;
@@ -4290,7 +4316,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         int c;
         do { c = accept4(d->ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
-        tt::UnwindUndo c_undo((void *)(intptr_t)c, [](void *p) { close((int)(intptr_t)p); });
+        tt::UnwindUndo c_undo((void *)(intptr_t)c, [](void *p) { close((int)(intptr_t)p); }, /*at_end=*/true);
         /* Scope all std::string parsing before guest AppCall so SEH unwind leaks zero strings. */
         bool invoke_ctrl = false;
         running *ctrl_r = nullptr;
@@ -4366,11 +4392,19 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         c_undo.end();
         close(c);
     }
-    disp_undo.end();
-    if (d->ls >= 0) { if (!d->sun_path.empty()) unlink(d->sun_path.c_str()); close(d->ls); d->ls = -1; }
     {
-        int old_sfd = -1;
-        { tt::ScopedLock dl(d->lock); old_sfd = d->stop_fd; d->stop_fd = -1; }
+        int old_ls = -1, old_sfd = -1;
+        std::string sp;
+        {
+            tt::ScopedLock dl(d->lock);
+            disp_end.end();
+            disp_undo.end();
+            old_ls = d->ls; d->ls = -1;
+            sp = std::move(d->sun_path);
+            d->sun_path_buf[0] = '\0';
+            old_sfd = d->stop_fd; d->stop_fd = -1;
+        }
+        if (old_ls >= 0) { if (!sp.empty()) unlink(sp.c_str()); close(old_ls); }
         if (old_sfd >= 0) close(old_sfd);
     }
     TT_TRACE("service %s: stopped, dispatcher returns\n", me_c);

@@ -86,6 +86,11 @@
     struct tt_del_ { [[gnu::noinline, gnu::cold]] static void WINAPI run(tt_self_t_ p) { delete p; } }; \
     tt_del_::run(this); \
 } while (0)
+#define TT_COM_DESTROY_THIS() do { \
+    using tt_self_t_ = decltype(this); \
+    struct tt_des_ { [[gnu::noinline, gnu::cold]] static void WINAPI run(tt_self_t_ p) { std::remove_pointer_t<tt_self_t_>::destroy(p); } }; \
+    tt_des_::run(this); \
+} while (0)
 extern bool tt_session0;
 extern __thread bool tt_spawn_no_job, tt_spawn_deelevate, tt_spawn_session1;   /* spawn.cpp */
 
@@ -2579,12 +2584,28 @@ class UIAnimationTimerImpl final : public IUIAnimationTimer_ {
 
     ~UIAnimationTimerImpl()
     {
-        if (update_handler_) guest_release(update_handler_);
-        if (event_handler_) guest_release(event_handler_);
         pthread_mutex_destroy(&mu_);
     }
 
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<UIAnimationTimerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (tt::IUnknown *u = self->update_handler_) {
+            self->update_handler_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            guest_release(u);
+        }
+        if (tt::IUnknown *e = self->event_handler_) {
+            self->event_handler_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            guest_release(e);
+        }
+        retry.end();
+        delete self;
+    }
     UIAnimationTimerImpl() : origin_sec_(now_sec()) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -2603,7 +2624,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI SetTimerUpdateHandler(tt::IUnknown *updateHandler, int32_t) override
@@ -3247,10 +3268,24 @@ class DirectManipulationUpdateManagerImpl final : public IDirectManipulationUpda
     std::map<DWORD, tt::IUnknown *> cbs_;
     ~DirectManipulationUpdateManagerImpl()
     {
-        for (auto &kv : cbs_) if (kv.second) guest_release(kv.second);
         pthread_mutex_destroy(&mu_);
     }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectManipulationUpdateManagerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->cbs_.empty()) {
+            auto it = self->cbs_.begin();
+            tt::IUnknown *cb = it->second;
+            self->cbs_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (cb) guest_release(cb);
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -3267,7 +3302,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI RegisterWaitHandleCallback(HANDLE handle, tt::IUnknown *handler, DWORD *cookie) override
@@ -3306,10 +3341,22 @@ class DirectManipulationManagerImpl final : public IDirectManipulationManager2_ 
     DirectManipulationUpdateManagerImpl *upd_ = nullptr;
     ~DirectManipulationManagerImpl()
     {
-        if (upd_) upd_->Release();
         pthread_mutex_destroy(&mu_);
     }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectManipulationManagerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (DirectManipulationUpdateManagerImpl *u = self->upd_) {
+            self->upd_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            u->Release();
+        }
+        retry.end();
+        delete self;
+    }
     DirectManipulationManagerImpl()
     {
         upd_ = new (std::nothrow) DirectManipulationUpdateManagerImpl();
@@ -3330,7 +3377,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Activate(HWND) override { return S_OK; }
@@ -3387,10 +3434,22 @@ class DirectManipulationCompositorImpl final : public IDirectManipulationComposi
     IDirectManipulationUpdateManager_ *upd_ = nullptr;
     ~DirectManipulationCompositorImpl()
     {
-        if (upd_) guest_release(upd_);
         pthread_mutex_destroy(&mu_);
     }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectManipulationCompositorImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (IDirectManipulationUpdateManager_ *u = self->upd_) {
+            self->upd_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            guest_release(u);
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -3407,7 +3466,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI AddContent(IDirectManipulationContent_ *content, tt::IUnknown *, tt::IUnknown *, tt::IUnknown *) override
@@ -5651,8 +5710,22 @@ public:
 class NstcItemArrayImpl final : public IShellItemArray_ {
     LONG refs_ = 1;
     std::vector<IShellItem_ *> items_;
-    ~NstcItemArrayImpl() { for (auto *it : items_) if (it) guest_release(it); }
+    ~NstcItemArrayImpl() = default;
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<NstcItemArrayImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->items_.empty()) {
+            IShellItem_ *it = self->items_.back();
+            self->items_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (it) guest_release(it);
+        }
+        retry.end();
+        delete self;
+    }
     explicit NstcItemArrayImpl(std::vector<IShellItem_ *> v) : items_(std::move(v)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -5665,7 +5738,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     struct EnumShellItemsImpl final : tt::IUnknown {
         LONG refs_ = 1;
         pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -5696,8 +5769,21 @@ public:
         }
         ~EnumShellItemsImpl()
         {
-            for (IShellItem_ *it : items_) if (it) guest_release(it);
             pthread_mutex_destroy(&mu_);
+        }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<EnumShellItemsImpl *>(p);
+            if (!self || tt_unwind_ending) return;
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                IShellItem_ *it = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (it) guest_release(it);
+            }
+            retry.end();
+            delete self;
         }
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
@@ -5709,7 +5795,7 @@ public:
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
         virtual HRESULT WINAPI Next(ULONG celt, IShellItem_ **rgelt, ULONG *pceltFetched)
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
@@ -11361,16 +11447,55 @@ class FileOperationImpl final : public IFileOperation_ {
 
     ~FileOperationImpl()
     {
-        release_ops(queue_);
-        for (auto *d : cached_dsts_) if (d) guest_release(d);
-        cached_dsts_.clear();
-        if (progress_dlg_) progress_dlg_->unpin();
-        if (props_) guest_release(props_);
-        for (auto &kv : sinks_) if (kv.second) kv.second->unpin();
         pthread_mutex_destroy(&mu_);
     }
 
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<FileOperationImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->queue_.empty()) {
+            QueuedOp &op = self->queue_.back();
+            if (auto *df = op.dst_folder) {
+                op.dst_folder = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                guest_release(df);
+            }
+            if (auto *sk = op.sink) {
+                op.sink = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                guest_release(sk);
+            }
+            self->queue_.pop_back();
+        }
+        while (!self->cached_dsts_.empty()) {
+            auto *d = self->cached_dsts_.back();
+            self->cached_dsts_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (d) guest_release(d);
+        }
+        if (auto *dlg = self->progress_dlg_) {
+            self->progress_dlg_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            dlg->unpin();
+        }
+        if (auto *pr = self->props_) {
+            self->props_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            guest_release(pr);
+        }
+        while (!self->sinks_.empty()) {
+            auto it = self->sinks_.begin();
+            auto *box = it->second;
+            self->sinks_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (box) box->unpin();
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -11382,7 +11507,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
 
     HRESULT WINAPI Advise(tt::IUnknown *pfops, DWORD *pdwCookie) override
     {
@@ -16240,10 +16365,24 @@ class CoreApplicationViewImpl final : public ICoreApplicationView_ {
     std::map<int64_t, tt::IUnknown *> handlers_;
     ~CoreApplicationViewImpl()
     {
-        for (auto &kv : handlers_) if (kv.second) guest_release(kv.second);
         pthread_mutex_destroy(&mu_);
     }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CoreApplicationViewImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->handlers_.empty()) {
+            auto it = self->handlers_.begin();
+            tt::IUnknown *h = it->second;
+            self->handlers_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (h) guest_release(h);
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -16255,7 +16394,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICoreApplicationView_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.ApplicationModel.Core.CoreApplicationView", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -16498,10 +16637,24 @@ class DataTransferManagerImpl final : public IDataTransferManager_ {
     }
     ~DataTransferManagerImpl()
     {
-        for (auto &kv : handlers_) if (kv.second) guest_release(kv.second);
         pthread_mutex_destroy(&mu_);
     }
 public:
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DataTransferManagerImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->handlers_.empty()) {
+            auto it = self->handlers_.begin();
+            tt::IUnknown *h = it->second;
+            self->handlers_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (h) guest_release(h);
+        }
+        retry.end();
+        delete self;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -16513,7 +16666,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDataTransferManager_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.ApplicationModel.DataTransfer.DataTransferManager", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

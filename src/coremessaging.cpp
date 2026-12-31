@@ -13,6 +13,9 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include "util/com_cold.h"
@@ -612,6 +615,12 @@ public:
         lk2.unlock();
     }
 
+    void mark_completed_status_only_plain()
+    {
+        tt::PlainLock lk2(lock_);
+        if (!closed_) status_ = ASYNC_COMPLETED_;
+    }
+
     void mark_completed()
     {
         AsyncHandlerNode *to_invoke = nullptr;
@@ -878,7 +887,169 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     std::vector<DispatcherQueueTimerImpl *> timers_;
     std::vector<ShutdownAsyncAction *> shutdown_actions_;
     bool tables_unreg_ = false;
+    bool retired_shutdown_ = false;
+    HWND retired_hwnd_ = nullptr;
+    DispatcherQueueImpl *next_retired_shutdown_ = nullptr;
     DispatcherQueue2TearOff q2_iface_{ this };
+
+    struct FinishState {
+        DispatcherQueueImpl *q;
+        std::vector<DispatcherQueueTimerImpl *> active_timers;
+        std::vector<HandlerNode *> completed;
+        std::vector<ShutdownAsyncAction *> actions;
+        HWND hwnd_to_destroy = nullptr;
+        DWORD tid_to_remove = 0;
+        bool is_dedicated = false;
+        bool tables_cleaned = false;
+        bool quit_posted = false;
+        bool retire_ref = false;
+        FinishState *next_retired = nullptr;
+        void cleanup_timers_and_hwnd()
+        {
+            while (!active_timers.empty()) {
+                DispatcherQueueTimerImpl *t = active_timers.back();
+                active_timers.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (!t) continue;
+                if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
+                t->stop_on_shutdown();
+                t->Release();
+            }
+            if (!tables_cleaned) {
+                tables_cleaned = true;
+                tt::ScopedLock lk2(g_dq_table_lock);
+                for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+                    if (it->second == q) it = g_hwnd_queues.erase(it);
+                    else ++it;
+                }
+                for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+                    if (it->second == q && it->first == tid_to_remove) it = g_tid_queues.erase(it);
+                    else ++it;
+                }
+            }
+            if (HWND hw = hwnd_to_destroy) {
+                hwnd_to_destroy = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hw);
+                else cm_post_message(hw, WM_DQ_DESTROY_, 0, 0);
+            }
+        }
+        void finalize_state_and_post()
+        {
+            std::vector<ShutdownAsyncAction *> extra;
+            tt::ScopedLock lk2(q->lock_);
+            q->state_ = QState::ShutDown;
+            extra.swap(q->shutdown_actions_);
+            lk2.unlock();
+            for (auto *a : extra) actions.push_back(a);
+            if (is_dedicated && !quit_posted) {
+                quit_posted = true;
+                if (!tid_to_remove || cm_current_tid() == tid_to_remove) cm_post_quit(0);
+                else cm_api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")(tid_to_remove, 0x0012u /* WM_QUIT */, 0, 0);
+            }
+            q->consume_shutdown_msg_ref();
+            q->consume_defer_finish_msg_ref();
+        }
+        void run_pending_actions(bool invoke_handlers)
+        {
+            while (!actions.empty()) {
+                ShutdownAsyncAction *a = actions.back();
+                actions.pop_back();
+                if (!a) continue;
+                tt::CallRefs arefs;
+                arefs.hold(a);
+                if (invoke_handlers) a->mark_completed();
+                else a->mark_completed_status_only();
+            }
+        }
+        static void drop(void *p)
+        {
+            auto *s = static_cast<FinishState *>(p);
+            if (!s) return;
+            DispatcherQueueImpl *drop_q = s->retire_ref ? s->q : nullptr;
+            bool invoke_handlers = s->retire_ref;
+            s->retire_ref = false;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(s, drop, false, true);
+                s->cleanup_timers_and_hwnd();
+                while (!s->completed.empty()) {
+                    HandlerNode *n = s->completed.back();
+                    s->completed.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (n) n->release();
+                }
+                s->finalize_state_and_post();
+                s->run_pending_actions(invoke_handlers);
+                retry.end();
+            }
+            delete s;
+            if (drop_q) drop_q->Release();
+        }
+    };
+
+    static inline FinishState *g_retired_finish_states = nullptr;
+    static inline DispatcherQueueImpl *g_retired_dq_shutdowns = nullptr;
+    static void dq_retire_finish_state(FinishState *s);
+    static void dq_retire_shutdown_begin(DispatcherQueueImpl *q);
+public:
+    static void drain_retired();
+private:
+    void drain_retired_shutdown_begin()
+    {
+        std::vector<DispatcherQueueTimerImpl *> active_timers;
+        std::vector<ShutdownAsyncAction *> actions;
+        HWND hw = nullptr;
+        DWORD tid = 0;
+        bool is_dedicated = false;
+        {
+            tt::ScopedLock lk2(lock_);
+            state_ = QState::ShutDown;
+            hw = retired_hwnd_;
+            retired_hwnd_ = nullptr;
+            if (!hw && msg_hwnd_) { hw = msg_hwnd_; msg_hwnd_ = nullptr; }
+            tid = owner_tid_;
+            is_dedicated = dedicated_;
+            for (auto *t : timers_) { if (t->try_addref()) active_timers.push_back(t); }
+            actions.swap(shutdown_actions_);
+        }
+        while (!active_timers.empty()) {
+            DispatcherQueueTimerImpl *t = active_timers.back();
+            active_timers.pop_back();
+            if (!t) continue;
+            if (hw) cm_kill_timer(hw, t->timer_id());
+            t->stop_on_shutdown();
+            t->Release();
+        }
+        {
+            tt::ScopedLock lk2(g_dq_table_lock);
+            for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+                if (it->second == this) it = g_hwnd_queues.erase(it);
+                else ++it;
+            }
+            for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+                if (it->second == this && (!tid || it->first == tid)) it = g_tid_queues.erase(it);
+                else ++it;
+            }
+        }
+        if (hw) {
+            if (tid && cm_current_tid() == tid) cm_destroy_window(hw);
+            else cm_post_message(hw, WM_DQ_DESTROY_, 0, 0);
+        }
+        if (is_dedicated) {
+            if (!tid || cm_current_tid() == tid) cm_post_quit(0);
+            else cm_api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")(tid, 0x0012u /* WM_QUIT */, 0, 0);
+        }
+        consume_shutdown_msg_ref();
+        consume_defer_finish_msg_ref();
+        while (!actions.empty()) {
+            ShutdownAsyncAction *a = actions.back();
+            actions.pop_back();
+            if (!a) continue;
+            tt::CallRefs arefs;
+            arefs.hold(a);
+            a->mark_completed();
+        }
+    }
 
     ~DispatcherQueueImpl()
     {
@@ -1138,6 +1309,31 @@ public:
                 q->finish_shutdown_on_thread();
             }
         });
+        tt::UnwindUndo fin_end((void *)this, [](void *p) {
+            if (!p || !tt_unwind_ending) return;
+            auto *q = static_cast<DispatcherQueueImpl *>(p);
+            bool retire = false;
+            {
+                tt::PlainLock lk3(q->lock_);
+                q->starting_dispatching_ = false;
+                if (q->state_ == QState::ShutdownStarting) {
+                    q->state_ = QState::ShutDown;
+                    if (q->msg_hwnd_) {
+                        q->retired_hwnd_ = q->msg_hwnd_;
+                        q->msg_hwnd_ = nullptr;
+                    }
+                    for (auto *a : q->shutdown_actions_) {
+                        if (a) a->mark_completed_status_only_plain();
+                    }
+                    if (!q->retired_shutdown_) {
+                        q->retired_shutdown_ = true;
+                        __atomic_add_fetch(&q->refs_, 1, __ATOMIC_ACQ_REL);
+                        retire = true;
+                    }
+                }
+            }
+            if (retire) dq_retire_shutdown_begin(q);
+        }, /*at_end=*/true);
 
         /* 1. Drain any already-enqueued items before ShutdownStarting (strictly unlocked). */
         drain_work_items();
@@ -1187,13 +1383,18 @@ public:
         tt::ScopedLock lk3(lock_);
         if (pending_deferrals_ > 0 && msg_hwnd_ != nullptr) {
             awaiting_deferrals_ = true;
-            lk3.unlock();
+            fin_end.end();
             fin_undo.end();
+            lk3.unlock();
             return;
         }
         lk3.unlock();
 
-        fin_undo.end();
+        {
+            tt::NoStop ns;
+            fin_end.end();
+            fin_undo.end();
+        }
         finish_shutdown_on_thread();
     }
 
@@ -1259,92 +1460,7 @@ public:
         refs.hold(this);
 
         /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
-        struct FinishState {
-            DispatcherQueueImpl *q;
-            std::vector<DispatcherQueueTimerImpl *> active_timers;
-            std::vector<HandlerNode *> completed;
-            std::vector<ShutdownAsyncAction *> actions;
-            HWND hwnd_to_destroy = nullptr;
-            DWORD tid_to_remove = 0;
-            bool is_dedicated = false;
-            bool tables_cleaned = false;
-            bool quit_posted = false;
-            void cleanup_timers_and_hwnd()
-            {
-                while (!active_timers.empty()) {
-                    DispatcherQueueTimerImpl *t = active_timers.back();
-                    active_timers.pop_back();
-                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                    if (!t) continue;
-                    if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
-                    t->stop_on_shutdown();
-                    t->Release();
-                }
-                if (!tables_cleaned) {
-                    tables_cleaned = true;
-                    tt::ScopedLock lk2(g_dq_table_lock);
-                    for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
-                        if (it->second == q) it = g_hwnd_queues.erase(it);
-                        else ++it;
-                    }
-                    for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
-                        if (it->second == q && it->first == tid_to_remove) it = g_tid_queues.erase(it);
-                        else ++it;
-                    }
-                }
-                if (HWND hw = hwnd_to_destroy) {
-                    hwnd_to_destroy = nullptr;
-                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                    if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hw);
-                    else cm_post_message(hw, WM_DQ_DESTROY_, 0, 0);
-                }
-            }
-            void finalize_state_and_post()
-            {
-                std::vector<ShutdownAsyncAction *> extra;
-                tt::ScopedLock lk2(q->lock_);
-                q->state_ = QState::ShutDown;
-                extra.swap(q->shutdown_actions_);
-                lk2.unlock();
-                for (auto *a : extra) actions.push_back(a);
-                if (is_dedicated && !quit_posted) { quit_posted = true; cm_post_quit(0); }
-                q->consume_shutdown_msg_ref();
-                q->consume_defer_finish_msg_ref();
-            }
-            void run_pending_actions(bool invoke_handlers)
-            {
-                while (!actions.empty()) {
-                    ShutdownAsyncAction *a = actions.back();
-                    actions.pop_back();
-                    if (!a) continue;
-                    tt::CallRefs arefs;
-                    arefs.hold(a);
-                    if (invoke_handlers) a->mark_completed();
-                    else a->mark_completed_status_only();
-                }
-            }
-            static void drop(void *p)
-            {
-                auto *s = static_cast<FinishState *>(p);
-                if (!s) return;
-                if (!tt_unwind_ending) {
-                    tt::UnwindUndo retry(s, drop, false, true);
-                    s->cleanup_timers_and_hwnd();
-                    while (!s->completed.empty()) {
-                        HandlerNode *n = s->completed.back();
-                        s->completed.pop_back();
-                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                        if (n) n->release();
-                    }
-                    s->finalize_state_and_post();
-                    s->run_pending_actions(false);
-                    retry.end();
-                }
-                delete s;
-            }
-        };
-
-        FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false };
+        FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false, false, nullptr };
         tt::ScopedLock lk2(lock_);
         if (state_ >= QState::ShuttingDown) {
             lk2.unlock();
@@ -1399,6 +1515,23 @@ public:
 
         /* Outer guarantee: even if a Completed action handler itself unwinds, state/WM_QUIT/refs finish cleanly. */
         refs.hold(fs, FinishState::drop);
+        tt::UnwindUndo fs_end((void *)fs, [](void *p) {
+            if (!p || !tt_unwind_ending) return;
+            auto *s = static_cast<FinishState *>(p);
+            {
+                tt::PlainLock lk3(s->q->lock_);
+                s->q->state_ = QState::ShutDown;
+                for (auto *a : s->q->shutdown_actions_) {
+                    if (a) a->mark_completed_status_only_plain();
+                }
+            }
+            for (auto *a : s->actions) {
+                if (a) a->mark_completed_status_only_plain();
+            }
+            __atomic_add_fetch(&s->q->refs_, 1, __ATOMIC_ACQ_REL);
+            s->retire_ref = true;
+            dq_retire_finish_state(s);
+        }, /*at_end=*/true);
         /* Inner guarantee on SEH unwind during drain_work_items/ShutdownCompleted: still complete ShutdownQueueAsync actions. */
         tt::UnwindUndo complete_undo((void *)fs, [](void *p) {
             if (!p || tt_unwind_ending) return;
@@ -1435,6 +1568,7 @@ public:
             cur->mark_completed();
             refs.undo(cur);
         }
+        fs_end.end();
     }
 
     void consume_shutdown_msg_ref()
@@ -1906,6 +2040,90 @@ HRESULT WINAPI ShutdownStartingArgs::GetDeferral(IInspectable **result)
     *result = def;
     return S_OK;
 }
+
+static void dq_drain_retired_cb();
+TT_RETIRE_DRAIN_HOOK(g_dq_retire_drain_hook, dq_drain_retired_cb)
+
+void DispatcherQueueImpl::dq_retire_finish_state(FinishState *s)
+{
+    FinishState *h = __atomic_load_n(&g_retired_finish_states, __ATOMIC_RELAXED);
+    do { s->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_finish_states, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dq_retire_drain_hook);
+}
+
+void DispatcherQueueImpl::dq_retire_shutdown_begin(DispatcherQueueImpl *q)
+{
+    DispatcherQueueImpl *h = __atomic_load_n(&g_retired_dq_shutdowns, __ATOMIC_RELAXED);
+    do { q->next_retired_shutdown_ = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_dq_shutdowns, &h, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dq_retire_drain_hook);
+}
+
+void DispatcherQueueImpl::drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_finish_states, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_dq_shutdowns, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dq_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_fs(nullptr, [](void *p) {
+        auto *rem = static_cast<FinishState *>(p);
+        if (!rem) return;
+        auto *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        auto *h = __atomic_load_n(&g_retired_finish_states, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_finish_states, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dq_retire_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo repush_dq(nullptr, [](void *p) {
+        auto *rem = static_cast<DispatcherQueueImpl *>(p);
+        if (!rem) return;
+        auto *tail = rem;
+        while (tail->next_retired_shutdown_) tail = tail->next_retired_shutdown_;
+        auto *h = __atomic_load_n(&g_retired_dq_shutdowns, __ATOMIC_RELAXED);
+        do { tail->next_retired_shutdown_ = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_dq_shutdowns, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dq_retire_drain_hook);
+    }, /*at_end=*/true);
+    FinishState *fs_list = nullptr;
+    DispatcherQueueImpl *dq_list = nullptr;
+    {
+        tt::NoStop ns;
+        fs_list = __atomic_exchange_n(&g_retired_finish_states, (FinishState *)nullptr, __ATOMIC_ACQ_REL);
+        repush_fs.held(fs_list);
+        dq_list = __atomic_exchange_n(&g_retired_dq_shutdowns, (DispatcherQueueImpl *)nullptr, __ATOMIC_ACQ_REL);
+        repush_dq.held(dq_list);
+    }
+    while (fs_list) {
+        auto *cur = fs_list;
+        {
+            tt::NoStop ns;
+            fs_list = cur->next_retired;
+            repush_fs.held(fs_list);
+            cur->next_retired = nullptr;
+        }
+        FinishState::drop(cur);
+    }
+    repush_fs.end();
+    while (dq_list) {
+        auto *cur = dq_list;
+        {
+            tt::NoStop ns;
+            dq_list = cur->next_retired_shutdown_;
+            repush_dq.held(dq_list);
+            cur->next_retired_shutdown_ = nullptr;
+        }
+        cur->drain_retired_shutdown_begin();
+        cur->Release();
+    }
+    repush_dq.end();
+}
+
+static void dq_drain_retired_cb() { DispatcherQueueImpl::drain_retired(); }
 
 /* ---- Message-only window proc & dedicated worker thread */
 

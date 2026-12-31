@@ -1662,7 +1662,9 @@ class DsQueue final : public IDStorageQueue2 {
 
     DsQueue *next_retired_ = nullptr;
     bool cleanup_pending_ = false;
+    struct CloseState;
     static inline DsQueue *g_retired_queues_ = nullptr;
+    static inline CloseState *g_retired_close_states_ = nullptr;
     static void retire_queue_host(DsQueue *q);
 
     void drop_alive_ref()
@@ -2285,13 +2287,26 @@ public:
         pthread_mutex_destroy(&err_lock_);
     }
 
+    static void drop_alive_ref_at_end(void *p)
+    {
+        if (!p || !tt_unwind_ending) return;
+        auto *q = static_cast<DsQueue *>(p);
+        if (__atomic_sub_fetch(&q->alive_refs_, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_queue_host(q);
+    }
+
     [[gnu::noinline, gnu::cold]] void WINAPI release_zero_slow()
     {
         tt::UnwindUndo drop_undo(this, [](void *p) {
             if (p && !tt_unwind_ending) static_cast<DsQueue *>(p)->drop_alive_ref();
         });
+        tt::UnwindUndo drop_end(this, drop_alive_ref_at_end, /*at_end=*/true);
         close_impl(false);
-        drop_undo.end();
+        {
+            tt::NoStop ns;
+            drop_end.end();
+            drop_undo.end();
+        }
         drop_alive_ref();
     }
 
@@ -2475,12 +2490,16 @@ public:
         cancel_slow(mask, value);
     }
 
+private:
     struct CloseState {
         DsQueue *q;
         std::vector<Cmd> leftover;
         size_t idx = 0;
         bool cleanup_here = false;
+        bool retire_ref = false;
+        CloseState *next_retired = nullptr;
     };
+public:
 
     void join_worker()
     {
@@ -2524,10 +2543,14 @@ public:
         }
     }
 
+    static void close_state_retire_at_end(void *p);
+
     static void close_state_drain(void *p)
     {
         auto *cs = static_cast<CloseState *>(p);
         if (!cs) return;
+        DsQueue *drop_q = cs->retire_ref ? cs->q : nullptr;
+        cs->retire_ref = false;
         if (!tt_unwind_ending) {
             if (cs->idx < cs->leftover.size()) {
                 tt::UnwindUndo cont(cs, close_state_drain);
@@ -2542,9 +2565,11 @@ public:
             delete cs;
             q->join_worker();
             if (cleanup) q->uploader_.cleanup();
+            if (drop_q) drop_q->drop_alive_ref();
             return;
         }
         delete cs;
+        if (drop_q) drop_q->drop_alive_ref();
     }
 
     static void drain_staged_oom(void *p)
@@ -2578,12 +2603,18 @@ public:
 
     [[gnu::noinline]] void WINAPI close_impl(bool pin_self)
     {
-        if (pin_self) __atomic_add_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
-        tt::UnwindUndo self_pin(pin_self ? this : nullptr, [](void *p) {
+        tt::UnwindUndo self_pin(nullptr, [](void *p) {
             if (p && !tt_unwind_ending) static_cast<DsQueue *>(p)->drop_alive_ref();
         });
+        tt::UnwindUndo self_pin_end(nullptr, drop_alive_ref_at_end, /*at_end=*/true);
+        if (pin_self) {
+            tt::NoStop ns;
+            __atomic_add_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
+            self_pin.held(this);
+            self_pin_end.held(this);
+        }
 
-        auto *cs = new (std::nothrow) CloseState{ this, {}, 0, false };
+        auto *cs = new (std::nothrow) CloseState{ this, {}, 0, false, false, nullptr };
         bool first_close = false;
         bool dec_global = false;
         {
@@ -2612,12 +2643,17 @@ public:
             bool cleanup = false;
             {
                 tt::UnwindUndo cs_undo(cs, close_state_drain);
+                tt::UnwindUndo cs_end(cs, close_state_retire_at_end, /*at_end=*/true);
                 while (cs->idx < cs->leftover.size()) {
                     release_cmd_refs(cs->leftover[cs->idx]);
                     cs->idx++;
                 }
                 cleanup = cs->cleanup_here;
-                cs_undo.end();
+                {
+                    tt::NoStop ns;
+                    cs_end.end();
+                    cs_undo.end();
+                }
                 delete cs;
             }
             join_worker();
@@ -2627,7 +2663,11 @@ public:
             else join_worker();
         }
         if (pin_self) {
-            self_pin.end();
+            {
+                tt::NoStop ns;
+                self_pin_end.end();
+                self_pin.end();
+            }
             drop_alive_ref();
         }
     }
@@ -2676,13 +2716,39 @@ void DsQueue::retire_queue_host(DsQueue *q)
     tt_retire_drain_mark(&g_ds_queue_drain_hook);
 }
 
+void DsQueue::close_state_retire_at_end(void *p)
+{
+    if (!p || !tt_unwind_ending) return;
+    auto *cs = static_cast<CloseState *>(p);
+    if (cs->q) {
+        __atomic_add_fetch(&cs->q->alive_refs_, 1, __ATOMIC_ACQ_REL);
+        cs->retire_ref = true;
+    }
+    CloseState *h = __atomic_load_n(&g_retired_close_states_, __ATOMIC_RELAXED);
+    do { cs->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_close_states_, &h, cs, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ds_queue_drain_hook);
+}
+
 void DsQueue::drain_retired_queues()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_retired_queues_, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&g_retired_close_states_, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_queues_, __ATOMIC_ACQUIRE), 1))
+        return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_ds_queue_drain_hook);
         return;
     }
+    tt::UnwindUndo rest_cs(nullptr, [](void *p) {
+        auto *rem = static_cast<CloseState *>(p);
+        if (!rem) return;
+        CloseState *tail = rem;
+        while (tail->next_retired) tail = tail->next_retired;
+        CloseState *h = __atomic_load_n(&g_retired_close_states_, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_close_states_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_ds_queue_drain_hook);
+    }, /*at_end=*/true);
     tt::UnwindUndo rest_u(nullptr, [](void *p) {
         auto *rem = static_cast<DsQueue *>(p);
         if (!rem) return;
@@ -2693,19 +2759,33 @@ void DsQueue::drain_retired_queues()
         while (!__atomic_compare_exchange_n(&g_retired_queues_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         tt_retire_drain_mark(&g_ds_queue_drain_hook);
     }, /*at_end=*/true);
+    CloseState *cs_list = nullptr;
     DsQueue *list = nullptr;
     {
         tt::NoStop ns;
+        cs_list = __atomic_exchange_n(&g_retired_close_states_, (CloseState *)nullptr, __ATOMIC_ACQ_REL);
+        rest_cs.held(cs_list);
         list = __atomic_exchange_n(&g_retired_queues_, (DsQueue *)nullptr, __ATOMIC_ACQ_REL);
         rest_u.held(list);
     }
+    while (cs_list) {
+        CloseState *cur = cs_list;
+        {
+            tt::NoStop ns;
+            cs_list = cur->next_retired;
+            rest_cs.held(cs_list);
+            cur->next_retired = nullptr;
+        }
+        close_state_drain(cur);
+    }
+    rest_cs.end();
     while (list) {
         DsQueue *cur = list;
         {
             tt::NoStop ns;
             list = cur->next_retired_;
-            cur->next_retired_ = nullptr;
             rest_u.held(list);
+            cur->next_retired_ = nullptr;
         }
         delete cur;
     }

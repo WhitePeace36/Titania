@@ -13,6 +13,7 @@
 #include "util/apc_hold.h"
 #include "util/keep_errno.h"
 #include "util/retire_drain.h"
+#include "util/try_alloc.h"
 #include "util/retire_obj.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -971,7 +972,7 @@ void tt_flocks_thread_gone(tt_thread *t)
         size_t w = 0;
         for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
             sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
-            if (sw->issuer == serial) {
+            if (sw->issuer == serial && tt::try_vec_grow(to_unref, to_unref.size() + 1)) {
                 {
                     FLock g(sw->l);
                     fl_unlist(sw->l, sw->kw);
@@ -1113,8 +1114,8 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             if (!l) {
                 l = fl_find_file(st.st_dev, st.st_ino);
                 if (!l) {
-                    l = new (std::nothrow) tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false };
-                    if (!l) {
+                    if (!tt::try_hash_insert_probe(flocks_files) ||
+                        !(l = new (std::nothrow) tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false })) {
                         pthread_mutex_unlock(&flocks_map_m);
                         if (kfd >= 0) close(kfd);
                         if (ov_started) {
@@ -1222,12 +1223,25 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
         if (!r) break;
         if (wait && !sw_listed && !((ov || nt) && o->u.file.overlapped)) {
             fl_unlock(l);
+            bool oom = false;
             {
                 tt::ScopedLock wg(flocks_wait_m);
-                flocks_sync_waits.push_back(&sw);
-                sw_listed = true;
-                fl_update_nwaits();
-                tt_wait_q_push(&wait_hook, fl_sync_wait_cancel, &wait_ctx);
+                if (!tt::try_vec_grow(flocks_sync_waits, flocks_sync_waits.size() + 1)) {
+                    oom = true;
+                } else {
+                    flocks_sync_waits.push_back(&sw);
+                    sw_listed = true;
+                    fl_update_nwaits();
+                    tt_wait_q_push(&wait_hook, fl_sync_wait_cancel, &wait_ctx);
+                }
+            }
+            if (oom) {
+                if (ov_started) {
+                    tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
+                    tt_ov_wake_if_needed(ov);
+                }
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
             }
             fl_lock(l);
             continue;   /* re-check sw.cancelled and try_lock after lock drop */
@@ -1262,26 +1276,28 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             fl_ref(l);
             if (w->nt.ev) __atomic_add_fetch(&w->nt.ev->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-            bool closed = false;
+            bool closed = false, oom = false;
             {
                 tt::ScopedLock wg(flocks_wait_m);
                 if (__atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0) {
                     closed = true;
+                } else if (!tt::try_vec_grow(flocks_waits, flocks_waits.size() + 1)) {
+                    oom = true;
                 } else {
                     flocks_waits.push_back(w);
                     fl_update_nwaits();
                 }
             }
-            if (closed) {
+            if (closed || oom) {
                 if (w->nt.ev) tt_object_release(w->nt.ev);
                 if (me_obj) tt_object_release(me_obj);
                 if (ov) {
-                    tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);
+                    tt_poke<true>(&ov->Internal, (ULONG_PTR)(oom ? 0xC000009A : 0xC0000120));
                     tt_ov_wake_if_needed(ov);
                 }
                 fl_clear_busy(o.get(), w->busy);
                 tt_object_release(o.get()); fl_unref(w->l); delete w;
-                tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 995 /* ERROR_OPERATION_ABORTED */);
                 return FALSE;
             }
             pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
