@@ -156,10 +156,18 @@ struct vq_cache_slot {
     uint64_t stamp;
     tt_vm_mbi entries[VQ_BATCH_EXTRA_MAX + 1];
 };
-constexpr int VQ_CACHE_SLOTS = 4;
+constexpr int VQ_CACHE_SLOTS = 64;
 pthread_mutex_t vq_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 vq_cache_slot vq_cache[VQ_CACHE_SLOTS];
+pid_t vq_cache_pids[VQ_CACHE_SLOTS];
+int vq_cache_hwm;
 uint64_t vq_cache_seq;
+void vq_cache_clear_slot(int i)
+{
+    vq_cache[i] = {};
+    vq_cache_pids[i] = 0;
+    while (vq_cache_hwm > 0 && !vq_cache_pids[vq_cache_hwm - 1]) vq_cache_hwm--;
+}
 
 const char *rt_dir;   /* tt_rt_dir, "" when none is usable */
 pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2370,10 +2378,11 @@ void tt_hbroker_forget(pid_t pid)
     void *drop_vq_gen = nullptr;
     {
         tt::ScopedLock l(vq_cache_lock);
-        for (vq_cache_slot &s : vq_cache) {
-            if (s.pid == pid) {
-                if (s.gen_ptr) drop_vq_gen = (void *)s.gen_ptr;
-                s = {};
+        for (int i = 0; i < vq_cache_hwm; i++) {
+            if (vq_cache_pids[i] == pid) {
+                drop_vq_gen = (void *)vq_cache[i].gen_ptr;
+                vq_cache_clear_slot(i);
+                break;
             }
         }
     }
@@ -2393,7 +2402,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 
     /* ANTI-13: serve sequential cross-process VirtualQueryEx / NtQueryVirtualMemory walks from the
      * vm_gen-validated batch cache whenever target vm_gen is unchanged and target is still alive. */
-    const bool can_vq_cache = (op == TT_VM_QUERY && size == 0);
+    const bool can_vq_cache = (op == TT_VM_QUERY && size == 0 && pid > 0);
     uint64_t slot_start = 0;
     if (can_vq_cache) {
         const uint64_t page = addr & ~UINT64_C(0xFFF);
@@ -2402,13 +2411,14 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         uint64_t hit_priv = 0, hit_start = 0;
         {
             tt::ScopedLock l(vq_cache_lock);
-            for (vq_cache_slot &s : vq_cache) {
-                if (s.pid != pid) continue;
+            for (int i = 0; i < vq_cache_hwm; i++) {
+                if (vq_cache_pids[i] != pid) continue;
+                vq_cache_slot &s = vq_cache[i];
                 if (s.gen_ptr) slot_start = s.start;
                 if (s.il != il || !s.gen_ptr || !s.count) break;
                 if (__atomic_load_n(s.gen_ptr, __ATOMIC_ACQUIRE) != s.gen_val) { s.count = 0; break; }
-                for (uint32_t i = 0; i < s.count; i++) {
-                    const tt_vm_mbi &e = s.entries[i];
+                for (uint32_t j = 0; j < s.count; j++) {
+                    const tt_vm_mbi &e = s.entries[j];
                     if (page < e.base || page - e.base >= e.size) continue;
                     /* For out != NULL && type == 0 (QueryWorkingSetEx private bit), per-page COW flags
                      * can differ inside a merged committed image/mapped region unless page == e.base. */
@@ -2417,7 +2427,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
                     hit_mbi = e;
                     hit_mbi.base = page;
                     hit_mbi.size = (e.base + e.size) - page;
-                    hit_priv = (s.priv_mask >> i) & 1u;
+                    hit_priv = (s.priv_mask >> j) & 1u;
                     hit_start = s.start;
                     s.stamp = ++vq_cache_seq;
                     hit = true;
@@ -2439,10 +2449,10 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
             void *dead_gen = nullptr;
             {
                 tt::ScopedLock l(vq_cache_lock);
-                for (vq_cache_slot &s : vq_cache) {
-                    if (s.pid == pid && s.start == hit_start) {
-                        dead_gen = (void *)s.gen_ptr;
-                        s = {};
+                for (int i = 0; i < vq_cache_hwm; i++) {
+                    if (vq_cache_pids[i] == pid && vq_cache[i].start == hit_start) {
+                        dead_gen = (void *)vq_cache[i].gen_ptr;
+                        vq_cache_clear_slot(i);
                         break;
                     }
                 }
@@ -2483,8 +2493,8 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         uint64_t have_start = 0;
         {
             tt::ScopedLock l(vq_cache_lock);
-            for (const vq_cache_slot &s : vq_cache) {
-                if (s.pid == pid && s.gen_ptr) { have_gen = s.gen_ptr; have_start = s.start; break; }
+            for (int i = 0; i < vq_cache_hwm; i++) {
+                if (vq_cache_pids[i] == pid && vq_cache[i].gen_ptr) { have_gen = vq_cache[i].gen_ptr; have_start = vq_cache[i].start; break; }
             }
         }
         const bool stale_gen = have_gen && have_start != req_start;
@@ -2500,25 +2510,26 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         void *drop1 = nullptr, *drop2 = nullptr;
         {
             tt::ScopedLock l(vq_cache_lock);
-            int idx = -1;
-            for (int i = 0; i < VQ_CACHE_SLOTS; i++) {
-                if (vq_cache[i].pid == pid) { idx = i; break; }
+            int idx = -1, free_idx = -1;
+            for (int i = 0; i < vq_cache_hwm; i++) {
+                if (vq_cache_pids[i] == pid) { idx = i; break; }
+                if (free_idx < 0 && !vq_cache_pids[i]) free_idx = i;
             }
             if (idx < 0) {
-                for (int i = 0; i < VQ_CACHE_SLOTS; i++) {
-                    if (!vq_cache[i].pid) { idx = i; break; }
+                if (free_idx >= 0) idx = free_idx;
+                else if (vq_cache_hwm < VQ_CACHE_SLOTS) idx = vq_cache_hwm++;
+                else {
+                    idx = 0;
+                    for (int i = 1; i < VQ_CACHE_SLOTS; i++)
+                        if (vq_cache[i].stamp < vq_cache[idx].stamp) idx = i;
                 }
-            }
-            if (idx < 0) {
-                idx = 0;
-                for (int i = 1; i < VQ_CACHE_SLOTS; i++)
-                    if (vq_cache[i].stamp < vq_cache[idx].stamp) idx = i;
             }
             vq_cache_slot &s = vq_cache[idx];
             if (s.pid != pid) {
                 drop1 = (void *)s.gen_ptr;
                 s = {};
                 s.pid = pid;
+                vq_cache_pids[idx] = pid;
             } else if (stale_gen && s.gen_ptr == have_gen) {
                 drop1 = (void *)s.gen_ptr;
                 s.gen_ptr = nullptr;
@@ -2539,6 +2550,8 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
                 if (cnt > 1) memcpy(&s.entries[1], r.path + sizeof a, (size_t)(cnt - 1u) * sizeof(tt_vm_mbi));
             } else {
                 s.count = 0;
+                if (!s.gen_ptr) vq_cache_clear_slot(idx);
+                else if (!s.stamp) s.stamp = ++vq_cache_seq;
             }
         }
         if (drop1) munmap(drop1, 4096);

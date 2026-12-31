@@ -301,7 +301,7 @@ static pthread_once_t ssl_ex_once = PTHREAD_ONCE_INIT;
 static void init_ssl_ex() { ssl_ex_idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr); }
 
 static pthread_mutex_t sess_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static constexpr size_t MAX_SESS_CACHE = 64;
+static constexpr size_t MAX_SESS_CACHE = 1024;
 static constexpr int64_t SCH_DEFAULT_LIFESPAN_MS = 36000000ll;   /* Win11 Schannel default: 10 hours */
 /* A resumed handshake carries no Certificate message, so OpenSSL may report no peer chain for it
  * (SSL_get_peer_cert_chain(3)); each entry keeps the chain the full handshake saw, which
@@ -331,7 +331,9 @@ static void free_chain(STACK_OF(X509) *chain) { if (chain) sk_X509_pop_free(chai
 static std::string sess_key(SecHandle cred_h, const std::string &target, int min_ver, int max_ver, int kind)
 {
     std::string k;
-    k.reserve(target.size() + 64);
+    size_t need = 0;
+    if (__builtin_add_overflow(target.size(), (size_t)64u, &need) || !tt::try_str_reserve(k, need))
+        return {};
     for (unsigned char ch : target) k.push_back((char)tt_ascii_tolower(ch));
     char suf[64];
     snprintf(suf, sizeof suf, "|%llx|%llx|%x|%x|%x",
@@ -344,6 +346,11 @@ static std::string sess_key(SecHandle cred_h, const std::string &target, int min
 /* takes ownership of sess and chain */
 static void sess_cache_put(SecHandle cred_h, const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain, unsigned trust_gen, DWORD lifespan_ms)
 {
+    if (key.empty()) {
+        SSL_SESSION_free(sess);
+        free_chain(chain);
+        return;
+    }
     int64_t ttl_ms = lifespan_ms ? (int64_t)lifespan_ms : SCH_DEFAULT_LIFESPAN_MS;
     long to = SSL_SESSION_get_timeout(sess);
     if (to > 0 && (int64_t)to <= INT64_MAX / 1000ll) {
@@ -474,6 +481,7 @@ static SSL_SESSION *sess_cache_get(SecHandle cred_h, const std::string &target, 
     *chain = nullptr;
     if (!cred_h.dwLower && !cred_h.dwUpper) return nullptr;
     std::string key = sess_key(cred_h, target, min_ver, max_ver, kind);
+    if (key.empty()) return nullptr;
     int64_t now_ms = sch_mono_ms();
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
@@ -504,6 +512,7 @@ static void sess_cache_evict(SecHandle cred_h, const std::string &target, int mi
 {
     if (!cred_h.dwLower && !cred_h.dwUpper) return;
     std::string key = sess_key(cred_h, target, min_ver, max_ver, kind);
+    if (key.empty()) return;
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return;

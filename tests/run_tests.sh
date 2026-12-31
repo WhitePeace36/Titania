@@ -1287,6 +1287,7 @@ if command -v openssl >/dev/null; then
     TLSPORT=$(mktemp); TLSCHAIN=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" ${SRV_LIFE:-60} "$TLSCHAIN" & TLSPID=$!
     for i in $(seq 1 25); do [ -s "$TLSPORT" ] && [ -s "$TLSCHAIN" ] && break; sleep 0.2; done
     run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)" "$(cat $TLSCHAIN)"
+    run "test_sib_ph1_cap_hs_1440 (SIB-PH1-CAP-06: >4 remote-PID VirtualQueryEx vq_cache + >64 Schannel TLS session cache)" "TEST_SIB_PH1_CAP_HS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_ph1_cap_hs_1440.exe "$(cat $TLSPORT)"
     par_defer "kill $TLSPID 2>/dev/null; rm -f '$TLSPORT' '$TLSCHAIN'"
 else skip schannel "no openssl command for the test certificate"; fi
 # https that one thread reads while another writes; the server talks to libssl itself (KeyUpdate, renegotiation)
