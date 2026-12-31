@@ -2957,6 +2957,7 @@ struct CatDirCache {
 };
 pthread_mutex_t g_cat_idx_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<std::string, CatDirCache> *g_cat_dir_cache = nullptr;
+uint64_t g_cat_idx_gen = 1;
 
 static bool decode_hex_str_bytes(const BYTE *buf, size_t n, std::string &out)
 {
@@ -3035,6 +3036,7 @@ static void extract_catalog_hashes(const std::vector<unsigned char> &cat_bytes, 
 static void invalidate_cat_dir_cache(const std::string &unix_dir)
 {
     tt::ScopedLock l(g_cat_idx_lock);
+    g_cat_idx_gen++;
     if (g_cat_dir_cache) g_cat_dir_cache->erase(unix_dir);
 }
 
@@ -3043,121 +3045,248 @@ static bool ts_eq(const struct timespec &a, const struct timespec &b)
     return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
 }
 
+static bool copy_str_vec_guarded(const std::vector<std::string> &src, std::vector<std::string> &dst)
+{
+    dst.clear();
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const std::string &s : src) {
+        std::string c;
+        if (!tt::try_str_reserve(c, s.size())) { dst.clear(); return false; }
+        c.assign(s.data(), s.size());
+        dst.push_back(std::move(c));
+    }
+    return true;
+}
+
+static void match_cat_dir_uncached(const std::string &unix_dir, const std::string &win_dir,
+                                   const std::string &needle, std::vector<std::vector<WCHAR>> &matches)
+{
+    DIR *d = opendir(unix_dir.c_str());
+    if (!d) return;
+    std::vector<std::string> names;
+    while (struct dirent *de = readdir(d)) {
+        if (de->d_name[0] == '.') continue;
+        std::string nm = de->d_name;
+        if (nm.size() > 4 && !strcasecmp(nm.c_str() + nm.size() - 4, ".cat")) names.push_back(std::move(nm));
+    }
+    closedir(d);
+    std::sort(names.begin(), names.end());
+    for (const std::string &nm : names) {
+        std::string p = unix_dir + "/" + nm;
+        int fd;
+        do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) continue;
+        struct stat ffst{};
+        std::vector<unsigned char> buf;
+        bool rok = (fstat(fd, &ffst) == 0 && S_ISREG(ffst.st_mode) && ffst.st_size > 0 &&
+                    (uint64_t)ffst.st_size <= SIZE_MAX && read_all_fd(fd, buf, SIZE_MAX));
+        close(fd);
+        if (!rok || buf.empty()) continue;
+        std::vector<std::string> hashes;
+        extract_catalog_hashes(buf, hashes);
+        for (const std::string &h : hashes) {
+            if (h == needle) {
+                std::vector<WCHAR> wf = u2w(win_dir + "\\" + nm);
+                if (wf.size() <= MAX_PATH_) matches.push_back(std::move(wf));
+                break;
+            }
+        }
+    }
+}
+
 static void lookup_cat_dir_matches(const std::string &unix_dir, const std::string &win_dir,
                                    const BYTE *hash, DWORD len, std::vector<std::vector<WCHAR>> &matches)
 {
-    struct stat dst{};
-    if (stat(unix_dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode)) {
-        invalidate_cat_dir_cache(unix_dir);
-        return;
-    }
     std::string needle((const char *)hash, len);
-    std::vector<std::string> names_to_check;
-    bool dir_changed = false;
-    {
-        tt::ScopedLock l(g_cat_idx_lock);
-        if (!g_cat_dir_cache) g_cat_dir_cache = new (std::nothrow) std::unordered_map<std::string, CatDirCache>();
-        if (g_cat_dir_cache) {
-            auto it = g_cat_dir_cache->find(unix_dir);
-            if (it != g_cat_dir_cache->end() && it->second.valid &&
-                it->second.dir_dev == dst.st_dev && it->second.dir_ino == dst.st_ino &&
-                ts_eq(it->second.dir_mtim, dst.st_mtim) && ts_eq(it->second.dir_ctim, dst.st_ctim)) {
-                names_to_check = it->second.cat_names;
+    std::vector<std::string> hit_cats;
+    bool got_hits = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        struct stat dst{};
+        if (stat(unix_dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+            invalidate_cat_dir_cache(unix_dir);
+            return;
+        }
+        std::vector<std::string> names_to_check;
+        bool dir_changed = false;
+        bool oom_locked = false;
+        uint64_t gen0 = 0;
+        {
+            tt::ScopedLock l(g_cat_idx_lock);
+            gen0 = g_cat_idx_gen;
+            if (g_cat_dir_cache) {
+                auto it = g_cat_dir_cache->find(unix_dir);
+                if (it != g_cat_dir_cache->end() && it->second.valid &&
+                    it->second.dir_dev == dst.st_dev && it->second.dir_ino == dst.st_ino &&
+                    ts_eq(it->second.dir_mtim, dst.st_mtim) && ts_eq(it->second.dir_ctim, dst.st_ctim)) {
+                    if (!copy_str_vec_guarded(it->second.cat_names, names_to_check))
+                        oom_locked = true;
+                } else {
+                    dir_changed = true;
+                }
             } else {
                 dir_changed = true;
             }
-        } else {
-            dir_changed = true;
         }
-    }
-    if (dir_changed) {
-        DIR *d = opendir(unix_dir.c_str());
-        if (!d) return;
-        while (struct dirent *de = readdir(d)) {
-            if (de->d_name[0] == '.') continue;
-            std::string nm = de->d_name;
-            if (nm.size() > 4 && !strcasecmp(nm.c_str() + nm.size() - 4, ".cat")) names_to_check.push_back(std::move(nm));
+        if (oom_locked) { match_cat_dir_uncached(unix_dir, win_dir, needle, matches); return; }
+        if (dir_changed) {
+            DIR *d = opendir(unix_dir.c_str());
+            if (!d) return;
+            while (struct dirent *de = readdir(d)) {
+                if (de->d_name[0] == '.') continue;
+                std::string nm = de->d_name;
+                if (nm.size() > 4 && !strcasecmp(nm.c_str() + nm.size() - 4, ".cat")) names_to_check.push_back(std::move(nm));
+            }
+            closedir(d);
+            std::sort(names_to_check.begin(), names_to_check.end());
         }
-        closedir(d);
-        std::sort(names_to_check.begin(), names_to_check.end());
-    }
-    /* Stat files off-lock and only read/ASN.1-parse files that are new or changed */
-    std::vector<std::pair<std::string, CatFileCache>> updated;
-    std::vector<std::string> stale_names;
-    bool any_file_changed = dir_changed;
-    for (const std::string &nm : names_to_check) {
-        std::string p = unix_dir + "/" + nm;
-        struct stat fst{};
-        if (lstat(p.c_str(), &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 || (uint64_t)fst.st_size > SIZE_MAX) {
+        /* Stat files off-lock and only read/ASN.1-parse files that are new or changed */
+        std::unordered_map<std::string, CatFileCache> parsed_files;
+        std::vector<std::string> reused_names;
+        bool any_file_changed = dir_changed;
+        bool invalidated = false;
+        for (const std::string &nm : names_to_check) {
+            std::string p = unix_dir + "/" + nm;
+            struct stat fst{};
+            if (lstat(p.c_str(), &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 || (uint64_t)fst.st_size > SIZE_MAX) {
+                any_file_changed = true;
+                continue;
+            }
+            bool hit = false;
+            {
+                tt::ScopedLock l(g_cat_idx_lock);
+                if (g_cat_idx_gen != gen0) {
+                    invalidated = true;
+                } else if (g_cat_dir_cache) {
+                    auto dit = g_cat_dir_cache->find(unix_dir);
+                    if (dit != g_cat_dir_cache->end()) {
+                        auto fit = dit->second.files.find(nm);
+                        if (fit != dit->second.files.end() &&
+                            fit->second.dev == fst.st_dev && fit->second.ino == fst.st_ino &&
+                            fit->second.size == fst.st_size &&
+                            ts_eq(fit->second.mtim, fst.st_mtim) && ts_eq(fit->second.ctim, fst.st_ctim)) {
+                            hit = true;
+                        }
+                    }
+                }
+            }
+            if (invalidated) break;
+            if (hit) { reused_names.push_back(nm); continue; }
             any_file_changed = true;
-            stale_names.push_back(nm);
-            continue;
+            int fd;
+            do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            if (fd < 0) continue;
+            struct stat ffst{};
+            bool rok = false;
+            std::vector<unsigned char> buf;
+            if (fstat(fd, &ffst) == 0 && S_ISREG(ffst.st_mode) && ffst.st_size > 0 && (uint64_t)ffst.st_size <= SIZE_MAX)
+                rok = read_all_fd(fd, buf, SIZE_MAX);
+            close(fd);
+            if (!rok || buf.empty()) continue;
+            CatFileCache fc;
+            fc.dev = ffst.st_dev; fc.ino = ffst.st_ino; fc.size = ffst.st_size;
+            fc.mtim = ffst.st_mtim; fc.ctim = ffst.st_ctim;
+            extract_catalog_hashes(buf, fc.hashes);
+            parsed_files.emplace(nm, std::move(fc));
         }
-        bool hit = false;
+        if (invalidated) continue;
+        if (!any_file_changed) {
+            bool cache_miss = false;
+            {
+                tt::ScopedLock l(g_cat_idx_lock);
+                if (g_cat_idx_gen != gen0 || !g_cat_dir_cache) {
+                    cache_miss = true;
+                } else {
+                    auto dit = g_cat_dir_cache->find(unix_dir);
+                    if (dit == g_cat_dir_cache->end() || !dit->second.valid) {
+                        cache_miss = true;
+                    } else {
+                        auto hit = dit->second.hash_to_cats.find(needle);
+                        if (hit != dit->second.hash_to_cats.end() &&
+                            !copy_str_vec_guarded(hit->second, hit_cats))
+                            oom_locked = true;
+                    }
+                }
+            }
+            if (oom_locked) { match_cat_dir_uncached(unix_dir, win_dir, needle, matches); return; }
+            if (cache_miss) continue;
+            got_hits = true;
+            break;
+        }
+        /* Build the complete replacement CatDirCache off-lock, copying reused file entries guardedly */
+        std::vector<std::pair<std::string, CatFileCache>> reused_entries;
+        if (!reused_names.empty()) {
+            bool need_retry = false;
+            {
+                tt::ScopedLock l(g_cat_idx_lock);
+                if (g_cat_idx_gen != gen0 || !g_cat_dir_cache) {
+                    need_retry = true;
+                } else {
+                    auto dit = g_cat_dir_cache->find(unix_dir);
+                    if (dit == g_cat_dir_cache->end()) {
+                        need_retry = true;
+                    } else if (!tt::try_vec_grow(reused_entries, reused_names.size())) {
+                        oom_locked = true;
+                    } else {
+                        for (const std::string &nm : reused_names) {
+                            auto fit = dit->second.files.find(nm);
+                            if (fit == dit->second.files.end()) { need_retry = true; break; }
+                            std::string kcopy;
+                            CatFileCache fc;
+                            if (!tt::try_str_reserve(kcopy, nm.size()) ||
+                                !copy_str_vec_guarded(fit->second.hashes, fc.hashes)) {
+                                oom_locked = true;
+                                break;
+                            }
+                            kcopy.assign(nm.data(), nm.size());
+                            fc.dev = fit->second.dev; fc.ino = fit->second.ino; fc.size = fit->second.size;
+                            fc.mtim = fit->second.mtim; fc.ctim = fit->second.ctim;
+                            reused_entries.emplace_back(std::move(kcopy), std::move(fc));
+                        }
+                    }
+                }
+            }
+            if (oom_locked) { match_cat_dir_uncached(unix_dir, win_dir, needle, matches); return; }
+            if (need_retry) continue;
+        }
+        CatDirCache new_dc;
+        new_dc.valid = true;
+        new_dc.dir_dev = dst.st_dev; new_dc.dir_ino = dst.st_ino;
+        new_dc.dir_mtim = dst.st_mtim; new_dc.dir_ctim = dst.st_ctim;
+        new_dc.cat_names = std::move(names_to_check);
+        new_dc.files = std::move(parsed_files);
+        for (auto &re : reused_entries) new_dc.files.emplace(std::move(re.first), std::move(re.second));
+        for (const std::string &nm : new_dc.cat_names) {
+            auto fit = new_dc.files.find(nm);
+            if (fit == new_dc.files.end()) continue;
+            for (const std::string &h : fit->second.hashes) new_dc.hash_to_cats[h].push_back(nm);
+        }
+        auto hit = new_dc.hash_to_cats.find(needle);
+        if (hit != new_dc.hash_to_cats.end()) hit_cats = hit->second;
+        std::string key_copy;
+        bool key_ok = tt::try_str_reserve(key_copy, unix_dir.size());
+        if (key_ok) key_copy.assign(unix_dir.data(), unix_dir.size());
+        bool committed = true;
         {
             tt::ScopedLock l(g_cat_idx_lock);
-            if (g_cat_dir_cache) {
-                auto dit = g_cat_dir_cache->find(unix_dir);
-                if (dit != g_cat_dir_cache->end()) {
-                    auto fit = dit->second.files.find(nm);
-                    if (fit != dit->second.files.end() &&
-                        fit->second.dev == fst.st_dev && fit->second.ino == fst.st_ino &&
-                        fit->second.size == fst.st_size &&
-                        ts_eq(fit->second.mtim, fst.st_mtim) && ts_eq(fit->second.ctim, fst.st_ctim)) {
-                        hit = true;
+            if (g_cat_idx_gen != gen0) {
+                committed = false;
+            } else {
+                if (!g_cat_dir_cache) g_cat_dir_cache = new (std::nothrow) std::unordered_map<std::string, CatDirCache>();
+                if (g_cat_dir_cache) {
+                    auto dit = g_cat_dir_cache->find(unix_dir);
+                    if (dit != g_cat_dir_cache->end()) {
+                        dit->second = std::move(new_dc);
+                    } else if (key_ok && tt::try_hash_insert_probe(*g_cat_dir_cache)) {
+                        g_cat_dir_cache->emplace(std::move(key_copy), std::move(new_dc));
                     }
                 }
             }
         }
-        if (hit) continue;
-        any_file_changed = true;
-        int fd;
-        do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-        if (fd < 0) { stale_names.push_back(nm); continue; }
-        struct stat ffst{};
-        bool rok = false;
-        std::vector<unsigned char> buf;
-        if (fstat(fd, &ffst) == 0 && S_ISREG(ffst.st_mode) && ffst.st_size > 0 && (uint64_t)ffst.st_size <= SIZE_MAX)
-            rok = read_all_fd(fd, buf, SIZE_MAX);
-        close(fd);
-        if (!rok || buf.empty()) { stale_names.push_back(nm); continue; }
-        CatFileCache fc;
-        fc.dev = ffst.st_dev; fc.ino = ffst.st_ino; fc.size = ffst.st_size;
-        fc.mtim = ffst.st_mtim; fc.ctim = ffst.st_ctim;
-        extract_catalog_hashes(buf, fc.hashes);
-        updated.emplace_back(nm, std::move(fc));
+        if (!committed) { hit_cats.clear(); continue; }
+        got_hits = true;
+        break;
     }
-    std::vector<std::string> hit_cats;
-    {
-        tt::ScopedLock l(g_cat_idx_lock);
-        if (!g_cat_dir_cache) g_cat_dir_cache = new (std::nothrow) std::unordered_map<std::string, CatDirCache>();
-        if (g_cat_dir_cache) {
-            CatDirCache &dc = (*g_cat_dir_cache)[unix_dir];
-            if (any_file_changed || !dc.valid) {
-                if (dir_changed) {
-                    std::unordered_set<std::string> keep(names_to_check.begin(), names_to_check.end());
-                    for (auto it = dc.files.begin(); it != dc.files.end(); ) {
-                        if (!keep.count(it->first)) it = dc.files.erase(it);
-                        else ++it;
-                    }
-                    dc.cat_names = names_to_check;
-                    dc.dir_dev = dst.st_dev; dc.dir_ino = dst.st_ino;
-                    dc.dir_mtim = dst.st_mtim; dc.dir_ctim = dst.st_ctim;
-                }
-                for (const std::string &sn : stale_names) dc.files.erase(sn);
-                for (auto &up : updated) dc.files[up.first] = std::move(up.second);
-                dc.hash_to_cats.clear();
-                for (const std::string &nm : dc.cat_names) {
-                    auto fit = dc.files.find(nm);
-                    if (fit == dc.files.end()) continue;
-                    for (const std::string &h : fit->second.hashes) dc.hash_to_cats[h].push_back(nm);
-                }
-                dc.valid = true;
-            }
-            auto hit = dc.hash_to_cats.find(needle);
-            if (hit != dc.hash_to_cats.end()) hit_cats = hit->second;
-        }
-    }
+    if (!got_hits) { match_cat_dir_uncached(unix_dir, win_dir, needle, matches); return; }
     for (const std::string &nm : hit_cats) {
         std::vector<WCHAR> wf = u2w(win_dir + "\\" + nm);
         if (wf.size() <= MAX_PATH_) matches.push_back(std::move(wf));

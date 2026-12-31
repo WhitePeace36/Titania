@@ -523,7 +523,7 @@ __thread HashTlsCache *g_hash_tls = nullptr;
 pthread_key_t g_hash_tls_key;
 pthread_once_t g_hash_tls_once = PTHREAD_ONCE_INIT;
 bool g_hash_tls_ok = false;
-void hash_tls_dtor(void *p) { delete (HashTlsCache *)p; }
+void hash_tls_dtor(void *p) { if (g_hash_tls == p) g_hash_tls = nullptr; delete (HashTlsCache *)p; }
 void hash_tls_init() { g_hash_tls_ok = (pthread_key_create(&g_hash_tls_key, hash_tls_dtor) == 0); }
 HashTlsCache *hash_tls_get()
 {

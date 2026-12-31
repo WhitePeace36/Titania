@@ -254,6 +254,19 @@ static void test_ph1_com_02_03_capi(void)
                 CHECK(CryptDecrypt(hk, 0, TRUE, 0, buf, &dlen), "CryptDecrypt alg=0x%x mode=%lu err=%lu", (unsigned)cases[ci].alg, (unsigned long)mode, (unsigned long)GetLastError());
                 CHECK(dlen == 48 && memcmp(buf, pt, 48) == 0, "CAPI roundtrip mismatch alg=0x%x mode=%lu", (unsigned)cases[ci].alg, (unsigned long)mode);
             }
+            /* Verify cached ctx stays clean after a bad-padding decrypt error */
+            if (cases[ci].alg == CALG_AES_128 && (mode == CRYPT_MODE_ECB || mode == CRYPT_MODE_CBC)) {
+                BYTE bad[32], okbuf[64];
+                memset(bad, 0xff, sizeof bad);
+                DWORD blen = 32;
+                CHECK(!CryptDecrypt(hk, 0, TRUE, 0, bad, &blen), "bad padding CryptDecrypt must fail mode=%lu", (unsigned long)mode);
+                memcpy(okbuf, pt, 32);
+                DWORD elen = 32;
+                CHECK(CryptEncrypt(hk, 0, TRUE, 0, okbuf, &elen, sizeof okbuf), "post-error CryptEncrypt mode=%lu", (unsigned long)mode);
+                DWORD dlen2 = elen;
+                CHECK(CryptDecrypt(hk, 0, TRUE, 0, okbuf, &dlen2) && dlen2 == 32 && memcmp(okbuf, pt, 32) == 0,
+                      "post-error CryptDecrypt recovery mode=%lu", (unsigned long)mode);
+            }
         }
         /* For RC2, verify KP_EFFECTIVE_KEYLEN invalidates cached ctx */
         if (cases[ci].alg == CALG_RC2) {
@@ -687,6 +700,85 @@ static void test_ph1_com_09_10_msxml(void)
             IXMLDOMSelection_Release(sel);
         }
         IXMLDOMNodeList_Release(nl);
+    }
+
+    /* Verify in-place CharData::put_data, CharData::replaceData (set16), and PI::put_data invalidate NodeList::matches cache */
+    {
+        BSTR xml2 = SysAllocString(L"<root><?pi old?><item>hello</item></root>");
+        VARIANT_BOOL ok2 = 0;
+        CHECK(IXMLDOMDocument2_loadXML(doc, xml2, &ok2) == S_OK && ok2 == VARIANT_TRUE, "MSXML load text/PI doc");
+        SysFreeString(xml2);
+
+        BSTR xp_it = SysAllocString(L"//item[.='hello']");
+        IXMLDOMNodeList *nl2 = NULL;
+        CHECK(IXMLDOMDocument2_selectNodes(doc, xp_it, &nl2) == S_OK && nl2 != NULL, "selectNodes item=hello");
+        SysFreeString(xp_it);
+        if (nl2) {
+            IXMLDOMSelection *sel2 = NULL;
+            IXMLDOMNode *item = NULL;
+            IXMLDOMNodeList_QueryInterface(nl2, &IID_IXMLDOMSelection_t, (void **)&sel2);
+            IXMLDOMNodeList_get_item(nl2, 0, &item);
+            if (sel2 && item) {
+                IXMLDOMNode *m = NULL;
+                CHECK(IXMLDOMSelection_matches(sel2, item, &m) == S_OK && m != NULL, "matches(item) initial hello");
+                if (m) { IXMLDOMNode_Release(m); m = NULL; }
+                IXMLDOMNode *txt_node = NULL;
+                CHECK(IXMLDOMNode_get_firstChild(item, &txt_node) == S_OK && txt_node != NULL, "item firstChild text");
+                if (txt_node) {
+                    IXMLDOMCharacterData *cd = NULL;
+                    static const IID IID_IXMLDOMCharacterData_t = { 0x2933bf84, 0x7b36, 0x11d2, { 0xb2,0x0e,0x00,0xc0,0x4f,0x98,0x3e,0x60 } };
+                    CHECK(IXMLDOMNode_QueryInterface(txt_node, &IID_IXMLDOMCharacterData_t, (void **)&cd) == S_OK && cd != NULL, "QI IXMLDOMCharacterData");
+                    if (cd) {
+                        BSTR w = SysAllocString(L"world");
+                        CHECK(IXMLDOMCharacterData_put_data(cd, w) == S_OK, "CharData::put_data world");
+                        SysFreeString(w);
+                        CHECK(IXMLDOMSelection_matches(sel2, item, &m) == S_FALSE && m == NULL, "matches(item) after put_data=world");
+                        if (m) { IXMLDOMNode_Release(m); m = NULL; }
+
+                        BSTR h = SysAllocString(L"hello");
+                        CHECK(IXMLDOMCharacterData_replaceData(cd, 0, 5, h) == S_OK, "CharData::replaceData hello");
+                        SysFreeString(h);
+                        CHECK(IXMLDOMSelection_matches(sel2, item, &m) == S_OK && m != NULL, "matches(item) after replaceData=hello");
+                        if (m) { IXMLDOMNode_Release(m); m = NULL; }
+                        IXMLDOMCharacterData_Release(cd);
+                    }
+                    IXMLDOMNode_Release(txt_node);
+                }
+            }
+            if (item) IXMLDOMNode_Release(item);
+            if (sel2) IXMLDOMSelection_Release(sel2);
+            IXMLDOMNodeList_Release(nl2);
+        }
+
+        BSTR xp_pi = SysAllocString(L"//processing-instruction('pi')[.='old']");
+        IXMLDOMNodeList *nl3 = NULL;
+        CHECK(IXMLDOMDocument2_selectNodes(doc, xp_pi, &nl3) == S_OK && nl3 != NULL, "selectNodes pi=old");
+        SysFreeString(xp_pi);
+        if (nl3) {
+            IXMLDOMSelection *sel3 = NULL;
+            IXMLDOMNode *pin = NULL;
+            IXMLDOMNodeList_QueryInterface(nl3, &IID_IXMLDOMSelection_t, (void **)&sel3);
+            IXMLDOMNodeList_get_item(nl3, 0, &pin);
+            if (sel3 && pin) {
+                IXMLDOMNode *m = NULL;
+                CHECK(IXMLDOMSelection_matches(sel3, pin, &m) == S_OK && m != NULL, "matches(pi) initial old");
+                if (m) { IXMLDOMNode_Release(m); m = NULL; }
+                IXMLDOMProcessingInstruction *pi = NULL;
+                static const IID IID_IXMLDOMPI_t = { 0x2933bf89, 0x7b36, 0x11d2, { 0xb2,0x0e,0x00,0xc0,0x4f,0x98,0x3e,0x60 } };
+                CHECK(IXMLDOMNode_QueryInterface(pin, &IID_IXMLDOMPI_t, (void **)&pi) == S_OK && pi != NULL, "QI IXMLDOMProcessingInstruction");
+                if (pi) {
+                    BSTR nv = SysAllocString(L"new");
+                    CHECK(IXMLDOMProcessingInstruction_put_data(pi, nv) == S_OK, "PI::put_data new");
+                    SysFreeString(nv);
+                    CHECK(IXMLDOMSelection_matches(sel3, pin, &m) == S_FALSE && m == NULL, "matches(pi) after put_data=new");
+                    if (m) { IXMLDOMNode_Release(m); m = NULL; }
+                    IXMLDOMProcessingInstruction_Release(pi);
+                }
+            }
+            if (pin) IXMLDOMNode_Release(pin);
+            if (sel3) IXMLDOMSelection_Release(sel3);
+            IXMLDOMNodeList_Release(nl3);
+        }
     }
     IXMLDOMDocument2_Release(doc);
 }

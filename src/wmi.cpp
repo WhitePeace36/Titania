@@ -588,10 +588,16 @@ static std::string dmi(const char *field)
         }
     }
     std::string val = tt_fp::dmi(field);
-    {
+    std::string val_copy;
+    if (tt::try_str_reserve(val_copy, val.size())) {
+        val_copy = val;
         tt::ScopedWrLock l(g_dmi_lock);
         if (!g_dmi_cache) g_dmi_cache = new (std::nothrow) std::unordered_map<std::string, std::string>();
-        if (g_dmi_cache && tt::try_hash_insert_probe(*g_dmi_cache)) (*g_dmi_cache)[key] = val;
+        if (g_dmi_cache) {
+            auto it = g_dmi_cache->find(key);
+            if (it != g_dmi_cache->end()) it->second = std::move(val_copy);
+            else if (tt::try_hash_insert_probe(*g_dmi_cache)) g_dmi_cache->emplace(std::move(key), std::move(val_copy));
+        }
     }
     return val;
 }
@@ -607,10 +613,16 @@ static std::string serial_or(const char *field, const char *salt)
         }
     }
     std::string val = tt_fp::serial_or(field, salt);
-    {
+    std::string val_copy;
+    if (tt::try_str_reserve(val_copy, val.size())) {
+        val_copy = val;
         tt::ScopedWrLock l(g_dmi_lock);
         if (!g_serial_cache) g_serial_cache = new (std::nothrow) std::unordered_map<std::string, std::string>();
-        if (g_serial_cache && tt::try_hash_insert_probe(*g_serial_cache)) (*g_serial_cache)[key] = val;
+        if (g_serial_cache) {
+            auto it = g_serial_cache->find(key);
+            if (it != g_serial_cache->end()) it->second = std::move(val_copy);
+            else if (tt::try_hash_insert_probe(*g_serial_cache)) g_serial_cache->emplace(std::move(key), std::move(val_copy));
+        }
     }
     return val;
 }

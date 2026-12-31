@@ -406,8 +406,15 @@ static DWORD own_thr_put(tt_thread *t, std::vector<BYTE> b, bool always_keep = f
     const bool fail = tt_proclist_sd_put(nullptr, 0, 0, tid, b) != 0;
     if (fail && !always_keep) return 1450;
     tt::ScopedLock l(objsd_lock);
-    self_thr_sds[t->serial] = std::move(b);
-    self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
+    auto it = self_thr_sds.find(t->serial);
+    if (it != self_thr_sds.end()) {
+        it->second = std::move(b);
+    } else if (tt::try_hash_insert_probe(self_thr_sds)) {
+        self_thr_sds.emplace(t->serial, std::move(b));
+        self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
+    } else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     return fail ? 1450 : 0;
 }
 void tt_thread_sd_erase(uint64_t serial)
@@ -1017,8 +1024,13 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
     if (tt_proclist_sd_get(nullptr, 0, 0, tid, &cur)) b = std::move(cur);
     else tt_proclist_sd_put(nullptr, 0, 0, tid, b);
     tt::ScopedLock l(objsd_lock);
-    self_thr_sds[t->serial] = std::move(b);
-    self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
+    auto it = self_thr_sds.find(t->serial);
+    if (it != self_thr_sds.end()) {
+        it->second = std::move(b);
+    } else if (tt::try_hash_insert_probe(self_thr_sds)) {
+        self_thr_sds.emplace(t->serial, std::move(b));
+        self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
+    }
 }
 /* Default unlabeled object (Medium IL 0x2000 or default_label, mic_policy) + impersonation & default-DACL checks. */
 static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired, DWORD eff, int tok_mode,

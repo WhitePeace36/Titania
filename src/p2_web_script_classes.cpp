@@ -10034,7 +10034,7 @@ public:
         {
             LiveSdShard &sh = live_sd_shard(self_key);
             tt::ScopedWrLock lk(sh.lock);
-            sh.set.insert(self_key);
+            if (tt::try_hash_insert_probe(sh.set)) sh.set.insert(self_key);
         }
         if (state_ && !state_->is_vbscript) {
             pthread_mutex_lock(&state_->mu);

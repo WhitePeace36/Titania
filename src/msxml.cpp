@@ -1282,7 +1282,11 @@ void wrapper_add(const void *w, NodeUnk *u, Document *d)
     WrapperShard &sh = wrapper_shard(w);
     tt::ScopedWrLock wl(sh.lock);
     if (!sh.map) sh.map = new (sh.map_buf) WrapperMap();
-    (*sh.map)[w] = { u, d };
+    if (sh.map) {
+        auto it = sh.map->find(w);
+        if (it != sh.map->end()) it->second = { u, d };
+        else if (tt::try_hash_insert_probe(*sh.map)) sh.map->emplace(w, std::make_pair(u, d));
+    }
 }
 void wrapper_remove(const void *w)
 {
@@ -3848,7 +3852,14 @@ static void rebind_subtree(xmlNodePtr root, Document *new_doc, std::vector<Docum
 template <class I> struct CharDataImpl : NodeImpl<I> {
     using NodeImpl<I>::NodeImpl;
     std::u16string data16() { BSTR b = bstr8n(content(this->node)); std::u16string s((const char16_t *)b, tt_SysStringLen(b)); tt_SysFreeString(b); return s; }
-    void set16(const std::u16string &s) { BSTR b = tt_alloc_bstr(s); std::string u = normalize_xml_lf(utf8(b)); tt_SysFreeString(b); xmlNodeSetContent(this->node, X(u)); }
+    void set16(const std::u16string &s)
+    {
+        BSTR b = tt_alloc_bstr(s);
+        std::string u = normalize_xml_lf(utf8(b));
+        tt_SysFreeString(b);
+        xmlNodeSetContent(this->node, X(u));
+        if (Document *doc_ = this->cur_doc()) { doc_->dom_gen++; doc_->dirty = true; }
+    }
     HRESULT WINAPI get_data(BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
@@ -3865,6 +3876,7 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
         LOCK;
         if (ends_markup(this->node->type, s)) return E_INVALIDARG;
         xmlNodeSetContent(this->node, X(s));
+        if (Document *doc_ = this->cur_doc()) { doc_->dom_gen++; doc_->dirty = true; }
         return S_OK;
     }
     HRESULT WINAPI get_length(LONG *n) override
@@ -3982,6 +3994,7 @@ struct PI : NodeImpl<IXMLDOMProcessingInstruction> {
         if (is_xml_pi(node)) return E_FAIL;   /* the <?xml?> declaration is fixed */
         if (ends_markup(XML_PI_NODE, s)) return E_INVALIDARG;
         xmlNodeSetContent(node, X(s));
+        if (Document *doc_ = cur_doc()) { doc_->dom_gen++; doc_->dirty = true; }
         return S_OK;
     }
 };
@@ -8367,6 +8380,7 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
         if (!ctx_n) ctx_n = (xmlNodePtr)d->xdoc;
         const std::string &eff_lang = has_sel_lang ? sel_lang_ovr : d->sel_lang;
         const std::string &eff_ns = has_sel_ns ? sel_ns_ovr : d->sel_ns;
+        bool matched = false;
         if (!match_cache_valid || match_cache_doc != d || match_cache_gen != d->dom_gen ||
             match_cache_ctx != ctx_n || match_cache_expr != sel_expr ||
             match_cache_lang != eff_lang || match_cache_ns != eff_ns) {
@@ -8379,18 +8393,35 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
             d->sel_lang = std::move(saved_lang);
             d->sel_ns = std::move(saved_ns);
             if (hr < 0) return hr;
+            const std::string &cur_lang = has_sel_lang ? sel_lang_ovr : d->sel_lang;
+            const std::string &cur_ns = has_sel_ns ? sel_ns_ovr : d->sel_ns;
+            match_cache_valid = false;
             match_cache_set.clear();
-            match_cache_set.reserve(v.size());
-            for (xmlNodePtr n : v) match_cache_set.insert(n);
-            match_cache_doc = d;
-            match_cache_gen = d->dom_gen;
-            match_cache_ctx = ctx_n;
-            match_cache_expr = sel_expr;
-            match_cache_lang = has_sel_lang ? sel_lang_ovr : d->sel_lang;
-            match_cache_ns = has_sel_ns ? sel_ns_ovr : d->sel_ns;
-            match_cache_valid = true;
+            bool cache_ok = tt::try_str_reserve(match_cache_expr, sel_expr.size()) &&
+                            tt::try_str_reserve(match_cache_lang, cur_lang.size()) &&
+                            tt::try_str_reserve(match_cache_ns, cur_ns.size());
+            for (xmlNodePtr n : v) {
+                if (n == target) matched = true;
+                if (cache_ok) {
+                    if (tt::try_hash_insert_probe(match_cache_set)) match_cache_set.insert(n);
+                    else cache_ok = false;
+                }
+            }
+            if (cache_ok) {
+                match_cache_doc = d;
+                match_cache_gen = d->dom_gen;
+                match_cache_ctx = ctx_n;
+                match_cache_expr = sel_expr;
+                match_cache_lang = cur_lang;
+                match_cache_ns = cur_ns;
+                match_cache_valid = true;
+            } else {
+                match_cache_set.clear();
+            }
+        } else {
+            matched = match_cache_set.count(target) != 0;
         }
-        if (match_cache_set.count(target)) {
+        if (matched) {
             res = (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d);
             found = true;
         }

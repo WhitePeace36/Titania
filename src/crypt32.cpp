@@ -143,6 +143,7 @@ struct store {
     std::unordered_map<Sha1Key, std::vector<context *>, Sha1Hash> cert_idx;
     std::unordered_map<uint64_t, std::vector<context *>> subj_idx;
     size_t custom_hash_count = 0;
+    size_t cert_unindexed_count = 0;
     size_t subj_unindexed_count = 0;
     uint64_t next_seq = 1;
     std::vector<sibling> sibs;
@@ -577,34 +578,39 @@ void cert_idx_insert_locked(store *s, context *c)
     if (c->d->type != CT_CERT) return;
     ctx_hash_20(c, c->idx_hash.b, false);
     c->custom_hash = memcmp(c->idx_hash.b, data_sha1(c->d), 20) != 0;
+    bool sha1_ok = false;
     auto it = s->cert_idx.find(c->idx_hash);
     if (it == s->cert_idx.end()) {
-        if (!tt::try_hash_insert_probe(s->cert_idx)) return;
-        it = s->cert_idx.emplace(c->idx_hash, std::vector<context *>{}).first;
+        if (tt::try_hash_insert_probe(s->cert_idx))
+            it = s->cert_idx.emplace(c->idx_hash, std::vector<context *>{}).first;
     }
-    auto &vec = it->second;
-    if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
-        if (vec.empty()) s->cert_idx.erase(it);
-        return;
-    }
-    if (!c->indexed) {
-        if (c->p) {
+    if (it != s->cert_idx.end() && tt::try_vec_grow(it->second, it->second.size() + 1u)) {
+        bool owners_ok = true;
+        if (!c->indexed && c->p) {
             tt::ScopedLock pl(c->p->lock);
-            if (!tt::try_vec_grow(c->p->idx_owners, c->p->idx_owners.size() + 1u)) {
-                if (vec.empty()) s->cert_idx.erase(it);
-                return;
-            }
-            c->p->idx_owners.push_back(c);
+            if (tt::try_vec_grow(c->p->idx_owners, c->p->idx_owners.size() + 1u))
+                c->p->idx_owners.push_back(c);
+            else
+                owners_ok = false;
         }
-        c->indexed = true;
+        if (owners_ok) {
+            c->indexed = true;
+            if (c->custom_hash) s->custom_hash_count++;
+            auto &vec = it->second;
+            if (vec.empty() || vec.back()->seq < c->seq) {
+                vec.push_back(c);
+            } else {
+                auto vit = std::lower_bound(vec.begin(), vec.end(), c->seq,
+                                            [](const context *x, uint64_t v) { return x->seq < v; });
+                vec.insert(vit, c);
+            }
+            sha1_ok = true;
+        }
     }
-    if (c->custom_hash) s->custom_hash_count++;
-    if (vec.empty() || vec.back()->seq < c->seq) {
-        vec.push_back(c);
-    } else {
-        auto vit = std::lower_bound(vec.begin(), vec.end(), c->seq,
-                                    [](const context *x, uint64_t v) { return x->seq < v; });
-        vec.insert(vit, c);
+    if (!sha1_ok) {
+        if (it != s->cert_idx.end() && it->second.empty()) s->cert_idx.erase(it);
+        c->custom_hash = false;
+        s->cert_unindexed_count++;
     }
     const CERT_INFO *ci = (const CERT_INFO *)c->d->info;
     uint64_t sh = 0;
@@ -634,16 +640,28 @@ void cert_idx_insert_locked(store *s, context *c)
 }
 void cert_idx_erase_locked(store *s, context *c)
 {
-    if (!c->indexed) return;
-    c->indexed = false;
-    if (c->custom_hash) { c->custom_hash = false; if (s->custom_hash_count) s->custom_hash_count--; }
-    auto it = s->cert_idx.find(c->idx_hash);
-    if (it != s->cert_idx.end()) {
-        auto &vec = it->second;
-        for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
-            if (*vit == c) { vec.erase(vit); break; }
+    if (c->d->type != CT_CERT) return;
+    if (c->indexed) {
+        c->indexed = false;
+        if (c->custom_hash) { c->custom_hash = false; if (s->custom_hash_count) s->custom_hash_count--; }
+        auto it = s->cert_idx.find(c->idx_hash);
+        if (it != s->cert_idx.end()) {
+            auto &vec = it->second;
+            for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+                if (*vit == c) { vec.erase(vit); break; }
+            }
+            if (vec.empty()) s->cert_idx.erase(it);
         }
-        if (vec.empty()) s->cert_idx.erase(it);
+        if (c->p) {
+            tt::ScopedLock pl(c->p->lock);
+            auto &v = c->p->idx_owners;
+            for (auto oit = v.begin(); oit != v.end(); ++oit) {
+                if (*oit == c) { v.erase(oit); break; }
+            }
+        }
+    } else {
+        c->custom_hash = false;
+        if (s->cert_unindexed_count) s->cert_unindexed_count--;
     }
     if (c->subj_indexed) {
         c->subj_indexed = false;
@@ -655,15 +673,8 @@ void cert_idx_erase_locked(store *s, context *c)
             }
             if (svec.empty()) s->subj_idx.erase(sit);
         }
-    } else if (c->d->type == CT_CERT && s->subj_unindexed_count) {
+    } else if (s->subj_unindexed_count) {
         s->subj_unindexed_count--;
-    }
-    if (c->p) {
-        tt::ScopedLock pl(c->p->lock);
-        auto &v = c->p->idx_owners;
-        for (auto oit = v.begin(); oit != v.end(); ++oit) {
-            if (*oit == c) { v.erase(oit); break; }
-        }
     }
 }
 void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
@@ -672,7 +683,6 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
         if (c->indexed) {
             c->indexed = false;
             c->custom_hash = false;
-            c->subj_indexed = false;
             if (c->p) {
                 tt::ScopedLock pl(c->p->lock);
                 auto &v = c->p->idx_owners;
@@ -681,6 +691,7 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
                 }
             }
         }
+        c->subj_indexed = false;
         c->in_store = false;
         if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
     }
@@ -688,6 +699,7 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
     s->cert_idx.clear();
     s->subj_idx.clear();
     s->custom_hash_count = 0;
+    s->cert_unindexed_count = 0;
     s->subj_unindexed_count = 0;
 }
 void cert_idx_reindex_props(cprops *p)
@@ -734,7 +746,7 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
                 if (add_ok_out) *add_ok_out = !s->readonly;
                 return ctx_addref(c);
             }
-            return nullptr;
+            if (!s->cert_unindexed_count) return nullptr;
         }
         tt::ScopedLock l(s->lock);
         for (context *c : s->items)
@@ -1877,7 +1889,11 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
         if ((flags & OPEN_EXISTING) && open_err == ERROR_FILE_NOT_FOUND) {
             tt::ScopedWrLock l(phys_lock);
             if (!phys_absent) phys_absent = new (std::nothrow) std::unordered_map<std::string, uint64_t>();
-            if (phys_absent && tt::try_hash_insert_probe(*phys_absent)) (*phys_absent)[k] = reg_gen;
+            if (phys_absent) {
+                auto it = phys_absent->find(k);
+                if (it != phys_absent->end()) it->second = reg_gen;
+                else if (tt::try_hash_insert_probe(*phys_absent)) phys_absent->emplace(std::move(k), reg_gen);
+            }
         }
         return nullptr;
     }
@@ -3494,7 +3510,7 @@ context *find_cert_by_sha1_rec(store *s, const Sha1Key &sha1, context *prev, boo
     bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
     if (s->kind != SK_COLLECTION) {
         tt::ScopedLock l(s->lock);
-        if (by_data_sha1 && s->custom_hash_count > 0) {
+        if ((by_data_sha1 && s->custom_hash_count > 0) || s->cert_unindexed_count > 0) {
             size_t pos = s->items.size();
             if (prev) {
                 auto it = std::lower_bound(s->items.begin(), s->items.end(), prev->seq,
@@ -3503,9 +3519,16 @@ context *find_cert_by_sha1_rec(store *s, const Sha1Key &sha1, context *prev, boo
             }
             while (pos > 0) {
                 context *c = s->items[--pos];
-                if (c->d->type == CT_CERT && (show_archived || !is_archived(c->p)) &&
-                    memcmp(data_sha1(c->d), sha1.b, 20) == 0)
-                    return need_ctx ? ctx_addref(c) : c;
+                if (c->d->type != CT_CERT || (!show_archived && is_archived(c->p))) continue;
+                bool match = false;
+                if (by_data_sha1) {
+                    match = memcmp(data_sha1(c->d), sha1.b, 20) == 0;
+                } else {
+                    BYTE hb[20];
+                    ctx_hash_20(c, hb, false);
+                    match = memcmp(hb, sha1.b, 20) == 0;
+                }
+                if (match) return need_ctx ? ctx_addref(c) : c;
             }
             return nullptr;
         }

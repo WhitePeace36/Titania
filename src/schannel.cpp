@@ -2015,6 +2015,17 @@ static EVP_MAC *sch_hmac_mac()
     if (!g_sch_hmac_mac.compare_exchange_strong(exp, m)) { EVP_MAC_free(m); m = exp; }
     return m;
 }
+static void sch_drop_mac(sch_ctx *c)
+{
+    if (c->ntlm_mac_ctx) { EVP_MAC_CTX_free(c->ntlm_mac_ctx); c->ntlm_mac_ctx = nullptr; }
+    ERR_clear_error();
+}
+static void sch_drop_ctr(sch_ctx *c)
+{
+    if (c->ntlm_ctr_ctx) { EVP_CIPHER_CTX_free(c->ntlm_ctr_ctx); c->ntlm_ctr_ctx = nullptr; }
+    c->ntlm_ctr_keyed = false;
+    ERR_clear_error();
+}
 static EVP_MAC_CTX *sch_ctx_mac(sch_ctx *c)
 {
     if (c->ntlm_mac_ctx) return c->ntlm_mac_ctx;
@@ -2031,10 +2042,16 @@ static EVP_CIPHER_CTX *sch_ctx_aes256_ctr(sch_ctx *c, const uint8_t iv[16])
         c->ntlm_ctr_keyed = false;
     }
     if (!c->ntlm_ctr_keyed) {
-        if (EVP_EncryptInit_ex(c->ntlm_ctr_ctx, EVP_aes_256_ctr(), nullptr, c->sign_key, iv) != 1) return nullptr;
+        if (EVP_EncryptInit_ex(c->ntlm_ctr_ctx, EVP_aes_256_ctr(), nullptr, c->sign_key, iv) != 1) {
+            sch_drop_ctr(c);
+            return nullptr;
+        }
         c->ntlm_ctr_keyed = true;
     } else {
-        if (EVP_EncryptInit_ex(c->ntlm_ctr_ctx, nullptr, nullptr, nullptr, iv) != 1) return nullptr;
+        if (EVP_EncryptInit_ex(c->ntlm_ctr_ctx, nullptr, nullptr, nullptr, iv) != 1) {
+            sch_drop_ctr(c);
+            return nullptr;
+        }
     }
     return c->ntlm_ctr_ctx;
 }
@@ -2048,8 +2065,9 @@ static EVP_MAC_CTX *hmac_new(const char *md, const uint8_t *key, size_t klen)
     return mctx;
 }
 
-static bool hmac_parts_reuse(EVP_MAC_CTX *mctx, const char *md, size_t olen, const uint8_t *key, size_t klen, byte_parts parts, uint8_t *out)
+static bool hmac_parts_reuse(sch_ctx *c, const char *md, size_t olen, const uint8_t *key, size_t klen, byte_parts parts, uint8_t *out)
 {
+    EVP_MAC_CTX *mctx = sch_ctx_mac(c);
     if (!mctx) return false;
     OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", (char *)md, 0), OSSL_PARAM_construct_end() };
     bool ok = EVP_MAC_init(mctx, key, klen, params) == 1;
@@ -2057,6 +2075,7 @@ static bool hmac_parts_reuse(EVP_MAC_CTX *mctx, const char *md, size_t olen, con
         if (ok && p.second) ok = EVP_MAC_update(mctx, (const unsigned char *)p.first, p.second) == 1;
     size_t mlen = 0;
     if (ok) ok = EVP_MAC_final(mctx, out, &mlen, olen) == 1 && mlen == olen;
+    if (!ok) sch_drop_mac(c);
     return ok;
 }
 
@@ -2198,7 +2217,7 @@ static bool nlmp_checksum(sch_ctx *c, const nlmp_dir &d, SecBufferDesc *m, uint8
     if (!mctx) return false;
     char md[] = "MD5";
     OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", md, 0), OSSL_PARAM_construct_end() };
-    if (EVP_MAC_init(mctx, d.sign, sizeof d.sign, params) != 1) return false;
+    if (EVP_MAC_init(mctx, d.sign, sizeof d.sign, params) != 1) { sch_drop_mac(c); return false; }
     uint8_t seq[4], mac[16];
     wr_le32(seq, d.seq);
     bool ok = EVP_MAC_update(mctx, seq, 4) == 1;
@@ -2210,6 +2229,7 @@ static bool nlmp_checksum(sch_ctx *c, const nlmp_dir &d, SecBufferDesc *m, uint8
     }
     size_t mlen = 0;
     if (ok) ok = EVP_MAC_final(mctx, mac, &mlen, sizeof mac) == 1 && mlen == sizeof mac;
+    if (!ok) sch_drop_mac(c);
     memcpy(cks, mac, 8);
     explicit_bzero(mac, sizeof mac);
     return ok;
@@ -3166,6 +3186,7 @@ static bool ntlm_compute_cipher_mac(sch_ctx *c, const uint8_t key[32], uint32_t 
     }
     size_t mlen = 0;
     if (ok) ok = EVP_MAC_final(mctx, out_mac, &mlen, 32) == 1 && mlen == 32;
+    if (!ok) sch_drop_mac(c);
     return ok;
 }
 
@@ -3241,7 +3262,7 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
     const char *dir = c->ntlm_server ? "S" : "C";
-    if (!hmac_parts_reuse(sch_ctx_mac(c), "SHA256", 32, c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
+    if (!hmac_parts_reuse(c, "SHA256", 32, c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
         return SEC_E_INTERNAL_ERROR;
     EVP_CIPHER_CTX *ec = sch_ctx_aes256_ctr(c, iv_full);
     explicit_bzero(iv_full, sizeof iv_full);
@@ -3259,7 +3280,7 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
             off += step;
         }
     }
-    if (ok) ok = EVP_EncryptFinal_ex(ec, nullptr, &outl) == 1;
+    if (!ok) sch_drop_ctr(c);
     uint8_t mac[32] = {};
     if (ok) ok = ntlm_compute_cipher_mac(c, c->sign_key, counter, seq, dir, &sd, mac);
     if (!ok) { explicit_bzero(mac, sizeof mac); return SEC_E_INVALID_TOKEN; }
@@ -3311,7 +3332,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     if (diff != 0) return SEC_E_MESSAGE_ALTERED;
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
-    if (!hmac_parts_reuse(sch_ctx_mac(c), "SHA256", 32, c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
+    if (!hmac_parts_reuse(c, "SHA256", 32, c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
         return SEC_E_INTERNAL_ERROR;
     EVP_CIPHER_CTX *dc = sch_ctx_aes256_ctr(c, iv_full);
     explicit_bzero(iv_full, sizeof iv_full);
@@ -3329,7 +3350,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
             off += step;
         }
     }
-    if (ok) ok = EVP_EncryptFinal_ex(dc, nullptr, &outl) == 1;
+    if (!ok) sch_drop_ctr(c);
     l.unlock();
     if (!ok) return SEC_E_MESSAGE_ALTERED;
     return data.store(s) ? SEC_E_OK : SEC_E_INVALID_TOKEN;
@@ -5009,6 +5030,7 @@ bool compute_sspi_mac(sch_ctx *c, const uint8_t key[32], ULONG seq, ULONG qop, S
     }
     size_t mlen = 0;
     if (ok) ok = EVP_MAC_final(mctx, out_mac, &mlen, 32) == 1 && mlen == 32;
+    if (!ok) sch_drop_mac(c);
     return ok;
 }
 } // namespace

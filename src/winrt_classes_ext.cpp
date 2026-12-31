@@ -21226,20 +21226,49 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     static void adopt_subtree_lock_locked(XmlDomNodeImpl *root, XmlDomLock *target, std::vector<XmlDomLock *> &old_locks)
     {
         if (!root || !target || root->dom_lock_ == target) return;
-        std::vector<XmlDomNodeImpl *> stk;
-        stk.push_back(root);
-        tt::ScopedWrLock wl(g_xml_lock_rw);
-        while (!stk.empty()) {
-            XmlDomNodeImpl *cur = stk.back();
-            stk.pop_back();
-            if (cur->dom_lock_ != target) {
-                target->addref();
-                XmlDomLock *old = cur->dom_lock_;
-                __atomic_store_n(&cur->dom_lock_, target, __ATOMIC_RELEASE);
-                if (old) old_locks.push_back(old);
+        /* Caller already holds root->dom_lock_->mu and target->mu: collect the subtree and
+         * pre-grow old_locks BEFORE acquiring g_xml_lock_rw so zero allocations occur under it. */
+        std::vector<XmlDomNodeImpl *> nodes;
+        nodes.push_back(root);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            XmlDomNodeImpl *cur = nodes[i];
+            for (auto *a : cur->attrs_) {
+                if (tt::try_vec_grow(nodes, nodes.size() + 1u)) nodes.push_back(a);
             }
-            for (auto *a : cur->attrs_) stk.push_back(a);
-            for (auto *c : cur->children_) stk.push_back(c);
+            for (auto *c : cur->children_) {
+                if (tt::try_vec_grow(nodes, nodes.size() + 1u)) nodes.push_back(c);
+            }
+        }
+        if (tt::try_vec_grow(old_locks, old_locks.size() + nodes.size())) {
+            tt::ScopedWrLock wl(g_xml_lock_rw);
+            for (XmlDomNodeImpl *cur : nodes) {
+                if (cur->dom_lock_ != target) {
+                    target->addref();
+                    XmlDomLock *old = cur->dom_lock_;
+                    __atomic_store_n(&cur->dom_lock_, target, __ATOMIC_RELEASE);
+                    if (old) old_locks.push_back(old);
+                }
+            }
+            return;
+        }
+        /* Extreme OOM fallback: swap in fixed stack batches and release old refs outside g_xml_lock_rw */
+        size_t idx = 0;
+        while (idx < nodes.size()) {
+            XmlDomLock *batch[64];
+            size_t nb = 0;
+            {
+                tt::ScopedWrLock wl(g_xml_lock_rw);
+                while (idx < nodes.size() && nb < 64) {
+                    XmlDomNodeImpl *cur = nodes[idx++];
+                    if (cur->dom_lock_ != target) {
+                        target->addref();
+                        XmlDomLock *old = cur->dom_lock_;
+                        __atomic_store_n(&cur->dom_lock_, target, __ATOMIC_RELEASE);
+                        if (old) batch[nb++] = old;
+                    }
+                }
+            }
+            for (size_t j = 0; j < nb; ++j) batch[j]->release();
         }
     }
 

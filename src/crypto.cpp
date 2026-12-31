@@ -1664,6 +1664,12 @@ static int capi_sym_slot(const capi_key *k, bool *rc2_cfb8)
     default: return -1;
     }
 }
+static void capi_drop_sym_ctx(capi_key *k, int dir)
+{
+    if (k->sym_ctx[dir]) { EVP_CIPHER_CTX_free(k->sym_ctx[dir]); k->sym_ctx[dir] = nullptr; }
+    k->sym_slot[dir] = -1;
+    ERR_clear_error();
+}
 static EVP_CIPHER_CTX *capi_key_ctx(capi_key *k, int slot, bool c_enc)
 {
     int dir = c_enc ? 1 : 0;
@@ -1696,7 +1702,7 @@ static EVP_CIPHER_CTX *capi_key_ctx(capi_key *k, int slot, bool c_enc)
         ok = EVP_CipherInit_ex(ctx, c, NULL, k->key.data(), NULL, c_enc) > 0;
     }
     ok = ok && EVP_CIPHER_CTX_set_padding(ctx, 0) > 0;
-    if (!ok) return nullptr;
+    if (!ok) { capi_drop_sym_ctx(k, dir); return nullptr; }
     k->sym_slot[dir] = slot;
     return ctx;
 }
@@ -1709,13 +1715,17 @@ static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
     int slot = capi_sym_slot(k, &rc2_cfb8);
     if (slot < 0) return false;
     bool c_enc = rc2_cfb8 ? true : enc;
+    int dir = c_enc ? 1 : 0;
     EVP_CIPHER_CTX *ctx = capi_key_ctx(k, slot, c_enc);
     if (!ctx) return false;
     if (rc2_cfb8) {
         for (DWORD i = 0; i < n; i++) {
             unsigned char ks[16];
             int l1 = 0;
-            if (EVP_CipherUpdate(ctx, ks, &l1, k->iv_cur, (int)bl) <= 0 || l1 != (int)bl) return false;
+            if (EVP_CipherUpdate(ctx, ks, &l1, k->iv_cur, (int)bl) <= 0 || l1 != (int)bl) {
+                capi_drop_sym_ctx(k, dir);
+                return false;
+            }
             unsigned char ct = enc ? (unsigned char)(d[i] ^ ks[0]) : d[i];
             d[i] ^= ks[0];
             memmove(k->iv_cur, k->iv_cur + 1, bl - 1);
@@ -1734,13 +1744,9 @@ static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
         if (ok) total += (uint64_t)l;
         off += step;
     }
-    if (ok) {
-        int l2 = 0;
-        ok = EVP_CipherFinal_ex(ctx, d + total, &l2) > 0 && l2 >= 0;
-        if (ok) total += (uint64_t)l2;
-    }
     ok = ok && total == (uint64_t)n;
     if (ok && k->mode != 2) ok = EVP_CIPHER_CTX_get_updated_iv(ctx, k->iv_cur, bl) > 0;
+    if (!ok) capi_drop_sym_ctx(k, dir);
     return ok;
 }
 static void sym_reset(capi_key *k) { memcpy(k->iv_cur, k->iv, sizeof k->iv); k->rc4_ready = false; }

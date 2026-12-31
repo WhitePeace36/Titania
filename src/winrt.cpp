@@ -141,9 +141,9 @@ static WinrtClassHT *winrt_class_ht_get()
     size_t cap = 16;
     while (cap < count * 2 + 1) cap <<= 1;
     auto *nht = new (std::nothrow) WinrtClassHT();
-    if (!nht) return ht;
+    if (!nht) return nullptr;
     nht->slots = new (std::nothrow) WinrtClassHT::Slot[cap]();
-    if (!nht->slots) { delete nht; return ht; }
+    if (!nht->slots) { delete nht; return nullptr; }
     nht->head = head;
     nht->mask = cap - 1;
     for (tt_winrt_class *c = head; c; c = c->next) {
