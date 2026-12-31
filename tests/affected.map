@@ -27564,3 +27564,7 @@ src/ole32_ole.cpp                      ^test_ph1_abi_p3_ole_1440\b
 src/rpcrt4.cpp                         ^test_ph1_abi_p3_ole_1440\b
 src/dcomp.cpp                          ^test_ph1_abi_p3_ole_1440\b
 tests/test_ph1_abi_p3_ole_1440.c       ^test_ph1_abi_p3_ole_1440\b
+src/file_map.cpp                       ^test_ph1_ion_p3_scale_1440\b
+src/registry.cpp                       ^test_ph1_ion_p3_scale_1440\b
+src/dnsapi.cpp                         ^test_ph1_ion_p3_scale_1440\b
+tests/test_ph1_ion_p3_scale_1440.c     ^test_ph1_ion_p3_scale_1440\b

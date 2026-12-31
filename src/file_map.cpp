@@ -549,9 +549,9 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
     return o;
 }
 /* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
- * CreateFileMapping handle stays open (even after the original file handle is closed). */
-alignas(64) static tt::FastRwLock file_map_lock;
-struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; };
+ * CreateFileMapping handle stays open (even after the original file handle is closed).
+ * Sharded into 16 cache-line-aligned (dev, ino) shards so parallel CreateFile calls don't bounce a global rwlock. */
+struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; tt_share *mark; uint64_t gen; };
 struct fm_dev_ino {
     dev_t dev; ino_t ino;
     bool operator==(const fm_dev_ino &o) const { return dev == o.dev && ino == o.ino; }
@@ -562,9 +562,28 @@ struct fm_dev_ino_hash {
         return (size_t)(h ^ (h >> 32));
     }
 };
-static std::unordered_map<fm_dev_ino, std::vector<file_map_rec>, fm_dev_ino_hash> file_map_by_ino;
 struct fm_file { fm_dev_ino key; tt_share *mark; uint64_t gen; bool is_image; };   /* mark: cross-process share hold (SEC_FILE: B_MAPPED; SEC_IMAGE: IMAGE_BYTES + B_MAPPED) */
-static std::unordered_map<tt_object *, fm_file> file_map_by_obj;
+static constexpr size_t FILE_MAP_SHARDS = 16;
+struct alignas(64) FileMapInoShard {
+    tt::FastRwLock lock;
+    uint32_t count = 0;
+    std::unordered_map<fm_dev_ino, std::vector<file_map_rec>, fm_dev_ino_hash> by_ino;
+};
+struct alignas(64) FileMapObjShard {
+    tt::FastRwLock lock;
+    std::unordered_map<tt_object *, fm_file> by_obj;
+};
+/* Lock order whenever both are taken: FileMapObjShard::lock before FileMapInoShard::lock. */
+static FileMapInoShard file_map_ino_shards[FILE_MAP_SHARDS];
+static FileMapObjShard file_map_obj_shards[FILE_MAP_SHARDS];
+static inline size_t fm_ino_shard(const fm_dev_ino &k)
+{
+    return fm_dev_ino_hash{}(k) & (FILE_MAP_SHARDS - 1u);
+}
+static inline size_t fm_obj_shard(const tt_object *o)
+{
+    return (size_t)((((uint64_t)(uintptr_t)o * 0x9e3779b97f4a7c15ULL) >> 60) & (FILE_MAP_SHARDS - 1u));
+}
 static constexpr size_t FILE_MAP_SLOTS = 256;
 alignas(64) static uint32_t file_map_count = 0;
 static uint64_t file_map_add_gen = 0;
@@ -584,26 +603,31 @@ static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *
     const bool img = (prot & 0x1000000u /* SEC_IMAGE */) != 0;
     tt_map_hold dmark(!data_file(prot) ? nullptr : early ? std::exchange(*early, nullptr) : tt_share_map(st.st_dev, st.st_ino));
     tt_img_hold imark(img ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr);
-    tt::ScopedFastWrLock l(file_map_lock);
-    if (file_map_by_obj.count(o)) return;
-    auto bit = file_map_by_ino.find(key);
+    auto &osh = file_map_obj_shards[fm_obj_shard(o)];
+    auto &ish = file_map_ino_shards[fm_ino_shard(key)];
+    tt::ScopedFastWrLock ol(osh.lock);
+    if (osh.by_obj.count(o)) return;
+    tt::ScopedFastWrLock il(ish.lock);
+    auto bit = ish.by_ino.find(key);
     bool created_ino = false;
-    if (bit == file_map_by_ino.end()) {
-        if (!tt::try_hash_insert_probe(file_map_by_ino)) return;
-        bit = file_map_by_ino.emplace(key, std::vector<file_map_rec>()).first;
+    if (bit == ish.by_ino.end()) {
+        if (!tt::try_hash_insert_probe(ish.by_ino)) return;
+        bit = ish.by_ino.emplace(key, std::vector<file_map_rec>()).first;
         created_ino = true;
     }
     if (!tt::try_vec_grow(bit->second, bit->second.size() + 1u)) {
-        if (created_ino) file_map_by_ino.erase(bit);
+        if (created_ino) ish.by_ino.erase(bit);
         return;
     }
-    if (!tt::try_hash_insert_probe(file_map_by_obj)) {
-        if (created_ino) file_map_by_ino.erase(bit);
+    if (!tt::try_hash_insert_probe(osh.by_obj)) {
+        if (created_ino) ish.by_ino.erase(bit);
         return;
     }
     uint64_t gen = __atomic_add_fetch(&file_map_add_gen, 1u, __ATOMIC_ACQ_REL);
-    bit->second.push_back({ o, st.st_dev, st.st_ino, prot });
-    file_map_by_obj.emplace(o, fm_file{ key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), gen, img });
+    tt_share *mark = img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr);
+    bit->second.push_back({ o, st.st_dev, st.st_ino, prot, mark, gen });
+    osh.by_obj.emplace(o, fm_file{ key, mark, gen, img });
+    __atomic_add_fetch(&ish.count, 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&file_map_slots[file_map_slot(o)], 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
@@ -625,20 +649,31 @@ void tt_file_map_untrack(tt_object *o)
         !__atomic_load_n(&file_map_slots[file_map_slot(o)], __ATOMIC_ACQUIRE)) return;
     tt_map_hold dmark;
     tt_img_hold imark;
-    tt::ScopedFastWrLock l(file_map_lock);
-    auto oit = file_map_by_obj.find(o);
-    if (oit == file_map_by_obj.end()) return;
+    auto &osh = file_map_obj_shards[fm_obj_shard(o)];
+    tt::ScopedFastWrLock ol(osh.lock);
+    auto oit = osh.by_obj.find(o);
+    if (oit == osh.by_obj.end()) return;
+    fm_dev_ino key = oit->second.key;
     if (oit->second.is_image) imark.s = oit->second.mark;
     else dmark.s = oit->second.mark;
-    auto bit = file_map_by_ino.find(oit->second.key);
-    if (bit != file_map_by_ino.end()) {
-        auto &v = bit->second;
-        for (size_t i = 0; i < v.size(); i++) {
-            if (v[i].obj == o) { v[i] = v.back(); v.pop_back(); break; }
+    {
+        auto &ish = file_map_ino_shards[fm_ino_shard(key)];
+        tt::ScopedFastWrLock il(ish.lock);
+        auto bit = ish.by_ino.find(key);
+        if (bit != ish.by_ino.end()) {
+            auto &v = bit->second;
+            for (size_t i = 0; i < v.size(); i++) {
+                if (v[i].obj == o) {
+                    v[i] = v.back();
+                    v.pop_back();
+                    __atomic_sub_fetch(&ish.count, 1u, __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+            if (v.empty()) ish.by_ino.erase(bit);
         }
-        if (v.empty()) file_map_by_ino.erase(bit);
     }
-    file_map_by_obj.erase(oit);
+    osh.by_obj.erase(oit);
     __atomic_sub_fetch(&file_map_slots[file_map_slot(o)], 1u, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
@@ -651,8 +686,9 @@ static tt_share *view_mark(tt_object *o, int fd)
         !__atomic_load_n(&file_map_slots[file_map_slot(o)], __ATOMIC_ACQUIRE)) return nullptr;
     tt_share *s = nullptr;   /* (stays while the caller has the section) */
     {
-        tt::ScopedFastRdLock l(file_map_lock);
-        if (auto it = file_map_by_obj.find(o); it != file_map_by_obj.end()) s = it->second.mark;
+        auto &osh = file_map_obj_shards[fm_obj_shard(o)];
+        tt::ScopedFastRdLock l(osh.lock);
+        if (auto it = osh.by_obj.find(o); it != osh.by_obj.end()) s = it->second.mark;
     }
     return s ? tt_share_map(s) : nullptr;
 }
@@ -660,9 +696,12 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 {
     (void)disp;
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return 0;
-    tt::ScopedFastRdLock l(file_map_lock);
-    auto it = file_map_by_ino.find({ dev, ino });
-    if (it == file_map_by_ino.end()) return 0;
+    fm_dev_ino key{ dev, ino };
+    auto &sh = file_map_ino_shards[fm_ino_shard(key)];
+    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return 0;
+    tt::ScopedFastRdLock l(sh.lock);
+    auto it = sh.by_ino.find(key);
+    if (it == sh.by_ino.end()) return 0;
     for (const auto &m : it->second) {
         if (m.prot & 0x1000000u /* SEC_IMAGE */) {
             if (rights & 2u /* FILE_WRITE_DATA */) return 32 /* ERROR_SHARING_VIOLATION */;
@@ -681,9 +720,12 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 bool tt_file_map_has_section(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedFastRdLock l(file_map_lock);
-    auto it = file_map_by_ino.find({ dev, ino });
-    if (it == file_map_by_ino.end()) return false;
+    fm_dev_ino key{ dev, ino };
+    auto &sh = file_map_ino_shards[fm_ino_shard(key)];
+    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedFastRdLock l(sh.lock);
+    auto it = sh.by_ino.find(key);
+    if (it == sh.by_ino.end()) return false;
     for (const auto &m : it->second) {
         if (!(m.prot & 0x1000000u)) return true;
     }
@@ -692,9 +734,12 @@ bool tt_file_map_has_section(dev_t dev, ino_t ino)
 bool tt_file_map_has_image_section(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedFastRdLock l(file_map_lock);
-    auto it = file_map_by_ino.find({ dev, ino });
-    if (it == file_map_by_ino.end()) return false;
+    fm_dev_ino key{ dev, ino };
+    auto &sh = file_map_ino_shards[fm_ino_shard(key)];
+    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedFastRdLock l(sh.lock);
+    auto it = sh.by_ino.find(key);
+    if (it == sh.by_ino.end()) return false;
     for (const auto &m : it->second) {
         if (m.prot & 0x1000000u) return true;
     }
@@ -885,15 +930,16 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (S_ISREG(st.st_mode)) {
             bool need_restat = true;
             if (__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) {
-                tt::ScopedFastRdLock l(file_map_lock);
-                auto it = file_map_by_ino.find({ st.st_dev, st.st_ino });
-                if (it != file_map_by_ino.end()) {
-                    for (const auto &m : it->second) {
-                        if (!data_file(m.prot)) continue;
-                        auto oit = file_map_by_obj.find(m.obj);
-                        if (oit != file_map_by_obj.end() && oit->second.mark) {
-                            early.s = tt_share_map(oit->second.mark);
-                            if (oit->second.gen <= gen0) need_restat = false;
+                fm_dev_ino key{ st.st_dev, st.st_ino };
+                auto &sh = file_map_ino_shards[fm_ino_shard(key)];
+                if (__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) {
+                    tt::ScopedFastRdLock l(sh.lock);
+                    auto it = sh.by_ino.find(key);
+                    if (it != sh.by_ino.end()) {
+                        for (const auto &m : it->second) {
+                            if (!data_file(m.prot) || !m.mark) continue;
+                            early.s = tt_share_map(m.mark);
+                            if (m.gen <= gen0) need_restat = false;
                             break;
                         }
                     }

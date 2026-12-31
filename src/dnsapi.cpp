@@ -3393,7 +3393,8 @@ std::vector<reg_op *> sd_active_regs;
 std::vector<browse_op *> sd_active_browses;
 std::vector<resolve_op *> sd_active_resolves;
 std::vector<mdns_query_op *> sd_active_queries;
-std::vector<cached_rr> sd_remote_cache;
+std::unordered_map<std::string, std::vector<cached_rr>> sd_remote_cache;
+int64_t sd_remote_cache_min_exp_ms = INT64_MAX;
 struct SdPinSet {
     std::vector<browse_op *> b;
     std::vector<mdns_query_op *> q;
@@ -3833,10 +3834,12 @@ bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool 
             if (want_v4 && svc.has_eff_ip4) add_v4(svc.eff_ip4);
             if (want_v6 && svc.has_eff_ip6) add_v6(svc.eff_ip6);
         }
-        for (const cached_rr &c : sd_remote_cache) {
-            if (c.expires_ms <= now || c.rr.canon_owner != canon) continue;
-            if (want_v4 && c.rr.type == T_A_) add_v4(c.rr.ip4);
-            if (want_v6 && c.rr.type == T_AAAA_) add_v6(c.rr.ip6);
+        if (auto it = sd_remote_cache.find(canon); it != sd_remote_cache.end()) {
+            for (const cached_rr &c : it->second) {
+                if (c.expires_ms <= now) continue;
+                if (want_v4 && c.rr.type == T_A_) add_v4(c.rr.ip4);
+                if (want_v6 && c.rr.type == T_AAAA_) add_v6(c.rr.ip6);
+            }
         }
     }
     if (!v4_out.empty() || !v6_out.empty()) return true;
@@ -4257,22 +4260,24 @@ DNS_SERVICE_INSTANCE_ *build_instance_from_cache_locked(const std::string &canon
 {
     const mdns_rr *srv = nullptr;
     const mdns_rr *txt = nullptr;
-    for (const cached_rr &c : sd_remote_cache) {
-        if (c.expires_ms <= now) continue;
-        if (c.rr.canon_owner != canon_inst) continue;
-        if (c.rr.type == T_SRV_) srv = &c.rr;
-        else if (c.rr.type == T_TXT_) txt = &c.rr;
+    if (auto it = sd_remote_cache.find(canon_inst); it != sd_remote_cache.end()) {
+        for (const cached_rr &c : it->second) {
+            if (c.expires_ms <= now) continue;
+            if (c.rr.type == T_SRV_) srv = &c.rr;
+            else if (c.rr.type == T_TXT_) txt = &c.rr;
+        }
     }
     if (!srv) return nullptr;
 
     std::string canon_host = canon_dns_name(srv->target);
     const mdns_rr *rec_a = nullptr;
     const mdns_rr *rec_aaaa = nullptr;
-    for (const cached_rr &c : sd_remote_cache) {
-        if (c.expires_ms <= now) continue;
-        if (c.rr.canon_owner != canon_host) continue;
-        if (c.rr.type == T_A_ && !rec_a) rec_a = &c.rr;
-        else if (c.rr.type == T_AAAA_ && !rec_aaaa) rec_aaaa = &c.rr;
+    if (auto it = sd_remote_cache.find(canon_host); it != sd_remote_cache.end()) {
+        for (const cached_rr &c : it->second) {
+            if (c.expires_ms <= now) continue;
+            if (c.rr.type == T_A_ && !rec_a) rec_a = &c.rr;
+            else if (c.rr.type == T_AAAA_ && !rec_aaaa) rec_aaaa = &c.rr;
+        }
     }
     if (require_addr && !rec_a && !rec_aaaa) {
         if (missing_host) *missing_host = srv->target;
@@ -4308,8 +4313,30 @@ DNS_SERVICE_INSTANCE_ *build_instance_from_cache_locked(const std::string &canon
     return instance_from_service(svc, false);
 }
 
+void sd_remote_cache_sweep_locked(int64_t now)
+{
+    int64_t next_min = INT64_MAX;
+    for (auto it = sd_remote_cache.begin(); it != sd_remote_cache.end(); ) {
+        auto &v = it->second;
+        size_t cw = 0;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i].expires_ms > now) {
+                if (v[i].expires_ms < next_min) next_min = v[i].expires_ms;
+                if (cw != i) v[cw] = std::move(v[i]);
+                cw++;
+            }
+        }
+        v.erase(v.begin() + (ptrdiff_t)cw, v.end());
+        if (v.empty()) it = sd_remote_cache.erase(it);
+        else ++it;
+    }
+    sd_remote_cache_min_exp_ms = next_min;
+}
+
 void update_remote_cache_locked(const mdns_rr &rr, int64_t now)
 {
+    if (now >= sd_remote_cache_min_exp_ms)
+        sd_remote_cache_sweep_locked(now);
     auto matches_key = [&](const mdns_rr &a, const mdns_rr &b) {
         if (a.type != b.type || a.canon_owner != b.canon_owner) return false;
         if (a.type == T_PTR_) return canon_dns_name(a.target) == canon_dns_name(b.target);
@@ -4317,18 +4344,41 @@ void update_remote_cache_locked(const mdns_rr &rr, int64_t now)
         if (a.type == T_AAAA_) return memcmp(a.ip6, b.ip6, 16) == 0;
         return true; /* SRV, TXT are unique per owner */
     };
-    size_t cw = 0;
-    for (size_t i = 0; i < sd_remote_cache.size(); i++) {
-        if (sd_remote_cache[i].expires_ms > now && !matches_key(sd_remote_cache[i].rr, rr)) {
-            if (cw != i) sd_remote_cache[cw] = std::move(sd_remote_cache[i]);
-            cw++;
+    auto it = sd_remote_cache.find(rr.canon_owner);
+    if (it != sd_remote_cache.end()) {
+        auto &v = it->second;
+        size_t cw = 0;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i].expires_ms > now && !matches_key(v[i].rr, rr)) {
+                if (cw != i) v[cw] = std::move(v[i]);
+                cw++;
+            }
         }
+        v.erase(v.begin() + (ptrdiff_t)cw, v.end());
+        if (rr.ttl == 0) {
+            if (v.empty()) sd_remote_cache.erase(it);
+            return; /* TTL=0 goodbye removes record from cache */
+        }
+    } else if (rr.ttl == 0) {
+        return;
     }
-    sd_remote_cache.erase(sd_remote_cache.begin() + (ptrdiff_t)cw, sd_remote_cache.end());
-    if (rr.ttl == 0) return; /* TTL=0 goodbye removes record from cache */
-    if (!tt::try_vec_grow(sd_remote_cache, sd_remote_cache.size() + 1)) return;
+    size_t rr_bytes = rr.owner.size() + rr.canon_owner.size() + rr.target.size() +
+                      rr.txts.size() * sizeof(std::string) + 128u;
+    for (const std::string &t : rr.txts) {
+        if (__builtin_add_overflow(rr_bytes, t.size() + 32u, &rr_bytes)) return;
+    }
+    if (it == sd_remote_cache.end()) {
+        if (!tt::try_hash_insert_probe(sd_remote_cache, rr.canon_owner.size() + 64u)) return;
+        it = sd_remote_cache.emplace(rr.canon_owner, std::vector<cached_rr>()).first;
+    }
+    if (!tt::try_vec_grow(it->second, it->second.size() + 1u) || !tt::try_alloc_probe(rr_bytes)) {
+        if (it->second.empty()) sd_remote_cache.erase(it);
+        return;
+    }
     int64_t ttl_ms = (int64_t)(rr.ttl > 7200 ? 7200 : rr.ttl) * 1000;
-    sd_remote_cache.push_back(cached_rr{ now + ttl_ms, rr });
+    int64_t exp = now + ttl_ms;
+    it->second.push_back(cached_rr{ exp, rr });
+    if (exp < sd_remote_cache_min_exp_ms) sd_remote_cache_min_exp_ms = exp;
 }
 
 bool rr_is_local_echo_locked(const mdns_rr &rr)
@@ -5361,17 +5411,21 @@ static WINAPI DWORD tt_DnsServiceDeRegister(DNS_SERVICE_REGISTER_REQUEST_ *pRequ
         removed = std::move(sd_reg_services[found]);
         sd_reg_services.erase(sd_reg_services.begin() + (long)found);
         /* Purge any cached records for this service instance so subsequent resolves cannot see stale entries. */
-        size_t cw = 0;
-        for (size_t i = 0; i < sd_remote_cache.size(); i++) {
-            const mdns_rr &rr = sd_remote_cache[i].rr;
-            bool match = (rr.canon_owner == removed.canon_instance) ||
-                         (rr.type == T_PTR_ && canon_dns_name(rr.target) == removed.canon_instance);
-            if (!match) {
-                if (cw != i) sd_remote_cache[cw] = std::move(sd_remote_cache[i]);
-                cw++;
+        sd_remote_cache.erase(removed.canon_instance);
+        for (auto it = sd_remote_cache.begin(); it != sd_remote_cache.end(); ) {
+            auto &v = it->second;
+            size_t cw = 0;
+            for (size_t i = 0; i < v.size(); i++) {
+                const mdns_rr &rr = v[i].rr;
+                if (!(rr.type == T_PTR_ && canon_dns_name(rr.target) == removed.canon_instance)) {
+                    if (cw != i) v[cw] = std::move(v[i]);
+                    cw++;
+                }
             }
+            v.erase(v.begin() + (ptrdiff_t)cw, v.end());
+            if (v.empty()) it = sd_remote_cache.erase(it);
+            else ++it;
         }
-        sd_remote_cache.erase(sd_remote_cache.begin() + (ptrdiff_t)cw, sd_remote_cache.end());
         bool any_other_type = has_service_of_type_locked(removed.canon_type, 0);
         goodbye_pkt = build_mdns_response_pkt(removed, 0, !any_other_type); /* RFC 6762 §10.1 goodbye (TTL=0) */
 

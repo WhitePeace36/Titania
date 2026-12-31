@@ -205,7 +205,7 @@ struct Value {
     u16 name;
     DWORD type = REG_NONE;
     std::vector<uint8_t> data;
-    uint32_t seq = 0;                    /* its place among the key's values: the order they were made in (RegEnumValue) */
+    uint64_t seq = 0;                    /* its place among the key's values: the order they were made in (RegEnumValue) */
 };
 
 uint64_t next_tracked_map_id()
@@ -236,7 +236,10 @@ struct TrackedMap {
     uint64_t gen = 0;
     const T *gone_item = nullptr;        /* the entry whose erase made gen gone_gen (EnumCache) */
     uint64_t gone_gen = 0;
-    uint32_t seq = 0;                    /* the newest Value's */
+    const T *added_item = nullptr;       /* the entry whose insert made gen added_gen (EnumCache) */
+    uint64_t added_gen = 0;
+    uint64_t append_base_gen = 0;        /* monotonic-append floor: no delete/reorder since this gen */
+    uint64_t seq = 0;                    /* the newest Value's */
 
     bool empty() const { return m.empty(); }
     size_t size() const { return m.size(); }
@@ -254,6 +257,7 @@ struct TrackedMap {
         else { hw_name = std::max(hw_name, (uint32_t)x->name.size()); hw_more = std::max(hw_more, (uint32_t)x->cls.size()); }
     }
     void gone() { if (m.empty()) hw_name = hw_more = 0; }
+    void reset_tracking() { append_base_gen = ++gen; gone_item = nullptr; added_item = nullptr; gone_gen = added_gen = 0; }
 
     std::optional<T> set(const u16 &k, T v)   /* what it replaced (put_back) */
     {
@@ -265,14 +269,17 @@ struct TrackedMap {
         }
         if (!made) old = std::move(it->second);
         it->second = std::move(v);
-        if (made) gen++;                 /* (else the same entry at the same place) */
+        if (made) {
+            gen++;                       /* (else the same entry at the same place) */
+            if constexpr (std::is_same_v<T, Value>) { added_gen = gen; added_item = &it->second; }
+        }
         return old;
     }
     std::optional<T> take(const u16 &k)
     {
         auto it = m.find(k);
         if (it == m.end()) return {};
-        gone_gen = ++gen; gone_item = &it->second; keep(it->second);
+        gone_gen = ++gen; gone_item = &it->second; append_base_gen = gen; keep(it->second);
         std::optional<T> old = std::move(it->second);
         m.erase(it); gone();
         return old;
@@ -282,7 +289,7 @@ struct TrackedMap {
     {
         if (old) m[k] = std::move(*old);
         else m.erase(k);
-        gen++; gone();
+        append_base_gen = ++gen; gone();
     }
     size_t erase(const u16 &k)
     {
@@ -291,14 +298,15 @@ struct TrackedMap {
         erase(it);
         return 1;
     }
-    auto erase(typename Map::const_iterator it) { gone_gen = ++gen; gone_item = &it->second; keep(it->second); auto r = m.erase(it); gone(); return r; }
-    void clear() { if (!m.empty()) { m.clear(); gen++; } gone(); }
-    void assign(const TrackedMap &o) { m = o.m; seq = o.seq; hw_name = o.hw_name; hw_more = o.hw_more; gen++; }
+    auto erase(typename Map::const_iterator it) { gone_gen = ++gen; gone_item = &it->second; append_base_gen = gen; keep(it->second); auto r = m.erase(it); gone(); return r; }
+    void clear() { if (!m.empty()) { m.clear(); append_base_gen = ++gen; } gone(); }
+    void assign(const TrackedMap &o) { m = o.m; seq = o.seq; hw_name = o.hw_name; hw_more = o.hw_more; append_base_gen = ++gen; }
 };
 /* a key's values as RegEnumValue lists them */
 std::vector<const Value *> in_order(const TrackedMap<Value> &m)
 {
     std::vector<const Value *> r;
+    if (!tt::try_vec_grow(r, m.size())) return r;
     for (auto &v : m) r.push_back(&v.second);
     std::sort(r.begin(), r.end(), [](const Value *a, const Value *b) { return a->seq < b->seq; });
     return r;
@@ -2495,7 +2503,7 @@ void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's vo
         if (it == live->children.end()) {
             Key *k = c->second;
             set_parent(k, live);
-            live->children.m.insert(fresh->children.m.extract(c++)); live->children.gen++;
+            live->children.m.insert(fresh->children.m.extract(c++)); live->children.reset_tracking();
             notify(live, NOTIFY_NAME);
             adopt(k, live->hive, (uint16_t)(live->depth + 1));
             continue;
@@ -6679,7 +6687,7 @@ struct EnumCache {
     };
     struct alignas(64) Shard {
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-        Slot ways[2];
+        Slot ways[8];
         uint64_t clock = 0;
     };
     Shard shards[16];
@@ -6698,29 +6706,72 @@ struct EnumCache {
         uint64_t h = ida ^ (idb * 0x9E3779B97F4A7C15ULL);
         Shard &sh = shards[(h ^ (h >> 4)) & 15u];
         tt::ScopedLock ecl(sh.mu);
-        Slot *hit = nullptr, *victim = &sh.ways[0], *before = nullptr;
+        Slot *hit = nullptr, *victim = &sh.ways[0], *same = nullptr;
         for (auto &s : sh.ways) {
-            if (s.ida == ida && s.idb == idb && s.ga == ga && s.gb == gb) { hit = &s; break; }
-            if (!b && s.ida == ida && !s.idb && s.ga + 1 == ga && a.gone_gen == ga) before = &s;
+            if (s.ida == ida && s.idb == idb) {
+                if (s.ga == ga && s.gb == gb) { hit = &s; break; }
+                same = &s;
+            }
             if (s.stamp < victim->stamp) victim = &s;
         }
-        /* one entry went: the list without it (bug: a program that deletes value after value had the rest sorted each time) */
-        if (!hit && before) {
-            auto it = std::find(before->items.begin(), before->items.end(), a.gone_item);
-            if (it != before->items.end()) { before->items.erase(it); before->ga = ga; hit = before; }
+        /* incremental updates for single-map mutations: avoids O(V log V) re-sort on interleaved writes/deletes */
+        if (!hit && !b && same) {
+            if (same->ga + 1 == ga && a.gone_gen == ga) {
+                auto it = std::find(same->items.begin(), same->items.end(), a.gone_item);
+                if (it != same->items.end()) { same->items.erase(it); same->ga = ga; hit = same; }
+            } else if constexpr (std::is_same_v<T, Value>) {
+                if (same->ga + 1 == ga && a.added_gen == ga && a.added_item &&
+                    same->items.size() + 1 == a.size() &&
+                    (same->items.empty() || a.added_item->seq > same->items.back()->seq)) {
+                    if (!tt::try_vec_grow(same->items, same->items.size() + 1u)) {
+                        if (count) *count = 0;
+                        return nullptr;
+                    }
+                    same->items.push_back(a.added_item);
+                    same->ga = ga;
+                    hit = same;
+                } else if (same->ga < ga && a.append_base_gen <= same->ga && a.size() >= same->items.size()) {
+                    const uint64_t last_seq = same->items.empty() ? 0 : same->items.back()->seq;
+                    const size_t old_n = same->items.size();
+                    if (!tt::try_vec_grow(same->items, a.size())) {
+                        if (count) *count = 0;
+                        return nullptr;
+                    }
+                    for (auto &kv : a) {
+                        if (kv.second.seq > last_seq) same->items.push_back(&kv.second);
+                    }
+                    if (same->items.size() == a.size()) {
+                        std::sort(same->items.begin() + (ptrdiff_t)old_n, same->items.end(),
+                                  [](const Value *x, const Value *y) { return x->seq < y->seq; });
+                        same->ga = ga;
+                        hit = same;
+                    } else {
+                        same->items.resize(old_n);
+                    }
+                }
+            }
         }
         if (!hit) {
-            hit = victim;
+            hit = same ? same : victim;
             hit->ida = ida; hit->idb = idb; hit->ga = ga; hit->gb = gb;
             hit->items.clear();
+            const size_t need = a.size() + (b ? b->size() : 0);
+            if (!tt::try_vec_grow(hit->items, need)) {
+                hit->ida = 0;
+                if (count) *count = 0;
+                return nullptr;
+            }
             if constexpr (std::is_same_v<T, Value>) {
-                hit->items = in_order(a);
-                if (b) for (const Value *v : in_order(*b)) if (!a.count(lower(v->name))) hit->items.push_back(v);
+                for (auto &v : a) hit->items.push_back(&v.second);
+                std::sort(hit->items.begin(), hit->items.end(), [](const Value *x, const Value *y) { return x->seq < y->seq; });
+                if (b) {
+                    const size_t base = hit->items.size();
+                    for (auto &v : *b) if (!a.count(v.first)) hit->items.push_back(&v.second);
+                    std::sort(hit->items.begin() + (ptrdiff_t)base, hit->items.end(), [](const Value *x, const Value *y) { return x->seq < y->seq; });
+                }
             } else if (!b) {
-                hit->items.reserve(a.size());
                 for (auto &kv : a) hit->items.push_back(&kv.second);
             } else {
-                hit->items.reserve(a.size() + b->size());
                 auto ia = a.begin(), ib = b->begin();
                 while (ia != a.end() || ib != b->end()) {
                     if (ib == b->end() || (ia != a.end() && ia->first < ib->first)) { hit->items.push_back(&ia->second); ++ia; }
@@ -7705,9 +7756,10 @@ LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
     Key old;   /* what k held, set aside until the change is saved */
     auto swap = [&] {
         std::swap(k->children.m, old.children.m); std::swap(k->values.m, old.values.m);
+        std::swap(k->values.seq, old.values.seq);
         std::swap(k->write_time, old.write_time); std::swap(k->cls, old.cls); std::swap(k->link, old.link);
         std::swap(k->sd, old.sd); std::swap(k->sd_dyn, old.sd_dyn);
-        k->children.gen++; k->values.gen++;
+        k->children.reset_tracking(); k->values.reset_tracking();
     };
     old.cls = k->cls; old.link = k->link; old.sd = k->sd; old.sd_dyn = k->sd_dyn;
     swap();
