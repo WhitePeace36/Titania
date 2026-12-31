@@ -27404,3 +27404,5 @@ src/schannel.cpp                       ^test_sib_ph1_cap_hs_1440\b
 tests/test_sib_ph1_cap_hs_1440.c       ^test_sib_ph1_cap_hs_1440\b
 src/d3dkmt.cpp                         ^test_ph1_abi_d3dkmt_1440\b
 tests/test_ph1_abi_d3dkmt_1440.c       ^test_ph1_abi_d3dkmt_1440\b
+src/dwrite.cpp                         ^test_ph1_abi_dwrite_1440\b
+tests/test_ph1_abi_dwrite_1440.c       ^test_ph1_abi_dwrite_1440\b
