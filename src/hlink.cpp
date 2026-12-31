@@ -12,6 +12,7 @@
 #include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
@@ -647,13 +648,45 @@ public:
 
 struct NavSeqState { StdHlink *hl; uint32_t seq; NavSeqState *next_retired = nullptr; };
 static NavSeqState *retired_nav_states = nullptr;
+static void drain_retired_nav_states(void);
+TT_RETIRE_DRAIN_HOOK(g_hlink_nav_drain_hook, drain_retired_nav_states)
+static void repush_retired_nav_states(void *p)
+{
+    auto *list = static_cast<NavSeqState *>(p);
+    if (!list) return;
+    NavSeqState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    NavSeqState *h = __atomic_load_n(&retired_nav_states, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_nav_states, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_hlink_nav_drain_hook);
+}
 static void drain_retired_nav_states(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_nav_states, __ATOMIC_RELAXED), 1)) return;
-    NavSeqState *list = __atomic_exchange_n(&retired_nav_states, (NavSeqState *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { NavSeqState *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&retired_nav_states, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_hlink_nav_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_nav_states, /*at_end=*/true);
+    NavSeqState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_nav_states, (NavSeqState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        NavSeqState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_hlink_nav_drain_hook, drain_retired_nav_states)
 
 class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
     friend class StdHlinkPersist;

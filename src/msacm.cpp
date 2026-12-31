@@ -18,6 +18,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/mpeg_audio.h"
@@ -854,10 +855,40 @@ template <class T> static bool vec_erase(std::vector<T *> &v, T *p)
 std::vector<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under `lock` */
 FuncDrv *retired_func_drvs = nullptr;   /* under `lock` */
 
+void acm_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_acm_drv_drain_hook, acm_drain_retired)
+void acm_repush_open_drvs(void *p)
+{
+    auto *list = static_cast<OpenDrv *>(p);
+    if (!list) return;
+    OpenDrv *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt::PlainLock l(lock);
+    tail->next_retired = retired_open_drvs;
+    __atomic_store_n(&retired_open_drvs, list, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_acm_drv_drain_hook);
+}
+void acm_repush_func_drvs(void *p)
+{
+    auto *list = static_cast<FuncDrv *>(p);
+    if (!list) return;
+    FuncDrv *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt::PlainLock l(lock);
+    tail->next_retired = retired_func_drvs;
+    __atomic_store_n(&retired_func_drvs, list, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_acm_drv_drain_hook);
+}
 void acm_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_open_drvs, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&retired_func_drvs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_acm_drv_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush_ol(nullptr, acm_repush_open_drvs, /*at_end=*/true);
+    tt::UnwindUndo repush_fl(nullptr, acm_repush_func_drvs, /*at_end=*/true);
     OpenDrv *ol = nullptr;
     FuncDrv *fl = nullptr;
     {
@@ -865,11 +896,33 @@ void acm_drain_retired()
         ol = retired_open_drvs; __atomic_store_n(&retired_open_drvs, (OpenDrv *)nullptr, __ATOMIC_RELAXED);
         for (OpenDrv *p = ol; p; p = p->next_retired) open_drvs.erase(p);
         fl = retired_func_drvs; __atomic_store_n(&retired_func_drvs, (FuncDrv *)nullptr, __ATOMIC_RELAXED);
+        repush_ol.held(ol);
+        repush_fl.held(fl);
     }
-    while (ol) { OpenDrv *nx = ol->next_retired; tt::kill_magic(ol->magic); delete ol; ol = nx; }
-    while (fl) { FuncDrv *nx = fl->next_retired; delete fl; fl = nx; }
+    while (ol) {
+        OpenDrv *cur = ol;
+        {
+            tt::NoStop ns;
+            ol = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush_ol.held(ol);
+        }
+        tt::kill_magic(cur->magic);
+        delete cur;
+    }
+    repush_ol.end();
+    while (fl) {
+        FuncDrv *cur = fl;
+        {
+            tt::NoStop ns;
+            fl = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush_fl.held(fl);
+        }
+        delete cur;
+    }
+    repush_fl.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_acm_drv_drain_hook, acm_drain_retired)
 
 class FuncDrvUse {
     FuncDrv *fd_ = nullptr;

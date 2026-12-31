@@ -1183,7 +1183,10 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             found = a != nullptr;
             inh = a && !a->obj && a->val == "inherit";
         }
-        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = inh;
+        if (inherited) {
+            BOOL v = inh ? TRUE : FALSE;
+            (void)tt_probe_poke_copy(inherited, &v, sizeof v);
+        }
         return found;
     }
     UINT32 WINAPI GetSpecifiedAttributeCount() override { FLock l(life->f); return (UINT32)attrs.size(); }
@@ -1197,7 +1200,10 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             nm = attrs[i].name;
             inh = !attrs[i].obj && attrs[i].val == "inherit";
         }
-        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = inh;
+        if (inherited) {
+            BOOL v = inh ? TRUE : FALSE;
+            (void)tt_probe_poke_copy(inherited, &v, sizeof v);
+        }
         return to_w(nm, s, n);
     }
     HRESULT WINAPI GetSpecifiedAttributeNameLength(UINT32 i, UINT32 *len, BOOL *inherited) override
@@ -1211,9 +1217,11 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             inh = !attrs[i].obj && attrs[i].val == "inherit";
             lval = wlen(attrs[i].name);
         }
-        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = inh;
-        *len = lval;
-        return S_OK;
+        if (inherited) {
+            BOOL v = inh ? TRUE : FALSE;
+            (void)tt_probe_poke_copy(inherited, &v, sizeof v);
+        }
+        return tt_probe_poke_copy(len, &lval, sizeof lval) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI RemoveAttribute(const WCHAR *name) override
     {
@@ -1272,8 +1280,9 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         std::string n, s;
         if (!from_w(name, n)) return E_INVALIDARG;
         Kind k = kind_of(n);
-        if (k > K_VIEWBOX || !(type == k || (k == K_NUM && type == POD_LENGTH)) || size != pod_size(type) || !v || !tt_mem_readable(v, size)) return E_INVALIDARG;
-        if (!pod_format(k, type, v, s)) return E_INVALIDARG;
+        Pod p{};
+        if (k > K_VIEWBOX || !(type == k || (k == K_NUM && type == POD_LENGTH)) || size != pod_size(type) || size > sizeof p || !v || !tt_probe_peek_copy(&p, v, size)) return E_INVALIDARG;
+        if (!pod_format(k, type, &p, s)) return E_INVALIDARG;
         FLock l(life->f);
         return set_string(n, s, true);
     }
@@ -1340,11 +1349,16 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_INVALIDARG;
         std::string nm;
-        if (!from_w(name, nm) || type > STR_ID) { *len = 0; return E_INVALIDARG; }
+        if (!from_w(name, nm) || type > STR_ID) {
+            UINT32 zero = 0;
+            (void)tt_probe_poke_copy(len, &zero, sizeof zero);
+            return E_INVALIDARG;
+        }
         std::string s;
         HRESULT hr;
         { FLock l(life->f); hr = string_of_locked(nm, type, s); }
-        *len = SUCCEEDED(hr) ? wlen(s) : 0;   /* Win11: 0 on failure */
+        UINT32 out_len = SUCCEEDED(hr) ? wlen(s) : 0;   /* Win11: 0 on failure */
+        if (!tt_probe_poke_copy(len, &out_len, sizeof out_len)) return E_INVALIDARG;
         return hr;
     }
 };

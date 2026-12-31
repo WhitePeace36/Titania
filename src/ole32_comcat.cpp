@@ -93,7 +93,14 @@ ustr category_path(const GUID &id) { return u"Component Categories\\" + str(id);
 ustr class_path(const GUID &clsid, const char16_t *type) { return u"CLSID\\" + str(clsid) + u"\\" + type; }
 constexpr const char16_t IMPLEMENTED[] = u"Implemented Categories", REQUIRED[] = u"Required Categories";
 HRESULT hr_of(LONG e) { return e ? (HRESULT)(0x80070000u | (DWORD)e) : S_OK; }
-bool among(const GUID &g, const GUID *list, ULONG n) { for (ULONG i = 0; i < n; i++) if (memcmp(&list[i], &g, sizeof(GUID)) == 0) return true; return false; }
+bool among(const GUID &g, const GUID *list, ULONG n)
+{
+    for (ULONG i = 0; i < n; i++) {
+        GUID x{};
+        if (tt_probe_peek_copy(&x, list + i, sizeof(x)) && memcmp(&x, &g, sizeof(GUID)) == 0) return true;
+    }
+    return false;
+}
 
 /* the description for lcid, else for its language (default or neutral sublanguage) */
 HRESULT description(const Key &k, DWORD lcid, WCHAR *buf, DWORD bytes)
@@ -133,7 +140,7 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
         if (n && !tt_probe_read_array(ids, n, sizeof(GUID))) return E_POINTER;
         for (ULONG i = 0; i < n; i++) {
             GUID g;
-            memcpy(&g, ids + i, sizeof(g));
+            if (!tt_probe_peek_copy(&g, ids + i, sizeof(g))) return E_POINTER;
             ustr path = class_path(c, type) + u"\\" + str(g);
             LONG e = add ? Key(path, true).err : delete_tree(path);
             if (e && (add || e != 2 /* ERROR_FILE_NOT_FOUND */)) return hr_of(e);
@@ -158,16 +165,14 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g;
-        memcpy(&g, piid, sizeof(g));
-        if (g == IID_IUnknown || g == IID_ICatRegister) *out = static_cast<ICatRegister *>(this);
-        else if (g == IID_ICatInformation) *out = static_cast<ICatInformation *>(this);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ICatRegister) iface = static_cast<ICatRegister *>(this);
+        else if (g == IID_ICatInformation) iface = static_cast<ICatInformation *>(this);
         else return E_NOINTERFACE;
         AddRef();
-        return S_OK;
+        return tt_com_qi_publish_ref(out, iface, static_cast<ICatRegister *>(this));
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -182,7 +187,7 @@ public:
         if (n && !tt_probe_read_array(ci, n, sizeof(CATEGORYINFO))) return E_POINTER;
         for (ULONG i = 0; i < n; i++) {
             CATEGORYINFO item;
-            memcpy(&item, ci + i, sizeof(item));
+            if (!tt_probe_peek_copy(&item, ci + i, sizeof(item))) return E_POINTER;
             Key k(category_path(item.catid), true);
             if (k.err) return hr_of(k.err);
             char name[12];
@@ -203,7 +208,7 @@ public:
         if (n && !tt_probe_read_array(ids, n, sizeof(GUID))) return E_POINTER;
         for (ULONG i = 0; i < n; i++) {
             GUID g;
-            memcpy(&g, ids + i, sizeof(g));
+            if (!tt_probe_peek_copy(&g, ids + i, sizeof(g))) return E_POINTER;
             delete_tree(category_path(g));
         }
         return S_OK;
@@ -286,16 +291,14 @@ public:
     bool valid() const { return h_ != nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g;
-        memcpy(&g, piid, sizeof(g));
-        if (g == IID_IUnknown || g == IID_ISynchronize) *out = static_cast<ISynchronize *>(this);
-        else if (g == IID_ISynchronizeHandle) *out = static_cast<ISynchronizeHandle *>(this);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ISynchronize) iface = static_cast<ISynchronize *>(this);
+        else if (g == IID_ISynchronizeHandle) iface = static_cast<ISynchronizeHandle *>(this);
         else return E_NOINTERFACE;
         AddRef();
-        return S_OK;
+        return tt_com_qi_publish_ref(out, iface, static_cast<ISynchronize *>(this));
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -313,7 +316,7 @@ public:
     }
     HRESULT WINAPI Signal() override { return call("SetEvent") ? S_OK : E_FAIL; }
     HRESULT WINAPI Reset() override { return call("ResetEvent") ? S_OK : E_FAIL; }
-    HRESULT WINAPI GetHandle(HANDLE *h) override { if (!tt_probe_write_obj(h)) return E_POINTER; *h = h_; return S_OK; }
+    HRESULT WINAPI GetHandle(HANDLE *h) override { if (!h) return E_POINTER; HANDLE hv = h_; return tt_probe_poke_copy(h, &hv, sizeof hv) ? S_OK : E_POINTER; }
 };
 HRESULT create_reset_event(const GUID &iid, void **out)
 {
@@ -340,12 +343,12 @@ static WINAPI HRESULT tt_comcat_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_comcat_DllUnregisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_comcat_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID c{}, i{};
+    if (!rclsid || !riid || !tt_probe_peek_copy(&c, rclsid, sizeof c) || !tt_probe_peek_copy(&i, riid, sizeof i))
         return E_INVALIDARG;
-    if (*rclsid == CLSID_StdComponentCategoriesMgr)
-        return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    if (c == CLSID_StdComponentCategoriesMgr)
+        return tt_com_builtin_class_object(c, i, ppv);
     return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 

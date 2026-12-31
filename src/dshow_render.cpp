@@ -557,7 +557,7 @@ static void quartz_ui_repush_list(void *p)
 static void quartz_ui_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_ui_inits, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_dshow_render_drain_hook);
         return;
     }
@@ -862,11 +862,42 @@ struct VrwState {
             tt_retire_drain_mark(&g_dshow_render_drain_hook);
         }
     }
+    static void repush_retired(void *p)
+    {
+        auto *list = static_cast<VrwState *>(p);
+        if (!list) return;
+        VrwState *tail = list;
+        while (tail->next_retired) tail = tail->next_retired;
+        VrwState *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dshow_render_drain_hook);
+    }
     static void drain_retired()
     {
-        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
-        VrwState *list = __atomic_exchange_n(&retired_head, (VrwState *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { VrwState *n = list->next_retired; list->destroy_self(); list = n; }
+        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+            tt_retire_drain_mark(&g_dshow_render_drain_hook);
+            return;
+        }
+        tt::UnwindUndo repush(nullptr, repush_retired, /*at_end=*/true);
+        VrwState *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&retired_head, (VrwState *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            VrwState *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next_retired;
+                cur->next_retired = nullptr;
+                repush.held(list);
+            }
+            cur->destroy_self();
+        }
+        repush.end();
     }
 };
 struct VrwPin {
@@ -969,11 +1000,42 @@ struct Notify9State {
             tt_retire_drain_mark(&g_dshow_render_drain_hook);
         }
     }
+    static void repush_retired(void *p)
+    {
+        auto *list = static_cast<Notify9State *>(p);
+        if (!list) return;
+        Notify9State *tail = list;
+        while (tail->next_retired) tail = tail->next_retired;
+        Notify9State *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_dshow_render_drain_hook);
+    }
     static void drain_retired()
     {
-        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
-        Notify9State *list = __atomic_exchange_n(&retired_head, (Notify9State *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { Notify9State *n = list->next_retired; delete list; list = n; }
+        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+            tt_retire_drain_mark(&g_dshow_render_drain_hook);
+            return;
+        }
+        tt::UnwindUndo repush(nullptr, repush_retired, /*at_end=*/true);
+        Notify9State *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&retired_head, (Notify9State *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            Notify9State *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next_retired;
+                cur->next_retired = nullptr;
+                repush.held(list);
+            }
+            delete cur;
+        }
+        repush.end();
     }
     ~Notify9State()
     {
@@ -1274,11 +1336,43 @@ public:
         uint8_t *p = nullptr;
         FrameBuf *next_retired = nullptr;
         static inline FrameBuf *retired_head = nullptr;
+        static void repush_retired(void *p)
+        {
+            auto *list = static_cast<FrameBuf *>(p);
+            if (!list) return;
+            FrameBuf *tail = list;
+            while (tail->next_retired) tail = tail->next_retired;
+            FrameBuf *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_dshow_render_drain_hook);
+        }
         static void drain_retired()
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
-            FrameBuf *list = __atomic_exchange_n(&retired_head, (FrameBuf *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { FrameBuf *nxt = list->next_retired; free(list->p); delete list; list = nxt; }
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+                tt_retire_drain_mark(&g_dshow_render_drain_hook);
+                return;
+            }
+            tt::UnwindUndo repush(nullptr, repush_retired, /*at_end=*/true);
+            FrameBuf *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (FrameBuf *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                FrameBuf *cur = list;
+                {
+                    tt::NoStop ns;
+                    list = cur->next_retired;
+                    cur->next_retired = nullptr;
+                    repush.held(list);
+                }
+                free(cur->p);
+                delete cur;
+            }
+            repush.end();
         }
         static FrameBuf *alloc(size_t sz)
         {

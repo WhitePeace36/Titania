@@ -6004,13 +6004,11 @@ static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, S
     if (params) {
         ULONG plen = 0;
         NTSTATUS pst = 0;
-        if (!tt_probe_read_range(params, sizeof(ULONG), &pst)) return nullptr;
-        memcpy(&plen, params, sizeof(ULONG));
+        if (!tt_probe_read_range(params, sizeof(ULONG), &pst) || !tt_probe_peek_copy(&plen, params, sizeof(ULONG))) return nullptr;
         static constexpr size_t need_p = offsetof(RTL_HEAP_PARAMETERS_, CommitRoutine) + sizeof(((RTL_HEAP_PARAMETERS_ *)0)->CommitRoutine);
         if (plen >= need_p) {
-            if (!tt_probe_read_range(params, need_p, &pst)) return nullptr;
             RTL_HEAP_PARAMETERS_ p = {};
-            memcpy(&p, params, need_p);
+            if (!tt_probe_read_range(params, need_p, &pst) || !tt_probe_peek_copy(&p, params, need_p)) return nullptr;
             commit_fn = p.CommitRoutine;
             if (!commit && p.InitialCommit) commit = p.InitialCommit;
             if (!reserve && p.InitialReserve) reserve = p.InitialReserve;

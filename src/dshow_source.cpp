@@ -28,7 +28,9 @@
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -919,6 +921,54 @@ public:
     int deliver_audio(AVFrame *f, LONGLONG t);
 };
 
+struct RetiredAv {
+    Splitter *splitter = nullptr;
+    AVFormatContext *fmt = nullptr;
+    AVIOContext *io = nullptr;
+    RetiredAv *next = nullptr;
+};
+static RetiredAv *g_retired_av = nullptr;
+static void dshow_av_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_dshow_av_drain_hook, dshow_av_drain_retired)
+static void dshow_av_push_list(void *p)
+{
+    auto *list = static_cast<RetiredAv *>(p);
+    if (!list) return;
+    RetiredAv *tail = list;
+    while (tail->next) tail = tail->next;
+    RetiredAv *h = __atomic_load_n(&g_retired_av, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_av, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dshow_av_drain_hook);
+}
+static void dshow_av_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_av, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dshow_av_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, dshow_av_push_list, /*at_end=*/true);
+    RetiredAv *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_av, (RetiredAv *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        RetiredAv *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush.held(list);
+        }
+        tt_av_close(&cur->fmt, &cur->io);
+        delete cur;
+    }
+    repush.end();
+}
+
 class Splitter final : public BaseFilter {
 public:
     SplitIn *in_;
@@ -965,10 +1015,28 @@ public:
             tt::com_release_safe(r);
         }
     }
+    static void open_unwind(void *p)
+    {
+        auto *r = static_cast<RetiredAv *>(p);
+        if (!r) return;
+        Splitter *s = r->splitter;
+        r->splitter = nullptr;
+        if (tt_unwind_ending) {
+            if (s) {
+                r->fmt = s->fmt_; s->fmt_ = nullptr;
+                r->io = s->io_; s->io_ = nullptr;
+                if (r->io) r->io->opaque = nullptr;
+            }
+            dshow_av_push_list(r);
+            return;
+        }
+        delete r;
+        if (s) s->close();
+    }
     static int io_read(void *opaque, uint8_t *buf, int n)
     {
         Splitter *s = (Splitter *)opaque;
-        if (!s->reader_ || !tt_probe_com_slots(s->reader_, { 7 })) return AVERROR(EIO);
+        if (!s || !s->reader_ || !tt_probe_com_slots(s->reader_, { 7 })) return AVERROR(EIO);
         if (n <= 0) return 0;
         if (s->io_pos_ >= s->io_len_) return AVERROR_EOF;
         LONG len = (LONG)(s->io_len_ - s->io_pos_ < n ? s->io_len_ - s->io_pos_ : n);
@@ -989,6 +1057,7 @@ public:
     static int64_t io_seek(void *opaque, int64_t off, int whence)
     {
         Splitter *s = (Splitter *)opaque;
+        if (!s) return -1;
         if (whence & AVSEEK_SIZE) return s->io_len_;
         whence &= ~AVSEEK_FORCE;
         if (whence == SEEK_CUR) off += s->io_pos_;
@@ -1013,6 +1082,8 @@ public:
             lp_undo.end();
         }
         if (lhr < 0 || total_len < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        dshow_av_drain_retired();
+        if (reader_) close();
         io_len_ = total_len;
         { tt::AppCall app; r->AddRef(); }
         reader_ = r;
@@ -1027,11 +1098,23 @@ public:
             close();
             return E_OUTOFMEMORY;
         }
+        RetiredAv *rav = new (std::nothrow) RetiredAv();
+        if (!rav) {
+            av.av_free(io_->buffer);
+            av.avio_context_free(&io_);
+            av.avformat_free_context(fmt_);
+            fmt_ = nullptr;
+            close();
+            return E_OUTOFMEMORY;
+        }
+        rav->splitter = this;
         fmt_->pb = io_;
-        tt::UnwindUndo open_undo(this, [](void *x) { static_cast<Splitter *>(x)->close(); }, /*at_end=*/false);
-        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo.end(); fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
-        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo.end(); close(); return VFW_E_UNSUPPORTED_STREAM; }
+        fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
+        tt::UnwindUndo open_undo(rav, open_unwind, /*at_end=*/true);
+        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo.end(); delete rav; fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
+        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo.end(); delete rav; close(); return VFW_E_UNSUPPORTED_STREAM; }
         open_undo.end();
+        delete rav;
         t0_ = fmt_->start_time != AV_NOPTS_VALUE ? fmt_->start_time * 10 : 0;
         duration_ = fmt_->duration != AV_NOPTS_VALUE ? fmt_->duration * 10 : 0;
         int nv = 0, na = 0;

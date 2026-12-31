@@ -903,14 +903,15 @@ HGDIOBJ tt_gdi::create_dib_pattern_brush_hglobal(void *g, UINT usage)
 }
 static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
 {
-    if (!lb || !tt_mem_readable(lb, sizeof *lb)) return nullptr;
-    switch (lb->lbStyle) {
-    case 0: return tt_CreateSolidBrush(lb->lbColor);
-    case 1: ensure_stock(); return stock[5];                                                   /* BS_NULL -> stock NULL_BRUSH */
-    case 2: return tt_CreateHatchBrush((int)lb->lbHatch, lb->lbColor);
-    case 3: case 7: return tt_CreatePatternBrush((HGDIOBJ)lb->lbHatch);                        /* BS_PATTERN, BS_PATTERN8X8 */
-    case 5: return create_dib_pattern_brush_hglobal((void *)lb->lbHatch, lb->lbColor & 0xFFFF); /* BS_DIBPATTERN */
-    case 6: return tt_CreateDIBPatternBrushPt((const void *)lb->lbHatch, lb->lbColor & 0xFFFF); /* BS_DIBPATTERNPT */
+    LOGBRUSH_ copy{};
+    if (!lb || !tt_probe_peek_copy(&copy, lb, sizeof copy)) return nullptr;
+    switch (copy.lbStyle) {
+    case 0: return tt_CreateSolidBrush(copy.lbColor);
+    case 1: ensure_stock(); return stock[5];                                                     /* BS_NULL -> stock NULL_BRUSH */
+    case 2: return tt_CreateHatchBrush((int)copy.lbHatch, copy.lbColor);
+    case 3: case 7: return tt_CreatePatternBrush((HGDIOBJ)copy.lbHatch);                         /* BS_PATTERN, BS_PATTERN8X8 */
+    case 5: return create_dib_pattern_brush_hglobal((void *)copy.lbHatch, copy.lbColor & 0xFFFF); /* BS_DIBPATTERN */
+    case 6: return tt_CreateDIBPatternBrushPt((const void *)copy.lbHatch, copy.lbColor & 0xFFFF); /* BS_DIBPATTERNPT */
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return nullptr;

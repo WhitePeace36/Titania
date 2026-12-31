@@ -4016,11 +4016,43 @@ static void dq_retire(DevQueryCtx *ctx)
     tt_retire_drain_mark(&g_dq_drain_hook);
 }
 
+static void dq_repush_retired(void *p)
+{
+    auto *list = static_cast<DevQueryCtx *>(p);
+    if (!list) return;
+    DevQueryCtx *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    DevQueryCtx *h = __atomic_load_n(&g_dq_retired, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_dq_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dq_drain_hook);
+}
+
 static void dq_drain_retired()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_dq_retired, __ATOMIC_RELAXED), 1)) return;
-    DevQueryCtx *list = __atomic_exchange_n(&g_dq_retired, (DevQueryCtx *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { DevQueryCtx *n = list->next_retired; delete list; list = n; }
+    if (__builtin_expect(!__atomic_load_n(&g_dq_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dq_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, dq_repush_retired, /*at_end=*/true);
+    DevQueryCtx *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_dq_retired, (DevQueryCtx *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        DevQueryCtx *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
 }
 
 static void dq_release(DevQueryCtx *ctx)

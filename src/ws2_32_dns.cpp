@@ -1406,18 +1406,45 @@ bool dns_native_submit(dns_native_task *task, void (*fn)(void *), void *arg, boo
     return ok;
 }
 }
+static void async_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_dns_async_drain_hook, async_drain_retired)
+static void async_repush_retired(void *p)
+{
+    auto *list = static_cast<async_req *>(p);
+    if (!list) return;
+    async_req *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    async_req *head = __atomic_load_n(&async_retired_head, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&async_retired_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dns_async_drain_hook);
+}
 static void async_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&async_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    async_req *list = __atomic_exchange_n(&async_retired_head, (async_req *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        async_req *nx = list->next_retired;
-        delete list;
-        list = nx;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dns_async_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, async_repush_retired, /*at_end=*/true);
+    async_req *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&async_retired_head, (async_req *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        async_req *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_dns_async_drain_hook, async_drain_retired)
 static void async_retire(async_req *q)
 {
     if (!q) return;
@@ -1693,24 +1720,59 @@ static bool gai_win_ensure_worker();
 namespace {
 void gai_drain_retired();
 TT_RETIRE_DRAIN_HOOK(g_gai_drain_hook, gai_drain_retired)
+void gai_repush_doomed(void *p)
+{
+    auto *list = static_cast<gai_req *>(p);
+    if (!list) return;
+    tt::PlainLock l(gai_lock);
+    while (list) {
+        gai_req *cur = list;
+        list = cur->next_retire;
+        __atomic_store_n(&cur->refs, 1, __ATOMIC_RELAXED);
+        cur->retired_refs = 1;
+        cur->retire_queued = true;
+        cur->next_retire = gai_retired;
+        __atomic_store_n(&gai_retired, cur, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_gai_drain_hook);
+}
 void gai_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&gai_need_respawn, __ATOMIC_ACQUIRE), 1)) return;
-    for (;;) {
-        gai_req *q = nullptr;
-        int n = 0;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_gai_drain_hook);
+        return;
+    }
+    if (__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE)) {
+        tt::UnwindUndo repush(nullptr, gai_repush_doomed, /*at_end=*/true);
+        gai_req *doomed = nullptr;
         {
             tt::ScopedLock l(gai_lock);
-            q = gai_retired;
-            if (!q) break;
-            __atomic_store_n(&gai_retired, q->next_retire, __ATOMIC_RELEASE);
-            q->next_retire = nullptr;
-            q->retire_queued = false;
-            n = q->retired_refs;
-            q->retired_refs = 0;
+            while (gai_req *q = gai_retired) {
+                __atomic_store_n(&gai_retired, q->next_retire, __ATOMIC_RELEASE);
+                q->next_retire = nullptr;
+                q->retire_queued = false;
+                int n = q->retired_refs;
+                q->retired_refs = 0;
+                if (n > 0 && !__atomic_sub_fetch(&q->refs, n, __ATOMIC_ACQ_REL)) {
+                    q->next_retire = doomed;
+                    doomed = q;
+                }
+            }
+            repush.held(doomed);
         }
-        if (n > 0 && !__atomic_sub_fetch(&q->refs, n, __ATOMIC_ACQ_REL)) delete q;
+        while (doomed) {
+            gai_req *cur = doomed;
+            {
+                tt::NoStop ns;
+                doomed = cur->next_retire;
+                cur->next_retire = nullptr;
+                repush.held(doomed);
+            }
+            delete cur;
+        }
+        repush.end();
     }
     if (__atomic_load_n(&gai_need_respawn, __ATOMIC_ACQUIRE)) {
         if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
