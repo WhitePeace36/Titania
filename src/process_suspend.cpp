@@ -6,6 +6,7 @@
 #include "nt_hook_call.h"
 #include "process_internal.h"
 #include "module_lookup.h"
+#include "util/call_refs.h"
 #include "util/call_site.h"
 #include "util/count_lock.h"
 #include "util/eos_mprotect.h"
@@ -2496,6 +2497,243 @@ WINAPI void tt_app_call_pending(bool region)
 }
 WINAPI void tt_unwind_leave_ms(void) { tt_nosuspend_leave_slow(); }
 WINAPI void tt_unwind_wait_ms(void) { if (!tt_nosuspend) tt_app_call_pending(false); }
+
+/* ---- H63-PRF-02: pooled tt::CallRefs::Refs (TLS cache + bounded global freelist, 0-spill hold_ms) ---- */
+namespace tt {
+namespace {
+constexpr unsigned kCallRefsTlsCap = 8u;
+constexpr unsigned kCallRefsGlobalCap = 64u;
+__thread void *tls_cr_head;
+__thread unsigned tls_cr_cnt;
+__thread int tls_cr_state;   /* 0=uninit, 1=dtor armed, -1=exiting/no-key */
+pthread_key_t tls_cr_key;
+bool tls_cr_key_ready;
+pthread_mutex_t g_cr_free_lock = PTHREAD_MUTEX_INITIALIZER;
+void *g_cr_free_head;
+unsigned g_cr_free_cnt;
+void *g_cr_retired_head;
+} // namespace
+
+void CallRefs::drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_cr_retired_head, __ATOMIC_RELAXED), 1)) return;
+    Refs *list = (Refs *)__atomic_exchange_n(&g_cr_retired_head, (void *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { Refs *n = list->next_retired; delete list; list = n; }
+}
+tt_retire_drain_hook CallRefs::drain_hook_ = { CallRefs::drain_retired, nullptr, 0u, 0u };
+
+void CallRefs::tls_dtor(void *)
+{
+    Refs *head = nullptr;
+    {
+        NoStop ns;
+        tls_cr_state = -1;
+        head = (Refs *)tls_cr_head;
+        tls_cr_head = nullptr;
+        tls_cr_cnt = 0;
+    }
+    if (!head) return;
+    Refs *excess = nullptr;
+    {
+        ScopedLock l(g_cr_free_lock);
+        while (head && g_cr_free_cnt < kCallRefsGlobalCap) {
+            Refs *r = head;
+            head = r->next_retired;
+            r->next_retired = (Refs *)g_cr_free_head;
+            g_cr_free_head = r;
+            g_cr_free_cnt++;
+        }
+        excess = head;
+    }
+    while (excess) {
+        Refs *r = excess;
+        excess = r->next_retired;
+        delete r;
+    }
+}
+void CallRefs::init_tls_key()
+{
+    if (pthread_key_create(&tls_cr_key, CallRefs::tls_dtor) == 0)
+        tls_cr_key_ready = true;
+}
+__attribute__((constructor)) static void tls_cr_key_init(void) { CallRefs::init_tls_key(); }
+
+void CallRefs::retire(Refs *r)
+{
+    Refs *h = (Refs *)__atomic_load_n(&g_cr_retired_head, __ATOMIC_RELAXED);
+    do { r->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_cr_retired_head, (void **)&h, (void *)r, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&drain_hook_);
+}
+
+void CallRefs::recycle(Refs *r)
+{
+    if (!r) return;
+    if (__builtin_expect(r->heap != nullptr, 0)) {
+        free(r->heap);
+        r->heap = nullptr;
+        r->cap = 0;
+    }
+    r->n = 0;
+    r->next_retired = nullptr;
+    if (__builtin_expect(tls_cr_cnt < kCallRefsTlsCap && tls_cr_state >= 0 && !tt_unwind_ending, 1)) {
+        NoStop ns;
+        if (__builtin_expect(tls_cr_state == 0, 0)) {
+            if (tls_cr_key_ready && pthread_setspecific(tls_cr_key, (void *)1) == 0)
+                tls_cr_state = 1;
+            else
+                tls_cr_state = -1;
+        }
+        if (__builtin_expect(tls_cr_state > 0 && tls_cr_cnt < kCallRefsTlsCap, 1)) {
+            r->next_retired = (Refs *)tls_cr_head;
+            tls_cr_head = r;
+            tls_cr_cnt++;
+            return;
+        }
+    }
+    if (!tt_unwind_ending) {
+        ScopedLock l(g_cr_free_lock);
+        if (g_cr_free_cnt < kCallRefsGlobalCap) {
+            r->next_retired = (Refs *)g_cr_free_head;
+            g_cr_free_head = r;
+            g_cr_free_cnt++;
+            return;
+        }
+    }
+    delete r;
+}
+
+void CallRefs::undo_all(void *p)
+{
+    Refs *r = (Refs *)p;
+    if (!r) return;
+    if (tt_unwind_ending) {
+        retire(r);
+        return;
+    }
+    if (r->n) {
+        UnwindUndo retry(r, undo_all, false, true);
+        UnwindUndo end_retire(r, [](void *q) { if (q && tt_unwind_ending) retire((Refs *)q); }, true, true);
+        while (r->n) {
+            Ref x = r->buf()[--r->n];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            x.undo(x.obj);
+        }
+        end_retire.end();
+        retry.end();
+    }
+    recycle(r);
+}
+
+bool CallRefs::take(void *obj, Ref *out)
+{
+    if (!refs_) return false;
+    Ref *b = refs_->buf();
+    for (size_t i = refs_->n; i--;)
+        if (b[i].obj == obj) { *out = b[i]; refs_->erase_at(i); return true; }
+    return false;
+}
+
+WINAPI __attribute__((noinline, cold)) CallRefs::Refs *CallRefs::alloc_slow_ms(CallRefs *self)
+{
+    Refs *r = nullptr;
+    if (!tt_unwind_ending) {
+        ScopedLock l(g_cr_free_lock);
+        if (g_cr_free_head) {
+            r = (Refs *)g_cr_free_head;
+            g_cr_free_head = r->next_retired;
+            g_cr_free_cnt--;
+            r->next_retired = nullptr;
+            self->refs_ = r;
+            self->on_unwind_.held(r);
+            return r;
+        }
+    }
+    r = new (std::nothrow) Refs;
+    if (!r) return nullptr;
+    NoStop s;
+    self->refs_ = r;
+    self->on_unwind_.held(r);
+    return r;
+}
+
+WINAPI __attribute__((noinline, cold)) void CallRefs::push_slow_ms(Refs *r, void *obj, void (*undo)(void *obj))
+{
+    if (r->n >= r->cap) {
+        size_t nc = r->cap ? r->cap * 2 : 8;
+        if (nc < r->cap || nc > SIZE_MAX / sizeof(Ref)) return;
+        Ref *p = (Ref *)malloc(nc * sizeof(Ref));
+        if (!p) return;
+        Ref *old = r->heap;
+        memcpy(p, old ? old : r->inline_buf, r->n * sizeof(Ref));
+        {
+            NoStop s;
+            r->heap = p;
+            r->cap = nc;
+        }
+        free(old);
+    }
+    r->heap[r->n++] = { obj, undo };
+}
+
+WINAPI __attribute__((noinline, no_stack_protector)) void CallRefs::destroy_ms(CallRefs *self)
+{
+    Refs *r = self->refs_;
+    if (!r) return;
+    while (r->n) {
+        Ref x = r->buf()[--r->n];
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        x.undo(x.obj);
+    }
+    /* Pop unwind entry and detach Refs atomically w.r.t. SIG_SUSPEND so TerminateThread cannot double-free r. */
+    {
+        NoStop s;
+        self->refs_ = nullptr;
+        self->on_unwind_.pop();
+    }
+    recycle(r);
+}
+
+WINAPI __attribute__((noinline, no_stack_protector)) void CallRefs::hold_ms(CallRefs *self, void *obj, void (*undo)(void *obj))
+{
+    Refs *r = self->refs_;
+    if (__builtin_expect(!r, 0)) {
+        if (__builtin_expect(tls_cr_head != nullptr && !tt_unwind_ending, 1)) {
+            NoStop s;
+            r = (Refs *)tls_cr_head;
+            if (__builtin_expect(r != nullptr, 1)) {
+                tls_cr_head = r->next_retired;
+                tls_cr_cnt--;
+                r->next_retired = nullptr;
+                self->refs_ = r;
+                self->on_unwind_.held(r);
+            }
+        }
+        if (__builtin_expect(!r, 0)) {
+            r = alloc_slow_ms(self);
+            if (!r) return;
+        }
+    }
+    if (__builtin_expect(r->n < 4 && !r->heap, 1)) {
+        r->inline_buf[r->n++] = { obj, undo };
+    } else {
+        push_slow_ms(r, obj, undo);
+    }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* it is there before the next load can fault */
+}
+
+WINAPI __attribute__((noinline)) void CallRefs::undo_ms(CallRefs *self, void *obj)
+{
+    Ref x;
+    if (self->take(obj, &x)) x.undo(x.obj);
+}
+
+WINAPI __attribute__((noinline)) void CallRefs::give_ms(CallRefs *self, void *obj)
+{
+    Ref x;
+    self->take(obj, &x);
+}
+} // namespace tt
 /* Before the wait for a lock, counted as blocked: a stop came first. Not for a thread that was ended and finishes its call:
  * the handler sets tt_suspend_pending again each time, and the lock is part of what it has to finish. */
 WINAPI __attribute__((no_stack_protector)) bool tt_stop_due(void)

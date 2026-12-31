@@ -5,6 +5,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_cold.h"
 #include "istream.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
@@ -969,14 +970,13 @@ struct Stream final : IStream_ {
         *out = NULL; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(
             unpublish();
             if (!__atomic_sub_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL)) { if (mb->hg && mb->hg_delete) tt_global_free(mb->hg); delete mb; }
-            delete this;
-        }
+            delete this);
         return (ULONG)r;
     }
     /* a short read is S_FALSE on a SHCreateMemStream stream and S_OK on an HGLOBAL stream (Windows;

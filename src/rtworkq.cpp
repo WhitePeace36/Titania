@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/far_call.h"
 #include "util/fiber_tls.h"
@@ -581,10 +582,10 @@ public:
         return false;
     }
     ULONG WINAPI AddRef() override { TT_LEAF(); return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(unreg(); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

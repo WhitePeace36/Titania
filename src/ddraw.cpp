@@ -6141,6 +6141,28 @@ ULONG Clipper::AddRef()
     }
     return 0;
 }
+static WINAPI __attribute__((noinline, cold)) ULONG clipper_release_last_cold(Clipper *self)
+{
+    LONG r = 0;
+    bool should_delete = false;
+    {
+        tt::ScopedWrLock l(g_dd_live_lock);
+        auto &clips = live_clips();
+        void *cur_vptr = nullptr;
+        if (!clips.count(static_cast<const IClip *>(self)) || !tt_peek_ptr(self, &cur_vptr) || cur_vptr != self->orig_vptr) return 0;
+        r = __atomic_load_n(&self->refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&self->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                r -= 1;
+                if (!r) { clips.erase(static_cast<const IClip *>(self)); should_delete = true; }
+                break;
+            }
+        }
+        if (r < 0) return 0;
+    }
+    if (should_delete) delete self;
+    return (ULONG)r;
+}
 ULONG Clipper::Release()
 {
     {
@@ -6155,25 +6177,7 @@ ULONG Clipper::Release()
         }
         if (r <= 0) return 0;
     }
-    LONG r = 0;
-    bool should_delete = false;
-    {
-        tt::ScopedWrLock l(g_dd_live_lock);
-        auto &clips = live_clips();
-        void *cur_vptr = nullptr;
-        if (!clips.count(static_cast<const IClip *>(this)) || !tt_peek_ptr(this, &cur_vptr) || cur_vptr != orig_vptr) return 0;
-        r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
-        while (r > 0) {
-            if (__atomic_compare_exchange_n(&refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                r -= 1;
-                if (!r) { clips.erase(static_cast<const IClip *>(this)); should_delete = true; }
-                break;
-            }
-        }
-        if (r < 0) return 0;
-    }
-    if (should_delete) delete this;
-    return (ULONG)r;
+    return clipper_release_last_cold(this);
 }
 bool Clipper::clip_rects(std::vector<RECT> &out, bool *oom) const
 {

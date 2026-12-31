@@ -535,6 +535,7 @@ public:
         delete self;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Sample *p) { destroy(p); }
+    [[gnu::noinline, gnu::cold]] static ULONG WINAPI release_tracked_cold(Sample *self);
     ~Sample()
     {
         buffers_.clear();
@@ -919,36 +920,38 @@ public:
  * Work-queue, async-result, timer, wait, periodic-callback and MMCSS implementations live in
  * src/rtworkq.cpp (Windows 8+ delegates mfplat to rtworkq). */
 
-ULONG WINAPI __attribute__((no_stack_protector)) Sample::Release()
+ULONG WINAPI __attribute__((noinline, cold)) Sample::release_tracked_cold(Sample *self)
 {
-    if (!tracked_) {
-        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
-        return (ULONG)r;
-    }
     IMFAsyncResult_ *r = nullptr;
     ULONG n;
     {
-        tt::CallLock l(&lock_);
-        if (tracked_result_) {
-            n = (ULONG)__atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);   /* the result still holds a reference: the sample outlives this */
-            if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
-        } else if (__atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE) == 1) {
+        tt::CallLock l(&self->lock_);
+        if (self->tracked_result_) {
+            n = (ULONG)__atomic_sub_fetch(&self->own_refs_, 1, __ATOMIC_ACQ_REL);   /* the result still holds a reference: the sample outlives this */
+            if (n == self->tracked_refs_) { r = self->tracked_result_; self->tracked_result_ = nullptr; self->tracked_refs_ = 0; }
+        } else if (__atomic_load_n(&self->own_refs_, __ATOMIC_ACQUIRE) == 1) {
             /* Sole remaining reference: decrement and destroy off-lock */
             n = 0;
         } else {
             /* own_refs_ >= 2 and every Release on a tracked sample takes lock_, so dropping
              * this ref cannot reach 0 while lock_ is held. */
-            n = (ULONG)__atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+            n = (ULONG)__atomic_sub_fetch(&self->own_refs_, 1, __ATOMIC_ACQ_REL);
         }
     }
     if (!n && !r) {
-        LONG rem = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!rem, 0)) { destroy_cold(this); return 0; }
+        LONG rem = __atomic_sub_fetch(&self->own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!rem, 0)) { destroy_cold(self); return 0; }
         return (ULONG)rem;
     }
     if (r) tt_rtwq_invoke_callback_take(r);   /* the work item owns the result (and so the sample) */
     return n;
+}
+ULONG WINAPI __attribute__((no_stack_protector)) Sample::Release()
+{
+    if (__builtin_expect(tracked_, 0)) return release_tracked_cold(this);
+    LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
+    return (ULONG)r;
 }
 HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {

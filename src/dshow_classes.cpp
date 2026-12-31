@@ -16,6 +16,7 @@
 #include "util/asf_bitrate.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
+#include "util/com_cold.h"
 #include "util/dib.h"
 #include "util/disp_table.h"
 #include "util/endian.h"
@@ -2845,13 +2846,10 @@ HRESULT WINAPI MemPropertyBag::Write(const WCHAR *name, VARIANT *var)
     pthread_mutex_unlock(&lock_);
     return S_OK;
 }
-ULONG WINAPI MemPropertyBag::Release()
+ULONG WINAPI TT_NOSP MemPropertyBag::Release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (!r) {
-        if (owner_) owner_->clear_bag(this);
-        delete this;
-    }
+    if (__builtin_expect(!r, 0)) TT_COM_COLD(if (owner_) owner_->clear_bag(this); delete this);
     return (ULONG)r;
 }
 MemPropertyBag::~MemPropertyBag()

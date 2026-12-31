@@ -46,6 +46,7 @@
 #include "nt_hook_call.h"
 #include <sys/uio.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/xattr.h>
 #include <linux/fs.h>
@@ -55,6 +56,7 @@
 #include <new>
 
 #define TT_NOSP __attribute__((no_stack_protector))
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
 extern WINAPI void tt_object_destroy_ms(tt_object *o);
 static inline __attribute__((always_inline)) void file_oref_drop(tt_object *o)
 {
@@ -2487,10 +2489,18 @@ static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISR
 /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: a regular file's synchronous read comes back half first, as the
  * 0x7ffff000 cap or a signal cuts one (its own variable: uring.cpp's TITANIA_IO_URING=short changes the ring path).
  * =fail (2): and the rest fails with EIO */
+static int g_sync_rshort_hook = -1;
+static WINAPI __attribute__((noinline, cold)) int sync_rshort_hook_init(void)
+{
+    const char *e = getenv("TITANIA_TEST_SHORT_READ"), *k = getenv("TITANIA_TEST_HOOKS");
+    int v = !e || !k || strcmp(k, "1") ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "fail") ? 2 : 0;
+    __atomic_store_n(&g_sync_rshort_hook, v, __ATOMIC_RELEASE);
+    return v;
+}
 [[gnu::always_inline]] static inline int sync_rshort_hook(void)
 {
-    static const int h = []() __attribute__((noinline, cold)) { const char *e = getenv("TITANIA_TEST_SHORT_READ"), *k = getenv("TITANIA_TEST_HOOKS"); return !e || !k || strcmp(k, "1") ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "fail") ? 2 : 0; }();
-    return h;
+    int h = __atomic_load_n(&g_sync_rshort_hook, __ATOMIC_ACQUIRE);
+    return __builtin_expect(h >= 0, 1) ? h : sync_rshort_hook_init();
 }
 /* A regular file's read that came back short: the rest up to the end of the file, as one NTFS request returns it
  * (Linux caps a transfer at 0x7ffff000 bytes, FUSE/NFS and signals cut it; bug: a whole-file NtReadFile got part of
@@ -2785,19 +2795,29 @@ static WINAPI __attribute__((noinline, cold)) BOOL read_file_hooked_ms(HANDLE h,
     }
     return file_read(h, buf, n, nread, ov, 0);
 }
-static WINAPI __attribute__((noinline)) BOOL file_read_reg_ms(tt_object *o, void *buf, DWORD n, DWORD *nread)
+static WINAPI __attribute__((noinline, cold)) BOOL file_read_reg_err_ms(int err, DWORD *nread)
+{
+    DWORD e = err == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(err);
+    set_file_err(e, win32_to_file_ntstatus(e));
+    if (nread) *nread = 0;
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL file_read_reg_short_ms(int fd, void *buf, DWORD n, int64_t r, DWORD *nread)
+{
+    r = read_rest(fd, buf, n, r, -1);
+    if (r < 0) return file_read_reg_err_ms(errno, nread);
+    if (nread) *nread = (DWORD)r;
+    return TRUE;
+}
+static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_read_reg_ms(tt_object *o, void *buf, DWORD n, DWORD *nread)
 {
     int fd = o->u.file.fd;
-    DWORD first = n > 1 && sync_rshort_hook() ? n / 2 : n;
-    int64_t r;
-    do r = read(fd, buf, first); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r > 0 && (DWORD)r < n, 0)) r = read_rest(fd, buf, n, r, -1);
-    if (__builtin_expect(r < 0, 0)) {
-        DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno);
-        set_file_err(e, win32_to_file_ntstatus(e));
-        if (nread) *nread = 0;
-        return FALSE;
-    }
+    DWORD first = (n > 1 && sync_rshort_hook()) ? n / 2 : n;
+    long r;
+    do r = tt_host_syscall3_ms(SYS_read, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
+    while (__builtin_expect(r == -(long)EINTR, 0));
+    if (__builtin_expect(r < 0, 0)) return file_read_reg_err_ms((int)-r, nread);
+    if (__builtin_expect(r > 0 && (DWORD)r < n, 0)) return file_read_reg_short_ms(fd, buf, n, r, nread);
     if (nread) *nread = (DWORD)r;
     return TRUE;
 }
@@ -2847,10 +2867,18 @@ static WINAPI TT_NOSP BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nrea
 }
 /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1 (as uring.cpp's): a regular file's write stops halfway, its rest fails
  * with ENOSPC */
-static bool sync_wfail_hook(void)
+static int g_sync_wfail_hook = -1;
+static WINAPI __attribute__((noinline, cold)) int sync_wfail_hook_init(void)
 {
-    static const bool h = [] { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); return e && !strcmp(e, "wfail") && k && !strcmp(k, "1"); }();
-    return h;
+    const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS");
+    int v = (e && !strcmp(e, "wfail") && k && !strcmp(k, "1")) ? 1 : 0;
+    __atomic_store_n(&g_sync_wfail_hook, v, __ATOMIC_RELEASE);
+    return v;
+}
+[[gnu::always_inline]] static inline bool sync_wfail_hook(void)
+{
+    int h = __atomic_load_n(&g_sync_wfail_hook, __ATOMIC_ACQUIRE);
+    return (__builtin_expect(h >= 0, 1) ? h : sync_wfail_hook_init()) != 0;
 }
 /* A regular file's write that came back short (a full disk): the rest, or the write fails as the ring path's does
  * (uring.cpp; NTFS reserves the space first, so Windows fails it with ERROR_DISK_FULL; bug: it succeeded with the
@@ -3080,19 +3108,29 @@ static WINAPI __attribute__((noinline, cold)) BOOL write_file_hooked_ms(HANDLE h
     }
     return file_write(h, buf, n, written, ov, 0);
 }
-static WINAPI __attribute__((noinline)) BOOL file_write_reg_ms(tt_object *o, const void *buf, DWORD n, DWORD *written)
+static WINAPI __attribute__((noinline, cold)) BOOL file_write_reg_err_ms(int err, DWORD *written)
+{
+    DWORD e = err == EPIPE ? 232 : err == ECONNRESET ? 109 : err == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(err);
+    set_file_win_err(e);
+    if (written) *written = 0;
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL file_write_reg_short_ms(int fd, const void *buf, DWORD n, int64_t r, DWORD *written)
+{
+    r = write_rest(fd, buf, n, r, -1);
+    if (r < 0) return file_write_reg_err_ms(errno, written);
+    if (written) *written = (DWORD)r;
+    return TRUE;
+}
+static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_write_reg_ms(tt_object *o, const void *buf, DWORD n, DWORD *written)
 {
     int fd = o->u.file.fd;
-    DWORD first = n > 1 && sync_wfail_hook() ? n / 2 : n;
-    int64_t r;
-    do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r > 0 && (DWORD)r < n, 0)) r = write_rest(fd, buf, n, r, -1);
-    if (__builtin_expect(r < 0, 0)) {
-        DWORD e = errno == EPIPE ? 232 : errno == ECONNRESET ? 109 : errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno);
-        set_file_win_err(e);
-        if (written) *written = 0;
-        return FALSE;
-    }
+    DWORD first = (n > 1 && sync_wfail_hook()) ? n / 2 : n;
+    long r;
+    do r = tt_host_syscall3_ms(SYS_write, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
+    while (__builtin_expect(r == -(long)EINTR, 0));
+    if (__builtin_expect(r < 0, 0)) return file_write_reg_err_ms((int)-r, written);
+    if (__builtin_expect(r > 0 && (DWORD)r < n, 0)) return file_write_reg_short_ms(fd, buf, n, r, written);
     if (written) *written = (DWORD)r;
     return TRUE;
 }
@@ -3629,28 +3667,43 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     tt_set_last_error(saved);
     return st;
 }
-static __attribute__((noinline)) NTSTATUS nt_write_reg(tt_object *o, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_write_reg_err_ms(int err, IO_STATUS_BLOCK_ *io)
 {
-    int fd = o->u.file.fd;
-    DWORD first = len > 1 && sync_wfail_hook() ? len / 2 : len;
-    int64_t r;
-    do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r > 0 && (DWORD)r < len, 0)) r = write_rest(fd, buf, len, r, -1);
-    NTSTATUS st = STATUS_SUCCESS;
-    ULONG_PTR info = 0;
-    if (__builtin_expect(r < 0, 0)) {
-        DWORD e = errno == EPIPE ? 232 : errno == ECONNRESET ? 109 : errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno);
-        st = win_error_to_status(e);
-    } else {
-        info = (ULONG_PTR)r;
-    }
+    DWORD e = err == EPIPE ? 232 : err == ECONNRESET ? 109 : err == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(err);
+    NTSTATUS st = win_error_to_status(e);
     if (st != (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */) {
+        ULONG_PTR info = 0;
         if (!tt_poke(&io->Status, st) || !tt_poke(&io->Information, info))
             st = (NTSTATUS)0xC0000005;
     }
     return st;
 }
-static __attribute__((noinline)) NTSTATUS nt_write_slow(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_write_reg_short_ms(int fd, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len, int64_t r)
+{
+    r = write_rest(fd, buf, len, r, -1);
+    if (r < 0) return nt_write_reg_err_ms(errno, io);
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = (ULONG_PTR)r;
+    if (!tt_poke(&io->Status, st) || !tt_poke(&io->Information, info))
+        st = (NTSTATUS)0xC0000005;
+    return st;
+}
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_write_reg(tt_object *o, IO_STATUS_BLOCK_ *io, const void *buf, ULONG len)
+{
+    int fd = o->u.file.fd;
+    DWORD first = (len > 1 && sync_wfail_hook()) ? len / 2 : len;
+    long r;
+    do r = tt_host_syscall3_ms(SYS_write, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
+    while (__builtin_expect(r == -(long)EINTR, 0));
+    if (__builtin_expect(r < 0, 0)) return nt_write_reg_err_ms((int)-r, io);
+    if (__builtin_expect(r > 0 && (DWORD)r < len, 0)) return nt_write_reg_short_ms(fd, io, buf, len, r);
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = (ULONG_PTR)r;
+    if (__builtin_expect(!tt_poke(&io->Status, st) || !tt_poke(&io->Information, info), 0))
+        return (NTSTATUS)0xC0000005;
+    return STATUS_SUCCESS;
+}
+static WINAPI __attribute__((noinline)) NTSTATUS nt_write_slow(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                   IO_STATUS_BLOCK_ *io, const void *buf, ULONG len, LONGLONG *off, ULONG *key)
 {
     tt::RetireObjPin eobj;
@@ -3710,7 +3763,7 @@ static __attribute__((noinline)) NTSTATUS nt_write_slow(tt_object *fobj, HANDLE 
     }
     return st;
 }
-static WINAPI __attribute__((noinline)) NTSTATUS nt_write_file_ms(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_write_file_ms(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, const void *buf,
                                                                   ULONG len, LONGLONG *off, ULONG *key)
 {
     DWORD ha = 0;
@@ -3778,28 +3831,41 @@ static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_
     tt_log("NtReadFile(len=%#lx, info=%#zx, st=0x%08x, file=%s) from %s\n",
            (unsigned long)len, (size_t)info, (unsigned)st, fstr, c);
 }
-static __attribute__((noinline)) NTSTATUS nt_read_reg(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_read_reg_err_ms(int err, IO_STATUS_BLOCK_ *io)
 {
-    int fd = o->u.file.fd;
-    DWORD first = len > 1 && sync_rshort_hook() ? len / 2 : len;
-    int64_t r;
-    do r = read(fd, buf, first); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r > 0 && (DWORD)r < len, 0)) r = read_rest(fd, buf, len, r, -1);
-    NTSTATUS st = STATUS_SUCCESS;
+    DWORD e = err == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(err);
+    NTSTATUS st = win_error_to_status(e);
     ULONG_PTR info = 0;
-    if (__builtin_expect(r < 0, 0)) {
-        DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno);
-        st = win_error_to_status(e);
-    } else if (__builtin_expect(r == 0, 0)) {
-        st = (NTSTATUS)0xC0000011; /* STATUS_END_OF_FILE */
-    } else {
-        info = (ULONG_PTR)r;
-    }
     if (!tt_poke(&io->Status, st) || !tt_poke(&io->Information, info))
         st = (NTSTATUS)0xC0000005;
     return st;
 }
-static __attribute__((noinline)) NTSTATUS nt_read_slow(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_read_reg_short_ms(int fd, IO_STATUS_BLOCK_ *io, void *buf, ULONG len, int64_t r)
+{
+    r = read_rest(fd, buf, len, r, -1);
+    if (r < 0) return nt_read_reg_err_ms(errno, io);
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = (ULONG_PTR)r;
+    if (!tt_poke(&io->Status, st) || !tt_poke(&io->Information, info))
+        st = (NTSTATUS)0xC0000005;
+    return st;
+}
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_read_reg(tt_object *o, IO_STATUS_BLOCK_ *io, void *buf, ULONG len)
+{
+    int fd = o->u.file.fd;
+    DWORD first = (len > 1 && sync_rshort_hook()) ? len / 2 : len;
+    long r;
+    do r = tt_host_syscall3_ms(SYS_read, (long)fd, (long)(uintptr_t)buf, (long)(size_t)first);
+    while (__builtin_expect(r == -(long)EINTR, 0));
+    if (__builtin_expect(r < 0, 0)) return nt_read_reg_err_ms((int)-r, io);
+    if (__builtin_expect(r > 0 && (DWORD)r < len, 0)) return nt_read_reg_short_ms(fd, io, buf, len, r);
+    NTSTATUS st = __builtin_expect(r == 0, 0) ? (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */ : STATUS_SUCCESS;
+    ULONG_PTR info = (ULONG_PTR)r;
+    if (__builtin_expect(!tt_poke(&io->Status, st) || !tt_poke(&io->Information, info), 0))
+        return (NTSTATUS)0xC0000005;
+    return st;
+}
+static WINAPI __attribute__((noinline)) NTSTATUS nt_read_slow(tt_object *fobj, HANDLE h, HANDLE ev, void *apc, void *apc_ctx,
                                                                  IO_STATUS_BLOCK_ *io, void *buf, ULONG len, LONGLONG *off, ULONG *key, const void *ra)
 {
     tt::RetireObjPin eobj;
@@ -3860,7 +3926,7 @@ static __attribute__((noinline)) NTSTATUS nt_read_slow(tt_object *fobj, HANDLE h
         trace_large_nt_read(fobj, len, nullptr, (ULONG_PTR)done, st, ra);
     return st;
 }
-static WINAPI __attribute__((noinline)) NTSTATUS nt_read_file_ms(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_read_file_ms(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
                                                                  ULONG len, LONGLONG *off, ULONG *key, const void *ra)
 {
     DWORD ha = 0;

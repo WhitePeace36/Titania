@@ -21,6 +21,7 @@
 #include "winrt.h"
 #include "joystick.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
@@ -152,7 +153,7 @@ class AsyncOp final : public tt::Com<AsyncOp, IAsyncOp> {
         explicit Info(AsyncOp *o) : o_(o) {}
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
-        ULONG WINAPI Release() override { return o_->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o_->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o_->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
@@ -195,10 +196,10 @@ public:
     }
     ~AsyncOp() { pthread_mutex_destroy(&lock_); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid_in, void **out) override
@@ -363,7 +364,7 @@ public:
         explicit Typed(Effect *o) : o_(o) {}
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
-        ULONG WINAPI Release() override { return o_->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o_->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o_->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
@@ -476,10 +477,10 @@ public:
         return false;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(unreg(); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override

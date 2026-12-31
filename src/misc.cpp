@@ -15,6 +15,7 @@
 #include <linux/falloc.h>
 #include "hid.h"
 #include "com.h"
+#include "util/com_cold.h"
 #include "com_server.h"
 #include "com_moniker.h"
 #include "sxs_com.h"
@@ -1421,10 +1422,10 @@ struct EnumContextPropsImpl final : IEnumContextProps_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI Next(ULONG celt, ContextProperty_ *rgelt, ULONG *pceltFetched) override
@@ -1561,11 +1562,11 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL) - in_slot; }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         bool held = in_slot;
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { if (apt) destroy(this); return 0; }   /* (a program's Release too many does not free the MTA's) */
+        if (__builtin_expect(!r, 0)) { if (apt) TT_COM_COLD(destroy(this)); return 0; }   /* (a program's Release too many does not free the MTA's) */
         return (ULONG)r - held;
     }
     void leave_slot() { in_slot = false; Release(); }

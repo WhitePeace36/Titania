@@ -4027,22 +4027,31 @@ public:
     ~SessionControl() { session_release(s_); }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static ULONG WINAPI release_last_owned_cold(SessionControl *self)
     {
-        if (!owner_) {
-            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-            if (!r) delete this;
-            return (ULONG)r;
-        }
-        AudioClient *o = owner_;
+        AudioClient *o = self->owner_;
         LONG r;
         {   /* the client hands this object out again under its lock: drop it from there first */
             ClientGuard l(o->lock_);
-            r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-            if (!r && o->session_ctl_ == this) o->session_ctl_ = nullptr;
+            r = __atomic_sub_fetch(&self->refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r && o->session_ctl_ == self) o->session_ctl_ = nullptr;
         }
-        if (!r) { delete this; o->Release(); }
+        if (!r) { delete self; o->Release(); }
         return (ULONG)r;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        if (!owner_) {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
+            return (ULONG)r;
+        }
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
+        return release_last_owned_cold(this);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

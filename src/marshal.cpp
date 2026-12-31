@@ -22,6 +22,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -257,10 +258,10 @@ public:
         return marshal_proxy_qi(target_, src_apt_, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetProperties(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
@@ -314,10 +315,10 @@ public:
         return marshal_proxy_qi(target_, src_apt_, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetTypeInfoCount(n); }); }
@@ -566,10 +567,10 @@ public:
         return marshal_proxy_qi(target_, src_apt_, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetData(f, m); }); }
@@ -1538,7 +1539,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
     {
         if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return E_INVALIDARG;
@@ -2197,13 +2198,13 @@ struct InprocProxyManager {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
         ULONG WINAPI AddRef() override { return m->addref(); }
-        ULONG WINAPI Release() override { return m->release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return m->release(); }
     } unk;
     struct Cf final : IClassFactory_m {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
         ULONG WINAPI AddRef() override { return m->addref(); }
-        ULONG WINAPI Release() override { return m->release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return m->release(); }
         HRESULT check_call_state(IClassFactory_m **out_cf)
         {
             if (m->rpc_disconnected) return RPC_E_DISCONNECTED_M;
@@ -2334,7 +2335,7 @@ struct InprocProxyManager {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
         ULONG WINAPI AddRef() override { return m->addref(); }
-        ULONG WINAPI Release() override { return m->release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return m->release(); }
         HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
         {
             if (!clsid || !tt_mem_writable(clsid, sizeof(*clsid)) ||
@@ -2389,7 +2390,7 @@ struct InprocProxyManager {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
         ULONG WINAPI AddRef() override { return m->addref(); }
-        ULONG WINAPI Release() override { return m->release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return m->release(); }
         HRESULT WINAPI QueryBlanket(tt::IUnknown *pProxy, DWORD *pAuthnSvc, DWORD *pAuthzSvc, WCHAR **pServerPrincName,
                                     DWORD *pAuthnLevel, DWORD *pImpLevel, void **pAuthInfo, DWORD *pCapabilities) override
         {
@@ -2501,7 +2502,7 @@ struct InprocProxyManager {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
         ULONG WINAPI AddRef() override { return m->addref(); }
-        ULONG WINAPI Release() override { return m->release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return m->release(); }
         HRESULT WINAPI QueryMultipleInterfaces(ULONG cMQIs, MULTI_QI_m *pMQIs) override
         {
             if (!cMQIs || !pMQIs) return E_INVALIDARG;
@@ -2764,14 +2765,16 @@ struct InprocProxyManager {
         return (!pv || is_own_tearoff(pv)) ? (void *)id : pv;
     }
     ULONG addref() { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI release_last_cold(InprocProxyManager *self)
+    {
+        ProxyTeardown *td = self->detach_for_teardown();
+        delete self;
+        if (td) finish_proxy_teardown(td);
+    }
     ULONG release()
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            ProxyTeardown *td = detach_for_teardown();
-            delete this;
-            if (td) finish_proxy_teardown(td);
-        }
+        if (__builtin_expect(!r, 0)) release_last_cold(this);
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
@@ -3543,12 +3546,16 @@ struct Ftm {
         tt::AppCall app;
         return outer->AddRef();
     }
+    [[gnu::noinline]] static ULONG WINAPI outer_release_agg_ms(Ftm *self)
+    {
+        if (!tt::com_outer_slot_ok(self->outer, 2)) return 0;
+        tt::AppCall app;
+        return self->outer->Release();
+    }
     ULONG outer_release()
     {
         if (!is_agg()) return inner.Release();
-        if (!tt::com_outer_slot_ok(outer, 2)) return 0;
-        tt::AppCall app;
-        return outer->Release();
+        return outer_release_agg_ms(this);
     }
 };
 HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
@@ -3584,18 +3591,18 @@ HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
     return E_NOINTERFACE;
 }
 ULONG WINAPI FtmInner::AddRef() { return (ULONG)__atomic_add_fetch(&ftm->refs, 1, __ATOMIC_ACQ_REL); }
-ULONG WINAPI FtmInner::Release()
+ULONG WINAPI __attribute__((no_stack_protector)) FtmInner::Release()
 {
     LONG r = __atomic_sub_fetch(&ftm->refs, 1, __ATOMIC_ACQ_REL);
-    if (!r) delete ftm;
+    if (__builtin_expect(!r, 0)) TT_COM_COLD(delete ftm);
     return (ULONG)r;
 }
 HRESULT WINAPI FtmMarshal::QueryInterface(const GUID &iid, void **out) { return ftm->outer_qi(iid, out); }
 ULONG WINAPI FtmMarshal::AddRef() { return ftm->outer_addref(); }
-ULONG WINAPI FtmMarshal::Release() { return ftm->outer_release(); }
+ULONG WINAPI __attribute__((no_stack_protector)) FtmMarshal::Release() { return ftm->outer_release(); }
 HRESULT WINAPI FtmAgile::QueryInterface(const GUID &iid, void **out) { return ftm->outer_qi(iid, out); }
 ULONG WINAPI FtmAgile::AddRef() { return ftm->outer_addref(); }
-ULONG WINAPI FtmAgile::Release() { return ftm->outer_release(); }
+ULONG WINAPI __attribute__((no_stack_protector)) FtmAgile::Release() { return ftm->outer_release(); }
 
 /* Stateless tear-off FTM IMarshal for builtin COM classes: holds one strong ref on `outer` and delegates
  * QueryInterface back to `outer`, preserving canonical IUnknown identity with zero per-class fields. */
@@ -3635,10 +3642,10 @@ public:
         return outer_->QueryInterface(local_iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
@@ -3930,7 +3937,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Connect(tt::IUnknown *srv) override
     {
         if (!srv) return E_INVALIDARG;
@@ -4134,7 +4141,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Connect(tt::IUnknown *chan) override
     {
         if (!chan) return E_INVALIDARG;
@@ -4248,7 +4255,7 @@ class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
         explicit ClassFactoryTearOff(Ole32PSFactoryBuffer *o) : owner_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return owner_->Release(); }
         HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -4275,7 +4282,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) override
     {
         if (!proxy || !ppv || !tt_mem_writable(proxy, sizeof(*proxy)) || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;

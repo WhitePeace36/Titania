@@ -649,28 +649,25 @@ static void effect_dying_unwind(void *p)
     }
     delete q;
 }
-ULONG Effect::Release()
+static WINAPI __attribute__((noinline, cold)) void effect_release_last_cold(Effect *self)
 {
-    if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(&output);
-    ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-    if (r) return r;
-    unpublish();
+    self->unpublish();
     /* an effect holds its inputs: a long chain is freed here one by one, not one inside the other */
     if (auto *cur = t_effect_dying.get()) {
         if (tt::try_vec_grow(*cur, cur->size() + 1)) {
-            cur->push_back(this);
-            return 0;
+            cur->push_back(self);
+            return;
         }
-        Effect::destroy(this);
-        return 0;
+        Effect::destroy(self);
+        return;
     }
     auto *q = new (std::nothrow) std::vector<Effect *>();
     if (!q || !tt::try_vec_grow(*q, 1)) {
         delete q;
-        Effect::destroy(this);
-        return 0;
+        Effect::destroy(self);
+        return;
     }
-    q->push_back(this);
+    q->push_back(self);
     tt::UnwindUndo dying_u(q, effect_dying_unwind);
     t_effect_dying.set(q);
     while (!q->empty()) {
@@ -681,7 +678,13 @@ ULONG Effect::Release()
     t_effect_dying.set(nullptr);
     dying_u.end();
     delete q;
-    return 0;
+}
+ULONG TT_NOSP Effect::Release()
+{
+    if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(&output);
+    ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(!r, 0)) { effect_release_last_cold(this); return 0; }
+    return r;
 }
 HRESULT Effect::QueryInterface(const GUID &iid, void **out)
 {
@@ -1523,10 +1526,10 @@ public:
     ~RenderInfoBase() { if (dev_) dev_->Release(); }
     static void destroy(void *p) { delete static_cast<D *>(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) D::destroy(static_cast<D *>(this));
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(D::destroy(static_cast<D *>(this)));
         return (ULONG)r;
     }
 protected:
@@ -2553,7 +2556,7 @@ public:
         CustomEffect *e;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return e->AddRef(); }
-        ULONG WINAPI Release() override { return e->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return e->Release(); }
         void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = e->dev->factory; e->dev->factory->AddRef(); }
     } output;
     LONG refs = 1;
@@ -2713,11 +2716,11 @@ public:
         if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(&output);
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(&output);
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return r;
     }
     UINT32 WINAPI GetValueSize(UINT32 i) override

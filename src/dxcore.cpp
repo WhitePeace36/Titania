@@ -158,8 +158,8 @@ class DXCoreAdapterListImpl;
 class DXCoreAdapterFactoryImpl;
 
 static HRESULT dxcore_factory_qi(const GUID &iid, void **out);
-static ULONG dxcore_release_adapter(DXCoreAdapterImpl *a);
-static ULONG dxcore_release_list(DXCoreAdapterListImpl *l);
+static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_adapter(DXCoreAdapterImpl *a);
+static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_list(DXCoreAdapterListImpl *l);
 
 /* ---- IDXCoreAdapter ---- */
 
@@ -213,7 +213,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         /* Fast path while refcount > 2; slow path serializes <= 2 with factory cache. */
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -449,7 +449,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
         while (cur > 1) {
@@ -671,34 +671,36 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void WINAPI release_last_cold(DXCoreAdapterFactoryImpl *self)
+    {
+        std::vector<DXCoreAdapterImpl *> doomed;
+        {
+            tt::ScopedLock cl(self->cache_lock_);
+            if (__atomic_load_n(&self->refs_, __ATOMIC_ACQUIRE) == 0) {
+                for (auto it = self->live_adapters_by_luid_.begin(); it != self->live_adapters_by_luid_.end(); ) {
+                    DXCoreAdapterImpl *a = it->second;
+                    LONG ac = 1;
+                    if (tt::try_vec_grow(doomed, doomed.size() + 1) &&
+                        __atomic_compare_exchange_n(&a->refs_, &ac, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        self->live_adapter_objs_.erase(static_cast<tt::IUnknown *>(a));
+                        self->detach_notifs_locked(static_cast<tt::IUnknown *>(a));
+                        doomed.push_back(a);
+                        it = self->live_adapters_by_luid_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        for (DXCoreAdapterImpl *a : doomed) delete a;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
         while (cur > 0) {
             if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 ULONG rem = (ULONG)(cur - 1);
-                if (rem == 0) {
-                    std::vector<DXCoreAdapterImpl *> doomed;
-                    {
-                        tt::ScopedLock cl(cache_lock_);
-                        if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
-                            for (auto it = live_adapters_by_luid_.begin(); it != live_adapters_by_luid_.end(); ) {
-                                DXCoreAdapterImpl *a = it->second;
-                                LONG ac = 1;
-                                if (tt::try_vec_grow(doomed, doomed.size() + 1) &&
-                                    __atomic_compare_exchange_n(&a->refs_, &ac, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                                    live_adapter_objs_.erase(static_cast<tt::IUnknown *>(a));
-                                    detach_notifs_locked(static_cast<tt::IUnknown *>(a));
-                                    doomed.push_back(a);
-                                    it = live_adapters_by_luid_.erase(it);
-                                } else {
-                                    ++it;
-                                }
-                            }
-                        }
-                    }
-                    for (DXCoreAdapterImpl *a : doomed) delete a;
-                }
+                if (__builtin_expect(rem == 0, 0)) release_last_cold(this);
                 return rem;
             }
         }
@@ -915,13 +917,13 @@ static HRESULT dxcore_factory_qi(const GUID &iid, void **out)
     return f ? f->QueryInterface(iid, out) : E_OUTOFMEMORY;
 }
 
-static ULONG dxcore_release_adapter(DXCoreAdapterImpl *a)
+static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_adapter(DXCoreAdapterImpl *a)
 {
     auto *f = dxcore_factory();
     return f ? f->release_adapter(a) : 0;
 }
 
-static ULONG dxcore_release_list(DXCoreAdapterListImpl *l)
+static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_list(DXCoreAdapterListImpl *l)
 {
     auto *f = dxcore_factory();
     return f ? f->release_list(l) : 0;

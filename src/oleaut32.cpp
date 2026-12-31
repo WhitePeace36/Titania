@@ -13,6 +13,7 @@
 #include "nls.h"
 #include "util/filetime.h"
 #include "util/com_alloc.h"
+#include "util/com_cold.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
@@ -2442,10 +2443,10 @@ struct ErrorInfoImpl final : IErrorInfo {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -2503,7 +2504,7 @@ struct ErrorInfoImpl final : IErrorInfo {
 
 HRESULT WINAPI CreateErrorInfoTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
 ULONG WINAPI CreateErrorInfoTearOff::AddRef() { return outer->AddRef(); }
-ULONG WINAPI CreateErrorInfoTearOff::Release() { return outer->Release(); }
+ULONG WINAPI TT_NOSP CreateErrorInfoTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI CreateErrorInfoTearOff::SetGUID(const GUID *rguid)
 {
     if (!rguid || !tt_mem_readable(rguid, sizeof *rguid)) return E_INVALIDARG;

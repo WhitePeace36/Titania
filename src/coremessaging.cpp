@@ -458,10 +458,10 @@ public:
     }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -650,7 +650,7 @@ public:
 
 HRESULT WINAPI AsyncInfoTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI AsyncInfoTearOff::AddRef() { return owner->AddRef(); }
-ULONG WINAPI AsyncInfoTearOff::Release() { return owner->Release(); }
+ULONG WINAPI TT_NOSP AsyncInfoTearOff::Release() { return owner->Release(); }
 HRESULT WINAPI AsyncInfoTearOff::GetIids(ULONG *count, GUID **iids) { return owner->GetIids(count, iids); }
 HRESULT WINAPI AsyncInfoTearOff::GetRuntimeClassName(HSTRING *name) { return owner->GetRuntimeClassName(name); }
 HRESULT WINAPI AsyncInfoTearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }
@@ -745,10 +745,10 @@ public:
         }
         return false;
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -1690,10 +1690,10 @@ public:
         }
         return false;
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -1869,7 +1869,7 @@ public:
 
 HRESULT WINAPI DispatcherQueue2TearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI DispatcherQueue2TearOff::AddRef() { return owner->AddRef(); }
-ULONG WINAPI DispatcherQueue2TearOff::Release() { return owner->Release(); }
+ULONG WINAPI TT_NOSP DispatcherQueue2TearOff::Release() { return owner->Release(); }
 HRESULT WINAPI DispatcherQueue2TearOff::GetIids(ULONG *count, GUID **iids) { return owner->GetIids(count, iids); }
 HRESULT WINAPI DispatcherQueue2TearOff::GetRuntimeClassName(HSTRING *name) { return owner->GetRuntimeClassName(name); }
 HRESULT WINAPI DispatcherQueue2TearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }

@@ -21,8 +21,10 @@
  * lanes 0..31. Supports BTYPE=0 (stored, no NLEN, no byte alignment), BTYPE=1 (fixed
  * Huffman), and BTYPE=2 (dynamic Huffman) with Deflate64 length/distance extensions.
  */
+#include "titania.h"
 #include "endian.h"
 #include "try_alloc.h"
+#include "unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -266,19 +268,20 @@ static inline void build_fixed_tables(HuffDec &litlen, HuffDec &dist)
     dist.build(dl, 32, kMaxCodeBits);
 }
 
-static inline bool decompress_tile(const uint8_t *src, size_t src_size, uint8_t *dst, size_t dst_size)
+struct DecompScratch {
+    HuffDec litlen, dist, clen;
+};
+
+static inline bool decompress_tile(const uint8_t *src, size_t src_size, uint8_t *dst, size_t dst_size, DecompScratch &sc)
 {
     if (!src_size) return dst_size == 0;
     Stream32Reader r;
     r.init(src, src_size);
     size_t out_pos = 0;
     uint32_t bfinal = 0;
-    struct DecompScratch { HuffDec litlen, dist, clen; };
-    std::unique_ptr<DecompScratch> sc(new (std::nothrow) DecompScratch);
-    if (!sc) return false;
-    HuffDec &litlen_dec = sc->litlen;
-    HuffDec &dist_dec = sc->dist;
-    HuffDec &clen_dec = sc->clen;
+    HuffDec &litlen_dec = sc.litlen;
+    HuffDec &dist_dec = sc.dist;
+    HuffDec &clen_dec = sc.clen;
 
     do {
         r.refill_all();
@@ -1057,21 +1060,166 @@ struct MtTileJob {
     bool ok;
 };
 
-static inline void *mt_tile_worker(void *arg)
+static inline void mt_tile_worker_run(MtTileJob *j, DecompScratch &sc)
 {
-    MtTileJob *j = (MtTileJob *)arg;
     j->ok = true;
     for (uint32_t i = j->first_tile; i < j->end_tile; i++) {
         size_t t_start = (i == 0) ? 0u : (size_t)j->offsets[i];
         size_t t_len = (i + 1u < j->num_tiles) ? ((size_t)j->offsets[i + 1u] - t_start) : (size_t)j->offsets[0];
         size_t u_len = (i + 1u < j->num_tiles) ? (size_t)j->tile_size
                                                : (j->last_tile_size ? (size_t)j->last_tile_size : (size_t)j->tile_size);
-        if (!decompress_tile(j->src_data + t_start, t_len, j->dst + (size_t)i * j->tile_size, u_len)) {
+        if (!decompress_tile(j->src_data + t_start, t_len, j->dst + (size_t)i * j->tile_size, u_len, sc)) {
             j->ok = false;
-            return nullptr;
+            return;
         }
     }
-    return nullptr;
+}
+
+/* Lazy persistent GDeflate worker pool (up to 3 workers) + bounded DecompScratch cache (cap 4).
+ * Each worker owns a single reusable DecompScratch across tiles and requests. State bit 31 = stop. */
+struct DecompPool {
+    static constexpr uint32_t kMaxWorkers = 3u;
+    static constexpr uint32_t kMaxScratch = 4u;
+    static constexpr uint32_t kStateStop  = 0x80000000u;
+
+    struct Worker {
+        pthread_t th{};
+        uint32_t state = 0;   /* low bits: 0=idle, 4=claiming, 1=ready, 2=done; bit 31=stop */
+        bool started = false;
+        MtTileJob job{};
+    };
+
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    Worker slots[kMaxWorkers]{};
+    DecompScratch *scratch_free[kMaxScratch]{};
+    uint32_t scratch_n = 0;
+    DWORD owner_pid = 0;
+    bool shutting_down = false;
+
+    static void *worker_main(void *arg)
+    {
+        Worker *w = (Worker *)arg;
+        std::unique_ptr<DecompScratch> sc(new (std::nothrow) DecompScratch);
+        for (;;) {
+            uint32_t s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+            if ((s & 0x7fffffffu) == 1u) {
+                if (sc) mt_tile_worker_run(&w->job, *sc);
+                else w->job.ok = false;
+                uint32_t cur = s;
+                while (!__atomic_compare_exchange_n(&w->state, &cur, (cur & kStateStop) | 2u, true,
+                                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+                tt_futex_wake(&w->state, 1);
+                continue;
+            }
+            if (s & kStateStop) return nullptr;
+            tt_futex_wait(&w->state, s, nullptr);
+        }
+    }
+
+    ~DecompPool()
+    {
+        if (owner_pid != 0 && owner_pid != tt_self_pid()) return;
+        pthread_t to_join[kMaxWorkers]{};
+        uint32_t njoin = 0;
+        {
+            tt::ScopedLock lk(mu);
+            shutting_down = true;
+            for (uint32_t k = 0; k < kMaxWorkers; k++) {
+                if (slots[k].started) {
+                    __atomic_or_fetch(&slots[k].state, kStateStop, __ATOMIC_ACQ_REL);
+                    tt_futex_wake(&slots[k].state, 1);
+                    to_join[njoin++] = slots[k].th;
+                    slots[k].started = false;
+                }
+            }
+            while (scratch_n > 0) delete scratch_free[--scratch_n];
+        }
+        for (uint32_t k = 0; k < njoin; k++) pthread_join(to_join[k], nullptr);
+    }
+
+    DecompScratch *acquire_scratch()
+    {
+        DecompScratch *sc = nullptr;
+        if (owner_pid == 0 || owner_pid == tt_self_pid()) {
+            tt::ScopedLock lk(mu);
+            if (!shutting_down && scratch_n > 0) sc = scratch_free[--scratch_n];
+        }
+        return sc ? sc : new (std::nothrow) DecompScratch;
+    }
+
+    void release_scratch(DecompScratch *sc)
+    {
+        if (!sc) return;
+        if (owner_pid == 0 || owner_pid == tt_self_pid()) {
+            tt::ScopedLock lk(mu);
+            if (!shutting_down && scratch_n < kMaxScratch) {
+                scratch_free[scratch_n++] = sc;
+                return;
+            }
+        }
+        delete sc;
+    }
+
+    struct WaitCtx {
+        Worker *ws[kMaxWorkers]{};
+        uint32_t count = 0;
+        bool ok = true;
+    };
+
+    static void wait_and_release(void *p)
+    {
+        WaitCtx *ctx = (WaitCtx *)p;
+        if (!ctx) return;
+        for (uint32_t i = 0; i < ctx->count; i++) {
+            Worker *w = ctx->ws[i];
+            if (!w) continue;
+            uint32_t s;
+            while (((s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE)) & 0x7fffffffu) == 1u)
+                tt_futex_wait(&w->state, s, nullptr);
+            if (!w->job.ok) ctx->ok = false;
+            uint32_t cur = __atomic_load_n(&w->state, __ATOMIC_RELAXED);
+            while (!__atomic_compare_exchange_n(&w->state, &cur, cur & kStateStop, true,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+            tt_futex_wake(&w->state, 1);
+            ctx->ws[i] = nullptr;
+        }
+        ctx->count = 0;
+    }
+
+    /* Try to claim a persistent worker slot for job j; returns true if dispatched, false -> caller runs inline. */
+    bool try_dispatch(const MtTileJob &j, WaitCtx &ctx)
+    {
+        DWORD pid = tt_self_pid();
+        tt::ScopedLock lk(mu);
+        if (shutting_down) return false;
+        if (owner_pid == 0) owner_pid = pid;
+        else if (owner_pid != pid) return false;
+        for (uint32_t k = 0; k < kMaxWorkers; k++) {
+            Worker &w = slots[k];
+            uint32_t z = 0u;
+            if (!__atomic_compare_exchange_n(&w.state, &z, 4u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                continue;
+            if (!w.started) {
+                if (pthread_create(&w.th, nullptr, worker_main, &w) != 0) {
+                    __atomic_store_n(&w.state, 0u, __ATOMIC_RELEASE);
+                    continue;
+                }
+                w.started = true;
+            }
+            w.job = j;
+            ctx.ws[ctx.count++] = &w;
+            __atomic_store_n(&w.state, 1u, __ATOMIC_RELEASE);
+            tt_futex_wake(&w.state, 1);
+            return true;
+        }
+        return false;
+    }
+};
+
+static inline DecompPool &decomp_pool()
+{
+    static DecompPool pool;
+    return pool;
 }
 
 static inline bool decompress(const uint8_t *src, size_t src_size,
@@ -1092,8 +1240,14 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
 
     size_t data_base = 8u + (size_t)num_tiles * 4u;
     size_t data_size = src_size - data_base;
-    std::unique_ptr<uint32_t[]> offsets(new (std::nothrow) uint32_t[num_tiles]);
-    if (!offsets) return false;
+    uint32_t stack_offsets[64];
+    std::unique_ptr<uint32_t[]> heap_offsets;
+    uint32_t *offsets = stack_offsets;
+    if (num_tiles > 64u) {
+        heap_offsets.reset(new (std::nothrow) uint32_t[num_tiles]);
+        if (!heap_offsets) return false;
+        offsets = heap_offsets.get();
+    }
     for (uint32_t i = 0; i < num_tiles; i++) offsets[i] = tt_rd32_le(src + 8u + (size_t)i * 4u);
 
     /* Validate all tile boundaries up front (overflow-safe) */
@@ -1111,32 +1265,46 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
         if (t_len == 0) return false;
     }
 
+    DecompPool &pool = decomp_pool();
+    struct ScratchGuard {
+        DecompPool &p;
+        DecompScratch *sc;
+        ~ScratchGuard() { p.release_scratch(sc); }
+    } sg{ pool, pool.acquire_scratch() };
+    if (!sg.sc) return false;
+
     const uint8_t *src_data = src + data_base;
     uint32_t nthreads = (max_threads > 1u && num_tiles >= 8u) ? (max_threads > 4u ? 4u : max_threads) : 1u;
     if (nthreads <= 1u) {
-        MtTileJob j = { src_data, data_size, offsets.get(), num_tiles, tile_size, last_tile_size, dst, 0, num_tiles, true };
-        mt_tile_worker(&j);
+        MtTileJob j = { src_data, data_size, offsets, num_tiles, tile_size, last_tile_size, dst, 0, num_tiles, true };
+        mt_tile_worker_run(&j, *sg.sc);
         if (!j.ok) return false;
     } else {
         MtTileJob jobs[4];
-        pthread_t ths[4];
-        bool started[4] = {};
+        bool dispatched[4] = {};
         uint32_t per = (num_tiles + nthreads - 1u) / nthreads;
         uint32_t actual = 0;
         for (uint32_t t = 0; t < nthreads; t++) {
             uint32_t lo = t * per;
             if (lo >= num_tiles) break;
             uint32_t hi = (lo + per < num_tiles) ? (lo + per) : num_tiles;
-            jobs[t] = { src_data, data_size, offsets.get(), num_tiles, tile_size, last_tile_size, dst, lo, hi, false };
+            jobs[t] = { src_data, data_size, offsets, num_tiles, tile_size, last_tile_size, dst, lo, hi, false };
             actual++;
         }
+        DecompPool::WaitCtx wctx;
+        /* Arm at_end=true unwind wait before dispatching so TerminateThread waits for workers before freeing buffers/stack. */
+        tt::UnwindUndo wait_u(&wctx, DecompPool::wait_and_release, /*at_end=*/true);
         for (uint32_t t = 1; t < actual; t++) {
-            if (pthread_create(&ths[t], nullptr, mt_tile_worker, &jobs[t]) == 0) started[t] = true;
-            else mt_tile_worker(&jobs[t]);
+            dispatched[t] = pool.try_dispatch(jobs[t], wctx);
         }
-        mt_tile_worker(&jobs[0]);
-        for (uint32_t t = 1; t < actual; t++) if (started[t]) pthread_join(ths[t], nullptr);
-        for (uint32_t t = 0; t < actual; t++) if (!jobs[t].ok) return false;
+        mt_tile_worker_run(&jobs[0], *sg.sc);
+        for (uint32_t t = 1; t < actual; t++) {
+            if (!dispatched[t]) mt_tile_worker_run(&jobs[t], *sg.sc);
+        }
+        DecompPool::wait_and_release(&wctx);
+        wait_u.end();
+        if (!jobs[0].ok || !wctx.ok) return false;
+        for (uint32_t t = 1; t < actual; t++) if (!dispatched[t] && !jobs[t].ok) return false;
     }
     if (out_size) *out_size = uncomp_size;
     return true;

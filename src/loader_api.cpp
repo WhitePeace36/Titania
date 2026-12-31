@@ -1686,7 +1686,7 @@ static bool is_known_core_dll(const char *lname)
            !strcmp(lname, "msvcrt") || !strcmp(lname, "advapi32");
 }
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: 0-spill ms_abi leaf */
-static inline HMODULE peb_image_base(void)
+static WINAPI __attribute__((always_inline)) inline HMODULE peb_image_base(void)
 {
     void *peb = tt_peb;
     if (tt_thread_has_teb_ms()) {

@@ -2510,14 +2510,58 @@ static WINAPI __attribute__((no_stack_protector)) void tt_CloseThreadpoolWork(it
 /* TrySubmitThreadpoolCallback and QueueUserWorkItem share one owner each; the callback travels with
  * the job. Set up before main (bug: a lazy init stored the "initialised" flag before the run pointer,
  * so a second thread's first call could queue a job whose worker called a null pointer) */
-struct simple_pair { void *fn; void *ctx; ULONG flags; void *actctx; };   /* flags, actctx (held): only QueueUserWorkItem */
+struct simple_pair { union { void *fn; simple_pair *free_next; }; void *ctx; ULONG flags; void *actctx; };   /* flags, actctx (held): only QueueUserWorkItem */
+struct SimplePairPool {
+    static constexpr unsigned CAP = 128u;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    simple_pair *head = nullptr;
+    unsigned cnt = 0;
+    ~SimplePairPool()
+    {
+        while (head) { simple_pair *p = head; head = p->free_next; free(p); }
+        cnt = 0;
+    }
+    simple_pair *alloc(bool plain = false)
+    {
+        simple_pair *p = nullptr;
+        if (plain) {
+            if (tt_mutex_trylock_plain(&mu) == 0) {
+                if (head) { p = head; head = p->free_next; cnt--; }
+                tt_mutex_unlock_plain(&mu);
+            }
+        } else {
+            tt::ScopedLock lk(mu);
+            if (head) { p = head; head = p->free_next; cnt--; }
+        }
+        return p ? p : (simple_pair *)malloc(sizeof *p);
+    }
+    void release(simple_pair *p)
+    {
+        if (!p) return;
+        if (tt_unwind_ending) {
+            if (tt_mutex_trylock_plain(&mu) == 0) {
+                if (cnt < CAP) { p->free_next = head; head = p; cnt++; tt_mutex_unlock_plain(&mu); return; }
+                tt_mutex_unlock_plain(&mu);
+            }
+            free(p);
+            return;
+        }
+        {
+            tt::ScopedLock lk(mu);
+            if (cnt < CAP) { p->free_next = head; head = p; cnt++; return; }
+        }
+        free(p);
+    }
+};
+static SimplePairPool simple_pair_pool;
+static void free_simple_pair(void *arg) { simple_pair_pool.release((simple_pair *)arg); }
 #define WT_EXECUTELONGFUNCTION 0x10
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in);
 typedef DWORD (WINAPI *LPTHREAD_START)(void *);
 static tt::FiberVal<void *> tp_shared_fn;   /* the function of the simple callback or work item that runs (tp_current is the owner all of them share) */
 static void run_simple(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); tp_shared_fn.set((void *)f); f(in, c);
+    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; simple_pair_pool.release(q); tp_shared_fn.set((void *)f); f(in, c);
 }
 static __thread bool tp_old_left;   /* the contexts active on this thread were left by a callback of a timer queue or a registered wait */
 static __attribute__((noinline, cold)) void run_legacy_ctx(LPTHREAD_START f, void *c, void *actctx, ULONG fl)
@@ -2531,13 +2575,13 @@ static __attribute__((noinline, cold)) void run_legacy_ctx(LPTHREAD_START f, voi
 }
 static void run_legacy(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; free(q);
+    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; simple_pair_pool.release(q);
     tp_shared_fn.set((void *)f);
     if (fl & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);   /* may block: callbacks queued behind it get workers */
     if (__builtin_expect(actctx || tt_actctx_used, 0)) { run_legacy_ctx(f, c, actctx, fl); return; }
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
-static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
+static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; o.free_arg = free_simple_pair; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
 /* this thread runs a callback of one of our own DLLs (rtworkq's queues, rtutils, cfgmgr32, comsvcs ...): what it calls of the program is no
  * callback of a pool object of the program. (A registered wait or timer queue timer has our function in cb, but is the program's) */
@@ -2607,9 +2651,9 @@ static WINAPI __attribute__((noinline)) BOOL try_submit_cb_slow_ms(TP_SIMPLE_CAL
         submit(o, nullptr, nullptr, true);
         return TRUE;
     }
-    simple_pair *p = (simple_pair *)malloc(sizeof *p);
+    simple_pair *p = simple_pair_pool.alloc();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    p->fn = (void *)cb; p->ctx = ctx;
+    p->fn = (void *)cb; p->ctx = ctx; p->flags = 0; p->actctx = nullptr;
     if (pool_hint) {
         tt::UnwindUndo pin_u(nullptr, pool_pin_unwind, /*at_end=*/true);
         tp_pool *pool = nullptr;
@@ -2637,9 +2681,9 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_TrySubmitThreadpoolCal
 static WINAPI __attribute__((noinline)) BOOL queue_user_work_item_slow_ms(LPTHREAD_START fn, void *ctx, ULONG flags)
 {
     if (!fn || !tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    simple_pair *p = (simple_pair *)malloc(sizeof *p);
+    simple_pair *p = simple_pair_pool.alloc();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *p = { (void *)fn, ctx, flags, __builtin_expect(tt_actctx_used, 0) ? tt_actctx_hold(nullptr) : nullptr };
+    p->fn = (void *)fn; p->ctx = ctx; p->flags = flags; p->actctx = __builtin_expect(tt_actctx_used, 0) ? tt_actctx_hold(nullptr) : nullptr;
     submit(&legacy_owner, p);
     return TRUE;
 }
@@ -2650,9 +2694,9 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_QueueUserWorkItem(LPTH
 /* Host-only internal threadpool submit for at_end=true unwinds (rtworkq.cpp): no TEB ActCtx, no LastError, plain locks. */
 extern "C" bool tt_tp_queue_work_internal(LPTHREAD_START fn, void *ctx)
 {
-    simple_pair *p = (simple_pair *)malloc(sizeof *p);
+    simple_pair *p = simple_pair_pool.alloc(/*plain=*/true);
     if (!p) return false;
-    *p = { (void *)fn, ctx, 0, nullptr };
+    p->fn = (void *)fn; p->ctx = ctx; p->flags = 0; p->actctx = nullptr;
     submit(&legacy_owner, p, nullptr, false, /*plain=*/true);
     return true;
 }
@@ -3056,13 +3100,59 @@ static void run_io(item_owner *o, instance *in, void *arg)
     } else ((TP_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, io_error(pk.status), pk.bytes, io);
 }
 /* BindIoCompletionCallback's callbacks share one owner; the routine travels with the packet */
-struct legacy_io_packet { io_packet pk; void *fn; };
+struct legacy_io_packet { io_packet pk; union { void *fn; legacy_io_packet *free_next; }; };
+struct LegacyIoPool {
+    static constexpr unsigned CAP = 64u;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    legacy_io_packet *head = nullptr;
+    unsigned cnt = 0;
+    ~LegacyIoPool()
+    {
+        while (head) { legacy_io_packet *p = head; head = p->free_next; delete p; }
+        cnt = 0;
+    }
+    legacy_io_packet *alloc(const io_packet &pk, void *fn)
+    {
+        legacy_io_packet *p = nullptr;
+        if (tt_unwind_ending) {
+            if (tt_mutex_trylock_plain(&mu) == 0) {
+                if (head) { p = head; head = p->free_next; cnt--; }
+                tt_mutex_unlock_plain(&mu);
+            }
+        } else {
+            tt::ScopedLock lk(mu);
+            if (head) { p = head; head = p->free_next; cnt--; }
+        }
+        if (!p) p = new (std::nothrow) legacy_io_packet{};
+        if (p) { p->pk = pk; p->fn = fn; }
+        return p;
+    }
+    void release(legacy_io_packet *p)
+    {
+        if (!p) return;
+        if (tt_unwind_ending) {
+            if (tt_mutex_trylock_plain(&mu) == 0) {
+                if (cnt < CAP) { p->free_next = head; head = p; cnt++; tt_mutex_unlock_plain(&mu); return; }
+                tt_mutex_unlock_plain(&mu);
+            }
+            delete p;
+            return;
+        }
+        {
+            tt::ScopedLock lk(mu);
+            if (cnt < CAP) { p->free_next = head; head = p; cnt++; return; }
+        }
+        delete p;
+    }
+};
+static LegacyIoPool legacy_io_pool;
+static void free_legacy_io_packet(void *arg) { legacy_io_pool.release((legacy_io_packet *)arg); }
 static void run_legacy_io(item_owner *, instance *, void *arg)
 {
-    legacy_io_packet q = *(legacy_io_packet *)arg; delete (legacy_io_packet *)arg;
+    legacy_io_packet q = *(legacy_io_packet *)arg; legacy_io_pool.release((legacy_io_packet *)arg);
     ((OVERLAPPED_COMPLETION)q.fn)(io_error(q.pk.status), (DWORD)q.pk.bytes, q.pk.ov);
 }
-static item_owner make_legacy_io_owner(void) { item_owner o; o.kind = 'S'; o.run = run_legacy_io; return o; }
+static item_owner make_legacy_io_owner(void) { item_owner o; o.kind = 'S'; o.run = run_legacy_io; o.free_arg = free_legacy_io_packet; return o; }
 static item_owner legacy_io_owner = make_legacy_io_owner();
 
 /* a completion of a bound handle (any thread, also a native one) */
@@ -3091,7 +3181,7 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
         io_binding b = it->second;
         if (b.legacy_fn) {
             rl.unlock();
-            if (auto *pkt = new (std::nothrow) legacy_io_packet{ { ov, status, bytes }, b.legacy_fn })
+            if (auto *pkt = legacy_io_pool.alloc({ ov, status, bytes }, b.legacy_fn))
                 submit(&legacy_io_owner, pkt);
             return;
         }

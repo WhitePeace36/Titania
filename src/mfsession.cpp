@@ -25,6 +25,7 @@
 #include "wasapi_com.h"
 #include "util/box_vec.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/call_refs.h"
 #include "util/fiber_tls.h"
 #include "util/com_slots.h"
@@ -2778,18 +2779,20 @@ public:
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void WINAPI release_last_cold(PresentationClock *self)
+    {
+        tt::UnwindUndo unref_u(self, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<PresentationClock *>(p)->unref();
+        });
+        self->stop_poll();
+        self->stop_timers(true);
+        unref_u.end();
+        self->unref();
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            tt::UnwindUndo unref_u(this, [](void *p) {
-                if (p && !tt_unwind_ending) static_cast<PresentationClock *>(p)->unref();
-            });
-            stop_poll();
-            stop_timers(true);
-            unref_u.end();
-            unref();
-        }
+        if (__builtin_expect(!r, 0)) release_last_cold(this);
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
