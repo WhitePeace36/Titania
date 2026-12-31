@@ -61,6 +61,11 @@ typedef UINT (WINAPI *PFN_MsiCloseHandle)(DWORD);
 typedef DWORD (WINAPI *PFN_MsiCreateRecord)(UINT);
 typedef UINT (WINAPI *PFN_MsiRecordSetStringW)(DWORD, UINT, LPCWSTR);
 typedef UINT (WINAPI *PFN_MsiRecordSetStreamW)(DWORD, UINT, LPCWSTR);
+typedef UINT (WINAPI *PFN_MsiGetSummaryInformationW)(DWORD, LPCWSTR, UINT, DWORD *);
+typedef UINT (WINAPI *PFN_MsiSummaryInfoSetPropertyW)(DWORD, UINT, UINT, INT, FILETIME *, LPCWSTR);
+typedef UINT (WINAPI *PFN_MsiSummaryInfoPersist)(DWORD);
+typedef UINT (WINAPI *PFN_MsiDatabaseCommit)(DWORD);
+typedef UINT (WINAPI *PFN_MsiApplyPatchW)(LPCWSTR, LPCWSTR, INT, LPCWSTR);
 
 static volatile LONG g_stop_susp = 0;
 
@@ -588,8 +593,111 @@ static void test_lck07(void)
             DeleteFileW(dbp);
             RemoveDirectoryW(dir);
         }
+
+        /* Review #1 regression: uncompressed admin network-image patch CAB extraction (stable unique_ptr<tt_cab>) */
+        PFN_MsiGetSummaryInformationW pGetSi = (PFN_MsiGetSummaryInformationW)GetProcAddress(hmsi, "MsiGetSummaryInformationW");
+        PFN_MsiSummaryInfoSetPropertyW pSetSi = (PFN_MsiSummaryInfoSetPropertyW)GetProcAddress(hmsi, "MsiSummaryInfoSetPropertyW");
+        PFN_MsiSummaryInfoPersist pPersistSi = (PFN_MsiSummaryInfoPersist)GetProcAddress(hmsi, "MsiSummaryInfoPersist");
+        PFN_MsiDatabaseCommit pCommit = (PFN_MsiDatabaseCommit)GetProcAddress(hmsi, "MsiDatabaseCommit");
+        PFN_MsiApplyPatchW pApplyPatch = (PFN_MsiApplyPatchW)GetProcAddress(hmsi, "MsiApplyPatchW");
+        if (pOpen && pClose && pGetSi && pSetSi && pPersistSi && pCommit && pApplyPatch) {
+            WCHAR exe_dir[MAX_PATH] = {0};
+            GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+            WCHAR *sl = wcsrchr(exe_dir, L'\\');
+            if (sl) *sl = 0;
+            WCHAR base_msi[MAX_PATH], patch_msp[MAX_PATH];
+            swprintf(base_msi, MAX_PATH, L"%ls\\msp_base.msi", exe_dir);
+            swprintf(patch_msp, MAX_PATH, L"%ls\\msp_patch1.msp", exe_dir);
+            if (GetFileAttributesW(base_msi) != INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(patch_msp) != INVALID_FILE_ATTRIBUTES) {
+                WCHAR tmp[MAX_PATH], adir[MAX_PATH], amsi[MAX_PATH], asub[MAX_PATH], la[MAX_PATH], lb[MAX_PATH];
+                GetTempPathW(MAX_PATH, tmp);
+                swprintf(adir, MAX_PATH, L"%ls\\tt_sib_netimg_%lu", tmp, (unsigned long)GetCurrentProcessId());
+                CreateDirectoryW(adir, NULL);
+                swprintf(amsi, MAX_PATH, L"%ls\\app.msi", adir);
+                CHECK(CopyFileW(base_msi, amsi, FALSE), "copy msp_base.msi for netimg");
+                DWORD hdb = 0, hsi = 0;
+                CHECK(pOpen(amsi, (LPCWSTR)(INT_PTR)1 /* MSIDBOPEN_TRANSACT */, &hdb) == ERROR_SUCCESS, "open netimg msi");
+                if (hdb) {
+                    CHECK(pGetSi(hdb, NULL, 1, &hsi) == ERROR_SUCCESS, "get netimg si");
+                    if (hsi) {
+                        CHECK(pSetSi(hsi, 15, 3 /* VT_I4 */, 4 /* AdminImage uncompressed */, NULL, NULL) == ERROR_SUCCESS, "set admin wc");
+                        CHECK(pPersistSi(hsi) == ERROR_SUCCESS, "persist admin si");
+                        pClose(hsi);
+                    }
+                    CHECK(pCommit(hdb) == ERROR_SUCCESS, "commit netimg msi");
+                    pClose(hdb);
+                }
+                swprintf(asub, MAX_PATH, L"%ls\\Titania Patch Test", adir);
+                CreateDirectoryW(asub, NULL);
+                swprintf(la, MAX_PATH, L"%ls\\a.txt", asub);
+                swprintf(lb, MAX_PATH, L"%ls\\b.txt", asub);
+                HANDLE ha = CreateFileW(la, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (ha != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(ha, "version 1\r\n", 11, &wr, NULL); CloseHandle(ha); }
+
+                UINT pr = pApplyPatch(patch_msp, amsi, 1 /* INSTALLTYPE_NETWORK_IMAGE */, NULL);
+                CHECK(pr == ERROR_SUCCESS, "MsiApplyPatchW(INSTALLTYPE_NETWORK_IMAGE) r=%u", pr);
+                char buf[64] = {0};
+                DWORD rd = 0;
+                HANDLE ra = CreateFileW(la, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                CHECK(ra != INVALID_HANDLE_VALUE && ReadFile(ra, buf, sizeof buf - 1, &rd, NULL) && rd == 11 && memcmp(buf, "version 2\r\n", 11) == 0,
+                      "netimg extracted a.txt mismatch rd=%lu", (unsigned long)rd);
+                if (ra != INVALID_HANDLE_VALUE) CloseHandle(ra);
+                memset(buf, 0, sizeof buf); rd = 0;
+                HANDLE rb = CreateFileW(lb, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                CHECK(rb != INVALID_HANDLE_VALUE && ReadFile(rb, buf, sizeof buf - 1, &rd, NULL) && rd == 20 && memcmp(buf, "added by the patch\r\n", 20) == 0,
+                      "netimg extracted b.txt mismatch rd=%lu", (unsigned long)rd);
+                if (rb != INVALID_HANDLE_VALUE) CloseHandle(rb);
+
+                DeleteFileW(la); DeleteFileW(lb); RemoveDirectoryW(asub); DeleteFileW(amsi); RemoveDirectoryW(adir);
+            }
+        }
         FreeLibrary(hmsi);
     }
+}
+
+/* ---- 7. Review #2/#3/#4 regression: TerminateThread during single-flight gates leaves no stuck gate/OFD lock ---- */
+static DWORD WINAPI term_victim(LPVOID p)
+{
+    int kind = (int)(INT_PTR)p;
+    for (;;) {
+        if (kind == 0) {
+            if (OpenClipboard(NULL)) { EmptyClipboard(); CloseClipboard(); }
+        } else if (kind == 1) {
+            WCHAR out[128];
+            DefineDosDeviceW(0, L"TitaniaTermDev", L"C:\\Windows");
+            QueryDosDeviceW(L"TitaniaTermDev", out, 128);
+            DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"TitaniaTermDev", NULL);
+        } else {
+            ATOM a = GlobalAddAtomW(L"TitaniaTermAtom");
+            if (a) GlobalDeleteAtom(a);
+        }
+    }
+    return 0;
+}
+
+static void test_terminate_gates(void)
+{
+    for (int kind = 0; kind < 3; kind++) {
+        for (int iter = 0; iter < 4; iter++) {
+            HANDLE h = CreateThread(NULL, 0, term_victim, (LPVOID)(INT_PTR)kind, 0, NULL);
+            CHECK(h != NULL, "term_victim CreateThread kind=%d", kind);
+            if (h) {
+                Sleep(2);
+                TerminateThread(h, 1);
+                CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0, "term_victim wait kind=%d", kind);
+                CloseHandle(h);
+            }
+        }
+    }
+    /* Verify every subsystem gate & OFD lock is still live and deadlock-free after TerminateThread */
+    CHECK(OpenClipboard(NULL), "post-term OpenClipboard");
+    CHECK(CloseClipboard(), "post-term CloseClipboard");
+    CHECK(DefineDosDeviceW(0, L"TitaniaPostTermDev", L"C:\\Windows"), "post-term DefineDosDeviceW add");
+    CHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"TitaniaPostTermDev", NULL), "post-term DefineDosDeviceW del");
+    ATOM a = GlobalAddAtomW(L"TitaniaPostTermAtom");
+    CHECK(a != 0, "post-term GlobalAddAtomW");
+    if (a) CHECK(GlobalDeleteAtom(a) == 0, "post-term GlobalDeleteAtom");
 }
 
 int main(void)
@@ -600,6 +708,7 @@ int main(void)
     test_devenum();
     test_nt_query_dir();
     test_lck07();
+    test_terminate_gates();
     if (g_fails) {
         fprintf(stderr, "TEST_SIB_PH1_LCK1_1440 FAILED (%d failures)\n", g_fails);
         return 1;

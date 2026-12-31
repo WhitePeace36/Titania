@@ -8,6 +8,7 @@
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
@@ -685,7 +686,7 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
     static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     auto dpapi_unwind = [](void *p) {
         if (!p) return;
-        tt::ScopedLock g(l);
+        tt::PlainLock g(l);
         loading = false;
         pthread_cond_broadcast(&cv);
     };

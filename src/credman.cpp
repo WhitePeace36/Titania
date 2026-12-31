@@ -28,6 +28,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
@@ -517,7 +518,7 @@ bool cred_write_busy = false;
 void session_alive_unwind(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(cred_lock);
+    tt::PlainLock l(cred_lock);
     session_alive_busy = false;
     pthread_cond_broadcast(&cred_cv);
 }
@@ -633,14 +634,14 @@ int backend = BK_UNKNOWN;
 void backend_init_unwind(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(cred_lock);
+    tt::PlainLock l(cred_lock);
     backend_busy = false;
     pthread_cond_broadcast(&cred_cv);
 }
 void cred_write_gate_unwind(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(cred_lock);
+    tt::PlainLock l(cred_lock);
     cred_write_busy = false;
     pthread_cond_broadcast(&cred_cv);
 }

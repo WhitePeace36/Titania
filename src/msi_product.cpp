@@ -4489,7 +4489,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
         ~StageGuard() { for (auto &s : v) if (!s.tmp.empty()) unlink(s.tmp.c_str()); }
     } stage_guard{ staged };
     struct ExtractJob {
-        tt_cab cab;
+        std::unique_ptr<tt_cab> cab;
         std::vector<bool> want;
         std::vector<ustr> dests;
     };
@@ -4524,7 +4524,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
         /* Open each added Media row's patch CAB upfront to know exact file keys per CAB */
         struct AddedCab {
             ustr cab_name;
-            tt_cab cab;
+            std::unique_ptr<tt_cab> cab;
             bool has_cab = false;
             std::unordered_set<ustr> keys;
         };
@@ -4539,11 +4539,13 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             std::function<bool(uint64_t, void *, size_t)> rd;
             uint64_t cab_sz = 0;
             if (!pf.db->stream_reader(cab_name, rd, cab_sz)) return E_PATCH_PACKAGE_INVALID;
+            cabs[k].cab.reset(new (std::nothrow) tt_cab());
+            if (!cabs[k].cab) return 14 /* ERROR_OUTOFMEMORY */;
             cabs[k].cab_name = cab_name;
-            cabs[k].cab.read = rd;
-            if (!cabs[k].cab.open()) return E_PATCH_PACKAGE_INVALID;
+            cabs[k].cab->read = rd;
+            if (!cabs[k].cab->open()) return E_PATCH_PACKAGE_INVALID;
             cabs[k].has_cab = true;
-            for (const auto &cf : cabs[k].cab.files) {
+            for (const auto &cf : cabs[k].cab->files) {
                 ustr uk = upper(u16(cf.name.c_str()));
                 cabs[k].keys.insert(uk);
                 all_cab_keys.insert(uk);
@@ -4654,7 +4656,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             }
             if (!cabs[k].has_cab) continue;
             const ustr &cab_name = cabs[k].cab_name;
-            tt_cab &cab = cabs[k].cab;
+            tt_cab &cab = *cabs[k].cab;
 
             if (is_uncompressed_admin || explicit_target) {
                 ExtractJob job;
@@ -4664,7 +4666,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                     auto it = file_targets.find(upper(u16(cab.files[ci].name.c_str())));
                     if (it != file_targets.end()) { job.want[ci] = true; job.dests[ci] = it->second; }
                 }
-                job.cab = std::move(cab);
+                job.cab = std::move(cabs[k].cab);
                 extract_jobs.push_back(std::move(job));
             }
             if (is_uncompressed_admin) {
@@ -4702,7 +4704,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
     for (auto &job : extract_jobs) {
         struct OutF { int fd = -1; std::string tmp, dst; ~OutF() { if (fd >= 0) close(fd); if (!tmp.empty()) unlink(tmp.c_str()); } };
         std::map<size_t, OutF> active;
-        bool ok = job.cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool is_last) -> bool {
+        bool ok = job.cab->extract([&](size_t idx, const uint8_t *d, size_t n, bool is_last) -> bool {
             if (job.dests[idx].empty()) return true;
             auto it = active.find(idx);
             if (it == active.end()) {

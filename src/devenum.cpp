@@ -574,7 +574,7 @@ HwInfo nic_hw(const tt_devenum_nic_info &n, const char *ifname = nullptr)
 static void sync_in_progress_unwind(void *p)
 {
     if (!p) return;
-    tt::ScopedLock sl(sync_lock);
+    tt::PlainLock sl(sync_lock);
     sync_in_progress = false;
     pthread_cond_broadcast(&sync_cv);
 }
@@ -2488,7 +2488,7 @@ bool tt_devenum_ensure_pnp_registry()
     if (busy) return false;
     auto pnp_unwind = [](void *p) {
         if (!p) return;
-        tt::ScopedLock l(mu);
+        tt::PlainLock l(mu);
         in_progress = false;
         pthread_cond_broadcast(&cv);
     };

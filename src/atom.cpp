@@ -27,6 +27,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
@@ -419,10 +420,23 @@ bool byte_lock(uint32_t pid, int cmd) { return byte_lock_fd(shared_fd, pid, cmd)
 pthread_mutex_t shared_init_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t shared_init_cv = PTHREAD_COND_INITIALIZER;
 bool shared_init_busy = false;
+int shared_init_fd = -1;
+void *shared_init_map = MAP_FAILED;
 void shared_init_unwind(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(shared_init_lock);
+    int fd = -1;
+    void *mp = MAP_FAILED;
+    {
+        tt::PlainLock l(shared_init_lock);
+        fd = shared_init_fd;
+        shared_init_fd = -1;
+        mp = shared_init_map;
+        shared_init_map = MAP_FAILED;
+    }
+    if (mp != MAP_FAILED) munmap(mp, sizeof(shared_file));
+    if (fd >= 0) close(fd);
+    tt::PlainLock l(shared_init_lock);
     shared_init_busy = false;
     pthread_cond_broadcast(&shared_init_cv);
 }
@@ -468,11 +482,25 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
     if (fd < 0) {
         e = errno;
     } else {
+        {
+            tt::ScopedLock l(shared_init_lock);
+            shared_init_fd = fd;
+        }
         struct stat st;
-        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size))
+        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size)) {
             p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (p != MAP_FAILED) {
+                tt::ScopedLock l(shared_init_lock);
+                shared_init_map = p;
+            }
+        }
         if (p == MAP_FAILED || !byte_lock_fd(fd, tt_self_pid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
             e = p != MAP_FAILED ? ENOLCK : errno;
+            {
+                tt::ScopedLock l(shared_init_lock);
+                shared_init_fd = -1;
+                shared_init_map = MAP_FAILED;
+            }
             if (p != MAP_FAILED) { munmap(p, size); p = MAP_FAILED; }
             close(fd); fd = -1;
         }
@@ -487,6 +515,10 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
             pthread_cond_broadcast(&shared_init_cv);
             return nullptr;
         }
+        {
+            tt::ScopedLock l(shared_init_lock);
+            shared_init_map = p;
+        }
     }
     shared_file *sf = (shared_file *)p;
     if (fd >= 0) claim_shared(sf, fold_cookie(cookie));
@@ -496,6 +528,8 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         tt::ScopedLock l(shared_init_lock);
         shared_fd = fd;
         shared = sf;
+        shared_init_fd = -1;
+        shared_init_map = MAP_FAILED;
         __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
         shared_init_busy = false;
         undo.end();

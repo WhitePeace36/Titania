@@ -385,7 +385,7 @@ static uint32_t g_dosdev_write_gen = 0;                /* atomic: odd while off-
 static void dosdev_write_gate_unwind(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(g_dosdev_write_lock);
+    tt::PlainLock l(g_dosdev_write_lock);
     if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) & 1u)
         __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);
     g_dosdev_write_busy = false;
