@@ -887,7 +887,7 @@ new file mode 100644
 index 00000000..91ad268a
 --- /dev/null
 +++ b/src/titania/titania_host_bridge.cpp
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,166 @@
 +#if defined(DXVK_TITANIA_NATIVE)
 +
 +#include "titania_host_bridge.h"
@@ -1035,13 +1035,18 @@ index 00000000..91ad268a
 +      return -1;
 +    if (api->abi_version != TT_D3D_HOST_ABI_VERSION)
 +      return -2;
-+    if (api->struct_size < sizeof(*api))
++    if (api->struct_size < TT_D3D_HOST_API_V1_BASE_SIZE)
 +      return -3;
 +    if (!api->vk_host_gipa || !api->vk_host_gdpa || !api->vk_guest_gipa_winapi || !api->create_hwnd_surface)
 +      return -4;
 +
 +    /* Must remain pure state initialization: never call create_dxgi_factory1 or LoadLibrary here. */
-+    dxvk::titania::s_api = *api;
++    size_t copySize = api->struct_size < sizeof(dxvk::titania::s_api)
++      ? static_cast<size_t>(api->struct_size)
++      : sizeof(dxvk::titania::s_api);
++    dxvk::titania::s_api = { };
++    std::memcpy(&dxvk::titania::s_api, api, copySize);
++    dxvk::titania::s_api.struct_size = static_cast<uint32_t>(copySize);
 +    dxvk::titania::s_ready.store(true, std::memory_order_release);
 +    return 0;
 +  }

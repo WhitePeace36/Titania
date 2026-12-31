@@ -503,7 +503,9 @@ static MOCK_WINAPI int32_t mock_h59_check_fn(void)
 
 static MOCK_WINAPI int32_t mock_sj_p1_check_fn(void *hwnd, uint32_t mon_idx, uint32_t emu_w, uint32_t emu_h)
 {
+    _Static_assert(TT_D3D_HOST_API_V1_BASE_SIZE < sizeof(struct tt_d3d_host_api), "v1 base size");
     if (!g_inited || !hwnd) return (int32_t)0x80005101u;
+    if (g_api.struct_size < sizeof(struct tt_d3d_host_api)) return (int32_t)0x80005102u;
     if (!g_api.wait_vblank || !g_api.set_fullscreen || !g_api.enum_monitors || !g_api.get_monitor_info ||
         !g_api.get_window_size || !g_api.get_window_style || !g_api.set_window_style ||
         !g_api.get_window_rect || !g_api.set_window_rect)
@@ -581,7 +583,39 @@ static MOCK_WINAPI int32_t mock_sj_p1_check_fn(void *hwnd, uint32_t mon_idx, uin
         end_r[2] != orig_r[2] || end_r[3] != orig_r[3])
         return (int32_t)0x80005115u;
 
+    /* 4. Review #5: switching fullscreen monitor restores old monitor's emulated mode. */
+    void *hmon0 = g_api.enum_monitors(0);
+    if (hmon0 && mon_idx != 0) {
+        uint32_t m0w = 0, m0h = 0, m0n = 0, m0d = 0;
+        if (!g_api.get_monitor_info(hmon0, NULL, NULL, &m0w, &m0h, &m0n, &m0d, NULL, NULL) || !m0w || !m0h)
+            return (int32_t)0x80005116u;
+        if (!g_api.set_fullscreen(hwnd, hmon, true, emu_w, emu_h, hn, hd))
+            return (int32_t)0x80005117u;
+        if (!g_api.set_fullscreen(hwnd, hmon0, true, 1024, 768, m0n, m0d))
+            return (int32_t)0x80005118u;
+        uint32_t check1_w = 0, check1_h = 0, check0_w = 0, check0_h = 0;
+        if (!g_api.get_monitor_info(hmon, NULL, NULL, &check1_w, &check1_h, NULL, NULL, NULL, NULL) ||
+            check1_w != nat_w || check1_h != nat_h)
+            return (int32_t)0x80005119u;
+        if (!g_api.get_monitor_info(hmon0, NULL, NULL, &check0_w, &check0_h, NULL, NULL, NULL, NULL) ||
+            check0_w != 1024 || check0_h != 768)
+            return (int32_t)0x8000511Au;
+        if (!g_api.set_fullscreen(hwnd, NULL, false, 0, 0, 0, 0))
+            return (int32_t)0x8000511Bu;
+        if (!g_api.get_monitor_info(hmon0, NULL, NULL, &check0_w, &check0_h, NULL, NULL, NULL, NULL) ||
+            check0_w != m0w || check0_h != m0h)
+            return (int32_t)0x8000511Cu;
+    }
+
     return 0x00510000;
+}
+
+static MOCK_WINAPI int32_t mock_sj_p1_fs_enter_fn(void *hwnd, uint32_t mon_idx, uint32_t emu_w, uint32_t emu_h)
+{
+    if (!g_inited || !hwnd || !g_api.set_fullscreen || !g_api.enum_monitors) return 0;
+    void *hmon = g_api.enum_monitors(mon_idx);
+    if (!hmon) return 0;
+    return g_api.set_fullscreen(hwnd, hmon, true, emu_w, emu_h, 144000, 1000) ? 1 : 0;
 }
 
 __attribute__((visibility("default")))
@@ -597,6 +631,7 @@ void *tt_d3d_resolve(const char *dll_name, const char *sym_name)
     if (strcmp(dll_name, "dxgi") == 0) {
         if (strcmp(sym_name, "CreateDXGIFactory1") == 0) return (void *)CreateDXGIFactory1;
         if (strcmp(sym_name, "DXGIMockSjP1Check1440") == 0) return (void *)mock_sj_p1_check_fn;
+        if (strcmp(sym_name, "DXGIMockSjP1FsEnter1440") == 0) return (void *)mock_sj_p1_fs_enter_fn;
     }
     return NULL;
 }

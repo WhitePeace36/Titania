@@ -37,8 +37,15 @@ static LONGLONG qpc_100ns(void)
     return c.QuadPart;
 }
 
+static HWND g_destroy_on_dispchg = NULL;
+
 static LRESULT CALLBACK test_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_DISPLAYCHANGE && h == g_destroy_on_dispchg) {
+        g_destroy_on_dispchg = NULL;
+        DestroyWindow(h);
+        return 0;
+    }
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -95,10 +102,46 @@ static void test_sj_wsi_01_04_native_bridge(void)
     CHECK(dxgi != NULL, "LoadLibraryA(dxgi.dll) failed");
     if (dxgi) {
         mock_sj_fn fn = (mock_sj_fn)(void *)GetProcAddress(dxgi, "DXGIMockSjP1Check1440");
-        CHECK(fn != NULL, "GetProcAddress(DXGIMockSjP1Check1440) failed");
+        mock_sj_fn fs_enter = (mock_sj_fn)(void *)GetProcAddress(dxgi, "DXGIMockSjP1FsEnter1440");
+        CHECK(fn != NULL && fs_enter != NULL, "GetProcAddress(DXGIMockSjP1*) failed");
         if (fn) {
             LONG rc = fn(hwnd, 1, 1280, 720);
             CHECK(rc == 0x00510000, "DXGIMockSjP1Check1440 returned 0x%08lx (want 0x00510000)", (unsigned long)rc);
+        }
+        /* Review #5: DestroyWindow while in emulated fullscreen restores monitor 1 back to native 2560x1440. */
+        if (fs_enter) {
+            HWND h2 = CreateWindowExW(0, L"SjP1DxvkCls", L"sj_fs_destroy",
+                                      WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                      100, 100, 640, 480, NULL, NULL, wc.hInstance, NULL);
+            CHECK(h2 != NULL, "CreateWindowExW(h2) failed");
+            if (h2) {
+                CHECK(fs_enter(h2, 1, 1280, 720) == 1, "fs_enter(h2) failed");
+                DEVMODEW dm = { 0 };
+                dm.dmSize = sizeof(dm);
+                CHECK(EnumDisplaySettingsW(L"\\\\.\\DISPLAY2", ENUM_CURRENT_SETTINGS, &dm) &&
+                      dm.dmPelsWidth == 1280 && dm.dmPelsHeight == 720,
+                      "DISPLAY2 not emulated before destroy (%lux%lu)", (unsigned long)dm.dmPelsWidth, (unsigned long)dm.dmPelsHeight);
+                DestroyWindow(h2);
+                memset(&dm, 0, sizeof(dm));
+                dm.dmSize = sizeof(dm);
+                CHECK(EnumDisplaySettingsW(L"\\\\.\\DISPLAY2", ENUM_CURRENT_SETTINGS, &dm) &&
+                      dm.dmPelsWidth == 2560 && dm.dmPelsHeight == 1440,
+                      "DestroyWindow did not restore DISPLAY2 (%lux%lu)", (unsigned long)dm.dmPelsWidth, (unsigned long)dm.dmPelsHeight);
+            }
+            /* Review #5: Re-entrant DestroyWindow inside WM_DISPLAYCHANGE during set_fullscreen(true) must not UAF or leak mode. */
+            HWND h3 = CreateWindowExW(0, L"SjP1DxvkCls", L"sj_fs_reent",
+                                      WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                      100, 100, 640, 480, NULL, NULL, wc.hInstance, NULL);
+            CHECK(h3 != NULL, "CreateWindowExW(h3) failed");
+            if (h3) {
+                g_destroy_on_dispchg = h3;
+                CHECK(fs_enter(h3, 1, 1280, 720) == 0, "fs_enter(h3) should return false after re-entrant destroy");
+                DEVMODEW dm = { 0 };
+                dm.dmSize = sizeof(dm);
+                CHECK(EnumDisplaySettingsW(L"\\\\.\\DISPLAY2", ENUM_CURRENT_SETTINGS, &dm) &&
+                      dm.dmPelsWidth == 2560 && dm.dmPelsHeight == 1440,
+                      "re-entrant destroy leaked DISPLAY2 mode (%lux%lu)", (unsigned long)dm.dmPelsWidth, (unsigned long)dm.dmPelsHeight);
+            }
         }
     }
     DestroyWindow(hwnd);
@@ -251,6 +294,33 @@ static const GUID IID_IDD7 = { 0x15e65ec0, 0x3b9c, 0x11d2, { 0xb9, 0x2f, 0x00, 0
 typedef struct { UINT64 start, target, period; } DCFrameStats;
 typedef struct { DWORD dl; LONG dh; DWORD rl; LONG rh; UINT src, tgt, uniq; } DCTargetId;
 
+typedef struct {
+    HRESULT (WINAPI *pId)(int, UINT64 *);
+    HRESULT (WINAPI *pStats)(UINT64, DCFrameStats *, UINT, DCTargetId *, UINT *);
+    volatile LONG backwards;
+    volatile LONG stats_fail;
+} DcStressArgs;
+
+static DWORD WINAPI dcomp_mono_thread(void *p)
+{
+    DcStressArgs *a = (DcStressArgs *)p;
+    UINT64 prev = 0;
+    for (int i = 0; i < 400; i++) {
+        UINT64 cur = 0;
+        if (a->pId(0, &cur) != S_OK || cur == 0 || cur < prev) {
+            InterlockedIncrement(&a->backwards);
+            break;
+        }
+        prev = cur;
+        DCFrameStats fs = { 0 };
+        if (a->pStats(cur, &fs, 0, NULL, NULL) != S_OK || fs.period == 0) {
+            InterlockedIncrement(&a->stats_fail);
+            break;
+        }
+    }
+    return 0;
+}
+
 static void test_sj_wsi_08_ddraw_dcomp(void)
 {
     WNDCLASSW wc = { 0 };
@@ -334,6 +404,13 @@ static void test_sj_wsi_08_ddraw_dcomp(void)
             CHECK(pStats(id1, &fs, 4, tgts, &total) == S_OK, "DCompositionGetStatistics failed");
             CHECK(total == 2 && fs.period > 0 && fs.target == fs.start + fs.period,
                   "DCompositionGetStatistics invalid (total=%u period=%llu)", total, (unsigned long long)fs.period);
+            /* Review #3: concurrent DCompositionGetFrameId/GetStatistics must stay strictly monotonic. */
+            DcStressArgs dsa = { pId, pStats, 0, 0 };
+            HANDLE dth[4];
+            for (int i = 0; i < 4; i++) dth[i] = CreateThread(NULL, 0, dcomp_mono_thread, &dsa, 0, NULL);
+            for (int i = 0; i < 4; i++) if (dth[i]) { WaitForSingleObject(dth[i], 5000); CloseHandle(dth[i]); }
+            CHECK(dsa.backwards == 0 && dsa.stats_fail == 0,
+                  "concurrent dcomp clock race (backwards=%ld stats_fail=%ld)", (long)dsa.backwards, (long)dsa.stats_fail);
         }
     }
 

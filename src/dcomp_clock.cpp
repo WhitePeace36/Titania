@@ -47,29 +47,19 @@ Frame frame_now(int64_t now)
     int mon = clock_monitor();
     tt_vblank_info v;
     tt_vblank_query(mon, now, &v);
-    int64_t off = 0;
-    if (__builtin_expect(__atomic_load_n(&g_clock_mon, __ATOMIC_ACQUIRE) == mon, 1)) {
-        off = __atomic_load_n(&g_clock_off, __ATOMIC_RELAXED);
-    } else {
-        tt_nosuspend_enter();
-        pthread_mutex_lock(&g_clock_lock);
-        if (g_clock_mon != mon) {
-            if (g_clock_mon >= 0) {
-                uint64_t floor_id = __atomic_load_n(&g_clock_max_id, __ATOMIC_RELAXED);
-                g_clock_off = (int64_t)floor_id - (int64_t)v.count;
-            } else {
-                g_clock_off = 0;
-            }
-            __atomic_store_n(&g_clock_mon, mon, __ATOMIC_RELEASE);
-        }
-        off = g_clock_off;
-        pthread_mutex_unlock(&g_clock_lock);
-        tt_nosuspend_leave();
+    uint64_t id = 1u;
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&g_clock_lock);
+    if (g_clock_mon != mon) {
+        g_clock_off = g_clock_mon >= 0 ? (int64_t)g_clock_max_id - (int64_t)v.count : 0;
+        g_clock_mon = mon;
     }
-    int64_t signed_id = (int64_t)v.count + off;
-    uint64_t id = signed_id > 0 ? (uint64_t)signed_id : 1u;
-    uint64_t cur_max = __atomic_load_n(&g_clock_max_id, __ATOMIC_RELAXED);
-    while (id > cur_max && !__atomic_compare_exchange_n(&g_clock_max_id, &cur_max, id, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    int64_t signed_id = (int64_t)v.count + g_clock_off;
+    id = signed_id > 0 ? (uint64_t)signed_id : 1u;
+    if (id < g_clock_max_id) id = g_clock_max_id;
+    else g_clock_max_id = id;
+    pthread_mutex_unlock(&g_clock_lock);
+    tt_nosuspend_leave();
     return { id, v.last_ns, v.period_ns };
 }
 /* frame id; false: not begun yet, or older than the clock */

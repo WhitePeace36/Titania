@@ -98,6 +98,10 @@ struct tt_d3d_host_api {
     void     (*set_window_rect)(void *hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool topmost, bool restore_coords);
 };
 
+/* Minimum struct_size of original ABI v1 hosts (before optional trailing callbacks in section 5). */
+#define TT_D3D_HOST_API_V1_BASE_SIZE \
+    (offsetof(struct tt_d3d_host_api, get_exe_name) + sizeof(((struct tt_d3d_host_api *)0)->get_exe_name))
+
 /*
  * Native .so entrypoints (loaded via dlopen(..., RTLD_LOCAL | RTLD_NOW)):
  *   - libtitania_dxvk.so:         int tt_dxvk_init(const struct tt_d3d_host_api *api);

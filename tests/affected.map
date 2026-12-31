@@ -26677,6 +26677,7 @@ include/titania_d3d_host.h             ^test_sj_p1_dxvk_vblank_1440\b
 include/user.h                         ^test_sj_p1_dxvk_vblank_1440\b
 src/d3d_native.cpp                     ^test_sj_p1_dxvk_vblank_1440\b
 src/user32.cpp                         ^test_sj_p1_dxvk_vblank_1440\b
+src/user32_window.cpp                  ^test_sj_p1_dxvk_vblank_1440\b
 src/user32_display.cpp                 ^test_sj_p1_dxvk_vblank_1440\b
 src/vblank.cpp                         ^test_sj_p1_dxvk_vblank_1440\b
 src/d3dkmt.cpp                         ^test_sj_p1_dxvk_vblank_1440\b
