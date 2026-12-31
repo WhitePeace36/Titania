@@ -13,6 +13,7 @@
 #include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
+#include <signal.h>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -463,7 +464,7 @@ static uint64_t disp_synced_seq = 0;
 static uint32_t disp_synced_topo = 0;
 static uint32_t disp_synced_nmon = 0;
 static uint8_t disp_synced_dpi_aware = 2;
-static uint8_t disp_has_foreign_fs = 0;
+static int32_t disp_foreign_fs_pid = 0;   /* 0 = none, >0 = single foreign fs_pid, -1 = multiple */
 static uint64_t disp_fs_checked_100ns = 0;
 struct disp_reg_cache_entry {
     uint32_t valid;
@@ -750,7 +751,7 @@ static void disp_reg_cache_store_locked(int mon, const disp_shm_mon &sm)
     for (const auto &e : disp_reg_cache) if (e.valid) { any = 1; break; }
     __atomic_store_n(&disp_reg_any_valid, any, __ATOMIC_RELEASE);
 }
-static bool disp_sync_mon_locked(int mon, bool *saw_foreign_fs = nullptr)
+static bool disp_sync_mon_locked(int mon, int32_t *foreign_fs_pid = nullptr)
 {
     disp_shm_mon *smp = disp_shm_slot_locked(mon);
     if (!smp) return false;
@@ -764,8 +765,9 @@ static bool disp_sync_mon_locked(int mon, bool *saw_foreign_fs = nullptr)
             else { sm.cur_w = sm.cur_h = sm.cur_bpp = 0; sm.cur_orient = 0; }
             disp_shm_bump_seq_locked();
             mutated = true;
-        } else if (saw_foreign_fs) {
-            *saw_foreign_fs = true;
+        } else if (foreign_fs_pid) {
+            if (*foreign_fs_pid == 0) *foreign_fs_pid = sm.fs_pid;
+            else if (*foreign_fs_pid != sm.fs_pid) *foreign_fs_pid = -1;
         }
     }
     disp_reg_cache_store_locked(mon, sm);
@@ -795,23 +797,26 @@ static void disp_sync_if_needed(int mon)
         uint64_t cur_seq = hdr ? __atomic_load_n(&hdr->seq, __ATOMIC_ACQUIRE)
                                : (disp_shm_fd < 0 ? __atomic_load_n(&disp_local_seq, __ATOMIC_ACQUIRE) : 0ull);
         if (__builtin_expect(cur_seq == synced && (cur_seq & 1u) == 0, 1)) {
-            if (__builtin_expect(__atomic_load_n(&disp_has_foreign_fs, __ATOMIC_ACQUIRE) == 0, 1))
+            int32_t fpid = __atomic_load_n(&disp_foreign_fs_pid, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(fpid == 0, 1))
                 return;
-            uint64_t now = tt_monotonic_100ns();
-            uint64_t prev = __atomic_load_n(&disp_fs_checked_100ns, __ATOMIC_ACQUIRE);
-            if (now >= prev && (now - prev) < 2500000ull)   /* throttle foreign fs_pid /proc check to 250 ms */
-                return;
+            if (fpid > 0 && (kill((pid_t)fpid, 0) == 0 || errno == EPERM)) {
+                uint64_t now = tt_monotonic_100ns();
+                uint64_t prev = __atomic_load_n(&disp_fs_checked_100ns, __ATOMIC_ACQUIRE);
+                if (now >= prev && (now - prev) < 2500000ull)   /* alive pid: throttle /proc tag check to 250 ms */
+                    return;
+            }
         }
     }
     disp_shm_guard g;
     int cnt = tt_wl_monitor_count();
     int limit = std::max(cnt, mon + 1);
-    bool foreign_fs = false;
+    int32_t foreign_fs_pid = 0;
     for (int i = 0; i < limit; i++)
-        disp_sync_mon_locked(i, &foreign_fs);
+        disp_sync_mon_locked(i, &foreign_fs_pid);
     uint64_t seq = disp_shm_seq_read_locked();
-    __atomic_store_n(&disp_has_foreign_fs, foreign_fs ? 1 : 0, __ATOMIC_RELEASE);
-    if (foreign_fs) __atomic_store_n(&disp_fs_checked_100ns, tt_monotonic_100ns(), __ATOMIC_RELEASE);
+    __atomic_store_n(&disp_foreign_fs_pid, foreign_fs_pid, __ATOMIC_RELEASE);
+    if (foreign_fs_pid != 0) __atomic_store_n(&disp_fs_checked_100ns, tt_monotonic_100ns(), __ATOMIC_RELEASE);
     __atomic_store_n(&disp_synced_topo, tt_user_monitor_topology(), __ATOMIC_RELEASE);
     __atomic_store_n(&disp_synced_dpi_aware, proc_dpi_aware() ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&disp_synced_nmon, (uint32_t)limit, __ATOMIC_RELEASE);

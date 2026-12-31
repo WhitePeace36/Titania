@@ -4335,15 +4335,17 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
     if (!im.has_alpha && (p->flags & ILC_MASK) && !(style & 0x20u /* ILD_IMAGE */) && im.s->mask) {
         mask_px = __atomic_load_n(&im.s->mask_bits, __ATOMIC_ACQUIRE);
         if (mask_px) {
-            mask_w = im.s->mask_w;
-            mask_h = im.s->mask_h;
+            mask_w = __atomic_load_n(&im.s->mask_w, __ATOMIC_RELAXED);
+            mask_h = __atomic_load_n(&im.s->mask_h, __ATOMIC_RELAXED);
             have_mask = mask_w > 0 && mask_h > 0;
         } else if (!__atomic_load_n(&im.s->mask_failed, __ATOMIC_ACQUIRE)) {
             BITMAP_ mb = {};
             il_buf mpx;
-            if (bitmap_info(im.s->mask, &mb) && il_read_topdown_bits32(im.s->mask, (int)mb.width, (int)mb.height, mpx)) {
-                im.s->mask_w = (int)mb.width;
-                im.s->mask_h = (int)mb.height;
+            if (!bitmap_info(im.s->mask, &mb) || mb.width <= 0 || mb.height <= 0) {
+                __atomic_store_n(&im.s->mask_failed, 1, __ATOMIC_RELEASE);
+            } else if (il_read_topdown_bits32(im.s->mask, (int)mb.width, (int)mb.height, mpx)) {
+                __atomic_store_n(&im.s->mask_w, (int)mb.width, __ATOMIC_RELAXED);
+                __atomic_store_n(&im.s->mask_h, (int)mb.height, __ATOMIC_RELAXED);
                 uint32_t *exp = nullptr;
                 if (__atomic_compare_exchange_n(&im.s->mask_bits, &exp, mpx.p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     mask_px = mpx.p;
@@ -4351,11 +4353,9 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
                 } else {
                     mask_px = exp;
                 }
-                mask_w = im.s->mask_w;
-                mask_h = im.s->mask_h;
+                mask_w = __atomic_load_n(&im.s->mask_w, __ATOMIC_RELAXED);
+                mask_h = __atomic_load_n(&im.s->mask_h, __ATOMIC_RELAXED);
                 have_mask = mask_px && mask_w > 0 && mask_h > 0;
-            } else {
-                __atomic_store_n(&im.s->mask_failed, 1, __ATOMIC_RELEASE);
             }
         }
     }

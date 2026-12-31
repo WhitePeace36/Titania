@@ -226,6 +226,7 @@ struct tt_msgq {
     struct tt_timer_store *timer_store;
     struct tt_paint_dirty *paint_dirty;
     int timer_count;
+    int timer_writers;         /* Dekker counter: active timer_set_q callers paired with tw->destroyed */
     HWND active_hwnd;          /* per-thread active window (GetActiveWindow / SetActiveWindow, distinct from global foreground) */
     uint32_t fg_gen;           /* monotonic generation for async cross-thread activate/deactivate cancellation */
     uint32_t fg_deact_pending; /* 1 when an async cross-thread deactivation is queued on this thread */

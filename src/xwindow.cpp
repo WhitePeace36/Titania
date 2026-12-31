@@ -562,7 +562,8 @@ int tt_xm_acquire(pid_t pid, bool enumerate, int *err, tt::UnwindUndo *on_fd)
     }
     tt::ScopedLock l(xm_pool_lock);
     if (!xm_pool) xm_pool = new (std::nothrow) std::vector<xm_conn>();
-    if (xm_pool) xm_pool->push_back({ pid, fd, true, ++xm_pool_clock, enumerate });
+    if (xm_pool && tt::try_vec_grow(*xm_pool, xm_pool->size() + 1u))
+        xm_pool->push_back({ pid, fd, true, ++xm_pool_clock, enumerate });
     if (on_fd) on_fd->held((void *)(intptr_t)(fd + 1));
     return fd;
 }

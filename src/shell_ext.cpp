@@ -4320,7 +4320,7 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
         bool owned = false;
         {
             tt::ScopedLock l(paint_lock);
-            auto it = std::find(paint_live.begin(), paint_live.end(), b);
+            auto it = paint_live.find(b);
             if (it != paint_live.end()) { paint_live.erase(it); owned = true; }
         }
         if (owned) paint_buf_unref(b);

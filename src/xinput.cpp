@@ -1407,12 +1407,19 @@ void *input_thread(void *)
                 continue;
             }
             if (!who[i]) {   /* inotify: new or changed nodes, or SteamVirtualGamepadInfo file changed */
+                /* Clear watched_gen (SEQ_CST) before draining xi.ino so with_filtered_lock cannot slip past an in-flight refresh. */
+                __atomic_store_n(&xi_filter_watched_gen, 0ull, __ATOMIC_SEQ_CST);
                 alignas(struct inotify_event) char buf[4096];
                 ssize_t n = tt_read_some_fd(xi.ino, buf, sizeof buf);
                 bool filter_changed = false;
                 for (ssize_t off = 0; off < n;) {
                     auto *ev = (struct inotify_event *)(buf + off);
                     if (ev->mask & IN_Q_OVERFLOW) filter_changed = true;
+                    if (filter_wd >= 0 && ev->wd == filter_wd && (ev->mask & IN_IGNORED)) {
+                        filter_wd = -1;
+                        filter_dir.clear();
+                        filter_changed = true;
+                    }
                     if (ev->wd == xi.dir_wd && ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO))) {
                         std::string path = xi.dir + "/" + ev->name;
                         /* the pad that had this node goes first (bug: its end was not read yet, so the pad that took its name,
@@ -1434,6 +1441,7 @@ void *input_thread(void *)
                     off += (ssize_t)sizeof *ev + ev->len;
                 }
                 if (filter_changed) refresh_filter(true);
+                __atomic_store_n(&xi_filter_watched_gen, (filter_wd >= 0 && !filter_base.empty()) ? seen_filter_gen : 0ull, __ATOMIC_RELEASE);
                 continue;
             }
             Pad *p = who[i];
@@ -2190,9 +2198,10 @@ template <class F> static auto with_filtered_lock(F &&fn)
         if (has_file && xi.ino >= 0) {
             uint64_t wg = __atomic_load_n(&xi_filter_want_gen, __ATOMIC_ACQUIRE);
             if (wg && __atomic_load_n(&xi_filter_watched_gen, __ATOMIC_ACQUIRE) == wg) {
-                /* If inotify fd has no unread events, SteamVirtualGamepadInfo is unchanged: skip stat() + double-lock. */
+                /* If inotify fd has no unread events AND input_thread is not mid-refresh, SteamVirtualGamepadInfo is unchanged. */
                 struct pollfd pfd = { xi.ino, POLLIN, 0 };
-                if (poll(&pfd, 1, 0) == 0) fast_ok = true;
+                if (poll(&pfd, 1, 0) == 0 && __atomic_load_n(&xi_filter_watched_gen, __ATOMIC_SEQ_CST) == wg)
+                    fast_ok = true;
             }
         }
         if (fast_ok) {

@@ -137,8 +137,13 @@ void tt_user32::set_window_owner_locked(tt_window *w, HWND new_owner)
     }
     w->owner = new_owner;
     if (new_owner) {
-        auto &v = owned_by[new_owner];
-        if (tt::try_vec_grow(v, v.size() + 1u)) v.push_back(w);
+        auto it = owned_by.find(new_owner);
+        if (it == owned_by.end() && tt::try_hash_insert_probe(owned_by))
+            it = owned_by.emplace(new_owner, std::vector<tt_window *>()).first;
+        if (it != owned_by.end() && tt::try_vec_grow(it->second, it->second.size() + 1u))
+            it->second.push_back(w);
+        else
+            any_indirect_owner = true;
         __atomic_add_fetch(&total_owned_count, 1u, __ATOMIC_RELEASE);
         if (tt_window *ow = tt_window_get(new_owner); ow && ow->parent)
             any_indirect_owner = true;
@@ -4376,10 +4381,9 @@ static WINAPI HWND find_window_ex(HWND parent, HWND after, const void *cls, cons
     class_key k(safe_cls, safe_cls_uni);
     bool started = !after;
     /* NULL parent: search top-level windows first, then message-only windows, but not after a top-level one (Win11 26100, wave_1076) */
-    const bool two_passes = !parent && !(after && started);
     std::vector<xm_win> cached_msg_others;
     bool have_cached_msg = false;
-    for (int pass = 0; pass < (two_passes ? 2 : 1); pass++) {
+    for (int pass = 0; pass < (!parent && !(after && started) ? 2 : 1); pass++) {
         bool msg = pass || parent == HWND_MESSAGE;
         std::vector<HWND> list;
         HWND matched = NULL;
@@ -4409,7 +4413,7 @@ static WINAPI HWND find_window_ex(HWND parent, HWND after, const void *cls, cons
         if (matched) return matched;
         std::vector<xm_win> others;
         if (top) {
-            if (pass == 0 && two_passes) {
+            if (pass == 0 && !parent && !(after && started)) {
                 foreign_toplevels_both(others, cached_msg_others);
                 have_cached_msg = true;
             } else if (pass == 1 && have_cached_msg) {

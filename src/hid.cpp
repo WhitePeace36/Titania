@@ -1445,6 +1445,7 @@ static int hid_ino = -1, hid_dev_wd = -1, hid_sys_wd = -1;
 static uint64_t hid_dirty_gen = 1, hid_clean_gen = 0;
 static tt_si_source hid_last_si;
 static bool hid_has_last_si = false;
+static uint64_t hid_last_si_gen = 0;
 
 static void hid_try_arm_inotify_locked(void)
 {
@@ -1457,12 +1458,13 @@ static void hid_try_arm_inotify_locked(void)
 static bool hid_drain_inotify_dirty(void)
 {
     tt::ScopedLock l(hid_ino_lock);
-    if (hid_dev_wd < 0) {
+    bool newly_armed = (hid_dev_wd < 0 || hid_sys_wd < 0);
+    if (newly_armed) {
         hid_try_arm_inotify_locked();
-        if (hid_dev_wd < 0) return true;   /* cannot watch: force full scan */
+        if (hid_dev_wd < 0 || hid_sys_wd < 0) return true;   /* cannot watch both: force full scan */
     }
     alignas(struct inotify_event) char buf[4096];
-    bool changed = false;
+    bool changed = newly_armed;
     for (;;) {
         ssize_t n;
         do { n = read(hid_ino, buf, sizeof buf); } while (n < 0 && errno == EINTR);
@@ -1716,11 +1718,13 @@ int tt_hid_refresh(void)
     std::vector<tt_hid_dev *> found;
     for (size_t pi : to_scan_idx) if (tt_hid_dev *d = scan_one(probes[pi].name.c_str(), pol)) found.push_back(d);
     int count = 0;
+    bool published = false;
     {
         tt::ScopedLock l(devs_lock);
         std::vector<uint8_t> seen;
         if (my_gen >= g_published_gen && tt::try_vec_grow(seen, devs.size() + found.size())) {
             g_published_gen = my_gen;
+            published = true;
             seen.assign(devs.size(), 0);
             for (const auto &pr : probes) {
                 if (pr.cached_idx >= devs.size() || seen[pr.cached_idx]) continue;
@@ -1762,10 +1766,13 @@ int tt_hid_refresh(void)
         }
         count = (int)devs.size();
     }
-    {
+    if (published) {
         tt::ScopedLock l(hid_ino_lock);
-        hid_last_si = std::move(cur_si);
-        hid_has_last_si = true;
+        if (my_gen >= hid_last_si_gen) {
+            hid_last_si = std::move(cur_si);
+            hid_has_last_si = true;
+            hid_last_si_gen = my_gen;
+        }
     }
     for (tt_hid_dev *f : found) if (f) free_dev(f);
     return count;
@@ -2045,8 +2052,11 @@ static void *reader(void *arg)
     tt_hidh *h = (tt_hidh *)arg;
     size_t cap = std::max<size_t>(4096, h->len[0]);
     std::vector<uint8_t> buf(cap + 1);
+    struct stat fd_st;
+    bool have_st = (fstat(h->fd, &fd_st) == 0);
+    bool is_sock = h->sock || (have_st && S_ISSOCK(fd_st.st_mode));
     bool fd_nonblock = false;
-    if (!h->sock) {
+    if (!is_sock && have_st && S_ISCHR(fd_st.st_mode)) {
         int fl = fcntl(h->fd, F_GETFL, 0);
         if (fl >= 0 && ((fl & O_NONBLOCK) || fcntl(h->fd, F_SETFL, fl | O_NONBLOCK) == 0))
             fd_nonblock = true;
@@ -2057,10 +2067,10 @@ static void *reader(void *arg)
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
         if (pf[1].revents) break;
         uint32_t L = h->len[0];
-        int max_burst = (fd_nonblock || h->sock) ? 16 : 1;
+        int max_burst = (fd_nonblock || is_sock) ? 16 : 1;
         for (int burst = 0; burst < max_burst; burst++) {
             if (burst > 0 && __atomic_load_n(&h->stop, __ATOMIC_RELAXED)) { eof = true; break; }
-            int r = take_report_ex(h->fd, h->numbered, h->ids[0], L, buf.data(), cap, burst > 0 && h->sock);
+            int r = take_report_ex(h->fd, h->numbered, h->ids[0], L, buf.data(), cap, burst > 0 && is_sock);
             if (r < 0) { eof = true; break; }
             if (r == 0) break;
             if (r == 2) continue;

@@ -95,6 +95,30 @@ static void test_ph1_win_01_xproc(void)
         CHECK(fmsg != NULL, "PH1-WIN-01: FindWindowW missed peer message-only window (XMQ_BOTH)");
         CHECK(ftop != fmsg, "PH1-WIN-01: top and message-only must be distinct");
 
+        /* Win11 26100 parity (wave_1076): FindWindowExW(NULL, top_level_after, ...) must NOT match message-only windows */
+        WNDCLASSW lwc = { 0 };
+        lwc.lpfnWndProc = simple_wndproc;
+        lwc.hInstance = GetModuleHandleW(NULL);
+        lwc.lpszClassName = L"PH1Win01LocalCls";
+        RegisterClassW(&lwc);
+        HWND ltop = CreateWindowExW(0, lwc.lpszClassName, L"PH1Win01LocalTop", WS_OVERLAPPEDWINDOW,
+                                    0, 0, 50, 50, NULL, NULL, lwc.hInstance, NULL);
+        HWND lmsg = CreateWindowExW(0, lwc.lpszClassName, L"PH1Win01LocalMsg", 0,
+                                    0, 0, 0, 0, HWND_MESSAGE, NULL, lwc.hInstance, NULL);
+        CHECK(ltop != NULL && lmsg != NULL, "PH1-WIN-01: local parity windows failed");
+        CHECK(FindWindowExW(NULL, NULL, lwc.lpszClassName, L"PH1Win01LocalMsg") == lmsg,
+              "PH1-WIN-01: FindWindowExW(NULL, NULL, ...) missed local message-only window");
+        CHECK(FindWindowExW(NULL, ltop, lwc.lpszClassName, L"PH1Win01LocalMsg") == NULL,
+              "PH1-WIN-01: FindWindowExW(NULL, local_top, ...) must NOT match local message-only window");
+        CHECK(FindWindowExW(NULL, ltop, cls, msg_t) == NULL,
+              "PH1-WIN-01: FindWindowExW(NULL, local_top, ...) must NOT match foreign message-only window");
+        CHECK(FindWindowExW(NULL, ftop, cls, msg_t) == NULL,
+              "PH1-WIN-01: FindWindowExW(NULL, foreign_top, ...) must NOT match foreign message-only window");
+        CHECK(FindWindowExW(HWND_MESSAGE, NULL, cls, msg_t) == fmsg,
+              "PH1-WIN-01: FindWindowExW(HWND_MESSAGE, NULL, ...) missed foreign message-only window");
+        DestroyWindow(lmsg);
+        DestroyWindow(ltop);
+
         /* Repeated misses exercise pooled xm_pool reuse without remote thread/socket churn */
         for (int i = 0; i < 150; i++) {
             HWND miss = FindWindowW(L"NoSuchPH1Win01Class", L"NoSuchPH1Win01Title");
@@ -211,6 +235,18 @@ static LRESULT CALLBACK track_ncdestroy_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+static volatile HWND g_timer_race_hwnd;
+static volatile LONG g_timer_race_stop;
+static DWORD WINAPI timer_race_setter(LPVOID arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&g_timer_race_stop, 0, 0)) {
+        HWND h = (HWND)InterlockedCompareExchangePointer((PVOID volatile *)&g_timer_race_hwnd, NULL, NULL);
+        if (h) SetTimer(h, 77, 10, NULL);
+    }
+    return 0;
+}
+
 static void test_ph1_win_03_destroy(void)
 {
     WNDCLASSW wc = { 0 };
@@ -223,6 +259,28 @@ static void test_ph1_win_03_destroy(void)
     wc2.lpfnWndProc = track_ncdestroy_proc;
     wc2.lpszClassName = L"PH1Win03Cross";
     RegisterClassW(&wc2);
+
+    /* Concurrent SetTimer / DestroyWindow race: destroyed window must never leak a live timer */
+    g_timer_race_hwnd = NULL;
+    g_timer_race_stop = 0;
+    HANDLE tth = CreateThread(NULL, 0, timer_race_setter, NULL, 0, NULL);
+    CHECK(tth != NULL, "PH1-WIN-03: timer_race_setter thread failed");
+    for (int i = 0; i < 150; i++) {
+        HWND tw = CreateWindowExW(0, L"PH1Win03Cls", L"t", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, wc.hInstance, NULL);
+        InterlockedExchangePointer((PVOID volatile *)&g_timer_race_hwnd, tw);
+        if ((i & 3) == 0) Sleep(0);
+        DestroyWindow(tw);
+        InterlockedExchangePointer((PVOID volatile *)&g_timer_race_hwnd, NULL);
+    }
+    InterlockedExchange(&g_timer_race_stop, 1);
+    if (tth) { WaitForSingleObject(tth, 5000); CloseHandle(tth); }
+    Sleep(25);
+    MSG tm;
+    int leaked_timers = 0;
+    while (PeekMessageW(&tm, NULL, WM_TIMER, WM_TIMER, PM_REMOVE)) {
+        if (tm.wParam == 77) leaked_timers++;
+    }
+    CHECK(leaked_timers == 0, "PH1-WIN-03: %d leaked WM_TIMERs fired after DestroyWindow", leaked_timers);
 
     /* Bulk normal DestroyWindow with 150 leaf children + owned popup */
     HWND parent = CreateWindowExW(0, L"PH1Win03Cls", L"p", WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, NULL, NULL, wc.hInstance, NULL);

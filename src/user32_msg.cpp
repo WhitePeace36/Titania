@@ -2299,8 +2299,13 @@ static void purge_materialized_timer_locked(struct tt_msgq *q, HWND h, UINT_PTR 
 /* the queue-lock work of SetTimer / KillTimer: no TEB, no LastError (err), so that window_timer can run on the Wayland thread */
 static WINAPI __attribute__((noinline)) UINT_PTR timer_set_q(struct tt_msgq *q, tt_window *tw, HWND h, UINT_PTR id, UINT ms, void *proc, bool sys, DWORD *err)
 {
+    struct TimerWriterGuard {
+        struct tt_msgq *q;
+        explicit TimerWriterGuard(struct tt_msgq *q_) : q(q_) { __atomic_add_fetch(&q->timer_writers, 1, __ATOMIC_SEQ_CST); }
+        ~TimerWriterGuard() { __atomic_sub_fetch(&q->timer_writers, 1, __ATOMIC_RELEASE); }
+    } twg(q);
     msgq_lock(q);
-    if (tw && __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) {
+    if (tw && __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
         msgq_unlock(q);
         *err = ERROR_INVALID_WINDOW_HANDLE;
         return 0;
@@ -2436,7 +2441,11 @@ void tt_timers_window_destroyed(tt_thread *th, HWND h)
     queue_ref ref(th);
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return;
-    if (__builtin_expect(__atomic_load_n(&q->timer_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* Dekker check: read timer_writers first (SEQ_CST), then timer_count (ACQUIRE) so no in-flight timer_set_q can slip past */
+    if (__builtin_expect(__atomic_load_n(&q->timer_writers, __ATOMIC_SEQ_CST) == 0 &&
+                         __atomic_load_n(&q->timer_count, __ATOMIC_ACQUIRE) == 0, 1))
+        return;
     msgq_lock(q);
     if (tt_timer_store *ts = q->timer_store) {
         auto it = ts->by_hwnd.find(h);
