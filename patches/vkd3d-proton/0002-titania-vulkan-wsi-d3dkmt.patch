@@ -198,10 +198,10 @@ index 1e5eb62..f9a6415 100644
  #endif
 diff --git a/include/private/vkd3d_titania_bridge.h b/include/private/vkd3d_titania_bridge.h
 new file mode 100644
-index 0000000..545e5f5
+index 0000000..9b88d8c
 --- /dev/null
 +++ b/include/private/vkd3d_titania_bridge.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +/*
 + * Internal bridge interface between vkd3d-proton and Titania's host API
 + * (include/titania_d3d_host.h). Pure SysV C ABI; compiled only when
@@ -233,6 +233,7 @@ index 0000000..545e5f5
 +HANDLE  vkd3d_titania_create_semaphore(int32_t init, int32_t max_count);
 +void    vkd3d_titania_release_semaphore(HANDLE sem, int32_t count);
 +void    vkd3d_titania_close_handle(HANDLE h);
++HANDLE  vkd3d_titania_duplicate_handle(HANDLE h, uint32_t access);
 +
 +int32_t vkd3d_titania_d3dkmt_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, HANDLE *out_handle);
 +int     vkd3d_titania_d3dkmt_open_fd(HANDLE handle, void *meta_out, size_t *meta_sz);
@@ -1057,20 +1058,25 @@ index 65073d8..6c6dfa1 100644
          bind_info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
          bind_info.pNext = NULL;
 diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
-index 14e8f01..b58896d 100644
+index 14e8f01..5269efd 100644
 --- a/libs/vkd3d/swapchain.c
 +++ b/libs/vkd3d/swapchain.c
-@@ -733,6 +733,9 @@ static HANDLE STDMETHODCALLTYPE dxgi_vk_swap_chain_GetFrameLatencyEvent(IDXGIVkS
+@@ -733,6 +733,14 @@ static HANDLE STDMETHODCALLTYPE dxgi_vk_swap_chain_GetFrameLatencyEvent(IDXGIVkS
          ERR("Failed to duplicate waitable handle.\n");
          return NULL;
      }
 +#elif defined(VKD3D_TITANIA_NATIVE)
-+    /* shortcut: ABI v1 has no duplicate_handle; return swapchain semaphore handle directly */
-+    duplicated_handle = swapchain->frame_latency_event.handle;
++    /* SYNCHRONIZE-only duplicate so callers closing the waitable handle cannot destroy swapchain state. */
++    duplicated_handle = vkd3d_titania_duplicate_handle(swapchain->frame_latency_event.handle, 0x00100000u);
++    if (!duplicated_handle)
++    {
++        ERR("Failed to duplicate waitable handle.\n");
++        return NULL;
++    }
  #else
      /* Ensure that we don't return fd 0 which would confuse the caller. */
      fd = dup(swapchain->frame_latency_event.fd);
-@@ -1526,8 +1529,13 @@ static HRESULT dxgi_vk_swap_chain_init_sync_objects(struct dxgi_vk_swap_chain *c
+@@ -1526,8 +1534,13 @@ static HRESULT dxgi_vk_swap_chain_init_sync_objects(struct dxgi_vk_swap_chain *c
          INFO("Enabling frame latency handles.\n");
          chain->frame_latency = 1;
  
@@ -1084,12 +1090,44 @@ index 14e8f01..b58896d 100644
          {
              WARN("Failed to create frame latency semaphore, hr %#x.\n", (int)hr);
              return hr;
+@@ -1979,7 +1992,7 @@ static bool dxgi_vk_swap_chain_poll_single_calibration(struct dxgi_vk_swap_chain
+     uint64_t max_deviation = 0;
+     unsigned int i;
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(VKD3D_TITANIA_NATIVE)
+     const VkTimeDomainKHR domain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+ #else
+     const VkTimeDomainKHR domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR;
+@@ -3282,6 +3295,9 @@ static void dxgi_vk_swap_chain_update_past_presentation(struct dxgi_vk_swap_chai
+         QueryPerformanceFrequency(&li);
+         delta = (int64_t)((double)delta * ((double)li.QuadPart / 1e9));
+     }
++#elif defined(VKD3D_TITANIA_NATIVE)
++    /* Titania QPC runs at 10 MHz (100 ns/tick). */
++    delta /= 100;
+ #endif
+ 
+     time = calibration[0] + delta;
+@@ -3409,6 +3425,12 @@ static void dxgi_vk_swap_chain_update_frame_statistics(struct dxgi_vk_swap_chain
+         LARGE_INTEGER li;
+         QueryPerformanceCounter(&li);
+         time = li.QuadPart;
++#elif defined(VKD3D_TITANIA_NATIVE)
++        {
++            struct timespec ts;
++            clock_gettime(CLOCK_BOOTTIME, &ts);
++            time = ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) / 100ull;
++        }
+ #else
+         time = vkd3d_get_current_time_ns();
+ #endif
 diff --git a/libs/vkd3d/titania_bridge.c b/libs/vkd3d/titania_bridge.c
 new file mode 100644
-index 0000000..ab90d83
+index 0000000..6a3aeda
 --- /dev/null
 +++ b/libs/vkd3d/titania_bridge.c
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,144 @@
 +/*
 + * Titania Native-Host vkd3d-proton Bridge (libs/vkd3d/titania_bridge.c).
 + *
@@ -1179,6 +1217,14 @@ index 0000000..ab90d83
 +    const struct tt_d3d_host_api *api = tt_host_api();
 +    if (api && api->close_handle && h)
 +        api->close_handle(h);
++}
++
++HANDLE vkd3d_titania_duplicate_handle(HANDLE h, uint32_t access)
++{
++    const struct tt_d3d_host_api *api = tt_host_api();
++    if (!api || !api->duplicate_handle || !h)
++        return NULL;
++    return (HANDLE)api->duplicate_handle(h, access);
 +}
 +
 +int32_t vkd3d_titania_d3dkmt_share_fd(int fd, uint32_t kind, const void *meta, size_t meta_sz, HANDLE *out_handle)

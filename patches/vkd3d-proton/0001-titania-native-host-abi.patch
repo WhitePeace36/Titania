@@ -181,10 +181,10 @@ index 3c50225..1c7918a 100644
 +endif
 diff --git a/libs/d3d12/titania_entry.c b/libs/d3d12/titania_entry.c
 new file mode 100644
-index 0000000..7217646
+index 0000000..4a55afb
 --- /dev/null
 +++ b/libs/d3d12/titania_entry.c
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,144 @@
 +/*
 + * Titania Native-Host vkd3d-proton ABI Verification & DLL Export Router.
 + *
@@ -259,6 +259,7 @@ index 0000000..7217646
 +extern HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT feature_count,
 +        const IID *iids, void *configurations, UINT *configurations_sizes);
 +extern HRESULT WINAPI vkd3d_core_D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug);
++extern const UINT D3D12SDKVersion;
 +
 +static const char *const tt_d3d12_export_names[] = {
 +    "D3D12CreateDevice",
@@ -274,6 +275,7 @@ index 0000000..7217646
 +
 +static const char *const tt_d3d12core_export_names[] = {
 +    "D3D12GetInterface",
++    "D3D12SDKVersion",
 +    NULL,
 +};
 +
@@ -298,6 +300,8 @@ index 0000000..7217646
 +    {
 +        if (!strcmp(sym_name, "D3D12GetInterface"))
 +            return (void *)(uintptr_t)vkd3d_core_D3D12GetInterface;
++        if (!strcmp(sym_name, "D3D12SDKVersion"))
++            return (void *)(uintptr_t)&D3D12SDKVersion;
 +        return NULL;
 +    }
 +    if (!strcmp(dll_name, "d3d12"))
