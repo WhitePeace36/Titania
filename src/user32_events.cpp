@@ -1739,44 +1739,18 @@ tt_user32::FiberProxy<bool> tt_user32::in_send_input;                         /*
 __thread bool tt_user32::in_system_cursor_move;                 /* SetCursorPos / ClipCursor generated WM_MOUSEMOVE */
 __thread uint32_t tt_user32::cur_input_src_device;               /* OS-thread GetCurrentInputMessageSource deviceType */
 __thread uint32_t tt_user32::cur_input_src_origin;               /* OS-thread GetCurrentInputMessageSource originId */
-struct input_src_frame { uint32_t dev, orig; uint64_t owner; };
-static tt::FiberObj<std::vector<input_src_frame>> input_src_stack;
-void *tt_user32::input_src_push(uint32_t *prev_dev, uint32_t *prev_orig, uint64_t owner, size_t *depth_out, bool *pushed_out)
-{
-    uint32_t d = cur_input_src_device, o = cur_input_src_origin;
-    *prev_dev = d; *prev_orig = o;
-    if (auto *st = input_src_stack.get()) {
-        size_t depth = st->size();
-        if (tt::try_vec_grow(*st, depth + 1u)) {
-            st->push_back({ d, o, owner });
-            *depth_out = depth;
-            *pushed_out = true;
-            return (void *)(uintptr_t)(depth + 1u);
-        }
-    }
-    return nullptr;
-}
+tt::FiberObj<tt_user32::small_fiber_stack<tt_user32::input_src_frame>> tt_user32::input_src_stack;
 void tt_user32::input_src_restore(void *p)
 {
     if (!p) return;
     size_t target = (size_t)(uintptr_t)p - 1u;
-    if (auto *st = input_src_stack.peek(); st && st->size() > target) {
-        input_src_frame f = (*st)[target];
-        st->resize(target);
+    if (auto *st = input_src_stack.peek(); st && st->n > target) {
+        input_src_frame f = st->at(target);
+        st->truncate(target);
         if (tt_issuer() == f.owner) {
             cur_input_src_device = f.dev;
             cur_input_src_origin = f.orig;
         }
-    }
-}
-void tt_user32::input_src_pop(uint32_t prev_dev, uint32_t prev_orig, uint64_t owner, size_t depth, bool pushed)
-{
-    if (pushed) {
-        if (auto *st = input_src_stack.peek(); st && st->size() > depth) st->resize(depth);
-    }
-    if (tt_issuer() == owner) {
-        cur_input_src_device = prev_dev;
-        cur_input_src_origin = prev_orig;
     }
 }
 

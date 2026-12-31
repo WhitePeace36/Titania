@@ -171,11 +171,12 @@ WINAPI TT_NOSP bool ux_copy_wstr(LPWSTR dst, int cchMax, const WCHAR *src)
     size_t len = 0;
     while (src[len]) len++;
     if ((int)len >= cchMax) {
-        for (int i = 0; i < cchMax - 1; i++) dst[i] = src[i];
-        dst[cchMax - 1] = 0;
+        if (cchMax > 1) (void)tt_probe_poke_copy(dst, src, (size_t)(cchMax - 1) * sizeof(WCHAR));
+        WCHAR z = 0;
+        (void)tt_probe_poke_copy(dst + cchMax - 1, &z, sizeof(WCHAR));
         return false;
     }
-    for (size_t i = 0; i <= len; i++) dst[i] = src[i];
+    (void)tt_probe_poke_copy(dst, src, (len + 1) * sizeof(WCHAR));
     return true;
 }
 

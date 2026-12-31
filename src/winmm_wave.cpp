@@ -113,7 +113,7 @@ WINAPI UINT num_devs(int flow)
     return n;
 }
 /* the endpoint of a device ID (WAVE_MAPPER: the default endpoint); the caller releases it */
-IMMDevice_ *get_dev(int flow, UINT id)
+WINAPI IMMDevice_ *get_dev(int flow, UINT id)
 {
     IMMDeviceEnumerator_ *en = enumerator();
     IMMDevice_ *d = nullptr;
@@ -127,7 +127,7 @@ IMMDevice_ *get_dev(int flow, UINT id)
     return d;
 }
 /* the device ID of the default endpoint (what WAVE_MAPPER stands for) */
-UINT default_id(int flow)
+WINAPI UINT default_id(int flow)
 {
     IMMDeviceEnumerator_ *en = enumerator();
     if (!en) return 0;
@@ -1212,8 +1212,8 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 }
 namespace {
 using IChannelAudioVolume_ = tt_wasapi::IChannelAudioVolume;
-ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ **ctl = nullptr, IChannelAudioVolume_ **chv = nullptr);
-ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr, IChannelAudioVolume_ **chv = nullptr);
+WINAPI ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ **ctl = nullptr, IChannelAudioVolume_ **chv = nullptr);
+WINAPI ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr, IChannelAudioVolume_ **chv = nullptr);
 /* the device number that waveOutGetVolume and waveOutSetVolume were given instead of a handle; -1: a handle, or nothing */
 int volume_device(HANDLE h)
 {
@@ -1242,7 +1242,7 @@ MMRESULT session_get_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, D
     *vol = (DWORD)to_u16(master * cl) | ((DWORD)to_u16(master * cr) << 16);
     return MMSYSERR_NOERROR;
 }
-MMRESULT session_set_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, DWORD vol)
+WINAPI MMRESULT session_set_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, DWORD vol)
 {
     if (!sv) { if (cv) cv->Release(); return MMSYSERR_NODRIVER; }
     float fl = (float)(WORD)vol / 65535.0f;
@@ -1285,7 +1285,7 @@ static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
         : mixer_volume(w->dev == WAVE_MAPPER ? default_id(eRender_) : w->dev, nullptr, &cv);
     return session_get_volume(sv, cv, vol);
 }
-static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
+static WINAPI TT_NOSP MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
 {
     IChannelAudioVolume_ *cv = nullptr;
     if (int d = volume_device(h); d >= 0) {
@@ -2813,7 +2813,7 @@ HRESULT WINAPI MixerEvents::OnSimpleVolumeChanged(float v, BOOL mute, const GUID
 UINT mixer_count(UINT *nout) { UINT o = num_devs(eRender_), i = num_devs(eCapture_); if (nout) *nout = o; return o + i; }
 
 /* the mixer device ID an object stands for (MIXER_OBJECTF_*); MMSYSERR_* on failure */
-MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
+WINAPI MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
 {
     UINT nout, n = mixer_count(&nout);
     UINT_PTR v = (UINT_PTR)obj;
@@ -2861,7 +2861,7 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
 }
 
 /* the session volume of an endpoint (works even while the endpoint is unplugged); the caller releases it */
-ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ **ctl, IChannelAudioVolume_ **chv)
+WINAPI ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ **ctl, IChannelAudioVolume_ **chv)
 {
     IAudioSessionManager_ *sm = nullptr;
     ISimpleAudioVolume_ *v = nullptr;
@@ -2880,7 +2880,7 @@ ISimpleAudioVolume_ *device_session_volume(IMMDevice_ *d, IAudioSessionControl_ 
     return v;
 }
 /* the session volume of a mixer's endpoint; the caller releases it */
-ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl, IChannelAudioVolume_ **chv)
+WINAPI ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl, IChannelAudioVolume_ **chv)
 {
     UINT nout;
     if (id >= mixer_count(&nout)) return nullptr;
@@ -3030,7 +3030,7 @@ static WINAPI MMRESULT tt_mixerClose(HANDLE h)
     mixer_destroy(x);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_mixerGetID(HANDLE obj, UINT *id, DWORD flags)
+static WINAPI TT_NOSP MMRESULT tt_mixerGetID(HANDLE obj, UINT *id, DWORD flags)
 {
     if (!id) return MMSYSERR_INVALPARAM;
     tt_guest_touch(id, sizeof(*id));
@@ -3045,7 +3045,7 @@ static WINAPI MMRESULT tt_mixerGetID(HANDLE obj, UINT *id, DWORD flags)
 
 namespace {
 /* the line of a mixer: destination (LINE_DEST) or its one source (LINE_SRC) */
-void fill_line(UINT m, DWORD line, MIXERLINEW_ *l)
+WINAPI void fill_line(UINT m, DWORD line, MIXERLINEW_ *l)
 {
     UINT nout;
     mixer_count(&nout);
@@ -3102,13 +3102,14 @@ void fill_control(DWORD line, int which, MIXERCONTROLW_ *c)
 }
 }   // namespace
 
-static WINAPI MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD flags)
+static WINAPI __attribute__((noinline, cold)) void guest_touch_ms(void *p, size_t n) { tt_guest_touch(p, n); }
+static WINAPI TT_NOSP MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD flags)
 {
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     DWORD query = flags & 0xF;
     if (query > 4) return MMSYSERR_INVALFLAG;
     if (!l) return MMSYSERR_INVALPARAM;
-    tt_guest_touch(l, sizeof *l);
+    if (__builtin_expect(!tt_mem_writable(l, sizeof *l), 0)) guest_touch_ms(l, sizeof *l);
     if (l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
     UINT m, nout;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
@@ -3236,7 +3237,7 @@ static WINAPI TT_NOSP MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECON
 
 namespace {
 /* checks shared by Get/SetControlDetails; the line's channel count bounds cChannels */
-MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, UINT *m, bool write_details, MIXERCONTROLDETAILS_ *snap)
+WINAPI MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, UINT *m, bool write_details, MIXERCONTROLDETAILS_ *snap)
 {
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     if (!d) return MMSYSERR_INVALPARAM;
@@ -3264,7 +3265,7 @@ MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, U
 }
 }   // namespace
 
-static WINAPI MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
+static WINAPI TT_NOSP MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
 {
     UINT m;
     MIXERCONTROLDETAILS_ s;
@@ -3290,7 +3291,7 @@ static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAIL
     if (d->cbStruct != sizeof *d) return MMSYSERR_INVALPARAM;
     return tt_mixerGetControlDetailsW(obj, d, flags);   /* values carry no strings */
 }
-static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
+static WINAPI TT_NOSP MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
 {
     if ((flags & 0xF) == 1) return MMSYSERR_NOTSUPPORTED;   /* MIXER_SETCONTROLDETAILSF_CUSTOM: no custom controls */
     UINT m;

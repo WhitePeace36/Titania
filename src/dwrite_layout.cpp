@@ -203,7 +203,7 @@ template <class T> static inline void release(T *p) { if (p) dw_release_raw(p); 
 /* Host-refcounted pin box so getters can snapshot a COM pointer under mu without calling guest AddRef() under the lock,
  * while preserving exact per-AppPtr guest AddRef/Release counts on copy/destroy. */
 using ObjBox = tt::ComBoxNode<void>;
-static inline ObjBox *dw_make_box(void *p) { return p ? new (std::nothrow) ObjBox(p) : nullptr; }
+static __attribute__((noinline, cold)) ObjBox *WINAPI dw_make_box(void *p) { return p ? new (std::nothrow) ObjBox(p) : nullptr; }
 static __attribute__((noinline)) void WINAPI dw_drop_box(ObjBox *b)
 {
     if (!b) return;
@@ -257,7 +257,7 @@ public:
     AppPtr(AppPtr &&o) noexcept : p_(o.p_), b_(o.b_) { o.p_ = nullptr; o.b_ = nullptr; }
     AppPtr &operator=(AppPtr o) noexcept { swap(o); return *this; }
     void swap(AppPtr &o) noexcept { std::swap(p_, o.p_); std::swap(b_, o.b_); }
-    ~AppPtr()
+    __attribute__((always_inline)) ~AppPtr()
     {
         T *p = p_; ObjBox *b = b_;
         p_ = nullptr; b_ = nullptr;
@@ -279,7 +279,7 @@ public:
     T *get() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }
 };
-template <class T> AppPtr<T> ref(T *p) { return AppPtr<T>(addref(p)); }
+template <class T> static inline __attribute__((always_inline)) AppPtr<T> ref(T *p) { return AppPtr<T>(addref(p)); }
 UINT16 glyph_of(IDWriteFontFace *f, UINT32 cp)
 {
     if (!f) return 0;
@@ -515,6 +515,9 @@ struct LockGuard {
     LockGuard &operator=(const LockGuard &) = delete;
 };
 
+static __attribute__((noinline)) bool WINAPI TT_NOSP dw_probe_slots_inl(void *o) { return tt_probe_com_slots(o, { 4, 5, 6 }); }
+static __attribute__((noinline)) bool WINAPI TT_NOSP dw_probe_slots_fb(void *f) { return tt_probe_com_slots(f, { 3 }); }
+
 /* the IDWriteTextFormat methods, for the format and the layout */
 template <class I> struct FormatImpl : I {
     FormatData fd;
@@ -527,11 +530,11 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI TT_NOSP SetReadingDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.reading = d; dirty = true; return S_OK; }
     HRESULT WINAPI TT_NOSP SetFlowDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.flow = d; dirty = true; return S_OK; }
     HRESULT WINAPI TT_NOSP SetIncrementalTabStop(FLOAT t) override { LockGuard g(mu); if (!(t > 0)) return E_INVALIDARG; fd.tab = t; relayout = true; return S_OK; }
-    HRESULT WINAPI SetTrimming(const DWRITE_TRIMMING_ *t, IDWriteInlineObject *sign) override
+    __attribute__((noinline)) HRESULT WINAPI TT_NOSP SetTrimming(const DWRITE_TRIMMING_ *t, IDWriteInlineObject *sign) override
     {
         DWRITE_TRIMMING_ tv{};
         if (!t || !dw_peek_copy(&tv, t, sizeof tv)) return E_INVALIDARG;
-        if (sign && !tt_probe_com_slots(sign, { 4, 5, 6 })) return E_INVALIDARG;
+        if (sign && !dw_probe_slots_inl(sign)) return E_INVALIDARG;
         if (tv.granularity < 0 || tv.granularity > 2) return E_INVALIDARG;
         AppPtr<IDWriteInlineObject> s = ref(sign);
         AppPtr<IDWriteInlineObject> old;
@@ -574,18 +577,20 @@ template <class I> struct FormatImpl : I {
         if (!method || !spacing || !baseline ||
             !tt_mem_writable(method, sizeof *method) || !tt_mem_writable(spacing, sizeof *spacing) || !tt_mem_writable(baseline, sizeof *baseline))
             return E_INVALIDARG;
-        int m; FLOAT sp, bl;
+        uint32_t m_bits = 0, sp_bits = 0, bl_bits = 0;
         {
             LockGuard g(mu);
-            m = fd.spacing_method; sp = fd.spacing; bl = fd.baseline;
+            memcpy(&m_bits, &fd.spacing_method, 4);
+            memcpy(&sp_bits, &fd.spacing, 4);
+            memcpy(&bl_bits, &fd.baseline, 4);
         }
-        int om = 0; FLOAT osp = 0;
+        uint32_t om = 0, osp = 0;
         bool hm = dw_peek_copy(&om, method, sizeof om), hsp = dw_peek_copy(&osp, spacing, sizeof osp);
-        if (!layout_poke(method, m)) return E_INVALIDARG;
-        if (!layout_poke(spacing, sp)) { if (hm) (void)layout_poke(method, om); return E_INVALIDARG; }
-        if (!layout_poke(baseline, bl)) {
-            if (hsp) (void)layout_poke(spacing, osp);
-            if (hm) (void)layout_poke(method, om);
+        if (!dw_poke_u32(method, m_bits)) return E_INVALIDARG;
+        if (!dw_poke_u32(spacing, sp_bits)) { if (hm) (void)dw_poke_u32(method, om); return E_INVALIDARG; }
+        if (!dw_poke_u32(baseline, bl_bits)) {
+            if (hsp) (void)dw_poke_u32(spacing, osp);
+            if (hm) (void)dw_poke_u32(method, om);
             return E_INVALIDARG;
         }
         return S_OK;
@@ -602,7 +607,7 @@ template <class I> struct FormatImpl : I {
         fd.leading_before = sv.leadingBefore; fd.gap_usage = sv.fontLineGapUsage; relayout = true;
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP GetLineSpacing(DWRITE_LINE_SPACING_ *s) override
+    __attribute__((noinline)) HRESULT WINAPI TT_NOSP GetLineSpacing(DWRITE_LINE_SPACING_ *s) override
     {
         if (!s || !tt_mem_writable(s, sizeof *s)) return E_INVALIDARG;
         DWRITE_LINE_SPACING_ sv;
@@ -655,9 +660,9 @@ template <class I> struct FormatImpl : I {
     BOOL WINAPI TT_NOSP GetLastLineWrapping() override { LockGuard g(mu); return fd.last_wrap; }
     HRESULT WINAPI TT_NOSP SetOpticalAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 1) return E_INVALIDARG; fd.optical = a; relayout = true; return S_OK; }
     int WINAPI TT_NOSP GetOpticalAlignment() override { LockGuard g(mu); return fd.optical; }
-    HRESULT WINAPI SetFontFallback(IDWriteFontFallback *f) override
+    __attribute__((noinline)) HRESULT WINAPI TT_NOSP SetFontFallback(IDWriteFontFallback *f) override
     {
-        if (f && !tt_probe_com_slots(f, { 3 })) return E_INVALIDARG;
+        if (f && !dw_probe_slots_fb(f)) return E_INVALIDARG;
         AppPtr<IDWriteFontFallback> fb = ref(f);   /* AddRef before the lock, the old one's Release after it */
         LockGuard g(mu);
         std::swap(fd.fallback, fb); dirty = true;
@@ -678,7 +683,7 @@ template <class I> struct FormatImpl : I {
         return dw_publish_com_out(self, pin, false, (void **)f, nullptr, nullptr, 0);
     }
     /* IDWriteTextFormat3 */
-    HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
+    __attribute__((noinline)) HRESULT WINAPI set_fmt_axis_values_impl(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count)
     {
         size_t cb = 0;
         if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
@@ -691,10 +696,14 @@ template <class I> struct FormatImpl : I {
         dirty = true;
         return S_OK;
     }
-    UINT32 WINAPI TT_NOSP GetFontAxisValueCount() override { LockGuard g(mu); return (UINT32)fd.axes.size(); }
-    HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
+    HRESULT WINAPI TT_NOSP SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
     {
         if (count && !values) return E_INVALIDARG;
+        return set_fmt_axis_values_impl(values, count);
+    }
+    UINT32 WINAPI TT_NOSP GetFontAxisValueCount() override { LockGuard g(mu); return (UINT32)fd.axes.size(); }
+    __attribute__((noinline)) HRESULT WINAPI get_fmt_axis_values_impl(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count)
+    {
         AxisBuf copy;
         {
             LockGuard g(mu);
@@ -710,6 +719,11 @@ template <class I> struct FormatImpl : I {
         if (!copy.empty() && !dw_poke_copy(values, copy.data(), copy.size() * sizeof(DWRITE_FONT_AXIS_VALUE_)))
             return E_INVALIDARG;
         return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
+    {
+        if (count && !values) return E_INVALIDARG;
+        return get_fmt_axis_values_impl(values, count);
     }
     DWRITE_AUTOMATIC_FONT_AXES_ WINAPI TT_NOSP GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
     HRESULT WINAPI TT_NOSP SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
@@ -1431,7 +1445,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
     __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = 1; new (&L) LaidRef(); }
     static __attribute__((noinline, cold)) void WINAPI release_cold(TextLayout *l) { l->Release(); }
-    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    __attribute__((noinline)) HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -3360,18 +3374,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         const Run *runs_data = L->runs.data();
         const Span *spans_data = L->spans.data();
         auto &lines = L->lines;
-        FLOAT top_off = L->top;
         if (!L->inked && L->reading < 2) ink_text();
         Ink ink = L->ink;
         /* an object's box and what it says to stick out of that (Win11 26100 ignores its HRESULT: layout.c:1199) */
         for (const Line &l : lines) {
             if (l.hidden) continue;
-            FLOAT base = top_off + l.top + l.baseline;
             for (const Seg &s : l.segs) {
                 const Run &run = runs_data[s.run];
-                if (run.inline_obj && spans_data[run.props].p.inl) add_object_overhang(ink, spans_data[run.props].p.inl.get(), s.x, base);
+                if (run.inline_obj && spans_data[run.props].p.inl) add_object_overhang(ink, spans_data[run.props].p.inl.get(), s.x, L->top + l.top + l.baseline);
             }
-            if (l.sign && L->sign) add_object_overhang(ink, L->sign.get(), l.sign_x, base);
+            if (l.sign && L->sign) add_object_overhang(ink, L->sign.get(), l.sign_x, L->top + l.top + l.baseline);
         }
         DWRITE_OVERHANG_METRICS_ om = (ink.any && L->reading < 2)
             ? DWRITE_OVERHANG_METRICS_{ -ink.l, -ink.t, ink.r - tm.layoutWidth, ink.b - tm.layoutHeight }
@@ -3457,6 +3469,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         while (hi - lo > 1) { UINT32 mid = (lo + hi) / 2; if (cl[mid].start <= pos) lo = mid; else hi = mid; }
         return lo;
     }
+    static __attribute__((noinline, cold)) void WINAPI hit_test_vert_ms(const Laid &l, DWRITE_HIT_TEST_METRICS_ *om, FLOAT *ox, FLOAT *oy)
+    {
+        FLOAT u = *ox;
+        page_rect(l, *om);
+        to_page(l, nullptr, u, 0, ox, oy);
+        *ox = om->left;
+    }
     HRESULT WINAPI TT_NOSP HitTestTextPosition(UINT32 pos, BOOL trailing, FLOAT *x, FLOAT *y, DWRITE_HIT_TEST_METRICS_ *m) override
     { Reading g(*this);
         if (!x || !y || !m || !tt_mem_writable(x, sizeof *x) || !tt_mem_writable(y, sizeof *y) || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
@@ -3491,13 +3510,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             ox = right ? om.left + om.width : om.left;
             oy = om.top;
         }
-        if (vert()) {   /* the caret's point on the page: the line's left edge */
-            FLOAT u = ox;
-            page_rect(*L.get(), om);
-            to_page(*L.get(), nullptr, u, 0, &ox, &oy);
-            ox = om.left;
-        }
-        return (layout_poke(x, ox) && layout_poke(y, oy) && dw_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
+        if (__builtin_expect(vert(), 0)) hit_test_vert_ms(*L.get(), &om, &ox, &oy);   /* the caret's point on the page: the line's left edge */
+        uint32_t ox_b = 0, oy_b = 0;
+        memcpy(&ox_b, &ox, 4);
+        memcpy(&oy_b, &oy, 4);
+        return (dw_poke_u32(x, ox_b) && dw_poke_u32(y, oy_b) && dw_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP HitTestPoint(FLOAT x, FLOAT y, BOOL *trailing, BOOL *inside, DWRITE_HIT_TEST_METRICS_ *m) override
     {

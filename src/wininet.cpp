@@ -4467,7 +4467,7 @@ static int scheme_id(const std::string &s, bool winhttp)
 }
 template <class C> static int url_cmp_ascii(const C *a, const char *b) { for (; *b; a++, b++) if ((unsigned)*a != (unsigned char)*b) return 1; return 0; }
 /* shared with winhttp.cpp: 0 ok, else a Windows error */
-template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp, DWORD *soft_gle)
+template <class C> static WINAPI DWORD crack_url_impl(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp, DWORD *soft_gle)
 {
     if (!url || !uc || !tt_mem_writable(uc, sizeof *uc) || ((winhttp || sizeof(C) == 1) && uc->dwStructSize != sizeof *uc))
         return ERROR_INVALID_PARAMETER;
@@ -4697,9 +4697,9 @@ template <class C> static BOOL internet_crack_url(const C *url, DWORD n, DWORD f
     tt_set_last_error(soft_gle);
     return TRUE;
 }
-static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, url_components<WCHAR> *uc)
+static WINAPI TT_NOSP BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, url_components<WCHAR> *uc)
 { return internet_crack_url(url, n, flags, uc); }
-static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)
+static WINAPI TT_NOSP BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)
 { return internet_crack_url(url, n, flags, uc); }
 /* InternetCreateUrl: components back into a URL (fallible TryBuf storage, zero throwing STL) */
 template <class C> static bool comp_raw(const C *s, DWORD n, tt::TryBuf &r, bool *oom = nullptr)
@@ -12471,6 +12471,7 @@ static WINAPI DWORD tt_HttpGetServerCredentials(const WCHAR *url, WCHAR **user, 
     if (!url || !inet_safe_wstr(url, u, 4096) || u.empty()) return ERROR_INVALID_PARAMETER;
     return 1168u /* ERROR_NOT_FOUND */;
 }
+static WINAPI __attribute__((noinline)) bool has_inet_handle_ms(void *req) { return (bool)get(req); }
 static WINAPI TT_NOSP DWORD tt_HttpGetTunnelSocket(void *req, uintptr_t *sock, BYTE **buf, DWORD *len)
 {
     if ((sock && !tt_mem_writable(sock, sizeof *sock)) || (buf && !tt_mem_writable(buf, sizeof *buf)) ||
@@ -12479,7 +12480,7 @@ static WINAPI TT_NOSP DWORD tt_HttpGetTunnelSocket(void *req, uintptr_t *sock, B
     if (sock && !tt_poke(sock, ~(uintptr_t)0)) return ERROR_INVALID_PARAMETER;
     if (buf && !tt_poke(buf, (BYTE *)nullptr)) return ERROR_INVALID_PARAMETER;
     if (len && !tt_poke(len, (DWORD)0)) return ERROR_INVALID_PARAMETER;
-    return get(req) ? 4317u /* ERROR_INVALID_OPERATION */ : ERROR_INVALID_HANDLE;
+    return has_inet_handle_ms(req) ? 4317u /* ERROR_INVALID_OPERATION */ : ERROR_INVALID_HANDLE;
 }
 
 /* ---- Internet Cookies2, ProxyList, WireUrl, AppCompat, COM/DLL (15) ---- */

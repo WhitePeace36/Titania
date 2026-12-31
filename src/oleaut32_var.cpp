@@ -1503,12 +1503,12 @@ static WINAPI TT_NOSP HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, 
     return dec_pack(res, sc, rneg, out);
 }
 
-static WINAPI HRESULT tt_VarDecAdd(const DECIMAL_ *pdecLeft, const DECIMAL_ *pdecRight, DECIMAL_ *pdecResult)
+static WINAPI TT_NOSP HRESULT tt_VarDecAdd(const DECIMAL_ *pdecLeft, const DECIMAL_ *pdecRight, DECIMAL_ *pdecResult)
 {
     return dec_add_sub(pdecLeft, pdecRight, false, pdecResult);
 }
 
-static WINAPI HRESULT tt_VarDecSub(const DECIMAL_ *pdecLeft, const DECIMAL_ *pdecRight, DECIMAL_ *pdecResult)
+static WINAPI TT_NOSP HRESULT tt_VarDecSub(const DECIMAL_ *pdecLeft, const DECIMAL_ *pdecRight, DECIMAL_ *pdecResult)
 {
     return dec_add_sub(pdecLeft, pdecRight, true, pdecResult);
 }

@@ -9,7 +9,31 @@
 #include <new>
 #include <unordered_map>
 
-static std::unordered_map<HDC, tt_page_metrics> dc_ref_print_metrics;
+static std::vector<std::pair<HDC, tt_page_metrics>> dc_ref_print_metrics;
+static const tt_page_metrics *dc_ref_print_find(HDC h)
+{
+    const auto *p = dc_ref_print_metrics.data();
+    for (size_t i = 0, n = dc_ref_print_metrics.size(); i < n; i++)
+        if (p[i].first == h) return &p[i].second;
+    return nullptr;
+}
+static void dc_ref_print_set(HDC h, const tt_page_metrics &m)
+{
+    for (auto &kv : dc_ref_print_metrics)
+        if (kv.first == h) { kv.second = m; return; }
+    if (tt::try_vec_grow(dc_ref_print_metrics, dc_ref_print_metrics.size() + 1u))
+        dc_ref_print_metrics.emplace_back(h, m);
+}
+static void dc_ref_print_erase(HDC h)
+{
+    for (size_t i = 0, n = dc_ref_print_metrics.size(); i < n; i++) {
+        if (dc_ref_print_metrics[i].first == h) {
+            dc_ref_print_metrics[i] = dc_ref_print_metrics.back();
+            dc_ref_print_metrics.pop_back();
+            return;
+        }
+    }
+}
 static std::unordered_map<const gdi_dc *, std::vector<gdi_path>> dc_saved_paths;
 gdi_dc *tt_gdi::win_dc_head = nullptr;
 extern "C" {
@@ -271,18 +295,9 @@ static WINAPI __attribute__((noinline, cold)) HDC create_compatible_dc_slow(HDC 
             goto fail_locked;
         }
         if (rdc) {
-            if (rdc->print) {
-                auto it = dc_ref_print_metrics.find(h);
-                if (it != dc_ref_print_metrics.end()) it->second = rdc->print->m;
-                else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(h, rdc->print->m);
-            } else if (!dc_ref_print_metrics.empty()) {
-                auto it = dc_ref_print_metrics.find(ref);
-                if (it != dc_ref_print_metrics.end()) {
-                    tt_page_metrics m = it->second;
-                    auto dit = dc_ref_print_metrics.find(h);
-                    if (dit != dc_ref_print_metrics.end()) dit->second = m;
-                    else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(h, m);
-                }
+            if (rdc->print) dc_ref_print_set(h, rdc->print->m);
+            else if (!dc_ref_print_metrics.empty()) {
+                if (const tt_page_metrics *pm = dc_ref_print_find(ref)) dc_ref_print_set(h, *pm);
             }
         }
         return h;
@@ -470,9 +485,12 @@ static inline __attribute__((always_inline)) uint32_t seqlock_write_begin(uint32
     }
 }
 
-static WINAPI __attribute__((noinline, cold)) uint8_t dc_fast_caps_slow(HDC h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) uint8_t dc_fast_caps_slow(HDC h)
 {
-    return dc_ref_print_metrics.find(h) == dc_ref_print_metrics.end() ? 1u : 0u;
+    const auto *p = dc_ref_print_metrics.data();
+    for (size_t i = 0, n = dc_ref_print_metrics.size(); i < n; i++)
+        if (p[i].first == h) return 0u;
+    return 1u;
 }
 WINAPI TT_NOSP void tt_gdi::dc_fast_publish(const gdi_dc *dc)
 {
@@ -615,7 +633,7 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn =
         dc->in_win_dcs = false;
     }
     dc_fast_invalidate(dc->handle);
-    if (!dc_ref_print_metrics.empty() && dc->handle) dc_ref_print_metrics.erase((HDC)dc->handle);
+    if (!dc_ref_print_metrics.empty() && dc->handle) dc_ref_print_erase((HDC)dc->handle);
     if (!dc_saved_paths.empty()) dc_saved_paths.erase(dc);
     if (dc->mf) tt_mf_discard(dc);
     if (!dc->saved.empty()) {
@@ -681,18 +699,13 @@ extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref)
     if (!ddc || !rdc) return;
     ddc->monitor = rdc->monitor;
     if (rdc->print) {
-        auto dit = dc_ref_print_metrics.find(dst);
-        if (dit != dc_ref_print_metrics.end()) dit->second = rdc->print->m;
-        else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(dst, rdc->print->m);
+        dc_ref_print_set(dst, rdc->print->m);
         ddc->vis = { 0, 0, rdc->print->m.res_w, rdc->print->m.res_h };
         dc_fast_publish(ddc);
     } else {
-        auto it = dc_ref_print_metrics.find(ref);
-        if (it != dc_ref_print_metrics.end()) {
-            tt_page_metrics m = it->second;
-            auto dit = dc_ref_print_metrics.find(dst);
-            if (dit != dc_ref_print_metrics.end()) dit->second = m;
-            else if (tt::try_hash_insert_probe(dc_ref_print_metrics)) dc_ref_print_metrics.emplace(dst, m);
+        if (const tt_page_metrics *pm = dc_ref_print_find(ref)) {
+            tt_page_metrics m = *pm;
+            dc_ref_print_set(dst, m);
             ddc->vis = { 0, 0, m.res_w, m.res_h };
             dc_fast_publish(ddc);
         } else {
@@ -1835,6 +1848,35 @@ static WINAPI TT_NOSP BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 }
 /* GetTransform (undocumented, used by gdiplus): 0x203 world-to-page, 0x304 page-to-device, 0x204 world-to-device,
  * 0x402 device-to-world (the inverse of 0x204) */
+static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_transform_inv_ms(const gdi_dcstate &st, const RECT &vis, XFORM_ *x)
+{
+    double sx, sy, tx, ty;
+    mapping_s(st, vis, &sx, &sy, &tx, &ty);
+    const gdi_xform &w = st.world;
+    double m11 = w.m11 * sx, m12 = w.m12 * sy, m21 = w.m21 * sx, m22 = w.m22 * sy;
+    double dx = w.dx * sx + tx, dy = w.dy * sy + ty;
+    double det = m11 * m22 - m12 * m21;
+    if (det == 0) return FALSE;
+    XFORM_ out = { (float)(m22 / det), (float)(-m12 / det), (float)(-m21 / det), (float)(m11 / det),
+                   (float)((m21 * dy - m22 * dx) / det), (float)((m12 * dx - m11 * dy) / det) };
+    return tt_poke_struct(x, out);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_transform_page_ms(DWORD which, const gdi_dcstate &st, const RECT &vis, XFORM_ *x)
+{
+    if (which == 0x402) return get_transform_inv_ms(st, vis, x);
+    if (which != 0x304 && which != 0x204) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    double sx, sy, tx, ty;
+    mapping_s(st, vis, &sx, &sy, &tx, &ty);
+    XFORM_ out;
+    if (which == 0x304) {
+        out = { (float)sx, 0.0f, 0.0f, (float)sy, (float)tx, (float)ty };
+    } else {
+        const gdi_xform &w = st.world;
+        out = { (float)(w.m11 * sx), (float)(w.m12 * sy), (float)(w.m21 * sx), (float)(w.m22 * sy),
+                (float)(w.dx * sx + tx), (float)(w.dy * sy + ty) };
+    }
+    return tt_poke_struct(x, out);
+}
 static WINAPI TT_NOSP BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
 {
     if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
@@ -1844,27 +1886,11 @@ static WINAPI TT_NOSP BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
         if (!r.dc) return FALSE;
         st = r.dc->s; vis = r.dc->vis;
     }
-    const gdi_xform &w = st.world;
-    double sx, sy, tx, ty;
-    mapping_s(st, vis, &sx, &sy, &tx, &ty);
-    gdi_xform page = { sx, 0, 0, sy, tx, ty };
-    gdi_xform both = { w.m11 * page.m11, w.m12 * page.m22, w.m21 * page.m11, w.m22 * page.m22,
-                       w.dx * page.m11 + page.dx, w.dy * page.m22 + page.dy };
-    gdi_xform r;
-    switch (which) {
-    case 0x203: r = w; break;
-    case 0x304: r = page; break;
-    case 0x204: r = both; break;
-    case 0x402: {
-        double det = both.m11 * both.m22 - both.m12 * both.m21;
-        if (det == 0) return FALSE;
-        r = { both.m22 / det, -both.m12 / det, -both.m21 / det, both.m11 / det,
-              (both.m21 * both.dy - both.m22 * both.dx) / det, (both.m12 * both.dx - both.m11 * both.dy) / det };
-        break;
+    if (which == 0x203) {
+        const gdi_xform &w = st.world;
+        return tt_poke_struct(x, XFORM_{ (float)w.m11, (float)w.m12, (float)w.m21, (float)w.m22, (float)w.dx, (float)w.dy });
     }
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
-    return tt_poke_struct(x, XFORM_{ (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy });
+    return get_transform_page_ms(which, st, vis, x);
 }
 static WINAPI TT_NOSP bool valid_xform(const gdi_xform &m)
 {
@@ -1963,8 +1989,7 @@ static WINAPI int caps(gdi_dc *dc, int idx)
 {
     if (dc && dc->print) return print_caps(dc->print->m, idx);
     if (dc && dc->handle) {
-        auto it = dc_ref_print_metrics.find((HDC)dc->handle);
-        if (it != dc_ref_print_metrics.end()) return print_caps(it->second, idx);
+        if (const tt_page_metrics *pm = dc_ref_print_find((HDC)dc->handle)) return print_caps(*pm, idx);
     }
     int mon = dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0;
     tt_monitor *m = tt_wl_monitor(mon);

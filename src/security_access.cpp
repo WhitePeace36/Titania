@@ -13,6 +13,9 @@
 #include <limits.h>
 #include <sys/mman.h>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <string_view>
 bool tt_caller_is_system_service(void);   /* security_objects.cpp */
 
@@ -402,8 +405,8 @@ static bool self_copy(const void *&self, sid_buf &copy, NTSTATUS *st)
     self = copy.b;
     return true;
 }
-static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                                  const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status, bool probe_out, sd_rule rule = SD_OLD, bool probe_privs = true)
+static WINAPI NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
+                                         const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status, bool probe_out, sd_rule rule = SD_OLD, bool probe_privs = true)
 {
     NTSTATUS pst = 0;
     if (probe_out) {
@@ -494,7 +497,7 @@ DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWOR
     *granted = r.granted;
     return 0;
 }
-static DWORD nt_to_win(NTSTATUS_S st)
+static WINAPI DWORD nt_to_win(NTSTATUS_S st)
 {
     switch ((DWORD)st) {
     case 0x80000001: return 998;   /* STATUS_GUARD_PAGE_VIOLATION -> ERROR_NOACCESS */
@@ -519,8 +522,8 @@ static DWORD nt_to_win(NTSTATUS_S st)
 }
 /* AccessCheck & co: FALSE for argument errors; TRUE with *status FALSE and the reason in
  * GetLastError when access is denied; the last error is left alone when it is granted */
-static BOOL access_check_win(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                             const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, BOOL *status, sd_rule rule = SD_OLD)
+static WINAPI BOOL access_check_win(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
+                                    const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, BOOL *status, sd_rule rule = SD_OLD)
 {
     DWORD g; NTSTATUS_S s;
     NTSTATUS_S st = nt_access_check(sd, token_h, desired, map, self, list, nlist, privs, privlen, granted ? &g : nullptr, status ? &s : nullptr, false, rule);
@@ -535,23 +538,23 @@ static WINAPI void tt_MapGenericMask(DWORD *mask, const GENERIC_MAPPING_ *m)
     if (!mask || !m) return;
     *mask = map_generic(*mask, m);
 }
-static WINAPI BOOL tt_AccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
-                                  DWORD *granted, BOOL *status)
+static WINAPI TT_NOSP BOOL tt_AccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
+                                          DWORD *granted, BOOL *status)
 {
     return access_check_win(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status, SD_LAST);
 }
-static WINAPI BOOL tt_AccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
-                                        const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, BOOL *status)
+static WINAPI TT_NOSP BOOL tt_AccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
+                                                const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, BOOL *status)
 {
     return access_check_win(sd, token, desired, map, self, list, nlist, privs, privlen, granted, status, SD_ACL);
 }
-static WINAPI NTSTATUS_S tt_NtAccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
-                                          DWORD *granted, NTSTATUS_S *status)
+static WINAPI TT_NOSP NTSTATUS_S tt_NtAccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
+                                                  DWORD *granted, NTSTATUS_S *status)
 {
     return nt_access_check(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status, true, SD_LAST);
 }
-static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
-                                                const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status)
+static WINAPI TT_NOSP NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
+                                                        const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status)
 {
     return nt_access_check(sd, token, desired, map, self, list, nlist, privs, privlen, granted, status, true);
 }

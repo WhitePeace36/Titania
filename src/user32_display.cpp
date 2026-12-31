@@ -2151,7 +2151,7 @@ static inline void *cur_teb_actctx_frame(void)
     void *stk = *(void *volatile *)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8));
     return stk ? *(void *volatile *)stk : nullptr;
 }
-static WINAPI bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_PTR *cookie_out, bool *caller_empty_out)
+static WINAPI __attribute__((noinline, cold)) bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_PTR *cookie_out, bool *caller_empty_out)
 {
     int idx = w ? hwnd_index(w->hwnd) : -1;
     void *wact = idx >= 0 ? __atomic_load_n(&win_actctx[idx], __ATOMIC_ACQUIRE) : nullptr;
@@ -2171,7 +2171,7 @@ static WINAPI bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_P
     *cookie_out = ck;
     return true;
 }
-static WINAPI void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool caller_empty)
+static WINAPI __attribute__((noinline, cold)) void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool caller_empty)
 {
     if (caller_empty) {
         if (!::tt_actctx_alone(0, wact)) {
@@ -2190,14 +2190,15 @@ static WINAPI void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool call
 }
 
 struct dpi_save_frame { uint32_t saved; uint64_t owner; };
-static tt::FiberObj<std::vector<dpi_save_frame>> dpi_save_stack;
+static tt::FiberObj<tt_user32::small_fiber_stack<dpi_save_frame>> dpi_save_stack;
 
 WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx, tt_window *w)
 {
     void *wact = nullptr;
     ULONG_PTR act_cookie = 0;
     bool caller_empty = false;
-    bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
+    bool act_pushed = w && __builtin_expect(__atomic_load_n(&win_actctx_count, __ATOMIC_RELAXED) || ::tt_actctx_used, 0) &&
+                      actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
     LRESULT r = 0;
     union ActSlot { tt::UnwindUndo u; ActSlot() {} ~ActSlot() {} } act_undo;
     if (act_pushed) new (&act_undo.u) tt::UnwindUndo((void *)(uintptr_t)act_cookie, [](void *ck) { ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
@@ -2209,9 +2210,7 @@ WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other
         tt::UnwindUndo on_unwind([&]() -> void * {
             saved = thread_dpi_ctx;
             if (auto *st = dpi_save_stack.get()) {
-                depth = st->size();
-                if (tt::try_vec_grow(*st, depth + 1u)) {
-                    st->push_back({ saved, owner });
+                if (st->push({ saved, owner }, &depth)) {
                     pushed = true;
                     return (void *)(uintptr_t)(depth + 1u);
                 }
@@ -2220,9 +2219,9 @@ WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other
         }, [](void *ctx_p) {
             if (!ctx_p) return;
             size_t target = (size_t)(uintptr_t)ctx_p - 1u;
-            if (auto *st = dpi_save_stack.peek(); st && st->size() > target) {
-                dpi_save_frame f = (*st)[target];
-                st->resize(target);
+            if (auto *st = dpi_save_stack.peek(); st && st->n > target) {
+                dpi_save_frame f = st->at(target);
+                st->truncate(target);
                 if (tt_issuer() == f.owner) thread_dpi_ctx = f.saved;
             }
         });
@@ -2230,7 +2229,7 @@ WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other
         r = p(h, m, wp, lp);
         on_unwind.back();
         if (pushed) {
-            if (auto *st = dpi_save_stack.peek(); st && st->size() > depth) st->resize(depth);
+            if (auto *st = dpi_save_stack.peek()) st->truncate(depth);
         }
         if (tt_issuer() == owner) thread_dpi_ctx = saved;
     }

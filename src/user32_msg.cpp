@@ -2192,7 +2192,7 @@ static inline __attribute__((always_inline)) LRESULT dispatch_call(tt_window *w,
     if (__builtin_expect(xlate_msg(msg), 0)) return dispatch_xlate_slow(w, msg, wp, lp, unicode);
     return call_proc_in_ctx(w, p, w->hwnd, msg, wp, lp);
 }
-static WINAPI __attribute__((noinline)) LRESULT dispatch_input(tt_window *w, UINT msg, WPARAM wp, LPARAM lp, bool unicode, uint16_t src)
+static WINAPI TT_NOSP __attribute__((noinline)) LRESULT dispatch_input(tt_window *w, UINT msg, WPARAM wp, LPARAM lp, bool unicode, uint16_t src)
 {
     input_src_scope scope(src);
     return dispatch_call(w, msg, wp, lp, unicode);

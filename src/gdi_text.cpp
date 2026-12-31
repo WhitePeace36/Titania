@@ -3090,7 +3090,7 @@ bool gdi_char_width_info(HDC h, int out[3])
 }
 /* The realized font as DirectWrite and browsers ask for it: the first is three DWORDs, the second starts with its
  * size, 16 or 24 bytes */
-static bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index, WORD *simulations = nullptr)
+static WINAPI bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index, WORD *simulations = nullptr)
 {
     {
         text_shared t(h);
@@ -3109,7 +3109,7 @@ static bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index, WORD *s
     if (simulations) *simulations = (WORD)((f->main.synth_bold ? 1 : 0) | (f->main.synth_italic ? 2 : 0));
     return true;
 }
-static WINAPI BOOL tt_GdiRealizationInfo(HDC h, DWORD *info)
+static WINAPI TT_NOSP BOOL tt_GdiRealizationInfo(HDC h, DWORD *info)
 {
     DWORD flags, id; int face;
     NTSTATUS st = 0;
@@ -6222,7 +6222,7 @@ static WINAPI int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAW
 static WINAPI TT_NOSP int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
 static WINAPI TT_NOSP int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params(), true); }
 /* tab stops: positive stops left-align the next segment; negative stops right-align the next segment to |stop| */
-static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
+static WINAPI int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {
     if (n <= 0) return 0;
     size_t sbytes = 0, tbytes = 0;
@@ -6317,8 +6317,8 @@ static DWORD get_tabbed_text_extent_w(HDC h, LPCWSTR s, int n, int ntabs, const 
     tt_set_last_error(0);   /* Win11 (sweep112) */
     return (DWORD)w | ((DWORD)tm.tmHeight << 16);
 }
-static WINAPI LONG tt_TabbedTextOutW(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin) { return tabbed_text_out_w(h, x, y, s, n, ntabs, tabs, origin); }
-static WINAPI DWORD tt_GetTabbedTextExtentW(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs) { return get_tabbed_text_extent_w(h, s, n, ntabs, tabs); }
+static WINAPI TT_NOSP LONG tt_TabbedTextOutW(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin) { return tabbed_text_out_w(h, x, y, s, n, ntabs, tabs, origin); }
+static WINAPI TT_NOSP DWORD tt_GetTabbedTextExtentW(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs) { return get_tabbed_text_extent_w(h, s, n, ntabs, tabs); }
 
 TT_EXPORTS("gdi32", gdi_text,
     TT_X(CreateFontIndirectW), TT_X(CreateFontIndirectA), TT_X(CreateFontIndirectExA), TT_X(CreateFontIndirectExW), TT_X(CreateFontW), TT_X(CreateFontA),

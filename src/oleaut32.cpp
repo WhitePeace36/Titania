@@ -502,7 +502,7 @@ static WINAPI __attribute__((noinline, noipa, cold)) HRESULT variant_copy_record
 {
     return record_copy(src, out);
 }
-static WINAPI __attribute__((noinline, noipa)) HRESULT variant_clear_array_ms(SAFEARRAY *psa)
+static WINAPI TT_NOSP __attribute__((noinline, noipa)) HRESULT variant_clear_array_ms(SAFEARRAY *psa)
 {
     return tt_SafeArrayDestroy(psa);
 }

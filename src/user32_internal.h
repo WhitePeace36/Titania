@@ -442,12 +442,61 @@ extern FiberProxy<bool> in_send_input;
 extern __thread bool in_system_cursor_move;
 extern __thread uint32_t cur_input_src_device;
 extern __thread uint32_t cur_input_src_origin;
+/* Per-fiber small-buffer stack: zero heap/vector ops at common nesting depths (<= InlineN),
+ * dynamic realloc growth on deeper nesting with zero artificial limits and OOM safety. */
+template <class T, size_t InlineN = 8>
+struct small_fiber_stack {
+    size_t n = 0;
+    size_t cap = 0;
+    T *extra = nullptr;
+    T fixed[InlineN];
+    ~small_fiber_stack() { free(extra); }
+    static WINAPI __attribute__((noinline, cold)) bool grow_slow(small_fiber_stack *s, size_t need)
+    {
+        size_t ncap = s->cap ? s->cap : 8u;
+        while (ncap < need) {
+            if (ncap > (SIZE_MAX / 2u)) { ncap = need; break; }
+            ncap *= 2u;
+        }
+        size_t bytes = 0;
+        if (!tt::checked_mul(ncap, sizeof(T), &bytes)) return false;
+        T *p = (T *)realloc(s->extra, bytes);
+        if (!p) return false;
+        s->extra = p;
+        s->cap = ncap;
+        return true;
+    }
+    __attribute__((always_inline)) bool push(const T &v, size_t *depth_out)
+    {
+        size_t d = n;
+        if (__builtin_expect(d < InlineN, 1)) {
+            fixed[d] = v;
+            n = d + 1u;
+            *depth_out = d;
+            return true;
+        }
+        size_t idx = d - InlineN;
+        if (__builtin_expect(idx >= cap, 0) && !grow_slow(this, idx + 1u)) return false;
+        extra[idx] = v;
+        n = d + 1u;
+        *depth_out = d;
+        return true;
+    }
+    __attribute__((always_inline)) T at(size_t i) const
+    {
+        return i < InlineN ? fixed[i] : extra[i - InlineN];
+    }
+    __attribute__((always_inline)) void truncate(size_t target)
+    {
+        if (n > target) n = target;
+    }
+};
+struct input_src_frame { uint32_t dev, orig; uint64_t owner; };
+extern tt::FiberObj<small_fiber_stack<input_src_frame>> input_src_stack;
 /* GetCurrentInputMessageSource's values while the program handles one message; the outer ones are back afterwards, also when
  * an exception or a longjmp leaves the handler. Only where one of them is not 0: the common send and dispatch have none.
  * Stored OS-thread-scoped (Win11 THREADINFO); restores are gated on originating thread serial so fiber migration cannot clobber another thread. */
-void *input_src_push(uint32_t *prev_dev, uint32_t *prev_orig, uint64_t owner, size_t *depth_out, bool *pushed_out);
 void input_src_restore(void *p);
-void input_src_pop(uint32_t prev_dev, uint32_t prev_orig, uint64_t owner, size_t depth, bool pushed);
 struct input_src_scope {
     uint32_t prev_dev = 0, prev_orig = 0;
     uint64_t owner = 0;
@@ -456,12 +505,28 @@ struct input_src_scope {
     tt::UnwindUndo on_unwind;
     __attribute__((always_inline)) explicit input_src_scope(uint16_t src)
         : owner(tt_issuer()),
-          on_unwind([this] { return input_src_push(&prev_dev, &prev_orig, owner, &depth, &pushed); }, input_src_restore)
+          on_unwind([this]() -> void * {
+              prev_dev = cur_input_src_device;
+              prev_orig = cur_input_src_origin;
+              if (auto *st = input_src_stack.get()) {
+                  if (st->push({ prev_dev, prev_orig, owner }, &depth)) {
+                      pushed = true;
+                      return (void *)(uintptr_t)(depth + 1u);
+                  }
+              }
+              return nullptr;
+          }, input_src_restore)
     { cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu; }
     __attribute__((always_inline)) ~input_src_scope()
     {
         on_unwind.back();
-        input_src_pop(prev_dev, prev_orig, owner, depth, pushed);
+        if (pushed) {
+            if (auto *st = input_src_stack.peek()) st->truncate(depth);
+        }
+        if (tt_issuer() == owner) {
+            cur_input_src_device = prev_dev;
+            cur_input_src_origin = prev_orig;
+        }
     }
 };
 void mouse_move_record(LONG x, LONG y, ULONG_PTR extra);
