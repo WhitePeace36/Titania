@@ -83,9 +83,9 @@ inline LRESULT send_struct(HWND h, UINT m, WPARAM w, T *s)
     if (!s) return send(h, m, w, 0);
     uintptr_t umax = tt_probe_user_max();
     uintptr_t a = (uintptr_t)s;
-    bool on_host = false;
+    bool on_host = ::tt_syscall_on_stack(a);
 #ifdef __x86_64__
-    on_host = tt::tt_ntb_on_stack_fn(a) || ::tt_syscall_on_stack(a);
+    on_host = on_host || tt::tt_ntb_on_stack_fn(a);
 #endif
     if (!on_host && a <= umax && umax - a >= sizeof(T) - 1u)
         return send(h, m, w, (LPARAM)s);

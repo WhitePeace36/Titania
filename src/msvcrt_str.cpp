@@ -556,7 +556,7 @@ static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (rd16(s + n)) n++; 
 template <class C> struct CrtEnv { bool made; C **own; C *old[16]; unsigned old_at; };   /* own: the array the runtime changes in place */
 static CrtEnv<char> env_a;
 static CrtEnv<WCHAR> env_w;
-static pthread_rwlock_t crt_env_lock = PTHREAD_RWLOCK_INITIALIZER;   /* order: crt_env_lock, then tt_env_lock */
+static tt::FastRwLock crt_env_lock;   /* order: crt_env_lock, then tt_env_lock */
 char **tt_crt::crt_environ, **tt_crt::crt_initenv;
 WCHAR **tt_crt::crt_wenviron, **tt_crt::crt_winitenv;
 #ifdef __x86_64__
@@ -708,7 +708,7 @@ template <class C> static bool env_ensure(CrtEnv<C> &t)
 }
 WINAPI void tt_crt::env_init(bool wide)
 {
-    tt::ScopedWrLock l(crt_env_lock);
+    tt::ScopedFastWrLock l(crt_env_lock);
     if (wide) env_ensure(env_w); else env_ensure(env_a);
 }
 /* Windows frees a replaced or deleted entry at once, and programs that still hold the getenv pointer mostly get
@@ -779,7 +779,7 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
     do {
         bad = false;
         {
-            tt::ScopedWrLock l(crt_env_lock);
+            tt::ScopedFastWrLock l(crt_env_lock);
             ok = wide ? env_ensure(env_w) : env_ensure(env_a);
             if (env_a.made) env_ensure(env_a);
             if (env_w.made) env_ensure(env_w);
@@ -810,12 +810,12 @@ template <bool dup, bool raise = true, class C> [[gnu::always_inline]] static in
     if (!tp) return nullptr;
     for (;;) {
         if (__builtin_expect(!__atomic_load_n(tp, __ATOMIC_ACQUIRE), 0)) {
-            tt::ScopedWrLock wl(crt_env_lock);
+            tt::ScopedFastWrLock wl(crt_env_lock);
             if (!env_ensure(t)) return nullptr;
         }
         C *r = nullptr;
         {
-            tt::ScopedRdLock lk(crt_env_lock);
+            tt::ScopedFastRdLock lk(crt_env_lock);
             C **v = __atomic_load_n(tp, __ATOMIC_ACQUIRE);   /* once: the program writes it without our lock */
             if (__builtin_expect(v != nullptr, 1)) r = env_find<C>(v, name, l);
             if ((uintptr_t)r + 1 > 1) {   /* neither NULL nor ENV_BAD */

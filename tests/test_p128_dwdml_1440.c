@@ -118,6 +118,30 @@ static int is_guest_vm_ptr(const void *p)
     return found;
 }
 
+/* Verify a pointer passed to an IDWriteTextRenderer callback lies either on the current
+ * guest thread stack ([NT_TIB.StackLimit, StackBase) + committed guest VM) or on the
+ * guest process heap (tt_heap_alloc overflow when > DrawGuestBuf SBO). */
+static int is_guest_stack_ptr(const void *p)
+{
+    if (!p) return 0;
+    uintptr_t addr = (uintptr_t)p;
+#ifndef __x86_64__
+    if (addr >= 0x7FFEFFFFu) return 0;
+#endif
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    if (!tib) return 0;
+    uintptr_t lo = (uintptr_t)tib->StackLimit;
+    uintptr_t hi = (uintptr_t)tib->StackBase;
+    if (!(addr >= lo && addr < hi)) return 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    return VirtualQuery(p, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT;
+}
+static int is_guest_draw_ptr(const void *p)
+{
+    return is_guest_stack_ptr(p) || is_guest_vm_ptr(p);
+}
+
 /* ================================================================== DirectWrite IIDs & types */
 static const GUID MY_IID_IDWriteFactory = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
 static const GUID MY_IID_IDWriteFactory2 = { 0x0439fc60, 0xca44, 0x4994, { 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec } };
@@ -736,6 +760,8 @@ typedef struct {
     LONG refs;
     int draw_glyph_calls, draw_ul_calls, draw_st_calls;
     int all_guest_ok;
+    int require_heap;
+    int throw_on_glyph;
 } MockRenderer;
 static HRESULT WINAPI mr_qi(MockRenderer *t, REFIID r, void **o) { (void)t; (void)r; *o = NULL; return E_NOINTERFACE; }
 static ULONG WINAPI mr_ar(MockRenderer *t) { return (ULONG)InterlockedIncrement(&t->refs); }
@@ -743,32 +769,37 @@ static ULONG WINAPI mr_rel(MockRenderer *t) { return (ULONG)InterlockedDecrement
 static HRESULT WINAPI mr_nosnap(MockRenderer *t, void *c, BOOL *d) { (void)t; (void)c; *d = TRUE; return S_OK; }
 static HRESULT WINAPI mr_xform(MockRenderer *t, void *c, void *m) { (void)t; (void)c; (void)m; return S_OK; }
 static HRESULT WINAPI mr_ppd(MockRenderer *t, void *c, FLOAT *p) { (void)t; (void)c; *p = 1.0f; return S_OK; }
+static int mr_ptr_ok(const MockRenderer *t, const void *p)
+{
+    return t->require_heap ? is_guest_vm_ptr(p) : is_guest_draw_ptr(p);
+}
 static HRESULT WINAPI mr_draw_glyph(MockRenderer *t, void *c, FLOAT x, FLOAT y, int m,
     const DW_GLYPH_RUN *run, const DW_GLYPH_RUN_DESC *desc, void *eff)
 {
     (void)c; (void)x; (void)y; (void)m; (void)eff;
     t->draw_glyph_calls++;
-    if (!is_guest_vm_ptr(run) || !is_guest_vm_ptr(desc)) t->all_guest_ok = 0;
-    if (run->glyphIndices && !is_guest_vm_ptr(run->glyphIndices)) t->all_guest_ok = 0;
-    if (run->glyphAdvances && !is_guest_vm_ptr(run->glyphAdvances)) t->all_guest_ok = 0;
-    if (run->glyphOffsets && !is_guest_vm_ptr(run->glyphOffsets)) t->all_guest_ok = 0;
-    if (desc->localeName && !is_guest_vm_ptr(desc->localeName)) t->all_guest_ok = 0;
-    if (desc->string && !is_guest_vm_ptr(desc->string)) t->all_guest_ok = 0;
-    if (desc->clusterMap && !is_guest_vm_ptr(desc->clusterMap)) t->all_guest_ok = 0;
+    if (!mr_ptr_ok(t, run) || !mr_ptr_ok(t, desc)) t->all_guest_ok = 0;
+    if (run->glyphIndices && !mr_ptr_ok(t, run->glyphIndices)) t->all_guest_ok = 0;
+    if (run->glyphAdvances && !mr_ptr_ok(t, run->glyphAdvances)) t->all_guest_ok = 0;
+    if (run->glyphOffsets && !mr_ptr_ok(t, run->glyphOffsets)) t->all_guest_ok = 0;
+    if (desc->localeName && !mr_ptr_ok(t, desc->localeName)) t->all_guest_ok = 0;
+    if (desc->string && !mr_ptr_ok(t, desc->string)) t->all_guest_ok = 0;
+    if (desc->clusterMap && !mr_ptr_ok(t, desc->clusterMap)) t->all_guest_ok = 0;
+    if (t->throw_on_glyph) RaiseException(CUSTOM_SEH_CODE, 0, 0, NULL);
     return S_OK;
 }
 static HRESULT WINAPI mr_draw_ul(MockRenderer *t, void *c, FLOAT x, FLOAT y, const DW_UNDERLINE *u, void *eff)
 {
     (void)c; (void)x; (void)y; (void)eff;
     t->draw_ul_calls++;
-    if (!is_guest_vm_ptr(u) || (u->localeName && !is_guest_vm_ptr(u->localeName))) t->all_guest_ok = 0;
+    if (!is_guest_draw_ptr(u) || (u->localeName && !is_guest_draw_ptr(u->localeName))) t->all_guest_ok = 0;
     return S_OK;
 }
 static HRESULT WINAPI mr_draw_st(MockRenderer *t, void *c, FLOAT x, FLOAT y, const DW_STRIKETHROUGH *s, void *eff)
 {
     (void)c; (void)x; (void)y; (void)eff;
     t->draw_st_calls++;
-    if (!is_guest_vm_ptr(s) || (s->localeName && !is_guest_vm_ptr(s->localeName))) t->all_guest_ok = 0;
+    if (!is_guest_draw_ptr(s) || (s->localeName && !is_guest_draw_ptr(s->localeName))) t->all_guest_ok = 0;
     return S_OK;
 }
 static HRESULT WINAPI mr_draw_inl(MockRenderer *t, void *c, FLOAT x, FLOAT y, void *o, BOOL sw, BOOL rtl, void *eff)
@@ -869,6 +900,14 @@ static HRESULT WINAPI mfb_map(MockCustFallback *t, void *src, UINT32 pos, UINT32
 }
 static void *mfb_vtbl[4] = { (void *)mfb_qi, (void *)mfb_ar, (void *)mfb_rel, (void *)mfb_map };
 
+typedef struct { IUnknown *tl; MockRenderer *mr; } DwDrawSehCtx;
+static void call_dw_draw_seh(void *p)
+{
+    DwDrawSehCtx *c = (DwDrawSehCtx *)p;
+    typedef HRESULT (WINAPI *fn_draw)(void *, void *, void *, FLOAT, FLOAT);
+    ((fn_draw)vslot(c->tl, 58))(c->tl, NULL, c->mr, 0.0f, 0.0f);
+}
+
 static void test_dwrite_layout_staging(IUnknown *fac0)
 {
     typedef HRESULT (WINAPI *fn_get_sys_coll)(void *, void **, BOOL);
@@ -904,10 +943,10 @@ static void test_dwrite_layout_staging(IUnknown *fac0)
     if (tf) {
         IUnknown *ell = NULL;
         if (((fn_create_ell)vslot(fac0, 20))(fac0, tf, (void **)&ell) == S_OK && ell) {
-            MockRenderer mr = { mr_vtbl, 1, 0, 0, 0, 1 };
+            MockRenderer mr = { mr_vtbl, 1, 0, 0, 0, 1, 0, 0 };
             HRESULT hr = ((fn_inl_draw)vslot(ell, 3))(ell, NULL, &mr, 0.0f, 0.0f, FALSE, FALSE, NULL);
             CHECK(hr == S_OK && mr.draw_glyph_calls == 1 && mr.all_guest_ok,
-                  "SIB-H16CB2-18 EllipsisSign::Draw not on guest heap (calls=%d ok=%d)",
+                  "SIB-H16CB2-18 EllipsisSign::Draw not in guest VM (calls=%d ok=%d)",
                   mr.draw_glyph_calls, mr.all_guest_ok);
             IUnknown_Release(ell);
         }
@@ -917,12 +956,41 @@ static void test_dwrite_layout_staging(IUnknown *fac0)
             DW_TEXT_RANGE rng = { 0, 5 };
             ((fn_set_ul)vslot(tl, 36))(tl, TRUE, rng); /* SetUnderline */
             ((fn_set_ul)vslot(tl, 37))(tl, TRUE, rng); /* SetStrikethrough */
-            MockRenderer mr = { mr_vtbl, 1, 0, 0, 0, 1 };
+            MockRenderer mr = { mr_vtbl, 1, 0, 0, 0, 1, 0, 0 };
             HRESULT hr = ((fn_draw)vslot(tl, 58))(tl, NULL, &mr, 0.0f, 0.0f);
             CHECK(hr == S_OK && mr.draw_glyph_calls > 0 && mr.draw_ul_calls > 0 && mr.draw_st_calls > 0 && mr.all_guest_ok,
-                  "SIB-H16CB2-18 TextLayout::Draw not on guest heap (g=%d u=%d s=%d ok=%d)",
+                  "SIB-H16CB2-18 TextLayout::Draw not in guest VM (g=%d u=%d s=%d ok=%d)",
                   mr.draw_glyph_calls, mr.draw_ul_calls, mr.draw_st_calls, mr.all_guest_ok);
             IUnknown_Release(tl);
+        }
+
+        /* 5b-heap. TextLayout::Draw > 1024-byte run forces DrawGuestBuf tt_heap_alloc overflow + SEH unwind */
+        {
+            WCHAR big[161];
+            for (int i = 0; i < 160; i++) big[i] = (WCHAR)(L'A' + (i % 26));
+            big[160] = 0;
+            IUnknown *tl_big = NULL;
+            if (((fn_create_lay)vslot(fac0, 18))(fac0, big, 160, tf, 10000.0f, 100.0f, (void **)&tl_big) == S_OK && tl_big) {
+                MockRenderer mr = { mr_vtbl, 1, 0, 0, 0, 1, 1 /* require_heap */, 0 };
+                HRESULT hr = ((fn_draw)vslot(tl_big, 58))(tl_big, NULL, &mr, 0.0f, 0.0f);
+                CHECK(hr == S_OK && mr.draw_glyph_calls > 0 && mr.all_guest_ok,
+                      "SIB-H16CB2-18 TextLayout::Draw >1024B overflow not on guest heap (calls=%d ok=%d)",
+                      mr.draw_glyph_calls, mr.all_guest_ok);
+
+                mr.draw_glyph_calls = 0; mr.all_guest_ok = 1; mr.throw_on_glyph = 1;
+                DwDrawSehCtx dctx = { tl_big, &mr };
+                struct seh_node sn = { seh_take_custom, 0 };
+                int caught = seh_call(call_dw_draw_seh, &dctx, &sn);
+                CHECK(caught && sn.code == CUSTOM_SEH_CODE && mr.all_guest_ok,
+                      "SIB-H16CB2-18 TextLayout::Draw >1024B SEH unwind caught=%d ok=%d", caught, mr.all_guest_ok);
+                mr.throw_on_glyph = 0;
+                mr.draw_glyph_calls = 0; mr.all_guest_ok = 1;
+                hr = ((fn_draw)vslot(tl_big, 58))(tl_big, NULL, &mr, 0.0f, 0.0f);
+                CHECK(hr == S_OK && mr.draw_glyph_calls > 0 && mr.all_guest_ok,
+                      "SIB-H16CB2-18 TextLayout::Draw post-SEH redraw hr=0x%08lX ok=%d",
+                      (unsigned long)hr, mr.all_guest_ok);
+                IUnknown_Release(tl_big);
+            }
         }
 
         /* 5c. Custom FontFallback (MapCharacters baseFamilyName & Analysis source text/locale) */

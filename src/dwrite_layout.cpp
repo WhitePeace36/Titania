@@ -1042,9 +1042,9 @@ struct DrawGuestBuf {
     {
         uintptr_t p = (uintptr_t)sbo;
         uintptr_t umax = tt_probe_user_max();
-        bool on_host = false;
+        bool on_host = ::tt_syscall_on_stack(p);
 #ifdef __x86_64__
-        on_host = tt::tt_ntb_on_stack_fn(p) || ::tt_syscall_on_stack(p);
+        on_host = on_host || tt::tt_ntb_on_stack_fn(p);
 #endif
         sbo_ok = !on_host && p <= umax && umax - p >= SBO - 1u;
     }
