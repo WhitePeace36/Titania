@@ -10,6 +10,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -3299,8 +3300,9 @@ struct EffectCycleGuard {
     bool ok;
     tt_unwind_entry on_unwind;
     __attribute__((always_inline)) EffectCycleGuard(std::vector<const CustomEffect *> &s_, void (*cut)(void *), const CustomEffect *p)
-        : s(s_), depth(s_.size()), ok(depth < (size_t)MAX_LIST_DEPTH && std::find(s_.begin(), s_.end(), p) == s_.end()),
-          on_unwind((void *)(uintptr_t)(ok ? depth : (size_t)MAX_LIST_DEPTH), cut)
+        : s(s_), depth(s_.size()),
+          ok(!tt_stack_ends(65536) && std::find(s_.begin(), s_.end(), p) == s_.end() && tt::try_vec_grow(s_, depth + 1u)),
+          on_unwind((void *)(uintptr_t)(ok ? depth : SIZE_MAX), cut)
     {
         if (ok) s.push_back(p);
     }

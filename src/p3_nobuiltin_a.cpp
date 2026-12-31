@@ -17,6 +17,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/read_once.h"
+#include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -5340,9 +5341,9 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     }
     FILE *f = fdopen(fd, "rb");
     if (!f) { close(fd); return BCP_FAIL; }
-    char ver[64] = {};
+    std::string line;
     unsigned long ncols = 0;
-    if (!fgets(ver, sizeof(ver), f) || fscanf(f, "%lu", &ncols) != 1) {
+    if (!tt_getline_str(f, line) || !tt_getline_str(f, line) || sscanf(line.c_str(), "%lu", &ncols) != 1) {
         fclose(f);
         return BCP_FAIL;
     }
@@ -5352,7 +5353,8 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
         unsigned dtype = 47;
         int ind = 0, scol = (int)(i + 1);
         long dlen = 0;
-        if (fscanf(f, "%lu %u %d %ld %d", &idx, &dtype, &ind, &dlen, &scol) != 5 ||
+        if (!tt_getline_str(f, line) ||
+            sscanf(line.c_str(), "%lu %u %d %ld %d", &idx, &dtype, &ind, &dlen, &scol) != 5 ||
             !tt::try_vec_grow(fmts, fmts.size() + 1u)) {
             fclose(f);
             return BCP_FAIL;

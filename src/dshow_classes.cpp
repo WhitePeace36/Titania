@@ -3308,7 +3308,11 @@ public:
             for (auto *m : list) if (m) m->Release();
             return E_OUTOFMEMORY;
         }
-        *ppEnumMoniker = en;
+        ttcom::IEnumMoniker *out_p = en;
+        if (!tt_probe_poke_copy(ppEnumMoniker, &out_p, sizeof out_p)) {
+            en->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };

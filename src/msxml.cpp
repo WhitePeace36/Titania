@@ -23,6 +23,7 @@
 #include "util/com_box.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
+#include "util/stack_room.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/guest_probe.h"
@@ -7860,7 +7861,8 @@ static bool xsl_try_rewrite_cmp(const std::string &e, size_t lo, size_t hi, cons
 
 static std::string xsl_pattern_to_xpath(const std::string &e, const std::string &ns, bool *bad, int depth)
 {
-    if (depth > 64) { if (bad) *bad = true; return ""; }
+    (void)depth;
+    if (tt_stack_ends(65536)) { if (bad) *bad = true; return ""; }
     /* Precompute matching '('->')' and '['->']' in O(N) to avoid O(N^2) scans on unmatched/nested delimiters */
     std::vector<size_t> match(e.size(), std::string::npos);
     {
@@ -8138,17 +8140,26 @@ static std::string xsl_pattern_to_xpath(const std::string &e, const std::string 
 }
 
 /* XPath with the namespace prefixes from SelectionNamespaces ("xmlns:a='uri' xmlns:b=\"uri\"") */
-static void collect_nsdefs_preorder(Document *doc, xmlNodePtr root, std::vector<xmlNodePtr> &out, int depth = 0)
+static void collect_nsdefs_preorder(Document *doc, xmlNodePtr root, std::vector<xmlNodePtr> &out)
 {
-    if (!root || depth > 2048) return;
-    if (root->type == XML_ELEMENT_NODE) {
-        for (xmlNsPtr ns = root->nsDef; ns; ns = ns->next) {
-            xmlAttrPtr a = make_cached_attr_raw_locked(doc, root, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
-            if (a) out.push_back((xmlNodePtr)a);
+    if (!root) return;
+    std::vector<xmlNodePtr> stack;
+    if (!tt::try_vec_grow(stack, 1u)) return;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        xmlNodePtr n = stack.back();
+        stack.pop_back();
+        if (n->type == XML_ELEMENT_NODE) {
+            for (xmlNsPtr ns = n->nsDef; ns; ns = ns->next) {
+                xmlAttrPtr a = make_cached_attr_raw_locked(doc, n, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                if (a && tt::try_vec_grow(out, out.size() + 1u)) out.push_back((xmlNodePtr)a);
+            }
+        }
+        for (xmlNodePtr c = n->last; c; c = c->prev) {
+            if (!tt::try_vec_grow(stack, stack.size() + 1u)) return;
+            stack.push_back(c);
         }
     }
-    for (xmlNodePtr c = root->children; c; c = c->next)
-        collect_nsdefs_preorder(doc, c, out, depth + 1);
 }
 
 static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::string &expr_in, HRESULT *hr)
@@ -11220,7 +11231,7 @@ static void xdr_particle(xmlNodePtr p, const std::vector<const xmlChar *> &kids,
 }
 static void xdr_group_once(xmlNodePtr g, const std::string &order, const std::vector<const xmlChar *> &kids, size_t pos, XdrSet &out, int depth)
 {
-    if (depth > 64) return;   /* nested groups beyond any real schema */
+    if (tt_stack_ends(65536)) return;
     std::vector<xmlNodePtr> parts;
     for (xmlNodePtr c = g->children; c; c = c->next) if (xdr_is(c, "element") || xdr_is(c, "group")) parts.push_back(c);
     if (order == "one") {
@@ -11249,52 +11260,73 @@ static void xdr_group_once(xmlNodePtr g, const std::string &order, const std::ve
     }
     xdr_merge(out, cur);
 }
-static bool xdr_element(xmlNodePtr root, xmlNodePtr el, std::string *why, int depth)
+static bool xdr_element(xmlNodePtr root, xmlNodePtr start_el, std::string *why, int)
 {
-    std::string name = (const char *)el->name;
-    xmlNodePtr et = xdr_decl(root, "ElementType", el->name);
-    if (!et) { *why = "Element '" + name + "' is used but not declared in the DTD/Schema."; return false; }
-    if (depth > 256) { *why = "Element '" + name + "' is nested too deeply to validate."; return false; }
-    xmlChar *dt = xmlGetNsProp(et, (const xmlChar *)"type", (const xmlChar *)DT_NS);
-    std::string content = xdr_attr(et, "content", dt ? "textOnly" : "mixed"), model = xdr_attr(et, "model", "open");   /* a typed element holds text */
-    xmlFree(dt);
-    std::vector<xmlNodePtr> kids;
-    std::vector<const xmlChar *> names;
-    bool text = false;
-    for (xmlNodePtr c = el->children; c; c = c->next) {
-        if (c->type == XML_ELEMENT_NODE) { kids.push_back(c); names.push_back(c->name); }
-        else if ((c->type == XML_TEXT_NODE || c->type == XML_CDATA_SECTION_NODE) && c->content &&
-                 strspn((const char *)c->content, " \t\r\n") != strlen((const char *)c->content)) text = true;
-        else if (c->type == XML_ENTITY_REF_NODE) text = true;
+    std::vector<xmlNodePtr> stack;
+    if (!tt::try_vec_grow(stack, 1u)) { *why = "Out of memory."; return false; }
+    stack.push_back(start_el);
+    while (!stack.empty()) {
+        xmlNodePtr el = stack.back();
+        stack.pop_back();
+        std::string name = (const char *)el->name;
+        xmlNodePtr et = xdr_decl(root, "ElementType", el->name);
+        if (!et) { *why = "Element '" + name + "' is used but not declared in the DTD/Schema."; return false; }
+        xmlChar *dt = xmlGetNsProp(et, (const xmlChar *)"type", (const xmlChar *)DT_NS);
+        std::string content = xdr_attr(et, "content", dt ? "textOnly" : "mixed"), model = xdr_attr(et, "model", "open");   /* a typed element holds text */
+        xmlFree(dt);
+        std::vector<xmlNodePtr> kids;
+        std::vector<const xmlChar *> names;
+        bool text = false;
+        for (xmlNodePtr c = el->children; c; c = c->next) {
+            if (c->type == XML_ELEMENT_NODE) {
+                if (!tt::try_vec_grow(kids, kids.size() + 1u) || !tt::try_vec_grow(names, names.size() + 1u)) {
+                    *why = "Out of memory.";
+                    return false;
+                }
+                kids.push_back(c);
+                names.push_back(c->name);
+            } else if ((c->type == XML_TEXT_NODE || c->type == XML_CDATA_SECTION_NODE) && c->content &&
+                       strspn((const char *)c->content, " \t\r\n") != strlen((const char *)c->content)) {
+                text = true;
+            } else if (c->type == XML_ENTITY_REF_NODE) {
+                text = true;
+            }
+        }
+        std::string bad = "Element content is invalid according to the DTD/Schema.";
+        if ((content == "empty" && text) || (content == "eltOnly" && text)) { *why = bad; return false; }
+        XdrSet ends;
+        if (content == "eltOnly" || content == "mixed")
+            xdr_group_once(et, xdr_attr(et, "order", content == "mixed" ? "many" : "seq"), names, 0, ends, 0);
+        else ends.push_back(0);   /* empty, textOnly: no modelled elements */
+        bool ok = !ends.empty() && ends.back() == names.size();
+        if (!ok && model == "open" && !ends.empty()) {   /* declared extras after the model: from the latest end on */
+            size_t k = names.size();
+            while (k > ends.back() && xdr_decl(root, "ElementType", names[k - 1])) k--;
+            ok = k == ends.back();
+        }
+        if (!ok) { *why = bad; return false; }
+        for (xmlNodePtr c = et->children; c; c = c->next) {
+            if (!xdr_is(c, "attribute") || xdr_attr(c, "required", "no") != "yes") continue;
+            std::string t = xdr_attr(c, "type", "");
+            if (!xmlHasProp(el, (const xmlChar *)t.c_str())) { *why = "Required attribute '" + t + "' is missing."; return false; }
+        }
+        for (xmlAttrPtr a = model == "closed" ? el->properties : NULL; a; a = a->next) {
+            if (a->ns) continue;
+            bool declared = false;
+            for (xmlNodePtr c = et->children; c && !declared; c = c->next)
+                declared = xdr_is(c, "attribute") && xdr_attr(c, "type", "") == (const char *)a->name;
+            if (!declared) { *why = "Attribute '" + std::string((const char *)a->name) + "' is not declared."; return false; }
+        }
+        const char *el_ns = el->ns ? (const char *)el->ns->href : "";
+        for (size_t i = kids.size(); i-- > 0;) {   /* elements of other namespaces belong to other schemas */
+            xmlNodePtr k = kids[i];
+            const char *k_ns = k->ns ? (const char *)k->ns->href : "";
+            if (strcmp(k_ns, el_ns) == 0) {
+                if (!tt::try_vec_grow(stack, stack.size() + 1u)) { *why = "Out of memory."; return false; }
+                stack.push_back(k);
+            }
+        }
     }
-    std::string bad = "Element content is invalid according to the DTD/Schema.";
-    if ((content == "empty" && text) || (content == "eltOnly" && text)) { *why = bad; return false; }
-    XdrSet ends;
-    if (content == "eltOnly" || content == "mixed")
-        xdr_group_once(et, xdr_attr(et, "order", content == "mixed" ? "many" : "seq"), names, 0, ends, 0);
-    else ends.push_back(0);   /* empty, textOnly: no modelled elements */
-    bool ok = !ends.empty() && ends.back() == names.size();
-    if (!ok && model == "open" && !ends.empty()) {   /* declared extras after the model: from the latest end on */
-        size_t k = names.size();
-        while (k > ends.back() && xdr_decl(root, "ElementType", names[k - 1])) k--;
-        ok = k == ends.back();
-    }
-    if (!ok) { *why = bad; return false; }
-    for (xmlNodePtr c = et->children; c; c = c->next) {
-        if (!xdr_is(c, "attribute") || xdr_attr(c, "required", "no") != "yes") continue;
-        std::string t = xdr_attr(c, "type", "");
-        if (!xmlHasProp(el, (const xmlChar *)t.c_str())) { *why = "Required attribute '" + t + "' is missing."; return false; }
-    }
-    for (xmlAttrPtr a = model == "closed" ? el->properties : NULL; a; a = a->next) {
-        if (a->ns) continue;
-        bool declared = false;
-        for (xmlNodePtr c = et->children; c && !declared; c = c->next)
-            declared = xdr_is(c, "attribute") && xdr_attr(c, "type", "") == (const char *)a->name;
-        if (!declared) { *why = "Attribute '" + std::string((const char *)a->name) + "' is not declared."; return false; }
-    }
-    for (xmlNodePtr k : kids)   /* elements of other namespaces belong to other schemas */
-        if ((k->ns ? (const char *)k->ns->href : "") == std::string(el->ns ? (const char *)el->ns->href : "") &&
-            !xdr_element(root, k, why, depth + 1)) return false;
     return true;
 }
 static LONG xdr_validate(xmlDocPtr schema, xmlNodePtr el, std::string *why)

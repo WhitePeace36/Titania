@@ -96,19 +96,23 @@ struct BufferEndGuard {
     MIDL_STUB_MESSAGE_ *m;
     uint8_t *orig_end;
     bool modified;
-    explicit BufferEndGuard(MIDL_STUB_MESSAGE_ *msg) : m(msg), orig_end(msg ? msg->BufferEnd : nullptr), modified(false)
+    explicit BufferEndGuard(MIDL_STUB_MESSAGE_ *msg) : m(msg), orig_end(nullptr), modified(false)
     {
-        if (!m || !m->Buffer) return;
-        if (m->BufferEnd && m->BufferEnd >= m->Buffer) return;
-        uintptr_t cur = (uintptr_t)m->Buffer;
+        if (!m) return;
+        MIDL_STUB_MESSAGE_ ms{};
+        if (!tt_peek_copy(&ms, m, sizeof ms) || !ms.Buffer) return;
+        orig_end = ms.BufferEnd;
+        if (ms.BufferEnd && ms.BufferEnd >= ms.Buffer) return;
+        uintptr_t cur = (uintptr_t)ms.Buffer;
         uintptr_t derived = 0;
-        if (m->BufferStart && m->BufferLength && (uintptr_t)m->BufferStart <= cur) {
-            uint64_t end64 = (uint64_t)(uintptr_t)m->BufferStart + (uint64_t)m->BufferLength;
+        if (ms.BufferStart && ms.BufferLength && (uintptr_t)ms.BufferStart <= cur) {
+            uint64_t end64 = (uint64_t)(uintptr_t)ms.BufferStart + (uint64_t)ms.BufferLength;
             if (end64 >= cur && end64 <= (uint64_t)(~(uintptr_t)0)) derived = (uintptr_t)end64;
         }
-        if (!derived && m->RpcMsg && tt_mem_readable(m->RpcMsg, sizeof(RPC_MESSAGE_)) && m->RpcMsg->Buffer && m->RpcMsg->BufferLength) {
-            uintptr_t rb = (uintptr_t)m->RpcMsg->Buffer;
-            uint64_t end64 = (uint64_t)rb + (uint64_t)m->RpcMsg->BufferLength;
+        RPC_MESSAGE_ rms{};
+        if (!derived && ms.RpcMsg && tt_peek_copy(&rms, ms.RpcMsg, sizeof rms) && rms.Buffer && rms.BufferLength) {
+            uintptr_t rb = (uintptr_t)rms.Buffer;
+            uint64_t end64 = (uint64_t)rb + (uint64_t)rms.BufferLength;
             if (rb <= cur && end64 >= cur && end64 <= (uint64_t)(~(uintptr_t)0)) derived = (uintptr_t)end64;
         }
         if (!derived) {
@@ -116,12 +120,12 @@ struct BufferEndGuard {
             uintptr_t cap = room < (uintptr_t)0x7FFFFFFFu ? room : (uintptr_t)0x7FFFFFFFu;
             derived = cur + cap;
         }
-        m->BufferEnd = (uint8_t *)derived;
-        modified = true;
+        uint8_t *new_end = (uint8_t *)derived;
+        if (tt_poke_copy(&m->BufferEnd, &new_end, sizeof new_end)) modified = true;
     }
     ~BufferEndGuard()
     {
-        if (modified && m) m->BufferEnd = orig_end;
+        if (modified && m) (void)tt_poke_copy(&m->BufferEnd, &orig_end, sizeof orig_end);
     }
 };
 

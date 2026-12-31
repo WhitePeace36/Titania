@@ -2386,11 +2386,11 @@ static const char EXPLORER_EXE[] = "C:\\windows\\explorer.exe";
 /* the host <name>.pid names, if that process lives (0: none, gone, or a line that is not whole) */
 static DWORD listed(const std::string &name)
 {
-    char b[64];
     unsigned long pid = 0; unsigned long long start = 0;
     FILE *f = fopen_regular_ro((dir() + "/" + name + ".pid").c_str());
     if (!f) return 0;
-    const bool whole = fgets(b, sizeof b, f) && strchr(b, '\n') && sscanf(b, "%lu %llu", &pid, &start) == 2;
+    std::string b;
+    const bool whole = tt_getline_str(f, b) && b.find('\n') != std::string::npos && sscanf(b.c_str(), "%lu %llu", &pid, &start) == 2;
     fclose(f);
     return whole && pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }

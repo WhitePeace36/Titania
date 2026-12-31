@@ -425,7 +425,7 @@ bool read_file_raw(const char *path, tt::TryBuf &out)
     struct stat st{};
     int fd = tt_open_regular_ro(path, &st);
     if (fd < 0) return false;
-    if (st.st_size <= 128 || (uint64_t)st.st_size > UINT32_MAX || (uint64_t)st.st_size > SIZE_MAX) {
+    if (st.st_size <= 128 || (uint64_t)st.st_size > SIZE_MAX) {
         close(fd);
         return false;
     }
@@ -434,7 +434,7 @@ bool read_file_raw(const char *path, tt::TryBuf &out)
         ssize_t r = tt_read_some_fd(fd, chunk, sizeof chunk);
         if (r < 0) { close(fd); out = tt::TryBuf(); return false; }
         if (r == 0) break;
-        if ((uint64_t)r > UINT32_MAX - (uint64_t)out.size() || !out.append(chunk, (size_t)r)) {
+        if (!out.append(chunk, (size_t)r)) {
             close(fd);
             out = tt::TryBuf();
             return false;

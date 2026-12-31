@@ -4048,13 +4048,15 @@ struct PsoaWr {
         if (!sa) { u8(0); return; }
         if (ser_seen(seen, sa) || tt_stack_ends(65536)) { ok = false; return; }
         SerFrame frame{ sa, seen };
-        if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) { ok = false; return; }
-        USHORT dims = sa->cDims;
-        USHORT feat = sa->fFeatures;
-        ULONG cb = sa->cbElements;
+        SAFEARRAY hdr{};
+        if (!tt_peek_copy(&hdr, sa, sizeof hdr)) { ok = false; return; }
+        USHORT dims = hdr.cDims;
+        USHORT feat = hdr.fFeatures;
+        ULONG cb = hdr.cbElements;
+        void *pv = hdr.pvData;
         if (!dims || dims > 64) { ok = false; return; }
-        size_t hdr_sz = sizeof(SAFEARRAY) + (size_t)(dims - 1) * sizeof(SAFEARRAYBOUND);
-        if (!tt_mem_readable(sa, hdr_sz)) { ok = false; return; }
+        SAFEARRAYBOUND bounds[64];
+        if (!tt_peek_copy(bounds, &sa->rgsabound[0], (size_t)dims * sizeof(SAFEARRAYBOUND))) { ok = false; return; }
         typedef HRESULT (WINAPI *sagvt_t)(SAFEARRAY *, VARTYPE *);
         VARTYPE elem_vt = VT_UI1;
         auto sagvt = fn<sagvt_t>("oleaut32", "SafeArrayGetVartype");
@@ -4062,26 +4064,48 @@ struct PsoaWr {
         u8(1); u16(dims); u16(feat); u16(elem_vt); u32(cb);
         size_t total = 1;
         for (USHORT d = 0; d < dims; d++) {
-            u32(sa->rgsabound[d].cElements);
-            u32((uint32_t)sa->rgsabound[d].lLbound);
-            if (!tt::checked_mul(total, (size_t)sa->rgsabound[d].cElements, &total)) { ok = false; return; }
+            u32(bounds[d].cElements);
+            u32((uint32_t)bounds[d].lLbound);
+            if (!tt::checked_mul(total, (size_t)bounds[d].cElements, &total)) { ok = false; return; }
         }
         size_t data_bytes = 0;
         if (!tt::checked_mul(total, (size_t)cb, &data_bytes)) { ok = false; return; }
         if (!data_bytes) return;
-        if (!sa->pvData || !tt_mem_readable(sa->pvData, data_bytes)) { ok = false; return; }
+        if (!pv || !tt_mem_readable(pv, data_bytes)) { ok = false; return; }
         if (feat & FADF_BSTR) {
-            auto *arr = static_cast<BSTR *>(sa->pvData);
-            for (size_t i = 0; i < total && ok; i++) bstr(arr[i]);
+            if (cb < sizeof(BSTR)) { ok = false; return; }
+            const auto *arr = static_cast<const BSTR *>(pv);
+            for (size_t i = 0; i < total && ok; i++) {
+                BSTR el = nullptr;
+                if (!tt_peek_copy(&el, arr + i, sizeof el)) { ok = false; return; }
+                bstr(el);
+            }
         } else if (feat & FADF_VARIANT) {
-            auto *arr = static_cast<VARIANT *>(sa->pvData);
-            for (size_t i = 0; i < total && ok; i++) variant(arr[i], &frame);
+            if (cb < sizeof(VARIANT)) { ok = false; return; }
+            const auto *arr = static_cast<const VARIANT *>(pv);
+            for (size_t i = 0; i < total && ok; i++) {
+                VARIANT el{};
+                if (!tt_peek_copy(&el, arr + i, sizeof el)) { ok = false; return; }
+                variant(el, &frame);
+            }
         } else if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
-            auto *arr = static_cast<tt::IUnknown **>(sa->pvData);
+            if (cb < sizeof(tt::IUnknown *)) { ok = false; return; }
+            auto *const *arr = static_cast<tt::IUnknown *const *>(pv);
             GUID giid = (feat & FADF_DISPATCH) ? IID_IDispatch_ : IID_IUnknown;
-            for (size_t i = 0; i < total && ok; i++) iface(arr[i], giid);
+            for (size_t i = 0; i < total && ok; i++) {
+                tt::IUnknown *el = nullptr;
+                if (!tt_peek_copy(&el, arr + i, sizeof el)) { ok = false; return; }
+                iface(el, giid);
+            }
         } else {
-            bytes(sa->pvData, data_bytes);
+            uint8_t chunk[4096];
+            const auto *p = static_cast<const uint8_t *>(pv);
+            for (size_t off = 0; off < data_bytes && ok; ) {
+                size_t take = std::min(sizeof(chunk), data_bytes - off);
+                if (!tt_peek_copy(chunk, p + off, take)) { ok = false; return; }
+                bytes(chunk, take);
+                off += take;
+            }
         }
     }
     void variant(const VARIANT &v, const SerFrame *seen = nullptr)

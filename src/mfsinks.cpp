@@ -3365,8 +3365,14 @@ public:
         if (!video && !ar) return E_POINTER;
         UINT w = 0, h = 0, pn = 1, pd = 1;
         { tt::ScopedLock l(r->lock_); w = r->w_; h = r->h_; pn = r->par_n_; pd = r->par_d_; }
-        if (video) { video->cx = (LONG)w; video->cy = (LONG)h; }
-        if (ar) { ar->cx = (LONG)(w * pn); ar->cy = (LONG)(h * pd); }
+        if (video) {
+            SIZE vs{ (LONG)w, (LONG)h };
+            if (!tt_probe_poke_copy(video, &vs, sizeof vs)) return E_POINTER;
+        }
+        if (ar) {
+            SIZE as{ (LONG)(w * pn), (LONG)(h * pd) };
+            if (!tt_probe_poke_copy(ar, &as, sizeof as)) return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetIdealVideoSize(SIZE *min, SIZE *max) override
@@ -3374,8 +3380,14 @@ public:
         if (!min && !max) return E_POINTER;
         UINT w = 0, h = 0;
         { tt::ScopedLock l(r->lock_); w = r->w_; h = r->h_; }
-        if (min) { min->cx = 1; min->cy = 1; }
-        if (max) { max->cx = (LONG)w; max->cy = (LONG)h; }
+        if (min) {
+            SIZE mn{ 1, 1 };
+            if (!tt_probe_poke_copy(min, &mn, sizeof mn)) return E_POINTER;
+        }
+        if (max) {
+            SIZE mx{ (LONG)w, (LONG)h };
+            if (!tt_probe_poke_copy(max, &mx, sizeof mx)) return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst) override
@@ -4302,7 +4314,9 @@ public:
         StackGuid key(s->video_ && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC)
                       ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA);
         if (!key) return E_OUTOFMEMORY;
-        if (mt->GetBlobSize(key, &size) >= 0 && size && size <= 16u * 1024u * 1024u) {
+        if (mt->GetBlobSize(key, &size) >= 0 && size) {
+            if ((uint64_t)size > (uint64_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE || !tt::can_alloc_hw(size))
+                return E_OUTOFMEMORY;
             std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[size]);
             if (!blob) return E_OUTOFMEMORY;
             if (mt->GetBlob(key, blob.get(), size, &size) >= 0 && size) {

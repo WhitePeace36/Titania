@@ -2548,8 +2548,15 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
     uint64_t sz = 0;
     memcpy(&g, prefix, 16);
     memcpy(&sz, prefix + 16, 8);
-    if (!(g == tt_mf_video::ASF_Header_Object_GUID) || sz < 30 || sz > (64u * 1024u * 1024u))
+    if (!(g == tt_mf_video::ASF_Header_Object_GUID) || sz < 30 || sz > UINT32_MAX || sz > SIZE_MAX)
         return ASF_E_INVALIDHEADER_v;
+    typedef BOOL (WINAPI *gfse_t)(HANDLE, int64_t *);
+    if (auto gfse = (gfse_t)tt_builtin_lookup("kernel32", "GetFileSizeEx")) {
+        int64_t fsz = 0;
+        if (gfse(hFile, &fsz) && fsz >= 0 && sz > (uint64_t)fsz)
+            return ASF_E_INVALIDHEADER_v;
+    }
+    if (!tt::can_alloc_hw((size_t)sz)) return E_OUTOFMEMORY;
 
     BYTE *buf = (BYTE *)tt_CoTaskMemAlloc((size_t)sz);
     if (!buf) return E_OUTOFMEMORY;

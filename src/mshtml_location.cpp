@@ -22,6 +22,7 @@
 #include <new>
 #include <pthread.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -4358,26 +4359,54 @@ public:
         if (pomWindowResult) { if (!tt_mem_writable(pomWindowResult, sizeof(void *))) return E_POINTER; *pomWindowResult = nullptr; }
         return E_NOTIMPL;
     }
-    HRESULT WINAPI get_self(IHTMLWindow2_m **p) override   { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_self(IHTMLWindow2_m **p) override
+    {
+        IHTMLWindow2_m *self = this;
+        if (!p || !tt_probe_poke_copy(p, &self, sizeof self)) return E_POINTER;
+        AddRef();
+        return S_OK;
+    }
     HRESULT WINAPI get_top(IHTMLWindow2_m **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        IHTMLWindow2_m *zero = nullptr;
+        if (!p || !tt_probe_poke_copy(p, &zero, sizeof zero)) return E_POINTER;
         IHTMLWindow2_m *cur = this;
         cur->AddRef();
-        for (int depth = 0; depth < 32; depth++) {
+        std::unordered_set<IHTMLWindow2_m *> seen;
+        if (!tt::try_hash_insert_probe(seen)) { cur->Release(); return E_OUTOFMEMORY; }
+        seen.insert(cur);
+        for (;;) {
             IHTMLWindow2_m *par = nullptr;
             if (cur->get_parent(&par) < 0 || !par || par == cur) {
                 if (par) par->Release();
                 break;
             }
+            if (seen.count(par)) {
+                par->Release();
+                break;
+            }
+            if (!tt::try_hash_insert_probe(seen)) {
+                par->Release();
+                cur->Release();
+                return E_OUTOFMEMORY;
+            }
+            seen.insert(par);
             cur->Release();
             cur = par;
         }
-        *p = cur;
+        if (!tt_probe_poke_copy(p, &cur, sizeof cur)) {
+            cur->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT WINAPI get_window(IHTMLWindow2_m **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_window(IHTMLWindow2_m **p) override
+    {
+        IHTMLWindow2_m *self = this;
+        if (!p || !tt_probe_poke_copy(p, &self, sizeof self)) return E_POINTER;
+        AddRef();
+        return S_OK;
+    }
     HRESULT WINAPI navigate(BSTR url) override
     {
         std::u16string s; if (!read_bstr_safe(url, s)) return E_INVALIDARG;

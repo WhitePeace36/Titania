@@ -2535,15 +2535,15 @@ static WINAPI BOOL tt_CertAddEncodedCTLToStore(void *s, DWORD enc, const BYTE *d
 static WINAPI BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const void **out, bool link)
 {
     if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
-        *out = nullptr;
+        const void *zero = nullptr;
+        if (!tt_probe_poke_copy(out, &zero, sizeof zero)) return fail(E_INVALIDARG_);
     }
     store_ref s = h ? as_store(h) : store_ref{};
     context *c = as_ctx(pub);
     if (pub && !c) {
         if (!tt_mem_readable(pub, sizeof(CERT_CONTEXT))) return fail(0xC0000005u);
         DWORD enc = 0;
-        memcpy(&enc, pub, sizeof(enc));
+        if (!tt_peek_copy(&enc, pub, sizeof(enc))) return fail(0xC0000005u);
         return fail(enc ? (DWORD)E_ASN1_EOD : 0xC0000005u);
     }
     if ((h && !s) || (!s && link) || !c || c->d->type != t) {
@@ -2642,8 +2642,8 @@ struct store_kpi { DWORD container, prov, type, flags, nparam, params, keyspec; 
 struct store_kpp { DWORD param, data, cb, flags; };
 bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
 {
-    if (!k || !tt_mem_readable(k, sizeof(*k))) return false;
-    KEY_PROV_INFO kv{}; memcpy(&kv, k, sizeof kv);
+    KEY_PROV_INFO kv{};
+    if (!k || !tt_peek_copy(&kv, k, sizeof kv)) return false;
     if (kv.cProvParam && !kv.rgProvParam) return false;
     auto wl = [](const WCHAR *w, size_t *out) -> bool {
         if (!w) { *out = 0; return true; }
@@ -2661,13 +2661,15 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
         !tt::checked_add(size, cn_len, &size) || !tt::checked_add(size, pn_len, &size) ||
         !tt::checked_add(size, pp_bytes, &size) || size > UINT32_MAX)
         return false;
-    if (kv.cProvParam && !tt_mem_readable(kv.rgProvParam, rpp_bytes)) return false;
     KEY_PROV_PARAM *params = nullptr;
     if (kv.cProvParam) {
         if (!tt::can_alloc_hw(rpp_bytes)) return false;
         params = (KEY_PROV_PARAM *)malloc(rpp_bytes);
         if (!params) return false;
-        memcpy(params, kv.rgProvParam, rpp_bytes);
+        if (!tt_probe_peek_copy(params, kv.rgProvParam, rpp_bytes)) {
+            free(params);
+            return false;
+        }
     }
     for (DWORD i = 0; i < kv.cProvParam; i++) {
         if ((params[i].cbData && (!params[i].pbData || !tt_mem_readable(params[i].pbData, params[i].cbData))) ||
@@ -2681,12 +2683,24 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
     store_kpi *h = (store_kpi *)o.data();
     store_kpp *pp = (store_kpp *)(h + 1);
     size_t at = sizeof(store_kpi) + pp_bytes;
-    if (kv.pwszContainerName) { h->container = (DWORD)at; memcpy(o.data() + at, kv.pwszContainerName, cn_len); at += cn_len; }
-    if (kv.pwszProvName) { h->prov = (DWORD)at; memcpy(o.data() + at, kv.pwszProvName, pn_len); at += pn_len; }
+    if (kv.pwszContainerName) {
+        h->container = (DWORD)at;
+        if (!tt_peek_copy(o.data() + at, kv.pwszContainerName, cn_len)) { free(params); o.clear(); return false; }
+        at += cn_len;
+    }
+    if (kv.pwszProvName) {
+        h->prov = (DWORD)at;
+        if (!tt_peek_copy(o.data() + at, kv.pwszProvName, pn_len)) { free(params); o.clear(); return false; }
+        at += pn_len;
+    }
     h->type = kv.dwProvType; h->flags = kv.dwFlags; h->nparam = kv.cProvParam; h->params = kv.cProvParam ? (DWORD)sizeof(store_kpi) : 0; h->keyspec = kv.dwKeySpec;
     for (DWORD i = 0; i < kv.cProvParam; i++) {
         pp[i] = { params[i].dwParam, params[i].cbData ? (DWORD)at : 0, params[i].cbData, params[i].dwFlags };
-        if (params[i].cbData) memcpy(o.data() + at, params[i].pbData, params[i].cbData);
+        if (params[i].cbData && !tt_peek_copy(o.data() + at, params[i].pbData, params[i].cbData)) {
+            free(params);
+            o.clear();
+            return false;
+        }
         at += params[i].cbData;
     }
     free(params);
@@ -2950,8 +2964,7 @@ WINAPI BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
     case 1: case 78: case 79: case 5: {   /* the key context */
         KEY_CONTEXT kc{};
         if (id == 5 && data) {
-            if (!tt_mem_readable(data, sizeof(KEY_CONTEXT))) return fail(E_INVALIDARG_);
-            memcpy(&kc, data, sizeof kc);
+            if (!tt_peek_copy(&kc, data, sizeof kc)) return fail(E_INVALIDARG_);
             if (kc.cbSize != sizeof(KEY_CONTEXT)) return fail(E_INVALIDARG_);
         }
         bool is_nc = (id == 78) || (id == 79 && data && ncrypt_is_key((ULONG_PTR)data));

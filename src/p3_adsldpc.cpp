@@ -844,7 +844,9 @@ static WINAPI HRESULT tt_ADsObject(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectI
 
 static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectInfo)
 {
-    if (!pLexer || !pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(ADS_OBJECTINFO_)))
+    ADS_OBJECTINFO_ info{};
+    if (!pLexer || !pObjectInfo || !tt_mem_writable(pObjectInfo, sizeof(info)) ||
+        !tt_peek_copy(&info, pObjectInfo, sizeof(info)))
         return E_POINTER_;
     std::u16string key, sep, val;
     DWORD ttype = 0;
@@ -855,7 +857,7 @@ static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectI
         if (lexer_get_next_token(pLexer, val, &ttype) != S_OK_ || ttype != TOKEN_IDENTIFIER_)
             val.clear();
     }
-    DWORD idx = pObjectInfo->NumComponents;
+    DWORD idx = info.NumComponents;
     if (idx == UINT32_MAX) return E_OUTOFMEMORY_;
     DWORD new_max = idx + 1u;
     size_t old_cb = 0, new_cb = 0;
@@ -863,18 +865,21 @@ static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectI
         !tt::checked_mul((size_t)new_max, sizeof(ADS_OBJECT_COMPONENT_), &new_cb) ||
         new_cb > UINT32_MAX)
         return E_OUTOFMEMORY_;
-    if (idx && (!pObjectInfo->ComponentArray || !tt_mem_readable(pObjectInfo->ComponentArray, old_cb)))
+    if (idx && (!info.ComponentArray || !tt_mem_readable(info.ComponentArray, old_cb)))
         return E_INVALIDARG_;
-    if (idx && pObjectInfo->DisplayComponentArray && !tt_mem_readable(pObjectInfo->DisplayComponentArray, old_cb))
+    if (idx && info.DisplayComponentArray && !tt_mem_readable(info.DisplayComponentArray, old_cb))
         return E_INVALIDARG_;
-    auto *arr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(pObjectInfo->ComponentArray, (DWORD)old_cb, (DWORD)new_cb);
+    auto *arr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(info.ComponentArray, (DWORD)old_cb, (DWORD)new_cb);
     if (!arr) return E_OUTOFMEMORY_;
-    pObjectInfo->ComponentArray = arr;
+    info.ComponentArray = arr;
     ADS_OBJECT_COMPONENT_ *darr = nullptr;
-    if (pObjectInfo->DisplayComponentArray) {
-        darr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(pObjectInfo->DisplayComponentArray, (DWORD)old_cb, (DWORD)new_cb);
-        if (!darr) return E_OUTOFMEMORY_;
-        pObjectInfo->DisplayComponentArray = darr;
+    if (info.DisplayComponentArray) {
+        darr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(info.DisplayComponentArray, (DWORD)old_cb, (DWORD)new_cb);
+        if (!darr) {
+            (void)tt_poke_copy(&pObjectInfo->ComponentArray, &info.ComponentArray, sizeof(info.ComponentArray));
+            return E_OUTOFMEMORY_;
+        }
+        info.DisplayComponentArray = darr;
     }
     arr[idx].szComponent = alloc_ads_u16(key);
     arr[idx].szValue = alloc_ads_u16(val);
@@ -882,8 +887,9 @@ static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectI
         darr[idx].szComponent = alloc_ads_u16(key);
         darr[idx].szValue = alloc_ads_u16(val);
     }
-    pObjectInfo->NumComponents = new_max;
-    pObjectInfo->MaxComponents = new_max;
+    info.NumComponents = new_max;
+    info.MaxComponents = new_max;
+    if (!tt_poke_copy(pObjectInfo, &info, sizeof(info))) return E_POINTER_;
     return S_OK_;
 }
 

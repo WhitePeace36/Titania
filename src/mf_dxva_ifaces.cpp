@@ -2027,6 +2027,12 @@ HRESULT qi_timed_text(TimedTextState *st, const GUID &iid, void **out)
 
 /* ================================================================== 3. MSE & EME (9 interfaces) */
 
+static bool zero_out(void **p)
+{
+    void *z = nullptr;
+    return p && tt_probe_poke_copy(p, &z, sizeof z);
+}
+
 class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
     LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -2083,15 +2089,18 @@ public:
     BOOL WINAPI GetUpdating() override { tt::ScopedLock l(lock_); return updating_ ? TRUE : FALSE; }
     HRESULT WINAPI GetBuffered(IMFMediaTimeRange_ **buffered) override
     {
-        if (!tt_probe_out_ptr((void **)buffered)) return E_POINTER;
-        *buffered = nullptr;
+        if (!zero_out((void **)buffered)) return E_POINTER;
         MseTimeRange *r = new (std::nothrow) MseTimeRange;
         if (!r) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             for (const auto &x : ranges_) r->AddRange(x.first, x.second);
         }
-        *buffered = r;
+        IMFMediaTimeRange_ *out_p = r;
+        if (!tt_probe_poke_copy(buffered, &out_p, sizeof out_p)) {
+            r->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     double WINAPI GetTimeStampOffset() override { tt::ScopedLock l(lock_); return ts_offset_; }

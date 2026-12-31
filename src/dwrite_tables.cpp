@@ -355,8 +355,11 @@ const std::unordered_map<UINT16, UINT16> &vertical_locked(FaceData *d)
     if (d->have_vertical) return d->vertical;
     d->have_vertical = true;
     FT_ULong len = 0;
-    if (FT_Load_Sfnt_Table(d->face, 0x47535542 /* GSUB */, 0, nullptr, &len) || !len || len > 64u << 20) return d->vertical;
-    Gsub g{ std::vector<uint8_t>(len), d->vertical };
+    if (FT_Load_Sfnt_Table(d->face, 0x47535542 /* GSUB */, 0, nullptr, &len) || !len) return d->vertical;
+    std::vector<uint8_t> buf;
+    if (!tt::try_vec_grow(buf, (size_t)len)) return d->vertical;
+    buf.resize((size_t)len);
+    Gsub g{ std::move(buf), d->vertical };
     if (!FT_Load_Sfnt_Table(d->face, 0x47535542, 0, g.t.data(), &len)) g.read();
     return d->vertical;
 }

@@ -1733,23 +1733,29 @@ static WINAPI HRESULT tt_SignerSignEx(
     HANDLE target_file_handle = nullptr;
     bool close_target_handle = false;
 
-    if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_FILE_) {
-        if (!pSubjectInfo->pSignerFileInfo || !tt_mem_readable(pSubjectInfo->pSignerFileInfo, sizeof(SIGNER_FILE_INFO_))) {
+    SIGNER_SUBJECT_INFO_ subj{};
+    if (!tt_peek_copy(&subj, pSubjectInfo, sizeof subj)) {
+        cleanup_prov();
+        cleanup_certs();
+        return (HRESULT)E_INVALIDARG_;
+    }
+    if (subj.dwSubjectChoice == SIGNER_SUBJECT_FILE_) {
+        SIGNER_FILE_INFO_ fi{};
+        if (!subj.pSignerFileInfo || !tt_peek_copy(&fi, subj.pSignerFileInfo, sizeof fi)) {
             cleanup_prov();
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        SIGNER_FILE_INFO_ *fi = pSubjectInfo->pSignerFileInfo;
-        if (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1) {
-            target_file_handle = fi->hFile;
+        if (fi.hFile && fi.hFile != (HANDLE)(intptr_t)-1) {
+            target_file_handle = fi.hFile;
             if (!subj_fd.open_handle(target_file_handle)) {
                 cleanup_prov();
                 cleanup_certs();
                 return hresult_from_err(ERROR_READ_FAULT_);
             }
-        } else if (fi->pwszFileName) {
+        } else if (fi.pwszFileName) {
             std::vector<WCHAR> wpath;
-            if (!read_safe_wstr(fi->pwszFileName, wpath) || wpath.size() <= 1) {
+            if (!read_safe_wstr(fi.pwszFileName, wpath) || wpath.size() <= 1) {
                 cleanup_prov();
                 cleanup_certs();
                 return (HRESULT)E_INVALIDARG_;

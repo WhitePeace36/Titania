@@ -2404,7 +2404,7 @@ static WINAPI LONG tt_SaferiIsDllAllowed(HANDLE file_handle, UNICODE_STRING *dll
     if (dll_name) {
         if (!tt_probe_read_range(dll_name, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
         UNICODE_STRING u{};
-        memcpy(&u, dll_name, sizeof(u));
+        if (!tt_peek_copy(&u, dll_name, sizeof(u))) return ST_ACCESS_VIOLATION_;
         if (u.Length > 0) {
             if ((u.Length & 1u) != 0 || u.Length > u.MaximumLength || !u.Buffer)
                 return ST_INVALID_PARAMETER_;
@@ -2692,24 +2692,21 @@ static WINAPI BOOL tt_SaferiSearchMatchingHashRules(DWORD hash_alg, BYTE *hash_b
 static DWORD probe_cert_list(const void *pUsers)
 {
     if (!pUsers) return ERR_INVALID_PARAMETER_;
-    if (!tt_mem_readable(pUsers, sizeof(EFS_CERT_LIST_))) return ERR_NOACCESS_;
     EFS_CERT_LIST_ lst{};
-    memcpy(&lst, pUsers, sizeof(lst));
+    if (!tt_peek_copy(&lst, pUsers, sizeof(lst))) return ERR_NOACCESS_;
     if (lst.nUsers == 0 || !lst.pUsers) return ERR_INVALID_PARAMETER_;
     size_t ubytes = 0;
     if (!tt::checked_mul((size_t)lst.nUsers, sizeof(EFS_CERT_ *), &ubytes) || !tt_mem_readable(lst.pUsers, ubytes))
         return ERR_NOACCESS_;
     for (DWORD i = 0; i < lst.nUsers; i++) {
         EFS_CERT_ *cp = nullptr;
-        memcpy(&cp, lst.pUsers + i, sizeof(cp));
+        if (!tt_peek_copy(&cp, lst.pUsers + i, sizeof(cp))) return ERR_NOACCESS_;
         if (!cp) return ERR_INVALID_PARAMETER_;
-        if (!tt_mem_readable(cp, sizeof(EFS_CERT_))) return ERR_NOACCESS_;
         EFS_CERT_ c{};
-        memcpy(&c, cp, sizeof(c));
+        if (!tt_peek_copy(&c, cp, sizeof(c))) return ERR_NOACCESS_;
         if (!c.pCertBlob) return ERR_INVALID_PARAMETER_;
-        if (!tt_mem_readable(c.pCertBlob, sizeof(EFS_CERT_BLOB_))) return ERR_NOACCESS_;
         EFS_CERT_BLOB_ cb{};
-        memcpy(&cb, c.pCertBlob, sizeof(cb));
+        if (!tt_peek_copy(&cb, c.pCertBlob, sizeof(cb))) return ERR_NOACCESS_;
         if (cb.cbData == 0 || !cb.pbData) return ERR_INVALID_PARAMETER_;
         if (!tt_mem_readable(cb.pbData, cb.cbData)) return ERR_NOACCESS_;
     }
@@ -2752,9 +2749,8 @@ static WINAPI DWORD tt_DuplicateEncryptionInfoFile(const WCHAR *src, const WCHAR
         return ERR_INVALID_PARAMETER_;
     if (creation_disp < 1 || creation_disp > 5) return ERR_INVALID_PARAMETER_;
     if (sec_attrs) {
-        if (!tt_mem_readable(sec_attrs, sizeof(SEC_ATTRS_))) return ERR_NOACCESS_;
         SEC_ATTRS_ sa{};
-        memcpy(&sa, sec_attrs, sizeof(sa));
+        if (!tt_peek_copy(&sa, sec_attrs, sizeof(sa))) return ERR_NOACCESS_;
         NTSTATUS pst = 0;
         if (sa.lpSecurityDescriptor && !probe_sd_read((const SD_ *)sa.lpSecurityDescriptor, &pst))
             return ERR_NOACCESS_;
@@ -2988,29 +2984,26 @@ static WINAPI DWORD tt_QueryUsersOnEncryptedFile(const WCHAR *filename, void **u
 static DWORD probe_cert_hash_list(const void *hashes)
 {
     if (!hashes) return ERR_INVALID_PARAMETER_;
-    if (!tt_mem_readable(hashes, sizeof(EFS_CERT_HASH_LIST_))) return ERR_NOACCESS_;
     EFS_CERT_HASH_LIST_ hl{};
-    memcpy(&hl, hashes, sizeof(hl));
+    if (!tt_peek_copy(&hl, hashes, sizeof(hl))) return ERR_NOACCESS_;
     if (hl.nCert_Hash == 0 || !hl.pUsers) return ERR_INVALID_PARAMETER_;
     size_t hbytes = 0;
     if (!tt::checked_mul((size_t)hl.nCert_Hash, sizeof(EFS_CERT_HASH_ *), &hbytes) || !tt_mem_readable(hl.pUsers, hbytes))
         return ERR_NOACCESS_;
     for (DWORD i = 0; i < hl.nCert_Hash; i++) {
         EFS_CERT_HASH_ *hp = nullptr;
-        memcpy(&hp, hl.pUsers + i, sizeof(hp));
+        if (!tt_peek_copy(&hp, hl.pUsers + i, sizeof(hp))) return ERR_NOACCESS_;
         if (!hp) return ERR_INVALID_PARAMETER_;
-        if (!tt_mem_readable(hp, sizeof(EFS_CERT_HASH_))) return ERR_NOACCESS_;
         EFS_CERT_HASH_ h{};
-        memcpy(&h, hp, sizeof(h));
+        if (!tt_peek_copy(&h, hp, sizeof(h))) return ERR_NOACCESS_;
         if (h.pUserSid) {
             NTSTATUS pst = 0;
             sid_buf sb;
             if (!sid_copy(sb, h.pUserSid, &pst)) return pst ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_;
         }
         if (!h.pHash) return ERR_INVALID_PARAMETER_;
-        if (!tt_mem_readable(h.pHash, sizeof(EFS_HASH_BLOB_))) return ERR_NOACCESS_;
         EFS_HASH_BLOB_ hb{};
-        memcpy(&hb, h.pHash, sizeof(hb));
+        if (!tt_peek_copy(&hb, h.pHash, sizeof(hb))) return ERR_NOACCESS_;
         if (hb.cbData == 0 || !hb.pbData) return ERR_INVALID_PARAMETER_;
         if (!tt_mem_readable(hb.pbData, hb.cbData)) return ERR_NOACCESS_;
         if (h.lpDisplayInformation) {
@@ -3062,13 +3055,11 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
         g_efs_has_user_key = true;
         return ERR_SUCCESS_;
     }
-    if (!tt_mem_readable(enc_cert, sizeof(EFS_CERT_))) return ERR_NOACCESS_;
     EFS_CERT_ c{};
-    memcpy(&c, enc_cert, sizeof(c));
+    if (!tt_peek_copy(&c, enc_cert, sizeof(c))) return ERR_NOACCESS_;
     if (c.cbTotalLength < sizeof(EFS_CERT_) || !c.pCertBlob) return ERR_INVALID_PARAMETER_;
-    if (!tt_mem_readable(c.pCertBlob, sizeof(EFS_CERT_BLOB_))) return ERR_NOACCESS_;
     EFS_CERT_BLOB_ cb{};
-    memcpy(&cb, c.pCertBlob, sizeof(cb));
+    if (!tt_peek_copy(&cb, c.pCertBlob, sizeof(cb))) return ERR_NOACCESS_;
     if (cb.cbData == 0 || !cb.pbData) return ERR_INVALID_PARAMETER_;
     if (!tt_mem_readable(cb.pbData, cb.cbData)) return ERR_NOACCESS_;
 
@@ -3183,10 +3174,9 @@ static WINAPI DWORD tt_GetManagedApplications(GUID *category, DWORD query_flags,
 static WINAPI DWORD tt_InstallApplication(INSTALLDATA_ *install_info)
 {
     SaveLastError save_le;
-    if (!install_info || !tt_mem_readable(install_info, sizeof(INSTALLDATA_)))
-        return ERR_INVALID_PARAMETER_;
     INSTALLDATA_ id{};
-    memcpy(&id, install_info, sizeof(id));
+    if (!install_info || !tt_peek_copy(&id, install_info, sizeof(id)))
+        return ERR_INVALID_PARAMETER_;
     std::u16string s;
     switch (id.Type) {
     case 1: /* APPNAME */
@@ -3243,7 +3233,7 @@ static WINAPI LONG tt_LsaValidateProcUniqueLuid(const void *luid)
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(luid, 8, &pst)) return (LONG)pst;
     uint64_t v = 0;
-    memcpy(&v, luid, sizeof v);
+    if (!tt_peek_copy(&v, luid, sizeof v)) return ST_ACCESS_VIOLATION_;
     return v != 0 ? ST_SUCCESS_ : ST_INVALID_PARAMETER_;
 }
 
@@ -3470,15 +3460,14 @@ static WINAPI DWORD tt_RemoteRegQueryMultipleValues2Wrapper(HANDLE hKey, void *v
                                                             WCHAR *lpValueBuf, DWORD *ldwTotsize, DWORD *ldwRequiredSize)
 {
     if (ldwRequiredSize) {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(ldwRequiredSize, sizeof(DWORD), &pst)) return 998u /* ERROR_NOACCESS */;
-        *ldwRequiredSize = 0;
+        DWORD zero = 0;
+        if (!tt_probe_poke_copy(ldwRequiredSize, &zero, sizeof zero)) return 998u /* ERROR_NOACCESS */;
     }
     DWORD rc = tt_RemoteRegQueryMultipleValuesWrapper(hKey, val_list, num_vals, lpValueBuf, ldwTotsize);
-    if (ldwRequiredSize && ldwTotsize && tt_mem_readable(ldwTotsize, sizeof(DWORD))) {
+    if (ldwRequiredSize && ldwTotsize) {
         DWORD sz = 0;
-        memcpy(&sz, ldwTotsize, sizeof sz);
-        *ldwRequiredSize = sz;
+        if (tt_peek_copy(&sz, ldwTotsize, sizeof sz))
+            (void)tt_probe_poke_copy(ldwRequiredSize, &sz, sizeof sz);
     }
     return rc;
 }

@@ -411,14 +411,11 @@ static std::vector<StageRec> read_manifest(const std::string &path)
     if (fd < 0) return out;
     FILE *f = fdopen(fd, "r");
     if (!f) { close(fd); return out; }
-    char *line = nullptr;
-    size_t cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, f)) >= 0) {
-        size_t len = (size_t)n;
-        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+    std::string line;
+    while (tt_getline_str(f, line)) {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         std::vector<const char *> flds;
-        char *p = line;
+        char *p = &line[0];
         for (;;) {
             flds.push_back(p);
             char *t = strchr(p, '\t');
@@ -439,7 +436,6 @@ static std::vector<StageRec> read_manifest(const std::string &path)
         r.dst_ino = strtoull(flds[8], NULL, 10);
         if (!r.name.empty()) out.push_back(std::move(r));
     }
-    free(line);
     fclose(f);
     return out;
 }

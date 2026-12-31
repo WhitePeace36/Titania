@@ -1624,16 +1624,19 @@ static WINAPI LONG tt_SoftpubLoadSignature(PROV_DATA *pd)
 }
 static WINAPI LONG tt_WintrustCertificateTrust(PROV_DATA *pd)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
-    if (pd->csSigners == 0 || !pd->pasSigners) {
-        if (!pd->padwTrustStepErrors || !tt_mem_writable(pd->padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_CERTPROV_ + 1) * sizeof(DWORD))) {
-            tt_raise_av(1, pd->padwTrustStepErrors);
+    PROV_DATA pds{};
+    if (!pd || !tt_peek_copy(&pds, pd, sizeof pds)) { tt_raise_av(0, pd); return (LONG)E_INVALIDARG_; }
+    if (pds.csSigners == 0 || !pds.pasSigners) {
+        DWORD err = TRUST_E_NOSIGNATURE_;
+        if (!pds.padwTrustStepErrors ||
+            !tt_mem_writable(pds.padwTrustStepErrors, (TRUSTERROR_STEP_FINAL_CERTPROV_ + 1) * sizeof(DWORD)) ||
+            !tt_poke_copy(pds.padwTrustStepErrors + TRUSTERROR_STEP_FINAL_CERTPROV_, &err, sizeof err)) {
+            tt_raise_av(1, pds.padwTrustStepErrors);
             return 1;
         }
-        pd->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_CERTPROV_] = TRUST_E_NOSIGNATURE_;
         return 1; /* S_FALSE */
     }
-    return (LONG)pd->dwFinalError;
+    return (LONG)pds.dwFinalError;
 }
 static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cidx)
 {

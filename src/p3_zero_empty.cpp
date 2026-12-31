@@ -635,12 +635,23 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     g_dd_surfs[sh] = std::move(surf);
     pthread_mutex_unlock(&g_ddthk_mu);
 
-    if ((hSurface && !tt_probe_poke_copy(hSurface, &sh, sizeof sh)) ||
-        (puhSurface && !tt_probe_poke_copy(puhSurface, &sh, sizeof sh))) {
+    bool ok_h = !hSurface || tt_probe_poke_copy(hSurface, &sh, sizeof sh);
+    bool ok_uh = ok_h && (!puhSurface || tt_probe_poke_copy(puhSurface, &sh, sizeof sh));
+    if (!ok_uh) {
+        HANDLE null_h = nullptr;
+        if (hSurface && ok_h) (void)tt_probe_poke_copy(hSurface, &null_h, sizeof null_h);
+        tt_OsThunkDdDeleteSurfaceObject(sh);
+        set_rval(DDERR_INVALIDPARAMS_);
+        return DDHAL_DRIVER_HANDLED_;
+    }
+    decltype(puCreateSurfaceData->ddRVal) rv = DD_OK_;
+    if (!tt_probe_poke_copy(&puCreateSurfaceData->ddRVal, &rv, sizeof rv)) {
+        HANDLE null_h = nullptr;
+        if (hSurface) (void)tt_probe_poke_copy(hSurface, &null_h, sizeof null_h);
+        if (puhSurface) (void)tt_probe_poke_copy(puhSurface, &null_h, sizeof null_h);
         tt_OsThunkDdDeleteSurfaceObject(sh);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    set_rval(DD_OK_);
     return DDHAL_DRIVER_HANDLED_;
 }
 

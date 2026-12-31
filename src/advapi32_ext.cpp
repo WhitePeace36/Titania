@@ -107,8 +107,15 @@ static bool read_lsa_us_val(const LSA_US_ &u, std::u16string &out, bool allow_em
         *st_out = u.Buffer ? (LONG)pst : ST_INVALID_PARAMETER_;
         return false;
     }
-    out.resize(u.Length / 2);
-    memcpy(out.data(), u.Buffer, u.Length);
+    if (!tt::try_str_reset_resize(out, u.Length / 2)) {
+        *st_out = (LONG)0xC0000017u /* STATUS_NO_MEMORY */;
+        return false;
+    }
+    if (!tt_peek_copy(&out[0], u.Buffer, u.Length)) {
+        out.clear();
+        *st_out = (LONG)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        return false;
+    }
     return true;
 }
 
@@ -118,7 +125,7 @@ static bool read_lsa_us(const LSA_US_ *src, std::u16string &out, bool allow_empt
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(src, sizeof(LSA_US_), &pst)) { *st_out = (LONG)pst; return false; }
     LSA_US_ u{};
-    memcpy(&u, src, sizeof u);
+    if (!tt_peek_copy(&u, src, sizeof u)) { *st_out = (LONG)0xC0000005u; return false; }
     return read_lsa_us_val(u, out, allow_empty, st_out);
 }
 
@@ -316,18 +323,16 @@ static bool lsa_align8_add(size_t &sz, size_t bytes)
 
 static bool resolve_trustee_sid_w(const TRUSTEE_W_E *t, sid_buf &out)
 {
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return false;
     TRUSTEE_W_E tr{};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_peek_copy(&tr, t, sizeof tr)) return false;
     if (!tr.ptstrName) return false;
     if (tr.TrusteeForm == 0 /* TRUSTEE_IS_SID */) {
         NTSTATUS pst = 0;
         return sid_copy(out, tr.ptstrName, &pst);
     }
     if (tr.TrusteeForm == 3 /* TRUSTEE_IS_OBJECTS_AND_SID */) {
-        if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_SID_))) return false;
         OBJECTS_AND_SID_ os{};
-        memcpy(&os, tr.ptstrName, sizeof os);
+        if (!tt_peek_copy(&os, tr.ptstrName, sizeof os)) return false;
         NTSTATUS pst = 0;
         return sid_copy(out, os.pSid, &pst);
     }
@@ -335,9 +340,8 @@ static bool resolve_trustee_sid_w(const TRUSTEE_W_E *t, sid_buf &out)
     if (tr.TrusteeForm == 1 /* TRUSTEE_IS_NAME */) {
         name = tr.ptstrName;
     } else if (tr.TrusteeForm == 4 /* TRUSTEE_IS_OBJECTS_AND_NAME */) {
-        if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_NAME_W_))) return false;
         OBJECTS_AND_NAME_W_ on{};
-        memcpy(&on, tr.ptstrName, sizeof on);
+        if (!tt_peek_copy(&on, tr.ptstrName, sizeof on)) return false;
         name = on.ptstrName;
     } else {
         return false;
@@ -354,18 +358,16 @@ static bool resolve_trustee_sid_w(const TRUSTEE_W_E *t, sid_buf &out)
 
 static bool resolve_trustee_sid_a(const TRUSTEE_A_E *t, sid_buf &out)
 {
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return false;
     TRUSTEE_A_E tr{};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_peek_copy(&tr, t, sizeof tr)) return false;
     if (tr.TrusteeForm == 0 || tr.TrusteeForm == 3)
         return resolve_trustee_sid_w((const TRUSTEE_W_E *)t, out);
     const char *name = nullptr;
     if (tr.TrusteeForm == 1) {
         name = tr.ptstrName;
     } else if (tr.TrusteeForm == 4) {
-        if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_NAME_A_))) return false;
         OBJECTS_AND_NAME_A_ on{};
-        memcpy(&on, tr.ptstrName, sizeof on);
+        if (!tt_peek_copy(&on, tr.ptstrName, sizeof on)) return false;
         name = on.ptstrName;
     } else {
         return false;
@@ -707,27 +709,30 @@ static WINAPI void tt_A_SHAInit(A_SHA_CTX_ *ctx)
 
 static WINAPI void tt_A_SHAUpdate(A_SHA_CTX_ *ctx, const BYTE *buf, UINT len)
 {
-    if (!ctx || !tt_mem_writable(ctx, sizeof(*ctx))) return;
+    A_SHA_CTX_ loc{};
+    if (!ctx || !tt_mem_writable(ctx, sizeof(loc)) || !tt_peek_copy(&loc, ctx, sizeof(loc))) return;
     if (len == 0) return;
     if (!buf || !tt_mem_readable(buf, len)) return;
-    ULONG used = ctx->Count[1] & 63u;
-    ULONG prev = ctx->Count[1];
-    ctx->Count[1] += len;
-    if (ctx->Count[1] < prev) ctx->Count[0]++;
+    ULONG used = loc.Count[1] & 63u;
+    ULONG prev = loc.Count[1];
+    loc.Count[1] += len;
+    if (loc.Count[1] < prev) loc.Count[0]++;
 
     if (len < 64u - used) {
-        memcpy(ctx->Buffer + used, buf, len);
+        if (!tt_peek_copy(loc.Buffer + used, buf, len)) return;
+        (void)tt_poke_copy(ctx, &loc, sizeof(loc));
         return;
     }
     while (len >= 64u - used) {
         ULONG take = 64u - used;
-        memcpy(ctx->Buffer + used, buf, take);
+        if (!tt_peek_copy(loc.Buffer + used, buf, take)) return;
         buf += take;
         len -= take;
-        sha1_transform(ctx->State, ctx->Buffer);
+        sha1_transform(loc.State, loc.Buffer);
         used = 0;
     }
-    if (len > 0) memcpy(ctx->Buffer, buf, len);
+    if (len > 0 && !tt_peek_copy(loc.Buffer, buf, len)) return;
+    (void)tt_poke_copy(ctx, &loc, sizeof(loc));
 }
 
 static WINAPI void tt_A_SHAFinal(A_SHA_CTX_ *ctx, BYTE *result)

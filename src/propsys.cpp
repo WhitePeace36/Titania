@@ -541,10 +541,9 @@ static bool safe_read_bstr_len(const WCHAR *s, UINT &out_chars)
     uintptr_t addr = (uintptr_t)s;
     if (addr < sizeof(DWORD)) return false;
     const BYTE *hdr = (const BYTE *)(addr - sizeof(DWORD));
-    if (!tt_mem_readable(hdr, sizeof(DWORD))) return false;
     DWORD cb = 0;
-    memcpy(&cb, hdr, sizeof(cb));
-    if ((cb & 1u) != 0 || cb > (64u * 1024u * 1024u)) return false;
+    if (!tt_peek_copy(&cb, hdr, sizeof(cb))) return false;
+    if ((cb & 1u) != 0 || cb / sizeof(WCHAR) > kMaxBstrChars) return false;
     if (cb > 0 && !tt_mem_readable(s, cb)) return false;
     out_chars = (UINT)(cb / sizeof(WCHAR));
     return true;

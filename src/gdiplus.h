@@ -154,6 +154,23 @@ WINAPI void gp_obj_reg(const void *p, uint8_t kind);
 WINAPI bool gp_obj_unreg(const void *p, uint8_t kind);
 WINAPI bool gp_obj_valid_ms(const void *p, uint8_t kind);
 static inline bool gp_obj_valid(const void *p, uint8_t kind) { return p && gp_obj_valid_ms(p, kind); }
+template <class T>
+static inline bool gp_zero_out(T **out)
+{
+    T *z = nullptr;
+    return out && tt_probe_poke_copy(out, &z, sizeof z);
+}
+template <class T>
+static inline GpStatus gp_publish_obj(T **out, T *obj, uint8_t kind)
+{
+    gp_obj_reg(obj, kind);
+    if (!tt_probe_poke_copy(out, &obj, sizeof obj)) {
+        gp_obj_unreg(obj, kind);
+        delete obj;
+        return InvalidParameter;
+    }
+    return Ok;
+}
 /* metafiles (src/gdiplus_metafile.cpp) */
 GpMeta *gp_meta_clone(const GpMeta *m);
 void gp_meta_free(GpMeta *m);

@@ -6,6 +6,7 @@
 #include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -3696,8 +3697,15 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
     if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }   /* as image_bounds */
     if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
     if (FAILED(l->usable())) { r->set_error(l->usable()); return; }
-    /* recording keeps to this depth already: a second barrier in front of the stack's end */
-    if (r->dev->replay_depth > MAX_LIST_DEPTH) { r->set_error(D2DERR_CYCLIC_GRAPH); return; }
+    static thread_local std::vector<const CommandList *> tl_list_replay;
+    if (std::find(tl_list_replay.begin(), tl_list_replay.end(), l) != tl_list_replay.end()) {
+        r->set_error(D2DERR_CYCLIC_GRAPH);
+        return;
+    }
+    if (tt_stack_ends(65536) || !tt::try_vec_grow(tl_list_replay, tl_list_replay.size() + 1u)) {
+        r->set_error(E_OUTOFMEMORY);
+        return;
+    }
     Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];
     D2D1_RECT_F bounds = { 0, 0, 0, 0 };
     if (composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
@@ -3714,13 +3722,15 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
     RenderingParamsPin saved_pin(saved_params, r->factory);
     Device *dev = r->dev;
     ComPin dev_pin(dev);
-    tt::UnwindUndo replay_undo((void *)nullptr, [](void *p) {
-        if (p) __atomic_sub_fetch(&static_cast<Device *>(p)->replay_depth, 1, __ATOMIC_ACQ_REL);
+    const size_t replay_prev = tl_list_replay.size();
+    tt::UnwindUndo replay_undo((void *)(uintptr_t)replay_prev, [](void *p) {
+        size_t k = (size_t)(uintptr_t)p;
+        if (tl_list_replay.size() > k) tl_list_replay.resize(k);
     }, /*at_end=*/true);
     {
         tt::NoStop ns;
-        __atomic_add_fetch(&dev->replay_depth, 1, __ATOMIC_ACQ_REL);
-        replay_undo.held(dev);
+        tl_list_replay.push_back(l);
+        replay_undo.held((void *)(uintptr_t)replay_prev);
     }
     dc_as_image(this, world, rect, &bounds, l->group || composite, composite, [&] {
         HRESULT hr = list_play(l, this, base);
@@ -3730,7 +3740,7 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
     {
         tt::NoStop ns;
         replay_undo.end();
-        __atomic_sub_fetch(&dev->replay_depth, 1, __ATOMIC_ACQ_REL);
+        if (tl_list_replay.size() > replay_prev) tl_list_replay.resize(replay_prev);
     }
     tt::ComBox<IDWriteRenderingParams> replaced = std::move(r->params);
     r->params = std::move(*saved_params);

@@ -509,31 +509,44 @@ char *fgets_eintr(char *buf, int sz, FILE *f)
 }
 } // namespace
 
+static WINAPI LONG tt_LsaDeregisterLogonProcess(HANDLE h);
+
 static WINAPI LONG tt_LsaConnectUntrusted(HANDLE *h)
 {
     if (!h) return ST_INVALID_PARAMETER_;
     if (!tt_mem_writable(h, sizeof *h)) return ST_ACCESS_VIOLATION_;
     HANDLE nh = lsa_alloc_handle(false, "");
     if (!nh) return ST_NO_MEMORY_;
-    *h = nh;
+    if (!tt_probe_poke_copy(h, &nh, sizeof nh)) {
+        tt_LsaDeregisterLogonProcess(nh);
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 static WINAPI LONG tt_LsaRegisterLogonProcess(void *proc_name, HANDLE *h, ULONG *mode)
 {
     if (!proc_name || !h || !mode) return ST_INVALID_PARAMETER_;
-    if (!tt_mem_readable(proc_name, sizeof(LsaAnsiString)) ||
+    LsaAnsiString s = {};
+    if (!tt_probe_peek_copy(&s, proc_name, sizeof s) ||
         !tt_mem_writable(h, sizeof *h) ||
         !tt_mem_writable(mode, sizeof *mode))
         return ST_ACCESS_VIOLATION_;
-    LsaAnsiString s = {};
-    memcpy(&s, proc_name, sizeof s);
     if (s.Length == 0 || s.Length > s.MaximumLength || !s.Buffer) return ST_INVALID_PARAMETER_;
     if (s.Length > 127) return ST_NAME_TOO_LONG_;
-    if (!tt_mem_readable(s.Buffer, s.Length)) return ST_ACCESS_VIOLATION_;
-    HANDLE nh = lsa_alloc_handle(true, std::string(s.Buffer, s.Length));
+    char name_buf[128];
+    if (!tt_probe_peek_copy(name_buf, s.Buffer, s.Length)) return ST_ACCESS_VIOLATION_;
+    std::string pname;
+    if (!tt::try_str_reset_resize(pname, s.Length)) return ST_NO_MEMORY_;
+    memcpy(&pname[0], name_buf, s.Length);
+    HANDLE nh = lsa_alloc_handle(true, std::move(pname));
     if (!nh) return ST_NO_MEMORY_;
-    *h = nh;
-    *mode = 0;
+    ULONG zmode = 0;
+    if (!tt_probe_poke_copy(h, &nh, sizeof nh) || !tt_probe_poke_copy(mode, &zmode, sizeof zmode)) {
+        HANDLE null_h = nullptr;
+        (void)tt_probe_poke_copy(h, &null_h, sizeof null_h);
+        tt_LsaDeregisterLogonProcess(nh);
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 static WINAPI LONG tt_LsaDeregisterLogonProcess(HANDLE h)

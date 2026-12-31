@@ -1585,10 +1585,9 @@ static WINAPI void tt_RoFailFastWithErrorContextInternal(HRESULT hr, ULONG cStow
 
 static WINAPI HRESULT tt_RoGetActivatableClassRegistration(HSTRING activatableClassId, void **activatableClassRegistration)
 {
-    NTSTATUS st = 0;
-    if (!activatableClassRegistration || !tt_probe_write_range(activatableClassRegistration, sizeof(void *), &st))
+    void *zero_out = nullptr;
+    if (!activatableClassRegistration || !tt_probe_poke_copy(activatableClassRegistration, &zero_out, sizeof zero_out))
         return E_POINTER;
-    *activatableClassRegistration = nullptr;
 
     const WCHAR *raw = nullptr;
     uint32_t len = 0;
@@ -1627,13 +1626,25 @@ static WINAPI HRESULT tt_RoGetActivatableClassRegistration(HSTRING activatableCl
             found = true;
             reg_scope = 3; /* RegistrationScope_Machine */
             if (reg_qval) {
-                WCHAR path_buf[512] = {};
-                DWORD cb = sizeof(path_buf) - sizeof(WCHAR), type = 0;
-                if (reg_qval(hk, (const WCHAR *)u"DllPath", nullptr, &type, (BYTE *)path_buf, &cb) == 0 &&
-                    (type == 1 || type == 2) && cb >= sizeof(WCHAR)) {
-                    size_t n = cb / sizeof(WCHAR);
-                    while (n && path_buf[n - 1] == 0) n--;
-                    if (n) dll_path.assign((const char16_t *)path_buf, n);
+                DWORD cb = 0, type = 0;
+                LONG qrc = reg_qval(hk, (const WCHAR *)u"DllPath", nullptr, &type, nullptr, &cb);
+                if (qrc == 0 && (type == 1 || type == 2) && cb >= sizeof(WCHAR)) {
+                    std::vector<WCHAR> pbuf;
+                    for (int tries = 0; tries < 4; tries++) {
+                        size_t nw = (size_t)cb / sizeof(WCHAR) + 1u;
+                        if (!tt::try_vec_grow(pbuf, nw)) break;
+                        pbuf.assign(nw, 0);
+                        DWORD qcb = (DWORD)(nw * sizeof(WCHAR));
+                        qrc = reg_qval(hk, (const WCHAR *)u"DllPath", nullptr, &type, (BYTE *)pbuf.data(), &qcb);
+                        if (qrc == 234 /* ERROR_MORE_DATA */ && qcb > cb) { cb = qcb; continue; }
+                        if (qrc == 0 && (type == 1 || type == 2) && qcb >= sizeof(WCHAR)) {
+                            size_t n = qcb / sizeof(WCHAR);
+                            if (n > pbuf.size()) n = pbuf.size();
+                            while (n && pbuf[n - 1] == 0) n--;
+                            if (n) dll_path.assign((const char16_t *)pbuf.data(), n);
+                        }
+                        break;
+                    }
                 }
                 DWORD dw = 0;
                 cb = sizeof(dw);
@@ -1660,7 +1671,11 @@ static WINAPI HRESULT tt_RoGetActivatableClassRegistration(HSTRING activatableCl
     obj->registration_scope = reg_scope;
     obj->trust_level = trust_level;
     obj->threading_type = threading_type;
-    *activatableClassRegistration = static_cast<IActivatableClassRegistration_ *>(obj);
+    void *reg_ptr = static_cast<IActivatableClassRegistration_ *>(obj);
+    if (!tt_probe_poke_copy(activatableClassRegistration, &reg_ptr, sizeof reg_ptr)) {
+        obj->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

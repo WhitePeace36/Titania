@@ -7953,7 +7953,7 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
     }
     if (fd < 0) { tt_set_last_error(unix_path ? tt_path_error(unix_path, errno) : 3 /* ERROR_PATH_NOT_FOUND */); return 1; }
     struct stat st = {};
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 0xFFFFFFFFll) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) {
         tt_set_last_error(S_ISDIR(st.st_mode) && trailing_sep ? 3 /* ERROR_PATH_NOT_FOUND */ : 5 /* ERROR_ACCESS_DENIED */);
         close(fd);
         return 1;
@@ -7979,7 +7979,6 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
         if (r < 0) { close(fd); return 2; }
         if (r == 0) break;
         size_t n = (size_t)r;
-        if (off > 0xFFFFFFFFull || n > (size_t)(0xFFFFFFFFull - off)) { close(fd); return 2; }
         if (!have_dos && off < sizeof dos) {
             size_t take = std::min<size_t>(n, sizeof dos - (size_t)off);
             memcpy(dos + off, buf, take);
@@ -8002,7 +8001,7 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
             capture(off, buf, n, pe_off, pe_sig, sig_mask);
             capture(off, buf, n, cs_off, cs_raw, cs_mask);
         }
-        sum = tt_pe_checksum_update(sum, (size_t)off, buf, n);
+        sum = tt_pe_checksum_update(sum, (size_t)(off & 1u), buf, n);
         off += n;
     }
     close(fd);
@@ -8010,7 +8009,7 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
     if (want_pe && sig_mask == 0xFu && cs_mask == 0xFu && memcmp(pe_sig, "PE\0\0", 4) == 0 && pe_off + 24ull + 0x44ull <= off)
         memcpy(&stored, cs_raw, sizeof stored);
     *header_sum = stored;
-    *check_sum = off ? tt_pe_checksum_finalize(sum, (size_t)off, stored) : 0;
+    *check_sum = off ? tt_pe_checksum_finalize(sum, (size_t)(off & 0xFFFFFFFFu), stored) : 0;
     return 0;
 }
 static DWORD map_file_and_checksum_u8(const char *u8_path, DWORD *header_sum, DWORD *check_sum)

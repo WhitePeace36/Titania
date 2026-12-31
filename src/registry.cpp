@@ -1964,14 +1964,13 @@ uint64_t load_text(Key *root, FILE *f, bool live = false, bool *saw_sd = nullptr
 int file_epoch(int hive, uint64_t *epoch)
 {
     *epoch = 0;
-    char line[64] = "";
     FILE *f = open_read(hive_path(hive));
     if (!f) return errno == ENOENT ? 0 : errno;
-    for (int keys = 0; fgets(line, sizeof line, f);) {
-        if (!strncmp(line, "TITANIA REGISTRY 1 ", 19)) { *epoch = strtoull(line + 19, nullptr, 10); break; }
-        if (!strncmp(line, "#titania-epoch=", 15)) { *epoch = strtoull(line + 15, nullptr, 10); break; }
-        if (line[0] == '[' && ++keys > 1) break;   /* written right after the first key line */
-        if (!strchr(line, '\n')) { int c; while ((c = fgetc(f)) != EOF && c != '\n') {} }   /* rest of a long line */
+    std::string line;
+    for (int keys = 0; tt_getline_str(f, line);) {
+        if (!line.compare(0, 19, "TITANIA REGISTRY 1 ")) { *epoch = strtoull(line.c_str() + 19, nullptr, 10); break; }
+        if (!line.compare(0, 15, "#titania-epoch=")) { *epoch = strtoull(line.c_str() + 15, nullptr, 10); break; }
+        if (!line.empty() && line[0] == '[' && ++keys > 1) break;   /* written right after the first key line */
     }
     int err = ferror(f) ? EIO : 0;
     fclose(f);
@@ -9145,9 +9144,13 @@ void tt_registry_flush(void)
 /* the snapshot is as Titania writes it, not as another tool rewrote it (Lutris: Wine's format); a process that wrote brings it back */
 static bool own_format(int hive)
 {
-    char head[19] = "";
-    if (FILE *f = open_read(hive_path(hive))) { if (!fgets(head, sizeof head, f)) *head = 0; fclose(f); }
-    return !strcmp(head, "TITANIA REGISTRY 1");
+    bool ok = false;
+    if (FILE *f = open_read(hive_path(hive))) {
+        std::string head;
+        ok = tt_getline_str(f, head) && !head.compare(0, 18, "TITANIA REGISTRY 1");
+        fclose(f);
+    }
+    return ok;
 }
 /* at exit: fold this process's WAL changes (or an oversized WAL) into the snapshot when this is the
  * last user process in the prefix (or the log is full/foreign), avoiding a full hive rewrite+fsync

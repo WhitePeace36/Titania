@@ -1898,12 +1898,11 @@ static WINAPI BOOL tt_GetOsManufacturingMode(BOOL *pbEnabled)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(pbEnabled, sizeof *pbEnabled)) {
+    BOOL en = FALSE;
+    if (!tt_probe_poke_copy(pbEnabled, &en, sizeof en)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    BOOL en = FALSE;
-    memcpy(pbEnabled, &en, sizeof en);
     return TRUE;
 }
 

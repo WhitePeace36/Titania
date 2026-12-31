@@ -323,12 +323,21 @@ const BYTE *page_template(page *pg, size_t *limit_out = nullptr)
     return g ? (const BYTE *)LockResource_(g) : nullptr;
 }
 
+static void psp_ref_adjust(UINT *ref, int delta)
+{
+    if (!ref) return;
+    UINT v = 0;
+    if (tt_peek_copy(&v, ref, sizeof v)) {
+        v += (UINT)delta;
+        (void)tt_poke_copy(ref, &v, sizeof v);
+    }
+}
+
 static constexpr size_t PSP_V1_SIZE_ = offsetof(PROPSHEETPAGE_, pszHeaderTitle);
 std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
 {
-    if (!src || !tt_mem_readable(src, sizeof(DWORD))) return nullptr;
     DWORD sz = 0;
-    memcpy(&sz, src, sizeof sz);
+    if (!src || !tt_peek_copy(&sz, src, sizeof sz)) return nullptr;
     if (sz < PSP_V1_SIZE_ || !tt_mem_readable(src, sz)) return nullptr;
     tt::Box<std::shared_ptr<page>> pg_b;
     if (pg_b.p) *pg_b.p = tt::try_make_shared<page>();
@@ -359,7 +368,8 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
         if (p->dwFlags & PSP_USEHEADERSUBTITLE && sz >= offsetof(PROPSHEETPAGE_, hActCtx)) pg->header_sub = res_string(p->hInstance, p->pszHeaderSubTitle, ansi);
     }
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback && !tt_code_callable(p->pfnCallback)) return nullptr;
-    if ((p->dwFlags & PSP_USEREFPARENT) && sz >= offsetof(PROPSHEETPAGE_, pcRefParent) + sizeof(p->pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)++;
+    UINT *ref_parent = ((p->dwFlags & PSP_USEREFPARENT) && sz >= offsetof(PROPSHEETPAGE_, pcRefParent) + sizeof(p->pcRefParent)) ? p->pcRefParent : nullptr;
+    psp_ref_adjust(ref_parent, +1);
     if ((p->dwFlags & PSP_USECALLBACK) && sz > PSP_V1_SIZE_ && p->pfnCallback) call_page_cb(p->pfnCallback, nullptr, PSPCB_ADDREF, p);
     bool tracked = false;
     {
@@ -371,7 +381,7 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     }
     if (!tracked) {
         if ((p->dwFlags & PSP_USECALLBACK) && sz > PSP_V1_SIZE_ && p->pfnCallback) call_page_cb(p->pfnCallback, nullptr, PSPCB_RELEASE, p);
-        if ((p->dwFlags & PSP_USEREFPARENT) && sz >= offsetof(PROPSHEETPAGE_, pcRefParent) + sizeof(p->pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)--;
+        psp_ref_adjust(ref_parent, -1);
         return nullptr;
     }
     return std::move(*pg_b.p);
@@ -381,9 +391,8 @@ bool destroy_page(page *pg);
 std::shared_ptr<page> resolve_page_handle(void *h, bool sheet_ansi)
 {
     if (auto pg = page_of(h)) return pg;
-    if (!h || !tt_mem_readable(h, PSP_V1_SIZE_)) return nullptr;
     DWORD sz = 0;
-    memcpy(&sz, h, sizeof sz);
+    if (!h || !tt_peek_copy(&sz, h, sizeof sz)) return nullptr;
     if (sz < PSP_V1_SIZE_ || !tt_mem_readable(h, sz)) return nullptr;
     auto pg = create_page((const PROPSHEETPAGE_ *)h, sheet_ansi);
     if (!pg) return nullptr;
@@ -403,8 +412,9 @@ bool destroy_page(page *pg)
         g_pages.erase(it);
     }
     PROPSHEETPAGE_ *p = (*held_b.p)->p();
+    UINT *ref_parent = ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent)) ? p->pcRefParent : nullptr;
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) call_page_cb(p->pfnCallback, nullptr, PSPCB_RELEASE, p);
-    if ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)--;
+    psp_ref_adjust(ref_parent, -1);
     return true;
 }
 

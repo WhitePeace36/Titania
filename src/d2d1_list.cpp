@@ -137,17 +137,16 @@ HRESULT CommandList::take_image(ID2D1Image *&img)
         int below = -1;   /* the deepest list in the graph */
         TRY(effect_snapshot(e.get(), dev, &copy, &below));
         refs.push_back(&copy->output);
-        if (below >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
         depth = std::max(depth, below + 1);
         img = &copy->output;
         return S_OK;
     }
     auto l = list_of(img);
     if (!l) return not_image(img, dev->factory);
+    if (l.get() == this) return D2DERR_CYCLIC_GRAPH;
     if (l->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;   /* its lock is not the one held */
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     TRY(l->usable());
-    if (l->depth >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
     if (depth <= l->depth) depth = l->depth + 1;
     return S_OK;
 }

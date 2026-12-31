@@ -1848,10 +1848,15 @@ public:
         else if ((iid == IID_IVMRAspectRatioControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRAspectRatioControl_ && kind_ == KIND_VMR7))
             p = static_cast<IVMRAspectRatioControl_ *>(&ar_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
-            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) { *out = nullptr; return E_FAIL; }
+            void *zero = nullptr;
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) { (void)tt_probe_poke_copy(out, &zero, sizeof zero); return E_FAIL; }
             auto *n = new (std::nothrow) AllocNotify(notify9_state_);
-            if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
-            *out = static_cast<IVMRSurfaceAllocatorNotify9_ *>(n);
+            if (!n) { (void)tt_probe_poke_copy(out, &zero, sizeof zero); return E_OUTOFMEMORY; }
+            void *out_p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(n);
+            if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
+                n->Release();
+                return E_POINTER;
+            }
             return S_OK;
         }
         else if (iid == IID_IVMRSurfaceAllocatorNotify_ && kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify7_ *>(&an7_);

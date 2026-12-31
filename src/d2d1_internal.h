@@ -1153,7 +1153,6 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     void setup_pipeline();
     bool opacity_pipeline();
     UINT composite_blend(UINT32 mode);   /* the index in blend[] */
-    int replay_depth = 0;                /* command lists being drawn from inside each other */
     struct LoadedShader { GUID id; UINT16 stage; void *ps; };
     std::vector<LoadedShader> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
     std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> resource_textures; /* cached by resourceId */
@@ -1344,7 +1343,6 @@ struct OwnCtxLock {
     OwnCtxLock(const OwnCtxLock &) = delete;
     OwnCtxLock &operator=(const OwnCtxLock &) = delete;
 };
-const int MAX_LIST_DEPTH = 64;           /* of command lists in each other: drawing and freeing recurse */
 enum : UINT32 { FMT_RGBA16F = 10, FMT_RGBA8_SRGB = 29, FMT_BGRA8_SRGB = 91 };
 /* the format stores linear light: D2D's sRGB colours are converted when drawn */
 static inline bool fmt_linear(UINT32 f) { return f == FMT_RGBA16F || f == FMT_RGBA8_SRGB || f == FMT_BGRA8_SRGB; }

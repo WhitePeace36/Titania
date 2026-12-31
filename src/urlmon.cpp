@@ -12288,11 +12288,11 @@ static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
 static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDest)
 {
     if (!pcbiSrc || !pbiDest) return E_POINTER;
-    if (!tt_mem_readable(pcbiSrc, sizeof(ULONG)) || !tt_mem_readable(pbiDest, sizeof(ULONG))) return E_POINTER;
 
     ULONG src_sz = 0, dst_sz = 0;
-    memcpy(&src_sz, &pcbiSrc->cbSize, sizeof src_sz);
-    memcpy(&dst_sz, &pbiDest->cbSize, sizeof dst_sz);
+    if (!tt_peek_copy(&src_sz, &pcbiSrc->cbSize, sizeof src_sz) ||
+        !tt_peek_copy(&dst_sz, &pbiDest->cbSize, sizeof dst_sz))
+        return E_POINTER;
     /* a source smaller than its cbSize field is fine (Windows copies what there is and zeroes the rest) */
     if (!src_sz || dst_sz < sizeof(ULONG) || src_sz > 0x1000 || dst_sz > 0x1000) return E_INVALIDARG_;
     if (!tt_mem_readable(pcbiSrc, src_sz) || !tt_mem_writable(pbiDest, dst_sz)) return E_POINTER;

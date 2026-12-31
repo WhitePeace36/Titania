@@ -2169,13 +2169,19 @@ static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *r
 static WINAPI HRESULT tt_AtlModuleRegisterClassObjects(ATL_MODULEW_ *pM, DWORD dwClsContext, DWORD dwFlags)
 {
     if (!pM || !tt_mem_readable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) return E_INVALIDARG;
-    if (!pM->m_pObjMap) return S_OK;
+    ATL_OBJMAP_ENTRYW_ *obj_map = nullptr;
+    if (!tt_peek_copy(&obj_map, &pM->m_pObjMap, sizeof(obj_map)) || !obj_map) return S_OK;
     typedef HRESULT (WINAPI *crco_t)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *);
-    static void *s;
+    typedef HRESULT (WINAPI *cr_t)(DWORD);
+    static void *s, *sr;
     auto crco = (crco_t)tt_cached_builtin(&s, "ole32", "CoRegisterClassObject");
-    for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; tt_mem_readable(e, sizeof(*e)) && e->pclsid; e++) {
-        if (!tt_mem_readable(e->pclsid, sizeof(GUID))) return E_INVALIDARG;
-        ATL_CREATORFUNC_ get_co = e->pfnGetClassObject;
+    auto cr = (cr_t)tt_cached_builtin(&sr, "ole32", "CoRevokeClassObject");
+    for (ATL_OBJMAP_ENTRYW_ *e = obj_map;; e++) {
+        ATL_OBJMAP_ENTRYW_ esnap{};
+        if (!tt_peek_copy(&esnap, e, sizeof(esnap)) || !esnap.pclsid) break;
+        GUID clsid{};
+        if (!tt_peek_copy(&clsid, esnap.pclsid, sizeof(GUID))) return E_INVALIDARG;
+        ATL_CREATORFUNC_ get_co = esnap.pfnGetClassObject;
         if (!get_co) continue;
         if (!tt_code_callable((const void *)get_co) || !tt_mem_writable(&e->dwRegister, sizeof(e->dwRegister)))
             return E_INVALIDARG;
@@ -2184,11 +2190,18 @@ static WINAPI HRESULT tt_AtlModuleRegisterClassObjects(ATL_MODULEW_ *pM, DWORD d
         tt::StackGuid sg_unk(IID_IUnknown);
         if (!sg_unk) return E_OUTOFMEMORY;
         HRESULT hr;
-        { tt::AppCall app; hr = get_co((void *)e->pfnCreateInstance, sg_unk.ptr(), (void **)&unk); }
+        { tt::AppCall app; hr = get_co((void *)esnap.pfnCreateInstance, sg_unk.ptr(), (void **)&unk); }
         if (unk) refs.hold(unk, [](void *p) { tt::com_release_safe((tt::IUnknown *)p); });
         if (hr < 0) return hr;
-        if (crco) hr = crco(e->pclsid, unk, dwClsContext, dwFlags, &e->dwRegister);
-        if (hr < 0) return hr;
+        if (crco) {
+            DWORD reg = 0;
+            hr = crco(&clsid, unk, dwClsContext, dwFlags, &reg);
+            if (hr < 0) return hr;
+            if (!tt_poke_copy(&e->dwRegister, &reg, sizeof(reg))) {
+                if (reg && cr) cr(reg);
+                return E_INVALIDARG;
+            }
+        }
     }
     return S_OK;
 }
@@ -2197,14 +2210,16 @@ static WINAPI HRESULT tt_AtlModuleRevokeClassObjects(ATL_MODULEW_ *pM)
 {
     if (!pM || !tt_mem_readable(pM, offsetof(ATL_MODULEW_, m_pObjMap) + sizeof(pM->m_pObjMap)))
         return E_INVALIDARG;
-    if (!pM->m_pObjMap) return S_OK;
+    ATL_OBJMAP_ENTRYW_ *obj_map = nullptr;
+    if (!tt_peek_copy(&obj_map, &pM->m_pObjMap, sizeof(obj_map)) || !obj_map) return S_OK;
     typedef HRESULT (WINAPI *cr_t)(DWORD);
     static void *s;
     auto cr = (cr_t)tt_cached_builtin(&s, "ole32", "CoRevokeClassObject");
-    for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap;; e++) {
-        if (!tt_mem_readable(e, sizeof(*e))) return E_INVALIDARG;
-        if (!e->pclsid) break;
-        DWORD reg = e->dwRegister;
+    for (ATL_OBJMAP_ENTRYW_ *e = obj_map;; e++) {
+        ATL_OBJMAP_ENTRYW_ esnap{};
+        if (!tt_peek_copy(&esnap, e, sizeof(esnap))) return E_INVALIDARG;
+        if (!esnap.pclsid) break;
+        DWORD reg = esnap.dwRegister;
         if (reg && cr) {
             cr(reg);
             DWORD zero = 0;

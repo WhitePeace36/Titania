@@ -1278,7 +1278,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
         if (!out_arr || !tt_mem_writable(out_arr, abytes)) return ERR_INVALID_PARAMETER_;
     }
 
-    /* Pre-collect up to 16 ancestor paths and their DACLs/SACLs for real gap resolution. */
+    /* Pre-collect ancestor paths up to the root and their DACLs/SACLs for real gap resolution. */
     struct Ancestor {
         std::u16string name;
         std::vector<BYTE> acl_bytes;
@@ -1288,14 +1288,14 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
     auto gnsi = lookup_api<gnsi_t>("advapi32", "GetNamedSecurityInfoW");
     DWORD query_bit = (sec_info & DACL_SEC_INFO_) ? DACL_SEC_INFO_ : SACL_SEC_INFO_;
     std::u16string cur = path_u16;
-    for (int depth = 0; depth < 16; depth++) {
+    for (;;) {
         std::u16string par;
-        if (!parent_object_path(cur, obj_type, par)) break;
+        if (!parent_object_path(cur, obj_type, par) || par.size() >= cur.size() || par == cur) break;
         Ancestor anc;
-        anc.name = par;
+        anc.name = std::move(par);
         if (gnsi && (obj_type == 1 || obj_type == 4 || obj_type == 12 || obj_type == 13)) {
             void *d = nullptr, *s = nullptr, *sd = nullptr;
-            if (gnsi(reinterpret_cast<const WCHAR *>(par.c_str()), obj_type, query_bit,
+            if (gnsi(reinterpret_cast<const WCHAR *>(anc.name.c_str()), obj_type, query_bit,
                      nullptr, nullptr, (query_bit == DACL_SEC_INFO_) ? &d : nullptr,
                      (query_bit == SACL_SEC_INFO_) ? &s : nullptr, &sd) == 0) {
                 const ACL_ *pa = (const ACL_ *)((query_bit == DACL_SEC_INFO_) ? d : s);
@@ -1303,6 +1303,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
                 if (sd) tt_heap_free(sd);
             }
         }
+        if (!tt::try_vec_grow(ancestors, ancestors.size() + 1u)) return ERR_NOT_ENOUGH_MEMORY_;
         ancestors.push_back(std::move(anc));
         cur = ancestors.back().name;
     }

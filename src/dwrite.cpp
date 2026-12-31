@@ -3855,14 +3855,11 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
 };
 HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    if (!tt_poke(out, (IDWriteGlyphRunAnalysis *)NULL)) return E_INVALIDARG;
-    if (!app_run || !tt_mem_readable(app_run, sizeof *app_run)) return E_INVALIDARG;
-    if (t && !tt_mem_readable(t, sizeof *t)) return E_INVALIDARG;
-    DWRITE_GLYPH_RUN_ own;
-    tt_read_once(own, app_run);
+    if (!out || !tt_poke(out, (IDWriteGlyphRunAnalysis *)NULL)) return E_INVALIDARG;
+    DWRITE_GLYPH_RUN_ own{};
+    if (!app_run || !tt_probe_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
     DWRITE_MATRIX_ m = { 1, 0, 0, 1, 0, 0 };
-    if (t) tt_read_once(m, t);
+    if (t && !tt_probe_peek_copy(&m, t, sizeof m)) return E_INVALIDARG;
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!run->fontFace || (run->glyphCount && !run->glyphIndices) ||
         mode < 1 || mode > 5 /* DEFAULT and OUTLINE are not rasterized */ || measuring < 0 || measuring > 2 ||
@@ -5297,15 +5294,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     HRESULT WINAPI CreateFontFaceReference(IDWriteFontFile *file, UINT32 face_index, int simulations,
         const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_axis, IDWriteFontFaceReference1 **face_ref) override
     {
-        if (!face_ref) return E_INVALIDARG;
-        *face_ref = NULL;
+        if (!face_ref || !tt_poke(face_ref, (IDWriteFontFaceReference1 *)NULL)) return E_INVALIDARG;
         if (!file || (simulations & ~3) != 0 || (num_axis && !axis_values)) return E_INVALIDARG;
         return dwrite_create_font_face_ref1(file, dwrite_font_file_unix_path(file), face_index, simulations, axis_values, num_axis, face_ref, this);
     }
     HRESULT WINAPI CreateFontResource(IDWriteFontFile *file, UINT32 face_index, IDWriteFontResource **resource) override
     {
-        if (!resource) return E_INVALIDARG;
-        *resource = NULL;
+        if (!resource || !tt_poke(resource, (IDWriteFontResource *)NULL)) return E_INVALIDARG;
         if (!file) return E_INVALIDARG;
         return dwrite_create_font_resource(file, dwrite_font_file_unix_path(file), face_index, resource);
     }

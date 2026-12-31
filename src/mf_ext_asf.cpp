@@ -733,7 +733,11 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         MutualExclusion *c = clone_me();
         if (!c) return E_OUTOFMEMORY;
-        *out = c;
+        IMFASFMutualExclusion_ *out_p = c;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
+            c->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -793,7 +797,11 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         StreamPrioritization *c = clone_me();
         if (!c) return E_OUTOFMEMORY;
-        *out = c;
+        IMFASFStreamPrioritization_ *out_p = c;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
+            c->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -965,7 +973,11 @@ public:
         c_undo.end();
         if (hr < 0) { c->Release(); return hr; }
         c->publish();
-        *out = c;
+        IMFASFStreamConfig_ *out_p = c;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
+            c->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetMutualExclusionCount(DWORD *n) override

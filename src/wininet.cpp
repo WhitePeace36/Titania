@@ -3724,9 +3724,15 @@ template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
     if (!tt_mem_writable(buf, need)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     C *str = (C *)((char *)buf + sizeof(ProxyInfo));
     ProxyInfo pi = { pw.empty() ? 1u /* INTERNET_OPEN_TYPE_DIRECT */ : 3u /* INTERNET_OPEN_TYPE_PROXY */, nullptr, nullptr };
-    if (!pw.empty()) { memcpy(str, pw.data(), pw.size() * sizeof(C)); pi.proxy = str; str += pw.size(); }
-    if (!bw.empty()) { memcpy(str, bw.data(), bw.size() * sizeof(C)); pi.bypass = str; }
-    memcpy(buf, &pi, sizeof pi);
+    if (!pw.empty()) {
+        if (!tt_poke_copy(str, pw.data(), pw.size() * sizeof(C))) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pi.proxy = str; str += pw.size();
+    }
+    if (!bw.empty()) {
+        if (!tt_poke_copy(str, bw.data(), bw.size() * sizeof(C))) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pi.bypass = str;
+    }
+    if (!tt_poke_copy(buf, &pi, sizeof pi)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *len = need;
     tt_set_last_error(0);
     return TRUE;
@@ -4029,8 +4035,9 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
     case IQ_H_OPT157: {
         DWORD old = *len; *len = 4;
         if (!buf || old < 4) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
-        if (!tt_mem_writable(buf, 4)) return fail0(ERROR_INVALID_PARAMETER);
-        DWORD z = 0; memcpy(buf, &z, 4); tt_set_last_error(0); return TRUE;
+        DWORD z = 0;
+        if (!tt_probe_poke_copy(buf, &z, 4)) return fail0(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(0); return TRUE;
     }
     case IQ_H_NOSUP: return fail0(50 /* ERROR_NOT_SUPPORTED */);
     case IQ_H_NOIMPL: return fail0(ERROR_CALL_NOT_IMPLEMENTED);
@@ -10799,10 +10806,10 @@ static WINAPI BOOL tt_FtpPutFileEx(HANDLE c, const WCHAR *local, const char *rem
  * IncrementUrlCacheHeaderData counts in */
 static WINAPI BOOL tt_GetUrlCacheHeaderData(DWORD idx, DWORD *out)
 {
-    if (idx >= 32 || !out || !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (idx >= 32 || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD v;
     { tt::ScopedLock lk(g_cache_mu); v = g_cache_header_data[idx]; }
-    memcpy(out, &v, sizeof v);
+    if (!tt_probe_poke_copy(out, &v, sizeof v)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetUrlCacheHeaderData(DWORD idx, DWORD value)
@@ -10817,9 +10824,8 @@ static WINAPI BOOL tt_SetUrlCacheHeaderData(DWORD idx, DWORD value)
  * InternetReadFileEx; like it, only the first buffer of a chain is used). A short write is a failure. */
 template <class C> static BOOL write_ex(HANDLE r, inet_buffers<C> *b)
 {
-    inet_buffers<C> in;
-    if (!b || !tt_mem_readable(b, sizeof in)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(&in, b, sizeof in);
+    inet_buffers<C> in{};
+    if (!b || !tt_peek_copy(&in, b, sizeof in)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (in.dwStructSize != sizeof in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD done = 0;
     if (!tt_InternetWriteFile(r, in.lpvBuffer, in.dwBufferLength, &done)) return FALSE;

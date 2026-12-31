@@ -194,13 +194,11 @@ bool gp::path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r)
 static WINAPI TT_NOSP GpStatus tt_GdipCreatePath(INT fill, GpPath **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    if (!gp_zero_out(out)) return InvalidParameter;
     GpPath *p = new (std::nothrow) GpPath();
-    if (!p) { *out = nullptr; return OutOfMemory; }
+    if (!p) return OutOfMemory;
     p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
-    gp_obj_reg(p, GP_KIND_PATH);
-    *out = p;
-    return Ok;
+    return gp_publish_obj(out, p, GP_KIND_PATH);
 }
 /* a valid type sequence: Bezier runs in threes, no figure that is only a trailing Start (Windows drops such data) */
 static bool types_valid(const BYTE *t, INT n)
@@ -258,29 +256,24 @@ static WINAPI TT_NOSP GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYT
         p->types[0] = (BYTE)((p->types[0] & ~PathPointTypePathTypeMask) | PathPointTypeStart);
         p->newfig = (p->types.back() & PathPointTypeCloseSubpath) != 0;
     }
-    gp_obj_reg(p, GP_KIND_PATH);
-    *out = p;
-    return Ok;
+    return gp_publish_obj(out, p, GP_KIND_PATH);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipCreatePath2I(const GpPoint *pts, const BYTE *types, INT n, INT fill, GpPath **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!pts || !types || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
-    if (n <= 0 || !gp_u32_mul(n, sizeof(GpPointF))) { *out = nullptr; return OutOfMemory; }
+    if (n <= 0 || !gp_u32_mul(n, sizeof(GpPointF))) { (void)gp_zero_out(out); return OutOfMemory; }
     if (!tt_probe_read_array(pts, (size_t)n, sizeof(*pts)) || !tt_mem_readable(types, (size_t)n)) return InvalidParameter;
     auto f = to_f_try(pts, n);
-    if (!f) { *out = nullptr; return OutOfMemory; }
+    if (!f) { (void)gp_zero_out(out); return OutOfMemory; }
     return tt_GdipCreatePath2(f.get(), types, n, fill, out);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipClonePath(GpPath *p, GpPath **out)
 {
-    if (!p || !out) return InvalidParameter;
-    if (!gp_valid(p, GP_KIND_PATH) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    if (!p || !out || !gp_valid(p, GP_KIND_PATH) || !gp_zero_out(out)) return InvalidParameter;
     GpPath *c = new (std::nothrow) GpPath(*p);
-    if (!c) { *out = nullptr; return OutOfMemory; }
-    gp_obj_reg(c, GP_KIND_PATH);
-    *out = c;
-    return Ok;
+    if (!c) return OutOfMemory;
+    return gp_publish_obj(out, c, GP_KIND_PATH);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipDeletePath(GpPath *p) { if (!gp_unreg(p, GP_KIND_PATH)) return InvalidParameter; delete p; return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipResetPath(GpPath *p)
@@ -1251,13 +1244,18 @@ struct GpPathIterator {
 static WINAPI TT_NOSP GpStatus tt_GdipCreatePathIter(GpPathIterator **out, GpPath *p)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || (p && !gp_valid(p, GP_KIND_PATH))) return InvalidParameter;
+    if ((p && !gp_valid(p, GP_KIND_PATH)) || !gp_zero_out(out)) return InvalidParameter;
     GpPathIterator *it = new (std::nothrow) GpPathIterator();
-    if (!it) { *out = nullptr; return OutOfMemory; }
-    if (p) { it->pts = p->pts; it->types = p->types; }   /* no path: an empty iterator */
-    gp_obj_reg(it, GP_KIND_PATHITER);
-    *out = it;
-    return Ok;
+    if (!it) return OutOfMemory;
+    if (p) {
+        if (!tt::try_vec_grow(it->pts, p->pts.size()) || !tt::try_vec_grow(it->types, p->types.size())) {
+            delete it;
+            return OutOfMemory;
+        }
+        it->pts = p->pts;
+        it->types = p->types;
+    }   /* no path: an empty iterator */
+    return gp_publish_obj(out, it, GP_KIND_PATHITER);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipDeletePathIter(GpPathIterator *it) { if (!gp_unreg(it, GP_KIND_PATHITER)) return InvalidParameter; delete it; return Ok; }
 static WINAPI TT_NOSP GpStatus tt_GdipPathIterGetCount(GpPathIterator *it, INT *n)

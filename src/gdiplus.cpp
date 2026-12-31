@@ -431,7 +431,7 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
         /* Windows: a black and white palette for 1 bpp, GDI+ halftone palette for 4 and 8 bpp */
         gp_default_palette(fmt, b->pal, b->palflags);
     }
-    *out = b;
+    if (!out || !tt_probe_poke_copy(out, &b, sizeof b)) { delete b; return InvalidParameter; }
     return Ok;
 }
 
@@ -686,7 +686,7 @@ GpStatus image_from_decoder(IWICBitmapDecoder_ *dec, GpBitmap **out)
     gp_read_props(dec, 0, b);
     if (n > 1) b->dec = dec;   /* for GdipImageSelectActiveFrame */
     else dec->Release();
-    *out = b;
+    if (!out || !tt_probe_poke_copy(out, &b, sizeof b)) { delete b; return InvalidParameter; }
     return Ok;
 }
 
@@ -835,7 +835,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     if (scan0 && !stride) return InvalidParameter;   /* Win11: zero stride with non-NULL scan0 leaves *out untouched */
-    *out = nullptr;
+    if (!gp_zero_out(out)) return InvalidParameter;
     if (w <= 0 || h <= 0) return InvalidParameter;
     if (scan0 && stride % 4) return InvalidParameter;
     if (scan0 && fmt == 0) fmt = PF_32bppARGB;   /* Win11 26100 (S127-WO-58): PixelFormatUndefined succeeds with caller scan0 */
@@ -853,7 +853,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     if (is_indexed(fmt)) {
         gp_default_palette(fmt, b->pal, b->palflags);
     }
-    *out = b;
+    if (!tt_probe_poke_copy(out, &b, sizeof b)) { delete b; return InvalidParameter; }
     return Ok;
 }
 
