@@ -553,7 +553,7 @@ static void ole32_repush_docs(void *p)
 static void ole32_drain_retired_docs(void)
 {
     if (!__atomic_load_n(&g_retired_docs, __ATOMIC_ACQUIRE)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_ole32_doc_drain_hook);
         return;
     }

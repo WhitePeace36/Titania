@@ -401,7 +401,8 @@ DWORD map_err(tt_http_err e)
 }
 bool post_job(whandle *h, std::function<void()> f, tt::UnwindUndo *disarm_on_push = nullptr)
 {
-    tt_undo_left();   /* a strand that a jump out of an inline callback left claimed (bug: no job of the request ran any more) */
+    if (disarm_on_push) tt_undo_left_below();
+    else tt_undo_left();   /* a strand that a jump out of an inline callback left claimed (bug: no job of the request ran any more) */
     pthread_mutex_lock(&h->mu);
     if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return false; }
     if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
@@ -1748,6 +1749,7 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
     };
     if (h->async && __atomic_load_n(&hp->writing, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }   /* run21 sweep330 q1440.write.asynchronous.* */
     if (h->async && tt_http_write_waits(h->req, n)) {   /* the job reads the program's buffer, which stays until WRITE_COMPLETE */
+        tt_undo_left();
         auto clear_writing = [](void *p) { if (p) __atomic_store_n(&static_cast<whandle *>(p)->writing, false, __ATOMIC_RELEASE); };
         tt::UnwindUndo wr_u(nullptr, clear_writing, /*at_end=*/true);
         {
@@ -1873,8 +1875,7 @@ struct WinHttpInlineStrand {
         tt_undo_left_below();
         void *st = tt_http_worker::inline_state_alloc();
         {
-            tt::NoStop ns;
-            pthread_mutex_lock(&h->mu);
+            tt::ScopedLock hlk(h->mu);
             if (!h->closing_worker) {
                 if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
                 if (h->worker) {
@@ -1893,7 +1894,6 @@ struct WinHttpInlineStrand {
                     ok = rc != 0;
                 }
             }
-            pthread_mutex_unlock(&h->mu);
         }
         if (st) tt_http_worker::inline_state_free(st);
     }
@@ -3268,27 +3268,55 @@ static WsAsyncUndo *g_wh_ws_retired = nullptr;
 static std::atomic<uint32_t> g_wh_ws_has_retired{ 0 };
 static void wh_drain_retired_ws(void);
 TT_RETIRE_DRAIN_HOOK(g_wh_ws_retire_hook, wh_drain_retired_ws)
+static void wh_repush_ws(void *arg)
+{
+    auto *list = static_cast<WsAsyncUndo *>(arg);
+    if (!list) return;
+    WsAsyncUndo *tail = list;
+    while (tail->next) tail = tail->next;
+    tt::PlainLock lk(g_wh_ws_retire_mu);
+    tail->next = g_wh_ws_retired;
+    g_wh_ws_retired = list;
+    g_wh_ws_has_retired.store(1u, std::memory_order_release);
+    tt_retire_drain_mark(&g_wh_ws_retire_hook);
+}
 static void wh_drain_retired_ws(void)
 {
     if (!g_wh_ws_has_retired.load(std::memory_order_acquire)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_wh_ws_retire_hook);
         return;
     }
+    tt::UnwindUndo repush_u(nullptr, wh_repush_ws, /*at_end=*/true);
     WsAsyncUndo *list = nullptr;
     {
         tt::ScopedLock lk(g_wh_ws_retire_mu);
         list = g_wh_ws_retired;
         g_wh_ws_retired = nullptr;
         g_wh_ws_has_retired.store(0u, std::memory_order_release);
+        repush_u.held(list);
     }
     while (list) {
         WsAsyncUndo *cur = list;
-        list = cur->next;
-        free(cur->f);
-        if (cur->hp) unref(cur->hp);
+        if (cur->f) {
+            char *f = nullptr;
+            { tt::NoStop ns; f = cur->f; cur->f = nullptr; }
+            free(f);
+        }
+        if (cur->hp) {
+            whandle *hp = nullptr;
+            { tt::NoStop ns; hp = cur->hp; cur->hp = nullptr; }
+            unref(hp);
+        }
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush_u.held(list);
+        }
         delete cur;
     }
+    repush_u.end();
 }
 static void ws_async_undo_at_end(void *arg)
 {

@@ -3949,7 +3949,7 @@ static void cb_drain_rescued(void)
                          !__atomic_load_n(&p.retired_nodes, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&p.retired_states, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&p.need_respawn, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_cb_rescue_hook);
         return;
     }

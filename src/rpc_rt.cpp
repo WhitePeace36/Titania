@@ -613,6 +613,7 @@ struct ConnState {
     Assoc *assoc = nullptr;
     void *conn_tok = nullptr;
     uint8_t *buf = nullptr;
+    bool assoc_last = false;
     ConnState *next_retired = nullptr;
 };
 static std::atomic<bool> g_dont_serialize_ctx{ false };
@@ -724,13 +725,26 @@ static void rpc_repush_conns(void *arg)
     g_has_retired_rpc.store(1u, std::memory_order_release);
     tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
 }
+static void rpc_repush_sctxs(void *arg)
+{
+    auto *list = static_cast<SCtx *>(arg);
+    if (!list) return;
+    SCtx *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt::PlainLock l(srv_lock);
+    tail->next_retired = g_retired_sctx;
+    g_retired_sctx = list;
+    g_has_retired_rpc.store(1u, std::memory_order_release);
+    tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
+}
 static void rpc_drain_retired_sctx(void)
 {
     if (!g_has_retired_rpc.load(std::memory_order_acquire)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_rpc_sctx_drain_hook);
         return;
     }
+    tt::UnwindUndo sctxs_u(nullptr, rpc_repush_sctxs, /*at_end=*/true);
     tt::UnwindUndo calls_u(nullptr, rpc_repush_calls, /*at_end=*/true);
     tt::UnwindUndo conns_u(nullptr, rpc_repush_conns, /*at_end=*/true);
     ServerCall *calls = nullptr;
@@ -747,20 +761,27 @@ static void rpc_drain_retired_sctx(void)
         g_has_retired_rpc.store(0u, std::memory_order_release);
         for (SCtx *it = sctxs; it; it = it->next_retired)
             g_live_sctx.erase(&it->h);
+        sctxs_u.held(sctxs);
         calls_u.held(calls);
         conns_u.held(conns);
     }
-    while (calls) {
-        ServerCall *call = calls;
+    while (sctxs) {
+        SCtx *cur = sctxs;
         {
             tt::NoStop ns;
-            calls = call->next_retired;
-            call->next_retired = nullptr;
-            calls_u.held(calls);
+            sctxs = cur->next_retired;
+            cur->next_retired = nullptr;
+            sctxs_u.held(sctxs);
         }
+        delete cur;
+    }
+    sctxs_u.end();
+    while (calls) {
+        ServerCall *call = calls;
         if (call->msg.Buffer && call->msg.Buffer != call->req_payload) {
-            rpc_buf_free(call->msg.Buffer);
-            call->msg.Buffer = nullptr;
+            void *b = nullptr;
+            { tt::NoStop ns; b = call->msg.Buffer; call->msg.Buffer = nullptr; }
+            rpc_buf_free(b);
         }
         if (call->published) {
             BindShard &s = bind_shard(&call->binding);
@@ -768,73 +789,96 @@ static void rpc_drain_retired_sctx(void)
             s.bindings.erase(&call->binding);
             call->published = false;
         }
-        LONG cur = __atomic_load_n(&call->binding.refs, __ATOMIC_ACQUIRE);
-        if (cur == 0 || __atomic_sub_fetch(&call->binding.refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        bool do_free = false;
+        {
+            tt::NoStop ns;
+            calls = call->next_retired;
+            call->next_retired = nullptr;
+            calls_u.held(calls);
+            LONG cur = __atomic_load_n(&call->binding.refs, __ATOMIC_ACQUIRE);
+            do_free = (cur == 0 || __atomic_sub_fetch(&call->binding.refs, 1, __ATOMIC_ACQ_REL) == 0);
+        }
+        if (do_free) {
             tt_rpcrt4_ext_binding_freed(&call->binding);
             delete call;
         }
     }
+    calls_u.end();
     while (conns) {
         ConnState *cs = conns;
+        if (cs->buf) {
+            uint8_t *b = nullptr;
+            { tt::NoStop ns; b = cs->buf; cs->buf = nullptr; }
+            tt_heap_free(b);
+        }
+        if (cs->conn_tok) {
+            void *tok = nullptr;
+            { tt::NoStop ns; tok = cs->conn_tok; cs->conn_tok = nullptr; }
+            tt_sec_release_pipe_token(tok);
+        }
+        if (cs->fd >= 0) {
+            int fd = -1;
+            { tt::NoStop ns; fd = cs->fd; cs->fd = -1; }
+            close(fd);
+        }
+        Assoc *a = cs->assoc;
+        if (a && !cs->assoc_last) {
+            std::string k = assoc_key(a->pid, a->id);
+            tt::ScopedLock l(srv_lock);
+            if (!--a->conns) {
+                if (assocs) assocs->erase(k);
+                cs->assoc_last = true;
+            } else {
+                cs->assoc = nullptr;
+            }
+        }
+        if (cs->assoc && cs->assoc_last) {
+            Assoc *la = cs->assoc;
+            bool has_rundown = false;
+            if (!tt_process_is_terminating()) {
+                for (auto &kv : la->ctxs) {
+                    if (kv.second && kv.second->rundown && kv.second->h.userContext) {
+                        has_rundown = true;
+                        break;
+                    }
+                }
+            }
+            bool spawned = false;
+            if (has_rundown) {
+                tt::Ref ho;
+                {
+                    tt::NoStop ns;
+                    DWORD err = 0;
+                    HANDLE t = tt_thread_create_internal(tt_rpc_get_server_stack_size(), assoc_end_thread, la, 0, nullptr, &err);
+                    if (t) {
+                        ho = tt::handle(t, TT_OBJ_THREAD);
+                        if (ho) tt_handle_close_if(t, ho.get());
+                        cs->assoc = nullptr;
+                        cs->assoc_last = false;
+                        spawned = true;
+                    }
+                }
+            }
+            if (!spawned) {
+                {
+                    tt::ScopedLock l(srv_lock);
+                    for (auto &kv : la->ctxs)
+                        if (kv.second) g_live_sctx.erase(&kv.second->h);
+                    cs->assoc = nullptr;
+                    cs->assoc_last = false;
+                }
+                for (auto &kv : la->ctxs) delete kv.second;
+                delete la;
+            }
+        }
         {
             tt::NoStop ns;
             conns = cs->next_retired;
             cs->next_retired = nullptr;
             conns_u.held(conns);
         }
-        if (cs->buf) { tt_heap_free(cs->buf); cs->buf = nullptr; }
-        if (cs->conn_tok) { tt_sec_release_pipe_token(cs->conn_tok); cs->conn_tok = nullptr; }
-        if (cs->fd >= 0) { close(cs->fd); cs->fd = -1; }
-        Assoc *a = cs->assoc;
-        cs->assoc = nullptr;
         delete cs;
-        if (a) {
-            bool last = false;
-            std::string k = assoc_key(a->pid, a->id);
-            {
-                tt::ScopedLock l(srv_lock);
-                last = !--a->conns;
-                if (last && assocs) assocs->erase(k);
-            }
-            if (last) {
-                bool has_rundown = false;
-                if (!tt_process_is_terminating()) {
-                    for (auto &kv : a->ctxs) {
-                        if (kv.second && kv.second->rundown && kv.second->h.userContext) {
-                            has_rundown = true;
-                            break;
-                        }
-                    }
-                }
-                bool spawned = false;
-                if (has_rundown) {
-                    DWORD err = 0;
-                    HANDLE t = tt_thread_create_internal(tt_rpc_get_server_stack_size(), assoc_end_thread, a, 0, nullptr, &err);
-                    if (t) {
-                        if (tt::Ref ho = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, ho.get());
-                        spawned = true;
-                    }
-                }
-                if (!spawned) {
-                    std::vector<SCtx *> list;
-                    for (auto &kv : a->ctxs) list.push_back(kv.second);
-                    a->ctxs.clear();
-                    {
-                        tt::ScopedLock l(srv_lock);
-                        for (SCtx *s : list) g_live_sctx.erase(&s->h);
-                    }
-                    for (SCtx *s : list) delete s;
-                    delete a;
-                }
-            }
-        }
     }
-    while (sctxs) {
-        SCtx *nx = sctxs->next_retired;
-        delete sctxs;
-        sctxs = nx;
-    }
-    calls_u.end();
     conns_u.end();
 }
 

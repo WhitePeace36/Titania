@@ -1910,7 +1910,7 @@ static void nc_notify_repush_list(void *arg)
 static void nc_notify_drain_retired(void)
 {
     if (!__atomic_load_n(&g_nc_notify_retired, __ATOMIC_ACQUIRE)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_nc_notify_drain_hook);
         return;
     }
@@ -1930,13 +1930,13 @@ static void nc_notify_drain_retired(void)
             repush_u.held(list);
         }
         bool erased_map = false;
-        if (reg->in_map) {
+        if (__atomic_load_n(&reg->in_map, __ATOMIC_ACQUIRE)) {
             tt::ScopedLock lk(nc_notify_lock);
             if (nc_notify_map) {
                 auto it = nc_notify_map->find(reg->ev_handle);
                 if (it != nc_notify_map->end() && it->second == reg) {
                     nc_notify_map->erase(it);
-                    reg->in_map = false;
+                    __atomic_store_n(&reg->in_map, false, __ATOMIC_RELEASE);
                     erased_map = true;
                 }
             }
@@ -2000,7 +2000,7 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
                 auto it = nc_notify_map->find(h);
                 if (it != nc_notify_map->end()) {
                     reg = it->second;
-                    reg->in_map = false;
+                    __atomic_store_n(&reg->in_map, false, __ATOMIC_RELEASE);
                     nc_notify_map->erase(it);
                 }
             }
@@ -2092,7 +2092,7 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
         tt::ScopedLock lk(nc_notify_lock);
         if (nc_notify_map && tt::try_hash_insert_probe(*nc_notify_map)) {
             __atomic_add_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL);
-            reg->in_map = true;
+            __atomic_store_n(&reg->in_map, true, __ATOMIC_RELEASE);
             (*nc_notify_map)[h] = reg;
             map_ok = true;
         }

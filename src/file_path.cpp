@@ -1607,7 +1607,7 @@ static void copy_state_repush_list(void *p)
 static void copy_state_drain_retired(void)
 {
     if (!__atomic_load_n(&g_retired_copies, __ATOMIC_ACQUIRE)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_copy_state_drain_hook);
         return;
     }

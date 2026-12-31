@@ -12265,11 +12265,13 @@ static WINAPI DWORD tt_HttpWebSocketReceive(void *h, void *buf, DWORD len, DWORD
     InetWsObj *ws = ws_acquire(h);
     if (!ws) return ERROR_INVALID_HANDLE;
     tt::UnwindUndo rx_u(nullptr, [](void *p) { if (p) tt_ws_recv_end(static_cast<tt_ws_conn *>(p)); }, /*at_end=*/true);
+    DWORD be = 0;
     {
         tt::NoStop ns;
-        if (DWORD be = tt_ws_recv_try_begin(ws->conn)) { ws_release(ws); return be; }
-        rx_u.held(ws->conn);
+        be = tt_ws_recv_try_begin(ws->conn);
+        if (!be) rx_u.held(ws->conn);
     }
+    if (be) { ws_release(ws); return be; }
     DWORD g = 0, t = 0;
     DWORD e = tt_ws_recv_frame(ws->conn, buf, len, &g, &t, true);
     {
