@@ -117,9 +117,9 @@ def main():
             if guard:
                 call_raw = ", ".join(a[1] for a in args)
                 if ret == "void":
-                    o.append(f"static VKT_WINAPI void tt_vk_{name}({decl}) {{ tt_nosuspend_enter(); tt_vk_special_{name}({call_raw}); tt_nosuspend_leave(); }}")
+                    o.append(f"static VKT_WINAPI __attribute__((no_stack_protector)) void tt_vk_{name}({decl}) {{ tt_nosuspend_enter(); tt_vk_special_{name}({call_raw}); tt_nosuspend_leave(); }}")
                 else:
-                    o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ tt_nosuspend_enter(); {ret} _r = tt_vk_special_{name}({call_raw}); tt_nosuspend_leave(); return _r; }}")
+                    o.append(f"static VKT_WINAPI __attribute__((no_stack_protector)) {ret} tt_vk_{name}({decl}) {{ tt_nosuspend_enter(); {ret} _r = tt_vk_special_{name}({call_raw}); tt_nosuspend_leave(); return _r; }}")
             continue
         call = ", ".join("NULL" if a[2] else a[1] for a in args)
         rv = "" if ret == "void" else "return "

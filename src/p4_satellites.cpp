@@ -48,6 +48,7 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/md5.h>
@@ -5438,11 +5439,19 @@ struct KrbCtx {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* one Sum or Finalize at a time */
     uint32_t crc = 0;
     EVP_MD_CTX *md = nullptr;       /* MD5; HMAC: the inner hash */
+    EVP_MD_CTX *md_scratch = nullptr;   /* HMAC: reusable finalize scratch ctx */
+    EVP_CIPHER_CTX *aes_cbc[2] = {};    /* AES: pre-keyed CBC ctxs ([0]=dec, [1]=enc) */
+    EVP_CIPHER_CTX *aes_ecb[2] = {};    /* AES: pre-keyed ECB ctxs ([0]=dec, [1]=enc) */
     uint8_t key[256] = {};          /* AES, RC4: the key, HMAC: the outer pad */
     ULONG key_len = 0;
     explicit KrbCtx(KrbCtxKind k) : kind(k) {}
     ~KrbCtx() {
         EVP_MD_CTX_free(md);
+        EVP_MD_CTX_free(md_scratch);
+        for (int i = 0; i < 2; i++) {
+            EVP_CIPHER_CTX_free(aes_cbc[i]);
+            EVP_CIPHER_CTX_free(aes_ecb[i]);
+        }
         OPENSSL_cleanse(key, sizeof key);
         pthread_mutex_destroy(&lock);
     }
@@ -5613,25 +5622,36 @@ static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
 {
     KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_HMAC);
     if (!c || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
-    EVP_MD_CTX *icopy = EVP_MD_CTX_new();
-    EVP_MD_CTX *outer = EVP_MD_CTX_new();
-    if (!icopy || !outer) {
-        EVP_MD_CTX_free(icopy);
-        EVP_MD_CTX_free(outer);
-        return (NTSTATUS)0xC0000017;
+    EVP_MD_CTX *work = nullptr;
+    bool ok = false;
+    {
+        tt::ScopedLock l(c->lock);
+        work = c->md_scratch;
+        c->md_scratch = nullptr;
+        if (work) ok = EVP_MD_CTX_copy_ex(work, c->md) == 1;
+    }
+    if (!work) {
+        work = EVP_MD_CTX_new();
+        if (!work) return (NTSTATUS)0xC0000017;
+        tt::ScopedLock l(c->lock);
+        ok = EVP_MD_CTX_copy_ex(work, c->md) == 1;
     }
     uint8_t inner_hash[20] = {};
     uint8_t digest[20] = {};
     unsigned int ilen = 20, dlen = 20;
-    bool ok;
-    { tt::ScopedLock l(c->lock); ok = EVP_MD_CTX_copy_ex(icopy, c->md) == 1; }
-    ok = ok && (EVP_DigestFinal_ex(icopy, inner_hash, &ilen) == 1) &&
-         (EVP_DigestInit_ex(outer, EVP_sha1(), nullptr) == 1) &&
-         (EVP_DigestUpdate(outer, c->key, 64) == 1) &&
-         (EVP_DigestUpdate(outer, inner_hash, ilen) == 1) &&
-         (EVP_DigestFinal_ex(outer, digest, &dlen) == 1);
-    EVP_MD_CTX_free(icopy);
-    EVP_MD_CTX_free(outer);
+    /* Reuse the same EVP_MD_CTX for inner finalization and outer SHA-1 pass. */
+    ok = ok && (EVP_DigestFinal_ex(work, inner_hash, &ilen) == 1) &&
+         (EVP_DigestInit_ex(work, EVP_sha1(), nullptr) == 1) &&
+         (EVP_DigestUpdate(work, c->key, 64) == 1) &&
+         (EVP_DigestUpdate(work, inner_hash, ilen) == 1) &&
+         (EVP_DigestFinal_ex(work, digest, &dlen) == 1);
+    if (ok) {
+        tt::ScopedLock l(c->lock);
+        if (!c->md_scratch) { c->md_scratch = work; work = nullptr; }
+    } else {
+        ERR_clear_error();
+    }
+    EVP_MD_CTX_free(work);
     if (!ok) return (NTSTATUS)0xC0000001;
     return tt_poke_copy(out, digest, 12) /* 96 bits */ ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
@@ -5645,12 +5665,7 @@ static WINAPI BOOLEAN krb_gen_random(BYTE *buf, ULONG len)
 }
 
 /* AES-128 / AES-256 RFC 3962 AES-CBC-CTS (CS3) */
-struct KrbAesCtx {
-    uint8_t key[32];
-    int key_len;
-    ~KrbAesCtx() { OPENSSL_cleanse(key, sizeof key); }
-};
-/* the key of an AES or RC4 context: a copy, so that a fault in the program's buffers leaves nothing held */
+/* the key of an RC4 context: a copy, so that a fault in the program's buffers leaves nothing held */
 static bool krb_key_get(void *ctx, KrbCtxKind k, uint8_t *key, size_t cap, ULONG *len)
 {
     KrbCtxPtr c = krb_ctx_get(ctx, k);
@@ -5670,42 +5685,77 @@ static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void 
     return krb_ctx_new(std::move(c), ctx);
 }
 
-static bool aes_ecb_block(const KrbAesCtx *c, const uint8_t in[16], uint8_t out[16], bool enc)
+/* Checkout/return pre-keyed AES EVP_CIPHER_CTX from KrbCtx without holding c->lock across guest access. */
+static EVP_CIPHER_CTX *krb_aes_take(KrbCtx *c, bool ecb_mode, bool enc, bool *reused, NTSTATUS *err)
 {
-    const EVP_CIPHER *ecb = (c->key_len == 32) ? EVP_aes_256_ecb() : EVP_aes_128_ecb();
-    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
-    if (!ec) return false;
-    int len1 = 0, len2 = 0;
-    bool ok = (EVP_CipherInit_ex(ec, ecb, nullptr, c->key, nullptr, enc ? 1 : 0) == 1) &&
-              (EVP_CIPHER_CTX_set_padding(ec, 0) == 1) &&
-              (EVP_CipherUpdate(ec, out, &len1, in, 16) == 1) &&
-              (EVP_CipherFinal_ex(ec, out + len1, &len2) == 1);
+    int dir = enc ? 1 : 0;
+    EVP_CIPHER_CTX *ec = nullptr;
+    {
+        tt::ScopedLock l(c->lock);
+        EVP_CIPHER_CTX *&slot = ecb_mode ? c->aes_ecb[dir] : c->aes_cbc[dir];
+        ec = slot;
+        slot = nullptr;
+    }
+    if (ec) { *reused = true; return ec; }
+    *reused = false;
+    ec = EVP_CIPHER_CTX_new();
+    if (!ec) { *err = (NTSTATUS)0xC0000017; return nullptr; }
+    const EVP_CIPHER *cipher = ecb_mode
+        ? ((c->key_len == 32) ? EVP_aes_256_ecb() : EVP_aes_128_ecb())
+        : ((c->key_len == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc());
+    static const uint8_t zero_iv[16] = {};
+    if (EVP_CipherInit_ex(ec, cipher, nullptr, c->key, ecb_mode ? nullptr : zero_iv, dir) != 1 ||
+        EVP_CIPHER_CTX_set_padding(ec, 0) != 1) {
+        EVP_CIPHER_CTX_free(ec);
+        ERR_clear_error();
+        *err = (NTSTATUS)0xC0000001;
+        return nullptr;
+    }
+    return ec;
+}
+static void krb_aes_put(KrbCtx *c, bool ecb_mode, bool enc, EVP_CIPHER_CTX *ec, bool ok)
+{
+    if (!ec) return;
+    if (ok) {
+        int dir = enc ? 1 : 0;
+        tt::ScopedLock l(c->lock);
+        EVP_CIPHER_CTX *&slot = ecb_mode ? c->aes_ecb[dir] : c->aes_cbc[dir];
+        if (!slot) { slot = ec; return; }
+    } else {
+        ERR_clear_error();
+    }
     EVP_CIPHER_CTX_free(ec);
-    return ok;
+}
+static inline bool aes_cbc_run(EVP_CIPHER_CTX *ec, bool reused, const uint8_t *in, int len, uint8_t *out)
+{
+    static const uint8_t zero_iv[16] = {};
+    if (reused && EVP_CipherInit_ex(ec, nullptr, nullptr, nullptr, zero_iv, -1) != 1) return false;
+    int outl = 0;
+    return EVP_CipherUpdate(ec, out, &outl, in, len) == 1 && outl == len;
+}
+static inline bool aes_ecb_block(EVP_CIPHER_CTX *ec, const uint8_t in[16], uint8_t out[16])
+{
+    int outl = 0;
+    return EVP_CipherUpdate(ec, out, &outl, in, 16) == 1 && outl == 16;
 }
 
 static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len, bool enc)
 {
-    KrbAesCtx key, *c = &key;
-    ULONG key_len = 0;
-    if (!krb_key_get(ctx, KRB_CTX_AES, key.key, sizeof key.key, &key_len) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
-    key.key_len = (int)key_len;
+    KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_AES);
+    if (!c || (c->key_len != 16 && c->key_len != 32) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG)))
+        return STATUS_INVALID_PARAMETER;
     if (in_len < 16 || in_len > (ULONG)INT32_MAX || !in || !out ||
         !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len))
         return STATUS_INVALID_PARAMETER;
-    const EVP_CIPHER *cbc = (c->key_len == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc();
-    uint8_t iv[16] = {};
     ULONG rem = in_len % 16u;
 
     if (rem == 0) {
-        EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
-        if (!ec) return (NTSTATUS)0xC0000017;
-        int len1 = 0, len2 = 0;
-        bool ok = (EVP_CipherInit_ex(ec, cbc, nullptr, c->key, iv, enc ? 1 : 0) == 1) &&
-                  (EVP_CIPHER_CTX_set_padding(ec, 0) == 1) &&
-                  (EVP_CipherUpdate(ec, out, &len1, in, (int)in_len) == 1) &&
-                  (EVP_CipherFinal_ex(ec, out + len1, &len2) == 1);
-        EVP_CIPHER_CTX_free(ec);
+        bool reused = false;
+        NTSTATUS err = STATUS_SUCCESS;
+        EVP_CIPHER_CTX *cbc = krb_aes_take(c.get(), false, enc, &reused, &err);
+        if (!cbc) return err;
+        bool ok = aes_cbc_run(cbc, reused, in, (int)in_len, out);
+        krb_aes_put(c.get(), false, enc, cbc, ok);
         if (!ok) return (NTSTATUS)0xC0000001;
         *out_len = in_len;
         return STATUS_SUCCESS;
@@ -5721,47 +5771,60 @@ static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BY
 
     if (full_prefix > 0) {
         if (!enc) memcpy(prev_c, in + full_prefix - 16, 16);
-        EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
-        if (!ec) return (NTSTATUS)0xC0000017;
-        int len1 = 0, len2 = 0;
-        bool ok = (EVP_CipherInit_ex(ec, cbc, nullptr, c->key, iv, enc ? 1 : 0) == 1) &&
-                  (EVP_CIPHER_CTX_set_padding(ec, 0) == 1) &&
-                  (EVP_CipherUpdate(ec, out, &len1, in, (int)full_prefix) == 1) &&
-                  (EVP_CipherFinal_ex(ec, out + len1, &len2) == 1);
-        EVP_CIPHER_CTX_free(ec);
+        bool reused = false;
+        NTSTATUS err = STATUS_SUCCESS;
+        EVP_CIPHER_CTX *cbc = krb_aes_take(c.get(), false, enc, &reused, &err);
+        if (!cbc) return err;
+        bool ok = aes_cbc_run(cbc, reused, in, (int)full_prefix, out);
+        krb_aes_put(c.get(), false, enc, cbc, ok);
         if (!ok) return (NTSTATUS)0xC0000001;
         if (enc) memcpy(prev_c, out + full_prefix - 16, 16);
     }
 
+    bool ecb_reused = false;
+    NTSTATUS err = STATUS_SUCCESS;
+    EVP_CIPHER_CTX *ecb = krb_aes_take(c.get(), true, enc, &ecb_reused, &err);
+    if (!ecb) return err;
+    bool ok = false;
     if (enc) {
         /* E_{n-1} = AES_ENC(P_{n-1} ^ prev_c) */
         uint8_t x1[16], e_prev[16];
         for (int i = 0; i < 16; i++) x1[i] = tail_prev[i] ^ prev_c[i];
-        if (!aes_ecb_block(c, x1, e_prev, true)) return (NTSTATUS)0xC0000001;
         /* C_{n-1} = AES_ENC(P_n_pad ^ E_{n-1}), C_n = E_{n-1}[0..rem) */
         uint8_t x2[16], c_prev[16];
-        for (int i = 0; i < 16; i++) x2[i] = tail_last[i] ^ e_prev[i];
-        if (!aes_ecb_block(c, x2, c_prev, true)) return (NTSTATUS)0xC0000001;
-        memcpy(out + full_prefix, c_prev, 16);
-        memcpy(out + full_prefix + 16, e_prev, rem);
+        ok = aes_ecb_block(ecb, x1, e_prev);
+        if (ok) {
+            for (int i = 0; i < 16; i++) x2[i] = tail_last[i] ^ e_prev[i];
+            ok = aes_ecb_block(ecb, x2, c_prev);
+        }
+        if (ok) {
+            memcpy(out + full_prefix, c_prev, 16);
+            memcpy(out + full_prefix + 16, e_prev, rem);
+        }
     } else {
         /* D_n = AES_DEC(C_{n-1}) = P_n_pad ^ E_{n-1} */
         uint8_t d_n[16];
-        if (!aes_ecb_block(c, tail_prev, d_n, false)) return (NTSTATUS)0xC0000001;
-        /* Reconstruct E_{n-1} = C_n || D_n[rem..16), and P_n = D_n[0..rem) ^ C_n */
-        uint8_t e_prev[16], p_last[16];
-        for (ULONG i = 0; i < rem; i++) {
-            e_prev[i] = tail_last[i];
-            p_last[i] = d_n[i] ^ tail_last[i];
+        ok = aes_ecb_block(ecb, tail_prev, d_n);
+        if (ok) {
+            /* Reconstruct E_{n-1} = C_n || D_n[rem..16), and P_n = D_n[0..rem) ^ C_n */
+            uint8_t e_prev[16], p_last[16];
+            for (ULONG i = 0; i < rem; i++) {
+                e_prev[i] = tail_last[i];
+                p_last[i] = d_n[i] ^ tail_last[i];
+            }
+            for (ULONG i = rem; i < 16; i++) e_prev[i] = d_n[i];
+            /* P_{n-1} = AES_DEC(E_{n-1}) ^ prev_c */
+            uint8_t p_prev[16];
+            ok = aes_ecb_block(ecb, e_prev, p_prev);
+            if (ok) {
+                for (int i = 0; i < 16; i++) p_prev[i] ^= prev_c[i];
+                memcpy(out + full_prefix, p_prev, 16);
+                memcpy(out + full_prefix + 16, p_last, rem);
+            }
         }
-        for (ULONG i = rem; i < 16; i++) e_prev[i] = d_n[i];
-        /* P_{n-1} = AES_DEC(E_{n-1}) ^ prev_c */
-        uint8_t p_prev[16];
-        if (!aes_ecb_block(c, e_prev, p_prev, false)) return (NTSTATUS)0xC0000001;
-        for (int i = 0; i < 16; i++) p_prev[i] ^= prev_c[i];
-        memcpy(out + full_prefix, p_prev, 16);
-        memcpy(out + full_prefix + 16, p_last, rem);
     }
+    krb_aes_put(c.get(), true, enc, ecb, ok);
+    if (!ok) return (NTSTATUS)0xC0000001;
     *out_len = in_len;
     return STATUS_SUCCESS;
 }

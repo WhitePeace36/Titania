@@ -7,6 +7,7 @@
 extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: shared leaf invariant-TSC QPC */
 }
+extern uint32_t tt_suspend_bias_epoch;     /* process.cpp: bumped around suspend_bias updates */
 
 /* Single-read coherent QPC / InterruptTime / UnbiasedInterruptTime snapshot (100 ns units).
  * Derives unbiased time from ONE biased read (tt_qpc_fast_100ns() + tt_tick_offset_100ns) minus
@@ -38,11 +39,11 @@ static inline tt_clock_sample tt_clock_sample_now(bool signed_bias = false)
     int64_t bias_ns = 0;
     uint64_t qpc = 0;
     for (int tries = 0; ; tries++) {
-        int64_t b1 = tt_suspend_bias_ns();
+        uint32_t ep1 = __atomic_load_n(&tt_suspend_bias_epoch, __ATOMIC_ACQUIRE);
         qpc = tt_qpc_fast_100ns();
-        int64_t b2 = tt_suspend_bias_ns();
-        bias_ns = b2;
-        if (__builtin_expect(b1 == b2 || tries >= 4, 1)) break;
+        bias_ns = tt_suspend_bias_ns();
+        uint32_t ep2 = __atomic_load_n(&tt_suspend_bias_epoch, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(ep1 == ep2 || tries >= 4, 1)) break;
     }
     uint64_t intr = qpc + tt_tick_offset_100ns;
     uint32_t rem;

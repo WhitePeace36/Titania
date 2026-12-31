@@ -27380,3 +27380,12 @@ src/d2d1_internal.h                    ^test_sib_ph1_d2d_1440\b
 src/d2d1_shaders.hlsl                  ^test_sib_ph1_d2d_1440\b
 src/d2d1_shaders.h                     ^test_sib_ph1_d2d_1440\b
 tests/test_sib_ph1_d2d_1440.c          ^test_sib_ph1_d2d_1440\b
+src/process.cpp                        ^test_sib_ph1_alc_krb_vk_1440\b
+src/util/clock_sync.h                  ^test_sib_ph1_alc_krb_vk_1440\b
+src/p4_satellites.cpp                  ^test_sib_ph1_alc_krb_vk_1440\b
+src/vulkan.cpp                         ^test_sib_ph1_alc_krb_vk_1440\b
+gen/gen_vulkan.py                      ^test_sib_ph1_alc_krb_vk_1440\b
+src/ws2_32.cpp                         ^test_sib_ph1_alc_krb_vk_1440\b
+src/ws2_32_ext.cpp                     ^test_sib_ph1_alc_krb_vk_1440\b
+src/ws2_32_internal.h                  ^test_sib_ph1_alc_krb_vk_1440\b
+tests/test_sib_ph1_alc_krb_vk_1440.c   ^test_sib_ph1_alc_krb_vk_1440\b

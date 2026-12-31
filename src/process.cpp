@@ -564,12 +564,15 @@ static WINAPI __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64
             __atomic_add_fetch(&tt_suspend_bias_epoch, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
         }
-        if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+        if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            if (seen != INT64_MIN)
+                __atomic_add_fetch(&tt_suspend_bias_epoch, 1u, __ATOMIC_RELEASE);
             return bias;
+        }
         /* CAS failed: seen now holds the current suspend_bias; re-check against it. */
     }
 }
-WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
+static inline __attribute__((always_inline, no_stack_protector)) int64_t suspend_bias_at_inline(int64_t mono_ns)
 {
     int64_t b = boot_ns();
     int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_ACQUIRE);
@@ -579,7 +582,8 @@ WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t
     }
     return suspend_bias_refresh(cached);
 }
-WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_MONOTONIC)); }
+WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_ns) { return suspend_bias_at_inline(mono_ns); }
+WINAPI __attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return suspend_bias_at_inline(clock_ns(CLOCK_MONOTONIC)); }
 
 /* ------------------------------------------------------------------ unicode */
 
