@@ -1791,15 +1791,31 @@ public:
         DrawInfoImpl *draw_info = nullptr;
         NodeRef(ID2D1TransformNode_ *n, tt::IUnknown *i, DrawInfoImpl *di = nullptr) : node(n), info(i), draw_info(di) {}
         void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+        {
+            auto *self = static_cast<NodeRef *>(p);
+            if (!self || tt_unwind_ending) return;
+            if (self->info || self->node) {
+                tt::UnwindUndo retry(self, destroy, false, true);
+                if (tt::IUnknown *i = self->info) {
+                    self->info = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    i->Release();
+                }
+                if (ID2D1TransformNode_ *n = self->node) {
+                    self->node = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    safe_guest_release(n);
+                }
+                retry.end();
+            }
+            delete self;
+        }
         void release()
         {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) destroy(this);
         }
-        ~NodeRef()
-        {
-            if (info) info->Release();
-            if (node) safe_guest_release(node);
-        }
+        ~NodeRef() = default;
     };
     struct NodePin {
         NodeRef *p;
@@ -2051,16 +2067,20 @@ public:
         if (!nr) return E_OUTOFMEMORY;
         info_pin.detach();
         tn_pin.detach();
-        bool conflict = false;
+        bool conflict = false, oom = false;
         {
             tt::ScopedLock l(mu_);
             if (single_) conflict = true;
             else {
                 for (auto *e : nodes_) if (e->node == tn) { conflict = true; break; }
-                if (!conflict) nodes_.push_back(nr);
+                if (!conflict) {
+                    if (tt::try_vec_grow(nodes_, nodes_.size() + 1u)) nodes_.push_back(nr);
+                    else oom = true;
+                }
             }
         }
         if (conflict) { nr->release(); return E_INVALIDARG; }
+        if (oom) { nr->release(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveNode(tt::IUnknown *u) override
@@ -2392,12 +2412,21 @@ public:
         }
         if (has_id) {
             tt::IUnknown *existing = nullptr;
+            bool oom = false;
             {
                 FLock l(dev_->factory);
-                auto [it, inserted] = dev_->resource_textures.emplace(id, rt);
-                if (inserted) rt->AddRef();
-                else { existing = it->second; existing->AddRef(); }
+                auto it = dev_->resource_textures.find(id);
+                if (it != dev_->resource_textures.end()) {
+                    existing = it->second;
+                    existing->AddRef();
+                } else if (tt::try_hash_insert_probe(dev_->resource_textures)) {
+                    dev_->resource_textures.emplace(id, rt);
+                    rt->AddRef();
+                } else {
+                    oom = true;
+                }
             }
+            if (oom) { rt->Release(); return E_OUTOFMEMORY; }
             if (existing) { rt->Release(); *out = existing; return S_OK; }
         }
         *out = rt;
@@ -3054,6 +3083,7 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
             return S_OK;
         }
     }
+    if (!tt::try_vec_grow(reg->list, reg->list.size() + 1u)) return E_OUTOFMEMORY;
     reg->list.push_back(std::move(cd));
     return S_OK;
 }
@@ -3743,6 +3773,7 @@ HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 in
         dirty_rect = { (float)out_r.left / (float)h.sx(), (float)out_r.top / (float)h.sy(), (float)out_r.right / (float)h.sx(), (float)out_r.bottom / (float)h.sy() };
     }
     FLock l(ce->dev->factory);
+    if (!tt::try_vec_grow(ce->dirty, ce->dirty.size() + 1u)) return E_OUTOFMEMORY;
     ce->dirty.push_back(dirty_rect);
     return S_OK;
 }

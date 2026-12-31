@@ -166,17 +166,21 @@ static pthread_mutex_t tls_retired_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t tls_retired_count;
 static int tls_module_count;
 static uint16_t dyn_tls_align[0xFFFF];   /* by index: the alignment its module had when it was loaded (untouched pages cost nothing) */
-static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
-{
-    using M = std::unordered_map<tt_thread *, std::vector<void **>>;
-    alignas(M) static unsigned char buf[sizeof(M)];
-    static auto *m = new (buf) M();
-    return *m;
-}
+struct tls_retired_node {
+    tt_thread *t;
+    void **arr;
+    tls_retired_node *next;
+};
+static tls_retired_node *tls_retired_head;
 static void tls_retire_push(tt_thread *t, void **old_arr)
 {
+    tls_retired_node *n = (tls_retired_node *)calloc(1, sizeof *n);
+    if (!n) return;
+    n->t = t;
+    n->arr = old_arr;
     pthread_mutex_lock(&tls_retired_lock);
-    tls_retired_map()[t].push_back(old_arr);
+    n->next = tls_retired_head;
+    tls_retired_head = n;
     __atomic_add_fetch(&tls_retired_count, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tls_retired_lock);
 }
@@ -8096,7 +8100,13 @@ std::vector<std::string> tt_dll_dirs_copy(void)
 {
     tt::LoaderScopedLock l;
     std::vector<std::string> out;
-    for (const user_dll_dir *d = user_dll_dirs; d; d = d->older) out.push_back(d->path);
+    for (const user_dll_dir *d = user_dll_dirs; d; d = d->older) {
+        std::string s;
+        if (d->path.size() && !tt::try_str_reserve(s, d->path.size())) break;
+        s.assign(d->path);
+        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+        out.push_back(std::move(s));
+    }
     return out;
 }
 bool tt_set_dll_dir_copy(std::string &out)
@@ -12403,30 +12413,28 @@ void tt_tls_unregister_module(tt_module *m)
 {
     if (!m || m->tls_index <= 0) return;
     int idx = m->tls_index;
-    std::vector<void *> freed_tls;
-    {
-        tt::ScopedWrLock tlk(tls_lock);
-        if (idx < tls_module_count && dyn_tls_modules && dyn_tls_modules[idx] == m) {
-            dyn_tls_modules[idx] = NULL;
-            for (;;) {
-                void *batch[64];
-                size_t nb = 0;
-                {
-                    tt::ScopedRdLock rlk(tt_threads_lock);
-                    for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
-                        if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
-                            batch[nb++] = t->tls_blocks[idx];
-                            t->tls_blocks[idx] = NULL;
-                        }
-                    }
+    bool unregistered = false;
+    for (;;) {
+        void *batch[64];
+        size_t nb = 0;
+        {
+            tt::ScopedWrLock tlk(tls_lock);
+            if (!unregistered) {
+                if (idx >= tls_module_count || !dyn_tls_modules || dyn_tls_modules[idx] != m) return;
+                dyn_tls_modules[idx] = NULL;
+                unregistered = true;
+            }
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
+                if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
+                    batch[nb++] = t->tls_blocks[idx];
+                    t->tls_blocks[idx] = NULL;
                 }
-                if (!nb) break;
-                freed_tls.insert(freed_tls.end(), batch, batch + nb);
-                if (nb < 64) break;
             }
         }
+        for (size_t i = 0; i < nb; i++) tls_free_block(batch[i]);
+        if (nb < 64) break;
     }
-    for (void *blk : freed_tls) tls_free_block(blk);
 }
 
 /* Reclaim a dead thread's static TLS blocks plus any pointer arrays retired while it ran. */
@@ -12435,7 +12443,7 @@ void tt_tls_free_thread(tt_thread *t)
     if (!t) return;
     void **blocks = NULL;
     int count = 0;
-    std::vector<void **> retired;
+    tls_retired_node *retired = NULL;
     {
         tt::ScopedRdLock tlk(tls_lock);
         blocks = t->tls_blocks;
@@ -12444,21 +12452,32 @@ void tt_tls_free_thread(tt_thread *t)
         t->tls_count = 0;
     }
     if (__builtin_expect(__atomic_load_n(&tls_retired_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        size_t dropped = 0;
         pthread_mutex_lock(&tls_retired_lock);
-        auto &rm = tls_retired_map();
-        auto it = rm.find(t);
-        if (it != rm.end()) {
-            retired = std::move(it->second);
-            __atomic_sub_fetch(&tls_retired_count, retired.size(), __ATOMIC_RELEASE);
-            rm.erase(it);
+        for (tls_retired_node **pp = &tls_retired_head; *pp; ) {
+            tls_retired_node *n = *pp;
+            if (n->t == t) {
+                *pp = n->next;
+                n->next = retired;
+                retired = n;
+                dropped++;
+            } else {
+                pp = &n->next;
+            }
         }
+        if (dropped) __atomic_sub_fetch(&tls_retired_count, dropped, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&tls_retired_lock);
     }
     if (blocks) {
         for (int i = 0; i < count; i++) if (blocks[i]) tls_free_block(blocks[i]);
         tt_heap_free(blocks);
     }
-    for (void **old_arr : retired) tt_heap_free(old_arr);
+    while (retired) {
+        tls_retired_node *n = retired;
+        retired = n->next;
+        tt_heap_free(n->arr);
+        free(n);
+    }
 }
 }
 
@@ -12986,6 +13005,7 @@ void tt_process_attach_all(void)
         __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
         for (tt_module *m = tt_modules; m; m = m->next) {
             if (module_dying(m) || (m->builtin && m->refcount <= 0)) continue;   /* (freed: the pin would load it again) */
+            if (!tt::try_vec_grow(snap, snap.size() + 1u)) break;
             module_ref(m);
             snap.push_back(m);
         }

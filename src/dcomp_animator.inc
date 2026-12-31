@@ -158,19 +158,47 @@ struct AnimatorWaitHandle {
     AnimatorWaitHandle *next = NULL;
 };
 AnimatorWaitHandle *retired_wait_handles = NULL;
+void animator_drain_retired_waits();
+TT_RETIRE_DRAIN_HOOK(g_dcomp_wait_drain_hook, animator_drain_retired_waits)
+void animator_repush_waits(void *p)
+{
+    auto *list = static_cast<AnimatorWaitHandle *>(p);
+    if (!list) return;
+    AnimatorWaitHandle *tail = list;
+    while (tail->next) tail = tail->next;
+    AnimatorWaitHandle *head = __atomic_load_n(&retired_wait_handles, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&retired_wait_handles, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_dcomp_wait_drain_hook);
+}
 void animator_drain_retired_waits()
 {
     if (__builtin_expect(__atomic_load_n(&retired_wait_handles, __ATOMIC_ACQUIRE) == NULL, 1)) return;
-    AnimatorWaitHandle *list = __atomic_exchange_n(&retired_wait_handles, (AnimatorWaitHandle *)NULL, __ATOMIC_ACQ_REL);
-    while (list) {
-        AnimatorWaitHandle *next = list->next;
-        if (list->h && list->obj) tt_handle_close_if(list->h, list->obj);
-        if (list->obj) tt_object_release(list->obj);
-        delete list;
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dcomp_wait_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush_u(nullptr, animator_repush_waits, /*at_end=*/true);
+    AnimatorWaitHandle *list = NULL;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_wait_handles, (AnimatorWaitHandle *)NULL, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
+    }
+    while (list) {
+        AnimatorWaitHandle *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = NULL;
+            repush_u.held(list);
+        }
+        if (cur->h && cur->obj) tt_handle_close_if(cur->h, cur->obj);
+        if (cur->obj) tt_object_release(cur->obj);
+        delete cur;
+    }
+    repush_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_dcomp_wait_drain_hook, animator_drain_retired_waits)
 /* at_end = true: strictly lock-free intrusive retire (no tt_handle_close/delete/ScopedLock). */
 void animator_retire_wait(void *p)
 {

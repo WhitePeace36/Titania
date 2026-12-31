@@ -4108,6 +4108,7 @@ public:
 };
 
 class ComPropCondition final : public tt::Com<ComPropCondition, IUIAutomationPropertyCondition_> {
+    LONG own_refs_ = 1;
     int prop_id_;
     VARIANT val_ = {};
     int flags_;
@@ -4117,7 +4118,23 @@ public:
         tt_VariantInit(&val_);
         tt_VariantCopy(&val_, &v);
     }
-    ~ComPropCondition() { tt_VariantClear(&val_); }
+    ~ComPropCondition() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ComPropCondition *>(p);
+        if (!self || tt_unwind_ending) return;
+        VARIANT v = self->val_;
+        tt_VariantInit(&self->val_);
+        delete self;
+        tt_VariantClear(&v);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;

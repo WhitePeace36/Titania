@@ -92,6 +92,7 @@ bool tt_ws2::post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     ws_post_fn fn = __atomic_load_n(&post_routine, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!fn, 1)) return tt_post_native(h, msg, wp, lp);
     tt::ScopedLock lk(post_lock);
+    if (!tt::try_deque_push_ok(post_queue)) return false;
     post_queue.push_back({ fn, h, msg, wp, lp });
     pthread_cond_signal(&post_cv);
     return true;
@@ -781,6 +782,10 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
         for (auto &e : g_rnr_svcs) {
             if (match_exact(e)) { e = std::move(rec); return 0; }
         }
+        if (!tt::try_vec_grow(g_rnr_svcs, g_rnr_svcs.size() + 1u)) {
+            set_wsa(WSAENOBUFS);
+            return SOCKET_ERROR;
+        }
         g_rnr_svcs.push_back(std::move(rec));
         return 0;
     }
@@ -811,13 +816,38 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
         return SOCKET_ERROR;
     }
     std::vector<RnrSvcEntry> found;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_rnr_svc_lock);
         for (const auto &e : g_rnr_svcs) {
-            if ((ns == 0 || e.ns == ns) && !memcmp(&e.type, g, sizeof(WS_GUID)) && !strcasecmp(e.name.c_str(), qname.c_str()))
-                found.push_back(e);
+            if ((ns == 0 || e.ns == ns) && !memcmp(&e.type, g, sizeof(WS_GUID)) && !strcasecmp(e.name.c_str(), qname.c_str())) {
+                RnrSvcEntry cp;
+                cp.ns = e.ns;
+                cp.type = e.type;
+                cp.display_hint = e.display_hint;
+                cp.version = e.version;
+                cp.time = e.time;
+                if ((e.name.size() && !tt::try_str_reserve(cp.name, e.name.size())) ||
+                    (e.comment.size() && !tt::try_str_reserve(cp.comment, e.comment.size())) ||
+                    (e.locale.size() && !tt::try_str_reserve(cp.locale, e.locale.size())) ||
+                    (e.machine.size() && !tt::try_str_reserve(cp.machine, e.machine.size())) ||
+                    (e.addrs.size() && !tt::try_vec_grow(cp.addrs, e.addrs.size())) ||
+                    (e.blob.size() && !tt::try_vec_grow(cp.blob, e.blob.size())) ||
+                    !tt::try_vec_grow(found, found.size() + 1u)) {
+                    oom = true;
+                    break;
+                }
+                cp.name = e.name;
+                cp.comment = e.comment;
+                cp.locale = e.locale;
+                cp.machine = e.machine;
+                cp.addrs = e.addrs;
+                cp.blob = e.blob;
+                found.push_back(std::move(cp));
+            }
         }
     }
+    if (oom) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     if (found.empty()) { set_wsa(ERROR_SERVICE_NOT_FOUND_); return SOCKET_ERROR; }
     auto add_aligned8 = [](size_t &acc, size_t add) -> bool {
         size_t s = 0, a = 0;
@@ -1331,31 +1361,47 @@ void tt_nsp_thread_gone(uint64_t serial)
 {
     if (!serial || !__atomic_load_n(&g_nsp_waiters_active, __ATOMIC_SEQ_CST)) return;
     std::vector<nsp_waiter *> cancel;
-    bool completing = false;
-    {
-        tt::ScopedLock lk(rnr_lock);
-        for (rnr_lookup *l : rnr_live) {
-            size_t wr = 0;
-            for (size_t i = 0; i < l->waiters.size(); i++) {
-                nsp_waiter *w = l->waiters[i];
-                if ((w->type == 2 || w->type == 3 || w->type == 4) && w->issuer_serial == serial)
-                    cancel.push_back(w);
-                else
-                    l->waiters[wr++] = w;
+    for (;;) {
+        cancel.clear();
+        nsp_waiter *one = nullptr;
+        bool completing = false;
+        bool more = false;
+        {
+            tt::ScopedLock lk(rnr_lock);
+            for (rnr_lookup *l : rnr_live) {
+                size_t wr = 0;
+                for (size_t i = 0; i < l->waiters.size(); i++) {
+                    nsp_waiter *w = l->waiters[i];
+                    if ((w->type == 2 || w->type == 3 || w->type == 4) && w->issuer_serial == serial) {
+                        if (tt::try_vec_grow(cancel, cancel.size() + 1u)) {
+                            cancel.push_back(w);
+                        } else if (cancel.empty() && !one) {
+                            one = w;
+                        } else {
+                            l->waiters[wr++] = w;
+                            more = true;
+                        }
+                    } else {
+                        l->waiters[wr++] = w;
+                    }
+                }
+                l->waiters.resize(wr);
             }
-            l->waiters.resize(wr);
+            if (!cancel.empty() || one) { g_nsp_completing.begin(); completing = true; }
         }
-        if (!cancel.empty()) { g_nsp_completing.begin(); completing = true; }
-    }
-    for (nsp_waiter *w : cancel) {
-        if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
-        nsp_waiter_complete(w, S_CANCELLED, WSA_OPERATION_ABORTED);
-        nsp_waiter_release(w);
-    }
-    {
-        tt::ScopedLock lk(rnr_lock);
-        if (completing) g_nsp_completing.end(&rnr_cv);
-        g_nsp_completing.wait(&rnr_cv, &rnr_lock);
+        auto drain_one = [](nsp_waiter *w) {
+            if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
+            nsp_waiter_complete(w, S_CANCELLED, WSA_OPERATION_ABORTED);
+            nsp_waiter_release(w);
+        };
+        if (one) drain_one(one);
+        for (nsp_waiter *w : cancel) drain_one(w);
+        {
+            tt::ScopedLock lk(rnr_lock);
+            if (completing) g_nsp_completing.end(&rnr_cv);
+            if (!more) g_nsp_completing.wait(&rnr_cv, &rnr_lock);
+        }
+        if (!more) break;
     }
 }
 /* WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE): the lookup's results changed -- for NLA, an address change.
@@ -1835,10 +1881,13 @@ static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
         if (!op) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         pthread_mutex_lock(&s->m);
         if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
+        if (!s->notes.push_back(op)) {
+            pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR;
+        }
         if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
+            s->notes.pop_back();
             pthread_mutex_unlock(&s->m); discard(op); return fault();
         }
-        s->notes.push_back(op);
         op_mark_busy(op);
         pthread_mutex_unlock(&s->m);
         set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;

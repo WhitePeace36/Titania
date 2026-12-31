@@ -3028,6 +3028,20 @@ static void mailslot_core_release(mailslot_core *c, bool plain = false)
 static void mailslot_drain_retired_sw(void);
 TT_RETIRE_DRAIN_HOOK(g_mailslot_sw_drain_hook, mailslot_drain_retired_sw)
 
+static void mailslot_repush_sw(void *p)
+{
+    auto *list = static_cast<mailslot_sync_wait *>(p);
+    if (!list) return;
+    mailslot_sync_wait *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock lk(g_mailslot_lock);
+        tail->next_retired = g_mailslot_retired_sw;
+        __atomic_store_n(&g_mailslot_retired_sw, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
+}
+
 static void mailslot_drain_retired_sw(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_mailslot_retired_sw, __ATOMIC_ACQUIRE), 1)) return;
@@ -3035,19 +3049,29 @@ static void mailslot_drain_retired_sw(void)
         tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
         return;
     }
+    tt::UnwindUndo repush_u(nullptr, mailslot_repush_sw, /*at_end=*/true);
     mailslot_sync_wait *list = nullptr;
     {
         tt::ScopedLock lk(g_mailslot_lock);
         list = g_mailslot_retired_sw;
         __atomic_store_n(&g_mailslot_retired_sw, (mailslot_sync_wait *)nullptr, __ATOMIC_RELEASE);
+        repush_u.held(list);
     }
     while (list) {
-        mailslot_sync_wait *nx = list->next_retired;
-        mailslot_core *drop = list->core;
-        delete list;
+        mailslot_sync_wait *cur = list;
+        mailslot_core *drop = nullptr;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            drop = cur->core;
+            cur->core = nullptr;
+            repush_u.held(list);
+        }
+        delete cur;
         if (drop) mailslot_core_release(drop);
-        list = nx;
     }
+    repush_u.end();
 }
 
 static int64_t ms_to_nt_timeout(DWORD ms)

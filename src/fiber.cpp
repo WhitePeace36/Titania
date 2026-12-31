@@ -357,7 +357,7 @@ static void conv_stack_erase_locked(size_t i)
     __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
 }
 
-static bool conv_fiber_register(tt_fiber *f, tt_thread *t, uintptr_t cur_sp)
+static bool conv_fiber_register(tt_fiber *f, tt_thread *t, uintptr_t cur_sp, tt_conv_stack **pre_e)
 {
     pthread_mutex_lock(&conv_fiber_lock);
     /* If this thread previously called ConvertFiberToThread on another thread's pthread stack
@@ -373,8 +373,12 @@ static bool conv_fiber_register(tt_fiber *f, tt_thread *t, uintptr_t cur_sp)
             return true;
         }
     }
-    tt_conv_stack *e = (tt_conv_stack *)calloc(1, sizeof *e);
-    if (!e) { pthread_mutex_unlock(&conv_fiber_lock); return false; }
+    if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1u)) {
+        pthread_mutex_unlock(&conv_fiber_lock);
+        return false;
+    }
+    tt_conv_stack *e = *pre_e;
+    *pre_e = nullptr;
     e->orig_serial = t->serial;
     e->fiber = f;
     e->dealloc = f->dealloc;
@@ -800,30 +804,56 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     if (current()) { tt_set_last_error(1280 /* ERROR_ALREADY_FIBER */); return NULL; }
     tt_fiber *f = fiber_alloc();
     if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    tt_conv_stack *pre_e = (tt_conv_stack *)calloc(1, sizeof *pre_e);
+    if (!pre_e) { fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    {
+        tt::ScopedLock l(conv_fiber_lock);
+        if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1u)) {
+            l.unlock();
+            free(pre_e); fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+        }
+    }
+    {
+        tt::ScopedLock l(live_fibers_lock);
+        if (!tt::try_hash_insert_probe(live_fibers)) {
+            l.unlock();
+            free(pre_e); fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+        }
+    }
     f->param = param; f->flags = flags; f->magic = FIBER_MAGIC;
     fiber_init_fx(f->fx);
     f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
-    f->actctx = tt_actctx_fiber_promote();
-    if (!f->actctx) {
-        fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
-    }
-    if (!live_fiber_add(f)) {
-        tt_actctx_fiber_demote();
-        fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
-    }
-    if (!conv_fiber_register(f, tt_current(), (uintptr_t)__builtin_frame_address(0))) {
-        live_fiber(f, true);
-        tt_actctx_fiber_demote();
-        fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
-    }
-    f->runner = tt_current();
-    TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
-    __atomic_fetch_or(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+    bool ok = false;
+    {
+        tt::NoSuspend ns;
+        f->actctx = tt_actctx_fiber_promote();
+        if (f->actctx) {
+            if (live_fiber_add(f)) {
+                if (conv_fiber_register(f, tt_current(), (uintptr_t)__builtin_frame_address(0), &pre_e)) {
+                    f->runner = tt_current();
+                    TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
+                    __atomic_fetch_or(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
 #if !TT_64
-    if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
-        __atomic_fetch_or((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+                    if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
+                        __atomic_fetch_or((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
 #endif
+                    ok = true;
+                } else {
+                    live_fiber(f, true);
+                    tt_actctx_fiber_demote();
+                    f->actctx = nullptr;
+                }
+            } else {
+                tt_actctx_fiber_demote();
+                f->actctx = nullptr;
+            }
+        }
+    }
+    if (pre_e) free(pre_e);
+    if (!ok) {
+        fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+    }
     return f;
 }
 static WINAPI void *tt_ConvertThreadToFiber(void *param) { return tt_ConvertThreadToFiberEx(param, 0); }
@@ -831,81 +861,90 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
 {
     tt_fiber *f = current();
     if (!f || !live_fiber(f, false)) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
-    tt_thread *t = tt_current();
     tt_conv_stack *new_e = nullptr;
     if (f->alloc_size) {
-        /* Allocate and register before mutating live_fibers/TEB so OOM cannot leak f->mem or corrupt fiber state. */
+        /* Allocate and reserve before mutating live_fibers/TEB so OOM cannot leak f->mem or corrupt fiber state. */
         new_e = (tt_conv_stack *)calloc(1, sizeof *new_e);
         if (!new_e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        new_e->borrower_serial = t->serial;
-        new_e->dealloc = f->mem;
-        new_e->stack_base = f->mem + f->alloc_size;
-        new_e->alloc_size = f->alloc_size;
+        tt::ScopedLock l(conv_fiber_lock);
+        if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1u)) {
+            l.unlock();
+            free(new_e); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
     }
+    bool not_live = false;
+    bool oom = false;
     {
         tt::NoSuspend ns;
-        if (new_e) {
+        tt_thread *t = tt_current();
+        if (f->alloc_size) {
+            /* Pre-publish borrowed CreateFiber stack under NoSuspend before erasing live_fibers/TEB
+             * so OOM on a concurrent conv_stacks growth leaves fiber state untouched. */
+            new_e->borrower_serial = t->serial;
+            new_e->dealloc = f->mem;
+            new_e->stack_base = f->mem + f->alloc_size;
+            new_e->alloc_size = f->alloc_size;
             pthread_mutex_lock(&conv_fiber_lock);
-            if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1)) {
-                pthread_mutex_unlock(&conv_fiber_lock);
-                free(new_e);
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
+            if (tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1u)) {
+                conv_stacks.push_back(new_e);
+                __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
+            } else {
+                oom = true;
             }
-            conv_stacks.push_back(new_e);
-            __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
             pthread_mutex_unlock(&conv_fiber_lock);
         }
-        if (!live_fiber(f, true)) {
-            if (new_e) {
+        if (!oom && !live_fiber(f, true)) {
+            not_live = true;
+            if (f->alloc_size) {
                 pthread_mutex_lock(&conv_fiber_lock);
                 for (size_t i = 0; i < conv_stacks.size(); i++) {
                     if (conv_stacks[i] == new_e) { conv_stack_erase_locked(i); break; }
                 }
                 pthread_mutex_unlock(&conv_fiber_lock);
-                free(new_e);
             }
-            tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */);
-            return FALSE;
         }
-        __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+        if (!oom && !not_live) {
+            __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
 #if !TT_64
-        if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
-            __atomic_fetch_and((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+            if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
+                __atomic_fetch_and((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
 #endif
-        TEB_FIELD(void *, TEB_FiberData) = NULL;
-    }
-    tt_actctx_fiber_demote();
-    f->actctx = nullptr;
-    tt_fiber_reclaim_parked(t);
-    if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
-        pthread_mutex_lock(&conv_fiber_lock);
-        for (auto &h : held_parks) if (h.fiber == f) h.fiber = nullptr;
-        pthread_mutex_unlock(&conv_fiber_lock);
-    }
-    if (!f->alloc_size) {
-        pthread_mutex_lock(&conv_fiber_lock);
-        tt_conv_stack *e = f->conv;
-        f->conv = nullptr;
-        if (e) {
-            if (e->orig_serial == t->serial) {
-                /* Converting our own thread's fiber back to a plain thread on our own stack. */
-                for (size_t i = 0; i < conv_stacks.size(); i++) {
-                    if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
-                }
-                free(e);
-            } else {
-                /* Running on ANOTHER thread's pthread stack or an adopted CreateFiber stack:
-                 * NEVER wake e->park or munmap while executing on this stack! Record this thread
-                 * as the borrower so release happens only after leaving this stack at exit. */
-                e->fiber = nullptr;
-                e->borrower_serial = t->serial;
+            TEB_FIELD(void *, TEB_FiberData) = NULL;
+            tt_actctx_fiber_demote();
+            f->actctx = nullptr;
+            tt_fiber_reclaim_parked(t);
+            if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
+                pthread_mutex_lock(&conv_fiber_lock);
+                for (auto &h : held_parks) if (h.fiber == f) h.fiber = nullptr;
+                pthread_mutex_unlock(&conv_fiber_lock);
             }
+            if (!f->alloc_size) {
+                pthread_mutex_lock(&conv_fiber_lock);
+                tt_conv_stack *e = f->conv;
+                f->conv = nullptr;
+                if (e) {
+                    if (e->orig_serial == t->serial) {
+                        /* Converting our own thread's fiber back to a plain thread on our own stack. */
+                        for (size_t i = 0; i < conv_stacks.size(); i++) {
+                            if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+                        }
+                        free(e);
+                    } else {
+                        /* Running on ANOTHER thread's pthread stack or an adopted CreateFiber stack:
+                         * NEVER wake e->park or munmap while executing on this stack! Record this thread
+                         * as the borrower so release happens only after leaving this stack at exit. */
+                        e->fiber = nullptr;
+                        e->borrower_serial = t->serial;
+                    }
+                }
+                pthread_mutex_unlock(&conv_fiber_lock);
+            }
+            tt::kill_magic(f->magic);
+            fiber_free(f);
         }
-        pthread_mutex_unlock(&conv_fiber_lock);
     }
-    tt::kill_magic(f->magic);
-    fiber_free(f);
+    if (oom) { free(new_e); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (not_live) { free(new_e); tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_IsThreadAFiber(void)

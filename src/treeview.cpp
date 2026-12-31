@@ -231,14 +231,18 @@ struct treeview : tt::ctl_base {
     treeview *next_retired = nullptr;
 };
 treeview *g_tv_retired_head = nullptr;
+void tv_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_tv_drain_hook, tv_drain_retired)
 void tv_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_tv_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_tv_drain_hook);
+        return;
+    }
     treeview *list = __atomic_exchange_n(&g_tv_retired_head, (treeview *)nullptr, __ATOMIC_ACQ_REL);
     while (list) { treeview *nx = list->next_retired; delete list; list = nx; }
 }
-TT_RETIRE_DRAIN_HOOK(g_tv_drain_hook, tv_drain_retired)
 void tv_retire(treeview *t)
 {
     treeview *h = __atomic_load_n(&g_tv_retired_head, __ATOMIC_RELAXED);

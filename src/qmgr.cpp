@@ -400,11 +400,30 @@ struct NotifyRef {
     {
         api<LONG (WINAPI *)(const GUID *, void **)>("ole32", "CoGetObjectContext")(&IID_IContextCallback_, (void **)&home);
     }
-    ~NotifyRef()
+    [[gnu::noinline, gnu::cold]] static void destroy(void *arg)
     {
-        if (home) home->Release();
-        if (p) tt::com_release_safe(p);
+        auto *self = static_cast<NotifyRef *>(arg);
+        if (!self || tt_unwind_ending) return;
+        if (self->home || self->p) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IContextCallback_ *h = self->home) {
+                self->home = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                h->Release();
+            }
+            if (IUnknown *u = self->p) {
+                self->p = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(u);
+            }
+            retry.end();
+        }
+        delete self;
     }
+    struct Deleter {
+        void operator()(NotifyRef *nr) const noexcept { destroy(nr); }
+    };
+    ~NotifyRef() = default;
 };
 
 struct FileData {
@@ -1594,8 +1613,8 @@ public:
                 tt::com_release_safe(Val);
                 return E_OUTOFMEMORY;
             }
-            fresh = tt::try_wrap_shared<NotifyRef>(raw_nr);
-            if (!fresh) return E_OUTOFMEMORY; /* try_wrap_shared deletes raw_nr -> ~NotifyRef releases Val */
+            fresh = tt::try_wrap_shared<NotifyRef>(raw_nr, NotifyRef::Deleter{});
+            if (!fresh) return E_OUTOFMEMORY; /* try_wrap_shared runs NotifyRef::destroy(raw_nr) -> releases home & Val */
         }
         std::shared_ptr<NotifyRef> old;
         bool bad = false;

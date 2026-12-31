@@ -773,17 +773,29 @@ static HRESULT set_result_bool(VARIANT *res, VARIANT_BOOL val)
 /* ------------------------------------------------------------------ IEnumVARIANT over dispatch snapshot */
 
 class VariantEnum final : public tt::Com<VariantEnum, IEnumVARIANT_> {
+    LONG own_refs_ = 1;
     std::vector<VARIANT> items_;
     size_t pos_ = 0;
 public:
     explicit VariantEnum(std::vector<VARIANT> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
-    ~VariantEnum()
+    ~VariantEnum() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        while (!items_.empty()) {
-            VARIANT v = items_.back();
-            items_.pop_back();
-            if (!tt_unwind_ending) tt_VariantClear(&v);
+        auto *self = static_cast<VariantEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            drain_variant_vec(&self->items_);
+            retry.end();
         }
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     static void drain_variant_vec(std::vector<VARIANT> *v)

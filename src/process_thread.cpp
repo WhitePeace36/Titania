@@ -1964,7 +1964,11 @@ void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed)
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 bool known = t->finished;
                 for (size_t i = 0; i < done && !known; i++) known = ts[i].t == t;
-                if (!known) { tt_thread_ref(t); ts.push_back({ t, 0, false }); }
+                if (!known) {
+                    if (!tt::try_vec_grow(ts, ts.size() + 1u)) break;
+                    tt_thread_ref(t);
+                    ts.push_back({ t, 0, false });
+                }
             }
         }
         if (resume || ts.size() == done) break;
@@ -1986,7 +1990,9 @@ void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed)
     if (!resume && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);   /* (as suspend_thread) */
     extern bool tt_spawn_main_try_resume(void);
     for (const item &x : ts) {
-        if (resume && (resume_thread(x.t) || (x.t == main_thread && tt_spawn_main_try_resume())) && resumed) resumed->push_back(tt_thread_id(x.t));
+        if (resume && (resume_thread(x.t) || (x.t == main_thread && tt_spawn_main_try_resume())) && resumed &&
+            tt::try_vec_grow(*resumed, resumed->size() + 1u))
+            resumed->push_back(tt_thread_id(x.t));
         tt_thread_unref(x.t);
     }
 }

@@ -172,11 +172,34 @@ static void sd_drain_frames_rearming(void *vp)
     }
 }
 static ServiceDomainSlot *g_sd_retired_slots = nullptr;
+static ServiceDomainFrame *g_sd_plain_frames = nullptr;
 static void sd_retire_slot(ServiceDomainSlot *s)
 {
     ServiceDomainSlot *head = __atomic_load_n(&g_sd_retired_slots, __ATOMIC_RELAXED);
     do { s->next = head; }
     while (!__atomic_compare_exchange_n(&g_sd_retired_slots, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sd_tls_drain_hook);
+}
+static void sd_repush_retired_slots(void *p)
+{
+    auto *list = static_cast<ServiceDomainSlot *>(p);
+    if (!list) return;
+    ServiceDomainSlot *tail = list;
+    while (tail->next) tail = tail->next;
+    ServiceDomainSlot *head = __atomic_load_n(&g_sd_retired_slots, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_sd_retired_slots, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_sd_tls_drain_hook);
+}
+static void sd_repush_plain_frames(void *p)
+{
+    auto *list = static_cast<ServiceDomainFrame *>(p);
+    if (!list) return;
+    ServiceDomainFrame *tail = list;
+    while (tail->prev) tail = tail->prev;
+    ServiceDomainFrame *head = __atomic_load_n(&g_sd_plain_frames, __ATOMIC_RELAXED);
+    do { tail->prev = head; }
+    while (!__atomic_compare_exchange_n(&g_sd_plain_frames, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_sd_tls_drain_hook);
 }
 static void sd_drain_retired_slots(void)
@@ -186,58 +209,85 @@ static void sd_drain_retired_slots(void)
         tt_retire_drain_mark(&g_sd_tls_drain_hook);
         return;
     }
-    ServiceDomainSlot *list = __atomic_exchange_n(&g_sd_retired_slots, (ServiceDomainSlot *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        ServiceDomainSlot *nx = list->next;
-        if (list->owner) tt_thread_unref(list->owner);
-        delete list;
-        list = nx;
+    tt::UnwindUndo repush_u(nullptr, sd_repush_retired_slots, /*at_end=*/true);
+    ServiceDomainSlot *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_sd_retired_slots, (ServiceDomainSlot *)nullptr, __ATOMIC_ACQ_REL);
+        repush_u.held(list);
     }
+    while (list) {
+        ServiceDomainSlot *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush_u.held(list);
+        }
+        if (cur->owner) tt_thread_unref(cur->owner);
+        delete cur;
+    }
+    repush_u.end();
 }
 /* 100% host-only drain hook: moves dead threads' config frames onto g_sd_deferred_frames in one lock. */
 static void sd_tls_drain_hook(void)
 {
     sd_drain_retired_slots();
-    if (__builtin_expect(!__atomic_load_n(&g_sd_tls_head, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&g_sd_tls_head, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_sd_plain_frames, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
         tt_retire_drain_mark(&g_sd_tls_drain_hook);
         return;
     }
-    for (;;) {
-        tt_thread *unrefs[32];
-        int nunref = 0;
-        ServiceDomainSlot *dead_slots = nullptr;
-        ServiceDomainFrame *free_frames = nullptr;
-        bool more = false;
-        bool any_live = false;
-        {
-            tt::ScopedLock l(g_sd_tls_lock);
-            for (ServiceDomainSlot *s = g_sd_tls_head; s; ) {
-                ServiceDomainSlot *nx = s->next;
-                if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
-                    if (nunref == 32) { more = true; break; }
-                    if (s->prev) s->prev->next = s->next; else g_sd_tls_head = s->next;
-                    if (s->next) s->next->prev = s->prev;
-                    s->prev = nullptr;
-                    unrefs[nunref++] = s->owner;
-                    s->owner = nullptr;
-                    sd_retire_frames_locked(s->top, free_frames);
-                    s->top = nullptr;
-                    s->next = dead_slots;
-                    dead_slots = s;
-                }
-                s = nx;
+    tt::UnwindUndo repush_slots(nullptr, sd_repush_retired_slots, /*at_end=*/true);
+    tt::UnwindUndo repush_frames(nullptr, sd_repush_plain_frames, /*at_end=*/true);
+    ServiceDomainSlot *dead_slots = nullptr;
+    ServiceDomainFrame *free_frames = nullptr;
+    bool any_live = false;
+    {
+        tt::ScopedLock l(g_sd_tls_lock);
+        free_frames = __atomic_exchange_n(&g_sd_plain_frames, (ServiceDomainFrame *)nullptr, __ATOMIC_ACQ_REL);
+        for (ServiceDomainSlot *s = g_sd_tls_head; s; ) {
+            ServiceDomainSlot *nx = s->next;
+            if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
+                if (s->prev) s->prev->next = s->next; else g_sd_tls_head = s->next;
+                if (s->next) s->next->prev = s->prev;
+                s->prev = nullptr;
+                sd_retire_frames_locked(s->top, free_frames);
+                s->top = nullptr;
+                s->next = dead_slots;
+                dead_slots = s;
             }
-            any_live = (g_sd_tls_head != nullptr);
+            s = nx;
         }
-        for (int i = 0; i < nunref; i++) tt_thread_unref(unrefs[i]);
-        while (dead_slots) { ServiceDomainSlot *s = dead_slots; dead_slots = s->next; delete s; }
-        sd_free_plain_frames(free_frames);
-        if (!more) {
-            if (any_live) tt_retire_drain_mark(&g_sd_tls_drain_hook);
-            break;
-        }
+        any_live = (g_sd_tls_head != nullptr);
+        repush_slots.held(dead_slots);
+        repush_frames.held(free_frames);
     }
+    while (dead_slots) {
+        ServiceDomainSlot *cur = dead_slots;
+        {
+            tt::NoStop ns;
+            dead_slots = cur->next;
+            cur->next = nullptr;
+            repush_slots.held(dead_slots);
+        }
+        if (cur->owner) tt_thread_unref(cur->owner);
+        delete cur;
+    }
+    repush_slots.end();
+    while (free_frames) {
+        ServiceDomainFrame *cur = free_frames;
+        {
+            tt::NoStop ns;
+            free_frames = cur->prev;
+            cur->prev = nullptr;
+            repush_frames.held(free_frames);
+        }
+        cur->release();
+    }
+    repush_frames.end();
+    if (any_live) tt_retire_drain_mark(&g_sd_tls_drain_hook);
 }
 static void sd_drain_deferred(void)
 {

@@ -289,6 +289,11 @@ struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *paren
     ww->popup_no_input = no_input;
     ww->decorated = false;
     tt_wl_lock();
+    if (!tt::try_vec_grow(all_popups, all_popups.size() + 1u)) {
+        tt_wl_unlock();
+        tt_wl_destroy(ww);
+        return NULL;
+    }
     ww->parent = (parent && parent != ww && parent->win && !popup_parent_cycles(ww, parent)) ? parent : NULL;
     all_popups.push_back(ww);
     tt_wl_unlock();

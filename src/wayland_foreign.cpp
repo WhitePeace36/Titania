@@ -3,6 +3,7 @@
 #include "util/fnv1a.h"
 #include "util/keep_errno.h"
 #include "util/readlink_str.h"
+#include "util/try_alloc.h"
 #include <sys/vfs.h>
 #include <linux/magic.h>
 
@@ -13,7 +14,9 @@ static void dmabuf_format(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f) { 
 static void dmabuf_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f, uint32_t hi, uint32_t lo)
 {
     (void)d; (void)z;
-    tt_wl_lock(); dmabuf_mods.push_back({ f, ((uint64_t)hi << 32) | lo }); tt_wl_unlock();
+    tt_wl_lock();
+    if (tt::try_vec_grow(dmabuf_mods, dmabuf_mods.size() + 1u)) dmabuf_mods.push_back({ f, ((uint64_t)hi << 32) | lo });
+    tt_wl_unlock();
 }
 const struct zwp_linux_dmabuf_v1_listener tt_wl::dmabuf_listener = { dmabuf_format, dmabuf_modifier };
 
@@ -60,7 +63,7 @@ static void dfb_tranche_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *o)
         bool have = false;
         for (const tt_dmabuf_fmt &p : f->pending) if (p.format == e.format && p.modifier == e.modifier) { have = true; break; }
         e.flags = (f->tranche_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) ? XPF_SCANOUT : 0;
-        if (!have) f->pending.push_back(e);
+        if (!have && tt::try_vec_grow(f->pending, f->pending.size() + 1u)) f->pending.push_back(e);
     }
     f->tranche.clear(); f->tranche_flags = 0;
     tt_wl_unlock();
@@ -75,7 +78,7 @@ static void dfb_tranche_formats(void *d, struct zwp_linux_dmabuf_feedback_v1 *o,
         tt_dmabuf_fmt e = {};
         memcpy(&e.format, (const char *)f->table + (size_t)k * 16, 4);
         memcpy(&e.modifier, (const char *)f->table + (size_t)k * 16 + 8, 8);
-        f->tranche.push_back(e);
+        if (tt::try_vec_grow(f->tranche, f->tranche.size() + 1u)) f->tranche.push_back(e);
     }
     tt_wl_unlock();
 }
@@ -525,6 +528,13 @@ struct tt_wl_embed *tt_wl_embed_create(void)
     wl_surface_set_input_region(e->surface, none);
     wl_region_destroy(none);
     if (wl.viewporter) e->vp = wp_viewporter_get_viewport(wl.viewporter, e->surface);
+    if (!tt::try_vec_grow(wl_embeds, wl_embeds.size() + 1u)) {
+        if (e->vp) wp_viewport_destroy(e->vp);
+        wl_surface_destroy(e->surface);
+        tt_wl_unlock();
+        delete e;
+        return NULL;
+    }
     wl_embeds.push_back(e);
     tt_wl_unlock();
     flush();

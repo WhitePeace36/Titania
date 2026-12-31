@@ -33,7 +33,11 @@ void tt_wl_defer_delete(void (*fn)(void *), void *p)
 {
     if (!fn || !p) return;
     tt_wl_lock();
-    if (!wl.ok) { tt_wl_unlock(); fn(p); return; }
+    if (!wl.ok || !tt::try_vec_grow(deferred_deletes, deferred_deletes.size() + 1u)) {
+        tt_wl_unlock();
+        fn(p);
+        return;
+    }
     deferred_deletes.push_back({ fn, p });
     __atomic_add_fetch(&deferred_count, 1, __ATOMIC_RELEASE);
     tt_wl_unlock();

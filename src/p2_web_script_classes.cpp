@@ -9414,9 +9414,15 @@ public:
         if (ext_caller_ && probe_com_ptr(ext_caller_)) guest_addref(ext_caller_);
         else ext_caller_ = nullptr;
     }
-    ~ScriptCallerSP()
+    ~ScriptCallerSP() = default;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        guest_release(ext_caller_);
+        auto *self = static_cast<ScriptCallerSP *>(p);
+        if (!self || tt_unwind_ending) return;
+        IServiceProvider_ *ext = self->ext_caller_;
+        self->ext_caller_ = nullptr;
+        delete self;
+        if (ext) guest_release(ext);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -9432,7 +9438,12 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) destroy(this);
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) override
     {
         if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;

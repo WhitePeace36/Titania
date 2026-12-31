@@ -2424,6 +2424,11 @@ class DsQueue final : public IDStorageQueue2 {
         DsQueue *q = static_cast<DsQueue *>(arg);
         tt::UnwindUndo entry_end(q, worker_entry_unwind_end, /*at_end=*/true);
         tt::UnwindUndo entry_seh(q, worker_entry_unwind_seh, /*at_end=*/false);
+        tt::UnwindUndo pin_undo(nullptr, [](void *p) { if (p) tt_pin_drop(p); }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            if (tt_pin_add(&q->worker_tid_)) pin_undo.held(&q->worker_tid_);
+        }
         const pid_t tid = (pid_t)syscall(SYS_gettid);
         {
             tt::ScopedLock l(q->lock_);
@@ -2439,6 +2444,8 @@ class DsQueue final : public IDStorageQueue2 {
                 q->worker_tid_ = 0;
                 pthread_cond_broadcast(&q->cv_);
             }
+            tt_pin_drop(&q->worker_tid_);
+            pin_undo.end();
             entry_seh.end();
             entry_end.end();
             if (__atomic_sub_fetch(&q->alive_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -2717,17 +2724,30 @@ private:
     };
 public:
 
+    static void join_closer_undo(void *p)
+    {
+        auto *q = static_cast<DsQueue *>(p);
+        if (!q) return;
+        tt::PlainLock l(q->lock_);
+        q->closer_tid_ = 0;
+        pthread_cond_broadcast(&q->cv_);
+    }
+
     void join_worker()
     {
+        tt_undo_left();
+        if (tt_pin_count(&worker_tid_)) return;
         const pid_t me = (pid_t)syscall(SYS_gettid);
+        tt::UnwindUndo closer_undo(nullptr, join_closer_undo, /*at_end=*/true);
         HANDLE th = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (worker_tid_ && worker_tid_ == me) return;
+            if (tt_pin_count(&worker_tid_)) return;
             while (worker_started_ && !worker_done_ && !tt_process_is_shutting_down()) {
-                if (worker_tid_ && worker_tid_ == me) return;
-                if (!closer_tid_ || tt_thread_tid_stopped(closer_tid_, false)) {
+                if (tt_pin_count(&worker_tid_)) return;
+                if (!closer_tid_) {
                     closer_tid_ = me;
+                    closer_undo.held(this);
                     th = worker_thread_;
                     break;
                 }
@@ -2753,6 +2773,7 @@ public:
                     closer_tid_ = 0;
                     pthread_cond_broadcast(&cv_);
                 }
+                closer_undo.end();
             }
             if (close_th) tt_handle_close_if(close_th, close_th_obj);
             if (close_th_obj) tt_object_release(close_th_obj);

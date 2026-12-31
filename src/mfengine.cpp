@@ -378,7 +378,7 @@ public:
     UINT out_format_ = 0, category_ = 0, role_ = 1 /* eMultimedia */;
     /* HTML media element state */
     bool shutdown_ = false, worker_done_ = false, worker_unwound_ = false;
-    DWORD worker_tid_ = 0;
+    uint8_t worker_pin_ = 0;
     std::u16string url_;
     bool have_url_ = false;
     tt_mf_ifaces::ComRef<IMFByteStream_> *bytes_ = nullptr;
@@ -677,6 +677,7 @@ public:
         /* at_end=true: no TEB/TLS/guest COM or delete here; wake wait_worker(), and on thread end
          * (!worker_unwound_) drop worker's ref if >1 so app's Release() frees Engine. */
         tt_mutex_lock_plain(&e->lock_);
+        tt_pin_drop(&e->worker_pin_);
         if (!e->worker_done_) {
             if (!__atomic_load_n(&e->worker_unwound_, __ATOMIC_ACQUIRE)) {
                 LONG cur = __atomic_load_n(&e->refs_, __ATOMIC_ACQUIRE);
@@ -708,8 +709,8 @@ public:
     [[gnu::noinline]] void worker(tt::UnwindUndo &done_undo, tt::UnwindUndo &ref_undo)
     {
         tt::UnwindUndo td_undo((void *)this, unwind_worker_teardown);
+        (void)tt_pin_add(&worker_pin_);
         pthread_mutex_lock(&lock_);
-        worker_tid_ = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         for (;;) {
             if (cmds_.empty()) {
                 if (shutdown_) {
@@ -798,6 +799,7 @@ public:
         /* the reference first: wait_worker() waits for worker_done_, and after it the program's last Release has to be
          * the end of the engine */
         td_undo.end();
+        tt_pin_drop(&worker_pin_);
         done_undo.end();
         ref_undo.end();
         bool last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
@@ -806,11 +808,12 @@ public:
         pthread_mutex_unlock(&lock_);
         if (last) destroy(this);
     }
-    bool on_worker_locked() { return worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))(); }
+    bool on_worker_locked() { return tt_pin_count(&worker_pin_) != 0; }
     /* no callback after it: waits for the worker's end, at most 10 s, in case a callback blocks on the caller. Answers no
      * sent messages, as recorded on Windows 11. false: in a callback, or not over, or ended by ExitProcess (bug: 10 s) */
     bool wait_worker()
     {
+        tt_undo_left();
         tt::ScopedLock l(lock_);
         if (on_worker_locked()) return false;
         struct timespec end;

@@ -292,7 +292,7 @@ struct xheap {
     xchunk *fast[64];                  /* freed small chunks by size (16-byte classes): still "in use", magic 0 */
 };
 static constexpr uint32_t XH_DYING = 0x80000000u;
-struct xh_commit_pin { xheap *h; pthread_t tid; bool destroyed; xh_commit_pin *next; };
+struct xh_commit_pin { xheap *h; bool destroyed; xh_commit_pin *next; };
 static pthread_mutex_t xh_pin_lock = PTHREAD_MUTEX_INITIALIZER;
 static xh_commit_pin *xh_pins_head;
 static xh_commit_pin *xh_pins_retired;
@@ -850,6 +850,7 @@ static __attribute__((noinline, cold)) void xh_commit_undo(void *p)
     bool destroyed = false;
     {
         tt::PlainLock plk(xh_pin_lock);
+        tt_pin_drop(pin);
         for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
             if (*pp == pin) { *pp = pin->next; break; }
         }
@@ -1160,7 +1161,12 @@ retry:
             xheap::commit_routine_t fn = h->commit_routine;
             xh_commit_pin *pin = (xh_commit_pin *)calloc(1, sizeof *pin);
             if (!pin) continue;
+            if (!tt_pin_add(pin)) {
+                free(pin);
+                continue;
+            }
             if (!xh_offlock_try_enter(h)) {
+                tt_pin_drop(pin);
                 free(pin);
                 xh_leave(h, held);
                 held = XH_NONE;
@@ -1175,7 +1181,6 @@ retry:
                 {
                     tt::ScopedLock plk(xh_pin_lock);
                     pin->h = h;
-                    pin->tid = pthread_self();
                     pin->next = xh_pins_head;
                     xh_pins_head = pin;
                     undo.held(pin);
@@ -1190,6 +1195,7 @@ retry:
                 {
                     tt::ScopedLock plk(xh_pin_lock);
                     undo.end();
+                    tt_pin_drop(pin);
                     for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
                         if (*pp == pin) { *pp = pin->next; break; }
                     }
@@ -3917,11 +3923,12 @@ static WINAPI bool xheap_destroy(HANDLE hh)
     __atomic_store_n(&heaps_live, heaps_live - 1, __ATOMIC_RELAXED);
     heap_meta_purge_heap(hh, &tag_ptrs_to_free);
     pthread_mutex_unlock(&heaps_lock);
+    tt_undo_left();
     uint32_t my_pins = 0;
     pthread_t me = pthread_self();
     pthread_mutex_lock(&xh_pin_lock);
     for (xh_commit_pin *p = xh_pins_head; p; p = p->next)
-        if (p->h == h && pthread_equal(p->tid, me)) my_pins++;
+        if (p->h == h && tt_pin_count(p)) my_pins++;
     pthread_mutex_unlock(&xh_pin_lock);
     pthread_t own = __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE);
     if (!own) {
@@ -3962,7 +3969,7 @@ static WINAPI bool xheap_destroy(HANDLE hh)
         for (xh_commit_pin **pp = &xh_pins_head; *pp; ) {
             xh_commit_pin *p = *pp;
             if (p->h == h) {
-                if (pthread_equal(p->tid, me)) { p->destroyed = true; pp = &p->next; }
+                if (tt_pin_count(p)) { p->destroyed = true; pp = &p->next; }
                 else if (only_exiter) { *pp = p->next; p->next = xh_pins_retired; __atomic_store_n(&xh_pins_retired, p, __ATOMIC_RELEASE); tt_retire_drain_mark(&g_xh_pins_drain_hook); }
                 else pp = &p->next;
             } else {

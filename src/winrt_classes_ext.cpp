@@ -8575,22 +8575,22 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     WeakRefSourceTearOff weak_;
     Core *core_ = nullptr;
 
-    static void wait_worker_handle_only(HANDLE h, DWORD tid)
+    static void wait_worker_handle_only(HANDLE h, Core *c)
     {
         if (!h) return;
-        typedef DWORD (WINAPI *gtid_fn)(void);
+        tt_undo_left();
         typedef DWORD (WINAPI *wfso_fn)(HANDLE, DWORD);
-        auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
         auto pWFSO = (wfso_fn)tt_builtin_lookup("kernel32", "WaitForSingleObject");
-        if (!tt_process_only_exiter() && pWFSO && (!pGTID || pGTID() != tid)) pWFSO(h, 0xFFFFFFFFu /* INFINITE */);
+        if (!tt_process_only_exiter() && pWFSO && (!c || !tt_pin_count(&c->worker_tid)))
+            pWFSO(h, 0xFFFFFFFFu /* INFINITE */);
     }
-    static void join_worker_handle(HANDLE h, tt_object *h_obj, DWORD tid)
+    static void join_worker_handle(HANDLE h, tt_object *h_obj, Core *c)
     {
         if (!h) {
             if (h_obj) tt_object_release(h_obj);
             return;
         }
-        wait_worker_handle_only(h, tid);
+        wait_worker_handle_only(h, c);
         if (h_obj) {
             tt_handle_close_if(h, h_obj);
             tt_object_release(h_obj);
@@ -8784,20 +8784,18 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (!p) return;
         Core *c = static_cast<Core *>(p);
         tt::PlainLock l(c->mu);
+        tt_pin_drop(&c->worker_cb_tid);
         c->worker_cb_tid = 0;
         __atomic_store_n(&c->worker_cb_active, 0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&c->cv);
     }
     static void fire_with_self(Core *core, std::vector<HandlerEntry> Core::*member, tt::IInspectable *arg)
     {
-        typedef DWORD (WINAPI *gtid_fn)(void);
-        auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
-        DWORD me = pGTID ? pGTID() : 0;
         tt::UnwindUndo cb_undo(nullptr, end_worker_cb_plain, true);
         {
             tt::ScopedLock l(core->mu);
             if (core->destroyed) return;
-            core->worker_cb_tid = me;
+            if (!tt_pin_add(&core->worker_cb_tid)) return;
             __atomic_store_n(&core->worker_cb_active, 1, __ATOMIC_RELEASE);
             cb_undo.held(core);
         }
@@ -8811,7 +8809,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         {
             tt::ScopedLock l(core->mu);
-            core->worker_cb_tid = 0;
+            tt_pin_drop(&core->worker_cb_tid);
             __atomic_store_n(&core->worker_cb_active, 0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&core->cv);
             cb_undo.end();
@@ -8823,6 +8821,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         tt::UnwindUndo core_undo(core, [](void *p) {
             auto *c = static_cast<Core *>(p);
             if (!c) return;
+            tt_pin_drop(&c->worker_tid);
             {
                 tt::PlainLock l(c->mu);
                 if (c->status == 1 || c->status == 2 || c->status == 3) c->status = 4; /* Stopped */
@@ -8831,6 +8830,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             c->release_deferred();
             tt_retire_drain_mark(&start_drain_hook_);
         }, /*at_end=*/true);
+        (void)tt_pin_add(&core->worker_tid);
         tt::UnwindUndo mta_undo(nullptr, [](void *p) {
             if (!p) return;
             __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
@@ -8917,6 +8917,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         {
             tt::NoStop ns;
             core_undo.end();
+            tt_pin_drop(&core->worker_tid);
             core->release_deferred();
             tt_retire_drain_mark(&start_drain_hook_);
         }
@@ -8929,20 +8930,18 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (core_) {
             HANDLE h = nullptr;
             tt_object *h_obj = nullptr;
-            DWORD tid = 0;
             {
                 tt::ScopedLock l(core_->mu);
                 core_->destroyed = true;
                 core_->stop_req = true;
                 h = core_->worker_thread;
                 h_obj = core_->worker_thread_obj;
-                tid = core_->worker_tid;
                 core_->worker_thread = nullptr;
                 core_->worker_thread_obj = nullptr;
                 core_->worker_tid = 0;
                 pthread_cond_broadcast(&core_->cv);
             }
-            join_worker_handle(h, h_obj, tid);
+            join_worker_handle(h, h_obj, core_);
             std::vector<HandlerBox *> to_drop;
             {
                 tt::ScopedLock l(core_->mu);
@@ -8998,12 +8997,10 @@ public:
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI wait_worker_cb_cold(Core *c)
     {
-        typedef DWORD (WINAPI *gtid_fn)(void);
-        auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
-        DWORD me = pGTID ? pGTID() : 0;
+        tt_undo_left();
         tt::ScopedLock l(c->mu);
         while (__atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE) &&
-               c->worker_cb_tid != me && !tt_process_only_exiter())
+               !tt_pin_count(&c->worker_cb_tid) && !tt_process_only_exiter())
             tt_cond_wait_look(&c->cv, &c->mu);
     }
     ULONG WINAPI Release() override
@@ -9067,7 +9064,6 @@ public:
     {
         drain_retired_all();
         HANDLE prev_h = nullptr;
-        DWORD prev_tid = 0;
         tt_retire_obj_node *prev_node = nullptr;
         StartToken *tok = nullptr;
         tt::UnwindUndo prev_undo(nullptr, tt_retire_obj_at_end, /*at_end=*/true);
@@ -9080,7 +9076,6 @@ public:
             tok = new (std::nothrow) StartToken{ core_, nullptr, nullptr, nullptr };
             if (!tok) return E_OUTOFMEMORY;
             prev_h = core_->worker_thread;
-            prev_tid = core_->worker_tid;
             core_->worker_ready = false;
             core_->status = 1; /* Started */
             core_->stop_req = false;
@@ -9125,7 +9120,7 @@ public:
             }
         }
         if (prev_h) {
-            wait_worker_handle_only(prev_h, prev_tid);
+            wait_worker_handle_only(prev_h, core_);
             if (prev_node) {
                 {
                     tt::NoStop ns;
@@ -9170,13 +9165,11 @@ public:
         }
         DWORD tid = pGTID ? pGTID(th) : 0;
         HANDLE stale_h = nullptr;
-        DWORD stale_tid = 0;
         {
             tt::ScopedLock l(core_->mu);
             core_->worker_ready = true;
             if (core_->destroyed) {
                 stale_h = th;
-                stale_tid = tid;
             } else {
                 core_->worker_thread = th;
                 core_->worker_thread_obj = tok->h_obj;
@@ -9190,7 +9183,7 @@ public:
             pthread_cond_broadcast(&core_->cv);
         }
         if (stale_h) {
-            wait_worker_handle_only(stale_h, stale_tid);
+            wait_worker_handle_only(stale_h, nullptr);
             {
                 tt::NoStop ns;
                 start_undo.end();
@@ -11014,8 +11007,10 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         tt::UnwindUndo life_undo(self, [](void *p) {
             auto *s = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
             if (!s) return;
+            tt_pin_drop(&s->dispatch_tid_);
             s->drop_life_refs_deferred(1);
         }, /*at_end=*/true);
+        (void)tt_pin_add(&self->dispatch_tid_);
         tt::UnwindUndo mta_undo(nullptr, [](void *p) {
             if (!p) return;
             retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
@@ -11078,26 +11073,27 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         {
             tt::NoStop ns;
             life_undo.end();
+            tt_pin_drop(&self->dispatch_tid_);
             self->drop_life_refs_deferred(1);
         }
         drain_retired_pools();
         return 0;
     }
 
-    static void wait_dispatcher_off_lock(HANDLE th, DWORD tid)
+    static void wait_dispatcher_off_lock(HANDLE th, const Direct3D11CaptureFramePoolImpl *self)
     {
         if (!th) return;
-        auto gctid = lookup_api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
+        tt_undo_left();
         auto wfso = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-        DWORD cur_tid = gctid ? gctid() : 0;
-        if (!tt_process_only_exiter() && wfso && (!cur_tid || cur_tid != tid)) wfso(th, INFINITE);
+        if (!tt_process_only_exiter() && wfso && (!self || !tt_pin_count(&self->dispatch_tid_)))
+            wfso(th, INFINITE);
     }
 
-    static void stop_dispatcher_off_lock(HANDLE th, DWORD tid)
+    static void stop_dispatcher_off_lock(HANDLE th, const Direct3D11CaptureFramePoolImpl *self)
     {
         if (!th) return;
         auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        wait_dispatcher_off_lock(th, tid);
+        wait_dispatcher_off_lock(th, self);
         if (ch) ch(th);
     }
 
@@ -11140,7 +11136,6 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     void shutdown_resources()
     {
         HANDLE th = nullptr;
-        DWORD tid = 0;
         {
             tt::ScopedLock l(mu_);
             closed_ = true;
@@ -11149,11 +11144,10 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             while (dispatch_starting_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&dispatch_cv_, &mu_);
             th = dispatch_thread_;
-            tid = dispatch_tid_;
             dispatch_thread_ = nullptr;
             dispatch_tid_ = 0;
         }
-        stop_dispatcher_off_lock(th, tid);
+        stop_dispatcher_off_lock(th, this);
         drain_resources_cb(this);
     }
 
@@ -11211,10 +11205,9 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         {
             tt::UnwindUndo rearm(self, destroy);
             if (HANDLE th = self->dispatch_thread_) {
-                DWORD tid = self->dispatch_tid_;
                 self->dispatch_thread_ = nullptr;
                 self->dispatch_tid_ = 0;
-                stop_dispatcher_off_lock(th, tid);
+                stop_dispatcher_off_lock(th, self);
             }
             while (!self->queue_.empty()) {
                 auto *f = self->queue_.back();
@@ -11308,14 +11301,12 @@ public:
         auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
         DWORD tid = (th && gtid) ? gtid(th) : 0;
         HANDLE stop_th = nullptr;
-        DWORD stop_tid = 0;
         bool defer_clear = false;
         {
             tt::ScopedLock l(mu_);
             if (th) {
                 if (dispatch_stop_ || closed_) {
                     stop_th = th;
-                    stop_tid = tid;
                     defer_clear = !tt_process_only_exiter();
                     if (!defer_clear) {
                         dispatch_starting_ = false;
@@ -11337,7 +11328,7 @@ public:
             }
         }
         if (stop_th) {
-            wait_dispatcher_off_lock(stop_th, stop_tid);
+            wait_dispatcher_off_lock(stop_th, nullptr);
             if (defer_clear) {
                 tt::ScopedLock l(mu_);
                 dispatch_starting_ = false;

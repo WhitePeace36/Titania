@@ -341,6 +341,7 @@ struct Key {
     bool sd_dyn = false;                 /* its DACL's inherited part follows the parent (TT_SD_DYNAMIC) */
     int hive = 0;                        /* the stored hive it is in: 1 = HKCU, 0 = HKLM and the rest of HKU */
     uint16_t depth = 0;                  /* levels below its tree's root (REG_MAX_DEPTH) */
+    Key *next_deferred = nullptr;        /* intrusive deferred_free list (watches_lock) */
     ~Key() { raw_text_unref(raw_buf); }
 };
 void materialize_values(const Key *k);
@@ -645,7 +646,7 @@ WINAPI void drain_deferred_free();
 uint32_t pending_app_n = 0;
 uint32_t reg_lock_drops = 0;             /* LEAK-6: threads currently holding a transient Key* across a reg.lock drop */
 uint32_t deferred_free_n = 0;
-std::vector<Key *> deferred_free;        /* protected by watches_lock; freed under RegLock when reg_lock_drops == 0 */
+Key *deferred_free = nullptr;            /* intrusive list protected by watches_lock; freed under RegLock when reg_lock_drops == 0 */
 struct RegDropGuard {
     alignas(tt::UnwindUndo) unsigned char undo_buf_[sizeof(tt::UnwindUndo)];
     bool has_undo_ = false;
@@ -903,38 +904,46 @@ std::vector<AppRef> app_refs;
 std::vector<MountHandleRef> mount_hrefs;
 std::vector<Key *> pending_app_unloads;
 inline void key_ref(Key *k) { if (k) __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED); }
+inline void deferred_free_push_wl_held(Key *k)
+{
+    k->next_deferred = deferred_free;
+    deferred_free = k;
+    __atomic_store_n(&deferred_free_n, 1u, __ATOMIC_RELEASE);
+}
 inline void key_unref_wl_held(Key *k)
 {
     if (!k) return;
-    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        deferred_free.push_back(k);
-        __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
-    }
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        deferred_free_push_wl_held(k);
 }
 inline void key_unref_deferred(Key *k)
 {
     if (!k) return;
     if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         tt::ScopedLock wl(watches_lock);
-        deferred_free.push_back(k);
-        __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+        deferred_free_push_wl_held(k);
     }
 }
 WINAPI void drain_deferred_free()
 {
     if (!__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE) || __atomic_load_n(&reg_lock_drops, __ATOMIC_ACQUIRE)) return;
-    std::vector<Key *> todo;
+    Key *todo = nullptr;
     {
         tt::ScopedLock wl(watches_lock);
-        todo.swap(deferred_free);
+        todo = deferred_free;
+        deferred_free = nullptr;
         __atomic_store_n(&deferred_free_n, 0, __ATOMIC_RELEASE);
     }
-    for (size_t i = 0; i < todo.size(); i++) {
-        Key *k = todo[i];
+    while (todo) {
+        Key *k = todo;
+        todo = k->next_deferred;
+        k->next_deferred = nullptr;
         Key *p = k->parent;
         delete k;
-        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0)
-            todo.push_back(p);
+        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            p->next_deferred = todo;
+            todo = p;
+        }
     }
 }
 inline void set_parent(Key *c, Key *p)
@@ -1098,13 +1107,11 @@ void free_tree(Key *k)
             delete k;
             if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                 tt::ScopedLock wl(watches_lock);
-                deferred_free.push_back(p);
-                __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+                deferred_free_push_wl_held(p);
             }
         } else {
             tt::ScopedLock wl(watches_lock);
-            deferred_free.push_back(k);
-            __atomic_store_n(&deferred_free_n, (uint32_t)deferred_free.size(), __ATOMIC_RELEASE);
+            deferred_free_push_wl_held(k);
         }
     }
 }

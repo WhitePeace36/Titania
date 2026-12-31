@@ -1563,9 +1563,11 @@ void tt_vk_set_blt_hwnd(HWND h, bool blt)
                 changed = true;
             }
         } else if (blt) {
-            blt_hwnds.push_back(h);
-            __atomic_add_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE);
-            changed = true;
+            if (tt::try_vec_grow(blt_hwnds, blt_hwnds.size() + 1u)) {
+                blt_hwnds.push_back(h);
+                __atomic_add_fetch(&blt_hwnds_live, 1, __ATOMIC_RELEASE);
+                changed = true;
+            }
         }
     }
     if (changed) wsi_refresh_glass_blend(h, true, blt);
@@ -1584,6 +1586,7 @@ static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *
     for (auto &e : surfaces) {
         if (!e.surface) { e = ent; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; }
     }
+    if (!tt::try_vec_grow(surfaces, surfaces.size() + 1u)) return false;
     surfaces.push_back(ent);
     __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE);
     return true;
@@ -8219,13 +8222,30 @@ static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
 static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
 {
     std::vector<vk_gamma *> ramps;
-    {
-        tt::ScopedLock l(wsi_lock);
-        for (auto &c : wsi_chains) if (c.gamma && ((dev && c.dev == dev) || (s && c.surface == s))) { ramps.push_back(c.gamma); c.gamma = NULL; }
-        if (!ramps.empty()) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
-    }
-    if (!ramps.empty()) {
+    for (;;) {
+        ramps.clear();
+        vk_gamma *one = NULL;
+        bool more = false;
+        {
+            tt::ScopedLock l(wsi_lock);
+            for (auto &c : wsi_chains) {
+                if (!c.gamma || !((dev && c.dev == dev) || (s && c.surface == s))) continue;
+                if (tt::try_vec_grow(ramps, ramps.size() + 1u)) {
+                    ramps.push_back(c.gamma);
+                    c.gamma = NULL;
+                } else if (ramps.empty() && !one) {
+                    one = c.gamma;
+                    c.gamma = NULL;
+                } else {
+                    more = true;
+                    break;
+                }
+            }
+            if (!ramps.empty() || one) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
+        }
+        if (one) vk_gamma_free(one);
         for (vk_gamma *g : ramps) vk_gamma_free(g);
+        if (!more) break;
     }
 }
 static void wsi_device_destroyed(VkDevice dev)
@@ -9171,6 +9191,7 @@ rswap_ref rswap_of(VkSwapchainKHR s, VkDevice dev = VK_NULL_HANDLE)
     tt::ScopedLock l(vk_lock);
     for (rswap *r : rswaps) {
         if (r->shadow == s && (!dev || !r->dev || r->dev == dev)) {
+            if (!tt::try_vec_grow(r->users.tids, r->users.tids.size() + 1u)) return {};
             r->users.tids.push_back(rswap_tid());
             return rswap_ref(r);
         }
@@ -9315,10 +9336,15 @@ bool sync_setup(rswap *r)
 }
 uint64_t clock_ns(clockid_t c) { timespec t; clock_gettime(c, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static rswap *g_rswap_retired_head = nullptr;
+static void rswap_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_rswap_drain_hook, rswap_drain_retired)
 static void rswap_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_rswap_retired_head, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_rswap_drain_hook);
+        return;
+    }
     rswap *list = __atomic_exchange_n(&g_rswap_retired_head, (rswap *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         rswap *nx = list->next_retired;
@@ -9326,7 +9352,6 @@ static void rswap_drain_retired(void)
         list = nx;
     }
 }
-TT_RETIRE_DRAIN_HOOK(g_rswap_drain_hook, rswap_drain_retired)
 static void rswap_retire_delete(rswap *r)
 {
     rswap *head = __atomic_load_n(&g_rswap_retired_head, __ATOMIC_RELAXED);
@@ -9580,7 +9605,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
             for (const rimage &i : r->images) if (i.free_) return true;
         }
         r->polling.drop_ended([](pid_t) {});
-        if (!r->polling.idle() || r->reading) {
+        if (!r->polling.idle() || r->reading || !tt::try_vec_grow(r->polling.tids, r->polling.tids.size() + 1u)) {
             tt_cond_wait_look(&r->cv, &r->mu, timeout_ms < 0 ? -1 : (int64_t)clock_ns(CLOCK_MONOTONIC) + timeout_ms * 1000000ll);
         } else {
             r->polling.tids.push_back(rswap_tid());
@@ -10826,7 +10851,7 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
             if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
             if (r->completed_present_id >= id) return VK_SUCCESS;
             r->polling.drop_ended([](pid_t) {});
-            if (!r->polling.idle() || r->reading) {
+            if (!r->polling.idle() || r->reading || !tt::try_vec_grow(r->polling.tids, r->polling.tids.size() + 1u)) {
                 uint64_t wait_ns = rem_ns < 50000000ull ? rem_ns : 50000000ull;
                 timespec ts = mono_deadline(wait_ns);
                 pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);

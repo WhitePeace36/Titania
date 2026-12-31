@@ -3989,6 +3989,7 @@ static void dq_worker_unwind(void *p)
     if (!ctx) return;
     {
         tt_mutex_lock_plain(&ctx->mu);
+        tt_pin_drop(&ctx->worker_tid);
         ctx->worker_tid = 0;
         ctx->worker_done = true;
         pthread_cond_broadcast(&ctx->cv);
@@ -4009,6 +4010,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
     tt::UnwindUndo worker_undo(ctx, dq_worker_unwind, true);
     {
         tt::ScopedLock l(ctx->mu);
+        (void)tt_pin_add(&ctx->worker_tid);
         ctx->worker_tid = tt_current() ? tt_current()->tid : 0;
     }
     {
@@ -4099,6 +4101,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
                     ctx->close_notified = true;
                     send_closed = true;
                 } else {
+                    tt_pin_drop(&ctx->worker_tid);
                     ctx->worker_tid = 0;
                     ctx->worker_done = true;
                     pthread_cond_broadcast(&ctx->cv);
@@ -4310,12 +4313,11 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
     }
     bool async_close = (ctx->flags & DQ_FLAG_ASYNC_CLOSE) != 0;
     bool need_close_cb = false;
-    const pid_t self = tt_current() ? tt_current()->tid : 0;
     {
         tt::ScopedLock l(ctx->mu);
         ctx->state = DQ_STATE_CLOSED;
         if (!async_close) {
-            while (!ctx->worker_done && (!self || ctx->worker_tid != self) && !tt_process_only_exiter()) {
+            while (!ctx->worker_done && !tt_pin_count(&ctx->worker_tid) && !tt_process_only_exiter()) {
                 if (ctx->worker_tid && tt_thread_tid_stopped(ctx->worker_tid, false)) break;
                 tt_cond_wait_look(&ctx->cv, &ctx->mu);
             }

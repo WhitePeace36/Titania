@@ -1647,10 +1647,21 @@ void ctl_buffer(channel *c, const tt_xp_msg &m)
     }
     if (!b) TT_TRACE("window %p: embedded child %p: buffer %ux%u (format %u) refused\n", c->e->parent, c->hwnd, m.w, m.h, m.format);
     tt_xp_msg r = {}; r.op = XE_SHMBUF; r.id = m.id; r.w = m.w; r.h = m.h;
+    bool pushed = false;
     tt_wl_lock();
-    if (b) { channel_ref(c); c->bufs.push_back(b); }
-    if (b) post(c, r, fd); else post(c, r);
+    if (b && tt::try_vec_grow(c->bufs, c->bufs.size() + 1u)) {
+        channel_ref(c);
+        c->bufs.push_back(b);
+        pushed = true;
+    }
+    if (pushed) post(c, r, fd); else post(c, r);
     tt_wl_unlock();
+    if (b && !pushed) {
+        if (b->map) munmap((void *)b->map, b->maplen);
+        if (b->buf) tt_wl_buffer_destroy(b->buf);
+        delete b;
+        b = NULL;
+    }
     if (!b && fd >= 0) close(fd);
 }
 void *channel_thread(void *arg)
@@ -1680,24 +1691,35 @@ void *channel_thread(void *arg)
         free(f);
         return ok;
     };
+    bool registered = false;
     if (c->ctl) {   /* an embedded child's control channel: no formats; placed at once */
-        tt_wl_lock(); channels.push_back(c); tt_wl_unlock();
-        relayout_one(c->e);
-        TT_TRACE("window %p: child %p of process %d embedded\n", c->e->parent, c->hwnd, (int)c->e->pid);
+        tt_wl_lock();
+        if (tt::try_vec_grow(channels, channels.size() + 1u)) { channels.push_back(c); registered = true; }
+        tt_wl_unlock();
+        if (registered) {
+            relayout_one(c->e);
+            TT_TRACE("window %p: child %p of process %d embedded\n", c->e->parent, c->hwnd, (int)c->e->pid);
+        }
     } else {
         std::vector<tt_dmabuf_fmt> v;   /* the compositor's first answer may take a moment: not under the lock all channels share */
         c->formats_key = tt_wl_dmabuf_window_formats(chan_window(c), &v, true);
         c->formats_checked = now_ms();
         tt_wl_lock();   /* with the registration: a presenter of our own that appears from now on tells this channel */
         c->offered = tt_xp_explicit_sync() && (c->e ? tt_wl_syncobj_available() : tt_wl_syncobj_usable(tt_window_get(c->hwnd)));
-        channels.push_back(c);
-        bool fresh = c->e && !c->e->presenters++ && !c->e->dead && !c->e->over && (c->e->over = tt_wl_embed_create());
+        bool fresh = false;
+        if (tt::try_vec_grow(channels, channels.size() + 1u)) {
+            channels.push_back(c);
+            registered = true;
+            fresh = c->e && !c->e->presenters++ && !c->e->dead && !c->e->over && (c->e->over = tt_wl_embed_create());
+        }
         tt_wl_unlock();
-        if (fresh) relayout_one(c->e, c->e->depth);
-        send_formats(v, c->offered, true);
-        TT_TRACE("window %p: another process presents into it\n", c->hwnd);
+        if (registered) {
+            if (fresh) relayout_one(c->e, c->e->depth);
+            send_formats(v, c->offered, true);
+            TT_TRACE("window %p: another process presents into it\n", c->hwnd);
+        }
     }
-    for (;;) {
+    for (; registered; ) {
         /* another list of formats now (fullscreen, another output, a tranche more or less): the
          * presenter gets it and knows whether a new swapchain would be allocated better */
         if (!c->ctl && now_ms() - c->formats_checked >= 250) {
@@ -1786,7 +1808,19 @@ void *channel_thread(void *arg)
             if (!b) { if (fd >= 0) close(fd); break; }
             if (fd >= 0 && !(m.flags & XPB_SHM)) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
             if (fd >= 0) close(fd);
-            tt_wl_lock(); channel_ref(c); c->bufs.push_back(b); c->modifier = m.modifier; tt_wl_unlock();
+            bool pushed = false;
+            tt_wl_lock();
+            if (tt::try_vec_grow(c->bufs, c->bufs.size() + 1u)) {
+                channel_ref(c);
+                c->bufs.push_back(b);
+                c->modifier = m.modifier;
+                pushed = true;
+            }
+            tt_wl_unlock();
+            if (!pushed) {
+                if (b->buf) tt_wl_buffer_destroy(b->buf);
+                delete b;
+            }
             break;
         }
         case XP_TIMELINE: {   /* a DRM syncobj: the swapchain's acquire timeline or one image's release timeline */
@@ -2097,6 +2131,7 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
     if (via && (!outer || outer->dead)) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
     e->outer = outer; e->depth = outer ? outer->depth + 1 : 0; e->start = via ? start : 0;
     for (embed *x : embeds) if (x->child == ch && !x->dead && x->ctl && x->outer != outer && x->pid != owner) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
+    if (!tt::try_vec_grow(embeds, embeds.size() + 1u)) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
     for (embed *x : embeds) if (x->child == ch && !x->dead && x->ctl) x->ctl->broken = true;   /* a new channel replaces an old one (of its kind, or the child's process moved it) */
     embeds.push_back(e);
     __atomic_add_fetch(&nembeds, 1, __ATOMIC_RELAXED);
@@ -2118,7 +2153,7 @@ void tt_xembed_relayout(void)
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return;
     std::vector<embed *> v;
     tt_wl_lock();
-    for (embed *e : embeds) if (!e->dead && !e->outer) v.push_back(e);   /* the nested ones follow their outer one */
+    for (embed *e : embeds) if (!e->dead && !e->outer && tt::try_vec_grow(v, v.size() + 1u)) v.push_back(e);   /* the nested ones follow their outer one */
     tt_wl_unlock();
     for (embed *e : v) relayout_one(e);
 }
