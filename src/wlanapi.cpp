@@ -656,7 +656,7 @@ bool is_wireless_name(const std::string &name)
              stat(("/sys/class/net/" + name + "/phy80211").c_str(), &st) == 0;
     {
         tt::ScopedLock lk(g_wlan_sysfs_mu);
-        g_wlan_is_wireless_cache.put(name, WlanBoolCache{ w, now }, 256);
+        g_wlan_is_wireless_cache.try_put(name, WlanBoolCache{ w, now }, 256, name.size() + 1u);
     }
     return w;
 }
@@ -672,8 +672,13 @@ std::string wireless_description(const std::string &ifname)
     uint64_t now = wlan_mono_ms();
     {
         tt::ScopedLock lk(g_wlan_sysfs_mu);
-        if (WlanStrCache *e = g_wlan_desc_cache.find(ifname); e && (now - e->ts_ms) < kTtlMs)
-            return e->val;
+        if (WlanStrCache *e = g_wlan_desc_cache.find(ifname); e && (now - e->ts_ms) < kTtlMs) {
+            std::string res;
+            if (tt::try_str_reserve(res, e->val.size())) {
+                res.assign(e->val);
+                return res;
+            }
+        }
     }
     FILE *f = fopen(("/sys/class/net/" + ifname + "/device/uevent").c_str(), "re");
     std::string drv;
@@ -690,9 +695,11 @@ std::string wireless_description(const std::string &ifname)
         fclose(f);
     }
     std::string desc = drv.empty() ? ifname : (drv + " (" + ifname + ")");
-    {
+    std::string cached_desc;
+    if (tt::try_str_reserve(cached_desc, desc.size())) {
+        cached_desc.assign(desc);
         tt::ScopedLock lk(g_wlan_sysfs_mu);
-        g_wlan_desc_cache.put(ifname, WlanStrCache{ desc, now }, 256);
+        g_wlan_desc_cache.try_put(ifname, WlanStrCache{ std::move(cached_desc), now }, 256, ifname.size() + 1u);
     }
     return desc;
 }
@@ -830,7 +837,10 @@ void read_rfkill_state(const std::string &ifname, DWORD *sw_state, DWORD *hw_sta
                 *hw_state = e->hw;
                 return;
             }
-            if (e->has_dir) { cached_dir = e->rfkill_dir; had_dir = true; }
+            if (e->has_dir && tt::try_str_reserve(cached_dir, e->rfkill_dir.size())) {
+                cached_dir.assign(e->rfkill_dir);
+                had_dir = true;
+            }
         }
     }
     DWORD sw = DOT11_RADIO_ON, hw = DOT11_RADIO_ON;
@@ -872,7 +882,7 @@ void read_rfkill_state(const std::string &ifname, DWORD *sw_state, DWORD *hw_sta
     }
     {
         tt::ScopedLock lk(g_wlan_sysfs_mu);
-        g_wlan_rfkill_cache.put(ifname, WlanRfkillCache{ std::move(found_dir), has_dir, sw, hw, now }, 256);
+        g_wlan_rfkill_cache.try_put(ifname, WlanRfkillCache{ std::move(found_dir), has_dir, sw, hw, now }, 256, ifname.size() + 1u);
     }
     *sw_state = sw;
     *hw_state = hw;
@@ -884,13 +894,20 @@ std::string cached_ieee80211_regdom(void)
     uint64_t now = wlan_mono_ms();
     {
         tt::ScopedLock lk(g_wlan_sysfs_mu);
-        if (g_wlan_regdom_valid && (now - g_wlan_regdom_ts_ms) < kRegdomTtlMs)
-            return g_wlan_regdom_val;
+        if (g_wlan_regdom_valid && (now - g_wlan_regdom_ts_ms) < kRegdomTtlMs) {
+            std::string res;
+            if (tt::try_str_reserve(res, g_wlan_regdom_val.size())) {
+                res.assign(g_wlan_regdom_val);
+                return res;
+            }
+        }
     }
     std::string reg = read_trimmed("/sys/module/cfg80211/parameters/ieee80211_regdom");
-    {
+    std::string cached_reg;
+    if (tt::try_str_reserve(cached_reg, reg.size())) {
+        cached_reg.assign(reg);
         tt::ScopedLock lk(g_wlan_sysfs_mu);
-        g_wlan_regdom_val = reg;
+        g_wlan_regdom_val = std::move(cached_reg);
         g_wlan_regdom_ts_ms = now;
         g_wlan_regdom_valid = true;
     }

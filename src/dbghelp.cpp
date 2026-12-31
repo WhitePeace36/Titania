@@ -26,6 +26,7 @@
 #include "util/oleaut_decl.h"
 #include "util/win_id.h"
 #include "util/win_path.h"
+#include "util/try_alloc.h"
 #include "nt_internal.h"
 #include "remote_thread.h"
 #include "module_lookup.h"
@@ -364,30 +365,54 @@ void invalidate_sym_name_map(module_info &m)
     m.max_sym_size_valid = false;
     m.max_sym_size = 0;
 }
-std::string norm_line_path(const char *s)
+bool norm_line_path_try(const char *s, std::string &r)
 {
-    std::string r;
-    if (!s) return r;
-    r.reserve(strlen(s));
+    r.clear();
+    if (!s) return true;
+    size_t len = strlen(s);
+    if (!tt::try_str_reserve(r, len)) return false;
     for (const char *p = s; *p; p++) {
         unsigned char uc = (unsigned char)*p;
         if (uc == '/') r.push_back('\\');
         else if (uc >= 'A' && uc <= 'Z') r.push_back((char)(uc + 32));
         else r.push_back((char)uc);
     }
-    return r;
+    return true;
 }
-void ensure_line_file_map(module_info &m)
+bool ensure_line_file_map(module_info &m)
 {
-    if (m.line_file_map_valid) return;
+    if (m.line_file_map_valid) return true;
     m.lines_by_path.clear();
     m.lines_by_base.clear();
+    auto append_idx = [](std::unordered_map<std::string, std::vector<size_t>> &mp, const std::string &k, size_t idx) -> bool {
+        auto it = mp.find(k);
+        if (it == mp.end()) {
+            if (!tt::try_hash_insert_probe(mp, k.size() + 1u)) return false;
+            it = mp.emplace(k, std::vector<size_t>{}).first;
+        }
+        if (!tt::try_vec_grow(it->second, it->second.size() + 1u)) return false;
+        it->second.push_back(idx);
+        return true;
+    };
+    std::string np, base;
     for (size_t i = 0; i < m.lines.size(); i++) {
-        std::string np = norm_line_path(m.lines[i].file.c_str());
+        if (!norm_line_path_try(m.lines[i].file.c_str(), np)) {
+            m.lines_by_path.clear(); m.lines_by_base.clear();
+            return false;
+        }
         size_t pos = np.rfind('\\');
-        std::string base = (pos == std::string::npos) ? np : np.substr(pos + 1);
-        m.lines_by_path[np].push_back(i);
-        m.lines_by_base[base].push_back(i);
+        const char *bptr = (pos == std::string::npos) ? np.c_str() : np.c_str() + pos + 1;
+        size_t blen = (pos == std::string::npos) ? np.size() : np.size() - (pos + 1);
+        base.clear();
+        if (!tt::try_str_reserve(base, blen)) {
+            m.lines_by_path.clear(); m.lines_by_base.clear();
+            return false;
+        }
+        base.assign(bptr, blen);
+        if (!append_idx(m.lines_by_path, np, i) || !append_idx(m.lines_by_base, base, i)) {
+            m.lines_by_path.clear(); m.lines_by_base.clear();
+            return false;
+        }
     }
     auto by_line = [&](size_t a, size_t b) {
         if (m.lines[a].line_num != m.lines[b].line_num) return m.lines[a].line_num < m.lines[b].line_num;
@@ -396,14 +421,16 @@ void ensure_line_file_map(module_info &m)
     for (auto &kv : m.lines_by_path) std::sort(kv.second.begin(), kv.second.end(), by_line);
     for (auto &kv : m.lines_by_base) std::sort(kv.second.begin(), kv.second.end(), by_line);
     m.line_file_map_valid = true;
+    return true;
 }
-std::string lower_ascii_str(const char *s)
+bool lower_ascii_str_try(const char *s, std::string &r)
 {
-    std::string r;
-    if (!s) return r;
-    r.reserve(strlen(s));
+    r.clear();
+    if (!s) return true;
+    size_t len = strlen(s);
+    if (!tt::try_str_reserve(r, len)) return false;
     for (const char *p = s; *p; p++) r.push_back((char)tolower((unsigned char)*p));
-    return r;
+    return true;
 }
 bool has_wild_basic(const char *s)
 {
@@ -415,16 +442,34 @@ bool has_wild_sym(const char *s)
     for (; s && *s; s++) if (*s == '*' || *s == '?' || *s == '[') return true;
     return false;
 }
-void ensure_types_lname_map(module_info &m)
+bool ensure_types_lname_map(module_info &m)
 {
-    if (m.types_lname_valid) return;
+    if (m.types_lname_valid) return true;
     m.types_by_lname.clear();
+    std::string low;
     for (const auto &kv : m.types) {
         if (kv.second.name.empty()) continue;
-        m.types_by_lname[lower_ascii_str(kv.second.name.c_str())].push_back(kv.second.id);
+        if (!lower_ascii_str_try(kv.second.name.c_str(), low)) {
+            m.types_by_lname.clear();
+            return false;
+        }
+        auto it = m.types_by_lname.find(low);
+        if (it == m.types_by_lname.end()) {
+            if (!tt::try_hash_insert_probe(m.types_by_lname, low.size() + 1u)) {
+                m.types_by_lname.clear();
+                return false;
+            }
+            it = m.types_by_lname.emplace(low, std::vector<ULONG>{}).first;
+        }
+        if (!tt::try_vec_grow(it->second, it->second.size() + 1u)) {
+            m.types_by_lname.clear();
+            return false;
+        }
+        it->second.push_back(kv.second.id);
     }
     for (auto &kv : m.types_by_lname) std::sort(kv.second.begin(), kv.second.end());
     m.types_lname_valid = true;
+    return true;
 }
 module_info *find_mod_by_base(sym_process *p, DWORD64 base)
 {
@@ -2092,25 +2137,37 @@ BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_nam
         const line_entry *best = nullptr;
         size_t best_idx = 0;
         DWORD best_delta = UINT32_MAX;
-        std::string nq = norm_line_path(file_copy.c_str());
+        std::string nq;
+        if (!norm_line_path_try(file_copy.c_str(), nq)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         bool query_has_sep = nq.find('\\') != std::string::npos;
         for (auto &m : p->mods) {
             if (has_mod && strcasecmp(m.name.c_str(), mod_copy.c_str()) != 0) continue;
             mod_matched = true;
             load_pdb(p, m);
             if (m.lines.empty()) continue;
-            ensure_line_file_map(m);
-            const auto &idx_map = query_has_sep ? m.lines_by_path : m.lines_by_base;
-            auto fit = idx_map.find(nq);
-            if (fit == idx_map.end()) continue;
-            const auto &idxs = fit->second;
-            auto lit = std::lower_bound(idxs.begin(), idxs.end(), line_num,
-                                        [&](size_t idx, DWORD ln) { return m.lines[idx].line_num < ln; });
-            if (lit != idxs.end()) {
-                size_t i = *lit;
-                const line_entry &e = m.lines[i];
-                DWORD d = e.line_num - line_num;
-                if (d < best_delta) { best_delta = d; best_mod = &m; best = &e; best_idx = i; }
+            if (ensure_line_file_map(m)) {
+                const auto &idx_map = query_has_sep ? m.lines_by_path : m.lines_by_base;
+                auto fit = idx_map.find(nq);
+                if (fit == idx_map.end()) continue;
+                const auto &idxs = fit->second;
+                auto lit = std::lower_bound(idxs.begin(), idxs.end(), line_num,
+                                            [&](size_t idx, DWORD ln) { return m.lines[idx].line_num < ln; });
+                if (lit != idxs.end()) {
+                    size_t i = *lit;
+                    const line_entry &e = m.lines[i];
+                    DWORD d = e.line_num - line_num;
+                    if (d < best_delta) { best_delta = d; best_mod = &m; best = &e; best_idx = i; }
+                }
+            } else {
+                for (size_t i = 0; i < m.lines.size(); i++) {
+                    const line_entry &e = m.lines[i];
+                    if (e.line_num < line_num || !paths_match_srcsrv(e.file, file_copy.c_str())) continue;
+                    DWORD d = e.line_num - line_num;
+                    if (d < best_delta) { best_delta = d; best_mod = &m; best = &e; best_idx = i; }
+                }
             }
             if (best && best_delta == 0) break;
         }
@@ -2205,15 +2262,23 @@ BOOL enum_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, const C *raw_f
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_pdb(p, *m);
-        if (file_pat && *file_pat && !has_wild_basic(file_pat)) {
-            ensure_line_file_map(*m);
-            std::string nq = norm_line_path(file_pat);
+        auto push_hit = [&](size_t i) -> bool {
+            const line_entry &e = m->lines[i];
+            size_t extra = e.obj.size() + e.file.size() + 64u;
+            if (!tt::try_vec_grow(hits, hits.size() + 1u) || !tt::try_alloc_probe(extra)) return false;
+            hits.push_back({ m->base, i, e });
+            return true;
+        };
+        std::string nq;
+        bool use_idx = file_pat && *file_pat && !has_wild_basic(file_pat) &&
+                       norm_line_path_try(file_pat, nq) && ensure_line_file_map(*m);
+        if (use_idx) {
             const auto &idx_map = (nq.find('\\') != std::string::npos) ? m->lines_by_path : m->lines_by_base;
             if (auto fit = idx_map.find(nq); fit != idx_map.end()) {
                 for (size_t i : fit->second) {
                     const line_entry &e = m->lines[i];
                     if (obj_pat && *obj_pat && !wild_match(obj_pat, e.obj.c_str())) continue;
-                    hits.push_back({ m->base, i, e });
+                    if (!push_hit(i)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 }
                 std::sort(hits.begin(), hits.end(), [](const auto &a, const auto &b) { return a.idx < b.idx; });
             }
@@ -2228,7 +2293,7 @@ BOOL enum_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, const C *raw_f
                         if (!wild_match(file_pat, bn)) continue;
                     }
                 }
-                hits.push_back({ m->base, i, e });
+                if (!push_hit(i)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
         }
     }
@@ -5253,9 +5318,17 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
         const bool want_near = (flags & 0x02u /* ESLFLAG_NEAREST */) != 0;
         const bool want_prev = (flags & 0x04u /* ESLFLAG_PREV */) != 0;
         const bool want_next = (flags & 0x08u /* ESLFLAG_NEXT */) != 0;
-        if (file && *file && !has_wild_basic(file)) {
-            ensure_line_file_map(*m);
-            std::string nq = norm_line_path(file);
+        auto push_lhit = [&](std::vector<line_hit> &dst, size_t i) -> bool {
+            const line_entry &e = m->lines[i];
+            size_t extra = e.obj.size() + e.file.size() + 64u;
+            if (!tt::try_vec_grow(dst, dst.size() + 1u) || !tt::try_alloc_probe(extra)) return false;
+            dst.push_back({ m->base, e, i });
+            return true;
+        };
+        std::string nq;
+        bool use_idx = file && *file && !has_wild_basic(file) &&
+                       norm_line_path_try(file, nq) && ensure_line_file_map(*m);
+        if (use_idx) {
             bool has_sep = nq.find('\\') != std::string::npos;
             const auto &idx_map = (want_full || has_sep) ? m->lines_by_path : m->lines_by_base;
             if (auto fit = idx_map.find(nq); fit != idx_map.end()) {
@@ -5268,13 +5341,13 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
                 };
                 if (line_num == 0) {
                     for (size_t i : idxs)
-                        if (entry_ok(i)) hits.push_back({ m->base, m->lines[i], i });
+                        if (entry_ok(i) && !push_lhit(hits, i)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                     std::sort(hits.begin(), hits.end(), [](const auto &a, const auto &b) { return a.idx < b.idx; });
                 } else {
                     auto lit = std::lower_bound(idxs.begin(), idxs.end(), line_num,
                                                 [&](size_t idx, DWORD ln) { return m->lines[idx].line_num < ln; });
                     for (auto it = lit; it != idxs.end() && m->lines[*it].line_num == line_num; ++it)
-                        if (entry_ok(*it)) hits.push_back({ m->base, m->lines[*it], *it });
+                        if (entry_ok(*it) && !push_lhit(hits, *it)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                     if (hits.empty() && (want_near || want_prev || want_next) && !(want_prev && want_next)) {
                         bool have_prev = false, have_next = false;
                         size_t prev_idx = 0, next_idx = 0;
@@ -5303,11 +5376,11 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
                             DWORD dp = line_num - m->lines[prev_idx].line_num;
                             DWORD dn = m->lines[next_idx].line_num - line_num;
                             size_t pick = (dp < dn || (dp == dn && prev_idx < next_idx)) ? prev_idx : next_idx;
-                            hits.push_back({ m->base, m->lines[pick], pick });
+                            if (!push_lhit(hits, pick)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                         } else if (have_prev) {
-                            hits.push_back({ m->base, m->lines[prev_idx], prev_idx });
+                            if (!push_lhit(hits, prev_idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                         } else if (have_next) {
-                            hits.push_back({ m->base, m->lines[next_idx], next_idx });
+                            if (!push_lhit(hits, next_idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                         }
                     }
                 }
@@ -5323,13 +5396,13 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
                                            wild_match(file, file_of_path(e.file).c_str()));
                     if (!ok) continue;
                 }
-                cand.push_back({ m->base, e, i });
+                if (!push_lhit(cand, i)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
             if (line_num == 0) {
                 hits = std::move(cand);
             } else {
                 for (const auto &c : cand) {
-                    if (c.le.line_num == line_num) hits.push_back(c);
+                    if (c.le.line_num == line_num && !push_lhit(hits, c.idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 }
                 if (hits.empty() && !cand.empty() && (want_near || want_prev || want_next)) {
                     const line_hit *best = nullptr;
@@ -5340,7 +5413,7 @@ static BOOL enum_source_lines_t(HANDLE process, ULONG64 base, const C *raw_obj, 
                         DWORD d = c.le.line_num > line_num ? (c.le.line_num - line_num) : (line_num - c.le.line_num);
                         if (d < best_d) { best_d = d; best = &c; }
                     }
-                    if (best) hits.push_back(*best);
+                    if (best && !push_lhit(hits, best->idx)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 }
             }
         }
@@ -5394,14 +5467,20 @@ static BOOL enum_types_t(HANDLE process, ULONG64 base, const C *raw_mask, enum_s
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_pdb(p, *m);
-        if (mask && *mask && !has_wild_sym(mask)) {
-            ensure_types_lname_map(*m);
-            if (auto it = m->types_by_lname.find(lower_ascii_str(mask)); it != m->types_by_lname.end()) {
+        auto push_thit = [&](const pdb_type &t) -> bool {
+            if (!tt::try_vec_grow(hits, hits.size() + 1u) || !tt::try_alloc_probe(t.name.size() + 32u)) return false;
+            hits.push_back({ m->base, t.id, t.tag, t.has_length ? (ULONG)t.length : 0u, t.name });
+            return true;
+        };
+        std::string lmask;
+        bool use_idx = mask && *mask && !has_wild_sym(mask) &&
+                       lower_ascii_str_try(mask, lmask) && ensure_types_lname_map(*m);
+        if (use_idx) {
+            if (auto it = m->types_by_lname.find(lmask); it != m->types_by_lname.end()) {
                 for (ULONG tid : it->second) {
                     auto tit = m->types.find(tid);
                     if (tit == m->types.end()) continue;
-                    const pdb_type &t = tit->second;
-                    hits.push_back({ m->base, t.id, t.tag, t.has_length ? (ULONG)t.length : 0u, t.name });
+                    if (!push_thit(tit->second)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 }
             }
         } else {
@@ -5409,7 +5488,7 @@ static BOOL enum_types_t(HANDLE process, ULONG64 base, const C *raw_mask, enum_s
                 const pdb_type &t = kv.second;
                 if (t.name.empty()) continue;
                 if (mask && *mask && !sym_match_impl(t.name.c_str(), mask, false)) continue;
-                hits.push_back({ m->base, t.id, t.tag, t.has_length ? (ULONG)t.length : 0u, t.name });
+                if (!push_thit(t)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
             std::sort(hits.begin(), hits.end(), [](const type_hit &a, const type_hit &b) { return a.id < b.id; });
         }

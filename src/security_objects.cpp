@@ -78,18 +78,26 @@ static bool dir_cache_get(const std::string &p, const dir_id &id, eff_dacl &out)
     if (!dir_cache) return false;
     dir_cache_val *e = dir_cache->find(p);
     if (!e || e->gen != g || t - e->when > 1000 || !(e->id == id)) return false;
-    out = e->d;
+    if (!tt::try_vec_grow(out.acl, e->d.acl.size())) return false;
+    out.null = e->d.null;
+    out.acl.assign(e->d.acl.begin(), e->d.acl.end());
+    out.ctrl = e->d.ctrl;
     return true;
 }
 static void dir_cache_put(const std::string &p, const dir_id &id, const eff_dacl &d, uint64_t g)
 {
+    eff_dacl copy;
+    copy.null = d.null;
+    copy.ctrl = d.ctrl;
+    if (!tt::try_vec_grow(copy.acl, d.acl.size())) return;
+    copy.acl.assign(d.acl.begin(), d.acl.end());
     uint64_t t = now_ms();
     tt::ScopedLock l(dir_cache_lock);
     if (!dir_cache) {
         dir_cache = new (std::nothrow) tt::LruMap<std::string, dir_cache_val>();
         if (!dir_cache) return;
     }
-    dir_cache->put(p, dir_cache_val{ d, g, t, id }, DIR_CACHE_MAX);
+    dir_cache->try_put(p, dir_cache_val{ std::move(copy), g, t, id }, DIR_CACHE_MAX, p.size() + 1u);
 }
 struct dev_ino_key {
     uint64_t dev, ino;

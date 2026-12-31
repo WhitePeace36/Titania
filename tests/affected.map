@@ -27234,5 +27234,6 @@ src/wlanapi.cpp                        ^test_sib_ph1_cap1_1440\b
 src/kernel32_ext.cpp                   ^test_sib_ph1_cap1_1440\b
 src/kernel32_sysinfo.cpp               ^test_sib_ph1_cap1_1440\b
 src/util/secureboot.h                  ^test_sib_ph1_cap1_1440\b
+src/util/lru_map.h                     ^test_sib_ph1_cap1_1440\b
 src/ntdll_syscalls_ext.cpp             ^test_sib_ph1_cap1_1440\b
 tests/test_sib_ph1_cap1_1440.c         ^test_sib_ph1_cap1_1440\b

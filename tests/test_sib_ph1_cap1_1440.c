@@ -311,6 +311,7 @@ static void test_cap07_nls_caches(void)
 
 /* ------------------------------------------------------------------ 6. SIB-PH1-CAP-11: ORPC hash map + neg cache + invalidation */
 static const GUID IID_Cap11_Unreg = { 0x8a4d2c91u, 0x3b77u, 0x4e11u, { 0x9c, 0x10, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa } };
+static const GUID IID_Cap11_RegUnreg = { 0x8a4d2c92u, 0x3b77u, 0x4e11u, { 0x9c, 0x10, 0x55, 0x66, 0x77, 0x88, 0x99, 0xbb } };
 static const GUID CLSID_PSDispatch_Local = { 0x00020420u, 0x0000u, 0x0000u, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 
 typedef struct Cap11Obj {
@@ -321,7 +322,8 @@ typedef struct Cap11Obj {
 static HRESULT WINAPI cap11_qi(IDispatch *self, REFIID riid, void **ppv)
 {
     if (!ppv) return E_POINTER;
-    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch) || IsEqualIID(riid, &IID_Cap11_Unreg)) {
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch) ||
+        IsEqualIID(riid, &IID_Cap11_Unreg) || IsEqualIID(riid, &IID_Cap11_RegUnreg)) {
         *ppv = self;
         self->lpVtbl->AddRef(self);
         return S_OK;
@@ -395,6 +397,47 @@ static void test_cap11_orpc_cache(void)
                 CoReleaseMarshalData(stm);
             }
             stm->lpVtbl->Release(stm);
+        }
+    }
+
+    /* Register via direct HKCR registry write (no CoRegisterPSClsid) -> MUST invalidate ORPC negative cache via tt_reg_generation */
+    {
+        for (int i = 0; i < 4; i++) {
+            IStream *stm = NULL;
+            hr = CreateStreamOnHGlobal(NULL, TRUE, &stm);
+            CHECK(SUCCEEDED(hr) && stm != NULL, "CreateStreamOnHGlobal reg-neg iter %d failed", i);
+            if (stm) {
+                hr = CoMarshalInterface(stm, &IID_Cap11_RegUnreg, (IUnknown *)&obj, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL);
+                CHECK(hr == E_NOINTERFACE, "reg-unreg IID expected E_NOINTERFACE on iter %d, got hr=0x%08lx", i, (unsigned long)hr);
+                stm->lpVtbl->Release(stm);
+            }
+        }
+        const char *sub_ps = "Interface\\{8A4D2C92-3B77-4E11-9C10-5566778899BB}\\ProxyStubClsid32";
+        const char *sub_root = "Interface\\{8A4D2C92-3B77-4E11-9C10-5566778899BB}";
+        const char *ps_val = "{00020420-0000-0000-C000-000000000046}";
+        HKEY hk = NULL;
+        LONG rc = RegCreateKeyExA(HKEY_CLASSES_ROOT, sub_ps, 0, NULL, 0, KEY_WRITE, NULL, &hk, NULL);
+        CHECK(rc == ERROR_SUCCESS && hk != NULL, "RegCreateKeyExA(HKCR\\%s) failed: %ld", sub_ps, (long)rc);
+        if (rc == ERROR_SUCCESS && hk) {
+            rc = RegSetValueExA(hk, NULL, 0, REG_SZ, (const BYTE *)ps_val, (DWORD)(strlen(ps_val) + 1));
+            CHECK(rc == ERROR_SUCCESS, "RegSetValueExA ProxyStubClsid32 failed: %ld", (long)rc);
+            RegCloseKey(hk);
+            IStream *stm = NULL;
+            hr = CreateStreamOnHGlobal(NULL, TRUE, &stm);
+            CHECK(SUCCEEDED(hr) && stm != NULL, "CreateStreamOnHGlobal post-regwrite failed");
+            if (stm) {
+                hr = CoMarshalInterface(stm, &IID_Cap11_RegUnreg, (IUnknown *)&obj, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL);
+                CHECK(SUCCEEDED(hr),
+                      "CoMarshalInterface(MSHCTX_LOCAL) failed immediately after HKCR write (stale neg cache? hr=0x%08lx)", (unsigned long)hr);
+                if (SUCCEEDED(hr)) {
+                    LARGE_INTEGER zero = {};
+                    stm->lpVtbl->Seek(stm, zero, STREAM_SEEK_SET, NULL);
+                    CoReleaseMarshalData(stm);
+                }
+                stm->lpVtbl->Release(stm);
+            }
+            RegDeleteKeyA(HKEY_CLASSES_ROOT, sub_ps);
+            RegDeleteKeyA(HKEY_CLASSES_ROOT, sub_root);
         }
     }
 

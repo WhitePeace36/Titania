@@ -6205,7 +6205,7 @@ static USHORT numa_node_for_ifname(const char *ifname, uint64_t now_ms)
     sysfs_read_numa_node(p, &found);
     {
         tt::ScopedLock lk(g_numa_handle_mu);
-        g_numa_if_cache.put(key, NumaTtlVal{ found, now_ms }, 256);
+        g_numa_if_cache.try_put(key, NumaTtlVal{ found, now_ms }, 256, key.size() + 1u);
     }
     return found;
 }
@@ -6240,7 +6240,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
                     }
                 }
                 tt::ScopedLock lk(g_numa_handle_mu);
-                g_numa_dev_cache.put(dk, found, 512);
+                g_numa_dev_cache.try_put(dk, found, 512);
             }
         }
     } else if (is_sock && o->u.file.fd >= 0) {
@@ -6284,7 +6284,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
                         freeifaddrs(ifa);
                     }
                     tt::ScopedLock lk(g_numa_handle_mu);
-                    g_numa_addr_cache.put(ak, NumaTtlVal{ found, now_ms }, 256);
+                    g_numa_addr_cache.try_put(ak, NumaTtlVal{ found, now_ms }, 256);
                 }
             }
         }

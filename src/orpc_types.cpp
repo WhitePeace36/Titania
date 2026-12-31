@@ -1608,7 +1608,7 @@ Iface *from_typelib(const GUID &iid)
 
 namespace {
 pthread_rwlock_t cache_lock = PTHREAD_RWLOCK_INITIALIZER;
-struct NegEntry { uint64_t gen; uint64_t ts_ms; };
+struct NegEntry { uint64_t gen; uint64_t reg_gen; uint64_t ts_ms; };
 std::unordered_map<GUID, const Iface *, tt::GuidHash> *pos_cache;
 std::unordered_map<GUID, NegEntry, tt::GuidHash> *neg_cache;
 std::atomic<uint64_t> neg_gen{1};
@@ -1624,6 +1624,8 @@ TT_GUID(CLSID_PSOAInterface, 0x00020424, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 TT_GUID(CLSID_PSDispatch, 0x00020420, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 }
 
+extern uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every local/cross-process registry write */
+
 void orpc::invalidate_neg_cache(void)
 {
     neg_gen.fetch_add(1, std::memory_order_release);
@@ -1632,6 +1634,7 @@ void orpc::invalidate_neg_cache(void)
 const Iface *orpc::lookup(const GUID &iid)
 {
     uint64_t g0 = neg_gen.load(std::memory_order_acquire);
+    uint64_t r0 = tt_reg_generation();
     uint64_t now = orpc_mono_ms();
     {
         tt::ScopedRdLock l(cache_lock);
@@ -1641,7 +1644,8 @@ const Iface *orpc::lookup(const GUID &iid)
         }
         if (neg_cache) {
             auto it = neg_cache->find(iid);
-            if (it != neg_cache->end() && it->second.gen == g0 && (now - it->second.ts_ms) < kOrpcNegTtlMs)
+            if (it != neg_cache->end() && it->second.gen == g0 && it->second.reg_gen == r0 &&
+                (now - it->second.ts_ms) < kOrpcNegTtlMs)
                 return nullptr;
         }
     }
@@ -1672,13 +1676,13 @@ const Iface *orpc::lookup(const GUID &iid)
         }
     if (!f) {
         TT_TRACE("orpc: no marshaller for %s\n", tt_guid_format_a(iid, false, true).c_str());
-        if (neg_gen.load(std::memory_order_acquire) == g0) {
+        if (neg_gen.load(std::memory_order_acquire) == g0 && tt_reg_generation() == r0) {
             tt::ScopedWrLock l(cache_lock);
-            if (neg_gen.load(std::memory_order_acquire) == g0) {
+            if (neg_gen.load(std::memory_order_acquire) == g0 && tt_reg_generation() == r0) {
                 if (!neg_cache) neg_cache = new (std::nothrow) std::unordered_map<GUID, NegEntry, tt::GuidHash>;
                 if (neg_cache) {
                     if (neg_cache->size() >= kOrpcNegMax) neg_cache->clear();
-                    if (tt::try_hash_insert_probe(*neg_cache)) (*neg_cache)[iid] = { g0, now };
+                    if (tt::try_hash_insert_probe(*neg_cache)) (*neg_cache)[iid] = { g0, r0, now };
                 }
             }
         }

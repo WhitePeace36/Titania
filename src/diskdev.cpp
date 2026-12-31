@@ -136,9 +136,10 @@ std::vector<uint8_t> alignment_descriptor(const tt_fp::disk &d)
             if (v >= logical && v <= 65536u && (v & (v - 1)) == 0) physical = (uint32_t)v;
         }
         tt::ScopedLock lk(g_disk_prop_mu);
-        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
-        e.physical_sector = physical;
-        e.align_valid = true;
+        if (DiskPropCache *e = g_disk_prop_cache.try_get_or_insert(key, DiskPropCache{}, 64, key.size() + 1u)) {
+            e->physical_sector = physical;
+            e->align_valid = true;
+        }
     }
     std::vector<uint8_t> b(28, 0);    /* STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR */
     put32(b.data(), 0, 28); put32(b.data(), 4, 28);
@@ -162,9 +163,10 @@ std::vector<uint8_t> seek_penalty_descriptor(const tt_fp::disk &d)
         std::string rot = tt_fp::read_line("/sys/block/" + d.name + "/queue/rotational");
         penalty = (!rot.empty() && rot[0] == '1') ? 1 : 0;
         tt::ScopedLock lk(g_disk_prop_mu);
-        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
-        e.seek_penalty = penalty;
-        e.seek_valid = true;
+        if (DiskPropCache *e = g_disk_prop_cache.try_get_or_insert(key, DiskPropCache{}, 64, key.size() + 1u)) {
+            e->seek_penalty = penalty;
+            e->seek_valid = true;
+        }
     }
     std::vector<uint8_t> b(12, 0);    /* DEVICE_SEEK_PENALTY_DESCRIPTOR */
     put32(b.data(), 0, 12); put32(b.data(), 4, 12);
@@ -181,8 +183,10 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
         tt::ScopedLock lk(g_disk_prop_mu);
         if (DiskPropCache *e = g_disk_prop_cache.find(key); e && e->devid_valid) {
             if (!e->devid_ok) return false;
-            *out = e->devid_desc;
-            return true;
+            if (tt::try_vec_grow(*out, e->devid_desc.size())) {
+                out->assign(e->devid_desc.begin(), e->devid_desc.end());
+                return true;
+            }
         }
     }
     struct id { uint32_t codeset, type, assoc; std::string data; };
@@ -211,9 +215,10 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
     }
     if (ids.empty()) {
         tt::ScopedLock lk(g_disk_prop_mu);
-        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
-        e.devid_ok = false;
-        e.devid_valid = true;
+        if (DiskPropCache *e = g_disk_prop_cache.try_get_or_insert(key, DiskPropCache{}, 64, key.size() + 1u)) {
+            e->devid_ok = false;
+            e->devid_valid = true;
+        }
         return false;
     }
     std::vector<uint8_t> b(12, 0);
@@ -227,12 +232,15 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
         if (!i.data.empty()) memcpy(b.data() + at + 16, i.data.data(), i.data.size());
     }
     put32(b.data(), 0, 12 + 4); put32(b.data(), 4, (uint32_t)b.size()); put32(b.data(), 8, (uint32_t)ids.size());
-    {
+    std::vector<uint8_t> cached_desc;
+    if (tt::try_vec_grow(cached_desc, b.size())) {
+        cached_desc.assign(b.begin(), b.end());
         tt::ScopedLock lk(g_disk_prop_mu);
-        DiskPropCache &e = g_disk_prop_cache.get_or_insert(key, DiskPropCache{}, 64);
-        e.devid_desc = b;
-        e.devid_ok = true;
-        e.devid_valid = true;
+        if (DiskPropCache *e = g_disk_prop_cache.try_get_or_insert(key, DiskPropCache{}, 64, key.size() + 1u)) {
+            e->devid_desc = std::move(cached_desc);
+            e->devid_ok = true;
+            e->devid_valid = true;
+        }
     }
     *out = std::move(b);
     return true;
