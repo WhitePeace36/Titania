@@ -5178,6 +5178,22 @@ void *tt_k32_btit_thunk(void) { uint8_t *b = __atomic_load_n(&k32_body, __ATOMIC
  * 2 TppWaiterpThread, 3 KiUserExceptionDispatcher, 4 KiUserApcDispatcher, 5 LdrInitializeThunk), plus in-image
  * int3;ret stubs for DbgUserBreakPoint and DbgBreakPoint. Disk bytes match memory. */
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
+static constexpr uint8_t nt_kuad_head[NT_BODY_JMP] = {
+    0x48, 0x8B, 0x0C, 0x24,                   /*  0: mov rcx, [rsp] */
+    0x48, 0x8B, 0x54, 0x24, 0x08,             /*  4: mov rdx, [rsp+0x8] */
+    0x4C, 0x8B, 0x44, 0x24, 0x10,             /*  9: mov r8, [rsp+0x10] */
+    0x48, 0x8B, 0x44, 0x24, 0x18,             /* 14: mov rax, [rsp+0x18] */
+    0x49, 0x89, 0xE1,                         /* 19: mov r9, rsp */
+    0xFC,                                     /* 22: cld */
+    0x90,                                     /* 23: nop */
+};
+static constexpr uint8_t nt_kucb_head[NT_BODY_JMP] = {
+    0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, /*  0: mov rax, gs:0x60 */
+    0x48, 0x85, 0xC0,                                     /*  9: test rax, rax */
+    0x74, 0x04,                                           /* 12: jz +4 (-> 18) */
+    0x48, 0x8B, 0x40, 0x58,                               /* 14: mov rax, [rax+0x58] */
+    0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,                   /* 18: 6-byte nop */
+};
 static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 {
     memset(at, 0xCC, 0x1000);
@@ -5244,18 +5260,11 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     }
     /* KiUserApcDispatcher (x64): Proton 11 22-byte prologue + cld; nop; jmp [rip + nt_body_ptrs[0x20]] at +24. */
     {
-        uint8_t kuad[30] = {
-            0x48, 0x8B, 0x0C, 0x24,                   /*  0: mov rcx, [rsp] */
-            0x48, 0x8B, 0x54, 0x24, 0x08,             /*  4: mov rdx, [rsp+0x8] */
-            0x4C, 0x8B, 0x44, 0x24, 0x10,             /*  9: mov r8, [rsp+0x10] */
-            0x48, 0x8B, 0x44, 0x24, 0x18,             /* 14: mov rax, [rsp+0x18] */
-            0x49, 0x89, 0xE1,                         /* 19: mov r9, rsp */
-            0xFC,                                     /* 22: cld */
-            0x90,                                     /* 23: nop */
-            0xFF, 0x25, 0, 0, 0, 0,                   /* 24: jmp [rip + nt_body_ptrs[0x20]] */
-        };
+        uint8_t kuad[NT_BODY_JMP + 6];
+        memcpy(kuad, nt_kuad_head, NT_BODY_JMP);
+        kuad[NT_BODY_JMP] = 0xFF; kuad[NT_BODY_JMP + 1] = 0x25;
         int32_t kuad_disp = (int32_t)((int64_t)ptr_rva + 0x20 - ((int64_t)code_rva + NT_BODY_KUAD_OFF + 30));
-        memcpy(kuad + 26, &kuad_disp, 4);
+        memcpy(kuad + NT_BODY_JMP + 2, &kuad_disp, 4);
         memcpy(at + NT_BODY_KUAD_OFF, kuad, sizeof kuad);
     }
     emit(NT_BODY_LDR_OFF, 0x28);
@@ -5392,16 +5401,11 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     memcpy(srvcall + 18, &sc_uc_disp, 4);
     memcpy(at + NT_BODY_SRVCALL_OFF, srvcall, sizeof srvcall);
     /* KiUserCallbackDispatcher (x64): non-sled Proton-shaped PEB/KCB prologue preserving Win64 register args (rcx,rdx,r8). */
-    uint8_t kucb[30] = {
-        0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, /*  0: mov rax, gs:0x60 */
-        0x48, 0x85, 0xC0,                                     /*  9: test rax, rax */
-        0x74, 0x04,                                           /* 12: jz +4 (-> 18) */
-        0x48, 0x8B, 0x40, 0x58,                               /* 14: mov rax, [rax+0x58] */
-        0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,                   /* 18: 6-byte nop */
-        0xFF, 0x25, 0, 0, 0, 0,                               /* 24: jmp [rip + nt_body_ptrs[0x40]] */
-    };
+    uint8_t kucb[NT_BODY_JMP + 6];
+    memcpy(kucb, nt_kucb_head, NT_BODY_JMP);
+    kucb[NT_BODY_JMP] = 0xFF; kucb[NT_BODY_JMP + 1] = 0x25;
     int32_t kucb_disp = (int32_t)((int64_t)ptr_rva + 0x40 - ((int64_t)code_rva + NT_BODY_KUCB_OFF + 30));
-    memcpy(kucb + 26, &kucb_disp, 4);
+    memcpy(kucb + NT_BODY_JMP + 2, &kucb_disp, 4);
     memcpy(at + NT_BODY_KUCB_OFF, kucb, sizeof kucb);
 }
 #else
@@ -5549,7 +5553,8 @@ static const void *thunk_target_once(const void *p)
 #endif
         const bool body_head_ok = !memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP)
 #ifdef __x86_64__
-            || a == (uintptr_t)nb + NT_BODY_UTS_OFF || a == (uintptr_t)nb + NT_BODY_KUAD_OFF || a == (uintptr_t)nb + NT_BODY_KUCB_OFF
+            || (a == (uintptr_t)nb + NT_BODY_KUAD_OFF && !memcmp(b, nt_kuad_head, NT_BODY_JMP))
+            || (a == (uintptr_t)nb + NT_BODY_KUCB_OFF && !memcmp(b, nt_kucb_head, NT_BODY_JMP))
 #endif
             ;
         if ((a - (uintptr_t)nb) % 0x20u == 0 && (uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
@@ -7575,7 +7580,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {
-            if (L.nt_body && relay_enabled() && pdata_bytes) pdata_bytes += 2u * (uint32_t)sizeof(RUNTIME_FUNCTION);
+            if (L.nt_body && relay_enabled() && pdata_bytes) pdata_bytes += 4u * (uint32_t)sizeof(RUNTIME_FUNCTION);
             patch_pdata_header(m->base, pdata_bytes);
             /* the module's record of its function table: seh.cpp's module_pdata falls back to it when a program
              * overwrote the header page (Topic 578), as Windows keeps unwinding through ntdll then */
