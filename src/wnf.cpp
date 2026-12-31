@@ -20,7 +20,9 @@
 #include "util/handle_rights.h"
 #include "nt_io.h"
 #include "xwindow.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/win_id.h"
@@ -211,7 +213,7 @@ pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t sub_cond = PTHREAD_COND_INITIALIZER;
 std::vector<sub *> *subs;
 sub *running;              /* the subscription whose callback runs now */
-__thread bool on_watcher; /* this thread runs them */
+uint64_t running_fid;      /* fiber ID running `running`'s callback (sub_lock) */
 bool watcher_started;
 pthread_mutex_t ho_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ho_cv = PTHREAD_COND_INITIALIZER;
@@ -219,17 +221,53 @@ bool ho_started;
 bool ho_restart;
 
 DWORD WINAPI watcher(void *);
-bool start_watcher()
+void watcher_start_undo(void *p)
+{
+    if (!p) return;
+    bool need_handover = false;
+    tt_mutex_lock_plain(&sub_lock);
+    watcher_started = false;
+    if (p != (void *)1 && subs) {
+        sub *s = static_cast<sub *>(p);
+        for (auto it = subs->begin(); it != subs->end(); ++it) {
+            if (*it == s) {
+                subs->erase(it);
+                delete s;
+                break;
+            }
+        }
+    }
+    if (subs && !tt_process_is_terminating()) {
+        for (sub *cur : *subs) {
+            if (!cur->dead && cur->state == WNF_SHEL_FOREGROUND) { need_handover = true; break; }
+        }
+    }
+    tt_mutex_unlock_plain(&sub_lock);
+    if (need_handover && __atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) {
+        tt_mutex_lock_plain(&ho_lock);
+        ho_restart = true;
+        pthread_cond_signal(&ho_cv);
+        tt_mutex_unlock_plain(&ho_lock);
+    }
+}
+bool start_watcher(tt::UnwindUndo *su = nullptr)
 {
     DWORD err;
-    HANDLE t = tt_thread_create_internal(64 << 10, watcher, nullptr, 0, nullptr, &err);
-    if (!t) return false;
-    if (tt::Ref tr = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, tr.get());
-    return true;
+    HANDLE t = nullptr;
+    {
+        tt::NoStop ns;
+        t = tt_thread_create_internal(64 << 10, watcher, nullptr, 0, nullptr, &err);
+        if (t) {
+            if (su) su->end();
+            if (tt::Ref tr = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, tr.get());
+        }
+    }
+    return t != nullptr;
 }
 DWORD WINAPI wnf_restart_work(void *)
 {
     if (tt_process_is_terminating()) return 0;
+    tt::UnwindUndo start_undo(nullptr, watcher_start_undo, /*at_end=*/true);
     bool need = false;
     {
         tt::ScopedLock l(sub_lock);
@@ -238,7 +276,9 @@ DWORD WINAPI wnf_restart_work(void *)
                 if (!s->dead && s->state == WNF_SHEL_FOREGROUND) { need = true; break; }
             }
             if (need) {
+                tt::NoStop ns;
                 watcher_started = true;
+                start_undo.held((void *)1);
             } else {
                 for (size_t i = 0; i < subs->size(); ) {
                     if ((*subs)[i]->dead) { sub *d = (*subs)[i]; subs->erase(subs->begin() + (long)i); delete d; }
@@ -247,8 +287,10 @@ DWORD WINAPI wnf_restart_work(void *)
             }
         }
     }
-    if (need && !start_watcher()) {
+    if (need && !start_watcher(&start_undo)) {
         tt::ScopedLock l(sub_lock);
+        tt::NoStop ns;
+        start_undo.end();
         watcher_started = false;
     }
     return 0;
@@ -286,17 +328,24 @@ void ensure_handover_helper(void)
 void maybe_restart_watcher(void)
 {
     if (tt_nosuspend || tt_process_is_terminating()) return;
+    tt::UnwindUndo start_undo(nullptr, watcher_start_undo, /*at_end=*/true);
     bool need = false;
     {
         tt::ScopedLock l(sub_lock);
         if (!watcher_started && subs) {
             for (sub *s : *subs)
                 if (!s->dead && s->state == WNF_SHEL_FOREGROUND) { need = true; break; }
-            if (need) watcher_started = true;
+            if (need) {
+                tt::NoStop ns;
+                watcher_started = true;
+                start_undo.held((void *)1);
+            }
         }
     }
-    if (need && !start_watcher()) {
+    if (need && !start_watcher(&start_undo)) {
         tt::ScopedLock l(sub_lock);
+        tt::NoStop ns;
+        start_undo.end();
         watcher_started = false;
     }
 }
@@ -307,6 +356,7 @@ void watcher_ended(void *)
     bool need_handover = false;
     tt_mutex_lock_plain(&sub_lock);
     running = nullptr;
+    running_fid = 0;
     pthread_cond_broadcast(&sub_cond);
     watcher_started = false;
     if (subs && !subs->empty() && !tt_process_is_terminating())
@@ -325,12 +375,13 @@ DWORD WINAPI watcher(void *)
     tt::UnwindUndo replaced(nullptr, watcher_ended, true);
     page *pg = map_page();
     if (!pg) {
-        replaced.end();
         tt::ScopedLock l(sub_lock);
+        tt::NoStop ns;
+        replaced.end();
         watcher_started = false;
         return 0;
     }
-    on_watcher = true;
+    const uint64_t my_fid = tt_fiber_id();
     for (;;) {
         uint32_t seq = __atomic_load_n(&pg->seq, __ATOMIC_ACQUIRE);
         uint32_t stamp, pid;
@@ -342,6 +393,7 @@ DWORD WINAPI watcher(void *)
             if (s->state != WNF_SHEL_FOREGROUND || stamp == s->seen) continue;
             s->seen = stamp;
             running = s;
+            running_fid = my_fid;
             pthread_mutex_unlock(&sub_lock);
             if (tt_code_callable((const void *)s->cb)) {
                 tt::AppCall app;
@@ -349,6 +401,7 @@ DWORD WINAPI watcher(void *)
             }
             pthread_mutex_lock(&sub_lock);
             running = nullptr;
+            running_fid = 0;
             pthread_cond_broadcast(&sub_cond);
             i = (size_t)-1;   /* the list may have changed meanwhile: from the start (seen stamps are skipped) */
         }
@@ -569,22 +622,41 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
     if (state == WNF_SHEL_FOREGROUND) ensure_handover_helper();
     sub *s = new (std::nothrow) sub{ state, (wnf_callback)callback, context, stamp, false };
     if (!s) return ST_NO_MEMORY;
+    tt::UnwindUndo start_undo(nullptr, watcher_start_undo, /*at_end=*/true);
     pthread_mutex_lock(&sub_lock);
     if (!subs) {
         subs = new (std::nothrow) std::vector<sub *>;
         if (!subs) { pthread_mutex_unlock(&sub_lock); delete s; return ST_NO_MEMORY; }
     }
-    subs->push_back(s);
+    if (!tt::try_vec_grow(*subs, subs->size() + 1)) {
+        pthread_mutex_unlock(&sub_lock);
+        delete s;
+        return ST_NO_MEMORY;
+    }
     bool start = state == WNF_SHEL_FOREGROUND && !watcher_started;
-    if (start) watcher_started = true;
+    {
+        tt::NoStop ns;
+        subs->push_back(s);
+        if (start) {
+            watcher_started = true;
+            start_undo.held(s);
+        }
+    }
     pthread_mutex_unlock(&sub_lock);
     if (start) {
-        if (!start_watcher()) {
+        if (!start_watcher(&start_undo)) {
             pthread_mutex_lock(&sub_lock);
-            watcher_started = false;
-            for (auto it = subs->begin(); it != subs->end(); ++it) if (*it == s) { subs->erase(it); break; }
+            bool owned = false;
+            {
+                tt::NoStop ns;
+                start_undo.end();
+                watcher_started = false;
+                for (auto it = subs->begin(); it != subs->end(); ++it) {
+                    if (*it == s) { subs->erase(it); owned = true; break; }
+                }
+            }
             pthread_mutex_unlock(&sub_lock);
-            delete s;
+            if (owned) delete s;
             return ST_NO_MEMORY;
         }
     } else if (state == WNF_SHEL_FOREGROUND) {
@@ -604,6 +676,7 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
 {
     sub *s = (sub *)p;
     if (!s) return ST_INVALID_PARAMETER;
+    const uint64_t self_fid = tt_fiber_id();
     pthread_mutex_lock(&sub_lock);
     bool found = false;
     if (subs) {
@@ -615,7 +688,7 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     }
     uint64_t state = s->state;
     s->dead = true;
-    while (running == s && !on_watcher && !tt_process_is_shutting_down()) tt_cond_wait_look(&sub_cond, &sub_lock);
+    while (running == s && running_fid != self_fid && !tt_process_is_shutting_down()) tt_cond_wait_look(&sub_cond, &sub_lock);
     if ((state != WNF_SHEL_FOREGROUND || !watcher_started) && subs) {   /* not on any live watcher walk: freed now */
         for (size_t i = 0; i < subs->size(); i++) {
             if ((*subs)[i] == s) {
@@ -716,9 +789,7 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
         if (e.has_type && type && memcmp(e.type_id, staged_type, 16) != 0) return ST_INVALID_PARAMETER;
         if (check_stamp && e.stamp != match_stamp) return ST_UNSUCCESSFUL;
         if (len > e.data.capacity()) {
-            if (!tt::try_alloc_probe(len)) return ST_NO_MEMORY;
-            std::vector<uint8_t>().swap(e.data);
-            e.data.reserve(len);
+            if (!tt::try_vec_grow(e.data, len)) return ST_NO_MEMORY;
         }
         e.data.resize(len);
         if (len) memcpy(e.data.data(), staged, len);
@@ -1037,6 +1108,7 @@ static WINAPI NTSTATUS_ tt_NtSubscribeWnfStateChange(const uint64_t *state, ULON
             }
         }
         if (!found) {
+            if (!tt::try_vec_grow(ks, ks.size() + 1)) return ST_NO_MEMORY;
             sid = wnf_next_sub_id++;
             bool pend = (cur_stamp != 0 && cur_stamp != change_stamp);
             ks.push_back({ sid, sname, change_stamp, event_mask, pend });
@@ -1189,13 +1261,13 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
         auto it = stmap.find(state_name);
         if (it == stmap.end()) {
             if (check_stamp && 0u != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
-            if (!tt::try_hash_insert_probe(stmap, (size_t)len)) return (NTSTATUS)ST_NO_MEMORY;
             wnf_state_entry e{};
+            if (len && !tt::try_vec_grow(e.data, len)) return (NTSTATUS)ST_NO_MEMORY;
+            if (!tt::try_hash_insert_probe(stmap)) return (NTSTATUS)ST_NO_MEMORY;
             e.name = state_name;
             e.max_size = 4096u;
             if (type_id) { e.has_type = true; memcpy(e.type_id, staged_type, 16); }
             it = stmap.emplace(state_name, std::move(e)).first;
-            if (len) it->second.data.reserve(len);
         } else {
             if (!wnf_check_access(it->second.sd, WNF_ACCESS_WRITE_)) return (NTSTATUS)ST_ACCESS_DENIED;
             if (check_stamp && it->second.stamp != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
@@ -1203,9 +1275,7 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
             if (it->second.has_type && type_id && memcmp(it->second.type_id, staged_type, 16) != 0)
                 return (NTSTATUS)ST_INVALID_PARAMETER;
             if (len > it->second.data.capacity()) {
-                if (!tt::try_alloc_probe(len)) return (NTSTATUS)ST_NO_MEMORY;
-                std::vector<uint8_t>().swap(it->second.data);
-                it->second.data.reserve(len);
+                if (!tt::try_vec_grow(it->second.data, len)) return (NTSTATUS)ST_NO_MEMORY;
             }
         }
         wnf_state_entry &e = it->second;

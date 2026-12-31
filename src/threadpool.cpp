@@ -303,24 +303,42 @@ enum : uint8_t {
     TP_CB_LET_GO       = 1u << 2,
     TP_CB_OWN_DISASSOC = 1u << 3,
 };
+extern "C" {
+void tt_fiber_run_watch_set(pid_t *tid_ptr, void (*dtor)(void *), void *ctx);
+void tt_fiber_run_watch_clear(void *ctx);
+}
 struct item_owner;
 struct cleanup_group;
 struct tp_worker_cb {
     item_owner *current = nullptr;
     cleanup_group *disassoc_group = nullptr;
     uint8_t flags = 0;
+    uint32_t refs = 1;            /* 1 for worker_main/waiter_main; +1 while bound to callback fiber's run_watch */
     uintptr_t gen = 0;
-    pid_t tid = 0;
+    pid_t tid = 0;                /* originating OS thread holding tp_thr_cb, or 0 once cleared on that thread */
+    pid_t cb_running_tid = 0;     /* OS tid currently running the callback fiber, or 0 while parked/inactive */
     tp_worker_cb *next_retired = nullptr;
 };
 static __thread tp_worker_cb *tp_thr_cb = nullptr;
 static tp_worker_cb *retired_worker_cbs = nullptr;
+static void tp_worker_cb_unref(tp_worker_cb *cb, bool at_end = false);
+static void tp_worker_cb_fiber_dtor(void *p) { tp_worker_cb_unref((tp_worker_cb *)p, /*at_end=*/false); }
+/* True while the callback fiber for this worker slot is either parked (0) or running on this OS thread;
+ * false once that fiber has migrated and is actively executing on a different OS thread. */
+static inline bool tp_slot_is_local(const tp_worker_cb *slot)
+{
+    pid_t rtid = __atomic_load_n(&slot->cb_running_tid, __ATOMIC_ACQUIRE);
+    return rtid == 0 || rtid == __atomic_load_n(&slot->tid, __ATOMIC_RELAXED);
+}
 static inline void tp_thr_cb_clear(tp_worker_cb *slot, uintptr_t gen)
 {
     if (!slot || __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != gen) return;
     __atomic_store_n(&slot->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->flags, (uint8_t)0, __ATOMIC_RELEASE);
+    /* Store cb_running_tid=0 last so readers that acquire cb_running_tid before current/disassoc_group
+     * never observe 0 paired with a stale non-null owner while a migrated fiber is finishing. */
+    __atomic_store_n(&slot->cb_running_tid, (pid_t)0, __ATOMIC_RELEASE);
 }
 
 struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; tp_worker_cb *thr_cb; uintptr_t thr_cb_gen; };
@@ -353,12 +371,13 @@ static int self_disassoc_count(const struct cleanup_group *g)
     int n = 0;
     bool saw_slot = false;
     tp_worker_cb *slot = tp_thr_cb;
-    uintptr_t slot_gen = slot ? __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) : 0;
-    cleanup_group *sg = slot ? __atomic_load_n(&slot->disassoc_group, __ATOMIC_ACQUIRE) : nullptr;
+    bool local = slot && tp_slot_is_local(slot);
+    uintptr_t slot_gen = local ? __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) : 0;
+    cleanup_group *sg = local ? __atomic_load_n(&slot->disassoc_group, __ATOMIC_ACQUIRE) : nullptr;
     for (const disassoc_frame *f = tp_disassoc_head.get(); f; f = f->prev) {
         if (f->g == g) {
             n++;
-            if (slot && f->thr_cb == slot && f->thr_cb_gen == slot_gen) saw_slot = true;
+            if (local && f->thr_cb == slot && f->thr_cb_gen == slot_gen) saw_slot = true;
         }
     }
     if (sg == g && !saw_slot) n++;
@@ -570,7 +589,7 @@ static tt::FiberVal<uintptr_t> tp_cb_gen;
 static inline bool is_self_owner(const item_owner *o)
 {
     tp_worker_cb *slot = tp_thr_cb;
-    if (slot && __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE) == o) return true;
+    if (slot && tp_slot_is_local(slot) && __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE) == o) return true;
     if (tp_current.get() != o) return false;
     /* Still on originating worker OS thread whose slot was cleared by a sibling fiber's Disassociate: not self. */
     if (slot && tp_cb_slot.get() == slot && __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) == tp_cb_gen.get())
@@ -578,7 +597,7 @@ static inline bool is_self_owner(const item_owner *o)
     return true;
 }
 struct waiter;
-__thread waiter *tp_in_waiter;   /* a waiter thread: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
+static tt::FiberVal<waiter *> tp_in_waiter;   /* a waiter fiber: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
 __thread idle_worker *tp_idle_self;   /* a worker's entry in its pool's idle list */
 enum { DONE_QUEUED, DONE_RUNNING, DONE_STARTED };
 void owner_done(item_owner *o, int what, bool plain = false)
@@ -812,7 +831,7 @@ __attribute__((cold)) void run_env(item_owner *o, instance *in, void *arg)
     in->at_end = true;
     void *const ctx = o->actctx;
     const int depth = ctx ? tt_actctx_enter(ctx) : -1;
-    const bool all = o->kind != 'I' && !tp_in_waiter && !o->ctx_unasked && !tt_tp_runs_own_callback(), made = o->actctx_made, work = o->kind == 'W';
+    const bool all = o->kind != 'I' && !tp_in_waiter.get() && !o->ctx_unasked && !tt_tp_runs_own_callback(), made = o->actctx_made, work = o->kind == 'W';
     o->run_bare(o, in, arg);   /* (o may be gone) */
     if (depth >= 0) ctx_end(ctx, depth, all, made, work);
 }
@@ -852,9 +871,6 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
         init_flags |= TP_CB_OWN;
     if (slot) {
         slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot->flags, init_flags, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot->current, o, __ATOMIC_RELEASE);
         in.thr_cb = slot;
         in.thr_cb_gen = slot_gen;
     }
@@ -864,6 +880,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
     tt::UnwindUndo cb_undo(&cus, [](void *ptr) {
         auto *u = (cb_unwind_state *)ptr;
         tp_thr_cb_clear(u->slot, u->gen);
+        if (u->slot) tt_fiber_run_watch_clear(u->slot);
         if (u->df->g) { tp_disassoc_unlink(u->df); u->df->g = nullptr; }
         tp_current.set(nullptr);
         tp_cb_flags.set(0);
@@ -874,6 +891,13 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
     tp_cb_flags.set(init_flags);
     tp_cb_slot.set(slot);
     tp_cb_gen.set(slot_gen);
+    if (slot) {
+        __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->flags, init_flags, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&slot->refs, 1u, __ATOMIC_RELAXED);
+        tt_fiber_run_watch_set(&slot->cb_running_tid, tp_worker_cb_fiber_dtor, slot);
+        __atomic_store_n(&slot->current, o, __ATOMIC_RELEASE);
+    }
     o->run(o, &in, arg);
     tp_current.set(nullptr);
     tp_cb_flags.set((uint8_t)(tp_cb_flags.get() & (TP_CB_LET_GO | TP_CB_OWN_DISASSOC)));
@@ -914,6 +938,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
                     s->df.g = nullptr;
                 }
                 tp_thr_cb_clear(s->thr_cb, s->thr_cb_gen);
+                if (s->thr_cb) tt_fiber_run_watch_clear(s->thr_cb);
                 tp_cb_flags.set(0);
                 tp_cb_slot.set(nullptr);
                 tp_cb_gen.set(0);
@@ -971,6 +996,7 @@ __attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p,
         owner_done(o, DONE_RUNNING);
     }
     tp_thr_cb_clear(slot, slot_gen);
+    if (slot) tt_fiber_run_watch_clear(slot);
     tp_cb_flags.set(0);
     tp_cb_slot.set(nullptr);
     tp_cb_gen.set(0);
@@ -1044,12 +1070,17 @@ void wake_all_idle_locked(tp_pool *p)
     p->idle = p->unwoken = 0;
     while (p->idle_list) tt_thread_wake(pop_idle_locked(p));
 }
-bool idle_woken(void) { return __atomic_load_n(&tp_idle_self->woken, __ATOMIC_ACQUIRE); }
+bool idle_woken(void)
+{
+    idle_worker *w = tp_idle_self;
+    return !w || __atomic_load_n(&w->woken, __ATOMIC_ACQUIRE);
+}
 /* p->lock held: an idle worker waits up to 30 s for a job. The wait is alertable, as Windows' workers' (Vista and
  * later): an APC queued to an idle worker runs (Wine's threadpool.c 387 and 413 expect XP's non-alertable wait).
  * -> false: timed out */
 bool idle_wait_locked(tp_pool *p, idle_worker *self)
 {
+    self->t = tt_current();
     self->woken = false;
     self->next = p->idle_list; p->idle_list = self;
     p->idle++;
@@ -1057,16 +1088,33 @@ bool idle_wait_locked(tp_pool *p, idle_worker *self)
     for (;;) {
         int64_t left = end - pool_now_ns();
         DWORD ms = left <= 0 ? 0 : (DWORD)((left + 999999) / 1000000);
+        idle_worker *prev_idle = tp_idle_self;
+        tp_idle_self = self;
         pthread_mutex_unlock(&p->lock);
         DWORD r = tt_wait_ex(0, nullptr, false, ms, true, idle_woken);
+        tp_idle_self = prev_idle;
         pthread_mutex_lock(&p->lock);
         if (__atomic_load_n(&self->woken, __ATOMIC_ACQUIRE)) return true;
-        if (r == WAIT_IO_COMPLETION || r == 0x101 /* STATUS_ALERTED */) continue;   /* (still in the list and counted idle) */
+        if (r == WAIT_IO_COMPLETION || r == 0x101 /* STATUS_ALERTED */) {
+            self->t = tt_current();
+            continue;   /* (still in the list and counted idle) */
+        }
         for (idle_worker **pp = &p->idle_list; *pp; pp = &(*pp)->next) if (*pp == self) { *pp = self->next; break; }
         if (p->idle) p->idle--;
         else { p->unwoken--; p->claimed--; }   /* (claimed meanwhile: it takes that job now) */
         return false;
     }
+}
+static void tp_worker_cb_unref(tp_worker_cb *cb, bool at_end)
+{
+    if (!cb) return;
+    if (__atomic_sub_fetch(&cb->refs, 1u, __ATOMIC_ACQ_REL) != 0) return;
+    if (!at_end && __atomic_load_n(&cb->tid, __ATOMIC_ACQUIRE) == 0) {
+        delete cb;
+        return;
+    }
+    tp_retire_push(retired_worker_cbs, cb);
+    tt_retire_drain_mark(&g_tp_pool_drain_hook);
 }
 static void tp_worker_cb_end_undo(void *p)
 {
@@ -1075,22 +1123,27 @@ static void tp_worker_cb_end_undo(void *p)
     __atomic_store_n(&cb->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&cb->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&cb->flags, (uint8_t)0, __ATOMIC_RELEASE);
-    if (tp_thr_cb == cb) tp_thr_cb = nullptr;
-    tp_retire_push(retired_worker_cbs, cb);
-    tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    if (tp_thr_cb == cb) {
+        tp_thr_cb = nullptr;
+        __atomic_store_n(&cb->tid, (pid_t)0, __ATOMIC_RELEASE);
+    }
+    tp_worker_cb_unref(cb, /*at_end=*/true);
 }
 static inline void tp_worker_cb_leave(tp_worker_cb *cb, tt::UnwindUndo &undo)
 {
     if (!cb) return;
-    bool same = (tt_current()->tid == cb->tid);
     __atomic_store_n(&cb->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&cb->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&cb->flags, (uint8_t)0, __ATOMIC_RELEASE);
-    if (tp_thr_cb == cb) tp_thr_cb = nullptr;
-    tt::NoStop ns;
-    undo.end();
-    if (same) delete cb;
-    else { tp_retire_push(retired_worker_cbs, cb); tt_retire_drain_mark(&g_tp_pool_drain_hook); }
+    if (tp_thr_cb == cb) {
+        tp_thr_cb = nullptr;
+        __atomic_store_n(&cb->tid, (pid_t)0, __ATOMIC_RELEASE);
+    }
+    {
+        tt::NoStop ns;
+        undo.end();
+    }
+    tp_worker_cb_unref(cb, /*at_end=*/false);
 }
 DWORD WINAPI worker_main(void *arg)
 {
@@ -1556,13 +1609,14 @@ static void tp_drain_retired_pools(bool force_pin)
         bool requeued = false;
         while (cbs) {
             tp_worker_cb *cur = cbs;
-            bool can_free = !cur->tid || cur->tid == self_tid || tt_thread_tid_stopped(cur->tid, false);
+            pid_t ctid = __atomic_load_n(&cur->tid, __ATOMIC_ACQUIRE);
+            bool can_free = !ctid || ctid == self_tid || tt_thread_tid_stopped(ctid, false);
             tt::NoStop ns;
             cbs = cur->next_retired;
             cb_u.held(cbs);
             cur->next_retired = nullptr;
             if (can_free) {
-                if (cur->tid == self_tid && tp_thr_cb == cur) tp_thr_cb = nullptr;
+                if (ctid == self_tid && tp_thr_cb == cur) tp_thr_cb = nullptr;
                 delete cur;
             } else {
                 tp_retire_push(retired_worker_cbs, cur);
@@ -2040,15 +2094,29 @@ waiter *waiter_unstarted(void)
     if (waiters) for (waiter *t : *waiters) if (!t->started && (t->n || !t->stale.empty() || t->stale_head)) { t->started = true; return t; }
     return nullptr;
 }
+/* Move w's disarmed duplicate handle onto t's stale list under wq_lock without risking -fno-exceptions OOM abort. */
+static void waiter_push_stale_locked(waiter *t, wait_state *w, HANDLE h)
+{
+    if (!h) return;
+    if (stale_handle *sn = w->stale_node) {
+        w->stale_node = nullptr;
+        sn->h = h;
+        sn->next = t->stale_head;
+        t->stale_head = sn;
+        return;
+    }
+    if (tt::try_vec_grow(t->stale, t->stale.size() + 1))
+        t->stale.push_back(h);
+}
 /* off its waiter's list (wq_lock held). -> the waiter, when its wait may still take a signal of the object: for waiter_fence_locked */
 waiter *waiter_remove_locked(wait_state *w)
 {
     waiter *t = w->wt;
     if (!t) return nullptr;
-    bool takes = w->handle && w->kind != GB_NONE && t->waiting && w->id <= t->snap && tp_in_waiter != t &&
+    bool takes = w->handle && w->kind != GB_NONE && t->waiting && w->id <= t->snap && tp_in_waiter.get() != t &&
                  !__atomic_load_n(&t->thread->finished, __ATOMIC_ACQUIRE);   /* (ExitProcess ends it inside its wait; bug: the cancel in a DLL's detach hung) */
     for (int i = 0; i < t->n; i++) if (t->ents[i] == w) { memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--; break; }
-    if (w->handle) t->stale.push_back(w->handle);
+    if (w->handle) waiter_push_stale_locked(t, w, w->handle);
     w->handle = nullptr; w->wt = nullptr;
     /* asleep, all its objects queued: the wake event ends the wait at once, on this thread (then it is reset again) */
     bool asleep = takes && __atomic_load_n(&t->thread->wake_sleeping, __ATOMIC_SEQ_CST);
@@ -2094,11 +2162,11 @@ void waiter_fence_locked(waiter *t, tt::UnwindUndo &fu)
 struct fired { wait_state *w; DWORD result; };
 /* the wait is satisfied (wq_lock held): pin the object by counting its callback queued, re-arm a registered
  * wait (at the end of the list: a busy object does not starve the others), otherwise disarm it */
-void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, std::vector<fired> &out)
+void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, fired *out, int &nout)
 {
     wait_state *w = t->ents[i];
     __atomic_fetch_add(&w->owner.state, ST_Q_ONE, __ATOMIC_ACQ_REL);
-    out.push_back({ w, result });
+    out[nout++] = { w, result };
     memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--;
     w->due_ft = 0;
     if (w->repeat) {
@@ -2106,7 +2174,7 @@ void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, std::vector
         t->ents[t->n++] = w;
         return;
     }
-    if (w->handle) t->stale.push_back(w->handle);
+    if (w->handle) waiter_push_stale_locked(t, w, w->handle);
     w->handle = nullptr; w->wt = nullptr;
 }
 /* undoes what a satisfied wait took from h (the waiter's own duplicate). Through the objects, not SetEvent/
@@ -2154,13 +2222,14 @@ DWORD WINAPI waiter_main(void *arg)
         cb_slot = new (std::nothrow) tp_worker_cb();
         if (cb_slot) { cb_slot->tid = tt_current()->tid; tp_thr_cb = cb_slot; cb_slot_undo.held(cb_slot); }
     }
-    tp_in_waiter = t;
+    tp_in_waiter.set(t);
     tt_thread_ref(t->thread = tt_current());
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
     static WaitMultiEx_fn wmo_ex = k32<WaitMultiEx_fn>("WaitForMultipleObjectsEx");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
-    std::vector<fired> fire; std::vector<HANDLE> stale;
+    fired fire[WAITER_MAX * 2]; int nfire = 0;
+    std::vector<HANDLE> stale;
     int no_progress = 0;   /* failed multi-object waits in a row with no handle found, on the same set of waits */
     uint64_t prev_ids[WAITER_MAX + 1]; int prev_cnt = 0;
     pthread_mutex_lock(&wq_lock);
@@ -2198,6 +2267,7 @@ DWORD WINAPI waiter_main(void *arg)
             for (HANDLE h : t->stale) ch(h);
             while (sn_list) { stale_handle *nx = sn_list->next; ch(sn_list->h); delete sn_list; sn_list = nx; }
             if (t->wake_obj) tt_object_release(t->wake_obj);
+            tp_in_waiter.set(nullptr);
             ch(t->wake); tt_thread_unref(t->thread); delete t;
             tp_worker_cb_leave(cb_slot, cb_slot_undo);
             return 0;
@@ -2208,7 +2278,7 @@ DWORD WINAPI waiter_main(void *arg)
                 /* the waiter acquired a mutex: give it back (bug: the waiter owned it; a registered wait then
                  * re-acquired it recursively at once, other threads never again) */
                 if (t->ents[i]->kind == GB_MUTEX) give_back_signal(t->ents[i]->handle, GB_MUTEX);   /* (never WAIT_TIMEOUT here) */
-                waiter_fire_locked(t, i, result, now, fire); return;
+                waiter_fire_locked(t, i, result, now, fire, nfire); return;
             }
             /* disarmed or re-armed meanwhile: nobody gets this signal; give back what the wait consumed (bug, 235 L1:
              * an auto-reset event or a semaphore count was lost, and an app re-arming on it hung) */
@@ -2226,7 +2296,7 @@ DWORD WINAPI waiter_main(void *arg)
                 DWORD s = wmo(1, &hs[k], FALSE, 0);
                 if (s == WAIT_FAILED) {
                     progress = true;
-                    for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
+                    for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { waiter_push_stale_locked(t, t->ents[i], hs[k]); t->ents[i]->handle = nullptr; }
                 } else if (s == WAIT_OBJECT_0 || s == WAIT_ABANDONED_0) { progress = true; fire_id(ids[k], s); }
             }
             if (!progress && ++no_progress >= 50) {
@@ -2234,7 +2304,7 @@ DWORD WINAPI waiter_main(void *arg)
                  * waits only time out from now on, rather than polling for good */
                 TT_FIXME("threadpool: a wait on %d handles keeps failing; they only time out\n", cnt);
                 for (int k = 0; k < cnt; k++)
-                    for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
+                    for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { waiter_push_stale_locked(t, t->ents[i], hs[k]); t->ents[i]->handle = nullptr; }
                 progress = true;
             }
             if (progress) no_progress = 0;
@@ -2258,24 +2328,24 @@ DWORD WINAPI waiter_main(void *arg)
                     res = s;
                 }
             }
-            waiter_fire_locked(t, i, res, now, fire);
+            waiter_fire_locked(t, i, res, now, fire, nfire);
             break;
         }
         t->waiting = false;
         if (t->fences) pthread_cond_broadcast(&wq_fence_cv);
-        if (fire.empty()) continue;
+        if (!nfire) continue;
         pthread_mutex_unlock(&wq_lock);
         /* Submit non-inline waits before running inline callbacks so an inline callback blocking on a non-inline
          * wait from the same batch never deadlocks waiting for this waiter thread to submit it. */
-        for (fired &f : fire) {
-            if (!f.w->in_waiter) {
-                submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true);
-                f.w = nullptr;
+        for (int fi = 0; fi < nfire; fi++) {
+            if (!fire[fi].w->in_waiter) {
+                submit(&fire[fi].w->owner, (void *)(uintptr_t)fire[fi].result, nullptr, true);
+                fire[fi].w = nullptr;
             }
         }
-        for (fired &f : fire)
-            if (f.w) run_counted(&f.w->owner, (void *)(uintptr_t)f.result, nullptr);   /* (may free f.w) */
-        fire.clear();
+        for (int fi = 0; fi < nfire; fi++)
+            if (fire[fi].w) run_counted(&fire[fi].w->owner, (void *)(uintptr_t)fire[fi].result, nullptr);   /* (may free fire[fi].w) */
+        nfire = 0;
         pthread_mutex_lock(&wq_lock);
     }
 }
@@ -2828,18 +2898,19 @@ void left_behind(item_owner *o, tt_thread *t)
 {
     /* what a callback left active stays for the next one, not after QueueUserWorkItem (sweep413 where.left_active_by_a_callback.*,
      * sweep423 left.*.made_while_none; made with a context: run_env) */
+    waiter *in_w = tp_in_waiter.get();
     if (tt_actctx_used) {
-        tp_old_left = o && o->free_legacy && !tp_in_waiter && !o->ctx_unasked;
+        tp_old_left = o && o->free_legacy && !in_w && !o->ctx_unasked;
         if (o == &legacy_owner) tt_actctx_leave(0);
     }
-    bool ours = o && !tp_in_waiter && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
+    bool ours = o && !in_w && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
     if (t->imp_token) {
         tt_token_thread_exit(t);
         DWORD code;   /* (a frame of the pool catches it; a vectored handler sees it) */
         if (ours) tt_seh_guard([](void *) { raise_status((NTSTATUS)0xC0000710 /* STATUS_CALLBACK_RETURNED_WHILE_IMPERSONATING */); }, nullptr,
                                [](const EXCEPTION_RECORD *r, void *) { return r->ExceptionCode == 0xC0000710; }, nullptr, &code);
     }
-    if (tp_in_waiter || (!ours && o != &legacy_owner)) return;
+    if (in_w || (!ours && o != &legacy_owner)) return;
     /* nobody handles these: the process ends, as on Windows */
     if (t->background) raise_status((NTSTATUS)0xC0000720 /* STATUS_CALLBACK_RETURNED_PRI_BACK */);
     if (tt_thread_nlangs) raise_status((NTSTATUS)0xC000071F /* STATUS_CALLBACK_RETURNED_LANG */);
@@ -3965,6 +4036,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
     if (!tp_pin_group(g)) return;
     group_batch_state *bs = new (std::nothrow) group_batch_state{ g, {}, 0 };
     if (!bs) { group_unref(g); return; }
+    (void)tt::try_vec_grow(bs->items, 16);
     tt::UnwindUndo group_undo(bs, [](void *p) {
         auto *s = (group_batch_state *)p;
         for (size_t i = s->next; i < s->items.size(); i++)
@@ -4831,7 +4903,7 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
     bool self = is_self_owner(&w->owner);
     /* from a callback a waiter runs, of a WT_EXECUTEINWAITTHREAD wait: its fires this waiter has queued cannot run
      * before the call returns, so they are dropped (as its own are) rather than waited for (a deadlock) */
-    bool waiter_peer = !self && tp_in_waiter && w->in_waiter;
+    bool waiter_peer = !self && tp_in_waiter.get() && w->in_waiter;
     if (completion == (HANDLE)(LONG_PTR)-1 && !self && !waiter_peer) {
         wait_shutdown(w);
         close_wait(&w->owner);

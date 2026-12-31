@@ -16,6 +16,8 @@
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
 #include "util/retire_drain.h"
+#include "util/retire_obj.h"
+#include "util/fiber_tls.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <atomic>
@@ -444,14 +446,16 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
         std::string type_uri;
         IUPnPDeviceFinderCallback_ *cb = nullptr;
         std::atomic<bool> cancelled{ false };
-        std::atomic<DWORD> worker_tid{ 0 };
+        std::atomic<uint64_t> worker_fid{ 0 };
         HANDLE thread_handle = nullptr;
         AsyncFindJob *next_drop = nullptr;
-        DWORD drop_wt = 0;
+        AsyncFindJob *next_retired = nullptr;
+        uint64_t drop_wf = 0;
         HANDLE drop_th = nullptr;
         pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t start_cv = PTHREAD_COND_INITIALIZER;
         bool ready = false;
+        bool done = false;
         bool started = false;
         LONG refs = 1;
         ~AsyncFindJob()
@@ -460,6 +464,13 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
             pthread_mutex_destroy(&start_mu);
         }
         void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void mark_done_plain()
+        {
+            tt_mutex_lock_plain(&start_mu);
+            done = true;
+            pthread_cond_broadcast(&start_cv);
+            tt_mutex_unlock_plain(&start_mu);
+        }
         void release()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -469,44 +480,108 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
                 tt::com_release_safe(c);
             }
         }
+        void release_plain()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0)
+                retire_job(this);
+        }
     };
+
+    inline static AsyncFindJob *g_retired_jobs = nullptr;
+    static void retire_job(AsyncFindJob *j)
+    {
+        AsyncFindJob *h = __atomic_load_n(&g_retired_jobs, __ATOMIC_RELAXED);
+        do { j->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_jobs, &h, j, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void drain_retired_jobs()
+    {
+        if (__builtin_expect(!__atomic_load_n(&g_retired_jobs, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+        tt::UnwindUndo repush(nullptr, [](void *p) {
+            auto *rem = static_cast<AsyncFindJob *>(p);
+            if (!rem) return;
+            AsyncFindJob *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            AsyncFindJob *h = __atomic_load_n(&g_retired_jobs, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_jobs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }, /*at_end=*/true);
+        AsyncFindJob *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&g_retired_jobs, (AsyncFindJob *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            AsyncFindJob *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next_retired;
+                repush.held(list);
+                cur->next_retired = nullptr;
+            }
+            IUPnPDeviceFinderCallback_ *c = cur->cb;
+            cur->cb = nullptr;
+            delete cur;
+            tt::com_release_safe(c);
+        }
+        repush.end();
+    }
 
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     LONG next_id_ = 1;
     std::unordered_map<LONG, AsyncFindJob *> jobs_;
 
-    static DWORD cur_tid()
-    {
-        using get_tid_t = DWORD (WINAPI *)();
-        static get_tid_t gtid = (get_tid_t)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
-        return gtid ? gtid() : 0;
-    }
-
-    static void drain_job_off_lock(DWORD wt, HANDLE th)
+    static void drain_job_off_lock(AsyncFindJob *job, uint64_t wf, HANDLE th)
     {
         if (!th) return;
-        using wait_t = DWORD (WINAPI *)(HANDLE, DWORD);
-        using close_h_t = BOOL (WINAPI *)(HANDLE);
-        static wait_t wfso = (wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
-        static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        DWORD self = cur_tid();
-        if (wfso && (wt == 0 || wt != self) && !tt_process_in_exit_process())
-            wfso(th, 0xFFFFFFFFu /* INFINITE */);
-        if (ch) ch(th);
+        tt::RetireObjPin pin;
+        {
+            tt::NoStop ns;
+            if (tt::Ref r = tt::handle(th, TT_OBJ_THREAD)) pin.adopt_under_nostop(r, th);
+        }
+        const uint64_t self = tt_fiber_id();
+        if ((wf == 0 || wf != self) && !tt_process_in_exit_process()) {
+            if (job) {
+                tt::ScopedLock sl(job->start_mu);
+                while (!job->done && !tt_process_in_exit_process()) {
+                    uint64_t cur_wf = job->worker_fid.load(std::memory_order_acquire);
+                    if (cur_wf && cur_wf == self) break;
+                    if (!cur_wf && pin && pin->u.thread.t &&
+                        __atomic_load_n(&pin->u.thread.t->finished, __ATOMIC_ACQUIRE))
+                        break;
+                    tt_cond_wait_look(&job->start_cv, &job->start_mu);
+                }
+            } else {
+                using wait_t = DWORD (WINAPI *)(HANDLE, DWORD);
+                static wait_t wfso = (wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+                if (wfso) wfso(th, 0xFFFFFFFFu /* INFINITE */);
+            }
+        }
+        if (!pin) {
+            using close_h_t = BOOL (WINAPI *)(HANDLE);
+            static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(th);
+        }
     }
 
     static WINAPI DWORD async_find_worker(void *arg)
     {
         auto *job = (AsyncFindJob *)arg;
+        tt::UnwindUndo job_undo(job, [](void *p) {
+            auto *j = static_cast<AsyncFindJob *>(p);
+            j->mark_done_plain();
+            j->release_plain();
+        }, /*at_end=*/true);
+        job->worker_fid.store(tt_fiber_id(), std::memory_order_release);
         bool is_ready = false;
         {
             tt::ScopedLock sl(job->start_mu);
             while (!job->ready && !tt_process_only_exiter()) tt_cond_wait_look(&job->start_cv, &job->start_mu);
             is_ready = job->ready;
         }
-        job->worker_tid.store(cur_tid(), std::memory_order_release);
-        tt::UnwindUndo job_undo(job, [](void *p) { static_cast<AsyncFindJob *>(p)->release(); });
         tt::UnwindUndo mta_undo(nullptr, upnp_mta_defer_drop, /*at_end=*/true);
         {
             tt::NoStop ns;
@@ -514,23 +589,44 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
             mta_undo.held((void *)1);
         }
         if (is_ready && !job->cancelled.load(std::memory_order_acquire) && !tt_process_only_exiter()) {
-            auto *devs = new (std::nothrow) std::vector<tt_upnp_device_desc>(discover_devices_for_type(job->type_uri));
+            tt::UnwindUndo devs_undo(nullptr, [](void *p) {
+                delete static_cast<std::vector<tt_upnp_device_desc> *>(p);
+            }, /*at_end=*/true);
+            std::vector<tt_upnp_device_desc> *devs = nullptr;
+            {
+                tt::NoStop ns;
+                devs = new (std::nothrow) std::vector<tt_upnp_device_desc>();
+                if (devs) devs_undo.held(devs);
+            }
             if (devs) {
-                tt::UnwindUndo devs_undo(devs, [](void *p) { delete static_cast<std::vector<tt_upnp_device_desc> *>(p); });
+                *devs = discover_devices_for_type(job->type_uri);
                 for (const auto &d : *devs) {
                     if (job->cancelled.load(std::memory_order_acquire)) break;
-                    auto *dev = new (std::nothrow) UPnPDeviceImpl(d);
+                    tt::UnwindUndo dev_undo(nullptr, [](void *p) {
+                        if (p) static_cast<UPnPDeviceImpl *>(p)->Release();
+                    }, /*at_end=*/true);
+                    UPnPDeviceImpl *dev = nullptr;
+                    {
+                        tt::NoStop ns;
+                        dev = new (std::nothrow) UPnPDeviceImpl(d);
+                        if (dev) dev_undo.held(dev);
+                    }
                     if (!dev) continue;
-                    tt::UnwindUndo dev_undo(dev, [](void *p) { static_cast<UPnPDeviceImpl *>(p)->Release(); });
                     if (tt_probe_com_slots(job->cb, { 3 }, true)) {
                         tt::AppCall app;
                         job->cb->DeviceAdded(job->id, dev);
                     }
-                    dev_undo.end();
-                    dev->Release();
+                    {
+                        tt::NoStop ns;
+                        dev_undo.end();
+                        dev->Release();
+                    }
                 }
-                devs_undo.end();
-                delete devs;
+                {
+                    tt::NoStop ns;
+                    devs_undo.end();
+                    delete devs;
+                }
             }
             if (!job->cancelled.load(std::memory_order_acquire) && tt_probe_com_slots(job->cb, { 5 }, true)) {
                 tt::AppCall app;
@@ -544,8 +640,13 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
             tt_retire_drain_mark(&g_upnp_mta_drain_hook);
         }
         upnp_drain_retired_mta();
-        job_undo.end();
-        job->release();
+        {
+            tt::NoStop ns;
+            job_undo.end();
+            job->mark_done_plain();
+            job->release_plain();
+        }
+        drain_retired_jobs();
         return 0;
     }
 
@@ -557,11 +658,11 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
             AsyncFindJob *cur = head;
             head = cur->next_drop;
             cur->next_drop = nullptr;
-            DWORD wt = cur->drop_wt;
+            uint64_t wf = cur->drop_wf;
             HANDLE th = cur->drop_th;
             cur->drop_th = nullptr;
             tt::UnwindUndo retry(head, drain_drop_list, false);
-            drain_job_off_lock(wt, th);
+            drain_job_off_lock(cur, wf, th);
             cur->release();
             retry.back();
             retry.end();
@@ -575,7 +676,7 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
         for (auto &kv : jobs_) {
             AsyncFindJob *j = kv.second;
             j->cancelled.store(true, std::memory_order_release);
-            j->drop_wt = j->worker_tid.load(std::memory_order_acquire);
+            j->drop_wf = j->worker_fid.load(std::memory_order_acquire);
             j->drop_th = j->thread_handle;
             j->thread_handle = nullptr;
             j->next_drop = head;
@@ -609,6 +710,7 @@ public:
             AsyncFindJob *drop_head = detach_all_jobs();
             delete this;
             drain_drop_list(drop_head);
+            drain_retired_jobs();
         }
         return (ULONG)r;
     }
@@ -631,6 +733,7 @@ public:
 
     HRESULT WINAPI CreateAsyncFind(BSTR bstrTypeURI, DWORD dwFlags, IUnknown *punkCb, LONG *plFindData) override
     {
+        drain_retired_jobs();
         if (!tt_probe_write_obj(plFindData)) return E_POINTER;
         *plFindData = 0;
         if (dwFlags != 0) return E_INVALIDARG;
@@ -702,6 +805,7 @@ public:
 
     HRESULT WINAPI StartAsyncFind(LONG lFindData) override
     {
+        drain_retired_jobs();
         AsyncFindJob *job = nullptr;
         /* H33-DLK-04: wake async_find_worker if caller terminates before job->ready is signaled. */
         tt::UnwindUndo start_undo(nullptr, [](void *p) {
@@ -710,7 +814,7 @@ public:
             j->cancelled.store(true, std::memory_order_release);
             tt_mutex_lock_plain(&j->start_mu);
             j->ready = true;
-            pthread_cond_signal(&j->start_cv);
+            pthread_cond_broadcast(&j->start_cv);
             tt_mutex_unlock_plain(&j->start_mu);
         }, /*at_end=*/true);
         {
@@ -722,8 +826,6 @@ public:
             job->addref();
             start_undo.held(job);
         }
-        using get_tid_t = DWORD (WINAPI *)(HANDLE);
-        static get_tid_t gtid = (get_tid_t)tt_builtin_lookup("kernel32", "GetThreadId");
         DWORD err = 0;
         HANDLE t = tt_thread_create_native((void *)async_find_worker, job, &err);
         if (!t) {
@@ -736,11 +838,9 @@ public:
             job->release();
             return E_OUTOFMEMORY;
         }
-        DWORD tid = gtid ? gtid(t) : 0;
         bool keep = false;
         {
             tt::ScopedLock l(mu_);
-            if (tid) job->worker_tid.store(tid, std::memory_order_release);
             auto it = jobs_.find(lFindData);
             if (it != jobs_.end() && it->second == job && !job->cancelled.load(std::memory_order_acquire)) {
                 job->thread_handle = t;
@@ -752,18 +852,19 @@ public:
         {
             tt::ScopedLock sl(job->start_mu);
             job->ready = true;
-            pthread_cond_signal(&job->start_cv);
+            pthread_cond_broadcast(&job->start_cv);
             start_undo.held(nullptr);
         }
         start_undo.end();
-        if (!keep) drain_job_off_lock(tid, t);
+        if (!keep) drain_job_off_lock(nullptr, 0, t);
         return S_OK;
     }
 
     HRESULT WINAPI CancelAsyncFind(LONG lFindData) override
     {
+        drain_retired_jobs();
         AsyncFindJob *job = nullptr;
-        DWORD wt = 0;
+        uint64_t wf = 0;
         HANDLE th = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -772,11 +873,11 @@ public:
             job = it->second;
             jobs_.erase(it);
             job->cancelled.store(true, std::memory_order_release);
-            wt = job->worker_tid.load(std::memory_order_acquire);
+            wf = job->worker_fid.load(std::memory_order_acquire);
             th = job->thread_handle;
             job->thread_handle = nullptr;
         }
-        drain_job_off_lock(wt, th);
+        drain_job_off_lock(job, wf, th);
         job->release();
         return S_OK;
     }

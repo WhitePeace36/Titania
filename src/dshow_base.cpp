@@ -13,11 +13,13 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -243,40 +245,158 @@ static void w32_init()
 WINAPI void w32_load(void) { pthread_once(&w32_once, w32_init); }
 
 namespace {
-struct ThreadStart { void (*fn)(void *); void *ctx; };
+struct DsWorker {
+    void (*fn)(void *);
+    void *ctx;
+    tt_thread *thread = nullptr;
+    uint64_t fid = 0;
+    bool linked = false;
+    bool done = false;
+    int refs = 2;   /* 1 for thread_start (dropped after linking), 1 for thread_thunk */
+    DsWorker *next = nullptr;
+};
+pthread_mutex_t g_ds_workers_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_ds_workers_cv = PTHREAD_COND_INITIALIZER;
+DsWorker *g_ds_workers = nullptr;
+
+void ds_worker_start_undo(void *p)
+{
+    auto *w = static_cast<DsWorker *>(p);
+    if (!w) return;
+    bool free_now = false;
+    tt_mutex_lock_plain(&g_ds_workers_mu);
+    free_now = (--w->refs == 0);
+    tt_mutex_unlock_plain(&g_ds_workers_mu);
+    if (free_now) delete w;
+}
+void ds_worker_end(void *p)
+{
+    auto *w = static_cast<DsWorker *>(p);
+    if (!w) return;
+    bool free_now = false;
+    tt_mutex_lock_plain(&g_ds_workers_mu);
+    w->done = true;
+    if (w->linked) {
+        DsWorker **pp = &g_ds_workers;
+        while (*pp) {
+            if (*pp == w) { *pp = w->next; break; }
+            pp = &(*pp)->next;
+        }
+        w->linked = false;
+    }
+    free_now = (--w->refs == 0);
+    pthread_cond_broadcast(&g_ds_workers_cv);
+    tt_mutex_unlock_plain(&g_ds_workers_mu);
+    if (free_now) delete w;
+}
 }
 static DWORD WINAPI thread_thunk(void *p)
 {
-    ThreadStart t = *(ThreadStart *)p;
-    delete (ThreadStart *)p;
-    t.fn(t.ctx);
+    auto *w = static_cast<DsWorker *>(p);
+    tt::UnwindUndo w_undo(w, ds_worker_end, /*at_end=*/true);
+    const uint64_t fid = tt_fiber_id();
+    tt_thread *me = tt_current();
+    {
+        tt::ScopedLock l(g_ds_workers_mu);
+        w->fid = fid;
+        if (!w->linked) {
+            w->thread = me;
+            w->linked = true;
+            w->next = g_ds_workers;
+            g_ds_workers = w;
+        }
+        pthread_cond_broadcast(&g_ds_workers_cv);
+    }
+    w->fn(w->ctx);
+    {
+        tt::NoStop ns;
+        w_undo.end();
+        ds_worker_end(w);
+    }
     return 0;
 }
 /* often called under a lock: internal native thread skips DLL_THREAD_ATTACH/DETACH and avoids guest hooks */
 HANDLE thread_start(void (*fn)(void *), void *ctx)
 {
-    ThreadStart *t = new (std::nothrow) ThreadStart{ fn, ctx };
-    if (!t) return nullptr;
+    DsWorker *w = new (std::nothrow) DsWorker{ fn, ctx, nullptr, 0, false, false, 2, nullptr };
+    if (!w) return nullptr;
+    tt::UnwindUndo start_undo(w, ds_worker_start_undo, /*at_end=*/true);
     DWORD err;
-    HANDLE h = tt_thread_create_native((void *)thread_thunk, t, &err);
-    if (!h) delete t;
+    HANDLE h = tt_thread_create_native((void *)thread_thunk, w, &err);
+    if (!h) {
+        tt::NoStop ns;
+        start_undo.end();
+        delete w;
+        return nullptr;
+    }
+    tt::Ref tr = tt::handle(h, TT_OBJ_THREAD);
+    tt_thread *th = tr ? tr->u.thread.t : nullptr;
+    bool free_now = false;
+    {
+        tt::ScopedLock l(g_ds_workers_mu);
+        tt::NoStop ns;
+        if (!w->done && !w->linked && th) {
+            w->thread = th;
+            w->linked = true;
+            w->next = g_ds_workers;
+            g_ds_workers = w;
+        }
+        start_undo.end();
+        free_now = (--w->refs == 0);
+    }
+    if (free_now) delete w;
     return h;
 }
 void thread_wait(HANDLE h)
 {
-    if (!h) return;
-    /* the thread itself dropped the last reference: it ends after returning */
-    if (!tt_process_only_exiter() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
+    if (!h || tt_process_only_exiter()) return;
+    tt::RetireObjPin tr;
+    {
+        tt::NoStop ns;
+        if (tt::Ref r = tt::handle(h, TT_OBJ_THREAD)) tr.adopt_under_nostop(r);
+    }
+    tt_thread *target = tr ? tr->u.thread.t : nullptr;
+    if (!target) {
+        if (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId())
+            while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
+                tt::answer_sent_messages();   /* it delivers to the program */
+        return;
+    }
+    const uint64_t self_fid = tt_fiber_id();
+    bool saw_worker = false;
+    while (!tt_process_only_exiter()) {
+        bool wait_cv = false;
+        {
+            tt::ScopedLock l(g_ds_workers_mu);
+            DsWorker *w = nullptr;
+            for (DsWorker *cur = g_ds_workers; cur; cur = cur->next) {
+                if (cur->thread == target) { w = cur; break; }
+            }
+            if (!w) break;
+            saw_worker = true;
+            /* the worker fiber itself dropped the last reference (even if migrated): it ends after returning */
+            if (w->fid != 0 && w->fid == self_fid) return;
+            if (w->fid == 0 && __atomic_load_n(&target->finished, __ATOMIC_ACQUIRE)) break;
+            wait_cv = true;
+            cond_wait_ms(&g_ds_workers_cv, &g_ds_workers_mu, 10);
+        }
+        if (wait_cv) tt::answer_sent_messages();   /* it delivers to the program */
+    }
+    if (!saw_worker && target != tt_current()) {
         while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
-            tt::answer_sent_messages();   /* it delivers to the program */
+            tt::answer_sent_messages();
+    }
 }
 void thread_join(HANDLE h)
 {
     if (!h) return;
-    tt::UnwindUndo u(h, [](void *p) { w32.CloseHandle((HANDLE)p); });
+    tt::RetireObjPin pin;
+    {
+        tt::NoStop ns;
+        if (tt::Ref r = tt::handle(h, TT_OBJ_THREAD)) pin.adopt_under_nostop(r, h);
+    }
     thread_wait(h);
-    u.end();
-    w32.CloseHandle(h);
+    if (!pin) w32.CloseHandle(h);
 }
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
 {

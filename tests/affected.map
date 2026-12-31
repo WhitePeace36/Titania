@@ -27471,3 +27471,9 @@ src/iphlpapi.cpp                       ^test_sib_ph1_alc_net_1440\b
 src/orpc.cpp                           ^test_sib_ph1_alc_net_1440\b
 src/misc.cpp                           ^test_sib_ph1_alc_net_1440\b
 tests/test_sib_ph1_alc_net_1440.c      ^test_sib_ph1_alc_net_1440\b
+src/wnf.cpp                            ^test_h65_p0_dlk2_1440\b
+src/upnp.cpp                           ^test_h65_p0_dlk2_1440\b
+src/dshow_base.cpp                     ^test_h65_p0_dlk2_1440\b
+src/threadpool.cpp                     ^test_h65_p0_dlk2_1440\b
+tests/test_h65_p0_dlk2_1440.c          ^test_h65_p0_dlk2_1440\b
+src/fiber.cpp                          ^test_h65_p0_dlk2_1440\b
