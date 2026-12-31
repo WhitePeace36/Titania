@@ -70,7 +70,23 @@ template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
         : Obj<I, DCompKind::None>(c), FilterBase(static_cast<I *>(this), c, k, max_in), iid(g) {}
     void publish() { dcomp_live_reg(static_cast<I *>(this), static_cast<FilterBase *>(this), &this->refs, DCompKind::FilterEffect); }
     virtual ~FilterObj() {}
-    void destroy() override { release_inputs(); delete this; }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<FilterObj *>(p);
+        tt::UnwindUndo retry(self, destroy_cb, false, true);
+        while (!self->inputs.empty()) {
+            tt::IUnknown *u = self->inputs.back();
+            self->inputs.pop_back();
+            if (u) u->Release();
+        }
+        retry.end();
+        delete self;
+    }
+    void destroy() override
+    {
+        { Lock l; filter_inputs.clear(); }
+        destroy_cb(this);
+    }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

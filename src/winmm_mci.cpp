@@ -1146,6 +1146,126 @@ auto wapi = [](const char *n) { return tt_builtin_lookup("winmm", n); };
 typedef UINT (WINAPI *HDRFN)(HANDLE, WAVEHDR_ *, UINT);
 static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f);
 
+struct MciIoState {
+    Device *d = nullptr;
+    HANDLE dev = nullptr;
+    HANDLE ev = nullptr;
+    BYTE *mem = nullptr;
+    WAVEHDR_ hdr[3] = {};
+    uint8_t kind = 0;   /* 1 = waveOut, 2 = midiOut, 3 = waveIn */
+    MciIoState *next = nullptr;
+};
+pthread_mutex_t mci_io_lock = PTHREAD_MUTEX_INITIALIZER;
+MciIoState *retired_io_states = nullptr;
+void mci_drain_retired_io(void);
+TT_RETIRE_DRAIN_HOOK(g_mci_io_drain_hook, mci_drain_retired_io)
+void mci_retire_io(MciIoState *st)
+{
+    if (!st) return;
+    {
+        tt::PlainLock l(mci_io_lock);
+        st->next = retired_io_states;
+        __atomic_store_n(&retired_io_states, st, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_mci_io_drain_hook);
+}
+static void mci_repush_io(void *arg)
+{
+    auto *list = static_cast<MciIoState *>(arg);
+    if (!list) return;
+    MciIoState *tail = list;
+    while (tail->next) tail = tail->next;
+    {
+        tt::PlainLock l(mci_io_lock);
+        tail->next = retired_io_states;
+        __atomic_store_n(&retired_io_states, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_mci_io_drain_hook);
+}
+void mci_drain_retired_io(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_io_states, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_mci_io_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rest_u(nullptr, mci_repush_io, /*at_end=*/true);
+    MciIoState *list = nullptr;
+    {
+        tt::ScopedLock l(mci_io_lock);
+        list = retired_io_states;
+        __atomic_store_n(&retired_io_states, (MciIoState *)nullptr, __ATOMIC_RELAXED);
+        rest_u.held(list);
+    }
+    auto close_h = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");
+    while (list) {
+        MciIoState *st = list;
+        {
+            tt::NoStop ns;
+            list = st->next;
+            st->next = nullptr;
+            rest_u.held(list);
+        }
+        if (st->kind == 1) {
+            if (st->dev) {
+                auto wreset = (UINT (WINAPI *)(HANDLE))wapi("waveOutReset");
+                auto wunprep = (HDRFN)wapi("waveOutUnprepareHeader");
+                auto wclose = (UINT (WINAPI *)(HANDLE))wapi("waveOutClose");
+                if (wreset) wreset(st->dev);
+                if (wunprep) for (auto &h : st->hdr) if (h.dwFlags & 2) wunprep(st->dev, &h, sizeof h);
+                if (wclose) wclose(st->dev);
+            }
+            if (st->ev && close_h) close_h(st->ev);
+        } else if (st->kind == 2) {
+            if (st->dev) {
+                auto mreset = (UINT (WINAPI *)(HANDLE))wapi("midiOutReset");
+                auto mclose = (UINT (WINAPI *)(HANDLE))wapi("midiOutClose");
+                if (mreset) mreset(st->dev);
+                if (mclose) mclose(st->dev);
+            }
+        } else if (st->kind == 3) {
+            if (st->dev) {
+                auto wstop = (UINT (WINAPI *)(HANDLE))wapi("waveInStop");
+                auto wreset = (UINT (WINAPI *)(HANDLE))wapi("waveInReset");
+                auto wunprep = (HDRFN)wapi("waveInUnprepareHeader");
+                auto wclose = (UINT (WINAPI *)(HANDLE))wapi("waveInClose");
+                if (wstop) wstop(st->dev);
+                if (wreset) wreset(st->dev);
+                if (wunprep) for (auto &h : st->hdr) if (h.dwFlags & 2) wunprep(st->dev, &h, sizeof h);
+                if (wclose) wclose(st->dev);
+            }
+            if (st->ev && close_h) close_h(st->ev);
+        }
+        free(st->mem);
+        delete st;
+    }
+    rest_u.end();
+}
+static void mci_run_unwind(void *arg)
+{
+    Device *d = static_cast<Device *>(arg);
+    if (!d) return;
+    {
+        tt::PlainLock l(d->lock);
+        d->running = false;
+        d->recording = false;
+        d->cur_level = 0;
+    }
+    pthread_cond_broadcast(&d->cv);
+}
+static void mci_io_unwind(void *arg)
+{
+    auto *st = static_cast<MciIoState *>(arg);
+    if (!st) return;
+    if (Device *d = st->d) {
+        tt::PlainLock l(d->lock);
+        if (d->out == st->dev) d->out = nullptr;
+        if (d->out_event == st->ev) d->out_event = nullptr;
+    }
+    st->d = nullptr;
+    mci_retire_io(st);
+}
+
 /* the output device, opened on the commanding thread so a failure is the command's error (bug: the
  * player thread failed silently and the play "succeeded" with a notification) */
 MCIERROR open_output(Device *d)
@@ -1162,10 +1282,11 @@ MCIERROR open_output(Device *d)
     return ((UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD))wapi("midiOutOpen"))(&d->out, 0xFFFFFFFF, 0, 0, 0) ? (MCIERROR)MCIERR_SEQ_NOMIDIPRESENT : (MCIERROR)0;
 }
 
-void wave_play(Device *d)
+void wave_play(MciIoState *st)
 {
+    Device *d = st->d;
     const WAVEFORMATEX_ *f = d->wfx();
-    HANDLE wo = d->out;
+    HANDLE wo = st->dev;
     auto wprep = (HDRFN)wapi("waveOutPrepareHeader"), wunprep = (HDRFN)wapi("waveOutUnprepareHeader"), wwrite = (HDRFN)wapi("waveOutWrite");
     auto wvol = (UINT (WINAPI *)(HANDLE, DWORD))wapi("waveOutSetVolume");
     auto wait = K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject");
@@ -1174,7 +1295,8 @@ void wave_play(Device *d)
     if (!max_chunk) max_chunk = align;
     const DWORD chunk = std::min<DWORD>(std::max<DWORD>(f->nAvgBytesPerSec / 10 / align, 1) * align, max_chunk);
     BYTE *mem = (BYTE *)malloc((size_t)chunk * 3);
-    WAVEHDR_ hdr[3] = {};
+    { tt::NoStop ns; st->mem = mem; }
+    WAVEHDR_ *hdr = st->hdr;
     auto byte_of = [&](double ms) { uint64_t bpos = (uint64_t)(ms * f->nAvgBytesPerSec / 1000.0); bpos -= bpos % align; return std::min<uint64_t>(bpos, d->data_len); };
     uint64_t cur, end;
     {
@@ -1238,23 +1360,18 @@ void wave_play(Device *d)
             }
             break;   /* everything played */
         }
-        wait(d->out_event, d->vdec ? 16 : 50);
+        wait(st->ev, d->vdec ? 16 : 50);
 #else
         if (!busy) break;   /* everything played */
-        wait(d->out_event, 50);
+        wait(st->ev, 50);
 #endif
     }
-    ((UINT (WINAPI *)(HANDLE))wapi("waveOutReset"))(wo);
-    for (auto &h : hdr) if (h.dwFlags & 2) wunprep(wo, &h, sizeof h);
-    ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(wo);
-    K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event);
-    d->out = d->out_event = nullptr;
-    free(mem);
 }
 
-void midi_play(Device *d)
+void midi_play(MciIoState *st)
 {
-    HANDLE mo = d->out;
+    Device *d = st->d;
+    HANDLE mo = st->dev;
     auto mshort = (UINT (WINAPI *)(HANDLE, DWORD))wapi("midiOutShortMsg");
     auto mlong = [&](const std::vector<uint8_t> &s) {
         MIDIHDR_ h = {};
@@ -1312,15 +1429,27 @@ void midi_play(Device *d)
             d->pos_ms = d->from_ms;
         }
     }
-    ((UINT (WINAPI *)(HANDLE))wapi("midiOutReset"))(mo);
-    ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(mo);
-    d->out = nullptr;
 }
 
 DWORD WINAPI player(void *arg)
 {
-    Device *d = (Device *)arg;
-    if (d->pcm()) wave_play(d); else midi_play(d);
+    MciIoState *st = (MciIoState *)arg;
+    Device *d = st->d;
+    tt::UnwindUndo run_undo(d, mci_run_unwind, /*at_end=*/true);
+    tt::UnwindUndo io_undo(st, mci_io_unwind, /*at_end=*/true);
+    if (d->pcm()) wave_play(st); else midi_play(st);
+    {
+        tt::ScopedLock l(d->lock);
+        if (d->out == st->dev) d->out = nullptr;
+        if (d->out_event == st->ev) d->out_event = nullptr;
+        st->d = nullptr;
+    }
+    {
+        tt::NoStop ns;
+        io_undo.end();
+        mci_retire_io(st);
+    }
+    mci_drain_retired_io();
     HWND notify = nullptr;
     {
         tt::ScopedLock l(d->lock);
@@ -1331,8 +1460,9 @@ DWORD WINAPI player(void *arg)
             if (d->notify_pending) { notify = d->notify_hwnd; d->notify_pending = false; }
             if (d->auto_open) d->zombie = true;   /* auto-opened: closed when it is done (cleaned up by the next command) */
         }
+        run_undo.end();
+        pthread_cond_broadcast(&d->cv);
     }
-    pthread_cond_broadcast(&d->cv);
     if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
     return 0;
 }
@@ -1373,21 +1503,21 @@ static DWORD calc_pcm_level(const BYTE *buf, DWORD bytes, const WAVEFORMATEX_ *f
 
 DWORD WINAPI recorder_thread(void *arg)
 {
-    Device *d = (Device *)arg;
+    MciIoState *st = (MciIoState *)arg;
+    Device *d = st->d;
+    tt::UnwindUndo run_undo(d, mci_run_unwind, /*at_end=*/true);
+    tt::UnwindUndo io_undo(st, mci_io_unwind, /*at_end=*/true);
     const WAVEFORMATEX_ *f = d->wfx();
-    HANDLE wi = d->out, ev = d->out_event;
+    HANDLE wi = st->dev, ev = st->ev;
     auto wprep = (HDRFN)wapi("waveInPrepareHeader");
-    auto wunprep = (HDRFN)wapi("waveInUnprepareHeader");
     auto wadd = (HDRFN)wapi("waveInAddBuffer");
     auto wstart = (UINT (WINAPI *)(HANDLE))wapi("waveInStart");
-    auto wstop = (UINT (WINAPI *)(HANDLE))wapi("waveInStop");
-    auto wreset = (UINT (WINAPI *)(HANDLE))wapi("waveInReset");
-    auto wclose = (UINT (WINAPI *)(HANDLE))wapi("waveInClose");
     auto wait = K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject");
     const DWORD align = (f && f->nBlockAlign) ? f->nBlockAlign : 2;
     const DWORD chunk = std::max<DWORD>((f && f->nAvgBytesPerSec ? f->nAvgBytesPerSec / 10 : 1600) / align, 1) * align;
     BYTE *mem = (BYTE *)malloc((size_t)chunk * 3);
-    WAVEHDR_ hdr[3] = {};
+    { tt::NoStop ns; st->mem = mem; }
+    WAVEHDR_ *hdr = st->hdr;
     uint64_t limit_bytes = 0;
     {
         tt::ScopedLock l(d->lock);
@@ -1429,15 +1559,19 @@ DWORD WINAPI recorder_thread(void *arg)
             }
             if (hit_limit) break;
         }
-        if (wstop) wstop(wi);
-        if (wreset) wreset(wi);
-        for (int i = 0; i < 3; i++) {
-            if (hdr[i].dwFlags & 2 /* WHDR_PREPARED */) wunprep(wi, &hdr[i], sizeof(hdr[i]));
-        }
     }
-    free(mem);
-    if (wclose && wi) wclose(wi);
-    if (ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+    {
+        tt::ScopedLock l(d->lock);
+        if (d->out == st->dev) d->out = nullptr;
+        if (d->out_event == st->ev) d->out_event = nullptr;
+        st->d = nullptr;
+    }
+    {
+        tt::NoStop ns;
+        io_undo.end();
+        mci_retire_io(st);
+    }
+    mci_drain_retired_io();
     d->cur_level = 0;
     HWND notify = nullptr;
     {
@@ -1454,8 +1588,9 @@ DWORD WINAPI recorder_thread(void *arg)
             d->src = new (std::nothrow) MemPcmSource(d->rec_buf);
             d->data_len = d->rec_buf.size();
         }
+        run_undo.end();
+        pthread_cond_broadcast(&d->cv);
     }
-    pthread_cond_broadcast(&d->cv);
     if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
     return 0;
 }
@@ -1472,6 +1607,13 @@ MCIERROR start_recorder(Device *d, double limit_ms)
         K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
         return MCIERR_WAVE_INPUTSUNSUITABLE;
     }
+    MciIoState *st = new (std::nothrow) MciIoState();
+    if (!st) {
+        ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
+        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+        return MCIERR_OUT_OF_MEMORY;
+    }
+    st->d = d; st->dev = wi; st->ev = ev; st->kind = 3;
     tt::ScopedLock l(d->lock);
     d->out = wi;
     d->out_event = ev;
@@ -1485,13 +1627,15 @@ MCIERROR start_recorder(Device *d, double limit_ms)
     d->play_gen++;
     pthread_cond_broadcast(&d->cv);
     DWORD err;
-    d->thread = tt_thread_create_native((void *)recorder_thread, d, &err);
+    d->thread = tt_thread_create_native((void *)recorder_thread, st, &err);
     if (!d->thread) {
         d->running = false;
         d->recording = false;
+        d->out = d->out_event = nullptr;
+        l.unlock();
+        delete st;
         ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
         K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
-        d->out = d->out_event = nullptr;
         return MCIERR_OUT_OF_MEMORY;
     }
     return 0;
@@ -1594,19 +1738,34 @@ MCIERROR start_player(Device *d)
 {
     if (tt_process_only_exiter()) return MCIERR_DRIVER_INTERNAL;
     if (MCIERROR r = open_output(d)) return r;
+    MciIoState *st = new (std::nothrow) MciIoState();
+    if (!st) {
+        bool is_pcm = d->pcm();
+        HANDLE out = d->out, out_ev = d->out_event;
+        d->out = d->out_event = nullptr;
+        if (is_pcm) {
+            if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
+            if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
+        } else {
+            if (out) ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(out);
+        }
+        return MCIERR_OUT_OF_MEMORY;
+    }
+    st->d = d; st->dev = d->out; st->ev = d->out_event; st->kind = d->pcm() ? 1 : 2;
     tt::ScopedLock l(d->lock);
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
     pthread_cond_broadcast(&d->cv);
     DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
-    d->thread = tt_thread_create_native((void *)player, d, &err);
+    d->thread = tt_thread_create_native((void *)player, st, &err);
     if (!d->thread) {
         d->running = false;
         bool is_pcm = d->pcm();
         HANDLE out = d->out, out_ev = d->out_event;
         d->out = d->out_event = nullptr;
         l.unlock();
+        delete st;
         if (is_pcm) {
             if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
             if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
@@ -1703,6 +1862,7 @@ void drain_closed_orphans(void)
 }
 void drain_closed_orphans_lk(tt::UnwindLock *lk)
 {
+    mci_drain_retired_io();
     drain_closed_orphans();
     if (__builtin_expect(!__atomic_load_n(&pending_orphan_hwnds, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;

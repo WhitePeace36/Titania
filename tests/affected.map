@@ -25784,3 +25784,12 @@ src/ntdll_sysadmin_syscalls.cpp        ^test_h57_p1_perf_1440\b
 src/user32_pointer.cpp                 ^test_h57_p1_perf_1440\b
 src/hid.cpp                            ^test_h57_p1_perf_1440\b
 tests/test_h57_p1_perf_1440.c          ^test_h57_p1_perf_1440\b
+src/winmm_timer.cpp                    ^test_h57_p0_dlk_1440\b
+src/winmm_mci.cpp                      ^test_h57_p0_dlk_1440\b
+src/dcomp.cpp                          ^test_h57_p0_dlk_1440\b
+src/dcomp_xform.inc                    ^test_h57_p0_dlk_1440\b
+src/dcomp_effects.inc                  ^test_h57_p0_dlk_1440\b
+src/pipe.cpp                           ^test_h57_p0_dlk_1440\b
+src/threadpool.cpp                     ^test_h57_p0_dlk_1440\b
+src/audio.cpp                          ^test_h57_p0_dlk_1440\b
+tests/test_h57_p0_dlk_1440.c           ^test_h57_p0_dlk_1440\b

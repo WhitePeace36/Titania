@@ -187,36 +187,69 @@ Xform *as_xform_ref(tt::IUnknown *o, Core *c)
     if (xf && xf->owner != c) { xf->self->Release(); return NULL; }
     return xf;
 }
-static thread_local std::vector<Xform *> *xform_drain_q;
+struct XformDrain {
+    std::vector<Xform *> q;
+    XformDrain *prev = nullptr;
+};
+static thread_local XformDrain *xform_drain_cur = nullptr;
+static void xform_drain_run(void *p)
+{
+    auto *d = static_cast<XformDrain *>(p);
+    XformDrain *prev = d->prev;
+    tt::UnwindUndo retry(d, xform_drain_run, false, true);
+    while (!d->q.empty()) {
+        Xform *x = d->q.back();
+        d->q.pop_back();
+        xform_drain_cur = d;
+        x->self->Release();
+    }
+    xform_drain_cur = prev;
+    retry.end();
+    delete d;
+}
 template <class I> struct XObj : Obj<I, DCompKind::None>, Xform {
     const GUID *iid;
     XObj(Core *c, XKind k, const GUID *g, bool d = false)
         : Obj<I, DCompKind::None>(c), Xform(static_cast<I *>(this), c, k, d), iid(g) {}
     void publish() { dcomp_live_reg(static_cast<I *>(this), static_cast<Xform *>(this), &this->refs, DCompKind::Xform); }
     virtual ~XObj() {}
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<XObj *>(p);
+        tt::UnwindUndo retry(self, destroy_cb, false, true);
+        while (self->members.count > 0) {
+            Xform *x = self->members.data[--self->members.count];
+            x->self->Release();
+        }
+        retry.end();
+        delete self;
+    }
     void destroy() override
     {
-        if (xform_drain_q) {
-            for (Xform *x : members) {
-                if (tt::try_vec_grow(*xform_drain_q, xform_drain_q->size() + 1)) xform_drain_q->push_back(x);
-                else x->self->Release();
+        if (members.empty()) { delete this; return; }
+        if (xform_drain_cur) {
+            while (members.count > 0) {
+                if (tt::try_vec_grow(xform_drain_cur->q, xform_drain_cur->q.size() + 1)) {
+                    xform_drain_cur->q.push_back(members.data[--members.count]);
+                } else {
+                    destroy_cb(this);
+                    return;
+                }
             }
             delete this;
             return;
         }
-        std::vector<Xform *> q;
-        for (Xform *x : members) {
-            if (tt::try_vec_grow(q, q.size() + 1)) q.push_back(x);
-            else x->self->Release();
+        auto *d = new (std::nothrow) XformDrain();
+        if (!d || !tt::try_vec_grow(d->q, members.count)) {
+            delete d;
+            destroy_cb(this);
+            return;
         }
+        d->q.assign(members.begin(), members.end());
+        members.count = 0;
+        d->prev = xform_drain_cur;
         delete this;
-        xform_drain_q = &q;
-        while (!q.empty()) {
-            Xform *x = q.back();
-            q.pop_back();
-            x->self->Release();
-        }
-        xform_drain_q = nullptr;
+        xform_drain_run(d);
     }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
@@ -288,7 +321,15 @@ struct EffectGroup final : Obj<IDCompEffectGroup, DCompKind::EffectGroup> {
     Val opacity = { 1 };
     Xform *xf = NULL;   /* referenced */
     using Obj::Obj;
-    void destroy() override { if (xf) xf->self->Release(); delete this; }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<EffectGroup *>(p);
+        tt::UnwindUndo retry(self, destroy_cb, false, true);
+        if (Xform *x = self->xf) { self->xf = NULL; x->self->Release(); }
+        retry.end();
+        delete self;
+    }
+    void destroy() override { destroy_cb(this); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionEffect, &IID_IDCompositionEffectGroup }); }
     HRESULT WINAPI SetOpacityA(void *a) override { return follow(opacity, a); }
     HRESULT WINAPI SetOpacity(float v) override { return set(opacity, v); }

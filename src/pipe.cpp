@@ -4494,6 +4494,12 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
 {
     int cfd = -1;
     xpw_op *spawn_op = nullptr;
+    struct NsHold {
+        bool on = false;
+        void enter() { if (!on) { tt_nosuspend_enter(); on = true; } }
+        void leave() { if (on) { on = false; tt_nosuspend_leave(); } }
+        ~NsHold() { leave(); }
+    } ns;
     {
         tt::ScopedLock l(p->fd_lock);
         if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) return false;
@@ -4518,6 +4524,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
             spawn_op->seq = ++p->xpw_seq;
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             p->xpw = spawn_op;
+            ns.enter();   /* stay non-stoppable across unlock -> pthread_create -> rollback */
         }
     }
     if (spawn_op) {
@@ -4529,33 +4536,40 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
         if (rc != 0) {
             bool found_d = false;
             bool orphan_comp = false;
-            std::vector<PipeDone> orphan_done;
-            std::vector<tt_object *> orphan_rel;
+            std::deque<xpw_deferred *> orphans;
             {
                 tt::ScopedLock l(p->fd_lock);
-                for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
-                    xpw_deferred *qd = *it;
-                    it = p->xpw_q.erase(it);
-                    if (qd == d) { found_d = true; continue; }
-                    if (qd->ov) orphan_done.push_back({ qd->o, qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true });
-                    else if (qd->o) orphan_rel.push_back(qd->o);
-                    delete qd;
+                orphans.swap(p->xpw_q);
+                for (xpw_deferred *qd : orphans) {
+                    if (qd != d && qd->ov) { orphan_comp = true; break; }
                 }
-                if (!orphan_done.empty()) { p->xpw_completing.begin(); orphan_comp = true; }
+                if (orphan_comp) p->xpw_completing.begin();
                 if (p->xpw == spawn_op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
                 if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
             }
             close(cfd);
             delete spawn_op;
+            for (xpw_deferred *qd : orphans) {
+                if (qd == d) { found_d = true; continue; }
+                tt_object *qo = qd->o;
+                if (qd->ov) {
+                    bool skip = !qd->apc && ov_skip_pipe_done(qd->ov);
+                    if (qd->apc) pipe_complete_apc(qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true);
+                    else tt_overlapped_complete(qo, qd->ov, (DWORD)0xC000009A, 0, false);
+                    if (!skip) tt_pipe_transfer_done(qo);
+                }
+                delete qd;
+                if (qo) tt_object_release(qo);
+            }
             if (orphan_comp) {
-                flush_pipe_done(orphan_done);
                 tt::ScopedLock l(p->fd_lock);
                 p->xpw_completing.end(&p->xpw_cv);
             }
             tt_object_release(o);
-            for (tt_object *ro : orphan_rel) tt_object_release(ro);
+            ns.leave();
             return !found_d;
         }
+        ns.leave();
     }
     return true;
 }
@@ -4751,15 +4765,22 @@ static int xpw_defer_write_impl(tt_object *o, tt_pipe *p, const void *buf, DWORD
         return -1;
     }
     if (apc) { d->apc = apc; d->apc_thread = tt_current(); tt_thread_pin(d->apc_thread); }
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    tt_pipe_transfer_pends(o);
-    if (!xpw_enqueue_deferred(o, p, d)) {
-        bool skip_done = d->skip_done;
-        delete d;
-        if (tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PIPE_BROKEN))
-            tt_ov_wake_if_needed(ov);
-        if (!skip_done) tt_pipe_transfer_done(o);
-        tt_object_release(o);
+    bool queued = false;
+    {
+        tt::NoStop ns;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        tt_pipe_transfer_pends(o);
+        queued = xpw_enqueue_deferred(o, p, d);
+        if (!queued) {
+            bool skip_done = d->skip_done;
+            delete d;
+            if (tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PIPE_BROKEN))
+                tt_ov_wake_if_needed(ov);
+            if (!skip_done) tt_pipe_transfer_done(o);
+            tt_object_release(o);
+        }
+    }
+    if (!queued) {
         set_err(ERROR_BROKEN_PIPE_);
         return -1;
     }
@@ -4846,7 +4867,6 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         tt_set_last_error(ERROR_NOACCESS);
         return -1;
     }
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     /* Lock order: guard(p->n) -> p->fd_lock. Publish pw_flags with SEQ_CST and re-check peer_rd_pend
      * while holding guard(p->n) so xpw_try_read cannot observe a torn-down sidecar. */
     guard(p->n);
@@ -4855,7 +4875,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         conn_sock_used(sl, my_d) != 0 ||
         __atomic_load_n(peer_rd_pend, __ATOMIC_SEQ_CST) != 0) {
         unguard(p->n);
-        close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
+        close(cfd); close(fd); unlink(sp.c_str()); delete op;
         return 0;
     }
     __atomic_store_n(&sl->pw_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
@@ -4865,7 +4885,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (__atomic_load_n(peer_rd_pend, __ATOMIC_SEQ_CST) != 0) {
         xpw_clear(p, sl);
         unguard(p->n);
-        close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
+        close(cfd); close(fd); unlink(sp.c_str()); delete op;
         return 0;
     }
     {
@@ -4873,14 +4893,23 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         if (p->xpw || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) {
             xpw_clear(p, sl);
             unguard(p->n);
-            close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
+            close(cfd); close(fd); unlink(sp.c_str()); delete op;
             return 0;
         }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         op->seq = ++p->xpw_seq;
         p->xpw = op;
         __atomic_store_n(&p->xpw_busy, 1u, __ATOMIC_RELEASE);
     }
     fchmod(p->n->fd, 0600);   /* a read in a program that an older Titania still runs hears of it only so (it watches the file and does not count itself) */
+    /* Keep tt_nosuspend across unguard -> tt_pipe_transfer_pends -> pthread_create -> rollback so TerminateThread
+     * cannot wedge sl->pw_flags, p->xpw, or tt_pipe_transfer_pends without a running xpw_watcher. */
+    struct NsHold {
+        bool on = true;
+        NsHold() { tt_nosuspend_enter(); }
+        void leave() { if (on) { on = false; tt_nosuspend_leave(); } }
+        ~NsHold() { leave(); }
+    } ns;
     unguard(p->n);
     tt_pipe_transfer_pends(o);
     pthread_t th; pthread_attr_t attr; pthread_attr_init(&attr);
@@ -4891,8 +4920,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (rc != 0) {
         bool already_read = false;
         bool orphan_comp = false;
-        std::vector<PipeDone> orphan_done;
-        std::vector<tt_object *> orphan_rel;
+        std::deque<xpw_deferred *> orphans;
         guard(p->n);
         if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == g) {
             if (__atomic_load_n(&sl->pw_off, __ATOMIC_ACQUIRE) == 0) {
@@ -4904,14 +4932,11 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         }
         {
             tt::ScopedLock l(p->fd_lock);
-            for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
-                xpw_deferred *qd = *it;
-                it = p->xpw_q.erase(it);
-                if (qd->ov) orphan_done.push_back({ qd->o, qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true });
-                else if (qd->o) orphan_rel.push_back(qd->o);
-                delete qd;
+            orphans.swap(p->xpw_q);
+            for (xpw_deferred *qd : orphans) {
+                if (qd->ov) { orphan_comp = true; break; }
             }
-            if (!orphan_done.empty()) { p->xpw_completing.begin(); orphan_comp = true; }
+            if (orphan_comp) p->xpw_completing.begin();
             if (p->xpw == op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
             if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
         }
@@ -4919,21 +4944,33 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         bool skip_done = op->skip_done;
         close(cfd); close(fd); delete op;
         if (!skip_done) tt_pipe_transfer_done(o);
+        for (xpw_deferred *qd : orphans) {
+            tt_object *qo = qd->o;
+            if (qd->ov) {
+                bool skip = !qd->apc && ov_skip_pipe_done(qd->ov);
+                if (qd->apc) pipe_complete_apc(qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true);
+                else tt_overlapped_complete(qo, qd->ov, (DWORD)0xC000009A, 0, false);
+                if (!skip) tt_pipe_transfer_done(qo);
+            }
+            delete qd;
+            if (qo) tt_object_release(qo);
+        }
         if (orphan_comp) {
-            flush_pipe_done(orphan_done);
             tt::ScopedLock l(p->fd_lock);
             p->xpw_completing.end(&p->xpw_cv);
         }
         tt_object_release(o);
-        for (tt_object *ro : orphan_rel) tt_object_release(ro);
         if (already_read) {
             if (tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */))
                 tt_ov_wake_if_needed(ov);
+            ns.leave();
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return -1;
         }
+        ns.leave();
         return 0;
     }
+    ns.leave();
     tt_set_last_error(ERROR_IO_PENDING);
     return 1;
 }

@@ -335,30 +335,79 @@ void nq_drain_retired(void)
 }
 TT_RETIRE_DRAIN_HOOK(g_audio_nq_drain_hook, nq_drain_retired)
 
+static int32_t g_audio_retired_mta_drops = 0;
+static void audio_drain_retired_mta(void);
+TT_RETIRE_DRAIN_HOOK(g_audio_mta_drain_hook, audio_drain_retired_mta)
+static void audio_drain_retired_mta(void)
+{
+    int32_t cur = __atomic_load_n(&g_audio_retired_mta_drops, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur <= 0, 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_audio_mta_drain_hook);
+        return;
+    }
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&g_audio_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur > 1) tt_retire_drain_mark(&g_audio_mta_drain_hook);
+            tt_com_mta_usage(-1);
+            cur = __atomic_load_n(&g_audio_retired_mta_drops, __ATOMIC_ACQUIRE);
+        }
+    }
+}
+static void audio_mta_defer_drop(void *p)
+{
+    if (!p) return;
+    __atomic_add_fetch(&g_audio_retired_mta_drops, 1, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_audio_mta_drain_hook);
+}
+static void notify_thread_exit_unwind(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(nq.lock);
+    nq.busy = false;
+    nq.started = false;
+    nq.tid_set = false;
+    nq.crashed = true;
+    if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
+}
+static void notify_start_unwind(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(nq.lock);
+    if (!nq.tid_set) nq.started = false;
+}
+static void notify_restart_unwind(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(nq.lock);
+    if (!nq.tid_set) {
+        nq.started = false;
+        nq.crashed = true;
+    }
+}
+
 DWORD WINAPI notify_main(void *)
 {
-    /* callbacks make a new device enumerator; guard MTA hold against SEH unwind */
-    tt::UnwindUndo mta_undo((void *)nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
-    tt_com_mta_usage(1);
-    mta_undo.held((void *)1);
+    /* callbacks make a new device enumerator; guard MTA hold against SEH unwind & TerminateThread */
+    tt::UnwindUndo mta_undo((void *)nullptr, audio_mta_defer_drop, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        tt_com_mta_usage(1);
+        mta_undo.held((void *)1);
+    }
+    tt::UnwindUndo thread_exit_undo((void *)1, notify_thread_exit_unwind, /*at_end=*/true);
     tt::UnwindUndo job_unwind(nullptr, [](void *p) {
         if (!p) return;
         bool defer = (tt_unwind_ending || tt_nosuspend != 0);
-        {
+        if (defer) {
             tt::PlainLock l(nq.lock);
-            nq.busy = false;
-            nq.started = false;
-            nq.tid_set = false;
-            nq.crashed = true;
-            if (defer) {
-                auto *j = static_cast<Job *>(p);
-                j->next = nq.retired;
-                __atomic_store_n(&nq.retired, j, __ATOMIC_RELEASE);
-                tt_retire_drain_mark(&g_audio_nq_drain_hook);
-            }
-            if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
+            auto *j = static_cast<Job *>(p);
+            j->next = nq.retired;
+            __atomic_store_n(&nq.retired, j, __ATOMIC_RELEASE);
+            tt_retire_drain_mark(&g_audio_nq_drain_hook);
+        } else {
+            delete static_cast<Job *>(p);
         }
-        if (!defer) delete static_cast<Job *>(p);
     }, true);
     {
         tt::ScopedLock l(nq.lock);
@@ -366,14 +415,16 @@ DWORD WINAPI notify_main(void *)
         nq.tid_set = true;
     }
     nq_drain_retired();
-    for (;;) {
+    audio_drain_retired_mta();
+    bool exiting = false;
+    for (; !exiting; ) {
         Job *j = nullptr;
         for (;;) {
             bool do_guess = false;
             {
                 tt::ScopedLock l(nq.lock);
                 while (!nq.head) {
-                    if (tt_process_only_exiter()) return 0;
+                    if (tt_process_only_exiter()) { exiting = true; break; }
                     if (!nq.guess_due) { tt_cond_wait_look(&nq.cond, &nq.lock); continue; }
                     int64_t deadline_ns = (int64_t)nq.guess_due * 100LL;
                     if (tt_cond_wait_look(&nq.cond, &nq.lock, deadline_ns) && now_100ns() < nq.guess_due) continue;
@@ -381,6 +432,7 @@ DWORD WINAPI notify_main(void *)
                     do_guess = true;
                     break;
                 }
+                if (exiting) break;
                 if (!do_guess) {
                     j = nq.head;
                     nq.head = j->next;
@@ -393,6 +445,7 @@ DWORD WINAPI notify_main(void *)
             }
             if (do_guess) tell_guesses();
         }
+        if (exiting) break;
         j->run();
         {
             tt::ScopedLock l(nq.lock);
@@ -402,28 +455,50 @@ DWORD WINAPI notify_main(void *)
         }
         delete j;
     }
+    {
+        tt::ScopedLock l(nq.lock);
+        nq.started = false;
+        nq.tid_set = false;
+        thread_exit_undo.end();
+        if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
+    }
+    {
+        tt::NoStop ns;
+        mta_undo.end();
+        __atomic_add_fetch(&g_audio_retired_mta_drops, 1, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_audio_mta_drain_hook);
+    }
+    audio_drain_retired_mta();
     return 0;
 }
 void flush_dirty_endpoint_registry();
 /* called from application threads that register a callback (they have a TEB); false: no thread, no callback would ever come */
 bool notify_start()
 {
+    tt::UnwindUndo start_undo(nullptr, notify_start_unwind, /*at_end=*/true);
     bool start = false;
     {
         tt::ScopedLock l(nq.lock);
         start = !nq.started;
-        nq.started = true;
-        nq.crashed = false;
+        if (start) {
+            nq.started = true;
+            nq.crashed = false;
+            start_undo.held((void *)1);
+        }
     }
     if (!start) return true;
     HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
     if (h) {
+        { tt::NoStop ns; start_undo.end(); }
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
         flush_dirty_endpoint_registry();
         return true;
     }
-    tt::ScopedLock l(nq.lock);
-    nq.started = false;
+    {
+        tt::ScopedLock l(nq.lock);
+        start_undo.end();
+        nq.started = false;
+    }
     return false;
 }
 /* tell_guesses() runs 200 ms from now; false: nobody listens */
@@ -435,21 +510,20 @@ bool notify_guess()
     pthread_cond_signal(&nq.cond);
     return true;
 }
-template <class F> bool notify_post(F f)
+bool notify_post_job(Job *j, tt::UnwindUndo *restart_u)
 {
-    Job *j = new (std::nothrow) FnJob<F>(f);
-    if (!j) return false;
     bool need_restart = false, posted = false;
     {
         tt::ScopedLock l(nq.lock);
         if (!nq.started) {
-            if (!nq.crashed || !tt_thread_has_teb()) {
+            if (!nq.crashed || !restart_u) {
                 posted = false;   /* nobody listens, or TEB-less thread cannot restart */
             } else {
                 nq.started = true;
                 nq.crashed = false;
                 need_restart = true;
                 posted = true;
+                restart_u->held((void *)1);
             }
         } else {
             posted = true;
@@ -463,14 +537,27 @@ template <class F> bool notify_post(F f)
     if (!posted) { delete j; return false; }
     if (need_restart) {
         HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
-        if (h) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
-        else {
+        if (h) {
+            { tt::NoStop ns; restart_u->end(); }
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        } else {
             tt::ScopedLock l(nq.lock);
+            restart_u->end();
             nq.started = false;
             nq.crashed = true;
         }
     }
     return true;
+}
+template <class F> bool notify_post(F f)
+{
+    Job *j = new (std::nothrow) FnJob<F>(f);
+    if (!j) return false;
+    if (tt_thread_has_teb()) {
+        tt::UnwindUndo restart_undo(nullptr, notify_restart_unwind, /*at_end=*/true);
+        return notify_post_job(j, &restart_undo);
+    }
+    return notify_post_job(j, nullptr);
 }
 
 /* ------------------------------------------------------------------ devices (fed by the backend) */

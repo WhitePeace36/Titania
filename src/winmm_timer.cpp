@@ -23,6 +23,10 @@
 #include "mmcss.h"
 #include "util/code_ptr.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <sys/mman.h>
 #include <time.h>
@@ -57,6 +61,16 @@ UINT created = 0;
 HANDLE thread = nullptr;
 DWORD thread_id = 0;
 
+struct FiringState {
+    MmTimer *slot = nullptr;
+    UINT id = 0, flags = 0, period = 0;
+    bool fn = false, sync = false;
+};
+FiringState g_firing;
+int32_t g_retired_period_drops[16] = {};
+static void timer_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_winmm_timer_drain_hook, timer_drain_retired)
+
 void init_wake()
 {
     pthread_condattr_t a;
@@ -78,6 +92,49 @@ void period_ref(UINT p, bool begin)
     typedef UINT (WINAPI *period_t)(UINT);
     static void *s_begin = nullptr, *s_end = nullptr;
     ((period_t)tt_cached_builtin(begin ? &s_begin : &s_end, "winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
+}
+static void timer_drain_retired(void)
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        for (UINT p = 1; p < 16; p++) {
+            if (__atomic_load_n(&g_retired_period_drops[p], __ATOMIC_ACQUIRE) > 0) {
+                tt_retire_drain_mark(&g_winmm_timer_drain_hook);
+                return;
+            }
+        }
+        return;
+    }
+    for (UINT p = 1; p < 16; p++) {
+        int32_t n = __atomic_exchange_n(&g_retired_period_drops[p], 0, __ATOMIC_ACQ_REL);
+        while (n-- > 0) period_ref(p, false);
+    }
+}
+static void timer_fire_unwind(void *p)
+{
+    if (!p) return;
+    UINT drop_period = 0;
+    {
+        tt::PlainLock l(lock);
+        if (g_firing.sync && sync_id == g_firing.id) {
+            sync_id = 0;
+            pthread_cond_broadcast(&sync_done);
+        }
+        if (!(g_firing.flags & TIME_PERIODIC)) {
+            if (!g_firing.fn) {
+                drop_period = g_firing.period;
+            } else if (g_firing.slot && g_firing.slot->id == g_firing.id) {
+                drop_period = g_firing.slot->period;
+                g_firing.slot->id = 0;
+                g_firing.slot->period = 0;
+                g_firing.slot->firing = false;
+            }
+        }
+        g_firing = {};
+    }
+    if (drop_period && drop_period < 16) {
+        __atomic_add_fetch(&g_retired_period_drops[drop_period], 1, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_winmm_timer_drain_hook);
+    }
 }
 
 /* Cache callback executability per slot keyed on the process VM generation page so steady-state
@@ -116,6 +173,9 @@ DWORD WINAPI timer_thread(void *)
     /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call, and before an event is signalled */
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *hold = getenv("TITANIA_TEST_TIMER_CALL_MS");
     const int hold_ms = hooks && hooks[0] == '1' && hold ? atoi(hold) : 0;
+    /* Keep thread != nullptr on ExitThread/TerminateThread for Win11 26100 parity (test_window_messages_1440 mm),
+     * while clearing sync_id / waking sync_done / cleaning in-flight one-shot state so timeKillEvent cannot deadlock. */
+    tt::UnwindUndo fire_undo((void *)nullptr, timer_fire_unwind, /*at_end=*/true);
     for (;;) {
         MmTimer t{};
         MmTimer *slot = nullptr;
@@ -148,6 +208,8 @@ DWORD WINAPI timer_thread(void *)
             fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
             sync = (t.flags & TIME_KILL_SYNCHRONOUS) != 0;   /* (an event's signal, too: bug, it came after the kill, also to the next event with that handle value) */
             if (sync) sync_id = t.id;
+            g_firing = { slot, t.id, t.flags, t.period, fn, sync };
+            fire_undo.held((void *)1);
         }
         bool bad_cb = false;
         if (__builtin_expect(hold_ms, 0) && !fn) usleep(hold_ms * 1000);
@@ -170,6 +232,8 @@ DWORD WINAPI timer_thread(void *)
         UINT drop_period = 0;
         {
             tt::ScopedLock l(lock);
+            fire_undo.held(nullptr);
+            g_firing = {};
             if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }
             if (bad_cb && slot->id == t.id) {
                 drop_period = slot->period;
@@ -180,8 +244,12 @@ DWORD WINAPI timer_thread(void *)
                 drop_period = slot->period;
                 slot->id = 0; slot->period = 0; slot->firing = false;
             }
+            if (drop_period && drop_period < 16) {
+                __atomic_add_fetch(&g_retired_period_drops[drop_period], 1, __ATOMIC_RELEASE);
+                tt_retire_drain_mark(&g_winmm_timer_drain_hook);
+            }
         }
-        if (drop_period) period_ref(drop_period, false);
+        if (drop_period) timer_drain_retired();
     }
     return 0;
 }
@@ -203,6 +271,7 @@ template <class F> bool with_timer_lock(bool try_only, F &&fn)
 
 static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWORD_PTR user, UINT flags)
 {
+    timer_drain_retired();
     if (delay < MIN_DELAY || delay > MAX_DELAY) return 0;
     if ((flags & ~(TIME_PERIODIC | TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE | TIME_KILL_SYNCHRONOUS)) ||
         (flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)) == (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE))
@@ -242,6 +311,7 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
 
 static WINAPI UINT tt_timeKillEvent(UINT id)
 {
+    timer_drain_retired();
     pthread_once(&wake_once, init_wake);
     UINT flags, period;
     bool down = shutting_down();

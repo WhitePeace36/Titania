@@ -975,6 +975,26 @@ struct SwapChain final : IDXGISwapChain4_ {
     ~SwapChain() { dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs); }
     void publish() { dcomp_live_reg(static_cast<IDXGISwapChain4_ *>(this), this, &refs, DCompKind::SwapChain); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<SwapChain *>(p);
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->priv.empty()) {
+            Priv pr = std::move(self->priv.back());
+            self->priv.pop_back();
+            if (pr.u) pr.u->unpin();
+        }
+        if (D12 *d12_p = self->d12) { self->d12 = NULL; d12_free(d12_p); }
+        if (SrvBox *fs_p = self->front_srv) { self->front_srv = NULL; srv_box_unpin(fs_p); }
+        if (ComNode *b_p = self->back) { self->back = NULL; com_unpin(b_p); }
+        if (ComNode *f_p = self->front) { self->front = NULL; com_unpin(f_p); }
+        if (void *out_p = self->output) { self->output = NULL; rel(out_p); }
+        if (void *fac_p = self->factory) { self->factory = NULL; rel(fac_p); }
+        if (ComNode *dev_p = self->dev) { self->dev = NULL; com_unpin(dev_p); }
+        if (HANDLE w_h = self->waitable) { self->waitable = NULL; k32_close(w_h); }
+        retry.end();
+        delete self;
+    }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
@@ -987,20 +1007,7 @@ struct SwapChain final : IDXGISwapChain4_ {
                 }
             }
             dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs);
-            std::vector<Priv> pv = std::move(priv);
-            D12 *d12_p = d12;
-            ComNode *b_p = back, *f_p = front, *dev_p = dev;
-            SrvBox *fs_p = front_srv;
-            void *out_p = output, *fac_p = factory;
-            HANDLE w_h = waitable;
-            delete this;
-            for (Priv &p : pv) if (p.u) p.u->unpin();
-            if (d12_p) d12_free(d12_p);
-            srv_box_unpin(fs_p);
-            com_unpin(b_p); com_unpin(f_p);
-            rel(out_p); rel(fac_p);
-            com_unpin(dev_p);
-            if (w_h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(w_h);
+            destroy(this);
         }
         return (ULONG)r;
     }
@@ -1706,17 +1713,29 @@ void d12_wait(D12 *d, uint64_t v)
         k32_wait(d->ev, 5000);
     }
 }
-void d12_free(D12 *d)
+static void d12_free_cb(void *p)
 {
-    d12_wait(d, d->fv);
-    for (auto *&b : d->bufs) { d12_unpin_node(b); b = NULL; }
-    for (void *a : d->alloc) d12_rel(a);
-    d12_rel(d->rtv_heap); d12_rel(d->list);
-    d12_unpin_node(d->win); d->win = NULL; tt_vk_blend_next(NULL);
-    d12_rel(d->fence); d12_rel(d->dev); d12_rel(d->queue);
-    if (d->ev) k32_close(d->ev);
+    auto *d = static_cast<D12 *>(p);
+    tt::UnwindUndo retry(d, d12_free_cb, false, true);
+    for (auto *&b : d->bufs) { if (auto *bn = b) { b = NULL; d12_unpin_node(bn); } }
+    for (void *&a : d->alloc) { if (void *ap = a) { a = NULL; d12_rel(ap); } }
+    if (void *h = d->rtv_heap) { d->rtv_heap = NULL; d12_rel(h); }
+    if (void *l = d->list) { d->list = NULL; d12_rel(l); }
+    if (auto *w = d->win) { d->win = NULL; d12_unpin_node(w); tt_vk_blend_next(NULL); }
+    if (void *f = d->fence) { d->fence = NULL; d12_rel(f); }
+    if (void *dv = d->dev) { d->dev = NULL; d12_rel(dv); }
+    if (void *q = d->queue) { d->queue = NULL; d12_rel(q); }
+    if (HANDLE e = d->ev) { d->ev = NULL; k32_close(e); }
+    retry.end();
     pthread_cond_destroy(&d->busy_cv);
     delete d;
+}
+void d12_free(D12 *d)
+{
+    tt::UnwindUndo cont(d, d12_free_cb, false, true);
+    d12_wait(d, d->fv);
+    cont.end();
+    d12_free_cb(d);
 }
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags)
 {
@@ -2512,6 +2531,11 @@ void WINAPI __attribute__((noinline, cold)) core_release(Core *c)
     delete c;
     rel(d3d);
 }
+static void core_unref_undo(void *p)
+{
+    Core *c = static_cast<Core *>(p);
+    if (c && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
+}
 
 static HRESULT WINAPI TT_NOSP __attribute__((noinline)) dcomp_obj_set_ms(Core *c, Val *p, float f)
 {
@@ -2560,7 +2584,9 @@ template <class I, DCompKind K> struct Obj : I {
     {
         dcomp_live_unreg(static_cast<I *>(this), &refs);
         Core *c = core;
+        tt::UnwindUndo core_u(c, core_unref_undo, false, true);
         destroy();
+        core_u.end();
         if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
     }
     ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -3650,13 +3676,30 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     }
 };
 
+static void visual_destroy_cb(void *p)
+{
+    auto *self = static_cast<Visual *>(p);
+    tt::UnwindUndo retry(self, visual_destroy_cb, false, true);
+    while (!self->kids.empty()) {
+        Visual *x = self->kids.back();
+        self->kids.pop_back();
+        x->Release();
+    }
+    if (RectClip *c = self->clipobj) { self->clipobj = NULL; c->Release(); }
+    if (Xform *x = self->xf) { self->xf = NULL; x->self->Release(); }
+    if (Xform *x = self->xf3) { self->xf3 = NULL; x->self->Release(); }
+    if (Xform *x = self->effect) { self->effect = NULL; x->self->Release(); }
+    if (EffectGroup *g = self->group) { self->group = NULL; g->Release(); }
+    if (FilterBase *f = self->filter) { self->filter = NULL; f->self->Release(); }
+    if (tt::IUnknown *ct = self->content) { self->content = NULL; ct->Release(); }
+    retry.end();
+    delete self;
+}
 void Visual::destroy()
 {
-    std::vector<Visual *> k;
     {
         Lock l;
-        k.swap(kids);
-        for (Visual *x : k) x->parent = NULL;
+        for (Visual *x : kids) x->parent = NULL;
         if (transform_parent) {
             if (transform_parent != this) {
                 auto &tk = transform_parent->transform_kids;
@@ -3667,13 +3710,7 @@ void Visual::destroy()
         for (Visual *x : transform_kids) x->transform_parent = NULL;
         transform_kids.clear();
     }
-    for (Visual *x : k) x->Release();
-    if (clipobj) clipobj->Release();
-    for (Xform *x : { xf, xf3, effect }) if (x) x->self->Release();
-    if (group) group->Release();
-    if (filter) filter->self->Release();
-    if (content) content->Release();
-    delete this;
+    visual_destroy_cb(this);
 }
 HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 {

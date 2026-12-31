@@ -411,15 +411,25 @@ struct group_batch_state {
     group_batch_state *next_retired = nullptr;
 };
 struct stale_handle;
+struct worker_spawn_tok {
+    tp_pool *p;
+    int workers_left;
+    int refs_left;
+    worker_spawn_tok *next_retired;
+};
+struct waiter;
 static item_owner *retired_owners = nullptr;
 static struct cleanup_group *retired_groups = nullptr;
 static fin_unwind *retired_fins = nullptr;
 static group_batch_state *retired_batches = nullptr;
 static stale_handle *retired_stales = nullptr;
 static tp_pool *retired_pools = nullptr;
+static worker_spawn_tok *retired_spawn_toks = nullptr;
+static waiter *retired_waiters = nullptr;
 static void tp_drain_retired_pools();
 TT_RETIRE_DRAIN_HOOK(g_tp_pool_drain_hook, tp_drain_retired_pools)
 static void tp_free_stale(stale_handle *s);
+static void tp_free_retired_waiters(waiter *list);
 template <class T> static inline void tp_retire_push(T *&head, T *node)
 {
     T *cur = __atomic_load_n(&head, __ATOMIC_RELAXED);
@@ -980,11 +990,32 @@ DWORD WINAPI worker_main(void *arg)
         if (long_run) p->long_running--;
     }
 }
+static void pool_pin_unwind(void *arg)
+{
+    if (arg) pool_unref(static_cast<tp_pool *>(arg), 1, /*plain=*/true);
+}
+static void start_workers_unwind(void *arg)
+{
+    auto *tok = static_cast<worker_spawn_tok *>(arg);
+    if (!tok) return;
+    if (tok->workers_left > 0 && tok->p) {
+        tt::PlainLock l(tok->p->lock);
+        tok->p->workers -= tok->workers_left;
+    }
+    if (tok->refs_left > 0 && tok->p)
+        pool_unref(tok->p, tok->refs_left, /*plain=*/true);
+    if (tok->workers_left > 0 || tok->refs_left > 0)
+        __atomic_store_n(&tt_tp_starved, true, __ATOMIC_RELEASE);
+    tp_retire_push(retired_spawn_toks, tok);
+    tt_retire_drain_mark(&g_tp_pool_drain_hook);
+}
 void injector_kick(bool plain = false);
 /* starts n workers of p (p->lock not held; their count and references are taken already) */
 void start_workers(tp_pool *p, int n, bool plain = false)
 {
     keep_last_error kle(!plain);
+    worker_spawn_tok *tok = (!plain && tt_thread_has_teb()) ? new (std::nothrow) worker_spawn_tok{ p, n, n, nullptr } : nullptr;
+    tt::UnwindUndo spawn_u(tok, start_workers_unwind, /*at_end=*/true);
     if (plain) tt_mutex_lock_plain(&p->lock); else pthread_mutex_lock(&p->lock);
     const SIZE_T reserve = p->stack_reserve, commit = p->stack_commit;   /* (0, the default pool: as the program was loaded) */
     if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
@@ -994,15 +1025,27 @@ void start_workers(tp_pool *p, int n, bool plain = false)
         /* (not CreateThread, which calls ntdll!NtCreateThreadEx and with it a program's hook: a completion in a no-suspend
          * region comes here. On Windows the kernel starts these threads, no hook sees them) */
         DWORD err;
-        HANDLE h = tt_thread_create_ex(commit, reserve, 0, entry ? entry : worker_main, p, reserve ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
+        HANDLE h = nullptr;
+        {
+            tt::NoStop ns;
+            h = tt_thread_create_ex(commit, reserve, 0, entry ? entry : worker_main, p, reserve ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
+            if (h && tok) { tok->workers_left--; tok->refs_left--; }
+        }
         if (h) { if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get()); }
         else {
             int left = n - i;
             tp_test_hold(50);
             if (plain) tt_mutex_lock_plain(&p->lock); else pthread_mutex_lock(&p->lock);
             p->workers -= left;
+            if (tok) tok->workers_left = 0;
             if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
-            pool_unref(p, left, plain);
+            if (tok) {
+                { tt::NoStop ns; tok->refs_left = 0; spawn_u.end(); pool_unref(p, left, /*plain=*/true); }
+                delete tok;
+                tok = nullptr;
+            } else {
+                pool_unref(p, left, plain);
+            }
             if (!__atomic_load_n(&tt_tp_starved, __ATOMIC_ACQUIRE)) injector_kick(plain);   /* it tries again while jobs wait */
             else {   /* tt_tp_tick does: the first free place is the worker's. Set again: a look that still counted the worker may be about to clear it */
                 if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
@@ -1011,6 +1054,10 @@ void start_workers(tp_pool *p, int n, bool plain = false)
             }
             break;
         }
+    }
+    if (tok) {
+        { tt::NoStop ns; spawn_u.end(); }
+        delete tok;
     }
 }
 /* p->lock held: how many workers to start (counted and referenced now) */
@@ -1289,11 +1336,23 @@ static inline void group_unref(cleanup_group *g, bool plain = false)
 }
 static void tp_drain_retired_pools()
 {
-    if (__builtin_expect(__atomic_load_n(&retired_pools, __ATOMIC_RELAXED) == nullptr, 1)) return;
+    bool has_p = __atomic_load_n(&retired_pools, __ATOMIC_RELAXED) != nullptr;
+    bool has_t = __atomic_load_n(&retired_spawn_toks, __ATOMIC_RELAXED) != nullptr;
+    bool has_w = __atomic_load_n(&retired_waiters, __ATOMIC_RELAXED) != nullptr;
+    if (__builtin_expect(!has_p && !has_t && !has_w, 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
         tt_retire_drain_mark(&g_tp_pool_drain_hook);
         return;
     }
+    if (has_t) {
+        worker_spawn_tok *toks = __atomic_exchange_n(&retired_spawn_toks, (worker_spawn_tok *)nullptr, __ATOMIC_ACQ_REL);
+        while (toks) { auto *n = toks->next_retired; delete toks; toks = n; }
+    }
+    if (has_w) {
+        waiter *ws = __atomic_exchange_n(&retired_waiters, (waiter *)nullptr, __ATOMIC_ACQ_REL);
+        tp_free_retired_waiters(ws);
+    }
+    if (!has_p) return;
     tp_pool *list = __atomic_exchange_n(&retired_pools, (tp_pool *)nullptr, __ATOMIC_ACQ_REL);
     if (!list) return;
     tp_pin_drain(false);
@@ -1683,7 +1742,27 @@ constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
 struct waiter { HANDLE wake = nullptr; tt_object *wake_obj = nullptr; int n = 0; bool registered = false, started = false;   /* started (wq_lock): its thread is there or being made */
                 wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale; stale_handle *stale_head = nullptr;
                 /* its wait now (wq_lock): from the snapshot of ents (arm ids up to snap) until what it took is given out or back */
-                bool waiting = false; uint64_t round = 0, snap = 0; int fences = 0; tt_thread *thread = nullptr; };
+                bool waiting = false; uint64_t round = 0, snap = 0; int fences = 0; tt_thread *thread = nullptr;
+                waiter *next_retired = nullptr; };
+static void tp_free_retired_waiters(waiter *list)
+{
+    while (list) {
+        waiter *n = list->next_retired;
+        if (list->wake_obj) {
+            if (list->wake) tt_handle_close_if(list->wake, list->wake_obj);
+            tt_object_release(list->wake_obj);
+        }
+        delete list;
+        list = n;
+    }
+}
+static void waiter_orphan_undo(void *arg)
+{
+    auto *w = static_cast<waiter *>(arg);
+    if (!w) return;
+    tp_retire_push(retired_waiters, w);
+    tt_retire_drain_mark(&g_tp_pool_drain_hook);
+}
 pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t wq_spawn_cv = PTHREAD_COND_INITIALIZER;
 pthread_cond_t wq_fence_cv = PTHREAD_COND_INITIALIZER;   /* a waiter that somebody fences left its wait */
@@ -1932,16 +2011,35 @@ DWORD WINAPI waiter_main(void *arg)
         pthread_mutex_lock(&wq_lock);
     }
 }
+static void waiter_start_unwind(void *arg)
+{
+    auto *t = static_cast<waiter *>(arg);
+    if (!t) return;
+    {
+        tt::PlainLock l(wq_lock);
+        t->started = false;
+    }
+    __atomic_store_n(&tt_tp_starved, true, __ATOMIC_RELEASE);
+}
 /* makes the thread of t, marked started before (no lock held) */
 void waiter_start(waiter *t)
 {
     typedef DWORD (WINAPI *start_fn)(void *);
     start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
     DWORD err;
-    HANDLE th = tt_thread_create_internal(0, entry ? entry : waiter_main, t, 0, nullptr, &err);   /* (as start_workers) */
+    tt::UnwindUndo su(tt_thread_has_teb() ? (void *)t : nullptr, waiter_start_unwind, /*at_end=*/true);
+    HANDLE th = nullptr;
+    {
+        tt::NoStop ns;
+        th = tt_thread_create_internal(0, entry ? entry : waiter_main, t, 0, nullptr, &err);   /* (as start_workers) */
+        if (th) su.end();
+    }
     if (th) { if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get()); return; }
-    tt::ScopedLock l(wq_lock);
-    t->started = false;
+    {
+        tt::ScopedLock l(wq_lock);
+        su.end();
+        t->started = false;
+    }
 }
 static void wait_arming_out_locked(wait_state *w)
 {
@@ -2075,6 +2173,7 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
                 }
                 /* clear waiter_spawning via at_end=true undo if terminated while spawning outside tt_nosuspend */
                 tt::UnwindUndo spawn_flag_undo(nullptr, waiter_spawning_undo, /*at_end=*/true);
+                tt::UnwindUndo nt_undo(nullptr, waiter_orphan_undo, /*at_end=*/true);
                 {
                     tt::NoStop ns;
                     waiter_spawning = true;
@@ -2082,34 +2181,49 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
                 }
                 pthread_mutex_unlock(&wq_lock);
                 waiter *nt = new (std::nothrow) waiter();
+                if (nt) { tt::NoStop ns; nt_undo.held(nt); }
                 HANDLE wake = nt ? ce(nullptr, FALSE, FALSE, nullptr) : nullptr;
                 if (wake) {
+                    tt::NoStop ns;
                     nt->wake = wake;
                     if (tt::Ref wr = tt::handle(wake, TT_OBJ_EVENT)) nt->wake_obj = wr.release();
-                    nt->started = true;
-                    waiter_start(nt);
-                }   /* (no thread now: its waits stay armed, the injector tries again) */
-                pthread_mutex_lock(&wq_lock);
-                {
-                    tt::NoStop ns;
-                    spawn_flag_undo.end();
-                    waiter_spawning = false;
                 }
-                if (!wake) {
+                pthread_mutex_lock(&wq_lock);
+                bool pushed = wake && tt::try_vec_grow(*waiters, waiters->size() + 1);
+                if (!pushed) {
+                    {
+                        tt::NoStop ns;
+                        spawn_flag_undo.end();
+                        nt_undo.end();
+                        waiter_spawning = false;
+                    }
                     if (wq_spawn_waiters) pthread_cond_broadcast(&wq_spawn_cv);
                     was = was || (w->wt != nullptr);
                     waiter_fence_locked(waiter_remove_locked(w), fence_undo);
                     wait_arming_leave_locked(w);
                     pthread_mutex_unlock(&wq_lock);
-                    delete nt;
+                    if (nt) {
+                        if (nt->wake_obj) { tt_handle_close_if(nt->wake, nt->wake_obj); tt_object_release(nt->wake_obj); }
+                        delete nt;
+                    }
                     drop_local();
                     return was;
                 }
-                nt->registered = true;
-                waiters->push_back(nt);
+                {
+                    tt::NoStop ns;
+                    nt->registered = true;
+                    nt->started = true;
+                    waiters->push_back(nt);
+                    nt_undo.end();
+                    spawn_flag_undo.end();
+                    waiter_spawning = false;
+                }
                 if (wq_spawn_waiters) pthread_cond_broadcast(&wq_spawn_cv);
-                t = nt;
-                break;
+                pthread_mutex_unlock(&wq_lock);
+                waiter_start(nt);
+                pthread_mutex_lock(&wq_lock);
+                if (w->dead || tt_process_only_exiter()) break;
+                continue;
             }
             if (w->dead || !t) {
                 was = was || (w->wt != nullptr);
@@ -2473,13 +2587,20 @@ static WINAPI BOOL callback_may_run_long(instance *in, tp_pool *p)
 }
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
 {
-    tp_pool *p = tp_pin_instance_pool(in);
+    tt::UnwindUndo pin_u(nullptr, pool_pin_unwind, /*at_end=*/true);
+    tp_pool *p = nullptr;
+    {
+        tt::NoStop ns;
+        p = tp_pin_instance_pool(in);
+        if (p) pin_u.held(p);
+    }
     if (!p) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     BOOL ok = callback_may_run_long(in, p);
-    pool_unref(p);
+    { tt::NoStop ns; pin_u.end(); pool_unref(p, 1, /*plain=*/true); }
+    tp_drain_retired_pools();
     return ok;
 }
 namespace {
@@ -3181,7 +3302,12 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
 static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
 {
     TT_TRACE("SetThreadpoolThreadMaximum(%p, %lu)\n", (void *)p, (unsigned long)n);
-    if (!tp_pin_pool(p)) return;
+    tt::UnwindUndo pin_u(nullptr, pool_pin_unwind, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        if (!tp_pin_pool(p)) return;
+        pin_u.held(p);
+    }
     pthread_mutex_lock(&p->lock);
     p->max = n ? n : 1;
     if (p->min > p->max) p->min = p->max;
@@ -3199,7 +3325,8 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     pthread_mutex_unlock(&p->lock);
     if (kick) injector_kick();
     if (spawn) start_workers(p, spawn);
-    pool_unref(p);
+    { tt::NoStop ns; pin_u.end(); pool_unref(p, 1, /*plain=*/true); }
+    tp_drain_retired_pools();
 }
 #ifndef STATUS_INVALID_HANDLE   /* (titania.h has only the SEH ones) */
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
@@ -3221,8 +3348,17 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
  * (Windows' ntdll!TpSetPoolMinThreads returns NTSTATUS; kernelbase!SetThreadpoolThreadMinimum wraps it) */
 static NTSTATUS pool_set_min(tp_pool *p, DWORD n)
 {
-    if (!tp_pin_pool(p)) return STATUS_INVALID_PARAMETER;
-    if (n > (DWORD)INT32_MAX) { pool_unref(p); return STATUS_NO_MEMORY; }
+    tt::UnwindUndo pin_u(nullptr, pool_pin_unwind, /*at_end=*/true);
+    {
+        tt::NoStop ns;
+        if (!tp_pin_pool(p)) return STATUS_INVALID_PARAMETER;
+        pin_u.held(p);
+    }
+    if (n > (DWORD)INT32_MAX) {
+        { tt::NoStop ns; pin_u.end(); pool_unref(p, 1, /*plain=*/true); }
+        tp_drain_retired_pools();
+        return STATUS_NO_MEMORY;
+    }
     pthread_mutex_lock(&p->lock);
     p->min = n;
     if (p->max < n) p->max = n;
@@ -3232,7 +3368,8 @@ static NTSTATUS pool_set_min(tp_pool *p, DWORD n)
     pthread_mutex_lock(&p->lock);
     bool ok = (DWORD)p->workers >= n;
     pthread_mutex_unlock(&p->lock);
-    pool_unref(p);
+    { tt::NoStop ns; pin_u.end(); pool_unref(p, 1, /*plain=*/true); }
+    tp_drain_retired_pools();
     return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
