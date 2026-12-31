@@ -1071,7 +1071,8 @@ static HRESULT snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::str
 static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eType, PVOID pvValue, ULONG *pulSize)
 {
     ULONG cur = 0;
-    if (!pulSize || !tt_probe_peek_copy(&cur, pulSize, sizeof cur)) return WS_E_INVALIDARG;
+    /* Win11 26100 oracle (sweep94): NULL pvValue returns E_INVALIDARG with *pulSize unchanged. */
+    if (!pvValue || !pulSize || !tt_probe_peek_copy(&cur, pulSize, sizeof cur)) return WS_E_INVALIDARG;
     ULONG val = 0;
     if (eType == WEB_SOCKET_SUPPORTED_VERSIONS_PROPERTY_TYPE) {
         val = WS_PROTOCOL_VERSION;
@@ -1085,7 +1086,7 @@ static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eTy
         if (!tt_probe_poke_copy(pulSize, &need, sizeof need)) return WS_E_INVALIDARG;
         return WS_E_INSUFFICIENT_BUFFER;
     }
-    if (!pvValue || !tt_probe_poke_copy(pvValue, &val, sizeof val) ||
+    if (!tt_probe_poke_copy(pvValue, &val, sizeof val) ||
         !tt_probe_poke_copy(pulSize, &need, sizeof need))
         return WS_E_INVALIDARG;
     return WS_S_OK;

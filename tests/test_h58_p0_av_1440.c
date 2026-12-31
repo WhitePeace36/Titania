@@ -36,24 +36,30 @@ static void test_websocket_parity(void *ro)
     CHECK(get_prop != NULL, "GetProcAddress(WebSocketGetGlobalProperty)");
     if (!get_prop) return;
 
-    /* Two-step Win11 size query with pvValue == NULL and *pulSize == 0 */
-    ULONG sz = 0;
+    /* Win11 26100 oracle (sweep94): pvValue == NULL -> E_INVALIDARG with *pulSize unchanged */
+    ULONG sz = 0, val = 0;
     HRESULT hr = get_prop(6 /* WEB_SOCKET_SUPPORTED_VERSIONS_PROPERTY_TYPE */, NULL, &sz);
-    CHECK(hr == WS_E_INSUFF_BUF_ && sz == sizeof(ULONG),
+    CHECK(hr == E_INVALIDARG && sz == 0,
           "WebSocketGetGlobalProperty(NULL, &0) hr=0x%08lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
 
-    sz = 0;
-    hr = get_prop(5 /* WEB_SOCKET_KEEPALIVE_INTERVAL_PROPERTY_TYPE */, NULL, &sz);
-    CHECK(hr == WS_E_INSUFF_BUF_ && sz == sizeof(ULONG),
-          "WebSocketGetGlobalProperty(KEEPALIVE, NULL, &0) hr=0x%08lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
-
-    /* pvValue == NULL with sufficient size -> E_INVALIDARG */
     sz = sizeof(ULONG);
     hr = get_prop(6, NULL, &sz);
-    CHECK(hr == E_INVALIDARG, "WebSocketGetGlobalProperty(NULL, &4) hr=0x%08lx", (unsigned long)hr);
+    CHECK(hr == E_INVALIDARG && sz == sizeof(ULONG),
+          "WebSocketGetGlobalProperty(NULL, &4) hr=0x%08lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
+
+    /* Non-NULL pvValue with insufficient size -> ERROR_INSUFFICIENT_BUFFER + required size */
+    sz = 0;
+    hr = get_prop(6, &val, &sz);
+    CHECK(hr == WS_E_INSUFF_BUF_ && sz == sizeof(ULONG),
+          "WebSocketGetGlobalProperty(VERSIONS, &val, &0) hr=0x%08lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
+
+    sz = 0;
+    hr = get_prop(5 /* WEB_SOCKET_KEEPALIVE_INTERVAL_PROPERTY_TYPE */, &val, &sz);
+    CHECK(hr == WS_E_INSUFF_BUF_ && sz == sizeof(ULONG),
+          "WebSocketGetGlobalProperty(KEEPALIVE, &val, &0) hr=0x%08lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
 
     /* Valid query */
-    ULONG val = 0;
+    val = 0;
     sz = sizeof(ULONG);
     hr = get_prop(6, &val, &sz);
     CHECK(hr == S_OK && val == 13 && sz == sizeof(ULONG),
