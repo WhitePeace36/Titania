@@ -3466,24 +3466,30 @@ static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
             pthread_attr_init(&attr);
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             pthread_t th;
-            { tt::NoStop ns; ne_u.end(); }
-            rc = pthread_create(&th, &attr, rioc_watcher_thread, (void *)(intptr_t)ne);
-            pthread_attr_destroy(&attr);
-            if (rc != 0) close(ne);
-        }
-        {
-            tt::ScopedLock l(g_rioc_mu);
-            if (ne >= 0 && rc == 0) {
-                g_rioc_epfd = ne;
-                g_rioc_state = 2;
-                epfd = ne;
-            } else {
-                g_rioc_state = 0;
+            {
+                tt::NoStop ns;
+                rc = pthread_create(&th, &attr, rioc_watcher_thread, (void *)(intptr_t)ne);
+                ne_u.end();
+                if (rc == 0) {
+                    tt::PlainLock l(g_rioc_mu);
+                    g_rioc_epfd = ne;
+                    g_rioc_state = 2;
+                    epfd = ne;
+                    spawn_u.end();
+                    pthread_cond_broadcast(&g_rioc_cv);
+                } else {
+                    close(ne);
+                }
             }
-            spawn_u.end();
-            pthread_cond_broadcast(&g_rioc_cv);
+            pthread_attr_destroy(&attr);
         }
         if (epfd < 0) {
+            {
+                tt::ScopedLock l(g_rioc_mu);
+                g_rioc_state = 0;
+                spawn_u.end();
+                pthread_cond_broadcast(&g_rioc_cv);
+            }
             tt::NoStop ns;
             sv1_u.end(); sv0_u.end();
             close(sv[0]); close(sv[1]);

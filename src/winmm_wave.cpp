@@ -1964,7 +1964,7 @@ player *ps_orphans;
 
 /* Closes active waveOut/event handles once (idempotent under ps_lock) and releases owner ref(s).
  * Keeps p alive across tt_waveOutReset/Close so wave_out never UAFs &p->hdr or p->pcm. */
-void player_finish_cleanup(player *p, bool from_play)
+void player_finish_cleanup(player *p, bool from_play, tt::UnwindUndo *exit_undo = nullptr)
 {
     HANDLE wo = nullptr, done = nullptr, stop = nullptr;
     bool del = false;
@@ -1979,6 +1979,7 @@ void player_finish_cleanup(player *p, bool from_play)
             drop = 2;
         }
         p->refs -= drop;
+        if (exit_undo) exit_undo->end();
         if (wo) p->refs++;   /* pin p until wave_out worker has drained &p->hdr */
         else del = (p->refs <= 0);
     }
@@ -2479,8 +2480,7 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
         go = !p->aborted && stop_ev != nullptr;
     }
     if (!go) {
-        exit_undo.end();
-        player_finish_cleanup(p, true);
+        player_finish_cleanup(p, true, &exit_undo);
         return FALSE;
     }
     auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
@@ -2520,8 +2520,7 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
             } while (p->loop && !stopped);
         }
     }
-    exit_undo.end();
-    player_finish_cleanup(p, true);
+    player_finish_cleanup(p, true, &exit_undo);
     return ok;
 }
 DWORD WINAPI play_thread(void *arg) { play((player *)arg); return 0; }
@@ -2575,23 +2574,27 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     drain_ps_orphans();
     if (!p) return TRUE;
     if (!(flags & SND_ASYNC)) return play(p, &spawn_undo);
+    HANDLE t = nullptr;
     {
-        tt::ScopedLock l(ps_lock);
-        p->refs++;
-        p->spawning = true;
-    }
-    DWORD tid = 0, err = 0;
-    HANDLE t = tt_thread_create_native((void *)play_thread, p, &err);
-    if (!t) {
+        tt::NoStop ns;
         {
-            tt::ScopedLock l(ps_lock);
+            tt::PlainLock l(ps_lock);
+            p->refs++;
+            p->spawning = true;
+        }
+        DWORD err = 0;
+        t = tt_thread_create_native((void *)play_thread, p, &err);
+        if (!t) {
+            tt::PlainLock l(ps_lock);
             p->spawning = false;
             p->refs--;
         }
+    }
+    if (!t) {
         play(p, &spawn_undo);
         return TRUE;
     }
-    tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(t);
+    DWORD tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(t);
     bool del = false, wake = false;
     {   /* ExitProcess may end it before it gets to run */
         tt::ScopedLock l(ps_lock);

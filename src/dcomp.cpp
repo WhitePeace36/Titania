@@ -48,6 +48,7 @@
 #include "util/guest_array.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/retire_obj.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -1802,7 +1803,6 @@ enum { FAC_QueryInterface = 0, FAC_CreateSwapChainForComposition = 24 };
 TT_GUID(IID_IDXGIFactoryMedia, 0x41e7d1f2, 0xa591, 0x4f7b, 0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12);
 HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, const SwapDesc1 *d, void *output, void **out);
 static void safe_rel(void *o);
-static void release_surface_obj(void *p) { if (p) tt_object_release(static_cast<tt_object *>(p)); }
 struct FactoryMedia final : IDXGIFactoryMedia_ {
     LONG refs = 1;
     void *factory;
@@ -1836,7 +1836,7 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     HRESULT WINAPI CreateSwapChainForCompositionSurfaceHandle(tt::IUnknown *device, HANDLE hSurface, const SwapDesc1 *d, void *output, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return DXGI_ERROR_INVALID_CALL_;
-        tt_object *raw_obj = NULL;
+        tt::RetireObjPin obj_pin;
         DcompSurfaceHandleState *st = NULL;
         if (hSurface) {
             tt::Ref obj = tt::handle(hSurface, TT_OBJ_CUSTOM);
@@ -1844,9 +1844,9 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
                 return (HRESULT)0x80070006;   /* E_HANDLE */
             st = (DcompSurfaceHandleState *)obj->u.custom.data;
             if (!(st->access & COMPOSITIONOBJECT_WRITE_)) return E_ACCESSDENIED_;
-            raw_obj = obj.release();
+            tt::NoStop ns;
+            obj_pin.adopt_under_nostop(obj);
         }
-        tt::UnwindUndo obj_u(raw_obj, release_surface_obj);
         tt::UnwindUndo sc_u(nullptr, [](void *p) { if (p && !tt_unwind_ending) safe_rel(p); });
         void *sc_out = NULL;
         HRESULT hr = hk_create_for_composition(factory, device, d, output, &sc_out);
@@ -1867,13 +1867,11 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
         if (hr >= 0 && sc_out && !tt_probe_poke_copy(out, &sc_out, sizeof(sc_out))) {
             sc_u.end();
             safe_rel(sc_out);
-            obj_u.end();
-            if (raw_obj) tt_object_release(raw_obj);
+            obj_pin.reset();
             return E_INVALIDARG;
         }
         sc_u.end();
-        obj_u.end();
-        if (raw_obj) tt_object_release(raw_obj);
+        obj_pin.reset();
         return hr;
     }
     HRESULT WINAPI CreateDecodeSwapChainForCompositionSurfaceHandle(tt::IUnknown *, HANDLE, const void *, void *, void *, void **out) override
@@ -6163,15 +6161,19 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
         return (jumped == 1 && h25_rel_a == 1 && h25_rel_b == 1 && h25_off_stack == 1) ? 1 : 0;
     }
     if (what == 13) {
-        /* H31: inspect FactoryMedia::CreateSwapChainForCompositionSurfaceHandle obj_u entry & raw_obj refs. */
+        /* H31/H57: inspect FactoryMedia::CreateSwapChainForCompositionSurfaceHandle obj_pin entry & raw_obj refs. */
         static tt_object *h31_surf_obj = nullptr;
         for (auto *e = tt_undos.top; e-- != tt_undos.e;) {
-            if (e->undo == release_surface_obj && e->obj) {
-                h31_surf_obj = static_cast<tt_object *>(e->obj);
-                int r = __atomic_load_n(&h31_surf_obj->refs, __ATOMIC_ACQUIRE);
-                return ((int64_t)r << 2) | (e->at_end ? 2 : 0) | 1;
+            if (e->undo == tt_retire_obj_at_end && e->obj) {
+                auto *n = static_cast<tt_retire_obj_node *>(e->obj);
+                if (n->obj && n->obj->type == TT_OBJ_CUSTOM && n->obj->u.custom.kind == DCOMP_SURFACE_HANDLE_KIND) {
+                    h31_surf_obj = n->obj;
+                    int r = __atomic_load_n(&h31_surf_obj->refs, __ATOMIC_ACQUIRE);
+                    return ((int64_t)r << 2) | (e->at_end ? 2 : 0) | 1;
+                }
             }
         }
+        tt_retire_obj_drain();
         tt_object *o = h31_surf_obj;
         h31_surf_obj = nullptr;
         return o ? ((int64_t)__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) << 2) : 0;

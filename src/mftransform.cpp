@@ -820,12 +820,12 @@ class Transform final : public IMFTransform_ {
         IMFMediaBuffer_ *dxgi_buf = nullptr;
         if (tt_mf_dxgi_layout(fmt, (UINT)w, (UINT)h, &row_bytes, &rows) && (uint64_t)row_bytes * rows <= slen) {
             TtTexturePool *pool = nullptr;
-            tt::UnwindUndo pool_undo(nullptr, [](void *p) { if (p) tt_mf_texture_pool_unpin(static_cast<TtTexturePool *>(p)); });
+            tt::UnwindUndo pool_undo(nullptr, tt_mf_texture_pool_unpin_at_end, /*at_end=*/true);
             {
                 tt::UnwindLock l(lock_);
                 if (!tex_pool_) tex_pool_ = tt_mf_texture_pool_create();
                 pool = tex_pool_;
-                if (pool) { tt_mf_texture_pool_pin(pool); pool_undo.held(pool); }
+                if (pool) { tt::NoStop ns; tt_mf_texture_pool_pin(pool); pool_undo.held(pool); }
             }
             if (pool) {
                 UINT misc = 0;
@@ -857,8 +857,13 @@ class Transform final : public IMFTransform_ {
                     { tt::AppCall app; hr = tt_mf_texture_pool_buffer_ex(pool, d3d_dev, (UINT)w, (UINT)h, fmt, binds[bi], misc, sp, row_bytes, &dxgi_buf, usage); }
                     if (hr >= 0) break;
                 }
-                pool_undo.end();
-                tt_mf_texture_pool_unpin(pool);
+                bool need_drain = false;
+                {
+                    tt::NoStop ns;
+                    pool_undo.end();
+                    need_drain = tt_mf_texture_pool_unpin_nostop(pool);
+                }
+                if (need_drain) tt_mf_texture_pool_drain_retired();
             }
         }
         if (dxgi_buf) refs.hold(dxgi_buf);

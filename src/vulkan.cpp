@@ -7739,10 +7739,32 @@ static inline void wsi_leave_present(void)
     if (__builtin_expect(__atomic_sub_fetch(&wsi_in_present, 1u, __ATOMIC_RELEASE) == 0x80000000u, 0))
         wsi_wake_present_waiters();
 }
+static void wsi_present_unwind(void *p)
+{
+    if (!p) return;
+    if (!tt_unwind_ending) wsi_self_in_present--;
+    wsi_leave_present();
+}
 struct wsi_present_guard {
     bool active = true;
-    wsi_present_guard() { __atomic_add_fetch(&wsi_in_present, 1u, __ATOMIC_SEQ_CST); wsi_self_in_present++; }
-    void leave() { if (active) { active = false; wsi_self_in_present--; wsi_leave_present(); } }
+    tt::UnwindUndo undo;
+    wsi_present_guard() : undo(nullptr, wsi_present_unwind, /*at_end=*/true)
+    {
+        vk_nosuspend ns;
+        __atomic_add_fetch(&wsi_in_present, 1u, __ATOMIC_SEQ_CST);
+        wsi_self_in_present++;
+        undo.held((void *)(uintptr_t)1);
+    }
+    void leave()
+    {
+        if (active) {
+            active = false;
+            vk_nosuspend ns;
+            undo.end();
+            wsi_self_in_present--;
+            wsi_leave_present();
+        }
+    }
     ~wsi_present_guard() { leave(); }
 };
 /* short holds only, never across the driver's create or destroy (a Mesa roundtrip a present of another

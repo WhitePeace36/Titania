@@ -803,7 +803,7 @@ public:
         worker_done_ = true;
         pthread_cond_broadcast(&done_cond_);
         pthread_mutex_unlock(&lock_);
-        if (last) delete this;
+        if (last) destroy(this);
     }
     bool on_worker_locked() { return worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))(); }
     /* no callback after it: waits for the worker's end, at most 10 s, in case a callback blocks on the caller. Answers no

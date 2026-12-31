@@ -19,6 +19,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -469,6 +470,7 @@ struct TtTexturePool {
     std::vector<void *> idle;   /* ID3D11Texture2D */
     void *device = nullptr;     /* the device the idle textures belong to (not a reference) */
     D3D11_TEXTURE2D_DESC_ desc = {};
+    TtTexturePool *retired_next = nullptr;
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     static void destroy_self(void *p)
     {
@@ -517,9 +519,67 @@ struct TtTexturePool {
         unref();
     }
 };
-TtTexturePool *tt_mf_texture_pool_create(void) { return new (std::nothrow) TtTexturePool; }
+static TtTexturePool *g_tex_pool_retired = nullptr;
+TT_RETIRE_DRAIN_HOOK(g_tex_pool_drain_hook, tt_mf_texture_pool_drain_retired)
+static void tex_pool_push_retired(TtTexturePool *head, TtTexturePool *tail)
+{
+    TtTexturePool *cur = __atomic_load_n(&g_tex_pool_retired, __ATOMIC_RELAXED);
+    do { tail->retired_next = cur; }
+    while (!__atomic_compare_exchange_n(&g_tex_pool_retired, &cur, head, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_tex_pool_drain_hook);
+}
+static void tex_pool_repush(void *p)
+{
+    auto *head = static_cast<TtTexturePool *>(p);
+    if (!head) return;
+    TtTexturePool *tail = head;
+    while (tail->retired_next) tail = tail->retired_next;
+    tex_pool_push_retired(head, tail);
+}
+void tt_mf_texture_pool_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_tex_pool_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_tex_pool_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rest_u(nullptr, tex_pool_repush, /*at_end=*/true);
+    TtTexturePool *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_tex_pool_retired, (TtTexturePool *)nullptr, __ATOMIC_ACQ_REL);
+        rest_u.held(list);
+    }
+    while (list) {
+        TtTexturePool *q = list;
+        {
+            tt::NoStop ns;
+            list = q->retired_next;
+            q->retired_next = nullptr;
+            rest_u.held(list);
+        }
+        TtTexturePool::destroy_self(q);
+    }
+    rest_u.end();
+}
+TtTexturePool *tt_mf_texture_pool_create(void) { tt_mf_texture_pool_drain_retired(); return new (std::nothrow) TtTexturePool; }
 void tt_mf_texture_pool_pin(TtTexturePool *p) { if (p) p->ref(); }
 void tt_mf_texture_pool_unpin(TtTexturePool *p) { if (p) p->unref(); }
+bool tt_mf_texture_pool_unpin_nostop(TtTexturePool *p)
+{
+    if (!p) return false;
+    LONG r = __atomic_load_n(&p->refs, __ATOMIC_RELAXED);
+    while (r > 1 && !__atomic_compare_exchange_n(&p->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+    if (r > 1) return false;
+    tex_pool_push_retired(p, p);
+    return true;
+}
+void tt_mf_texture_pool_unpin_at_end(void *p)
+{
+    if (!p) return;
+    if (tt_mf_texture_pool_unpin_nostop(static_cast<TtTexturePool *>(p)) && !tt_unwind_ending)
+        tt_mf_texture_pool_drain_retired();
+}
 void tt_mf_texture_pool_release(TtTexturePool *p)
 {
     if (!p) return;

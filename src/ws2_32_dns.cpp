@@ -1434,7 +1434,7 @@ void gai_spawn_unwind(void *p)
             q->completing = true;
             q->ov_done = true;
             if (!q->lookup_started) drop_refs++;
-            if (!q->worker_creating) drop_refs++;
+            if (!__atomic_load_n(&q->worker_creating, __ATOMIC_ACQUIRE)) drop_refs++;
             pthread_cond_broadcast(&q->c);
         }
     }
@@ -1650,18 +1650,21 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
     if (cancel) *cancel = (HANDLE)q->id;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    { tt::ScopedLock lk(q->m); q->lookup_started = true; }
-    int pr = pthread_create(&t, &a, gai_lookup, q);
-    if (pr) { tt::ScopedLock lk(q->m); q->lookup_started = false; }
+    int pr;
+    {
+        tt::NoStop ns;
+        pr = pthread_create(&t, &a, gai_lookup, q);
+        if (!pr) { tt::PlainLock lk(q->m); q->lookup_started = true; }
+    }
     pthread_attr_destroy(&a);
-    if (!pr) { tt::ScopedLock lk(q->m); q->worker_creating = true; }
+    if (!pr) __atomic_store_n(&q->worker_creating, true, __ATOMIC_RELEASE);
     HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
+        if (!pr) __atomic_store_n(&q->worker_creating, false, __ATOMIC_RELEASE);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         {
             tt::ScopedLock lk(q->m);
-            q->worker_creating = false;
             q->abandoned = true;
             q->completing = true;
             q->ov_done = true;
@@ -1674,10 +1677,10 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         {
             tt::NoStop ns;
             spawn_undo.end();
+            tt::PlainLock l(gai_lock);
+            gai_retire_locked(q, pr ? 3 : 2);
         }
-        if (pr) gai_unref(q);
-        gai_unref(q);
-        gai_unref(q);
+        gai_drain_retired();
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
     }
@@ -1688,12 +1691,20 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         tt::ScopedLock lk(q->m);
         q->worker = std::move(tr);
         pthread_cond_broadcast(&q->c);
-        {
-            tt::NoStop ns;
-            spawn_undo.end();
+    }
+    bool need_drain = false;
+    {
+        tt::NoStop ns;
+        spawn_undo.end();
+        int r = __atomic_load_n(&q->refs, __ATOMIC_RELAXED);
+        while (r > 1 && !__atomic_compare_exchange_n(&q->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+        if (r <= 1) {
+            tt::PlainLock l(gai_lock);
+            gai_retire_locked(q, 1);
+            need_drain = true;
         }
     }
-    gai_unref(q);
+    if (need_drain) gai_drain_retired();
     set_wsa(WSA_IO_PENDING);
     return WSA_IO_PENDING;
 }

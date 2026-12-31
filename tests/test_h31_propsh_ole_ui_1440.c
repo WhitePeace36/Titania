@@ -683,8 +683,8 @@ static void test_dcomp_rollback(void *ro_page)
                         int caught = seh_call(fm_do_create, &fctx, &sn);
                         int64_t after = pDcTest(13);
                         CHECK(caught == 1 && sn.code == EXC_H31_TEST, "FactoryMedia SEH unwind #%d", i);
-                        CHECK((g_fm_qi_state & 1) == 1 && (g_fm_qi_state & 2) == 0 && (g_fm_qi_state >> 2) == 2,
-                              "FactoryMedia obj_u during QI #%d state=%lld (want found=1 at_end=0 refs=2)",
+                        CHECK((g_fm_qi_state & 1) == 1 && (g_fm_qi_state & 2) == 2 && (g_fm_qi_state >> 2) == 2,
+                              "FactoryMedia obj_pin during QI #%d state=%lld (want found=1 at_end=1 refs=2)",
                               i, (long long)g_fm_qi_state);
                         CHECK((after & 1) == 0 && (after >> 2) == 1,
                               "FactoryMedia raw_obj after SEH unwind #%d state=%lld (want found=0 refs=1)",

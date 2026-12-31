@@ -757,6 +757,7 @@ public:
         return false;
     }
     WINAPI void iface_down();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
 
     DWORD nframes() const { return data ? data->len / fmt.block : 0; }
     bool is3d() const { return (flags & DSBCAPS_CTRL3D) && cur3d.dwMode != DS3DMODE_DISABLE; }

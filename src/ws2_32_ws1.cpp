@@ -1067,6 +1067,7 @@ static bool rnr_copy_astr(const char *p, std::string &out)
 {
     return tt_peek_guest_astr(p, out);
 }
+static bool rnr_remove_and_free(HANDLE h);
 static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags, HANDLE *out)
 {
     if (!q || !out || !user_readable(q, sizeof *q) || !user_writable(out, sizeof *out)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -1125,14 +1126,17 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
         r.blob = hostent_blob(r.name, r.addrs);
         l->results.push_back(r);
     } else { delete l; set_wsa(WSASERVICE_NOT_FOUND); return SOCKET_ERROR; }
-    { tt::ScopedLock lk(rnr_lock); rnr_live.push_back(l); }
-    if (!tt_poke(out, (HANDLE)l)) {
-        {
-            tt::ScopedLock lk(rnr_lock);
-            for (size_t i = 0; i < rnr_live.size(); i++)
-                if (rnr_live[i] == l) { rnr_live[i] = rnr_live.back(); rnr_live.pop_back(); break; }
+    bool reg_ok = false;
+    {
+        tt::ScopedLock lk(rnr_lock);
+        if (tt::try_vec_grow(rnr_live, rnr_live.size() + 1u)) {
+            rnr_live.push_back(l);
+            reg_ok = true;
         }
-        delete l;
+    }
+    if (!reg_ok) { delete l; set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
+    if (!tt_poke(out, (HANDLE)l)) {
+        rnr_remove_and_free((HANDLE)l);
         return fault();
     }
     return 0;
@@ -1247,9 +1251,8 @@ static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, vo
     if (not_started()) return SOCKET_ERROR;
     return rnr_next(h, flags, len, res, false);
 }
-static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
+static bool rnr_remove_and_free(HANDLE h)
 {
-    if (not_started()) return SOCKET_ERROR;
     rnr_lookup *victim = nullptr;
     std::vector<nsp_waiter *> waiters;
     bool completing = false;
@@ -1266,10 +1269,7 @@ static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
             }
         }
     }
-    if (!victim) {
-        set_wsa(WSA_INVALID_HANDLE);
-        return SOCKET_ERROR;
-    }
+    if (!victim) return false;
     for (nsp_waiter *w : waiters) {
         if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
         nsp_waiter_complete(w, S_CANCELLED, WSA_OPERATION_ABORTED);
@@ -1281,6 +1281,15 @@ static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
         g_nsp_completing.wait(&rnr_cv, &rnr_lock);
     }
     delete victim;
+    return true;
+}
+static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
+{
+    if (not_started()) return SOCKET_ERROR;
+    if (!rnr_remove_and_free(h)) {
+        set_wsa(WSA_INVALID_HANDLE);
+        return SOCKET_ERROR;
+    }
     return 0;
 }
 /* H32-CIO-03: cancel and drain pending NSP_NOTIFY_EVENT / NSP_NOTIFY_PORT / NSP_NOTIFY_APC waiters issued by a dying

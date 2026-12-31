@@ -1018,7 +1018,7 @@ public:
             e->run();
             bool own;
             { EngineHold l(e->lock); own = e->self_delete; }
-            if (own) delete e;   /* else the owner waits for this thread, then frees the engine */
+            if (own) Engine::destroy(e);   /* else the owner waits for this thread, then frees the engine */
             return 0;
         }, this, &err);
         if (!thread) return false;
@@ -1062,19 +1062,47 @@ public:
             quit = self_delete = true;
             return;
         }
-        delete this;
+        Engine::destroy(this);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Engine *>(p);
+        if (!self || tt_unwind_ending) return;
+        { EngineHold l(self->lock); self->quit = true; }
+        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (HANDLE th = self->thread) {
+            self->thread = nullptr;
+            if (!self->self_delete) {
+                k32_set_event(self->wake);
+                if (!tt_process_only_exiter())
+                    k32_wait_single(th, 0xFFFFFFFF /* INFINITE */);
+            }
+            close_h(th);
+        }
+        if (!self->voices.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->voices.empty()) {
+                Voice *v = self->voices.back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                self->destroy(v, true);
+            }
+            retry.end();
+        }
+        delete self;
     }
     ~Engine()
     {
         { EngineHold l(lock); quit = true; }
-        if (!self_delete && thread) {
-            k32_set_event(wake);
-            if (!tt_process_only_exiter())
-                k32_wait_single(thread, 0xFFFFFFFF /* INFINITE */);
-        }
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (thread) close_h(thread);
-        while (!voices.empty()) destroy(voices.back(), true);
+        if (HANDLE th = thread) {
+            thread = nullptr;
+            if (!self_delete) {
+                k32_set_event(wake);
+                if (!tt_process_only_exiter())
+                    k32_wait_single(th, 0xFFFFFFFF /* INFINITE */);
+            }
+            close_h(th);
+        }
         if (dev_event) close_h(dev_event);
         if (wake) close_h(wake);
         CommitScope *sp = nullptr;

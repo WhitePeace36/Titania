@@ -1256,18 +1256,42 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
             return MMSYSERR_NOMEM;
         }
     }
+    bool reg_ok = false;
     {
         tt::ScopedLock l(g.lock);
-        handles.push_back(o);
-    }
-    if (!tt_poke(out, (HANDLE)o)) {
-        {
-            tt::ScopedLock l(g.lock);
-            o->closing = true;
-            auto it = std::find(handles.begin(), handles.end(), o);
-            if (it != handles.end()) handles.erase(it);
+        if (tt::try_vec_grow(handles, handles.size() + 1u)) {
+            handles.push_back(o);
+            reg_ok = true;
         }
-        bool exiting = tt_process_only_exiter();
+    }
+    if (!reg_ok || !tt_poke(out, (HANDLE)o)) {
+        bool own = !reg_ok;
+        bool exiting = false;
+        if (reg_ok) {
+            tt::UnwindUndo rb_undo(nullptr, [](void *p) {
+                if (!p) return;
+                tt::PlainLock l(g.lock);
+                static_cast<MidiOut *>(p)->closing = false;
+                pthread_cond_broadcast(&handles_idle);
+            }, /*at_end=*/true);
+            tt::ScopedLock l(g.lock);
+            auto it = std::find(handles.begin(), handles.end(), o);
+            if (it != handles.end() && !o->closing) {
+                own = true;
+                o->closing = true;
+                rb_undo.held(o);
+                exiting = tt_process_only_exiter();
+                while (!exiting && o->users) {
+                    if (tt_process_only_exiter()) { exiting = true; break; }
+                    tt_cond_wait_look(&handles_idle, &g.lock);
+                }
+                rb_undo.end();
+                it = std::find(handles.begin(), handles.end(), o);
+                if (it != handles.end()) handles.erase(it);
+            }
+        }
+        if (!own) return MMSYSERR_INVALPARAM;
+        exiting = exiting || tt_process_only_exiter();
         if (Stream *s = o->strm) {
             { tt::ScopedLock l(s->lock); s->quit = true; }
             pthread_cond_broadcast(&s->cv);
@@ -1286,7 +1310,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
             delete o;
         }
         if (is_synth) synth_release();
-        return MMSYSERR_INVALPARAM;
+        return reg_ok ? MMSYSERR_INVALPARAM : MMSYSERR_NOMEM;
     }
     std::string().swap(port.name);
     callback(o, MOM_OPEN, 0);
@@ -2171,13 +2195,34 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
         }
     }
     if (!reg_ok || !tt_poke(out, (HANDLE)m)) {
+        bool own = !reg_ok;
+        bool exiting = false;
         if (reg_ok) {
+            tt::UnwindUndo rb_undo(nullptr, [](void *p) {
+                if (!p) return;
+                tt::PlainLock l(in_lock);
+                static_cast<MidiIn *>(p)->closing = false;
+                pthread_cond_broadcast(&in_handles_idle);
+            }, /*at_end=*/true);
             tt::ScopedLock l(in_lock);
-            m->closing = true;
             auto it = std::find(in_handles.begin(), in_handles.end(), m);
-            if (it != in_handles.end()) in_handles.erase(it);
+            if (it != in_handles.end() && !m->closing) {
+                own = true;
+                m->closing = true;
+                m->running = false;
+                rb_undo.held(m);
+                exiting = tt_process_only_exiter();
+                while (!exiting && m->users) {
+                    if (tt_process_only_exiter()) { exiting = true; break; }
+                    tt_cond_wait_look(&in_handles_idle, &in_lock);
+                }
+                rb_undo.end();
+                it = std::find(in_handles.begin(), in_handles.end(), m);
+                if (it != in_handles.end()) in_handles.erase(it);
+            }
         }
-        bool exiting = tt_process_only_exiter();
+        if (!own) return MMSYSERR_INVALPARAM;
+        exiting = exiting || tt_process_only_exiter();
         if (m->thread) {
             m->quit.store(true, std::memory_order_release);
             char b = 1;

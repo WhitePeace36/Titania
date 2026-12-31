@@ -689,6 +689,27 @@ void Device::release()
 WINAPI void DSound::iface_up_slow() { duplex_iface_up(owner); }
 WINAPI void DSound::iface_down_slow() { if (owner) duplex_iface_down(owner); else delete this; }
 
+[[gnu::noinline, gnu::cold]] void Buffer::destroy(void *p)
+{
+    auto *self = static_cast<Buffer *>(p);
+    if (!self || tt_unwind_ending) return;
+    if (!self->fx.empty()) {
+        {
+            tt::ScopedLock l(self->dev->dsp_lock);
+            for (FxSlot &s : self->fx) if (s.core()) s.core()->set_lock(nullptr);
+        }
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->fx.empty()) {
+            FxRef box = std::move(self->fx.back().box);
+            self->fx.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            release_fx_ref(box);
+        }
+        retry.end();
+    }
+    delete self;
+}
+
 WINAPI void Buffer::iface_down()
 {
     if (__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) return;
@@ -702,14 +723,7 @@ WINAPI void Buffer::iface_down()
         tt_heap_free(fxdata);
         fxdata = nullptr;
     }
-    if (!fx.empty()) {
-        {
-            tt::ScopedLock l(dev->dsp_lock);
-            for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
-        }
-        release_fx_slots(fx);
-    }
-    delete this;
+    destroy(this);
 }
 
 /* volume, pan, frequency and the 3D model -> step and channel matrix (device lock held) */
