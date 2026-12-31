@@ -31,6 +31,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 extern void tt_pipe_shared(tt_object *o);
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;
 #include "nls.h"
 #include "util/stdcall_takes.h"
 #include "util/ascii.h"
@@ -3014,22 +3015,41 @@ static void mailslot_file_unlock(mailslot_core *c)
     }
 }
 
-static void mailslot_wake(mailslot_core *c)
+static void mailslot_wake(mailslot_core *c, bool wake_all = true)
 {
     if (c->hdr) {
         __atomic_add_fetch(&c->hdr->seq, 1, __ATOMIC_RELEASE);
-        syscall(SYS_futex, &c->hdr->seq, FUTEX_WAKE, 0x7FFFFFFF, nullptr, nullptr, 0);
+        syscall(SYS_futex, &c->hdr->seq, FUTEX_WAKE, wake_all ? 0x7FFFFFFF : 1, nullptr, nullptr, 0);
     }
 }
 
+static pthread_mutex_t g_mailslot_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_mailslot_dir[PATH_MAX];
+static uint32_t g_mailslot_dir_len = 0;
+
 static std::string mailslot_shm_path(const std::string &key)
 {
-    std::unique_ptr<char[]> dir(new (std::nothrow) char[PATH_MAX]);
-    if (!dir || !tt_shared_run_dir("titania-mailslots", dir.get(), PATH_MAX)) return {};
+    uint32_t dlen = __atomic_load_n(&g_mailslot_dir_len, __ATOMIC_ACQUIRE);
+    if (!dlen) {
+        tt::ScopedLock lk(g_mailslot_dir_lock);
+        dlen = __atomic_load_n(&g_mailslot_dir_len, __ATOMIC_RELAXED);
+        if (!dlen) {
+            if (!tt_shared_run_dir("titania-mailslots", g_mailslot_dir, sizeof g_mailslot_dir)) return {};
+            size_t n = strlen(g_mailslot_dir);
+            if (!n || n >= sizeof g_mailslot_dir) return {};
+            dlen = (uint32_t)n;
+            __atomic_store_n(&g_mailslot_dir_len, dlen, __ATOMIC_RELEASE);
+        }
+    }
     uint64_t h = tt_fnv1a_64(key.data(), key.size());
     char b[32];
-    snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
-    return std::string(dir.get()) + b;
+    int blen = snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
+    if (blen <= 0) return {};
+    std::string out;
+    if (!tt::try_str_reserve(out, (size_t)dlen + (size_t)blen)) return {};
+    out.append(g_mailslot_dir, dlen);
+    out.append(b, (size_t)blen);
+    return out;
 }
 
 static NTSTATUS mailslot_errno_to_nt(int e)
@@ -3295,7 +3315,7 @@ static bool mailslot_push_msg_locked(mailslot_core *c, const void *buf, uint32_t
     if (c->hdr->msg_count == 0) c->hdr->next_msg_size = len;
     c->hdr->write_off += 4u + (uint64_t)len;
     c->hdr->msg_count++;
-    mailslot_wake(c);
+    mailslot_wake(c, false);
     return true;
 }
 
@@ -3316,6 +3336,7 @@ static void *mailslot_async_watcher(void *arg)
         if (c->pending_reads.empty()) {
             c->watcher_running = false;
             stop = true;
+            if (c->hdr && c->hdr->msg_count > 0) mailslot_wake(c, false);   /* relay single-msg wake to sync/peer readers */
         } else if (!c->hdr || !mailslot_server_alive_fd(c->io_fd)) {
             while (!c->pending_reads.empty()) {
                 if (!tt::try_vec_grow(batch, batch.size() + 1)) {
@@ -3353,6 +3374,7 @@ static void *mailslot_async_watcher(void *arg)
                 if (c->pending_reads.empty()) {
                     c->watcher_running = false;
                     stop = true;
+                    if (c->hdr->msg_count > 0) mailslot_wake(c, false);
                 } else {
                     seen_seq = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
                 }
@@ -4372,9 +4394,17 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
             pthread_mutex_unlock(&c->mu);
             int frc;
             {
-                tt_known_wait kw;
-                frc = (int)syscall(SYS_futex, &c->hdr->seq, FUTEX_WAIT_BITSET, seen_seq,
-                                   has_dl ? &dl : nullptr, nullptr, FUTEX_BITSET_MATCH_ANY);
+                uintptr_t prev_futex = tt_blocked_futex;
+                tt_blocked_futex = (uintptr_t)&c->hdr->seq | 1u; /* pshared FUTEX_WAKE(1) relay on suspend/terminate */
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                {
+                    tt_known_wait kw;
+                    frc = (int)syscall(SYS_futex, &c->hdr->seq, FUTEX_WAIT_BITSET, seen_seq,
+                                       has_dl ? &dl : nullptr, nullptr, FUTEX_BITSET_MATCH_ANY);
+                }
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
             }
             int fe = errno;
             pthread_mutex_lock(&c->mu);
@@ -4384,6 +4414,9 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                 break;
             }
         }
+        /* Non-consuming exit (BUFFER_TOO_SMALL, cancel, timeout) with messages still queued: relay wake to next waiter */
+        if (c->hdr && c->hdr->msg_count > 0 && (!have_msg || pop_st != 0))
+            mailslot_wake(c, false);
         was_cancelled = sw->cancelled;
         if (sw->linked) {
             for (size_t i = 0; i < c->sync_waits.size(); i++) {

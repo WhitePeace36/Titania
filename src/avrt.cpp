@@ -435,18 +435,35 @@ struct OrderGroup {
     int phase = 0;
     bool dead = false;               /* deleted or its parent was too late */
     bool listed = true;              /* still findable by its GUID */
-    int refs = 1;                    /* contexts and running waits */
-    std::vector<OrderCtx *> members;
+    int refs = 1;                    /* contexts and running waits (to_lock) */
+    std::vector<OrderCtx *> members; /* protected by lock */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond;
+    bool cond_init = false;
     OrderGroup *retired_next = nullptr;
+    ~OrderGroup() {
+        if (cond_init) pthread_cond_destroy(&cond);
+        pthread_mutex_destroy(&lock);
+    }
 };
 
 pthread_mutex_t to_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t to_cond;
-int to_cond_ready;
 std::map<uintptr_t, OrderCtx *> to_handles;
 std::vector<OrderGroup *> to_groups;
 OrderCtx *to_retired_ctxs = nullptr;
 OrderGroup *to_retired_groups = nullptr;
+
+bool to_group_init(OrderGroup *g)
+{
+    pthread_condattr_t a;
+    if (pthread_condattr_init(&a) != 0) return false;
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    int rc = pthread_cond_init(&g->cond, &a);
+    pthread_condattr_destroy(&a);
+    if (rc != 0) return false;
+    g->cond_init = true;
+    return true;
+}
 
 void to_reap_retired()   /* to_lock held */
 {
@@ -465,28 +482,20 @@ void to_wait_unwind(void *p)   /* at_end=true: PlainLock-only, zero delete/vecto
 {
     OrderCtx *c = (OrderCtx *)p;
     if (!c) return;
-    tt::PlainLock l(to_lock);
+    tt::PlainLock gl(to_lock);
     OrderGroup *g = c->g;
-    if (!--c->waiters && c->closed) {
-        c->retired_next = to_retired_ctxs;
-        to_retired_ctxs = c;
+    {
+        tt::PlainLock l(g->lock);
+        if (!--c->waiters && c->closed) {
+            c->retired_next = to_retired_ctxs;
+            to_retired_ctxs = c;
+        }
     }
     if (!--g->refs) {
-        g->listed = false;
+        __atomic_store_n(&g->listed, false, __ATOMIC_RELEASE);
         g->retired_next = to_retired_groups;
         to_retired_groups = g;
     }
-}
-
-void to_init()   /* to_lock held */
-{
-    if (to_cond_ready) return;
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(&to_cond, &a);
-    pthread_condattr_destroy(&a);
-    to_cond_ready = 1;
 }
 int64_t mono_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 constexpr int64_t NS_MAX = INT64_MAX / 4;   /* sums of a time and two of these cannot overflow */
@@ -502,7 +511,7 @@ uintptr_t to_new_handle()
 }
 OrderGroup *to_group(const GUID &id)
 {
-    for (OrderGroup *g : to_groups) if (g->listed && g->id == id) return g;
+    for (OrderGroup *g : to_groups) if (__atomic_load_n(&g->listed, __ATOMIC_ACQUIRE) && g->id == id) return g;
     return nullptr;
 }
 void to_unref(OrderGroup *g)
@@ -522,7 +531,7 @@ bool pending(OrderGroup *g, int role, int64_t now, int64_t *deadline)
             int64_t rel = c->since > g->phase_start ? c->since : g->phase_start;
             int64_t due = sat_add(rel, sat_add(g->period_ns, g->timeout_ns));
             if (now > due) {   /* too late: out of the group */
-                if (role == 1) { g->dead = true; g->listed = false; return false; }   /* the GUID is free again */
+                if (role == 1) { g->dead = true; __atomic_store_n(&g->listed, false, __ATOMIC_RELEASE); return false; }   /* the GUID is free again */
                 c->dropped = true;
                 continue;
             }
@@ -532,34 +541,43 @@ bool pending(OrderGroup *g, int role, int64_t now, int64_t *deadline)
     }
     return any;
 }
-/* move the group forward as far as the members and the clock allow; the time of the next event
- * that needs the clock (a cycle start or a timeout), INT64_MAX if none */
+/* move the group forward as far as the members and the clock allow (g->lock held); the time of
+ * the next event that needs the clock (a cycle start or a timeout), INT64_MAX if none */
 int64_t advance(OrderGroup *g)
 {
     int64_t now = mono_ns(), deadline = INT64_MAX;
+    bool was_dead = g->dead;
+    bool wake = false;
     for (;;) {
-        if (g->dead) return INT64_MAX;
+        if (g->dead) break;
         if (pending(g, g->phase, now, &deadline)) break;
         if (g->dead) break;
         if (g->phase < 2) {
             g->phase++;
             g->phase_start = now;
-            pthread_cond_broadcast(&to_cond);
+            wake = true;
             continue;
         }
         int64_t next = sat_add(g->start, g->period_ns);
-        if (now < next) return next;
+        if (now < next) {
+            if (wake) pthread_cond_broadcast(&g->cond);
+            return next;
+        }
         g->k++;
         g->start = now - next > g->period_ns ? now : next;   /* far behind: restart the beat now */
         g->phase = 0;
         g->phase_start = now;
-        pthread_cond_broadcast(&to_cond);
+        wake = true;
     }
-    if (g->dead) { pthread_cond_broadcast(&to_cond); return INT64_MAX; }
+    if (g->dead) {
+        if (!was_dead || wake) pthread_cond_broadcast(&g->cond);
+        return INT64_MAX;
+    }
+    if (wake) pthread_cond_broadcast(&g->cond);
     return sat_add(deadline, 1);
 }
 
-void to_close(uintptr_t h, OrderCtx *c);
+void to_close(uintptr_t h, OrderCtx *c, bool mark_dead = false);
 BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, const WCHAR *task)
 {
     if (!ctx || !period || !id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -594,7 +612,6 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
     {
         tt::ScopedLock l(to_lock);
         to_reap_retired();
-        to_init();
         if (g_id == null_guid) {
             do {
                 if (!tt_getrandom_full(&g_id, sizeof g_id, 0)) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
@@ -603,7 +620,7 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
             } while (to_group(g_id));
         } else if (to_group(g_id)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
         OrderGroup *g = new (std::nothrow) OrderGroup;
-        if (!g) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+        if (!g || !to_group_init(g)) { delete g; tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
         g->id = g_id;
         g->period_ns = to_ns(p);
         g->timeout_ns = t < 0 ? -1 : to_ns(t);
@@ -629,27 +646,33 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
     if (!tt_probe_poke_copy(id, &g_id, sizeof g_id) || !tt_probe_poke_copy(ctx, &out_h, sizeof out_h)) {
         tt::ScopedLock l(to_lock);
         auto it = to_handles.find(h);
-        if (it != to_handles.end() && it->second == my_c) {
-            my_c->g->dead = true;
-            my_c->g->listed = false;
-            to_close(h, my_c);
-        }
+        if (it != to_handles.end() && it->second == my_c)
+            to_close(h, my_c, true);
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     return TRUE;
 }
 
-/* a context leaves its group (Leave, or Delete for the parent's) */
-void to_close(uintptr_t h, OrderCtx *c)
+/* a context leaves its group (Leave, or Delete for the parent's); to_lock held */
+void to_close(uintptr_t h, OrderCtx *c, bool mark_dead)
 {
     OrderGroup *g = c->g;
     to_handles.erase(h);
-    for (size_t i = 0; i < g->members.size(); i++) if (g->members[i] == c) { if (i + 1 < g->members.size()) g->members[i] = g->members.back(); g->members.pop_back(); break; }
-    c->closed = true;   /* a thread blocked in Wait on it wakes up below and frees it */
-    if (!c->waiters) delete c;
-    if (!g->dead) advance(g);   /* the others may no longer wait for it */
-    pthread_cond_broadcast(&to_cond);
+    bool free_c = false;
+    {
+        tt::ScopedLock l(g->lock);
+        if (mark_dead) {
+            g->dead = true;
+            __atomic_store_n(&g->listed, false, __ATOMIC_RELEASE);   /* its GUID may be used again */
+        }
+        for (size_t i = 0; i < g->members.size(); i++) if (g->members[i] == c) { if (i + 1 < g->members.size()) g->members[i] = g->members.back(); g->members.pop_back(); break; }
+        c->closed = true;   /* a thread blocked in Wait on it wakes up below and frees it */
+        free_c = (c->waiters == 0);
+        if (!g->dead) advance(g);   /* the others may no longer wait for it */
+        pthread_cond_broadcast(&g->cond);
+    }
+    if (free_c) delete c;
     to_unref(g);
 }
 
@@ -689,26 +712,41 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
     uintptr_t h = 0;
     OrderCtx *my_c = nullptr;
     {
-        tt::ScopedLock l(to_lock);
+        tt::ScopedLock gl(to_lock);
         to_reap_retired();
-        to_init();
         OrderGroup *g = to_group(g_id);
-        if (!g || g->dead) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
+        if (!g) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
         DWORD tid = (DWORD)gettid_();
-        for (OrderCtx *c : g->members)   /* a thread joins a group once (its parent cannot join it either) */
-            if (c->tid == tid) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
-        OrderCtx *c = new (std::nothrow) OrderCtx{ g, before ? 0 : 2, tid };
-        if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
-        c->since = mono_ns();
-        if (!tt::try_vec_grow(g->members, g->members.size() + 1u) ||
-            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
-            l.unlock();
+        OrderCtx *c = nullptr;
+        DWORD jerr = 0;
+        {
+            tt::ScopedLock l(g->lock);
+            if (g->dead) { jerr = ERR_NOT_FOUND; }
+            else {
+                for (OrderCtx *m : g->members)   /* a thread joins a group once (its parent cannot join it either) */
+                    if (m->tid == tid) { jerr = ERROR_ALREADY_EXISTS; break; }
+                if (!jerr) {
+                    c = new (std::nothrow) OrderCtx{ g, before ? 0 : 2, tid };
+                    if (!c) jerr = ERROR_NOT_ENOUGH_MEMORY;
+                    else {
+                        c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
+                        c->since = mono_ns();
+                        if (!tt::try_vec_grow(g->members, g->members.size() + 1u) ||
+                            !tt::try_alloc_probe(sizeof(decltype(to_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
+                            jerr = ERROR_NOT_ENOUGH_MEMORY;
+                        } else {
+                            g->members.push_back(c);
+                        }
+                    }
+                }
+            }
+        }
+        if (jerr) {
+            gl.unlock();
             delete c;
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            tt_set_last_error(jerr);
             return FALSE;
         }
-        g->members.push_back(c);
         g->refs++;
         h = to_new_handle();
         my_c = c;
@@ -739,37 +777,51 @@ static WINAPI BOOL tt_AvRtDeleteThreadOrderingGroup(HANDLE ctx)
     to_reap_retired();
     OrderCtx *c = to_find(ctx);
     if (!c || c->role != 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    c->g->dead = true;
-    c->g->listed = false;   /* its GUID may be used again */
-    to_close((uintptr_t)ctx, c);
+    to_close((uintptr_t)ctx, c, true);
     return TRUE;
 }
 static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
 {
     tt::UnwindUndo wait_u(nullptr, to_wait_unwind, /*at_end=*/true);
-    tt::ScopedLock l(to_lock);
-    to_reap_retired();
-    OrderCtx *c = to_find(ctx);
-    if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    OrderGroup *g = c->g;
-    if (c->in_turn) { c->done = c->turn; c->in_turn = false; }
-    c->waiters++;   /* Leave/Delete from another thread meanwhile: c and g stay valid until we are out */
-    g->refs++;
-    wait_u.held(c);
+    OrderCtx *c = nullptr;
+    OrderGroup *g = nullptr;
+    {
+        tt::ScopedLock gl(to_lock);
+        to_reap_retired();
+        c = to_find(ctx);
+        if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        g = c->g;
+        g->refs++;
+        tt::ScopedLock l(g->lock);
+        if (c->in_turn) { c->done = c->turn; c->in_turn = false; }
+        c->waiters++;   /* Leave/Delete from another thread meanwhile: c and g stay valid until we are out */
+        wait_u.held(c);
+    }
     BOOL ok = FALSE;
     DWORD err = 0;
-    for (;;) {
-        if (c->closed) { err = ERROR_INVALID_HANDLE; break; }
-        if (tt_process_only_exiter() || tt_process_is_terminating()) { err = ERROR_ACCESS_DENIED; break; }
-        int64_t when = advance(g);
-        if (g->dead || c->dropped) { err = ERROR_ACCESS_DENIED; break; }
-        int64_t next = c->joined > c->done + 1 ? c->joined : c->done + 1;
-        if (g->k == next && g->phase >= c->role) { c->in_turn = true; c->turn = next; ok = TRUE; break; }
-        tt_cond_wait_look(&to_cond, &to_lock, when == INT64_MAX ? -1 : when);
+    {
+        tt::ScopedLock l(g->lock);
+        for (;;) {
+            if (c->closed) { err = ERROR_INVALID_HANDLE; break; }
+            if (tt_process_only_exiter() || tt_process_is_terminating()) { err = ERROR_ACCESS_DENIED; break; }
+            int64_t when = advance(g);
+            if (g->dead || c->dropped) { err = ERROR_ACCESS_DENIED; break; }
+            int64_t next = c->joined > c->done + 1 ? c->joined : c->done + 1;
+            if (g->k == next && g->phase >= c->role) { c->in_turn = true; c->turn = next; ok = TRUE; break; }
+            tt_cond_wait_look(&g->cond, &g->lock, when == INT64_MAX ? -1 : when);
+        }
     }
-    wait_u.end();
-    if (!--c->waiters && c->closed) delete c;
-    to_unref(g);
+    bool free_c = false;
+    {
+        tt::ScopedLock gl(to_lock);
+        {
+            tt::ScopedLock l(g->lock);
+            wait_u.end();
+            free_c = (!--c->waiters && c->closed);
+        }
+        to_unref(g);
+    }
+    if (free_c) delete c;
     if (!ok) tt_set_last_error(err);
     return ok;
 }

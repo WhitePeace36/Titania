@@ -678,7 +678,11 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
                 if (n > left) n = left;
                 w->dec_pos = w->dec_frames = 0;
                 if (n >= unit) {
-                    w->dec.resize((size_t)(block ? w->acm.spb : 1024) * w->acm.channels);
+                    size_t dec_need = 0;
+                    if (!tt::checked_mul((size_t)(block ? w->acm.spb : 1024u), (size_t)w->acm.channels, &dec_need) ||
+                        !tt::try_vec_grow(w->dec, dec_need) || !tt::try_vec_grow(w->raw, (size_t)n))
+                        break;
+                    w->dec.resize(dec_need);
                     w->raw.resize(n);
                     if (!tt_peek_copy(w->raw.data(), q.data + w->cur_off, n))   /* freed: silence */
                         memset(w->raw.data(), w->acm.tag == tt_acm::TAG_MULAW ? 0xFF : w->acm.tag == tt_acm::TAG_ALAW ? 0xD5 : 0, n);
@@ -939,6 +943,14 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     w->ep_align = sfmt->nBlockAlign;
     if (tt_acm::parse(sfmt, &w->acm) && tt_acm::decodable(w->acm)) {   /* the mapper's conversion: 16-bit PCM */
         w->codec = true;
+        bool block = w->acm.tag == tt_acm::TAG_IMA || w->acm.tag == tt_acm::TAG_MSADPCM;
+        size_t dec_cap = 0, raw_cap = 0;
+        if (!tt::checked_mul((size_t)(block ? w->acm.spb : 1024u), (size_t)w->acm.channels, &dec_cap) ||
+            !tt::checked_mul((size_t)w->acm.align, (size_t)(block ? 1u : 1024u), &raw_cap) ||
+            !tt::try_vec_grow(w->dec, dec_cap) || !tt::try_vec_grow(w->raw, raw_cap)) {
+            delete w;
+            return MMSYSERR_NOMEM;
+        }
         WAVEFORMATEX_ pcm = { 1, w->acm.channels, w->acm.rate, w->acm.rate * 2u * w->acm.channels, (WORD)(2 * w->acm.channels), 16, 0 };
         w->ep_align = pcm.nBlockAlign;
         wasapi_format(&pcm, &w->wfx);
@@ -1436,6 +1448,7 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
         if (hr != S_OK) break;   /* lost: the next round notices */
         size_t n = (size_t)frames * w->fmt.nBlockAlign, off = 0;
         if (w->started && w->g711) {
+            if (!tt::try_vec_grow(w->enc, n)) { w->capture->ReleaseBuffer(frames); break; }
             w->enc.resize(n);
             for (size_t i = 0; i < n; i++) {
                 int16_t v = flags & 2 ? 0 : (int16_t)(data[2 * i] | data[2 * i + 1] << 8);
@@ -1443,6 +1456,7 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
             }
             data = w->enc.data();
         } else if (w->started && (flags & 2 /* AUDCLNT_BUFFERFLAGS_SILENT */)) {
+            if (!tt::try_vec_grow(w->enc, n)) { w->capture->ReleaseBuffer(frames); break; }
             w->enc.assign(n, w->fmt.wBitsPerSample == 8 ? 0x80 : 0);
             data = w->enc.data();
         }
@@ -2800,13 +2814,24 @@ bool mixer_handle_id(HANDLE h, UINT *id)
 
 HRESULT WINAPI MixerEvents::OnSimpleVolumeChanged(float v, BOOL mute, const GUID *)
 {
-    tt::ScopedLock l(lock);
-    if (closed) return S_OK;
-    bool vol_changed = v != last_vol, mute_changed = !mute != !last_mute;
-    last_vol = v; last_mute = mute;
+    DWORD type;
+    DWORD_PTR cb_val;
+    HANDLE h;
+    bool vol_changed = false, mute_changed = false;
+    {
+        tt::ScopedLock l(lock);
+        if (closed) return S_OK;
+        vol_changed = v != last_vol;
+        mute_changed = !mute != !last_mute;
+        last_vol = v;
+        last_mute = mute;
+        type = cb_type;
+        cb_val = cb;
+        h = hmx;
+    }
     /* both lines show the session's volume and mute */
-    if (vol_changed) { mixer_notify(cb_type, cb, hmx, 0); mixer_notify(cb_type, cb, hmx, 2); }
-    if (mute_changed) { mixer_notify(cb_type, cb, hmx, 1); mixer_notify(cb_type, cb, hmx, 3); }
+    if (vol_changed) { mixer_notify(type, cb_val, h, 0); mixer_notify(type, cb_val, h, 2); }
+    if (mute_changed) { mixer_notify(type, cb_val, h, 1); mixer_notify(type, cb_val, h, 3); }
     return S_OK;
 }
 

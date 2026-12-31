@@ -27801,3 +27801,8 @@ src/msxml_http.cpp                     ^test_h67_p3_perf_1440\b
 src/rtworkq.cpp                        ^test_h67_p3_perf_1440\b
 src/wlanapi.cpp                        ^test_h67_p3_perf_1440\b
 tests/test_h67_p3_perf_1440.c          ^test_h67_p3_perf_1440\b
+src/avrt.cpp                           ^test_ph1_p3_aud_ms_1440\b
+src/winmm_wave.cpp                     ^test_ph1_p3_aud_ms_1440\b
+src/kernel32_p3_ext.cpp                ^test_ph1_p3_aud_ms_1440\b
+src/opengl.cpp                         ^test_ph1_p3_aud_ms_1440\b
+tests/test_ph1_p3_aud_ms_1440.c        ^test_ph1_p3_aud_ms_1440\b

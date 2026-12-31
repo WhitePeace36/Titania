@@ -427,6 +427,7 @@ static void (*real_glSignalSemaphoreEXT)(GLuint, GLuint, const GLuint *, GLuint,
 static void (*real_glReadBuffer)(GLenum);
 static void (*real_glDrawBuffer)(GLenum);
 static void (*real_glDrawBuffers)(GLsizei, const GLenum *);
+static void (*real_glCopyPixels)(GLint, GLint, GLsizei, GLsizei, GLenum);
 static void (*real_glGetFramebufferParameteriv)(GLenum, GLenum, GLint *);
 static void (*real_glGetNamedFramebufferParameteriv)(GLuint, GLenum, GLint *);
 static GLsync (*real_glFenceSync)(GLenum, GLbitfield);
@@ -466,6 +467,12 @@ static void gl_present_single_buf();
 static void gl_drain_cross_swap_if_pending();
 static GLsync gl_sync_add(GLsync real_s);
 static GLsync gl_sync_lookup(GLsync guest_s, bool erase);
+static void gl_mark_front_exch(bool read_too);
+static inline bool gl_mode_uses_front(GLenum mode)
+{
+    return mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_FRONT_RIGHT ||
+           mode == GL_LEFT || mode == GL_RIGHT || mode == GL_FRONT_AND_BACK;
+}
 
 static GLenum wrap_glGetError(void)
 {
@@ -812,13 +819,20 @@ static void wrap_glFlush(void)
 static void wrap_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, GLvoid *px)
 {
     if (cur_ctx) {
+        gl_mark_front_exch(true);
         gl_bmp_before_readpixels();
         gl_sync_peer_if_needed();
     }
     __atomic_load_n(&real_glReadPixels, __ATOMIC_ACQUIRE)(x, y, w, h, fmt, type, px);
 }
+static void wrap_glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
+{
+    if (cur_ctx) gl_mark_front_exch(true);
+    __atomic_load_n(&real_glCopyPixels, __ATOMIC_ACQUIRE)(x, y, w, h, type);
+}
 static void wrap_glReadBuffer(GLenum mode)
 {
+    if (cur_ctx && gl_mode_uses_front(mode)) gl_mark_front_exch(true);
     if (gl_is_wl_single_buf(true) && gl_fbo_binding(true) == 0) {
         if (mode == GL_NONE || mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_LEFT) {
             gl_sb_set_read(mode);
@@ -836,6 +850,7 @@ static void wrap_glReadBuffer(GLenum mode)
 }
 static void wrap_glDrawBuffer(GLenum mode)
 {
+    if (cur_ctx && gl_mode_uses_front(mode)) gl_mark_front_exch(false);
     if (gl_is_wl_single_buf(false) && gl_fbo_binding(false) == 0) {
         if (mode == GL_NONE || mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_LEFT || mode == GL_FRONT_AND_BACK) {
             gl_sb_set_draw(mode);
@@ -891,6 +906,12 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
         if (!tt::checked_mul((size_t)n, sizeof(GLenum), &bytes) || !tt_mem_readable(bufs, bytes)) {
             gl_set_pending_error(GL_INVALID_VALUE);
             return;
+        }
+        if (cur_ctx) {
+            for (GLsizei i = 0; i < n; i++) {
+                uint32_t b = 0;
+                if (tt_peek_u32(bufs + i, &b) && gl_mode_uses_front((GLenum)b)) { gl_mark_front_exch(false); break; }
+            }
         }
     }
     __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, bufs);
@@ -1175,7 +1196,7 @@ static void *wrap_gl_win32_get(const char *name, void *p)
     WRAP_GL(glGetIntegerv) WRAP_GL(glGetInteger64v) WRAP_GL(glGetBooleanv) WRAP_GL(glGetFloatv)
     WRAP_GL(glGetDoublev) WRAP_GL(glGetUnsignedBytevEXT) WRAP_GL(glGetIntegeri_v) WRAP_GL(glGetInteger64i_v)
     WRAP_GL(glGetBooleani_v) WRAP_GL(glGetFloati_v) WRAP_GL(glGetDoublei_v) WRAP_GL(glGetUnsignedBytei_vEXT)
-    WRAP_GL(glClear) WRAP_GL(glFinish) WRAP_GL(glFlush) WRAP_GL(glReadPixels) WRAP_GL(glReadBuffer) WRAP_GL(glDrawBuffer) WRAP_GL(glDrawBuffers)
+    WRAP_GL(glClear) WRAP_GL(glFinish) WRAP_GL(glFlush) WRAP_GL(glReadPixels) WRAP_GL(glCopyPixels) WRAP_GL(glReadBuffer) WRAP_GL(glDrawBuffer) WRAP_GL(glDrawBuffers)
     WRAP_GL(glGetFramebufferParameteriv) WRAP_GL(glGetNamedFramebufferParameteriv)
     WRAP_GL(glGenFramebuffers) WRAP_GL(glGenFramebuffersEXT) WRAP_GL(glCreateFramebuffers)
     WRAP_GL(glDeleteFramebuffers) WRAP_GL(glDeleteFramebuffersEXT) WRAP_GL(glBindFramebuffer) WRAP_GL(glBindFramebufferEXT)
@@ -1392,6 +1413,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     uint8_t *front_px = nullptr;   /* offscreen/unmapped double-buffer PFD_SWAP_EXCHANGE front buffer */
     size_t front_bytes = 0;
     int front_w = 0, front_h = 0;
+    bool front_exch_needed = false; /* set once GL_FRONT or pixel read/copy touches this surface */
     uint8_t *peer_px = nullptr;    /* cross-thread same-window writeback buffer */
     size_t peer_bytes = 0;
     int peer_w = 0, peer_h = 0;
@@ -2702,9 +2724,16 @@ static void gl_sw_exch_finish(glsurf *s, int ew, int eh, gl_rgba_buf *back_px)
     free(stale_p);
     if (old_front.p || old_front.alloc(ew, eh, true)) gl_upload_rgba_buffer(ew, eh, old_front.p);
 }
+static void gl_mark_front_exch(bool read_too)
+{
+    if (cur_draw) __atomic_store_n(&cur_draw->front_exch_needed, true, __ATOMIC_RELEASE);
+    if (read_too && cur_read && cur_read != cur_draw)
+        __atomic_store_n(&cur_read->front_exch_needed, true, __ATOMIC_RELEASE);
+}
 static void gl_exchange_front_back(glsurf *s)
 {
     if (!cur_ctx || cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API || cur_ctx->is_peer || cur_draw != s) return;
+    if (!__atomic_load_n(&s->front_exch_needed, __ATOMIC_ACQUIRE)) return;
     int w = 0, h = 0;
     bool is_dbl = false;
     pthread_mutex_lock(&gl_lock);
