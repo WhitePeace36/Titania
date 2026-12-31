@@ -26,6 +26,7 @@
 #include "util/try_alloc.h"
 #include "proc_page.h"
 #include <unordered_map>
+#include <unordered_set>
 extern void tt_dr_show_ran(const tt_thread *t, CONTEXT *c);   /* debugapi.cpp */
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
@@ -1975,12 +1976,26 @@ void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed)
 {
     struct item { tt_thread *t; uint32_t gen; bool wait; };
     std::vector<item> ts;
+    std::unordered_set<tt_thread *> seen;
+    size_t seen_synced = 0;
+    bool seen_ok = true;
     for (size_t done = 0;;) {
+        if (done > 16 && seen_ok && seen_synced < done) {
+            for (size_t i = seen_synced; i < done; i++) {
+                if (!tt::try_hash_insert_probe(seen)) { seen_ok = false; seen.clear(); break; }
+                seen.insert(ts[i].t);
+            }
+            if (seen_ok) seen_synced = done;
+        }
+        const bool use_hash = done > 16 && seen_ok;
         {
             tt::ScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 bool known = t->finished;
-                for (size_t i = 0; i < done && !known; i++) known = ts[i].t == t;
+                if (!known && done) {
+                    if (use_hash) known = seen.count(t) != 0;
+                    else for (size_t i = 0; i < done && !known; i++) known = ts[i].t == t;
+                }
                 if (!known) {
                     if (!tt::try_vec_grow(ts, ts.size() + 1u)) break;
                     tt_thread_ref(t);

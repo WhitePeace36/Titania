@@ -36,6 +36,8 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
+#include "util/io_threads.h"
 #include "util/nosuspend.h"
 
 #ifndef PR_SET_VMA
@@ -11078,86 +11080,146 @@ void tt_address_space_init(const char *exe, char **argv)
 /* Reserve every unmapped gap above user_limit (0x7FFEFFFF on 32-bit non-LAA) with PROT_NONE | MAP_NORESERVE |
  * MAP_FIXED_NOREPLACE. Safe to re-run at runtime whenever a host library (Vulkan ICD, PipeWire, glibc) unmaps
  * temporary mappings above 2 GiB and opens a fresh hole that Linux's top-down mmap would otherwise prefer.
- * Streams /proc/self/maps in fixed static buffers so arbitrary map sizes never truncate or allocate memory. */
-void tt_vm_seal_above_user_limit(void)
+ * Single-flight gate + off-lock /proc/self/maps streaming in static buffers so SuspendThread never stalls
+ * behind /proc/self/maps I/O, arbitrary VMA counts never truncate, and zero heap allocations occur. */
+struct high_vma { uintptr_t lo, hi; bool is_stack; };
+struct high_seal_state {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    bool active = false;
+    int fd = -1;
+    uint64_t start_gen = 0;
+    uint64_t done_gen = 0;
+    high_vma hvmas[8192];
+    char line_buf[8192];
+};
+static high_seal_state g_high_seal;
+static void high_seal_release_unwind(void *arg)
 {
-    if (user_limit >= 0xFFFEFFFFu) return;
-    tt::KeepErrno keep_errno;
-    static pthread_mutex_t high_seal_lock = PTHREAD_MUTEX_INITIALIZER;
-    struct high_vma { uintptr_t lo, hi; bool is_stack; };
-    static high_vma hvmas[8192];
-    static char line_buf[8192];
+    if (!arg) return;
+    int fd = -1;
+    {
+        tt::PlainLock l(g_high_seal.lock);
+        fd = g_high_seal.fd;
+        g_high_seal.fd = -1;
+        g_high_seal.active = false;
+        pthread_cond_broadcast(&g_high_seal.cv);
+    }
+    if (fd >= 0) close(fd);
+}
+static void seal_high_vmas_work(tt::UnwindUndo *u)
+{
+    uint64_t my_gen = 0;
+    {
+        tt::ScopedLock l(g_high_seal.lock);
+        const uint64_t arrived_gen = g_high_seal.start_gen;
+        while (g_high_seal.active && !tt_process_only_exiter())
+            tt_cond_wait_look(&g_high_seal.cv, &g_high_seal.lock);
+        if (g_high_seal.active || g_high_seal.done_gen > arrived_gen) return;
+        my_gen = ++g_high_seal.start_gen;
+        g_high_seal.active = true;
+        if (u) u->held(&g_high_seal);
+    }
 
-    tt_nosuspend_enter();
-    pthread_mutex_lock(&high_seal_lock);
-    int fd;
-    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd >= 0) {
-        uintptr_t limit_start = user_limit + 1;
+    uintptr_t limit_start = user_limit + 1;
+    bool sealed_ok = false;
+    auto reserve = [](uintptr_t a, uintptr_t e) {
+        return e > a && mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)a;
+    };
+    for (;;) {
+        int fd;
+        do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) break;
+        { tt::ScopedLock l(g_high_seal.lock); g_high_seal.fd = fd; }
+
         size_t nvma = 0, carry = 0;
-        bool discard_rest = false, overflowed = false;
+        bool discard_rest = false, overflowed = false, read_err = false;
         auto parse_line = [&](char *l) {
             char *end = NULL;
             uintptr_t lo = strtoul(l, &end, 16);
             uintptr_t hi = (end && *end == '-') ? strtoul(end + 1, NULL, 16) : 0;
             if (hi <= limit_start) return;
-            if (nvma < sizeof hvmas / sizeof hvmas[0]) {
-                hvmas[nvma++] = { lo, hi, strstr(l, "[stack]") != NULL };
+            if (nvma < sizeof g_high_seal.hvmas / sizeof g_high_seal.hvmas[0]) {
+                g_high_seal.hvmas[nvma++] = { lo, hi, strstr(l, "[stack]") != NULL };
             } else {
                 overflowed = true;
             }
         };
         for (;;) {
-            ssize_t r = read(fd, line_buf + carry, sizeof line_buf - 1 - carry);
-            if (r < 0) { if (errno == EINTR) continue; break; }
+            ssize_t r = read(fd, g_high_seal.line_buf + carry, sizeof g_high_seal.line_buf - 1 - carry);
+            if (r < 0) { if (errno == EINTR) continue; read_err = true; break; }
             if (r == 0) break;
             size_t len = carry + (size_t)r;
-            line_buf[len] = 0;
-            char *p = line_buf, *nl;
+            g_high_seal.line_buf[len] = 0;
+            char *p = g_high_seal.line_buf, *nl;
             while ((nl = strchr(p, '\n')) != NULL) {
                 *nl = 0;
                 if (!discard_rest) parse_line(p);
                 discard_rest = false;
                 p = nl + 1;
             }
-            size_t rem = len - (size_t)(p - line_buf);
-            if (rem == sizeof line_buf - 1) {
+            if (overflowed) break;
+            size_t rem = len - (size_t)(p - g_high_seal.line_buf);
+            if (rem == sizeof g_high_seal.line_buf - 1) {
                 /* Overlong line: parse its address range from the head and skip until '\n'. */
                 if (!discard_rest) parse_line(p);
                 discard_rest = true;
                 carry = 0;
             } else {
-                if (rem && p != line_buf) memmove(line_buf, p, rem);
+                if (rem && p != g_high_seal.line_buf) memmove(g_high_seal.line_buf, p, rem);
                 carry = rem;
             }
         }
-        if (carry > 0 && !discard_rest) {
-            line_buf[carry] = 0;
-            parse_line(line_buf);
+        if (!read_err && !overflowed && carry > 0 && !discard_rest) {
+            g_high_seal.line_buf[carry] = 0;
+            parse_line(g_high_seal.line_buf);
         }
-        close(fd);
+        {
+            tt::ScopedLock l(g_high_seal.lock);
+            g_high_seal.fd = -1;
+            close(fd);
+        }
+        if (read_err) break;
 
         uintptr_t cur = limit_start;
-        auto reserve = [](uintptr_t a, uintptr_t e) {
-            return e > a && mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)a;
-        };
         for (size_t i = 0; i < nvma; i++) {
             /* the initial thread's stack grows down on demand: leave it 512 KiB of room (less than the
              * kernel's 1 MiB stack guard gap, where nothing else can be mapped; idempotent on re-seals) */
-            uintptr_t stop = hvmas[i].lo;
-            if (hvmas[i].is_stack) stop = hvmas[i].lo > 0x80000 ? hvmas[i].lo - 0x80000 : 0;
+            uintptr_t stop = g_high_seal.hvmas[i].lo;
+            if (g_high_seal.hvmas[i].is_stack) stop = g_high_seal.hvmas[i].lo > 0x80000 ? g_high_seal.hvmas[i].lo - 0x80000 : 0;
             if (stop > cur) reserve(cur, stop);
-            if (hvmas[i].hi > cur) cur = hvmas[i].hi;
+            if (g_high_seal.hvmas[i].hi > cur) cur = g_high_seal.hvmas[i].hi;
         }
-        /* beyond the last mapping, as far as the kernel lets a 32-bit process map (0xFFFFE000 on a 64-bit kernel,
-         * 0xC0000000 on a 32-bit one) */
         if (!overflowed) {
+            /* beyond the last mapping, as far as the kernel lets a 32-bit process map (0xFFFFE000 on a 64-bit kernel,
+             * 0xC0000000 on a 32-bit one) */
             for (uintptr_t top : { 0xFFFFF000u, 0xFFFFE000u, 0xFFFFD000u, 0xFFFF0000u, 0xC0000000u })
                 if (cur < top && reserve(cur, top)) break;
+            sealed_ok = true;
+            break;
         }
+        if (cur <= limit_start) break;
+        limit_start = cur;
     }
-    pthread_mutex_unlock(&high_seal_lock);
-    tt_nosuspend_leave();
+
+    {
+        tt::ScopedLock l(g_high_seal.lock);
+        if (sealed_ok) g_high_seal.done_gen = my_gen;
+        g_high_seal.active = false;
+        if (u) u->end();
+        pthread_cond_broadcast(&g_high_seal.cv);
+    }
+}
+void tt_vm_seal_above_user_limit(void)
+{
+    if (user_limit >= 0xFFFEFFFFu) return;
+    tt::KeepErrno keep_errno;
+    if (tt_thread_has_teb()) {
+        tt::UnwindUndo u(nullptr, high_seal_release_unwind, /*at_end=*/true);
+        seal_high_vmas_work(&u);
+    } else {
+        seal_high_vmas_work(nullptr);
+    }
 }
 static void seal_high_mapping(void *p, size_t map_len)
 {

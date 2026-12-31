@@ -1484,6 +1484,15 @@ static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<FilterRegEntry> g_reg_filters;
 static bool g_reg_seeded = false;
 
+static bool try_push_filter_entry(std::vector<FilterRegEntry> &dst, const FilterRegEntry &e) noexcept
+{
+    size_t extra = (e.name.size() + 1u) * sizeof(char16_t) + e.reg_pins.size() * sizeof(FilterPinReg);
+    for (const auto &p : e.reg_pins) extra += (p.name.size() + 1u) * sizeof(char16_t);
+    if (!tt::try_vec_grow(dst, dst.size() + 1u) || (extra && !tt::try_alloc_probe(extra))) return false;
+    dst.push_back(e);
+    return true;
+}
+
 static void seed_builtin_filters_locked()
 {
     if (g_reg_seeded) return;
@@ -2822,13 +2831,20 @@ HRESULT WINAPI MemPropertyBag::Write(const WCHAR *name, VARIANT *var)
         if (moniker_reg_subkey(owner_->display_name_, &subkey, &is_cm)) {
             reg_write_prop_hkcr(subkey, entry);
             if (is_cm && owner_->category_ != GUID_NULL_) {
+                bool cm_oom = false;
                 pthread_mutex_lock(&g_cm_reg_lock);
                 bool have = false;
                 for (const auto &kv : g_cm_reg_keys) {
                     if (kv.first == owner_->category_ && u16_ieq(kv.second, subkey.c_str())) { have = true; break; }
                 }
-                if (!have) g_cm_reg_keys.push_back({ owner_->category_, subkey });
+                if (!have) {
+                    if (tt::try_vec_grow(g_cm_reg_keys, g_cm_reg_keys.size() + 1u))
+                        g_cm_reg_keys.push_back({ owner_->category_, std::move(subkey) });
+                    else
+                        cm_oom = true;
+                }
                 pthread_mutex_unlock(&g_cm_reg_lock);
+                if (cm_oom) return E_OUTOFMEMORY;
             }
             pthread_mutex_lock(&lock_);
             wrote_reg_ = true;
@@ -2842,6 +2858,10 @@ HRESULT WINAPI MemPropertyBag::Write(const WCHAR *name, VARIANT *var)
             pthread_mutex_unlock(&lock_);
             return S_OK;
         }
+    }
+    if (!tt::try_vec_grow(props_, props_.size() + 1u)) {
+        pthread_mutex_unlock(&lock_);
+        return E_OUTOFMEMORY;
     }
     props_.push_back(std::move(entry));
     pthread_mutex_unlock(&lock_);
@@ -3152,7 +3172,7 @@ static void purge_auto_cm_keys_for_cat(const GUID &cat)
     pthread_mutex_lock(&g_cm_reg_lock);
     size_t w = 0;
     for (size_t i = 0; i < g_cm_reg_keys.size(); i++) {
-        if (g_cm_reg_keys[i].first == cat) {
+        if (g_cm_reg_keys[i].first == cat && tt::try_vec_grow(to_del, to_del.size() + 1u)) {
             to_del.push_back(std::move(g_cm_reg_keys[i].second));
         } else {
             if (w != i) g_cm_reg_keys[w] = std::move(g_cm_reg_keys[i]);
@@ -3234,10 +3254,12 @@ public:
             pthread_mutex_lock(&g_reg_lock);
             seed_builtin_filters_locked();
             std::vector<FilterRegEntry> snap;
+            bool snap_oom = false;
             for (const auto &e : g_reg_filters) {
-                if (e.category == cat) snap.push_back(e);
+                if (e.category == cat && !try_push_filter_entry(snap, e)) { snap_oom = true; break; }
             }
             pthread_mutex_unlock(&g_reg_lock);
+            if (snap_oom) { for (auto *m : list) m->Release(); return E_OUTOFMEMORY; }
             for (const auto &e : snap) {
                 std::vector<PropEntry> extra;
                 std::vector<BYTE> fdata = make_filter_data_for_entry(e);
@@ -3288,10 +3310,12 @@ public:
             pthread_mutex_lock(&g_reg_lock);
             seed_builtin_filters_locked();
             std::vector<FilterRegEntry> snap;
+            bool snap_oom = false;
             for (const auto &e : g_reg_filters) {
-                if (e.category == cat) snap.push_back(e);
+                if (e.category == cat && !try_push_filter_entry(snap, e)) { snap_oom = true; break; }
             }
             pthread_mutex_unlock(&g_reg_lock);
+            if (snap_oom) { for (auto *m : list) m->Release(); return E_OUTOFMEMORY; }
             for (const auto &e : snap) {
                 if (auto *m = make_filter_moniker(cat, e.clsid, e.name)) list.push_back(m);
             }
@@ -3299,10 +3323,12 @@ public:
             pthread_mutex_lock(&g_reg_lock);
             seed_builtin_filters_locked();
             std::vector<FilterRegEntry> snap;
+            bool snap_oom = false;
             for (const auto &e : g_reg_filters) {
-                if (e.category == cat) snap.push_back(e);
+                if (e.category == cat && !try_push_filter_entry(snap, e)) { snap_oom = true; break; }
             }
             pthread_mutex_unlock(&g_reg_lock);
+            if (snap_oom) { for (auto *m : list) m->Release(); return E_OUTOFMEMORY; }
             for (const auto &e : snap) {
                 std::vector<PropEntry> extra;
                 std::vector<BYTE> fdata = make_filter_data_for_entry(e);
@@ -5548,7 +5574,7 @@ public:
             if (decommit) {
                 detached.swap(rec_detached_);
                 if (!outs_.empty()) a = outs_[0]->rec_alloc_ref_;
-            } else if (th) {
+            } else if (th && tt::try_vec_grow(rec_detached_, rec_detached_.size() + 1u)) {
                 rec_detached_.push_back(th);
                 th = nullptr;
             }
@@ -5584,8 +5610,14 @@ public:
             held.push_back(s);
         }
         if (!held.empty()) {
-            tt::UnwindLock l(lock_);
-            rec_held_.insert(rec_held_.end(), held.begin(), held.end());
+            {
+                tt::UnwindLock l(lock_);
+                if (tt::try_vec_grow(rec_held_, rec_held_.size() + held.size())) {
+                    rec_held_.insert(rec_held_.end(), held.begin(), held.end());
+                    held.clear();
+                }
+            }
+            for (auto *s : held) if (s) s->Release();
         }
     }
 
@@ -5716,7 +5748,7 @@ public:
                             rec_ctx_ = ctx;
                             rec_thread_ = th;
                             keep = true;
-                        } else if (state_ == State_Paused) {
+                        } else if (state_ == State_Paused && tt::try_vec_grow(rec_detached_, rec_detached_.size() + 1u)) {
                             rec_detached_.push_back(th);
                             detached = true;
                         }
@@ -7966,6 +7998,7 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
             tt::UnwindLock l(pin_->sf_->lock_);
             active = (pin_->sf_->state_ != State_Stopped);
             if (active) {
+                if (!tt::try_vec_grow(snap, pin_->sf_->outs_.size())) return E_OUTOFMEMORY;
                 snap = pin_->sf_->outs_;
                 pin_->sf_->inner_addref();
             }
@@ -8928,7 +8961,10 @@ public:
                 }
                 if (!ok) continue;
             }
-            matched.push_back(e);
+            if (!try_push_filter_entry(matched, e)) {
+                pthread_mutex_unlock(&g_reg_lock);
+                return E_OUTOFMEMORY;
+            }
         }
         pthread_mutex_unlock(&g_reg_lock);
 
@@ -9967,6 +10003,8 @@ public:
             hr = s->update_hr_ = MS_S_ENDOFSTREAM_;
         } else if (s->pending_) {
             hr = MS_E_BUSY_;
+        } else if (!tt::try_vec_grow(updates_, updates_.size() + 1u)) {
+            hr = E_OUTOFMEMORY;
         } else {
             if (s->apc_thread_ && ds::w32.CloseHandle) ds::w32.CloseHandle(s->apc_thread_);
             s->buf_ = buf;
@@ -10710,9 +10748,13 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
             }
             if (s->continuous_ && chr >= 0) {
                 updates_.erase(std::remove(updates_.begin(), updates_.end(), s), updates_.end());
-                updates_.push_back(s);
-                s->update_hr_ = chr;
-                pthread_cond_broadcast(&cv_);
+                if (tt::try_vec_grow(updates_, updates_.size() + 1u)) {
+                    updates_.push_back(s);
+                    s->update_hr_ = chr;
+                    pthread_cond_broadcast(&cv_);
+                } else {
+                    complete_locked(s, E_OUTOFMEMORY);
+                }
             } else {
                 complete_locked(s, chr);
             }
@@ -12635,6 +12677,10 @@ public:
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
             pthread_mutex_lock(&lock_);
             if (state_ != State_Stopped) {
+                if (!tt::try_vec_grow(ssnap, streams_.size())) {
+                    pthread_mutex_unlock(&lock_);
+                    return E_OUTOFMEMORY;
+                }
                 ssnap = streams_;
                 eos_count_ = 0;
                 state_ = State_Stopped;
@@ -12670,6 +12716,10 @@ public:
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
             pthread_mutex_lock(&lock_);
             if (state_ != State_Paused) {
+                if (!tt::try_vec_grow(ssnap, streams_.size())) {
+                    pthread_mutex_unlock(&lock_);
+                    return E_OUTOFMEMORY;
+                }
                 ssnap = streams_;
                 state_ = State_Paused;
             }
@@ -12694,6 +12744,10 @@ public:
             bool was_running = state_ == State_Running;
             start_ = start;
             if (!was_running) {
+                if (!tt::try_vec_grow(ssnap, streams_.size())) {
+                    pthread_mutex_unlock(&lock_);
+                    return E_OUTOFMEMORY;
+                }
                 ssnap = streams_;
                 state_ = State_Running;
             }
@@ -12864,6 +12918,10 @@ public:
         *out = nullptr;
         std::vector<std::shared_ptr<IAMMediaStream_>> snap;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(snap, streams_.size())) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         snap = streams_;
         pthread_mutex_unlock(&lock_);
         std::vector<std::shared_ptr<IPin_>> pins;
@@ -12989,6 +13047,10 @@ public:
         tt::CallRefs refs;
         IAMMediaStream_ *raw = nullptr;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         streams_.push_back(sp);
         pthread_mutex_unlock(&lock_);
         if (!hold_shared(refs, std::move(sp), &raw)) return E_OUTOFMEMORY;
@@ -13007,6 +13069,10 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
             pthread_mutex_lock(&lock_);
+            if (!tt::try_vec_grow(snap, streams_.size())) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY;
+            }
             snap = streams_;
             pthread_mutex_unlock(&lock_);
             if (!box_stream_list(refs, std::move(snap), sbox)) return E_OUTOFMEMORY;
@@ -13073,6 +13139,10 @@ public:
             if (seeking_enabled_) {
                 pthread_mutex_unlock(&lock_);
                 return (HRESULT)0x800704DFu; /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */
+            }
+            if (!tt::try_vec_grow(snap, streams_.size())) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY;
             }
             snap = streams_;
             pthread_mutex_unlock(&lock_);
@@ -13215,9 +13285,10 @@ public:
         };
         tt::UnwindUndo u_unlink(nullptr, wait_unlink_unwound, true);
         tt::UnwindUndo u_unadvise(nullptr, wait_unadvise_unwound, false);
-        bool raced = false;
+        bool raced = false, oom = false;
         pthread_mutex_lock(&lock_);
         if (cancel_gen_ != gen) raced = true;
+        else if (!tt::try_vec_grow(waiters_, waiters_.size() + 1u)) oom = true;
         else {
             __atomic_add_fetch(&wr->refs_, 1, __ATOMIC_RELAXED);
             waiters_.push_back(DsRefPtr<Waiter>(wr));
@@ -13225,9 +13296,9 @@ public:
             u_unadvise.held(wr);
         }
         pthread_mutex_unlock(&lock_);
-        if (raced) {
+        if (raced || oom) {
             { tt::AppCall ac; clk->Unadvise(cookie); }
-            return S_FALSE;
+            return oom ? E_OUTOFMEMORY : S_FALSE;
         }
         ds::w32.WaitForSingleObject(ev, 0xFFFFFFFFu);
         u_unadvise.end();
@@ -14032,6 +14103,10 @@ public:
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
             if (flt) {
                 pthread_mutex_lock(&flt->lock_);
+                if (!tt::try_vec_grow(snap, flt->streams_.size())) {
+                    pthread_mutex_unlock(&flt->lock_);
+                    return E_OUTOFMEMORY;
+                }
                 snap = flt->streams_;
                 pthread_mutex_unlock(&flt->lock_);
             }
@@ -14605,18 +14680,22 @@ public:
             HRESULT hr = tt_VariantCopy(&nv_raw->v, var);
             if (hr < 0) return hr;
             DsRefPtr<OwnedVar> old;
+            bool oom = false;
             {
                 tt::UnwindLock l(pin_->filter_->lock_);
-                refs.give(nv_raw);
-                DsRefPtr<OwnedVar> nv(nv_raw);
                 auto it = props_.find(*key);
                 if (it != props_.end()) {
+                    refs.give(nv_raw);
                     old = std::move(it->second);
-                    it->second = std::move(nv);
+                    it->second = DsRefPtr<OwnedVar>(nv_raw);
+                } else if (tt::try_alloc_probe(sizeof(decltype(props_)::value_type) + 64u)) {
+                    refs.give(nv_raw);
+                    props_.emplace(std::move(*key), DsRefPtr<OwnedVar>(nv_raw));
                 } else {
-                    props_.emplace(std::move(*key), std::move(nv));
+                    oom = true;
                 }
             }
+            if (oom) return E_OUTOFMEMORY;
             hold_dsref(refs, std::move(old));
             return S_OK;
         }
@@ -17384,7 +17463,7 @@ public:
             if (decommit) {
                 for (ds::BasePin *p : pins_) {
                     auto *op = static_cast<AsfOutPin *>(p);
-                    if (op->alloc_ref_) allocs.push_back(op->alloc_ref_);
+                    if (op->alloc_ref_ && tt::try_vec_grow(allocs, allocs.size() + 1u)) allocs.push_back(op->alloc_ref_);
                 }
             }
         }
@@ -17415,7 +17494,7 @@ public:
         if (pins_.empty()) {
             auto *v = new (std::nothrow) AsfOutPin(this, DSW("Raw Video 0"), MEDIATYPE_Video, std::move(vid_mts));
             auto *a = new (std::nothrow) AsfOutPin(this, DSW("Raw Audio 1"), MEDIATYPE_Audio, std::move(aud_mts));
-            if (!v || !a) { delete v; delete a; return E_OUTOFMEMORY; }   /* M8 */
+            if (!v || !a || !tt::try_vec_grow(pins_, pins_.size() + 2u)) { delete v; delete a; return E_OUTOFMEMORY; }   /* M8 */
             pins_.push_back(v);
             pins_.push_back(a);
         }
@@ -17450,7 +17529,7 @@ public:
             tt::UnwindLock l(lock_);
             for (ds::BasePin *p : pins_) {
                 auto *op = static_cast<AsfOutPin *>(p);
-                if (op->alloc_ref_ && op->input_ref_)
+                if (op->alloc_ref_ && op->input_ref_ && tt::try_vec_grow(targets, targets.size() + 1u))
                     targets.push_back({ op->alloc_ref_, op->input_ref_ });
             }
         }
@@ -18644,6 +18723,8 @@ public:
     HRESULT WINAPI AddGroup(IAMTimelineObj_ *group) override
     {
         if (!tt_probe_com_iface(group, 3, true)) return E_POINTER;
+        std::shared_ptr<IAMTimelineObj_> sp = make_com_shared(group);
+        if (!sp) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IAMTimeline_ *>(this));
@@ -18655,9 +18736,18 @@ public:
             if (tt_probe_com_iface(grp, 4, true)) { tt::AppCall app; grp->SetTimeline(this); }
             refs.undo(grp);
         }
-        std::shared_ptr<IAMTimelineObj_> sp = make_com_shared(group);
-        tt::ScopedLock l(lock_);
-        groups_.push_back(std::move(sp));
+        bool added = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (tt::try_vec_grow(groups_, groups_.size() + 1u)) {
+                groups_.push_back(std::move(sp));
+                added = true;
+            }
+        }
+        if (!added) {
+            detach_group_timeline(group);
+            return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI RemGroupFromList(IAMTimelineObj_ *group) override
@@ -20036,8 +20126,14 @@ public:
         if (!safe_read_wstr(k, 1024, &key)) return E_POINTER;
         if (v && !safe_read_wstr(v, 4096, &val)) return E_POINTER;
         tt::ScopedLock l(lock_);
-        attrs_[std::move(key)] = std::move(val);
-        attr_cur_valid_ = false;
+        auto it = attrs_.find(key);
+        if (it != attrs_.end()) {
+            it->second = std::move(val);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(attrs_)::value_type) + 64u)) return E_OUTOFMEMORY;
+            attrs_.emplace(std::move(key), std::move(val));
+            attr_cur_valid_ = false;
+        }
         return S_OK;
     }
     HRESULT WINAPI getItemInfoByAtom(LONG, BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; return ds_publish_bstr(pb, alloc_bstr_u16({})); }
@@ -20170,8 +20266,14 @@ public:
         if (!safe_read_wstr(k, 1024, &key)) return E_POINTER;
         if (v && !safe_read_wstr(v, 4096, &val)) return E_POINTER;
         tt::ScopedLock l(lock_);
-        attrs_[std::move(key)] = std::move(val);
-        attr_cur_valid_ = false;
+        auto it = attrs_.find(key);
+        if (it != attrs_.end()) {
+            it->second = std::move(val);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(attrs_)::value_type) + 64u)) return E_OUTOFMEMORY;
+            attrs_.emplace(std::move(key), std::move(val));
+            attr_cur_valid_ = false;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_isIdentical(IWMPPlaylist_ *other, VARIANT_BOOL *pv) override
@@ -20193,7 +20295,12 @@ public:
         if (!m || !tt_probe_com_iface(m, 3, true)) return E_POINTER;
         if (idx < 0) return E_INVALIDARG;
         auto sp = make_com_shared(m);
+        if (!sp) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         size_t pos = std::min<size_t>((size_t)idx, items_.size());
         items_.insert(items_.begin() + (ptrdiff_t)pos, std::move(sp));
         pthread_mutex_unlock(&lock_);
@@ -20203,7 +20310,12 @@ public:
     {
         if (!m || !tt_probe_com_iface(m, 3, true)) return E_POINTER;
         auto sp = make_com_shared(m);
+        if (!sp) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         items_.push_back(std::move(sp));
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -20677,10 +20789,21 @@ public:
         if (!tt_probe_com_iface(sink, 3, true)) return CONNECT_E_CANNOTCONNECT_;
         auto sp = make_com_shared(sink, false);
         if (!sp) return E_OUTOFMEMORY;
+        std::shared_ptr<tt::IUnknown> replaced;
         pthread_mutex_lock(&lock_);
         if (!next_cookie_) next_cookie_ = 1;   /* 0 is no cookie */
         DWORD cookie = next_cookie_++;
-        sinks_[cookie] = std::move(sp);
+        auto it = sinks_.find(cookie);
+        if (it != sinks_.end()) {
+            replaced = std::move(it->second);
+            it->second = std::move(sp);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(sinks_)::value_type) + 64u)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY;
+            }
+            sinks_.emplace(cookie, std::move(sp));
+        }
         pthread_mutex_unlock(&lock_);
         if (!ds_poke(pdwCookie, cookie)) {
             std::shared_ptr<tt::IUnknown> removed;
@@ -20712,7 +20835,10 @@ public:
         *pp = nullptr;
         std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
         pthread_mutex_lock(&lock_);
-        snap.reserve(sinks_.size());
+        if (!tt::try_vec_grow(snap, sinks_.size())) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         for (const auto &kv : sinks_) snap.emplace_back(kv.first, kv.second);
         pthread_mutex_unlock(&lock_);
         auto *e = new (std::nothrow) WmpEnumConnectionsImpl(std::move(snap), 0);
@@ -21944,7 +22070,12 @@ public:
         auto *raw = new (std::nothrow) WmpMediaImpl(std::move(u));
         if (!raw) return E_OUTOFMEMORY;
         auto sp = make_com_shared(static_cast<IWMPMedia_ *>(raw), false);
+        if (!sp) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         items_.push_back(sp);
         pthread_mutex_unlock(&lock_);
         sp->AddRef();
@@ -21958,6 +22089,11 @@ public:
         auto *pl = new (std::nothrow) WmpPlaylistImpl(u"All");
         if (!pl) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(pl->items_, items_.size())) {
+            pthread_mutex_unlock(&lock_);
+            pl->Release();
+            return E_OUTOFMEMORY;
+        }
         pl->items_ = items_;
         pthread_mutex_unlock(&lock_);
         *pp = pl;
@@ -22134,7 +22270,12 @@ public:
         auto *raw = new (std::nothrow) WmpPlaylistImpl(std::move(nm));
         if (!raw) return E_OUTOFMEMORY;
         auto sp = make_com_shared(static_cast<IWMPPlaylist_ *>(raw), false);
+        if (!sp) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         items_.push_back(sp);
         pthread_mutex_unlock(&lock_);
         sp->AddRef();
@@ -22147,6 +22288,10 @@ public:
         *pp = nullptr;
         std::vector<std::shared_ptr<IWMPPlaylist_>> snap;
         pthread_mutex_lock(&lock_);
+        if (!tt::try_vec_grow(snap, items_.size())) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
+        }
         snap = items_;
         pthread_mutex_unlock(&lock_);
         return ds_publish(pp, new (std::nothrow) WmpPlaylistArrayImpl(std::move(snap)));
@@ -22888,6 +23033,10 @@ HRESULT WINAPI WmpOleObjectTearOff::EnumAdvise(void **o)
     *o = nullptr;
     std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> snap;
     pthread_mutex_lock(&owner_->lock_);
+    if (!tt::try_vec_grow(snap, owner_->advises_.size())) {
+        pthread_mutex_unlock(&owner_->lock_);
+        return E_OUTOFMEMORY;
+    }
     snap = owner_->advises_;
     pthread_mutex_unlock(&owner_->lock_);
     return ds_publish(o, new (std::nothrow) WmpEnumStatData(std::move(snap)));
