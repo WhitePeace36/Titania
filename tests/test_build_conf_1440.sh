@@ -100,8 +100,13 @@ if command -v clang >/dev/null 2>&1; then
 fi
 
 # ---- 3. packaging/apply-patches.sh ----
-assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/dxvk")" "none" "empty dxvk series hash"
-assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/vkd3d-proton")" "none" "empty vkd3d-proton series hash"
+for p in dxvk vkd3d-proton; do
+    ph=$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/$p")
+    case $ph in
+        [0-9a-f]*) [ "${#ph}" -eq 64 ] || fail "$p series hash not 64-char sha256: '$ph'" ;;
+        *) fail "$p populated series hash must be 64-char sha256, got '$ph'" ;;
+    esac
+done
 assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$T/nonexistent")" "none" "missing patch dir hash"
 
 repo=$T/repo
