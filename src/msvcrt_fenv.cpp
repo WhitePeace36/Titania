@@ -233,7 +233,7 @@ struct ms_fenv { ULONG ctl, stat; };
 static_assert(sizeof(ms_fenv) == 8);
 static const unsigned FE_ALL = SW_INEXACT | SW_UNDERFLOW | SW_OVERFLOW | SW_ZERODIVIDE | SW_INVALID;
 static CDECL TT_NOSP int tt_fegetround(void) { TT_LEAF(); return (int)(tt__controlfp(0, 0) & MCW_RC); }
-static CDECL TT_NOSP int tt_fesetround(int r) { if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
+static CDECL TT_NOSP int tt_fesetround(int r) { TT_LEAF(); if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
 static CDECL TT_NOSP int tt_fetestexcept(int ex) { TT_LEAF(); return (int)(tt__statusfp() & (unsigned)ex & FE_ALL); }
 static CDECL TT_NOSP int tt_feclearexcept(int ex)
 {

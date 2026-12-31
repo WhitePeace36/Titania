@@ -50,6 +50,8 @@ LIBERATION_VERSION=2.1.5
 LIBERATION_URL=https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-$LIBERATION_VERSION.tar.gz
 LIBERATION_SHA256=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
 
+top=$(cd "$(dirname "$0")/.." && pwd)
+. "$top/packaging/build-conf.sh"
 out=${1:?usage: corelibs.sh OUTDIR [openssl xkbcommon icu libxml2 libxslt libjpeg-turbo fonts]}
 shift
 [ $# -gt 0 ] || set -- openssl xkbcommon icu libxml2 libxslt libjpeg-turbo fonts
@@ -59,7 +61,7 @@ st=$out/.work/corelibs
 cache=${CORELIBS_CACHE:-$st/cache}
 mkdir -p "$st" "$cache"
 jobs=${JOBS:-4}
-stamp=$(sha256sum <"$0" | cut -d' ' -f1)
+stamp="$(sha256sum <"$0" | cut -d' ' -f1) $TT_BUILD_CONF_SIG"
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS   # the host's (makepkg's) flags are for 64-bit code; each build sets its own
 
 die() { echo "corelibs.sh: $*" >&2; exit 1; }
@@ -82,8 +84,8 @@ unpack() {
 arch() {
     a=$1 b=$w/build-$1 i=$w/inst-$1
     case $a in
-        x86_64) cc=gcc cxx=g++ host=x86_64-pc-linux-gnu ;;
-        i386) cc='gcc -m32' cxx='g++ -m32' host=i686-pc-linux-gnu ;;
+        x86_64) cc=gcc cxx=g++ host=x86_64-pc-linux-gnu march=$MARCH_X64 ;;
+        i386) cc='gcc -m32' cxx='g++ -m32' host=i686-pc-linux-gnu march=$MARCH_I386 ;;
     esac
     rm -rf "$b" "$i"
     mkdir -p "$b" "$i"
@@ -93,7 +95,8 @@ arch() {
 # libgcc linked in (gcc's i386 links record libgcc_s.so.1 even when nothing in it is used)
 autotools() {
     echo '-rpath=$ORIGIN --enable-new-dtags' >"$w/rpath.ld"
-    (cd "$b" && run env CC="$cc" CXX="$cxx" CFLAGS=-O2 CXXFLAGS=-O2 LDFLAGS="$ldflags -static-libgcc -Wl,--as-needed -Wl,@$w/rpath.ld" \
+    (cd "$b" && run env CC="$cc" CXX="$cxx" CFLAGS="$OPT_LEVEL -march=$march -fno-lto" CXXFLAGS="$OPT_LEVEL -march=$march -fno-lto" \
+        LDFLAGS="$ldflags -fno-lto -static-libgcc -Wl,--as-needed -Wl,@$w/rpath.ld" \
         "$src/configure" --host="$host" --prefix=/usr --libdir=/usr/lib --sysconfdir=/etc "$@" &&
      run make -j"$jobs" && run make install DESTDIR="$i")
 }
@@ -127,8 +130,9 @@ build_openssl() {
     for t in x86_64:linux-x86_64 i386:linux-x86; do
         arch "${t%%:*}"
         # asm on both: OpenSSL's x86 perlasm is position-independent with -fPIC (checked below: no TEXTREL in a PIE)
+        # static archive linked into titania: always -fno-lto to avoid GCC/Clang LTO bitcode mismatch
         (cd "$b" && run env CC=gcc perl "$w/src/Configure" "${t#*:}" no-shared no-module enable-legacy no-tests no-apps \
-            no-docs -fPIC --prefix=/usr --libdir=lib --openssldir=/etc/ssl &&
+            no-docs -fPIC "$OPT_LEVEL" "-march=$march" -fno-lto --prefix=/usr --libdir=lib --openssldir=/etc/ssl &&
          run make -j"$jobs" && run make install_dev DESTDIR="$i")
         mkdir -p "$s/openssl/$a/lib"
         cp "$i/usr/lib/libssl.a" "$i/usr/lib/libcrypto.a" "$s/openssl/$a/lib/"
@@ -157,8 +161,9 @@ build_xkbcommon() {
     unpack "$XKBCOMMON_URL" "$XKBCOMMON_SHA256"
     for a in x86_64 i386; do
         arch "$a"
-        # no pkg-config: nothing from the host's (64-bit) .pc files; the data paths every distribution has
-        run env CC="$cc" PKG_CONFIG_LIBDIR= PKG_CONFIG_PATH= meson setup "$b" "$src" --prefix=/usr --buildtype=release \
+        # no pkg-config: nothing from the host's (64-bit) .pc files; static archive always -fno-lto
+        run env CC="$cc" CFLAGS="$OPT_LEVEL -march=$march -fno-lto -DNDEBUG" LDFLAGS=-fno-lto PKG_CONFIG_LIBDIR= PKG_CONFIG_PATH= \
+            meson setup "$b" "$src" --prefix=/usr --buildtype=plain -Db_lto=false \
             --default-library=static -Db_staticpic=true -Denable-x11=false -Denable-wayland=false -Denable-docs=false \
             -Denable-tools=false -Denable-bash-completion=false -Denable-xkbregistry=false \
             -Dxkb-config-root=/usr/share/X11/xkb -Dx-locale-root=/usr/share/X11/locale
@@ -242,10 +247,10 @@ build_libjpeg_turbo() {
     # every build host has nasm
     for a in x86_64 i386; do
         arch "$a"
-        set -- -DCMAKE_BUILD_TYPE=Release
+        set -- -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS=$OPT_LEVEL -march=$march -fno-lto" -DCMAKE_C_FLAGS_RELEASE=-DNDEBUG
         [ "$a" = i386 ] && set -- "$@" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=i386
         run env CC="$cc" cmake -S "$w/src" -B "$b" "$@" -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--enable-new-dtags \
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fno-lto -static-libgcc -Wl,--as-needed -Wl,--enable-new-dtags" \
             -DENABLE_STATIC=OFF -DENABLE_SHARED=ON -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF
         run cmake --build "$b" -j "$jobs"
         run env DESTDIR="$i" cmake --install "$b"

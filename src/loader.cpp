@@ -2950,6 +2950,8 @@ struct base_eat_hdr {
 /* Emitted via asm so GCC never constant-folds reads from the zero placeholder before gen/gen_base_eat.py patches it. */
 __asm__(".pushsection tt_base_eat,\"aR\",@progbits\n"
         ".balign 8\n"
+        ".globl tt_base_eat_blob\n"
+        ".hidden tt_base_eat_blob\n"
         "tt_base_eat_blob:\n"
         ".zero 917504\n"
         ".size tt_base_eat_blob, .-tt_base_eat_blob\n"

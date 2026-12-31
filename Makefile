@@ -18,12 +18,26 @@ MAKEFLAGS += -s
 endif
 CC      ?= gcc
 CXX     ?= g++
+-include build.conf
+-include build.conf.local
+OPT_LEVEL  ?= -O3
+LTO        ?= none
+MARCH_X64  ?= x86-64
+MARCH_I386 ?= i686
+export OPT_LEVEL LTO MARCH_X64 MARCH_I386
+ifeq ($(filter -O0 -O1 -O2 -O3 -Os -Oz,$(OPT_LEVEL)),)
+$(error OPT_LEVEL=$(OPT_LEVEL): expected -O0, -O1, -O2, -O3, -Os, or -Oz)
+endif
+ifeq ($(filter none auto thin full,$(LTO)),)
+$(error LTO=$(LTO): expected none, auto, thin, or full)
+endif
+IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -n1))
 # ARCH=i386 builds the 32-bit runtime (build32/titania) for 32-bit PE programs; the 64-bit
 # titania starts it for them. Headers are shared, libraries come from /usr/lib32.
 ARCH    ?= x86_64
 ifeq ($(ARCH),i386)
 BUILD   := build32
-ARCHFLAGS := -m32 -march=i686 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -D_FILE_OFFSET_BITS=64
+ARCHFLAGS := -m32 -march=$(MARCH_I386) -msse2 -mfpmath=sse $(if $(IS_CLANG),-mstack-alignment=4,-mincoming-stack-boundary=2) -D_FILE_OFFSET_BITS=64
 PKGLIBS32_DIR := $(firstword $(wildcard /usr/lib32/pkgconfig /usr/lib/i386-linux-gnu/pkgconfig $(if $(wildcard /usr/lib64/pkgconfig),$(filter-out $(realpath /usr/lib64/pkgconfig),$(realpath /usr/lib/pkgconfig)))))
 PKGLIBS := PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=$(if $(PKGLIBS32_DIR),$(PKGLIBS32_DIR):)/usr/share/pkgconfig pkg-config
 else
@@ -31,7 +45,7 @@ BUILD   := build
 # -mincoming-stack-boundary=3: Windows inline hooks / packers (AION 2) can call Win32 APIs with RSP 0 mod 16
 # (8-byte aligned); Windows DLLs don't spill xmm6..15 in integer APIs, while GCC's ms_abi->sysv_abi prologues do.
 # -maccumulate-outgoing-args: works around GCC 16.2.1 LRA -mincoming-stack-boundary=3 + -fdefer-pop SysV->ms_abi negative (%rsp) spill bug
-ARCHFLAGS := -mcx16 -mincoming-stack-boundary=3 -maccumulate-outgoing-args
+ARCHFLAGS := -march=$(MARCH_X64) -mcx16 $(if $(IS_CLANG),-mstack-alignment=8,-mincoming-stack-boundary=3 -maccumulate-outgoing-args)
 PKGLIBS := pkg-config
 endif
 # SAN=ubsan / SAN=asan / SAN=tsan (make ubsan, make asan, make tsan, tests/san/run_san.sh): the runtime built with GCC's
@@ -65,6 +79,26 @@ ifeq ($(SAN),asan)
 # exception dispatch leaves frames by jumps on stacks ASan does not know (its no-return hook fails a CHECK)
 $(BUILD)/seh.o: CXXFLAGS += -fno-sanitize=address
 endif
+LTO_EFF := $(if $(SAN),none,$(LTO))
+ifeq ($(LTO_EFF),none)
+LTO_CFLAGS  :=
+LTO_LDFLAGS :=
+else ifeq ($(IS_CLANG),)
+  ifeq ($(LTO_EFF),thin)
+  $(error LTO=thin requires clang/clang++ (use LTO=auto or LTO=full with gcc))
+  endif
+  LTO_CFLAGS  := -flto=auto
+  LTO_LDFLAGS := -flto=auto
+else
+  HAS_LLD     := $(shell command -v ld.lld >/dev/null 2>&1 && echo -fuse-ld=lld)
+  LTO_CFLAGS  := -flto=$(if $(filter full,$(LTO_EFF)),full,thin)
+  LTO_LDFLAGS := $(LTO_CFLAGS) $(HAS_LLD)
+endif
+# LTO-unsafe TUs: SEH/suspend signal-frame unwinding, file-scope asm trampolines/tables & local-symbol asm coupling
+LTO_NO_TUS := seh seh32 seh_host_unwind hostlibs msvcrt_math32 msvcrt_eh32 msvcrt40_20 process_suspend \
+              builtin_programs combase_proxy_ext crt_legacy crt_o cxx_eh64 cxx_throw fiber instrcb \
+              loader_api mscoree mshtml_activex ndr_call oleaut32_typelib orpc process rpcproxy syscall vcruntime
+$(addprefix $(BUILD)/,$(addsuffix .o,$(LTO_NO_TUS))): CXXFLAGS += -fno-lto
 WLPROTO := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
 WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null || echo wayland-scanner)
 
@@ -87,18 +121,18 @@ DEPS_INC  := $(if $(SSL_PC),,-isystem $(DEPS)/openssl/include) $(if $(XKB_PC),,-
 SSL_LIBS  := $(if $(SSL_PC),,$(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a -Wl,--exclude-libs,libssl.a:libcrypto.a)
 XKB_LIBS  := $(if $(XKB_PC),,$(DEPS_XKB) -Wl,--exclude-libs,libxkbcommon.a)
 
-CFLAGS  ?= -O2 -g
+CFLAGS  ?= $(OPT_LEVEL) -g
 CXXFLAGS ?= $(CFLAGS)
 CXXFLAGS := $(CXXFLAGS)
 # Probe stack frames in 2 KiB steps so x64 ms_abi (160 B XMM6-15 save + 15 B align) and i386 >= 4 KiB
 # frames never skip a 4 KiB Windows PAGE_GUARD; strictly excluded from freestanding PRELOADER_CFLAGS.
-STACK_CLASH := -fstack-clash-protection --param=stack-clash-protection-probe-interval=11
+STACK_CLASH := -fstack-clash-protection $(if $(IS_CLANG),-mstack-probe-size=2048,--param=stack-clash-protection-probe-interval=11)
 CFLAGS  += $(STACK_CLASH)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing -ftls-model=local-exec \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_GLIBCXX_ASSERTIONS $(ARCHFLAGS) $(STACK_CLASH) -fasynchronous-unwind-tables \
            $(DEPS_INC) $(shell $(PKGLIBS) --cflags wayland-client $(XKB_PC) $(SSL_PC) $(XMLICU_PC) freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
-CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
+CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS) $(LTO_CFLAGS)
 # libstdc++ is linked statically, and ICU, libxml2, fontconfig, freetype, pixman, libpng and zlib load with
 # dlopen(RTLD_LOCAL) through generated stubs (gen/gen_hostlibs.py, src/hostlibs.cpp): no libstdc++ in the process's
 # global symbol scope (EAC, docs/ANTICHEAT.md) and 10 fewer host libraries opened by ld.so on every start (ST2-3)
@@ -152,7 +186,7 @@ endif
 # objects rebuild when the bundled headers/libraries change or the build switches between them and the host's (either
 # way): the stamp records the active mode and is made again only when it differs, so unchanged builds stay no-ops, for
 # make -n too (with FORCE always there, make -n took every object for outdated: 1 s and a list of 700 compiles)
-DEPS_MODE := $(SSL_PC)|$(XKB_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)|$(STACK_CLASH)|$(HB_INC)|$(filter -DTT_HAVE_FFMPEG,$(CXXFLAGS))|$(CFLAGS)|$(ARCHFLAGS)
+DEPS_MODE := $(SSL_PC)|$(XKB_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)|$(STACK_CLASH)|$(HB_INC)|$(filter -DTT_HAVE_FFMPEG,$(CXXFLAGS))|$(CFLAGS)|$(ARCHFLAGS)|$(OPT_LEVEL)|$(LTO_EFF)|$(LTO_CFLAGS)|$(LTO_LDFLAGS)|$(CC)|$(CXX)
 $(BUILD)/.deps-mode: $(if $(subst x$(DEPS_MODE)x,,x$(file <$(BUILD)/.deps-mode)x),FORCE) | $(BUILD)
 	@printf '%s\n' '$(DEPS_MODE)' > $@
 FORCE:
@@ -208,7 +242,7 @@ $(BUILD)/msxml.o: $(DEPS_XSLT)
 UNIXARCH   := $(if $(filter i386,$(ARCH)),i386,x86_64)
 PRELOADER  := $(if $(filter i386,$(ARCH)),wine,wine64)-preloader
 WINELOADER := $(if $(filter i386,$(ARCH)),wine,wine64)
-PRELOADER_CFLAGS := $(ARCHFLAGS) -O2 -Wall -Wextra -fno-stack-protector -fno-builtin -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables $(if $(filter i386,$(ARCH)),-fno-pie -fno-pic,-fPIE)
+PRELOADER_CFLAGS := $(ARCHFLAGS) -O2 -fno-lto -Wall -Wextra -fno-stack-protector -fno-builtin -ffreestanding -fno-asynchronous-unwind-tables -fno-unwind-tables $(if $(filter i386,$(ARCH)),-fno-pie -fno-pic,-fPIE)
 PRELOADER_LDFLAGS := -static -no-pie -nostdlib -Wl,-e,_start -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-Ttext-segment=$(if $(filter i386,$(ARCH)),0x7d400000,0x7d7d00000000)
 # the 32-bit build directory also holds the 64-bit preloader + wine64 hard link (below), made by whichever build runs
 # when both runtimes exist
@@ -230,12 +264,13 @@ all:
 	$(MAKE) ARCH=x86_64 runtime test-bins
 	$(MAKE) ARCH=i386 runtime test-bins
 
+NM := $(if $(filter none,$(LTO_EFF)),nm,$(if $(IS_CLANG),llvm-nm,gcc-nm))
 $(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS) $(HOSTLIB_FILES)
-	python3 gen/gen_hostlibs.py $@ $(ARCH) nm $(HOSTLIB_FILES) -- $(OBJS)
+	python3 gen/gen_hostlibs.py $@ $(ARCH) $(NM) $(HOSTLIB_FILES) -- $(OBJS)
 $(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
 $(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL) $(DEPS_XKB) gen/sort_peek_table.py gen/gen_base_eat.py
-	$(CXX) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+	$(CXX) $(LTO_LDFLAGS) $(OPT_LEVEL) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
 	python3 -I gen/sort_peek_table.py $@.tmp
 	python3 -I gen/gen_base_eat.py $@.tmp
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
@@ -265,7 +300,7 @@ $(BUILD_32)/wine64: $(BUILD_64)/titania
 # addresses stay strictly inside ntdll.so's r-x VMA (EOS EAC v1.9.0); hard-linked under lib/wine/x86_64-unix/,
 # wine/x86_64-unix/, and $(UNIXARCH)-unix/ to match Proton/Wine layout.
 $(BUILD)/ntdll.so: src/ntdll_so.c Makefile | $(BUILD)
-	$(CC) $(ARCHFLAGS) -O2 -fno-ipa-icf -fno-plt -fPIC -shared -Wall -Wextra -Wl,-Bsymbolic,--as-needed,--hash-style=both,-soname,ntdll.so,-z,now,-z,noexecstack -o $@.tmp $< -ldl
+	$(CC) $(ARCHFLAGS) -O2 -fno-lto $(if $(IS_CLANG),,-fno-ipa-icf) -fno-plt -fPIC -shared -Wall -Wextra -Wl,-Bsymbolic,--as-needed,--hash-style=both,-soname,ntdll.so,-z,now,-z,noexecstack -o $@.tmp $< -ldl
 	mv -f $@.tmp $@
 $(BUILD)/lib/wine/x86_64-unix/ntdll.so $(BUILD)/wine/x86_64-unix/ntdll.so $(BUILD)/$(UNIXARCH)-unix/ntdll.so: $(BUILD)/ntdll.so
 	mkdir -p $(dir $@) && ln -f $< $@
@@ -344,7 +379,7 @@ $(BUILD)/%.d: ;
 .PRECIOUS: $(BUILD)/%.d
 -include $(wildcard $(BUILD)/*.d)
 
-GLU_FLAGS := -O2 -g -w -DNDEBUG -fno-strict-aliasing -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) $(STACK_CLASH) $(SANFLAGS) -fasynchronous-unwind-tables \
+GLU_FLAGS := $(OPT_LEVEL) -fno-lto -g -w -DNDEBUG -fno-strict-aliasing -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) $(STACK_CLASH) $(SANFLAGS) -fasynchronous-unwind-tables \
              -Ithird_party/glu/compat -Ithird_party/glu/include $(addprefix -Ithird_party/glu/libnurbs/,internals interface nurbtess) \
              -include third_party/glu/compat/glu_build.h -MMD -MP
 $(BUILD)/glu/%.o: third_party/glu/wine/%.c $(wildcard third_party/glu/compat/*.h) | $(BUILD)
@@ -397,7 +432,7 @@ $(BUILD)/proto/%-client-protocol.h: | $(BUILD)/proto
 $(BUILD)/proto/%-protocol.c: | $(BUILD)/proto
 	$(WLSCAN) private-code $(call proto_xml,$*) $@.tmp && mv -f $@.tmp $@
 $(BUILD)/proto/%-protocol.o: $(BUILD)/proto/%-protocol.c
-	$(CC) -O2 $(ARCHFLAGS) -c -o $@ $<
+	$(CC) $(OPT_LEVEL) $(ARCHFLAGS) -c -o $@ $<
 
 $(BUILD) $(BUILD)/proto:
 	mkdir -p $@
@@ -2132,7 +2167,8 @@ check-cc:
 # ... and that src/stub_returns.inc matches what the two built runtimes leave as stubs (needs build/, build32/, a Wine tree)
 WINE_SRC ?= $(HOME)/Projects/titania-deps/wine-upstream/src
 audit-guardrails:
-	python3 -I tools/audit_guardrails.py $(if $(and $(filter x86_64,$(ARCH)),$(if $(SAN),,1),$(wildcard $(BUILD)/sync.o)),--obj $(BUILD),--no-obj)
+	$(if $(filter-out none,$(LTO_EFF)),@echo "audit-guardrails: LTO=$(LTO_EFF) enabled (slim LTO objects have no .text disassembly), passing --no-obj")
+	python3 -I tools/audit_guardrails.py $(if $(and $(filter x86_64,$(ARCH)),$(if $(SAN),,1),$(filter none,$(LTO_EFF)),$(wildcard $(BUILD)/sync.o)),--obj $(BUILD),--no-obj)
 	@if [ -x build/titania ] && [ -x build32/titania ] && [ -d $(WINE_SRC)/dlls ]; then \
 		python3 -I gen/gen_stub_returns.py --check $(WINE_SRC) src/stub_returns.inc build/titania build32/titania; \
 	else echo "SKIPPED: stub table check (src/stub_returns.inc): needs build/titania, build32/titania and WINE_SRC=$(WINE_SRC)"; fi

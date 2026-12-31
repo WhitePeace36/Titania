@@ -1,20 +1,21 @@
 #!/bin/sh
 # Build a Titania package for a single Linux distribution from the local tree.
 #
-#   sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps] [--clean-build]
+#   sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps] [--clean-build] [--portable]
 #
 # Options:
 #   --out DIR          Write the resulting package into DIR (default: build/pkg).
 #   --deps DIR         Use/populate dependency cache in DIR (alias: --reuse-deps[=DIR]).
 #   --clean-deps       Force a fresh deps rebuild into build/pkg/<distro>-deps.
 #   --clean-build      Force a fresh runtime compile instead of reusing build objects.
+#   --portable         Ignore build.conf.local (use tracked portable build.conf defaults).
 set -eu
 
 orig_pwd=$(pwd)
 top=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 die() { echo "build-pkg.sh: $*" >&2; exit 1; }
 usage() {
-    echo "usage: sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps] [--clean-build]" >&2
+    echo "usage: sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps] [--clean-build] [--portable]" >&2
 }
 
 distro=
@@ -22,6 +23,7 @@ deps_dir=
 out_dir=
 clean_deps=0
 clean_build=0
+portable=0
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -41,6 +43,8 @@ while [ $# -gt 0 ]; do
             clean_deps=1 ;;
         --clean-build)
             clean_build=1 ;;
+        --portable)
+            portable=1 ;;
         --out)
             [ $# -ge 2 ] || die "--out requires a directory"
             shift
@@ -62,6 +66,12 @@ if [ "$clean_deps" = 1 ] && [ -n "$deps_dir" ]; then
     die "--clean-deps cannot be combined with an explicit --deps directory"
 fi
 
+if [ "$portable" = 1 ]; then
+    TT_BUILD_CONF_PORTABLE=1
+    export TT_BUILD_CONF_PORTABLE
+fi
+. "$top/packaging/build-conf.sh"
+
 resolve_path() {
     case $1 in
         /*) printf '%s' "$1" ;;
@@ -76,6 +86,7 @@ rm_tree() {
 
 deps_ready() {
     [ -f "$1/VERSIONS" ] || return 1
+    [ "$(cat "$1/.build-conf" 2>/dev/null)" = "$TT_BUILD_CONF_SIG" ] || return 1
     for _d in ffmpeg dxvk vkd3d-proton vkd3d dxvk-nvapi d7vk lsteamclient lib include openssl xkbcommon fonts; do
         [ -d "$1/$_d" ] || return 1
     done
@@ -129,6 +140,11 @@ stage_local_tree() {
             --exclude='./build-*' \
             --exclude='./build32-*' \
             -cf - . | tar -C "$dst" -xf -
+    fi
+    if [ "$portable" = 1 ]; then
+        rm -f "$dst/build.conf.local"
+    elif [ -f "$top/build.conf.local" ]; then
+        command cp -f "$top/build.conf.local" "$dst/build.conf.local"
     fi
     [ -f "$dst/Makefile" ] || die "failed to stage local source tree into $dst"
 }
@@ -240,7 +256,7 @@ build_arch() {
         if [ -w "$deps_dir" ]; then
             env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS JOBS="$jobs" sh "$top/packaging/deps.sh" "$deps_dir"
         elif ! deps_ready "$deps_dir"; then
-            die "read-only deps directory is incomplete: $deps_dir"
+            die "read-only deps directory is incomplete or mismatched for $TT_BUILD_CONF_SIG: $deps_dir"
         fi
     fi
 

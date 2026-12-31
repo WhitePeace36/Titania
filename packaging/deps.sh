@@ -68,23 +68,29 @@ LSTEAMCLIENT_URL=https://github.com/ValveSoftware/Proton.git
 LSTEAMCLIENT_WINE_URL=https://github.com/ValveSoftware/wine.git
 
 top=$(cd "$(dirname "$0")/.." && pwd)
+. "$top/packaging/build-conf.sh"
 out=${1:-$top/deps}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)   # package-release.sh runs from the DXVK tree
 work=$out/.work
 mkdir -p "$work"
+dxvk_phash=$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/dxvk")
+vkd3d_phash=$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/vkd3d-proton")
 want() { [ -z "${DEPS_ONLY:-}" ] && return 0; case " $DEPS_ONLY " in *" $1 "*) return 0 ;; esac; return 1; }
-# stale_<component>: deps/ lacks it or has another version (the build blocks below and the tool check use them)
-stale_dxvk() { [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/null)" != "$DXVK_COMMIT" ]; }
-stale_vkd3d() { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.sha256" 2>/dev/null)" != "$VKD3D_SHA256" ]; }
-# FFmpeg: rebuilt when the tarball, the x264 commit or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM, nasm
+# stale_<component>: deps/ lacks it or has another version / build.conf / patch series
+dxvkstamp="$DXVK_COMMIT patches=$dxvk_phash $TT_BUILD_CONF_SIG"
+stale_dxvk() { [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.stamp" 2>/dev/null)" != "$dxvkstamp" ]; }
+vkd3dstamp="$VKD3D_SHA256 patches=$vkd3d_phash $TT_BUILD_CONF_SIG"
+stale_vkd3d() { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.stamp" 2>/dev/null)" != "$vkd3dstamp" ]; }
+# FFmpeg: rebuilt when the tarball, the x264 commit, build.conf or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM, nasm
 # installed or not: x86_64's SIMD code) changes
-ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-auto} nasm=$(command -v nasm >/dev/null && echo 1 || echo 0)"
+ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-auto} nasm=$(command -v nasm >/dev/null && echo 1 || echo 0) $TT_BUILD_CONF_SIG"
 stale_ffmpeg() { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ ! -f "$out/ffmpeg/x86_64/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }
-stale_nvapi() { [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.commit" 2>/dev/null)" != "$DXVK_NVAPI_COMMIT" ]; }
+nvapistamp="$DXVK_NVAPI_COMMIT $TT_BUILD_CONF_SIG"
+stale_nvapi() { [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.stamp" 2>/dev/null)" != "$nvapistamp" ]; }
 stale_d7vk() { [ ! -f "$out/d7vk/x32/ddraw.dll" ] || [ "$(cat "$out/d7vk/.sha256" 2>/dev/null)" != "$D7VK_SHA256" ]; }
-# lsteamclient: its build recipe is inline below, a change to this script rebuilds too
-lsstamp="$LSTEAMCLIENT_COMMIT $(sha256sum <"$top/packaging/deps.sh" | cut -d' ' -f1)"
+# lsteamclient: its build recipe is inline below, a change to this script or build.conf rebuilds too
+lsstamp="$LSTEAMCLIENT_COMMIT $(sha256sum <"$top/packaging/deps.sh" | cut -d' ' -f1) $TT_BUILD_CONF_SIG"
 stale_lsteamclient() { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.dll" ] || [ "$(cat "$out/lsteamclient/.stamp" 2>/dev/null)" != "$lsstamp" ]; }
 
 # every build tool the components still to build need (vkd3d.sh and corelibs.sh name theirs), checked before any
@@ -94,7 +100,7 @@ need=
 ! want dxvk || ! stale_dxvk || need="$need git meson ninja glslangValidator $mingw"
 ! want vkd3d || ! stale_vkd3d || need="$need curl tar zstd"
 ! want ffmpeg || ! stale_ffmpeg || need="$need curl tar xz git make gcc m32 pkg-config"
-! want nvapi || ! stale_nvapi || need="$need git meson ninja g++ $mingw"
+! want nvapi || ! stale_nvapi || need="$need git meson ninja g++ readelf $mingw"
 ! want d7vk || ! stale_d7vk || need="$need curl python3"
 ! want lsteamclient || ! stale_lsteamclient || need="$need git g++ m32 static-libstdc++ nm $mingw x86_64-w64-mingw32-objdump i686-w64-mingw32-objdump"
 : >"$work/prereq.need"
@@ -111,17 +117,23 @@ if want dxvk && stale_dxvk; then
     git -C "$src" checkout --quiet --force "$DXVK_COMMIT"
     git -C "$src" clean --quiet -fdx
     git -C "$src" submodule --quiet update --init --recursive --force
+    sh "$top/packaging/apply-patches.sh" "$top/patches/dxvk" "$src"
     rm -rf "$work/dxvk-out"
-    mkdir -p "$work/dxvk-out"
-    (cd "$src" && ./package-release.sh "$DXVK_VERSION-titania" "$work/dxvk-out" --no-package)
+    mkdir -p "$work/dxvk-out/64" "$work/dxvk-out/32"
+    (cd "$src" && env -u CPPFLAGS CFLAGS="$OPT_LEVEL -march=$MARCH_X64 -fno-lto" CXXFLAGS="$OPT_LEVEL -march=$MARCH_X64 -fno-lto" LDFLAGS=-fno-lto \
+        ./package-release.sh "$DXVK_VERSION-titania" "$work/dxvk-out/64" --no-package --64-only)
+    (cd "$src" && env -u CPPFLAGS CFLAGS="$OPT_LEVEL -march=$MARCH_I386 -fno-lto" CXXFLAGS="$OPT_LEVEL -march=$MARCH_I386 -fno-lto" LDFLAGS=-fno-lto \
+        ./package-release.sh "$DXVK_VERSION-titania" "$work/dxvk-out/32" --no-package --32-only)
     rm -rf "$out/dxvk"
     mkdir -p "$out/dxvk"
-    for a in x64 x32; do cp -r "$work/dxvk-out/dxvk-$DXVK_VERSION-titania/$a" "$out/dxvk/$a"; done
-    echo "$DXVK_COMMIT" >"$out/dxvk/.commit"
+    cp -r "$work/dxvk-out/64/dxvk-$DXVK_VERSION-titania/x64" "$out/dxvk/x64"
+    cp -r "$work/dxvk-out/32/dxvk-$DXVK_VERSION-titania/x32" "$out/dxvk/x32"
+    echo "$dxvkstamp" >"$out/dxvk/.stamp"
 fi
 
 # ---- VKD3D-Proton ----
 if want vkd3d && stale_vkd3d; then
+    [ "$vkd3d_phash" = none ] || { echo "deps.sh: patches/vkd3d-proton/series is non-empty; vkd3d-proton source build required" >&2; exit 1; }
     tarball=$work/vkd3d-proton-$VKD3D_VERSION.tar.zst
     [ -f "$tarball" ] || curl -sSfL -o "$tarball" "$VKD3D_URL"
     echo "$VKD3D_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: VKD3D-Proton checksum mismatch" >&2; exit 1; }
@@ -129,7 +141,7 @@ if want vkd3d && stale_vkd3d; then
     mkdir -p "$work/vkd3d" "$out/vkd3d-proton"
     tar -C "$work/vkd3d" -xf "$tarball"
     for a in x64 x86; do cp -r "$work/vkd3d/vkd3d-proton-$VKD3D_VERSION/$a" "$out/vkd3d-proton/$a"; done
-    echo "$VKD3D_SHA256" >"$out/vkd3d-proton/.sha256"
+    echo "$vkd3dstamp" >"$out/vkd3d-proton/.stamp"
 fi
 
 # ---- Wine's vkd3d (HLSL compiler; its own stamp per arch) ----
@@ -174,11 +186,20 @@ if want nvapi && stale_nvapi; then
     git -C "$src" submodule --quiet update --init --recursive --force
     rm -rf "$work/dxvk-nvapi-out" "$work/dxvk-nvapi-new"
     mkdir -p "$work/dxvk-nvapi-out" "$work/dxvk-nvapi-new"
-    # the Reflex layer is a host library: the build's own flags, not the caller's (-march=native would ship)
-    (cd "$src" && env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS ./package-release.sh "$DXVK_NVAPI_VERSION-titania" "$work/dxvk-nvapi-out")
+    # Honor build.conf OPT_LEVEL (arch-neutral across x64/i386 PE + host Reflex layer) and link
+    # libstdc++/libgcc statically into the host Reflex layer (EOS EAC no-libstdc++.so invariant).
+    (cd "$src" && env -u CPPFLAGS CFLAGS="$OPT_LEVEL -fno-lto" CXXFLAGS="$OPT_LEVEL -fno-lto" \
+        LDFLAGS="-fno-lto -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL" \
+        ./package-release.sh "$DXVK_NVAPI_VERSION-titania" "$work/dxvk-nvapi-out")
     b=$work/dxvk-nvapi-out/dxvk-nvapi-$DXVK_NVAPI_VERSION-titania
+    d=$(readelf -d "$b/layer/libdxvk_nvapi_vkreflex_layer.so")
+    case $d in
+        *TEXTREL*) echo "deps.sh: libdxvk_nvapi_vkreflex_layer.so has text relocations" >&2; exit 1 ;;
+        *'libstdc++'*) echo "deps.sh: libdxvk_nvapi_vkreflex_layer.so needs libstdc++.so" >&2; exit 1 ;;
+        *libgcc_s*) echo "deps.sh: libdxvk_nvapi_vkreflex_layer.so needs libgcc_s.so" >&2; exit 1 ;;
+    esac
     for f in x64 x32 layer LICENSE; do cp -r "$b/$f" "$work/dxvk-nvapi-new/$f"; done
-    echo "$DXVK_NVAPI_COMMIT" >"$work/dxvk-nvapi-new/.commit"
+    echo "$nvapistamp" >"$work/dxvk-nvapi-new/.stamp"
     # the working copy stays until the new one is complete
     rm -rf "$out/dxvk-nvapi"
     mv "$work/dxvk-nvapi-new" "$out/dxvk-nvapi"
@@ -234,9 +255,11 @@ if want lsteamclient && stale_lsteamclient; then
     new=lsteamclient-new
     rm -rf lsteamclient-obj "$new"
     mkdir -p "$new"
-    for t in "x86_64 x86_64-w64-mingw32 -m64" "i386 i686-w64-mingw32 -m32"; do
+    lsc_lto_c=$(tt_lto_flags g++ "$LTO" cflags)
+    lsc_lto_ld=$(tt_lto_flags g++ "$LTO" ldflags)
+    for t in "x86_64 x86_64-w64-mingw32 -m64 $MARCH_X64" "i386 i686-w64-mingw32 -m32 $MARCH_I386"; do
         set -- $t
-        a=$1 mingw=$2 m=$3 b=lsteamclient-obj/$1
+        a=$1 mingw=$2 m=$3 march=$4 b=lsteamclient-obj/$1
         mkdir -p "$b/pe" "$b/unix" "$new/$a-windows" "$new/$a-unix"
         # PE half: the spec's exports (stubs raise EXCEPTION_WINE_STUB, as winebuild's) and winecrt0's unix-call,
         # debug-channel and stub helpers
@@ -247,12 +270,12 @@ if want lsteamclient && stale_lsteamclient; then
              /^[0-9@]/ && $2 == "stub" { n = 3; while ($n ~ /^-/) n++
                          print "void " $n "(void) { __wine_spec_unimplemented_stub(\"lsteamclient.dll\", \"" $n "\"); }" }' "$ls/lsteamclient.spec" >"$b/stubs.c"
         printf '%s\n' $pe $b/stubs.c $wsrc/dlls/winecrt0/unix_lib.c $wsrc/dlls/winecrt0/debug.c $wsrc/dlls/winecrt0/stub.c |
-            lsc_cc "$b/pe" "$mingw-gcc" -O2 -D__WINE_PE_BUILD -D_UCRT $defs -I"$wsrc/include/msvcrt"
-        "$mingw-gcc" -shared -s -static-libgcc -mcrtdll=ucrt -o "$new/$a-windows/lsteamclient.dll" "$b/lsteamclient.def" "$b"/pe/*.o -lntdll -luser32 -lws2_32
+            lsc_cc "$b/pe" "$mingw-gcc" "$OPT_LEVEL" "-march=$march" -fno-lto -D__WINE_PE_BUILD -D_UCRT $defs -I"$wsrc/include/msvcrt"
+        "$mingw-gcc" -shared -s -fno-lto -static-libgcc -mcrtdll=ucrt -o "$new/$a-windows/lsteamclient.dll" "$b/lsteamclient.def" "$b"/pe/*.o -lntdll -luser32 -lws2_32
         # Linux half: libstdc++ and libgcc linked in (no 32-bit libstdc++ on the host needed); Titania's ntdll.so has
         # the Wine unix symbols it uses (src/unixlib.dynlist)
-        printf '%s\n' $ux | lsc_cc "$b/unix" g++ "$m" -O2 -fPIC -DWINE_UNIX_LIB $defs
-        g++ "$m" -shared -s -static-libstdc++ -static-libgcc -o "$new/$a-unix/lsteamclient.so" "$b"/unix/*.o
+        printf '%s\n' $ux | lsc_cc "$b/unix" g++ "$m" "$OPT_LEVEL" "-march=$march" ${lsc_lto_c:+$lsc_lto_c} -fPIC -DWINE_UNIX_LIB $defs
+        g++ "$m" "$OPT_LEVEL" ${lsc_lto_ld:+$lsc_lto_ld} -shared -s -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -o "$new/$a-unix/lsteamclient.so" "$b"/unix/*.o
         # a wrong source split or .def links fine but cannot bridge: check the entry points each half must export
         pex=$("$mingw-objdump" -p "$new/$a-windows/lsteamclient.dll")
         for e in CreateInterface Steam_BGetCallback; do
@@ -285,4 +308,5 @@ if want corelibs; then sh "$top/packaging/corelibs.sh" "$out"; fi
     cat "$work/corelibs/VERSIONS" 2>/dev/null || :
     :
 } >"$out/VERSIONS"
+printf '%s\n' "$TT_BUILD_CONF_SIG" >"$out/.build-conf"
 echo "deps: $(cat "$out/VERSIONS" | tr '\n' ';') in $out"

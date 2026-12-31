@@ -1,0 +1,208 @@
+#!/bin/sh
+# Regression test for build.conf / build.conf.local, packaging/build-conf.sh,
+# packaging/apply-patches.sh, and Makefile LTO/optimization/march wiring.
+set -eu
+
+top=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+T=$(mktemp -d /tmp/titania-buildconf.XXXXXX)
+trap 'rm -rf "$T"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+assert_eq() {
+    if [ "$1" != "$2" ]; then
+        fail "$3: expected '$2', got '$1'"
+    fi
+}
+
+# ---- 1. Syntax check all packaging scripts ----
+for s in packaging/build-conf.sh packaging/apply-patches.sh packaging/deps.sh \
+         packaging/corelibs.sh packaging/ffmpeg.sh packaging/vkd3d.sh packaging/build-pkg.sh; do
+    sh -n "$top/$s" || fail "sh -n failed on $s"
+done
+bash -n "$top/packaging/arch/PKGBUILD" || fail "bash -n failed on PKGBUILD"
+
+# ---- 2. packaging/build-conf.sh precedence, portable mode, validation & tt_lto_flags ----
+cfg=$T/cfg
+mkdir -p "$cfg"
+cp "$top/build.conf" "$cfg/build.conf"
+
+# 2a. Tracked defaults
+out=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 -u TT_BUILD_CONF_PORTABLE \
+    TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"; printf "%s\n" "$TT_BUILD_CONF_SIG"' _ "$top")
+assert_eq "$out" "opt=-O3|lto=none|m64=x86-64|m32=i686" "default build.conf sig"
+
+# 2b. build.conf.local overrides build.conf
+cat >"$cfg/build.conf.local" <<'EOF'
+OPT_LEVEL=-O2
+LTO=auto
+MARCH_X64=x86-64-v3
+MARCH_I386=pentium4
+EOF
+out=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 -u TT_BUILD_CONF_PORTABLE \
+    TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"; printf "%s\n" "$TT_BUILD_CONF_SIG"' _ "$top")
+assert_eq "$out" "opt=-O2|lto=auto|m64=x86-64-v3|m32=pentium4" "build.conf.local override"
+
+# 2c. Env overrides win over build.conf.local
+out=$(env -u MARCH_I386 -u TT_BUILD_CONF_PORTABLE OPT_LEVEL=-Os LTO=full MARCH_X64=x86-64-v2 \
+    TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"; printf "%s\n" "$TT_BUILD_CONF_SIG"' _ "$top")
+assert_eq "$out" "opt=-Os|lto=full|m64=x86-64-v2|m32=pentium4" "env override precedence"
+
+# 2d. Portable mode ignores build.conf.local
+out=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 \
+    TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"; printf "%s\n" "$TT_BUILD_CONF_SIG"' _ "$top")
+assert_eq "$out" "opt=-O3|lto=none|m64=x86-64|m32=i686" "portable mode ignores build.conf.local"
+
+# 2e. Validation failures
+if env OPT_LEVEL=-O9 TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"' _ "$top" 2>/dev/null; then
+    fail "OPT_LEVEL=-O9 should fail"
+fi
+if env LTO=bogus TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"' _ "$top" 2>/dev/null; then
+    fail "LTO=bogus should fail"
+fi
+if env MARCH_X64="x86 64" TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"' _ "$top" 2>/dev/null; then
+    fail "MARCH_X64 with whitespace should fail"
+fi
+if env MARCH_X64="-bad" TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"' _ "$top" 2>/dev/null; then
+    fail "MARCH_X64 starting with '-' should fail"
+fi
+if env MARCH_I386="i686;id" TT_BUILD_CONF_DIR="$cfg" sh -eu -c '. "$1/packaging/build-conf.sh"' _ "$top" 2>/dev/null; then
+    fail "MARCH_I386 with shell metachar should fail"
+fi
+
+# 2f. tt_lto_flags (gcc + clang)
+f=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+    sh -eu -c '. "$1/packaging/build-conf.sh"; tt_lto_flags gcc none' _ "$top")
+assert_eq "$f" "" "gcc LTO=none"
+f=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+    sh -eu -c '. "$1/packaging/build-conf.sh"; tt_lto_flags gcc auto' _ "$top")
+assert_eq "$f" "-flto=auto" "gcc LTO=auto"
+f=$(env -u OPT_LEVEL -u LTO -u MARCH_X64 -u MARCH_I386 TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+    sh -eu -c '. "$1/packaging/build-conf.sh"; tt_lto_flags gcc full' _ "$top")
+assert_eq "$f" "-flto=auto" "gcc LTO=full"
+if env TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+    sh -eu -c '. "$1/packaging/build-conf.sh"; tt_lto_flags gcc thin' _ "$top" 2>/dev/null; then
+    fail "tt_lto_flags gcc thin should fail fast"
+fi
+if command -v clang >/dev/null 2>&1; then
+    f=$(env TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+        sh -eu -c '. "$1/packaging/build-conf.sh"; tt_lto_flags clang thin cflags' _ "$top")
+    assert_eq "$f" "-flto=thin" "clang LTO=thin cflags"
+    f=$(env TT_BUILD_CONF_PORTABLE=1 TT_BUILD_CONF_DIR="$cfg" \
+        sh -eu -c '. "$1/packaging/build-conf.sh"; tt_lto_flags clang full ldflags' _ "$top")
+    case $f in
+        *-flto=full*) ;;
+        *) fail "clang LTO=full ldflags missing -flto=full: $f" ;;
+    esac
+    case $f in
+        *--icf*) fail "clang LTO flags must never include --icf: $f" ;;
+    esac
+fi
+
+# ---- 3. packaging/apply-patches.sh ----
+assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/dxvk")" "none" "empty dxvk series hash"
+assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$top/patches/vkd3d-proton")" "none" "empty vkd3d-proton series hash"
+assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$T/nonexistent")" "none" "missing patch dir hash"
+
+repo=$T/repo
+pdir=$T/patches
+mkdir -p "$repo" "$pdir"
+git -C "$repo" init -q
+git -C "$repo" config user.name "Test"
+git -C "$repo" config user.email "test@example.com"
+printf 'line1\nline2\nline3\n' >"$repo/foo.txt"
+git -C "$repo" add foo.txt
+git -C "$repo" commit -q -m "base"
+
+# Empty / comment-only series is a clean no-op
+printf '# comment\n\n   # indented\n' >"$pdir/series"
+assert_eq "$(sh "$top/packaging/apply-patches.sh" --hash "$pdir")" "none" "comment-only series hash"
+sh "$top/packaging/apply-patches.sh" "$pdir" "$repo"
+[ ! -f "$repo/.titania-patches-applied" ] || fail "empty series must not write stamp"
+
+# Create 2 dependent patches (0002 builds on 0001)
+printf 'line1\nline2-p1\nline3\n' >"$repo/foo.txt"
+git -C "$repo" diff >"$pdir/0001-first.patch"
+git -C "$repo" commit -qam "p1"
+printf 'line1\nline2-p1\nline3-p2\n' >"$repo/foo.txt"
+git -C "$repo" diff >"$pdir/0002-second.patch"
+git -C "$repo" reset -q --hard HEAD~1
+
+cat >"$pdir/series" <<'EOF'
+# test series
+0001-first.patch
+0002-second.patch # inline comment
+EOF
+
+h1=$(sh "$top/packaging/apply-patches.sh" --hash "$pdir")
+[ "$h1" != "none" ] && [ "${#h1}" -eq 64 ] || fail "expected 64-char sha256 hash, got '$h1'"
+
+# --check passes on clean tree without modifying foo.txt
+sh "$top/packaging/apply-patches.sh" --check "$pdir" "$repo"
+grep -qx 'line2' "$repo/foo.txt" || fail "--check modified working tree"
+
+# Apply succeeds, writes stamp, updates file
+sh "$top/packaging/apply-patches.sh" "$pdir" "$repo"
+assert_eq "$(cat "$repo/.titania-patches-applied")" "$h1" "applied stamp matches hash"
+grep -qx 'line3-p2' "$repo/foo.txt" || fail "patch 0002 did not apply"
+
+# Idempotent re-run succeeds
+sh "$top/packaging/apply-patches.sh" "$pdir" "$repo"
+
+# Changing a patch changes --hash, and re-applying against mismatched stamp fails clearly
+printf '\n' >>"$pdir/0002-second.patch"
+h2=$(sh "$top/packaging/apply-patches.sh" --hash "$pdir")
+[ "$h1" != "$h2" ] || fail "hash must change when patch changes"
+if sh "$top/packaging/apply-patches.sh" "$pdir" "$repo" 2>"$T/err.txt"; then
+    fail "mismatched stamp should fail"
+fi
+grep -q 'different patches applied' "$T/err.txt" || fail "missing mismatched stamp error message"
+
+# Conflict prints failing patch path, HEAD SHA, and git am --3way hint
+rm -f "$repo/.titania-patches-applied"
+git -C "$repo" checkout -q -- foo.txt
+printf 'conflict-line1\nconflict-line2\nconflict-line3\n' >"$repo/foo.txt"
+if sh "$top/packaging/apply-patches.sh" "$pdir" "$repo" 2>"$T/conflict.txt"; then
+    fail "conflicting patch should fail"
+fi
+grep -q '0001-first.patch' "$T/conflict.txt" || fail "conflict output missing patch name"
+grep -q 'git -C .* am --3way' "$T/conflict.txt" || fail "conflict output missing rebase hint"
+
+# ---- 4. Makefile -n dry-run flag verification ----
+# Ensure no build.conf.local interference by using a scratch BUILD dir and explicit overrides
+dry_def=$(make -C "$top" -n BUILD="$T/dry-def" OPT_LEVEL=-O3 LTO=none MARCH_X64=x86-64 \
+    "$T/dry-def/sync.o" "$T/dry-def/ntdll.so" "$T/dry-def/wine64-preloader" \
+    "$T/dry-def/hostlibs_stubs.S" "$T/dry-def/titania" 2>&1)
+printf '%s\n' "$dry_def" | grep -F " -o $T/dry-def/sync.o " | grep -q -- '-O3' || fail "default make -n sync.o missing -O3"
+printf '%s\n' "$dry_def" | grep -F " -o $T/dry-def/ntdll.so.tmp " | grep -q -- '-O2 -fno-lto' || fail "default make -n ntdll.so must stay -O2 -fno-lto"
+printf '%s\n' "$dry_def" | grep -F " -o $T/dry-def/wine64-preloader.tmp " | grep -q -- '-O2 -fno-lto' || fail "default make -n preloader must stay -O2 -fno-lto"
+printf '%s\n' "$dry_def" | grep -q -- '-march=x86-64' || fail "default make -n missing -march=x86-64"
+printf '%s\n' "$dry_def" | grep -q -- 'gen/gen_hostlibs.py .* x86_64 nm ' || fail "default make -n should use nm"
+if printf '%s\n' "$dry_def" | grep -q -- '-flto='; then
+    fail "default make -n must not pass -flto="
+fi
+
+dry_lto=$(make -C "$top" -n BUILD="$T/dry-lto" CC=gcc CXX=g++ OPT_LEVEL=-O3 LTO=auto MARCH_X64=x86-64-v3 \
+    "$T/dry-lto/sync.o" "$T/dry-lto/seh.o" "$T/dry-lto/hostlibs.o" "$T/dry-lto/msvcrt_math32.o" "$T/dry-lto/process_suspend.o" \
+    "$T/dry-lto/ntdll.so" "$T/dry-lto/wine64-preloader" "$T/dry-lto/glu/geom.o" \
+    "$T/dry-lto/hostlibs_stubs.S" "$T/dry-lto/titania" 2>&1)
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/sync.o " | grep -q -- '-O3' || fail "LTO sync.o missing -O3"
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/sync.o " | grep -q -- '-march=x86-64-v3' || fail "LTO sync.o missing -march=x86-64-v3"
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/sync.o " | grep -q -- '-flto=auto' || fail "LTO sync.o missing -flto=auto"
+for tu in seh.o hostlibs.o msvcrt_math32.o process_suspend.o glu/geom.o; do
+    printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/$tu " | grep -q -- '-fno-lto' || fail "LTO $tu missing -fno-lto"
+done
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/ntdll.so.tmp " | grep -q -- '-fno-lto' || fail "LTO ntdll.so missing -fno-lto"
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/wine64-preloader.tmp " | grep -q -- '-fno-lto' || fail "LTO preloader missing -fno-lto"
+printf '%s\n' "$dry_lto" | grep -q -- 'gen/gen_hostlibs.py .* x86_64 gcc-nm ' || fail "LTO make -n should use gcc-nm"
+printf '%s\n' "$dry_lto" | grep -F " -o $T/dry-lto/titania.tmp " | grep -q -- '-flto=auto -O3' || fail "LTO link line missing -flto=auto -O3"
+
+# GCC + LTO=thin must fail fast in Makefile
+if make -C "$top" -n BUILD="$T/dry-bad" CC=gcc CXX=g++ LTO=thin "$T/dry-bad/sync.o" >/dev/null 2>&1; then
+    fail "Makefile should reject LTO=thin with gcc"
+fi
+
+# audit-guardrails passes --no-obj when LTO != none
+dry_audit=$(make -C "$top" -n BUILD="$T/dry-lto" CC=gcc CXX=g++ LTO=auto audit-guardrails 2>&1)
+printf '%s\n' "$dry_audit" | grep -q -- 'audit_guardrails.py --no-obj' || fail "audit-guardrails with LTO=auto must pass --no-obj"
+
+echo "TEST_BUILD_CONF_1440 OK"

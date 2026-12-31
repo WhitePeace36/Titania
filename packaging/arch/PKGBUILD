@@ -122,6 +122,8 @@ prepare() {
   git -C subprojects/dxbc-spirv submodule init
   git -C subprojects/dxbc-spirv config submodule.submodules/spirv_headers.url "$srcdir/SPIRV-Headers"
   git -C subprojects/dxbc-spirv -c protocol.file.allow=always submodule update
+  sh "$srcdir/titania/packaging/apply-patches.sh" "$srcdir/titania/patches/dxvk" "$srcdir/dxvk"
+  sh "$srcdir/titania/packaging/apply-patches.sh" "$srcdir/titania/patches/vkd3d-proton" "$srcdir/vkd3d-proton-$_vkd3d_version"
 
   # dxvk-nvapi's submodules likewise; its Vulkan-Headers (e3b1eec0) is in the same repository as DXVK's
   cd "$srcdir/dxvk-nvapi"
@@ -139,6 +141,9 @@ prepare() {
 }
 
 build() {
+  # Load Titania's build.conf (+ optional untracked build.conf.local staged by `make arch`).
+  top="$srcdir/titania" . "$srcdir/titania/packaging/build-conf.sh"
+
   # FFmpeg and prepare()'s libraries first: both runtimes are built against their headers and link its OpenSSL
   rm -rf "$srcdir/deps"
   if [ -n "${TITANIA_LOCAL_DEPS:-}" ]; then
@@ -176,22 +181,33 @@ build() {
   # DXVK: the release build script (strips, x64 + x32); makepkg's CFLAGS are for the host, not mingw
   cd "$srcdir/dxvk"
   rm -rf "$srcdir/dxvk-out"
-  mkdir -p "$srcdir/dxvk-out"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
-    ./package-release.sh "$_dxvk_version-titania" "$srcdir/dxvk-out" --no-package
+  mkdir -p "$srcdir/dxvk-out/64" "$srcdir/dxvk-out/32"
+  env -u CPPFLAGS CFLAGS="$OPT_LEVEL -march=$MARCH_X64 -fno-lto" CXXFLAGS="$OPT_LEVEL -march=$MARCH_X64 -fno-lto" LDFLAGS=-fno-lto \
+    ./package-release.sh "$_dxvk_version-titania" "$srcdir/dxvk-out/64" --no-package --64-only
+  env -u CPPFLAGS CFLAGS="$OPT_LEVEL -march=$MARCH_I386 -fno-lto" CXXFLAGS="$OPT_LEVEL -march=$MARCH_I386 -fno-lto" LDFLAGS=-fno-lto \
+    ./package-release.sh "$_dxvk_version-titania" "$srcdir/dxvk-out/32" --no-package --32-only
 
-  # dxvk-nvapi: its release script (x64 + x32 DLLs, the Vulkan Reflex layer as a host library)
+  # dxvk-nvapi: its release script (x64 + x32 DLLs, the Vulkan Reflex layer as a host library with static libstdc++/libgcc)
   cd "$srcdir/dxvk-nvapi"
   rm -rf "$srcdir/dxvk-nvapi-out"
   mkdir -p "$srcdir/dxvk-nvapi-out"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
+  env -u CPPFLAGS CFLAGS="$OPT_LEVEL -fno-lto" CXXFLAGS="$OPT_LEVEL -fno-lto" \
+    LDFLAGS="-fno-lto -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL" \
     ./package-release.sh "$_dxvk_nvapi_version-titania" "$srcdir/dxvk-nvapi-out"
+  local nv_d
+  nv_d=$(readelf -d "$srcdir/dxvk-nvapi-out/dxvk-nvapi-$_dxvk_nvapi_version-titania/layer/libdxvk_nvapi_vkreflex_layer.so")
+  case $nv_d in
+    *TEXTREL*) echo "PKGBUILD: libdxvk_nvapi_vkreflex_layer.so has text relocations" >&2; return 1 ;;
+    *'libstdc++'*) echo "PKGBUILD: libdxvk_nvapi_vkreflex_layer.so needs libstdc++.so" >&2; return 1 ;;
+    *libgcc_s*) echo "PKGBUILD: libdxvk_nvapi_vkreflex_layer.so needs libgcc_s.so" >&2; return 1 ;;
+  esac
 
   # the layout packaging/install.sh expects (DEPS=...)
   # only these subdirectories: deps/ffmpeg is built into deps/ first (above)
   rm -rf "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton" "$srcdir/deps/dxvk-nvapi" "$srcdir/deps/d7vk"
   mkdir -p "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton" "$srcdir/deps/dxvk-nvapi" "$srcdir/deps/d7vk"
-  for a in x64 x32; do cp -r "$srcdir/dxvk-out/dxvk-$_dxvk_version-titania/$a" "$srcdir/deps/dxvk/$a"; done
+  cp -r "$srcdir/dxvk-out/64/dxvk-$_dxvk_version-titania/x64" "$srcdir/deps/dxvk/x64"
+  cp -r "$srcdir/dxvk-out/32/dxvk-$_dxvk_version-titania/x32" "$srcdir/deps/dxvk/x32"
   for a in x64 x86; do cp -r "$srcdir/vkd3d-proton-$_vkd3d_version/$a" "$srcdir/deps/vkd3d-proton/$a"; done
   for f in x64 x32 layer LICENSE; do cp -r "$srcdir/dxvk-nvapi-out/dxvk-nvapi-$_dxvk_nvapi_version-titania/$f" "$srcdir/deps/dxvk-nvapi/$f"; done
   # d7vk: the release's 32-bit ddraw.dll (makepkg unpacked the zip) and its licence
@@ -203,6 +219,7 @@ build() {
 
   # lsteamclient, vkd3d and the core libraries: built by deps.sh in prepare(), copied above
   cat "$srcdir/script-deps/VERSIONS" >>"$srcdir/deps/VERSIONS"
+  printf '%s\n' "$TT_BUILD_CONF_SIG" >"$srcdir/deps/.build-conf"
 }
 
 package() {

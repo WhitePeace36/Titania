@@ -603,29 +603,28 @@ static void dd_lock_drop(void *v)
         }
     }
 }
+static WINAPI __attribute__((noinline, cold)) void dd_lock_wait_ms(tt::CallMutex *m)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (--tt_nosuspend == 0) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+    }
+    tt::may_end();
+    for (bool got = false; !got; ) {
+        tt::NoStop s;
+        if ((got = m->wait())) tt_nosuspend_enter();
+    }
+}
 struct DdLockGuard {
     tt::CallMutex *m;
     tt::CallEntry entry;
     __attribute__((always_inline)) explicit DdLockGuard(tt::CallMutex *mu) : m(mu), entry(dd_lock_drop)
     {
         tt_nosuspend_enter();
-        if (__builtin_expect(!m->try_lock(), 0)) {
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (--tt_nosuspend == 0) {
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
-            }
-            tt::may_end();
-            for (bool got = false; !got; ) {
-                tt::NoStop s;
-                if ((got = m->wait())) {
-                    tt_nosuspend_enter();
-                    entry.held(m);
-                }
-            }
-        } else {
-            entry.held(m);
-        }
+        if (__builtin_expect(!m->try_lock(), 0))
+            dd_lock_wait_ms(m);
+        entry.held(m);
         entry.mark();
     }
     __attribute__((always_inline)) ~DdLockGuard()

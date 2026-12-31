@@ -185,6 +185,7 @@ HRESULT WINAPI TT_NOSP Factory::QueryInterface(const GUID &iid, void **out)
     };
     return d2d_qi_ms(static_cast<ID2D1Factory8 *>(this), &g, out, k_iids, sizeof(k_iids) / sizeof(k_iids[0]));
 }
+HRESULT WINAPI Multithread::QueryInterface(const GUID &iid, void **out) { return f->QueryInterface(iid, out); }
 
 UINT system_dpi()
 {

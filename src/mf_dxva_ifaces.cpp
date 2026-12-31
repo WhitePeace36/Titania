@@ -110,7 +110,7 @@ static HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
     return S_OK;
 }
 
-static HRESULT bstr_dup_u16(const std::u16string &s, BSTR *out)
+static __attribute__((noinline)) HRESULT bstr_dup_u16(const std::u16string &s, BSTR *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     WCHAR *b = tt_alloc_bstr(s);

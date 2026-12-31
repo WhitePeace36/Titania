@@ -2226,7 +2226,7 @@ public:
             if (n > first) memcpy(ring_, staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
         }
     }
-    HRESULT WINAPI TT_NOSP get_buffer(UINT32 n, BYTE **data)
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) get_buffer(UINT32 n, BYTE **data)
     {
         if (__builtin_expect(!data, 0)) return E_POINTER;
         *data = nullptr;
@@ -2245,7 +2245,7 @@ public:
         *data = p;   /* the program's memory: never under lock_ (a bad pointer must raise an ordinary exception) */
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP release_buffer(UINT32 n, DWORD flags)
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) release_buffer(UINT32 n, DWORD flags)
     {
         ClientGuard l(lock_);
         if (__builtin_expect(gone_fast_ms(), 0)) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
@@ -2340,7 +2340,7 @@ public:
     }
 
     UINT64 frequency() const { return shared_ ? (UINT64)fmt_.rate * fmt_.block : fmt_.rate; }
-    HRESULT WINAPI TT_NOSP position(UINT64 *pos, UINT64 *qpc, bool frames)
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) position(UINT64 *pos, UINT64 *qpc, bool frames)
     {
         UINT64 now, p;
         {
@@ -2738,7 +2738,7 @@ private:
         const RateAt &a = rate_at_[i], &b = rate_at_[i + 1];
         return a.in + (UINT64)((double)(out - a.out) * (double)(b.in - a.in) / (double)(b.out - a.out));
     }
-    UINT64 WINAPI TT_NOSP heard_frames(UINT64 now)
+    UINT64 WINAPI TT_NOSP __attribute__((noinline)) heard_frames(UINT64 now)
     {
         if (!stream_) return 0;
         UINT64 out = stream_->heard(now);
@@ -4924,7 +4924,7 @@ public:
 
 constexpr UINT32 SPATIAL_MAX_DYNAMIC_OBJECTS = 128;
 
-bool WINAPI TT_NOSP spatial_static_pos(UINT32 type, float *x, float *y, float *z)
+bool WINAPI TT_NOSP __attribute__((noinline)) spatial_static_pos(UINT32 type, float *x, float *y, float *z)
 {
     if (!type || (type & (type - 1u)) != 0 || type == AudioObjectType_Dynamic) return false;
     switch (type) {

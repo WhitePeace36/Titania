@@ -10545,6 +10545,7 @@ run "test_h57_p0_dlk_1440 (Hunt 57 P0/P1 H57-DLK-01..06: winmm_timer/mci, dcomp 
 run "test_h57_dlk_tail_1440 (Hunt 57 DLK/Unwind tail: H57-DLK-07 midi/rnr rollback, H57-DLK-08 xaudio2/dsound/mfengine chained-SEH destroy, H57-DLK-10 wsi_present_guard, H57-DLK-11 dns/wave/dcomp/pipe/mft)" "TEST_H57_DLK_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h57_dlk_tail_1440.exe
 run "test_h57_av_lim_tail_1440 (Hunt 57 H57-AV-02/03/04 & H57-LIM-02/03 tail: TOCTOU snapshots, GDI+/COM/LSA/MF/DShow bad *out, >64 D2D1/MSXML nesting, dynamic DllPath/getline)" "TEST_H57_AV_LIM_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h57_av_lim_tail_1440.exe
 run "test_sib_fiber_tls_core_1440 (sib-fiber-tls-undo Wave 1: P0-D tt_unwind_locks + util/fiber_tls.h, 13 P0-A sites, H57-DLK-09 crypt_sip)" "TEST_SIB_FIBER_TLS_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_fiber_tls_core_1440.exe
+[ "$B" = build ] && run "test_build_conf_1440 (build.conf + build-conf.sh + apply-patches.sh + Makefile LTO/flags)" "TEST_BUILD_CONF_1440 OK" sh ../../tests/test_build_conf_1440.sh
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

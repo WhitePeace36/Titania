@@ -104,7 +104,10 @@ tests/affected.map      NONE
 tests/ci_annotate.py    NONE
 tests/ci_skip.list      NONE
 tests/par_run.py        ^parallel test runner
-packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk|lsteamclient_bundled|self_contained)
+packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk|lsteamclient_bundled|self_contained|test_build_conf_1440)
+patches/*               ^test_build_conf_1440
+build.conf              ^test_build_conf_1440
+tests/test_build_conf_1440.sh ^test_build_conf_1440
 # ICU and libxml2 loading (Titania's own copy first): their users and the deps/ check
 src/hostlibs.cpp        ^(self_contained|icu|conf_nls_comctl_gl_1437|wave_1085_wine_conf_nls_locale|codepage|msxml|webservices|kernelbase_nls_549|kernel32_nls_cal_551|wave_833)\b
 # Proton/bundled components (DXVK, VKD3D-Proton, dxvk-nvapi): the loader and environment tests

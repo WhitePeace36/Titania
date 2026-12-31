@@ -60,7 +60,7 @@ static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 }
 bool tt_user32::lock_from_warp;   /* pointer lock started by SetCursorPos while hidden (cleared on ClipCursor(NULL), cursor shown, or focus loss) */
 extern uint32_t tt_user32_system_cursor_hidden;
-static inline bool cursor_hidden(void)
+static inline WINAPI bool cursor_hidden(void)
 {
     return __atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE) < 0 ||
            __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0 ||
@@ -1166,7 +1166,7 @@ static void shm_cur_write(LONG x, LONG y)
     if (next == 0) next = __atomic_add_fetch(&t->cur_seq, 1u, __ATOMIC_RELEASE); /* reserve 0 for never-written */
     __atomic_store_n(&local_cur_seq, next, __ATOMIC_RELEASE);
 }
-static inline bool shm_cur_matches(LONG x, LONG y)
+static inline WINAPI bool shm_cur_matches(LONG x, LONG y)
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return true;

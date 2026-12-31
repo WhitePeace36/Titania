@@ -66,7 +66,7 @@ static inline const void *tt_ntb_caller(const void *ra)
 /* Export n (tt_##n) as tt_ntb_##n (TT_XNT): straight to tt_##n while ntdll is unpatched, else through tt_ntb_bridge.
  * At most 8 arguments. */
 #define TT_NT_BRIDGE(n)                                                                                         \
-    extern "C" void *const tt_ntb_##n##_impl = (void *)tt_##n;                                                \
+    extern "C" __attribute__((used)) void *const tt_ntb_##n##_impl = (void *)tt_##n;                            \
     extern "C" void tt_ntb_##n(void);                                                                          \
     __asm__(".pushsection .text\n\t.globl tt_ntb_" #n "\n\t.type tt_ntb_" #n ", @function\ntt_ntb_" #n ":\n\t" \
             ".cfi_startproc\n\tcmpb $0, tt_ntdll_patched(%rip)\n\tjne 1f\n\tjmp *tt_ntb_" #n "_impl(%rip)\n"    \

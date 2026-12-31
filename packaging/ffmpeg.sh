@@ -28,6 +28,8 @@
 # does not help): only for testing a later release. x86_64 code is position-independent: inline asm always, the
 # nasm SIMD code when nasm is on PATH (FFMPEG_X86ASM=0: never); FFmpeg and x264 dropped yasm.
 set -euf   # -f: the decoder lists hold patterns for configure (pcm_*), not file globs
+top=$(cd "$(dirname "$0")/.." && pwd)
+. "$top/packaging/build-conf.sh"
 src=$1
 out=$2
 x264=${3:?usage: ffmpeg.sh SRCDIR OUTDIR X264DIR [i386|x86_64|all]}
@@ -60,10 +62,15 @@ check() {
 build() {
     a=$1
     case $a in
-        i386) host=i686-pc-linux-gnu m=-m32 ffarch=x86_32 asm=${FFMPEG_X86ASM:-0} ;;
-        x86_64) host=x86_64-pc-linux-gnu m= ffarch=x86_64 asm=${FFMPEG_X86ASM:-auto}
+        i386) host=i686-pc-linux-gnu m=-m32 march=$MARCH_I386 ffarch=x86_32 asm=${FFMPEG_X86ASM:-0} ;;
+        x86_64) host=x86_64-pc-linux-gnu m= march=$MARCH_X64 ffarch=x86_64 asm=${FFMPEG_X86ASM:-auto}
             [ "$asm" = auto ] && { asm=0; command -v nasm >/dev/null && asm=1 || echo "ffmpeg.sh: no nasm, x86_64 without SIMD asm" >&2; } ;;
     esac
+    # Keep FFmpeg/x264's own -O3 on default -O2; honor explicit non-default low/size levels; always -fno-lto.
+    ff_opt=
+    case $OPT_LEVEL in -O0|-O1|-Os|-Oz) ff_opt=" $OPT_LEVEL" ;; esac
+    ff_cflags="${m:+$m }-march=$march${ff_opt} -fno-lto"
+    ff_ldflags="${m:+$m }-fno-lto -static-libgcc -Wl,--as-needed"
     b=$out/.build-$a
     rm -rf "$b"
     mkdir -p "$b/x264" "$b/ffmpeg"
@@ -73,7 +80,7 @@ build() {
     set -- --disable-asm
     [ "$asm" = 1 ] && set --
     (cd "$b/x264" && env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS CC="${CC:-gcc}" "$x264/configure" --prefix="$b/x264-inst" \
-        --host=$host ${m:+--extra-cflags=$m --extra-ldflags=$m} --enable-static --enable-pic --disable-cli \
+        --host=$host --extra-cflags="$ff_cflags" --extra-ldflags="${m:+$m }-fno-lto" --enable-static --enable-pic --disable-cli \
         --disable-opencl --disable-lavf --disable-swscale --disable-ffms --disable-gpac --disable-lsmash --disable-avs \
         --bit-depth=8 "$@" &&
      env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS nice -n 10 make -j"${JOBS:-4}" && make install-lib-static) >"$out/x264-$a.log" 2>&1 \
@@ -90,7 +97,8 @@ build() {
     cd "$b/ffmpeg"
     env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS PKG_CONFIG_PATH="$b/x264-inst/lib/pkgconfig" PKG_CONFIG_LIBDIR="$b/x264-inst/lib/pkgconfig" \
         "$src/configure" --prefix=/usr --arch=$ffarch --target-os=linux --cc="${CC:-gcc}${m:+ $m}" \
-        --extra-ldflags="${m:+$m }"'-Wl,-rpath,\\\$\$\$\$ORIGIN' \
+        --extra-cflags="$ff_cflags" \
+        --extra-ldflags="$ff_ldflags "'-Wl,-rpath,\\\$\$\$\$ORIGIN' \
         --enable-gpl --enable-libx264 --pkg-config-flags=--static \
         --enable-shared --disable-static --enable-pic --disable-debug --disable-doc --disable-programs \
         --disable-autodetect --disable-everything --disable-network --disable-avdevice --disable-avfilter \
@@ -110,6 +118,7 @@ build() {
         cp -L "$b/inst/usr/lib/lib$l.so" "$out/$a/$so"
         strip --strip-unneeded "$out/$a/$so"
         ! readelf -d "$out/$a/$so" | grep -q TEXTREL || { echo "ffmpeg.sh: $so ($a) has text relocations" >&2; exit 1; }
+        ! readelf -d "$out/$a/$so" | grep -q libgcc_s || { echo "ffmpeg.sh: $so ($a) needs libgcc_s.so" >&2; exit 1; }
         readelf -d "$out/$a/$so" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || { echo "ffmpeg.sh: $so ($a) has no RUNPATH \$ORIGIN" >&2; exit 1; }
     done
     # one include/ serves both arches: the arches' headers (avconfig.h included) must match

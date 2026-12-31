@@ -5514,7 +5514,7 @@ static WINAPI TT_NOSP LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *c
     iocp_oref_drop(o);
     return r < 0 ? (LONG)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */ : 0;
 }
-static WINAPI TT_NOSP LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
+static WINAPI TT_NOSP __attribute__((noinline)) LONG iocp_set_ex_body(HANDLE h, HANDLE reserve_h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
 {
     tt_object *o = NULL;
     if (LONG err = iocp_ref_ms(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, &o)) return err;
@@ -5528,6 +5528,11 @@ static WINAPI TT_NOSP LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, UL
     int r = iocp_post_wcp_ms(o, key, ctx, (DWORD)status, info, 0);
     iocp_oref_drop(o);
     return r < 0 ? (LONG)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */ : 0;
+}
+static WINAPI TT_NOSP LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
+{
+    if (__builtin_expect(iocp_pseudo_handle(h, true), 0)) return (LONG)0xC0000024;
+    return iocp_set_ex_body(h, reserve_h, key, ctx, status, info);
 }
 static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {

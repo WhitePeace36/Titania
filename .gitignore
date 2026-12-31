@@ -12,3 +12,4 @@ deps/
 .claude/worktrees/
 .claude/settings.local.json
 compile_commands.json
+build.conf.local

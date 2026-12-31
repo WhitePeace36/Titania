@@ -622,7 +622,7 @@ WINAPI TT_NOSP void put_bits(uint8_t *b, ULONG blen, uint32_t bit, uint32_t n, u
         if ((v >> i) & 1) b[pos / 8] |= m; else b[pos / 8] &= (uint8_t)~m;
     }
 }
-WINAPI TT_NOSP void copy_bits(uint8_t *dst, ULONG dlen, uint32_t dbit, const uint8_t *src, ULONG slen, uint32_t sbit, uint32_t n)
+WINAPI TT_NOSP __attribute__((noinline)) void copy_bits(uint8_t *dst, ULONG dlen, uint32_t dbit, const uint8_t *src, ULONG slen, uint32_t sbit, uint32_t n)
 {
     uint64_t max_d = (uint64_t)dlen * 8, max_s = (uint64_t)slen * 8;
     for (uint32_t i = 0; i < n; i++) {

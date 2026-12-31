@@ -22,6 +22,7 @@ SPIRV_URL=https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/$SPIRV
 SPIRV_SHA256=1c47ca6342ebe86f57b46b8dbeb266fa655a1ca8e10d07e45370ff2d9c36312e
 
 top=$(cd "$(dirname "$0")/.." && pwd)
+. "$top/packaging/build-conf.sh"
 out=${1:-$top/deps}
 arches=${2:-all}
 case $arches in all) arches='x64 x86' ;; x64|x86) ;; *) echo "usage: vkd3d.sh [OUTDIR] [x64|x86|all]" >&2; exit 1 ;; esac
@@ -30,7 +31,7 @@ out=$(cd "$out" && pwd)
 work=${WORKDIR:-$out/.work}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
-stamp="$VKD3D_SHA256 spirv=$SPIRV_SHA256 $(sha256sum <"$0" | cut -d' ' -f1)"
+stamp="$VKD3D_SHA256 spirv=$SPIRV_SHA256 $(sha256sum <"$0" | cut -d' ' -f1) $TT_BUILD_CONF_SIG"
 
 fetch() {   # URL SHA256 FILE
     [ -f "$3" ] || { curl -sSfL -o "$3.part" "$1" && mv -f "$3.part" "$3"; } \
@@ -60,7 +61,12 @@ printf '%s\n' 'package JSON; use JSON::PP (); our @ISA = ("JSON::PP");' \
     'sub import { shift; unshift @_, "JSON::PP"; goto &{JSON::PP->can("import")} }' '1;' >"$work/perl5lib/JSON.pm"
 
 for a in $todo; do
-    case $a in x64) set -- CC="${CC:-gcc}" ;; x86) set -- --host=i686-linux-gnu CC="${CC:-gcc} -m32" ;; esac
+    case $a in
+        x64) cc="${CC:-gcc}" march=$MARCH_X64; set -- CC="$cc" ;;
+        x86) cc="${CC:-gcc} -m32" march=$MARCH_I386; set -- --host=i686-linux-gnu CC="$cc" ;;
+    esac
+    lto_c=$(tt_lto_flags "$cc" "$LTO" cflags)
+    lto_ld=$(tt_lto_flags "$cc" "$LTO" ldflags)
     b=$work/vkd3d-build-$a
     log=$work/vkd3d-$a.log
     rm -rf "$b" "$work/vkd3d-new-$a"
@@ -72,7 +78,8 @@ for a in $todo; do
         PERL5LIB="$work/perl5lib${PERL5LIB:+:$PERL5LIB}" \
         nice -n 10 "$src/configure" --prefix=/usr --libdir=/usr/lib --disable-static --disable-tests --disable-demos --disable-doxygen-doc \
         --without-spirv-tools --without-ncurses --without-xcb --without-opengl "$@" \
-        CFLAGS=-O2 SONAME_LIBVULKAN=libvulkan.so.1 LDFLAGS='-Wl,-rpath,\$$ORIGIN' \
+        CFLAGS="$OPT_LEVEL -march=$march${lto_c:+ $lto_c}" SONAME_LIBVULKAN=libvulkan.so.1 \
+        LDFLAGS="${lto_ld:+$lto_ld }-static-libgcc -Wl,--as-needed -Wl,-rpath,\$$ORIGIN" \
         CPPFLAGS="-I$top/third_party/vulkan -I$spirv/include -DVKD3D_NO_DEBUG_MESSAGES" &&
      env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS PERL5LIB="$work/perl5lib${PERL5LIB:+:$PERL5LIB}" \
         nice -n 10 make -j"${JOBS:-4}" &&
@@ -85,6 +92,7 @@ for a in $todo; do
         cp -L "$b/inst/usr/lib/lib$l.so" "$f"
         strip --strip-unneeded "$f"
         ! readelf -d "$f" | grep -q TEXTREL || { echo "vkd3d.sh: $so has text relocations" >&2; exit 1; }
+        ! readelf -d "$f" | grep -q libgcc_s || { echo "vkd3d.sh: $so needs libgcc_s.so" >&2; exit 1; }
         readelf -d "$f" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || { echo "vkd3d.sh: $so has no RUNPATH \$ORIGIN" >&2; exit 1; }
     done
     for s in D3DCompile D3DCompile2 D3DDisassemble; do

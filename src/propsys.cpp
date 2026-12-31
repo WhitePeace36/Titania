@@ -2770,7 +2770,7 @@ static WINAPI HRESULT tt_PropVariantToString(const PROPVARIANT *ppropvar, WCHAR 
     return HRESULT_INSUFFICIENT_BUFFER_;
 }
 
-static WINAPI HRESULT tt_PropVariantToStringAlloc(const PROPVARIANT *ppropvar, WCHAR **ppszOut)
+static WINAPI __attribute__((noinline)) HRESULT tt_PropVariantToStringAlloc(const PROPVARIANT *ppropvar, WCHAR **ppszOut)
 {
     if (!ppszOut || !tt_poke(ppszOut, (WCHAR *)nullptr)) return E_POINTER_;
     if (!ppropvar) return E_INVALIDARG_;
