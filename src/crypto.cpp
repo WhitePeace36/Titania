@@ -2960,23 +2960,97 @@ bool mem_crypt_subkeys(mem_crypt_key &k)
     return ok;
 }
 
-bool mem_crypt_scope_key(ULONG flags, mem_crypt_key &k)
+struct TlsCipherCtx {
+    EVP_CIPHER_CTX *ctx = nullptr;
+    ~TlsCipherCtx() {
+        EVP_CIPHER_CTX *c = ctx;
+        ctx = nullptr;
+        if (c) EVP_CIPHER_CTX_free(c);
+    }
+};
+thread_local TlsCipherCtx g_tls_cipher_ctx;
+
+EVP_CIPHER_CTX *tls_cipher_ctx_get()
 {
-    struct proc_key { mem_crypt_key k; bool ok; };
-    static const proc_key same_proc = [] {
-        proc_key r{};
-        r.ok = (tt_getrandom_full(r.k.key, sizeof r.k.key, 0) || RAND_bytes(r.k.key, (int)sizeof r.k.key) == 1) &&
-               mem_crypt_subkeys(r.k);
-        return r;
-    }();
-    if (flags == 0) { k = same_proc.k; return same_proc.ok; }
-    unsigned char base[32]; unsigned l = 32;
-    if (!tt_dpapi_key(base, false)) return false;
-    const char *label = flags == 1 ? "RtlEncryptMemory cross-process" : flags == 2 ? "RtlEncryptMemory same-logon"
-                                                                                    : "RtlEncryptMemory for-system";
-    bool ok = HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), k.key, &l) != nullptr;
-    OPENSSL_cleanse(base, sizeof base);
-    return ok && mem_crypt_subkeys(k);   /* the caller cleanses k either way */
+    EVP_CIPHER_CTX *c = g_tls_cipher_ctx.ctx;
+    if (!c) {
+        c = EVP_CIPHER_CTX_new();
+        if (!c) { ERR_clear_error(); return nullptr; }
+        g_tls_cipher_ctx.ctx = c;
+    }
+    return c;
+}
+
+void tls_cipher_ctx_drop()
+{
+    EVP_CIPHER_CTX *c = g_tls_cipher_ctx.ctx;
+    g_tls_cipher_ctx.ctx = nullptr;
+    if (c) EVP_CIPHER_CTX_free(c);
+    ERR_clear_error();
+}
+
+struct mem_crypt_slot {
+    std::atomic<uint8_t> ready{0};
+    mem_crypt_key k{};
+};
+mem_crypt_slot mem_crypt_keys[4];
+pthread_mutex_t mem_crypt_keys_mu = PTHREAD_MUTEX_INITIALIZER;
+std::atomic<EVP_CIPHER *> mem_crypt_des3_ptr{nullptr};
+pthread_mutex_t mem_crypt_des3_mu = PTHREAD_MUTEX_INITIALIZER;
+
+__attribute__((noinline, cold)) EVP_CIPHER *mem_crypt_des3_init_cold()
+{
+    tt::ScopedLock lk(mem_crypt_des3_mu);
+    EVP_CIPHER *c = mem_crypt_des3_ptr.load(std::memory_order_relaxed);
+    if (!c) {
+        /* 3DES-CBC is in OpenSSL's default provider; cipher_fetch falls back to the legacy one should that change */
+        c = cr::cipher_fetch("DES-EDE3-CBC");
+        if (c) mem_crypt_des3_ptr.store(c, std::memory_order_release);
+    }
+    return c;
+}
+
+__attribute__((noinline, cold)) const mem_crypt_key *mem_crypt_scope_key_init_cold(unsigned slot)
+{
+    tt::ScopedLock lk(mem_crypt_keys_mu);
+    mem_crypt_slot &s = mem_crypt_keys[slot];
+    if (s.ready.load(std::memory_order_relaxed)) return &s.k;
+    mem_crypt_key tmp{};
+    bool ok = false;
+    if (slot == 0) {
+        ok = (tt_getrandom_full(tmp.key, sizeof tmp.key, 0) || RAND_bytes(tmp.key, (int)sizeof tmp.key) == 1) &&
+             mem_crypt_subkeys(tmp);
+    } else {
+        unsigned char base[32]; unsigned l = 32;
+        if (tt_dpapi_key(base, false)) {
+            static const char *const labels[3] = {
+                "RtlEncryptMemory cross-process",
+                "RtlEncryptMemory same-logon",
+                "RtlEncryptMemory for-system",
+            };
+            const char *label = labels[slot - 1];
+            ok = HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), tmp.key, &l) != nullptr &&
+                 l == 32 && mem_crypt_subkeys(tmp);
+            OPENSSL_cleanse(base, sizeof base);
+        }
+    }
+    if (!ok) {
+        OPENSSL_cleanse(&tmp, sizeof tmp);
+        ERR_clear_error();
+        return nullptr;
+    }
+    s.k = tmp;
+    OPENSSL_cleanse(&tmp, sizeof tmp);
+    s.ready.store(1, std::memory_order_release);
+    return &s.k;
+}
+
+const mem_crypt_key *mem_crypt_scope_key(ULONG flags)
+{
+    unsigned slot = flags == 0 ? 0u : flags == 1 ? 1u : flags == 2 ? 2u : 3u;
+    mem_crypt_slot &s = mem_crypt_keys[slot];
+    if (__builtin_expect(s.ready.load(std::memory_order_acquire) != 0, 1)) return &s.k;
+    return mem_crypt_scope_key_init_cold(slot);
 }
 
 static WINAPI __attribute__((noinline)) NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
@@ -2986,31 +3060,35 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ mem_crypt_run(void *memory, UL
     if (!length || (length & 7u) != 0) return ST_INVALID_PARAMETER;   /* nothing to encrypt: Win11 26100 STATUS_INVALID_PARAMETER */
     if (!memory || !tt_mem_writable(memory, length)) return ST_ACCESS_VIOLATION_;
 
-    /* 3DES-CBC is in OpenSSL's default provider; cipher_fetch falls back to the legacy one should that change */
-    static EVP_CIPHER *const des3 = cr::cipher_fetch("DES-EDE3-CBC");
     bool aes = (length & 15u) == 0;
-    if (!aes && !des3) return ST_UNSUCCESSFUL;
-    mem_crypt_key k{};
-    if (!mem_crypt_scope_key(flags, k)) { OPENSSL_cleanse(&k, sizeof k); return ST_ACCESS_DENIED_; }
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) { OPENSSL_cleanse(&k, sizeof k); return ST_NO_MEMORY; }
-    bool ok = EVP_CipherInit_ex2(ctx, aes ? EVP_aes_256_cbc() : des3, aes ? k.key : k.des, k.iv, enc ? 1 : 0, nullptr) == 1 &&
+    const EVP_CIPHER *cipher = EVP_aes_256_cbc();
+    if (!aes) {
+        EVP_CIPHER *des3 = mem_crypt_des3_ptr.load(std::memory_order_acquire);
+        if (__builtin_expect(!des3, 0)) des3 = mem_crypt_des3_init_cold();
+        if (!des3) return ST_UNSUCCESSFUL;
+        cipher = des3;
+    }
+    const mem_crypt_key *k = mem_crypt_scope_key(flags);
+    if (!k) return ST_ACCESS_DENIED_;
+    EVP_CIPHER_CTX *ctx = tls_cipher_ctx_get();
+    if (!ctx) return ST_NO_MEMORY;
+    bool ok = EVP_CipherInit_ex2(ctx, cipher, aes ? k->key : k->des, k->iv, enc ? 1 : 0, nullptr) == 1 &&
               EVP_CIPHER_CTX_set_padding(ctx, 0) == 1;
-    OPENSSL_cleanse(&k, sizeof k);
     BYTE *p = (BYTE *)memory;
     BYTE buf[2048];   /* a multiple of both block sizes: CBC chains across chunks */
     ULONG off = 0;
+    size_t high_water = 0;
     while (ok && off < length) {
         ULONG chunk = length - off;
         if (chunk > sizeof buf) chunk = (ULONG)sizeof buf;
+        if ((size_t)chunk > high_water) high_water = (size_t)chunk;
         int outl = 0;
         ok = EVP_CipherUpdate(ctx, buf, &outl, p + off, (int)chunk) == 1 && (ULONG)outl == chunk;
         if (ok) memcpy(p + off, buf, chunk);
         off += chunk;
     }
-    explicit_bzero(buf, sizeof buf);
-    EVP_CIPHER_CTX_free(ctx);
-    if (!ok) { ERR_clear_error(); return ST_UNSUCCESSFUL; }
+    if (high_water) explicit_bzero(buf, high_water);
+    if (!ok) { tls_cipher_ctx_drop(); return ST_UNSUCCESSFUL; }
     return ST_OK;
 }
 } // namespace
@@ -3299,10 +3377,23 @@ struct MultiHashTable {
     std::atomic<uintptr_t> seq{0x1000u};
     std::unordered_map<void *, std::shared_ptr<cng_multihash>> map;
 };
-static MultiHashTable &mh_table()
+alignas(MultiHashTable) unsigned char mh_table_buf[sizeof(MultiHashTable)];
+pthread_mutex_t mh_table_init_mu = PTHREAD_MUTEX_INITIALIZER;
+std::atomic<MultiHashTable *> mh_table_ptr{nullptr};
+static WINAPI __attribute__((noinline, cold)) MultiHashTable *mh_table_init_cold()
 {
-    alignas(MultiHashTable) static unsigned char buf[sizeof(MultiHashTable)];
-    static MultiHashTable *t = new (buf) MultiHashTable();
+    tt::ScopedLock lk(mh_table_init_mu);
+    MultiHashTable *t = mh_table_ptr.load(std::memory_order_relaxed);
+    if (!t) {
+        t = new (mh_table_buf) MultiHashTable();
+        mh_table_ptr.store(t, std::memory_order_release);
+    }
+    return t;
+}
+static inline __attribute__((always_inline)) MultiHashTable &mh_table()
+{
+    MultiHashTable *t = mh_table_ptr.load(std::memory_order_acquire);
+    if (__builtin_expect(!t, 0)) t = mh_table_init_cold();
     return *t;
 }
 } // namespace
@@ -3360,11 +3451,10 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_process_multi_ops_ms(vo
     if (cbOperations > 0 && (!pOperations || !tt_mem_readable(pOperations, cbOperations))) return ST_INVALID_PARAMETER;
 
     std::shared_ptr<cng_multihash> mh;
-    {
-        auto &t = mh_table();
-        tt::ScopedLock lk(t.mu);
-        auto it = t.map.find(hHash);
-        if (it != t.map.end()) mh = it->second;
+    if (MultiHashTable *tp = mh_table_ptr.load(std::memory_order_acquire)) {
+        tt::ScopedLock lk(tp->mu);
+        auto it = tp->map.find(hHash);
+        if (it != tp->map.end()) mh = it->second;
     }
     if (!mh) return ST_INVALID_HANDLE;
 
@@ -3415,13 +3505,12 @@ static WINAPI TT_NOSP NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULO
 static WINAPI __attribute__((noinline, cold)) NTSTATUS_ bcrypt_destroy_multihash_ms(void *h)
 {
     std::shared_ptr<cng_multihash> mh;
-    {
-        auto &t = mh_table();
-        tt::ScopedLock lk(t.mu);
-        auto it = t.map.find(h);
-        if (it != t.map.end()) {
+    if (MultiHashTable *tp = mh_table_ptr.load(std::memory_order_acquire)) {
+        tt::ScopedLock lk(tp->mu);
+        auto it = tp->map.find(h);
+        if (it != tp->map.end()) {
             mh = std::move(it->second);
-            t.map.erase(it);
+            tp->map.erase(it);
         }
     }
     return mh ? ST_OK : ST_INVALID_HANDLE;
@@ -4180,7 +4269,7 @@ static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, c
             ct_dst = ct_heap;
         }
     }
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *ctx = tls_cipher_ctx_get();
     if (!ctx) {
         free(ct_heap);
         OPENSSL_cleanse(key32, sizeof key32);
@@ -4204,9 +4293,9 @@ static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, c
         if (ok) out_total += (uint64_t)out2;
     }
     if (ok) ok = out_total == (uint64_t)cbPlain && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
-    EVP_CIPHER_CTX_free(ctx);
     OPENSSL_cleanse(key32, sizeof key32);
     if (!ok) {
+        tls_cipher_ctx_drop();
         if (overlap) OPENSSL_cleanse(ct_dst, cbPlain);
         free(ct_heap);
         return NTE_BAD_DATA___;
@@ -4253,7 +4342,7 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
         if (!pt_heap) { OPENSSL_cleanse(key32, sizeof key32); return NTE_NO_MEMORY__; }
         pt_dst = pt_heap;
     }
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *ctx = tls_cipher_ctx_get();
     if (!ctx) { free(pt_heap); OPENSSL_cleanse(key32, sizeof key32); return NTE_NO_MEMORY__; }
     uint64_t out_total = 0;
     int out2 = 0;
@@ -4275,9 +4364,9 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
              EVP_DecryptFinal_ex(ctx, pt_dst + out_total, &out2) == 1 && out2 >= 0;
         if (ok) out_total += (uint64_t)out2;
     }
-    EVP_CIPHER_CTX_free(ctx);
     OPENSSL_cleanse(key32, sizeof key32);
     if (!ok || out_total > (uint64_t)pt_len) {
+        tls_cipher_ctx_drop();
         if (pt_len) OPENSSL_cleanse(pt_dst, pt_len);
         free(pt_heap);
         return NTE_BAD_DATA___;

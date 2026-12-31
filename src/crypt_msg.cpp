@@ -862,10 +862,11 @@ static bool dpapi_gcm_feed_guest(EVP_CIPHER_CTX *c, bool enc, BYTE *dst, const B
                                  size_t len, size_t *out_written, bool *faulted)
 {
     BYTE chunk[8192];
-    size_t off = 0, w = 0;
+    size_t off = 0, w = 0, high_water = 0;
     bool ok = true;
     while (off < len) {
         size_t take = (len - off) > sizeof chunk ? sizeof chunk : (len - off);
+        if (take > high_water) high_water = take;
         if (!tt_peek_copy(chunk, guest_src + off, take)) {
             if (faulted) *faulted = true;
             ok = false;
@@ -881,7 +882,7 @@ static bool dpapi_gcm_feed_guest(EVP_CIPHER_CTX *c, bool enc, BYTE *dst, const B
         if (dst && l > 0) w += (size_t)l;
         off += take;
     }
-    OPENSSL_cleanse(chunk, sizeof chunk);
+    if (high_water) OPENSSL_cleanse(chunk, high_water);
     if (out_written) *out_written = w;
     return ok;
 }

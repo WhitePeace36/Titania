@@ -117,7 +117,11 @@ cng_obj *obj_get_any(void *h, DWORD *magic_out)
     *magic_out = m;
     return o;
 }
-template <class T> void obj_put(T *o) { if (o && !o->immortal && o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; }
+template <class T> static WINAPI __attribute__((noinline, cold)) void obj_put_destroy_ms(T *o) { delete o; }
+template <class T> static inline __attribute__((always_inline)) void obj_put(T *o)
+{
+    if (o && !o->immortal && o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) obj_put_destroy_ms(o);
+}
 template <class T> void obj_ref(T *o) { if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed); }
 /* destroys the handle: only the first destroy of a live object succeeds */
 template <class T> bool obj_destroy(void *h, DWORD magic)
@@ -363,7 +367,7 @@ cng_alg *pseudo_alg(uintptr_t v)
     return pseudo_defs[v >> 4].v == v ? pseudo_algs[v >> 4] : nullptr;
 }
 /* an algorithm handle: an opened provider or a pseudo-handle (no reference needed for those) */
-WINAPI cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg>(h, MAGIC_ALG); }
+static WINAPI TT_NOSP __attribute__((noinline)) cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg>(h, MAGIC_ALG); }
 
 /* ---- legacy algorithms: OpenSSL's legacy provider in a private library context, loaded on first need */
 const EVP_MD *md_of(int h)
@@ -735,7 +739,7 @@ static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { BYTE z = FALSE; if (!on || !tt_mem_writable(on, sizeof *on) || !tt_poke_copy(on, &z, sizeof z)) return ST_INVALID_PARAMETER; return ST_OK; }
 
-static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
     if (a->d->cls != CLS_HASH) return ST_NOT_SUPPORTED;
     if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)nullptr)) return ST_INVALID_PARAMETER;
@@ -759,7 +763,7 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     if (!h->start()) { obj_put(h); return ST_NOT_SUPPORTED; }   /* never delete directly: a stale handle may hold a reference */
     return publish_out(h, MAGIC_HASH, out);
 }
-static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_hash_ms(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS_ bcrypt_create_hash_ms(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
     if (out && tt_mem_writable(out, sizeof(void *))) tt_poke(out, (void *)nullptr);
     cng_alg *a = alg_get(alg);

@@ -26,11 +26,11 @@ static void trace_sym(const char *what, cng_key *k, ULONG cbin, void *pad, ULONG
              k->d->name, mode_name(k->mode), (unsigned)k->key.size() * 8, cbin, cbout, cbiv,
              ai ? ai->cbNonce : 0, ai ? ai->cbAuthData : 0, ai ? ai->cbTag : 0, ai ? ai->dwFlags : 0, flags, (unsigned)st, res ? *res : 0);
 }
-static __attribute__((noinline, cold)) void trace_encrypt_pre_cold(const BYTE *in, ULONG cbin, const BYTE *out)
+static WINAPI __attribute__((noinline, cold)) void trace_encrypt_pre_cold(const BYTE *in, ULONG cbin, const BYTE *out)
 {
     if (in && out && (!cbin || tt_mem_readable(in, cbin))) trace_shape("BCryptEncrypt", in, cbin);
 }
-static __attribute__((noinline, cold)) void trace_crypt_post_cold(bool enc, cng_key *k, ULONG cbin, void *pad, ULONG cbiv, BYTE *out, ULONG cbout, ULONG flags, NTSTATUS_ st, ULONG *res)
+static WINAPI __attribute__((noinline, cold)) void trace_crypt_post_cold(bool enc, cng_key *k, ULONG cbin, void *pad, ULONG cbiv, BYTE *out, ULONG cbout, ULONG flags, NTSTATUS_ st, ULONG *res)
 {
     trace_sym(enc ? "BCryptEncrypt" : "BCryptDecrypt", k, cbin, pad, cbiv, cbout, flags, st, res);
     if (!enc && tt_debug > 2 && !st && out && res) trace_shape("BCryptDecrypt", out, *res);
@@ -59,7 +59,15 @@ static inline bool peek_prop_name(const WCHAR *prop, WCHAR out[256], size_t *len
     if (len_out) *len_out = 256 + extra;
     return true;
 }
-static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_crypt_ms(bool enc, void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ sym_crypt_ms(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    return sym_crypt(k, enc, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
+}
+static WINAPI __attribute__((noinline)) NTSTATUS_ rsa_crypt_ms(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    return rsa_crypt(k, enc, in, cbin, pad, out, cbout, res, flags);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS_ bcrypt_crypt_ms(bool enc, void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
     DWORD magic = 0;
     cng_obj *o = obj_get_any<MAGIC_KEY, MAGIC_AKEY>(k, &magic);
@@ -68,12 +76,12 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_crypt_ms(bool enc, void
         ref<cng_key> x((cng_key *)o);
         if (x->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
         if (__builtin_expect(enc && tt_debug > 2, 0)) trace_encrypt_pre_cold(in, cbin, out);
-        NTSTATUS_ st = sym_crypt(x.get(), enc, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
+        NTSTATUS_ st = sym_crypt_ms(x.get(), enc, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
         if (__builtin_expect(tt_debug != 0, 0)) trace_crypt_post_cold(enc, x.get(), cbin, pad, cbiv, out, cbout, flags, st, res);
         return st;
     }
     ref<cng_akey> a((cng_akey *)o);
-    return rsa_crypt(a.get(), enc, in, cbin, pad, out, cbout, res, flags);
+    return rsa_crypt_ms(a.get(), enc, in, cbin, pad, out, cbout, res, flags);
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
@@ -564,14 +572,14 @@ NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG 
 }
 } // namespace
 
-static __attribute__((noinline, cold)) void trace_set_prop_cold(const WCHAR *prop, const BYTE *in, ULONG cb, NTSTATUS_ st)
+static WINAPI __attribute__((noinline, cold)) void trace_set_prop_cold(const WCHAR *prop, const BYTE *in, ULONG cb, NTSTATUS_ st)
 {
     std::u16string pw;
     bool pok = prop && tt_peek_guest_wstr(prop, pw);
     bool str = in && cb >= 2 && !(cb & 1) && cb <= 512 && tt_mem_readable(in, cb) && !((const WCHAR *)in)[cb / 2 - 1];
     TT_TRACE("BCryptSetProperty(%s, %s, %u bytes) -> %#x\n", pok ? wstr8((const WCHAR *)pw.c_str()).c_str() : "<bad>", str ? wstr8((const WCHAR *)in).c_str() : "<binary>", cb, (unsigned)st);
 }
-static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG cb, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG cb, ULONG flags)
 {
     if (flags) return ST_INVALID_PARAMETER;
     WCHAR pbuf[256];
@@ -668,7 +676,7 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
     default: return ST_INVALID_HANDLE;
     }
 }
-static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_set_property_ms(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
+static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS_ bcrypt_set_property_ms(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
 {
     NTSTATUS_ st = set_property(h, prop, in, cb, flags);
     if (__builtin_expect(tt_debug != 0, 0)) trace_set_prop_cold(prop, in, cb, st);

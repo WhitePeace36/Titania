@@ -10744,6 +10744,7 @@ print("TEST_BODYCAM_P26_1440 OK")
 '
 run "test_ph1_abi_d3dkmt_1440 (PerfHunt 1 PH1-ABI-09: D3DKMT 0-spill wake_writer & TT_NOSP exports + O(1) intrusive DLL multi-waiter unregister)" "TEST_PH1_ABI_D3DKMT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ph1_abi_d3dkmt_1440.exe
 run "test_ph1_abi_dwrite_1440 (PerfHunt 1 PH1-ABI-04 + SIB-PH1-CAP-10: DWrite guard-free cold singletons, 6 TT_NOSP GetFont overrides, and lock-free 4-arg GetGlyphImageFormats)" "TEST_PH1_ABI_DWRITE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ph1_abi_dwrite_1440.exe
+run "test_ph1_abi_crypto_1440 (PH1-ABI-10 crypto + SIB-PH1-ALC-04: multi-hash atomic table init, BCrypt TT_NOSP/WINAPI helpers, cached RtlEncryptMemory subkeys, TLS EVP_CIPHER_CTX reuse/drop, DPAPI high-water cleanse)" "TEST_PH1_ABI_CRYPTO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_ph1_abi_crypto_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

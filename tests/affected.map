@@ -27406,3 +27406,8 @@ src/d3dkmt.cpp                         ^test_ph1_abi_d3dkmt_1440\b
 tests/test_ph1_abi_d3dkmt_1440.c       ^test_ph1_abi_d3dkmt_1440\b
 src/dwrite.cpp                         ^test_ph1_abi_dwrite_1440\b
 tests/test_ph1_abi_dwrite_1440.c       ^test_ph1_abi_dwrite_1440\b
+src/crypto.cpp                         ^test_ph1_abi_crypto_1440\b
+src/crypto_cng.inc                     ^test_ph1_abi_crypto_1440\b
+src/crypto_cng_props.inc               ^test_ph1_abi_crypto_1440\b
+src/crypt_msg.cpp                      ^test_ph1_abi_crypto_1440\b
+tests/test_ph1_abi_crypto_1440.c       ^test_ph1_abi_crypto_1440\b
