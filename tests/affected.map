@@ -27125,6 +27125,7 @@ src/snmp_net_ext.cpp                   ^test_h67_p0_av1_1440\b
 tests/test_h67_p0_av1_1440.c           ^test_h67_p0_av1_1440\b
 src/file_path.cpp                      ^test_h67_p0_av2_1440\b
 src/dwrite.cpp                         ^test_h67_p0_av2_1440\b
+src/dwrite_fontset.cpp                 ^test_h67_p0_av2_1440\b
 src/dwrite_tables.cpp                  ^test_h67_p0_av2_1440\b
 src/mfsession.cpp                      ^test_h67_p0_av2_1440\b
 src/d2d1_mesh.cpp                      ^test_h67_p0_av2_1440\b

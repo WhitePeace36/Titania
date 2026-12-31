@@ -4454,7 +4454,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         return S_OK;
     }
     else {
-        if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("GetService", iid);
+        if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("GetService", riid);
         return E_NOINTERFACE;
     }
     if (!s) return E_OUTOFMEMORY;

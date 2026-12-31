@@ -3394,8 +3394,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList2> {
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
     {
-        if (!reference) return E_INVALIDARG;
-        *reference = NULL;
+        if (!reference || !tt_poke_zero(reference, sizeof(*reference))) return E_INVALIDARG;
         if (i >= fonts.size()) return E_FAIL;
         const FontEntry &fe = data->fonts.data()[fonts.data()[i]];
         DWRITE_FONT_AXIS_VALUE_ std_axes[4] = {
@@ -3406,13 +3405,12 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList2> {
         };
         IDWriteFontFaceReference1 *r1 = NULL;
         HRESULT hr = dwrite_create_font_face_ref1(fe.file.get(), fe.path, (UINT32)fe.index, fe.sims, std_axes, 4, &r1);
-        *reference = r1;
-        return hr;
+        if (FAILED(hr)) return hr;
+        return dwrite_publish_com(reference, static_cast<IDWriteFontFaceReference *>(r1));
     }
     HRESULT WINAPI GetFontSet(IDWriteFontSet1 **fontset) override
     {
-        if (!fontset) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!fontset || !tt_poke_zero(fontset, sizeof(*fontset))) return E_INVALIDARG;
         return dwrite_create_font_set1_from_descs(descs_from_indices(data, fonts), fontset);
     }
 };

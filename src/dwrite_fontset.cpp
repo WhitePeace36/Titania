@@ -2130,8 +2130,7 @@ HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &un
 
 HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet1 **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
     if (!fs) return E_OUTOFMEMORY;
     if (!tt::try_vec_grow(fs->entries, descs.size())) { delete fs; return E_OUTOFMEMORY; }

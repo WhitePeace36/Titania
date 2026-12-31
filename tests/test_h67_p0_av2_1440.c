@@ -267,7 +267,26 @@ static void test_dwrite(void)
             IDWriteFontList *fl = NULL;
             hr = IDWriteFontFamily_GetMatchingFonts(fam, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &fl);
             CHECK(hr == S_OK && fl != NULL, "GetMatchingFonts(valid): 0x%08lX", (unsigned long)hr);
-            if (fl) IDWriteFontList_Release(fl);
+            if (fl) {
+                IDWriteFontList2 *fl2 = NULL;
+                if (SUCCEEDED(IDWriteFontList_QueryInterface(fl, &IID_IDWriteFontList2, (void **)&fl2)) && fl2) {
+                    hr = IDWriteFontList2_GetFontFaceReference(fl2, 0, (IDWriteFontFaceReference **)g_ro_page);
+                    CHECK(hr == E_INVALIDARG, "FontList::GetFontFaceReference(RO): 0x%08lX", (unsigned long)hr);
+                    IDWriteFontFaceReference *fref = NULL;
+                    hr = IDWriteFontList2_GetFontFaceReference(fl2, 0, &fref);
+                    CHECK(hr == S_OK && fref != NULL, "FontList::GetFontFaceReference(valid): 0x%08lX", (unsigned long)hr);
+                    if (fref) IDWriteFontFaceReference_Release(fref);
+
+                    hr = IDWriteFontList2_GetFontSet(fl2, (IDWriteFontSet1 **)g_ro_page);
+                    CHECK(hr == E_INVALIDARG, "FontList::GetFontSet(RO): 0x%08lX", (unsigned long)hr);
+                    IDWriteFontSet1 *fset = NULL;
+                    hr = IDWriteFontList2_GetFontSet(fl2, &fset);
+                    CHECK(hr == S_OK && fset != NULL, "FontList::GetFontSet(valid): 0x%08lX", (unsigned long)hr);
+                    if (fset) IDWriteFontSet1_Release(fset);
+                    IDWriteFontList2_Release(fl2);
+                }
+                IDWriteFontList_Release(fl);
+            }
 
             IDWriteFont *font = NULL;
             hr = IDWriteFontFamily_GetFirstMatchingFont(fam, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font);

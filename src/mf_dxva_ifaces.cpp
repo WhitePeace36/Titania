@@ -971,11 +971,16 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IMFRealTimeClientEx) { AddRef(); *out = &ex_; return S_OK; }
-        return agg_qi(*piid, out, { &IID_IMFRealTimeClient });
+        GUID g{};
+        const GUID *piid = probe_guid_ptr(iid);
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_INVALIDARG;
+        if (g == IID_IMFRealTimeClientEx) {
+            AddRef();
+            void *p = &ex_;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return agg_qi(g, out, { &IID_IMFRealTimeClient });
     }
     HRESULT WINAPI RegisterThreads(DWORD task_index, const WCHAR *classname) override
     {
