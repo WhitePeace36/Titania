@@ -2365,41 +2365,61 @@ void hive_lock(int hive, bool exclusive)
 void hive_unlock(int hive, bool exclusive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (exclusive) {
-        h.ex_depth--;
-        if (!h.ex_depth) {
+    if (exclusive) h.ex_depth--;
+    else h.sh_depth--;
+    if (h.ex_depth || h.sh_depth) {
+        if (!h.ex_depth && exclusive) {
             pthread_mutex_lock(&h.compact_mu);
             h.ex_owner_valid = false;
             pthread_cond_broadcast(&h.compact_cv);
             pthread_mutex_unlock(&h.compact_mu);
-        }
-    } else {
-        h.sh_depth--;
-    }
-    if (h.ex_depth || h.sh_depth) {
-        if (!h.ex_depth && exclusive && h.lock_fd >= 0 && !h.lock_err) {
-            int fd = h.lock_fd, err = 0;
-            if (try_flock(h, fd, LOCK_SH)) {
-                RegDropGuard dg;
-                tt_nosuspend_enter();
-                pthread_mutex_lock(&h.compact_mu);
-                h.flock_busy = true;
-                pthread_mutex_unlock(&h.compact_mu);
-                reg_unlock();
-                err = flock_until(hive, fd, LOCK_SH, lock_limit());
-                reg_wrlock();
-                pthread_mutex_lock(&h.compact_mu);
-                h.flock_busy = false;
-                pthread_cond_broadcast(&h.compact_cv);
-                pthread_mutex_unlock(&h.compact_mu);
-                tt_nosuspend_leave();
+            if (h.lock_fd >= 0 && !h.lock_err) {
+                int fd = h.lock_fd, err = 0;
+                if (try_flock(h, fd, LOCK_SH)) {
+                    RegDropGuard dg;
+                    tt_nosuspend_enter();
+                    pthread_mutex_lock(&h.compact_mu);
+                    h.flock_busy = true;
+                    pthread_mutex_unlock(&h.compact_mu);
+                    reg_unlock();
+                    err = flock_until(hive, fd, LOCK_SH, lock_limit());
+                    reg_wrlock();
+                    pthread_mutex_lock(&h.compact_mu);
+                    h.flock_busy = false;
+                    pthread_cond_broadcast(&h.compact_cv);
+                    pthread_mutex_unlock(&h.compact_mu);
+                    tt_nosuspend_leave();
+                }
+                h.lock_err = err;
             }
-            h.lock_err = err;
         }
         tt_nosuspend_leave();
         return;
     }
-    if (h.lock_fd >= 0) while (flock(h.lock_fd, LOCK_UN) < 0 && errno == EINTR) {}
+    int fd = h.lock_fd;
+    if (fd >= 0) {
+        /* Drop reg.lock across flock(LOCK_UN) so concurrent readers never stall on NFS/FUSE;
+         * h.flock_busy serializes in-process hive_lock callers until LOCK_UN completes. */
+        RegDropGuard dg;
+        tt_nosuspend_enter();
+        pthread_mutex_lock(&h.compact_mu);
+        h.flock_busy = true;
+        pthread_mutex_unlock(&h.compact_mu);
+        reg_unlock();
+        while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
+        reg_wrlock();
+        pthread_mutex_lock(&h.compact_mu);
+        h.flock_busy = false;
+        if (exclusive) h.ex_owner_valid = false;
+        pthread_cond_broadcast(&h.compact_cv);
+        pthread_mutex_unlock(&h.compact_mu);
+        tt_nosuspend_leave();
+    } else if (exclusive) {
+        pthread_mutex_lock(&h.compact_mu);
+        h.ex_owner_valid = false;
+        pthread_cond_broadcast(&h.compact_cv);
+        pthread_mutex_unlock(&h.compact_mu);
+    }
     tt_nosuspend_leave();
 }
 /* [0] the futex word bumped with every change, [1] how many watcher threads wait on it */
@@ -2607,21 +2627,37 @@ void map_gen(bool take_session_lock = true)
     /* REGSP-1: user-session processes hold LOCK_SH on registry.gen once the registry is loaded so exiting
      * processes know whether another registry-using user process is still alive in the prefix (service hosts
      * do not hold it so shell tests and Lutris see compacted hives as soon as the last user process exits). */
+    bool locked_sh = false;
     if (take_session_lock && reg.gen_fd < 0 && !is_service_host()) {
-        if (tt_flock_eintr_blocked(fd, LOCK_SH) == 0) {
-            reg.gen_fd = fd;
-            fd = -1;
+        /* Try non-blocking LOCK_SH first; drop reg.lock only if another process holds LOCK_EX (SIB-PH1-LCK-06). */
+        if (TEMP_FAILURE_RETRY(flock(fd, LOCK_SH | LOCK_NB)) == 0) {
+            locked_sh = true;
+        } else if (errno == EWOULDBLOCK) {
+            tt_nosuspend_enter();
+            RegDropGuard dg;
+            reg_unlock();
+            locked_sh = (tt_flock_eintr_blocked(fd, LOCK_SH) == 0);
+            reg_wrlock();
+            tt_nosuspend_leave();
         }
+    }
+    if (locked_sh && reg.gen_fd < 0) {
+        reg.gen_fd = fd;
+        fd = -1;
     }
     if (fd >= 0) close(fd);
     if (!already) {
-        __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
-        if (reg.loaded) { bump(0); bump(1); }   /* this process's changes until now */
-        for (auto &h : reg.hv) {
-            h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
-            h.log_new = true;            /* nor whether a compaction died that left no mark (settle) */
+        if (reg.gen) {
+            munmap(m, 4096);
+        } else {
+            __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
+            if (reg.loaded) { bump(0); bump(1); }   /* this process's changes until now */
+            for (auto &h : reg.hv) {
+                h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
+                h.log_new = true;            /* nor whether a compaction died that left no mark (settle) */
+            }
+            if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
         }
-        if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
     }
 }
 /* another process compacted what this one follows (hive lock held): the log it had until then is read to its end through the
@@ -2797,6 +2833,7 @@ LONG save_error(int e)
     default: return 1016 /* ERROR_REGISTRY_IO_FAILED */;
     }
 }
+static bool schedule_compact(int hive);
 /* write the records of a change to the log and the hives it changed to their files (exclusive lock held, settled): all of
  * it or, with the error, nothing. The records of a failed change are dropped, never kept for a later try: by then they
  * could undo what another process wrote. */
@@ -2814,8 +2851,14 @@ LONG flush_pending(int hive)
         if (!err) err = h.log_ro;
         if (!err) {
             at = h.log_off;
+            const int fd = h.log_fd;
+            /* Drop reg.lock across blocking disk writes so concurrent readers never stall;
+             * h.ex_owner + flock(LOCK_EX) serialize writers and protect h.log_fd and pending_sets. */
+            tt_nosuspend_enter();
+            RegDropGuard dg;
+            reg_unlock();
             if (!recs.empty()) {
-                if (!tt_write_all_fd(h.log_fd, recs.data(), recs.size())) err = errno;
+                if (!tt_write_all_fd(fd, recs.data(), recs.size())) err = errno;
                 else total_written += (off_t)recs.size();
             }
             for (const auto &ps : sets) {
@@ -2823,18 +2866,25 @@ LONG flush_pending(int hive)
                 char head[48];
                 snprintf(head, sizeof head, "S %llu \"", (unsigned long long)ps.time);
                 std::string pre = head + escape(ps.path) + "\" \"" + escape(ps.val->name) + "\"=";
-                if (!tt_write_all_fd(h.log_fd, pre.data(), pre.size())) { err = errno; break; }
+                if (!tt_write_all_fd(fd, pre.data(), pre.size())) { err = errno; break; }
                 total_written += (off_t)pre.size();
                 int werr = 0;
                 bool wok = write_value_text_chunked(*ps.val, false, [&](const char *p, size_t n) {
-                    if (!tt_write_all_fd(h.log_fd, p, n)) { werr = errno ? errno : EIO; return false; }
+                    if (!tt_write_all_fd(fd, p, n)) { werr = errno ? errno : EIO; return false; }
                     total_written += (off_t)n;
                     return true;
                 });
                 if (!wok) { err = werr ? werr : ENOMEM; break; }
-                if (!tt_write_all_fd(h.log_fd, "\n", 1)) { err = errno; break; }
+                if (!tt_write_all_fd(fd, "\n", 1)) { err = errno; break; }
                 total_written += 1;
             }
+            if (err && at >= 0) {
+                if (TEMP_FAILURE_RETRY(ftruncate(fd, at)))
+                    tt_log("registry: cannot cut %s: %s\n", log_path(hive).c_str(), strerror(errno));
+                at = -1;
+            }
+            reg_wrlock();
+            tt_nosuspend_leave();
         }
     }
     bool saved = false;
@@ -2851,8 +2901,9 @@ LONG flush_pending(int hive)
     h.logged = true; h.wrote |= folds; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
     bump(hive);
     h.big = std::max(h.big, total_written);
-    /* a compaction that fails loses nothing, the log has it all: tried again when it has grown as much again */
-    if (full(h) && !compact(hive)) h.compact_at = h.log_off + COMPACT_AT;
+    /* Offload compaction to background thread so callers never hitch on reload + 3x fsync;
+     * a compaction that fails loses nothing, tried again when the log has grown as much again. */
+    if (full(h) && !schedule_compact(hive) && !compact(hive)) h.compact_at = h.log_off + COMPACT_AT;
     return ERROR_SUCCESS;
 }
 
@@ -2980,6 +3031,81 @@ bool compact(int hive)
     bump(hive);
     if (log_err) read_failed(hive, log_err);   /* the next write finishes it (settle) */
     return true;
+}
+
+/* Dedicated background compactor thread (PH1-ION-01): runs compact(hive) off game/caller threads. */
+struct RegBgCompact {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    pthread_t thr = {};
+    bool started = false;
+    bool stop = false;
+    bool want[2] = {};
+    uint32_t queued[2] = {};   /* atomic fast-path gate mirroring want[h] */
+} reg_bg;
+
+static void *bg_compact_main(void *)
+{
+    pthread_mutex_lock(&reg_bg.mu);
+    for (;;) {
+        int h = reg_bg.want[0] ? 0 : reg_bg.want[1] ? 1 : -1;
+        if (h < 0) {
+            if (reg_bg.stop) break;
+            pthread_cond_wait(&reg_bg.cv, &reg_bg.mu);
+            continue;
+        }
+        reg_bg.want[h] = false;
+        __atomic_store_n(&reg_bg.queued[h], 0u, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&reg_bg.mu);
+        {
+            RegLock l;
+            Txn t(h);
+            if (full(reg.hv[h]) && !compact(h))
+                reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
+        }
+        pthread_mutex_lock(&reg_bg.mu);
+    }
+    pthread_mutex_unlock(&reg_bg.mu);
+    return nullptr;
+}
+
+static bool schedule_compact(int hive)
+{
+    if (__atomic_load_n(&reg_bg.queued[hive], __ATOMIC_ACQUIRE)) return true;
+    pthread_mutex_lock(&reg_bg.mu);
+    if (reg_bg.stop) { pthread_mutex_unlock(&reg_bg.mu); return false; }
+    if (!reg_bg.started) {
+        pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 512 << 10);
+        bool ok = pthread_create(&reg_bg.thr, &a, bg_compact_main, nullptr) == 0;
+        pthread_attr_destroy(&a);
+        if (!ok) { pthread_mutex_unlock(&reg_bg.mu); return false; }
+        reg_bg.started = true;
+    }
+    reg_bg.want[hive] = true;
+    __atomic_store_n(&reg_bg.queued[hive], 1u, __ATOMIC_RELEASE);
+    pthread_cond_signal(&reg_bg.cv);
+    pthread_mutex_unlock(&reg_bg.mu);
+    return true;
+}
+
+static void stop_bg_compact()
+{
+    pthread_t thr = {};
+    bool join = false;
+    pthread_mutex_lock(&reg_bg.mu);
+    reg_bg.stop = true;
+    reg_bg.want[0] = reg_bg.want[1] = false;
+    __atomic_store_n(&reg_bg.queued[0], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&reg_bg.queued[1], 0u, __ATOMIC_RELEASE);
+    if (reg_bg.started) {
+        thr = reg_bg.thr;
+        reg_bg.started = false;
+        join = true;
+        pthread_cond_broadcast(&reg_bg.cv);
+    }
+    pthread_mutex_unlock(&reg_bg.mu);
+    if (join) pthread_join(thr, nullptr);
 }
 
 /* ------------------------------------------------------------------ defaults */
@@ -4500,16 +4626,26 @@ void ensure_loaded()
     }
     __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     reg.loading = false;
-    if (FILE *b = fopen("/proc/sys/kernel/random/boot_id", "re")) {
+    /* Read /proc boot_id off reg.lock (SIB-PH1-LCK-06); reg.init_busy + tt_nosuspend serialize init. */
+    {
         std::string bid;
-        if (tt_getline_str(b, bid)) {
-            size_t nl = bid.find('\n');
-            if (nl != std::string::npos) bid.resize(nl);
-            reg.boot_id = std::move(bid);
-        } else {
-            reg.boot_id.clear();
+        bool has_bid = false;
+        {
+            RegDropGuard dg;
+            reg_unlock();
+            if (FILE *b = fopen("/proc/sys/kernel/random/boot_id", "re")) {
+                has_bid = true;
+                if (tt_getline_str(b, bid)) {
+                    size_t nl = bid.find('\n');
+                    if (nl != std::string::npos) bid.resize(nl);
+                } else {
+                    bid.clear();
+                }
+                fclose(b);
+            }
+            reg_wrlock();
         }
-        fclose(b);
+        if (has_bid) reg.boot_id = std::move(bid);
     }
     /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
     if (!reg.no_seed) map_gen(true);
@@ -8077,6 +8213,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     }
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     std::string path = host_path(file);
+    std::string lock_path = app_file_lock_path(path);   /* realpath off RegLock (SIB-PH1-LCK-06) */
     RegLock l;
     Key *parent = key_of(h);
     if (!parent) return no_key();
@@ -8091,21 +8228,33 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     }
     if (in_use(path, false)) return 32 /* ERROR_SHARING_VIOLATION */;
     /* RG-4: check if another process holds this file open as an application hive (RegLoadAppKey) */
-    if (int lfd = open_hive_lock_fd(app_file_lock_path(path)); lfd >= 0) {
+    if (int lfd = open_hive_lock_fd(lock_path); lfd >= 0) {
         int busy = tt_flock_eintr_blocked(lfd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
         close(lfd);
         if (busy) return 32 /* ERROR_SHARING_VIOLATION */;
     }
-    /* read under the lock (bug: before it; a change another process saved to the file meanwhile was written over later) */
-    FileId id = file_id(path);
+    /* read under the hive lock (bug: before it; a change another process saved to the file meanwhile was written over later);
+     * drop reg.lock across load_tree/save_tree disk I/O so readers stay unblocked (SIB-PH1-LCK-06). */
+    const bool allow_create = (parent == &reg.users && !there && !path.empty() && !bad_name(file));
+    FileId id;
     Key tree;
     bool saw_sd = false, saw_link = false;
-    LONG r = load_tree(path, &tree, &saw_sd, &saw_link, 1016 /* ERROR_REGISTRY_IO_FAILED: q1440.hives.load.text_file */);
-    if (parent == &reg.users && !there && !path.empty() && !bad_name(file) && (r == ERROR_FILE_NOT_FOUND || (r == 1009 /* ERROR_BADDB */ && id.ino && !id.size))) {
-        if (!save_tree(&tree, path, true)) return save_file_error(path, errno);   /* a new hive */
+    LONG r;
+    int save_err = 0;
+    {
+        tt_nosuspend_enter();
+        RegDropGuard dg;
+        reg_unlock();
         id = file_id(path);
-        r = ERROR_SUCCESS;
+        r = load_tree(path, &tree, &saw_sd, &saw_link, 1016 /* ERROR_REGISTRY_IO_FAILED: q1440.hives.load.text_file */);
+        if (allow_create && (r == ERROR_FILE_NOT_FOUND || (r == 1009 /* ERROR_BADDB */ && id.ino && !id.size))) {
+            if (!save_tree(&tree, path, true)) save_err = errno ? errno : EIO;
+            else { id = file_id(path); r = ERROR_SUCCESS; }
+        }
+        reg_wrlock();
+        tt_nosuspend_leave();
     }
+    if (save_err) return save_file_error(path, save_err);
     if (r) return r;
     if (there) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
@@ -8235,6 +8384,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     }
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
+    std::string lock_path = app_file_lock_path(path);   /* realpath off RegLock (SIB-PH1-LCK-06) */
     RegLock l;
     ensure_loaded();
     Txn t(0);   /* other processes' saves of the file wait: two that make a new one would overwrite each other's */
@@ -8265,7 +8415,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     }
     if (in_use(path, true)) return 32 /* ERROR_SHARING_VIOLATION */;
     /* RG-4: cross-process exclusive/shared app hive flock (LOCK_EX for REG_PROCESS_APPKEY, LOCK_SH otherwise) */
-    int file_lfd = open_hive_lock_fd(app_file_lock_path(path));
+    int file_lfd = open_hive_lock_fd(lock_path);
     if (file_lfd >= 0 && tt_flock_eintr_blocked(file_lfd, (want_excl ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
         int e = errno;
         close(file_lfd);
@@ -8275,17 +8425,32 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     Key *root = new (std::nothrow) Key;
     if (!root) { if (file_lfd >= 0) close(file_lfd); return ERROR_NOT_ENOUGH_MEMORY; }
     root->name = u"AppKey";
-    FileId id = file_id(path);
+    const int hv0_lock_err = reg.hv[0].lock_err;
+    FileId id;
     bool saw_sd = false, saw_link = false;
-    LONG r = load_tree(path, root, &saw_sd, &saw_link);
-    struct stat empty_st;
-    if (r == ERROR_FILE_NOT_FOUND ||
-        (r == 1009 /* ERROR_BADDB */ && stat(path.c_str(), &empty_st) == 0 && S_ISREG(empty_st.st_mode) && empty_st.st_size == 0)) {   /* new or pre-created 0-byte hive file (Win11 26100 S132-WO-84) */
-        int e = reg.hv[0].lock_err;   /* (without the lock it could be another process's new file by now) */
-        if (e || (!save_tree(root, path, true) && (e = errno))) { if (file_lfd >= 0) close(file_lfd); delete root; return e == ENOENT || e == ENOTDIR ? ERROR_PATH_NOT_FOUND : save_error(e); }
+    LONG r;
+    int save_err = 0;
+    bool tried_save = false;
+    {
+        /* Drop reg.lock across load_tree/save_tree disk I/O (SIB-PH1-LCK-06); Txn(0) + file_lfd
+         * serialize concurrent loaders while keeping registry readers unblocked. */
+        tt_nosuspend_enter();
+        RegDropGuard dg;
+        reg_unlock();
         id = file_id(path);
-        r = ERROR_SUCCESS;
+        r = load_tree(path, root, &saw_sd, &saw_link);
+        struct stat empty_st;
+        if (r == ERROR_FILE_NOT_FOUND ||
+            (r == 1009 /* ERROR_BADDB */ && stat(path.c_str(), &empty_st) == 0 && S_ISREG(empty_st.st_mode) && empty_st.st_size == 0)) {   /* new or pre-created 0-byte hive file (Win11 26100 S132-WO-84) */
+            tried_save = true;
+            if (hv0_lock_err) save_err = hv0_lock_err;   /* (without the lock it could be another process's new file by now) */
+            else if (!save_tree(root, path, true)) save_err = errno ? errno : EIO;
+            else { id = file_id(path); r = ERROR_SUCCESS; }
+        }
+        reg_wrlock();
+        tt_nosuspend_leave();
     }
+    if (tried_save && save_err) { if (file_lfd >= 0) close(file_lfd); delete root; return save_err == ENOENT || save_err == ENOTDIR ? ERROR_PATH_NOT_FOUND : save_error(save_err); }
     if (r) { if (file_lfd >= 0) close(file_lfd); destroy(root); return r; }
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
@@ -9174,8 +9339,10 @@ void tt_registry_flush(void)
     RegLock l;
     for (int h = 0; h < 2; h++) {
         if (!full(reg.hv[h])) continue;
-        Txn t(h);
-        if (full(reg.hv[h]) && log_has_changes(h) && !compact(h)) reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
+        if (!schedule_compact(h)) {
+            Txn t(h);
+            if (full(reg.hv[h]) && log_has_changes(h) && !compact(h)) reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
+        }
     }
 }
 
@@ -9197,6 +9364,7 @@ static bool own_format(int hive)
 void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
+    stop_bg_compact();
     RegLock l;
     bool need_compact[2] = {}, urgent[2] = {};
     for (int h = 0; h < 2; h++) {

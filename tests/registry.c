@@ -525,6 +525,7 @@ static void test_volatile(void)
         static BYTE big[300 << 10];
         for (int i = 0; i < 4; i++) { big[0] = (BYTE)i; RegSetValueExW(k, L"Big", 0, REG_BINARY, big, sizeof big); }   /* the log passes 1 MiB */
         RegDeleteValueW(k, L"Big");
+        for (int w = 0; w < 500 && file_size(log) >= (512 << 10); w++) Sleep(10);   /* wait for async bg compaction */
         CHECK(file_size(log) >= 0 && file_size(log) < (512 << 10), "the log was compacted (%lld bytes)", file_size(log));
         CHECK(file_has(hive, "TitaniaStableValue") && !file_has(hive, "TitaniaVolatileValue"), "volatile key not in the hive file");
         CHECK(run_self("child-vol 1") == 0, "volatile key survives compaction");

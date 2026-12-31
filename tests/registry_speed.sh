@@ -56,7 +56,9 @@ if [ "$3" = lock ]; then
     what="the names of the files"; serve 8 $faults REGFAULT=s:/pfx:5; ask 8 "su Two" 0; : >"$T/on"; ask 8 Fu 3f8; rm "$T/on"; ask 8 Fu 0
     : >"$T/on"; ask 8 Fu 0; new write u Three; ask 8 Fu 3f8; rm "$T/on"; quit 8
     # also when the newer log has the inode number of the one whose name is there already
-    what="an inode number used again"; serve 8 $faults REGFAULT=i:/pfx:5; ask 8 "su Five" 0; ask 8 Fu 0; ask 8 Gu 0; : >"$T/on"; ask 8 Fu 3f8; rm "$T/on"; ask 8 Fu 0
+    what="an inode number used again"; serve 8 $faults REGFAULT=i:/pfx:5; ask 8 "su Five" 0; ask 8 Fu 0; ino=$(stat -c %i "$U"); ask 8 Gu 0
+    i=0; while [ "$(stat -c %i "$U")" = "$ino" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i + 1)); done
+    : >"$T/on"; ask 8 Fu 3f8; rm "$T/on"; ask 8 Fu 0
     : >"$T/on"; ask 8 Fu 0; rm "$T/on"; quit 8
     # each change of a loaded hive puts a new file into the hive's directory
     what="the name of a loaded hive's file"; serve 8 $faults REGFAULT=s:/f:5; ask 8 "Su Z:$T/f/flush.dat" 0; ask 8 "Load Z:$T/f/flush.dat" 0; ask 8 "sl One" 0; : >"$T/on"; ask 8 Fl 3f8; ask 8 Fu 0; rm "$T/on"; ask 8 Fl 0; ask 8 Unload 0; quit 8
