@@ -1336,34 +1336,269 @@ struct live_teb_entry { uintptr_t teb; tt_thread *t; };
 static constexpr size_t LIVE_TEB_CHUNK = 1024;
 struct live_teb_chunk {
     live_teb_chunk *next;
+    live_teb_chunk *prev;
     size_t hwm;
     live_teb_entry e[LIVE_TEB_CHUNK];
 };
 static live_teb_chunk live_tebs_head;
+static live_teb_chunk *live_tebs_tail = &live_tebs_head;
+
+/* O(1) side indexes under tt_threads_lock (keeps tt_thread ABI in titania.h untouched):
+ * - tlist_nodes: tt_thread* -> doubly-linked prev, live_tebs slot, list membership, indexed tid
+ * - live_tid_map / ended_tid_map: tid -> tt_thread* for O(1) OpenThread / tt_thread_object_by_id */
+struct tlist_node {
+    tt_thread *key;
+    tt_thread *prev;
+    live_teb_chunk *teb_chunk;
+    uint16_t teb_idx;
+    uint8_t ended;
+    uint8_t tid_oom;
+    DWORD indexed_tid;
+};
+struct tlist_node_map {
+    tlist_node *tbl = nullptr;
+    size_t cap = 0, count = 0;
+    static size_t hash(tt_thread *k)
+    {
+        uintptr_t x = (uintptr_t)k;
+        x ^= x >> 16;
+        x *= (uintptr_t)0x45d9f3bu;
+        return (size_t)(x ^ (x >> 16));
+    }
+    bool grow(size_t ncap)
+    {
+        tlist_node *nt = (tlist_node *)calloc(ncap, sizeof *nt);
+        if (!nt) return false;
+        size_t mask = ncap - 1;
+        for (size_t i = 0; i < cap; i++) {
+            if (!tbl[i].key) continue;
+            size_t s = hash(tbl[i].key) & mask;
+            while (nt[s].key) s = (s + 1) & mask;
+            nt[s] = tbl[i];
+        }
+        free(tbl);
+        tbl = nt;
+        cap = ncap;
+        return true;
+    }
+    tlist_node *find(tt_thread *k) const
+    {
+        if (!k || !cap) return nullptr;
+        size_t mask = cap - 1;
+        for (size_t s = hash(k) & mask; tbl[s].key; s = (s + 1) & mask)
+            if (tbl[s].key == k) return &tbl[s];
+        return nullptr;
+    }
+    tlist_node *insert(tt_thread *k)
+    {
+        if (!k) return nullptr;
+        if ((count + 1) * 5 > cap * 3) {
+            if (!grow(cap ? cap * 2 : 64)) return nullptr;
+        }
+        size_t mask = cap - 1;
+        size_t s = hash(k) & mask;
+        while (tbl[s].key) {
+            if (tbl[s].key == k) return &tbl[s];
+            s = (s + 1) & mask;
+        }
+        tbl[s] = {};
+        tbl[s].key = k;
+        count++;
+        return &tbl[s];
+    }
+    void erase(tt_thread *k)
+    {
+        if (!k || !cap) return;
+        size_t mask = cap - 1;
+        for (size_t s = hash(k) & mask; tbl[s].key; s = (s + 1) & mask) {
+            if (tbl[s].key != k) continue;
+            size_t hole = s;
+            for (size_t j = (hole + 1) & mask; tbl[j].key; j = (j + 1) & mask) {
+                size_t home = hash(tbl[j].key) & mask;
+                if (((j - home) & mask) >= ((j - hole) & mask)) {
+                    tbl[hole] = tbl[j];
+                    hole = j;
+                }
+            }
+            tbl[hole] = {};
+            count--;
+            return;
+        }
+    }
+};
+struct tid_map_entry { DWORD tid; tt_thread *t; };
+struct tid_hash_map {
+    tid_map_entry *tbl = nullptr;
+    size_t cap = 0, count = 0;
+    static size_t hash(DWORD k)
+    {
+        uint32_t x = k;
+        x ^= x >> 16;
+        x *= 0x45d9f3bu;
+        return (size_t)(x ^ (x >> 16));
+    }
+    bool grow(size_t ncap)
+    {
+        tid_map_entry *nt = (tid_map_entry *)calloc(ncap, sizeof *nt);
+        if (!nt) return false;
+        size_t mask = ncap - 1;
+        for (size_t i = 0; i < cap; i++) {
+            if (!tbl[i].tid) continue;
+            size_t s = hash(tbl[i].tid) & mask;
+            while (nt[s].tid) s = (s + 1) & mask;
+            nt[s] = tbl[i];
+        }
+        free(tbl);
+        tbl = nt;
+        cap = ncap;
+        return true;
+    }
+    bool insert(DWORD tid, tt_thread *t)
+    {
+        if (!tid || !t) return false;
+        if ((count + 1) * 5 > cap * 3) {
+            if (!grow(cap ? cap * 2 : 64)) return false;
+        }
+        size_t mask = cap - 1;
+        size_t s = hash(tid) & mask;
+        while (tbl[s].tid) s = (s + 1) & mask;
+        tbl[s] = { tid, t };
+        count++;
+        return true;
+    }
+    void erase(DWORD tid, tt_thread *t)
+    {
+        if (!tid || !cap) return;
+        size_t mask = cap - 1;
+        for (size_t s = hash(tid) & mask; tbl[s].tid; s = (s + 1) & mask) {
+            if (tbl[s].tid != tid || tbl[s].t != t) continue;
+            size_t hole = s;
+            for (size_t j = (hole + 1) & mask; tbl[j].tid; j = (j + 1) & mask) {
+                size_t home = hash(tbl[j].tid) & mask;
+                if (((j - home) & mask) >= ((j - hole) & mask)) {
+                    tbl[hole] = tbl[j];
+                    hole = j;
+                }
+            }
+            tbl[hole] = {};
+            count--;
+            return;
+        }
+    }
+    tt_object *find_live_ref(DWORD tid) const
+    {
+        if (!tid || !cap) return nullptr;
+        size_t mask = cap - 1;
+        for (size_t s = hash(tid) & mask; tbl[s].tid; s = (s + 1) & mask) {
+            if (tbl[s].tid == tid && tbl[s].t->handle_obj) {
+                tt_object *obj = tbl[s].t->handle_obj;
+                __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL);
+                return obj;
+            }
+        }
+        return nullptr;
+    }
+    tt_object *find_ended_ref(DWORD tid) const
+    {
+        if (!tid || !cap) return nullptr;
+        size_t mask = cap - 1;
+        for (size_t s = hash(tid) & mask; tbl[s].tid; s = (s + 1) & mask) {
+            if (tbl[s].tid != tid || !tbl[s].t->handle_obj) continue;
+            int n = __atomic_load_n(&tbl[s].t->handle_obj->refs, __ATOMIC_ACQUIRE);
+            while (n > 0 && !__atomic_compare_exchange_n(&tbl[s].t->handle_obj->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+            if (n > 0) return tbl[s].t->handle_obj;
+        }
+        return nullptr;
+    }
+};
+static tlist_node_map tlist_nodes;      /* tt_threads_lock */
+static tid_hash_map live_tid_map;       /* tt_threads_lock */
+static tid_hash_map ended_tid_map;      /* tt_threads_lock */
+static size_t unindexed_live_threads;   /* tt_threads_lock: live threads awaiting thread_bind tid */
+static size_t tlist_nodes_oom;          /* tt_threads_lock: fallback counter on OOM */
+static size_t live_tid_oom;             /* tt_threads_lock: fallback counter on OOM */
+static size_t ended_tid_oom;            /* tt_threads_lock: fallback counter on OOM */
+
+static bool live_teb_add_locked(tt_thread *t, uintptr_t teb, live_teb_chunk **out_c, uint16_t *out_i)
+{
+    if (live_tebs_tail->hwm >= LIVE_TEB_CHUNK) {
+        if (!live_tebs_tail->next) {
+            live_teb_chunk *nc = (live_teb_chunk *)calloc(1, sizeof *nc);
+            if (!nc) return false;
+            nc->prev = live_tebs_tail;
+            __atomic_store_n(&live_tebs_tail->next, nc, __ATOMIC_RELEASE);
+        }
+        live_tebs_tail = live_tebs_tail->next;
+    }
+    size_t i = live_tebs_tail->hwm;
+    __atomic_store_n(&live_tebs_tail->e[i].t, t, __ATOMIC_RELAXED);
+    __atomic_store_n(&live_tebs_tail->e[i].teb, teb, __ATOMIC_RELEASE);
+    __atomic_store_n(&live_tebs_tail->hwm, i + 1, __ATOMIC_RELEASE);
+    if (out_c) *out_c = live_tebs_tail;
+    if (out_i) *out_i = (uint16_t)i;
+    return true;
+}
+
+static void live_teb_remove_locked(live_teb_chunk *c, uint16_t idx)
+{
+    while (live_tebs_tail->hwm == 0 && live_tebs_tail != &live_tebs_head)
+        live_tebs_tail = live_tebs_tail->prev;
+    if (live_tebs_tail->hwm == 0) return;
+    live_teb_chunk *tc = live_tebs_tail;
+    size_t last = tc->hwm - 1;
+    if (c != tc || (size_t)idx != last) {
+        live_teb_entry mv = tc->e[last];
+        __atomic_store_n(&c->e[idx].teb, (uintptr_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->e[idx].t, mv.t, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->e[idx].teb, mv.teb, __ATOMIC_RELEASE);
+        if (tlist_node *mn = tlist_nodes.find(mv.t)) {
+            mn->teb_chunk = c;
+            mn->teb_idx = idx;
+        }
+    }
+    __atomic_store_n(&tc->e[last].teb, (uintptr_t)0, __ATOMIC_RELEASE);
+    __atomic_store_n(&tc->hwm, last, __ATOMIC_RELEASE);
+    if (last == 0 && tc != &live_tebs_head) live_tebs_tail = tc->prev;
+}
+
+static void thread_list_index_tid(tt_thread *t, DWORD tid)
+{
+    if (!tid) return;
+    tt::ScopedWrLock wlk(tt_threads_lock);
+    tlist_node *node = tlist_nodes.find(t);
+    if (!node || node->ended || node->indexed_tid || node->tid_oom) return;
+    unindexed_live_threads--;
+    if (live_tid_map.insert(tid, t)) node->indexed_tid = tid;
+    else { node->tid_oom = 1; live_tid_oom++; }
+}
 
 void tt_thread_list_add(tt_thread *t)
 {
     uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+    DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     struct Woke { ~Woke() { tt_kuser_woke(); } } woke;   /* the page's clock runs for it (after the lock) */
     tt::ScopedWrLock wlk(tt_threads_lock);
-    t->next = tt_threads; tt_threads = t;
-    if (teb) {
-        live_teb_chunk *last = &live_tebs_head;
-        for (live_teb_chunk *c = &live_tebs_head; c; last = c, c = c->next) {
-            for (size_t i = 0; i < LIVE_TEB_CHUNK; i++) {
-                if (!c->e[i].teb) {
-                    __atomic_store_n(&c->e[i].t, t, __ATOMIC_RELAXED);
-                    __atomic_store_n(&c->e[i].teb, teb, __ATOMIC_RELEASE);
-                    if (i + 1 > c->hwm) __atomic_store_n(&c->hwm, i + 1, __ATOMIC_RELEASE);
-                    return;
-                }
-            }
+    tt_thread *old_head = tt_threads;
+    t->next = old_head;
+    tt_threads = t;
+    tlist_node *node = tlist_nodes.insert(t);
+    if (old_head) {
+        if (tlist_node *on = tlist_nodes.find(old_head)) on->prev = t;
+    }
+    if (node) {
+        node->prev = nullptr;
+        node->ended = 0;
+        if (tid) {
+            if (live_tid_map.insert(tid, t)) node->indexed_tid = tid;
+            else { node->tid_oom = 1; live_tid_oom++; }
+        } else {
+            unindexed_live_threads++;
         }
-        if (live_teb_chunk *nc = (live_teb_chunk *)calloc(1, sizeof *nc)) {
-            nc->e[0] = { teb, t };
-            nc->hwm = 1;
-            __atomic_store_n(&last->next, nc, __ATOMIC_RELEASE);
-        }
+        if (teb) live_teb_add_locked(t, teb, &node->teb_chunk, &node->teb_idx);
+    } else {
+        tlist_nodes_oom++;
+        live_tid_oom++;
+        if (teb) live_teb_add_locked(t, teb, nullptr, nullptr);
     }
 }
 
@@ -1383,26 +1618,81 @@ void tt_process::thread_list_remove(tt_thread *t)
     if (self) tt_nosuspend_enter();
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
-        for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
-            *pp = t->next;
-            t->next = NULL;
-            if (t->handle_obj) { t->next = ended_threads; ended_threads = t; }
-            break;
-        }
-        if (teb) {
-            for (live_teb_chunk *c = &live_tebs_head; c; c = c->next) {
-                bool found = false;
-                for (size_t i = 0; i < c->hwm; i++) {
-                    if (c->e[i].teb == teb && c->e[i].t == t) {
-                        __atomic_store_n(&c->e[i].teb, (uintptr_t)0, __ATOMIC_RELEASE);
-                        found = true;
-                        break;
-                    }
+        if (tlist_node *node = tlist_nodes.find(t)) {
+            if (!node->ended) {
+                tt_thread *prev = node->prev;
+                tt_thread *nxt = t->next;
+                if (prev) prev->next = nxt;
+                else tt_threads = nxt;
+                if (nxt) {
+                    if (tlist_node *nn = tlist_nodes.find(nxt)) nn->prev = prev;
                 }
-                if (found) {
-                    while (c->hwm > 0 && !c->e[c->hwm - 1].teb)
-                        __atomic_store_n(&c->hwm, c->hwm - 1, __ATOMIC_RELEASE);
-                    break;
+                t->next = NULL;
+                if (node->indexed_tid) {
+                    live_tid_map.erase(node->indexed_tid, t);
+                    node->indexed_tid = 0;
+                } else if (node->tid_oom) {
+                    live_tid_oom--;
+                    node->tid_oom = 0;
+                } else {
+                    unindexed_live_threads--;
+                }
+                if (node->teb_chunk) {
+                    live_teb_remove_locked(node->teb_chunk, node->teb_idx);
+                    node->teb_chunk = nullptr;
+                    node->teb_idx = 0;
+                }
+                if (t->handle_obj) {
+                    tt_thread *old_head = ended_threads;
+                    t->next = old_head;
+                    ended_threads = t;
+                    if (old_head) {
+                        if (tlist_node *on = tlist_nodes.find(old_head)) on->prev = t;
+                    }
+                    node->prev = nullptr;
+                    node->ended = 1;
+                    if (tid) {
+                        if (ended_tid_map.insert(tid, t)) node->indexed_tid = tid;
+                        else { node->tid_oom = 1; ended_tid_oom++; }
+                    }
+                } else {
+                    tlist_nodes.erase(t);
+                }
+            }
+        } else if (tlist_nodes_oom) {
+            for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
+                tt_thread *prev = (pp == &tt_threads) ? nullptr : (tt_thread *)((char *)pp - offsetof(tt_thread, next));
+                tt_thread *nxt = t->next;
+                *pp = nxt;
+                if (nxt) {
+                    if (tlist_node *nn = tlist_nodes.find(nxt)) nn->prev = prev;
+                }
+                t->next = NULL;
+                tlist_nodes_oom--;
+                if (live_tid_oom) live_tid_oom--;
+                if (t->handle_obj) {
+                    tt_thread *old_head = ended_threads;
+                    t->next = old_head;
+                    ended_threads = t;
+                    if (old_head) {
+                        if (tlist_node *on = tlist_nodes.find(old_head)) on->prev = t;
+                    }
+                    tlist_nodes_oom++;
+                    ended_tid_oom++;
+                }
+                break;
+            }
+            if (teb) {
+                for (live_teb_chunk *c = &live_tebs_head; c; c = c->next) {
+                    bool found = false;
+                    for (size_t i = 0; i < c->hwm; i++) {
+                        if (c->e[i].teb == teb && c->e[i].t == t) {
+                            live_teb_remove_locked(c, (uint16_t)i);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
                 }
             }
         }
@@ -1470,7 +1760,34 @@ void tt_thread_object_destroy(tt_object *o)
     }
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
-        for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->next = NULL; break; }
+        if (tlist_node *node = tlist_nodes.find(t)) {
+            if (node->ended) {
+                tt_thread *prev = node->prev;
+                tt_thread *nxt = t->next;
+                if (prev) prev->next = nxt;
+                else ended_threads = nxt;
+                if (nxt) {
+                    if (tlist_node *nn = tlist_nodes.find(nxt)) nn->prev = prev;
+                }
+                t->next = NULL;
+                if (node->indexed_tid) ended_tid_map.erase(node->indexed_tid, t);
+                else if (node->tid_oom) ended_tid_oom--;
+                tlist_nodes.erase(t);
+            }
+        } else if (tlist_nodes_oom) {
+            for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
+                tt_thread *prev = (pp == &ended_threads) ? nullptr : (tt_thread *)((char *)pp - offsetof(tt_thread, next));
+                tt_thread *nxt = t->next;
+                *pp = nxt;
+                if (nxt) {
+                    if (tlist_node *nn = tlist_nodes.find(nxt)) nn->prev = prev;
+                }
+                t->next = NULL;
+                tlist_nodes_oom--;
+                if (ended_tid_oom) ended_tid_oom--;
+                break;
+            }
+        }
         if (t->handle_obj == o) t->handle_obj = NULL;
     }
     o->u.thread.t = NULL;
@@ -1483,16 +1800,22 @@ tt_object *tt_thread_object_by_id(DWORD tid)
     if (!tid) return NULL;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
-        for (tt_thread *t = tt_threads; t && !obj; t = t->next)
-            if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); }
+        obj = live_tid_map.find_live_ref(tid);
+        if (!obj && (unindexed_live_threads || live_tid_oom)) {
+            for (tt_thread *t = tt_threads; t && !obj; t = t->next)
+                if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); }
+        }
         /* an ended one (a running thread may have its ID again: that one was found above). Its object may be on its
          * way out: a reference only while one is left (the object is not reused before tt_thread_object_destroy
          * has taken this lock). */
-        for (tt_thread *t = ended_threads; t && !obj; t = t->next) {
-            if ((DWORD)t->tid != tid || !t->handle_obj) continue;
-            int n = __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE);
-            while (n > 0 && !__atomic_compare_exchange_n(&t->handle_obj->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
-            if (n > 0) obj = t->handle_obj;
+        if (!obj) obj = ended_tid_map.find_ended_ref(tid);
+        if (!obj && ended_tid_oom) {
+            for (tt_thread *t = ended_threads; t && !obj; t = t->next) {
+                if ((DWORD)t->tid != tid || !t->handle_obj) continue;
+                int n = __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE);
+                while (n > 0 && !__atomic_compare_exchange_n(&t->handle_obj->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+                if (n > 0) obj = t->handle_obj;
+            }
         }
     }
     return obj;
@@ -2074,7 +2397,7 @@ __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_ro
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;
 }
 #endif
-static void thread_bind(tt_thread *t, uintptr_t prog_sb)
+static void thread_bind(tt_thread *t, uintptr_t prog_sb, bool already_listed = false)
 {
     set_gs(t->teb);
 #ifdef __x86_64__
@@ -2126,6 +2449,7 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
         while (ms > 0 && nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
     }
     tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);   /* tt_thread_id() callers waiting for a new thread to start */
+    if (already_listed) thread_list_index_tid(t, (DWORD)tid);
 }
 
 /* the thread's ID. Windows assigns it at creation; here it is the Linux tid, known once the new
@@ -3197,7 +3521,7 @@ static void *thread_trampoline(void *p)
      * address pushed there was cleared again) */
     first_frames_build(t, prog_sb);
 #endif
-    thread_bind(t, prog_sb);
+    thread_bind(t, prog_sb, true);
     reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;

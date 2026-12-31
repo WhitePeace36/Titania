@@ -5081,15 +5081,21 @@ void tt_imm_thread_exit(DWORD tid)
     std::vector<imc *> to_del;
     {
         tt::ScopedLock l(imm_lock);
+        imc *first_dying = nullptr;
+        std::unordered_set<imc *> dying_set;
+        auto note_dying = [&](imc *c) {
+            if (!c) return;
+            if (!first_dying) { first_dying = c; return; }
+            if (first_dying == c) return;
+            if (dying_set.empty()) dying_set.insert(first_dying);
+            dying_set.insert(c);
+        };
         auto it = thread_default_imcs.find(tid);
         if (it != thread_default_imcs.end()) {
             imc *c = it->second;
             thread_default_imcs.erase(it);
             g_imm_thr_bloom.remove_locked(tid);
-            for (auto ait = assoc.begin(); ait != assoc.end(); ) {
-                if (ait->second == c) ait = assoc.erase(ait);
-                else ++ait;
-            }
+            note_dying(c);
             if (c && --c->refs == 0) to_del.push_back(c);
         }
         for (auto lit = live_imcs.begin(); lit != live_imcs.end(); ) {
@@ -5097,13 +5103,17 @@ void tt_imm_thread_exit(DWORD tid)
             if (c && c->tid == tid) {
                 lit = live_imcs.erase(lit);
                 g_imm_thr_bloom.remove_locked(tid);
-                for (auto ait = assoc.begin(); ait != assoc.end(); ) {
-                    if (ait->second == c) ait = assoc.erase(ait);
-                    else ++ait;
-                }
+                note_dying(c);
                 if (--c->refs == 0) to_del.push_back(c);
             } else {
                 ++lit;
+            }
+        }
+        if (first_dying) {
+            for (auto ait = assoc.begin(); ait != assoc.end(); ) {
+                bool match = dying_set.empty() ? (ait->second == first_dying) : (dying_set.count(ait->second) != 0);
+                if (match) ait = assoc.erase(ait);
+                else ++ait;
             }
         }
         if (tsf_disabled_threads.erase(tid)) g_imm_thr_bloom.remove_locked(tid);

@@ -28011,3 +28011,10 @@ src/wayland_foreign.cpp                ^test_h69_p2_wsi_oom_1440\b
 src/audio_pw.cpp                       ^test_h69_p2_wsi_oom_1440\b
 src/xinput.cpp                         ^test_h69_p2_wsi_oom_1440\b
 tests/test_h69_p2_wsi_oom_1440.c       ^test_h69_p2_wsi_oom_1440\b
+src/process.cpp                        ^test_ph1_p3_syn_gfx_1440\b
+src/ntdll.cpp                          ^test_ph1_p3_syn_gfx_1440\b
+src/gdi_text.cpp                       ^test_ph1_p3_syn_gfx_1440\b
+src/gdi_draw.cpp                       ^test_ph1_p3_syn_gfx_1440\b
+src/user32_msg.cpp                     ^test_ph1_p3_syn_gfx_1440\b
+src/imm.cpp                            ^test_ph1_p3_syn_gfx_1440\b
+tests/test_ph1_p3_syn_gfx_1440.c       ^test_ph1_p3_syn_gfx_1440\b

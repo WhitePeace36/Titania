@@ -906,18 +906,8 @@ static WINAPI TT_NOSP BOOL tt_Polyline(HDC h, const POINT *pts, int n)
     }
     return polyline_slow(h, pts, n);
 }
-static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
+static BOOL polyline_to_core(gdi_dc *dc, const POINT *pts, DWORD n)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts) return FALSE;
-    guest_points copy;
-    if (!copy.take(&pts, (size_t)n)) return FALSE;
-    if (dc->mf) {
-        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (dc->type == G_ENHMETADC && n) tt_mf_grow(dc, rnd(dc->s.cur_x), rnd(dc->s.cur_y));
-        tt_mf_poly(dc, MF_POLYLINETO, pts, (int)n);
-        if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
-    }
     if (recording(dc)) {
         for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y);
         if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
@@ -930,8 +920,54 @@ static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
     }
     return TRUE;
 }
+static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
+{
+    if (!pts) return FALSE;
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            const POINT *src = pts;
+            guest_points copy;
+            if (!copy.take(&src, (size_t)n)) return FALSE;
+            return polyline_to_core(dc, src, n);
+        }
+    }
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts) return FALSE;
+    guest_points copy;
+    if (!copy.take(&pts, (size_t)n)) return FALSE;
+    if (dc->mf) {
+        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (dc->type == G_ENHMETADC && n) tt_mf_grow(dc, rnd(dc->s.cur_x), rnd(dc->s.cur_y));
+        tt_mf_poly(dc, MF_POLYLINETO, pts, (int)n);
+        if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
+    }
+    return polyline_to_core(dc, pts, n);
+}
+static BOOL poly_polyline_core(gdi_dc *dc, const POINT *pts, const DWORD *counts, DWORD n, bool draw = true)
+{
+    guest_counts_buf<DWORD> cnt;
+    if (!cnt.read(counts, n)) return FALSE;
+    size_t total = 0;
+    for (DWORD i = 0; i < n; i++) {
+        if (cnt.p[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt::checked_add(total, (size_t)cnt.p[i], &total)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    guest_points copy;
+    if (!copy.take(&pts, total) || !draw) return FALSE;
+    figures figs;
+    for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (size_t)cnt.p[i])); pts += cnt.p[i]; }
+    return emit(dc, figs, false);
+}
 static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts, DWORD n)
 {
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (!pts || !counts) return FALSE;
+            return poly_polyline_core(dc, pts, counts, n);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
     if (dc->mf && dc->type == G_ENHMETADC) {
@@ -955,19 +991,7 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
         return emit(dc, figs, false);
     }
     if (!pts || !counts) return FALSE;
-    guest_counts_buf<DWORD> cnt;
-    if (!cnt.read(counts, n)) return FALSE;
-    size_t total = 0;
-    for (DWORD i = 0; i < n; i++) {
-        if (cnt.p[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt::checked_add(total, (size_t)cnt.p[i], &total)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-    guest_points copy;
-    if (!copy.take(&pts, total)) return FALSE;
-    if (dc->type == G_METADC) return FALSE;
-    figures figs;
-    for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (size_t)cnt.p[i])); pts += cnt.p[i]; }
-    return emit(dc, figs, false);
+    return poly_polyline_core(dc, pts, counts, n, dc->type != G_METADC);
 }
 static WINAPI __attribute__((noinline)) BOOL polygon_impl(HDC h, const POINT *pts, int n)
 {
@@ -1001,6 +1025,29 @@ static WINAPI TT_NOSP BOOL tt_Polygon(HDC h, const POINT *pts, int n)
 }
 static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, int n)
 {
+    if (!pts || !counts) return FALSE;
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!n) return FALSE;
+            if (recording(dc) || gdi_brush_shared_safe(dc->s.brush)) {
+                guest_counts_buf<INT> cnt;
+                if (!cnt.read(counts, (DWORD)n)) return FALSE;
+                size_t total = 0;
+                for (int i = 0; i < n; i++) {
+                    if (cnt.p[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+                    if (!tt::checked_add(total, (size_t)cnt.p[i], &total)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                }
+                const POINT *src = pts;
+                guest_points copy;
+                if (!copy.take(&src, total)) return FALSE;
+                figures figs;
+                for (int i = 0; i < n; i++) { figure f = points_figure(dc, src, (size_t)cnt.p[i]); f.closed = true; figs.push_back(f); src += cnt.p[i]; }
+                return emit(dc, figs, true, dc->s.polyfill == 2, true);
+            }
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || !counts) return FALSE;
     if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1019,18 +1066,8 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
     for (int i = 0; i < n; i++) { figure f = points_figure(dc, pts, (size_t)cnt.p[i]); f.closed = true; figs.push_back(f); pts += cnt.p[i]; }
     return emit(dc, figs, true, dc->s.polyfill == 2, true);
 }
-static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
+static BOOL poly_bezier_core(gdi_dc *dc, const POINT *pts, DWORD n)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts) return FALSE;
-    if (n < 4 || (n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not 3n+1 points with n >= 1 (Win11: a single point fails) */
-    guest_points copy;
-    if (!copy.take(&pts, (size_t)n)) return FALSE;
-    if (dc->mf) {
-        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n);
-        if (!recording(dc)) return TRUE;
-    }
     if (recording(dc)) {
         for (DWORD i = 0; i < n; i++) {
             double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y);
@@ -1047,19 +1084,33 @@ static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
     }
     return emit(dc, { f }, false);
 }
-static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
+static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 {
+    if (!pts) return FALSE;
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (n < 4 || (n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            const POINT *src = pts;
+            guest_points copy;
+            if (!copy.take(&src, (size_t)n)) return FALSE;
+            return poly_bezier_core(dc, src, n);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
-    if (n % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n < 4 || (n - 1) % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not 3n+1 points with n >= 1 (Win11: a single point fails) */
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
     if (dc->mf) {
         if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (dc->type == G_ENHMETADC && n) tt_mf_grow(dc, rnd(dc->s.cur_x), rnd(dc->s.cur_y));
-        tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n);
-        if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
+        tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n);
+        if (!recording(dc)) return TRUE;
     }
+    return poly_bezier_core(dc, pts, n);
+}
+static BOOL poly_bezier_to_core(gdi_dc *dc, const POINT *pts, DWORD n)
+{
     if (recording(dc)) {
         if (n) {
             path_ensure_fig(dc);
@@ -1078,22 +1129,34 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
     }
     return TRUE;
 }
-static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n)
+static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
 {
+    if (!pts) return FALSE;
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (n % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            const POINT *src = pts;
+            guest_points copy;
+            if (!copy.take(&src, (size_t)n)) return FALSE;
+            return poly_bezier_to_core(dc, src, n);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts || !types || n < 0) return FALSE;
-    if (dc->type == G_METADC) return FALSE;
+    if (!dc || !pts) return FALSE;
+    if (n % 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
-    if (n && !tt_mem_readable(types, (size_t)n)) return FALSE;
-    tt::guest_array<BYTE> type_copy((size_t)n);
-    if (!type_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!type_copy.read(types, (size_t)n)) return FALSE;
-    types = type_copy.p;
-    if (dc->mf && dc->type == G_ENHMETADC) {
-        tt_mf_polydraw(dc, pts, types, n);
+    if (dc->mf) {
+        if (n > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (dc->type == G_ENHMETADC && n) tt_mf_grow(dc, rnd(dc->s.cur_x), rnd(dc->s.cur_y));
+        tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n);
         if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     }
+    return poly_bezier_to_core(dc, pts, n);
+}
+static BOOL poly_draw_core(gdi_dc *dc, const POINT *pts, const BYTE *types, int n)
+{
     if (recording(dc)) {
         gdi_path &p = dc->path;
         double saved_x = dc->s.cur_x, saved_y = dc->s.cur_y;
@@ -1165,6 +1228,38 @@ static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n
     if (cur.x.size() > 1) figs.push_back(cur);
     if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
     return emit(dc, figs, false);
+}
+static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n)
+{
+    if (!pts || !types || n < 0) return FALSE;
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            const POINT *src = pts;
+            guest_points copy;
+            if (!copy.take(&src, (size_t)n)) return FALSE;
+            if (n && !tt_mem_readable(types, (size_t)n)) return FALSE;
+            tt::guest_array<BYTE> type_copy((size_t)n);
+            if (!type_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!type_copy.read(types, (size_t)n)) return FALSE;
+            return poly_draw_core(dc, src, type_copy.p, n);
+        }
+    }
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !pts || !types || n < 0) return FALSE;
+    if (dc->type == G_METADC) return FALSE;
+    guest_points copy;
+    if (!copy.take(&pts, (size_t)n)) return FALSE;
+    if (n && !tt_mem_readable(types, (size_t)n)) return FALSE;
+    tt::guest_array<BYTE> type_copy((size_t)n);
+    if (!type_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!type_copy.read(types, (size_t)n)) return FALSE;
+    types = type_copy.p;
+    if (dc->mf && dc->type == G_ENHMETADC) {
+        tt_mf_polydraw(dc, pts, types, n);
+        if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
+    }
+    return poly_draw_core(dc, pts, types, n);
 }
 
 /* ------------------------------------------------------------------ shapes */
@@ -1476,16 +1571,8 @@ BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
     return roundrect_slow(h, l, t, r, b, ew, eh);
 }
 /* kind: 0 Arc, 1 Chord, 2 Pie, 3 ArcTo */
-static WINAPI __attribute__((noinline)) BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
+static BOOL arc_shape_core(gdi_dc *dc, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (dc->type == G_METADC && kind == 3) return FALSE;   /* WMF has no ArcTo */
-    if (dc->mf) {
-        if (kind < 3) tt_mf_arc(dc, kind == 0 ? MF_ARC : kind == 1 ? MF_CHORD : MF_PIE, l, t, r, b, xs, ys, xe, ye);
-        else tt_mf_arcto(dc, l, t, r, b, xs, ys, xe, ye);
-        if (!recording(dc)) return TRUE;
-    }
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
     double dl = l, dt = t, dr = r, db = b;
@@ -1525,12 +1612,53 @@ static WINAPI __attribute__((noinline)) BOOL arc_shape(HDC h, int l, int t, int 
     }
     return emit(dc, { f }, kind == 1 || kind == 2);
 }
+static WINAPI __attribute__((noinline)) BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
+{
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            bool fill = kind == 1 || kind == 2;
+            if (!fill || recording(dc) || gdi_brush_shared_safe(dc->s.brush))
+                return arc_shape_core(dc, l, t, r, b, xs, ys, xe, ye, kind);
+        }
+    }
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->type == G_METADC && kind == 3) return FALSE;   /* WMF has no ArcTo */
+    if (dc->mf) {
+        if (kind < 3) tt_mf_arc(dc, kind == 0 ? MF_ARC : kind == 1 ? MF_CHORD : MF_PIE, l, t, r, b, xs, ys, xe, ye);
+        else tt_mf_arcto(dc, l, t, r, b, xs, ys, xe, ye);
+        if (!recording(dc)) return TRUE;
+    }
+    return arc_shape_core(dc, l, t, r, b, xs, ys, xe, ye, kind);
+}
 static WINAPI TT_NOSP BOOL tt_Arc(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 0); }
 static WINAPI TT_NOSP BOOL tt_Chord(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 1); }
 static WINAPI TT_NOSP BOOL tt_Pie(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 2); }
 static WINAPI TT_NOSP BOOL tt_ArcTo(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 3); }
+static BOOL angle_arc_core(gdi_dc *dc, int x, int y, double rr, double a0, double sw)
+{
+    if (recording(dc)) {
+        path_ensure_fig(dc);
+        path_push_pt(dc, x + rr * cos(a0), y - rr * sin(a0), 2, false);
+        path_arc_beziers(dc, x - rr, y - rr, x + rr, y + rr, a0, sw, false, true);
+        dc->s.cur_x = x + rr * cos(a0 + sw); dc->s.cur_y = y - rr * sin(a0 + sw);
+        return TRUE;
+    }
+    figure f; double px, py; dev(dc, dc->s.cur_x, dc->s.cur_y, &px, &py); f.x.push_back(px); f.y.push_back(py);
+    ellipse_points(dc, x - rr, y - rr, x + rr, y + rr, a0, sw, f.x, f.y);
+    dc->s.cur_x = x + rr * cos(a0 + sw); dc->s.cur_y = y - rr * sin(a0 + sw);
+    return emit(dc, { f }, false);
+}
 static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, float sweep)
 {
+    {
+        memdc_shared_lock ml(h);
+        if (gdi_dc *dc = ml.dc) {
+            if (!isfinite(start) || !isfinite(sweep)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            return angle_arc_core(dc, x, y, (double)radius, start * M_PI / 180.0, sweep * M_PI / 180.0);
+        }
+    }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->type == G_METADC) return FALSE;
@@ -1543,17 +1671,7 @@ static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, f
             return TRUE;
         }
     }
-    if (recording(dc)) {
-        path_ensure_fig(dc);
-        path_push_pt(dc, x + rr * cos(a0), y - rr * sin(a0), 2, false);
-        path_arc_beziers(dc, x - rr, y - rr, x + rr, y + rr, a0, sw, false, true);
-        dc->s.cur_x = x + rr * cos(a0 + sw); dc->s.cur_y = y - rr * sin(a0 + sw);
-        return TRUE;
-    }
-    figure f; double px, py; dev(dc, dc->s.cur_x, dc->s.cur_y, &px, &py); f.x.push_back(px); f.y.push_back(py);
-    ellipse_points(dc, x - rr, y - rr, x + rr, y + rr, a0, sw, f.x, f.y);
-    dc->s.cur_x = x + rr * cos(a0 + sw); dc->s.cur_y = y - rr * sin(a0 + sw);
-    return emit(dc, { f }, false);
+    return angle_arc_core(dc, x, y, rr, a0, sw);
 }
 
 /* ------------------------------------------------------------------ paths */

@@ -419,6 +419,7 @@ void release_file(ft_file *f)
 struct glyph { int left = 0, top = 0, w = 0, h = 0, pitch = 0; int adv = 0; std::vector<uint8_t> bits; bool mono = false; };
 struct outline_box { FT_BBox cbox; FT_Pos adv; };
 const size_t max_glyphs = 4096;   /* per face and size: a CJK font's whole repertoire is not kept */
+static uint64_t g_glyph_evict_gen = 0;   /* bumped under exclusive gdi_lock whenever a glyph GenCache clears warm */
 /* 2-generation hot/warm cache: avoids clear-all thrashing cliffs while capping total entries at 2 * HalfCap. */
 template <class K, class V, size_t HalfCap = 2048>
 struct GenCache {
@@ -430,7 +431,7 @@ struct GenCache {
         auto wit = warm.find(k);
         if (wit == warm.end()) return nullptr;
         auto node = warm.extract(wit);
-        if (hot.size() >= HalfCap) { warm.clear(); hot.swap(warm); }
+        if (hot.size() >= HalfCap) { if constexpr (std::is_same_v<V, glyph>) g_glyph_evict_gen++; warm.clear(); hot.swap(warm); }
         return &hot.insert(std::move(node)).position->second;
     }
     WINAPI TT_NOSP __attribute__((noinline)) const V *peek(const K &k) const   /* find() for readers: nothing moves between the generations */
@@ -442,20 +443,20 @@ struct GenCache {
     }
     V &emplace(const K &k, V &&v)
     {
-        if (hot.size() >= HalfCap) { warm.clear(); hot.swap(warm); }
+        if (hot.size() >= HalfCap) { if constexpr (std::is_same_v<V, glyph>) g_glyph_evict_gen++; warm.clear(); hot.swap(warm); }
         return hot.emplace(k, std::move(v)).first->second;
     }
     V &emplace(const K &k, const V &v)
     {
-        if (hot.size() >= HalfCap) { warm.clear(); hot.swap(warm); }
+        if (hot.size() >= HalfCap) { if constexpr (std::is_same_v<V, glyph>) g_glyph_evict_gen++; warm.clear(); hot.swap(warm); }
         return hot.emplace(k, v).first->second;
     }
     void put(const K &k, const V &v)
     {
-        if (hot.size() >= HalfCap) { warm.clear(); hot.swap(warm); }
+        if (hot.size() >= HalfCap) { if constexpr (std::is_same_v<V, glyph>) g_glyph_evict_gen++; warm.clear(); hot.swap(warm); }
         hot[k] = v;
     }
-    void clear() { hot.clear(); warm.clear(); }
+    void clear() { if constexpr (std::is_same_v<V, glyph>) g_glyph_evict_gen++; hot.clear(); warm.clear(); }
 };
 enum core_vdmx : uint8_t { VDMX_NONE = 0, VDMX_ARIAL = 1, VDMX_TIMES = 2 };
 struct gdi_face_impl {
@@ -1599,7 +1600,7 @@ const glyph *next_glyph(gdi_face *f, const WCHAR *s, int n, int *i, bool glyph_i
     return mode.shared ? fi->glyphs.peek(gi) : &render(*fi, gi, mode.unlocked ? f : nullptr, mode.unlocked);
 }
 /* false: a glyph is not cached, in shared mode only */
-bool advances(double sx, int charextra, int break_count, int break_extra, gdi_face *f, const WCHAR *s, int n, bool glyph_indices, int *out, UINT rcp, const text_mode &mode = {})
+bool advances(double sx, int charextra, int break_count, int break_extra, gdi_face *f, const WCHAR *s, int n, bool glyph_indices, int *out, UINT rcp, const text_mode &mode = {}, const glyph **out_gls = nullptr)
 {
     for (int i = 0; i < n; i++) out[i] = 0;
     double extra_acc = 0.0;
@@ -1608,6 +1609,10 @@ bool advances(double sx, int charextra, int break_count, int break_extra, gdi_fa
         int at = i;
         const glyph *gl = next_glyph(f, s, n, &i, glyph_indices, rcp, mode);
         if (!gl) return false;
+        if (out_gls) {
+            out_gls[at] = gl;
+            for (int k = at + 1; k < i; k++) out_gls[k] = nullptr;
+        }
         extra_acc += charextra * sx;
         int cur_extra = (int)lround(extra_acc);
         out[at] = gl->adv + (cur_extra - prev_extra);
@@ -4186,26 +4191,35 @@ void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, i
 }
 /* The device advances of a run (dx: the caller's; ETO_PDY's vertical ones to advy), with its glyphs cached for text_draw.
  * false: one is not cached, in shared mode only */
-static bool text_advances(const gdi_dc *dc, gdi_face *f, const WCHAR *s, int n, bool gi, UINT rcp, const int *dx, bool pdy, int *adv, int *advy, const text_mode &mode)
+static bool text_advances(const gdi_dc *dc, gdi_face *f, const WCHAR *s, int n, bool gi, UINT rcp, const int *dx, bool pdy, int *adv, int *advy, const text_mode &mode, const glyph **out_gls = nullptr)
 {
     double sx = gdi_scale_x(dc), sy = gdi_scale_y(dc);
     if (!dx) {
-        return advances(sx, dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, adv, rcp, mode);
+        return advances(sx, dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, adv, rcp, mode, out_gls);
     }
     for (int i = 0; i < n; i++) adv[i] = (int)lround(dx[pdy ? i * 2 : i] * sx);
     /* the second value of each pair moves the next character up (Windows: positive is up) */
     if (pdy) for (int i = 0; i < n; i++) advy[i] = -(int)lround(dx[i * 2 + 1] * sy);
     if (dc->path.open) return true;
-    for (int i = 0; i < n; ) if (!next_glyph(f, s, n, &i, gi, rcp, mode)) return false;
+    for (int i = 0; i < n; ) {
+        int at = i;
+        const glyph *gl = next_glyph(f, s, n, &i, gi, rcp, mode);
+        if (!gl) return false;
+        if (out_gls) {
+            out_gls[at] = gl;
+            for (int k = at + 1; k < i; k++) out_gls[k] = nullptr;
+        }
+    }
     return true;
 }
-static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode);
+static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode, const glyph *const *gls = nullptr);
 /* text_out next to other threads' text calls, for cached glyphs on a memory DC with a 32 bpp bitmap; -1: it needs the
  * exclusive lock, else the result */
 static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     int adv[max_shared_text], advy[max_shared_text];
+    const glyph *gls[max_shared_text];
     text_shared t(h);
     gdi_dc *dc = t.dc;
     if (!dc || dc->kind != 0 || dc->type != G_MEMDC || dc->mf || dc->path.open || (gi && dc->s.break_extra)) return -1;
@@ -4213,8 +4227,8 @@ static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const
     if (!mem_bitmap_pinnable(b) || b->view || !b->top || !b->argb() || (dc->s.textalign & 1 /* TA_UPDATECP */) ||
         ((dc->s.text | dc->s.bk) >> 24) /* a palette index */ || t.font->lf.lfUnderline || t.font->lf.lfStrikeOut) return -1;
     const text_mode shared = { true, nullptr };
-    if (!text_advances(dc, t.fc->face, s, n, gi, 0, dx, pdy, adv, advy, shared)) return -1;
-    return text_draw(dc, t.font, t.fc->face, x, y, opts, rc, s, n, 0, adv, pdy ? advy : nullptr, shared);
+    if (!text_advances(dc, t.fc->face, s, n, gi, 0, dx, pdy, adv, advy, shared, gls)) return -1;
+    return text_draw(dc, t.font, t.fc->face, x, y, opts, rc, s, n, 0, adv, pdy ? advy : nullptr, shared, gls);
 }
 /* the pointers of a text call as Windows 11 takes them (sweep112, gdiptr.*TextOut*; the rectangle: sweep170, eto.*): an unreadable
  * string is the program's access violation, an unreadable first spacing fails with last error 0, a spacing array that ends early
@@ -4321,23 +4335,29 @@ static BOOL text_out_host(HDC h, int x, int y, UINT opts, const RECT *rc, const 
     /* advances in device pixels: small-buffer optimization for n <= 128; pre-warm glyphs off gdi_lock */
     tt::guest_array<int, 128> adv_buf((size_t)n);
     tt::guest_array<int, 64> advy_buf(pdy ? (size_t)n : 0);
-    if (!adv_buf.p || !advy_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::guest_array<const glyph *, 128> gls_buf(!dc->path.open ? (size_t)n : 0);
+    if (!adv_buf.p || !advy_buf.p || !gls_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     int *adv = adv_buf.p;
     int *advy = pdy ? advy_buf.p : nullptr;
+    const glyph **gls = !dc->path.open ? gls_buf.p : nullptr;
     bool did_unlock = false;
+    uint64_t ev0 = g_glyph_evict_gen;
     face_pin pin(f);
-    text_advances(dc, f, s, n, gi, rcp, dx, pdy, adv, advy, { false, &did_unlock });
+    text_advances(dc, f, s, n, gi, rcp, dx, pdy, adv, advy, { false, &did_unlock }, gls);
     if (did_unlock) {
         dc = gdi_get_dc(h);
         if (!dc) return FALSE;
         font = static_cast<gdi_font *>(gdi_get(dc->s.font, G_FONT));
         if (!font) return FALSE;
+        gls = nullptr;
+    } else if (g_glyph_evict_gen != ev0) {
+        gls = nullptr;
     }
-    return text_draw(dc, font, f, x, y, opts, rc, s, n, rcp, adv, advy, {});
+    return text_draw(dc, font, f, x, y, opts, rc, s, n, rcp, adv, advy, {}, gls);
 }
 /* draws a run whose advances are known: into the open path, else on the surface. FALSE: nothing was drawn, the
  * program protected its DIB's pixels */
-static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode)
+static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode, const glyph *const *gls)
 {
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */;
     UINT align = dc->s.textalign;
@@ -4456,14 +4476,25 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     RECT cell = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
     bool bounds = dc->track_bounds;
     int smooth = font->lf.lfQuality != 3 /* NONANTIALIASED_QUALITY */ && !raster;
-    for (int i = 0; i < n; ) {
-        int at = i;
-        const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);
-        reach(need, gx + gl.left, gy - gl.top, gx + gl.left + gl.w, gy - gl.top + gl.h);
-        if (bounds && gl.w) reach(cell, gx + gl.left - smooth, gy - gl.top, gx + gl.left + gl.w + smooth, gy - gl.top + gl.h);
-        for (int k = at; k < i; k++) {
-            if (bounds) reach(cell, std::min(gx, gx + adv[k]) - smooth, gy - m.ascent, std::max(gx, gx + adv[k]) + smooth, gy + below);
-            gx += adv[k]; if (advy) gy += advy[k];
+    if (gls) {
+        for (int i = 0; i < n; i++) {
+            if (const glyph *gp = gls[i]) {
+                reach(need, gx + gp->left, gy - gp->top, gx + gp->left + gp->w, gy - gp->top + gp->h);
+                if (bounds && gp->w) reach(cell, gx + gp->left - smooth, gy - gp->top, gx + gp->left + gp->w + smooth, gy - gp->top + gp->h);
+            }
+            if (bounds) reach(cell, std::min(gx, gx + adv[i]) - smooth, gy - m.ascent, std::max(gx, gx + adv[i]) + smooth, gy + below);
+            gx += adv[i]; if (advy) gy += advy[i];
+        }
+    } else {
+        for (int i = 0; i < n; ) {
+            int at = i;
+            const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);
+            reach(need, gx + gl.left, gy - gl.top, gx + gl.left + gl.w, gy - gl.top + gl.h);
+            if (bounds && gl.w) reach(cell, gx + gl.left - smooth, gy - gl.top, gx + gl.left + gl.w + smooth, gy - gl.top + gl.h);
+            for (int k = at; k < i; k++) {
+                if (bounds) reach(cell, std::min(gx, gx + adv[k]) - smooth, gy - m.ascent, std::max(gx, gx + adv[k]) + smooth, gy + below);
+                gx += adv[k]; if (advy) gy += advy[k];
+            }
         }
     }
     const pixman_box32_t *ce = pixman_region32_extents(&clip);
@@ -4491,11 +4522,20 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     }
     uint32_t color = gdi_dc_pixel(dc, dc->s.text, true);
     gx = (int64_t)px + sx0; gy = (int64_t)baseline + sy0;
-    for (int i = 0; i < n; ) {
-        int at = i;
-        const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);   /* cached by text_advances in shared mode */
-        if (std::abs(gx) < 1 << 30 && std::abs(gy) < 1 << 30) blend_glyph(v, clip, gl, (int)gx, (int)gy, color, touched);
-        for (int k = at; k < i; k++) { gx += adv[k]; if (advy) gy += advy[k]; }
+    if (gls) {
+        for (int i = 0; i < n; i++) {
+            if (const glyph *gp = gls[i]) {
+                if (std::abs(gx) < 1 << 30 && std::abs(gy) < 1 << 30) blend_glyph(v, clip, *gp, (int)gx, (int)gy, color, touched);
+            }
+            gx += adv[i]; if (advy) gy += advy[i];
+        }
+    } else {
+        for (int i = 0; i < n; ) {
+            int at = i;
+            const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);   /* cached by text_advances in shared mode */
+            if (std::abs(gx) < 1 << 30 && std::abs(gy) < 1 << 30) blend_glyph(v, clip, gl, (int)gx, (int)gy, color, touched);
+            for (int k = at; k < i; k++) { gx += adv[k]; if (advy) gy += advy[k]; }
+        }
     }
     if (lines) {
         gdi_paint line; line.color = color; line.rop2 = 13;

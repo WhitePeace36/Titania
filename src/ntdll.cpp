@@ -3793,7 +3793,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
         DWORD self_ppid = (DWORD)tt_parent_pid();
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
-        std::vector<tt_procinfo> visible = tt_visible_processes();   /* Idle, System, this process, the others */
+        std::vector<tt_procinfo> visible;
+        { tt::NoStop ns; visible = tt_visible_processes(); }   /* Idle, System, this process, the others (non-blocking; shields proclist opendir/proc FDs from TerminateThread unwind) */
         extern LONG tt_process_get_base_priority(void);
         extern LONG tt_proclist_base_priority(const tt_procinfo &p);
         extern LONG tt_thread_get_nt_priority(tt_thread *t);
@@ -3898,25 +3899,65 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
         static const long clk_tck = [] { long v = sysconf(_SC_CLK_TCK); return v > 0 ? v : 100L; }();
         static const long pg_sz = [] { long v = sysconf(_SC_PAGESIZE); return v > 0 ? v : 4096L; }();
         auto clamp_sz = [](uint64_t v) -> SIZE_T { return v > ~(SIZE_T)0 ? ~(SIZE_T)0 : (SIZE_T)v; };
-        auto read_proc = [](const char *path, char *out, size_t cap) -> bool {
-            int fd;
-            do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-            if (fd < 0) return false;
+        struct ProcFdGuard {
+            int fd = -1;
+            tt::UnwindUndo undo;
+            static void close_fd(void *p) { if (p) close((int)((intptr_t)p - 1)); }
+            __attribute__((always_inline)) ProcFdGuard() : undo((void *)nullptr, close_fd, true) {}
+            int open_dir(const char *path)
+            {
+                tt::NoStop ns;
+                do { fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+                if (fd >= 0) undo.held((void *)(intptr_t)(fd + 1));
+                return fd;
+            }
+            int open_at(int dirfd, const char *rel, int flags)
+            {
+                tt::NoStop ns;
+                do { fd = openat(dirfd, rel, flags | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+                if (fd >= 0) undo.held((void *)(intptr_t)(fd + 1));
+                return fd;
+            }
+            void reset()
+            {
+                if (fd >= 0) {
+                    tt::NoStop ns;
+                    int f = fd;
+                    fd = -1;
+                    undo.held(nullptr);
+                    close(f);
+                }
+            }
+            ~ProcFdGuard() { reset(); }
+            ProcFdGuard(const ProcFdGuard &) = delete;
+            ProcFdGuard &operator=(const ProcFdGuard &) = delete;
+        };
+        auto read_proc_at = [](int dirfd, const char *rel, char *out, size_t cap, int *err_out = nullptr) -> bool {
+            ProcFdGuard fg;
+            if (fg.open_at(dirfd, rel, O_RDONLY | O_CLOEXEC) < 0) { if (err_out) *err_out = errno; return false; }
             size_t tot = 0;
             while (tot + 1 < cap) {
-                ssize_t nr = read(fd, out + tot, cap - 1 - tot);
+                ssize_t nr = read(fg.fd, out + tot, cap - 1 - tot);
                 if (nr < 0) { if (errno == EINTR) continue; break; }
                 if (nr == 0) break;
                 tot += (size_t)nr;
+                /* stat/statm/schedstat are single newline-terminated procfs lines: skip the redundant EOF read() */
+                if (out[tot - 1] == '\n') break;
             }
-            close(fd);
+            fg.reset();
             out[tot] = 0;
             return tot > 0;
         };
-        auto fill_proc_stats = [&](DWORD pid, SYS_PROC_INFO_ &spi) {
-            char pbuf[64], sbuf[1024];
-            snprintf(pbuf, sizeof pbuf, "/proc/%u/stat", (unsigned)pid);
-            if (read_proc(pbuf, sbuf, sizeof sbuf)) {
+        auto u32_fmt = [](uint32_t v, char *dst) -> size_t {
+            char tmp[12];
+            size_t n = 0;
+            do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+            for (size_t i = 0; i < n; i++) dst[i] = tmp[n - 1 - i];
+            return n;
+        };
+        auto fill_proc_stats = [&](int pfd, SYS_PROC_INFO_ &spi) {
+            char sbuf[1024];
+            if (read_proc_at(pfd, "stat", sbuf, sizeof sbuf)) {
                 const char *rp = strrchr(sbuf, ')');
                 if (rp && rp[1] == ' ') {
                     unsigned long long minflt = 0, majflt = 0, utime = 0, stime = 0, vsize = 0;
@@ -3952,8 +3993,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                     spi.WorkingSetPrivateSize = (LONGLONG)ws64;
                 }
             }
-            snprintf(pbuf, sizeof pbuf, "/proc/%u/statm", (unsigned)pid);
-            if (read_proc(pbuf, sbuf, sizeof sbuf)) {
+            if (read_proc_at(pfd, "statm", sbuf, sizeof sbuf)) {
                 unsigned long long tot = 0, res = 0, shr = 0;
                 if (sscanf(sbuf, "%llu %llu %llu", &tot, &res, &shr) >= 3) {
                     uint64_t priv = (res > shr ? res - shr : 0) * (uint64_t)pg_sz;
@@ -3965,10 +4005,12 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                 }
             }
         };
-        auto fill_thread_stats = [&](DWORD pid, DWORD tid, SYS_THREAD_INFO_ &sti) {
-            char pbuf[64], sbuf[512];
-            snprintf(pbuf, sizeof pbuf, "/proc/%u/task/%u/stat", (unsigned)pid, (unsigned)tid);
-            if (!read_proc(pbuf, sbuf, sizeof sbuf)) return;
+        bool have_schedstat = true;
+        auto fill_thread_stats = [&](int task_fd, DWORD tid, SYS_THREAD_INFO_ &sti) {
+            char rel[32], sbuf[512];
+            size_t tlen = u32_fmt((uint32_t)tid, rel);
+            memcpy(rel + tlen, "/stat", 6);
+            if (!read_proc_at(task_fd, rel, sbuf, sizeof sbuf)) return;
             const char *rp = strrchr(sbuf, ')');
             if (!rp || rp[1] != ' ') return;
             unsigned long long utime = 0, stime = 0;
@@ -3982,9 +4024,26 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
             }
             sti.UserTime = (LONGLONG)((uint64_t)utime * (10000000ULL / (uint64_t)clk_tck));
             sti.KernelTime = (LONGLONG)((uint64_t)stime * (10000000ULL / (uint64_t)clk_tck));
-            unsigned long long ran = 0;   /* how often it was given a processor */
-            snprintf(pbuf, sizeof pbuf, "/proc/%u/task/%u/schedstat", (unsigned)pid, (unsigned)tid);
-            if (read_proc(pbuf, sbuf, sizeof sbuf) && sscanf(sbuf, "%*u %*u %llu", &ran) == 1 && ran) sti.ContextSwitches = (ULONG)ran;
+            if (have_schedstat) {
+                memcpy(rel + tlen, "/schedstat", 11);
+                int serr = 0;
+                if (read_proc_at(task_fd, rel, sbuf, sizeof sbuf, &serr)) {
+                    const char *p = sbuf;
+                    for (int f = 0; f < 2; f++) {
+                        while (*p == ' ') p++;
+                        while (*p && *p != ' ') p++;
+                    }
+                    while (*p == ' ') p++;
+                    if (*p >= '0' && *p <= '9') {
+                        unsigned long long ran = strtoull(p, nullptr, 10);
+                        if (ran) sti.ContextSwitches = (ULONG)ran;
+                    }
+                } else if (serr == ENOENT) {
+                    /* Only disable schedstat if the thread still exists (avoids false disable when a thread exits mid-query) */
+                    rel[tlen] = 0;
+                    if (faccessat(task_fd, rel, F_OK, 0) == 0) have_schedstat = false;
+                }
+            }
         };
         std::vector<uint8_t> out_buf;
         if (total && !tt::try_vec_grow(out_buf, total)) return ST_NO_MEMORY;
@@ -4021,7 +4080,22 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
             spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)tt_win_id(pr.ppid);
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
-            if (!pr.kernel) fill_proc_stats(pr.pid, spi);   /* (no /proc of Idle's or System's) */
+            ProcFdGuard pfd_g, task_fd_g;
+            if (!pr.kernel) {
+                char pdir[32];
+                const char *dp = "/proc/self";
+                if (pr.pid != self_pid) {
+                    memcpy(pdir, "/proc/", 6);
+                    size_t pn = u32_fmt((uint32_t)pr.pid, pdir + 6);
+                    pdir[6 + pn] = 0;
+                    dp = pdir;
+                }
+                if (pfd_g.open_dir(dp) >= 0) {
+                    fill_proc_stats(pfd_g.fd, spi);
+                    if (!pr.threads.empty())
+                        task_fd_g.open_at(pfd_g.fd, "task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                }
+            }
             else if (pr.pid) {   /* System (PID 4): non-zero kernel memory stats */
                 constexpr SIZE_T sys_ws = 4096u * 64u, sys_priv = 4096u * 32u;
                 spi.WorkingSetPrivateSize = (LONGLONG)sys_priv;
@@ -4045,7 +4119,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                 sti.Priority = sti.BasePriority = idle ? 0 : pr.threads[j].base_prio;
                 sti.ContextSwitches = 1;
                 sti.ThreadState = idle || (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
-                if (!pr.kernel) fill_thread_stats(pr.pid, pr.threads[j].tid, sti);
+                if (task_fd_g.fd >= 0) fill_thread_stats(task_fd_g.fd, pr.threads[j].tid, sti);
                 if (ext) {
                     SYS_EXT_THREAD_INFO_ eti = {};
                     eti.ThreadInfo = sti;
@@ -4060,6 +4134,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                     memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_THREAD_INFO_), &sti, sizeof sti);
                 }
             }
+            task_fd_g.reset();
+            pfd_g.reset();
             pos += entry_sizes[i];
         }
         if (self_eti && tt_thread_has_teb()) {

@@ -795,7 +795,7 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
     tt_window *w = h ? tt_window_get(h) : nullptr;
     return w && is_descendant(w, filter);
 }
-static bool range_matches(UINT fmin, UINT fmax, UINT m) { return m >= fmin && (!fmax || m <= fmax); }
+static inline bool range_matches(UINT fmin, UINT fmax, UINT m) { return m >= fmin && (!fmax || m <= fmax); }
 void tt_user32::remove_entry(struct tt_msgq *q, int i)
 {
     msgq_count(q, q->e[i].qs, -1);
@@ -888,7 +888,7 @@ static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT f
      * a timer set that is not due) */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_100ns() : 0;
     bool timer_due = due != ~0ull && tnow >= due;
-    if ((mask & QS_TIMER_) && timer_due) { msgq_lock(q); q->timers_seen = tnow + 1; msgq_unlock(q); }   /* timers due now were looked at */
+    if ((mask & QS_TIMER_) && timer_due) __atomic_store_n(&q->timers_seen, tnow + 1, __ATOMIC_RELEASE);   /* owner-thread-only: timers due now were looked at */
     int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
     /* Empty-queue fast path: nothing posted, no quit -> skip the lock. A message posted
      * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
@@ -1144,10 +1144,11 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
         uint64_t now = now_100ns();
         if (q->timer_store->heap[0]->due <= now) {
             b |= QS_TIMER_;
-            if (timer_soonest_locked(q->timer_store->heap, now + 1, [q](const tt_timer *t) { return t->due >= q->timers_seen; }) <= now)   /* one not seen due yet */
+            uint64_t seen = __atomic_load_n(&q->timers_seen, __ATOMIC_ACQUIRE);
+            if (timer_soonest_locked(q->timer_store->heap, now + 1, [seen](const tt_timer *t) { return t->due >= seen; }) <= now)   /* one not seen due yet */
                 __atomic_or_fetch(&q->changed, (uint32_t)QS_TIMER_, __ATOMIC_RELEASE);
         }
-        q->timers_seen = now + 1;
+        __atomic_store_n(&q->timers_seen, now + 1, __ATOMIC_RELEASE);
     }
     if (__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && paint_pending_locked(q)) b |= QS_PAINT_;
     msgq_unlock(q);
@@ -1159,7 +1160,7 @@ static uint64_t next_unseen_timer_due(struct tt_msgq *q)
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return ~0ull;
     uint64_t best_due = ~0ull;
     msgq_lock(q);
-    if (q->timer_store) best_due = timer_soonest_locked(q->timer_store->heap, best_due, [seen = q->timers_seen](const tt_timer *t) { return t->due >= seen; });
+    if (q->timer_store) best_due = timer_soonest_locked(q->timer_store->heap, best_due, [seen = __atomic_load_n(&q->timers_seen, __ATOMIC_ACQUIRE)](const tt_timer *t) { return t->due >= seen; });
     msgq_unlock(q);
     return best_due;
 }
@@ -1644,7 +1645,10 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             !quit_qs_sticky &&
             !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) {
             uint64_t now100 = now_100ns();
-            if (due == ~0ull || now100 < due) {
+            bool want_timer = (mask & QS_TIMER_) && (range_matches(a, b, WM_TIMER) || range_matches(a, b, 0x0118u /* WM_SYSTIMER */));
+            if (due == ~0ull || now100 < due || !want_timer) {
+                if ((mask & QS_TIMER_) && due != ~0ull && now100 >= due)
+                    __atomic_store_n(&q->timers_seen, now100 + 1, __ATOMIC_RELEASE);
                 __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
                 if (flags & PM_REMOVE) {
                     uint64_t last = __atomic_load_n(&idle_peek_fast_100ns, __ATOMIC_RELAXED);
