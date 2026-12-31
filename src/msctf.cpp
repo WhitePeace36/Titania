@@ -10345,8 +10345,8 @@ static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
 
 static HRESULT WINAPI tt_TF_GetInputScope(HWND hwnd, ITfInputScope_ **ppInputScope)
 {
-    if (!ppInputScope || !tt_mem_writable(ppInputScope, sizeof(void *))) return E_INVALIDARG;
-    *ppInputScope = nullptr;
+    ITfInputScope_ *zero = nullptr;
+    if (!ppInputScope || !tt_poke_copy(ppInputScope, &zero, sizeof zero)) return E_INVALIDARG;
     if (!hwnd) return E_INVALIDARG;
 
     std::shared_ptr<const InputScopeData> d;
@@ -10357,7 +10357,11 @@ static HRESULT WINAPI tt_TF_GetInputScope(HWND hwnd, ITfInputScope_ **ppInputSco
 
     InputScopeImpl *obj = new (std::nothrow) InputScopeImpl(std::move(d));
     if (!obj) return E_OUTOFMEMORY;
-    *ppInputScope = obj;
+    ITfInputScope_ *out = obj;
+    if (!tt_poke_copy(ppInputScope, &out, sizeof out)) {
+        obj->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -10389,17 +10393,14 @@ static BOOL WINAPI tt_TF_GetMlngHKL(UINT iIndex, HKL_ *phkl, WCHAR *pszDesc, UIN
     HKL_ h = g_mlng_hkls[iIndex];
     pthread_mutex_unlock(&g_mlng_lock);
 
-    if (phkl) {
-        if (!tt_mem_writable(phkl, sizeof(HKL_))) return FALSE;
-        *phkl = h;
-    }
+    if (phkl && !tt_poke_copy(phkl, &h, sizeof h)) return FALSE;
     if (pszDesc && cchDesc > 0) {
         static const WCHAR def_desc[] = { 'E','n','g','l','i','s','h',' ','(','U','S',')', 0 };
         size_t n = std::min((size_t)cchDesc - 1, (size_t)12);
-        if (!tt_mem_writable(pszDesc, (n + 1) * sizeof(WCHAR)))
-            return FALSE;
-        memcpy(pszDesc, def_desc, n * sizeof(WCHAR));
-        pszDesc[n] = 0;
+        WCHAR buf[13];
+        if (n) memcpy(buf, def_desc, n * sizeof(WCHAR));
+        buf[n] = 0;
+        if (!tt_poke_copy(pszDesc, buf, (n + 1) * sizeof(WCHAR))) return FALSE;
     }
     return TRUE;
 }

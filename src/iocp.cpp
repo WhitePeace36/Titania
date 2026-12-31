@@ -5092,7 +5092,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
     if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     cancel_all_kinds(o.get(), NULL, tt_current());
     IOSB_ out = {};
-    memcpy(iosb, &out, sizeof out);
+    if (!tt_poke_copy(iosb, &out, sizeof out)) return (NTSTATUS)0xC0000005;
     return 0;
 }
 
@@ -5121,7 +5121,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     NTSTATUS st = any ? 0 : (NTSTATUS)0xC0000225;                                     /* STATUS_NOT_FOUND */
     IOSB_ out = {};
     out.Status = (LONG)st;
-    memcpy(iosb, &out, sizeof out);
+    if (!tt_poke_copy(iosb, &out, sizeof out)) return (NTSTATUS)0xC0000005;
     return st;
 }
 /* Named IoCompletion registry + NtAllocateReserveObject ('RESV', distinct from KTM 'R') */

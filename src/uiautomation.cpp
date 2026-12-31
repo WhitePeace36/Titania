@@ -3580,7 +3580,8 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         }
         query_provider_runtime_id(provider, pre->prov_rt_id);
         HWND walk = prov_hwnd;
-        for (int depth = 0; walk && depth < 32; ++depth) {
+        while (walk && std::find(pre->prov_ancestors.begin(), pre->prov_ancestors.end(), walk) == pre->prov_ancestors.end()) {
+            if (!tt::try_vec_grow(pre->prov_ancestors, pre->prov_ancestors.size() + 1u)) break;
             pre->prov_ancestors.push_back(walk);
             walk = get_parent_hwnd(walk);
         }
@@ -3833,13 +3834,26 @@ bool hwnd_in_com_sub_scope(HWND hwnd, const UiaEventSub *sub, HWND desk)
     if (sub->root_hwnd == hwnd && (sub->scope & Scope_Element)) return true;
     if (!(sub->scope & (Scope_Children | Scope_Descendants))) return false;
     bool is_anc = false;
+    HWND seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<HWND> seen_ov;
+    auto visit = [&](HWND x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        for (HWND s : seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+        seen_ov.push_back(x);
+        return true;
+    };
     HWND walk = get_parent_hwnd(hwnd);
-    for (int depth = 0; walk && depth < 32; ++depth) {
+    bool first = true;
+    while (walk && visit(walk)) {
         if (walk == sub->root_hwnd) {
-            is_anc = (depth == 0) ? ((sub->scope & (Scope_Children | Scope_Descendants)) != 0)
-                                  : ((sub->scope & Scope_Descendants) != 0);
+            is_anc = first ? ((sub->scope & (Scope_Children | Scope_Descendants)) != 0)
+                           : ((sub->scope & Scope_Descendants) != 0);
             break;
         }
+        first = false;
         walk = get_parent_hwnd(walk);
     }
     if (!is_anc) return false;

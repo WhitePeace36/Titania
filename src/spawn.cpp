@@ -5773,7 +5773,18 @@ job *job_self_copy_locked(pid_t owner, uint32_t owner_id)
 }
 bool job_is_ancestor_locked(uint32_t anc, uint32_t cur)
 {
-    for (int depth = 0; cur && depth < 64; depth++) {
+    uint32_t seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<uint32_t> seen_ov;
+    auto visit = [&](uint32_t x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        for (uint32_t s : seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+        seen_ov.push_back(x);
+        return true;
+    };
+    while (cur && visit(cur)) {
         if (cur == anc) return true;
         job *j = job_find_locked(cur);
         if (!j) break;
@@ -7839,7 +7850,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         ci.Size = sizeof(PS_CREATE_INFO_);
         ci.State = state;
         if (state == PsCreateFailExeFormat) ci.ExeFormat.DllCharacteristics = dll_chars;
-        memcpy(CreateInfo, &ci, sizeof ci);
+        (void)tt_poke_copy(CreateInfo, &ci, sizeof ci);
     };
 
     /* 5. Resolve NT image path -> Win32 -> Unix and inspect PE headers */

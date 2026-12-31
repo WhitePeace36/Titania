@@ -3233,11 +3233,13 @@ uint64_t g_cb26_seq = 1;
 thread_local int g_tls_outgoing_call_state = 0;
 }
 
+static WINAPI HRESULT tt_CoRevokeConsoleHandles(uint64_t dwCookie);
 static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut, HANDLE hStdErr, uint64_t *pdwCookie)
 {
     NTSTATUS st = 0;
-    if (!pdwCookie || !tt_probe_write_range(pdwCookie, sizeof(uint64_t), &st)) return E_INVALIDARG;
-    *pdwCookie = 0;
+    uint64_t zero = 0;
+    if (!pdwCookie || !tt_probe_write_range(pdwCookie, sizeof(uint64_t), &st) || !tt_poke_copy(pdwCookie, &zero, sizeof zero))
+        return E_INVALIDARG;
     uint64_t c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     if (!c) c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     ConsoleHandleReg_ rec{ c, hStdIn, hStdOut, hStdErr };
@@ -3245,7 +3247,10 @@ static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut,
     bool ok = g_console_regs.append(&rec, sizeof(rec));
     pthread_mutex_unlock(&g_cb26_lock);
     if (!ok) return E_OUTOFMEMORY;
-    *pdwCookie = c;
+    if (!tt_poke_copy(pdwCookie, &c, sizeof c)) {
+        tt_CoRevokeConsoleHandles(c);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeConsoleHandles(uint64_t dwCookie)
@@ -3266,11 +3271,13 @@ static WINAPI HRESULT tt_CoRevokeConsoleHandles(uint64_t dwCookie)
     pthread_mutex_unlock(&g_cb26_lock);
     return found ? S_OK : E_INVALIDARG;
 }
+static WINAPI HRESULT tt_CoRevokeDeviceCatalog(void *cookie);
 static WINAPI HRESULT tt_CoRegisterDeviceCatalog(const WCHAR *deviceInstanceId, void **cookie)
 {
     NTSTATUS st = 0;
-    if (!cookie || !tt_probe_write_range(cookie, sizeof(void *), &st)) return E_INVALIDARG;
-    *cookie = nullptr;
+    void *zero = nullptr;
+    if (!cookie || !tt_probe_write_range(cookie, sizeof(void *), &st) || !tt_poke_copy(cookie, &zero, sizeof zero))
+        return E_INVALIDARG;
     size_t len = 0;
     if (!deviceInstanceId || !tt_peek_len(deviceInstanceId, &len) || len == 0) return E_INVALIDARG;
     void *tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
@@ -3279,7 +3286,10 @@ static WINAPI HRESULT tt_CoRegisterDeviceCatalog(const WCHAR *deviceInstanceId, 
     bool ok = g_devcat_regs.append(&tok, sizeof(tok));
     pthread_mutex_unlock(&g_cb26_lock);
     if (!ok) return E_OUTOFMEMORY;
-    *cookie = tok;
+    if (!tt_poke_copy(cookie, &tok, sizeof tok)) {
+        tt_CoRevokeDeviceCatalog(tok);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeDeviceCatalog(void *cookie)
@@ -3300,11 +3310,13 @@ static WINAPI HRESULT tt_CoRevokeDeviceCatalog(void *cookie)
     pthread_mutex_unlock(&g_cb26_lock);
     return found ? S_OK : E_INVALIDARG;
 }
+static WINAPI HRESULT tt_CoRevokeRacActivationToken(uint64_t cookie);
 static WINAPI HRESULT tt_CoRegisterRacActivationToken(HANDLE hToken, uint64_t *pCookie)
 {
     NTSTATUS st = 0;
-    if (!pCookie || !tt_probe_write_range(pCookie, sizeof(uint64_t), &st)) return E_INVALIDARG;
-    *pCookie = 0;
+    uint64_t zero = 0;
+    if (!pCookie || !tt_probe_write_range(pCookie, sizeof(uint64_t), &st) || !tt_poke_copy(pCookie, &zero, sizeof zero))
+        return E_INVALIDARG;
     if (!hToken) return E_INVALIDARG;
     uint64_t c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     if (!c) c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
@@ -3313,7 +3325,10 @@ static WINAPI HRESULT tt_CoRegisterRacActivationToken(HANDLE hToken, uint64_t *p
     bool ok = g_rac_regs.append(&rec, sizeof(rec));
     pthread_mutex_unlock(&g_cb26_lock);
     if (!ok) return E_OUTOFMEMORY;
-    *pCookie = c;
+    if (!tt_poke_copy(pCookie, &c, sizeof c)) {
+        tt_CoRevokeRacActivationToken(c);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeRacActivationToken(uint64_t cookie)

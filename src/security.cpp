@@ -1089,17 +1089,21 @@ BOOL tt_open_thread_token_ex(HANDLE th, DWORD access, BOOL self, bool inherit, H
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
     if (DWORD ae = token_open_check(access)) { token_unref(k); tt_set_last_error(ae); return FALSE; }   /* as OpenProcessToken */
-    HANDLE h = token_handle_sa(k, access, nullptr, inherit);
+    tt::Ref hold;
+    HANDLE h = token_handle_sa(k, access, nullptr, inherit, &hold);
     token_unref(k);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
-    *t = h;
+    if (!tt_poke_copy(t, &h, sizeof h)) {
+        if (hold) tt_handle_close_if(h, hold.get());
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t) { return tt_open_thread_token_ex(th, access, self, false, t); }
 /* DuplicateTokenEx/NtDuplicateToken: an independent copy; effective_only drops the disabled
  * privileges (and groups), as NtDuplicateToken's EffectiveOnly does. 0 or the error. */
-namespace tt_sec {
-DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out, const void *sa, bool inherit)
+static DWORD duplicate_token_sa_impl(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out, const void *sa, bool inherit, tt::Ref *hold_out)
 {
     DWORD err, have = 0;
     token *s = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
@@ -1125,11 +1129,16 @@ DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool eff
     }
     /* access 0: the source handle's rights, as Windows (preserve pure ACCESS_SYSTEM_SECURITY without escalating) */
     DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
-    HANDLE h = token_handle_sa(n, eff, sa, inherit);
+    HANDLE h = token_handle_sa(n, eff, sa, inherit, hold_out);
     token_unref(n);
     if (!h) return ERROR_NOT_ENOUGH_MEMORY;
     *out = h;
     return 0;
+}
+namespace tt_sec {
+DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out, const void *sa, bool inherit)
+{
+    return duplicate_token_sa_impl(src, access, level, type, effective_only, out, sa, inherit, nullptr);
 }
 }
 DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out)
@@ -1144,9 +1153,14 @@ static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, const void *sa,
     if (!e && !tt_mem_writable(out, sizeof(HANDLE))) e = 998 /* ERROR_NOACCESS */;
     if (!e && type != 1 && type != 2) e = ERROR_INVALID_PARAMETER;
     HANDLE h = NULL;
-    if (!e) e = duplicate_token_sa(src, access, level, type, false, &h, sa, sa && tt_sa_inherit(sa));
+    tt::Ref hold;
+    if (!e) e = duplicate_token_sa_impl(src, access, level, type, false, &h, sa, sa && tt_sa_inherit(sa), &hold);
     if (e) { tt_set_last_error(e); return FALSE; }
-    *out = h;
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        if (hold) tt_handle_close_if(h, hold.get());
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out)

@@ -7050,7 +7050,8 @@ static WINAPI void tt_PSetupDestroyMonitorInfo(HANDLE hMonInfo)
 static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR pBuffer, DWORD *pdwSize)
 {
     NtPrintMonInfo *mi = (NtPrintMonInfo *)hMonInfo;
-    if (!mi || !pdwSize || !tt_mem_writable(pdwSize, 4)) {
+    DWORD cap = 0;
+    if (!mi || !pdwSize || !tt_mem_writable(pdwSize, 4) || !tt_peek_copy(&cap, pdwSize, sizeof cap)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -7069,17 +7070,19 @@ static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR p
     nm = mi->names[dwIndex];
     lk2.unlock();
     DWORD need = (DWORD)(nm.size() + 1);
-    if (!pBuffer || *pdwSize < need) {
-        *pdwSize = need;
+    if (!pBuffer || cap < need) {
+        if (!tt_poke_copy(pdwSize, &need, sizeof need)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(pBuffer, (size_t)need * sizeof(WCHAR))) {
+    if (!tt_poke_copy(pBuffer, nm.c_str(), (size_t)need * sizeof(WCHAR)) ||
+        !tt_poke_copy(pdwSize, &need, sizeof need)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(pBuffer, nm.c_str(), (size_t)need * sizeof(WCHAR));
-    *pdwSize = need;
     return TRUE;
 }
 

@@ -1665,18 +1665,20 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
 HRESULT dwrite_create_text_analyzer(void **out)
 {
-    if (!out) return E_INVALIDARG;
+    void *zero = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &zero, sizeof zero)) return E_INVALIDARG;
     auto *ta = new (std::nothrow) TextAnalyzer();
     if (!ta) return E_OUTOFMEMORY;
-    *out = static_cast<IDWriteTextAnalyzer *>(ta);
+    void *p = static_cast<IDWriteTextAnalyzer *>(ta);
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { ta->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
 /* DWRITE_NUMBER_SUBSTITUTION_METHOD: FROM_CULTURE, CONTEXTUAL, NONE, NATIONAL, TRADITIONAL */
 HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL ignore, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    void *zero = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &zero, sizeof zero)) return E_INVALIDARG;
     if (method < 0 || method > 4) return E_INVALIDARG;
     if (method != 2 /* NONE */ && !locale) return E_INVALIDARG;
     std::u16string loc;
@@ -1694,15 +1696,18 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
     s->method = method; s->locale = tag; s->ignore = ignore;
     s->init_zero();
     s->publish();
-    *out = static_cast<IDWriteNumberSubstitution *>(s);
+    void *p = static_cast<IDWriteNumberSubstitution *>(s);
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { s->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
 HRESULT dwrite_create_typography(void **out)
 {
-    if (!out) return E_INVALIDARG;
+    void *zero = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &zero, sizeof zero)) return E_INVALIDARG;
     auto *ty = new (std::nothrow) Typography();
     if (!ty) return E_OUTOFMEMORY;
-    *out = static_cast<IDWriteTypography *>(ty);
+    void *p = static_cast<IDWriteTypography *>(ty);
+    if (!tt_probe_poke_copy(out, &p, sizeof p)) { ty->Release(); return E_INVALIDARG; }
     return S_OK;
 }

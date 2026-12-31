@@ -1051,7 +1051,8 @@ static WCHAR *desc_alloc(size_t n) { return (WCHAR *)tt_local_alloc(sizeof(UNICO
 static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h, WCHAR **out)
 {
     if (!out) { tt_raise_av(true, out); return (LONG)0x80070057; }   /* (sweep161 Get.NULL_pointer) */
-    *out = NULL;
+    WCHAR *zero = NULL;
+    if (!tt_poke_copy(out, &zero, sizeof zero)) { tt_raise_guest_fault(true); return (LONG)0x80070057; }
     tt::GuestScratch<ULONG> ret_len;
     if (!ret_len) return (LONG)0x8007000E;
     tt::UnwindUndo ret_undo(ret_len.heap ? (void *)ret_len.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
@@ -1082,11 +1083,10 @@ static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h,
     size_t n = us.Length / 2u;
     WCHAR *r = desc_alloc(n);
     if (!r) { tt_heap_free(qbuf); return (LONG)0x8007000E; }
-    if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u)) memcpy(r, us.Buffer, n * 2u);
-    else n = 0;
+    if (!(n && us.Buffer && tt_peek_copy(r, us.Buffer, n * 2u))) n = 0;
     r[n] = 0;
     tt_heap_free(qbuf);
-    *out = r;
+    if (!tt_poke_copy(out, &r, sizeof r)) { tt_heap_free(r); tt_raise_guest_fault(true); return (LONG)0x80070057; }
     return (LONG)((ULONG)st | 0x10000000u);
 }
 static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
@@ -1094,7 +1094,8 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
     static void *s_qit;
     if (void *fn = tt_ntdll_hooked(&s_qit, "NtQueryInformationThread")) return get_thread_desc_via_nt(fn, h, out);
     if (!out) { tt_raise_av(true, out); return (LONG)0x80070057; }   /* (sweep161 Get.NULL_pointer) */
-    *out = NULL;
+    WCHAR *zero = NULL;
+    if (!tt_poke_copy(out, &zero, sizeof zero)) { tt_raise_guest_fault(true); return (LONG)0x80070057; }
     tt::Ref o; LONG hr = 0;
     tt_thread *t = desc_thread(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */, o, &hr);
     if (hr) return hr;
@@ -1105,7 +1106,7 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
         WCHAR *r = desc_alloc(n);
         if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
         memcpy(r, s.data(), n * 2); r[n] = 0;
-        *out = r;
+        if (!tt_poke_copy(out, &r, sizeof r)) { tt_heap_free(r); tt_raise_guest_fault(true); return (LONG)0x80070057; }
         return S_OK_NT;
     }
     for (size_t cap = 64;;) {
@@ -1118,7 +1119,7 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
             if (n) memcpy(r, desc_chars(d), n * 2);
             r[n] = 0;
             pthread_mutex_unlock(&desc_lock);
-            *out = r;
+            if (!tt_poke_copy(out, &r, sizeof r)) { tt_heap_free(r); tt_raise_guest_fault(true); return (LONG)0x80070057; }
             return S_OK_NT;
         }
         pthread_mutex_unlock(&desc_lock);

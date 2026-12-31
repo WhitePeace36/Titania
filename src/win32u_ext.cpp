@@ -1144,14 +1144,26 @@ static WINAPI BOOL tt_NtGdiGetCharABCWidthsW(HDC hdc, UINT first, UINT last, WCH
         if (!fn) return FALSE;
         if (!chars) return fn(hdc, first, last, (W32_ABC *)buffer);
         auto *out = (W32_ABC *)buffer;
-        for (UINT i = 0; i < count; i++) if (!fn(hdc, chars[i], chars[i], &out[i])) return FALSE;
+        for (UINT i = 0; i < count; i++) {
+            WCHAR ch = 0;
+            W32_ABC tmp = {};
+            if (!tt_peek_copy(&ch, &chars[i], sizeof ch)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            if (!fn(hdc, ch, ch, &tmp)) return FALSE;
+            if (!tt_poke_copy(&out[i], &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        }
         return TRUE;
     }
     W32_FN(BOOL, "gdi32", GetCharABCWidthsFloatW, HDC, UINT, UINT, W32_ABCFLOAT *);
     if (!fn) return FALSE;
     if (!chars) return fn(hdc, first, last, (W32_ABCFLOAT *)buffer);
     auto *out = (W32_ABCFLOAT *)buffer;
-    for (UINT i = 0; i < count; i++) if (!fn(hdc, chars[i], chars[i], &out[i])) return FALSE;
+    for (UINT i = 0; i < count; i++) {
+        WCHAR ch = 0;
+        W32_ABCFLOAT tmp = {};
+        if (!tt_peek_copy(&ch, &chars[i], sizeof ch)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!fn(hdc, ch, ch, &tmp)) return FALSE;
+        if (!tt_poke_copy(&out[i], &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     return TRUE;
 }
 
@@ -1189,14 +1201,26 @@ static WINAPI BOOL tt_NtGdiGetCharWidthW(HDC hdc, UINT first_char, UINT last_cha
         if (!fn) return FALSE;
         if (!chars) return fn(hdc, first_char, last_char, (INT *)buffer);
         auto *out = (INT *)buffer;
-        for (UINT i = 0; i < count; i++) if (!fn(hdc, chars[i], chars[i], &out[i])) return FALSE;
+        for (UINT i = 0; i < count; i++) {
+            WCHAR ch = 0;
+            INT tmp = 0;
+            if (!tt_peek_copy(&ch, &chars[i], sizeof ch)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            if (!fn(hdc, ch, ch, &tmp)) return FALSE;
+            if (!tt_poke_copy(&out[i], &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        }
         return TRUE;
     }
     W32_FN(BOOL, "gdi32", GetCharWidthFloatW, HDC, UINT, UINT, float *);
     if (!fn) return FALSE;
     if (!chars) return fn(hdc, first_char, last_char, (float *)buffer);
     auto *out = (float *)buffer;
-    for (UINT i = 0; i < count; i++) if (!fn(hdc, chars[i], chars[i], &out[i])) return FALSE;
+    for (UINT i = 0; i < count; i++) {
+        WCHAR ch = 0;
+        float tmp = 0.0f;
+        if (!tt_peek_copy(&ch, &chars[i], sizeof ch)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!fn(hdc, ch, ch, &tmp)) return FALSE;
+        if (!tt_poke_copy(&out[i], &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     return TRUE;
 }
 

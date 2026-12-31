@@ -837,7 +837,7 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         ULONG len = 0;
         if (probe_in && attr && tt_probe_read_val(&attr->Length, &len, &pst) && len != sizeof *attr) return ST_INVALID_PARAMETER;
         HANDLE zero = NULL;
-        memcpy(out, &zero, sizeof zero);
+        if (!tt_poke_copy(out, &zero, sizeof zero)) return STATUS_ACCESS_VIOLATION;
 #endif
     } else if (!out) {
         return STATUS_ACCESS_VIOLATION;
@@ -898,7 +898,13 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     NTSTATUS st = h ? ST_SUCCESS
         : (e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED
         : (e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_INVALID_CID));
-    if (h) memcpy(out, &h, sizeof h);
+    if (h) {
+        tt::Ref ph = tt::handle(h, TT_OBJ_PROCESS);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (ph) tt_handle_close_if(h, ph.get());
+            return STATUS_ACCESS_VIOLATION;
+        }
+    }
     return st;
 }
 static NTSTATUS open_process_probed(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)

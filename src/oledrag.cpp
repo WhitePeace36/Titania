@@ -135,7 +135,18 @@ DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrent
 /* pure read-only lookup for tt-wayland (no Win32 TEB/SEH: never call PE COM AddRef/Release here) */
 HWND find_target_hwnd(HWND h)
 {
-    for (int depth = 0; h && depth < 64; depth++) {
+    HWND seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<HWND> seen_ov;
+    auto visit = [&](HWND x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        for (HWND s : seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+        seen_ov.push_back(x);
+        return true;
+    };
+    while (h && visit(h)) {
         {
             tt::ScopedLock l(drop_lock);
             for (auto &d : drop_targets) if (d.first == h) return h;
@@ -149,7 +160,18 @@ HWND find_target_hwnd(HWND h)
 /* the registered target of a window or its nearest ancestor (a reference for the caller) */
 IDropTarget_ *target_of(HWND h, HWND *found)
 {
-    for (int depth = 0; h && depth < 64; depth++) {
+    HWND seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<HWND> seen_ov;
+    auto visit = [&](HWND x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        for (HWND s : seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+        seen_ov.push_back(x);
+        return true;
+    };
+    while (h && visit(h)) {
         DropBox *box = nullptr;
         {
             tt::ScopedLock l(drop_lock);

@@ -2222,7 +2222,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     NTSTATUS pst = 0;
     if (probe_guest) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-        if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* (WoW64: tt_wow64_out) */
+        if (TT_64) { HANDLE zero = NULL; if (!tt_poke_copy(out, &zero, sizeof zero)) return DBG_ST_ACC_VIOL; }   /* (WoW64: tt_wow64_out) */
     }
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
     DBG_OA_ oa_copy = {};
@@ -2231,18 +2231,18 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     if (oa) {
         if (tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
         if (probe_guest && !dbg_probe_read_range(oa, sizeof oa_copy, &pst)) return pst;
-        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (!tt_peek_copy(&oa_copy, oa, sizeof oa_copy)) return DBG_ST_ACC_VIOL;
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return DBG_ST_BAD_PARAM;
         if (oa_copy.ObjectName) {
             if (probe_guest && !dbg_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
-            UNICODE_STRING us;
-            memcpy(&us, oa_copy.ObjectName, sizeof us);
+            UNICODE_STRING us = {};
+            if (!tt_peek_copy(&us, oa_copy.ObjectName, sizeof us)) return DBG_ST_ACC_VIOL;
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
             if (us.Length && probe_guest && !dbg_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
             if ((us.Length & 1) || us.Length >= 0xFFFE) return (NTSTATUS)0xC0000033u; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
-                name_u16.resize(us.Length / 2);
-                memcpy(name_u16.data(), us.Buffer, us.Length);
+                if (!tt::try_str_reset_resize(name_u16, us.Length / 2)) return DBG_ST_NO_MEM;
+                if (!tt_peek_copy(name_u16.data(), us.Buffer, us.Length)) return DBG_ST_ACC_VIOL;
                 has_name = true;
                 extern NTSTATUS tt_nt_own_list_name(const void *oa);   /* ntdll_obj.cpp */
                 DBG_OA_ c = oa_copy; us.Buffer = (WCHAR *)name_u16.data(); c.ObjectName = &us;
@@ -2305,6 +2305,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                 }
             }
             if (!existing_obj) {
+                if (!tt::try_vec_grow(v, v.size() + 1u)) return DBG_ST_NO_MEM;
                 tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
                 if (!o) return DBG_ST_NO_MEM;
                 debug_object *d = new (std::nothrow) debug_object();
@@ -2514,12 +2515,12 @@ static NTSTATUS nt_set_info_debug_object_impl(HANDLE dbg_handle, ULONG info_clas
     if (probe_guest && ret_len && !tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return pst;
     if (info_class != 1 /* DebugObjectFlagsInformation */) return DBG_ST_BAD_PARAM;
     if (len != sizeof(ULONG)) {
-        if (ret_len) { ULONG need = sizeof(ULONG); memcpy(ret_len, &need, sizeof need); }
+        if (ret_len) { ULONG need = sizeof(ULONG); if (!tt_poke_copy(ret_len, &need, sizeof need)) return DBG_ST_ACC_VIOL; }
         return DBG_ST_INFO_LEN;
     }
     if (probe_guest && !dbg_probe_read_range(info, sizeof(ULONG), &pst)) return pst;
     ULONG flags = 0;
-    memcpy(&flags, info, sizeof flags);
+    if (!tt_peek_copy(&flags, info, sizeof flags)) return DBG_ST_ACC_VIOL;
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
 
     tt::Ref dr;
@@ -2531,7 +2532,7 @@ static NTSTATUS nt_set_info_debug_object_impl(HANDLE dbg_handle, ULONG info_clas
     dbg_msg m = {}; m.op = DBGM_KILL_ON_EXIT; m.code = d->kill_on_exit ? 1 : 0;
     for (target *t : d->t) if (!t->hung && !send_rec(t->fd, m, -1, true)) { t->hung = true; dbg_wake(d); }
     pthread_mutex_unlock(&d->mu);
-    if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+    if (ret_len) { ULONG z = 0; if (!tt_poke_copy(ret_len, &z, sizeof z)) return DBG_ST_ACC_VIOL; }
     return DBG_ST_SUCCESS;
 }
 

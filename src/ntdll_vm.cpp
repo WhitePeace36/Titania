@@ -1214,8 +1214,8 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
     if (offset && !tt_probe_read_i64(&offset->QuadPart, &off_val, &pst)) return pst;
     void *local_base = NULL;
     SIZE_T local_size = 0;
-    memcpy(&local_base, base, sizeof local_base);
-    memcpy(&local_size, size, sizeof local_size);
+    if (!tt_peek_copy(&local_base, base, sizeof local_base) || !tt_peek_copy(&local_size, size, sizeof local_size))
+        return ST_ACCESS_VIOLATION;
     void *want = local_base;
     SIZE_T wsz = local_size;
     uintptr_t hi = 0;
@@ -1261,8 +1261,8 @@ static WINAPI NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process
     }
     void *local_base = NULL;
     SIZE_T local_size = 0;
-    memcpy(&local_base, base, sizeof local_base);
-    memcpy(&local_size, size, sizeof local_size);
+    if (!tt_peek_copy(&local_base, base, sizeof local_base) || !tt_peek_copy(&local_size, size, sizeof local_size))
+        return ST_ACCESS_VIOLATION;
     void *want = local_base;
     SIZE_T wsz = local_size;
     USHORT machine = 0, img_machine = 0;
@@ -1493,8 +1493,8 @@ static WINAPI NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **ba
     }
     void *local_base = NULL;
     SIZE_T local_size = 0;
-    memcpy(&local_base, base, sizeof local_base);
-    memcpy(&local_size, size, sizeof local_size);
+    if (!tt_peek_copy(&local_base, base, sizeof local_base) || !tt_peek_copy(&local_size, size, sizeof local_size))
+        return ST_ACCESS_VIOLATION;
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     uintptr_t limit;
@@ -1561,8 +1561,8 @@ static WINAPI NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void *
     }
     void *local_base = NULL;
     SIZE_T local_size = 0;
-    memcpy(&local_base, base, sizeof local_base);
-    memcpy(&local_size, size, sizeof local_size);
+    if (!tt_peek_copy(&local_base, base, sizeof local_base) || !tt_peek_copy(&local_size, size, sizeof local_size))
+        return ST_ACCESS_VIOLATION;
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */))) return ST_INVALID_PARAMETER;
@@ -1627,8 +1627,8 @@ static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, 
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if ((type & 2) && !tt_privilege_enabled(4 /* SeLockMemoryPrivilege */)) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
-    void *b; SIZE_T sz;
-    memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
+    void *b = nullptr; SIZE_T sz = 0;
+    if (!tt_peek_copy(&b, base, sizeof b) || !tt_peek_copy(&sz, size, sizeof sz)) return ST_ACCESS_VIOLATION;
     uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
     if (!sz || past_user64(b0, sz)) return ST_INVALID_PARAMETER;
     uintptr_t e = page_up((uint64_t)b0 + sz);
@@ -1658,7 +1658,7 @@ static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, 
         tt_ws_watch_record_range(__builtin_return_address(0), (void *)a, (size_t)((e - a) >> 12));
     }
     void *ab = (void *)a; SIZE_T len = e - a;
-    memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
+    if (!tt_poke_copy(base, &ab, sizeof ab) || !tt_poke_copy(size, &len, sizeof len)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
@@ -1675,8 +1675,8 @@ static WINAPI NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if ((type & 2) && !tt_privilege_enabled(4 /* SeLockMemoryPrivilege */)) return (NTSTATUS)0xC0000061;
-    void *b; SIZE_T sz;
-    memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
+    void *b = nullptr; SIZE_T sz = 0;
+    if (!tt_peek_copy(&b, base, sizeof b) || !tt_peek_copy(&sz, size, sizeof sz)) return ST_ACCESS_VIOLATION;
     uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
     if (!sz || past_user64(b0, sz)) return ST_INVALID_PARAMETER;
     uintptr_t e = page_up((uint64_t)b0 + sz);
@@ -1686,7 +1686,7 @@ static WINAPI NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base
     if (!msync((void *)a, 4096, MS_ASYNC | MS_INVALIDATE) || errno != EBUSY) return ST_NOT_LOCKED;
     munlock((void *)a, e - a);
     void *ab = (void *)a; SIZE_T len = e - a;
-    memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
+    if (!tt_poke_copy(base, &ab, sizeof ab) || !tt_poke_copy(size, &len, sizeof len)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
@@ -1702,8 +1702,8 @@ static WINAPI NTSTATUS nt_flush_virtual_memory_impl(HANDLE process, void **base,
         if (iosb && !tt_probe_write_iosb(iosb, &pst)) return pst;
     }
     if (NTSTATUS st = process_status(process)) return st;
-    void *b; SIZE_T sz;
-    memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
+    void *b = nullptr; SIZE_T sz = 0;
+    if (!tt_peek_copy(&b, base, sizeof b) || !tt_peek_copy(&sz, size, sizeof sz)) return ST_ACCESS_VIOLATION;
     MBI m;
     /* Win11 26100: both unmapped (MEM_FREE) and VirtualAlloc (MEM_PRIVATE) ranges return STATUS_NOT_MAPPED_VIEW. */
     if (!query(b, &m) || m.State == MEM_FREE_ || m.Type == MEM_PRIVATE_) return ST_NOT_MAPPED_VIEW;
@@ -1731,7 +1731,7 @@ static WINAPI NTSTATUS nt_flush_virtual_memory_impl(HANDLE process, void **base,
     if (m.Type == MEM_MAPPED_ && m.State == MEM_COMMIT_) msync((void *)a, n, MS_ASYNC);
     if (iosb) tt_iosb_store(iosb, 0, 0);
     void *ab = (void *)a;
-    memcpy(base, &ab, sizeof ab); memcpy(size, &n, sizeof n);
+    if (!tt_poke_copy(base, &ab, sizeof ab) || !tt_poke_copy(size, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE_T *size, void *iosb)

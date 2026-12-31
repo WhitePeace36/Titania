@@ -621,8 +621,9 @@ static NTSTATUS_S nt_access_check_result_list_impl(const SD_ *sd, const void *se
     if (!tt_probe_write_range(status_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
     tt::TryBuf g_out, s_out;
     if (NTSTATUS_S st = check_result_list(sd, self, token_h, desired, list, nlist, map, privs, privlen, g_out, s_out, probe_privs)) return st;
-    memcpy(granted_list, g_out.data(), out_bytes);
-    memcpy(status_list, s_out.data(), out_bytes);
+    if (!tt_poke_copy(granted_list, g_out.data(), out_bytes) ||
+        !tt_poke_copy(status_list, s_out.data(), out_bytes))
+        return (NTSTATUS_S)0xC0000005;
     return 0;
 }
 NTSTATUS_S tt_sec::nt_access_check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,

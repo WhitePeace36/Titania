@@ -423,7 +423,7 @@ static WINAPI NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *
             ULONG len = 0;
             if (probe_in && oa && tt_probe_read_val(&oa->Length, &len, &pst) && len != sizeof(OA)) return ST_INVALID_PARAMETER;
             HANDLE zero = NULL;
-            memcpy(out, &zero, sizeof zero);
+            if (!tt_poke_copy(out, &zero, sizeof zero)) return ST_ACCESS_VIOLATION;
         }
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
@@ -599,7 +599,7 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
                      h, prev, (unsigned)err, tt_sud_unwrap_caller(__builtin_return_address(0)));
         return err;
     }
-    if (prev) memcpy(prev, &n, sizeof n);
+    if (prev && !tt_poke_copy(prev, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
@@ -613,7 +613,7 @@ static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
     KeepLastError keep;
     DWORD n = rt(h);
     if (n == 0xFFFFFFFF) return last_status();
-    if (prev) memcpy(prev, &n, sizeof n);
+    if (prev && !tt_poke_copy(prev, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
@@ -629,7 +629,7 @@ static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
     KeepLastError keep;
     DWORD n = rt(h);
     if (n == 0xFFFFFFFF) return last_status();
-    if (prev) memcpy(prev, &n, sizeof n);
+    if (prev && !tt_poke_copy(prev, &n, sizeof n)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -638,7 +638,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
+    if (!tt_poke_copy(out, &zero, sizeof zero)) return ST_ACCESS_VIOLATION;   /* Win11 26100 zeroes *out on entry */
     if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     tt::Ref pr; bool self = false; DWORD prights = 0;
     if (NTSTATUS st = process_ref(process, pr, &self, &prights)) return st;
@@ -762,7 +762,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
+    if (!tt_poke_copy(out, &zero, sizeof zero)) return ST_ACCESS_VIOLATION;   /* Win11 26100 zeroes *out on entry */
     if ((flags & ~1u) || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     const bool rev = (flags & 1u) != 0;
     bool have_prev = false;
@@ -859,12 +859,12 @@ static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
 /* TITANIA_DEBUG=2: which parts of the context a program asks for or sets (ctx: probed) */
 static __attribute__((noinline, cold)) void trace_context_flags(const char *fn, HANDLE h, const void *ctx)
 {
-    DWORD f;
-    memcpy(&f, (const uint8_t *)ctx + offsetof(CONTEXT, ContextFlags), sizeof f);
+    DWORD f = 0;
+    if (!tt_peek_copy(&f, (const uint8_t *)ctx + offsetof(CONTEXT, ContextFlags), sizeof f)) return;
     tt_log("%s(%p, %p): ContextFlags=%#x\n", fn, h, ctx, (unsigned)f);
     if (fn[2] != 'S' || (f & (CONTEXT_ARCH | 0x10)) != (CONTEXT_ARCH | 0x10)) return;
     CONTEXT c;
-    memcpy(&c, ctx, sizeof c);
+    if (!tt_peek_copy(&c, ctx, sizeof c)) return;
     tt_log("%s: Dr0-3 %#llx %#llx %#llx %#llx Dr6 %#llx Dr7 %#llx\n", fn, (unsigned long long)c.Dr0, (unsigned long long)c.Dr1,
            (unsigned long long)c.Dr2, (unsigned long long)c.Dr3, (unsigned long long)c.Dr6, (unsigned long long)c.Dr7);
 }
@@ -881,12 +881,12 @@ static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx, 
     if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
     if (!tt_rights_any(rights, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
     CONTEXT local;
-    memcpy(&local, ctx, sizeof local);
+    if (!tt_peek_copy(&local, ctx, sizeof local)) return ST_ACCESS_VIOLATION;
     KeepLastError keep;
     tt_ymm y; y.state = 0;   /* CONTEXT_XSTATE: the YMM upper halves into the XSTATE behind the caller's context */
     bool xs = (local.ContextFlags & (CONTEXT_ARCH | 0x40)) == (CONTEXT_ARCH | 0x40) && (tt_xstate_flags() & TT_XS_AVX);
     if (!tt_thread_context(h, &local, false, self, xs ? &y : nullptr)) return last_status();
-    memcpy(ctx, &local, sizeof local);
+    if (!tt_poke_copy(ctx, &local, sizeof local)) return ST_ACCESS_VIOLATION;
     return xs ? tt_xstate_get((CONTEXT *)ctx, y.state ? y.h : nullptr) : ST_SUCCESS;
 }
 NTSTATUS tt_nt_get_context_thread_internal(HANDLE ht, CONTEXT *ctx)
@@ -910,7 +910,7 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
     y.state = tt_xstate_ymm_in((const CONTEXT *)ctx, y.h, &xst) != nullptr;
     if (xst) return xst;
     CONTEXT local;
-    memcpy(&local, ctx, sizeof local);
+    if (!tt_peek_copy(&local, ctx, sizeof local)) return ST_ACCESS_VIOLATION;
     KeepLastError keep;
 #ifdef __x86_64__
     /* 64-bit NtSetContextThread targeting a 32-bit WOW64 remote thread: narrow to WOW64_CONTEXT */

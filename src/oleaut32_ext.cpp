@@ -1645,19 +1645,19 @@ struct OleFontImpl final : IFont_ {
         changed(0);
         return S_OK;
     }
-    HRESULT WINAPI get_Size(CY_ *psize) override { if (!psize) return E_POINTER; CY_ v; { tt::ScopedLock l(lock); v = size; } *psize = v; return S_OK; }
+    HRESULT WINAPI get_Size(CY_ *psize) override { if (!psize) return E_POINTER; CY_ v; { tt::ScopedLock l(lock); v = size; } return tt_poke_copy(psize, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Size(CY_ sz) override { { tt::ScopedLock l(lock); size = sz; invalidate_hfont_locked(); } changed(2); return S_OK; }
-    HRESULT WINAPI get_Bold(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = (weight > 550) ? TRUE : FALSE; } *p = v; return S_OK; }
+    HRESULT WINAPI get_Bold(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = (weight > 550) ? TRUE : FALSE; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Bold(BOOL b) override { { tt::ScopedLock l(lock); weight = b ? 700 : 400; invalidate_hfont_locked(); } changed(3); return S_OK; }
-    HRESULT WINAPI get_Italic(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = italic; } *p = v; return S_OK; }
+    HRESULT WINAPI get_Italic(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = italic; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Italic(BOOL b) override { { tt::ScopedLock l(lock); italic = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(4); return S_OK; }
-    HRESULT WINAPI get_Underline(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = underline; } *p = v; return S_OK; }
+    HRESULT WINAPI get_Underline(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = underline; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Underline(BOOL b) override { { tt::ScopedLock l(lock); underline = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(5); return S_OK; }
-    HRESULT WINAPI get_Strikethrough(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = strikethrough; } *p = v; return S_OK; }
+    HRESULT WINAPI get_Strikethrough(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = strikethrough; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Strikethrough(BOOL b) override { { tt::ScopedLock l(lock); strikethrough = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(6); return S_OK; }
-    HRESULT WINAPI get_Weight(SHORT *p) override { if (!p) return E_POINTER; SHORT v; { tt::ScopedLock l(lock); v = weight; } *p = v; return S_OK; }
+    HRESULT WINAPI get_Weight(SHORT *p) override { if (!p) return E_POINTER; SHORT v; { tt::ScopedLock l(lock); v = weight; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Weight(SHORT w) override { { tt::ScopedLock l(lock); weight = w; invalidate_hfont_locked(); } changed(7); return S_OK; }
-    HRESULT WINAPI get_Charset(SHORT *p) override { if (!p) return E_POINTER; SHORT v; { tt::ScopedLock l(lock); v = charset; } *p = v; return S_OK; }
+    HRESULT WINAPI get_Charset(SHORT *p) override { if (!p) return E_POINTER; SHORT v; { tt::ScopedLock l(lock); v = charset; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Charset(SHORT c) override { { tt::ScopedLock l(lock); charset = c; invalidate_hfont_locked(); } changed(8); return S_OK; }
     HRESULT WINAPI get_hFont(HANDLE *phfont) override
     {
@@ -1667,12 +1667,13 @@ struct OleFontImpl final : IFont_ {
             tt::ScopedLock l(lock);
             hf = ensure_hfont_locked();
         }
-        *phfont = hf;
+        if (!tt_poke_copy(phfont, &hf, sizeof hf)) return E_POINTER;
         return hf ? S_OK : E_FAIL;
     }
     HRESULT WINAPI Clone(IFont_ **ppfont) override
     {
-        if (!ppfont) return E_POINTER;
+        IFont_ *zero = nullptr;
+        if (!ppfont || !tt_poke_copy(ppfont, &zero, sizeof zero)) return E_POINTER;
         OleFontImpl *c = new (std::nothrow) OleFontImpl();
         if (!c) return E_OUTOFMEMORY;
         {
@@ -1681,7 +1682,11 @@ struct OleFontImpl final : IFont_ {
             c->italic = italic; c->underline = underline; c->strikethrough = strikethrough;
             c->cy_logical = cy_logical; c->cy_himetric = cy_himetric;
         }
-        *ppfont = c;
+        IFont_ *out = c;
+        if (!tt_poke_copy(ppfont, &out, sizeof out)) {
+            c->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsEqual(IFont_ *other) override

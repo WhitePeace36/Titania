@@ -1853,7 +1853,10 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
             uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? (uint8_t)(uh->flags & 3u) : (uint8_t)(inherit ? 1u : 0u);
             nh = alloc_user_handle_locked(oi, fl, want_acc);   /* may reallocate user_handles, invalidating uh */
             if (!nh) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            memcpy(dst, &nh, sizeof nh);
+            if (!tt_poke_copy(dst, &nh, sizeof nh)) {
+                if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
+                return fail(ERROR_NOACCESS);
+            }
         }
         if (close_src) {
             uh = user_handle_locked(src);
@@ -1862,7 +1865,7 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
                 if (nh) {
                     if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
                     HANDLE zero = NULL;
-                    memcpy(dst, &zero, sizeof zero);
+                    (void)tt_poke_copy(dst, &zero, sizeof zero);
                 }
                 if (r == 2) tt_set_last_nt_error((NTSTATUS)0xC0000235);
                 else tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1929,7 +1932,11 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
             tt::ScopedWrLock l(user_objects_lock);
             HANDLE nh = user_obj_install_locked(hdr, sd, fl, want_acc);
             if (!nh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-            memcpy(dst, &nh, sizeof nh);
+            if (!tt_poke_copy(dst, &nh, sizeof nh)) {
+                if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
+                tt_set_last_error(ERROR_NOACCESS);
+                return false;
+            }
         }
         return true;
     }
@@ -1971,7 +1978,12 @@ bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, 
     }
     if (dst) {
         HANDLE nh = (HANDLE)(uintptr_t)out_h;
-        memcpy(dst, &nh, sizeof nh);
+        if (!tt_poke_copy(dst, &nh, sizeof nh)) {
+            DWORD cerr = 0;
+            tt_hbroker_close(tpid, out_h, &cerr);
+            tt_set_last_error(ERROR_NOACCESS);
+            return false;
+        }
     }
     return true;
 }
@@ -3184,7 +3196,18 @@ static WINAPI HWND window_from_point_impl(POINT pt, bool send_hittest, bool call
             cur_hwnd = cur->hwnd;
             LONG ox = cur->rect.left + cur->client.left;
             LONG oy = cur->rect.top + cur->client.top;
-            for (int depth = 0; depth < 64; depth++) {
+            tt_window *seen_sbo[64];
+            size_t seen_n = 0;
+            std::vector<tt_window *> seen_ov;
+            auto visit = [&](tt_window *x) -> bool {
+                for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+                for (tt_window *s : seen_ov) if (s == x) return false;
+                if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+                if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+                seen_ov.push_back(x);
+                return true;
+            };
+            while (visit(cur)) {
                 if (__atomic_load_n(&cur->destroyed, __ATOMIC_ACQUIRE)) break;
                 if (!cur->first_child) { check_xchildren = true; break; }
                 POINT cp = { pt.x - ox, pt.y - oy };
@@ -3265,7 +3288,24 @@ static WINAPI HWND window_from_point_impl(POINT pt, bool send_hittest, bool call
         ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
     }
     HWND cur_hwnd = w->hwnd;
-    for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
+    HWND seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<HWND> *seen_ov = nullptr;
+    tt::UnwindUndo seen_undo(nullptr, [](void *p) { delete static_cast<std::vector<HWND> *>(p); });
+    auto visit_hwnd = [&](HWND x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        if (seen_ov) for (HWND s : *seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!seen_ov) {
+            seen_ov = new (std::nothrow) std::vector<HWND>();
+            if (!seen_ov) return false;
+            seen_undo.held(seen_ov);
+        }
+        if (!tt::try_vec_grow(*seen_ov, seen_ov->size() + 1u)) return false;
+        seen_ov->push_back(x);
+        return true;
+    };
+    while (visit_hwnd(cur_hwnd)) {                         /* the deepest visible, enabled child under the point */
         w = tt_window_get(cur_hwnd);
         if (!w || w->destroyed) break;
         HWND next_hwnd = NULL;
@@ -3338,6 +3378,8 @@ static WINAPI HWND window_from_point_impl(POINT pt, bool send_hittest, bool call
         if (!next_enabled) break;
         cur_hwnd = next_hwnd;
     }
+    seen_undo.end();
+    delete seen_ov;
     return cur_hwnd;
 }
 HWND tt_user32::window_from_point(POINT pt) { return window_from_point_impl(pt, true); }
@@ -3349,8 +3391,19 @@ static inline __attribute__((always_inline)) tt_window *deepest_child_or(tt_wind
     tt_window *cur = w;
     if (!__atomic_load_n(&cur->first_child, __ATOMIC_ACQUIRE)) return cur;
     LONG ox, oy; client_origin(cur, &ox, &oy);
+    tt_window *seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<tt_window *> seen_ov;
+    auto visit = [&](tt_window *x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        for (tt_window *s : seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!tt::try_vec_grow(seen_ov, seen_ov.size() + 1u)) return false;
+        seen_ov.push_back(x);
+        return true;
+    };
     pthread_mutex_lock(&win_lock);
-    for (int depth = 0; depth < 64; depth++) {
+    while (visit(cur)) {
         if (__atomic_load_n(&cur->destroyed, __ATOMIC_ACQUIRE) || !cur->first_child) break;
         POINT cp = { pt.x - ox, pt.y - oy };
         if (cp.x < 0 || cp.y < 0 || cp.x >= cur->client.right - cur->client.left || cp.y >= cur->client.bottom - cur->client.top) break;
@@ -3692,13 +3745,30 @@ static void retarget(MSG *m, tt_window *w)
  * the point in each parent's client coordinates */
 static void send_parent_notify(tt_window *w, UINT event, POINT spt)
 {
-    for (int depth = 0; w && depth < 64; depth++) {
+    HWND seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<HWND> *seen_ov = nullptr;
+    tt::UnwindUndo seen_undo(nullptr, [](void *p) { delete static_cast<std::vector<HWND> *>(p); });
+    auto visit = [&](HWND x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        if (seen_ov) for (HWND s : *seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!seen_ov) {
+            seen_ov = new (std::nothrow) std::vector<HWND>();
+            if (!seen_ov) return false;
+            seen_undo.held(seen_ov);
+        }
+        if (!tt::try_vec_grow(*seen_ov, seen_ov->size() + 1u)) return false;
+        seen_ov->push_back(x);
+        return true;
+    };
+    while (w && visit(w->hwnd)) {
         if (!(tt_is_child(w)) || (w->exstyle & 0x4 /* WS_EX_NOPARENTNOTIFY */)) break;
         auto tell = [&](HWND p, LONG ox, LONG oy) { send_notify(p, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)event, (LPARAM)((((spt.y - oy) & 0xFFFF) << 16) | ((spt.x - ox) & 0xFFFF))); };
         tt_window *p = tt_window_get(w->parent);
         if (!p) {
             tt_xwin_info xi;
-            for (HWND h = w->parent; depth < 64 && foreign(h, &xi); depth++, h = (HWND)(uintptr_t)xi.parent) {
+            for (HWND h = w->parent; h && visit(h) && foreign(h, &xi); h = (HWND)(uintptr_t)xi.parent) {
                 tell(h, xi.client.left, xi.client.top);
                 if (!(xi.style & WS_CHILD) || (xi.exstyle & 0x4)) break;
             }
@@ -3708,6 +3778,8 @@ static void send_parent_notify(tt_window *w, UINT event, POINT spt)
         tell(p->hwnd, ox, oy);
         w = p;
     }
+    seen_undo.end();
+    delete seen_ov;
 }
 /* MA_ACTIVATE on a click into an inactive toplevel: it becomes the active window (WM_NCACTIVATE,
  * WM_ACTIVATE with WA_CLICKACTIVE); the compositor's focus event that follows finds it active */

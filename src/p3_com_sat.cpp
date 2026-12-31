@@ -1785,82 +1785,97 @@ static WINAPI HRESULT tt_RoIsApiContractMajorVersionPresent(const WCHAR *name, u
     return tt_RoIsApiContractPresent(name, majorVersion, 0, present);
 }
 
-/* Recursive-descent parser for WinRT parameterized type names:
+/* Iterative parser for WinRT parameterized type names:
  *   e.g. "Windows.Foundation.Collections.IVector`1<Windows.Foundation.IAsyncOperation`1<Int32>>"
  *   yields parts: ["Windows.Foundation.Collections.IVector`1", "Windows.Foundation.IAsyncOperation`1", "Int32"] */
-static bool parse_winrt_type(const WCHAR *&p, const WCHAR *end, std::vector<std::basic_string<WCHAR>> &parts, int depth)
+static HRESULT parse_winrt_type(const WCHAR *&p, const WCHAR *end, std::vector<std::basic_string<WCHAR>> &parts)
 {
-    if (depth > 32) return false;
-    if (depth > 0) {
-        while (p < end && (*p == ' ' || *p == '\t')) p++;
-    }
-    if (p >= end) return false;
-
-    const WCHAR *start = p;
-    int arity = 0;
-    bool has_tick = false;
-    bool prev_dot = false;
-    bool saw_ident = false;
-    while (p < end) {
-        WCHAR c = *p;
-        if (c == '<' || c == '>' || c == ',' || c == ' ' || c == '\t') break;
-        if (c == '`') {
-            if (has_tick || !saw_ident || prev_dot) return false;
-            has_tick = true;
-            p++;
-            /* Win11 RoParseTypeName accepts only single-digit arity 1..9 */
-            if (p >= end || *p < '1' || *p > '9') return false;
-            arity = *p - '0';
-            p++;
-            /* Nothing identifier-like may follow the arity digit */
-            if (p < end && *p != '<' && *p != '>' && *p != ',' && *p != ' ' && *p != '\t') return false;
-            break;
+    std::vector<int> stack;
+    for (;;) {
+        if (!stack.empty()) {
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
         }
-        if (c == '.') {
-            if (!saw_ident || prev_dot) return false;
-            prev_dot = true;
+        if (p >= end) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+
+        const WCHAR *start = p;
+        int arity = 0;
+        bool has_tick = false;
+        bool prev_dot = false;
+        bool saw_ident = false;
+        while (p < end) {
+            WCHAR c = *p;
+            if (c == '<' || c == '>' || c == ',' || c == ' ' || c == '\t') break;
+            if (c == '`') {
+                if (has_tick || !saw_ident || prev_dot) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+                has_tick = true;
+                p++;
+                /* Win11 RoParseTypeName accepts only single-digit arity 1..9 */
+                if (p >= end || *p < '1' || *p > '9') return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+                arity = *p - '0';
+                p++;
+                /* Nothing identifier-like may follow the arity digit */
+                if (p < end && *p != '<' && *p != '>' && *p != ',' && *p != ' ' && *p != '\t')
+                    return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+                break;
+            }
+            if (c == '.') {
+                if (!saw_ident || prev_dot) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+                prev_dot = true;
+                p++;
+                continue;
+            }
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                saw_ident = true;
+                prev_dot = false;
+                p++;
+            } else {
+                return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+            }
+        }
+        if (p == start || !saw_ident || prev_dot) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+        std::basic_string<WCHAR> tok;
+        size_t tlen = (size_t)(p - start);
+        if (!tt::try_str_reset_resize(tok, tlen)) return E_OUTOFMEMORY;
+        memcpy(&tok[0], start, tlen * sizeof(WCHAR));
+        if (!tt::try_vec_grow(parts, parts.size() + 1u)) return E_OUTOFMEMORY;
+        parts.push_back(std::move(tok));
+
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        if (has_tick) {
+            if (p >= end || *p != '<') return RO_E_METADATA_INVALID_TYPE_FORMAT_;
             p++;
+            if (!tt::try_vec_grow(stack, stack.size() + 1u)) return E_OUTOFMEMORY;
+            stack.push_back(arity);
             continue;
         }
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            saw_ident = true;
-            prev_dot = false;
-            p++;
-        } else {
-            return false;
-        }
-    }
-    if (p == start || !saw_ident || prev_dot) return false;
-    parts.emplace_back(start, (size_t)(p - start));
+        if (p < end && *p == '<') return RO_E_METADATA_INVALID_TYPE_FORMAT_; /* generic arguments without `N arity */
 
-    while (p < end && (*p == ' ' || *p == '\t')) p++;
-    if (has_tick) {
-        if (p >= end || *p != '<') return false;
-        p++;
-        for (int i = 0; i < arity; i++) {
-            if (i > 0) {
+        while (!stack.empty()) {
+            if (--stack.back() > 0) {
                 while (p < end && (*p == ' ' || *p == '\t')) p++;
-                if (p >= end || *p != ',') return false;
+                if (p >= end || *p != ',') return RO_E_METADATA_INVALID_TYPE_FORMAT_;
                 p++;
+                break;
             }
-            if (!parse_winrt_type(p, end, parts, depth + 1)) return false;
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+            if (p >= end || *p != '>') return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+            p++;
+            stack.pop_back();
         }
-        while (p < end && (*p == ' ' || *p == '\t')) p++;
-        if (p >= end || *p != '>') return false;
-        p++;
-    } else if (p < end && *p == '<') {
-        return false; /* generic arguments without `N arity */
+        if (stack.empty()) return S_OK;
     }
-    return true;
 }
+
+static void free_hstring_array(HSTRING *arr, size_t count);
 
 static WINAPI HRESULT tt_RoParseTypeName(HSTRING typeName, DWORD *partsCount, HSTRING **typeNameParts)
 {
     if (!partsCount || !typeNameParts) return E_INVALIDARG;
-    if (!tt_mem_writable(partsCount, sizeof(*partsCount)) || !tt_mem_writable(typeNameParts, sizeof(*typeNameParts)))
+    DWORD zero_cnt = 0;
+    HSTRING *zero_arr = nullptr;
+    if (!tt_probe_poke_copy(partsCount, &zero_cnt, sizeof zero_cnt) ||
+        !tt_probe_poke_copy(typeNameParts, &zero_arr, sizeof zero_arr))
         return E_POINTER;
-    *partsCount = 0;
-    *typeNameParts = nullptr;
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(typeName, &len);
     if (!buf || !len) return E_INVALIDARG;
@@ -1868,7 +1883,8 @@ static WINAPI HRESULT tt_RoParseTypeName(HSTRING typeName, DWORD *partsCount, HS
     std::vector<std::basic_string<WCHAR>> parts;
     const WCHAR *p = buf;
     const WCHAR *end = buf + len;
-    if (!parse_winrt_type(p, end, parts, 0)) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+    HRESULT phr = parse_winrt_type(p, end, parts);
+    if (phr < 0) return phr;
     while (p < end && (*p == ' ' || *p == '\t')) p++;
     if (p != end || parts.empty()) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
 
@@ -1883,8 +1899,12 @@ static WINAPI HRESULT tt_RoParseTypeName(HSTRING typeName, DWORD *partsCount, HS
             return hr;
         }
     }
-    *partsCount = (DWORD)parts.size();
-    *typeNameParts = arr;
+    DWORD cnt = (DWORD)parts.size();
+    if (!tt_probe_poke_copy(partsCount, &cnt, sizeof cnt) ||
+        !tt_probe_poke_copy(typeNameParts, &arr, sizeof arr)) {
+        free_hstring_array(arr, parts.size());
+        return E_POINTER;
+    }
     return S_OK;
 }
 

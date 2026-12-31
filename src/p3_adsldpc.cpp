@@ -3704,10 +3704,27 @@ static WINAPI HRESULT tt_SchemaGetObjectCount(void *hSchema, DWORD *pdwClasses, 
     return S_OK_;
 }
 
+static void free_schema_class_info(SchemaClassInfo_ *ci)
+{
+    if (!ci) return;
+    if (ci->pszName) tt_FreeADsMem(ci->pszName);
+    if (ci->pszOID) tt_FreeADsMem(ci->pszOID);
+    if (ci->pszSuperior) tt_FreeADsMem(ci->pszSuperior);
+    tt_FreeADsMem(ci);
+}
+
+static void free_schema_prop_info(SchemaPropInfo_ *pi)
+{
+    if (!pi) return;
+    if (pi->pszName) tt_FreeADsMem(pi->pszName);
+    if (pi->pszOID) tt_FreeADsMem(pi->pszOID);
+    tt_FreeADsMem(pi);
+}
+
 static WINAPI HRESULT tt_SchemaGetClassInfo(void *hSchema, const WCHAR *szClassName, SchemaClassInfo_ **ppInfo)
 {
-    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
-    *ppInfo = nullptr;
+    SchemaClassInfo_ *zero = nullptr;
+    if (!ppInfo || !tt_poke_copy(ppInfo, &zero, sizeof zero)) return E_POINTER_;
     auto sp = find_schema(hSchema);
     std::u16string name;
     if (!sp || !szClassName || !read_wstr(szClassName, name, 256)) return E_INVALIDARG_;
@@ -3725,14 +3742,17 @@ static WINAPI HRESULT tt_SchemaGetClassInfo(void *hSchema, const WCHAR *szClassN
     ci->pszOID = alloc_ads_u16(rec.oid);
     ci->pszSuperior = alloc_ads_u16(rec.sup);
     ci->fContainer = rec.container ? TRUE : FALSE;
-    *ppInfo = ci;
+    if (!tt_poke_copy(ppInfo, &ci, sizeof ci)) {
+        free_schema_class_info(ci);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_SchemaGetClassInfoByIndex(void *hSchema, DWORD dwIndex, SchemaClassInfo_ **ppInfo)
 {
-    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
-    *ppInfo = nullptr;
+    SchemaClassInfo_ *zero = nullptr;
+    if (!ppInfo || !tt_poke_copy(ppInfo, &zero, sizeof zero)) return E_POINTER_;
     auto sp = find_schema(hSchema);
     if (!sp) return E_INVALIDARG_;
     SchemaCacheObj::ClassRec rec;
@@ -3749,14 +3769,17 @@ static WINAPI HRESULT tt_SchemaGetClassInfoByIndex(void *hSchema, DWORD dwIndex,
     ci->pszOID = alloc_ads_u16(rec.oid);
     ci->pszSuperior = alloc_ads_u16(rec.sup);
     ci->fContainer = rec.container ? TRUE : FALSE;
-    *ppInfo = ci;
+    if (!tt_poke_copy(ppInfo, &ci, sizeof ci)) {
+        free_schema_class_info(ci);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_SchemaGetPropertyInfo(void *hSchema, const WCHAR *szPropName, SchemaPropInfo_ **ppInfo)
 {
-    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
-    *ppInfo = nullptr;
+    SchemaPropInfo_ *zero = nullptr;
+    if (!ppInfo || !tt_poke_copy(ppInfo, &zero, sizeof zero)) return E_POINTER_;
     auto sp = find_schema(hSchema);
     std::u16string name;
     if (!sp || !szPropName || !read_wstr(szPropName, name, 256)) return E_INVALIDARG_;
@@ -3774,14 +3797,17 @@ static WINAPI HRESULT tt_SchemaGetPropertyInfo(void *hSchema, const WCHAR *szPro
     pi->pszOID = alloc_ads_u16(rec.oid);
     pi->dwSyntaxId = rec.syntax;
     pi->fSingleValued = rec.single ? TRUE : FALSE;
-    *ppInfo = pi;
+    if (!tt_poke_copy(ppInfo, &pi, sizeof pi)) {
+        free_schema_prop_info(pi);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_SchemaGetPropertyInfoByIndex(void *hSchema, DWORD dwIndex, SchemaPropInfo_ **ppInfo)
 {
-    if (!ppInfo || !tt_mem_writable(ppInfo, sizeof(*ppInfo))) return E_POINTER_;
-    *ppInfo = nullptr;
+    SchemaPropInfo_ *zero = nullptr;
+    if (!ppInfo || !tt_poke_copy(ppInfo, &zero, sizeof zero)) return E_POINTER_;
     auto sp = find_schema(hSchema);
     if (!sp) return E_INVALIDARG_;
     SchemaCacheObj::PropRec rec;
@@ -3798,7 +3824,10 @@ static WINAPI HRESULT tt_SchemaGetPropertyInfoByIndex(void *hSchema, DWORD dwInd
     pi->pszOID = alloc_ads_u16(rec.oid);
     pi->dwSyntaxId = rec.syntax;
     pi->fSingleValued = rec.single ? TRUE : FALSE;
-    *ppInfo = pi;
+    if (!tt_poke_copy(ppInfo, &pi, sizeof pi)) {
+        free_schema_prop_info(pi);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -3815,15 +3844,16 @@ static WINAPI HRESULT tt_SchemaGetSyntaxOfAttribute(void *hSchema, const WCHAR *
         if (u16_ieq(p.name, name)) { syn = p.syntax; found = true; break; }
     }
     pthread_mutex_unlock(&sp->mu);
-    *pdwSyntax = found ? syn : syntax_for_attr_name(name);
+    DWORD out_syn = found ? syn : syntax_for_attr_name(name);
+    if (!tt_poke_copy(pdwSyntax, &out_syn, sizeof out_syn)) return E_POINTER_;
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_SchemaIsClassAContainer(void *hSchema, const WCHAR *szClass, BOOL *pfContainer)
 {
     if (!hSchema) { tt_raise_av(0, nullptr); return E_INVALIDARG_; }
-    if (!pfContainer || !tt_mem_writable(pfContainer, sizeof(BOOL))) return E_POINTER_;
-    *pfContainer = FALSE;
+    BOOL zero = FALSE;
+    if (!pfContainer || !tt_poke_copy(pfContainer, &zero, sizeof zero)) return E_POINTER_;
     auto sp = find_schema(hSchema);
     std::u16string name;
     if (!sp || !szClass || !read_wstr(szClass, name, 256)) return E_INVALIDARG_;
@@ -3834,15 +3864,16 @@ static WINAPI HRESULT tt_SchemaIsClassAContainer(void *hSchema, const WCHAR *szC
     }
     pthread_mutex_unlock(&sp->mu);
     if (!found) return E_ADS_NO_SUCH_OBJECT_;
-    *pfContainer = cont ? TRUE : FALSE;
+    BOOL out_cont = cont ? TRUE : FALSE;
+    if (!tt_poke_copy(pfContainer, &out_cont, sizeof out_cont)) return E_POINTER_;
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_SchemaGetStringsFromStringTable(void *hSchema, const DWORD *pdwIds,
                                                          DWORD dwCount, WCHAR ***pppszStrings)
 {
-    if (!pppszStrings || !tt_mem_writable(pppszStrings, sizeof(*pppszStrings))) return E_POINTER_;
-    *pppszStrings = nullptr;
+    WCHAR **zero = nullptr;
+    if (!pppszStrings || !tt_poke_copy(pppszStrings, &zero, sizeof zero)) return E_POINTER_;
     auto sp = find_schema(hSchema);
     if (!sp) return E_INVALIDARG_;
     if (dwCount == 0) return S_OK_;
@@ -3879,7 +3910,11 @@ static WINAPI HRESULT tt_SchemaGetStringsFromStringTable(void *hSchema, const DW
         }
     }
     arr[dwCount] = nullptr;
-    *pppszStrings = arr;
+    if (!tt_poke_copy(pppszStrings, &arr, sizeof arr)) {
+        for (DWORD j = 0; j < dwCount; j++) tt_FreeADsStr(arr[j]);
+        tt_FreeADsMem(arr);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 

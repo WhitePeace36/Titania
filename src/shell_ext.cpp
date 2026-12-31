@@ -6953,33 +6953,55 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
 
     tt::CallRefs refs;
     refs.hold(cur, acc_com_rel);
-    for (int depth = 0; depth < 64; depth++) {
-        if (!tt_probe_com_slots(cur, { 24 }, false)) return E_FAIL;
+    IAccessible_acc *seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<IAccessible_acc *> *seen_ov = nullptr;
+    tt::UnwindUndo seen_undo(nullptr, [](void *p) { delete static_cast<std::vector<IAccessible_acc *> *>(p); });
+    auto finish = [&](HRESULT res) {
+        seen_undo.end();
+        delete seen_ov;
+        return res;
+    };
+    auto visit = [&](IAccessible_acc *x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        if (seen_ov) for (IAccessible_acc *s : *seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!seen_ov) {
+            seen_ov = new (std::nothrow) std::vector<IAccessible_acc *>();
+            if (!seen_ov) return false;
+            seen_undo.held(seen_ov);
+        }
+        if (!tt::try_vec_grow(*seen_ov, seen_ov->size() + 1u)) return false;
+        seen_ov->push_back(x);
+        return true;
+    };
+    while (visit(cur)) {
+        if (!tt_probe_com_slots(cur, { 24 }, false)) return finish(E_FAIL);
         AccVar_ hit = {};
         { tt::AppCall app; hr = cur->accHitTest(ptScreen.x, ptScreen.y, &hit); }
-        if (hr < 0) return hr;
+        if (hr < 0) return finish(hr);
         if (hit.vt == VT_I4) {
-            if (!acc_poke_out(ppacc, pvarChild, cur, hit)) return E_POINTER;
+            if (!acc_poke_out(ppacc, pvarChild, cur, hit)) return finish(E_POINTER);
             refs.give(cur);
-            return S_OK;
+            return finish(S_OK);
         }
         if (hit.vt == VT_DISPATCH && hit.pdispVal) {
             IAccessible_acc *next = nullptr;
             if (!tt_probe_com_slots(hit.pdispVal, { 0 }, false)) {
                 tt::com_release_safe(static_cast<tt::IUnknown *>(hit.pdispVal));
-                return E_FAIL;
+                return finish(E_FAIL);
             }
             refs.hold(hit.pdispVal, acc_com_rel);
             { GUID iid_acc = IID_IAccessible_acc; tt::AppCall app; hr = static_cast<tt::IUnknown *>(hit.pdispVal)->QueryInterface(iid_acc, (void **)&next); }
             if (hr >= 0 && next) refs.hold(next, acc_com_rel);
             refs.undo(hit.pdispVal);
-            if (hr < 0 || !next) return hr < 0 ? hr : E_FAIL;
+            if (hr < 0 || !next) return finish(hr < 0 ? hr : E_FAIL);
             if (next == cur) {
                 refs.undo(next);
                 AccVar_ self = {}; self.vt = VT_I4; self.lVal = CHILDID_SELF_;
-                if (!acc_poke_out(ppacc, pvarChild, cur, self)) return E_POINTER;
+                if (!acc_poke_out(ppacc, pvarChild, cur, self)) return finish(E_POINTER);
                 refs.give(cur);
-                return S_OK;
+                return finish(S_OK);
             }
             refs.undo(cur);
             cur = next;
@@ -6987,11 +7009,11 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
         }
         acc_var_clear(&hit);
         AccVar_ self = {}; self.vt = VT_I4; self.lVal = CHILDID_SELF_;
-        if (!acc_poke_out(ppacc, pvarChild, cur, self)) return E_POINTER;
+        if (!acc_poke_out(ppacc, pvarChild, cur, self)) return finish(E_POINTER);
         refs.give(cur);
-        return S_OK;
+        return finish(S_OK);
     }
-    return E_FAIL;
+    return finish(E_FAIL);
 }
 
 static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG iChildStart, LONG cChildren, AccVar_ *rgvarChildren, LONG *pcObtained)
@@ -7089,7 +7111,29 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
     { tt::AppCall app; cur->AddRef(); }
     tt::CallRefs refs;
     refs.hold(cur, acc_com_rel);
-    for (int depth = 0; depth < 64; depth++) {
+    IAccessible_acc *seen_sbo[64];
+    size_t seen_n = 0;
+    std::vector<IAccessible_acc *> *seen_ov = nullptr;
+    tt::UnwindUndo seen_undo(nullptr, [](void *p) { delete static_cast<std::vector<IAccessible_acc *> *>(p); });
+    auto finish = [&](HRESULT res) {
+        seen_undo.end();
+        delete seen_ov;
+        return res;
+    };
+    auto visit = [&](IAccessible_acc *x) -> bool {
+        for (size_t i = 0; i < seen_n; i++) if (seen_sbo[i] == x) return false;
+        if (seen_ov) for (IAccessible_acc *s : *seen_ov) if (s == x) return false;
+        if (seen_n < 64) { seen_sbo[seen_n++] = x; return true; }
+        if (!seen_ov) {
+            seen_ov = new (std::nothrow) std::vector<IAccessible_acc *>();
+            if (!seen_ov) return false;
+            seen_undo.held(seen_ov);
+        }
+        if (!tt::try_vec_grow(*seen_ov, seen_ov->size() + 1u)) return false;
+        seen_ov->push_back(x);
+        return true;
+    };
+    while (visit(cur)) {
         IOleWindow_acc *ow = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         { GUID iid_ow = IID_IOleWindow_acc; tt::AppCall app; qhr = cur->QueryInterface(iid_ow, (void **)&ow); }
@@ -7101,8 +7145,8 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
                 { tt::AppCall app; hr = ow->GetWindow(&h); }
                 refs.undo(ow);
                 if (hr == S_OK && h) {
-                    if (!tt_poke_copy(phwnd, &h, sizeof h)) return E_POINTER;
-                    return S_OK;
+                    if (!tt_poke_copy(phwnd, &h, sizeof h)) return finish(E_POINTER);
+                    return finish(S_OK);
                 }
             } else {
                 tt::com_release_safe(ow);
@@ -7121,14 +7165,14 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
             if (end.vt == VT_I4 && end.lVal != 0) {
                 HWND h = (HWND)(intptr_t)(int32_t)end.lVal;
                 acc_var_clear(&end);
-                if (!tt_poke_copy(phwnd, &h, sizeof h)) return E_POINTER;
-                return S_OK;
+                if (!tt_poke_copy(phwnd, &h, sizeof h)) return finish(E_POINTER);
+                return finish(S_OK);
             }
             acc_var_clear(&end);
         }
         if (!tt_probe_com_slots(cur, { 7 }, false)) {
             tt_poke(phwnd, (HWND)nullptr);
-            return E_FAIL;
+            return finish(E_FAIL);
         }
         IDispatch_acc *parent_disp = nullptr;
         HRESULT hr = E_FAIL;
@@ -7138,16 +7182,16 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
         cur = nullptr;
         if (hr != S_OK || !parent_disp) {
             tt_poke(phwnd, (HWND)nullptr);
-            return (hr == S_OK) ? S_FALSE : hr;
+            return finish((hr == S_OK) ? S_FALSE : hr);
         }
-        if (!tt_probe_com_slots(parent_disp, { 0 }, false)) return E_FAIL;
+        if (!tt_probe_com_slots(parent_disp, { 0 }, false)) return finish(E_FAIL);
         { GUID iid_acc = IID_IAccessible_acc; tt::AppCall app; hr = parent_disp->QueryInterface(iid_acc, (void **)&cur); }
         if (hr >= 0 && cur) refs.hold(cur, acc_com_rel);
         refs.undo(parent_disp);
-        if (hr < 0 || !cur) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_slots(cur, {}, true)) return E_FAIL;
+        if (hr < 0 || !cur) return finish(hr < 0 ? hr : E_FAIL);
+        if (!tt_probe_com_slots(cur, {}, true)) return finish(E_FAIL);
     }
-    return E_FAIL;
+    return finish(E_FAIL);
 }
 
 static WINAPI HANDLE tt_GetProcessHandleFromHwnd(HWND hwnd)

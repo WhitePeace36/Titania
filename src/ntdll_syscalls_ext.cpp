@@ -4023,7 +4023,7 @@ static WINAPI NTSTATUS tt_NtQuerySecurityPolicy(const UNICODE_STRING *policy, co
     if (vsz && !probe_wr(value, vsz, &st)) return st;
     if (p.empty()) return ST_INVALID_PARAMETER;
     ULONG zero = 0;
-    memcpy(value_size, &zero, sizeof zero);
+    if (!tt_poke_copy(value_size, &zero, sizeof zero)) return ST_ACCESS_VIOLATION;
     return ST_NOT_FOUND;
 }
 

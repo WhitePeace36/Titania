@@ -154,9 +154,17 @@ static HRESULT to_w(const std::string &s, WCHAR *buf, UINT32 n)
     UINT32 len = wlen(s);
     if (!buf) return E_INVALIDARG;
     if (n <= len) return D2DERR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(buf, ((size_t)len + 1) * sizeof(WCHAR))) return E_INVALIDARG;
-    if (len) tt_utf8_to_utf16(s.data(), (int)s.size(), buf, (int)len);
-    buf[len] = 0;
+    WCHAR stack[256];
+    std::vector<WCHAR> heap;
+    WCHAR *tmp = stack;
+    if (len >= 256u) {
+        if (!tt::try_vec_grow(heap, (size_t)len + 1u)) return E_OUTOFMEMORY;
+        heap.resize((size_t)len + 1u);
+        tmp = heap.data();
+    }
+    if (len) tt_utf8_to_utf16(s.data(), (int)s.size(), tmp, (int)len);
+    tmp[len] = 0;
+    if (!tt_probe_poke_copy(buf, tmp, ((size_t)len + 1u) * sizeof(WCHAR))) return E_INVALIDARG;
     return S_OK;
 }
 

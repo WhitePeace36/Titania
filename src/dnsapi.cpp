@@ -8429,8 +8429,8 @@ static WINAPI DWORD tt_DnsGetWellKnownServers(DWORD *cnt, void **servers)
 static WINAPI void tt_DnsFreeWellKnownServers(DWORD cnt, void *servers) { (void)cnt; tt_DnsApiFree(servers); }
 static WINAPI DWORD tt_DnsGetWellKnownServerProperty(const WCHAR *srv, DWORD prop_id, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    *out = nullptr;
+    void *zero = nullptr;
+    if (!out || !tt_poke_copy(out, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     std::u16string s;
     if (!srv || !dns26_wstr(srv, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
     std::string k = dns26_u16_to_u8(s) + ":" + std::to_string(prop_id);
@@ -8451,7 +8451,10 @@ static WINAPI DWORD tt_DnsGetWellKnownServerProperty(const WCHAR *srv, DWORD pro
     void *p = tt_DnsApiAllocZero((DWORD)std::max<size_t>(val.size(), 1));
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
     if (val.size()) memcpy(p, val.data(), val.size());
-    *out = p;
+    if (!tt_poke_copy(out, &p, sizeof p)) {
+        tt_DnsApiFree(p);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_DnsSetWellKnownServerProperty(const WCHAR *srv, DWORD prop_id, const void *data, DWORD len)
