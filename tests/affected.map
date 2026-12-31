@@ -28543,3 +28543,8 @@ src/directml.cpp                       ^test_sib_cxa_api_direct14_1440\b
 src/services.cpp                       ^test_sib_cxa_api_direct14_1440\b
 src/msvcrt_str.cpp                     ^test_sib_cxa_api_direct14_1440\b
 tests/test_sib_cxa_api_direct14_1440.c ^test_sib_cxa_api_direct14_1440\b
+src/mf_attr.h                          ^test_h65_p3_seh_msg_1440\b
+src/mfplat.cpp                         ^test_h65_p3_seh_msg_1440\b
+src/mfsession.cpp                      ^test_h65_p3_seh_msg_1440\b
+src/process_suspend.cpp                ^test_h65_p3_seh_msg_1440\b
+tests/test_h65_p3_seh_msg_1440.c       ^test_h65_p3_seh_msg_1440\b

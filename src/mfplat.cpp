@@ -100,8 +100,34 @@ static WINAPI HRESULT tt_MFShutdown(void)
 static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 
-extern "C" [[gnu::noinline]] WINAPI __attribute__((no_stack_protector)) HRESULT tt_mf_attr_lock(tt::CallMutex *m) { m->lock_blocking(); return S_OK; }
-extern "C" [[gnu::noinline]] WINAPI __attribute__((no_stack_protector)) HRESULT tt_mf_attr_unlock(tt::CallMutex *m) { if (m->owned_by_self()) m->unlock(); return S_OK; }
+[[gnu::noinline, gnu::cold]] static WINAPI HRESULT tt_mf_attr_lock_slow(tt::CallMutex *m)
+{
+    m->lock_blocking();
+    return S_OK;
+}
+extern "C" [[gnu::noinline, gnu::no_stack_protector]] WINAPI HRESULT tt_mf_attr_lock(tt::CallMutex *m)
+{
+    uint64_t self = tt_cur_fiber_id;
+    if (__builtin_expect(self != 0, 1)) {
+        if (__builtin_expect(m->owner.load(std::memory_order_relaxed) == self, 0)) {
+            m->depth++;
+            return S_OK;
+        }
+        uint32_t c = 0;
+        if (__builtin_expect(m->state.load(std::memory_order_relaxed) == 0 &&
+                             m->state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed), 1)) {
+            m->owner.store(self, std::memory_order_relaxed);
+            m->depth = 1;
+            return S_OK;
+        }
+    }
+    return tt_mf_attr_lock_slow(m);
+}
+extern "C" [[gnu::noinline, gnu::no_stack_protector]] WINAPI HRESULT tt_mf_attr_unlock(tt::CallMutex *m)
+{
+    if (__builtin_expect(m->owned_by_self(), 1)) m->unlock();
+    return S_OK;
+}
 
 /* ================================================================== attributes */
 
