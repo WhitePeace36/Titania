@@ -1039,26 +1039,35 @@ struct Surface {
 
 /* Direct live-instance registries + CAS try_addref() owning pins (no raw vptr checks). */
 static pthread_rwlock_t g_dd_live_lock = PTHREAD_RWLOCK_INITIALIZER;
-static std::unordered_map<const void *, Surface *> &live_surfs()
-{
-    static auto *m = new std::unordered_map<const void *, Surface *>();
-    return *m;
-}
-static std::unordered_map<const void *, Surface *> &live_texs()
-{
-    static auto *m = new std::unordered_map<const void *, Surface *>();
-    return *m;
-}
-static std::unordered_set<const void *> &live_pals()
-{
-    static auto *s = new std::unordered_set<const void *>();
-    return *s;
-}
-static std::unordered_set<const void *> &live_clips()
-{
-    static auto *s = new std::unordered_set<const void *>();
-    return *s;
-}
+template <class T>
+struct LazyLiveTable {
+    T *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) T *init_cold(T **slot)
+    {
+        T *p = new (std::nothrow) T();
+        if (!p) return nullptr;
+        T *exp = nullptr;
+        if (!__atomic_compare_exchange_n(slot, &exp, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            delete p;
+            return exp;
+        }
+        return p;
+    }
+    __attribute__((always_inline)) T *get(bool create = false)
+    {
+        T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(p != nullptr, 1)) return p;
+        return create ? init_cold(&ptr) : nullptr;
+    }
+};
+static LazyLiveTable<std::unordered_map<const void *, Surface *>> g_live_surfs;
+static LazyLiveTable<std::unordered_map<const void *, Surface *>> g_live_texs;
+static LazyLiveTable<std::unordered_set<const void *>> g_live_pals;
+static LazyLiveTable<std::unordered_set<const void *>> g_live_clips;
+static inline __attribute__((always_inline)) std::unordered_map<const void *, Surface *> *live_surfs(bool create = false) { return g_live_surfs.get(create); }
+static inline __attribute__((always_inline)) std::unordered_map<const void *, Surface *> *live_texs(bool create = false) { return g_live_texs.get(create); }
+static inline __attribute__((always_inline)) std::unordered_set<const void *> *live_pals(bool create = false) { return g_live_pals.get(create); }
+static inline __attribute__((always_inline)) std::unordered_set<const void *> *live_clips(bool create = false) { return g_live_clips.get(create); }
 template <class M, class K, class V>
 static bool map_try_set(M &m, const K &k, V &&v)
 {
@@ -1113,8 +1122,9 @@ struct SurfPin {
 static bool surface_reg(Surface *s)
 {
     tt::ScopedWrLock l(g_dd_live_lock);
-    auto &sm = live_surfs();
-    auto &tm = live_texs();
+    auto *sm = live_surfs(true);
+    auto *tm = live_texs(true);
+    if (!sm || !tm) return false;
     const void *skeys[7] = {
         static_cast<const ISurf *>(&s->ifs[0]), static_cast<const ISurf *>(&s->ifs[1]),
         static_cast<const ISurf *>(&s->ifs[2]), static_cast<const ISurf *>(&s->ifs[3]),
@@ -1124,40 +1134,43 @@ static bool surface_reg(Surface *s)
     const void *tkeys[2] = { static_cast<const ITex1 *>(&s->tex1), static_cast<const ITex2 *>(&s->tex2) };
     size_t si = 0, ti = 0;
     for (; si < 7; si++) {
-        if (!tt::try_hash_insert_probe(sm)) goto fail;
-        sm.emplace(skeys[si], s);
+        if (!tt::try_hash_insert_probe(*sm)) goto fail;
+        sm->emplace(skeys[si], s);
     }
     for (; ti < 2; ti++) {
-        if (!tt::try_hash_insert_probe(tm)) goto fail;
-        tm.emplace(tkeys[ti], s);
+        if (!tt::try_hash_insert_probe(*tm)) goto fail;
+        tm->emplace(tkeys[ti], s);
     }
     return true;
 fail:
-    for (size_t i = 0; i < si; i++) sm.erase(skeys[i]);
-    for (size_t i = 0; i < ti; i++) tm.erase(tkeys[i]);
+    for (size_t i = 0; i < si; i++) sm->erase(skeys[i]);
+    for (size_t i = 0; i < ti; i++) tm->erase(tkeys[i]);
     return false;
 }
 static void surface_unreg(Surface *s)
 {
     tt::ScopedWrLock l(g_dd_live_lock);
-    auto &sm = live_surfs();
-    for (int i = 0; i < 5; i++) sm.erase(static_cast<const ISurf *>(&s->ifs[i]));
-    sm.erase(static_cast<const ISurf *>(&s->ex_inner_ifs[0]));
-    sm.erase(static_cast<const ISurf *>(&s->ex_inner_ifs[1]));
-    auto &tm = live_texs();
-    tm.erase(static_cast<const ITex1 *>(&s->tex1));
-    tm.erase(static_cast<const ITex2 *>(&s->tex2));
+    if (auto *sm = live_surfs()) {
+        for (int i = 0; i < 5; i++) sm->erase(static_cast<const ISurf *>(&s->ifs[i]));
+        sm->erase(static_cast<const ISurf *>(&s->ex_inner_ifs[0]));
+        sm->erase(static_cast<const ISurf *>(&s->ex_inner_ifs[1]));
+    }
+    if (auto *tm = live_texs()) {
+        tm->erase(static_cast<const ITex1 *>(&s->tex1));
+        tm->erase(static_cast<const ITex2 *>(&s->tex2));
+    }
 }
 Surface::~Surface()
 {
     surface_unreg(this);
 }
-static Surface * WINAPI __attribute__((noinline)) to_surface_raw(void *p)
+static Surface * WINAPI TT_NOSP __attribute__((noinline)) to_surface_raw(void *p)
 {
     tt::ScopedRdLock l(g_dd_live_lock);
-    auto &m = live_surfs();
-    auto it = m.find(p);
-    if (it == m.end() || !surf_try_addref(it->second)) return nullptr;
+    auto *m = live_surfs();
+    if (!m) return nullptr;
+    auto it = m->find(p);
+    if (it == m->end() || !surf_try_addref(it->second)) return nullptr;
     return it->second;
 }
 static inline __attribute__((always_inline)) SurfPin to_surface(void *p)
@@ -1187,12 +1200,12 @@ struct Palette final : public IPal {
     bool publish()
     {
         tt::ScopedWrLock l(g_dd_live_lock);
-        auto &s = live_pals();
-        if (!tt::try_hash_insert_probe(s)) return false;
-        s.insert(static_cast<const IPal *>(this));
+        auto *s = live_pals(true);
+        if (!s || !tt::try_hash_insert_probe(*s)) return false;
+        s->insert(static_cast<const IPal *>(this));
         return true;
     }
-    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); live_pals().erase(static_cast<const IPal *>(this)); }
+    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); if (auto *s = live_pals()) s->erase(static_cast<const IPal *>(this)); }
     ~Palette() { unpublish(); }
     bool try_addref()
     {
@@ -1226,13 +1239,17 @@ struct PalPin {
     Palette *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
-PalPin to_palette(void *p)
+static Palette * WINAPI TT_NOSP __attribute__((noinline)) to_palette_raw(void *p)
 {
-    if (!p) return {};
     tt::ScopedRdLock l(g_dd_live_lock);
-    if (!live_pals().count(p)) return {};
+    auto *s = live_pals();
+    if (!s || !s->count(p)) return nullptr;
     Palette *pal = static_cast<Palette *>(static_cast<IPal *>(p));
-    return pal->try_addref() ? PalPin(pal) : PalPin{};
+    return pal->try_addref() ? pal : nullptr;
+}
+static inline __attribute__((always_inline)) PalPin to_palette(void *p)
+{
+    return p ? PalPin(to_palette_raw(p)) : PalPin{};
 }
 
 struct Clipper final : public IClip {
@@ -1246,12 +1263,12 @@ struct Clipper final : public IClip {
     bool publish()
     {
         tt::ScopedWrLock l(g_dd_live_lock);
-        auto &s = live_clips();
-        if (!tt::try_hash_insert_probe(s)) return false;
-        s.insert(static_cast<const IClip *>(this));
+        auto *s = live_clips(true);
+        if (!s || !tt::try_hash_insert_probe(*s)) return false;
+        s->insert(static_cast<const IClip *>(this));
         return true;
     }
-    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); live_clips().erase(static_cast<const IClip *>(this)); }
+    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); if (auto *s = live_clips()) s->erase(static_cast<const IClip *>(this)); }
     ~Clipper() { unpublish(); }
     bool try_addref()
     {
@@ -1289,19 +1306,24 @@ struct ClipPin {
     Clipper *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
-WINAPI bool clipper_valid(const Clipper *c)
+WINAPI TT_NOSP bool clipper_valid(const Clipper *c)
 {
     if (!c) return false;
     tt::ScopedRdLock l(g_dd_live_lock);
-    return live_clips().count(static_cast<const IClip *>(c)) != 0;
+    auto *s = live_clips();
+    return s && s->count(static_cast<const IClip *>(c)) != 0;
 }
-ClipPin to_clipper(void *p)
+static Clipper * WINAPI TT_NOSP __attribute__((noinline)) to_clipper_raw(void *p)
 {
-    if (!p) return {};
     tt::ScopedRdLock l(g_dd_live_lock);
-    if (!live_clips().count(p)) return {};
+    auto *s = live_clips();
+    if (!s || !s->count(p)) return nullptr;
     Clipper *cl = static_cast<Clipper *>(static_cast<IClip *>(p));
-    return cl->try_addref() ? ClipPin(cl) : ClipPin{};
+    return cl->try_addref() ? cl : nullptr;
+}
+static inline __attribute__((always_inline)) ClipPin to_clipper(void *p)
+{
+    return p ? ClipPin(to_clipper_raw(p)) : ClipPin{};
 }
 
 template <class B> class DDImpl : public B {
@@ -4315,7 +4337,7 @@ HRESULT SurfIface::GetClipper(void **out)
     }
     return DD_OK;
 }
-HRESULT SurfIface::SetClipper(void *p)
+HRESULT TT_NOSP SurfIface::SetClipper(void *p)
 {
     ClipPin c = p ? to_clipper(p) : ClipPin{};
     if (p && !c) return DDERR_INVALIDPARAMS;
@@ -4458,7 +4480,7 @@ HRESULT SurfIface::GetPalette(void **out)
     }
     return DD_OK;
 }
-HRESULT SurfIface::SetPalette(void *pp)
+HRESULT TT_NOSP SurfIface::SetPalette(void *pp)
 {
     PalPin p = pp ? to_palette(pp) : PalPin{};
     if (pp && !p) return DDERR_INVALIDPARAMS;
@@ -4474,7 +4496,13 @@ HRESULT SurfIface::SetPalette(void *pp)
         s->pal = p.detach();
         s->uniq++;
         s->st->pal_applied = 0;
-        if (is_primary_chain(s)) { for (Surface *c : s->root->chain) c->st->pal_applied = 0; front_of(s)->st->pal_applied = 0; pj = primary_damage(front_of(s), full_rect(s)); }
+        if (__builtin_expect(is_primary_chain(s), 0)) {
+            for (Surface *c : s->root->chain) c->st->pal_applied = 0;
+            Surface *fr_s = front_of(s);
+            fr_s->st->pal_applied = 0;
+            RECT fr = full_rect(s);
+            primary_damage_out(fr_s, &fr, &pj);
+        }
     }
     pj.run();
     palette_release(old_pal);
@@ -4984,7 +5012,7 @@ HRESULT device_load(Surface *dst, const POINT *dpt, Surface *src, const RECT *sr
 }
 /* IDirect3DTexture(2)::Load: all of src (every level) into dst; a palette in src needs one in dst; the source colour
  * key when src has one (dst keeps its own otherwise) */
-HRESULT texture_load(Surface *dst, Surface *src)
+WINAPI TT_NOSP HRESULT texture_load(Surface *dst, Surface *src)
 {
     if (!src) return DDERR_INVALIDPARAMS;
     if (src == dst) return DD_OK;
@@ -5000,14 +5028,18 @@ HRESULT texture_load(Surface *dst, Surface *src)
     if (src->desc.dwFlags & DDSD_CKSRCBLT) { dst->desc.dwFlags |= DDSD_CKSRCBLT; dst->desc.ckSrcBlt = src->desc.ckSrcBlt; }
     return DD_OK;
 }
-SurfPin tex_surface(void *p)
+static Surface * WINAPI TT_NOSP __attribute__((noinline)) tex_surface_raw(void *p)
 {
-    if (!p) return {};
     tt::ScopedRdLock l(g_dd_live_lock);
-    auto &m = live_texs();
-    auto it = m.find(p);
-    if (it == m.end() || !surf_try_addref(it->second)) return {};
-    return SurfPin(it->second);
+    auto *m = live_texs();
+    if (!m) return nullptr;
+    auto it = m->find(p);
+    if (it == m->end() || !surf_try_addref(it->second)) return nullptr;
+    return it->second;
+}
+static inline __attribute__((always_inline)) SurfPin tex_surface(void *p)
+{
+    return p ? SurfPin(tex_surface_raw(p)) : SurfPin{};
 }
 static int surf_tex_ref_ver(Surface *s)
 {
@@ -5017,11 +5049,11 @@ static int surf_tex_ref_ver(Surface *s)
 HRESULT Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
 ULONG Tex1Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex1Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
-HRESULT Tex1Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
+HRESULT TT_NOSP Tex1Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
 HRESULT Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
 ULONG Tex2Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex2Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
-HRESULT Tex2Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
+HRESULT TT_NOSP Tex2Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
 
 /* Direct3D 7 device ABI structs */
 struct D3DPrimCaps7_ { DWORD dwSize, misc, raster, zcmp, srcb, dstb, acmp, shade, texcaps, texflt, texbld, texaddr, sw, sh; };
@@ -5845,14 +5877,16 @@ public:
         for (DWORD s = 0; s < kMaxStages; s++) if (drop[s]) surf_release(drop[s]);
         return hr;
     }
-    HRESULT WINAPI CaptureStateBlock(DWORD handle) override
+    HRESULT WINAPI TT_NOSP CaptureStateBlock(DWORD handle) override
     {
         Surface *drop[kMaxStages] = {};
         {
             DdLockGuard l(&dev_mtx_);
             auto it = state_blocks_.find(handle);
             if (it == state_blocks_.end()) return DDERR_INVALIDPARAMS;
-            StateBlock &sb = *it->second;
+            StateBlock *sbp = it->second.get();
+            if (!sbp) return DDERR_INVALIDPARAMS;
+            StateBlock &sb = *sbp;
             for (auto &kv : sb.rs) {
                 auto cur = render_states_.find(kv.first);
                 kv.second = (cur != render_states_.end()) ? cur->second : default_render_state(kv.first);
@@ -6437,10 +6471,11 @@ HRESULT Clipper::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_IUnknown || *piid == IID_IDirectDrawClipper) { AddRef(); *out = static_cast<IClip *>(this); return S_OK; }
     return E_NOINTERFACE;
 }
-ULONG Clipper::AddRef()
+ULONG TT_NOSP Clipper::AddRef()
 {
     tt::ScopedRdLock l(g_dd_live_lock);
-    if (!live_clips().count(static_cast<const IClip *>(this))) return 0;
+    auto *clips = live_clips();
+    if (!clips || !clips->count(static_cast<const IClip *>(this))) return 0;
     LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
     while (r > 0) {
         if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -6454,14 +6489,14 @@ static WINAPI __attribute__((noinline, cold)) ULONG clipper_release_last_cold(Cl
     bool should_delete = false;
     {
         tt::ScopedWrLock l(g_dd_live_lock);
-        auto &clips = live_clips();
+        auto *clips = live_clips();
         void *cur_vptr = nullptr;
-        if (!clips.count(static_cast<const IClip *>(self)) || !tt_peek_ptr(self, &cur_vptr) || cur_vptr != self->orig_vptr) return 0;
+        if (!clips || !clips->count(static_cast<const IClip *>(self)) || !tt_peek_ptr(self, &cur_vptr) || cur_vptr != self->orig_vptr) return 0;
         r = __atomic_load_n(&self->refs, __ATOMIC_ACQUIRE);
         while (r > 0) {
             if (__atomic_compare_exchange_n(&self->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 r -= 1;
-                if (!r) { clips.erase(static_cast<const IClip *>(self)); should_delete = true; }
+                if (!r) { clips->erase(static_cast<const IClip *>(self)); should_delete = true; }
                 break;
             }
         }
@@ -6470,13 +6505,13 @@ static WINAPI __attribute__((noinline, cold)) ULONG clipper_release_last_cold(Cl
     if (should_delete) delete self;
     return (ULONG)r;
 }
-ULONG Clipper::Release()
+ULONG TT_NOSP Clipper::Release()
 {
     {
         tt::ScopedRdLock l(g_dd_live_lock);
-        auto &clips = live_clips();
+        auto *clips = live_clips();
         void *cur_vptr = nullptr;
-        if (!clips.count(static_cast<const IClip *>(this)) || !tt_peek_ptr(this, &cur_vptr) || cur_vptr != orig_vptr) return 0;
+        if (!clips || !clips->count(static_cast<const IClip *>(this)) || !tt_peek_ptr(this, &cur_vptr) || cur_vptr != orig_vptr) return 0;
         LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
         while (r > 1) {
             if (__atomic_compare_exchange_n(&refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))

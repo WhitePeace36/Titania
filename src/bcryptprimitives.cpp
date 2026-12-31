@@ -29,18 +29,15 @@ struct clean_buf {
     ~clean_buf() { if (buf.data() && buf.size()) OPENSSL_cleanse(buf.data(), buf.size()); }
 };
 
-static bool fill_csprng(void *buf, size_t n)
-{
-    if (!n) return true;
-    tt::KeepErrno keep_errno;
-    if (!buf || !tt_mem_writable(buf, n)) return false;
-    return tt_getrandom_full(buf, n);
-}
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
-static WINAPI BOOL tt_ProcessPrng(BYTE *pbData, SIZE_T cbData)
+static WINAPI TT_NOSP BOOL tt_ProcessPrng(BYTE *pbData, SIZE_T cbData)
 {
     if (!cbData) return TRUE;
-    return fill_csprng(pbData, (size_t)cbData) ? TRUE : FALSE;
+    if (!pbData || !tt_mem_writable(pbData, (size_t)cbData)) return FALSE;
+    return tt_getrandom_full_ms(pbData, (size_t)cbData) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_ProcessPrngGuid(GUID *pGuid)

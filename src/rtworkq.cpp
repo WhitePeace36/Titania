@@ -152,16 +152,27 @@ static_assert(offsetof(AsyncResult, hEvent) == offsetof(RTWQASYNCRESULT_, hEvent
  * an address-bound keyed 64-bit tag (OS-random secret, both 32-bit halves non-zero for i386
  * torn-read safety, cleared under the shard write lock before delete to fence concurrent readers). */
 struct ArSecret { uint64_t k0, k1; };
-const ArSecret &ar_secret()
+static ArSecret g_ar_secret_val = {};
+static uint32_t g_ar_secret_ready = 0;
+static pthread_mutex_t g_ar_secret_mu = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI __attribute__((noinline, cold)) const ArSecret *ar_secret_init_cold(void)
 {
-    static const ArSecret s = [] {
+    tt::ScopedLock l(g_ar_secret_mu);
+    if (!__atomic_load_n(&g_ar_secret_ready, __ATOMIC_RELAXED)) {
         ArSecret r = { 0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull };
         uint64_t rnd[2] = {};
-        if (tt_getrandom_full(rnd, sizeof(rnd))) { r.k0 ^= rnd[0]; r.k1 ^= rnd[1]; }
+        if (tt_getrandom_full_ms(rnd, sizeof(rnd))) { r.k0 ^= rnd[0]; r.k1 ^= rnd[1]; }
         if (!r.k0) r.k0 = 1;
-        return r;
-    }();
-    return s;
+        g_ar_secret_val = r;
+        __atomic_store_n(&g_ar_secret_ready, 1u, __ATOMIC_RELEASE);
+    }
+    return &g_ar_secret_val;
+}
+static inline __attribute__((always_inline)) const ArSecret &ar_secret()
+{
+    if (__builtin_expect(__atomic_load_n(&g_ar_secret_ready, __ATOMIC_ACQUIRE) != 0u, 1))
+        return g_ar_secret_val;
+    return *ar_secret_init_cold();
 }
 inline uint64_t ar_tag(const void *p)
 {
@@ -302,18 +313,23 @@ static void rtwq_mta_defer_drop(void *p)
     tt_retire_drain_mark(&g_rtwq_mta_drain_hook);
 }
 
+extern "C" {
+WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp */
+}
+static void *g_coinit_slot = nullptr;
+static void *g_couninit_slot = nullptr;
 bool rtwq_com_mta_enter(void)
 {
-    if (!tt_thread_has_teb()) return false;
+    if (!tt_thread_has_teb_ms()) return false;
     typedef HRESULT (WINAPI *coinit_t)(void *, DWORD);
-    static const coinit_t fn = (coinit_t)tt_builtin_lookup("ole32", "CoInitializeEx");
+    auto fn = (coinit_t)tt_cached_builtin(&g_coinit_slot, "ole32", "CoInitializeEx");
     return fn && fn(nullptr, 0 /* COINIT_MULTITHREADED */) >= 0;
 }
 void rtwq_com_mta_leave(void *p)
 {
-    if (!p || !tt_thread_has_teb()) return;
+    if (!p || !tt_thread_has_teb_ms()) return;
     typedef void (WINAPI *couninit_t)(void);
-    static const couninit_t fn = (couninit_t)tt_builtin_lookup("ole32", "CoUninitialize");
+    auto fn = (couninit_t)tt_cached_builtin(&g_couninit_slot, "ole32", "CoUninitialize");
     if (fn) fn();
 }
 
@@ -386,10 +402,11 @@ WINAPI DWORD work_thunk(void *p)
 
 extern "C" bool tt_tp_queue_work_internal(DWORD (WINAPI *fn)(void *), void *ctx);   /* threadpool.cpp */
 
+static void *g_quwi_slot = nullptr;
 bool queue_work_raw(DWORD (WINAPI *thunk)(void *), void *arg)
 {
     typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
-    static const quwi_t quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
+    auto quwi = (quwi_t)tt_cached_builtin(&g_quwi_slot, "kernel32", "QueueUserWorkItem");
     return quwi && quwi(thunk, arg, 0);
 }
 
@@ -686,7 +703,8 @@ struct WorkEntry {
 
 struct QueueRunner { uintptr_t id; uint64_t fid; pid_t tid; };
 struct UserQueue;
-struct QueueRunTok { UserQueue *q; uintptr_t id; QueueRunTok *next_retired = nullptr; };
+struct QueueRunTok { QueueRunTok *free_next = nullptr; UserQueue *q = nullptr; uintptr_t id = 0; QueueRunTok *next_retired = nullptr; };
+static NodePool<QueueRunTok, 128> run_tok_pool;
 uintptr_t next_runner_id = 0;
 QueueRunTok *retired_run_toks = nullptr;
 void drain_retired_run_toks(void);
@@ -728,7 +746,10 @@ void drain_retired_run_toks(void)
         tt::NoStop ns;
         QueueRunTok *n = list->next_retired;
         repush.held(n);
-        delete list;
+        list->next_retired = nullptr;
+        list->q = nullptr;
+        list->id = 0;
+        run_tok_pool.free(list);
         list = n;
     }
     repush.end();
@@ -869,18 +890,31 @@ struct Win32 {
     LRESULT (WINAPI *DispatchMessageW)(const void *);
 };
 
-const Win32 &w32()
+static Win32 g_w32_val = {};
+static uint32_t g_w32_ready = 0;
+static pthread_mutex_t g_w32_mu = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI __attribute__((noinline, cold)) const Win32 *w32_init_cold(void)
 {
-    static const Win32 w = {
-        (decltype(Win32::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
-        (decltype(Win32::SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
-        (decltype(Win32::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
-        (decltype(Win32::MsgWaitForMultipleObjectsEx))tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx"),
-        (decltype(Win32::PeekMessageW))tt_builtin_lookup("user32", "PeekMessageW"),
-        (decltype(Win32::TranslateMessage))tt_builtin_lookup("user32", "TranslateMessage"),
-        (decltype(Win32::DispatchMessageW))tt_builtin_lookup("user32", "DispatchMessageW"),
-    };
-    return w;
+    tt::ScopedLock l(g_w32_mu);
+    if (!__atomic_load_n(&g_w32_ready, __ATOMIC_RELAXED)) {
+        g_w32_val = {
+            (decltype(Win32::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
+            (decltype(Win32::SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
+            (decltype(Win32::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
+            (decltype(Win32::MsgWaitForMultipleObjectsEx))tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx"),
+            (decltype(Win32::PeekMessageW))tt_builtin_lookup("user32", "PeekMessageW"),
+            (decltype(Win32::TranslateMessage))tt_builtin_lookup("user32", "TranslateMessage"),
+            (decltype(Win32::DispatchMessageW))tt_builtin_lookup("user32", "DispatchMessageW"),
+        };
+        __atomic_store_n(&g_w32_ready, 1u, __ATOMIC_RELEASE);
+    }
+    return &g_w32_val;
+}
+static inline __attribute__((always_inline)) const Win32 &w32()
+{
+    if (__builtin_expect(__atomic_load_n(&g_w32_ready, __ATOMIC_ACQUIRE) != 0u, 1))
+        return g_w32_val;
+    return *w32_init_cold();
 }
 
 void finish_destroy_user_queue(void *p)
@@ -977,8 +1011,13 @@ bool call_item(UserQueue *q, IMFAsyncResult_ *r)
     QueueRunTok *tok = nullptr;
     {
         tt::NoStop ns;
-        tok = new (std::nothrow) QueueRunTok{ q, run_id, nullptr };
-        if (tok) tok_u.held(tok);
+        tok = run_tok_pool.alloc();
+        if (tok) {
+            tok->q = q;
+            tok->id = run_id;
+            tok->next_retired = nullptr;
+            tok_u.held(tok);
+        }
     }
     tt::UnwindUndo ended(nullptr, [](void *p) {
         if (!p) return;
@@ -1008,7 +1047,9 @@ bool call_item(UserQueue *q, IMFAsyncResult_ *r)
     if (tok && !pushed) {
         tt::NoStop ns;
         tok_u.end();
-        delete tok;
+        tok->q = nullptr;
+        tok->id = 0;
+        run_tok_pool.free(tok);
         tok = nullptr;
     }
     if (!run) return false;
@@ -1028,7 +1069,9 @@ bool call_item(UserQueue *q, IMFAsyncResult_ *r)
     if (tok) {
         tt::NoStop ns;
         tok_u.end();
-        delete tok;
+        tok->q = nullptr;
+        tok->id = 0;
+        run_tok_pool.free(tok);
     }
     return true;
 }
@@ -1090,10 +1133,18 @@ WINAPI DWORD mt_work_thunk(void *p)
     return 0;
 }
 
-static bool rtwq_test_fail_handover(void)
+static int g_rtwq_fail_handover = -1;
+static WINAPI __attribute__((noinline, cold)) bool rtwq_test_fail_handover_init(void)
 {
-    static const bool on = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RTWQ_FAIL_HANDOVER");
-    return on;
+    int v = (getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RTWQ_FAIL_HANDOVER")) ? 1 : 0;
+    __atomic_store_n(&g_rtwq_fail_handover, v, __ATOMIC_RELEASE);
+    return v != 0;
+}
+static inline bool rtwq_test_fail_handover(void)
+{
+    int v = __atomic_load_n(&g_rtwq_fail_handover, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v >= 0, 1)) return v != 0;
+    return rtwq_test_fail_handover_init();
 }
 
 void drain_queue(void *p);
@@ -1309,7 +1360,9 @@ void serial_done(UserQueue *sq, uintptr_t run_id, QueueRunTok *tok, tt::UnwindUn
     if (tok && tok_u) {
         tt::NoStop ns;
         tok_u->end();
-        delete tok;
+        tok->q = nullptr;
+        tok->id = 0;
+        run_tok_pool.free(tok);
     }
     if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
 }
@@ -1384,8 +1437,13 @@ public:
         QueueRunTok *tok = nullptr;
         {
             tt::NoStop ns;
-            tok = new (std::nothrow) QueueRunTok{ sq_, run_id, nullptr };
-            if (tok) tok_u.held(tok);
+            tok = run_tok_pool.alloc();
+            if (tok) {
+                tok->q = sq_;
+                tok->id = run_id;
+                tok->next_retired = nullptr;
+                tok_u.held(tok);
+            }
         }
         tt::UnwindUndo host_ended(nullptr, [](void *p) {
             if (!p) return;
@@ -1438,7 +1496,9 @@ public:
         if (tok && !pushed) {
             tt::NoStop ns;
             tok_u.end();
-            delete tok;
+            tok->q = nullptr;
+            tok->id = 0;
+            run_tok_pool.free(tok);
             tok = nullptr;
         }
         if (dead) {
@@ -1641,19 +1701,32 @@ struct Tp {
     void (WINAPI *disassociate)(void *inst);
 };
 
-const Tp &tp()
+static Tp g_tp_val = {};
+static uint32_t g_tp_ready = 0;
+static pthread_mutex_t g_tp_mu = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI __attribute__((noinline, cold)) const Tp *tp_init_cold(void)
 {
-    static const Tp t = {
-        (decltype(Tp::create_timer))tt_builtin_lookup("kernel32", "CreateThreadpoolTimer"),
-        (decltype(Tp::set_timer))tt_builtin_lookup("kernel32", "SetThreadpoolTimer"),
-        (decltype(Tp::wait_timer))tt_builtin_lookup("kernel32", "WaitForThreadpoolTimerCallbacks"),
-        (decltype(Tp::close_timer))tt_builtin_lookup("kernel32", "CloseThreadpoolTimer"),
-        (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
-        (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
-        (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
-        (decltype(Tp::disassociate))tt_builtin_lookup("kernel32", "DisassociateCurrentThreadFromCallback"),
-    };
-    return t;
+    tt::ScopedLock l(g_tp_mu);
+    if (!__atomic_load_n(&g_tp_ready, __ATOMIC_RELAXED)) {
+        g_tp_val = {
+            (decltype(Tp::create_timer))tt_builtin_lookup("kernel32", "CreateThreadpoolTimer"),
+            (decltype(Tp::set_timer))tt_builtin_lookup("kernel32", "SetThreadpoolTimer"),
+            (decltype(Tp::wait_timer))tt_builtin_lookup("kernel32", "WaitForThreadpoolTimerCallbacks"),
+            (decltype(Tp::close_timer))tt_builtin_lookup("kernel32", "CloseThreadpoolTimer"),
+            (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
+            (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
+            (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
+            (decltype(Tp::disassociate))tt_builtin_lookup("kernel32", "DisassociateCurrentThreadFromCallback"),
+        };
+        __atomic_store_n(&g_tp_ready, 1u, __ATOMIC_RELEASE);
+    }
+    return &g_tp_val;
+}
+static inline __attribute__((always_inline)) const Tp &tp()
+{
+    if (__builtin_expect(__atomic_load_n(&g_tp_ready, __ATOMIC_ACQUIRE) != 0u, 1))
+        return g_tp_val;
+    return *tp_init_cold();
 }
 
 DWORD alloc_timed_seq(void)
@@ -2222,6 +2295,8 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
             work_pool.drain();
             sys_item_pool.drain();
             mt_item_pool.drain();
+            drain_retired_run_toks();
+            run_tok_pool.drain();
         }
         if (listeners) {
             for (size_t i = 0; i < listeners->size(); i++) {
