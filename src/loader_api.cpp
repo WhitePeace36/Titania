@@ -1581,7 +1581,6 @@ static void *module_base_by_path(const char *name, bool current_only = false)
         uint32_t h = tt::module_lname_hash(want, wl);
         tt::ModListRead rd;
         void *b = NULL;
-        bool hashed = false;
         for (int tries = 0; tries < 4; tries++) {
             unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
             const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
@@ -1601,11 +1600,11 @@ static void *module_base_by_path(const char *name, bool current_only = false)
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) {
                 b = nat ? nat : bi;
-                hashed = true;
                 break;
             }
         }
-        if (!hashed) {
+        /* Only skip list scan when the hashed basename matched: 8.3/hardlink/stands_for win_paths may differ from m->name. */
+        if (!b) {
             TT_FOR_EACH_MODULE(m) {
                 if (!m->win_path || module_dying(m) || !same_win_path(name, m->win_path)) continue;
                 if (!m->builtin) return m->base;

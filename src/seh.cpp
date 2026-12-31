@@ -769,10 +769,12 @@ static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookup
     if (ht && tt_probe_read_range(ht, sizeof *ht, &pst)) {
         DWORD cnt = ht->Count;
         if (cnt > 12) cnt = 12;
-        if ((ht->Search == 1 || ht->Search == 2) && cnt && pc >= ht->LowAddress && pc < ht->HighAddress) {
-            for (DWORD i = 0; i < cnt; i++) {
-                RUNTIME_FUNCTION *e = ht->Entry[i].FunctionEntry;
-                DWORD64 eb = ht->Entry[i].ImageBase;
+        /* Win11: UNWIND_HISTORY_TABLE_NONE (0) is recording-only; LOCAL (2) searches Entry[] with LocalHint
+         * (also accept 1 for callers using the legacy local-search value). */
+        if ((ht->Search == 2 /* UNWIND_HISTORY_TABLE_LOCAL */ || ht->Search == 1) && cnt && pc >= ht->LowAddress && pc < ht->HighAddress) {
+            auto try_slot = [&](DWORD idx) -> RUNTIME_FUNCTION * {
+                RUNTIME_FUNCTION *e = ht->Entry[idx].FunctionEntry;
+                DWORD64 eb = ht->Entry[idx].ImageBase;
                 uint32_t beg = 0, end = 0;
                 if (e && eb && pc >= eb && tt_peek_u32(&e->BeginAddress, &beg) && tt_peek_u32(&e->EndAddress, &end)) {
                     DWORD64 rva = pc - eb;
@@ -780,6 +782,19 @@ static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookup
                         if (base) *base = eb;
                         return e;
                     }
+                }
+                return NULL;
+            };
+            DWORD hint = ht->LocalHint;
+            if (hint < cnt) {
+                if (RUNTIME_FUNCTION *e = try_slot(hint)) return e;
+            }
+            for (DWORD i = 0; i < cnt; i++) {
+                if (i == hint) continue;
+                if (RUNTIME_FUNCTION *e = try_slot(i)) {
+                    if (tt_probe_write_range(&ht->LocalHint, sizeof ht->LocalHint, &pst))
+                        ht->LocalHint = (BYTE)i;
+                    return e;
                 }
             }
         }
@@ -810,7 +825,6 @@ static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookup
                     if (hi > ht->HighAddress) ht->HighAddress = hi;
                 }
                 ht->Count = cnt + 1;
-                if (!ht->Search) ht->Search = 1; /* UNWIND_HISTORY_TABLE_LOCAL */
             }
         }
     }

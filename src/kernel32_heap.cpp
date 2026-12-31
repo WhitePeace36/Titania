@@ -2680,7 +2680,7 @@ static int lfh_ovf_find(unsigned gen)
     }
 }
 /* Knuth Algorithm R tombstone-free backward-shift erase in lfh_tc_ovf. */
-static void lfh_ovf_erase_at(unsigned hole)
+static inline void lfh_ovf_erase_at(unsigned hole)
 {
     unsigned mask = lfh_tc_ovf_cap - 1u;
     unsigned cur = hole;
@@ -4169,7 +4169,7 @@ static WINAPI bool xheap_destroy(HANDLE hh)
     lfh_reserve_drop(lfh_reserve_max());   /* its part */
     for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     for (lfh_tc_ref &r : lfh_tc_priv)   /* (other threads' caches of it are dropped when they are looked at) */
-        if (r.gen == hgen && r.tc) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; }
+        if (r.gen == hgen && r.tc) { lfh_tc_clear(r.tc); free(r.tc); r = {}; }
     if (int pos = lfh_ovf_find(hgen); pos >= 0) {
         lfh_tcache *tc = lfh_tc_ovf[pos].tc;
         lfh_ovf_erase_at((unsigned)pos);

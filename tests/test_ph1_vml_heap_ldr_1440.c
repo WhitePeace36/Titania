@@ -88,7 +88,9 @@ static DWORD WINAPI dyn_reader_thread(void *arg)
 
 static void test_seh_ph1(void)
 {
-    /* 1. Zero-initialized UNWIND_HISTORY_TABLE must get Search=1 and hit on subsequent lookups */
+    /* 1. Win11 UNWIND_HISTORY_TABLE parity:
+     *    Search=0 (UNWIND_HISTORY_TABLE_NONE) records Entry[] without mutating Search and does NOT serve stale entries;
+     *    Search=2 (UNWIND_HISTORY_TABLE_LOCAL) searches Entry[] and updates/uses LocalHint. */
     BYTE *code = (BYTE *)VirtualAlloc(NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     CHECK(code != NULL, "VirtualAlloc code");
     if (!code) return;
@@ -106,27 +108,35 @@ static void test_seh_ph1(void)
     memset(&ht, 0, sizeof ht);
     DWORD64 base = 0;
     DWORD64 pc0 = (DWORD64)(uintptr_t)(code + 0x108);
+    DWORD64 pc1 = (DWORD64)(uintptr_t)(code + 0x148);
     PRUNTIME_FUNCTION fe0 = RtlLookupFunctionEntry(pc0, &base, (PUNWIND_HISTORY_TABLE)&ht);
-    CHECK(fe0 == &rfs[0] && base == (DWORD64)(uintptr_t)code, "cold lookup mismatch");
-    CHECK(ht.Count == 1 && ht.Search == 1, "expected ht.Count=1 ht.Search=1, got cnt=%lu search=%u",
+    CHECK(fe0 == &rfs[0] && base == (DWORD64)(uintptr_t)code, "cold lookup 0 mismatch");
+    CHECK(ht.Count == 1 && ht.Search == 0, "Search=0 must stay 0 (recording-only), got cnt=%lu search=%u",
           (unsigned long)ht.Count, (unsigned)ht.Search);
-    CHECK(ht.LowAddress <= pc0 && pc0 < ht.HighAddress, "ht bounds invalid");
+    PRUNTIME_FUNCTION fe1 = RtlLookupFunctionEntry(pc1, &base, (PUNWIND_HISTORY_TABLE)&ht);
+    CHECK(fe1 == &rfs[1] && ht.Count == 2 && ht.Search == 0, "cold lookup 1 mismatch cnt=%lu search=%u",
+          (unsigned long)ht.Count, (unsigned)ht.Search);
+    CHECK(ht.LowAddress <= pc0 && pc1 < ht.HighAddress, "ht bounds invalid");
 
-    /* Delete the dynamic table: a warm lookup with the same ht MUST still hit ht directly! */
+    /* Delete the dynamic table: Search=0 MUST query live tables and return NULL (no stale hit) */
     CHECK(RtlDeleteFunctionTable(rfs), "RtlDeleteFunctionTable");
     DWORD64 base_hit = 0;
-    PRUNTIME_FUNCTION fe_hit = RtlLookupFunctionEntry(pc0, &base_hit, (PUNWIND_HISTORY_TABLE)&ht);
-    CHECK(fe_hit == &rfs[0] && base_hit == (DWORD64)(uintptr_t)code,
-          "UNWIND_HISTORY_TABLE did not hit after Search=1 (fe=%p)", (void *)fe_hit);
+    CHECK(RtlLookupFunctionEntry(pc0, &base_hit, (PUNWIND_HISTORY_TABLE)&ht) == NULL,
+          "Search=0 returned stale entry after RtlDeleteFunctionTable");
 
-    /* Also verify ht.Search == 2 (Win11 UNWIND_HISTORY_TABLE_LOCAL) hits */
+    /* Switch to Search=2 (UNWIND_HISTORY_TABLE_LOCAL): must hit Entry[1], update LocalHint=1, then hit via LocalHint */
     ht.Search = 2;
+    ht.LocalHint = 0;
     base_hit = 0;
-    fe_hit = RtlLookupFunctionEntry(pc0, &base_hit, (PUNWIND_HISTORY_TABLE)&ht);
-    CHECK(fe_hit == &rfs[0] && base_hit == (DWORD64)(uintptr_t)code,
-          "UNWIND_HISTORY_TABLE Search=2 did not hit (fe=%p)", (void *)fe_hit);
+    PRUNTIME_FUNCTION fe_hit = RtlLookupFunctionEntry(pc1, &base_hit, (PUNWIND_HISTORY_TABLE)&ht);
+    CHECK(fe_hit == &rfs[1] && base_hit == (DWORD64)(uintptr_t)code && ht.LocalHint == 1,
+          "UNWIND_HISTORY_TABLE Search=2/LocalHint mismatch (fe=%p hint=%u)", (void *)fe_hit, (unsigned)ht.LocalHint);
+    base_hit = 0;
+    fe_hit = RtlLookupFunctionEntry(pc1, &base_hit, (PUNWIND_HISTORY_TABLE)&ht);
+    CHECK(fe_hit == &rfs[1] && base_hit == (DWORD64)(uintptr_t)code && ht.LocalHint == 1,
+          "UNWIND_HISTORY_TABLE LocalHint fast hit mismatch");
 
-    /* Lookup without ht must now return NULL since table was deleted */
+    /* Lookup without ht must return NULL since table was deleted */
     base_hit = 0;
     CHECK(RtlLookupFunctionEntry(pc0, &base_hit, NULL) == NULL, "deleted dyn table still found without ht");
 
@@ -442,6 +452,15 @@ static void test_heap_ph1(void)
         GetExitCodeThread(wt, &ec);
         CHECK(ec == 0, "heap_priv_worker exit=%lu", (unsigned long)ec);
         CloseHandle(wt);
+    }
+    /* Destroy inline-tail heap on current thread then switch to overflow heaps (pinning xheap_destroy + lfh_tc_switch) */
+    CHECK(HeapDestroy(hs[8]), "HeapDestroy tail hs[8]");
+    hs[8] = HeapCreate(0, 0, 0);
+    CHECK(hs[8] != NULL, "HeapCreate hs[8] replacement");
+    HeapSetInformation(hs[8], HeapCompatibilityInformation, &lfh_val, sizeof lfh_val);
+    for (int i = 0; i < 16; i++) {
+        void *p = HeapAlloc(hs[i], 0, 64);
+        CHECK(p != NULL && HeapFree(hs[i], 0, p), "post-tail-destroy switch %d", i);
     }
     /* Destroy 8 heaps on another thread, then create 16 fresh ones (exercises orphan recycling in overflow table) */
     HANDLE dt = CreateThread(NULL, 0, destroy_half_thread, hs, 0, NULL);

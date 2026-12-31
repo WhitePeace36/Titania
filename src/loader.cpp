@@ -129,7 +129,6 @@ static void modtab_update(tt_module *m, bool add)
 {
     if (modtab_off || !m->base || !m->size) return;   /* (no range: never found by address) */
     tt_modtab *t = tt_modtab_cur;
-    tt_modtab *old_t = NULL;
     modpath_tab *old_pt = NULL;
     uintptr_t b = (uintptr_t)m->base;
     unsigned n = t ? t->n : 0;
@@ -164,7 +163,7 @@ static void modtab_update(tt_module *m, bool add)
         nt->cap = (unsigned)cap; nt->n = n;
         if (n) memcpy(nt->r, t->r, n * sizeof(tt_modrange));
         modtab_fill_names(nt);
-        old_t = t;
+        /* Old tt_modtab stays allocated: lockless tt_RtlPcToFileHeader reads tt_modtab_cur outside ModListRead. */
         __atomic_store_n(&tt_modtab_cur, nt, __ATOMIC_RELEASE);
         t = nt;
         grew = true;
@@ -179,17 +178,24 @@ static void modtab_update(tt_module *m, bool add)
     if (update_path && add && (!pt || (pt->n + 1u) * 2u >= pt->cap)) {
         size_t pcap = pt ? (size_t)pt->cap * 2u : 64u;
         size_t sbytes = 0, pbytes = 0;
+        modpath_tab *npt = NULL;
         if (pcap <= (size_t)UINT_MAX / 2u &&
             tt::checked_mul(pcap, sizeof(tt::modname_slot), &sbytes) &&
             tt::checked_add(sizeof(modpath_tab), sbytes, &pbytes)) {
-            if (modpath_tab *npt = (modpath_tab *)malloc(pbytes)) {
-                npt->cap = (unsigned)pcap;
-                modpath_fill(npt);
-                old_pt = pt;
-                __atomic_store_n(&modpath_cur, npt, __ATOMIC_RELEASE);
-                pt = npt;
-                pt_grew = true;
-            }
+            npt = (modpath_tab *)malloc(pbytes);
+        }
+        if (npt) {
+            npt->cap = (unsigned)pcap;
+            modpath_fill(npt);
+            old_pt = pt;
+            __atomic_store_n(&modpath_cur, npt, __ATOMIC_RELEASE);
+            pt = npt;
+            pt_grew = true;
+        } else if (pt && pt->n + 1u >= pt->cap) {
+            /* OOM when full: drop modpath_cur so module_by_file falls back to TT_FOR_EACH_MODULE instead of losing entries. */
+            old_pt = pt;
+            __atomic_store_n(&modpath_cur, (modpath_tab *)NULL, __ATOMIC_RELEASE);
+            pt = NULL;
         }
     }
     unsigned s = tt_modtab_seq;
@@ -227,9 +233,8 @@ static void modtab_update(tt_module *m, bool add)
         }
     }
     __atomic_store_n(&tt_modtab_seq, s + 2, __ATOMIC_RELEASE);
-    if (old_t || old_pt) {
+    if (old_pt) {
         tt_loader::modlist_synchronize();
-        free(old_t);
         free(old_pt);
     }
 }
