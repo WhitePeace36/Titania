@@ -1884,7 +1884,7 @@ void *channel_thread(void *arg)
     tt_wl_syncobj_timeline_destroy(c->acquire);
     c->acquire = NULL;
     embed *e = c->e;
-    if (e && !c->ctl && e->presenters > 0 && !--e->presenters) embed_post(e, XE_EXPOSE, 0, 0, 0);   /* GDI shows again */
+    if (registered && e && !c->ctl && e->presenters > 0 && !--e->presenters) embed_post(e, XE_EXPOSE, 0, 0, 0);   /* GDI shows again */
     if (e && c->ctl && e->ctl == c) e->ctl = NULL;
     if (!e) {
         closed_channel_info ci = { c->hwnd, c->modifier, c->resent, c->had_acquire, c->committed, c->has_parked, c->park_back, c->park_min, c->send_full };

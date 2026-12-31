@@ -2733,7 +2733,7 @@ public:
         pthread_cond_broadcast(&q->cv_);
     }
 
-    void join_worker()
+    [[gnu::noinline]] void join_worker()
     {
         tt_undo_left();
         if (tt_pin_count(&worker_tid_)) return;

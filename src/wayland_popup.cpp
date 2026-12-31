@@ -305,7 +305,7 @@ bool tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent, b
     tt_wl_lock();
     /* surf_role: a surface that had a role keeps it (a subsurface or xdg_popup role on it is a protocol error) */
     if (!ww->win || !parent->win || ww->is_popup || ww->shown || ww->xdg || ww->top || ww->layer_surf || ww->surf_role != 0 ||
-        popup_parent_cycles(ww, parent)) {
+        popup_parent_cycles(ww, parent) || !tt::try_vec_grow(all_popups, all_popups.size() + 1u)) {
         tt_wl_unlock();
         return false;
     }

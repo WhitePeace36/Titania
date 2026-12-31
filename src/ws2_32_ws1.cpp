@@ -837,11 +837,24 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
                     oom = true;
                     break;
                 }
+                for (const auto &ea : e.addrs) {
+                    RnrSvcAddr ca;
+                    ca.type = ea.type;
+                    ca.flags = ea.flags;
+                    if ((ea.addr.size() && !tt::try_vec_grow(ca.addr, ea.addr.size())) ||
+                        (ea.principal.size() && !tt::try_vec_grow(ca.principal, ea.principal.size()))) {
+                        oom = true;
+                        break;
+                    }
+                    ca.addr = ea.addr;
+                    ca.principal = ea.principal;
+                    cp.addrs.push_back(std::move(ca));
+                }
+                if (oom) break;
                 cp.name = e.name;
                 cp.comment = e.comment;
                 cp.locale = e.locale;
                 cp.machine = e.machine;
-                cp.addrs = e.addrs;
                 cp.blob = e.blob;
                 found.push_back(std::move(cp));
             }

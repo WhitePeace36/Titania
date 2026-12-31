@@ -8575,7 +8575,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     WeakRefSourceTearOff weak_;
     Core *core_ = nullptr;
 
-    static void wait_worker_handle_only(HANDLE h, Core *c)
+    [[gnu::noinline]] static void wait_worker_handle_only(HANDLE h, Core *c)
     {
         if (!h) return;
         tt_undo_left();
@@ -11080,7 +11080,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         return 0;
     }
 
-    static void wait_dispatcher_off_lock(HANDLE th, const Direct3D11CaptureFramePoolImpl *self)
+    [[gnu::noinline]] static void wait_dispatcher_off_lock(HANDLE th, const Direct3D11CaptureFramePoolImpl *self)
     {
         if (!th) return;
         tt_undo_left();

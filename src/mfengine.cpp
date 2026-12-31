@@ -811,7 +811,7 @@ public:
     bool on_worker_locked() { return tt_pin_count(&worker_pin_) != 0; }
     /* no callback after it: waits for the worker's end, at most 10 s, in case a callback blocks on the caller. Answers no
      * sent messages, as recorded on Windows 11. false: in a callback, or not over, or ended by ExitProcess (bug: 10 s) */
-    bool wait_worker()
+    [[gnu::noinline]] bool wait_worker()
     {
         tt_undo_left();
         tt::ScopedLock l(lock_);

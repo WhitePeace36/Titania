@@ -4317,10 +4317,8 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
         tt::ScopedLock l(ctx->mu);
         ctx->state = DQ_STATE_CLOSED;
         if (!async_close) {
-            while (!ctx->worker_done && !tt_pin_count(&ctx->worker_tid) && !tt_process_only_exiter()) {
-                if (ctx->worker_tid && tt_thread_tid_stopped(ctx->worker_tid, false)) break;
+            while (!ctx->worker_done && !tt_pin_count(&ctx->worker_tid) && !tt_process_only_exiter())
                 tt_cond_wait_look(&ctx->cv, &ctx->mu);
-            }
         } else if (ctx->worker_done && !ctx->close_notified) {
             ctx->close_notified = true;
             need_close_cb = true;

@@ -9419,10 +9419,21 @@ public:
     {
         auto *self = static_cast<ScriptCallerSP *>(p);
         if (!self || tt_unwind_ending) return;
-        IServiceProvider_ *ext = self->ext_caller_;
-        self->ext_caller_ = nullptr;
+        if (self->ext_caller_ || self->st_) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IServiceProvider_ *ext = self->ext_caller_) {
+                self->ext_caller_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                guest_release(ext);
+            }
+            if (self->st_) {
+                std::shared_ptr<ScriptRuntimeState> st = std::move(self->st_);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                st.reset();
+            }
+            retry.end();
+        }
         delete self;
-        if (ext) guest_release(ext);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
