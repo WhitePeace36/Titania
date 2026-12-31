@@ -89,7 +89,7 @@ int main(void)
      *    tt_wl_pres_rearm_now gating, and key_event_win batching. */
     if (pHotplug) {
         DWORD bits0 = pHotplug(90, 0, 0);
-        CHECK(bits0 == 0x3Fu, "idle self-test bits=%#lx want 0x3f", (unsigned long)bits0);
+        CHECK(bits0 == 0x7Fu, "idle self-test bits=%#lx want 0x7f", (unsigned long)bits0);
     }
 
     /* 2. Create & pump a window, call DwmFlush(), then verify tt_vblank_has_waiters() == true
@@ -123,7 +123,7 @@ int main(void)
     }
     if (pHotplug) {
         DWORD bits1 = pHotplug(90, 1, 0);
-        CHECK(bits1 == 0x3Fu, "active-waiter self-test bits=%#lx want 0x3f", (unsigned long)bits1);
+        CHECK(bits1 == 0x7Fu, "active-waiter self-test bits=%#lx want 0x7f", (unsigned long)bits1);
     }
     if (pVblank) {
         LONGLONG out[6] = { 0 };

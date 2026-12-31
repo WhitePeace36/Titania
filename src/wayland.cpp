@@ -579,10 +579,15 @@ static constexpr int64_t PRES_REARM_IDLE_NS       = 4000000000LL;
 
 void tt_wl_pres_rearm_now(bool force)
 {
-    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
-    if (!due) return;
-    if (!force && due - mono_ns() <= PRES_REARM_ACTIVE_NS) return;
-    if (!__atomic_exchange_n(&pres_rearm_urgent, true, __ATOMIC_ACQ_REL))
+    if (force) {
+        __atomic_store_n(&pres_rearm_urgent, true, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&pres_next_due_ns, __ATOMIC_SEQ_CST) != 0)
+            wl_wake_event_thread();
+        return;
+    }
+    int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_SEQ_CST);
+    if (!due || due - mono_ns() <= PRES_REARM_ACTIVE_NS) return;
+    if (!__atomic_exchange_n(&pres_rearm_urgent, true, __ATOMIC_SEQ_CST))
         wl_wake_event_thread();
 }
 static void pres_update_due_locked(void)
@@ -590,7 +595,7 @@ static void pres_update_due_locked(void)
     int64_t soonest = INT64_MAX;
     for (struct tt_wl_window *w : pres_deferred)
         if (w->pres_next_ns > 0 && w->pres_next_ns < soonest) soonest = w->pres_next_ns;
-    __atomic_store_n(&pres_next_due_ns, soonest == INT64_MAX ? 0 : soonest, __ATOMIC_RELEASE);
+    __atomic_store_n(&pres_next_due_ns, soonest == INT64_MAX ? 0 : soonest, __ATOMIC_SEQ_CST);
 }
 static void pres_defer_locked(struct tt_wl_window *ww, int64_t when_ns)
 {
@@ -614,10 +619,10 @@ void tt_wl::pres_defer_remove(struct tt_wl_window *ww)
 }
 static void pres_rearm_due(int64_t *now_out)
 {
-    bool urgent = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE) &&
-                  __atomic_exchange_n(&pres_rearm_urgent, false, __ATOMIC_ACQ_REL);
     int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
     if (!due) return;
+    bool urgent = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE) &&
+                  __atomic_exchange_n(&pres_rearm_urgent, false, __ATOMIC_ACQ_REL);
     int64_t now = mono_ns();
     if (now_out) *now_out = now;
     if (!urgent && now < due) return;
@@ -661,6 +666,7 @@ static void fb_sync_output(void *d, struct wp_presentation_feedback *f, struct w
 static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool presented)
 {
     wp_presentation_feedback_destroy(f);
+    bool rearmed = false, wake_other = false;
     tt_wl_lock();
     struct tt_wl_window *ww = r->ww;
     if (r->content) {
@@ -675,6 +681,22 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
                 int64_t delay = !(presented || ww->pres_anchored) ? PRES_REARM_UNANCHORED_NS
                               : tt_vblank_has_waiters(now) ? PRES_REARM_ACTIVE_NS : PRES_REARM_IDLE_NS;
                 pres_defer_locked(ww, now + delay);
+                /* Dekker pair with tt_wl_pres_rearm_now() / tt_vblank_wait(): pres_next_due_ns is
+                 * published (SEQ_CST) before we re-check pres_rearm_urgent and tt_vblank_has_waiters(). */
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&pres_rearm_urgent, __ATOMIC_SEQ_CST)) {
+                    if (pres_deferred.size() <= 1) {
+                        if (__atomic_exchange_n(&pres_rearm_urgent, false, __ATOMIC_SEQ_CST)) {
+                            pres_defer_remove(ww);
+                            pres_request(ww, true);
+                            rearmed = true;
+                        }
+                    } else {
+                        wake_other = true;
+                    }
+                } else if (delay == PRES_REARM_IDLE_NS && tt_vblank_has_waiters(now)) {
+                    pres_defer_locked(ww, now + PRES_REARM_ACTIVE_NS);
+                }
             }
         }
     } else if (ww->fb_main == r) ww->fb_main = NULL;
@@ -686,6 +708,8 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
         to_free = nullptr;
     }
     tt_wl_unlock();
+    if (rearmed) wl_mark_flush();
+    if (wake_other) wl_wake_event_thread();
     delete to_free;
 }
 /* Tightest-bracket sample of (CLOCK_MONOTONIC - clk) in nanoseconds, cached via seqlock.
@@ -1466,6 +1490,19 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
             tt_user_input_batch_end();
         }
         bits |= 0x20u;
+        /* 0x40: Dekker race pin — force == true while pres_next_due_ns == 0 sets pres_rearm_urgent
+         * and pres_rearm_due() preserves it while due == 0 instead of swallowing it early. */
+        __atomic_store_n(&pres_rearm_urgent, false, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&pres_next_due_ns, 0, __ATOMIC_SEQ_CST);
+        tt_wl_pres_rearm_now(false);
+        bool ok_noforce_zero = !__atomic_load_n(&pres_rearm_urgent, __ATOMIC_SEQ_CST);
+        tt_wl_pres_rearm_now(true);
+        bool ok_force_zero = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_SEQ_CST);
+        pres_rearm_due(NULL);
+        bool ok_preserved = __atomic_load_n(&pres_rearm_urgent, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&pres_next_due_ns, saved_due, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&pres_rearm_urgent, saved_urg, __ATOMIC_SEQ_CST);
+        if (ok_noforce_zero && ok_force_zero && ok_preserved) bits |= 0x40u;
         return bits;
     }
     static struct wl_registry *reg;
