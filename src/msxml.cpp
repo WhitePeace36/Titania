@@ -906,7 +906,8 @@ struct NodeUnk;
 static Document *doc_try_pin(Document *d);
 static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out);
 static void doc_unlock_unpin_pop(Document *d, unsigned at);
-static void doc_unlock_unpin_unwind(void *p);
+extern "C" void tt_msx_misc_unlock_unwind(void *v);
+extern "C" void tt_msx_doc_unlock_unwind(void *p);
 static void doc_unlock_unpin_extra(Document *d);
 static Document *node_unk_doc_read(NodeUnk *u);
 static Document *unwrap_pin_entry(const void *p, NodeUnk **out_unk);
@@ -1443,15 +1444,41 @@ static void msx_install_loader(void)
 struct Document;
 struct NodeUnk;
 
+extern "C" void tt_msx_misc_unlock_unwind(void *v)
+{
+    if (!v) return;
+    static_cast<tt::CallMutex *>(v)->unlock();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (tt_nosuspend > 0) tt_nosuspend_leave();
+}
+
+static WINAPI __attribute__((noinline, cold)) void msx_call_wait_ms(tt::CallMutex *m)
+{
+    tt_nosuspend_leave();
+    tt::may_end();
+    for (bool got = false; !got; ) {
+        tt::NoStop ns;
+        if ((got = m->wait())) tt_nosuspend_enter();
+    }
+}
+
 struct MsxCallLock {
     tt::CallMutex *m_;
     tt::CallEntry entry_;
     __attribute__((always_inline)) explicit MsxCallLock(tt::CallMutex &m)
-        : m_(&m), entry_([](void *v) { if (v) static_cast<tt::CallMutex *>(v)->unlock(); })
+        : m_(&m), entry_(tt_msx_misc_unlock_unwind)
     {
-        entry_.lock(m_, m_, /*finish=*/false);
+        tt_nosuspend_enter();
+        if (__builtin_expect(!m_->try_lock(), 0))
+            msx_call_wait_ms(m_);
+        entry_.held(m_);
     }
-    __attribute__((always_inline)) ~MsxCallLock() { entry_.unlock(m_); }
+    __attribute__((always_inline)) ~MsxCallLock()
+    {
+        entry_.pop();
+        m_->unlock();
+        tt_nosuspend_leave();
+    }
     MsxCallLock(const MsxCallLock &) = delete;
     MsxCallLock &operator=(const MsxCallLock &) = delete;
 };
@@ -3543,10 +3570,11 @@ static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out)
     {
         tt::NoStop ns;
         if (__builtin_expect(d->mu.try_lock(), 1)) {
+            tt_nosuspend_enter();
             d->AddRef();
             unsigned idx = tt_unwind_locks.n;
             if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[idx] = { fp, d, doc_unlock_unpin_unwind, ++tt_unwind_seq };
+                tt_unwind_locks.e[idx] = { fp, d, tt_msx_doc_unlock_unwind, ++tt_unwind_seq };
                 tt_unwind_locks.n = idx + 1;
             } else tt_unwind_list_full();
             *at_out = idx;
@@ -3557,10 +3585,11 @@ static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out)
     for (;;) {
         tt::NoStop ns;
         if (d->mu.wait()) {
+            tt_nosuspend_enter();
             d->AddRef();
             unsigned idx = tt_unwind_locks.n;
             if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[idx] = { fp, d, doc_unlock_unpin_unwind, ++tt_unwind_seq };
+                tt_unwind_locks.e[idx] = { fp, d, tt_msx_doc_unlock_unwind, ++tt_unwind_seq };
                 tt_unwind_locks.n = idx + 1;
             } else tt_unwind_list_full();
             *at_out = idx;
@@ -3570,18 +3599,18 @@ static void doc_lock_pin_push(Document *d, uintptr_t fp, unsigned *at_out)
 }
 static void doc_unlock_unpin_pop(Document *d, unsigned at)
 {
-    {
-        tt::NoStop ns;
-        d->mu.unlock();
-        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-    }
+    if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+    d->mu.unlock();
+    tt_nosuspend_leave();
     d->Release();
 }
-static void doc_unlock_unpin_unwind(void *p)
+extern "C" void tt_msx_doc_unlock_unwind(void *p)
 {
     Document *d = (Document *)p;
     if (!d) return;
     d->mu.unlock();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (tt_nosuspend > 0) tt_nosuspend_leave();
     if (!tt_unwind_ending) d->Release();   /* (the last one releases objects of the program) */
 }
 static void doc_unlock_unpin_extra(Document *d) { if (d) d->Release(); }

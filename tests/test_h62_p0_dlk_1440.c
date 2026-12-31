@@ -658,6 +658,76 @@ static void test_h62_dlk_01_exit_parked_fiber_loader_lock(void)
     CloseHandle(pi.hProcess);
 }
 
+static volatile LONG g_ldr_susp_stop;
+
+static DWORD WINAPI ldr_suspend_worker(void *p)
+{
+    (void)p;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ldr_enum_fn_t fn_enum = nt ? (ldr_enum_fn_t)(void *)GetProcAddress(nt, "LdrEnumerateLoadedModules") : NULL;
+    while (!InterlockedCompareExchange(&g_ldr_susp_stop, 0, 0)) {
+        HMODULE h = LoadLibraryW(L"version.dll");
+        if (h) {
+            (void)GetProcAddress(h, "GetFileVersionInfoSizeW");
+            FreeLibrary(h);
+        }
+        if (fn_enum) {
+            int seen = 0;
+            fn_enum(0, dlk02_verify_cb, &seen);
+        }
+    }
+    return 0;
+}
+
+static void test_h62_dlk_01_loader_suspend_and_plain(void)
+{
+    typedef LONG (WINAPI *ldr_lock_fn_t)(ULONG, ULONG *, ULONG_PTR *);
+    typedef LONG (WINAPI *ldr_unlock_fn_t)(ULONG, ULONG_PTR);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ldr_enum_fn_t fn_enum = nt ? (ldr_enum_fn_t)(void *)GetProcAddress(nt, "LdrEnumerateLoadedModules") : NULL;
+    ldr_lock_fn_t fn_lock = nt ? (ldr_lock_fn_t)(void *)GetProcAddress(nt, "LdrLockLoaderLock") : NULL;
+    ldr_unlock_fn_t fn_unlock = nt ? (ldr_unlock_fn_t)(void *)GetProcAddress(nt, "LdrUnlockLoaderLock") : NULL;
+    region_test_fn rt = get_region_test();
+
+    /* 1. Plain guest LdrLockLoaderLock must NOT leak tt_nosuspend > 0 into guest code. */
+    if (fn_lock && fn_unlock && rt) {
+        ULONG disp = 0;
+        ULONG_PTR cookie = 0;
+        CHECK(fn_lock(0, &disp, &cookie) == 0 && disp == 1 && cookie != 0);
+        CHECK(rt(51, 0) == 0);
+        CHECK(fn_unlock(0, cookie) == 0);
+        CHECK(rt(51, 0) == 0);
+    }
+
+    /* 2. SuspendThread while worker loops LoadLibraryW/FreeLibrary/LdrEnumerateLoadedModules
+     *    (LoadLockGuard + LoaderUnwindLock) must never deadlock the suspender's loader calls. */
+    InterlockedExchange(&g_ldr_susp_stop, 0);
+    HANDLE wt = CreateThread(NULL, 0, ldr_suspend_worker, NULL, 0, NULL);
+    CHECK(wt != NULL);
+    if (!wt) return;
+    Sleep(5);
+    for (int i = 0; i < 80; i++) {
+        DWORD prev = SuspendThread(wt);
+        CHECK(prev != (DWORD)-1);
+        HMODULE h = LoadLibraryW(L"version.dll");
+        CHECK(h != NULL);
+        if (h) {
+            CHECK(GetProcAddress(h, "GetFileVersionInfoSizeW") != NULL);
+            CHECK(FreeLibrary(h));
+        }
+        if (fn_enum) {
+            int seen = 0;
+            CHECK(fn_enum(0, dlk02_verify_cb, &seen) == 0 && seen > 0);
+        }
+        if (prev != (DWORD)-1) CHECK(ResumeThread(wt) != (DWORD)-1);
+        Sleep(0);
+    }
+    InterlockedExchange(&g_ldr_susp_stop, 1);
+    CHECK(WaitForSingleObject(wt, 5000) == WAIT_OBJECT_0);
+    CloseHandle(wt);
+    if (rt) CHECK(rt(51, 0) == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--exit-parked-ldr") == 0)
@@ -667,6 +737,7 @@ int main(int argc, char **argv)
 
     test_h62_dlk_01_same_thread_region_nosuspend();
     test_h62_dlk_01_cross_thread_loader_lock();
+    test_h62_dlk_01_loader_suspend_and_plain();
     test_h62_dlk_01_d2d_callmutex_fiber();
     test_h62_dlk_01_exit_parked_fiber_loader_lock();
     test_h62_dlk_02_opc_fiber_migration();

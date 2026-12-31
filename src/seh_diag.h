@@ -783,6 +783,10 @@ static inline ULONG_PTR tt_in_page_status(ULONG_PTR how) { return how == 1 ? 0xC
  * call around the program's code. A lock that is not known here counts as one that stays held. Async-signal-safe. */
 extern "C" int tt_gdi_lock_depth(void);
 void gdi_unlock_unwind(void *);   /* gdi.cpp */
+extern tt::CallMutex tt_loader_cm;
+extern "C" void tt_loader_unlock_unwind(void *);    /* loader.cpp */
+extern "C" void tt_msx_misc_unlock_unwind(void *);  /* msxml.cpp */
+extern "C" void tt_msx_doc_unlock_unwind(void *);   /* msxml.cpp */
 static inline int tt_regions_undone(uintptr_t sp, uintptr_t slot)
 {
     int n = 0, gdi = 0;
@@ -792,6 +796,10 @@ static inline int tt_regions_undone(uintptr_t sp, uintptr_t slot)
         if (frame < sp || frame >= slot) break;
         if (l.drop == (void (*)(void *))tt::unlock_held)   /* (not a lock its call has let go for a moment: DirectDraw's waits) */
             n += l.obj && tt_mutex_is_region((pthread_mutex_t *)l.obj) && ((pthread_mutex_t *)l.obj)->__data.__owner == gettid();
+        else if (l.drop == tt_loader_unlock_unwind)
+            n += l.obj == &tt_loader_cm && tt_loader_cm.owned_by_self();
+        else if (l.drop == tt_msx_misc_unlock_unwind || l.drop == tt_msx_doc_unlock_unwind)
+            n += l.obj != nullptr;
         else if (l.drop == gdi_unlock_unwind) gdi++;
     }
     const int depth = tt_gdi_lock_depth();   /* (one region, however deep) */

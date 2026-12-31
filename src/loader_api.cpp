@@ -219,7 +219,7 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
     bool locked = false;
     tt_module *m;
     const tt_load_call_save call_save = { dir, prev_dir, prev_flags, prev_img };
-    tt::UnwindUndo handoff_u(nullptr, tt::loader_unlock_cb, /*at_end=*/true);
+    tt::UnwindUndo handoff_u(nullptr, tt_loader_unlock_unwind, /*at_end=*/true);
 again:
     load_dir = dir; load_flags = flags;
     m = tt_load_library_impl(name, &err, &locked, false, &call_save, &handoff_u);
@@ -1485,7 +1485,7 @@ bool tt_loader::refs_left;
 void tt_loader::refs_left_go(void)
 {
     while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST)) {
-        tt::UnwindUndo lk_u(nullptr, tt::loader_unlock_cb, /*at_end=*/true);
+        tt::UnwindUndo lk_u(nullptr, tt_loader_unlock_unwind, /*at_end=*/true);
         bool got = false;
         {
             tt::NoStop ns;

@@ -145,6 +145,14 @@ static void modtab_update(tt_module *m, bool add)
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 tt::CallMutex tt_loader_cm;
 pid_t tt_loader_owner_tid;
+extern "C" void tt_loader_unlock_unwind(void *v)
+{
+    if (!v) return;
+    tt::loader_clear_tid_if_last();
+    tt_loader_cm.unlock();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (tt_nosuspend > 0) tt::loader_ns_leave();
+}
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 static bool dcomp_attach_pending; /* GFX-22: dcomp.dll was imported at load time before processes_attached */
 static bool loading_exe_imports;
@@ -9204,27 +9212,28 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (m) { refs_settle(); return m; }
     }
     struct LoadLockGuard {
-        tt::CallEntry entry{ tt::loader_unlock_cb };
+        tt::CallEntry entry{ tt_loader_unlock_unwind };
         bool held = true;
         __attribute__((always_inline)) LoadLockGuard()
         {
-            entry.lock(&tt_loader_cm, &tt_loader_cm, /*finish=*/true);
+            tt_nosuspend_enter();
+            if (__builtin_expect(!tt_loader_cm.try_lock(), 0))
+                tt::loader_wait_ms(true);
             tt::loader_note_tid();
+            entry.held(&tt_loader_cm);
+            entry.mark();
         }
         void unlock()
         {
             if (!held) return;
             held = false;
-            tt::NoStop ns;
-            tt::loader_clear_tid_if_last();
-            tt_loader_cm.unlock();
             entry.pop();
+            tt::loader_unlock();
         }
         void handoff(tt::UnwindUndo *dst)
         {
             if (!held) return;
             held = false;
-            tt::NoStop ns;
             if (dst) dst->held(&tt_loader_cm);
             entry.pop();
         }
@@ -9232,10 +9241,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         {
             if (!held) return;
             held = false;
-            tt::NoStop ns;
-            tt::loader_clear_tid_if_last();
-            tt_loader_cm.unlock();
             entry.pop();
+            tt::loader_unlock();
         }
     } lk_guard;
     struct LoadSlowUndo {
@@ -12829,7 +12836,7 @@ void tt_loader_unlock_for_thread_exit(void)
     __atomic_store_n(&cs.LockCount, (LONG)-1, __ATOMIC_RELEASE);
     ldr_lock_cookies().clear();
     while (tt_loader_cm.owned_by_self())
-        tt::loader_unlock();
+        tt::loader_unlock_plain();
 }
 static NTSTATUS ldr_lock_fail(ULONG flags, NTSTATUS st)
 {
@@ -12861,13 +12868,13 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
     if (!disp && (flags & 2)) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);     /* _2 */
     if (!cookie) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F1);                  /* _3 */
     if (flags & 2) {
-        if (!tt::loader_trylock()) {
+        if (!tt::loader_trylock_plain()) {
             if (!tt_mem_writable(disp, sizeof *disp) || !tt_poke(disp, (ULONG)2))
                 return ldr_lock_fail(flags, tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005);
             return 0;
         }   /* plain: the program holds it from here, no no-suspend region */
     } else {
-        tt::loader_lock();
+        tt::loader_lock_plain();
     }
     loader_mirror_inc();
     ULONG_PTR k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
@@ -12875,7 +12882,7 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
     auto &ck = ldr_lock_cookies();
     if (!tt::try_vec_grow(ck, ck.size() + 1)) {
         loader_mirror_dec();
-        tt::loader_unlock();
+        tt::loader_unlock_plain();
         return ldr_lock_fail(flags, (NTSTATUS)0xC0000017);
     }
     ck.push_back(k);
@@ -12891,7 +12898,7 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
         if (wrote_disp) (void)tt_poke(disp, (ULONG)0);
         ck.pop_back();
         loader_mirror_dec();
-        tt::loader_unlock();
+        tt::loader_unlock_plain();
         return ldr_lock_fail(flags, fault_st);
     }
     return 0;
@@ -12908,7 +12915,7 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
         return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);   /* forged/out-of-order/outer DllMain lock */
     ck.pop_back();
     loader_mirror_dec();
-    tt::loader_unlock();
+    tt::loader_unlock_plain();
     refs_left_check();
     return 0;
 }
