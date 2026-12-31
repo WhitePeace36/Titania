@@ -1769,7 +1769,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     if (TT_64 && fregs) for (uint16_t i = 0; i < m.n; i++) if (m.p[i].fp && m.p[i].off <= 24) memcpy(args + m.p[i].off, &fregs[m.p[i].off / 8], 8);
     Ctx c; c.frame = args; c.m = &m; c.client = true;
     Wr w;
-    tt::UnwindUndo buf_undo(nullptr, [](void *p) { if (p) static_cast<TConns *>(p)->buf_busy = false; }, /*at_end=*/true);
+    tt::UnwindUndo buf_undo(nullptr, [](void *p) { if (p) static_cast<TConns *>(p)->buf_busy = false; });
     TConns *tc = tconns_here();
     bool own_buf = false;   /* the fiber's buffer, not a fresh one per call (a nested call makes its own) */
     if (tc && !tc->buf_busy) {

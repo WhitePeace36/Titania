@@ -1833,6 +1833,8 @@ static void msg_wait_owner_leave(void *p)
 }
 static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
 {
+    if (__builtin_expect(__atomic_load_n(&g_msg_wait_retired, __ATOMIC_RELAXED) != nullptr, 0))
+        msg_wait_drain_retired();
     tt_thread *me = tt_ensure_thread();
     struct tt_msgq *q = queue_of(me);
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
@@ -1983,18 +1985,18 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         idle_leave(idle_s);
         tt_nosuspend_leave();
     }
+    mw_mask.set(saved_mask); mw_available.set(saved_avail);
+    __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
     if (wait_o) {
         tt_nosuspend_enter();
         on_wait.end();
         __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
-        tt_nosuspend_leave();
-    }
-    mw_mask.set(saved_mask); mw_available.set(saved_avail);
-    __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
-    if (wait_o) {
         delete wait_o;
         tt_thread_unref(me);
+        tt_nosuspend_leave();
     }
+    if (__builtin_expect(__atomic_load_n(&g_msg_wait_retired, __ATOMIC_RELAXED) != nullptr, 0))
+        msg_wait_drain_retired();
     return r;
 }
 static WINAPI TT_NOSP DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)

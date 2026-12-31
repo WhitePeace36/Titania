@@ -2354,23 +2354,21 @@ class DispatcherQueueControllerImpl final : public IDispatcherQueueController_CM
         }
     }
 
-    static void finish_release(DispatcherQueueControllerImpl *self, bool do_shutdown)
+    static void finish_seh_release(void *p)
     {
-        if (!self) return;
-        HANDLE wt = self->worker_thread_;
-        DispatcherQueueImpl *q = self->queue_;
-        self->worker_thread_ = nullptr;
-        self->queue_ = nullptr;
-        delete self;
-        close_worker_handle(wt);
-        if (q) {
-            if (do_shutdown) {
-                tt::UnwindUndo q_u(q, [](void *p) { if (p) static_cast<DispatcherQueueImpl *>(p)->Release(); });
-                q->request_shutdown(nullptr);
-                q_u.end();
-            }
-            q->Release();
+        if (!p || tt_unwind_ending) return;
+        auto *self = static_cast<DispatcherQueueControllerImpl *>(p);
+        DispatcherQueueImpl *q = nullptr;
+        {
+            tt::NoStop ns;
+            HANDLE wt = self->worker_thread_;
+            self->worker_thread_ = nullptr;
+            q = self->queue_;
+            self->queue_ = nullptr;
+            close_worker_handle(wt);
+            delete self;
         }
+        if (q) q->Release();
     }
 
 public:
@@ -2400,6 +2398,10 @@ public:
             while (!__atomic_compare_exchange_n(&g_retired_ctrls_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
             tt_retire_drain_mark(&g_dq_retire_drain_hook);
         }, /*at_end=*/true);
+        tt::UnwindUndo cur_seh(nullptr, finish_seh_release);
+        tt::UnwindUndo cur_end(nullptr, [](void *p) {
+            if (p && tt_unwind_ending) retire_ctrl(static_cast<DispatcherQueueControllerImpl *>(p));
+        }, /*at_end=*/true);
         DispatcherQueueControllerImpl *list = nullptr;
         {
             tt::NoStop ns;
@@ -2408,14 +2410,31 @@ public:
         }
         while (list) {
             auto *cur = list;
+            DispatcherQueueImpl *q = nullptr;
             {
                 tt::NoStop ns;
                 list = cur->next_retired_;
                 repush.held(list);
                 cur->next_retired_ = nullptr;
+                HANDLE wt = cur->worker_thread_;
+                cur->worker_thread_ = nullptr;
+                close_worker_handle(wt);
+                q = cur->queue_;
+                cur_seh.held(cur);
+                cur_end.held(cur);
             }
-            finish_release(cur, true);
+            if (q) q->request_shutdown(nullptr);
+            {
+                tt::NoStop ns;
+                cur->queue_ = nullptr;
+                cur_end.held(nullptr);
+                cur_seh.held(nullptr);
+                delete cur;
+            }
+            if (q) q->Release();
         }
+        cur_end.end();
+        cur_seh.end();
         repush.end();
     }
 
@@ -2443,9 +2462,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) TT_COM_COLD({
-            tt::UnwindUndo ctrl_undo(nullptr, [](void *p) {
-                if (p && !tt_unwind_ending) finish_release(static_cast<DispatcherQueueControllerImpl *>(p), false);
-            });
+            tt::UnwindUndo ctrl_undo(nullptr, finish_seh_release);
             tt::UnwindUndo ctrl_end(nullptr, [](void *p) {
                 if (p && tt_unwind_ending) retire_ctrl(static_cast<DispatcherQueueControllerImpl *>(p));
             }, /*at_end=*/true);
@@ -2473,8 +2490,8 @@ public:
                     queue_ = nullptr;
                     ctrl_end.end();
                     ctrl_undo.end();
+                    delete this;
                 }
-                delete this;
                 q->Release();
             } else {
                 {
@@ -2483,8 +2500,8 @@ public:
                     ctrl_end.end();
                     ctrl_undo.end();
                     close_worker_handle(wt);
+                    delete this;
                 }
-                delete this;
             }
         });
         return (ULONG)r;

@@ -1810,9 +1810,16 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     };
     static inline StartCleanup *g_retired_starts_ = nullptr;
     static void retire_start_cleanup(StartCleanup *st);
-    static void finish_start_cleanup(StartCleanup *st) {
+    static void finish_start_cleanup(StartCleanup *st, tt::UnwindUndo *held_undo = nullptr) {
         if (!st) return;
-        if (st->lfd >= 0) { close(st->lfd); st->lfd = -1; }
+        tt::UnwindUndo local_undo(nullptr, [](void *p) {
+            if (p) retire_start_cleanup(static_cast<StartCleanup *>(p));
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            if (!held_undo) local_undo.held(st);
+            if (st->lfd >= 0) { close(st->lfd); st->lfd = -1; }
+        }
         if (st->th) {
             if (st->pipe_w >= 0) {
                 char b = 1;
@@ -1824,17 +1831,28 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
             bool on_listener = st->self && (st->self->listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
             if (!on_listener && !tt_process_only_exiter() && wfso) wfso(st->th, 0xFFFFFFFFu);
-            if (tt_object *tobj = tt_handle_get(st->th, TT_OBJ_THREAD)) {
-                tt_handle_close_if(st->th, tobj);
-                tt_object_release(tobj);
-            }
-            st->th = nullptr;
         }
-        if (st->pipe_w >= 0) { close(st->pipe_w); st->pipe_w = -1; }
-        if (st->pipe_r >= 0) { close(st->pipe_r); st->pipe_r = -1; }
-        WsdDiscoveryPublisherImpl *self = st->self;
-        delete st;
-        if (self) self->Release();
+        WsdDiscoveryPublisherImpl *need_destroy = nullptr;
+        {
+            tt::NoStop ns;
+            if (held_undo) held_undo->held(nullptr);
+            else local_undo.end();
+            if (st->th) {
+                if (tt_object *tobj = tt_handle_get(st->th, TT_OBJ_THREAD)) {
+                    tt_handle_close_if(st->th, tobj);
+                    tt_object_release(tobj);
+                }
+                st->th = nullptr;
+            }
+            if (st->pipe_w >= 0) { close(st->pipe_w); st->pipe_w = -1; }
+            if (st->pipe_r >= 0) { close(st->pipe_r); st->pipe_r = -1; }
+            WsdDiscoveryPublisherImpl *self = st->self;
+            st->self = nullptr;
+            delete st;
+            if (self && self->refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                need_destroy = self;
+        }
+        if (need_destroy) destroy(need_destroy);
     }
     static void undo_start_cleanup(void *p) {
         auto *st = static_cast<StartCleanup *>(p);
@@ -2181,6 +2199,8 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     }
 
     void ensure_listener_started() {
+        if (__builtin_expect(__atomic_load_n(&g_retired_starts_, __ATOMIC_RELAXED) != nullptr, 0))
+            drain_retired();
         auto *st = new (std::nothrow) StartCleanup{};
         if (!st) return;
         tt::UnwindUndo start_undo(nullptr, undo_start_cleanup, /*at_end=*/true);
@@ -2206,45 +2226,55 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             }
         }
         if (st->pipe_r < 0) {
+            WsdDiscoveryPublisherImpl *need_destroy = nullptr;
             {
                 tt::ScopedLock lk(mu_);
                 listen_starting_ = false;
                 st->clear_starting = false;
                 start_undo.end();
+                delete st;
+                if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) need_destroy = this;
             }
-            finish_start_cleanup(st);
+            if (need_destroy) destroy(need_destroy);
             return;
         }
-        int lfd = open_multicast_listener();
+        int lfd = -1;
         {
             tt::NoStop ns;
+            lfd = open_multicast_listener();
             st->lfd = lfd;
         }
-        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        static const ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
-        auto *args = ct ? new (std::nothrow) ListenerStartArgs{ this, p[0], lfd } : nullptr;
+        auto *args = new (std::nothrow) ListenerStartArgs{ this, p[0], lfd };
+        HANDLE th = nullptr;
         if (args) {
             tt::NoStop ns;
-            st->lfd = -1; /* handed off to listener_entry; restored below if CreateThread fails */
+            DWORD err = 0;
+            th = tt_thread_create_internal(0, listener_entry, args, 0, nullptr, &err);
+            if (th) {
+                st->th = th;
+                st->lfd = -1; /* owned by listener_entry now */
+            } else {
+                delete args;
+            }
         }
-        HANDLE th = args ? ct(nullptr, 0, listener_entry, args, 0, nullptr) : nullptr;
         if (!th) {
-            delete args;
+            WsdDiscoveryPublisherImpl *need_destroy = nullptr;
             {
                 tt::ScopedLock lk(mu_);
-                st->lfd = lfd;
                 listen_starting_ = false;
                 st->clear_starting = false;
                 start_undo.end();
+                if (st->lfd >= 0) close(st->lfd);
+                if (st->pipe_w >= 0) close(st->pipe_w);
+                if (st->pipe_r >= 0) close(st->pipe_r);
+                delete st;
+                if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) need_destroy = this;
             }
-            finish_start_cleanup(st);
+            if (need_destroy) destroy(need_destroy);
             return;
         }
-        {
-            tt::NoStop ns;
-            st->th = th;
-        }
         bool raced_stop = false;
+        WsdDiscoveryPublisherImpl *need_destroy = nullptr;
         {
             tt::ScopedLock lk(mu_);
             if (stop_.load(std::memory_order_acquire) || listen_thread_) {
@@ -2260,7 +2290,11 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             }
             listen_starting_ = false;
             st->clear_starting = false;
-            if (!raced_stop) start_undo.end();
+            if (!raced_stop) {
+                start_undo.end();
+                delete st;
+                if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) need_destroy = this;
+            }
         }
         if (raced_stop) {
             char b = 1;
@@ -2271,14 +2305,12 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
             bool on_listener = (listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
             if (!on_listener && !tt_process_only_exiter() && wfso) wfso(th, 0xFFFFFFFFu);
-            WsdDiscoveryPublisherImpl *rel = nullptr;
             {
                 tt::NoStop ns;
                 start_undo.end();
                 st->th = nullptr;
                 st->pipe_w = -1;
                 st->pipe_r = -1;
-                rel = st->self;
                 st->self = nullptr;
                 if (tt_object *tobj = tt_handle_get(th, TT_OBJ_THREAD)) {
                     tt_handle_close_if(th, tobj);
@@ -2286,14 +2318,11 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                 }
                 close(p[1]);
                 close(p[0]);
+                delete st;
+                if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) need_destroy = this;
             }
-            delete st;
-            if (rel) rel->Release();
-        } else {
-            WsdDiscoveryPublisherImpl *rel = st->self;
-            delete st;
-            if (rel) rel->Release();
         }
+        if (need_destroy) destroy(need_destroy);
     }
     public:
     static void drain_retired();
@@ -2562,6 +2591,9 @@ void WsdDiscoveryPublisherImpl::drain_retired()
         while (!__atomic_compare_exchange_n(&g_retired_starts_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         tt_retire_drain_mark(&g_wsd_retire_drain_hook);
     }, /*at_end=*/true);
+    tt::UnwindUndo cur_undo(nullptr, [](void *p) {
+        if (p) retire_start_cleanup(static_cast<StartCleanup *>(p));
+    }, /*at_end=*/true);
     StartCleanup *list = nullptr;
     {
         tt::NoStop ns;
@@ -2575,9 +2607,11 @@ void WsdDiscoveryPublisherImpl::drain_retired()
             list = cur->next_retired;
             repush.held(list);
             cur->next_retired = nullptr;
+            cur_undo.held(cur);
         }
-        finish_start_cleanup(cur);
+        finish_start_cleanup(cur, &cur_undo);
     }
+    cur_undo.end();
     repush.end();
 }
 
