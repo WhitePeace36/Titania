@@ -10,6 +10,7 @@
  * fiber pointer (NtTib.FiberData, read by GetCurrentFiber/GetFiberData) and the FLS values.
  */
 #include "titania.h"
+#define FIBER_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "nt_hook_call.h"
 #include "stack_room.h"
 #include "util/stack_sizes.h"
@@ -855,7 +856,7 @@ extern "C" __attribute__((noreturn, used)) void tt_fiber_entry(tt_fiber *f)
 #else
     call_fiber_proc(f);
     typedef void (WINAPI *exit_t)(DWORD);
-    ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(0);
+    ((exit_t)FIBER_CACHED_BUILTIN("kernel32", "ExitThread"))(0);
     __builtin_unreachable();
 #endif
 }
@@ -1478,7 +1479,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (!f || !live_fiber(f, false)) return;
     if (f == current()) {   /* the running fiber deletes itself: its thread exits */
         typedef void (WINAPI *exit_t)(DWORD);
-        ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(1);
+        ((exit_t)FIBER_CACHED_BUILTIN("kernel32", "ExitThread"))(1);
         __builtin_unreachable();
     }
     /* Inner at_end=true wakes any parked creator thread & retires f without alloc/munmap on TerminateThread;

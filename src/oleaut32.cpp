@@ -10,6 +10,7 @@
  */
 #include <emmintrin.h>
 #include "oaidl.h"
+#define OLEAUT_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "nls.h"
 #include "util/filetime.h"
 #include "util/com_alloc.h"
@@ -320,12 +321,7 @@ static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
     if (!la) return VARCMP_LT;
     if (!lb) return VARCMP_GT;
     using csw_t = int (WINAPI *)(LCID, DWORD, const WCHAR *, int, const WCHAR *, int);
-    static csw_t csw_cache;
-    csw_t csw = __atomic_load_n(&csw_cache, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!csw, 0)) {
-        csw = (csw_t)tt_builtin_lookup("kernel32", "CompareStringW");
-        if (csw) __atomic_store_n(&csw_cache, csw, __ATOMIC_RELEASE);
-    }
+    csw_t csw = (csw_t)OLEAUT_CACHED_BUILTIN("kernel32", "CompareStringW");
     if (csw) {
         int r = csw(lcid, flags, a, (int)la, b, (int)lb);
         if (r == 1) return VARCMP_LT;
@@ -441,7 +437,6 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out);
 static WINAPI SAFEARRAY *tt_SafeArrayCreate(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds);
 
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
-template <class F> static F ole32(const char *n) { return (F)tt_builtin_lookup("ole32", n); }
 static void *task_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 static void task_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 /* a VT_RECORD's own copy of src's record (Windows: GetSize, CoTaskMemAlloc, RecordCopy; not RecordCreate) */

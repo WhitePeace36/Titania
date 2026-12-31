@@ -5,6 +5,7 @@
  * and certificate policy extension formatting (FormatVerisignExtension).
  */
 #include "crypt_int.h"
+#define CRYPTDLG_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "util/guest_copy.h"
 #include <cstdio>
 #include <cstring>
@@ -83,7 +84,7 @@ static WINAPI DWORD tt_GetFriendlyNameOfCertW(const CERT_CONTEXT *pccert, WCHAR 
         return 1;
     }
     typedef DWORD (WINAPI *getname_t)(const CERT_CONTEXT *, DWORD, DWORD, void *, WCHAR *, DWORD);
-    auto fn = (getname_t)tt_builtin_lookup("crypt32", "CertGetNameStringW");
+    auto fn = (getname_t)CRYPTDLG_CACHED_BUILTIN("crypt32", "CertGetNameStringW");
     return fn ? fn(pccert, 5 /* CERT_NAME_FRIENDLY_DISPLAY_TYPE */, 0, nullptr, pchBuffer, cchBuffer) : 0;
 }
 
@@ -97,7 +98,7 @@ static WINAPI DWORD tt_GetFriendlyNameOfCertA(const CERT_CONTEXT *pccert, char *
         return 1;
     }
     typedef DWORD (WINAPI *getname_t)(const CERT_CONTEXT *, DWORD, DWORD, void *, char *, DWORD);
-    auto fn = (getname_t)tt_builtin_lookup("crypt32", "CertGetNameStringA");
+    auto fn = (getname_t)CRYPTDLG_CACHED_BUILTIN("crypt32", "CertGetNameStringA");
     return fn ? fn(pccert, 5 /* CERT_NAME_FRIENDLY_DISPLAY_TYPE */, 0, nullptr, pchBuffer, cchBuffer) : 0;
 }
 

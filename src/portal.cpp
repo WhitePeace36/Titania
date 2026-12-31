@@ -9,6 +9,7 @@
  * libdbus-1.so.3 is opened on first use; its ABI (DBusError, DBusMessageIter layouts) is stable.
  */
 #include "portal.h"
+#define PORTAL_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "dbus_dl.h"
 #include "util/file_url.h"
 #include "util/poll_eintr.h"
@@ -216,8 +217,8 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
 
     typedef BOOL (WINAPI *enable_t)(HWND, BOOL);
     typedef BOOL (WINAPI *is_enabled_t)(HWND);
-    enable_t enable = (enable_t)tt_builtin_lookup("user32", "EnableWindow");
-    is_enabled_t is_enabled = (is_enabled_t)tt_builtin_lookup("user32", "IsWindowEnabled");
+    enable_t enable = (enable_t)PORTAL_CACHED_BUILTIN("user32", "EnableWindow");
+    is_enabled_t is_enabled = (is_enabled_t)PORTAL_CACHED_BUILTIN("user32", "IsWindowEnabled");
 
     struct PortalChooseUndo {
         DBusConnection *c;

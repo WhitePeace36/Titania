@@ -1,5 +1,6 @@
 /* msvcrt_time.cpp: time, time zones, strftime (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#define CRT_TIME_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "crt_refuse.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
@@ -203,8 +204,7 @@ static void tz_read_locked(void)
         if (*p) snprintf(n1, 64, "%.3s", p); else n1[0] = 0;
     } else {
         typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
-        static gtzi_t gtzi;
-        if (!gtzi) gtzi = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation");
+        gtzi_t gtzi = (gtzi_t)CRT_TIME_CACHED_BUILTIN("kernel32", "GetTimeZoneInformation");
         crt_tzi z;
         if (gtzi && gtzi(&z) != 0xFFFFFFFF) {
             int32_t new_tz = z.Bias * 60;
@@ -404,9 +404,7 @@ extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst)
     int64_t key = (t / 60 + 1) << 1, v = __atomic_load_n(&ftime_dst_cache, __ATOMIC_RELAXED);
     if ((v & ~(int64_t)1) != key) {
         typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
-        static gtzi_t gtzi;
-        gtzi_t fn = __atomic_load_n(&gtzi, __ATOMIC_ACQUIRE);
-        if (!fn) { fn = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation"); __atomic_store_n(&gtzi, fn, __ATOMIC_RELEASE); }
+        gtzi_t fn = (gtzi_t)CRT_TIME_CACHED_BUILTIN("kernel32", "GetTimeZoneInformation");
         crt_tzi z;
         DWORD id = fn ? fn(&z) : 0xFFFFFFFF;
         v = key | (id == 2 /* TIME_ZONE_ID_DAYLIGHT */ && z.DaylightDate.wMonth && z.DaylightBias);

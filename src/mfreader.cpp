@@ -13,6 +13,7 @@
  * MF_E_UNSUPPORTED_BYTESTREAM_TYPE. The FFmpeg plumbing is in src/mfav.cpp.
  */
 #include "mf_ffmpeg.h"
+#define MFREADER_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "com.h"
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
@@ -3192,7 +3193,7 @@ public:
             } else if (native_ref && cur_ref) {
                 struct MFT_RTI_ { GUID major, sub; };
                 typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
-                auto pEnumEx = (enum_ex_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
+                auto pEnumEx = (enum_ex_t)MFREADER_CACHED_BUILTIN("mfplat", "MFTEnumEx");
                 auto try_decoder_cand = [&](IMFTransform_ *cand, bool allow_chain) -> bool {
                     attach_d3d(cand);
                     if (cand->SetInputType(0, native_ref, 0) < 0) return false;
@@ -3695,7 +3696,7 @@ public:
                                                                 if (shr >= 0 && surf) {
                                                                     mrefs.hold(surf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                                                                     typedef HRESULT (WINAPI *dx9_buf_t)(const GUID *, tt::IUnknown *, BOOL, IMFMediaBuffer_ **);
-                                                                    auto pCreateDx9 = (dx9_buf_t)tt_builtin_lookup("mfplat", "MFCreateDXSurfaceBuffer");
+                                                                    auto pCreateDx9 = (dx9_buf_t)MFREADER_CACHED_BUILTIN("mfplat", "MFCreateDXSurfaceBuffer");
                                                                     GUID surf9_iid = IID_IDirect3DSurface9;
                                                                     if (pCreateDx9) pCreateDx9(&surf9_iid, surf, FALSE, &ob);
                                                                     if (ob) mrefs.hold(ob);

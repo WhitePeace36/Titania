@@ -5,6 +5,7 @@
  *   - msctfmonitor.dll  (TSF Text Services Framework monitor: InitLocalMsCtfMonitor)
  */
 #include "titania.h"
+#define P4DOC_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "com.h"
 #include "rasapi32_pbk.h"
 #include "util/ascii.h"
@@ -3648,7 +3649,7 @@ static WINAPI BOOL tt_DoMsCtfMonitor(DWORD dwFlags, HANDLE hEventForServiceStop)
     }
     if (hEventForServiceStop) {
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-        auto wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        auto wfso = (wfso_t)P4DOC_CACHED_BUILTIN("kernel32", "WaitForSingleObject");
         if (wfso && wfso(hEventForServiceStop, 0) == 0xFFFFFFFFu /* WAIT_FAILED */) {
             return FALSE;
         }

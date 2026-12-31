@@ -2329,16 +2329,18 @@ static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR
     if (LONG r = rpc_read_w(sb, &s)) return r;
     return parse_out<WCHAR>(s, obj, ps, addr, ep, opt, dup_w);
 }
+#define RPCRT_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 [[gnu::noinline]] static void ensure_wsa(void)
 {
     static int started = 0;
     if (__builtin_expect(__atomic_load_n(&started, __ATOMIC_ACQUIRE), 1)) return;
-    if (auto startup = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup")) {
+    if (auto startup = (int (WINAPI *)(WORD, void *))RPCRT_CACHED_BUILTIN("ws2_32", "WSAStartup")) {
         alignas(8) uint8_t wd[512];
         if (startup(0x0202, wd) == 0) {
             int expected = 0;
             if (!__atomic_compare_exchange_n(&started, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                if (auto cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup"))
+                if (auto cleanup = (int (WINAPI *)(void))RPCRT_CACHED_BUILTIN("ws2_32", "WSACleanup"))
                     cleanup();
             }
         }

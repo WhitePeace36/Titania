@@ -19,6 +19,7 @@
  * AVEncMPVDefaultBPictureCount, MF_LOW_LATENCY/CODECAPI_AVLowLatencyMode.
  */
 #include "mf_ffmpeg.h"
+#define MFWRITER_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "mf_d3d.h"
 #include "util/box_vec.h"
 #include "util/try_alloc.h"
@@ -2165,8 +2166,8 @@ public:
             /* the writer's clock on the sink's own time source, or the system's */
             typedef HRESULT (WINAPI *clock_t_)(IMFPresentationClock_ **);
             typedef HRESULT (WINAPI *source_t)(IMFPresentationTimeSource_ **);
-            clock_t_ create_clock = (clock_t_)tt_builtin_lookup("mf", "MFCreatePresentationClock");
-            source_t create_source = (source_t)tt_builtin_lookup("mfplat", "MFCreateSystemTimeSource");
+            clock_t_ create_clock = (clock_t_)MFWRITER_CACHED_BUILTIN("mf", "MFCreatePresentationClock");
+            source_t create_source = (source_t)MFWRITER_CACHED_BUILTIN("mfplat", "MFCreateSystemTimeSource");
             IMFPresentationTimeSource_ *ts = nullptr;
             if (!create_clock || (hr = create_clock(&clock_)) < 0) return hr < 0 ? hr : E_FAIL;
             tt::StackGuid sg_ts(IID_IMFPresentationTimeSource);

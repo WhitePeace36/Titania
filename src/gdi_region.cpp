@@ -1,5 +1,6 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
+#define GDIRGN_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "util/guest_array.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -1999,7 +2000,7 @@ HWND tt_gdi_dc_window(HDC h) { gdi_shared_guard g; gdi_dc *dc = gdi_get_shared_w
  * (ANGLE rejects a native display whose DC has no window: Chromium's GPU process then had no EGL) */
 static WINAPI __attribute__((noinline, cold)) HWND window_from_dc_desktop(void)
 {
-    return ((HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow"))();
+    return ((HWND (WINAPI *)(void))GDIRGN_CACHED_BUILTIN("user32", "GetDesktopWindow"))();
 }
 static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
 {

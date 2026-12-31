@@ -339,8 +339,8 @@ struct IMultiLanguage3 : IMultiLanguage2 {
 
 /* ================================================================== Win32 lookup helpers */
 
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-template <class F> static F gdi(const char *n) { return (F)tt_builtin_lookup("gdi32", n); }
+#define MLANG_K32(name, ...) ((__VA_ARGS__)({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "kernel32", "" name); }))
+#define MLANG_GDI(name, ...) ((__VA_ARGS__)({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "gdi32", "" name); }))
 
 static void copy_ascii_to_wbuf(WCHAR *dst, size_t cap, const char *src)
 {
@@ -772,7 +772,7 @@ template <class T> struct mlang_buf {
 
 static bool encode_iso2022jp(const WCHAR *src, size_t n, mlang_buf<uint8_t> &out)
 {
-    auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    auto wctomb = MLANG_K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
     out.clear();
     bool in_kanji = false;
     for (size_t i = 0; i < n; i++) {
@@ -809,7 +809,7 @@ static bool encode_iso2022jp(const WCHAR *src, size_t n, mlang_buf<uint8_t> &out
 
 static bool decode_iso2022jp(const uint8_t *src, size_t n, mlang_buf<WCHAR> &out)
 {
-    auto mbtowc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+    auto mbtowc = MLANG_K32("MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
     out.clear();
     mlang_buf<uint8_t> sjis;
     if (!sjis.reserve(n)) return false;
@@ -839,7 +839,7 @@ static bool decode_iso2022jp(const uint8_t *src, size_t n, mlang_buf<WCHAR> &out
 
 static bool encode_eucjp(const WCHAR *src, size_t n, mlang_buf<uint8_t> &out)
 {
-    auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    auto wctomb = MLANG_K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
     out.clear();
     for (size_t i = 0; i < n; i++) {
         WCHAR w = src[i];
@@ -864,7 +864,7 @@ static bool encode_eucjp(const WCHAR *src, size_t n, mlang_buf<uint8_t> &out)
 
 static bool decode_eucjp(const uint8_t *src, size_t n, mlang_buf<WCHAR> &out)
 {
-    auto mbtowc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+    auto mbtowc = MLANG_K32("MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
     out.clear();
     mlang_buf<uint8_t> sjis;
     if (!sjis.reserve(n)) return false;
@@ -920,16 +920,16 @@ static UINT detect_japanese_cp(const uint8_t *src, size_t n)
 
 static bool cp_is_supported(UINT cp)
 {
-    if (cp == 0) cp = k32<UINT (WINAPI *)(void)>("GetACP")();
+    if (cp == 0) cp = MLANG_K32("GetACP", UINT (WINAPI *)(void))();
     if (cp == CP_UNICODE_ || cp == 1201 || cp == 65001 || cp == 65000 ||
         cp == 50220 || cp == 50221 || cp == 50222 || cp == 51932 || cp == 50932)
         return true;
-    return k32<BOOL (WINAPI *)(UINT)>("IsValidCodePage")(cp) != FALSE;
+    return MLANG_K32("IsValidCodePage", BOOL (WINAPI *)(UINT))(cp) != FALSE;
 }
 
 static HRESULT mb_to_u16_vec(UINT cp, const char *src, size_t len, mlang_buf<WCHAR> &out)
 {
-    if (cp == 0) cp = k32<UINT (WINAPI *)(void)>("GetACP")();
+    if (cp == 0) cp = MLANG_K32("GetACP", UINT (WINAPI *)(void))();
     out.clear();
     if (!len) return S_OK;
     if (len > MAX_CONV_BYTES) return E_OUTOFMEMORY;
@@ -951,7 +951,7 @@ static HRESULT mb_to_u16_vec(UINT cp, const char *src, size_t len, mlang_buf<WCH
         return decode_iso2022jp((const uint8_t *)src, len, out) ? S_OK : E_OUTOFMEMORY;
     if (cp == 51932)
         return decode_eucjp((const uint8_t *)src, len, out) ? S_OK : E_OUTOFMEMORY;
-    auto mbtowc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+    auto mbtowc = MLANG_K32("MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
     int need = mbtowc(cp, 0, src, (int)len, nullptr, 0);
     if (need <= 0) return E_FAIL;
     if (!out.resize((size_t)need)) return E_OUTOFMEMORY;
@@ -960,7 +960,7 @@ static HRESULT mb_to_u16_vec(UINT cp, const char *src, size_t len, mlang_buf<WCH
 
 static HRESULT u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, mlang_buf<uint8_t> &out)
 {
-    if (cp == 0) cp = k32<UINT (WINAPI *)(void)>("GetACP")();
+    if (cp == 0) cp = MLANG_K32("GetACP", UINT (WINAPI *)(void))();
     out.clear();
     if (!len) return S_OK;
     size_t in_bytes = 0;
@@ -982,7 +982,7 @@ static HRESULT u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, mlang_buf<ui
         return encode_iso2022jp(src, len, out) ? S_OK : E_OUTOFMEMORY;
     if (cp == 51932)
         return encode_eucjp(src, len, out) ? S_OK : E_OUTOFMEMORY;
-    auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    auto wctomb = MLANG_K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
     int need = wctomb(cp, 0, src, (int)len, nullptr, 0, nullptr, nullptr);
     if (need <= 0) return E_FAIL;
     if (!out.resize((size_t)need)) return E_OUTOFMEMORY;
@@ -1174,7 +1174,7 @@ static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
 
 static DWORD char_codepages_mask(WCHAR ch)
 {
-    auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    auto wctomb = MLANG_K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
     DWORD mask = 0;
     for (const auto &e : kFsCpBits) {
         char buf[4];
@@ -1257,7 +1257,7 @@ static constexpr size_t MAX_ZERO_REF_FONTS = 64;
 static bool is_valid_hdc(HDC hdc)
 {
     if (!hdc) return false;
-    return gdi<DWORD (WINAPI *)(HGDIOBJ)>("GetObjectType")(hdc) != 0;
+    return MLANG_GDI("GetObjectType", DWORD (WINAPI *)(HGDIOBJ))(hdc) != 0;
 }
 
 static HRESULT impl_get_font_codepages(HDC hdc, HFONT hfont, DWORD *out)
@@ -1265,11 +1265,11 @@ static HRESULT impl_get_font_codepages(HDC hdc, HFONT hfont, DWORD *out)
     if (out && !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     if (out) *out = 0;
     if (!hdc || !hfont || !is_valid_hdc(hdc)) return E_FAIL;
-    if (gdi<DWORD (WINAPI *)(HGDIOBJ)>("GetObjectType")(hfont) != 6 /* OBJ_FONT */) return E_FAIL;
+    if (MLANG_GDI("GetObjectType", DWORD (WINAPI *)(HGDIOBJ))(hfont) != 6 /* OBJ_FONT */) return E_FAIL;
     if (!out) return S_OK;
 
-    auto sel = gdi<HGDIOBJ (WINAPI *)(HDC, HGDIOBJ)>("SelectObject");
-    auto gtci = gdi<int (WINAPI *)(HDC, FONTSIGNATURE_ *, DWORD)>("GetTextCharsetInfo");
+    auto sel = MLANG_GDI("SelectObject", HGDIOBJ (WINAPI *)(HDC, HGDIOBJ));
+    auto gtci = MLANG_GDI("GetTextCharsetInfo", int (WINAPI *)(HDC, FONTSIGNATURE_ *, DWORD));
     HGDIOBJ old = sel(hdc, hfont);
     if (!old) return E_FAIL;
     FONTSIGNATURE_ fs = {};
@@ -1285,7 +1285,7 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
 {
     if (!hdc || !hSrcFont || !is_valid_hdc(hdc)) return E_FAIL;
     LOGFONTW_ lf = {};
-    if (gdi<int (WINAPI *)(HGDIOBJ, int, void *)>("GetObjectW")(hSrcFont, (int)sizeof lf, &lf) == 0)
+    if (MLANG_GDI("GetObjectW", int (WINAPI *)(HGDIOBJ, int, void *))(hSrcFont, (int)sizeof lf, &lf) == 0)
         return E_FAIL;
 
     /* Pick first matching target bit from dwCodePages. */
@@ -1326,7 +1326,7 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
     LOGFONTW_ mapped = lf;
     mapped.lfCharSet = chosen->charset;
     mapped.lfFaceName[0] = 0; /* let GDI pick an installed font whose OS/2 signature covers chosen->charset */
-    HFONT nf = gdi<HFONT (WINAPI *)(const LOGFONTW_ *)>("CreateFontIndirectW")(&mapped);
+    HFONT nf = MLANG_GDI("CreateFontIndirectW", HFONT (WINAPI *)(const LOGFONTW_ *))(&mapped);
     if (!nf) return E_FAIL;
 
     std::vector<HFONT> evict;
@@ -1378,7 +1378,7 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
         }
     }
     if (drop_nf || !evict.empty()) {
-        auto del = gdi<BOOL (WINAPI *)(HGDIOBJ)>("DeleteObject");
+        auto del = MLANG_GDI("DeleteObject", BOOL (WINAPI *)(HGDIOBJ));
         if (drop_nf) del(drop_nf);
         for (HFONT f : evict) del(f);
     }
@@ -1410,7 +1410,7 @@ static HRESULT impl_reset_font_mapping()
         tt::ScopedLock l(g_font_lock);
         to_delete.swap(g_font_cache);
     }
-    auto del = gdi<BOOL (WINAPI *)(HGDIOBJ)>("DeleteObject");
+    auto del = MLANG_GDI("DeleteObject", BOOL (WINAPI *)(HGDIOBJ));
     for (const auto &entry : to_delete) del(entry.hfont);
     return S_OK;
 }
@@ -1917,7 +1917,7 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
         {
             if (!hdc || !is_valid_hdc(hdc)) return E_FAIL;
             if (!dwCodePages && !pFont) return E_INVALIDARG;
-            HFONT cur = (HFONT)gdi<HGDIOBJ (WINAPI *)(HDC, UINT)>("GetCurrentObject")(hdc, 6 /* OBJ_FONT */);
+            HFONT cur = (HFONT)MLANG_GDI("GetCurrentObject", HGDIOBJ (WINAPI *)(HDC, UINT))(hdc, 6 /* OBJ_FONT */);
             if (!cur) return E_FAIL;
             DWORD target = dwCodePages;
             if (!target && chSrc) {
@@ -1932,7 +1932,7 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
         {
             if (!hdc || !is_valid_hdc(hdc)) return E_FAIL;
             if (!puiRanges || !tt_mem_writable(puiRanges, sizeof *puiRanges)) return E_INVALIDARG;
-            auto gfur = gdi<DWORD (WINAPI *)(HDC, GLYPHSET_ *)>("GetFontUnicodeRanges");
+            auto gfur = MLANG_GDI("GetFontUnicodeRanges", DWORD (WINAPI *)(HDC, GLYPHSET_ *));
             DWORD bytes = gfur(hdc, nullptr);
             if (bytes < offsetof(GLYPHSET_, ranges)) return E_FAIL;
             std::vector<uint8_t> buf;
@@ -2124,8 +2124,8 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
     {
         if (cp == 65001 || cp == 65000 || cp == 1200 || cp == 1201) return true;
         if (!len) return true;
-        if (!k32<BOOL (WINAPI *)(UINT)>("IsValidCodePage")(cp)) return false;
-        auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+        if (!MLANG_K32("IsValidCodePage", BOOL (WINAPI *)(UINT))(cp)) return false;
+        auto wctomb = MLANG_K32("WideCharToMultiByte", int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
         BOOL used_def = FALSE;
         int r = wctomb(cp, 0x00000400u /* WC_NO_BEST_FIT_CHARS */, text, (int)len, nullptr, 0, nullptr, &used_def);
         return r > 0 && !used_def;

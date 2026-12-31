@@ -321,7 +321,7 @@ using tt_com_sat::IPropertySetSerializer_wt_;
 
 namespace {
 
-template <class F> F sat_api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define SAT_API(dll, name, ...) ((__VA_ARGS__)({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); }))
 
 void *sat_cotask_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 void sat_cotask_free(void *p) { if (p) tt_CoTaskMemFree(p); }
@@ -728,7 +728,7 @@ static WINAPI LONG tt_OleSavedClientDoc(LONG_PTR lhDoc)
 static WINAPI BOOL tt_OleIsDcMeta(HANDLE hdc)
 {
     if (!hdc) return FALSE;
-    auto got = sat_api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType");
+    auto got = SAT_API("gdi32", "GetObjectType", DWORD (WINAPI *)(HANDLE));
     if (!got) return FALSE;
     DWORD t = got(hdc);
     return (t == 4 /* OBJ_METADC */ || t == 12 /* OBJ_ENHMETADC */) ? TRUE : FALSE;
@@ -740,11 +740,11 @@ static WINAPI LONG tt_OleQueryCreateFromClip(const char *pszProtocol, LONG rende
     std::string proto;
     if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return 0x10; /* Win11 OLE_ERROR_PROTOCOL/NAME */
     if (cfFormat) {
-        auto iscfa = sat_api<BOOL (WINAPI *)(UINT)>("user32", "IsClipboardFormatAvailable");
+        auto iscfa = SAT_API("user32", "IsClipboardFormatAvailable", BOOL (WINAPI *)(UINT));
         if (iscfa && iscfa(cfFormat)) return OLE_OK;
         return OLE_ERROR_FORMAT;
     }
-    auto ccf = sat_api<int (WINAPI *)(void)>("user32", "CountClipboardFormats");
+    auto ccf = SAT_API("user32", "CountClipboardFormats", int (WINAPI *)(void));
     return (ccf && ccf() > 0) ? OLE_OK : OLE_ERROR_FORMAT;
 }
 
@@ -1027,7 +1027,7 @@ static WINAPI LONG tt_OleDraw(void *pObj, HANDLE hdc, const RECT_ *prcBounds, co
     if (prcBounds && !tt_mem_readable(prcBounds, sizeof(RECT_))) return OLE_ERROR_GENERIC;
     if (prcWBounds && !tt_mem_readable(prcWBounds, sizeof(RECT_))) return OLE_ERROR_GENERIC;
     if (!hdc) return OLE_ERROR_HANDLE;
-    auto got = sat_api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType");
+    auto got = SAT_API("gdi32", "GetObjectType", DWORD (WINAPI *)(HANDLE));
     if (got && got(hdc) == 0) return OLE_ERROR_HANDLE;
     tt::ScopedLock l(g_olecli_lock);
     if (g_olecli_objs.find((OleCliObj *)pObj) == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
@@ -1425,62 +1425,62 @@ static WINAPI LONG tt_OleExecute(void *pObj, HANDLE hCmds, UINT wReserved)
 
 static WINAPI HRESULT tt_coml2_CreateILockBytesOnHGlobal(HANDLE hg, BOOL del, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal");
+    auto fn = SAT_API("ole32", "CreateILockBytesOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, void **));
     return fn ? fn(hg, del, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_GetHGlobalFromILockBytes(void *lb, HANDLE *out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromILockBytes");
+    auto fn = SAT_API("ole32", "GetHGlobalFromILockBytes", HRESULT (WINAPI *)(void *, HANDLE *));
     return fn ? fn(lb, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_FmtIdToPropStgName(const GUID *fmtid, WCHAR *name)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const GUID *, WCHAR *)>("ole32", "FmtIdToPropStgName");
+    auto fn = SAT_API("ole32", "FmtIdToPropStgName", HRESULT (WINAPI *)(const GUID *, WCHAR *));
     return fn ? fn(fmtid, name) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "PropStgNameToFmtId");
+    auto fn = SAT_API("ole32", "PropStgNameToFmtId", HRESULT (WINAPI *)(const WCHAR *, GUID *));
     return fn ? fn(name, fmtid) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_GetConvertStg(void *stg)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *)>("ole32", "GetConvertStg");
+    auto fn = SAT_API("ole32", "GetConvertStg", HRESULT (WINAPI *)(void *));
     return fn ? fn(stg) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_ReadClassStg(void *stg, GUID *clsid)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, GUID *)>("ole32", "ReadClassStg");
+    auto fn = SAT_API("ole32", "ReadClassStg", HRESULT (WINAPI *)(void *, GUID *));
     return fn ? fn(stg, clsid) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_WriteClassStg(void *stg, const GUID *clsid)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *)>("ole32", "WriteClassStg");
+    auto fn = SAT_API("ole32", "WriteClassStg", HRESULT (WINAPI *)(void *, const GUID *));
     return fn ? fn(stg, clsid) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_ReadClassStm(void *stm, GUID *clsid)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, GUID *)>("ole32", "ReadClassStm");
+    auto fn = SAT_API("ole32", "ReadClassStm", HRESULT (WINAPI *)(void *, GUID *));
     return fn ? fn(stm, clsid) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_WriteClassStm(void *stm, const GUID *clsid)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *)>("ole32", "WriteClassStm");
+    auto fn = SAT_API("ole32", "WriteClassStm", HRESULT (WINAPI *)(void *, const GUID *));
     return fn ? fn(stm, clsid) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgCreatePropSetStg(void *stg, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, DWORD, void **)>("ole32", "StgCreatePropSetStg");
+    auto fn = SAT_API("ole32", "StgCreatePropSetStg", HRESULT (WINAPI *)(void *, DWORD, void **));
     return fn ? fn(stg, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgIsStorageFile(const WCHAR *fn_path)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *)>("ole32", "StgIsStorageFile");
+    auto fn = SAT_API("ole32", "StgIsStorageFile", HRESULT (WINAPI *)(const WCHAR *));
     return fn ? fn(fn_path) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgIsStorageILockBytes(void *lb)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *)>("ole32", "StgIsStorageILockBytes");
+    auto fn = SAT_API("ole32", "StgIsStorageILockBytes", HRESULT (WINAPI *)(void *));
     return fn ? fn(lb) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_Coml2DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
@@ -1489,52 +1489,52 @@ static WINAPI HRESULT tt_coml2_Coml2DllGetClassObject(const GUID *rclsid, const 
     *ppv = nullptr;
     if (!rclsid || !tt_mem_readable(rclsid, sizeof *rclsid) || !riid || !tt_mem_readable(riid, sizeof *riid))
         return E_INVALIDARG;
-    auto fn = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("ole32", "DllGetClassObject");
+    auto fn = SAT_API("ole32", "DllGetClassObject", HRESULT (WINAPI *)(const GUID *, const GUID *, void **));
     return fn ? fn(rclsid, riid, ppv) : (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 static WINAPI HRESULT tt_coml2_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, void **)>("ole32", "StgCreateDocfile");
+    auto fn = SAT_API("ole32", "StgCreateDocfile", HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, void **));
     return fn ? fn(name, mode, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, DWORD, DWORD, void **)>("ole32", "StgCreateDocfileOnILockBytes");
+    auto fn = SAT_API("ole32", "StgCreateDocfileOnILockBytes", HRESULT (WINAPI *)(void *, DWORD, DWORD, void **));
     return fn ? fn(lb, mode, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgCreatePropStg(void *unk, const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgCreatePropStg");
+    auto fn = SAT_API("ole32", "StgCreatePropStg", HRESULT (WINAPI *)(void *, const GUID *, const GUID *, DWORD, DWORD, void **));
     return fn ? fn(unk, fmtid, clsid, flags, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, void *opt, void *sd, const GUID *iid, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *, void *, const GUID *, void **)>("ole32", "StgCreateStorageEx");
+    auto fn = SAT_API("ole32", "StgCreateStorageEx", HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *, void *, const GUID *, void **));
     return fn ? fn(name, mode, fmt, attrs, opt, sd, iid, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgOpenPropStg(void *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgOpenPropStg");
+    auto fn = SAT_API("ole32", "StgOpenPropStg", HRESULT (WINAPI *)(void *, const GUID *, DWORD, DWORD, void **));
     return fn ? fn(unk, fmtid, flags, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgOpenStorage(const WCHAR *name, void *priority, DWORD mode, void *exclude, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage");
+    auto fn = SAT_API("ole32", "StgOpenStorage", HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **));
     return fn ? fn(name, priority, mode, exclude, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, void *opt, void *sd, const GUID *iid, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *, void *, const GUID *, void **)>("ole32", "StgOpenStorageEx");
+    auto fn = SAT_API("ole32", "StgOpenStorageEx", HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *, void *, const GUID *, void **));
     return fn ? fn(name, mode, fmt, attrs, opt, sd, iid, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgOpenStorageOnILockBytes(void *lb, void *priority, DWORD mode, void *exclude, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorageOnILockBytes");
+    auto fn = SAT_API("ole32", "StgOpenStorageOnILockBytes", HRESULT (WINAPI *)(void *, void *, DWORD, void *, DWORD, void **));
     return fn ? fn(lb, priority, mode, exclude, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_coml2_StgSetTimes(const WCHAR *name, const void *c, const void *a, const void *m)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, const void *, const void *, const void *)>("ole32", "StgSetTimes");
+    auto fn = SAT_API("ole32", "StgSetTimes", HRESULT (WINAPI *)(const WCHAR *, const void *, const void *, const void *));
     return fn ? fn(name, c, a, m) : E_NOTIMPL;
 }
 
@@ -1704,19 +1704,19 @@ static WINAPI HRESULT tt_iprop_StgCreatePropSetStg(void *s, DWORD r, void **o) {
 
 static WINAPI HRESULT tt_iprop_FreePropVariantArray(ULONG n, void *arr)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(ULONG, void *)>("ole32", "FreePropVariantArray");
+    auto fn = SAT_API("ole32", "FreePropVariantArray", HRESULT (WINAPI *)(ULONG, void *));
     return fn ? fn(n, arr) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_iprop_PropVariantClear(void *p) { return tt_PropVariantClear((PROPVARIANT *)p); }
 static WINAPI HRESULT tt_iprop_PropVariantCopy(void *d, const void *s) { return tt_PropVariantCopy((PROPVARIANT *)d, (const PROPVARIANT *)s); }
 static WINAPI HRESULT tt_iprop_StgCreatePropStg(void *unk, const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgCreatePropStg");
+    auto fn = SAT_API("ole32", "StgCreatePropStg", HRESULT (WINAPI *)(void *, const GUID *, const GUID *, DWORD, DWORD, void **));
     return fn ? fn(unk, fmtid, clsid, flags, reserved, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_iprop_StgOpenPropStg(void *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgOpenPropStg");
+    auto fn = SAT_API("ole32", "StgOpenPropStg", HRESULT (WINAPI *)(void *, const GUID *, DWORD, DWORD, void **));
     return fn ? fn(unk, fmtid, flags, reserved, out) : E_NOTIMPL;
 }
 
@@ -1724,38 +1724,38 @@ static WINAPI HRESULT tt_iprop_StgOpenPropStg(void *unk, const GUID *fmtid, DWOR
 
 static WINAPI HRESULT tt_olepro_OleCreateFontIndirect(void *fd, const GUID *riid, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, void **)>("oleaut32", "OleCreateFontIndirect");
+    auto fn = SAT_API("oleaut32", "OleCreateFontIndirect", HRESULT (WINAPI *)(void *, const GUID *, void **));
     return fn ? fn(fd, riid, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_olepro_OleCreatePictureIndirect(void *pd, const GUID *riid, BOOL own, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>("oleaut32", "OleCreatePictureIndirect");
+    auto fn = SAT_API("oleaut32", "OleCreatePictureIndirect", HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **));
     return fn ? fn(pd, riid, own, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_olepro_OleCreatePropertyFrame(HANDLE hw, UINT x, UINT y, const WCHAR *cap, ULONG co, void **ppu,
                                                        ULONG cp, GUID *pcls, LCID lcid, DWORD r1, void *r2)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(HANDLE, UINT, UINT, const WCHAR *, ULONG, void **, ULONG, GUID *, LCID, DWORD, void *)>("oleaut32", "OleCreatePropertyFrame");
+    auto fn = SAT_API("oleaut32", "OleCreatePropertyFrame", HRESULT (WINAPI *)(HANDLE, UINT, UINT, const WCHAR *, ULONG, void **, ULONG, GUID *, LCID, DWORD, void *));
     return fn ? fn(hw, x, y, cap, co, ppu, cp, pcls, lcid, r1, r2) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_olepro_OleCreatePropertyFrameIndirect(void *p)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *)>("oleaut32", "OleCreatePropertyFrameIndirect");
+    auto fn = SAT_API("oleaut32", "OleCreatePropertyFrameIndirect", HRESULT (WINAPI *)(void *));
     return fn ? fn(p) : E_NOTIMPL;
 }
 static WINAPI HANDLE tt_olepro_OleIconToCursor(HANDLE hi, HANDLE hicon)
 {
-    auto fn = sat_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("oleaut32", "OleIconToCursor");
+    auto fn = SAT_API("oleaut32", "OleIconToCursor", HANDLE (WINAPI *)(HANDLE, HANDLE));
     return fn ? fn(hi, hicon) : nullptr;
 }
 static WINAPI HRESULT tt_olepro_OleLoadPicture(void *stm, LONG sz, BOOL run, const GUID *riid, void **out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, LONG, BOOL, const GUID *, void **)>("oleaut32", "OleLoadPicture");
+    auto fn = SAT_API("oleaut32", "OleLoadPicture", HRESULT (WINAPI *)(void *, LONG, BOOL, const GUID *, void **));
     return fn ? fn(stm, sz, run, riid, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_olepro_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(DWORD, HANDLE, DWORD *)>("oleaut32", "OleTranslateColor");
+    auto fn = SAT_API("oleaut32", "OleTranslateColor", HRESULT (WINAPI *)(DWORD, HANDLE, DWORD *));
     return fn ? fn(clr, hpal, out) : E_NOTIMPL;
 }
 
@@ -2202,7 +2202,7 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
         if (disp && !tt_probe_com_slots(disp, {4}))
             return E_POINTER;
         if (!disp) {
-            auto mdd = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("rometadata", "MetaDataGetDispenser");
+            auto mdd = SAT_API("rometadata", "MetaDataGetDispenser", HRESULT (WINAPI *)(const GUID *, const GUID *, void **));
             static const GUID kClsid = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89, 0xCE, 0x00, 0x80, 0xC7, 0x92, 0xE5, 0xD8 } };
             static const GUID kIid   = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F, 0x81, 0x00, 0xC0, 0x4F, 0x79, 0xA0, 0xA3 } };
             if (mdd && mdd(&kClsid, &kIid, (void **)&disp) == S_OK && disp) {
@@ -5294,7 +5294,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
 
     static bool probe_gac_path_md(const std::basic_string<WCHAR> &asm_name, std::basic_string<WCHAR> &out)
     {
-        auto create_cache = (HRESULT (WINAPI *)(tt_com_sat::IAsmCache_md_ **, DWORD))tt_builtin_lookup("fusion", "CreateAssemblyCache");
+        auto create_cache = SAT_API("fusion", "CreateAssemblyCache", HRESULT (WINAPI *)(tt_com_sat::IAsmCache_md_ **, DWORD));
         if (!create_cache) return false;
         tt_com_sat::IAsmCache_md_ *cache = nullptr;
         if (create_cache(&cache, 0) < 0 || !cache) return false;

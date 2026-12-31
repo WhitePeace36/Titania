@@ -264,7 +264,7 @@ using namespace tt_acm;
 
 namespace {
 
-template <class F> F api_fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define ACM_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; };
 typedef UINT MMRESULT;
 constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6, MMSYSERR_NOMEM = 7, MMSYSERR_NOTSUPPORTED = 8,
@@ -1103,7 +1103,7 @@ static WINAPI MMRESULT tt_acmStreamPrepareHeader(HANDLE has, ACMSTREAMHEADER_ *h
         uintptr_t cur = (uintptr_t)hdr.pbDst, end = 0;
         if (!tt::checked_add(cur, (uintptr_t)hdr.cbDstLength, &end)) return MMSYSERR_INVALPARAM;
         MBI_ mbi;
-        auto vq = api_fn<SIZE_T (WINAPI *)(const void *, MBI_ *, SIZE_T)>("kernel32", "VirtualQuery");
+        auto vq = (SIZE_T (WINAPI *)(const void *, MBI_ *, SIZE_T))ACM_CACHED_BUILTIN("kernel32", "VirtualQuery");
         while (cur < end) {
             if (!vq((const void *)cur, &mbi, sizeof mbi) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xCC /* RW, WC, ERW, EWC */)) return MMSYSERR_INVALPARAM;
             uintptr_t next = 0;
@@ -1781,7 +1781,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
     if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
     switch (flags & 7) {
     case 4: {   /* ACM_DRIVERADDF_NOTIFYHWND: lParam is the window, dwPriority the message */
-        if (!lp || !api_fn<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)lp)) return MMSYSERR_INVALPARAM;
+        if (!lp || !((BOOL (WINAPI *)(HANDLE))ACM_CACHED_BUILTIN("user32", "IsWindow"))((HANDLE)lp)) return MMSYSERR_INVALPARAM;
         Notify *n = new (std::nothrow) Notify;
         if (!n) return MMSYSERR_NOMEM;
         n->hwnd = (HANDLE)lp; n->msg = prio;
@@ -2066,7 +2066,7 @@ static WINAPI LRESULT tt_msacm32_DriverProc(DWORD_PTR dwDevID, HANDLE hDriv, UIN
     case 0x600B /* ACMDM_DRIVER_ABOUT */:
         return MMSYSERR_NOTSUPPORTED;
     default: {
-        auto def_proc = (LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM))tt_builtin_lookup("winmm", "DefDriverProc");
+        auto def_proc = (LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM))ACM_CACHED_BUILTIN("winmm", "DefDriverProc");
         return def_proc ? def_proc(dwDevID, hDriv, wMsg, dwParam1, dwParam2) : 0;
     }
     }

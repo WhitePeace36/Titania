@@ -20,6 +20,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#define SEH32_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "console_session.h"
 #include "frame_trace.h"
 #include "util/kernel_callback.h"
@@ -2236,7 +2237,7 @@ void tt_seh_init(void)
 
 static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
 {
-    void (WINAPI *et)(DWORD) = (void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread");
+    void (WINAPI *et)(DWORD) = (void (WINAPI *)(DWORD))SEH32_CACHED_BUILTIN("kernel32", "ExitThread");
     et(code);
     __builtin_unreachable();
 }
@@ -2292,12 +2293,7 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT
 static inline void nt_continue_test_alert(void)
 {
     typedef NTSTATUS (WINAPI *test_t)(void);
-    static test_t cached;
-    test_t t = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!t, 0)) {
-        t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert");
-        if (t) __atomic_store_n(&cached, t, __ATOMIC_RELEASE);
-    }
+    test_t t = (test_t)SEH32_CACHED_BUILTIN("ntdll", "NtTestAlert");
     if (t) t();
 }
 static inline bool probe_copy_context32(CONTEXT *dst, const CONTEXT *src, NTSTATUS *pst)

@@ -81,13 +81,15 @@ int tt_manifest_run_level(const char *m, size_t len)
     if (!x.compare(v, 16, "highestavailable")) return 1;
     return 0;
 }
+#define SEC_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+
 /* the compatibility layers of the program at win_path: __COMPAT_LAYER and AppCompatFlags\Layers, lower case */
 static std::string compat_layers(const WCHAR *win_path)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::string layer;                                      /* the Windows environment (a child's is its parent's block) */
     typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-    if (gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA")) {
+    if (gev_t gev = (gev_t)SEC_CACHED_BUILTIN("kernel32", "GetEnvironmentVariableA")) {
         char cl[256];
         DWORD n = gev("__COMPAT_LAYER", cl, sizeof cl);
         if (n && n < sizeof cl) {
@@ -105,7 +107,7 @@ static std::string compat_layers(const WCHAR *win_path)
     }
     if (win_path && *win_path) {
         typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-        rgv_t rgv = (rgv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+        rgv_t rgv = (rgv_t)SEC_CACHED_BUILTIN("advapi32", "RegGetValueW");
         static const char key[] = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
         WCHAR k[sizeof key];
         for (size_t i = 0; i < sizeof key; i++) k[i] = (WCHAR)key[i];
