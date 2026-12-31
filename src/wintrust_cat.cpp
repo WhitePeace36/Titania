@@ -2936,6 +2936,234 @@ static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file,
 
 static bool cat_copy_guest_wstr_z(const WCHAR *src, std::vector<WCHAR> &dst, DWORD &err);
 
+/* In-memory per-catroot hash index: avoids re-opening and ASN.1-parsing every .cat file on every lookup */
+struct CatFileCache {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    struct timespec mtim{};
+    struct timespec ctim{};
+    std::vector<std::string> hashes;
+};
+struct CatDirCache {
+    bool valid = false;
+    dev_t dir_dev = 0;
+    ino_t dir_ino = 0;
+    struct timespec dir_mtim{};
+    struct timespec dir_ctim{};
+    std::vector<std::string> cat_names;
+    std::unordered_map<std::string, CatFileCache> files;
+    std::unordered_map<std::string, std::vector<std::string>> hash_to_cats;
+};
+pthread_mutex_t g_cat_idx_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::string, CatDirCache> *g_cat_dir_cache = nullptr;
+
+static bool decode_hex_str_bytes(const BYTE *buf, size_t n, std::string &out)
+{
+    auto hex_nibble = [](BYTE c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    /* UTF-16LE hex string (with or without trailing NUL) */
+    if (n >= 2 && (n & 1) == 0) {
+        size_t chars = n / 2;
+        while (chars && buf[(chars - 1) * 2] == 0 && buf[(chars - 1) * 2 + 1] == 0) chars--;
+        if (chars >= 2 && (chars & 1) == 0) {
+            bool ok = true;
+            for (size_t i = 0; i < chars; i++) {
+                if (buf[i * 2 + 1] != 0 || hex_nibble(buf[i * 2]) < 0) { ok = false; break; }
+            }
+            if (ok) {
+                out.resize(chars / 2);
+                for (size_t i = 0; i < chars / 2; i++)
+                    out[i] = (char)((hex_nibble(buf[i * 4]) << 4) | hex_nibble(buf[i * 4 + 2]));
+                return true;
+            }
+        }
+    }
+    /* ASCII hex string (with or without trailing NUL) */
+    size_t an = n;
+    while (an && buf[an - 1] == 0) an--;
+    if (an >= 2 && (an & 1) == 0) {
+        for (size_t i = 0; i < an; i++) if (hex_nibble(buf[i]) < 0) return false;
+        out.resize(an / 2);
+        for (size_t i = 0; i < an / 2; i++)
+            out[i] = (char)((hex_nibble(buf[i * 2]) << 4) | hex_nibble(buf[i * 2 + 1]));
+        return true;
+    }
+    return false;
+}
+
+static void extract_catalog_hashes(const std::vector<unsigned char> &cat_bytes, std::vector<std::string> &out)
+{
+    CTL_INFO *ci = decode_ctl_from_cat(cat_bytes);
+    if (!ci) return;
+    std::unordered_set<std::string> seen;
+    auto add_h = [&](const void *p, size_t n) {
+        if (!p || !n) return;
+        std::string s((const char *)p, n);
+        if (seen.insert(s).second) out.push_back(std::move(s));
+    };
+    for (DWORD i = 0; i < ci->cCTLEntry; i++) {
+        const CTL_ENTRY &e = ci->rgCTLEntry[i];
+        if (e.SubjectIdentifier.pbData && e.SubjectIdentifier.cbData) {
+            add_h(e.SubjectIdentifier.pbData, e.SubjectIdentifier.cbData);
+            std::string hex_bin;
+            if (decode_hex_str_bytes(e.SubjectIdentifier.pbData, e.SubjectIdentifier.cbData, hex_bin))
+                add_h(hex_bin.data(), hex_bin.size());
+        }
+        for (DWORD a = 0; a < e.cAttribute; a++) {
+            const ATTR &at = e.rgAttribute[a];
+            if (!at.pszObjId || strcmp(at.pszObjId, OID_SPC_INDIRECT_DATA) != 0) continue;
+            for (DWORD v = 0; v < at.cValue; v++) {
+                const BLOB &b = at.rgValue[v];
+                if (!b.pbData || !b.cbData) continue;
+                std::vector<unsigned char> dv, dig;
+                if (!tt::try_vec_grow(dv, b.cbData)) continue;
+                dv.assign(b.pbData, b.pbData + b.cbData);
+                const EVP_MD *md = nullptr;
+                if (indirect_digest_der(dv, &md, dig) && !dig.empty())
+                    add_h(dig.data(), dig.size());
+            }
+        }
+    }
+    tt_heap_free(ci);
+}
+
+static void invalidate_cat_dir_cache(const std::string &unix_dir)
+{
+    tt::ScopedLock l(g_cat_idx_lock);
+    if (g_cat_dir_cache) g_cat_dir_cache->erase(unix_dir);
+}
+
+static bool ts_eq(const struct timespec &a, const struct timespec &b)
+{
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static void lookup_cat_dir_matches(const std::string &unix_dir, const std::string &win_dir,
+                                   const BYTE *hash, DWORD len, std::vector<std::vector<WCHAR>> &matches)
+{
+    struct stat dst{};
+    if (stat(unix_dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        invalidate_cat_dir_cache(unix_dir);
+        return;
+    }
+    std::string needle((const char *)hash, len);
+    std::vector<std::string> names_to_check;
+    bool dir_changed = false;
+    {
+        tt::ScopedLock l(g_cat_idx_lock);
+        if (!g_cat_dir_cache) g_cat_dir_cache = new (std::nothrow) std::unordered_map<std::string, CatDirCache>();
+        if (g_cat_dir_cache) {
+            auto it = g_cat_dir_cache->find(unix_dir);
+            if (it != g_cat_dir_cache->end() && it->second.valid &&
+                it->second.dir_dev == dst.st_dev && it->second.dir_ino == dst.st_ino &&
+                ts_eq(it->second.dir_mtim, dst.st_mtim) && ts_eq(it->second.dir_ctim, dst.st_ctim)) {
+                names_to_check = it->second.cat_names;
+            } else {
+                dir_changed = true;
+            }
+        } else {
+            dir_changed = true;
+        }
+    }
+    if (dir_changed) {
+        DIR *d = opendir(unix_dir.c_str());
+        if (!d) return;
+        while (struct dirent *de = readdir(d)) {
+            if (de->d_name[0] == '.') continue;
+            std::string nm = de->d_name;
+            if (nm.size() > 4 && !strcasecmp(nm.c_str() + nm.size() - 4, ".cat")) names_to_check.push_back(std::move(nm));
+        }
+        closedir(d);
+        std::sort(names_to_check.begin(), names_to_check.end());
+    }
+    /* Stat files off-lock and only read/ASN.1-parse files that are new or changed */
+    std::vector<std::pair<std::string, CatFileCache>> updated;
+    std::vector<std::string> stale_names;
+    bool any_file_changed = dir_changed;
+    for (const std::string &nm : names_to_check) {
+        std::string p = unix_dir + "/" + nm;
+        struct stat fst{};
+        if (lstat(p.c_str(), &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 || (uint64_t)fst.st_size > SIZE_MAX) {
+            any_file_changed = true;
+            stale_names.push_back(nm);
+            continue;
+        }
+        bool hit = false;
+        {
+            tt::ScopedLock l(g_cat_idx_lock);
+            if (g_cat_dir_cache) {
+                auto dit = g_cat_dir_cache->find(unix_dir);
+                if (dit != g_cat_dir_cache->end()) {
+                    auto fit = dit->second.files.find(nm);
+                    if (fit != dit->second.files.end() &&
+                        fit->second.dev == fst.st_dev && fit->second.ino == fst.st_ino &&
+                        fit->second.size == fst.st_size &&
+                        ts_eq(fit->second.mtim, fst.st_mtim) && ts_eq(fit->second.ctim, fst.st_ctim)) {
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if (hit) continue;
+        any_file_changed = true;
+        int fd;
+        do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) { stale_names.push_back(nm); continue; }
+        struct stat ffst{};
+        bool rok = false;
+        std::vector<unsigned char> buf;
+        if (fstat(fd, &ffst) == 0 && S_ISREG(ffst.st_mode) && ffst.st_size > 0 && (uint64_t)ffst.st_size <= SIZE_MAX)
+            rok = read_all_fd(fd, buf, SIZE_MAX);
+        close(fd);
+        if (!rok || buf.empty()) { stale_names.push_back(nm); continue; }
+        CatFileCache fc;
+        fc.dev = ffst.st_dev; fc.ino = ffst.st_ino; fc.size = ffst.st_size;
+        fc.mtim = ffst.st_mtim; fc.ctim = ffst.st_ctim;
+        extract_catalog_hashes(buf, fc.hashes);
+        updated.emplace_back(nm, std::move(fc));
+    }
+    std::vector<std::string> hit_cats;
+    {
+        tt::ScopedLock l(g_cat_idx_lock);
+        if (!g_cat_dir_cache) g_cat_dir_cache = new (std::nothrow) std::unordered_map<std::string, CatDirCache>();
+        if (g_cat_dir_cache) {
+            CatDirCache &dc = (*g_cat_dir_cache)[unix_dir];
+            if (any_file_changed || !dc.valid) {
+                if (dir_changed) {
+                    std::unordered_set<std::string> keep(names_to_check.begin(), names_to_check.end());
+                    for (auto it = dc.files.begin(); it != dc.files.end(); ) {
+                        if (!keep.count(it->first)) it = dc.files.erase(it);
+                        else ++it;
+                    }
+                    dc.cat_names = names_to_check;
+                    dc.dir_dev = dst.st_dev; dc.dir_ino = dst.st_ino;
+                    dc.dir_mtim = dst.st_mtim; dc.dir_ctim = dst.st_ctim;
+                }
+                for (const std::string &sn : stale_names) dc.files.erase(sn);
+                for (auto &up : updated) dc.files[up.first] = std::move(up.second);
+                dc.hash_to_cats.clear();
+                for (const std::string &nm : dc.cat_names) {
+                    auto fit = dc.files.find(nm);
+                    if (fit == dc.files.end()) continue;
+                    for (const std::string &h : fit->second.hashes) dc.hash_to_cats[h].push_back(nm);
+                }
+                dc.valid = true;
+            }
+            auto hit = dc.hash_to_cats.find(needle);
+            if (hit != dc.hash_to_cats.end()) hit_cats = hit->second;
+        }
+    }
+    for (const std::string &nm : hit_cats) {
+        std::vector<WCHAR> wf = u2w(win_dir + "\\" + nm);
+        if (wf.size() <= MAX_PATH_) matches.push_back(std::move(wf));
+    }
+}
+
 static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHAR *selectBaseName, DWORD flags)
 {
     tt::KeepErrno keep_errno;
@@ -2995,6 +3223,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
         return (void *)(intptr_t)fail(tt_errno_to_win(e));
     }
     close(dirfd);
+    invalidate_cat_dir_cache(unix_dir);
     if (auto sfa = (BOOL (WINAPI *)(const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "SetFileAttributesW"))
         sfa(win_full_w.data(), 4 /* FILE_ATTRIBUTE_SYSTEM */);
 
@@ -3059,6 +3288,7 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
         return fail(e == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
     }
     close(dirfd);
+    invalidate_cat_dir_cache(unix_dir);
     return TRUE;
 }
 
@@ -3162,41 +3392,8 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
 
     std::string unix_dir, win_dir;
     std::vector<std::vector<WCHAR>> matches;
-    if (catroot_paths(sub, unix_dir, win_dir)) {
-        DIR *d = opendir(unix_dir.c_str());
-        if (d) {
-            std::vector<std::string> names;
-            while (struct dirent *de = readdir(d)) {
-                if (de->d_name[0] == '.') continue;
-                std::string nm = de->d_name;
-                if (nm.size() > 4 && !strcasecmp(nm.c_str() + nm.size() - 4, ".cat")) names.push_back(nm);
-            }
-            closedir(d);
-            std::sort(names.begin(), names.end());
-            for (const std::string &nm : names) {
-                std::string p = unix_dir + "/" + nm;
-                int fd;
-                do { fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-                if (fd < 0) continue;
-                struct stat fst;
-                bool rok = false;
-                std::vector<unsigned char> buf;
-                if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0 && (uint64_t)fst.st_size <= SIZE_MAX) {
-                    void *probe = malloc((size_t)fst.st_size);
-                    if (probe) {
-                        free(probe);
-                        rok = read_all_fd(fd, buf, SIZE_MAX);
-                    }
-                }
-                close(fd);
-                if (!rok || buf.empty()) continue;
-                if (catalog_has_hash(buf, hash, len)) {
-                    std::vector<WCHAR> wf = u2w(win_dir + "\\" + nm);
-                    if (wf.size() <= MAX_PATH_) matches.push_back(std::move(wf));
-                }
-            }
-        }
-    }
+    if (catroot_paths(sub, unix_dir, win_dir))
+        lookup_cat_dir_matches(unix_dir, win_dir, hash, len, matches);
 
     if (matches.empty()) {
         if (prev) { void *z = nullptr; memcpy(prev, &z, sizeof z); }

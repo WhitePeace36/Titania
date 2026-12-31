@@ -13,6 +13,7 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -112,8 +113,70 @@ HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids
 }
 HRESULT WINAPI tt_winrt_iid1(ULONG *count, GUID **out, const GUID *iid) { return tt_winrt_iids_n(count, out, &iid, 1); }
 
+struct WinrtClassHT {
+    struct Slot { uint64_t hash; uint32_t len; tt_winrt_class *c; };
+    tt_winrt_class *head = nullptr;
+    size_t mask = 0;
+    Slot *slots = nullptr;
+};
+static std::atomic<WinrtClassHT *> g_winrt_class_ht{nullptr};
+static pthread_mutex_t g_winrt_ht_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint64_t winrt_u16_hash(const char16_t *s, uint32_t len)
+{
+    return tt_fnv1a_64(s, (size_t)len * sizeof(char16_t));
+}
+
+static WinrtClassHT *winrt_class_ht_get()
+{
+    tt_winrt_class *head = __atomic_load_n(&classes, __ATOMIC_ACQUIRE);
+    WinrtClassHT *ht = g_winrt_class_ht.load(std::memory_order_acquire);
+    if (ht && ht->head == head) return ht;
+    tt::ScopedLock l(g_winrt_ht_mu);
+    head = __atomic_load_n(&classes, __ATOMIC_ACQUIRE);
+    ht = g_winrt_class_ht.load(std::memory_order_relaxed);
+    if (ht && ht->head == head) return ht;
+    size_t count = 0;
+    for (tt_winrt_class *c = head; c; c = c->next) count++;
+    size_t cap = 16;
+    while (cap < count * 2 + 1) cap <<= 1;
+    auto *nht = new (std::nothrow) WinrtClassHT();
+    if (!nht) return ht;
+    nht->slots = new (std::nothrow) WinrtClassHT::Slot[cap]();
+    if (!nht->slots) { delete nht; return ht; }
+    nht->head = head;
+    nht->mask = cap - 1;
+    for (tt_winrt_class *c = head; c; c = c->next) {
+        uint32_t len = 0;
+        while (c->name[len]) len++;
+        uint64_t h = winrt_u16_hash(c->name, len);
+        size_t pos = (size_t)h & nht->mask;
+        while (nht->slots[pos].c) {
+            if (nht->slots[pos].hash == h && nht->slots[pos].len == len &&
+                memcmp(nht->slots[pos].c->name, c->name, (size_t)len * sizeof(char16_t)) == 0)
+                break;
+            pos = (pos + 1) & nht->mask;
+        }
+        if (!nht->slots[pos].c) nht->slots[pos] = { h, len, c };
+    }
+    g_winrt_class_ht.store(nht, std::memory_order_release);
+    return nht;
+}
+
 static tt_winrt_class *find_class_u16(const char16_t *s, uint32_t len)
 {
+    if (WinrtClassHT *ht = winrt_class_ht_get()) {
+        uint64_t h = winrt_u16_hash(s, len);
+        size_t pos = (size_t)h & ht->mask;
+        for (;;) {
+            const auto &sl = ht->slots[pos];
+            if (!sl.c) return nullptr;
+            if (sl.hash == h && sl.len == len &&
+                (!len || memcmp(sl.c->name, s, (size_t)len * sizeof(char16_t)) == 0))
+                return sl.c;
+            pos = (pos + 1) & ht->mask;
+        }
+    }
     for (tt_winrt_class *c = classes; c; c = c->next) {
         uint32_t i = 0;
         while (c->name[i] && i < len && c->name[i] == s[i]) i++;

@@ -251,7 +251,12 @@ struct sch_ctx {
     uint8_t ntowf2[16] = {};             /* NTOWFv2: the response key of the explicit credentials */
     std::vector<uint8_t> ntlm_neg_msg, ntlm_chal_msg; /* saved Type 1 / Type 2 bytes for NTLMv2 MIC */
     HANDLE imp_token = nullptr;          /* optional token passed to ImportSecurityContext */
+    EVP_CIPHER_CTX *ntlm_ctr_ctx = nullptr;
+    bool ntlm_ctr_keyed = false;
+    EVP_MAC_CTX *ntlm_mac_ctx = nullptr;
     ~sch_ctx() {
+        if (ntlm_ctr_ctx) EVP_CIPHER_CTX_free(ntlm_ctr_ctx);
+        if (ntlm_mac_ctx) EVP_MAC_CTX_free(ntlm_mac_ctx);
         if (RecScratch *p = enc_scratch.exchange(nullptr, std::memory_order_relaxed)) { explicit_bzero(p->data, p->cap); free(p); }
         if (RecScratch *p = dec_scratch.exchange(nullptr, std::memory_order_relaxed)) { explicit_bzero(p->data, p->cap); free(p); }
         if (__builtin_expect(g_retired_scratch.load(std::memory_order_relaxed) != nullptr, 0)) tls_scratch_drain_retired();
@@ -1999,14 +2004,60 @@ static void init_ntlm_secret() { ntlm_secret_ok = RAND_bytes(ntlm_loopback_secre
 
 using byte_parts = std::initializer_list<std::pair<const void *, size_t>>;
 
+static std::atomic<EVP_MAC *> g_sch_hmac_mac{nullptr};
+static EVP_MAC *sch_hmac_mac()
+{
+    EVP_MAC *m = g_sch_hmac_mac.load(std::memory_order_acquire);
+    if (m) return m;
+    m = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    if (!m) return nullptr;
+    EVP_MAC *exp = nullptr;
+    if (!g_sch_hmac_mac.compare_exchange_strong(exp, m)) { EVP_MAC_free(m); m = exp; }
+    return m;
+}
+static EVP_MAC_CTX *sch_ctx_mac(sch_ctx *c)
+{
+    if (c->ntlm_mac_ctx) return c->ntlm_mac_ctx;
+    EVP_MAC *m = sch_hmac_mac();
+    if (!m) return nullptr;
+    c->ntlm_mac_ctx = EVP_MAC_CTX_new(m);
+    return c->ntlm_mac_ctx;
+}
+static EVP_CIPHER_CTX *sch_ctx_aes256_ctr(sch_ctx *c, const uint8_t iv[16])
+{
+    if (!c->ntlm_ctr_ctx) {
+        c->ntlm_ctr_ctx = EVP_CIPHER_CTX_new();
+        if (!c->ntlm_ctr_ctx) return nullptr;
+        c->ntlm_ctr_keyed = false;
+    }
+    if (!c->ntlm_ctr_keyed) {
+        if (EVP_EncryptInit_ex(c->ntlm_ctr_ctx, EVP_aes_256_ctr(), nullptr, c->sign_key, iv) != 1) return nullptr;
+        c->ntlm_ctr_keyed = true;
+    } else {
+        if (EVP_EncryptInit_ex(c->ntlm_ctr_ctx, nullptr, nullptr, nullptr, iv) != 1) return nullptr;
+    }
+    return c->ntlm_ctr_ctx;
+}
+
 static EVP_MAC_CTX *hmac_new(const char *md, const uint8_t *key, size_t klen)
 {
-    EVP_MAC *mac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    EVP_MAC *mac_alg = sch_hmac_mac();
     EVP_MAC_CTX *mctx = mac_alg ? EVP_MAC_CTX_new(mac_alg) : nullptr;
-    EVP_MAC_free(mac_alg);
     OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", (char *)md, 0), OSSL_PARAM_construct_end() };
     if (mctx && EVP_MAC_init(mctx, key, klen, params) != 1) { EVP_MAC_CTX_free(mctx); mctx = nullptr; }
     return mctx;
+}
+
+static bool hmac_parts_reuse(EVP_MAC_CTX *mctx, const char *md, size_t olen, const uint8_t *key, size_t klen, byte_parts parts, uint8_t *out)
+{
+    if (!mctx) return false;
+    OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", (char *)md, 0), OSSL_PARAM_construct_end() };
+    bool ok = EVP_MAC_init(mctx, key, klen, params) == 1;
+    for (auto &p : parts)
+        if (ok && p.second) ok = EVP_MAC_update(mctx, (const unsigned char *)p.first, p.second) == 1;
+    size_t mlen = 0;
+    if (ok) ok = EVP_MAC_final(mctx, out, &mlen, olen) == 1 && mlen == olen;
+    return ok;
 }
 
 /* frees mctx */
@@ -2141,10 +2192,13 @@ static bool nlmp_crc32(SecBufferDesc *m, uint32_t *out_crc)
 
 /* HMAC_MD5(SigningKey, SeqNum || every DATA buffer except SECBUFFER_READONLY ones)[0..7]; READONLY_WITH_CHECKSUM
  * buffers are signed */
-static bool nlmp_checksum(const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
+static bool nlmp_checksum(sch_ctx *c, const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
 {
-    EVP_MAC_CTX *mctx = hmac_new("MD5", d.sign, sizeof d.sign);
+    EVP_MAC_CTX *mctx = sch_ctx_mac(c);
     if (!mctx) return false;
+    char md[] = "MD5";
+    OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", md, 0), OSSL_PARAM_construct_end() };
+    if (EVP_MAC_init(mctx, d.sign, sizeof d.sign, params) != 1) return false;
     uint8_t seq[4], mac[16];
     wr_le32(seq, d.seq);
     bool ok = EVP_MAC_update(mctx, seq, 4) == 1;
@@ -2154,7 +2208,8 @@ static bool nlmp_checksum(const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
         ok = b.pvBuffer && tt_mem_readable(b.pvBuffer, b.cbBuffer) &&
              EVP_MAC_update(mctx, (const unsigned char *)b.pvBuffer, b.cbBuffer) == 1;
     }
-    ok = hmac_final(mctx, ok, mac, sizeof mac);
+    size_t mlen = 0;
+    if (ok) ok = EVP_MAC_final(mctx, mac, &mlen, sizeof mac) == 1 && mlen == sizeof mac;
     memcpy(cks, mac, 8);
     explicit_bzero(mac, sizeof mac);
     return ok;
@@ -2194,7 +2249,7 @@ static SECURITY_STATUS nlmp_sign(sch_ctx *c, SecBufferDesc *m, bool seal, uint8_
         return SEC_E_OK;
     }
     uint8_t cks[8];
-    if (!nlmp_checksum(c->nl_out, m, cks)) return SEC_E_INVALID_TOKEN;
+    if (!nlmp_checksum(c, c->nl_out, m, cks)) return SEC_E_INVALID_TOKEN;
     if (seal) nlmp_crypt_data(c->nl_out, m);
     nlmp_signature(c->nl_out, (c->ntlm_flags & 0x40000000u) != 0, cks, sig);
     explicit_bzero(cks, sizeof cks);
@@ -2219,7 +2274,7 @@ static SECURITY_STATUS nlmp_verify(sch_ctx *c, SecBufferDesc *m, bool sealed, co
     }
     if (sealed) nlmp_crypt_data(c->nl_in, m);
     uint8_t cks[8], sig[16];
-    if (!nlmp_checksum(c->nl_in, m, cks)) return SEC_E_INVALID_TOKEN;
+    if (!nlmp_checksum(c, c->nl_in, m, cks)) return SEC_E_INVALID_TOKEN;
     nlmp_signature(c->nl_in, (c->ntlm_flags & 0x40000000u) != 0, cks, sig);
     int diff = CRYPTO_memcmp(sig, got, 16);
     explicit_bzero(cks, sizeof cks);
@@ -3073,13 +3128,10 @@ bool validate_ntlm_data_bufs(SecBufferDesc *d, size_t *out_total)
     return true;
 }
 
-static bool ntlm_compute_cipher_mac(const uint8_t key[32], uint32_t counter, ULONG seq, const char *dir,
+static bool ntlm_compute_cipher_mac(sch_ctx *c, const uint8_t key[32], uint32_t counter, ULONG seq, const char *dir,
                                     SecBufferDesc *d, uint8_t out_mac[32])
 {
-    EVP_MAC *mac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-    if (!mac_alg) return false;
-    EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(mac_alg);
-    EVP_MAC_free(mac_alg);
+    EVP_MAC_CTX *mctx = sch_ctx_mac(c);
     if (!mctx) return false;
     char digest[] = "SHA256";
     OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", digest, 0), OSSL_PARAM_construct_end() };
@@ -3114,7 +3166,6 @@ static bool ntlm_compute_cipher_mac(const uint8_t key[32], uint32_t counter, ULO
     }
     size_t mlen = 0;
     if (ok) ok = EVP_MAC_final(mctx, out_mac, &mlen, 32) == 1 && mlen == 32;
-    EVP_MAC_CTX_free(mctx);
     return ok;
 }
 
@@ -3190,13 +3241,13 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
     const char *dir = c->ntlm_server ? "S" : "C";
-    if (!hmac_sha256_parts(c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
+    if (!hmac_parts_reuse(sch_ctx_mac(c), "SHA256", 32, c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
         return SEC_E_INTERNAL_ERROR;
-    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
-    if (!ec) { explicit_bzero(iv_full, sizeof iv_full); return SEC_E_INSUFFICIENT_MEMORY; }
-    int outl = 0;
-    bool ok = EVP_EncryptInit_ex(ec, EVP_aes_256_ctr(), nullptr, c->sign_key, iv_full) == 1;
+    EVP_CIPHER_CTX *ec = sch_ctx_aes256_ctr(c, iv_full);
     explicit_bzero(iv_full, sizeof iv_full);
+    if (!ec) return SEC_E_INSUFFICIENT_MEMORY;
+    int outl = 0;
+    bool ok = true;
     constexpr ULONG kChunk = 0x40000000u;
     for (ULONG i = 0; ok && i < s.count; i++) {
         SecBuffer &b = s.bufs[i];
@@ -3209,9 +3260,8 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
         }
     }
     if (ok) ok = EVP_EncryptFinal_ex(ec, nullptr, &outl) == 1;
-    EVP_CIPHER_CTX_free(ec);
     uint8_t mac[32] = {};
-    if (ok) ok = ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, &sd, mac);
+    if (ok) ok = ntlm_compute_cipher_mac(c, c->sign_key, counter, seq, dir, &sd, mac);
     if (!ok) { explicit_bzero(mac, sizeof mac); return SEC_E_INVALID_TOKEN; }
     l.unlock();
     wr_le32(sig, 1u /* NTLMSSP_MESSAGE_SIGNATURE Version = 1 */);
@@ -3252,7 +3302,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     }
     const char *dir = c->ntlm_server ? "C" : "S";
     uint8_t mac[32] = {};
-    if (!ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, &sd, mac)) {
+    if (!ntlm_compute_cipher_mac(c, c->sign_key, counter, seq, dir, &sd, mac)) {
         explicit_bzero(mac, sizeof mac);
         return SEC_E_INVALID_TOKEN;
     }
@@ -3261,13 +3311,13 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     if (diff != 0) return SEC_E_MESSAGE_ALTERED;
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
-    if (!hmac_sha256_parts(c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
+    if (!hmac_parts_reuse(sch_ctx_mac(c), "SHA256", 32, c->sign_key, 32, { { "NTLM-CTR", 8 }, { dir, 1 }, { c_le, 4 }, { s_le, 4 } }, iv_full))
         return SEC_E_INTERNAL_ERROR;
-    EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
-    if (!dc) { explicit_bzero(iv_full, sizeof iv_full); return SEC_E_INSUFFICIENT_MEMORY; }
-    int outl = 0;
-    bool ok = EVP_DecryptInit_ex(dc, EVP_aes_256_ctr(), nullptr, c->sign_key, iv_full) == 1;
+    EVP_CIPHER_CTX *dc = sch_ctx_aes256_ctr(c, iv_full);
     explicit_bzero(iv_full, sizeof iv_full);
+    if (!dc) return SEC_E_INSUFFICIENT_MEMORY;
+    int outl = 0;
+    bool ok = true;
     constexpr ULONG kChunk = 0x40000000u;
     for (ULONG i = 0; ok && i < s.count; i++) {
         SecBuffer &b = s.bufs[i];
@@ -3275,12 +3325,11 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
         unsigned char *p = (unsigned char *)b.pvBuffer;
         for (ULONG off = 0; ok && off < b.cbBuffer;) {
             ULONG step = (b.cbBuffer - off > kChunk) ? kChunk : (b.cbBuffer - off);
-            ok = EVP_DecryptUpdate(dc, p + off, &outl, p + off, (int)step) == 1 && outl == (int)step;
+            ok = EVP_EncryptUpdate(dc, p + off, &outl, p + off, (int)step) == 1 && outl == (int)step;
             off += step;
         }
     }
-    if (ok) ok = EVP_DecryptFinal_ex(dc, nullptr, &outl) == 1;
-    EVP_CIPHER_CTX_free(dc);
+    if (ok) ok = EVP_EncryptFinal_ex(dc, nullptr, &outl) == 1;
     l.unlock();
     if (!ok) return SEC_E_MESSAGE_ALTERED;
     return data.store(s) ? SEC_E_OK : SEC_E_INVALID_TOKEN;
@@ -4932,12 +4981,9 @@ static WINAPI SECURITY_STATUS tt_CompleteAuthToken(SecHandle *h, SecBufferDesc *
 
 /* Streaming HMAC-SHA256 message signature bound to the context's TLS-exporter/session sign_key (O(1) memory) */
 namespace {
-bool compute_sspi_mac(const uint8_t key[32], ULONG seq, ULONG qop, SecBufferDesc *d, uint8_t out_mac[32])
+bool compute_sspi_mac(sch_ctx *c, const uint8_t key[32], ULONG seq, ULONG qop, SecBufferDesc *d, uint8_t out_mac[32])
 {
-    EVP_MAC *mac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-    if (!mac_alg) return false;
-    EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(mac_alg);
-    EVP_MAC_free(mac_alg);
+    EVP_MAC_CTX *mctx = sch_ctx_mac(c);
     if (!mctx) return false;
     char digest[] = "SHA256";
     OSSL_PARAM params[] = {
@@ -4963,7 +5009,6 @@ bool compute_sspi_mac(const uint8_t key[32], ULONG seq, ULONG qop, SecBufferDesc
     }
     size_t mlen = 0;
     if (ok) ok = EVP_MAC_final(mctx, out_mac, &mlen, 32) == 1 && mlen == 32;
-    EVP_MAC_CTX_free(mctx);
     return ok;
 }
 } // namespace
@@ -5007,7 +5052,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         } else if (c->ntlm_remote) {
             SECURITY_STATUS st = nlmp_sign(c.get(), &sd, false, nsig);
             if (st != SEC_E_OK) return st;
-        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? number = c->ntlm_counter++ : fQOP, &sd, mac)) {
+        } else if (!compute_sspi_mac(c.get(), c->sign_key, seq, c->ntlm ? number = c->ntlm_counter++ : fQOP, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }
@@ -5068,7 +5113,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
             if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), &sd, false, src);
             if (c->ntlm_flags & 0x30u) {
                 uint8_t mac[32] = {};
-                if (!compute_sspi_mac(c->sign_key, seq, rd_le32(src + 12), &sd, mac)) {
+                if (!compute_sspi_mac(c.get(), c->sign_key, seq, rd_le32(src + 12), &sd, mac)) {
                     explicit_bzero(mac, sizeof mac);
                     return SEC_E_INVALID_TOKEN;
                 }
@@ -5084,7 +5129,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
     uint8_t mac[32] = {};
     {
         tt::ScopedLock l(c->lock);
-        if (!have || !compute_sspi_mac(c->sign_key, seq, qop, &sd, mac)) {
+        if (!have || !compute_sspi_mac(c.get(), c->sign_key, seq, qop, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }

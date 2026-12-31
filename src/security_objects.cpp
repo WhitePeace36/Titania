@@ -382,11 +382,11 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
     }
     return write_sd(fd, upath, v, dyn);
 }
-/* ---- kernel objects: tt_object::sd (self-relative, malloc), else the token's defaults */
+/* ---- kernel objects: tt_object::sd (self-relative, malloc, guarded by tt_obj_lock(o)), else the token's defaults */
 static pthread_mutex_t objsd_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<BYTE> self_proc_sd;
-struct thr_sd_entry { uint64_t serial; std::vector<BYTE> sd; };
-static std::vector<thr_sd_entry> self_thr_sds;   /* until the thread and its handles are gone (bug: the 1025th pushed out a living thread's) */
+static std::unordered_map<uint64_t, std::vector<BYTE>> self_thr_sds;   /* until the thread and its handles are gone */
+static std::atomic<size_t> self_thr_sds_count{0};
 /* ours, and behind our page for the others (proclist.h); own_sd_lock: of two changes at once the last one counts in both */
 static pthread_mutex_t own_sd_lock = PTHREAD_MUTEX_INITIALIZER;
 static DWORD own_proc_put(std::vector<BYTE> b, bool always_keep = false)
@@ -406,14 +406,16 @@ static DWORD own_thr_put(tt_thread *t, std::vector<BYTE> b, bool always_keep = f
     const bool fail = tt_proclist_sd_put(nullptr, 0, 0, tid, b) != 0;
     if (fail && !always_keep) return 1450;
     tt::ScopedLock l(objsd_lock);
-    for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return fail ? 1450 : 0; }
-    self_thr_sds.push_back({ t->serial, std::move(b) });
+    self_thr_sds[t->serial] = std::move(b);
+    self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
     return fail ? 1450 : 0;
 }
 void tt_thread_sd_erase(uint64_t serial)
 {
+    if (self_thr_sds_count.load(std::memory_order_acquire) == 0) return;
     tt::ScopedLock l(objsd_lock);
-    for (auto &e : self_thr_sds) if (e.serial == serial) { std::swap(e, self_thr_sds.back()); self_thr_sds.pop_back(); return; }
+    if (self_thr_sds.erase(serial) > 0)
+        self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
 }
 
 static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
@@ -512,8 +514,10 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
     }
     if (tt_thread *t = self_thread(o, pseudo_h)) {
         if (DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE); tid && tt_proclist_sd_get(nullptr, 0, 0, tid, &st)) return st;
+        if (self_thr_sds_count.load(std::memory_order_acquire) == 0) return st;
         tt::ScopedLock l(objsd_lock);
-        for (const auto &e : self_thr_sds) if (e.serial == t->serial) return e.sd;
+        auto it = self_thr_sds.find(t->serial);
+        if (it != self_thr_sds.end()) return it->second;
         return st;
     }
     if (!o) return st;
@@ -549,10 +553,8 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
         tt_shobj_sd_get(o->sh->fd, o->sh->p, &st);
         tt_shobj_unlock(o);
     }
+    if (st.empty() && o->sd) { DWORD n; memcpy(&n, o->sd, 4); st.assign((BYTE *)o->sd + 4, (BYTE *)o->sd + 4 + n); }
     tt_obj_unlock(o);
-    if (!st.empty()) return st;
-    tt::ScopedLock l(objsd_lock);
-    if (o->sd) { DWORD n; memcpy(&n, o->sd, 4); st.assign((BYTE *)o->sd + 4, (BYTE *)o->sd + 4 + n); }
     return st;
 }
 static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWORD what, const sid_buf *label, bool sacl_autoinh = true, HANDLE pseudo_h = nullptr)
@@ -573,11 +575,18 @@ static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWOR
     return finish_sd(v, what, label, sacl_autoinh);
 }
 void tt_object_sd_free(void *sd) { if (sd != &TT_SD_NOBODY) free(sd); }
-static void local_sd(tt_object *o, const void *n)   /* n: malloc'd, or NULL: there was no memory for it */
+static void *local_sd_swap_locked(tt_object *o, const void *n)
 {
     if (!n) n = &TT_SD_NOBODY;
-    void *old;
-    { tt::ScopedLock l(objsd_lock); old = o->sd; o->sd = const_cast<void *>(n); }
+    void *old = o->sd;
+    o->sd = const_cast<void *>(n);
+    return old;
+}
+static void local_sd(tt_object *o, const void *n)   /* n: malloc'd, or NULL: there was no memory for it */
+{
+    tt_obj_lock(o);
+    void *old = local_sd_swap_locked(o, n);
+    tt_obj_unlock(o);
     tt_object_sd_free(old);
 }
 static void *length_and_sd(const BYTE *sd, size_t len)   /* NULL: no memory. Test hook (TITANIA_TEST_HOOKS=1): TT_TEST_SD_NO_MEMORY=1 */
@@ -626,21 +635,22 @@ static DWORD kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullp
         if (o->name) kept = false;
         else fremovexattr(sfd, TT_SD_XATTR);   /* nobody opens it by name: tt_object::sd, which goes along with each duplicate */
     }
+    void *old_sd = nullptr;
     tt_obj_lock(o);
     if (kept && o->sh && o->sh->p) {
         tt_shobj_lock(o);
         kept = tt_shobj_sd_put(o->sh->fd, o->sh->p, b);
         tt_shobj_unlock(o);
     }
-    if (kept) local_sd(o, n);
+    if (kept) old_sd = local_sd_swap_locked(o, n);
     tt_obj_unlock(o);
-    if (!kept) free(n);
+    if (kept) tt_object_sd_free(old_sd);
+    else free(n);
     return kept ? 0 : 1450 /* ERROR_NO_SYSTEM_RESOURCES */;
 }
 /* Mirror o->sd into a newly promoted shared page (called under tt_obj_lock(o) before o->sh is published). */
 bool tt_object_sd_mirror_to_page(tt_object *o, int fd, void *page)
 {
-    tt::ScopedLock l(objsd_lock);
     if (!o->sd) return true;
     DWORD n;
     memcpy(&n, o->sd, 4);
@@ -1007,8 +1017,8 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
     if (tt_proclist_sd_get(nullptr, 0, 0, tid, &cur)) b = std::move(cur);
     else tt_proclist_sd_put(nullptr, 0, 0, tid, b);
     tt::ScopedLock l(objsd_lock);
-    for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return; }
-    self_thr_sds.push_back({ t->serial, std::move(b) });
+    self_thr_sds[t->serial] = std::move(b);
+    self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
 }
 /* Default unlabeled object (Medium IL 0x2000 or default_label, mic_policy) + impersonation & default-DACL checks. */
 static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired, DWORD eff, int tok_mode,

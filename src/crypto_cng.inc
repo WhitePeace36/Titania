@@ -495,6 +495,7 @@ struct cng_hash : cng_obj, pooled<cng_hash> {
     const alg_desc *d = nullptr;
     bool hmac = false, reusable = false, done = false;
     digest dg;                                 /* the digest; the inner hash of an HMAC */
+    digest outer_dg;                           /* reusable outer digest for HMAC */
     std::vector<unsigned char> k0;             /* HMAC: the key padded to the block size; CMAC/GMAC: the AES key */
     EVP_MAC_CTX *mac = nullptr;                /* AES-CMAC / AES-GMAC */
     unsigned char iv[16]; ULONG ivlen = 0;     /* AES-GMAC nonce (BCRYPT_INITIALIZATION_VECTOR) */
@@ -505,6 +506,37 @@ struct cng_hash : cng_obj, pooled<cng_hash> {
     unsigned size() const { return d->hash_len; }
     bool start();
 };
+std::atomic<EVP_MAC *> cng_mac_cache[2];
+EVP_MAC *cng_mac_get(bool gmac)
+{
+    int idx = gmac ? 1 : 0;
+    EVP_MAC *m = cng_mac_cache[idx].load(std::memory_order_acquire);
+    if (m) return m;
+    m = EVP_MAC_fetch(NULL, gmac ? "GMAC" : "CMAC", NULL);
+    if (!m) { ERR_clear_error(); return nullptr; }
+    EVP_MAC *exp = nullptr;
+    if (!cng_mac_cache[idx].compare_exchange_strong(exp, m)) { EVP_MAC_free(m); m = exp; }
+    return m;
+}
+struct HashTlsCache { digest inner, outer; };
+__thread HashTlsCache *g_hash_tls = nullptr;
+pthread_key_t g_hash_tls_key;
+pthread_once_t g_hash_tls_once = PTHREAD_ONCE_INIT;
+bool g_hash_tls_ok = false;
+void hash_tls_dtor(void *p) { delete (HashTlsCache *)p; }
+void hash_tls_init() { g_hash_tls_ok = (pthread_key_create(&g_hash_tls_key, hash_tls_dtor) == 0); }
+HashTlsCache *hash_tls_get()
+{
+    HashTlsCache *c = g_hash_tls;
+    if (c) return c;
+    pthread_once(&g_hash_tls_once, hash_tls_init);
+    if (!g_hash_tls_ok) return nullptr;
+    c = new (std::nothrow) HashTlsCache();
+    if (!c) return nullptr;
+    if (pthread_setspecific(g_hash_tls_key, c) != 0) { delete c; return nullptr; }
+    g_hash_tls = c;
+    return c;
+}
 bool hmac_prepare(int h, const void *key, size_t klen, std::vector<unsigned char> &k0)
 {
     unsigned bl = hash_block(h);
@@ -525,20 +557,21 @@ NTSTATUS_ hmac_prepare_guest(int h, const BYTE *key, size_t klen, std::vector<un
         digest d;
         if (!d.init(h)) return ST_NOT_SUPPORTED;
         unsigned char chunk[4096];
-        size_t off = 0;
+        size_t off = 0, touched = 0;
         while (off < klen) {
             size_t take = klen - off < sizeof chunk ? klen - off : sizeof chunk;
+            if (take > touched) touched = take;
             if (!tt_peek_copy(chunk, key + off, take)) {
-                OPENSSL_cleanse(chunk, sizeof chunk);
+                OPENSSL_cleanse(chunk, touched);
                 return ST_INVALID_PARAMETER;
             }
             if (!d.update(chunk, take)) {
-                OPENSSL_cleanse(chunk, sizeof chunk);
+                OPENSSL_cleanse(chunk, touched);
                 return ST_NOT_SUPPORTED;
             }
             off += take;
         }
-        OPENSSL_cleanse(chunk, sizeof chunk);
+        if (touched) OPENSSL_cleanse(chunk, touched);
         if (!d.final(k0.data())) return ST_NOT_SUPPORTED;
     } else if (klen) {
         if (!tt_peek_copy(k0.data(), key, klen)) {
@@ -548,24 +581,32 @@ NTSTATUS_ hmac_prepare_guest(int h, const BYTE *key, size_t klen, std::vector<un
     }
     return ST_OK;
 }
-bool hmac_inner_start(digest &dg, int h, const std::vector<unsigned char> &k0)
+bool hmac_inner_start_raw(digest &dg, int h, const unsigned char *k0, size_t klen)
 {
     unsigned char pad[256];
-    if (k0.size() > sizeof pad) return false;
-    for (size_t i = 0; i < k0.size(); i++) pad[i] = k0[i] ^ 0x36;
-    bool ok = dg.init(h) && dg.update(pad, k0.size());
-    OPENSSL_cleanse(pad, sizeof pad);
+    if (klen > sizeof pad) return false;
+    for (size_t i = 0; i < klen; i++) pad[i] = k0[i] ^ 0x36;
+    bool ok = dg.init(h) && dg.update(pad, klen);
+    if (klen) OPENSSL_cleanse(pad, klen);
+    return ok;
+}
+bool hmac_inner_start(digest &dg, int h, const std::vector<unsigned char> &k0)
+{
+    return hmac_inner_start_raw(dg, h, k0.data(), k0.size());
+}
+bool hmac_outer_raw(digest &o, int h, const unsigned char *k0, size_t klen, const unsigned char *inner, unsigned char *out)
+{
+    unsigned char pad[256];
+    if (klen > sizeof pad) return false;
+    for (size_t i = 0; i < klen; i++) pad[i] = k0[i] ^ 0x5c;
+    bool ok = o.init(h) && o.update(pad, klen) && o.update(inner, hash_size(h)) && o.final(out);
+    if (klen) OPENSSL_cleanse(pad, klen);
     return ok;
 }
 bool hmac_outer(int h, const std::vector<unsigned char> &k0, const unsigned char *inner, unsigned char *out)
 {
-    unsigned char pad[256];
-    if (k0.size() > sizeof pad) return false;
-    for (size_t i = 0; i < k0.size(); i++) pad[i] = k0[i] ^ 0x5c;
     digest o;
-    bool ok = o.init(h) && o.update(pad, k0.size()) && o.update(inner, hash_size(h)) && o.final(out);
-    OPENSSL_cleanse(pad, sizeof pad);
-    return ok;
+    return hmac_outer_raw(o, h, k0.data(), k0.size(), inner, out);
 }
 bool hmac_once(int h, const void *key, size_t klen, const std::initializer_list<std::pair<const void *, size_t>> &parts, unsigned char *out)
 {
@@ -591,9 +632,9 @@ bool cng_hash::start()
         bool gmac = d->hash == H_AES_GMAC;
         if (gmac && !ivlen) { mac_started = false; return true; }   /* waits for the nonce */
         if (!mac) {
-            EVP_MAC *m = EVP_MAC_fetch(NULL, gmac ? "GMAC" : "CMAC", NULL);
-            if (!m) { ERR_clear_error(); return false; }
-            mac = EVP_MAC_CTX_new(m); EVP_MAC_free(m);
+            EVP_MAC *m = cng_mac_get(gmac);
+            if (!m) return false;
+            mac = EVP_MAC_CTX_new(m);
             if (!mac) { ERR_clear_error(); return false; }
         }
         OSSL_PARAM p[3] = { OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_CIPHER, (char *)aes_name(k0.size(), gmac ? "GCM" : "CBC"), 0),
@@ -740,11 +781,13 @@ static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n, bool raise_av
     if (!x->mac && x->d->hash == H_AES_GMAC) return ST_INVALID_PARAMETER;   /* no nonce yet */
     unsigned char chunk[4096];
     ULONG off = 0;
+    size_t touched = 0;
     NTSTATUS_ st = ST_OK;
     while (off < n) {
         size_t take = (size_t)(n - off) < sizeof chunk ? (size_t)(n - off) : sizeof chunk;
+        if (take > touched) touched = take;
         while (!tt_peek_copy(chunk, in + off, take)) {
-            OPENSSL_cleanse(chunk, sizeof chunk);
+            OPENSSL_cleanse(chunk, touched);
             if (!raise_av) return ST_INVALID_PARAMETER;
             tt_raise_guest_fault(false);
         }
@@ -752,7 +795,7 @@ static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n, bool raise_av
         if (!ok) { ERR_clear_error(); st = ST_INVALID_PARAMETER; break; }
         off += (ULONG)take;
     }
-    OPENSSL_cleanse(chunk, sizeof chunk);
+    if (touched) OPENSSL_cleanse(chunk, touched);
     return st;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_data_ms(void *h, BYTE *in, ULONG n, ULONG flags)
@@ -776,7 +819,7 @@ static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
     bool ok;
     if (x->mac) { size_t l = 0; ok = x->mac_started && EVP_MAC_final(x->mac, dig, &l, cb) != 0; }
     else if (x->d->hash == H_AES_GMAC) ok = false;
-    else if (x->hmac) { unsigned char inner[64]; ok = x->dg.final(inner) && hmac_outer(x->d->hash, x->k0, inner, dig); OPENSSL_cleanse(inner, sizeof inner); }
+    else if (x->hmac) { unsigned char inner[64]; ok = x->dg.final(inner) && hmac_outer_raw(x->outer_dg, x->d->hash, x->k0.data(), x->k0.size(), inner, dig); OPENSSL_cleanse(inner, cb); }
     else ok = x->dg.final(dig);
     if (!ok) { ERR_clear_error(); OPENSSL_cleanse(dig, sizeof dig); return ST_INVALID_PARAMETER; }
     x->done = true;
@@ -834,23 +877,73 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_ms(void *alg, BYTE
     if ((cbin && (!in || !tt_mem_readable(in, cbin))) || (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret)))) return ST_INVALID_PARAMETER;
     if (!out || cbout != a->d->hash_len || !tt_mem_writable(out, cbout)) return ST_INVALID_PARAMETER;
     if (secret && !a->hmac && a->d->hash != H_AES_CMAC && a->d->hash != H_AES_GMAC) return ST_INVALID_PARAMETER;   /* a key for a plain hash */
-    const EVP_MD *md = !a->hmac ? md_of(a->d->hash) : nullptr;
-    if (md && a->d->hash != H_MD4) {
-        digest dg;
-        if (!dg.init(a->d->hash)) return ST_INVALID_PARAMETER;
+    if (a->d->hash < H_AES_CMAC) {
+        HashTlsCache *tc = hash_tls_get();
+        digest fallback_in, fallback_out;
+        digest &dg = tc ? tc->inner : fallback_in;
         unsigned char chunk[4096];
+        size_t touched = 0;
+        unsigned char k0[256];
+        unsigned bl = 0;
+        if (a->hmac) {
+            bl = hash_block(a->d->hash);
+            if (!bl || bl > sizeof k0) return ST_NOT_SUPPORTED;
+            memset(k0, 0, bl);
+            if (cbsecret > bl) {
+                if (!dg.init(a->d->hash)) return ST_NOT_SUPPORTED;
+                ULONG koff = 0;
+                while (koff < cbsecret) {
+                    size_t take = (size_t)(cbsecret - koff) < sizeof chunk ? (size_t)(cbsecret - koff) : sizeof chunk;
+                    if (take > touched) touched = take;
+                    if (!tt_peek_copy(chunk, secret + koff, take)) { OPENSSL_cleanse(chunk, touched); OPENSSL_cleanse(k0, bl); return ST_INVALID_PARAMETER; }
+                    if (!dg.update(chunk, take)) { OPENSSL_cleanse(chunk, touched); OPENSSL_cleanse(k0, bl); return ST_NOT_SUPPORTED; }
+                    koff += (ULONG)take;
+                }
+                if (!dg.final(k0)) { if (touched) OPENSSL_cleanse(chunk, touched); OPENSSL_cleanse(k0, bl); return ST_NOT_SUPPORTED; }
+            } else if (cbsecret) {
+                if (!tt_peek_copy(k0, secret, cbsecret)) { OPENSSL_cleanse(k0, bl); return ST_INVALID_PARAMETER; }
+            }
+            if (!hmac_inner_start_raw(dg, a->d->hash, k0, bl)) {
+                if (touched) OPENSSL_cleanse(chunk, touched);
+                OPENSSL_cleanse(k0, bl);
+                return ST_NOT_SUPPORTED;
+            }
+        } else {
+            if (!dg.init(a->d->hash)) return ST_INVALID_PARAMETER;
+        }
         ULONG off = 0;
         while (off < cbin) {
             size_t take = (size_t)(cbin - off) < sizeof chunk ? (size_t)(cbin - off) : sizeof chunk;
-            if (!tt_peek_copy(chunk, in + off, take)) { OPENSSL_cleanse(chunk, sizeof chunk); return ST_INVALID_PARAMETER; }
-            if (!dg.update(chunk, take)) { OPENSSL_cleanse(chunk, sizeof chunk); return ST_INVALID_PARAMETER; }
+            if (take > touched) touched = take;
+            if (!tt_peek_copy(chunk, in + off, take)) {
+                OPENSSL_cleanse(chunk, touched);
+                if (bl) OPENSSL_cleanse(k0, bl);
+                return ST_INVALID_PARAMETER;
+            }
+            if (!dg.update(chunk, take)) {
+                OPENSSL_cleanse(chunk, touched);
+                if (bl) OPENSSL_cleanse(k0, bl);
+                return ST_INVALID_PARAMETER;
+            }
             off += (ULONG)take;
         }
-        OPENSSL_cleanse(chunk, sizeof chunk);
+        if (touched) OPENSSL_cleanse(chunk, touched);
         unsigned char dig[64];
-        if (cbout > sizeof dig || !dg.final(dig)) { OPENSSL_cleanse(dig, sizeof dig); return ST_INVALID_PARAMETER; }
+        bool ok = cbout <= sizeof dig;
+        if (ok && a->hmac) {
+            unsigned char inner[64];
+            digest &odg = tc ? tc->outer : fallback_out;
+            ok = dg.final(inner) && hmac_outer_raw(odg, a->d->hash, k0, bl, inner, dig);
+            OPENSSL_cleanse(inner, cbout);
+            OPENSSL_cleanse(k0, bl);
+        } else if (ok) {
+            ok = dg.final(dig);
+        } else if (bl) {
+            OPENSSL_cleanse(k0, bl);
+        }
+        if (!ok) { OPENSSL_cleanse(dig, cbout <= sizeof dig ? cbout : sizeof dig); return ST_INVALID_PARAMETER; }
         bool poked = !cbout || (tt_mem_writable(out, cbout) && tt_poke_copy(out, dig, cbout));
-        OPENSSL_cleanse(dig, sizeof dig);
+        OPENSSL_cleanse(dig, cbout);
         return poked ? ST_OK : ST_INVALID_PARAMETER;
     }
     void *h;

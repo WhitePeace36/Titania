@@ -184,21 +184,37 @@ bool local_address(const std::string &a)
     return !host.empty() && ieq(s, host);
 }
 
-static pthread_mutex_t g_rpc_bufs_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<void *> g_rpc_bufs;
+constexpr size_t RPC_BUF_SHARDS = 32;
+struct alignas(64) RpcBufShard {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_set<void *> bufs;
+};
+static RpcBufShard g_rpc_buf_shards[RPC_BUF_SHARDS];
+static inline RpcBufShard &rpc_buf_shard(const void *p)
+{
+    uintptr_t v = (uintptr_t)p;
+    v ^= v >> 16;
+    v *= 0x45d9f3bu;
+    return g_rpc_buf_shards[(v >> 4) & (RPC_BUF_SHARDS - 1)];
+}
 static bool rpc_buf_track(void *p)
 {
     if (!p) return true;
-    tt::ScopedLock l(g_rpc_bufs_lock);
-    if (!tt::try_hash_insert_probe(g_rpc_bufs)) return false;
-    g_rpc_bufs.insert(p);
+    RpcBufShard &sh = rpc_buf_shard(p);
+    tt::ScopedLock l(sh.lock);
+    if (!tt::try_hash_insert_probe(sh.bufs)) return false;
+    sh.bufs.insert(p);
     return true;
 }
 static void rpc_buf_free(void *p)
 {
     if (!p) return;
     bool owned = false;
-    { tt::ScopedLock l(g_rpc_bufs_lock); owned = g_rpc_bufs.erase(p) > 0; }
+    {
+        RpcBufShard &sh = rpc_buf_shard(p);
+        tt::ScopedLock l(sh.lock);
+        owned = sh.bufs.erase(p) > 0;
+    }
     if (owned) tt_heap_free(p);
 }
 
@@ -1403,10 +1419,12 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     std::string sd_path = dir + "/sd-" + file;
     sockaddr_un sa;
     if (!endpoint_addr(dir, file, &sa)) return RPC_S_CANT_CREATE_ENDPOINT;
-    tt::ScopedLock l(srv_lock);
-    if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
-    for (Endpoint &e : *endpoints) if (e.ps == ps && ieq(e.name, ep)) return 0;   /* ours already */
-    /* a socket file of a live server: the endpoint is taken; of a dead one: replaced (non-blocking so srv_lock never stalls) */
+    {
+        tt::ScopedLock l(srv_lock);
+        if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
+        for (Endpoint &e : *endpoints) if (e.ps == ps && ieq(e.name, ep)) return 0;   /* ours already */
+    }
+    /* Perform socket probe, unlink, SD persistence, bind and listen off srv_lock; making flock serializes endpoint creation. */
     int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (probe >= 0) {
         int cr;
@@ -1416,7 +1434,6 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
         close(probe);
         if (live) return RPC_S_DUPLICATE_ENDPOINT;
     }
-    if (!tt::try_vec_grow(*endpoints, endpoints->size() + 1u)) return RPC_S_OUT_OF_MEMORY;
     unlink(path.c_str());
     if (!endpoint_sd_put(sd_path, sd)) return RPC_S_CANT_CREATE_ENDPOINT;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1433,12 +1450,41 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     }
     AcceptArg *arg = new (std::nothrow) AcceptArg{ fd, ps };
     if (!arg) { close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
-    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    std::string path_copy = path;
+    {
+        tt::ScopedLock l(srv_lock);
+        for (Endpoint &e : *endpoints) {
+            if (e.ps == ps && ieq(e.name, ep)) {
+                l.unlock();
+                delete arg;
+                close(fd);
+                return 0;
+            }
+        }
+        if (!tt::try_vec_grow(*endpoints, endpoints->size() + 1u)) {
+            l.unlock();
+            delete arg;
+            close(fd);
+            unlink(path_copy.c_str());
+            return RPC_S_OUT_OF_MEMORY;
+        }
+        endpoints->push_back({ ps, std::move(ps_name), std::move(ep), std::move(path), fd });
+    }
+    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run here) */
     HANDLE t = tt_thread_create_internal(128 << 10, accept_thread, arg, 0, nullptr, &err);
-    if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
+    if (!t) {
+        {
+            tt::ScopedLock l(srv_lock);
+            for (auto it = endpoints->begin(); it != endpoints->end(); ++it) {
+                if (it->fd == fd) { endpoints->erase(it); break; }
+            }
+        }
+        delete arg;
+        close(fd);
+        unlink(path_copy.c_str());
+        return RPC_S_OUT_OF_MEMORY;
+    }
     tt::Ref th_ref = tt::handle(t, TT_OBJ_THREAD);
-    endpoints->push_back({ ps, std::move(ps_name), std::move(ep), std::move(path), fd });
-    l.unlock();
     making.close();
     if (th_ref) tt_handle_close_if(t, th_ref.get());
     tt_rpc_server_start();

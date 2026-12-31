@@ -28,6 +28,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/guest_probe.h"
+#include <deque>
 #include "util/istream_read.h"
 #include "util/io_threads.h"
 #include "util/disp_result.h"
@@ -898,9 +899,10 @@ IXTLRuntime *create_xtl_runtime(IXMLDOMNode *owner);
 /* Lock hierarchy (strict, never inverted):
  *   1. Document::mu (per-Document recursive mutex; multiple docs locked in ascending pointer order)
  *   2. msx_misc_lock (standalone objects: SchemaCache, XslTemplate, XslProcessor, StaticNamedNodeMap, enums)
- *   3. wrappers_lock (LEAF rwlock for wrapper/Document lookup table and weak back-pointer clearing) */
+ *   3. doc_pin_lock (read-mostly rwlock guarding u->doc / DocNamespacesCollection::doc reparenting & teardown)
+ *   4. g_wrapper_shards[64] (LEAF 64-shard rwlock for wrapper/Document lookup table) */
 tt::CallMutex msx_misc_lock;
-pthread_rwlock_t wrappers_lock = PTHREAD_RWLOCK_INITIALIZER;
+pthread_rwlock_t doc_pin_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct Document;
 struct NodeUnk;
 static Document *doc_try_pin(Document *d);
@@ -1260,18 +1262,40 @@ static void destroy_sa_safe(void *p)
     destroy_fn const fn = (destroy_fn)tt_cached_builtin(&slot_, "oleaut32", "SafeArrayDestroy");
     if (fn && p) fn(static_cast<SAFEARRAY *>(p));
 }
-/* every live wrapper -> (NodeUnk*, Document*), so nodes from other COM implementations are never dereferenced as ours */
+/* every live wrapper -> (NodeUnk*, Document*), sharded across 64 cache-line-aligned rwlock shards so
+ * independent DOMDocuments never serialize on node wrapper creation/destruction */
 using WrapperMap = std::unordered_map<const void *, std::pair<NodeUnk *, Document *>>;
-WrapperMap *wrappers;
+struct alignas(64) WrapperShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    WrapperMap *map = nullptr;
+    alignas(WrapperMap) unsigned char map_buf[sizeof(WrapperMap)];
+};
+WrapperShard g_wrapper_shards[64];
+static inline WrapperShard &wrapper_shard(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 6;
+    return g_wrapper_shards[h & 63];
+}
 void wrapper_add(const void *w, NodeUnk *u, Document *d)
 {
-    tt::ScopedWrLock wl(wrappers_lock);
-    alignas(WrapperMap) static unsigned char wrappers_buf[sizeof(WrapperMap)];
-    if (!wrappers) wrappers = new (wrappers_buf) WrapperMap();
-    (*wrappers)[w] = { u, d };
+    WrapperShard &sh = wrapper_shard(w);
+    tt::ScopedWrLock wl(sh.lock);
+    if (!sh.map) sh.map = new (sh.map_buf) WrapperMap();
+    (*sh.map)[w] = { u, d };
 }
-void wrapper_remove(const void *w) { tt::ScopedWrLock wl(wrappers_lock); if (wrappers) wrappers->erase(w); }
-bool is_wrapper(const void *w) { tt::ScopedRdLock rl(wrappers_lock); return wrappers && wrappers->count(w); }
+void wrapper_remove(const void *w)
+{
+    WrapperShard &sh = wrapper_shard(w);
+    tt::ScopedWrLock wl(sh.lock);
+    if (sh.map) sh.map->erase(w);
+}
+bool is_wrapper(const void *w)
+{
+    WrapperShard &sh = wrapper_shard(w);
+    tt::ScopedRdLock rl(sh.lock);
+    return sh.map && sh.map->count(w);
+}
 /* tree links without libxml2's text-node merging (xmlAddChild & co. free a merged node) */
 void set_doc(xmlNodePtr root, xmlDocPtr d)
 {
@@ -1502,7 +1526,7 @@ static WINAPI Document *node_doc_hold_unk(NodeUnk *u, Document *fallback, uintpt
     for (;;) {
         Document *cand = nullptr;
         if (u) {
-            tt::ScopedRdLock rl(wrappers_lock);
+            tt::ScopedRdLock rl(doc_pin_lock);
             cand = doc_try_pin(node_unk_doc_read(u));
         } else if (fallback) {
             cand = doc_try_pin(fallback);
@@ -1554,7 +1578,7 @@ struct DocMultiHold {
             Document *docs[3] = {};
             int cnt = 0;
             {
-                tt::ScopedRdLock rl(wrappers_lock);
+                tt::ScopedRdLock rl(doc_pin_lock);
                 Document *d0 = u0 ? doc_try_pin(node_unk_doc_read(u0)) : (fb0 ? doc_try_pin(fb0) : nullptr);
                 if (d0) docs[cnt++] = d0;
                 if (p1) {
@@ -3619,9 +3643,12 @@ static Document *node_unk_doc_read(NodeUnk *u) { return u ? __atomic_load_n(&u->
 static Document *unwrap_pin_entry(const void *p, NodeUnk **out_unk)
 {
     if (out_unk) *out_unk = nullptr;
-    if (!p || !wrappers) return nullptr;
-    auto it = wrappers->find(p);
-    if (it == wrappers->end()) return nullptr;
+    if (!p) return nullptr;
+    WrapperShard &sh = wrapper_shard(p);
+    tt::ScopedRdLock rl(sh.lock);
+    if (!sh.map) return nullptr;
+    auto it = sh.map->find(p);
+    if (it == sh.map->end()) return nullptr;
     NodeUnk *u = it->second.first;
     if (out_unk) *out_unk = u;
     Document *d = u ? __atomic_load_n(&u->doc, __ATOMIC_ACQUIRE) : it->second.second;
@@ -3801,7 +3828,7 @@ static void rebind_subtree(xmlNodePtr root, Document *new_doc, std::vector<Docum
                     new_doc->AddRef();
                     if (old) old_docs.push_back(old);
                     {
-                        tt::ScopedWrLock wl(wrappers_lock);
+                        tt::ScopedWrLock wl(doc_pin_lock);
                         __atomic_store_n(&u->doc, new_doc, __ATOMIC_RELEASE);
                     }
                 }
@@ -4757,10 +4784,11 @@ IXMLDOMNode *wrap_typed(xmlNodePtr n, Document *doc)
 static xmlNodePtr unwrap_locked(IXMLDOMNode *n)
 {
     if (!n) return NULL;
-    tt::ScopedRdLock rl(wrappers_lock);
-    if (!wrappers) return NULL;
-    auto it = wrappers->find((const void *)n);
-    if (it == wrappers->end()) return NULL;
+    WrapperShard &sh = wrapper_shard((const void *)n);
+    tt::ScopedRdLock rl(sh.lock);
+    if (!sh.map) return NULL;
+    auto it = sh.map->find((const void *)n);
+    if (it == sh.map->end()) return NULL;
     if (it->second.first) return it->second.first->node;
     if (it->second.second) return (xmlNodePtr)it->second.second->xdoc;
     return NULL;
@@ -4768,10 +4796,11 @@ static xmlNodePtr unwrap_locked(IXMLDOMNode *n)
 static Document *unwrap_doc_locked(IUnknown *n)
 {
     if (!n) return NULL;
-    tt::ScopedRdLock rl(wrappers_lock);
-    if (!wrappers) return NULL;
-    auto it = wrappers->find((const void *)n);
-    if (it == wrappers->end()) return NULL;
+    WrapperShard &sh = wrapper_shard((const void *)n);
+    tt::ScopedRdLock rl(sh.lock);
+    if (!sh.map) return NULL;
+    auto it = sh.map->find((const void *)n);
+    if (it == sh.map->end()) return NULL;
     if (it->second.first) return __atomic_load_n(&it->second.first->doc, __ATOMIC_ACQUIRE);
     return it->second.second;
 }
@@ -4858,13 +4887,17 @@ struct NodeListEnum final : IEnumVARIANT_ {
 };
 struct NodeList final : IXMLDOMSelection {
     LONG refs = 1; Document *doc = nullptr; NodeUnk *owner_unk = nullptr; xmlNodePtr owner_node = nullptr;
-    std::vector<NodeUnk *> item_unks;          /* static list backed by xmlNodePtr (nullptr = Document) */
+    std::deque<NodeUnk *> item_unks;           /* static list backed by xmlNodePtr (nullptr = Document) */
     std::vector<IXMLDOMNode *> raw_items;      /* static list backed by detached COM nodes (DTD children) */
     bool live; bool is_selection; LONG pos = 0;
     bool live_started = false; xmlNodePtr live_next = nullptr;
     Document *live_next_doc = nullptr; uint64_t live_next_gen = 0;
     Document *cache_doc = nullptr; uint64_t cache_gen = 0;
     LONG cache_idx = -1; xmlNodePtr cache_node = nullptr; LONG cache_count = -1;
+    Document *match_cache_doc = nullptr; uint64_t match_cache_gen = 0; xmlNodePtr match_cache_ctx = nullptr;
+    std::string match_cache_expr, match_cache_lang, match_cache_ns;
+    std::unordered_set<xmlNodePtr> match_cache_set;
+    bool match_cache_valid = false;
     NodeListEnum *qi_enum = nullptr;
     MsxCollDispExTearOff<NodeList> dispex_to{ this };
     std::string sel_expr;
@@ -5165,7 +5198,8 @@ struct NodeList final : IXMLDOMSelection {
                 hr = S_FALSE;
             } else {
                 NodeUnk *u = item_unks[(size_t)pos];
-                item_unks.erase(item_unks.begin() + pos);
+                if (pos == 0) item_unks.pop_front();
+                else item_unks.erase(item_unks.begin() + pos);
                 Document *d = cur_doc();
                 if (u) {
                     if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc == d && d)
@@ -5204,14 +5238,17 @@ struct NodeList final : IXMLDOMSelection {
                 return S_OK;
             }
             Document *d = cur_doc();
-            while ((size_t)pos < item_unks.size()) {
-                NodeUnk *u = item_unks[(size_t)pos];
-                item_unks.erase(item_unks.begin() + pos);
-                if (u) {
-                    if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc == d && d)
-                        d->detach(u->node);
-                    drop.push_back(u);
+            if ((size_t)pos < item_unks.size()) {
+                drop.reserve(item_unks.size() - (size_t)pos);
+                for (size_t i = (size_t)pos; i < item_unks.size(); ++i) {
+                    NodeUnk *u = item_unks[i];
+                    if (u) {
+                        if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc == d && d)
+                            d->detach(u->node);
+                        drop.push_back(u);
+                    }
                 }
+                item_unks.erase(item_unks.begin() + pos, item_unks.end());
             }
         }
         for (NodeUnk *u : drop) u->Release();
@@ -8328,21 +8365,34 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
         if (!d || sel_expr.empty()) return S_FALSE;
         xmlNodePtr ctx_n = sel_ctx_unk ? sel_ctx_unk->node : (xmlNodePtr)d->xdoc;
         if (!ctx_n) ctx_n = (xmlNodePtr)d->xdoc;
-        std::string saved_lang = d->sel_lang;
-        std::string saved_ns = d->sel_ns;
-        if (has_sel_lang) d->sel_lang = sel_lang_ovr;
-        if (has_sel_ns) d->sel_ns = sel_ns_ovr;
-        HRESULT hr = S_OK;
-        std::vector<xmlNodePtr> v = xpath(d, ctx_n, sel_expr, &hr);
-        d->sel_lang = std::move(saved_lang);
-        d->sel_ns = std::move(saved_ns);
-        if (hr < 0) return hr;
-        for (xmlNodePtr n : v) {
-            if (n == target) {
-                res = (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d);
-                found = true;
-                break;
-            }
+        const std::string &eff_lang = has_sel_lang ? sel_lang_ovr : d->sel_lang;
+        const std::string &eff_ns = has_sel_ns ? sel_ns_ovr : d->sel_ns;
+        if (!match_cache_valid || match_cache_doc != d || match_cache_gen != d->dom_gen ||
+            match_cache_ctx != ctx_n || match_cache_expr != sel_expr ||
+            match_cache_lang != eff_lang || match_cache_ns != eff_ns) {
+            std::string saved_lang = d->sel_lang;
+            std::string saved_ns = d->sel_ns;
+            if (has_sel_lang) d->sel_lang = sel_lang_ovr;
+            if (has_sel_ns) d->sel_ns = sel_ns_ovr;
+            HRESULT hr = S_OK;
+            std::vector<xmlNodePtr> v = xpath(d, ctx_n, sel_expr, &hr);
+            d->sel_lang = std::move(saved_lang);
+            d->sel_ns = std::move(saved_ns);
+            if (hr < 0) return hr;
+            match_cache_set.clear();
+            match_cache_set.reserve(v.size());
+            for (xmlNodePtr n : v) match_cache_set.insert(n);
+            match_cache_doc = d;
+            match_cache_gen = d->dom_gen;
+            match_cache_ctx = ctx_n;
+            match_cache_expr = sel_expr;
+            match_cache_lang = has_sel_lang ? sel_lang_ovr : d->sel_lang;
+            match_cache_ns = has_sel_ns ? sel_ns_ovr : d->sel_ns;
+            match_cache_valid = true;
+        }
+        if (match_cache_set.count(target)) {
+            res = (target->type == XML_DOCUMENT_NODE) ? (IXMLDOMNode *)wrap_doc(d) : wrap(target, d);
+            found = true;
         }
     }
     return found ? msx_poke_com(out, res) : S_FALSE;
@@ -8975,10 +9025,11 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
 static Document *our_document_pinned(IUnknown *u)
 {
     if (!u) return NULL;
-    tt::ScopedRdLock rl(wrappers_lock);
-    if (!wrappers) return NULL;
-    auto it = wrappers->find((const void *)u);
-    if (it == wrappers->end() || it->second.first) return NULL;
+    WrapperShard &sh = wrapper_shard((const void *)u);
+    tt::ScopedRdLock rl(sh.lock);
+    if (!sh.map) return NULL;
+    auto it = sh.map->find((const void *)u);
+    if (it == sh.map->end() || it->second.first) return NULL;
     return doc_try_pin(it->second.second);
 }
 /* the transform behind transformNode/transformNodeToObject: the stylesheet is compiled for this call (doc locks held) */
@@ -11511,7 +11562,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
     {
         Document *d = nullptr;
         {
-            tt::ScopedRdLock rl(wrappers_lock);
+            tt::ScopedRdLock rl(doc_pin_lock);
             d = doc_try_pin(doc);
         }
         if (!d) return {};
@@ -11601,7 +11652,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
 static void clear_doc_ns_coll_locked(IUnknown *coll)
 {
     if (!coll) return;
-    tt::ScopedWrLock wl(wrappers_lock);
+    tt::ScopedWrLock wl(doc_pin_lock);
     static_cast<DocNamespacesCollection *>(coll)->doc = nullptr;
 }
 HRESULT WINAPI Document::get_namespaces(IXMLDOMSchemaCollection **out)

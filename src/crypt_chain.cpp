@@ -631,16 +631,77 @@ bool authroot_cert(const authroot_entry *a, std::vector<BYTE> &der)
  * deadline for the whole chain (the URL retrieval timeout, as Windows bounds it), tries at most three
  * roots, never asks twice for a thumbprint that failed in this process, and after an unreachable server
  * stays off the network for five minutes. True when a root was added. */
+/* O(1) lookup indices over the compiled-in authroot_entries (545 roots) by name_md5 and kid */
+struct Md5Key {
+    BYTE b[16];
+    bool operator==(const Md5Key &o) const { return memcmp(b, o.b, 16) == 0; }
+};
+struct Md5Hash {
+    size_t operator()(const Md5Key &k) const noexcept {
+        uint64_t a, b; memcpy(&a, k.b, 8); memcpy(&b, k.b + 8, 8);
+        uint64_t x = a ^ (b * 0x9e3779b97f4a7c15ull);
+        return (size_t)(x ^ (x >> 30));
+    }
+};
+struct AuthrootIndex {
+    std::unordered_map<Md5Key, std::vector<size_t>, Md5Hash> by_md5;
+    std::unordered_map<uint64_t, std::vector<size_t>> by_kid;
+};
+pthread_once_t authroot_idx_once = PTHREAD_ONCE_INIT;
+AuthrootIndex *authroot_idx = nullptr;
+uint64_t kid_fnv1a(const BYTE *p, size_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+void authroot_idx_init()
+{
+    auto *idx = new (std::nothrow) AuthrootIndex();
+    if (!idx) return;
+    constexpr size_t N = sizeof authroot_entries / sizeof authroot_entries[0];
+    idx->by_md5.reserve(N);
+    idx->by_kid.reserve(N);
+    for (size_t i = 0; i < N; i++) {
+        const authroot_entry &a = authroot_entries[i];
+        Md5Key mk; memcpy(mk.b, a.name_md5, 16);
+        idx->by_md5[mk].push_back(i);
+        if (a.kid_len > 0) idx->by_kid[kid_fnv1a(authroot_blob + a.kid_off, (size_t)a.kid_len)].push_back(i);
+    }
+    authroot_idx = idx;
+}
 bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_CONTEXT *> &path, size_t below, uint64_t when, DWORD flags, bool network, uint64_t deadline)
 {
     BYTE md[16]; unsigned ml = 0;
     EVP_Digest(top->pCertInfo->Issuer.pbData, top->pCertInfo->Issuer.cbData, md, &ml, EVP_md5(), NULL);
     std::vector<BYTE> kid;
     if (AKI2 *a = decode_ext<AKI2>(find_ext(top->pCertInfo, "2.5.29.35"), 31)) { kid.assign(a->KeyId.pbData, a->KeyId.pbData + a->KeyId.cbData); tt_heap_free(a); }
+    pthread_once(&authroot_idx_once, authroot_idx_init);
+    std::vector<size_t> cand_indices;
+    if (authroot_idx) {
+        Md5Key mk; memcpy(mk.b, md, 16);
+        auto mit = authroot_idx->by_md5.find(mk);
+        if (mit != authroot_idx->by_md5.end())
+            cand_indices.insert(cand_indices.end(), mit->second.begin(), mit->second.end());
+        if (!kid.empty()) {
+            auto kit = authroot_idx->by_kid.find(kid_fnv1a(kid.data(), kid.size()));
+            if (kit != authroot_idx->by_kid.end())
+                cand_indices.insert(cand_indices.end(), kit->second.begin(), kit->second.end());
+        }
+        if (cand_indices.size() > 1) {
+            std::sort(cand_indices.begin(), cand_indices.end());
+            cand_indices.erase(std::unique(cand_indices.begin(), cand_indices.end()), cand_indices.end());
+        }
+    } else {
+        constexpr size_t N = sizeof authroot_entries / sizeof authroot_entries[0];
+        cand_indices.resize(N);
+        for (size_t i = 0; i < N; i++) cand_indices[i] = i;
+    }
     bool checked_policy = false, added = false;
     int tries = 0;
     std::string base;
-    for (const authroot_entry &a : authroot_entries) {
+    for (size_t idx_i : cand_indices) {
+        const authroot_entry &a = authroot_entries[idx_i];
         bool md_match = !memcmp(a.name_md5, md, 16);
         bool kid_match = !kid.empty() && a.kid_len && (size_t)a.kid_len == kid.size() &&
                          !memcmp(authroot_blob + a.kid_off, kid.data(), kid.size());

@@ -85,8 +85,14 @@ struct cprops {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<prop> list;
+    std::atomic<bool> archived { false };  /* cached presence of CERT_ARCHIVED_PROP_ID (19) */
     std::vector<context *> idx_owners;     /* stored CT_CERT contexts indexed in their store's cert_idx */
     ULONG_PTR key_handle = 0; DWORD key_spec = 0; bool has_key_ctx = false, key_ncrypt = false, key_release = false;   /* CERT_KEY_CONTEXT */
+    void sync_archived() {
+        bool a = false;
+        for (const auto &x : list) if (x.id == 19 /* CERT_ARCHIVED_PROP_ID */) { a = true; break; }
+        archived.store(a, std::memory_order_release);
+    }
 };
 struct Sha1Key {
     BYTE b[20];
@@ -115,7 +121,10 @@ struct context {
     store *st = nullptr;
     bool in_store = false;
     bool indexed = false;
+    bool custom_hash = false;
+    bool subj_indexed = false;
     Sha1Key idx_hash{};
+    uint64_t subj_hash = 0;
     uint64_t seq = 0;                      /* position in its store */
     context *link = nullptr;               /* links: the context this one points to (holds a reference) */
 };
@@ -132,6 +141,9 @@ struct store {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<context *> items;
     std::unordered_map<Sha1Key, std::vector<context *>, Sha1Hash> cert_idx;
+    std::unordered_map<uint64_t, std::vector<context *>> subj_idx;
+    size_t custom_hash_count = 0;
+    size_t subj_unindexed_count = 0;
     uint64_t next_seq = 1;
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
@@ -481,6 +493,7 @@ void copy_missing_props(cprops *to, cprops *from)
     std::vector<prop> src = props_of(from);
     tt::ScopedLock l(to->lock);
     add_missing(to->list, src);
+    to->sync_archived();
 }
 
 void prop_set_move(std::vector<prop> &list, DWORD id, std::vector<BYTE> &&v)
@@ -545,10 +558,25 @@ store *add_target(store *s)
     }
     return found;
 }
+bool subject_canon_hash(const BYTE *pb, DWORD cb, uint64_t *out)
+{
+    if (!pb || !cb || cb > 0x100000) return false;
+    const unsigned char *p = pb;
+    X509_NAME *n = d2i_X509_NAME(nullptr, &p, (long)cb);
+    if (!n) return false;
+    bool ok = (size_t)(p - pb) == cb;
+    int hok = 0;
+    unsigned long h = ok ? X509_NAME_hash_ex(n, nullptr, nullptr, &hok) : 0;
+    X509_NAME_free(n);
+    if (!ok || !hok) return false;
+    *out = (uint64_t)h;
+    return true;
+}
 void cert_idx_insert_locked(store *s, context *c)
 {
     if (c->d->type != CT_CERT) return;
     ctx_hash_20(c, c->idx_hash.b, false);
+    c->custom_hash = memcmp(c->idx_hash.b, data_sha1(c->d), 20) != 0;
     auto it = s->cert_idx.find(c->idx_hash);
     if (it == s->cert_idx.end()) {
         if (!tt::try_hash_insert_probe(s->cert_idx)) return;
@@ -570,6 +598,7 @@ void cert_idx_insert_locked(store *s, context *c)
         }
         c->indexed = true;
     }
+    if (c->custom_hash) s->custom_hash_count++;
     if (vec.empty() || vec.back()->seq < c->seq) {
         vec.push_back(c);
     } else {
@@ -577,11 +606,37 @@ void cert_idx_insert_locked(store *s, context *c)
                                     [](const context *x, uint64_t v) { return x->seq < v; });
         vec.insert(vit, c);
     }
+    const CERT_INFO *ci = (const CERT_INFO *)c->d->info;
+    uint64_t sh = 0;
+    if (ci && subject_canon_hash(ci->Subject.pbData, ci->Subject.cbData, &sh)) {
+        auto sit = s->subj_idx.find(sh);
+        if (sit == s->subj_idx.end()) {
+            if (tt::try_hash_insert_probe(s->subj_idx))
+                sit = s->subj_idx.emplace(sh, std::vector<context *>{}).first;
+        }
+        if (sit != s->subj_idx.end() && tt::try_vec_grow(sit->second, sit->second.size() + 1u)) {
+            auto &svec = sit->second;
+            if (svec.empty() || svec.back()->seq < c->seq) svec.push_back(c);
+            else {
+                auto svit = std::lower_bound(svec.begin(), svec.end(), c->seq,
+                                             [](const context *x, uint64_t v) { return x->seq < v; });
+                svec.insert(svit, c);
+            }
+            c->subj_hash = sh;
+            c->subj_indexed = true;
+        } else {
+            if (sit != s->subj_idx.end() && sit->second.empty()) s->subj_idx.erase(sit);
+            s->subj_unindexed_count++;
+        }
+    } else {
+        s->subj_unindexed_count++;
+    }
 }
 void cert_idx_erase_locked(store *s, context *c)
 {
     if (!c->indexed) return;
     c->indexed = false;
+    if (c->custom_hash) { c->custom_hash = false; if (s->custom_hash_count) s->custom_hash_count--; }
     auto it = s->cert_idx.find(c->idx_hash);
     if (it != s->cert_idx.end()) {
         auto &vec = it->second;
@@ -589,6 +644,19 @@ void cert_idx_erase_locked(store *s, context *c)
             if (*vit == c) { vec.erase(vit); break; }
         }
         if (vec.empty()) s->cert_idx.erase(it);
+    }
+    if (c->subj_indexed) {
+        c->subj_indexed = false;
+        auto sit = s->subj_idx.find(c->subj_hash);
+        if (sit != s->subj_idx.end()) {
+            auto &svec = sit->second;
+            for (auto vit = svec.begin(); vit != svec.end(); ++vit) {
+                if (*vit == c) { svec.erase(vit); break; }
+            }
+            if (svec.empty()) s->subj_idx.erase(sit);
+        }
+    } else if (c->d->type == CT_CERT && s->subj_unindexed_count) {
+        s->subj_unindexed_count--;
     }
     if (c->p) {
         tt::ScopedLock pl(c->p->lock);
@@ -603,6 +671,8 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
     for (context *c : s->items) {
         if (c->indexed) {
             c->indexed = false;
+            c->custom_hash = false;
+            c->subj_indexed = false;
             if (c->p) {
                 tt::ScopedLock pl(c->p->lock);
                 auto &v = c->p->idx_owners;
@@ -616,6 +686,9 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
     }
     s->items.clear();
     s->cert_idx.clear();
+    s->subj_idx.clear();
+    s->custom_hash_count = 0;
+    s->subj_unindexed_count = 0;
 }
 void cert_idx_reindex_props(cprops *p)
 {
@@ -701,7 +774,7 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
         if (out) {
             cprops *p = new (std::nothrow) cprops();
             if (!p) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (src_props) { tt::ScopedLock l(src_props->lock); p->list = src_props->list; }
+            if (src_props) { tt::ScopedLock l(src_props->lock); p->list = src_props->list; p->sync_archived(); }
             __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
             context *c = ctx_new(d, p, world());
             if (!c) { props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
@@ -765,6 +838,7 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
         if (!c->p) { delete c; if (existing) ctx_release(existing); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         if (src_props) for (const prop &x : props_of(src_props)) c->p->list.push_back({ x.id, x.v });
         if (existing && (disp == ADD_REPLACE_INHERIT || disp == ADD_NEWER_INHERIT)) copy_missing_props(c->p, existing->p);
+        c->p->sync_archived();
     }
     __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
     c->d = d; c->st = s;
@@ -863,11 +937,9 @@ WINAPI BOOL store_remove(context *c)
 /* ---- enumeration ---- */
 /* the next context of type t after prev (a context of s, or nullptr); referenced */
 context *enum_next(store *s, ctype t, context *prev, bool include_archived = false);
-bool has_prop(cprops *p, DWORD id)
+bool is_archived(const cprops *p)
 {
-    tt::ScopedLock l(p->lock);
-    for (auto &x : p->list) if (x.id == id) return true;
-    return false;
+    return p && p->archived.load(std::memory_order_acquire);
 }
 context *coll_wrap(store *coll, context *child)
 {
@@ -896,7 +968,7 @@ context *enum_next(store *s, ctype t, context *prev, bool include_archived)
         }
         while (pos > 0) {
             context *c = s->items[--pos];
-            if (c->d->type == t && (show_archived || !has_prop(c->p, 19 /* CERT_ARCHIVED_PROP_ID */)))
+            if (c->d->type == t && (show_archived || !is_archived(c->p)))
                 return ctx_addref(c);
         }
         return nullptr;
@@ -1069,6 +1141,7 @@ void add_loaded(store *s, cdata *d, std::vector<prop> &props)
     cprops *p = new (std::nothrow) cprops();
     if (!p) { data_release(d); return; }
     p->list = props;
+    p->sync_archived();
     context *out = nullptr;
     store_add(s, d, p, nullptr, ADD_ALWAYS, &out, true);
     props_release(p); data_release(d);
@@ -1161,6 +1234,7 @@ bool take_props(cprops *p, const std::vector<prop> &saved)
         else continue;
         changed = true;
     }
+    if (changed) p->sync_archived();
     return changed;
 }
 /* reads a registry store again. A context whose element is still there stays the same object at its place: programs hold
@@ -1767,27 +1841,50 @@ store *collection_new() { store *s = store_new(); if (s) s->kind = SK_COLLECTION
  * read-only opens get no add-enabled sibling instead of a read-only copy */
 pthread_rwlock_t phys_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::vector<std::pair<std::string, store *>> *phys_cache;
+std::unordered_map<std::string, uint64_t> *phys_absent;
 store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *err)
 {
     char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
     std::string k = key + canon_name(name);
     for (auto &c : k) c = (char)tt_ascii_tolower((unsigned char)c);
+    uint64_t reg_gen = tt_reg_generation();
     store *hit = nullptr;
+    bool known_absent = false;
     {
         tt::ScopedRdLock l(phys_lock);
         if (phys_cache)
             for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); hit = e.second; break; }
+        if (!hit && (flags & OPEN_EXISTING) && phys_absent) {
+            auto it = phys_absent->find(k);
+            if (it != phys_absent->end() && it->second == reg_gen) known_absent = true;
+        }
     }
     if (hit) {
         if (__atomic_load_n(&hit->load_err, __ATOMIC_ACQUIRE)) reg_refresh(hit);   /* the reason may be gone */
         return hit;
     }
+    if (known_absent) {
+        if (err) *err = ERROR_FILE_NOT_FOUND;
+        return nullptr;
+    }
     /* writable when the key can be opened so; created unless only existing ones are wanted (off-lock I/O) */
-    store *s = physical_store(loc, name, flags & ~OPEN_READONLY, err);
-    if (!s) return physical_store(loc, name, OPEN_READONLY | OPEN_EXISTING, err);   /* read-only access: not shared */
+    DWORD open_err = 0;
+    store *s = physical_store(loc, name, flags & ~OPEN_READONLY, &open_err);
+    if (!s && open_err == 5 /* ERROR_ACCESS_DENIED */)
+        return physical_store(loc, name, OPEN_READONLY | OPEN_EXISTING, err);   /* read-only access: not shared */
+    if (!s) {
+        if (err) *err = open_err;
+        if ((flags & OPEN_EXISTING) && open_err == ERROR_FILE_NOT_FOUND) {
+            tt::ScopedWrLock l(phys_lock);
+            if (!phys_absent) phys_absent = new (std::nothrow) std::unordered_map<std::string, uint64_t>();
+            if (phys_absent && tt::try_hash_insert_probe(*phys_absent)) (*phys_absent)[k] = reg_gen;
+        }
+        return nullptr;
+    }
     store *winner = nullptr;
     {
         tt::ScopedWrLock l(phys_lock);
+        if (phys_absent) phys_absent->erase(k);
         if (!phys_cache) phys_cache = new (std::nothrow) std::vector<std::pair<std::string, store *>>();
         if (!phys_cache) return s;
         for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); winner = e.second; break; }
@@ -1808,6 +1905,7 @@ void physical_forget(DWORD loc, const std::string &name)
     store *drop = nullptr;
     {
         tt::ScopedWrLock l(phys_lock);
+        if (phys_absent) phys_absent->erase(k);
         if (phys_cache) for (auto it = phys_cache->begin(); it != phys_cache->end(); ++it) if (it->first == k) { drop = it->second; phys_cache->erase(it); break; }
     }
     store_release(drop);
@@ -2748,6 +2846,7 @@ void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n)
 {
     tt::ScopedLock l(p->lock);
     prop_set(p->list, id, d, n);
+    if (id == 19) p->archived.store(true, std::memory_order_release);
 }
 /* computed properties, cached as stored ones the way Windows does */
 const char *cng_sig_alg_of_oid(const char *oid)
@@ -3081,6 +3180,7 @@ WINAPI BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
             if (add && !tt::try_vec_grow(p->list, p->list.size() + add)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         if (!apply_move(p->list)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (id == 19) p->archived.store(data != nullptr, std::memory_order_release);
         for (auto &x : p->list) if (saved) x.local = false; else if (x.id == id) x.local = t->st && t->st->kind == SK_REG;
         if (saved) {
             bool has3 = false;
@@ -3158,6 +3258,7 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
     cprops *p = new (std::nothrow) cprops();
     if (!p) { data_release(cd); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     p->list = props;
+    p->sync_archived();
     context *res = nullptr;
     BOOL r;
     if (s) r = store_add(s.get(), cd, p, nullptr, disp, out ? &res : nullptr);
@@ -3388,26 +3489,153 @@ bool cert_get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &out)
     return true;
 }
 bool cert_same(const CERT_CONTEXT *a, const CERT_CONTEXT *b) { return a && b && a->cbCertEncoded == b->cbCertEncoded && !memcmp(a->pbCertEncoded, b->pbCertEncoded, a->cbCertEncoded); }
+context *find_cert_by_sha1_rec(store *s, const Sha1Key &sha1, context *prev, bool include_archived, bool by_data_sha1, bool need_ctx)
+{
+    bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
+    if (s->kind != SK_COLLECTION) {
+        tt::ScopedLock l(s->lock);
+        if (by_data_sha1 && s->custom_hash_count > 0) {
+            size_t pos = s->items.size();
+            if (prev) {
+                auto it = std::lower_bound(s->items.begin(), s->items.end(), prev->seq,
+                                           [](const context *c, uint64_t v) { return c->seq < v; });
+                pos = (size_t)(it - s->items.begin());
+            }
+            while (pos > 0) {
+                context *c = s->items[--pos];
+                if (c->d->type == CT_CERT && (show_archived || !is_archived(c->p)) &&
+                    memcmp(data_sha1(c->d), sha1.b, 20) == 0)
+                    return need_ctx ? ctx_addref(c) : c;
+            }
+            return nullptr;
+        }
+        auto it = s->cert_idx.find(sha1);
+        if (it == s->cert_idx.end() || it->second.empty()) return nullptr;
+        const auto &vec = it->second;
+        size_t pos = vec.size();
+        if (prev) {
+            auto vit = std::lower_bound(vec.begin(), vec.end(), prev->seq,
+                                        [](const context *c, uint64_t v) { return c->seq < v; });
+            pos = (size_t)(vit - vec.begin());
+        }
+        while (pos > 0) {
+            context *c = vec[--pos];
+            if (show_archived || !is_archived(c->p))
+                return need_ctx ? ctx_addref(c) : c;
+        }
+        return nullptr;
+    }
+    std::vector<sibling> sibs;
+    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    size_t i = 0;
+    context *child_prev = prev ? prev->link : nullptr;
+    if (child_prev) {
+        for (; i < sibs.size(); i++) if (sibs[i].s == child_prev->st) break;
+        if (i == sibs.size()) child_prev = nullptr, i = 0;
+    }
+    context *found = nullptr;
+    for (; i < sibs.size() && !found; i++) {
+        found = find_cert_by_sha1_rec(sibs[i].s, sha1, child_prev, show_archived, by_data_sha1, need_ctx);
+        child_prev = nullptr;
+    }
+    for (auto &x : sibs) store_release(x.s);
+    if (!found) return nullptr;
+    return need_ctx ? coll_wrap(s, found) : found;
+}
+context *find_cert_by_subj_rec(store *s, uint64_t sh, context *prev, bool include_archived)
+{
+    bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
+    if (s->kind != SK_COLLECTION) {
+        tt::ScopedLock l(s->lock);
+        if (s->subj_unindexed_count > 0) {
+            size_t pos = s->items.size();
+            if (prev) {
+                auto it = std::lower_bound(s->items.begin(), s->items.end(), prev->seq,
+                                           [](const context *c, uint64_t v) { return c->seq < v; });
+                pos = (size_t)(it - s->items.begin());
+            }
+            while (pos > 0) {
+                context *c = s->items[--pos];
+                if (c->d->type == CT_CERT && (show_archived || !is_archived(c->p)) &&
+                    (!c->subj_indexed || c->subj_hash == sh))
+                    return ctx_addref(c);
+            }
+            return nullptr;
+        }
+        auto it = s->subj_idx.find(sh);
+        if (it == s->subj_idx.end() || it->second.empty()) return nullptr;
+        const auto &vec = it->second;
+        size_t pos = vec.size();
+        if (prev) {
+            auto vit = std::lower_bound(vec.begin(), vec.end(), prev->seq,
+                                        [](const context *c, uint64_t v) { return c->seq < v; });
+            pos = (size_t)(vit - vec.begin());
+        }
+        while (pos > 0) {
+            context *c = vec[--pos];
+            if (show_archived || !is_archived(c->p)) return ctx_addref(c);
+        }
+        return nullptr;
+    }
+    std::vector<sibling> sibs;
+    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    size_t i = 0;
+    context *child_prev = prev ? prev->link : nullptr;
+    if (child_prev) {
+        for (; i < sibs.size(); i++) if (sibs[i].s == child_prev->st) break;
+        if (i == sibs.size()) child_prev = nullptr, i = 0;
+    }
+    context *found = nullptr;
+    for (; i < sibs.size() && !found; i++) {
+        found = find_cert_by_subj_rec(sibs[i].s, sh, child_prev, show_archived);
+        child_prev = nullptr;
+    }
+    for (auto &x : sibs) store_release(x.s);
+    return found ? coll_wrap(s, found) : nullptr;
+}
 bool store_has_cert(void *h, const CERT_CONTEXT *c)
 {
     store_ref s = as_store(h); context *x = as_ctx(c);
     if (!s || !x) return false;
-    for (context *e = enum_next(s.get(), CT_CERT, nullptr); e; ) {
-        bool m = !memcmp(data_sha1(e->d), data_sha1(x->d), 20);
-        if (m) { ctx_release(e); return true; }
-        e = [&] { context *n = enum_next(s.get(), CT_CERT, e); ctx_release(e); return n; }();
-    }
-    return false;
+    Sha1Key key;
+    memcpy(key.b, data_sha1(x->d), 20);
+    return find_cert_by_sha1_rec(s.get(), key, nullptr, false, true, false) != nullptr;
 }
 const CERT_CONTEXT *store_find_cert(void *h, const CERT_CONTEXT *c)
 {
     store_ref s = as_store(h); context *x = as_ctx(c);
     if (!s || !x) return nullptr;
-    for (context *e = enum_next(s.get(), CT_CERT, nullptr); e; ) {
-        if (!memcmp(data_sha1(e->d), data_sha1(x->d), 20)) return &e->pub.cert;
-        e = [&] { context *n = enum_next(s.get(), CT_CERT, e); ctx_release(e); return n; }();
+    Sha1Key key;
+    memcpy(key.b, data_sha1(x->d), 20);
+    context *e = find_cert_by_sha1_rec(s.get(), key, nullptr, false, true, true);
+    return e ? &e->pub.cert : nullptr;
+}
+const CERT_CONTEXT *store_enum_by_sha1(void *h, const BYTE sha1[20], bool by_data_sha1, const CERT_CONTEXT *prev)
+{
+    store_ref s = as_store(h);
+    context *p = as_ctx(prev);
+    context *e = nullptr;
+    if (s) {
+        Sha1Key key;
+        memcpy(key.b, sha1, 20);
+        e = find_cert_by_sha1_rec(s.get(), key, p, false, by_data_sha1, true);
     }
-    return nullptr;
+    if (p) ctx_release(p);
+    return e ? &e->pub.cert : nullptr;
+}
+const CERT_CONTEXT *store_enum_by_subject(void *h, const BYTE *der, DWORD cb, const CERT_CONTEXT *prev, bool *indexed)
+{
+    store_ref s = as_store(h);
+    context *p = as_ctx(prev);
+    uint64_t sh = 0;
+    if (!s || !subject_canon_hash(der, cb, &sh)) {
+        if (indexed) *indexed = false;
+        return nullptr;
+    }
+    if (indexed) *indexed = true;
+    context *e = find_cert_by_subj_rec(s.get(), sh, p, false);
+    if (p) ctx_release(p);
+    return e ? &e->pub.cert : nullptr;
 }
 /* the Root stores people manage (the registry's current-user, machine, group policy and enterprise Root
  * stores), unlike the host's CA bundle and AuthRoot, which stand for the roots Windows ships */

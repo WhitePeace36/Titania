@@ -201,6 +201,17 @@ struct md2_state {
     }
 };
 
+static std::atomic<EVP_MAC *> g_capi_hmac_mac { nullptr };
+static EVP_MAC *capi_hmac_mac()
+{
+    EVP_MAC *m = g_capi_hmac_mac.load(std::memory_order_acquire);
+    if (m) return m;
+    m = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    if (!m) return nullptr;
+    EVP_MAC *exp = nullptr;
+    if (!g_capi_hmac_mac.compare_exchange_strong(exp, m)) { EVP_MAC_free(m); m = exp; }
+    return m;
+}
 /* a hash or HMAC in progress */
 struct hasher {
     EVP_MD_CTX *md = nullptr; EVP_MAC_CTX *mac = nullptr; const EVP_MD *type = nullptr;
@@ -212,9 +223,9 @@ struct hasher {
     {
         type = t;
         if (!hmac) { md = EVP_MD_CTX_new(); return md && EVP_DigestInit_ex(md, t, NULL); }
-        EVP_MAC *m = EVP_MAC_fetch(NULL, "HMAC", NULL);
+        EVP_MAC *m = capi_hmac_mac();
         if (!m) return false;
-        mac = EVP_MAC_CTX_new(m); EVP_MAC_free(m);
+        mac = EVP_MAC_CTX_new(m);
         OSSL_PARAM p[2] = { OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)EVP_MD_get0_name(t), 0), OSSL_PARAM_construct_end() };
         static const unsigned char empty = 0;
         return mac && EVP_MAC_init(mac, klen ? (const unsigned char *)key : &empty, klen, p);
@@ -276,12 +287,15 @@ struct capi_obj {
 };
 /* a CSP handle; base: MS_DEF_PROV (40-bit RC2/RC4 by default); a key container unless CRYPT_VERIFYCONTEXT */
 uint64_t capi_prov_seq = 0;
+struct capi_hash;
 struct capi_prov : capi_obj {
     LONG handles = 1;               /* external handle refcount (Acquire/AddRef/Release), guarded by capi_live_lock */
     bool base = false, enhanced = false, is_dss = false;
     bool verify = true, vc = false /* CRYPT_VERIFYCONTEXT */, machine = false; DWORD type = 24; std::string container, name;
     EVP_PKEY *keys[3] = {}; bool exportable[3] = {};   /* AT_KEYEXCHANGE (1), AT_SIGNATURE (2) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    bool dead = false;
+    std::unordered_set<capi_hash *> live_hashes;       /* guarded by lock; each entry holds a refs++ on the hash */
     uint64_t id = __atomic_add_fetch(&capi_prov_seq, 1, __ATOMIC_RELAXED);
     capi_prov() { magic = CAPI_PROV_MAGIC; }
     ~capi_prov() {
@@ -305,8 +319,11 @@ struct capi_key : capi_obj {
     std::vector<unsigned char> client_random, server_random, master_secret;
     DWORD schannel_enc_alg = 0, schannel_enc_bits = 0, schannel_mac_alg = 0, schannel_mac_bits = 0;
     mutable tt::CallMutex lock;   /* obj_lock */
+    EVP_CIPHER_CTX *sym_ctx[2] = {};
+    int sym_slot[2] = { -1, -1 };
     uint64_t prov_id = 0;
     capi_key() { magic = CAPI_KEY_MAGIC; }
+    void invalidate_sym_ctx() { sym_slot[0] = sym_slot[1] = -1; }
     ~capi_key() {
         if (!key.empty()) OPENSSL_cleanse(key.data(), key.size());
         if (!salt.empty()) OPENSSL_cleanse(salt.data(), salt.size());
@@ -315,6 +332,8 @@ struct capi_key : capi_obj {
         if (!dh_g.empty()) OPENSSL_cleanse(dh_g.data(), dh_g.size());
         if (!master_secret.empty()) OPENSSL_cleanse(master_secret.data(), master_secret.size());
         OPENSSL_cleanse(S, sizeof S);
+        if (sym_ctx[0]) EVP_CIPHER_CTX_free(sym_ctx[0]);
+        if (sym_ctx[1]) EVP_CIPHER_CTX_free(sym_ctx[1]);
         if (pk) EVP_PKEY_free(pk);
     }
     capi_key *clone() const {
@@ -500,23 +519,24 @@ static WINAPI __attribute__((noinline)) BOOL capi_release_prov(ULONG_PTR hp, DWO
             dead = true;
         }
     }
-    std::vector<capi_obj *> dead_hashes;
     if (dead) {
-        for (CapiShard &sh : capi_shards) {
-            CryptoWrLock l(sh.lock);
-            if (!sh.set) continue;
-            for (auto it = sh.set->begin(); it != sh.set->end(); ) {
-                const capi_obj *o = (const capi_obj *)*it;
-                if (o->magic == CAPI_HASH_MAGIC && ((const capi_hash *)o)->prov == p) {
-                    dead_hashes.push_back((capi_obj *)o);
-                    it = sh.set->erase(it);
-                } else {
-                    ++it;
-                }
+        std::unordered_set<capi_hash *> orphaned;
+        {
+            tt::ScopedLock pl(p->lock);
+            p->dead = true;
+            orphaned.swap(p->live_hashes);
+        }
+        for (capi_hash *oh : orphaned) {
+            bool erased = false;
+            {
+                CapiShard &sh = capi_shard(oh);
+                CryptoWrLock l(sh.lock);
+                if (sh.set && sh.set->erase(oh) > 0) erased = true;
             }
+            if (erased) capi_put(oh);
+            capi_put(oh);
         }
     }
-    for (capi_obj *o : dead_hashes) capi_put(o);
     capi_put(p);
     return TRUE;
 }
@@ -536,6 +556,59 @@ static WINAPI __attribute__((noinline)) BOOL capi_destroy_key(ULONG_PTR hk, cons
     capi_put(k);
     return TRUE;
 }
+static BOOL capi_publish_hash_out(capi_hash *h, ULONG_PTR *out)
+{
+    if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    h->refs.fetch_add(1, std::memory_order_relaxed);
+    capi_ref<capi_hash> pin(h);
+    if (!capi_reg(h)) {
+        capi_put(h);
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    bool tracked = false, oom = false;
+    if (capi_prov *p = h->prov) {
+        tt::ScopedLock pl(p->lock);
+        if (!p->dead) {
+            if (!tt::try_hash_insert_probe(p->live_hashes)) {
+                oom = true;
+            } else {
+                h->refs.fetch_add(1, std::memory_order_relaxed);
+                p->live_hashes.insert(h);
+                tracked = true;
+            }
+        }
+    }
+    if (oom) {
+        bool owned = false;
+        {
+            CapiShard &sh = capi_shard(h);
+            CryptoWrLock l(sh.lock);
+            owned = sh.set && sh.set->erase(h) != 0;
+        }
+        if (owned) capi_put(h);
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    ULONG_PTR hv = (ULONG_PTR)h;
+    if (!tt_probe_poke_copy(out, &hv, sizeof hv)) {
+        bool owned = false;
+        {
+            CapiShard &sh = capi_shard(h);
+            CryptoWrLock l(sh.lock);
+            owned = sh.set && sh.set->erase(h) != 0;
+        }
+        bool untracked = false;
+        if (tracked) {
+            if (capi_prov *p = h->prov) {
+                tt::ScopedLock pl(p->lock);
+                untracked = p->live_hashes.erase(h) > 0;
+            }
+        }
+        if (untracked) capi_put(h);
+        if (owned) capi_put(h);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    return TRUE;
+}
 static WINAPI __attribute__((noinline)) BOOL capi_destroy_hash(ULONG_PTR hh, const uint64_t *req_prov_id)
 {
     if (!hh) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
@@ -549,6 +622,12 @@ static WINAPI __attribute__((noinline)) BOOL capi_destroy_hash(ULONG_PTR hh, con
         if (req_prov_id && h->prov_id != *req_prov_id) return fail(NTE_BAD_HASH);
         sh.set->erase(h);
     }
+    bool was_tracked = false;
+    if (capi_prov *p = h->prov) {
+        tt::ScopedLock pl(p->lock);
+        was_tracked = p->live_hashes.erase(h) > 0;
+    }
+    if (was_tracked) capi_put(h);
     capi_put(h);
     return TRUE;
 }
@@ -1095,10 +1174,10 @@ static bool capi_hash_finish(capi_hash *h)
             ok = oh.init_md2() && oh.update(opad.data(), opad.size()) && oh.update(h->h.value, h->h.vlen) && oh.finish();
             if (ok) { memcpy(h->h.value, oh.value, oh.vlen); out_len = oh.vlen; }
         } else {
-            EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+            EVP_MD_CTX *ctx = h->h.md ? h->h.md : EVP_MD_CTX_new();
             ok = ctx && EVP_DigestInit_ex(ctx, md, NULL) && EVP_DigestUpdate(ctx, opad.data(), opad.size()) &&
                  EVP_DigestUpdate(ctx, h->h.value, h->h.vlen) && EVP_DigestFinal_ex(ctx, h->h.value, &out_len);
-            EVP_MD_CTX_free(ctx);
+            if (ctx != h->h.md) EVP_MD_CTX_free(ctx);
         }
         OPENSSL_cleanse(opad.data(), opad.size());
         OPENSSL_cleanse(key_pad.data(), key_pad.size());
@@ -1132,7 +1211,7 @@ static bool tls1_p_hash(const char *md_name, const unsigned char *sec, size_t se
     static const unsigned char empty_byte = 0;
     const unsigned char *sec_p = sec ? sec : &empty_byte;
     const unsigned char *seed_p = seed ? seed : &empty_byte;
-    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC *mac = capi_hmac_mac();
     if (!mac) return false;
     OSSL_PARAM prm[2] = { OSSL_PARAM_construct_utf8_string("digest", (char *)md_name, 0), OSSL_PARAM_construct_end() };
     unsigned char A[EVP_MAX_MD_SIZE]; size_t alen = 0;
@@ -1160,7 +1239,6 @@ static bool tls1_p_hash(const char *md_name, const unsigned char *sec, size_t se
     }
     OPENSSL_cleanse(A, sizeof A);
     EVP_MAC_CTX_free(ctx);
-    EVP_MAC_free(mac);
     return ok;
 }
 static inline bool try_alloc_probe_local(size_t n) noexcept
@@ -1276,7 +1354,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_create_hash_ms(ULONG_PTR prov
     h->prov = pv.get();
     h->prov_id = pv->id;
     h->prov->refs.fetch_add(1, std::memory_order_relaxed);
-    return capi_publish_out(h, out);
+    return capi_publish_hash_out(h, out);
 }
 static WINAPI TT_NOSP BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
@@ -1471,7 +1549,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_duplicate_hash_ms(ULONG_PTR h
         std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.is_md2 = c->is_md2; n->h.md2 = c->md2; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
         delete c;
     }
-    return capi_publish_out(n, out);
+    return capi_publish_hash_out(n, out);
 }
 static WINAPI TT_NOSP BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
@@ -1568,38 +1646,35 @@ static void rc4_run(capi_key *k, BYTE *d, DWORD n)
         d[x] ^= k->S[(k->S[k->si] + k->S[k->sj]) & 255];
     }
 }
-static EVP_CIPHER *sym_cipher(const capi_key *k)
+static int capi_sym_slot(const capi_key *k, bool *rc2_cfb8)
 {
-    if (k->mode == 3) return nullptr;   /* CRYPT_MODE_OFB: rejected at SetKeyParam (ERROR_INTERNAL_ERROR) */
-    const char *n = nullptr;
-    bool ecb = (k->mode == 2 || k->mode == 4);
+    *rc2_cfb8 = false;
+    if (k->mode == 3) return -1;   /* CRYPT_MODE_OFB: rejected at SetKeyParam */
+    int m = (k->mode == 2) ? 0 : (k->mode == 4) ? 2 : 1;   /* 0=ECB, 1=CBC, 2=CFB8 */
     switch (k->algid) {
-    case CALG_RC2_: n = ecb ? "RC2-ECB" : "RC2-CBC"; break;
-    case CALG_DES_: n = ecb ? "DES-ECB" : "DES-CBC"; break;
-    case CALG_3DES_112_: n = ecb ? "DES-EDE-ECB" : "DES-EDE-CBC"; break;
-    case CALG_3DES_: n = ecb ? "DES-EDE3-ECB" : "DES-EDE3-CBC"; break;
-    case CALG_AES_128_: n = ecb ? "AES-128-ECB" : "AES-128-CBC"; break;
-    case CALG_AES_192_: n = ecb ? "AES-192-ECB" : "AES-192-CBC"; break;
-    case CALG_AES_256_: n = ecb ? "AES-256-ECB" : "AES-256-CBC"; break;
-    default: return nullptr;
+    case CALG_RC2_:
+        if (m == 2) { *rc2_cfb8 = true; return CS_RC2_ECB; }
+        return CS_RC2_ECB + m;
+    case CALG_DES_: return CS_DES_ECB + m;
+    case CALG_3DES_112_:
+    case CALG_3DES_: return CS_3DES_ECB + m;
+    case CALG_AES_128_: return (m == 0 ? CS_AES_ECB : m == 1 ? CS_AES_CBC : CS_AES_CFB8) + 0;
+    case CALG_AES_192_: return (m == 0 ? CS_AES_ECB : m == 1 ? CS_AES_CBC : CS_AES_CFB8) + 1;
+    case CALG_AES_256_: return (m == 0 ? CS_AES_ECB : m == 1 ? CS_AES_CBC : CS_AES_CFB8) + 2;
+    default: return -1;
     }
-    return cr::cipher_fetch(n);   /* single DES: the legacy provider's private library context (bug: loaded it into the global default context) */
 }
-/* whole blocks through the cipher with the key's chaining state */
-static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
+static EVP_CIPHER_CTX *capi_key_ctx(capi_key *k, int slot, bool c_enc)
 {
-    if (!n) return true;
-    unsigned bl = sym_block(k->algid);
-    EVP_CIPHER *c = sym_cipher(k);
-    if (!c) return false;
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    bool cfb = (k->mode == 4);
-    bool c_enc = cfb ? true : enc;
-    unsigned char last[16];
-    if (!enc && !cfb) memcpy(last, d + n - bl, bl);
-    int l = 0, l2 = 0;
-    bool ok = ctx != nullptr;
-    if (ok && k->algid == CALG_RC2_) {
+    int dir = c_enc ? 1 : 0;
+    EVP_CIPHER_CTX *&ctx = k->sym_ctx[dir];
+    if (ctx && k->sym_slot[dir] == slot) return ctx;
+    const EVP_CIPHER *c = cipher_at(slot);
+    if (!c) return nullptr;
+    if (!ctx && !(ctx = EVP_CIPHER_CTX_new())) return nullptr;
+    k->sym_slot[dir] = -1;
+    bool ok = false;
+    if (k->algid == CALG_RC2_) {
         std::vector<unsigned char> kk(k->key);
         kk.insert(kk.end(), k->salt.begin(), k->salt.end());
         if (kk.size() > 128) kk.resize(128);
@@ -1609,40 +1684,63 @@ static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
         ok = EVP_CipherInit_ex(ctx, c, NULL, NULL, NULL, c_enc) > 0 &&
              EVP_CIPHER_CTX_set_key_length(ctx, (int)kk.size()) > 0 &&
              EVP_CIPHER_CTX_set_params(ctx, prm) > 0 &&
-             EVP_CipherInit_ex(ctx, NULL, NULL, kk.data(), (k->mode == 2 || cfb) ? NULL : k->iv_cur, c_enc) > 0;
+             EVP_CipherInit_ex(ctx, NULL, NULL, kk.data(), NULL, c_enc) > 0;
         OPENSSL_cleanse(kk.data(), kk.size());
-    } else if (ok) {
-        ok = EVP_CipherInit_ex(ctx, c, NULL, k->key.data(), (k->mode == 2 || cfb) ? NULL : k->iv_cur, c_enc) > 0;
+    } else if (k->algid == CALG_3DES_112_) {
+        unsigned char k3[24];
+        memcpy(k3, k->key.data(), 16);
+        memcpy(k3 + 16, k->key.data(), 8);
+        ok = EVP_CipherInit_ex(ctx, c, NULL, k3, NULL, c_enc) > 0;
+        OPENSSL_cleanse(k3, sizeof k3);
+    } else {
+        ok = EVP_CipherInit_ex(ctx, c, NULL, k->key.data(), NULL, c_enc) > 0;
     }
     ok = ok && EVP_CIPHER_CTX_set_padding(ctx, 0) > 0;
-    if (ok && cfb) {
+    if (!ok) return nullptr;
+    k->sym_slot[dir] = slot;
+    return ctx;
+}
+/* whole blocks through the cipher with the key's chaining state */
+static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
+{
+    if (!n) return true;
+    unsigned bl = sym_block(k->algid);
+    bool rc2_cfb8 = false;
+    int slot = capi_sym_slot(k, &rc2_cfb8);
+    if (slot < 0) return false;
+    bool c_enc = rc2_cfb8 ? true : enc;
+    EVP_CIPHER_CTX *ctx = capi_key_ctx(k, slot, c_enc);
+    if (!ctx) return false;
+    if (rc2_cfb8) {
         for (DWORD i = 0; i < n; i++) {
             unsigned char ks[16];
             int l1 = 0;
-            if (EVP_CipherUpdate(ctx, ks, &l1, k->iv_cur, (int)bl) <= 0 || l1 != (int)bl) { ok = false; break; }
+            if (EVP_CipherUpdate(ctx, ks, &l1, k->iv_cur, (int)bl) <= 0 || l1 != (int)bl) return false;
             unsigned char ct = enc ? (unsigned char)(d[i] ^ ks[0]) : d[i];
             d[i] ^= ks[0];
             memmove(k->iv_cur, k->iv_cur + 1, bl - 1);
             k->iv_cur[bl - 1] = ct;
         }
-    } else {
-        constexpr DWORD kChunk = 0x40000000u; /* 1 GiB: <= INT_MAX and multiple of 8/16 block sizes */
-        uint64_t total = 0;
-        for (DWORD off = 0; ok && off < n;) {
-            DWORD step = (n - off > kChunk) ? kChunk : (n - off);
-            l = 0;
-            ok = EVP_CipherUpdate(ctx, d + total, &l, d + off, (int)step) > 0 && l >= 0;
-            if (ok) total += (uint64_t)l;
-            off += step;
-        }
-        if (ok) {
-            ok = EVP_CipherFinal_ex(ctx, d + total, &l2) > 0 && l2 >= 0;
-            if (ok) total += (uint64_t)l2;
-        }
-        ok = ok && total == (uint64_t)n;
-        if (ok && k->mode != 2) memcpy(k->iv_cur, enc ? d + n - bl : last, bl);
+        return true;
     }
-    EVP_CIPHER_CTX_free(ctx); EVP_CIPHER_free(c);
+    bool ok = true;
+    if (k->mode != 2) ok = EVP_CipherInit_ex(ctx, NULL, NULL, NULL, k->iv_cur, enc) > 0;
+    constexpr DWORD kChunk = 0x40000000u; /* 1 GiB: <= INT_MAX and multiple of 8/16 block sizes */
+    uint64_t total = 0;
+    for (DWORD off = 0; ok && off < n;) {
+        DWORD step = (n - off > kChunk) ? kChunk : (n - off);
+        int l = 0;
+        ok = EVP_CipherUpdate(ctx, d + total, &l, d + off, (int)step) > 0 && l >= 0;
+        if (ok) total += (uint64_t)l;
+        off += step;
+    }
+    if (ok) {
+        int l2 = 0;
+        ok = EVP_CipherFinal_ex(ctx, d + total, &l2) > 0 && l2 >= 0;
+        if (ok) total += (uint64_t)l2;
+    }
+    ok = ok && total == (uint64_t)n;
+    if (ok && k->mode != 2) ok = EVP_CIPHER_CTX_get_updated_iv(ctx, k->iv_cur, bl) > 0;
     return ok;
 }
 static void sym_reset(capi_key *k) { memcpy(k->iv_cur, k->iv, sizeof k->iv); k->rc4_ready = false; }
@@ -2038,6 +2136,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         k->dh_agreed = false;
         des_parity(k.get());
         memset(k->iv, 0, sizeof k->iv);
+        k->invalidate_sym_ctx();
         sym_reset(k.get());
         return TRUE;
     }
@@ -2083,7 +2182,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         if (!b) return fail(NTE_BAD_TYPE);
         if (m == 3 /* CRYPT_MODE_OFB */) return fail(k->is_dss ? NTE_BAD_DATA_ : 1359 /* ERROR_INTERNAL_ERROR */);
         if (m != 1 && m != 2 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, CFB */
-        k->mode = m; sym_reset(k.get()); return TRUE;
+        k->mode = m; k->invalidate_sym_ctx(); sym_reset(k.get()); return TRUE;
     }
     case 3: {
         if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
@@ -2093,6 +2192,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
     case 2: {   /* KP_SALT */
         if (k->enhanced) {
             k->salt.clear();
+            k->invalidate_sym_ctx();
             sym_reset(k.get());
             return TRUE;
         }
@@ -2103,6 +2203,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
             if (!tt_mem_readable(d, want)) return fail(ERROR_INVALID_PARAMETER);
             std::vector<unsigned char> staged(d, d + want);
             k->salt = std::move(staged);
+            k->invalidate_sym_ctx();
             sym_reset(k.get());
         }
         return TRUE;
@@ -2116,6 +2217,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         std::vector<unsigned char> staged;
         if (blob.cbData) staged.assign(blob.pbData, blob.pbData + blob.cbData);
         k->salt = std::move(staged);
+        k->invalidate_sym_ctx();
         sym_reset(k.get());
         return TRUE;
     }
@@ -2125,7 +2227,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_key_param_ms(ULONG_PTR kk
         DWORD eb = 0; memcpy(&eb, d, 4);
         if (eb < 1u || eb > 1024u) return fail(NTE_BAD_DATA_);
         if (k->base && eb > 40u) return fail(NTE_BAD_DATA_);
-        k->eff_bits = eb; sym_reset(k.get()); return TRUE;
+        k->eff_bits = eb; k->invalidate_sym_ctx(); sym_reset(k.get()); return TRUE;
     }
     default: return fail(NTE_BAD_TYPE);
     }

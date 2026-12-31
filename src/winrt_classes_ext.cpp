@@ -27,6 +27,7 @@
 #include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/rwlock.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
 static inline bool wr_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
@@ -20965,7 +20966,22 @@ static std::u16string xml_escape_text(const std::u16string &s, bool attr = false
 
 class XmlDomNodeImpl;
 static pthread_mutex_t g_xml_live_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_xml_dom_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_xml_lock_rw = PTHREAD_RWLOCK_INITIALIZER;
+struct XmlDomLock {
+    std::atomic<LONG> refs{1};
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool immortal = false;
+    explicit XmlDomLock(bool imm = false) : immortal(imm) {}
+    ~XmlDomLock() { pthread_mutex_destroy(&mu); }
+    void addref() { if (!immortal) refs.fetch_add(1, std::memory_order_relaxed); }
+    void release() { if (!immortal && refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
+    static XmlDomLock *create() {
+        auto *l = new (std::nothrow) XmlDomLock();
+        if (l) return l;
+        static XmlDomLock fb(true);
+        return &fb;
+    }
+};
 static std::unordered_map<const void *, XmlDomNodeImpl *> &xml_live_map()
 {
     using Map = std::unordered_map<const void *, XmlDomNodeImpl *>;
@@ -21121,7 +21137,111 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     std::vector<XmlDomNodeImpl *> attrs_;
     std::vector<XmlDomNodeImpl *> children_;
     XmlDomNodeImpl *parent_ = nullptr;
+    XmlDomLock *dom_lock_ = nullptr;
     bool registered_ = false;
+
+    static XmlDomLock *pin_node_lock(XmlDomNodeImpl *n)
+    {
+        tt::ScopedRdLock rl(g_xml_lock_rw);
+        XmlDomLock *l = __atomic_load_n(&n->dom_lock_, __ATOMIC_ACQUIRE);
+        if (l) l->addref();
+        return l;
+    }
+    struct LockGuard {
+        XmlDomLock *locks[4] = {};
+        int count = 0;
+        explicit LockGuard(XmlDomLock *dl)
+        {
+            if (dl) {
+                dl->addref();
+                tt_mutex_lock_ms(&dl->mu);
+                locks[count++] = dl;
+            }
+        }
+        explicit LockGuard(XmlDomNodeImpl *n)
+        {
+            if (!n) return;
+            for (;;) {
+                XmlDomLock *cand = pin_node_lock(n);
+                if (!cand) return;
+                tt_mutex_lock_ms(&cand->mu);
+                if (__atomic_load_n(&n->dom_lock_, __ATOMIC_ACQUIRE) == cand) {
+                    locks[count++] = cand;
+                    return;
+                }
+                tt_mutex_unlock_ms(&cand->mu);
+                cand->release();
+            }
+        }
+        LockGuard(XmlDomLock *dl, XmlDomNodeImpl *n1, XmlDomNodeImpl *n2 = nullptr, XmlDomNodeImpl *n3 = nullptr)
+        {
+            XmlDomNodeImpl *nodes[3] = { n1, n2, n3 };
+            for (;;) {
+                XmlDomLock *pinned[4] = {};
+                XmlDomLock *node_lks[3] = {};
+                int np = 0;
+                {
+                    tt::ScopedRdLock rl(g_xml_lock_rw);
+                    if (dl) { dl->addref(); pinned[np++] = dl; }
+                    for (int i = 0; i < 3; ++i) {
+                        if (nodes[i]) {
+                            XmlDomLock *l = __atomic_load_n(&nodes[i]->dom_lock_, __ATOMIC_ACQUIRE);
+                            if (l) { l->addref(); pinned[np++] = l; node_lks[i] = l; }
+                        }
+                    }
+                }
+                XmlDomLock *uniq[4] = {};
+                int nu = 0;
+                for (int i = 0; i < np; ++i) {
+                    bool dup = false;
+                    for (int j = 0; j < nu; ++j) if (uniq[j] == pinned[i]) { dup = true; break; }
+                    if (dup) pinned[i]->release();
+                    else uniq[nu++] = pinned[i];
+                }
+                for (int i = 0; i < nu; ++i)
+                    for (int j = i + 1; j < nu; ++j)
+                        if ((uintptr_t)uniq[j] < (uintptr_t)uniq[i]) std::swap(uniq[i], uniq[j]);
+                for (int i = 0; i < nu; ++i) tt_mutex_lock_ms(&uniq[i]->mu);
+                bool ok = true;
+                for (int i = 0; i < 3; ++i) {
+                    if (nodes[i] && __atomic_load_n(&nodes[i]->dom_lock_, __ATOMIC_ACQUIRE) != node_lks[i]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    for (int i = 0; i < nu; ++i) locks[count++] = uniq[i];
+                    return;
+                }
+                for (int i = nu - 1; i >= 0; --i) { tt_mutex_unlock_ms(&uniq[i]->mu); uniq[i]->release(); }
+            }
+        }
+        ~LockGuard()
+        {
+            for (int i = count - 1; i >= 0; --i) { tt_mutex_unlock_ms(&locks[i]->mu); locks[i]->release(); }
+        }
+        LockGuard(const LockGuard &) = delete;
+        LockGuard &operator=(const LockGuard &) = delete;
+    };
+    static void adopt_subtree_lock_locked(XmlDomNodeImpl *root, XmlDomLock *target, std::vector<XmlDomLock *> &old_locks)
+    {
+        if (!root || !target || root->dom_lock_ == target) return;
+        std::vector<XmlDomNodeImpl *> stk;
+        stk.push_back(root);
+        tt::ScopedWrLock wl(g_xml_lock_rw);
+        while (!stk.empty()) {
+            XmlDomNodeImpl *cur = stk.back();
+            stk.pop_back();
+            if (cur->dom_lock_ != target) {
+                target->addref();
+                XmlDomLock *old = cur->dom_lock_;
+                __atomic_store_n(&cur->dom_lock_, target, __ATOMIC_RELEASE);
+                if (old) old_locks.push_back(old);
+            }
+            for (auto *a : cur->attrs_) stk.push_back(a);
+            for (auto *c : cur->children_) stk.push_back(c);
+        }
+    }
 
     static void split_qname(const std::u16string &qn, std::u16string &pfx, std::u16string &loc)
     {
@@ -21145,7 +21265,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 outer->type_ == XMLNT_DocumentFragment || outer->type_ == XMLNT_EntityReference)
                 return S_OK;
             std::u16string val;
-            { tt::ScopedLock l(g_xml_dom_mu); val = outer->value_; }
+            { LockGuard l(outer); val = outer->value_; }
             return xml_box_string(val, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI put_NodeValue(tt::IInspectable *v) override
@@ -21157,21 +21277,21 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             tt::Box<std::u16string> s;
             if (!s) return E_OUTOFMEMORY;
             if (!xml_unbox_opt_string(v, *s)) return E_INVALIDARG;
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(*s); }
+            { LockGuard l(outer); outer->value_ = std::move(*s); }
             return S_OK;
         }
         HRESULT WINAPI get_NodeType(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = outer->type_; return S_OK; }
         HRESULT WINAPI get_NodeName(HSTRING *v) override
         {
             std::u16string n;
-            { tt::ScopedLock l(g_xml_dom_mu); n = outer->name_; }
+            { LockGuard l(outer); n = outer->name_; }
             return make_hstring_u16_out(n, v);
         }
         HRESULT WINAPI get_ParentNode(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
-            { tt::ScopedLock l(g_xml_dom_mu); if (outer->parent_) { outer->parent_->retain(); got = outer->parent_; } }
+            { LockGuard l(outer); if (outer->parent_) { outer->parent_->retain(); got = outer->parent_; } }
             if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
@@ -21180,7 +21300,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::vector<IXmlNode_dom_ *> snap;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                LockGuard l(outer);
                 snap.reserve(outer->children_.size());
                 for (auto *c : outer->children_) { c->retain(); snap.push_back(&c->node_); }
             }
@@ -21193,7 +21313,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
-            { tt::ScopedLock l(g_xml_dom_mu); if (!outer->children_.empty()) { outer->children_.front()->retain(); got = outer->children_.front(); } }
+            { LockGuard l(outer); if (!outer->children_.empty()) { outer->children_.front()->retain(); got = outer->children_.front(); } }
             if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
@@ -21201,7 +21321,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
-            { tt::ScopedLock l(g_xml_dom_mu); if (!outer->children_.empty()) { outer->children_.back()->retain(); got = outer->children_.back(); } }
+            { LockGuard l(outer); if (!outer->children_.empty()) { outer->children_.back()->retain(); got = outer->children_.back(); } }
             if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
@@ -21210,7 +21330,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                LockGuard l(outer);
                 if (outer->parent_) {
                     const auto &sibs = outer->parent_->children_;
                     for (size_t i = 1; i < sibs.size(); ++i) {
@@ -21226,7 +21346,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                LockGuard l(outer);
                 if (outer->parent_) {
                     const auto &sibs = outer->parent_->children_;
                     for (size_t i = 0; i + 1 < sibs.size(); ++i) {
@@ -21242,7 +21362,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
             uint8_t has = 0;
-            { tt::ScopedLock l(g_xml_dom_mu); has = (!outer->children_.empty()) ? 1 : 0; }
+            { LockGuard l(outer); has = (!outer->children_.empty()) ? 1 : 0; }
             *v = has;
             return S_OK;
         }
@@ -21259,12 +21379,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 if (!rc) { nc->Release(); return E_INVALIDARG; }
             }
             std::vector<XmlDomNodeImpl *> to_rel;
+            std::vector<XmlDomLock *> old_locks;
             IXmlNode_dom_ *out_node = nullptr;
             HRESULT hr = E_FAIL;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
-                hr = outer->insert_before_locked(nc, rc, &out_node, to_rel);
+                LockGuard l(nullptr, outer, nc, rc);
+                hr = outer->insert_before_locked(nc, rc, &out_node, to_rel, old_locks);
             }
+            for (auto *ol : old_locks) ol->release();
             for (auto *p : to_rel) p->Release();
             if (rc) rc->Release();
             nc->Release();
@@ -21282,12 +21404,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             XmlDomNodeImpl *oc = XmlDomNodeImpl::acquire_iface(oldChild);
             if (!nc || !oc) { if (nc) nc->Release(); if (oc) oc->Release(); return E_INVALIDARG; }
             std::vector<XmlDomNodeImpl *> to_rel;
+            std::vector<XmlDomLock *> old_locks;
             IXmlNode_dom_ *out_node = nullptr;
             HRESULT hr = E_FAIL;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
-                hr = outer->replace_child_locked(nc, oc, &out_node, to_rel);
+                LockGuard l(nullptr, outer, nc, oc);
+                hr = outer->replace_child_locked(nc, oc, &out_node, to_rel, old_locks);
             }
+            for (auto *ol : old_locks) ol->release();
             for (auto *p : to_rel) p->Release();
             oc->Release();
             nc->Release();
@@ -21306,7 +21430,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             IXmlNode_dom_ *out_node = nullptr;
             HRESULT hr = E_FAIL;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                LockGuard l(nullptr, outer, oc);
                 hr = outer->remove_child_locked(oc, &out_node);
             }
             oc->Release();
@@ -21326,8 +21450,8 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             std::vector<XmlDomNodeImpl *> to_rel;
             XmlDomNodeImpl *cl = nullptr;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
-                cl = outer->clone_impl_locked(deep != 0, 0, to_rel);
+                LockGuard l(outer);
+                cl = outer->clone_impl_locked(deep != 0, 0, to_rel, outer->dom_lock_);
             }
             for (auto *p : to_rel) p->Release();
             if (!cl) return E_OUTOFMEMORY;
@@ -21338,7 +21462,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string ns;
-            { tt::ScopedLock l(g_xml_dom_mu); ns = outer->ns_uri_; }
+            { LockGuard l(outer); ns = outer->ns_uri_; }
             if (ns.empty()) return S_OK;
             return xml_box_string(ns, v) ? S_OK : E_OUTOFMEMORY;
         }
@@ -21347,14 +21471,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (outer->type_ != XMLNT_Element && outer->type_ != XMLNT_Attribute) return S_OK;
             std::u16string pfx, loc;
-            { tt::ScopedLock l(g_xml_dom_mu); split_qname(outer->name_, pfx, loc); }
+            { LockGuard l(outer); split_qname(outer->name_, pfx, loc); }
             return xml_box_string(loc, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI get_Prefix(tt::IInspectable **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string pfx;
-            { tt::ScopedLock l(g_xml_dom_mu); pfx = outer->prefix_; }
+            { LockGuard l(outer); pfx = outer->prefix_; }
             if (pfx.empty()) return S_OK;
             return xml_box_string(pfx, v) ? S_OK : E_OUTOFMEMORY;
         }
@@ -21367,7 +21491,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!pfx) return E_OUTOFMEMORY;
             if (!xml_unbox_opt_string(v, *pfx)) return E_INVALIDARG;
             std::u16string old_p, loc;
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(outer);
             split_qname(outer->name_, old_p, loc);
             outer->prefix_ = *pfx;
             outer->name_ = pfx->empty() ? loc : (*pfx + u":" + loc);
@@ -21386,13 +21510,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetXml(HSTRING *outer_xml) override
         {
             std::u16string xml;
-            { tt::ScopedLock l(g_xml_dom_mu); xml = outer->serialize_xml_locked(); }
+            { LockGuard l(outer); xml = outer->serialize_xml_locked(); }
             return make_hstring_u16_out(xml, outer_xml);
         }
         HRESULT WINAPI get_InnerText(HSTRING *value) override
         {
             std::u16string txt;
-            { tt::ScopedLock l(g_xml_dom_mu); txt = outer->collect_inner_text_locked(); }
+            { LockGuard l(outer); txt = outer->collect_inner_text_locked(); }
             return make_hstring_u16_out(txt, value);
         }
         HRESULT WINAPI put_InnerText(HSTRING value) override
@@ -21400,14 +21524,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
             if (outer->type_ == XMLNT_Element || outer->type_ == XMLNT_DocumentFragment) {
-                XmlDomNodeImpl *tn = nullptr;
-                if (!s.empty()) {
-                    tn = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s));
-                    if (!tn) return E_OUTOFMEMORY;
-                }
                 std::vector<XmlDomNodeImpl *> to_rel;
                 {
-                    tt::ScopedLock l(g_xml_dom_mu);
+                    LockGuard l(outer);
+                    XmlDomNodeImpl *tn = nullptr;
+                    if (!s.empty()) {
+                        tn = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s), {}, outer->dom_lock_);
+                        if (!tn) return E_OUTOFMEMORY;
+                    }
                     to_rel.swap(outer->children_);
                     for (auto *c : to_rel) c->parent_ = nullptr;
                     if (tn) outer->add_child_locked(tn);
@@ -21415,7 +21539,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 for (auto *c : to_rel) c->Release();
                 return S_OK;
             }
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            { LockGuard l(outer); outer->value_ = std::move(s); }
             return S_OK;
         }
     } ser_;
@@ -21431,21 +21555,21 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Name(HSTRING *v) override
         {
             std::u16string n;
-            { tt::ScopedLock l(g_xml_dom_mu); n = outer->name_; }
+            { LockGuard l(outer); n = outer->name_; }
             return make_hstring_u16_out(n, v);
         }
         HRESULT WINAPI get_Specified(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
         HRESULT WINAPI get_Value(HSTRING *v) override
         {
             std::u16string s;
-            { tt::ScopedLock l(g_xml_dom_mu); s = outer->value_; }
+            { LockGuard l(outer); s = outer->value_; }
             return make_hstring_u16_out(s, v);
         }
         HRESULT WINAPI put_Value(HSTRING v) override
         {
             std::u16string s;
             if (!read_hstring_u16(v, s)) return E_INVALIDARG;
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            { LockGuard l(outer); outer->value_ = std::move(s); }
             return S_OK;
         }
     } attr_;
@@ -21461,21 +21585,21 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Data(HSTRING *v) override
         {
             std::u16string s;
-            { tt::ScopedLock l(g_xml_dom_mu); s = outer->value_; }
+            { LockGuard l(outer); s = outer->value_; }
             return make_hstring_u16_out(s, v);
         }
         HRESULT WINAPI put_Data(HSTRING v) override
         {
             std::u16string s;
             if (!read_hstring_u16(v, s)) return E_INVALIDARG;
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            { LockGuard l(outer); outer->value_ = std::move(s); }
             return S_OK;
         }
         HRESULT WINAPI get_Length(uint32_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
             uint32_t n = 0;
-            { tt::ScopedLock l(g_xml_dom_mu); n = (uint32_t)outer->value_.size(); }
+            { LockGuard l(outer); n = (uint32_t)outer->value_.size(); }
             *v = n;
             return S_OK;
         }
@@ -21484,7 +21608,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string sub;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                LockGuard l(outer);
                 if (off > outer->value_.size()) return E_INVALIDARG;
                 sub = outer->value_.substr(off, cnt);
             }
@@ -21494,21 +21618,21 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             std::u16string s;
             if (!read_hstring_u16(d, s)) return E_INVALIDARG;
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ += s; }
+            { LockGuard l(outer); outer->value_ += s; }
             return S_OK;
         }
         HRESULT WINAPI InsertData(uint32_t off, HSTRING d) override
         {
             std::u16string s;
             if (!read_hstring_u16(d, s)) return E_INVALIDARG;
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(outer);
             if (off > outer->value_.size()) return E_INVALIDARG;
             outer->value_.insert(off, s);
             return S_OK;
         }
         HRESULT WINAPI DeleteData(uint32_t off, uint32_t cnt) override
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(outer);
             if (off > outer->value_.size()) return E_INVALIDARG;
             outer->value_.erase(off, cnt);
             return S_OK;
@@ -21517,7 +21641,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             std::u16string s;
             if (!read_hstring_u16(d, s)) return E_INVALIDARG;
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(outer);
             if (off > outer->value_.size()) return E_INVALIDARG;
             outer->value_.replace(off, cnt, s);
             return S_OK;
@@ -21537,10 +21661,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)second)) return E_POINTER;
             XmlDomNodeImpl *nt = nullptr;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                LockGuard l(outer);
                 if (off > outer->value_.size()) return E_INVALIDARG;
                 std::u16string tail = outer->value_.substr(off);
-                nt = XmlDomNodeImpl::make(outer->type_, outer->name_, std::move(tail));
+                nt = XmlDomNodeImpl::make(outer->type_, outer->name_, std::move(tail), {}, outer->dom_lock_);
                 if (!nt) return E_OUTOFMEMORY;
                 outer->value_.resize(off);
                 if (outer->parent_) {
@@ -21566,20 +21690,20 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Target(HSTRING *v) override
         {
             std::u16string n;
-            { tt::ScopedLock l(g_xml_dom_mu); n = outer->name_; }
+            { LockGuard l(outer); n = outer->name_; }
             return make_hstring_u16_out(n, v);
         }
         HRESULT WINAPI get_Data(HSTRING *v) override
         {
             std::u16string s;
-            { tt::ScopedLock l(g_xml_dom_mu); s = outer->value_; }
+            { LockGuard l(outer); s = outer->value_; }
             return make_hstring_u16_out(s, v);
         }
         HRESULT WINAPI put_Data(HSTRING v) override
         {
             std::u16string s;
             if (!read_hstring_u16(v, s)) return E_INVALIDARG;
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            { LockGuard l(outer); outer->value_ = std::move(s); }
             return S_OK;
         }
     } pi_;
@@ -21637,7 +21761,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         unregister_live();
         std::vector<XmlDomNodeImpl *> stack;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(this);
             for (auto *a : attrs_) { a->parent_ = nullptr; stack.push_back(a); }
             attrs_.clear();
             for (auto *c : children_) { c->parent_ = nullptr; stack.push_back(c); }
@@ -21649,7 +21773,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (__atomic_sub_fetch(&cur->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
                 cur->unregister_live();
                 {
-                    tt::ScopedLock l(g_xml_dom_mu);
+                    LockGuard l(cur);
                     for (auto *a : cur->attrs_) { a->parent_ = nullptr; stack.push_back(a); }
                     cur->attrs_.clear();
                     for (auto *c : cur->children_) { c->parent_ = nullptr; stack.push_back(c); }
@@ -21658,10 +21782,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 delete cur;
             }
         }
+        if (dom_lock_) dom_lock_->release();
     }
-    XmlDomNodeImpl(int32_t t, std::u16string name, std::u16string value, std::u16string ns)
+    XmlDomNodeImpl(int32_t t, std::u16string name, std::u16string value, std::u16string ns, XmlDomLock *lk = nullptr)
         : type_(t), name_(std::move(name)), value_(std::move(value)), ns_uri_(std::move(ns))
     {
+        if (lk) { lk->addref(); dom_lock_ = lk; }
+        else dom_lock_ = XmlDomLock::create();
         if (t == XMLNT_Element || t == XMLNT_Attribute) {
             std::u16string loc;
             split_qname(name_, prefix_, loc);
@@ -21675,7 +21802,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         return false;
     }
     HRESULT insert_before_locked(XmlDomNodeImpl *nc, XmlDomNodeImpl *rc, IXmlNode_dom_ **o,
-                                 std::vector<XmlDomNodeImpl *> &to_rel)
+                                 std::vector<XmlDomNodeImpl *> &to_rel, std::vector<XmlDomLock *> &old_locks)
     {
         if (type_ != XMLNT_Element && type_ != XMLNT_DocumentFragment) return E_FAIL;
         if (nc->type_ == XMLNT_Attribute || nc->type_ == XMLNT_Document || is_ancestor_or_self_locked(nc))
@@ -21695,7 +21822,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                     return E_OUTOFMEMORY;
                 std::vector<XmlDomNodeImpl *> moved;
                 moved.swap(nc->children_);
-                for (auto *c : moved) c->parent_ = this;
+                for (auto *c : moved) {
+                    adopt_subtree_lock_locked(c, dom_lock_, old_locks);
+                    c->parent_ = this;
+                }
                 children_.insert(children_.begin() + (ptrdiff_t)idx, moved.begin(), moved.end());
             }
             nc->retain();
@@ -21709,6 +21839,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 return E_OUTOFMEMORY;
         }
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
+        adopt_subtree_lock_locked(nc, dom_lock_, old_locks);
         if (rc) pos = std::find(children_.begin(), children_.end(), rc);
         else pos = children_.end();
         nc->retain();
@@ -21719,7 +21850,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         return S_OK;
     }
     HRESULT replace_child_locked(XmlDomNodeImpl *nc, XmlDomNodeImpl *oc, IXmlNode_dom_ **o,
-                                 std::vector<XmlDomNodeImpl *> &to_rel)
+                                 std::vector<XmlDomNodeImpl *> &to_rel, std::vector<XmlDomLock *> &old_locks)
     {
         if (type_ != XMLNT_Element && type_ != XMLNT_DocumentFragment) return E_FAIL;
         if (nc->type_ == XMLNT_Attribute || nc->type_ == XMLNT_Document || is_ancestor_or_self_locked(nc))
@@ -21740,7 +21871,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             size_t idx = (size_t)(pos - children_.begin());
             std::vector<XmlDomNodeImpl *> moved;
             moved.swap(nc->children_);
-            for (auto *c : moved) c->parent_ = this;
+            for (auto *c : moved) {
+                adopt_subtree_lock_locked(c, dom_lock_, old_locks);
+                c->parent_ = this;
+            }
             if (moved.empty()) {
                 children_.erase(children_.begin() + (ptrdiff_t)idx);
             } else {
@@ -21749,6 +21883,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                     children_.insert(children_.begin() + (ptrdiff_t)(idx + 1u), moved.begin() + 1, moved.end());
             }
         } else {
+            adopt_subtree_lock_locked(nc, dom_lock_, old_locks);
             nc->retain();
             nc->parent_ = this;
             *pos = nc;
@@ -21766,9 +21901,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         return S_OK;
     }
 public:
-    static XmlDomNodeImpl *make(int32_t t, std::u16string name, std::u16string value = {}, std::u16string ns = {})
+    using DomLockGuard = LockGuard;
+    static void adopt_subtree(XmlDomNodeImpl *root, XmlDomLock *target, std::vector<XmlDomLock *> &old_locks)
     {
-        auto *n = new (std::nothrow) XmlDomNodeImpl(t, std::move(name), std::move(value), std::move(ns));
+        adopt_subtree_lock_locked(root, target, old_locks);
+    }
+    static XmlDomNodeImpl *make(int32_t t, std::u16string name, std::u16string value = {}, std::u16string ns = {}, XmlDomLock *lk = nullptr)
+    {
+        auto *n = new (std::nothrow) XmlDomNodeImpl(t, std::move(name), std::move(value), std::move(ns), lk);
         if (n) n->register_live();
         return n;
     }
@@ -21791,20 +21931,21 @@ public:
         parent_ = nullptr;
         return nullptr;
     }
-    XmlDomNodeImpl *clone_impl_locked(bool deep, int depth, std::vector<XmlDomNodeImpl *> &to_rel) const
+    XmlDomNodeImpl *clone_impl_locked(bool deep, int depth, std::vector<XmlDomNodeImpl *> &to_rel, XmlDomLock *target_lock = nullptr) const
     {
         if (tt_stack_ends(32768)) return nullptr;
-        auto *c = make(type_, name_, value_, ns_uri_);
+        XmlDomLock *lk = target_lock ? target_lock : dom_lock_;
+        auto *c = make(type_, name_, value_, ns_uri_, lk);
         if (!c) return nullptr;
         c->prefix_ = prefix_;
         for (auto *a : attrs_) {
-            auto *ac = a->clone_impl_locked(true, depth + 1, to_rel);
+            auto *ac = a->clone_impl_locked(true, depth + 1, to_rel, lk);
             if (!ac) { to_rel.push_back(c); return nullptr; }
             c->attrs_.push_back(ac);
         }
         if (deep) {
             for (auto *ch : children_) {
-                auto *cc = ch->clone_impl_locked(true, depth + 1, to_rel);
+                auto *cc = ch->clone_impl_locked(true, depth + 1, to_rel, lk);
                 if (!cc) { to_rel.push_back(c); return nullptr; }
                 c->add_child_locked(cc);
             }
@@ -21827,7 +21968,7 @@ public:
         if (!children_.empty() && children_.back()->type_ == XMLNT_Text) {
             children_.back()->value_ += t;
         } else {
-            auto *tn = make(XMLNT_Text, u"#text", t);
+            auto *tn = make(XMLNT_Text, u"#text", t, {}, dom_lock_);
             if (tn) add_child_locked(tn);
         }
     }
@@ -21840,7 +21981,7 @@ public:
                 return;
             }
         }
-        auto *a = make(XMLNT_Attribute, std::move(k), std::move(v), std::move(ns));
+        auto *a = make(XMLNT_Attribute, std::move(k), std::move(v), std::move(ns), dom_lock_);
         if (a) attrs_.push_back(a);
     }
     void add_child_locked(XmlDomNodeImpl *c) { c->parent_ = this; children_.push_back(c); }
@@ -21867,50 +22008,67 @@ public:
         }
         return nullptr;
     }
-    std::u16string collect_inner_text_locked(int depth = 0) const
+    void collect_inner_text_into_locked(std::u16string &out, int depth = 0) const
     {
-        if (tt_stack_ends(32768)) return {};
+        if (tt_stack_ends(32768)) return;
         if (type_ == XMLNT_Text || type_ == XMLNT_DataSection || type_ == XMLNT_Comment ||
-            type_ == XMLNT_ProcessingInstruction || type_ == XMLNT_Attribute) return value_;
-        std::u16string r;
+            type_ == XMLNT_ProcessingInstruction || type_ == XMLNT_Attribute) {
+            out += value_;
+            return;
+        }
         for (auto *c : children_) {
             if (c->type_ == XMLNT_Text || c->type_ == XMLNT_DataSection || c->type_ == XMLNT_Element || c->type_ == XMLNT_DocumentFragment)
-                r += c->collect_inner_text_locked(depth + 1);
+                c->collect_inner_text_into_locked(out, depth + 1);
         }
-        return r;
     }
-    std::u16string serialize_xml_locked(int depth = 0) const
+    std::u16string collect_inner_text_locked() const
     {
-        if (tt_stack_ends(32768)) return {};
+        std::u16string out;
+        collect_inner_text_into_locked(out, 0);
+        return out;
+    }
+    void serialize_xml_into_locked(std::u16string &out, int depth = 0) const
+    {
+        if (tt_stack_ends(32768)) return;
         switch (type_) {
-        case XMLNT_Text: return xml_escape_text(value_);
-        case XMLNT_DataSection: return u"<![CDATA[" + value_ + u"]]>";
-        case XMLNT_Comment: return u"<!--" + value_ + u"-->";
-        case XMLNT_ProcessingInstruction: return u"<?" + name_ + (value_.empty() ? u"" : (u" " + value_)) + u"?>";
-        case XMLNT_EntityReference: return u"&" + name_ + u";";
-        case XMLNT_Attribute: return name_ + u"=\"" + xml_escape_text(value_, true) + u"\"";
-        case XMLNT_DocumentFragment: {
-            std::u16string r;
-            for (auto *c : children_) r += c->serialize_xml_locked(depth + 1);
-            return r;
+        case XMLNT_Text: out += xml_escape_text(value_); return;
+        case XMLNT_DataSection: out += u"<![CDATA["; out += value_; out += u"]]>"; return;
+        case XMLNT_Comment: out += u"<!--"; out += value_; out += u"-->"; return;
+        case XMLNT_ProcessingInstruction:
+            out += u"<?"; out += name_;
+            if (!value_.empty()) { out += u' '; out += value_; }
+            out += u"?>";
+            return;
+        case XMLNT_EntityReference: out += u'&'; out += name_; out += u';'; return;
+        case XMLNT_Attribute: out += name_; out += u"=\""; out += xml_escape_text(value_, true); out += u'"'; return;
+        case XMLNT_DocumentFragment:
+            for (auto *c : children_) c->serialize_xml_into_locked(out, depth + 1);
+            return;
+        default:
+            out += u'<'; out += name_;
+            for (auto *a : attrs_) {
+                out += u' '; out += a->name_; out += u"=\""; out += xml_escape_text(a->value_, true); out += u'"';
+            }
+            if (children_.empty()) { out += u" />"; return; }
+            out += u'>';
+            for (auto *c : children_) c->serialize_xml_into_locked(out, depth + 1);
+            out += u"</"; out += name_; out += u'>';
+            return;
         }
-        default: {
-            std::u16string s = u"<" + name_;
-            for (auto *a : attrs_) s += u" " + a->name_ + u"=\"" + xml_escape_text(a->value_, true) + u"\"";
-            if (children_.empty()) { s += u" />"; return s; }
-            s += u">";
-            for (auto *c : children_) s += c->serialize_xml_locked(depth + 1);
-            s += u"</" + name_ + u">";
-            return s;
-        }
-        }
+    }
+    std::u16string serialize_xml_locked() const
+    {
+        std::u16string out;
+        serialize_xml_into_locked(out, 0);
+        return out;
     }
     const std::vector<XmlDomNodeImpl *> &attr_vec() const { return attrs_; }
     std::vector<XmlDomNodeImpl *> &attr_vec() { return attrs_; }
-    HRESULT set_attr_node_locked(XmlDomNodeImpl *na, bool by_ns, XmlDomNodeImpl **prev_out)
+    HRESULT set_attr_node_locked(XmlDomNodeImpl *na, bool by_ns, XmlDomNodeImpl **prev_out, std::vector<XmlDomLock *> &old_locks)
     {
         *prev_out = nullptr;
         if (!na || na->type_ != XMLNT_Attribute) return E_INVALIDARG;
+        adopt_subtree_lock_locked(na, dom_lock_, old_locks);
         std::u16string loc = na->local_name();
         for (size_t i = 0; i < attrs_.size(); ++i) {
             bool match = by_ns ? (attrs_[i]->ns_uri_ == na->ns_uri_ && attrs_[i]->local_name() == loc)
@@ -22006,7 +22164,7 @@ public:
     HRESULT WINAPI get_TagName(HSTRING *v) override
     {
         std::u16string n;
-        { tt::ScopedLock l(g_xml_dom_mu); n = name_; }
+        { LockGuard l(this); n = name_; }
         return make_hstring_u16_out(n, v);
     }
     HRESULT WINAPI GetAttribute(HSTRING name, HSTRING *v) override
@@ -22015,7 +22173,7 @@ public:
         std::u16string k, val;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(this);
             for (auto *a : attrs_) if (a->name_ == k) { val = a->value_; break; }
         }
         return make_hstring_u16_out(val, v);
@@ -22024,7 +22182,7 @@ public:
     {
         std::u16string k, v;
         if (!name || !read_hstring_u16(name, k) || k.empty() || !read_hstring_u16(val, v)) return E_INVALIDARG;
-        { tt::ScopedLock l(g_xml_dom_mu); set_attr_locked(std::move(k), std::move(v)); }
+        { LockGuard l(this); set_attr_locked(std::move(k), std::move(v)); }
         return S_OK;
     }
     HRESULT WINAPI RemoveAttribute(HSTRING name) override
@@ -22032,7 +22190,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *rem = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); remove_attr_by_name_locked(k, false, {}, &rem); }
+        { LockGuard l(this); remove_attr_by_name_locked(k, false, {}, &rem); }
         if (rem) rem->Release();
         return S_OK;
     }
@@ -22043,7 +22201,7 @@ public:
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *got = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(this);
             for (auto *a : attrs_) {
                 if (a->name_ == k) { a->retain(); got = a; break; }
             }
@@ -22058,8 +22216,10 @@ public:
         XmlDomNodeImpl *na = acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *prev = nullptr;
+        std::vector<XmlDomLock *> old_locks;
         HRESULT hr = E_FAIL;
-        { tt::ScopedLock l(g_xml_dom_mu); hr = set_attr_node_locked(na, false, &prev); }
+        { LockGuard l(nullptr, this, na); hr = set_attr_node_locked(na, false, &prev, old_locks); }
+        for (auto *ol : old_locks) ol->release();
         na->Release();
         if (hr >= 0 && prev) *o = prev->as_attr();
         return hr;
@@ -22072,7 +22232,7 @@ public:
         if (!na) return E_INVALIDARG;
         bool found = false;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(this);
             for (auto it = attrs_.begin(); it != attrs_.end(); ++it) {
                 if (*it == na) { attrs_.erase(it); found = true; break; }
             }
@@ -22088,7 +22248,7 @@ public:
         std::u16string t;
         if (!tag || !read_hstring_u16(tag, t) || t.empty()) return E_INVALIDARG;
         std::vector<IXmlNode_dom_ *> found;
-        { tt::ScopedLock l(g_xml_dom_mu); collect_by_tag_locked(t, found, false); }
+        { LockGuard l(this); collect_by_tag_locked(t, found, false); }
         auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(found));
         if (!list) { for (auto *n : found) n->Release(); return E_OUTOFMEMORY; }
         *o = list;
@@ -22103,7 +22263,7 @@ public:
         std::u16string k, v;
         if (!qname || !read_hstring_u16(qname, k) || k.empty() || !read_hstring_u16(val, v))
             return E_INVALIDARG;
-        { tt::ScopedLock l(g_xml_dom_mu); set_attr_locked(std::move(k), std::move(v), std::move(*ns_s)); }
+        { LockGuard l(this); set_attr_locked(std::move(k), std::move(v), std::move(*ns_s)); }
         return S_OK;
     }
     HRESULT WINAPI GetAttributeNS(tt::IInspectable *ns, HSTRING loc, HSTRING *o) override
@@ -22116,7 +22276,7 @@ public:
         std::u16string k, val;
         if (!read_hstring_u16(loc, k)) return E_INVALIDARG;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(this);
             for (auto *a : attrs_) {
                 if (a->ns_uri_ == *ns_s && a->local_name() == k) { val = a->value_; break; }
             }
@@ -22136,7 +22296,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(loc, k)) return E_INVALIDARG;
         XmlDomNodeImpl *rem = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); remove_attr_by_name_locked(k, true, *ns_s, &rem); }
+        { LockGuard l(this); remove_attr_by_name_locked(k, true, *ns_s, &rem); }
         if (rem) rem->Release();
         return S_OK;
     }
@@ -22147,8 +22307,10 @@ public:
         XmlDomNodeImpl *na = acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *prev = nullptr;
+        std::vector<XmlDomLock *> old_locks;
         HRESULT hr = E_FAIL;
-        { tt::ScopedLock l(g_xml_dom_mu); hr = set_attr_node_locked(na, true, &prev); }
+        { LockGuard l(nullptr, this, na); hr = set_attr_node_locked(na, true, &prev, old_locks); }
+        for (auto *ol : old_locks) ol->release();
         na->Release();
         if (hr >= 0 && prev && !wr_poke(o, static_cast<tt::IInspectable *>(prev->as_attr()))) {
             prev->Release();
@@ -22167,7 +22329,7 @@ public:
         if (!read_hstring_u16(loc, k)) return E_INVALIDARG;
         XmlDomNodeImpl *got = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            LockGuard l(this);
             for (auto *a : attrs_) {
                 if (a->ns_uri_ == *ns_s && a->local_name() == k) { a->retain(); got = a; break; }
             }
@@ -22201,7 +22363,7 @@ public:
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
         uint32_t n = 0;
-        { tt::ScopedLock l(g_xml_dom_mu); n = (uint32_t)owner_->attr_vec().size(); }
+        { XmlDomNodeImpl::DomLockGuard l(owner_); n = (uint32_t)owner_->attr_vec().size(); }
         *v = n;
         return S_OK;
     }
@@ -22210,7 +22372,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         XmlDomNodeImpl *got = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            XmlDomNodeImpl::DomLockGuard l(owner_);
             const auto &av = owner_->attr_vec();
             if (idx < av.size()) { av[idx]->retain(); got = av[idx]; }
         }
@@ -22224,7 +22386,7 @@ public:
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *got = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            XmlDomNodeImpl::DomLockGuard l(owner_);
             for (auto *a : owner_->attr_vec()) {
                 if (a->node_name() == k) { a->retain(); got = a; break; }
             }
@@ -22239,8 +22401,10 @@ public:
         XmlDomNodeImpl *na = XmlDomNodeImpl::acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
+        std::vector<XmlDomLock *> old_locks;
         HRESULT hr = E_FAIL;
-        { tt::ScopedLock l(g_xml_dom_mu); hr = owner_->set_attr_node_locked(na, false, &p); }
+        { XmlDomNodeImpl::DomLockGuard l(nullptr, owner_, na); hr = owner_->set_attr_node_locked(na, false, &p, old_locks); }
+        for (auto *ol : old_locks) ol->release();
         na->Release();
         if (hr >= 0 && p) *prev = p->as_node();
         return hr;
@@ -22251,7 +22415,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); owner_->remove_attr_by_name_locked(k, false, {}, &p); }
+        { XmlDomNodeImpl::DomLockGuard l(owner_); owner_->remove_attr_by_name_locked(k, false, {}, &p); }
         if (p) *prev = p->as_node();
         return S_OK;
     }
@@ -22266,7 +22430,7 @@ public:
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *got = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            XmlDomNodeImpl::DomLockGuard l(owner_);
             for (auto *a : owner_->attr_vec()) {
                 if (a->node_ns() == *ns_s && a->local_name() == k) { a->retain(); got = a; break; }
             }
@@ -22284,7 +22448,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); owner_->remove_attr_by_name_locked(k, true, *ns_s, &p); }
+        { XmlDomNodeImpl::DomLockGuard l(owner_); owner_->remove_attr_by_name_locked(k, true, *ns_s, &p); }
         if (p && !wr_poke(prev, p->as_node())) { p->Release(); return E_POINTER; }
         return S_OK;
     }
@@ -22295,8 +22459,10 @@ public:
         XmlDomNodeImpl *na = XmlDomNodeImpl::acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
+        std::vector<XmlDomLock *> old_locks;
         HRESULT hr = E_FAIL;
-        { tt::ScopedLock l(g_xml_dom_mu); hr = owner_->set_attr_node_locked(na, true, &p); }
+        { XmlDomNodeImpl::DomLockGuard l(nullptr, owner_, na); hr = owner_->set_attr_node_locked(na, true, &p, old_locks); }
+        for (auto *ol : old_locks) ol->release();
         na->Release();
         if (hr >= 0 && p) *prev = p->as_node();
         return hr;
@@ -22338,7 +22504,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
     }
     static bool is_ws(char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; }
     static void skip_ws(const std::u16string &s, size_t &p) { while (p < s.size() && is_ws(s[p])) p++; }
-    static XmlDomNodeImpl *parse_element(const std::u16string &s, size_t &p, int depth)
+    static XmlDomNodeImpl *parse_element(const std::u16string &s, size_t &p, int depth, XmlDomLock *lk)
     {
         if (tt_stack_ends(32768) || p >= s.size() || s[p] != u'<') return nullptr;
         p++;
@@ -22346,7 +22512,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         while (p < s.size() && !is_ws(s[p]) && s[p] != u'>' && s[p] != u'/') p++;
         if (p == ns) return nullptr;
         std::u16string tag = s.substr(ns, p - ns);
-        auto *el = XmlDomNodeImpl::make(XMLNT_Element, tag);
+        auto *el = XmlDomNodeImpl::make(XMLNT_Element, tag, {}, {}, lk);
         if (!el) return nullptr;
         for (;;) {
             skip_ws(s, p);
@@ -22390,12 +22556,12 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
                 if (p + 8 < s.size() && s.compare(p, 9, u"<![CDATA[") == 0) {
                     size_t ce = s.find(u"]]>", p + 9);
                     if (ce == std::u16string::npos) { el->Release(); return nullptr; }
-                    auto *cd = XmlDomNodeImpl::make(XMLNT_DataSection, u"#cdata-section", s.substr(p + 9, ce - (p + 9)));
+                    auto *cd = XmlDomNodeImpl::make(XMLNT_DataSection, u"#cdata-section", s.substr(p + 9, ce - (p + 9)), {}, lk);
                     if (cd) el->add_child_locked(cd);
                     p = ce + 3;
                     continue;
                 }
-                XmlDomNodeImpl *ch = parse_element(s, p, depth + 1);
+                XmlDomNodeImpl *ch = parse_element(s, p, depth + 1, lk);
                 if (!ch) { el->Release(); return nullptr; }
                 el->add_child_locked(ch);
             } else {
@@ -22450,7 +22616,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             }
             tt_hstring_delete(hp);
             std::u16string xml;
-            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
             std::string utf8 = tt_u16_to_utf8(xml);
             const DWORD err = tt_save_file((const WCHAR *)path.c_str(), utf8.data(), utf8.size(), 1 /* FILE_SHARE_READ */);
             const HRESULT res_hr = err ? pm_hr_from_win32(err) : S_OK;
@@ -22471,13 +22637,13 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI GetXml(HSTRING *outer_xml) override
         {
             std::u16string xml;
-            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
             return make_hstring_u16_out(xml, outer_xml);
         }
         HRESULT WINAPI get_InnerText(HSTRING *v) override
         {
             std::u16string txt;
-            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) txt = outer->root_->collect_inner_text_locked(); }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) txt = outer->root_->collect_inner_text_locked(); }
             return make_hstring_u16_out(txt, v);
         }
         HRESULT WINAPI put_InnerText(HSTRING) override { return E_FAIL; }
@@ -22499,7 +22665,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::vector<IXmlNode_dom_ *> snap;
-            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) { outer->root_->retain(); snap.push_back(outer->root_->as_node()); } }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) { outer->root_->retain(); snap.push_back(outer->root_->as_node()); } }
             auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(snap));
             if (!list) { for (auto *n : snap) n->Release(); return E_OUTOFMEMORY; }
             *v = list;
@@ -22509,7 +22675,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
-            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) { outer->root_->retain(); got = outer->root_; } }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) { outer->root_->retain(); got = outer->root_; } }
             if (got && !wr_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
             return S_OK;
         }
@@ -22521,7 +22687,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
             uint8_t has = 0;
-            { tt::ScopedLock l(g_xml_dom_mu); has = outer->root_ ? 1 : 0; }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); has = outer->root_ ? 1 : 0; }
             *v = has;
             return S_OK;
         }
@@ -22535,19 +22701,22 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (!n || !rc || n->node_type() != XMLNT_Element) { if (n) n->Release(); if (rc) rc->Release(); return E_INVALIDARG; }
             XmlDomNodeImpl *old = nullptr;
             XmlDomNodeImpl *detached = nullptr;
+            std::vector<XmlDomLock *> old_locks;
             bool ok = false;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_, n, rc);
                 if (outer->root_ == rc) {
                     ok = true;
                     if (n != rc) {
                         detached = n->detach_from_parent_locked();
+                        XmlDomNodeImpl::adopt_subtree(n, outer->dom_lock_, old_locks);
                         old = outer->root_;
                         n->retain();
                         outer->root_ = n;
                     }
                 }
             }
+            for (auto *ol : old_locks) ol->release();
             if (detached) detached->Release();
             if (old) old->Release();
             rc->Release();
@@ -22563,9 +22732,10 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (!n || !old || n->node_type() != XMLNT_Element) { if (n) n->Release(); if (old) old->Release(); return E_INVALIDARG; }
             XmlDomNodeImpl *prev = nullptr;
             XmlDomNodeImpl *detached = nullptr;
+            std::vector<XmlDomLock *> old_locks;
             bool ok = false;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_, n, old);
                 if (outer->root_ == old) {
                     ok = true;
                     if (n == old) {
@@ -22573,12 +22743,14 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
                         prev = old;
                     } else {
                         detached = n->detach_from_parent_locked();
+                        XmlDomNodeImpl::adopt_subtree(n, outer->dom_lock_, old_locks);
                         prev = outer->root_;
                         n->retain();
                         outer->root_ = n;
                     }
                 }
             }
+            for (auto *ol : old_locks) ol->release();
             if (detached) detached->Release();
             n->Release();
             old->Release();
@@ -22594,7 +22766,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             XmlDomNodeImpl *prev = nullptr;
             bool ok = false;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_, old);
                 if (outer->root_ == old) {
                     prev = outer->root_;
                     outer->root_ = nullptr;
@@ -22613,15 +22785,18 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (!n || n->node_type() != XMLNT_Element) { if (n) n->Release(); return E_INVALIDARG; }
             XmlDomNodeImpl *old = nullptr;
             XmlDomNodeImpl *detached = nullptr;
+            std::vector<XmlDomLock *> old_locks;
             {
-                tt::ScopedLock l(g_xml_dom_mu);
+                XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_, n);
                 if (outer->root_ != n) {
                     detached = n->detach_from_parent_locked();
+                    XmlDomNodeImpl::adopt_subtree(n, outer->dom_lock_, old_locks);
                     old = outer->root_;
                     n->retain();
                     outer->root_ = n;
                 }
             }
+            for (auto *ol : old_locks) ol->release();
             if (detached) detached->Release();
             if (old) old->Release();
             *o = n->as_node();
@@ -22635,8 +22810,8 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (deep) {
                 std::vector<XmlDomNodeImpl *> to_rel;
                 {
-                    tt::ScopedLock l(g_xml_dom_mu);
-                    if (outer->root_) doc->root_ = outer->root_->clone_impl_locked(true, 0, to_rel);
+                    XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_);
+                    if (outer->root_) doc->root_ = outer->root_->clone_impl_locked(true, 0, to_rel, doc->dom_lock_);
                 }
                 for (auto *p : to_rel) p->Release();
             }
@@ -22649,17 +22824,19 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI Normalize() override { return S_OK; }
         HRESULT WINAPI put_Prefix(tt::IInspectable *) override { return E_FAIL; }
     } doc_node_;
+    XmlDomLock *dom_lock_ = nullptr;
     ~XmlDocumentImpl()
     {
         if (root_) root_->Release();
         for (auto *n : template_nodes_) if (n) n->Release();
+        if (dom_lock_) dom_lock_->release();
     }
 public:
-    XmlDocumentImpl() { io_.outer = this; ser_.outer = this; doc_node_.outer = this; }
+    XmlDocumentImpl() : dom_lock_(XmlDomLock::create()) { io_.outer = this; ser_.outer = this; doc_node_.outer = this; }
     void add_template_element(const std::u16string &tag)
     {
-        auto *el = XmlDomNodeImpl::make(XMLNT_Element, tag);
-        if (el) { tt::ScopedLock l(g_xml_dom_mu); template_nodes_.push_back(el); }
+        auto *el = XmlDomNodeImpl::make(XMLNT_Element, tag, {}, {}, dom_lock_);
+        if (el) { XmlDomNodeImpl::DomLockGuard l(dom_lock_); template_nodes_.push_back(el); }
     }
     HRESULT load_xml_u16(const std::u16string &s)
     {
@@ -22680,11 +22857,11 @@ public:
             }
             break;
         }
-        XmlDomNodeImpl *root = parse_element(s, p, 0);
+        XmlDomNodeImpl *root = parse_element(s, p, 0, dom_lock_);
         if (!root) return E_FAIL;
         XmlDomNodeImpl *old = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            XmlDomNodeImpl::DomLockGuard l(dom_lock_);
             old = root_;
             root_ = root;
         }
@@ -22719,7 +22896,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         XmlDomNodeImpl *el = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); if (root_) { root_->retain(); el = root_; } }
+        { XmlDomNodeImpl::DomLockGuard l(dom_lock_); if (root_) { root_->retain(); el = root_; } }
         *v = el;
         return S_OK;
     }
@@ -22728,7 +22905,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string s;
         if (!tag || !read_hstring_u16(tag, s) || s.empty()) return E_INVALIDARG;
-        auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s));
+        auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s), {}, {}, dom_lock_);
         if (!el) return E_OUTOFMEMORY;
         *v = el;
         return S_OK;
@@ -22736,7 +22913,7 @@ public:
     HRESULT WINAPI CreateDocumentFragment(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        auto *n = XmlDomNodeImpl::make(XMLNT_DocumentFragment, u"#document-fragment");
+        auto *n = XmlDomNodeImpl::make(XMLNT_DocumentFragment, u"#document-fragment", {}, {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_marker();
         return S_OK;
@@ -22746,7 +22923,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string s;
         if (!read_hstring_u16(data, s)) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s));
+        auto *n = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_text();
         return S_OK;
@@ -22756,7 +22933,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string s;
         if (!read_hstring_u16(data, s)) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_Comment, u"#comment", std::move(s));
+        auto *n = XmlDomNodeImpl::make(XMLNT_Comment, u"#comment", std::move(s), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_marker();
         return S_OK;
@@ -22766,7 +22943,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string t, d;
         if (!target || !read_hstring_u16(target, t) || t.empty() || !read_hstring_u16(data, d)) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_ProcessingInstruction, std::move(t), std::move(d));
+        auto *n = XmlDomNodeImpl::make(XMLNT_ProcessingInstruction, std::move(t), std::move(d), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_pi();
         return S_OK;
@@ -22776,7 +22953,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string s;
         if (!name || !read_hstring_u16(name, s) || s.empty()) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s));
+        auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s), {}, {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_attr();
         return S_OK;
@@ -22786,7 +22963,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string s;
         if (!name || !read_hstring_u16(name, s) || s.empty()) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_EntityReference, std::move(s));
+        auto *n = XmlDomNodeImpl::make(XMLNT_EntityReference, std::move(s), {}, {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_marker();
         return S_OK;
@@ -22798,7 +22975,7 @@ public:
         if (!tag || !read_hstring_u16(tag, t) || t.empty()) return E_INVALIDARG;
         std::vector<IXmlNode_dom_ *> found;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            XmlDomNodeImpl::DomLockGuard l(dom_lock_);
             if (root_) {
                 root_->collect_by_tag_locked(t, found, true);
             } else {
@@ -22815,7 +22992,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string s;
         if (!read_hstring_u16(data, s)) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_DataSection, u"#cdata-section", std::move(s));
+        auto *n = XmlDomNodeImpl::make(XMLNT_DataSection, u"#cdata-section", std::move(s), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         *v = n->as_marker();
         return S_OK;
@@ -22830,7 +23007,7 @@ public:
         if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
         std::u16string s;
         if (!qn || !read_hstring_u16(qn, s) || s.empty()) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s), {}, std::move(*ns_s));
+        auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s), {}, std::move(*ns_s), dom_lock_);
         if (!n) return E_OUTOFMEMORY;
         if (!wr_poke(v, n->as_attr())) { n->Release(); return E_POINTER; }
         return S_OK;
@@ -22844,7 +23021,7 @@ public:
         if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
         std::u16string s;
         if (!qn || !read_hstring_u16(qn, s) || s.empty()) return E_INVALIDARG;
-        auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s), {}, std::move(*ns_s));
+        auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s), {}, std::move(*ns_s), dom_lock_);
         if (!el) return E_OUTOFMEMORY;
         if (!wr_poke(v, static_cast<IXmlElement_dom_ *>(el))) { el->Release(); return E_POINTER; }
         return S_OK;
@@ -22857,7 +23034,7 @@ public:
         if (s.empty()) return S_OK;
         XmlDomNodeImpl *hit = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
+            XmlDomNodeImpl::DomLockGuard l(dom_lock_);
             if (root_) { hit = root_->find_by_id_locked(s); if (hit) hit->retain(); }
         }
         *v = hit;
@@ -22872,8 +23049,8 @@ public:
         std::vector<XmlDomNodeImpl *> to_rel;
         XmlDomNodeImpl *cl = nullptr;
         {
-            tt::ScopedLock l(g_xml_dom_mu);
-            cl = src->clone_impl_locked(deep != 0, 0, to_rel);
+            XmlDomNodeImpl::DomLockGuard l(src);
+            cl = src->clone_impl_locked(deep != 0, 0, to_rel, dom_lock_);
         }
         for (auto *p : to_rel) p->Release();
         src->Release();

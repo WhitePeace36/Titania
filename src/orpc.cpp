@@ -1109,10 +1109,41 @@ std::vector<Watch> watches;   /* under server_lock */
 void client_died(DWORD pid)
 {
     TT_TRACE("orpc: client %u is gone: dropping its references\n", pid);
+    std::vector<uint64_t> oids;
+    bool complete = true;
+    {
+        tt::ScopedLock lk(exp_lock);
+        if (exports) {
+            for (auto &kv : *exports) {
+                for (auto &r : kv.second->refs) {
+                    if (r.first == pid && r.second > 0) {
+                        if (!tt::try_vec_grow(oids, oids.size() + 1u)) { complete = false; break; }
+                        oids.push_back(kv.first);
+                        break;
+                    }
+                }
+                if (!complete) break;
+            }
+        }
+    }
+    for (uint64_t oid : oids) {
+        tt::ScopedLock lk(exp_lock);
+        Export *hit = find_export_locked(oid);
+        if (!hit) continue;
+        if (int32_t *rp = find_refs_of(hit, pid); rp && *rp > 0) adjust_locked(hit, lk, pid, -*rp);
+    }
+    if (complete) return;
     for (;;) {
         tt::ScopedLock lk(exp_lock);
         Export *hit = nullptr;
-        if (exports) for (auto &kv : *exports) for (auto &r : kv.second->refs) if (r.first == pid && r.second > 0) hit = kv.second;
+        if (exports) {
+            for (auto &kv : *exports) {
+                for (auto &r : kv.second->refs) {
+                    if (r.first == pid && r.second > 0) { hit = kv.second; break; }
+                }
+                if (hit) break;
+            }
+        }
         if (!hit) return;
         if (int32_t *rp = find_refs_of(hit, pid)) adjust_locked(hit, lk, pid, -*rp);
     }

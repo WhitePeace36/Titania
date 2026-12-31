@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
+#include "util/rwlock.h"
 #include "util/com_alloc.h"
 #include "util/disp_result.h"
 #include "util/k32_alloc.h"
@@ -9828,8 +9829,17 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
                                          LCID lcid = 0, EXCEPINFO *ext_ei = nullptr,
                                          bool pass_this = true, bool allow_default_sp = true);
 
-static pthread_mutex_t g_live_sd_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<const void *> g_live_script_dispatches;
+struct alignas(64) LiveSdShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_set<const void *> set;
+};
+static LiveSdShard g_live_sd_shards[64];
+static inline LiveSdShard &live_sd_shard(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 6;
+    return g_live_sd_shards[h & 63];
+}
 static ScriptDispatchObj *try_acquire_script_dispatch(const void *p);
 
 class ScriptDispatchObj final : public IDispatchEx_ {
@@ -9907,9 +9917,12 @@ class ScriptDispatchObj final : public IDispatchEx_ {
 
     ~ScriptDispatchObj()
     {
-        pthread_mutex_lock(&g_live_sd_mu);
-        g_live_script_dispatches.erase(static_cast<const void *>(static_cast<IDispatchEx_ *>(this)));
-        pthread_mutex_unlock(&g_live_sd_mu);
+        const void *self_key = static_cast<const void *>(static_cast<IDispatchEx_ *>(this));
+        {
+            LiveSdShard &sh = live_sd_shard(self_key);
+            tt::ScopedWrLock lk(sh.lock);
+            sh.set.erase(self_key);
+        }
         if (vbs_tracked_ && state_) {
             pthread_mutex_lock(&state_->mu);
             leave_live_locked(state_->vbs_live_instances);
@@ -10017,9 +10030,12 @@ public:
     explicit ScriptDispatchObj(std::shared_ptr<ScriptRuntimeState> st = {}, std::u16string kind = u"Object")
         : state_(std::move(st)), kind_(std::move(kind))
     {
-        pthread_mutex_lock(&g_live_sd_mu);
-        g_live_script_dispatches.insert(static_cast<const void *>(static_cast<IDispatchEx_ *>(this)));
-        pthread_mutex_unlock(&g_live_sd_mu);
+        const void *self_key = static_cast<const void *>(static_cast<IDispatchEx_ *>(this));
+        {
+            LiveSdShard &sh = live_sd_shard(self_key);
+            tt::ScopedWrLock lk(sh.lock);
+            sh.set.insert(self_key);
+        }
         if (state_ && !state_->is_vbscript) {
             pthread_mutex_lock(&state_->mu);
             enter_live_locked(state_->js_live_objects);
@@ -12048,13 +12064,13 @@ inline ComBox<ScriptDispatchObj> ScriptRuntimeState::WeakGlobalScope::lock()
 static ScriptDispatchObj *try_acquire_script_dispatch(const void *p)
 {
     if (!p) return nullptr;
-    pthread_mutex_lock(&g_live_sd_mu);
+    LiveSdShard &sh = live_sd_shard(p);
+    tt::ScopedRdLock lk(sh.lock);
     ScriptDispatchObj *sd = nullptr;
-    if (g_live_script_dispatches.find(p) != g_live_script_dispatches.end()) {
+    if (sh.set.find(p) != sh.set.end()) {
         auto *cand = static_cast<ScriptDispatchObj *>(const_cast<IDispatchEx_ *>(static_cast<const IDispatchEx_ *>(p)));
         if (cand->try_addref()) sd = cand;
     }
-    pthread_mutex_unlock(&g_live_sd_mu);
     return sd;
 }
 
@@ -42212,8 +42228,9 @@ using namespace tt_p2_web_script;
 bool tt_is_script_dispatch(const void *p)
 {
     if (!p) return false;
-    tt::ScopedLock lk(g_live_sd_mu);
-    return g_live_script_dispatches.count(p) != 0;
+    LiveSdShard &sh = live_sd_shard(p);
+    tt::ScopedRdLock lk(sh.lock);
+    return sh.set.count(p) != 0;
 }
 
 /* scrrun (10) */

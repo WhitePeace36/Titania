@@ -1327,10 +1327,62 @@ bool valid_find_type(DWORD type)
     return true;
 }
 }
+namespace cr {
+const CERT_CONTEXT *store_enum_by_sha1(void *h, const BYTE sha1[20], bool by_data_sha1, const CERT_CONTEXT *prev);
+const CERT_CONTEXT *store_enum_by_subject(void *h, const BYTE *der, DWORD cb, const CERT_CONTEXT *prev, bool *indexed);
+}
 static WINAPI const CERT_CONTEXT *tt_CertFindCertificateInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CERT_CONTEXT *prev)
 {
     if (!s || !valid_find_type(type)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    DWORD cmp = type >> 16, info = type & 0xFFFF;
     const CERT_CONTEXT *c = prev;
+    if (cmp == 1 && para) {   /* CERT_FIND_SHA1_HASH */
+        BLOB b{};
+        BYTE sha1[20];
+        if (tt_peek_copy(&b, para, sizeof b) && b.cbData == 20 && b.pbData && tt_peek_copy(sha1, b.pbData, 20)) {
+            while ((c = cr::store_enum_by_sha1(s, sha1, false, c))) if (match_cert(c, enc, fflags, type, para)) return c;
+            if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
+            return nullptr;
+        }
+    } else if (cmp == 20 && para) {   /* CERT_FIND_HASH_STR */
+        std::vector<BYTE> want;
+        if (hex_blob((const WCHAR *)para, want) && want.size() == 20) {
+            while ((c = cr::store_enum_by_sha1(s, want.data(), false, c))) if (match_cert(c, enc, fflags, type, para)) return c;
+            if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
+            return nullptr;
+        }
+    } else if (cmp == 13 && para) {   /* CERT_FIND_EXISTING */
+        CERT_CONTEXT o{};
+        if (tt_peek_copy(&o, para, sizeof o) && o.cbCertEncoded && o.pbCertEncoded && tt_mem_readable(o.pbCertEncoded, o.cbCertEncoded)) {
+            tt::TryBuf der;
+            if (der.resize(o.cbCertEncoded) && tt_peek_copy(der.bytes(), o.pbCertEncoded, o.cbCertEncoded)) {
+                BYTE sha1[20]; unsigned sl = 0;
+                if (EVP_Digest(der.bytes(), der.size(), sha1, &sl, EVP_sha1(), nullptr) == 1 && sl == 20) {
+                    while ((c = cr::store_enum_by_sha1(s, sha1, true, c))) if (match_cert(c, enc, fflags, type, para)) return c;
+                    if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
+                    return nullptr;
+                }
+            }
+        }
+    } else if (cmp == 2 && info == 7 && para) {   /* CERT_FIND_SUBJECT_NAME */
+        BLOB b{};
+        if (tt_peek_copy(&b, para, sizeof b) && b.cbData && b.cbData <= 0x100000 && b.pbData && tt_mem_readable(b.pbData, b.cbData)) {
+            tt::TryBuf der;
+            if (der.resize(b.cbData) && tt_peek_copy(der.bytes(), b.pbData, b.cbData)) {
+                bool indexed = false;
+                const CERT_CONTEXT *first = cr::store_enum_by_subject(s, der.bytes(), (DWORD)der.size(), c, &indexed);
+                if (indexed) {
+                    c = first;
+                    while (c) {
+                        if (match_cert(c, enc, fflags, type, para)) return c;
+                        c = cr::store_enum_by_subject(s, der.bytes(), (DWORD)der.size(), c, nullptr);
+                    }
+                    if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
+                    return nullptr;
+                }
+            }
+        }
+    }
     while ((c = enum_certs()(s, c))) if (match_cert(c, enc, fflags, type, para)) return c;
     if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
     return nullptr;

@@ -18,6 +18,7 @@
 #include "util/fiber_tls.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
+#include "util/rwlock.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -570,8 +571,49 @@ static std::string make_relpath(const object &o)
     return keys.empty() ? o.cls + "=@" : o.cls + "." + keys;
 }
 
-/* identity values: src/fingerprint.cpp (docs/arch/identity.md) */
-using tt_fp::dmi; using tt_fp::machine_hash; using tt_fp::serial_or;
+/* identity values: src/fingerprint.cpp (docs/arch/identity.md); cache immutable boot-time DMI strings */
+using tt_fp::machine_hash;
+static pthread_rwlock_t g_dmi_lock = PTHREAD_RWLOCK_INITIALIZER;
+static std::unordered_map<std::string, std::string> *g_dmi_cache = nullptr;
+static std::unordered_map<std::string, std::string> *g_serial_cache = nullptr;
+static std::string dmi(const char *field)
+{
+    if (!field) return {};
+    std::string key(field);
+    {
+        tt::ScopedRdLock l(g_dmi_lock);
+        if (g_dmi_cache) {
+            auto it = g_dmi_cache->find(key);
+            if (it != g_dmi_cache->end()) return it->second;
+        }
+    }
+    std::string val = tt_fp::dmi(field);
+    {
+        tt::ScopedWrLock l(g_dmi_lock);
+        if (!g_dmi_cache) g_dmi_cache = new (std::nothrow) std::unordered_map<std::string, std::string>();
+        if (g_dmi_cache && tt::try_hash_insert_probe(*g_dmi_cache)) (*g_dmi_cache)[key] = val;
+    }
+    return val;
+}
+static std::string serial_or(const char *field, const char *salt)
+{
+    if (!field || !salt) return {};
+    std::string key = std::string(field) + "|" + salt;
+    {
+        tt::ScopedRdLock l(g_dmi_lock);
+        if (g_serial_cache) {
+            auto it = g_serial_cache->find(key);
+            if (it != g_serial_cache->end()) return it->second;
+        }
+    }
+    std::string val = tt_fp::serial_or(field, salt);
+    {
+        tt::ScopedWrLock l(g_dmi_lock);
+        if (!g_serial_cache) g_serial_cache = new (std::nothrow) std::unordered_map<std::string, std::string>();
+        if (g_serial_cache && tt::try_hash_insert_probe(*g_serial_cache)) (*g_serial_cache)[key] = val;
+    }
+    return val;
+}
 static std::string hexs(uint64_t v, int digits) { return tt_fp::hex(v, digits); }
 static std::string machine_uuid() { return tt_fp::system_uuid(); }
 static std::string hostname_upper() { return tt_fp::computer_name(); }
@@ -738,7 +780,7 @@ static unsigned cpu_load_percent()
 /* The memory modules (SMBIOS type 17) as systemd's udev reads them into /run/udev/data/+dmi:id, readable by every user (the
  * table itself, /sys/firmware/dmi/tables/DMI, only by root); empty slots left out, "Not Specified" (no string) as "" */
 namespace { struct dimm { std::string locator, bank, mfg, part, serial, form, type; uint64_t size = 0; unsigned speed = 0, conf_speed = 0; }; }
-static std::vector<dimm> memory_devices()
+static std::vector<dimm> memory_devices_uncached()
 {
     tt::KeepErrno ke;
     std::vector<dimm> r;
@@ -808,6 +850,14 @@ static std::vector<dimm> memory_devices()
     }
     return r;
 }
+static pthread_once_t g_mem_devs_once = PTHREAD_ONCE_INIT;
+static std::vector<dimm> *g_mem_devs_cache = nullptr;
+static void memory_devices_init() { g_mem_devs_cache = new (std::nothrow) std::vector<dimm>(memory_devices_uncached()); }
+static std::vector<dimm> memory_devices()
+{
+    pthread_once(&g_mem_devs_once, memory_devices_init);
+    return g_mem_devs_cache ? *g_mem_devs_cache : memory_devices_uncached();
+}
 /* the modules Win32_PhysicalMemory and SMBIOS type 17 report alike: memory_devices() (bug: Manufacturer and PartNumber
  * always "", a sandbox's sign), without them one module of all memory; what a module does not say: "Unknown" strings,
  * Windows' default locators, a serial from the machine id, 3200 MT/s */
@@ -869,14 +919,19 @@ static std::string monitor_instance(int i)
     return tt_display_monitor_id(m);
 }
 
-static void collect(const std::string &cls, std::vector<object> &out)
+struct CollectHint {
+    bool has_pid_filter = false;
+    uint32_t pid_filter = 0;
+    bool need_proc_threads = true;   /* ThreadCount / HandleCount */
+    bool need_proc_ctime = true;     /* CreationDate */
+    bool need_os_num_procs = true;   /* NumberOfProcesses */
+    bool need_os_mem = true;         /* TotalVisibleMemorySize / FreePhysicalMemory / TotalVirtualMemorySize / FreeVirtualMemory */
+};
+
+static void collect(const std::string &cls, std::vector<object> &out, const CollectHint *hint = nullptr)
 {
     tt::KeepErrno ke;
-    /* the memory GlobalMemoryStatusEx and GetPerformanceInfo report (ntdll_sysinfo.cpp): FreePhysicalMemory is the
-     * available memory (bug: MemFree, without the cache Windows counts as standby), the virtual pair the commit limit
-     * and what is left of it (bug: RAM + swap, free + free swap) */
-    tt_mem mem; tt_mem_snapshot(&mem);
-    unsigned long long total = mem.total, free_ = mem.avail, charge_kb = mem.charge_kb, limit_kb = mem.limit_kb;
+    auto snap_mem = [](tt_mem &mem) { tt_mem_snapshot(&mem); };
     if (ieq(cls, "Win32_Processor")) {
         unsigned a = 0, b = 0, c = 0, d = 0;
         __get_cpuid(1, &a, &b, &c, &d);
@@ -949,12 +1004,14 @@ static void collect(const std::string &cls, std::vector<object> &out)
         out.push_back(o);
     } else if (ieq(cls, "Win32_BIOS")) {
         object o; o.cls = "Win32_BIOS";
-        add_s(o, "Manufacturer", dmi("bios_vendor"));
-        add_s(o, "SMBIOSBIOSVersion", dmi("bios_version"));
-        add_s(o, "Version", dmi("bios_vendor").substr(0, 8) + " - " + dmi("bios_release"));
-        add_s(o, "Name", dmi("bios_version"));
-        add_s(o, "Caption", dmi("bios_version"));
-        add_s(o, "Description", dmi("bios_version"));
+        std::string bios_ver = dmi("bios_version");
+        std::string bios_vnd = dmi("bios_vendor");
+        add_s(o, "Manufacturer", bios_vnd);
+        add_s(o, "SMBIOSBIOSVersion", bios_ver);
+        add_s(o, "Version", bios_vnd.substr(0, 8) + " - " + dmi("bios_release"));
+        add_s(o, "Name", bios_ver);
+        add_s(o, "Caption", bios_ver);
+        add_s(o, "Description", bios_ver);
         add_null(o, "BuildNumber", CIM_STRING);
         add_null(o, "IdentificationCode", CIM_STRING);
         add_s(o, "SerialNumber", serial_or("product_serial", "product"));
@@ -989,7 +1046,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         char *user = tt_env_get("USERNAME");
         add_s(o, "UserName", hostname_upper() + "\\" + (user && *user ? user : tt_user_name()));
         free(user);
-        add_u64(o, "TotalPhysicalMemory", total);
+        tt_mem mem{}; snap_mem(mem);
+        add_u64(o, "TotalPhysicalMemory", mem.total);
         add_i(o, "NumberOfProcessors", 1);
         add_i(o, "NumberOfLogicalProcessors", (unsigned)tt_ncpus());
         add_b(o, "PartOfDomain", false);
@@ -1034,7 +1092,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         clock_gettime(CLOCK_REALTIME, &now);
         add_s(o, "LocalDateTime", cim_time_local((long long)now.tv_sec, now.tv_nsec / 1000), CIM_DATETIME);
         add_i(o, "CurrentTimeZone", tt_local_offset((int64_t)now.tv_sec) / 60, CIM_SINT16);
-        add_i(o, "NumberOfProcesses", (long long)tt_visible_pids().size());
+        bool want_num_procs = !hint || hint->need_os_num_procs;
+        add_i(o, "NumberOfProcesses", want_num_procs ? (long long)tt_visible_pids().size() : 0ll);
         add_i(o, "MaxNumberOfProcesses", 0xFFFFFFFFll);
         add_i(o, "NumberOfUsers", 1);
         add_s(o, "BuildType", "Multiprocessor Free");
@@ -1052,10 +1111,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_b(o, "DataExecutionPrevention_32BitApplications", true);
         add_b(o, "DataExecutionPrevention_Drivers", true);
         add_i(o, "DataExecutionPrevention_SupportPolicy", 1, CIM_UINT8);   /* AlwaysOn */
-        add_u64(o, "TotalVisibleMemorySize", total / 1024);
-        add_u64(o, "FreePhysicalMemory", free_ / 1024);
-        add_u64(o, "TotalVirtualMemorySize", limit_kb);
-        add_u64(o, "FreeVirtualMemory", limit_kb > charge_kb ? limit_kb - charge_kb : 0);
+        tt_mem mem{};
+        if (!hint || hint->need_os_mem) snap_mem(mem);
+        add_u64(o, "TotalVisibleMemorySize", mem.total / 1024);
+        add_u64(o, "FreePhysicalMemory", mem.avail / 1024);
+        add_u64(o, "TotalVirtualMemorySize", mem.limit_kb);
+        add_u64(o, "FreeVirtualMemory", mem.limit_kb > mem.charge_kb ? mem.limit_kb - mem.charge_kb : 0);
         add_b(o, "Primary", true);
         add_s(o, "Status", "OK");
         out.push_back(o);
@@ -1301,7 +1362,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         }
     } else if (ieq(cls, "Win32_PhysicalMemory")) {
         /* each module as SMBIOS type 17 has it (smbios_table) */
-        std::vector<dimm> ds = memory_modules(total);
+        tt_mem mem{}; snap_mem(mem);
+        std::vector<dimm> ds = memory_modules(mem.total);
         for (size_t i = 0; i < ds.size(); i++) {
             const dimm &d = ds[i];
             std::string n = std::to_string(i);
@@ -1338,8 +1400,9 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "StatusInfo", 3, CIM_UINT16);
         out.push_back(o);
     } else if (ieq(cls, "Win32_PhysicalMemoryArray")) {
-        std::vector<dimm> ds = memory_modules(total);
-        unsigned long long max_kb = std::max<unsigned long long>(total / 1024ull, 1024ull * 1024ull);
+        tt_mem mem{}; snap_mem(mem);
+        std::vector<dimm> ds = memory_modules(mem.total);
+        unsigned long long max_kb = std::max<unsigned long long>(mem.total / 1024ull, 1024ull * 1024ull);
         object o; o.cls = "Win32_PhysicalMemoryArray";
         add_s(o, "Tag", "Physical Memory Array 0");
         add_s(o, "Name", "Physical Memory Array");
@@ -1388,24 +1451,31 @@ static void collect(const std::string &cls, std::vector<object> &out)
         out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_Process")) {   /* the processes every enumeration reports (proclist.h) */
         std::string comp = hostname_upper();
+        bool filter_pid = hint && hint->has_pid_filter;
+        uint32_t want_pid = filter_pid ? hint->pid_filter : 0;
+        bool want_threads = !hint || hint->need_proc_threads;
+        bool want_ctime = !hint || hint->need_proc_ctime;
         for (const tt_procinfo &p : tt_visible_processes()) {
+            DWORD win_pid = tt_win_id(p.pid);
+            if (filter_pid && win_pid != want_pid) continue;
             object o; o.cls = "Win32_Process";
             std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
             if (p.kernel && !p.pid) name = "System Idle Process";
-            DWORD handles;
-            add_i(o, "ProcessId", tt_win_id(p.pid)); add_i(o, "ParentProcessId", tt_win_id(p.ppid)); add_s(o, "Handle", std::to_string(tt_win_id(p.pid)));
+            DWORD handles = 0;
+            add_i(o, "ProcessId", win_pid); add_i(o, "ParentProcessId", tt_win_id(p.ppid)); add_s(o, "Handle", std::to_string(win_pid));
             add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "Description", name);
             if (p.kernel) {   /* Idle and System: no image file, no command line; Idle no creation time either */
                 add_null(o, "ExecutablePath", CIM_STRING); add_null(o, "CommandLine", CIM_STRING);
-                if (p.pid) add_s(o, "CreationDate", ft_creation_date(p.create_time), CIM_DATETIME);
+                if (p.pid) add_s(o, "CreationDate", want_ctime ? ft_creation_date(p.create_time) : std::string(), CIM_DATETIME);
                 else add_null(o, "CreationDate", CIM_DATETIME);
             } else {
                 add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
-                add_s(o, "CreationDate", proc_creation_date(p.pid), CIM_DATETIME);
+                add_s(o, "CreationDate", want_ctime ? proc_creation_date(p.pid) : std::string(), CIM_DATETIME);
             }
             add_s(o, "CreationClassName", "Win32_Process"); add_s(o, "CSName", comp);
             add_null(o, "Status", CIM_STRING);
-            add_i(o, "SessionId", p.session); add_i(o, "ThreadCount", (long long)tt_process_threads(p, &handles).size());
+            add_i(o, "SessionId", p.session);
+            add_i(o, "ThreadCount", want_threads ? (long long)tt_process_threads(p, &handles).size() : 0ll);
             add_i(o, "HandleCount", handles);
             out.push_back(o);
         }
@@ -1768,12 +1838,17 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "SystemName", comp);
         out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_Bus")) {   /* (win26100 RUN16 C: the ACPI bus, then each PCI bus as segment << 8 | bus) */
-        std::set<unsigned> pci;
-        if (DIR *d = opendir(tt_fp::host_path("/sys/bus/pci/devices").c_str())) {
-            unsigned seg, bus;
-            while (dirent *e = readdir(d)) if (sscanf(e->d_name, "%x:%x:", &seg, &bus) == 2) pci.insert(seg << 8 | bus);
-            closedir(d);
-        }
+        static pthread_once_t pci_once = PTHREAD_ONCE_INIT;
+        static std::vector<unsigned> *pci_buses = nullptr;
+        pthread_once(&pci_once, []() {
+            std::set<unsigned> pci;
+            if (DIR *d = opendir(tt_fp::host_path("/sys/bus/pci/devices").c_str())) {
+                unsigned seg, bus;
+                while (dirent *e = readdir(d)) if (sscanf(e->d_name, "%x:%x:", &seg, &bus) == 2) pci.insert(seg << 8 | bus);
+                closedir(d);
+            }
+            pci_buses = new (std::nothrow) std::vector<unsigned>(pci.begin(), pci.end());
+        });
         const std::string comp = hostname_upper();
         auto emit = [&](const char *id, unsigned num, int type) {
             object o; o.cls = "Win32_Bus";
@@ -1801,7 +1876,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             out.push_back(std::move(o));
         };
         emit("ACPIBus_BUS_", 0, 17);
-        for (unsigned num : pci) emit("PCI_BUS_", num, 5);
+        if (pci_buses) for (unsigned num : *pci_buses) emit("PCI_BUS_", num, 5);
     } else if (ieq(cls, "Win32_TimeZone")) {
         struct WMI_TZI {
             LONG Bias; WCHAR StandardName[32]; WORD StandardDate[8]; LONG StandardBias;
@@ -5792,6 +5867,59 @@ class Services final : public tt::Com<Services, IWbemServices> {
         }
         return S_OK;
     }
+    static bool expr_mentions_prop(const expr *root, const char *name)
+    {
+        if (!root) return false;
+        std::vector<const expr *> st;
+        st.push_back(root);
+        while (!st.empty()) {
+            const expr *e = st.back(); st.pop_back();
+            if (e->kind == expr::E_CMP) {
+                if (ieq(e->prop, name)) return true;
+            } else {
+                if (e->lhs) st.push_back(e->lhs.get());
+                if (e->rhs) st.push_back(e->rhs.get());
+            }
+        }
+        return false;
+    }
+    static bool expr_extract_pid_eq(const expr *e, uint32_t *pid_out)
+    {
+        if (!e) return false;
+        if (e->kind == expr::E_CMP) {
+            if (e->op == "=" && (ieq(e->prop, "ProcessId") || ieq(e->prop, "Handle")) && !e->value.empty()) {
+                char *end = nullptr;
+                errno = 0;
+                unsigned long long v = strtoull(e->value.c_str(), &end, 10);
+                if (errno == 0 && end && *end == '\0' && v <= UINT32_MAX) {
+                    *pid_out = (uint32_t)v;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (e->kind == expr::E_AND)
+            return expr_extract_pid_eq(e->lhs.get(), pid_out) || expr_extract_pid_eq(e->rhs.get(), pid_out);
+        return false;
+    }
+    static CollectHint build_collect_hint(const query &q, bool check_keys)
+    {
+        CollectHint h;
+        if (!q.props.empty()) {
+            auto wants = [&](const char *name) {
+                for (const auto &p : q.props) if (ieq(p, name)) return true;
+                return expr_mentions_prop(q.where.get(), name);
+            };
+            h.need_proc_threads = wants("ThreadCount") || wants("HandleCount");
+            h.need_proc_ctime = wants("CreationDate");
+            h.need_os_num_procs = wants("NumberOfProcesses");
+            h.need_os_mem = wants("TotalVisibleMemorySize") || wants("FreePhysicalMemory") ||
+                            wants("TotalVirtualMemorySize") || wants("FreeVirtualMemory");
+        }
+        if (!check_keys && ieq(q.cls, "Win32_Process"))
+            h.has_pid_filter = expr_extract_pid_eq(q.where.get(), &h.pid_filter);
+        return h;
+    }
     HRESULT run_objects(const query &q, std::vector<object> &out, bool check_keys = false)
     {
         if (q.is_assoc) return run_assoc(q, out);
@@ -5803,7 +5931,8 @@ class Services final : public tt::Com<Services, IWbemServices> {
             o.genus = WBEM_GENUS_INSTANCE;
             all.push_back(std::move(o));
         } else if (cimv2_) {
-            collect(q.cls, all);
+            CollectHint hint = build_collect_hint(q, check_keys);
+            collect(q.cls, all, &hint);
         } else if (ieq(ns_, "root\\SecurityCenter") || ieq(ns_, "root\\SecurityCenter2")) {
             if (!ieq(q.cls, "AntiVirusProduct") && !ieq(q.cls, "FirewallProduct") && !ieq(q.cls, "AntiSpywareProduct"))
                 return WBEM_E_INVALID_CLASS;
