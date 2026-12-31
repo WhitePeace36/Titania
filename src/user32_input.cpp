@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #define TT_NOSP __attribute__((no_stack_protector))
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 
 /* ------------------------------------------------------------------ input state APIs */
 
@@ -505,9 +506,7 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
         UINT vk = tt_kbd_map_vk(hkl, scan, 3 /* MAPVK_VSC_TO_VK_EX */);
         UINT ch = vk ? tt_kbd_map_vk(hkl, vk, 2 /* MAPVK_VK_TO_CHAR */) & 0xFFFF : 0;
         if (ch >= 0x20) {
-            typedef WCHAR *(WINAPI *upper_t)(WCHAR *);
-            static void *upper_slot;
-            auto upper = (upper_t)tt_cached_builtin(&upper_slot, "user32", "CharUpperW");
+            auto upper = (WCHAR *(WINAPI *)(WCHAR *))TT_BL_CACHED("user32", "CharUpperW");
             out[0] = upper ? (WCHAR)(uintptr_t)upper((WCHAR *)(uintptr_t)ch) : (WCHAR)ch; len = 1;   /* Unicode case mapping: ü -> Ü */
         }
     }
@@ -2633,23 +2632,23 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size
         if (!tt::checked_mul(stride, (uint64_t)abs_h, &img_bytes) || img_bytes > avail - off)
             return NULL;
     }
-    HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
+    HDC dc = ((getdc_t)TT_BL_CACHED("user32", "GetDC"))(NULL);
     HANDLE b = NULL;
     if (dib_section) {
         void *bits = NULL;
-        b = ((cdibs_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(dc, bi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
+        b = ((cdibs_t)TT_BL_CACHED("gdi32", "CreateDIBSection"))(dc, bi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
         if (b && bits) {
             if (uncomp) {
                 size_t copy_n = (size_t)std::min<uint64_t>(img_bytes, (uint64_t)(avail - (size_t)off));
                 if (copy_n) memcpy(bits, bi + (size_t)off, copy_n);
             } else if (abs_h > 0 && abs_h <= 0x7FFFFFFFu) {
-                ((sdib_t)tt_builtin_lookup("gdi32", "SetDIBits"))(dc, b, 0, (UINT)abs_h, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
+                ((sdib_t)TT_BL_CACHED("gdi32", "SetDIBits"))(dc, b, 0, (UINT)abs_h, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
             }
         }
     } else {
-        b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
+        b = ((cdib_t)TT_BL_CACHED("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
     }
-    ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, dc);
+    ((reldc_t)TT_BL_CACHED("user32", "ReleaseDC"))(NULL, dc);
     return b;
 }
 /* LoadBitmap(NULL, OBM_CHECKBOXES): the system's check box images, 4 columns (unchecked, checked,
@@ -2661,12 +2660,12 @@ static HANDLE oem_checkboxes(void)
     const int c = 13;
     struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, isize; LONG xp, yp; DWORD used, imp; } bi = { 40, 4 * c, -3 * c, 1, 32, 0, 0, 0, 0, 0, 0 };
     void *bits = nullptr;
-    HANDLE bm = ((HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD))tt_builtin_lookup("gdi32", "CreateDIBSection"))(nullptr, &bi, 0, &bits, nullptr, 0);
+    HANDLE bm = ((HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD))TT_BL_CACHED("gdi32", "CreateDIBSection"))(nullptr, &bi, 0, &bits, nullptr, 0);
     if (!bm) return nullptr;
     memset(bits, 0xFF, (size_t)(4 * c) * (3 * c) * 4);   /* white around the round glyphs */
-    HDC dc = ((HDC (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(nullptr);
-    HANDLE old = ((HANDLE (WINAPI *)(HDC, HANDLE))tt_builtin_lookup("gdi32", "SelectObject"))(dc, bm);
-    auto dfc = (BOOL (WINAPI *)(HDC, RECT *, UINT, UINT))tt_builtin_lookup("user32", "DrawFrameControl");
+    HDC dc = ((HDC (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "CreateCompatibleDC"))(nullptr);
+    HANDLE old = ((HANDLE (WINAPI *)(HDC, HANDLE))TT_BL_CACHED("gdi32", "SelectObject"))(dc, bm);
+    auto dfc = (BOOL (WINAPI *)(HDC, RECT *, UINT, UINT))TT_BL_CACHED("user32", "DrawFrameControl");
     static const UINT kinds[3] = { 0 /* DFCS_BUTTONCHECK */, 4 /* DFCS_BUTTONRADIO */, 8 /* DFCS_BUTTON3STATE */ };
     static const UINT states[4] = { 0, 0x400 /* DFCS_CHECKED */, 0x200 /* DFCS_PUSHED */, 0x600 };
     for (int row = 0; row < 3; row++)
@@ -2674,8 +2673,8 @@ static HANDLE oem_checkboxes(void)
             RECT r = { col * c, row * c, col * c + c, row * c + c };
             dfc(dc, &r, 4 /* DFC_BUTTON */, kinds[row] | states[col]);
         }
-    ((HANDLE (WINAPI *)(HDC, HANDLE))tt_builtin_lookup("gdi32", "SelectObject"))(dc, old);
-    ((BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC"))(dc);
+    ((HANDLE (WINAPI *)(HDC, HANDLE))TT_BL_CACHED("gdi32", "SelectObject"))(dc, old);
+    ((BOOL (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "DeleteDC"))(dc);
     return bm;
 }
 static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags);
@@ -2724,7 +2723,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
         b = oem_checkboxes();
     } else if (!inst && (uintptr_t)name >= 32734 && (uintptr_t)name <= 32767) {
         static const uint32_t zeros[16 * 16] = {};
-        b = ((HANDLE (WINAPI *)(int, int, UINT, UINT, const void *))tt_builtin_lookup("gdi32", "CreateBitmap"))(16, 16, 1, 32, zeros);
+        b = ((HANDLE (WINAPI *)(int, int, UINT, UINT, const void *))TT_BL_CACHED("gdi32", "CreateBitmap"))(16, 16, 1, 32, zeros);
     } else if (!inst) {
         tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
         return NULL;
@@ -2732,15 +2731,15 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
         typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
         typedef HANDLE (WINAPI *load_t)(HMODULE, HANDLE);
         typedef DWORD (WINAPI *size_t_)(HMODULE, HANDLE);
-        HANDLE r = ((find_t)tt_builtin_lookup("kernel32", "FindResourceW"))((HMODULE)inst, name, (LPCWSTR)(uintptr_t)2 /* RT_BITMAP */);
+        HANDLE r = ((find_t)TT_BL_CACHED("kernel32", "FindResourceW"))((HMODULE)inst, name, (LPCWSTR)(uintptr_t)2 /* RT_BITMAP */);
         if (!r) return NULL;
-        const BYTE *data = (const BYTE *)((load_t)tt_builtin_lookup("kernel32", "LoadResource"))((HMODULE)inst, r);
-        DWORD size = ((size_t_)tt_builtin_lookup("kernel32", "SizeofResource"))((HMODULE)inst, r);
+        const BYTE *data = (const BYTE *)((load_t)TT_BL_CACHED("kernel32", "LoadResource"))((HMODULE)inst, r);
+        DWORD size = ((size_t_)TT_BL_CACHED("kernel32", "SizeofResource"))((HMODULE)inst, r);
         b = data ? dib_to_bitmap(data, size, dib_section) : NULL;
     }
     if (b && (cx > 0 || cy > 0 || (flags & 0x1 /* LR_MONOCHROME */))) {
         HANDLE scaled = tt_CopyImage(b, 0, cx, cy, flags & (0x2000u | 0x1u));
-        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(b);
+        ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("gdi32", "DeleteObject"))(b);
         b = scaled;
     }
     return b;
@@ -2778,7 +2777,7 @@ static WINAPI HANDLE tt_LoadBitmapA(HINSTANCE i, LPCSTR n)
 static WINAPI BOOL tt_DrawIcon(HDC dc, int x, int y, HICON icon)
 {
     typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
-    return ((die_t)tt_builtin_lookup("user32", "DrawIconEx"))(dc, x, y, icon, 0, 0, 0, NULL, 3 /* DI_NORMAL */ | 4 /* DI_COMPAT */ | 8 /* DI_DEFAULTSIZE */);
+    return ((die_t)TT_BL_CACHED("user32", "DrawIconEx"))(dc, x, y, icon, 0, 0, 0, NULL, 3 /* DI_NORMAL */ | 4 /* DI_COMPAT */ | 8 /* DI_DEFAULTSIZE */);
 }
 HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
 static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags)
@@ -2787,7 +2786,7 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
     if (type != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     typedef DWORD (WINAPI *got_t)(HANDLE);
     typedef int (WINAPI *gob_t)(HANDLE, int, void *);
-    if (((got_t)tt_builtin_lookup("gdi32", "GetObjectType"))(h) != 7 /* OBJ_BITMAP */) return NULL;
+    if (((got_t)TT_BL_CACHED("gdi32", "GetObjectType"))(h) != 7 /* OBJ_BITMAP */) return NULL;
     typedef HDC (WINAPI *getdc_t)(HWND);
     typedef int (WINAPI *reldc_t)(HWND, HDC);
     typedef HDC (WINAPI *ccdc_t)(HDC);
@@ -2804,9 +2803,9 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
     struct BIH_ { DWORD sz; LONG w, h; WORD planes, bpp; DWORD comp, isz; LONG xp, yp; DWORD used, imp; };
     struct DS_ { BM_ bm; BIH_ bih; DWORD bf[3]; HANDLE sec; DWORD off; };
     DS_ ds = {};
-    int got = ((gob_t)tt_builtin_lookup("gdi32", "GetObjectW"))(h, sizeof ds, &ds);
+    int got = ((gob_t)TT_BL_CACHED("gdi32", "GetObjectW"))(h, sizeof ds, &ds);
     if (got < (int)sizeof(BM_)) {
-        if (!((gob_t)tt_builtin_lookup("gdi32", "GetObjectW"))(h, sizeof ds.bm, &ds.bm)) return NULL;
+        if (!((gob_t)TT_BL_CACHED("gdi32", "GetObjectW"))(h, sizeof ds.bm, &ds.bm)) return NULL;
         got = (int)sizeof(BM_);
     }
     bool is_dib = (got >= (int)sizeof(DS_) && ds.bm.bits != NULL);
@@ -2814,10 +2813,10 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
     int dh = cy > 0 ? cy : (int)ds.bm.h;
     if (dw <= 0 || dh <= 0) return NULL;
 
-    HDC screen_dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
-    HDC src = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(screen_dc);
-    HDC dst = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(screen_dc);
-    HANDLE os = src ? ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(src, h) : NULL;
+    HDC screen_dc = ((getdc_t)TT_BL_CACHED("user32", "GetDC"))(NULL);
+    HDC src = ((ccdc_t)TT_BL_CACHED("gdi32", "CreateCompatibleDC"))(screen_dc);
+    HDC dst = ((ccdc_t)TT_BL_CACHED("gdi32", "CreateCompatibleDC"))(screen_dc);
+    HANDLE os = src ? ((sel_t)TT_BL_CACHED("gdi32", "SelectObject"))(src, h) : NULL;
     HANDLE copy = NULL;
     if (src && dst && os) {
         bool want_mono = (flags & 0x1 /* LR_MONOCHROME */) != 0;
@@ -2834,7 +2833,7 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
                 if (bmi.h.comp == 3 /* BI_BITFIELDS */) {
                     memcpy(bmi.colors, ds.bf, sizeof ds.bf);
                 } else if (bmi.h.bpp <= 8) {
-                    UINT nc = ((gct_t)tt_builtin_lookup("gdi32", "GetDIBColorTable"))(src, 0, 256, bmi.colors);
+                    UINT nc = ((gct_t)TT_BL_CACHED("gdi32", "GetDIBColorTable"))(src, 0, 256, bmi.colors);
                     if (!nc && bmi.h.bpp == 1) { bmi.colors[0] = 0; bmi.colors[1] = 0x00FFFFFFu; }
                 }
             } else {
@@ -2843,44 +2842,44 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
                 if (bmi.h.bpp == 1) { bmi.colors[0] = 0; bmi.colors[1] = 0x00FFFFFFu; }
             }
             void *bits = NULL;
-            copy = ((cdibs_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(screen_dc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
+            copy = ((cdibs_t)TT_BL_CACHED("gdi32", "CreateDIBSection"))(screen_dc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
         } else {
             bool bw_mono_dib = false;
             if (is_dib && ds.bm.bpp == 1) {
                 DWORD cols[2] = {};
-                if (((gct_t)tt_builtin_lookup("gdi32", "GetDIBColorTable"))(src, 0, 2, cols) == 2) {
+                if (((gct_t)TT_BL_CACHED("gdi32", "GetDIBColorTable"))(src, 0, 2, cols) == 2) {
                     DWORD c0 = cols[0] & 0xFFFFFFu, c1 = cols[1] & 0xFFFFFFu;
                     bw_mono_dib = (c0 == 0 && c1 == 0xFFFFFFu) || (c0 == 0xFFFFFFu && c1 == 0);
                 }
             }
             if (want_mono || (!is_dib && ds.bm.bpp == 1) || bw_mono_dib)
-                copy = ((cbmp_t)tt_builtin_lookup("gdi32", "CreateBitmap"))(dw, dh, 1, 1, NULL);
+                copy = ((cbmp_t)TT_BL_CACHED("gdi32", "CreateBitmap"))(dw, dh, 1, 1, NULL);
             else
-                copy = ((ccb_t)tt_builtin_lookup("gdi32", "CreateCompatibleBitmap"))(screen_dc, dw, dh);
+                copy = ((ccb_t)TT_BL_CACHED("gdi32", "CreateCompatibleBitmap"))(screen_dc, dw, dh);
         }
         if (copy) {
-            HANDLE od = ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, copy);
+            HANDLE od = ((sel_t)TT_BL_CACHED("gdi32", "SelectObject"))(dst, copy);
             if (od) {
                 if (dw == ds.bm.w && dh == ds.bm.h)
-                    ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(dst, 0, 0, dw, dh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                    ((blt_t)TT_BL_CACHED("gdi32", "BitBlt"))(dst, 0, 0, dw, dh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
                 else {
                     if (ds.bm.bpp > 1) {
                         typedef int (WINAPI *ssm_t)(HDC, int);
-                        ((ssm_t)tt_builtin_lookup("gdi32", "SetStretchBltMode"))(dst, 3 /* COLORONCOLOR */);
+                        ((ssm_t)TT_BL_CACHED("gdi32", "SetStretchBltMode"))(dst, 3 /* COLORONCOLOR */);
                     }
-                    ((sblt_t)tt_builtin_lookup("gdi32", "StretchBlt"))(dst, 0, 0, dw, dh, src, 0, 0, ds.bm.w, ds.bm.h, 0x00CC0020 /* SRCCOPY */);
+                    ((sblt_t)TT_BL_CACHED("gdi32", "StretchBlt"))(dst, 0, 0, dw, dh, src, 0, 0, ds.bm.w, ds.bm.h, 0x00CC0020 /* SRCCOPY */);
                 }
-                ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, od);
+                ((sel_t)TT_BL_CACHED("gdi32", "SelectObject"))(dst, od);
             } else {
-                ((dobj_t)tt_builtin_lookup("gdi32", "DeleteObject"))(copy);
+                ((dobj_t)TT_BL_CACHED("gdi32", "DeleteObject"))(copy);
                 copy = NULL;
             }
         }
-        ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(src, os);
+        ((sel_t)TT_BL_CACHED("gdi32", "SelectObject"))(src, os);
     }
-    if (src) ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(src);
-    if (dst) ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(dst);
-    ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, screen_dc);
+    if (src) ((ddc_t)TT_BL_CACHED("gdi32", "DeleteDC"))(src);
+    if (dst) ((ddc_t)TT_BL_CACHED("gdi32", "DeleteDC"))(dst);
+    ((reldc_t)TT_BL_CACHED("user32", "ReleaseDC"))(NULL, screen_dc);
     return copy;
 }
 /* ICONINFO { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; }: 32 bytes on x64, 20 on x86 */

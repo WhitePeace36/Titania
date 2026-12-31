@@ -14,6 +14,7 @@
  * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "util/call_refs.h"
 #include "util/fiber_tls.h"
 #include "util/com_box.h"
@@ -659,7 +660,7 @@ static std::string reg_nt_sz(const char16_t *v)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    auto get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto get = (get_t)TT_BL_CACHED("advapi32", "RegGetValueW");
     if (!get) return "";
     WCHAR sbo[128] = {};
     WCHAR *b = sbo;
@@ -685,7 +686,7 @@ static long long reg_nt_dword(const char16_t *v)
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     DWORD d = 0, n = sizeof d;
-    if (((get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
+    if (((get_t)TT_BL_CACHED("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
                                                               (const WCHAR *)v, 0x10 | 0x10000 /* RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY */, nullptr, &d, &n)) return -1;
     return d;
 }
@@ -912,10 +913,10 @@ static std::vector<std::string> class_instances(const GUID &cls)
     typedef BOOL (WINAPI *gid_t)(HANDLE, devinfo *, LPWSTR, DWORD, DWORD *);
     typedef BOOL (WINAPI *dil_t)(HANDLE);
     std::vector<std::string> r;
-    auto gcd = (gcd_t)tt_builtin_lookup("setupapi", "SetupDiGetClassDevsW");
-    auto edi = (edi_t)tt_builtin_lookup("setupapi", "SetupDiEnumDeviceInfo");
-    auto gid = (gid_t)tt_builtin_lookup("setupapi", "SetupDiGetDeviceInstanceIdW");
-    auto dil = (dil_t)tt_builtin_lookup("setupapi", "SetupDiDestroyDeviceInfoList");
+    auto gcd = (gcd_t)TT_BL_CACHED("setupapi", "SetupDiGetClassDevsW");
+    auto edi = (edi_t)TT_BL_CACHED("setupapi", "SetupDiEnumDeviceInfo");
+    auto gid = (gid_t)TT_BL_CACHED("setupapi", "SetupDiGetDeviceInstanceIdW");
+    auto dil = (dil_t)TT_BL_CACHED("setupapi", "SetupDiDestroyDeviceInfoList");
     if (!gcd || !edi || !gid || !dil) return r;
     HANDLE h = gcd(&cls, nullptr, nullptr, 2 /* DIGCF_PRESENT */);
     if (h == INVALID_HANDLE_VALUE) return r;
@@ -1170,7 +1171,7 @@ static void collect(const std::string &cls, std::vector<object> &out, const Coll
         }
     } else if (ieq(cls, "Win32_LogicalDisk")) {
         typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
-        gvi_t gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
+        gvi_t gvi = (gvi_t)TT_BL_CACHED("kernel32", "GetVolumeInformationW");
         DWORD serial = 0;
         if (gvi) gvi((LPCWSTR)u"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
         struct statvfs st = {};
@@ -1628,8 +1629,8 @@ static void collect(const std::string &cls, std::vector<object> &out, const Coll
     } else if (ieq(cls, "Win32_Volume")) {
         typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
         typedef BOOL (WINAPI *gvn_t)(LPCWSTR, LPWSTR, DWORD);
-        gvi_t gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
-        gvn_t gvn = (gvn_t)tt_builtin_lookup("kernel32", "GetVolumeNameForVolumeMountPointW");
+        gvi_t gvi = (gvi_t)TT_BL_CACHED("kernel32", "GetVolumeInformationW");
+        gvn_t gvn = (gvn_t)TT_BL_CACHED("kernel32", "GetVolumeNameForVolumeMountPointW");
         DWORD serial = 0;
         if (gvi) gvi((LPCWSTR)u"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
         std::string vol_id = "\\\\?\\Volume{" + machine_uuid() + "}\\";
@@ -2174,7 +2175,7 @@ static bool collect_storage_ns(const std::string &cls, std::vector<object> &out)
     }
     if (ieq(cls, "MSFT_Partition")) {
         typedef DWORD (WINAPI *gld_t)(void);
-        gld_t gld = (gld_t)tt_builtin_lookup("kernel32", "GetLogicalDrives");
+        gld_t gld = (gld_t)TT_BL_CACHED("kernel32", "GetLogicalDrives");
         DWORD mask = gld ? gld() : ((1u << ('C' - 'A')) | (1u << ('Z' - 'A')));
         std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
         int fallback_disk = !disks.empty() ? disks[0].number : 0;
@@ -3207,12 +3208,12 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         typedef HRESULT (WINAPI *vt_t)(SAFEARRAY *, VARTYPE *);
         typedef HRESULT (WINAPI *bnd_t)(SAFEARRAY *, UINT, LONG *);
         typedef HRESULT (WINAPI *get_t)(SAFEARRAY *, LONG *, void *);
-        auto pDim = (dim_t)tt_builtin_lookup("oleaut32", "SafeArrayGetDim");
-        auto pEsz = (esz_t)tt_builtin_lookup("oleaut32", "SafeArrayGetElemsize");
-        auto pVt  = (vt_t)tt_builtin_lookup("oleaut32", "SafeArrayGetVartype");
-        auto pLb  = (bnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetLBound");
-        auto pUb  = (bnd_t)tt_builtin_lookup("oleaut32", "SafeArrayGetUBound");
-        auto pGet = (get_t)tt_builtin_lookup("oleaut32", "SafeArrayGetElement");
+        auto pDim = (dim_t)TT_BL_CACHED("oleaut32", "SafeArrayGetDim");
+        auto pEsz = (esz_t)TT_BL_CACHED("oleaut32", "SafeArrayGetElemsize");
+        auto pVt  = (vt_t)TT_BL_CACHED("oleaut32", "SafeArrayGetVartype");
+        auto pLb  = (bnd_t)TT_BL_CACHED("oleaut32", "SafeArrayGetLBound");
+        auto pUb  = (bnd_t)TT_BL_CACHED("oleaut32", "SafeArrayGetUBound");
+        auto pGet = (get_t)TT_BL_CACHED("oleaut32", "SafeArrayGetElement");
         if (!pDim || !pEsz || !pVt || !pLb || !pUb || !pGet || pDim(sa) != 1) return false;
         VARTYPE savt = VT_EMPTY;
         if (FAILED(pVt(sa, &savt)) || savt == VT_RECORD) return false;
@@ -6828,13 +6829,13 @@ public:
             using ccfg_t = BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
             using csh_t = BOOL (WINAPI *)(HANDLE);
             using gle_t = DWORD (WINAPI *)(void);
-            auto pOscm = (oscm_t)tt_builtin_lookup("advapi32", "OpenSCManagerW");
-            auto pOsvc = (osvc_t)tt_builtin_lookup("advapi32", "OpenServiceW");
-            auto pStart = (ssvc_t)tt_builtin_lookup("advapi32", "StartServiceW");
-            auto pCtrl = (csvc_t)tt_builtin_lookup("advapi32", "ControlService");
-            auto pChg = (ccfg_t)tt_builtin_lookup("advapi32", "ChangeServiceConfigW");
-            auto pCsh = (csh_t)tt_builtin_lookup("advapi32", "CloseServiceHandle");
-            auto pGle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+            auto pOscm = (oscm_t)TT_BL_CACHED("advapi32", "OpenSCManagerW");
+            auto pOsvc = (osvc_t)TT_BL_CACHED("advapi32", "OpenServiceW");
+            auto pStart = (ssvc_t)TT_BL_CACHED("advapi32", "StartServiceW");
+            auto pCtrl = (csvc_t)TT_BL_CACHED("advapi32", "ControlService");
+            auto pChg = (ccfg_t)TT_BL_CACHED("advapi32", "ChangeServiceConfigW");
+            auto pCsh = (csh_t)TT_BL_CACHED("advapi32", "CloseServiceHandle");
+            auto pGle = (gle_t)TT_BL_CACHED("kernel32", "GetLastError");
             if (ieq(m, "StartService") || ieq(m, "StopService") || ieq(m, "PauseService") || ieq(m, "ResumeService")) {
                 LONG rc = 3; /* Cannot Accept Control */
                 DWORD want_acc = ieq(m, "StartService") ? 0x0010u : (ieq(m, "StopService") ? 0x0020u : 0x0040u);
@@ -6943,13 +6944,13 @@ public:
             using rsv_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
             using rdv_t = LONG (WINAPI *)(HANDLE, const WCHAR *);
             using rcls_t = LONG (WINAPI *)(HANDLE);
-            auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-            auto pRdk = (rdk_t)tt_builtin_lookup("advapi32", "RegDeleteKeyExW");
-            auto pRok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-            auto pRqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-            auto pRsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-            auto pRdv = (rdv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-            auto pRcls = (rcls_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+            auto pRck = (rck_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+            auto pRdk = (rdk_t)TT_BL_CACHED("advapi32", "RegDeleteKeyExW");
+            auto pRok = (rok_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+            auto pRqv = (rqv_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+            auto pRsv = (rsv_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+            auto pRdv = (rdv_t)TT_BL_CACHED("advapi32", "RegDeleteValueW");
+            auto pRcls = (rcls_t)TT_BL_CACHED("advapi32", "RegCloseKey");
             if (ieq(m, "SetStringValue") || ieq(m, "SetExpandedStringValue")) {
                 LONG rc = !valid_hdef ? 6 : 0;
                 std::u16string sval;
@@ -7364,9 +7365,9 @@ public:
                 using cp_t = BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, StartupInfoW_ *, ProcInfo_ *);
                 using close_t = BOOL (WINAPI *)(HANDLE);
                 using gle_t = DWORD (WINAPI *)(void);
-                auto cp = (cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
-                auto close_h = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
-                auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+                auto cp = (cp_t)TT_BL_CACHED("kernel32", "CreateProcessW");
+                auto close_h = (close_t)TT_BL_CACHED("kernel32", "CloseHandle");
+                auto gle = (gle_t)TT_BL_CACHED("kernel32", "GetLastError");
                 StartupInfoW_ si{};
                 si.cb = sizeof(si);
                 ProcInfo_ pi{};
@@ -7409,7 +7410,7 @@ public:
                 return make_out_co(out_co, std::move(out));
             }
             using gun_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
-            auto gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameW");
+            auto gun = (gun_t)TT_BL_CACHED("advapi32", "GetUserNameW");
             std::string user;
             WCHAR ubuf[256] = {};
             DWORD ulen = 256;
@@ -7460,9 +7461,9 @@ public:
             using op_t = HANDLE (WINAPI *)(DWORD, BOOL, DWORD);
             using tp_t = BOOL (WINAPI *)(HANDLE, UINT);
             using close_t = BOOL (WINAPI *)(HANDLE);
-            auto op = (op_t)tt_builtin_lookup("kernel32", "OpenProcess");
-            auto tp = (tp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
-            auto close_h = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            auto op = (op_t)TT_BL_CACHED("kernel32", "OpenProcess");
+            auto tp = (tp_t)TT_BL_CACHED("kernel32", "TerminateProcess");
+            auto close_h = (close_t)TT_BL_CACHED("kernel32", "CloseHandle");
             LONG rc = 2;
             if (pid && op && tp) {
                 HANDLE h = op(1 /* PROCESS_TERMINATE */, FALSE, pid);

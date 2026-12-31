@@ -1,5 +1,6 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "monitor_list.h"
 #include "util/box_vec.h"
 #include "util/display_guid.h"
@@ -227,12 +228,11 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
     RECT dc_dev = {};
     POINT screen_org = { 0, 0 };
     if (dc) {
-        static void *got_slot, *gcb_slot, *lp2dp_slot;
-        auto pGot = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&got_slot, "gdi32", "GetObjectType");
+        auto pGot = (DWORD (WINAPI *)(HANDLE))TT_BL_CACHED("gdi32", "GetObjectType");
         DWORD ot = pGot ? pGot(dc) : 0;
         if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */) return FALSE;
-        auto pGcb = (int (WINAPI *)(HDC, RECT *))tt_cached_builtin(&gcb_slot, "gdi32", "GetClipBox");
-        auto pLp2Dp = (BOOL (WINAPI *)(HDC, POINT *, int))tt_cached_builtin(&lp2dp_slot, "gdi32", "LPtoDP");
+        auto pGcb = (int (WINAPI *)(HDC, RECT *))TT_BL_CACHED("gdi32", "GetClipBox");
+        auto pLp2Dp = (BOOL (WINAPI *)(HDC, POINT *, int))TT_BL_CACHED("gdi32", "LPtoDP");
         if (!pGcb) return FALSE;
         RECT cbox = {};
         int ct = pGcb(dc, &cbox);
@@ -265,8 +265,7 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
                 RECT sr = {};
                 tt_window_surface_rect(top, &sr);
                 POINT org = { 0, 0 };
-                static void *gdo_slot;
-                auto pGdo = (BOOL (WINAPI *)(HDC, POINT *))tt_cached_builtin(&gdo_slot, "gdi32", "GetDCOrgEx");
+                auto pGdo = (BOOL (WINAPI *)(HDC, POINT *))TT_BL_CACHED("gdi32", "GetDCOrgEx");
                 if (pGdo && pGdo(dc, &org)) {
                     screen_org.x = sr.left + org.x;
                     screen_org.y = sr.top + org.y;
@@ -1843,7 +1842,7 @@ static inline bool dpi_ctx_valid(uint32_t c, UINT dpi)
 static uint32_t manifest_dpi_ctx(void)
 {
     typedef BOOL (WINAPI *qs_t)(DWORD, HANDLE, LPCWSTR, LPCWSTR, LPWSTR, SIZE_T, SIZE_T *);
-    qs_t qs = (qs_t)tt_builtin_lookup("kernel32", "QueryActCtxSettingsW");
+    qs_t qs = (qs_t)TT_BL_CACHED("kernel32", "QueryActCtxSettingsW");
     if (!qs) return 0;
     WCHAR buf[256]; SIZE_T n;
     DWORD err = tt_get_last_error();
@@ -2322,7 +2321,7 @@ static WINAPI TT_NOSP BOOL tt_SetProcessDpiAwarenessInternal(int awareness)
 static WINAPI __attribute__((noinline)) bool own_process_slow(HANDLE p, bool *valid)
 {
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
-    gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    gpi_t gpi = (gpi_t)TT_BL_CACHED("kernel32", "GetProcessId");
     DWORD err = tt_get_last_error();
     DWORD pid = gpi ? gpi(p) : 0;
     tt_set_last_error(err);
@@ -2762,12 +2761,12 @@ static void ncm_font_metrics(const LOGFONTW *lf, int *out_h, int *out_ext, int *
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
     typedef BOOL (WINAPI *gtm_t)(HDC, TM_W *);
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto gdc = (gdc_t)tt_builtin_lookup("user32", "GetDC");
-    auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
-    auto cfi = (cfi_t)tt_builtin_lookup("gdi32", "CreateFontIndirectW");
-    auto so = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
-    auto gtm = (gtm_t)tt_builtin_lookup("gdi32", "GetTextMetricsW");
-    auto del = (do_t)tt_builtin_lookup("gdi32", "DeleteObject");
+    auto gdc = (gdc_t)TT_BL_CACHED("user32", "GetDC");
+    auto rdc = (rdc_t)TT_BL_CACHED("user32", "ReleaseDC");
+    auto cfi = (cfi_t)TT_BL_CACHED("gdi32", "CreateFontIndirectW");
+    auto so = (so_t)TT_BL_CACHED("gdi32", "SelectObject");
+    auto gtm = (gtm_t)TT_BL_CACHED("gdi32", "GetTextMetricsW");
+    auto del = (do_t)TT_BL_CACHED("gdi32", "DeleteObject");
     if (gdc && rdc && cfi && so && gtm && del) {
         HDC dc = gdc(nullptr);
         if (dc) {
@@ -3136,9 +3135,9 @@ static void spi_reg_set_sz(const WCHAR *subkey, const WCHAR *valname, const char
     typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *rckc_t)(HANDLE);
-    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rck = (rck_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+    auto rsv = (rsv_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+    auto rclose = (rckc_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (rck && rsv && rclose) {
         HANDLE hk = nullptr;
         if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, subkey, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
@@ -3159,9 +3158,9 @@ static void spi_reg_set_dword(const WCHAR *subkey, const WCHAR *valname, DWORD v
     typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *rckc_t)(HANDLE);
-    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rck = (rck_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+    auto rsv = (rsv_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+    auto rclose = (rckc_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (rck && rsv && rclose) {
         HANDLE hk = nullptr;
         if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, subkey, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
@@ -3179,9 +3178,9 @@ static bool spi_has_screensaver(void)
     typedef LONG (WINAPI *rok_t)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rckc_t)(HANDLE);
-    auto rok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rok = (rok_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+    auto rqv = (rqv_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+    auto rclose = (rckc_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (rok && rqv && rclose) {
         HANDLE hk = nullptr;
         if (rok((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, (const WCHAR *)u"Control Panel\\Desktop", 0, 0x20019u /* KEY_READ */, &hk) == 0 && hk) {
@@ -3202,7 +3201,7 @@ static void spi_broadcast_change(UINT action)
 {
     DWORD saved_err = tt_get_last_error();
     typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
-    auto snm = (snm_t)tt_builtin_lookup("user32", "SendNotifyMessageW");
+    auto snm = (snm_t)TT_BL_CACHED("user32", "SendNotifyMessageW");
     if (snm) snm((HWND)(ULONG_PTR)0xFFFF /* HWND_BROADCAST */, 0x001A /* WM_SETTINGCHANGE */, action, 0);
     tt_set_last_error(saved_err);
 }
@@ -3236,9 +3235,9 @@ static void spi_reg_set_bin(const WCHAR *subkey, const WCHAR *valname, const voi
     typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *rckc_t)(HANDLE);
-    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rck = (rck_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+    auto rsv = (rsv_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+    auto rclose = (rckc_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (rck && rsv && rclose) {
         HANDLE hk = nullptr;
         if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, subkey, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
@@ -3266,10 +3265,10 @@ static void ncm_seed_reg_once(const ncm_state &s)
         typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
         typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
         typedef LONG (WINAPI *rclose_t)(HANDLE);
-        auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-        auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-        auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-        auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto rck = (rck_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+        auto rqv = (rqv_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+        auto rsv = (rsv_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+        auto rclose = (rclose_t)TT_BL_CACHED("advapi32", "RegCloseKey");
         if (rck && rqv && rsv && rclose) {
             HANDLE hk = nullptr;
             const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";

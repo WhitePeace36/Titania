@@ -27880,3 +27880,14 @@ src/ntdll_rtl_range.cpp                ^test_ph1_p3_vml_com_1440\b
 src/loader_image.cpp                   ^test_ph1_p3_vml_com_1440\b
 src/crypto_cng_asym.inc                ^test_ph1_p3_vml_com_1440\b
 tests/test_ph1_p3_vml_com_1440.c       ^test_ph1_p3_vml_com_1440\b
+src/p2_launcher_ui_classes.cpp         ^test_sib_cxa_api_direct1_1440\b
+src/dde.cpp                            ^test_sib_cxa_api_direct1_1440\b
+src/shell_ext.cpp                      ^test_sib_cxa_api_direct1_1440\b
+src/user32_input.cpp                   ^test_sib_cxa_api_direct1_1440\b
+src/wmi.cpp                            ^test_sib_cxa_api_direct1_1440\b
+src/apphelp.cpp                        ^test_sib_cxa_api_direct1_1440\b
+src/dbgeng.cpp                         ^test_sib_cxa_api_direct1_1440\b
+src/p3_zero_empty.cpp                  ^test_sib_cxa_api_direct1_1440\b
+src/user32_display.cpp                 ^test_sib_cxa_api_direct1_1440\b
+src/builtin_programs.cpp               ^test_sib_cxa_api_direct1_1440\b
+tests/test_sib_cxa_api_direct1_1440.c  ^test_sib_cxa_api_direct1_1440\b

@@ -7,6 +7,7 @@
  * registration, per-application compatibility layers, and SE_* shim hooks).
  */
 #include "titania.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "util/guid.h"
 #include "util/pe_view.h"
 #include "com.h"
@@ -59,8 +60,7 @@ bool is_valid_file_handle(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return false;
     typedef DWORD (WINAPI *GetFileType_t)(HANDLE);
-    static void *get_type_slot;
-    auto get_type = (GetFileType_t)tt_cached_builtin(&get_type_slot, "kernel32", "GetFileType");
+    const GetFileType_t get_type = (GetFileType_t)TT_BL_CACHED("kernel32", "GetFileType");
     if (!get_type) return true;
     DWORD saved = tt_get_last_error();
     DWORD ft = get_type(h);
@@ -72,9 +72,8 @@ void *guest_heap_alloc(size_t bytes)
 {
     typedef HANDLE (WINAPI *get_heap_t)(void);
     typedef void *(WINAPI *heap_alloc_t)(HANDLE, DWORD, SIZE_T);
-    static void *get_slot, *alloc_slot;
-    auto fn_get = (get_heap_t)tt_cached_builtin(&get_slot, "kernel32", "GetProcessHeap");
-    auto fn_alloc = (heap_alloc_t)tt_cached_builtin(&alloc_slot, "kernel32", "HeapAlloc");
+    const get_heap_t fn_get = (get_heap_t)TT_BL_CACHED("kernel32", "GetProcessHeap");
+    const heap_alloc_t fn_alloc = (heap_alloc_t)TT_BL_CACHED("kernel32", "HeapAlloc");
     if (!fn_get || !fn_alloc) return nullptr;
     HANDLE h = fn_get();
     return h ? fn_alloc(h, 0x00000008u /* HEAP_ZERO_MEMORY */, bytes) : nullptr;
@@ -85,9 +84,8 @@ void guest_heap_free(void *ptr)
     if (!ptr) return;
     typedef HANDLE (WINAPI *get_heap_t)(void);
     typedef BOOL (WINAPI *heap_free_t)(HANDLE, DWORD, void *);
-    static void *get_slot, *free_slot;
-    auto fn_get = (get_heap_t)tt_cached_builtin(&get_slot, "kernel32", "GetProcessHeap");
-    auto fn_free = (heap_free_t)tt_cached_builtin(&free_slot, "kernel32", "HeapFree");
+    const get_heap_t fn_get = (get_heap_t)TT_BL_CACHED("kernel32", "GetProcessHeap");
+    const heap_free_t fn_free = (heap_free_t)TT_BL_CACHED("kernel32", "HeapFree");
     if (!fn_get || !fn_free) return;
     HANDLE h = fn_get();
     if (h) fn_free(h, 0, ptr);
@@ -970,9 +968,9 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto fn_create = (create_file_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto fn_size = (get_size_ex_t)TT_BL_CACHED("kernel32", "GetFileSizeEx");
+    auto fn_close = (close_handle_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!fn_create || !fn_size || !fn_close) {
         tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return false;
@@ -1133,9 +1131,9 @@ bool sdb_make_tagref(HSDB hsdb, PDB pdb, TAGID ti, TAGREF *out_tr)
 
 bool read_perm_layers_hive(HANDLE root, const std::u16string &exe_path, std::vector<std::u16string> &tokens)
 {
-    auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (apphelp_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (apphelp_reg_open_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+    auto rquery = (apphelp_reg_query_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+    auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return false;
     HANDLE hk = nullptr;
     if (ropen(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, 0x20019 /* KEY_READ */, &hk) != 0)
@@ -1166,9 +1164,9 @@ bool set_perm_layer_keys_locked(const std::u16string &exe_path, const std::vecto
 {
     HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */ : (HANDLE)(ULONG_PTR)0x80000001 /* HKCU */;
     if (tokens.empty()) {
-        auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-        auto rdel = (apphelp_reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
-        auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto ropen = (apphelp_reg_open_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+        auto rdel = (apphelp_reg_delval_t)TT_BL_CACHED("advapi32", "RegDeleteValueW");
+        auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
         if (!ropen || !rdel || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
         HANDLE hk = nullptr;
         LONG r = ropen(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, 0x0002, &hk);
@@ -1181,9 +1179,9 @@ bool set_perm_layer_keys_locked(const std::u16string &exe_path, const std::vecto
     }
 
     std::u16string joined = join_layer_tokens(tokens);
-    auto rcreate = (apphelp_reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (apphelp_reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rcreate = (apphelp_reg_create_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+    auto rset = (apphelp_reg_set_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+    auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (!rcreate || !rset || !rclose) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return false; }
     HANDLE hk = nullptr;
     LONG r = rcreate(root, (const WCHAR *)APPCOMPAT_LAYERS_KEY, 0, nullptr, 0, 0x0002, nullptr, &hk, nullptr);
@@ -1442,9 +1440,9 @@ bool read_file_head(const std::u16string &path, std::vector<BYTE> &out, int64_t 
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto fn_create = (create_file_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto fn_size = (get_size_ex_t)TT_BL_CACHED("kernel32", "GetFileSizeEx");
+    auto fn_close = (close_handle_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!fn_create || !fn_size || !fn_close) return false;
     HANDLE hf = fn_create((const WCHAR *)path.c_str(), 0x80000000u, 3u, nullptr, 3u, 0x80u, nullptr);
     if (!hf || hf == INVALID_HANDLE_VALUE) return false;
@@ -2057,9 +2055,9 @@ static WINAPI BOOL tt_SdbWriteBinaryTagFromFile(PDB pdb, TAG tag, LPCWSTR path)
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);
     typedef BOOL (WINAPI *close_handle_t)(HANDLE);
-    auto fn_create = (create_file_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto fn_size = (get_size_ex_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto fn_close = (close_handle_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto fn_create = (create_file_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto fn_size = (get_size_ex_t)TT_BL_CACHED("kernel32", "GetFileSizeEx");
+    auto fn_close = (close_handle_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!fn_create || !fn_size || !fn_close) return FALSE;
     HANDLE hf = fn_create((const WCHAR *)fpath.c_str(), 0x80000000u, 3u, nullptr, 3u, 0x80u, nullptr);
     if (!hf || hf == INVALID_HANDLE_VALUE) return FALSE;
@@ -2930,9 +2928,9 @@ static WINAPI BOOL tt_SdbRegisterDatabase(LPCWSTR path, DWORD dwDatabaseType)
     if (!has_id) return FALSE;
 
     std::u16string subkey = std::u16string(APPCOMPAT_CUSTOM_KEY) + u"\\" + format_guid_u16(gid);
-    auto rcreate = (apphelp_reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (apphelp_reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto rcreate = (apphelp_reg_create_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+    auto rset = (apphelp_reg_set_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+    auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (!rcreate || !rset || !rclose) return FALSE;
     HANDLE hk = nullptr;
     LONG r = rcreate((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, (const WCHAR *)subkey.c_str(),
@@ -2953,7 +2951,7 @@ static WINAPI BOOL tt_SdbUnregisterDatabase(const GUID *pguidDB)
     GUID g{};
     if (!read_guid(pguidDB, &g)) return FALSE;
     std::u16string subkey = std::u16string(APPCOMPAT_CUSTOM_KEY) + u"\\" + format_guid_u16(g);
-    auto rdel = (apphelp_reg_delkey_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+    auto rdel = (apphelp_reg_delkey_t)TT_BL_CACHED("advapi32", "RegDeleteKeyW");
     if (!rdel) return FALSE;
     return rdel((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)subkey.c_str()) == 0 ? TRUE : FALSE;
 }
@@ -2972,9 +2970,9 @@ static WINAPI BOOL tt_SdbResolveDatabase(HSDB hsdb, const GUID *pguidDB, DWORD *
     DWORD cap_bytes = (DWORD)cap_bytes_s;
     if (!tt_mem_writable(pszDatabasePath, cap_bytes)) return FALSE;
     std::u16string subkey = std::u16string(APPCOMPAT_CUSTOM_KEY) + u"\\" + format_guid_u16(g);
-    auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (apphelp_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (apphelp_reg_open_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+    auto rquery = (apphelp_reg_query_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+    auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return FALSE;
     HANDLE hk = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)subkey.c_str(), 0, 0x20019, &hk) != 0)
@@ -3005,9 +3003,9 @@ static bool sdb_resolve_db_path(const GUID &g, std::u16string &out)
 {
     out.clear();
     std::u16string subkey = std::u16string(APPCOMPAT_CUSTOM_KEY) + u"\\" + format_guid_u16(g);
-    auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (apphelp_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (apphelp_reg_open_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+    auto rquery = (apphelp_reg_query_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+    auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (!ropen || !rquery || !rclose) return false;
     HANDLE hk = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)subkey.c_str(), 0, 0x20019, &hk) != 0)
@@ -3064,9 +3062,9 @@ static WINAPI BOOL tt_SdbGetNthUserSdb(HSDB hsdb, LPCWSTR szItemName, DWORD *pdw
     (void)hsdb; (void)szItemName;
     if (!pGuidDB || !tt_mem_writable(pGuidDB, sizeof(GUID))) return FALSE;
     if (pdwFlags && !tt_mem_writable(pdwFlags, sizeof(DWORD))) return FALSE;
-    auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto renum = (apphelp_reg_enumkey_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    auto ropen = (apphelp_reg_open_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+    auto renum = (apphelp_reg_enumkey_t)TT_BL_CACHED("advapi32", "RegEnumKeyExW");
+    auto rclose = (apphelp_reg_close_t)TT_BL_CACHED("advapi32", "RegCloseKey");
     if (!ropen || !renum || !rclose) return FALSE;
     HANDLE hk = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)APPCOMPAT_CUSTOM_KEY, 0, 0x20019, &hk) != 0)
@@ -3999,8 +3997,7 @@ static WINAPI BOOL tt_SdbGetDllPath(HSDB hsdb, TAGREF trShim, LPWSTR szPath, DWO
 static WINAPI int tt_SdbLoadString(HINSTANCE hInst, UINT uID, LPWSTR lpBuffer, int cchBufferMax)
 {
     typedef int (WINAPI *load_str_t)(HINSTANCE, UINT, LPWSTR, int);
-    static void *fn_slot;
-    auto fn = (load_str_t)tt_cached_builtin(&fn_slot, "user32", "LoadStringW");
+    const load_str_t fn = (load_str_t)TT_BL_CACHED("user32", "LoadStringW");
     return fn ? fn(hInst, uID, lpBuffer, cchBufferMax) : 0;
 }
 

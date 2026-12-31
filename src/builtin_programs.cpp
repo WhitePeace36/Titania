@@ -24,6 +24,7 @@
  * src/typelib/stdole2.idl and built into the runtime. Written only where no file of that name is.
  */
 #include "titania.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "builtin_image.h"
 #include "fingerprint.h"
 #include "util/boot_id.h"
@@ -99,12 +100,12 @@ extern int tt_cscript_main(void);     /* cli_wscript_exe.cpp */
  * it, with these arguments, in this one's window and folder; its exit code. false: it did not start */
 bool tt_run_in_syswow64(const char16_t *exe, const WCHAR *args, DWORD *code)
 {
-    auto dir = (UINT (WINAPI *)(WCHAR *, UINT))tt_builtin_lookup("kernel32", "GetSystemWow64DirectoryW");
-    auto startup = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GetStartupInfoW");
-    auto create = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))tt_builtin_lookup("kernel32", "CreateProcessW");
-    auto wait = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
-    auto exit_code = (BOOL (WINAPI *)(HANDLE, DWORD *))tt_builtin_lookup("kernel32", "GetExitCodeProcess");
-    auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    auto dir = (UINT (WINAPI *)(WCHAR *, UINT))TT_BL_CACHED("kernel32", "GetSystemWow64DirectoryW");
+    auto startup = (void (WINAPI *)(void *))TT_BL_CACHED("kernel32", "GetStartupInfoW");
+    auto create = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))TT_BL_CACHED("kernel32", "CreateProcessW");
+    auto wait = (DWORD (WINAPI *)(HANDLE, DWORD))TT_BL_CACHED("kernel32", "WaitForSingleObject");
+    auto exit_code = (BOOL (WINAPI *)(HANDLE, DWORD *))TT_BL_CACHED("kernel32", "GetExitCodeProcess");
+    auto close = (BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "CloseHandle");
     WCHAR d[260];
     if (!TT_64 || !dir(d, 260)) return false;
     const std::u16string app = std::u16string((const char16_t *)d) + u"\\" + exe;
@@ -122,10 +123,10 @@ bool tt_run_in_syswow64(const char16_t *exe, const WCHAR *args, DWORD *code)
 
 static int tt_rundll32_main(void)
 {
-    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
-    auto llw = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "LoadLibraryW");
-    auto gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto fl  = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto gcl = (const WCHAR *(WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCommandLineW");
+    auto llw = (HMODULE (WINAPI *)(const WCHAR *))TT_BL_CACHED("kernel32", "LoadLibraryW");
+    auto gpa = (void *(WINAPI *)(HMODULE, const char *))TT_BL_CACHED("kernel32", "GetProcAddress");
+    auto fl  = (BOOL (WINAPI *)(HMODULE))TT_BL_CACHED("kernel32", "FreeLibrary");
     if (!gcl || !llw || !gpa) return 0;
     const WCHAR *p = gcl();
     if (!p) return 0;
@@ -338,18 +339,18 @@ static int tt_unsecapp_main(void) { return 0; }
 static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 2 /* WM_DESTROY */) {
-        auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+        auto pqm = (void (WINAPI *)(int))TT_BL_CACHED("user32", "PostQuitMessage");
         if (pqm) pqm(0);
         return 0;
     }
-    auto dwp = (LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    auto dwp = (LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "DefWindowProcW");
     return dwp ? dwp(hwnd, msg, wp, lp) : 0;
 }
 static int run_stub_window(const WCHAR *cls, const WCHAR *title, DWORD style, const WCHAR *extra_dll = nullptr)
 {
-    auto llw = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "LoadLibraryW");
-    auto gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto gmh = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    auto llw = (HMODULE (WINAPI *)(const WCHAR *))TT_BL_CACHED("kernel32", "LoadLibraryW");
+    auto gpa = (void *(WINAPI *)(HMODULE, const char *))TT_BL_CACHED("kernel32", "GetProcAddress");
+    auto gmh = (HMODULE (WINAPI *)(const WCHAR *))TT_BL_CACHED("kernel32", "GetModuleHandleW");
     HMODULE u32 = llw ? llw((const WCHAR *)u"user32.dll") : nullptr;
     if (!u32 || !gpa) return 0;
     if (extra_dll) llw(extra_dll);
@@ -380,7 +381,7 @@ static int run_stub_window(const WCHAR *cls, const WCHAR *title, DWORD style, co
 }
 static int tt_msinfo32_main(void)
 {
-    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
+    auto gcl = (const WCHAR *(WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCommandLineW");
     const WCHAR *p = gcl ? gcl() : nullptr;
     if (p) {
         while (*p == ' ' || *p == '\t') p++;
@@ -400,13 +401,13 @@ static int tt_iexplore_main(void)
 }
 static int tt_fsutil_main(void)
 {
-    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
-    auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
-    auto ffv = (HANDLE (WINAPI *)(WCHAR *, DWORD))tt_builtin_lookup("kernel32", "FindFirstVolumeW");
-    auto fnv = (BOOL (WINAPI *)(HANDLE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "FindNextVolumeW");
-    auto fvc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindVolumeClose");
-    auto gvp = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *))tt_builtin_lookup("kernel32", "GetVolumePathNamesForVolumeNameW");
-    auto gld = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetLogicalDriveStringsW");
+    auto gcl = (const WCHAR *(WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCommandLineW");
+    auto gsh = (HANDLE (WINAPI *)(DWORD))TT_BL_CACHED("kernel32", "GetStdHandle");
+    auto ffv = (HANDLE (WINAPI *)(WCHAR *, DWORD))TT_BL_CACHED("kernel32", "FindFirstVolumeW");
+    auto fnv = (BOOL (WINAPI *)(HANDLE, WCHAR *, DWORD))TT_BL_CACHED("kernel32", "FindNextVolumeW");
+    auto fvc = (BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "FindVolumeClose");
+    auto gvp = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *))TT_BL_CACHED("kernel32", "GetVolumePathNamesForVolumeNameW");
+    auto gld = (DWORD (WINAPI *)(DWORD, WCHAR *))TT_BL_CACHED("kernel32", "GetLogicalDriveStringsW");
     HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
     auto write_str = [&](const std::string &s) {
         if (out && out != INVALID_HANDLE_VALUE && !s.empty()) {
@@ -437,7 +438,7 @@ static int tt_fsutil_main(void)
             return 0;
         }
         if (!strcasecmp(args[2].c_str(), "create") && args.size() == 5) {
-            auto chl = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateHardLinkW");
+            auto chl = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *))TT_BL_CACHED("kernel32", "CreateHardLinkW");
             if (chl && chl(wargs[3].c_str(), wargs[4].c_str(), nullptr)) {
                 write_str("Hardlink created for " + args[3] + " <<===>> " + args[4] + "\r\n");
                 return 0;
@@ -497,8 +498,8 @@ static int tt_fsutil_main(void)
 }
 static int tt_hostname_main(void)
 {
-    auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
-    auto gcn = (BOOL (WINAPI *)(int, WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameExW");
+    auto gsh = (HANDLE (WINAPI *)(DWORD))TT_BL_CACHED("kernel32", "GetStdHandle");
+    auto gcn = (BOOL (WINAPI *)(int, WCHAR *, DWORD *))TT_BL_CACHED("kernel32", "GetComputerNameExW");
     HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
     WCHAR wbuf[260] = {}; DWORD n = 259;
     std::string host;
@@ -514,9 +515,9 @@ static int tt_hostname_main(void)
 }
 static int tt_mountvol_main(void)
 {
-    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
-    auto gsh = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "GetStdHandle");
-    auto gvn = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetVolumeNameForVolumeMountPointW");
+    auto gcl = (const WCHAR *(WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCommandLineW");
+    auto gsh = (HANDLE (WINAPI *)(DWORD))TT_BL_CACHED("kernel32", "GetStdHandle");
+    auto gvn = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD))TT_BL_CACHED("kernel32", "GetVolumeNameForVolumeMountPointW");
     HANDLE out = gsh ? gsh((DWORD)-11 /* STD_OUTPUT_HANDLE */) : INVALID_HANDLE_VALUE;
     auto write_str = [&](const std::string &s) {
         if (out && out != INVALID_HANDLE_VALUE && !s.empty()) {

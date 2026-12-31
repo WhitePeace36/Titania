@@ -12,6 +12,7 @@
  * re-acquiring the lock so reentrant callbacks cannot cause deadlocks or use-after-free.
  */
 #include "titania.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -195,7 +196,7 @@ struct DdeString {
     ~DdeString() {
         if (local_atom) {
             typedef WORD (WINAPI *da_t)(WORD);
-            if (auto da = (da_t)tt_builtin_lookup("kernel32", "DeleteAtom")) da(local_atom);
+            if (auto da = (da_t)TT_BL_CACHED("kernel32", "DeleteAtom")) da(local_atom);
         }
     }
 
@@ -441,7 +442,7 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool 
     entry->lower = low;
     {
         typedef WORD (WINAPI *aa_t)(const WCHAR *);
-        if (auto aa = (aa_t)tt_builtin_lookup("kernel32", "AddAtomW"))
+        if (auto aa = (aa_t)TT_BL_CACHED("kernel32", "AddAtomW"))
             entry->local_atom = aa(reinterpret_cast<const WCHAR *>(text.c_str()));
     }
     if (internal) entry->internal_refs = 1;
@@ -901,10 +902,10 @@ static BOOL disconnect_conv_impl(HANDLE hConv)
     if (raw_srv && raw_cli) {
         typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
         typedef BOOL (WINAPI *dw_t)(HWND);
-        if (auto pm = (pm_t)tt_builtin_lookup("user32", "PostMessageW"))
+        if (auto pm = (pm_t)TT_BL_CACHED("user32", "PostMessageW"))
             pm(was_client ? raw_srv : raw_cli, 0x03E1 /* WM_DDE_TERMINATE */, (WPARAM)(was_client ? raw_cli : raw_srv), 0);
         if (was_client) {
-            if (auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow")) dw(raw_cli);
+            if (auto dw = (dw_t)TT_BL_CACHED("user32", "DestroyWindow")) dw(raw_cli);
         }
     }
     if (disc_cb) {
@@ -928,7 +929,7 @@ static bool dde_exec_w_to_a(const uint8_t *in, size_t in_len, tt::TryBuf &out)
 {
     out = tt::TryBuf();
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    auto w2m = (w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
+    auto w2m = (w2m_t)TT_BL_CACHED("kernel32", "WideCharToMultiByte");
     size_t wlen = in_len / 2;
     const WCHAR *wsrc = reinterpret_cast<const WCHAR *>(in);
     size_t slen = 0;
@@ -952,7 +953,7 @@ static bool dde_exec_a_to_w(const uint8_t *in, size_t in_len, tt::TryBuf &out)
 {
     out = tt::TryBuf();
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    auto m2w = (m2w_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+    auto m2w = (m2w_t)TT_BL_CACHED("kernel32", "MultiByteToWideChar");
     size_t slen = 0;
     while (slen < in_len && in[slen] != 0) slen++;
     const WCHAR z = 0;
@@ -977,12 +978,12 @@ static LRESULT raw_dde_cli_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
 {
     typedef LONG_PTR (WINAPI *gwl_t)(HWND, int);
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
-    auto gwl = (gwl_t)tt_builtin_lookup("user32", "GetWindowLongPtrW");
-    auto dwp = (dwp_t)tt_builtin_lookup("user32", wide ? "DefWindowProcW" : "DefWindowProcA");
+    auto gwl = (gwl_t)TT_BL_CACHED("user32", "GetWindowLongPtrW");
+    auto dwp = (dwp_t)(wide ? TT_BL_CACHED("user32", "DefWindowProcW") : TT_BL_CACHED("user32", "DefWindowProcA"));
     RawDdeState *st = gwl ? (RawDdeState *)gwl(h, -21 /* GWLP_USERDATA */) : nullptr;
     if (st && m == 0x03E4 /* WM_DDE_ACK */ && st->initiating) {
         if (!st->ack_server) st->ack_server = (HWND)wp;
-        auto gda = (WORD (WINAPI *)(WORD))tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
+        auto gda = (WORD (WINAPI *)(WORD))TT_BL_CACHED("kernel32", "GlobalDeleteAtom");
         if (gda) {
             WORD a1 = (WORD)((UINT_PTR)lp & 0xFFFF), a2 = (WORD)(((UINT_PTR)lp >> 16) & 0xFFFF);
             if (a1) gda(a1);
@@ -1004,8 +1005,8 @@ static LRESULT WINAPI raw_dde_cli_proc_a(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, bool wide)
 {
-    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
-    auto dwp = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", wide ? "DefWindowProcW" : "DefWindowProcA");
+    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))TT_BL_CACHED("user32", "GetWindowLongPtrW");
+    auto dwp = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(wide ? TT_BL_CACHED("user32", "DefWindowProcW") : TT_BL_CACHED("user32", "DefWindowProcA"));
     DWORD inst_id = gwl ? (DWORD)(uintptr_t)gwl(h, -21 /* GWLP_USERDATA */) : 0;
     if (!inst_id) return dwp ? dwp(h, m, wp, lp) : 0;
 
@@ -1013,10 +1014,10 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         HWND cli = (HWND)wp;
         WORD aSvc = (WORD)((UINT_PTR)lp & 0xFFFF);
         WORD aTop = (WORD)(((UINT_PTR)lp >> 16) & 0xFFFF);
-        auto ggn = (UINT (WINAPI *)(WORD, WCHAR *, int))tt_builtin_lookup("kernel32", "GlobalGetAtomNameW");
-        auto gaa = (WORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-        auto sm  = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
-        auto gcn = (int (WINAPI *)(HWND, WCHAR *, int))tt_builtin_lookup("user32", "GetClassNameW");
+        auto ggn = (UINT (WINAPI *)(WORD, WCHAR *, int))TT_BL_CACHED("kernel32", "GlobalGetAtomNameW");
+        auto gaa = (WORD (WINAPI *)(const WCHAR *))TT_BL_CACHED("kernel32", "GlobalAddAtomW");
+        auto sm  = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "SendMessageW");
+        auto gcn = (int (WINAPI *)(HWND, WCHAR *, int))TT_BL_CACHED("user32", "GetClassNameW");
         if (!ggn || !gaa || !sm) return 0;
 
         bool is_ddeml_cli = false;
@@ -1115,10 +1116,10 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
     if (m == 0x03E6 /* WM_DDE_REQUEST */) {
         HWND cli = (HWND)wp;
         if (!cli) return 0;
-        auto unpack = (BOOL (WINAPI *)(UINT, LPARAM, UINT_PTR *, UINT_PTR *))tt_builtin_lookup("user32", "UnpackDDElParam");
-        auto pack = (LPARAM (WINAPI *)(UINT, UINT_PTR, UINT_PTR))tt_builtin_lookup("user32", "PackDDElParam");
-        auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "PostMessageW");
-        auto ggn = (UINT (WINAPI *)(WORD, WCHAR *, int))tt_builtin_lookup("kernel32", "GlobalGetAtomNameW");
+        auto unpack = (BOOL (WINAPI *)(UINT, LPARAM, UINT_PTR *, UINT_PTR *))TT_BL_CACHED("user32", "UnpackDDElParam");
+        auto pack = (LPARAM (WINAPI *)(UINT, UINT_PTR, UINT_PTR))TT_BL_CACHED("user32", "PackDDElParam");
+        auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "PostMessageW");
+        auto ggn = (UINT (WINAPI *)(WORD, WCHAR *, int))TT_BL_CACHED("kernel32", "GlobalGetAtomNameW");
         UINT_PTR lo = 0, hi = 0;
         if (unpack) unpack(0x03E6, lp, &lo, &hi);
         UINT wFmt = (UINT)(WORD)lo;
@@ -1185,7 +1186,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                             sent_data = true;
                             if (foreign_cli) tt_GlobalFree(hg);
                         } else {
-                            if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))tt_builtin_lookup("user32", "FreeDDElParam"))
+                            if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))TT_BL_CACHED("user32", "FreeDDElParam"))
                                 flp(0x03E5, data_lp);
                             tt_GlobalFree(hg);
                         }
@@ -1196,7 +1197,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         if (!sent_data && pack && pm) {
             LPARAM ack_lp = pack(0x03E4 /* WM_DDE_ACK */, 0 /* DDE_FNOTPROCESSED */, aItem);
             if (!pm(cli, 0x03E4, (WPARAM)h, ack_lp)) {
-                if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))tt_builtin_lookup("user32", "FreeDDElParam"))
+                if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))TT_BL_CACHED("user32", "FreeDDElParam"))
                     flp(0x03E4, ack_lp);
             }
         }
@@ -1208,11 +1209,11 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
     }
     if (m == 0x03E7 /* WM_DDE_POKE */) {
         HWND cli = (HWND)wp;
-        auto unpack = (BOOL (WINAPI *)(UINT, LPARAM, UINT_PTR *, UINT_PTR *))tt_builtin_lookup("user32", "UnpackDDElParam");
-        auto reuse = (LPARAM (WINAPI *)(LPARAM, UINT, UINT, UINT_PTR, UINT_PTR))tt_builtin_lookup("user32", "ReuseDDElParam");
-        auto free_lp = (BOOL (WINAPI *)(UINT, LPARAM))tt_builtin_lookup("user32", "FreeDDElParam");
-        auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "PostMessageW");
-        auto ggn = (UINT (WINAPI *)(WORD, WCHAR *, int))tt_builtin_lookup("kernel32", "GlobalGetAtomNameW");
+        auto unpack = (BOOL (WINAPI *)(UINT, LPARAM, UINT_PTR *, UINT_PTR *))TT_BL_CACHED("user32", "UnpackDDElParam");
+        auto reuse = (LPARAM (WINAPI *)(LPARAM, UINT, UINT, UINT_PTR, UINT_PTR))TT_BL_CACHED("user32", "ReuseDDElParam");
+        auto free_lp = (BOOL (WINAPI *)(UINT, LPARAM))TT_BL_CACHED("user32", "FreeDDElParam");
+        auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "PostMessageW");
+        auto ggn = (UINT (WINAPI *)(WORD, WCHAR *, int))TT_BL_CACHED("kernel32", "GlobalGetAtomNameW");
         UINT_PTR lo = 0, hi = 0;
         if (unpack) unpack(0x03E7, lp, &lo, &hi);
         HANDLE hPoke = (HANDLE)lo;
@@ -1304,10 +1305,10 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
     }
     if (m == 0x03E8 /* WM_DDE_EXECUTE */) {
         HWND cli = (HWND)wp;
-        auto unpack = (BOOL (WINAPI *)(UINT, LPARAM, UINT_PTR *, UINT_PTR *))tt_builtin_lookup("user32", "UnpackDDElParam");
-        auto reuse = (LPARAM (WINAPI *)(LPARAM, UINT, UINT, UINT_PTR, UINT_PTR))tt_builtin_lookup("user32", "ReuseDDElParam");
-        auto pm  = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "PostMessageW");
-        auto is_uni_win = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindowUnicode");
+        auto unpack = (BOOL (WINAPI *)(UINT, LPARAM, UINT_PTR *, UINT_PTR *))TT_BL_CACHED("user32", "UnpackDDElParam");
+        auto reuse = (LPARAM (WINAPI *)(LPARAM, UINT, UINT, UINT_PTR, UINT_PTR))TT_BL_CACHED("user32", "ReuseDDElParam");
+        auto pm  = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "PostMessageW");
+        auto is_uni_win = (BOOL (WINAPI *)(HWND))TT_BL_CACHED("user32", "IsWindowUnicode");
         UINT_PTR lo = 0, hi = 0;
         if (lp && unpack) unpack(0x03E8, lp, &lo, &hi);
         HANDLE hMem = (HANDLE)hi;
@@ -1389,7 +1390,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         if (reuse && pm) {
             LPARAM ack_lp = reuse(lp, 0x03E8, 0x03E4, status, (UINT_PTR)hMem);
             if (!pm(cli, 0x03E4, (WPARAM)h, ack_lp)) {
-                if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))tt_builtin_lookup("user32", "FreeDDElParam"))
+                if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))TT_BL_CACHED("user32", "FreeDDElParam"))
                     flp(0x03E4, ack_lp);
             }
         }
@@ -1402,7 +1403,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
     }
     if (m == 0x03E1 /* WM_DDE_TERMINATE */) {
         HWND cli = (HWND)wp;
-        auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "PostMessageW");
+        auto pm = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "PostMessageW");
         PFNCALLBACK_ cb = nullptr;
         DWORD af_cmd = 0;
         HANDLE hConv = nullptr;
@@ -1437,8 +1438,8 @@ static void register_raw_dde_cls(void)
     struct WNDCLASSA_ { UINT style; LRESULT (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM); int ce, we; HINSTANCE inst; HANDLE ic, cur, br; const char *menu, *name; };
     typedef WORD (WINAPI *rcw_t)(const WNDCLASSW_ *);
     typedef WORD (WINAPI *rca_t)(const WNDCLASSA_ *);
-    auto rcw = (rcw_t)tt_builtin_lookup("user32", "RegisterClassW");
-    auto rca = (rca_t)tt_builtin_lookup("user32", "RegisterClassA");
+    auto rcw = (rcw_t)TT_BL_CACHED("user32", "RegisterClassW");
+    auto rca = (rca_t)TT_BL_CACHED("user32", "RegisterClassA");
     if (rcw) {
         WNDCLASSW_ wc = {};
         wc.proc = raw_dde_cli_proc_w;
@@ -1470,15 +1471,15 @@ static void raw_init_unwind(void *p)
     auto *u = (RawInitUndo *)p;
     if (!u) return;
     if (u->cli) {
-        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW"))
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))TT_BL_CACHED("user32", "SetWindowLongPtrW"))
             swl(u->cli, -21 /* GWLP_USERDATA */, 0);
     }
-    if (auto gda = (WORD (WINAPI *)(WORD))tt_builtin_lookup("kernel32", "GlobalDeleteAtom")) {
+    if (auto gda = (WORD (WINAPI *)(WORD))TT_BL_CACHED("kernel32", "GlobalDeleteAtom")) {
         if (u->aSvc) gda(u->aSvc);
         if (u->aTop) gda(u->aTop);
     }
     if (u->cli) {
-        if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+        if (auto dw = (BOOL (WINAPI *)(HWND))TT_BL_CACHED("user32", "DestroyWindow"))
             dw(u->cli);
     }
     delete u;
@@ -1495,11 +1496,11 @@ static void raw_tx_unwind(void *p)
 {
     auto *u = (RawTxUndo *)p;
     if (!u) return;
-    if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW"))
+    if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))TT_BL_CACHED("user32", "SetWindowLongPtrW"))
         swl(u->cli, -21 /* GWLP_USERDATA */, 0);
     if (u->sent_hg && (!u->st.got_reply || u->base_type == XTYP_EXECUTE_)) tt_GlobalFree(u->sent_hg);
     if (u->aItem) {
-        if (auto gda = (WORD (WINAPI *)(WORD))tt_builtin_lookup("kernel32", "GlobalDeleteAtom"))
+        if (auto gda = (WORD (WINAPI *)(WORD))TT_BL_CACHED("kernel32", "GlobalDeleteAtom"))
             gda(u->aItem);
     }
     delete u;
@@ -1514,13 +1515,13 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef BOOL (WINAPI *dw_t)(HWND);
-    auto gaa = (gaa_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-    auto gda = (gda_t)tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
-    auto cww = (cww_t)tt_builtin_lookup("user32", "CreateWindowExW");
-    auto cwa = (cwa_t)tt_builtin_lookup("user32", "CreateWindowExA");
-    auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
-    auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+    auto gaa = (gaa_t)TT_BL_CACHED("kernel32", "GlobalAddAtomW");
+    auto gda = (gda_t)TT_BL_CACHED("kernel32", "GlobalDeleteAtom");
+    auto cww = (cww_t)TT_BL_CACHED("user32", "CreateWindowExW");
+    auto cwa = (cwa_t)TT_BL_CACHED("user32", "CreateWindowExA");
+    auto swl = (swl_t)TT_BL_CACHED("user32", "SetWindowLongPtrW");
+    auto sm = (sm_t)TT_BL_CACHED("user32", "SendMessageW");
+    auto dw = (dw_t)TT_BL_CACHED("user32", "DestroyWindow");
     if (!gaa || !gda || !cww || !cwa || !swl || !sm || !dw) return nullptr;
 
     WORD aSvc = 0, aTop = 0;
@@ -1632,16 +1633,16 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     typedef LRESULT (WINAPI *disp_t)(const MSG *);
     typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
     typedef BOOL (WINAPI *iwu_t)(HWND);
-    auto gaa = (gaa_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-    auto gda = (gda_t)tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
-    auto pack = (pack_t)tt_builtin_lookup("user32", "PackDDElParam");
-    auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
-    auto free_lp = (free_lp_t)tt_builtin_lookup("user32", "FreeDDElParam");
-    auto pm = (pm_t)tt_builtin_lookup("user32", "PostMessageW");
-    auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto disp = (disp_t)tt_builtin_lookup("user32", "DispatchMessageW");
-    auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
-    auto iwu = (iwu_t)tt_builtin_lookup("user32", "IsWindowUnicode");
+    auto gaa = (gaa_t)TT_BL_CACHED("kernel32", "GlobalAddAtomW");
+    auto gda = (gda_t)TT_BL_CACHED("kernel32", "GlobalDeleteAtom");
+    auto pack = (pack_t)TT_BL_CACHED("user32", "PackDDElParam");
+    auto unpack = (unpack_t)TT_BL_CACHED("user32", "UnpackDDElParam");
+    auto free_lp = (free_lp_t)TT_BL_CACHED("user32", "FreeDDElParam");
+    auto pm = (pm_t)TT_BL_CACHED("user32", "PostMessageW");
+    auto swl = (swl_t)TT_BL_CACHED("user32", "SetWindowLongPtrW");
+    auto disp = (disp_t)TT_BL_CACHED("user32", "DispatchMessageW");
+    auto mwmo = (mwmo_t)TT_BL_CACHED("user32", "MsgWaitForMultipleObjects");
+    auto iwu = (iwu_t)TT_BL_CACHED("user32", "IsWindowUnicode");
     if (!gaa || !gda || !pack || !unpack || !free_lp || !pm || !swl || !disp || !mwmo) {
         pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SYS_ERROR_); pthread_mutex_unlock(&dde_lock);
         return nullptr;
@@ -1962,8 +1963,8 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
         tt::UnwindUndo u_uninit(uc, dde_unwind_uninit);
         for (HANDLE h : to_disconnect) disconnect_conv_impl(h);
         if (old_srv_hwnd) {
-            auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-            auto dw  = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
+            auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))TT_BL_CACHED("user32", "SetWindowLongPtrW");
+            auto dw  = (BOOL (WINAPI *)(HWND))TT_BL_CACHED("user32", "DestroyWindow");
             if (swl) swl(old_srv_hwnd, -21, 0);
             if (dw) dw(old_srv_hwnd);
         }
@@ -2539,10 +2540,10 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
         pthread_once(&raw_dde_cls_once, register_raw_dde_cls);
         typedef HWND (WINAPI *cww_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
         typedef HWND (WINAPI *cwa_t)(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
-        auto cww = (cww_t)tt_builtin_lookup("user32", "CreateWindowExW");
-        auto cwa = (cwa_t)tt_builtin_lookup("user32", "CreateWindowExA");
-        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-        auto dw  = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
+        auto cww = (cww_t)TT_BL_CACHED("user32", "CreateWindowExW");
+        auto cwa = (cwa_t)TT_BL_CACHED("user32", "CreateWindowExA");
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))TT_BL_CACHED("user32", "SetWindowLongPtrW");
+        auto dw  = (BOOL (WINAPI *)(HWND))TT_BL_CACHED("user32", "DestroyWindow");
         HWND hw = srv_unicode
             ? (cww ? cww(0, (const WCHAR *)u"TitaniaDdeServerW", (const WCHAR *)u"", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr) : nullptr)
             : (cwa ? cwa(0, "TitaniaDdeServerA", "", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr) : nullptr);
@@ -3486,7 +3487,7 @@ static WINAPI BOOL tt_DdeImpersonateClient(HANDLE hConv)
     if (!ok) {
         return FALSE;
     }
-    auto imp = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("advapi32", "ImpersonateSelf");
+    auto imp = (BOOL (WINAPI *)(DWORD))TT_BL_CACHED("advapi32", "ImpersonateSelf");
     if (!imp || !imp(2 /* SecurityImpersonation */)) {
         pthread_mutex_lock(&dde_lock);
         set_inst_err_locked(inst_id, DMLERR_SYS_ERROR_);
@@ -3566,7 +3567,7 @@ static WINAPI BOOL tt_ImpersonateDdeClientWindow(HWND hWndClient, HWND hWndServe
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    auto imp = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("advapi32", "ImpersonateSelf");
+    auto imp = (BOOL (WINAPI *)(DWORD))TT_BL_CACHED("advapi32", "ImpersonateSelf");
     return imp ? imp(2 /* SecurityImpersonation */) : FALSE;
 }
 

@@ -17377,7 +17377,7 @@ static WINAPI HRESULT tt_AdviseHook(HWND hwnd, DWORD dwFlags)
 {
     (void)dwFlags;
     if (!hwnd) return E_INVALIDARG;
-    auto is_win = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+    auto is_win = tt_p2_ui::lookup_api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
     if (is_win && !is_win(hwnd)) return E_INVALIDARG;
     pthread_mutex_lock(&g_tiptsf_lock);
     if (g_tiptsf_hooks.find(hwnd) == g_tiptsf_hooks.end()) {

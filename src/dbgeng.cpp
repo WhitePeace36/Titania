@@ -15,6 +15,7 @@
  * Backed by live process/module/PE/version/memory inspection via Win32 kernel32/psapi/version/dbghelp.
  */
 #include "titania.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "fingerprint.h"
 #include "com.h"
 #include "util/guest_probe.h"
@@ -313,12 +314,12 @@ static void close_target_locked(DebugClientObj *o, bool drop_server = false)
 {
     if (o->sym_inited && o->proc_handle) {
         typedef BOOL (WINAPI *sc_t)(HANDLE);
-        if (auto fn = (sc_t)tt_builtin_lookup("dbghelp", "SymCleanup")) fn(o->proc_handle);
+        if (auto fn = (sc_t)TT_BL_CACHED("dbghelp", "SymCleanup")) fn(o->proc_handle);
         o->sym_inited = false;
     }
     if (o->proc_handle && !o->self_target) {
         typedef BOOL (WINAPI *close_t)(HANDLE);
-        auto fn = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        auto fn = (close_t)TT_BL_CACHED("kernel32", "CloseHandle");
         if (fn) fn(o->proc_handle);
     }
     if (!o->server_key.empty()) {
@@ -349,10 +350,10 @@ static void ensure_sym_inited_locked(DebugClientObj *o)
     if (o->sym_inited || !o->attached || !o->proc_handle) return;
     typedef BOOL (WINAPI *si_t)(HANDLE, const char *, BOOL);
     typedef DWORD (WINAPI *so_t)(DWORD);
-    if (auto pso = (so_t)tt_builtin_lookup("dbghelp", "SymSetOptions")) {
+    if (auto pso = (so_t)TT_BL_CACHED("dbghelp", "SymSetOptions")) {
         if (o->symbol_options) pso(o->symbol_options);
     }
-    if (auto psi = (si_t)tt_builtin_lookup("dbghelp", "SymInitialize")) {
+    if (auto psi = (si_t)TT_BL_CACHED("dbghelp", "SymInitialize")) {
         if (psi(o->proc_handle, o->sym_path.empty() ? nullptr : o->sym_path.c_str(), TRUE))
             o->sym_inited = true;
     }
@@ -468,9 +469,9 @@ static void refresh_modules_locked(DebugClientObj *o)
     typedef DWORD (WINAPI *fname_t)(HANDLE, HANDLE, char *, DWORD);
     struct MODINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
     typedef BOOL (WINAPI *minfo_t)(HANDLE, HANDLE, MODINFO_ *, DWORD);
-    auto penum = (enum_t)tt_builtin_lookup("psapi", "EnumProcessModules");
-    auto pfname = (fname_t)tt_builtin_lookup("psapi", "GetModuleFileNameExA");
-    auto pminfo = (minfo_t)tt_builtin_lookup("psapi", "GetModuleInformation");
+    auto penum = (enum_t)TT_BL_CACHED("psapi", "EnumProcessModules");
+    auto pfname = (fname_t)TT_BL_CACHED("psapi", "GetModuleFileNameExA");
+    auto pminfo = (minfo_t)TT_BL_CACHED("psapi", "GetModuleInformation");
     if (!penum) return;
     DWORD needed = 0;
     std::vector<HANDLE> mods;
@@ -644,7 +645,7 @@ static WINAPI HRESULT dc_GetRunningProcessSystemIds(void *s, uint64_t server, UL
         return E_INVALIDARG;
     if (actual && !tt_mem_writable(actual, sizeof *actual)) return E_INVALIDARG;
     typedef BOOL (WINAPI *enum_p_t)(DWORD *, DWORD, DWORD *);
-    auto fn = (enum_p_t)tt_builtin_lookup("psapi", "EnumProcesses");
+    auto fn = (enum_p_t)TT_BL_CACHED("psapi", "EnumProcesses");
     std::vector<DWORD> pids(256);
     DWORD bytes = 0;
     bool ok = fn && fn(pids.data(), (DWORD)(pids.size() * sizeof(DWORD)), &bytes);
@@ -662,7 +663,7 @@ static WINAPI HRESULT dc_GetRunningProcessSystemIds(void *s, uint64_t server, UL
         }
         return S_OK;
     }
-    DWORD cur = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))();
+    DWORD cur = ((DWORD (WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCurrentProcessId"))();
     if (actual) *actual = 1;
     if (ids && count) ids[0] = cur;
     return S_OK;
@@ -675,7 +676,7 @@ static WINAPI HRESULT dc_AttachProcess(void *s, uint64_t server, ULONG pid, ULON
     if (!pid) return E_INVALIDARG;
     typedef DWORD (WINAPI *gpid_t)(void);
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
-    DWORD self_pid = ((gpid_t)tt_builtin_lookup("kernel32", "GetCurrentProcessId"))();
+    DWORD self_pid = ((gpid_t)TT_BL_CACHED("kernel32", "GetCurrentProcessId"))();
     tt::ScopedLock sl(o->sym_lock);
     tt::ScopedLock l(o->lock);
     close_target_locked(o, false);
@@ -683,7 +684,7 @@ static WINAPI HRESULT dc_AttachProcess(void *s, uint64_t server, ULONG pid, ULON
         o->proc_handle = (HANDLE)(LONG_PTR)-1;
         o->self_target = true;
     } else {
-        auto open_proc = (op_t)tt_builtin_lookup("kernel32", "OpenProcess");
+        auto open_proc = (op_t)TT_BL_CACHED("kernel32", "OpenProcess");
         HANDLE h = open_proc ? open_proc(0x0410 /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, pid) : nullptr;
         if (!h) return hr_from_win32(tt_get_last_error());
         o->proc_handle = h;
@@ -1509,7 +1510,7 @@ static WINAPI HRESULT sym_AddSymbolOptions(void *s, ULONG opts)
     ULONG val = 0;
     { tt::ScopedLock l(o->lock); o->symbol_options |= opts; val = o->symbol_options; }
     typedef DWORD (WINAPI *so_t)(DWORD);
-    if (auto fn = (so_t)tt_builtin_lookup("dbghelp", "SymSetOptions")) fn(val);
+    if (auto fn = (so_t)TT_BL_CACHED("dbghelp", "SymSetOptions")) fn(val);
     return S_OK;
 }
 static WINAPI HRESULT sym_RemoveSymbolOptions(void *s, ULONG opts)
@@ -1518,7 +1519,7 @@ static WINAPI HRESULT sym_RemoveSymbolOptions(void *s, ULONG opts)
     ULONG val = 0;
     { tt::ScopedLock l(o->lock); o->symbol_options &= ~opts; val = o->symbol_options; }
     typedef DWORD (WINAPI *so_t)(DWORD);
-    if (auto fn = (so_t)tt_builtin_lookup("dbghelp", "SymSetOptions")) fn(val);
+    if (auto fn = (so_t)TT_BL_CACHED("dbghelp", "SymSetOptions")) fn(val);
     return S_OK;
 }
 static WINAPI HRESULT sym_SetSymbolOptions(void *s, ULONG opts)
@@ -1526,7 +1527,7 @@ static WINAPI HRESULT sym_SetSymbolOptions(void *s, ULONG opts)
     DebugClientObj *o = from_symbols(s);
     { tt::ScopedLock l(o->lock); o->symbol_options = opts; }
     typedef DWORD (WINAPI *so_t)(DWORD);
-    if (auto fn = (so_t)tt_builtin_lookup("dbghelp", "SymSetOptions")) fn(opts);
+    if (auto fn = (so_t)TT_BL_CACHED("dbghelp", "SymSetOptions")) fn(opts);
     return S_OK;
 }
 
@@ -1571,7 +1572,7 @@ static HRESULT sym_resolve_name(DebugClientObj *o, uint64_t offset, std::string 
         }
     }
     typedef BOOL (WINAPI *sfa_t)(HANDLE, uint64_t, uint64_t *, DbgSymbolInfoA *);
-    auto psfa = (sfa_t)tt_builtin_lookup("dbghelp", "SymFromAddr");
+    auto psfa = (sfa_t)TT_BL_CACHED("dbghelp", "SymFromAddr");
     if (psfa && h) {
         size_t bsz = sizeof(DbgSymbolInfoA) + 512;
         std::unique_ptr<BYTE[]> raw(new (std::nothrow) BYTE[bsz]);
@@ -1610,7 +1611,7 @@ static HRESULT sym_lookup_offset(DebugClientObj *o, const std::string &spec, uin
         mods = o->modules;
     }
     typedef BOOL (WINAPI *sfn_t)(HANDLE, const char *, DbgSymbolInfoA *);
-    auto psfn = (sfn_t)tt_builtin_lookup("dbghelp", "SymFromName");
+    auto psfn = (sfn_t)TT_BL_CACHED("dbghelp", "SymFromName");
     if (psfn && h) {
         size_t bsz = sizeof(DbgSymbolInfoA) + 512;
         std::unique_ptr<BYTE[]> raw(new (std::nothrow) BYTE[bsz]);
@@ -1635,7 +1636,7 @@ static HRESULT sym_lookup_offset(DebugClientObj *o, const std::string &spec, uin
         for (const auto &m : mods) {
             if (ieq_str(m.module_name, mod.c_str())) {
                 typedef void *(WINAPI *gpa_t)(HANDLE, const char *);
-                auto pgpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+                auto pgpa = (gpa_t)TT_BL_CACHED("kernel32", "GetProcAddress");
                 if (pgpa) {
                     void *p = pgpa((HANDLE)(uintptr_t)m.base, fn.c_str());
                     if (p) { out_off = (uint64_t)(uintptr_t)p; return S_OK; }
@@ -1707,7 +1708,7 @@ static HRESULT sym_line_lookup(DebugClientObj *o, uint64_t offset, ULONG &out_li
         h = o->proc_handle;
     }
     typedef BOOL (WINAPI *sgl_t)(HANDLE, uint64_t, DWORD *, DbgLine64A *);
-    auto psgl = (sgl_t)tt_builtin_lookup("dbghelp", "SymGetLineFromAddr64");
+    auto psgl = (sgl_t)TT_BL_CACHED("dbghelp", "SymGetLineFromAddr64");
     if (!psgl || !h) return E_FAIL;
     DbgLine64A ln{};
     ln.SizeOfStruct = sizeof ln;
@@ -2004,9 +2005,9 @@ static WINAPI HRESULT sym_GetModuleVersionInformation(void *s, ULONG index, uint
     typedef DWORD (WINAPI *gvsz_t)(const char *, DWORD *);
     typedef BOOL  (WINAPI *gvi_t)(const char *, DWORD, DWORD, void *);
     typedef BOOL  (WINAPI *vqv_t)(const void *, const char *, void **, UINT *);
-    auto pgvsz = (gvsz_t)tt_builtin_lookup("version", "GetFileVersionInfoSizeA");
-    auto pgvi  = (gvi_t)tt_builtin_lookup("version", "GetFileVersionInfoA");
-    auto pvqv  = (vqv_t)tt_builtin_lookup("version", "VerQueryValueA");
+    auto pgvsz = (gvsz_t)TT_BL_CACHED("version", "GetFileVersionInfoSizeA");
+    auto pgvi  = (gvi_t)TT_BL_CACHED("version", "GetFileVersionInfoA");
+    auto pvqv  = (vqv_t)TT_BL_CACHED("version", "VerQueryValueA");
     if (!pgvsz || !pgvi || !pvqv) return E_FAIL;
     DWORD dummy = 0;
     DWORD sz = pgvsz(path.c_str(), &dummy);
@@ -2038,7 +2039,7 @@ static void sync_sym_path_to_dbghelp(DebugClientObj *o)
         sp.assign(o->sym_path);
     }
     typedef BOOL (WINAPI *ssp_t)(HANDLE, const char *);
-    if (auto fn = (ssp_t)tt_builtin_lookup("dbghelp", "SymSetSearchPath")) fn(h, sp.c_str());
+    if (auto fn = (ssp_t)TT_BL_CACHED("dbghelp", "SymSetSearchPath")) fn(h, sp.c_str());
 }
 
 static WINAPI HRESULT sym_Reload(void *s, const char *mod)
@@ -2057,7 +2058,7 @@ static WINAPI HRESULT sym_Reload(void *s, const char *mod)
     }
     if (inited && h) {
         typedef BOOL (WINAPI *srm_t)(HANDLE);
-        if (auto fn = (srm_t)tt_builtin_lookup("dbghelp", "SymRefreshModuleList")) fn(h);
+        if (auto fn = (srm_t)TT_BL_CACHED("dbghelp", "SymRefreshModuleList")) fn(h);
     }
     return S_OK;
 }
@@ -2269,9 +2270,9 @@ static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, 
     typedef DWORD (WINAPI *gvsz_t)(const WCHAR *, DWORD *);
     typedef BOOL  (WINAPI *gvi_t)(const WCHAR *, DWORD, DWORD, void *);
     typedef BOOL  (WINAPI *vqv_t)(const void *, const WCHAR *, void **, UINT *);
-    auto pgvsz = (gvsz_t)tt_builtin_lookup("version", "GetFileVersionInfoSizeW");
-    auto pgvi  = (gvi_t)tt_builtin_lookup("version", "GetFileVersionInfoW");
-    auto pvqv  = (vqv_t)tt_builtin_lookup("version", "VerQueryValueW");
+    auto pgvsz = (gvsz_t)TT_BL_CACHED("version", "GetFileVersionInfoSizeW");
+    auto pgvi  = (gvi_t)TT_BL_CACHED("version", "GetFileVersionInfoW");
+    auto pvqv  = (vqv_t)TT_BL_CACHED("version", "VerQueryValueW");
     if (!pgvsz || !pgvi || !pvqv) { free(wpath); return E_FAIL; }
     DWORD dummy = 0;
     DWORD sz = pgvsz(wpath, &dummy);
@@ -2742,7 +2743,7 @@ static __attribute__((always_inline)) inline HRESULT capture_current_context_int
     memset(c, 0, sizeof(CONTEXT));
     c->ContextFlags = CONTEXT_FULL;
     typedef void (WINAPI *rcc_t)(CONTEXT *);
-    auto prcc = (rcc_t)tt_builtin_lookup("kernel32", "RtlCaptureContext");
+    auto prcc = (rcc_t)TT_BL_CACHED("kernel32", "RtlCaptureContext");
     if (!prcc) return E_FAIL;
     prcc(c);
     return S_OK;
@@ -2785,9 +2786,9 @@ static WINAPI HRESULT ctl_GetContextStackTrace(void *s, void *start_ctx, ULONG s
     }
 
     typedef BOOL (WINAPI *sw64_t)(DWORD, HANDLE, HANDLE, DbgStackFrame64 *, void *, void *, void *, void *, void *);
-    auto psw = (sw64_t)tt_builtin_lookup("dbghelp", "StackWalk64");
-    void *pfta = tt_builtin_lookup("dbghelp", "SymFunctionTableAccess64");
-    void *pgmb = tt_builtin_lookup("dbghelp", "SymGetModuleBase64");
+    auto psw = (sw64_t)TT_BL_CACHED("dbghelp", "StackWalk64");
+    void *pfta = TT_BL_CACHED("dbghelp", "SymFunctionTableAccess64");
+    void *pgmb = TT_BL_CACHED("dbghelp", "SymGetModuleBase64");
     if (!psw) return E_FAIL;
 
     DbgStackFrame64 sf{};
@@ -2935,7 +2936,7 @@ struct ExprEval {
             std::string reg(s + start, pos - start);
             for (char &c : reg) c = (char)tolower((unsigned char)c);
             if (reg == "$tpid" || reg == "$pid") { tt::ScopedLock l(o->lock); return o->proc_id; }
-            if (reg == "$tid") return ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+            if (reg == "$tid") return ((DWORD (WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCurrentThreadId"))();
             err = true; return 0;
         }
         if (s[pos] == '0' && (s[pos + 1] == 'x' || s[pos + 1] == 'X' || s[pos + 1] == 'n' || s[pos + 1] == 'N' ||
@@ -3184,7 +3185,7 @@ static WINAPI HRESULT so_GetCurrentThreadSystemId(void *s, ULONG *tid)
     if (!tid || !tt_mem_writable(tid, sizeof *tid)) return E_INVALIDARG;
     DebugClientObj *o = from_sysobj(s);
     { tt::ScopedLock l(o->lock); if (!o->attached) return E_UNEXPECTED_; }
-    ULONG val = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+    ULONG val = ((DWORD (WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCurrentThreadId"))();
     return tt_poke_copy(tid, &val, sizeof val) ? S_OK : E_INVALIDARG;
 }
 static WINAPI HRESULT so_GetNumberProcesses(void *s, ULONG *n)
@@ -3244,7 +3245,7 @@ static WINAPI HRESULT so_GetThreadIdsByIndex(void *s, ULONG start, ULONG count, 
     ULONG z = 0;
     if (ids && !tt_poke_copy(&ids[0], &z, sizeof z)) return E_INVALIDARG;
     if (sys_ids) {
-        ULONG tid = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+        ULONG tid = ((DWORD (WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCurrentThreadId"))();
         if (!tt_poke_copy(&sys_ids[0], &tid, sizeof tid)) return E_INVALIDARG;
     }
     return S_OK;
@@ -3254,7 +3255,7 @@ static WINAPI HRESULT so_GetThreadIdBySystemId(void *s, ULONG sys_id, ULONG *id)
     if (!id || !tt_mem_writable(id, sizeof *id)) return E_INVALIDARG;
     DebugClientObj *o = from_sysobj(s);
     { tt::ScopedLock l(o->lock); if (!o->attached) return E_UNEXPECTED_; }
-    DWORD cur = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+    DWORD cur = ((DWORD (WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCurrentThreadId"))();
     if (sys_id != cur) return E_NOINTERFACE;
     ULONG z = 0;
     return tt_poke_copy(id, &z, sizeof z) ? S_OK : E_INVALIDARG;

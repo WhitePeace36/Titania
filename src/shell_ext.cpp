@@ -59,7 +59,7 @@ extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern HWND tt_user_focus_window(void);
 extern char **environ;
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 
 #define E_NOTIMPL_ ((HRESULT)0x80004001)
 #define E_INVALIDARG_ ((HRESULT)0x80070057)
@@ -168,7 +168,6 @@ typedef LONG (WINAPI *rgv_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, D
 typedef LONG (WINAPI *rok_t)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *rek_t)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
 typedef LONG (WINAPI *rck_t)(HANDLE);
-template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 #define HKCR_ ((HANDLE)(ULONG_PTR)0x80000000)
 #define HKCU_ ((HANDLE)(ULONG_PTR)0x80000001)
 #define HKLM_ ((HANDLE)(ULONG_PTR)0x80000002)
@@ -179,7 +178,7 @@ static bool reg_str(HANDLE root, const std::u16string &sub, const char16_t *name
     std::vector<WCHAR> buf(512);
     for (int tries = 0; tries < 4; tries++) {
         DWORD len = (DWORD)(buf.size() * sizeof(WCHAR));
-        LONG r = adv<rgv_t>("RegGetValueW")(root, sub.empty() ? nullptr : (LPCWSTR)sub.c_str(), (LPCWSTR)name, 0x6 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf.data(), &len);
+        LONG r = ((rgv_t)TT_BL_CACHED("advapi32", "RegGetValueW"))(root, sub.empty() ? nullptr : (LPCWSTR)sub.c_str(), (LPCWSTR)name, 0x6 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf.data(), &len);
         if (r == 234 /* ERROR_MORE_DATA */) { buf.resize(len / sizeof(WCHAR) + 64); continue; }
         if (r) return false;
         *out = (const char16_t *)buf.data();
@@ -211,10 +210,10 @@ static bool class_verb(HANDLE root, const std::u16string &base, const std::u16st
         }
     if (try_v(u"open")) return true;
     HANDLE k;
-    if (adv<rok_t>("RegOpenKeyExW")(root, (LPCWSTR)shell.c_str(), 0, 0x20019, &k)) return false;
+    if (((rok_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW"))(root, (LPCWSTR)shell.c_str(), 0, 0x20019, &k)) return false;
     std::vector<std::u16string> names;
     LONG err = tt_reg_list_keys(k, names);
-    adv<rck_t>("RegCloseKey")(k);
+    ((rck_t)TT_BL_CACHED("advapi32", "RegCloseKey"))(k);
     if (err != 0) return false;
     for (auto &nm : names) {
         if (nm.find(u'\0') != std::u16string::npos) continue;
@@ -259,11 +258,11 @@ static bool cr_has_value(const std::u16string &sub, const char16_t *name)
 {
     tt_reg_system reg_sys_;
     HANDLE k = nullptr;
-    if (adv<rok_t>("RegOpenKeyExW")(HKCR_, (LPCWSTR)sub.c_str(), 0, 0x20019u, &k) != 0 || !k) return false;
+    if (((rok_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW"))(HKCR_, (LPCWSTR)sub.c_str(), 0, 0x20019u, &k) != 0 || !k) return false;
     typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
     DWORD type = 0, cb = 0;
-    LONG r = adv<rqv_t>("RegQueryValueExW")(k, (LPCWSTR)name, nullptr, &type, nullptr, &cb);
-    adv<rck_t>("RegCloseKey")(k);
+    LONG r = ((rqv_t)TT_BL_CACHED("advapi32", "RegQueryValueExW"))(k, (LPCWSTR)name, nullptr, &type, nullptr, &cb);
+    ((rck_t)TT_BL_CACHED("advapi32", "RegCloseKey"))(k);
     return r == 0 || r == 234 /* ERROR_MORE_DATA */;
 }
 static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::u16string *cmd,
@@ -428,7 +427,7 @@ static std::vector<std::u16string> split_command(const std::u16string &cmd)
     typedef WCHAR **(WINAPI *c2a_t)(LPCWSTR, int *);
     std::vector<std::u16string> r;
     int n = 0;
-    WCHAR **av = ((c2a_t)tt_builtin_lookup("shell32", "CommandLineToArgvW"))((LPCWSTR)cmd.c_str(), &n);
+    WCHAR **av = ((c2a_t)TT_BL_CACHED("shell32", "CommandLineToArgvW"))((LPCWSTR)cmd.c_str(), &n);
     for (int k = 0; av && k < n; k++) r.push_back((const char16_t *)av[k]);
     if (av) tt_LocalFree(av);
     return r;
@@ -469,8 +468,8 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
     DWORD cflags = 0;
     void *env_ptr = nullptr;
     if (!a.app_path.empty()) {
-        auto get_env = k32<WCHAR *(WINAPI *)()>("GetEnvironmentStringsW");
-        auto free_env = k32<BOOL (WINAPI *)(WCHAR *)>("FreeEnvironmentStringsW");
+        auto get_env = ((WCHAR *(WINAPI *)())TT_BL_CACHED("kernel32", "GetEnvironmentStringsW"));
+        auto free_env = ((BOOL (WINAPI *)(WCHAR *))TT_BL_CACHED("kernel32", "FreeEnvironmentStringsW"));
         if (get_env && free_env) {
             if (WCHAR *raw_env = get_env()) {
                 bool patched = false;
@@ -510,15 +509,15 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
             }
         }
     }
-    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, cflags, env_ptr, cwd, &si, &pi);
+    BOOL ok = ((cp_t)TT_BL_CACHED("kernel32", "CreateProcessW"))(nullptr, buf.data(), nullptr, nullptr, FALSE, cflags, env_ptr, cwd, &si, &pi);
     tt_spawn_no_job = tt_spawn_elevate = false;
     if (!ok) {   /* as documented for ShellExecute(Ex); the other errors of CreateProcess are not */
         const DWORD err = tt_get_last_error();
         return err == ERROR_ACCESS_DENIED ? 5 /* SE_ERR_ACCESSDENIED */ : err == 32 ? 26 /* SE_ERR_SHARE */ :
                err == 193 || err == 216 ? 11 /* ERROR_BAD_FORMAT; tt_ShellExecuteExW keeps the last error */ : 2;
     }
-    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
-    if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.p);
+    ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "CloseHandle"))(pi.t);
+    if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = pi.p; else ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "CloseHandle"))(pi.p);
     return 42;
 }
 static bool win_exists(const std::u16string &p)
@@ -581,16 +580,16 @@ static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir,
         std::u16string d = (const char16_t *)dir;
         if (!d.empty() && d.back() != u'\\' && d.back() != u'/') d += u'\\';
         std::u16string c = d + file;
-        DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)c.c_str(), 1024, in_dir.data(), nullptr);
+        DWORD n = ((gfp_t)TT_BL_CACHED("kernel32", "GetFullPathNameW"))((LPCWSTR)c.c_str(), 1024, in_dir.data(), nullptr);
         if (!n || n >= 1024) in_dir[0] = 0;
         else if (win_exists((const char16_t *)in_dir.data())) return (const char16_t *)in_dir.data();
     }
-    DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)file.c_str(), 1024, buf.data(), nullptr);
+    DWORD n = ((gfp_t)TT_BL_CACHED("kernel32", "GetFullPathNameW"))((LPCWSTR)file.c_str(), 1024, buf.data(), nullptr);
     std::u16string full = n && n < 1024 ? std::u16string((const char16_t *)buf.data()) : file;
     if (win_exists(full)) return full;
     typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
     if (!abs && file.find_first_of(u"\\/.") == std::u16string::npos) {
-        n = k32<sp_t>("SearchPathW")(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf.data(), nullptr);
+        n = ((sp_t)TT_BL_CACHED("kernel32", "SearchPathW"))(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf.data(), nullptr);
         if (n && n < 1024) return (const char16_t *)buf.data();
     }
     if (in_dir[0] && add_program_ext(in_dir.data())) return (const char16_t *)in_dir.data();
@@ -654,13 +653,13 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     typedef HANDLE (WINAPI *dde_conn_t)(DWORD, HANDLE, HANDLE, void *);
     typedef BOOL (WINAPI *dde_disc_t)(HANDLE);
     typedef HANDLE (WINAPI *dde_xact_t)(BYTE *, DWORD, HANDLE, HANDLE, UINT, UINT, DWORD, DWORD *);
-    auto fn_init = (dde_init_t)tt_builtin_lookup("user32", "DdeInitializeA");
-    auto fn_uninit = (dde_uninit_t)tt_builtin_lookup("user32", "DdeUninitialize");
-    auto fn_cstr = (dde_cstr_t)tt_builtin_lookup("user32", "DdeCreateStringHandleA");
-    auto fn_fstr = (dde_fstr_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
-    auto fn_conn = (dde_conn_t)tt_builtin_lookup("user32", "DdeConnect");
-    auto fn_disc = (dde_disc_t)tt_builtin_lookup("user32", "DdeDisconnect");
-    auto fn_xact = (dde_xact_t)tt_builtin_lookup("user32", "DdeClientTransaction");
+    auto fn_init = (dde_init_t)TT_BL_CACHED("user32", "DdeInitializeA");
+    auto fn_uninit = (dde_uninit_t)TT_BL_CACHED("user32", "DdeUninitialize");
+    auto fn_cstr = (dde_cstr_t)TT_BL_CACHED("user32", "DdeCreateStringHandleA");
+    auto fn_fstr = (dde_fstr_t)TT_BL_CACHED("user32", "DdeFreeStringHandle");
+    auto fn_conn = (dde_conn_t)TT_BL_CACHED("user32", "DdeConnect");
+    auto fn_disc = (dde_disc_t)TT_BL_CACHED("user32", "DdeDisconnect");
+    auto fn_xact = (dde_xact_t)TT_BL_CACHED("user32", "DdeClientTransaction");
     if (!fn_init || !fn_uninit || !fn_cstr || !fn_fstr || !fn_conn || !fn_disc || !fn_xact)
         return run_command(e, cmd, a, verb);
 
@@ -675,14 +674,14 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
         auto *id = static_cast<DWORD *>(p);
         DWORD val = *id;
         delete id;
-        if (auto f = (dde_uninit_t)tt_builtin_lookup("user32", "DdeUninitialize")) f(val);
+        if (auto f = (dde_uninit_t)TT_BL_CACHED("user32", "DdeUninitialize")) f(val);
     });
     auto hold_hsz = [&](HANDLE &h) {
         if (!h) return;
         if (auto *hr = new (std::nothrow) dde_hsz_ref{ inst, h }) {
             refs.hold(hr, [](void *p) {
                 auto *r = static_cast<dde_hsz_ref *>(p);
-                if (auto f = (dde_fstr_t)tt_builtin_lookup("user32", "DdeFreeStringHandle")) f(r->inst, r->hsz);
+                if (auto f = (dde_fstr_t)TT_BL_CACHED("user32", "DdeFreeStringHandle")) f(r->inst, r->hsz);
                 delete r;
             });
         } else {
@@ -710,7 +709,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     auto hold_conv = [&](HANDLE c) {
         if (!c) return;
         refs.hold(c, [](void *p) {
-            if (auto f = (dde_disc_t)tt_builtin_lookup("user32", "DdeDisconnect")) f((HANDLE)p);
+            if (auto f = (dde_disc_t)TT_BL_CACHED("user32", "DdeDisconnect")) f((HANDLE)p);
         });
     };
     HANDLE hconv = (hsz_app && hsz_top) ? fn_conn(inst, hsz_app, hsz_top, nullptr) : nullptr;
@@ -730,7 +729,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     HANDLE hproc = e2.hProcess;
     if (hproc) {
         refs.hold(hproc, [](void *p) {
-            if (auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")) ch((HANDLE)p);
+            if (auto ch = ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "CloseHandle"))) ch((HANDLE)p);
         });
         typedef DWORD (WINAPI *wfii_t)(HANDLE, DWORD);
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
@@ -738,7 +737,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
         /* Dispatch WaitForInputIdle through shell32.dll's IAT slot when materialized so IAT hooks
          * (e.g. shell32:shlexec DDE tests patching user32!WaitForInputIdle) are honored. */
         auto resolve_wfii = [&]() -> wfii_t {
-            HMODULE hsh = k32<HMODULE (WINAPI *)(const char *)>("GetModuleHandleA")("shell32.dll");
+            HMODULE hsh = ((HMODULE (WINAPI *)(const char *))TT_BL_CACHED("kernel32", "GetModuleHandleA"))("shell32.dll");
             const uint8_t *base = (const uint8_t *)hsh;
             if (base) {
                 uint16_t mz = 0; uint32_t lfanew = 0;
@@ -784,11 +783,11 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
                     }
                 }
             }
-            return (wfii_t)tt_builtin_lookup("user32", "WaitForInputIdle");
+            return (wfii_t)TT_BL_CACHED("user32", "WaitForInputIdle");
         };
         auto fn_wfii = resolve_wfii();
-        auto fn_wfso = k32<wfso_t>("WaitForSingleObject");
-        auto fn_sleep = k32<sleep_t>("Sleep");
+        auto fn_wfso = ((wfso_t)TT_BL_CACHED("kernel32", "WaitForSingleObject"));
+        auto fn_sleep = ((sleep_t)TT_BL_CACHED("kernel32", "Sleep"));
         if (fn_wfii) {
             tt::AppCall app;
             fn_wfii(hproc, 5000);
@@ -818,7 +817,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
 }
 static std::u16string get_cwd_u16()
 {
-    auto gcd = k32<DWORD (WINAPI *)(DWORD, LPWSTR)>("GetCurrentDirectoryW");
+    auto gcd = ((DWORD (WINAPI *)(DWORD, LPWSTR))TT_BL_CACHED("kernel32", "GetCurrentDirectoryW"));
     if (!gcd) return {};
     DWORD cap = gcd(0, nullptr);
     while (cap) {
@@ -836,7 +835,7 @@ static std::u16string get_cwd_u16()
 static bool expand_env_u16(const WCHAR *src, std::u16string &out)
 {
     typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
-    ees_t ees = k32<ees_t>("ExpandEnvironmentStringsW");
+    ees_t ees = ((ees_t)TT_BL_CACHED("kernel32", "ExpandEnvironmentStringsW"));
     if (!ees || !src) return false;
     DWORD cap = ees(src, nullptr, 0);
     while (cap) {
@@ -1224,9 +1223,9 @@ int tt_shell_open_uri_in_prefix(const char *uri)
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
         typedef BOOL (WINAPI *gecp_t)(HANDLE, DWORD *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
-        if (auto wfso = k32<wfso_t>("WaitForSingleObject")) wfso(e.hProcess, 0xFFFFFFFFu /* INFINITE */);
-        if (auto gecp = k32<gecp_t>("GetExitCodeProcess")) gecp(e.hProcess, &exit_code);
-        if (auto ch = k32<ch_t>("CloseHandle")) ch(e.hProcess);
+        if (auto wfso = ((wfso_t)TT_BL_CACHED("kernel32", "WaitForSingleObject"))) wfso(e.hProcess, 0xFFFFFFFFu /* INFINITE */);
+        if (auto gecp = ((gecp_t)TT_BL_CACHED("kernel32", "GetExitCodeProcess"))) gecp(e.hProcess, &exit_code);
+        if (auto ch = ((ch_t)TT_BL_CACHED("kernel32", "CloseHandle"))) ch(e.hProcess);
     }
     return (int)exit_code;
 }
@@ -1328,7 +1327,7 @@ static WINAPI BOOL tt_DragQueryPoint(HANDLE drop, POINT *pt)
 static WINAPI void tt_DragAcceptFiles(HWND h, BOOL accept)
 {
     typedef LONG_PTR (WINAPI *gwl_t)(HWND, int); typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    gwl_t gwl = (gwl_t)tt_builtin_lookup("user32", "GetWindowLongPtrW"); swl_t swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
+    gwl_t gwl = (gwl_t)TT_BL_CACHED("user32", "GetWindowLongPtrW"); swl_t swl = (swl_t)TT_BL_CACHED("user32", "SetWindowLongPtrW");
     if (!tt_window_get(h)) return;
     LONG_PTR ex = gwl(h, -20 /* GWL_EXSTYLE */);
     swl(h, -20, accept ? (ex | 0x10) : (ex & ~(LONG_PTR)0x10));
@@ -2186,7 +2185,7 @@ struct OpenFolderCtx {
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             if (ready_ev) {
-                if (auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))
+                if (auto ch = (BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "CloseHandle"))
                     ch(ready_ev);
             }
             delete this;
@@ -2195,8 +2194,8 @@ struct OpenFolderCtx {
 };
 static LRESULT WINAPI cabinet_folder_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
-    auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))TT_BL_CACHED("user32", "DefWindowProcW");
+    auto pqm = (void (WINAPI *)(int))TT_BL_CACHED("user32", "PostQuitMessage");
     if (msg == 0x0002 /* WM_DESTROY */) { if (pqm) pqm(0); return 0; }
     return def ? def(hwnd, msg, wp, lp) : 0;
 }
@@ -2214,11 +2213,11 @@ static DWORD WINAPI open_folder_thread(void *arg)
         struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
         wc.proc = (void *)cabinet_folder_wndproc;
         wc.name = cls;
-        if (auto rfn = (WORD (WINAPI *)(const void *))tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
+        if (auto rfn = (WORD (WINAPI *)(const void *))TT_BL_CACHED("user32", "RegisterClassW")) rfn(&wc);
     });
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
-    auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
-    auto se = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+    auto cw = (cw_t)TT_BL_CACHED("user32", "CreateWindowExW");
+    auto se = (BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "SetEvent");
     HWND hw = cw ? cw(0, cls, (const WCHAR *)title.c_str(), 0x00CF0000u /* WS_OVERLAPPEDWINDOW */, 0, 0, 400, 300, nullptr, nullptr, nullptr, nullptr) : nullptr;
     if (se && ctx->ready_ev) se(ctx->ready_ev);
     ctx->release();
@@ -2227,9 +2226,9 @@ static DWORD WINAPI open_folder_thread(void *arg)
     struct msg_t { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; int x, y; };
     tt::GuestScratch<msg_t> msg;
     if (!msg) return 0;
-    auto gm = (BOOL (WINAPI *)(void *, HWND, UINT, UINT))tt_builtin_lookup("user32", "GetMessageW");
-    auto tm = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage");
-    auto dm = (LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageW");
+    auto gm = (BOOL (WINAPI *)(void *, HWND, UINT, UINT))TT_BL_CACHED("user32", "GetMessageW");
+    auto tm = (BOOL (WINAPI *)(const void *))TT_BL_CACHED("user32", "TranslateMessage");
+    auto dm = (LRESULT (WINAPI *)(const void *))TT_BL_CACHED("user32", "DispatchMessageW");
     while (gm && gm(msg.get(), nullptr, 0, 0) > 0) {
         if (tm) tm(msg.get());
         if (dm) dm(msg.get());
@@ -2354,10 +2353,10 @@ static WINAPI HRESULT tt_SHOpenFolderAndSelectItems(const void *folder, UINT n, 
             }
         }
     }
-    auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
-    auto ct = (HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))tt_builtin_lookup("kernel32", "CreateThread");
-    auto wf = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
-    auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))TT_BL_CACHED("kernel32", "CreateEventW");
+    auto ct = (HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))TT_BL_CACHED("kernel32", "CreateThread");
+    auto wf = (DWORD (WINAPI *)(HANDLE, DWORD))TT_BL_CACHED("kernel32", "WaitForSingleObject");
+    auto ch = (BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("kernel32", "CloseHandle");
     if (ce && ct) {
         HANDLE ev = ce(nullptr, TRUE, FALSE, nullptr);
         auto *ctx = new (std::nothrow) OpenFolderCtx{ title, ev, 2 };
@@ -2431,9 +2430,9 @@ class AppAssocRegImpl final : public IApplicationAssociationRegistration_sh {
         typedef LONG (WINAPI *ro_t)(void *, const WCHAR *, DWORD, DWORD, void **);
         typedef LONG (WINAPI *rq_t)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
         typedef LONG (WINAPI *rc_t)(void *);
-        auto ro = (ro_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-        auto rq = (rq_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-        auto rc = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto ro = (ro_t)TT_BL_CACHED("advapi32", "RegOpenKeyExW");
+        auto rq = (rq_t)TT_BL_CACHED("advapi32", "RegQueryValueExW");
+        auto rc = (rc_t)TT_BL_CACHED("advapi32", "RegCloseKey");
         if (!ro || !rq || !rc) return false;
         void *hk = nullptr;
         if (ro(root, sub, 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return false;
@@ -2522,9 +2521,9 @@ public:
         typedef LONG (WINAPI *rcr_t)(void *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, void **, DWORD *);
         typedef LONG (WINAPI *rsv_t)(void *, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
         typedef LONG (WINAPI *rc_t)(void *);
-        auto rcr = (rcr_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-        auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-        auto rc = (rc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto rcr = (rcr_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
+        auto rsv = (rsv_t)TT_BL_CACHED("advapi32", "RegSetValueExW");
+        auto rc = (rc_t)TT_BL_CACHED("advapi32", "RegCloseKey");
         if (!rcr || !rsv || !rc) return E_FAIL;
         void *hk = nullptr;
         LONG err = rcr((void *)(uintptr_t)0x80000001u, uck.c_str(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &hk, nullptr);
@@ -2664,20 +2663,20 @@ static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
     if (snap.pUnkForRelease) tt::com_release_safe(snap.pUnkForRelease);
     else switch (snap.tymed) {
     case 1: if (snap.ptr) tt_GlobalFree(snap.ptr); break;                 /* TYMED_HGLOBAL */
-    case 2: if (snap.ptr) { k32<BOOL (WINAPI *)(LPCWSTR)>("DeleteFileW")((LPCWSTR)snap.ptr); tt_CoTaskMemFree(snap.ptr); } break;   /* TYMED_FILE: CoTaskMem name (IMallocSpy) */
+    case 2: if (snap.ptr) { ((BOOL (WINAPI *)(LPCWSTR))TT_BL_CACHED("kernel32", "DeleteFileW"))((LPCWSTR)snap.ptr); tt_CoTaskMemFree(snap.ptr); } break;   /* TYMED_FILE: CoTaskMem name (IMallocSpy) */
     case 4: case 8: if (snap.ptr) tt::com_release_safe(static_cast<tt::IUnknown *>(snap.ptr)); break; /* ISTREAM, ISTORAGE */
-    case 16: if (snap.ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(snap.ptr); break;   /* TYMED_GDI */
+    case 16: if (snap.ptr) ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("gdi32", "DeleteObject"))(snap.ptr); break;   /* TYMED_GDI */
     case 32: if (snap.ptr) {                                                                          /* TYMED_MFPICT: DeleteMetaFile(hMF), GlobalFree */
         struct MFP { LONG mm, xExt, yExt; HANDLE hMF; };
         if (tt_GlobalSize(snap.ptr) >= sizeof(MFP))
             if (auto *mp = (MFP *)tt_GlobalLock(snap.ptr)) {
                 HANDLE hm = mp->hMF;
                 tt_GlobalUnlock(snap.ptr);
-                if (hm) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteMetaFile"))(hm);
+                if (hm) ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("gdi32", "DeleteMetaFile"))(hm);
             }
         tt_GlobalFree(snap.ptr);
     } break;
-    case 64: if (snap.ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteEnhMetaFile"))(snap.ptr); break;   /* TYMED_ENHMF */
+    case 64: if (snap.ptr) ((BOOL (WINAPI *)(HANDLE))TT_BL_CACHED("gdi32", "DeleteEnhMetaFile"))(snap.ptr); break;   /* TYMED_ENHMF */
     }
 }
 /* OleDuplicateData: a copy of clipboard data in the given format: GDI objects (CF_BITMAP,
@@ -2689,18 +2688,17 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
 {
     if (!src) return nullptr;
     if (!flags) flags = 0x0002 /* GMEM_MOVEABLE */;
-    auto gdi = [](const char *name) { return tt_builtin_lookup("gdi32", name); };
     switch (fmt) {
     case 2 /* CF_BITMAP */:
-        return ((HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT))tt_builtin_lookup("user32", "CopyImage"))(src, 0 /* IMAGE_BITMAP */, 0, 0, 0);
+        return ((HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT))TT_BL_CACHED("user32", "CopyImage"))(src, 0 /* IMAGE_BITMAP */, 0, 0, 0);
     case 14 /* CF_ENHMETAFILE */:
-        return ((HANDLE (WINAPI *)(HANDLE, LPCWSTR))gdi("CopyEnhMetaFileW"))(src, nullptr);
+        return ((HANDLE (WINAPI *)(HANDLE, LPCWSTR))TT_BL_CACHED("gdi32", "CopyEnhMetaFileW"))(src, nullptr);
     case 9 /* CF_PALETTE */: {
         struct logpal { WORD version, count; DWORD entries[256]; } lp = { 0x300, 0, {} };
         WORD n = 0;
-        if (!((int (WINAPI *)(HANDLE, int, void *))gdi("GetObjectW"))(src, sizeof n, &n) || !n || n > 256) return nullptr;
-        lp.count = (WORD)((UINT (WINAPI *)(HANDLE, UINT, UINT, void *))gdi("GetPaletteEntries"))(src, 0, n, lp.entries);
-        return lp.count ? ((HANDLE (WINAPI *)(const void *))gdi("CreatePalette"))(&lp) : nullptr;
+        if (!((int (WINAPI *)(HANDLE, int, void *))TT_BL_CACHED("gdi32", "GetObjectW"))(src, sizeof n, &n) || !n || n > 256) return nullptr;
+        lp.count = (WORD)((UINT (WINAPI *)(HANDLE, UINT, UINT, void *))TT_BL_CACHED("gdi32", "GetPaletteEntries"))(src, 0, n, lp.entries);
+        return lp.count ? ((HANDLE (WINAPI *)(const void *))TT_BL_CACHED("gdi32", "CreatePalette"))(&lp) : nullptr;
     }
     }
     SIZE_T n = tt_GlobalSize(src);
@@ -2716,7 +2714,7 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
         if (n < sizeof(mfpict)) ok = false;
         else {
             mfpict *m = (mfpict *)d;
-            m->mf = ((HANDLE (WINAPI *)(HANDLE, LPCWSTR))gdi("CopyMetaFileW"))(((mfpict *)s)->mf, nullptr);
+            m->mf = ((HANDLE (WINAPI *)(HANDLE, LPCWSTR))TT_BL_CACHED("gdi32", "CopyMetaFileW"))(((mfpict *)s)->mf, nullptr);
             ok = m->mf != nullptr;
         }
     }
@@ -2739,7 +2737,7 @@ static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
     if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
     WCHAR *s = (WCHAR *)co_alloc(39 * 2);
     if (!s) return (HRESULT)0x8007000E;
-    ((int (WINAPI *)(const GUID *, WCHAR *, int))tt_builtin_lookup("ole32", "StringFromGUID2"))(&gv, s, 39);
+    ((int (WINAPI *)(const GUID *, WCHAR *, int))TT_BL_CACHED("ole32", "StringFromGUID2"))(&gv, s, 39);
     if (!tt_probe_poke_copy(out, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
     return 0;
 }
@@ -2795,13 +2793,12 @@ TT_GUID(IID_IAgileObject_s, 0x94EA2B94, 0xE9CC, 0x49E0, 0xC0, 0xFF, 0xEE, 0x64, 
 TT_GUID(IID_INoMarshal_s, 0xECC8691B, 0xC1DB, 0x4DC0, 0x85, 0x5E, 0x65, 0xF6, 0xC5, 0x51, 0xAF, 0x49);
 TT_GUID(IID_IContextCallback_s, 0x000001DA, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
-template <class F> F agile_ole32(const char *n) { return (F)tt_builtin_lookup("ole32", n); }
 
 static HRESULT agile_marshal_to_stream(const GUID &iid, tt::IUnknown *obj, IStream_ **out_st)
 {
     *out_st = nullptr;
-    auto cs = agile_ole32<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("CreateStreamOnHGlobal");
-    auto cm = agile_ole32<HRESULT (WINAPI *)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD)>("CoMarshalInterface");
+    auto cs = ((HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **))TT_BL_CACHED("ole32", "CreateStreamOnHGlobal"));
+    auto cm = ((HRESULT (WINAPI *)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD))TT_BL_CACHED("ole32", "CoMarshalInterface"));
     if (!cs || !cm) return (HRESULT)0x8000FFFF;
     IStream_ *s = nullptr;
     HRESULT hr = cs(nullptr, TRUE, &s);
@@ -2822,7 +2819,7 @@ static void agile_release_stream(void *p)
     tt::CallRefs refs;
     refs.hold(st);
     st->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-    auto crmd = agile_ole32<HRESULT (WINAPI *)(IStream_ *)>("CoReleaseMarshalData");
+    auto crmd = ((HRESULT (WINAPI *)(IStream_ *))TT_BL_CACHED("ole32", "CoReleaseMarshalData"));
     if (crmd) crmd(st);
 }
 
@@ -2985,7 +2982,7 @@ struct AgileRef final : IAgileReference_ {
             if (mhr < 0 || !clone) return mhr < 0 ? mhr : E_OUTOFMEMORY;
         }
         clone->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        auto cu = agile_ole32<HRESULT (WINAPI *)(IStream_ *, const GUID &, void **)>("CoUnmarshalInterface");
+        auto cu = ((HRESULT (WINAPI *)(IStream_ *, const GUID &, void **))TT_BL_CACHED("ole32", "CoUnmarshalInterface"));
         return cu ? cu(clone, local_iid, out) : (HRESULT)0x8000FFFF;
     }
 };
@@ -3036,7 +3033,7 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     IStream_ *stream = nullptr;
     tt::IUnknown *held_obj = obj;
     if (!is_agile) {
-        auto cgoc = agile_ole32<HRESULT (WINAPI *)(const GUID *, void **)>("CoGetObjectContext");
+        auto cgoc = ((HRESULT (WINAPI *)(const GUID *, void **))TT_BL_CACHED("ole32", "CoGetObjectContext"));
         if (cgoc) cgoc(&IID_IContextCallback_s, (void **)&ctx);
         if (ctx) refs.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<IContextCallback_s *>(p)); });
         if (options == 0 /* AGILEREFERENCE_DEFAULT */) {
@@ -7481,7 +7478,7 @@ static WINAPI HRESULT tt_shell32_DllGetActivationFactory(void *activatableClassI
     if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
     *factory = nullptr;
     if (!activatableClassId) return E_INVALIDARG;
-    auto fn = (HRESULT (WINAPI *)(void *, void **))tt_builtin_lookup("windows.storage", "DllGetActivationFactory");
+    auto fn = (HRESULT (WINAPI *)(void *, void **))TT_BL_CACHED("windows.storage", "DllGetActivationFactory");
     return fn ? fn(activatableClassId, factory) : (HRESULT)0x80040111u;
 }
 struct DLLVERSIONINFO_s32 {
@@ -7509,8 +7506,8 @@ static WINAPI HRESULT tt_SHCreateSessionKey(DWORD samDesired, HANDLE *phkey)
     *phkey = nullptr;
     if (!samDesired) return (HRESULT)0x80070005; /* E_ACCESSDENIED */
     DWORD session = 0;
-    auto pPid = k32<BOOL (WINAPI *)(DWORD, DWORD *)>("ProcessIdToSessionId");
-    auto pCur = k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId");
+    auto pPid = ((BOOL (WINAPI *)(DWORD, DWORD *))TT_BL_CACHED("kernel32", "ProcessIdToSessionId"));
+    auto pCur = ((DWORD (WINAPI *)(void))TT_BL_CACHED("kernel32", "GetCurrentProcessId"));
     if (pPid && pCur) pPid(pCur(), &session);
     char kbuf[128];
     snprintf(kbuf, sizeof(kbuf), "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\%u", session);
@@ -7519,7 +7516,7 @@ static WINAPI HRESULT tt_SHCreateSessionKey(DWORD samDesired, HANDLE *phkey)
     for (; kbuf[i] && i + 1 < 128; i++) wk[i] = (WCHAR)(unsigned char)kbuf[i];
     wk[i] = 0;
     typedef LONG (WINAPI *rck_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-    auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto pRck = (rck_t)TT_BL_CACHED("advapi32", "RegCreateKeyExW");
     if (!pRck) return E_NOTIMPL;
     LONG err = pRck((HANDLE)(uintptr_t)0x80000001u, wk, 0, nullptr, 1 /* REG_OPTION_VOLATILE */, samDesired, nullptr, phkey, nullptr);
     if (err != 0) { *phkey = nullptr; return (HRESULT)(0x80070000u | (err & 0xFFFFu)); }
@@ -7630,7 +7627,7 @@ static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
     const WCHAR *dir = has_dir ? (const WCHAR *)dir_s.c_str() : nullptr;
     if (info.hUserToken) {
         auto cpau = (BOOL (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))
-            tt_builtin_lookup("advapi32", "CreateProcessAsUserW");
+            TT_BL_CACHED("advapi32", "CreateProcessAsUserW");
         if (!cpau) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
         return cpau(info.hUserToken, app, cmd,
                     info.lpProcessAttributes, info.lpThreadAttributes,
@@ -7638,7 +7635,7 @@ static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
                     info.lpStartupInfo, info.lpProcessInformation);
     }
     auto cp = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))
-        tt_builtin_lookup("kernel32", "CreateProcessW");
+        TT_BL_CACHED("kernel32", "CreateProcessW");
     if (!cp) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     return cp(app, cmd,
               info.lpProcessAttributes, info.lpThreadAttributes,
@@ -7907,12 +7904,12 @@ static WINAPI HRESULT tt_AssocGetDetailsOfPropKey(void *psf, const void *pidl, c
 static WINAPI void tt_SHChangeNotifyRegisterThread(DWORD status) { (void)status; }
 static WINAPI BOOL tt_SHChangeNotifySuspendResume(BOOL bSuspend, const void *pidl, BOOL bRecursive, DWORD dwReserved)
 {
-    auto fn = (HRESULT (WINAPI *)(BOOL, const void *, BOOL, DWORD))tt_builtin_lookup("windows.storage", "SHChangeNotifySuspendResume");
+    auto fn = (HRESULT (WINAPI *)(BOOL, const void *, BOOL, DWORD))TT_BL_CACHED("windows.storage", "SHChangeNotifySuspendResume");
     return fn ? (fn(bSuspend, pidl, bRecursive, dwReserved) >= 0 ? TRUE : FALSE) : TRUE;
 }
 static WINAPI BOOL tt_SHTestTokenMembership(HANDLE hToken, ULONG ulRID)
 {
-    auto fn = (BOOL (WINAPI *)(HANDLE, ULONG))tt_builtin_lookup("windows.storage", "SHTestTokenMembership");
+    auto fn = (BOOL (WINAPI *)(HANDLE, ULONG))TT_BL_CACHED("windows.storage", "SHTestTokenMembership");
     return fn ? fn(hToken, ulRID) : (ulRID == 544u /* DOMAIN_ALIAS_RID_ADMINS */ ? TRUE : FALSE);
 }
 static WINAPI BOOL tt_IsDesktopExplorerProcess(void) { return FALSE; }
@@ -9323,7 +9320,7 @@ static WINAPI HRESULT tt_SHELL32_SHCreateLocalServer(const GUID *clsid, DWORD, c
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!clsid || !riid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    auto cci = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("ole32", "CoCreateInstance");
+    auto cci = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))TT_BL_CACHED("ole32", "CoCreateInstance");
     return cci ? cci(clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, riid, ppv) : E_FAIL;
 }
 static pthread_key_t g_undo_tls_key;

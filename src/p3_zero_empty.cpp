@@ -13,6 +13,7 @@
  * (The 10th remaining empty P3 DLL, adsldpc.dll with 175 exports, lives in src/p3_adsldpc.cpp.)
  */
 #include "titania.h"
+#define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/endian.h"
@@ -110,9 +111,9 @@ static bool read_file_bytes_w(const WCHAR *path, tt::TryBuf &out)
     using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     using gs_t = BOOL (WINAPI *)(HANDLE, int64_t *);
     using ch_t = BOOL (WINAPI *)(HANDLE);
-    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto gs = (gs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto cf = (cf_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto gs = (gs_t)TT_BL_CACHED("kernel32", "GetFileSizeEx");
+    auto ch = (ch_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!cf || !gs || !ch) return false;
     HANDLE h = cf(path, 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */, nullptr,
                   3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -463,8 +464,8 @@ static WINAPI BOOL tt_OsThunkDdDeleteDirectDrawObject(HANDLE hDirectDrawLocal)
     }
     pthread_mutex_unlock(&g_ddthk_mu);
     if (!gdi_cleanup.empty()) {
-        auto del_dc = (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC");
-        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))tt_builtin_lookup("gdi32", "DeleteObject");
+        auto del_dc = (BOOL (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "DeleteDC");
+        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))TT_BL_CACHED("gdi32", "DeleteObject");
         for (const auto &g : gdi_cleanup) {
             if (g.first && del_dc) del_dc(g.first);
             if (g.second && del_obj) del_obj(g.second);
@@ -569,11 +570,11 @@ static WINAPI BOOL tt_OsThunkDdDeleteSurfaceObject(HANDLE hSurface)
     g_dd_surfs.erase(it);
     pthread_mutex_unlock(&g_ddthk_mu);
     if (dc_to_del) {
-        auto del_dc = (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC");
+        auto del_dc = (BOOL (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "DeleteDC");
         if (del_dc) del_dc(dc_to_del);
     }
     if (bmp_to_del) {
-        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))tt_builtin_lookup("gdi32", "DeleteObject");
+        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))TT_BL_CACHED("gdi32", "DeleteObject");
         if (del_obj) del_obj(bmp_to_del);
     }
     return TRUE;
@@ -923,9 +924,9 @@ static WINAPI HDC tt_OsThunkDdGetDC(HANDLE hSurface, void *puColorTable)
     DWORD w = it->second->width, h = it->second->height;
     pthread_mutex_unlock(&g_ddthk_mu);
 
-    auto create_dc = (HDC (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "CreateCompatibleDC");
-    auto create_bmp = (HBITMAP_ (WINAPI *)(HDC, int, int))tt_builtin_lookup("gdi32", "CreateCompatibleBitmap");
-    auto sel_obj = (HGDIOBJ_ (WINAPI *)(HDC, HGDIOBJ_))tt_builtin_lookup("gdi32", "SelectObject");
+    auto create_dc = (HDC (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "CreateCompatibleDC");
+    auto create_bmp = (HBITMAP_ (WINAPI *)(HDC, int, int))TT_BL_CACHED("gdi32", "CreateCompatibleBitmap");
+    auto sel_obj = (HGDIOBJ_ (WINAPI *)(HDC, HGDIOBJ_))TT_BL_CACHED("gdi32", "SelectObject");
     if (!create_dc) return nullptr;
     HDC dc = create_dc(nullptr);
     if (!dc) return nullptr;
@@ -936,8 +937,8 @@ static WINAPI HDC tt_OsThunkDdGetDC(HANDLE hSurface, void *puColorTable)
     it = g_dd_surfs.find(hSurface);
     if (it == g_dd_surfs.end() || it->second->active_dc) {
         pthread_mutex_unlock(&g_ddthk_mu);
-        auto del_dc = (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC");
-        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))tt_builtin_lookup("gdi32", "DeleteObject");
+        auto del_dc = (BOOL (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "DeleteDC");
+        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))TT_BL_CACHED("gdi32", "DeleteObject");
         if (prev && sel_obj) sel_obj(dc, prev);
         if (bmp && del_obj) del_obj(bmp);
         if (del_dc) del_dc(dc);
@@ -968,9 +969,9 @@ static WINAPI BOOL tt_OsThunkDdReleaseDC(HANDLE hSurface)
     it->second->active_bmp = nullptr;
     it->second->prev_bmp = nullptr;
     pthread_mutex_unlock(&g_ddthk_mu);
-    auto sel_obj = (HGDIOBJ_ (WINAPI *)(HDC, HGDIOBJ_))tt_builtin_lookup("gdi32", "SelectObject");
-    auto del_dc = (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC");
-    auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))tt_builtin_lookup("gdi32", "DeleteObject");
+    auto sel_obj = (HGDIOBJ_ (WINAPI *)(HDC, HGDIOBJ_))TT_BL_CACHED("gdi32", "SelectObject");
+    auto del_dc = (BOOL (WINAPI *)(HDC))TT_BL_CACHED("gdi32", "DeleteDC");
+    auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))TT_BL_CACHED("gdi32", "DeleteObject");
     if (prev && sel_obj) sel_obj(dc, prev);
     if (bmp && del_obj) del_obj(bmp);
     if (del_dc) del_dc(dc);
@@ -2152,7 +2153,7 @@ static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
         }
         using fn_t = BOOL (WINAPI *)(const BYTE *, ULONG, const BYTE *, ULONG,
                                      BYTE **, ULONG, ULONG *, void *, ULONG, void *, void *);
-        auto fn = (fn_t)tt_builtin_lookup("mspatcha", "ApplyPatchToFileByBuffers");
+        auto fn = (fn_t)TT_BL_CACHED("mspatcha", "ApplyPatchToFileByBuffers");
         if (!fn) { tt_set_last_error(ERR_INVALID_DATA_); return false; }
         if (dlen > UINT32_MAX || slen > UINT32_MAX) {
             tt_set_last_error(ERR_INVALID_DATA_);
@@ -2161,7 +2162,7 @@ static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
         BYTE *dst = nullptr;
         ULONG got = 0;
         BOOL ok = fn(delta, (ULONG)dlen, src, (ULONG)slen, &dst, 0, &got, nullptr, 0, nullptr, nullptr);
-        auto vfree = (BOOL (WINAPI *)(void *, SIZE_T, DWORD))tt_builtin_lookup("kernel32", "VirtualFree");
+        auto vfree = (BOOL (WINAPI *)(void *, SIZE_T, DWORD))TT_BL_CACHED("kernel32", "VirtualFree");
         if (!ok) {
             DWORD err = tt_get_last_error();
             if (dst && vfree) vfree(dst, 0, 0x8000 /* MEM_RELEASE */);
@@ -2307,8 +2308,8 @@ static WINAPI BOOL tt_GetDeltaInfoW(const WCHAR *lpDeltaName, DELTA_HEADER_INFO_
     }
     using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     using ch_t = BOOL (WINAPI *)(HANDLE);
-    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto cf = (cf_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto ch = (ch_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!cf || !ch) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     HANDLE h = cf(lpDeltaName, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
     if (h == (HANDLE)(intptr_t)-1 || !h) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
@@ -2450,10 +2451,10 @@ static WINAPI BOOL tt_GetDeltaSignatureW(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
     using sf_t = BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD);
     using gs_t = BOOL (WINAPI *)(HANDLE, int64_t *);
     using ch_t = BOOL (WINAPI *)(HANDLE);
-    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto sf = (sf_t)tt_builtin_lookup("kernel32", "SetFilePointerEx");
-    auto gs = (gs_t)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto cf = (cf_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto sf = (sf_t)TT_BL_CACHED("kernel32", "SetFilePointerEx");
+    auto gs = (gs_t)TT_BL_CACHED("kernel32", "GetFileSizeEx");
+    auto ch = (ch_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!cf || !sf || !gs || !ch) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
     HANDLE h = cf(lpSourceName, 0x80000000u, 1u, nullptr, 3u, 0x80u, nullptr);
     if (h == (HANDLE)(intptr_t)-1 || !h) { tt_set_last_error(ERR_FILE_NOT_FOUND_); return FALSE; }
@@ -2640,7 +2641,7 @@ static char *lm_pack_str(char *buf, size_t &tail, size_t head_end, const std::st
 static std::string svr_computer_name()
 {
     using fn_t = BOOL (WINAPI *)(char *, DWORD *);
-    auto fn = (fn_t)tt_builtin_lookup("kernel32", "GetComputerNameA");
+    auto fn = (fn_t)TT_BL_CACHED("kernel32", "GetComputerNameA");
     if (fn) {
         char buf[64] = {};
         DWORD sz = sizeof(buf);
@@ -4256,8 +4257,8 @@ static WINAPI HRESULT tt_DownloadFile(const char *szUrl, const char *szFilename,
     const std::u16string &second = is_file ? raw : dec;
     using cf_t = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     using ch_t = BOOL (WINAPI *)(HANDLE);
-    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto cf = (cf_t)TT_BL_CACHED("kernel32", "CreateFileW");
+    auto ch = (ch_t)TT_BL_CACHED("kernel32", "CloseHandle");
     if (!cf || !ch) return E_FAIL_;
     HANDLE hin = (HANDLE)(intptr_t)-1;
     if (!first.empty())
@@ -4295,7 +4296,7 @@ static WINAPI HRESULT tt_PurgeDownloadDirectory(const char *szDownloadDir)
     std::string dir;
     if (!read_cstr(szDownloadDir, dir, 4096) || dir.empty()) return E_INVALIDARG_;
     using attr_t = DWORD (WINAPI *)(const char *);
-    auto get_attr = (attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
+    auto get_attr = (attr_t)TT_BL_CACHED("kernel32", "GetFileAttributesA");
     if (get_attr) {
         DWORD a = get_attr(dir.c_str());
         if (a == 0xFFFFFFFFu || !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) return S_FALSE_;
@@ -4464,7 +4465,7 @@ static void svc_report_state(void *h, DWORD state)
 {
     if (!h) return;
     using set_stat_t = BOOL (WINAPI *)(void *, const DWORD *);
-    auto set_stat = (set_stat_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
+    auto set_stat = (set_stat_t)TT_BL_CACHED("advapi32", "SetServiceStatus");
     if (!set_stat) return;
     DWORD st[7] = {
         0x20u /* SERVICE_WIN32_SHARE_PROCESS */,
@@ -4498,7 +4499,7 @@ static WINAPI void tt_schedsvc_ServiceMain(DWORD argc, WCHAR **argv)
         svc_name = (const WCHAR *)tmp.c_str();
     }
     using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);
-    auto reg_ctrl = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");
+    auto reg_ctrl = (reg_ctrl_t)TT_BL_CACHED("advapi32", "RegisterServiceCtrlHandlerExW");
     if (!reg_ctrl) return;
     void *h = reg_ctrl(svc_name, schedsvc_ctrl_handler, nullptr);
     if (!h) return;
@@ -4530,7 +4531,7 @@ static WINAPI void tt_wevtsvc_ServiceMain(DWORD argc, WCHAR **argv)
         svc_name = (const WCHAR *)tmp.c_str();
     }
     using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);
-    auto reg_ctrl = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");
+    auto reg_ctrl = (reg_ctrl_t)TT_BL_CACHED("advapi32", "RegisterServiceCtrlHandlerExW");
     if (!reg_ctrl) return;
     void *h = reg_ctrl(svc_name, wevtsvc_ctrl_handler, nullptr);
     if (!h) return;
