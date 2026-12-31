@@ -3787,7 +3787,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #include "eat_shared_names.inc"
 #undef TT_EAT_DIR_NAME
             };
-            if (!wine_lower_name) {
+            if (!wine_lower_name || tt_ascii_ieq(dll_str, "kernel32.dll")) {
                 for (const char *w : as_windows)
                     if (tt_ascii_ieq(w, dll_str)) { memcpy(dll_str, w, dll_len); break; }
             }
@@ -6477,7 +6477,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     }
     extern bool tt_anticheat_eos_game(void);
     const char *restore_eat_name = nullptr;
-    if (!strcmp(n, "kernel32")) restore_eat_name = tt_anticheat_eos_game() ? "kernel32.dll" : "KERNEL32.dll";
+    if (!strcmp(n, "kernel32")) restore_eat_name = "KERNEL32.dll";
     else if (!strcmp(n, "kernelbase")) restore_eat_name = tt_anticheat_eos_game() ? "kernelbase.dll" : "KERNELBASE.dll";
     extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
     const int proof = (fd >= 0 && !(relay_enabled() && !strcmp(n, "ntdll"))) ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */

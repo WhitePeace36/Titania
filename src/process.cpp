@@ -1772,7 +1772,12 @@ static tt_thread *thread_alloc(void)
 #if TT_64
     /* Wine/Proton amd64_thread_data fields: TEB+0x33c (mxcsr = 0x1f80), TEB+0x378 (64-byte aligned syscall_frame). */
     *(uint32_t *)(t->teb + 0x33c) = 0x1f80u;
-    *(void **)(t->teb + 0x378) = (void *)(((uintptr_t)thread_teb_host_of(t)->wine_syscall_frame + 63u) & ~(uintptr_t)63u);
+    uint8_t *wframe = (uint8_t *)(((uintptr_t)thread_teb_host_of(t)->wine_syscall_frame + 63u) & ~(uintptr_t)63u);
+    *(uint64_t *)(wframe + 0x78) = 0x33ull;
+    *(uint64_t *)(wframe + 0x80) = 0x202ull;
+    *(uint64_t *)(wframe + 0x90) = 0x2bull;
+    *(uint32_t *)(wframe + 0xd8) = 0x1f80u;
+    *(void **)(t->teb + 0x378) = wframe;
 #endif
 #if !TT_64
     /* WoW64 TEB64 companion immediately below TEB32 (teb64 + 0x2000 == teb32). */

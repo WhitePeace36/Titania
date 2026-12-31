@@ -272,6 +272,10 @@ void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll
 void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
 #endif
 uint64_t g_ucall_disp_0xd_hits;
+#ifdef __x86_64__
+static void ucall_fast_enter(uintptr_t sp, unsigned int code);
+static void ucall_fast_leave(uintptr_t sp);
+#endif
 void record_shim(void *h)
 {
     shim_handle = h;
@@ -287,6 +291,8 @@ void record_shim(void *h)
     if (auto set_ucall = (void (*)(void *))dlsym(h, "__tt_set_ntdll_unix_call"))
         set_ucall((void *)tt_ntdll_unix_call);
 #ifdef __x86_64__
+    if (auto set_hooks = (void (*)(void *, void *))dlsym(h, "__tt_set_ucall_hooks"))
+        set_hooks((void *)ucall_fast_enter, (void *)ucall_fast_leave);
     __atomic_store_n(&shim_arch_prctl_fn, (ntdll_arch_prctl_fn)dlsym(h, "__tt_ntdll_arch_prctl"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sig_fn, (ntdll_set_sig_fn)dlsym(h, "__tt_set_sig_handler"), __ATOMIC_RELEASE);
@@ -410,16 +416,19 @@ uintptr_t tt_unixlib_dispatcher_fallback(uintptr_t pc, uintptr_t fault_addr, boo
             *fix_rcx = false;
             return (uintptr_t)tt_syscall_fast_dispatch;
         }
-        if (pc == sc + 9u && fault_addr == 0x10u && *(const uint8_t *)pc == 0x4Cu) {
+        if (pc == sc + 9u && fault_addr == 0x70u && *(const uint8_t *)pc == 0x8Fu) {
             *fix_rcx = true;
             return (uintptr_t)tt_syscall_fast_dispatch;
         }
     }
     uintptr_t uc = (uintptr_t)__atomic_load_n(&shim_unix_call_dispatcher, __ATOMIC_ACQUIRE);
     if (uc) {
-        if ((pc == uc && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) ||
-            (pc == uc + 9u && fault_addr == 0x10u && *(const uint8_t *)pc == 0x49u)) {
+        if (pc == uc + 3u && fault_addr == 0x378u && *(const uint8_t *)pc == 0x65u) {
             *fix_rcx = false;
+            return (uintptr_t)unix_call_dispatcher;
+        }
+        if (pc == uc + 12u && fault_addr == 0x70u && *(const uint8_t *)pc == 0x8Fu) {
+            *fix_rcx = true;
             return (uintptr_t)unix_call_dispatcher;
         }
     }
@@ -602,6 +611,19 @@ static inline void ucall_pop(uintptr_t sp)
     while (tt_unix_call_n && ucall_left_same_stack(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
 }
+#ifdef __x86_64__
+namespace {
+void ucall_fast_enter(uintptr_t sp, unsigned int code)
+{
+    if (code == 0xd) __atomic_fetch_add(&g_ucall_disp_0xd_hits, 1, __ATOMIC_RELAXED);
+    ucall_push(sp, tt_unix_call_depth + 1);
+}
+void ucall_fast_leave(uintptr_t sp)
+{
+    ucall_pop(sp);
+}
+} // namespace
+#endif
 
 /* Wine 11 ntdll unixcall parameter structs (verified against Proton 11 ntdll.dll) */
 struct dbg_write_params { const char *str; unsigned int len; };

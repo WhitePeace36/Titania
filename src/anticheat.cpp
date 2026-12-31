@@ -928,6 +928,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
         ULONG_PTR saved_stack_base = 0, saved_stack_limit = 0, saved_dealloc_stack = 0;
         DWORD saved_gdi_tid = 0;
+        uint8_t *seeded_frame = nullptr;
+        uint8_t saved_frame[0x100] = {};
         extern void tt_ldr_eos_begin(void);     /* loader.cpp */
         extern void tt_ldr_eos_restore(void);   /* loader.cpp */
         struct EosLdrGuard { ~EosLdrGuard() { tt_ldr_eos_restore(); } } eos_ldr_guard;
@@ -1018,10 +1020,38 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             std::string so = *dir + "/" + n + ".so";
             if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
         };
+        if (gs_borrowed) {
+            /* Seed a live Wine 11.23 NtMapViewOfSection syscall_frame at TEB+0x378 around core DLL file-back
+             * (matching Proton where kernel32.dll/kernelbase.dll mmap runs inside NtMapViewOfSection). */
+            uint8_t *teb = (uint8_t *)game_main_teb;
+            uint8_t *frame = *(uint8_t **)(teb + 0x378);
+            if (frame) {
+                extern uint8_t *tt_ntdll_stubs(void);
+                uint8_t *stubs = tt_ntdll_stubs();
+                int mv_ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtMapViewOfSection");
+                if (mv_ssn < 0) mv_ssn = 0x28;
+                uintptr_t sp_live = (uintptr_t)&saved_tid & ~(uintptr_t)0xFu;
+                memcpy(saved_frame, frame, sizeof saved_frame);
+                seeded_frame = frame;
+                uint64_t rip = stubs ? (uint64_t)(uintptr_t)(stubs + 32u * (unsigned)mv_ssn + 0x1Fu) : 0ull;
+                uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull, rbp = (uint64_t)(sp_live + 0x10u);
+                uint32_t scid = (uint32_t)mv_ssn, rflags = 0u, mxcsr = 0x1f80u;
+                memcpy(frame + 0x70, &rip, 8);
+                memcpy(frame + 0x78, &cs, 8);
+                memcpy(frame + 0x80, &efl, 8);
+                memcpy(frame + 0x88, &rsp, 8);
+                memcpy(frame + 0x90, &ss, 8);
+                memcpy(frame + 0x98, &rbp, 8);
+                memcpy(frame + 0xb0, &scid, 4);
+                memcpy(frame + 0xb4, &rflags, 4);
+                memcpy(frame + 0xd8, &mxcsr, 4);
+            }
+        }
         tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &actx);
         tt_ldr_eos_restore();
         if (gs_borrowed) {
             uint8_t *teb = (uint8_t *)game_main_teb;
+            if (seeded_frame) memcpy(seeded_frame, saved_frame, sizeof saved_frame);
             *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
             *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
@@ -1042,6 +1072,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             tt_eos_log_diag("post-hooks");
         }
     }
+#ifdef __x86_64__
+    extern void tt_syscall_ensure_eos_dispatcher_page(void);   /* syscall.cpp */
+    tt_syscall_ensure_eos_dispatcher_page();
+#endif
     __atomic_store_n(&game_named, 1u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_named, 1);
 }

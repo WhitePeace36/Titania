@@ -26833,3 +26833,12 @@ src/ntdll_proc_rtl.cpp                 ^test_h64_p1_perf2_1440\b
 src/iphlpapi.cpp                       ^test_h64_p1_perf2_1440\b
 src/loader.cpp                         ^test_h64_p1_perf2_1440\b
 tests/test_h64_p1_perf2_1440.c         ^test_h64_p1_perf2_1440\b
+src/ntdll_so.c                         ^test_p0_bodycam_eac_p25_1440\b
+src/unixlib.cpp                        ^test_p0_bodycam_eac_p25_1440\b
+src/syscall.cpp                        ^test_p0_bodycam_eac_p25_1440\b
+src/anticheat.cpp                      ^test_p0_bodycam_eac_p25_1440\b
+src/process.cpp                        ^test_p0_bodycam_eac_p25_1440\b
+src/builtin_programs.cpp               ^test_p0_bodycam_eac_p25_1440\b
+src/loader.cpp                         ^test_p0_bodycam_eac_p25_1440\b
+tests/anticheat_unix.c                 ^test_p0_bodycam_eac_p25_1440\b
+tests/test_p0_bodycam_eac_p25_1440.c   ^test_p0_bodycam_eac_p25_1440\b

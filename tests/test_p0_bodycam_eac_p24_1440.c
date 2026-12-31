@@ -157,7 +157,7 @@ static const uint8_t k_stub_mid[13] = {
     0x75, 0x03, 0x0F, 0x05, 0xC3
 };
 static const uint8_t k_stub_tail[11] = {
-    0xFF, 0x14, 0x25, 0x00, 0x10, 0xFE, 0x7F, 0xC3, 0xCC, 0xCC, 0xCC
+    0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0x00, 0x10, 0xFE, 0x7F, 0xC3
 };
 
 static uint32_t verify_wine11_stub(HMODULE mod, const char *dll, const char *name, uint32_t ssn_lo, uint32_t ssn_hi)
@@ -262,7 +262,7 @@ static void check_x64_stubs_and_dispatch(HMODULE nt, int is_eos, const char *dis
             *slot_7ffe = jit;
             LONG st = pClose((HANDLE)(uintptr_t)0x7FFFFFF0u);
             *slot_7ffe = orig_disp;
-            uintptr_t expect_ret = (uintptr_t)pClose + 0x1Cu;
+            uintptr_t expect_ret = (uintptr_t)pClose + 0x1Fu;
             CHECK((uint32_t)st == 0xC0000008u && g_seen_ret_addr == expect_ret && *(const uint8_t *)expect_ret == 0xC3,
                   "call [0x7FFE1000] ret_addr=%p expect=%p byte=%02x st=%#lx",
                   (void *)g_seen_ret_addr, (void *)expect_ret, *(const uint8_t *)expect_ret, (unsigned long)(uint32_t)st);
@@ -274,7 +274,7 @@ static void check_x64_stubs_and_dispatch(HMODULE nt, int is_eos, const char *dis
             __asm__ volatile("movq %%rsp, %0" : "=r"(sp1));
             *slot_7ffe = orig_disp;
             CHECK((uint32_t)st2 == 0x14402400u && sp0 == sp1,
-                  "ret-to-stub+0x1C st2=%#lx sp0=%p sp1=%p", (unsigned long)(uint32_t)st2, (void *)sp0, (void *)sp1);
+                  "ret-to-stub+0x1F st2=%#lx sp0=%p sp1=%p", (unsigned long)(uint32_t)st2, (void *)sp0, (void *)sp1);
             VirtualFree(jit, 0, MEM_RELEASE);
         }
     }
@@ -292,20 +292,20 @@ static void check_x64_stubs_and_dispatch(HMODULE nt, int is_eos, const char *dis
             *(void **)low_slot = (void *)hk_ntclose_via_slot;
             BYTE *stub = (BYTE *)(void *)pClose;
             uint32_t saved_disp = 0, new_disp = (uint32_t)(uintptr_t)low_slot;
-            memcpy(&saved_disp, stub + 24, 4);
+            memcpy(&saved_disp, stub + 27, 4);
             DWORD oldp = 0, tmp = 0;
             BOOL vp_ok = VirtualProtect(stub, 32, PAGE_EXECUTE_READWRITE, &oldp);
             CHECK(vp_ok, "VirtualProtect(NtClose, RWX)");
             if (vp_ok) {
                 g_ntclose_hook_hits = 0;
-                memcpy(stub + 24, &new_disp, 4);
+                memcpy(stub + 27, &new_disp, 4);
                 FlushInstructionCache(GetCurrentProcess(), stub, 32);
                 BOOL cr = CloseHandle((HANDLE)(uintptr_t)0x7FFFFFF0u);
-                memcpy(stub + 24, &saved_disp, 4);
+                memcpy(stub + 27, &saved_disp, 4);
                 FlushInstructionCache(GetCurrentProcess(), stub, 32);
                 VirtualProtect(stub, 32, oldp, &tmp);
                 CHECK(!cr && g_ntclose_hook_hits >= 1,
-                      "tt_syscall_stub_unchanged did not detect +0x18 patch (cr=%d hits=%ld)",
+                      "tt_syscall_stub_unchanged did not detect +0x1B patch (cr=%d hits=%ld)",
                       cr, g_ntclose_hook_hits);
             }
             VirtualFree(low_slot, 0, MEM_RELEASE);

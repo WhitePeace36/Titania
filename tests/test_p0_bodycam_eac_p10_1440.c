@@ -297,7 +297,10 @@ int main(int argc, char **argv)
         }
         check_image_nt_off_recognition();
     } else if (strcmp(mode, "--eos-p10") == 0) {
-        static const uint8_t zero_pad[0x80 - 0x60] = { 0 };
+        static const uint8_t wine_dos_tail[0x80 - 0x60] = {
+            't',' ','b','e',' ','r','u','n',' ','i','n',' ','D','O','S',' ','m','o','d','e','.','\r','\r','\n','$',
+            0, 0, 0, 0, 0, 0, 0
+        };
         for (int i = 0; i < 3; i++) {
             const uint8_t *b = (const uint8_t *)GetModuleHandleA(core[i]);
             CHECK(b != NULL, "eos-p10: %s NULL", core[i]);
@@ -306,8 +309,8 @@ int main(int argc, char **argv)
                   "eos-p10: %s e_lfanew=0x%lx expected 0x80", core[i], (unsigned long)((const IMAGE_DOS_HEADER *)b)->e_lfanew);
             CHECK(memcmp(b + 0x40, k_wine_sig, sizeof k_wine_sig) == 0,
                   "eos-p10: %s+0x40 missing 32-byte Wine builtin DLL signature", core[i]);
-            CHECK(memcmp(b + 0x60, zero_pad, sizeof zero_pad) == 0,
-                  "eos-p10: %s+0x60..0x7F not zeroed (first byte 0x%02x)", core[i], (unsigned)b[0x60]);
+            CHECK(memcmp(b + 0x60, wine_dos_tail, sizeof wine_dos_tail) == 0,
+                  "eos-p10: %s+0x60..0x7F Wine DOS tail mismatch (first byte 0x%02x)", core[i], (unsigned)b[0x60]);
         }
         if (nt) {
             const uint8_t *nb = (const uint8_t *)nt;

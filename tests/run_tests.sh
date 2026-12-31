@@ -7234,7 +7234,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
 run "test_t3_gpu_1440 (Tier 3 GPU/WSI regression: vkGet{Memory,Semaphore,Fence}Win32HandleKHR PAGE_READONLY VEH continue + longjmp no-leak, Wayland extreme coord clamp)" "TEST_T3_GPU_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_t3_gpu_1440.exe
 run "test_nw_eac_hooks_1440 (New World EOS EAC hook-chain & file-back parity: raw mprotect kernelbase/ntdll hooks, GetProcAddressForCaller, proof==1 file-back preservation)" "TEST_NW_EAC_HOOKS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SLOW_DLL=version.dll TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_SYSCALL_DISPATCH=0 prlimit --core=1 ../titania test_nw_eac_hooks_1440.exe
 run "test_nw_eac_hooks_1440 relay (New World EOS EAC materialized user32!IsWindow thunk survival across proof==1 file-back under TITANIA_RELAY=1)" "TEST_NW_EAC_HOOKS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_RELAY=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SLOW_DLL=version.dll TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_SYSCALL_DISPATCH=0 prlimit --core=1 ../titania test_nw_eac_hooks_1440.exe relay
-[ -z "$PAD32" ] && run "test_nw_eac_hooks_1440 pre-k32 (Bodycam Pass 21/22/23/24: eos-diag(pre-k32 & pre-k32-2) routed to TITANIA_LOG + prologues/reloc/ldr/k32_path/ntmap32/kued16/peb/nt_imp)" "PRE_K32_LOG OK" sh -c 'L="p21_prek32_$$.log"; rm -f "$L"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DEBUG=1 TITANIA_LOG="$L" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_SYSCALL_DISPATCH=0 prlimit --core=1 ../titania test_nw_eac_hooks_1440.exe child-pre-k32 >/dev/null 2>&1; ec=$?; ok=1; [ "$ec" -eq 0 ] || ok=0; grep -q "eos-diag(pre-k32):.*sys16=65488b0c25780300004c895110488951.*udisp16=654c8b1c257803000049894b10498953.*ldr16=4883ec2848894c240848895424104c89.*gpa16=4c8b042448894c24084889542410488b.*ldrload16=48894c240848895424104c894424184c.*ruts16=4883ec4848894c242048895424284989" "$L" || ok=0; grep -q "eos-diag(pre-k32-2):.*nt_soi=0x.*nt_nsec=6.*nt_exp=0x.*/0x.*nt_imp=0x0/0x0.*nt_reloc=0x.*/0xc.*kuser_sc=0x.*teb340=0x.*peb=0x.*peb_img=0x.*peb_ldr=0x.*rtldisp16=48894c240848895424104c894424184c.*addveh16=48894c240848895424104c894424184c.*kued16=fc488b05.*ntmap32=4c8bd1b8.*f604250803fe7f0175030f05c3ff14250010fe7fc3cccccc.*ldr0=0x.*ldr1=0x.*k32_path=.*kernel32\.dll" "$L" || ok=0; [ "$ok" = 1 ] && echo "PRE_K32_LOG OK" || { echo "ec=$ec"; grep "eos-diag" "$L" 2>/dev/null; }; rm -f "$L"'
+[ -z "$PAD32" ] && run "test_nw_eac_hooks_1440 pre-k32 (Bodycam Pass 21/22/23/24/25: eos-diag(pre-k32 & pre-k32-2) routed to TITANIA_LOG + prologues/reloc/ldr/k32_path/ntmap32/kued16/peb/nt_imp)" "PRE_K32_LOG OK" sh -c 'L="p21_prek32_$$.log"; rm -f "$L"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DEBUG=1 TITANIA_LOG="$L" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_SYSCALL_DISPATCH=0 prlimit --core=1 ../titania test_nw_eac_hooks_1440.exe child-pre-k32 >/dev/null 2>&1; ec=$?; ok=1; [ "$ec" -eq 0 ] || ok=0; grep -q "eos-diag(pre-k32):.*sys16=65488b0c25780300008f41709c8f8180.*udisp16=4989ca65488b0c25780300008f4170c7.*ldr16=4883ec2848894c240848895424104c89.*gpa16=4c8b042448894c24084889542410488b.*ldrload16=48894c240848895424104c894424184c.*ruts16=4883ec4848894c242048895424284989" "$L" || ok=0; grep -q "eos-diag(pre-k32-2):.*nt_soi=0x.*nt_nsec=6.*nt_exp=0x.*/0x.*nt_imp=0x0/0x0.*nt_reloc=0x.*/0xc.*kuser_sc=0x.*teb340=0x.*peb=0x.*peb_img=0x.*peb_ldr=0x.*rtldisp16=48894c240848895424104c894424184c.*addveh16=48894c240848895424104c894424184c.*kued16=fc488b05.*ntmap32=4c8bd1b8.*f604250803fe7f0175030f05c3eb01c3ff14250010fe7fc3.*ldr0=0x.*ldr1=0x.*k32_path=.*kernel32\.dll" "$L" || ok=0; [ "$ok" = 1 ] && echo "PRE_K32_LOG OK" || { echo "ec=$ec"; grep "eos-diag" "$L" 2>/dev/null; }; rm -f "$L"'
 run "test_bodycam_hooks_1440 (Bodycam v5 EOSSDK forward Win11 loader hook-chaining DAG: GetProcAddress/ForCaller/LdrGetProcedureAddress* 0xe08+stack, LoadLibrary*, FreeLibrary*, GetModuleHandle*)" "TEST_BODYCAM_HOOKS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_bodycam_hooks_1440.exe
 run "test_t3_mfds_1440 (Tier 3 MF/DShow/RTWorkQ + Hunt-15 media siblings: SIB-H15P4-2/13, SIB-H15P5-1/3/10/11/15, SIB-H15P6-24)" "TEST_T3_MFDS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_t3_mfds_1440.exe
 run "test_h15_defp4_1440 (Hunt-15 Deferred P4/P5 + Tier 3 Tokens: T3-13, SIB-H15P4-20/21/22, H15J-8/9/13/14/20, H15M-20/30, H15I-6/18, H15G-23..26, SIB-H15P5-6/14)" "TEST_H15_DEFP4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15_defp4_1440.exe
@@ -9796,8 +9796,8 @@ if x64:
         data = open(p, "rb").read()
         if data[0x40:0x60] != wsig:
             fail("%s+0x40 mismatch: %r" % (dll, data[0x40:0x60]))
-        if data[0x60:0x80] != b"\x00" * (0x80 - 0x60):
-            fail("%s+0x60..0x7F not zeroed: %r" % (dll, data[0x60:0x80]))
+        if data[0x60:0x80] != b"t be run in DOS mode.\r\r\n$" + b"\x00" * 7:
+            fail("%s+0x60..0x7F Wine DOS tail mismatch: %r" % (dll, data[0x60:0x80]))
         lf = struct.unpack_from("<I", data, 0x3C)[0]
         if lf != 0x80: fail("%s e_lfanew=0x%x != 0x80" % (dll, lf))
         if dll == "ntdll.dll":
@@ -9939,7 +9939,8 @@ if x64:
         p = os.path.abspath(os.path.join("..", "lib", "wine", "x86_64-windows", dll))
         data = open(p, "rb").read()
         lf = struct.unpack_from("<I", data, 0x3C)[0]
-        if lf != 0x80 or data[0x40:0x60] != wsig or data[0x60:0x80] != b"\x00" * 32:
+        wtail = b"t be run in DOS mode.\r\r\n$" + b"\x00" * 7
+        if lf != 0x80 or data[0x40:0x60] != wsig or data[0x60:0x80] != wtail:
             fail("%s bad Wine 11 DOS header lf=0x%x" % (dll, lf))
         ib = struct.unpack_from("<Q", data, lf + 24 + 24)[0]
         if ib != 0x180000000:
@@ -10016,11 +10017,12 @@ def pe_eat_name(path):
     end = data.index(b"\x00", no)
     return data[no:end].decode("ascii")
 if x64:
+    want_eat = {"ntdll.dll": "ntdll.dll", "kernel32.dll": "KERNEL32.dll", "kernelbase.dll": "kernelbase.dll"}
     for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
         p = os.path.abspath(os.path.join("..", "lib", "wine", "x86_64-windows", dll))
         got = pe_eat_name(p)
-        if got != dll:
-            fail("%s on-disk EAT Name=%r != %r" % (dll, got, dll))
+        if got != want_eat[dll]:
+            fail("%s on-disk EAT Name=%r != %r" % (dll, got, want_eat[dll]))
 base_env = os.environ.copy()
 for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_STRICT_P12", "TT_V19_LOG_LDR"):
     base_env.pop(k, None)
@@ -10603,6 +10605,43 @@ run "test_h64_p0_dlk1_1440 (Hunt 64 H64-DLK-01..04: ORPC TConns FiberObj, devenu
 run "test_h64_p1_dlk2_1440 (Hunt 64 H64-DLK-02/05/06/07: SpVoice fiber ownership, chained-SEH destroys, retire-drain repush, core locked STL OOM guards)" "TEST_H64_P1_DLK2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h64_p1_dlk2_1440.exe
 run "test_h64_p1_perf1_1440 (Hunt 64 H64-PRF-01/03/04: 0-spill FastRwLock contention & suspend/terminate stress, tt_ntb_guest_scratch, RetireObjPin bursts)" "TEST_H64_P1_PERF1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h64_p1_perf1_1440.exe
 run "test_h64_p1_perf2_1440 (Hunt 64 H64-PRF-02/05/06: ws2_32 sock_op/apc_args pools + 0-spill apc_tramp, rtworkq/mfplat pools + WINAPI bridges, oleaut32/d2d1/seh/popcount/loader 0-spill)" "TEST_H64_P1_PERF2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h64_p1_perf2_1440.exe
+run "test_p0_bodycam_eac_p25_1440 (Bodycam Pass 25: Wine 11.23 ntdll.so dispatchers + direct slot call + r13/XMM6-15 + TEB+0x378 NULL & live file-back frame seeding + Wine 11.23 32B stubs + DOS tail + KERNEL32.dll EAT/CheckSum)" "TEST_P0_BODYCAM_EAC_P25_1440 OK" python3 -I -c '
+import os, shutil, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_p0_bodycam_eac_p25_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p25"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p25 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_P0_BODYCAM_EAC_P25_1440 OK"); sys.exit(0)
+wine_dir = "Z:" + os.path.abspath(os.path.join("..", "lib", "wine", "x86_64-windows"))
+td = tempfile.mkdtemp(prefix="tt-p25-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    ep25 = base_env.copy()
+    ep25.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_LOG_P25": "1"})
+    rp25 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p25", wine_dir],
+                          env=ep25, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp25.returncode != 0:
+        fail("--eos-p25 failed rc=%d out=%r err=%r log=%r" % (rp25.returncode, rp25.stdout, rp25.stderr, ltxt))
+    for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+        want = "V19_P25 %s frame=1 cs=0x33 ss=0x2b rip_ok=1 rsp_ok=1 scid=0x28 efl=0x202" % dll
+        if want not in ltxt:
+            fail("missing %r in P25 v19 log: %r" % (want, ltxt))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_P0_BODYCAM_EAC_P25_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

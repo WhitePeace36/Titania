@@ -834,46 +834,44 @@ static void test_eos_p20_pe_teb_prologues(HMODULE nt, HMODULE k32, HMODULE kb, i
         const void *const *p_uc = (const void *const *)(const void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
         const BYTE *sc = (p_sc && *p_sc) ? (const BYTE *)*p_sc : NULL;
         const BYTE *uc = (p_uc && *p_uc) ? (const BYTE *)*p_uc : NULL;
-        static const BYTE sc_want[35] = {
+        static const BYTE sc_want[29] = {
             0x65, 0x48, 0x8B, 0x0C, 0x25, 0x78, 0x03, 0x00, 0x00, /* mov %gs:0x378, %rcx */
-            0x4C, 0x89, 0x51, 0x10,                               /* mov %r10, 0x10(%rcx) */
-            0x48, 0x89, 0x51, 0x18,                               /* mov %rdx, 0x18(%rcx) */
-            0x4C, 0x89, 0x41, 0x20,                               /* mov %r8,  0x20(%rcx) */
-            0x4C, 0x89, 0x49, 0x28,                               /* mov %r9,  0x28(%rcx) */
-            0x89, 0x81, 0xB0, 0x00, 0x00, 0x00,                   /* mov %eax, 0xb0(%rcx) */
-            0x48, 0x8B, 0x49, 0x10,                               /* mov 0x10(%rcx), %rcx */
+            0x8F, 0x41, 0x70,                                     /* pop 0x70(%rcx) */
+            0x9C,                                                 /* pushf */
+            0x8F, 0x81, 0x80, 0x00, 0x00, 0x00,                   /* pop 0x80(%rcx) */
+            0xC7, 0x81, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* movl $0, 0xb4(%rcx) */
         };
-        static const BYTE uc_want[41] = {
-            0x65, 0x4C, 0x8B, 0x1C, 0x25, 0x78, 0x03, 0x00, 0x00, /* mov %gs:0x378, %r11 */
-            0x49, 0x89, 0x4B, 0x10,                               /* mov %rcx, 0x10(%r11) */
-            0x49, 0x89, 0x53, 0x18,                               /* mov %rdx, 0x18(%r11) */
-            0x4D, 0x89, 0x43, 0x20,                               /* mov %r8,  0x20(%r11) */
-            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, /* mov %gs:0x30, %rax */
-            0x41, 0xC7, 0x83, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, /* movl $0x20000, 0xb4(%r11) */
+        static const BYTE uc_want[25] = {
+            0x49, 0x89, 0xCA,                                     /* mov %rcx, %r10 */
+            0x65, 0x48, 0x8B, 0x0C, 0x25, 0x78, 0x03, 0x00, 0x00, /* mov %gs:0x378, %rcx */
+            0x8F, 0x41, 0x70,                                     /* pop 0x70(%rcx) */
+            0xC7, 0x81, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, /* movl $0x20000, 0xb4(%rcx) */
         };
         CHECK(sc && memcmp(sc, sc_want, sizeof sc_want) == 0,
-              "p21 __wine_syscall_dispatcher leading 35B mismatch (b0=%02x %02x %02x %02x)",
+              "p25 __wine_syscall_dispatcher Wine 11.23 prologue mismatch (b0=%02x %02x %02x %02x)",
               sc ? sc[0] : 0, sc ? sc[1] : 0, sc ? sc[2] : 0, sc ? sc[3] : 0);
         CHECK(uc && memcmp(uc, uc_want, sizeof uc_want) == 0,
-              "p21 __wine_unix_call_dispatcher leading 41B mismatch (b0=%02x %02x %02x %02x)",
+              "p25 __wine_unix_call_dispatcher Wine 11.23 prologue mismatch (b0=%02x %02x %02x %02x)",
               uc ? uc[0] : 0, uc ? uc[1] : 0, uc ? uc[2] : 0, uc ? uc[3] : 0);
-        /* Verify straight-line instruction stream (zero RIP-rel loads, zero branches) across first 32B */
+        /* Verify straight-line instruction stream (zero RIP-rel loads, zero branches) across first 25B (uc) / 32B (sc) */
         const BYTE *disps[2] = { sc, uc };
         const char *dnames[2] = { "__wine_syscall_dispatcher", "__wine_unix_call_dispatcher" };
+        const size_t min_sl[2] = { 32, 25 };
         for (int di = 0; di < 2; di++) {
             const BYTE *p = disps[di];
             if (!p) continue;
             size_t off = 0;
             int bad_insn = 0;
-            while (off < 32) {
+            while (off < min_sl[di]) {
                 size_t i = off;
                 while (i < 48 && (p[i] == 0x65 || p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3)) i++;
                 if (i < 48 && (p[i] & 0xF0) == 0x40) i++; /* REX */
                 BYTE op = p[i++];
+                if (op == 0x9C) { off = i; continue; } /* pushf */
                 if ((op >= 0x70 && op <= 0x7F) || op == 0xE8 || op == 0xE9 || op == 0xEB || op == 0x0F) {
                     bad_insn = 1; break;
                 }
-                if (op != 0x89 && op != 0x8B && op != 0xC7) { bad_insn = 1; break; }
+                if (op != 0x89 && op != 0x8B && op != 0x8C && op != 0x8F && op != 0xC7) { bad_insn = 1; break; }
                 BYTE modrm = p[i++];
                 BYTE mod = (BYTE)(modrm >> 6), rm = (BYTE)(modrm & 7);
                 if (mod == 0 && rm == 5) { bad_insn = 1; break; } /* RIP-relative */
@@ -886,8 +884,8 @@ static void test_eos_p20_pe_teb_prologues(HMODULE nt, HMODULE k32, HMODULE kb, i
                 if (op == 0xC7) i += 4; /* imm32 */
                 off = i;
             }
-            CHECK(!bad_insn && off >= 32, "p21 %s has branch/RIP-rel in first 32B (off=%zu bad=%d)",
-                  dnames[di], off, bad_insn);
+            CHECK(!bad_insn && off >= min_sl[di], "p25 %s has branch/RIP-rel in first %zuB (off=%zu bad=%d)",
+                  dnames[di], min_sl[di], off, bad_insn);
         }
         /* Live TEB+0x378 == 0 fault-recovery check for both dispatchers */
         if (teb) {

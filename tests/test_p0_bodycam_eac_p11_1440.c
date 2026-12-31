@@ -95,7 +95,7 @@ static void check_x64_syscall_stubs(HMODULE nt, int expect_ntdll_so)
         0x75, 0x03, 0x0F, 0x05, 0xC3
     };
     static const uint8_t want_tail[11] = {
-        0xFF, 0x14, 0x25, 0x00, 0x10, 0xFE, 0x7F, 0xC3, 0xCC, 0xCC, 0xCC
+        0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0x00, 0x10, 0xFE, 0x7F, 0xC3
     };
     const char *names[3] = { "NtClose", "NtQuerySystemTime", "NtAllocateVirtualMemory" };
     for (int i = 0; i < 3; i++) {
@@ -107,7 +107,7 @@ static void check_x64_syscall_stubs(HMODULE nt, int expect_ntdll_so)
         CHECK(memcmp(fn + 8, want_mid, sizeof want_mid) == 0,
               "%s +0x08..+0x14 mismatch", names[i]);
         CHECK(memcmp(fn + 21, want_tail, sizeof want_tail) == 0,
-              "%s +0x15..+0x1F mismatch (want call [0x7FFE1000]; ret; CC CC CC): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+              "%s +0x15..+0x1F mismatch (want eb 01 c3 call [0x7FFE1000]; ret): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
               names[i], fn[21], fn[22], fn[23], fn[24], fn[25], fn[26], fn[27], fn[28], fn[29], fn[30], fn[31]);
     }
 
@@ -189,7 +189,10 @@ int main(int argc, char **argv)
 #endif
     } else if (strcmp(mode, "--eos-p11") == 0) {
         static const char k_wine_sig[32] = "Wine builtin DLL";
-        static const uint8_t zero_pad[0x80 - 0x60] = { 0 };
+        static const uint8_t wine_dos_tail[0x80 - 0x60] = {
+            't',' ','b','e',' ','r','u','n',' ','i','n',' ','D','O','S',' ','m','o','d','e','.','\r','\r','\n','$',
+            0, 0, 0, 0, 0, 0, 0
+        };
         for (int i = 0; i < 3; i++) {
             HMODULE m = GetModuleHandleA(core[i]);
             const uint8_t *b = (const uint8_t *)m;
@@ -197,13 +200,13 @@ int main(int argc, char **argv)
             DWORD lf = ((const IMAGE_DOS_HEADER *)b)->e_lfanew;
             CHECK(lf == 0x80u, "eos-p11: %s e_lfanew=0x%lx != 0x80", core[i], (unsigned long)lf);
             CHECK(memcmp(b + 0x40, k_wine_sig, 32) == 0, "eos-p11: %s+0x40 Wine sig missing", core[i]);
-            CHECK(memcmp(b + 0x60, zero_pad, sizeof zero_pad) == 0, "eos-p11: %s+0x60..0x7F not zeroed", core[i]);
-            const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)(b + lf);
+            CHECK(memcmp(b + 0x60, wine_dos_tail, sizeof wine_dos_tail) == 0, "eos-p11: %s+0x60..0x7F Wine DOS tail mismatch", core[i]);
             HMODULE ldr_base = NULL;
             WCHAR bn[64] = { 0 };
             CHECK(find_ldr_entry(m, bn, 64, &ldr_base) && ldr_base == m,
                   "eos-p11: %s LDR DllBase=%p != HMODULE=%p", core[i], (void *)ldr_base, (void *)m);
 #ifdef _WIN64
+            const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)(b + lf);
             CHECK(nth->OptionalHeader.ImageBase == 0x180000000ULL,
                   "eos-p11: %s OptionalHeader.ImageBase=0x%llx != 0x180000000 (HMODULE=%p)",
                   core[i], (unsigned long long)nth->OptionalHeader.ImageBase, (void *)m);

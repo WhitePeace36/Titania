@@ -725,6 +725,34 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
+                if (getenv("TT_V19_LOG_P25") && hdr_ok && orig && p3 && gs_ok) {
+                    uint8_t *wf = *(uint8_t **)(gs + 0x378);
+                    unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0;
+                    unsigned int scid = 0;
+                    int rip_ok = 0, rsp_ok = 0;
+                    if (wf) {
+                        memcpy(&rip, wf + 0x70, 8);
+                        memcpy(&cs, wf + 0x78, 8);
+                        memcpy(&efl, wf + 0x80, 8);
+                        memcpy(&rsp, wf + 0x88, 8);
+                        memcpy(&ss, wf + 0x90, 8);
+                        memcpy(&scid, wf + 0xb0, 4);
+                        if (!strcmp(dll, "ntdll.dll")) {
+                            rip_ok = (rip > (unsigned long long)(uintptr_t)ret &&
+                                      rip < (unsigned long long)(uintptr_t)ret + 0x300000ull) ? 1 : 0;
+                        } else {
+                            uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
+                            uint8_t *nmv = nt ? find_export_named(nt, "NtMapViewOfSection") : NULL;
+                            rip_ok = (nmv && rip == (unsigned long long)(uintptr_t)(nmv + 0x1Fu)) ? 1 : 0;
+                        }
+                        unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
+                        unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
+                        rsp_ok = (rsp >= slim && rsp < sbase) ? 1 : 0;
+                    }
+                    snprintf(line, sizeof line, "V19_P25 %s frame=%d cs=0x%llx ss=0x%llx rip_ok=%d rsp_ok=%d scid=0x%x efl=0x%llx\n",
+                             dll, wf ? 1 : 0, cs, ss, rip_ok, rsp_ok, scid, efl);
+                    v19_log_line(logp, line);
+                }
                 if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate && p10_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
                     else if (!strcmp(dll, "kernel32.dll")) __atomic_store_n(&v19_k32_hdr, 1, __ATOMIC_RELEASE);

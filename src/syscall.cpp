@@ -499,18 +499,45 @@ int tt_syscall_stub_index(int set, const char *name)
 
 /* Linux 5.11+: probe with ON then OFF (ALLOW: no SIGSYS). For an EOS game on a thread of its own, not on the
  * original thread: the EOS bootstrapper's module traces that one and counts its prctl calls (anticheat.cpp
- * tt_anticheat_name_prepare); a probe there made it set up before the image was mapped. Returns 0 or errno. */
-static int sud_probe_prctl(uintptr_t lo, size_t len)
+ * tt_anticheat_name_prepare); a probe there made it set up before the image was mapped. When raw_sa != NULL,
+ * also installs SIGSYS (and upgrades SIGRTMIN+4 restorer if needed) on that same helper thread so TID==PID emits
+ * zero early rt_sigaction(SIGSYS) before ntdll.dll. Returns 0 or errno. */
+static int sud_probe_prctl(uintptr_t lo, size_t len, const void *raw_sa = nullptr, void *raw_old = nullptr,
+                           void (*upgrade_rest)(void) = nullptr, void (*old_raw_rest)(void) = nullptr)
 {
     extern bool tt_anticheat_eos_process(void);
     const bool raw = tt_anticheat_eos_process() || getenv("EAC_LAUNCHERDIR") != nullptr;
-    struct arg_t { uintptr_t lo; size_t len; bool raw; } arg = { lo, len, raw };
+    struct arg_t {
+        uintptr_t lo; size_t len; bool raw;
+        const void *raw_sa; void *raw_old;
+        void (*upgrade_rest)(void); void (*old_raw_rest)(void);
+    } arg = { lo, len, raw, raw_sa, raw_old, upgrade_rest, old_raw_rest };
     auto probe = [](void *p) -> void * {
         const arg_t *a = (const arg_t *)p;
+        bool sigsys_set = false;
+        if (a->raw_sa) {
+            if (a->upgrade_rest && a->old_raw_rest) {
+                struct ksa_t { void *h; unsigned long f; void (*r)(void); uint64_t m; } ks = {};
+                if (syscall(SYS_rt_sigaction, SIGRTMIN + 4, (const void *)nullptr, &ks, (size_t)8) == 0 &&
+                    ks.r == a->old_raw_rest) {
+                    ks.r = a->upgrade_rest;
+                    ks.f |= 0x04000000ul /* SA_RESTORER */;
+                    syscall(SYS_rt_sigaction, SIGRTMIN + 4, &ks, (void *)nullptr, (size_t)8);
+                }
+            }
+            if (syscall(SYS_rt_sigaction, SIGSYS, a->raw_sa, a->raw_old, (size_t)8) != 0)
+                return (void *)(intptr_t)(errno ? errno : EPERM);
+            sigsys_set = true;
+        }
         uint8_t sel = 0;   /* ALLOW */
         int r = a->raw ? (int)syscall(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, a->lo, a->len, &sel)
                        : prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, a->lo, a->len, &sel);
-        if (r) return (void *)(intptr_t)errno;
+        if (r) {
+            int e = errno;
+            if (sigsys_set && a->raw_old)
+                syscall(SYS_rt_sigaction, SIGSYS, a->raw_old, (void *)nullptr, (size_t)8);
+            return (void *)(intptr_t)e;
+        }
         if (a->raw) syscall(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
         else prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
         return NULL;
@@ -551,7 +578,7 @@ __asm__(".pushsection .text\n"
         "tt_syscall_fast_dispatch:\n"
         "    .cfi_startproc\n"                  /* entered via `call [0x7FFE1000]` (+8 return addr on stack) */
         "    .cfi_def_cfa_offset 16\n"
-        "    leaq 8(%rsp), %rsp\n"              /* pop stub+0x1C return addr without touching RFLAGS */
+        "    leaq 8(%rsp), %rsp\n"              /* pop stub+0x1F return addr without touching RFLAGS */
         "    .cfi_def_cfa_offset 8\n"
         "    andl $0x1FFF, %eax\n"              /* as tt_sud_nt_entry: the kernel looks at bits 0-12 */
         "    cmpl tt_nt_syscall_count(%rip), %eax\n"
@@ -596,10 +623,10 @@ void tt_syscall_write_stubs(int set, uint8_t *at)
             if (w32 || sc_list[i].stub) { memcpy(s, head_win, 32); memcpy(s + 4, &n, 4); }
             else { memcpy(s, plain_win, sizeof plain_win); memcpy(s + 4, &n, 4); }
         } else {
-            /* Wine 11 exact 32-byte stub: `call qword ptr [0x7FFE1000]; ret` at +0x15..+0x1C, CC pad at +0x1D..+0x1F. */
+            /* Wine 11.23 exact 32-byte stub: `eb 01 c3` at +0x15..+0x17, `call qword ptr [0x7FFE1000]` at +0x18, `ret` at +0x1F. */
             static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC };
-            memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 24, &DISPATCH_SLOT, 4);
+                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3 };
+            memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &DISPATCH_SLOT, 4);
         }
     }
 }
@@ -623,8 +650,8 @@ bool tt_syscall_stub_unchanged(const void *fn, const char *name)
         else { memcpy(exp, plain_win, sizeof plain_win); memcpy(exp + 4, &n, 4); }
     } else {
         static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC };
-        memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 24, &DISPATCH_SLOT, 4);
+                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x14, 0x25, 0, 0, 0, 0, 0xC3 };
+        memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &DISPATCH_SLOT, 4);
     }
     return memcmp(fn, exp, 32) == 0;
 }
@@ -673,7 +700,7 @@ static void unnamed_register(void)
  * Only ntdll's page is populated here; win32u's pages (0x7FFE9000..) stay untouched until tt_win32u_init. */
 extern "C" char tt_instr_nt_entry[];
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool instr_active, w32_table_filled;
+static bool instr_active, w32_table_filled, table_page_mapped;
 static void stubs_init(void)
 {
     extern void tt_kuser_put32(size_t off, uint32_t v);
@@ -691,6 +718,20 @@ static void stubs_init(void)
     }
     extern bool tt_anticheat_eos_game(void);
     const bool eos_raw = tt_anticheat_eos_game();
+    extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
+    for (unsigned i = 0; i < NSYS; i++)
+        __atomic_store_n(&tt_nt_dispatch_table[i],
+                         tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub,
+                         __ATOMIC_RELEASE);
+    /* On EOS with reserved [0x7FFE1000, 0x7FFF0000), defer mapping 0x7FFE1000 until after ntdll.dll
+     * (tt_syscall_replay_eos_dispatcher_page / tt_syscall_ensure_eos_dispatcher_page) so TID==PID avoids
+     * an early pre-ntdll.dll mmap(0x7FFE1000). */
+    if (eos_raw && tt_kuser_reserved) {
+        tt_kuser_put32(0x308, 1);
+        unnamed_register();
+        stubs_on = true;
+        return;
+    }
     const int fixed_flag = tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE;
     auto smap = [eos_raw](void *a, size_t n, int prot, int flags) -> void * {
         if (eos_raw) return (void *)syscall(SYS_mmap, a, n, prot, flags, -1, (off_t)0);
@@ -703,16 +744,12 @@ static void stubs_init(void)
         return;
     }
     void **t = (void **)p;
-    extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
-    for (unsigned i = 0; i < NSYS; i++)
-        __atomic_store_n(&tt_nt_dispatch_table[i],
-                         tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub,
-                         __ATOMIC_RELEASE);
     extern void *tt_unixlib_syscall_dispatcher(void);
     void *disp = tt_unixlib_syscall_dispatcher();
     t[0] = disp ? disp : (void *)tt_syscall_fast_dispatch;
     if (!eos_raw) mprotect(p, 0x1000, PROT_READ);   /* EOS leaves 0x7FFE1000 RW as a standalone 1-page VMA matching Proton */
     if (!tt_kuser_reserved) tt_vm_hide_range(p, 0x1000);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
+    __atomic_store_n(&table_page_mapped, true, __ATOMIC_RELEASE);
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;
@@ -722,6 +759,10 @@ void tt_syscall_update_dispatcher(void *fn)
     if (!fn || !stubs_on || stubs_native) return;
     extern bool tt_anticheat_eos_game(void);
     pthread_mutex_lock(&table_lock);
+    if (!__atomic_load_n(&table_page_mapped, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&table_lock);
+        return;
+    }
     void **t = (void **)TABLE_PAGE;
     if (tt_anticheat_eos_game()) {
         __atomic_store_n(&t[0], fn, __ATOMIC_RELEASE);
@@ -737,20 +778,28 @@ void tt_syscall_replay_eos_dispatcher_page(void)
 {
     if (!stubs_on || stubs_native) return;
     auto nt_mmap = tt_unixlib_ntdll_mmap();
-    if (!nt_mmap) return;
     extern void *tt_unixlib_syscall_dispatcher(void);
     void *disp = tt_unixlib_syscall_dispatcher();
     if (!disp) disp = (void *)tt_syscall_fast_dispatch;
     pthread_mutex_lock(&table_lock);
-    void *p = nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *p = nt_mmap ? nt_mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
+                      : MAP_FAILED;
     if (p != (void *)TABLE_PAGE) {
         if (p != MAP_FAILED) syscall(SYS_munmap, p, (size_t)0x1000);
         p = (void *)syscall(SYS_mmap, (void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0);
     }
-    if (p == (void *)TABLE_PAGE) __atomic_store_n(&((void **)p)[0], disp, __ATOMIC_RELEASE);
+    if (p == (void *)TABLE_PAGE) {
+        __atomic_store_n(&((void **)p)[0], disp, __ATOMIC_RELEASE);
+        __atomic_store_n(&table_page_mapped, true, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&table_lock);
+}
+void tt_syscall_ensure_eos_dispatcher_page(void)
+{
+    if (!stubs_on || stubs_native || __atomic_load_n(&table_page_mapped, __ATOMIC_ACQUIRE)) return;
+    tt_syscall_replay_eos_dispatcher_page();
 }
 /* populate win32u's dispatch table once (called under w32_init_lock from tt_win32u_init) */
 static void w32_fill_table_pages(void)
@@ -1718,7 +1767,7 @@ bool tt_syscall_step_stub(void *ucv)
                            : __atomic_load_n(&tt_w32_dispatch_table[idx], __ATOMIC_ACQUIRE);
     bool via_call = ((void *)g[REG_RIP] == (void *)tt_syscall_fast_dispatch || (disp && (void *)g[REG_RIP] == disp));
     if (!base || (!via_call && entry != (void *)g[REG_RIP])) return false;
-    if (via_call) g[REG_RSP] += 8;   /* pop stub+0x1C return addr pushed by `call [0x7FFE1000]` */
+    if (via_call) g[REG_RSP] += 8;   /* pop stub+0x1F return addr pushed by `call [0x7FFE1000]` */
     tt_syscall_redirect(ucv, (uintptr_t)base + 32u * idx + 0x14, false);
     return true;
 }
@@ -2107,32 +2156,19 @@ static void sud_init(const char *exe)
     sigdelset(&sa.sa_mask, SIGSEGV);         /* but tt_fault_gp's exception frame may be the first on a page of the program's stack */
     /* On EOS game children, defer the libc!sigaction(SIGSYS) call until after PRCTL #3 + ntdll.dll
      * (tt_syscall_eos_register_sigsys, matching Proton) so EAC's live sigaction(SIGSYS) hook does not fire
-     * 68 ms early; install the live handler here via raw SYS_rt_sigaction reusing libc's __restore_rt. */
+     * early, and install the live handler inside sud_probe_prctl's helper thread so TID==PID emits zero
+     * pre-ntdll.dll rt_sigaction(SIGSYS). */
     bool raw_sigsys = false;
-    tt_k_sigaction kprev = {};
+    tt_k_sigaction ka_raw = {}, kprev = {};
+    void (*raw_rest)(void) = nullptr;
     seg_find f = {};
     if (tt_anticheat_eos_game()) {
-        if (auto rest = find_libc_restorer()) {
-            /* Upgrade SIG_SUSPEND restorer if it ran pre-pthread_create with tt_raw_restore_rt. */
-            tt_k_sigaction ksusp = {};
-            if (syscall(SYS_rt_sigaction, SIGRTMIN + 4, (const void *)nullptr, &ksusp, (size_t)8) == 0 &&
-                ksusp.k_sa_restorer == tt_raw_restore_rt) {
-                ksusp.k_sa_restorer = rest;
-                ksusp.k_sa_flags |= SA_RESTORER;
-                syscall(SYS_rt_sigaction, SIGRTMIN + 4, &ksusp, (void *)nullptr, (size_t)8);
-            }
-            tt_k_sigaction ka = {};
-            ka.k_sa_handler = (void *)sa.sa_sigaction;
-            ka.k_sa_flags = (unsigned long)sa.sa_flags | SA_RESTORER;
-            ka.k_sa_restorer = rest;
-            memcpy(&ka.k_sa_mask, &sa.sa_mask, sizeof ka.k_sa_mask);
-            if (syscall(SYS_rt_sigaction, SIGSYS, &ka, &kprev, (size_t)8) != 0) return;
-            memset(&prev_sigsys, 0, sizeof prev_sigsys);
-            prev_sigsys.sa_sigaction = (sa_fn)kprev.k_sa_handler;
-            prev_sigsys.sa_flags = (int)(kprev.k_sa_flags & ~SA_RESTORER);
-            prev_sigsys.sa_restorer = kprev.k_sa_restorer;
-            memcpy(&prev_sigsys.sa_mask, &kprev.k_sa_mask, sizeof kprev.k_sa_mask);
-            f.addr = (uintptr_t)ka.k_sa_restorer;
+        if ((raw_rest = find_libc_restorer()) != nullptr) {
+            ka_raw.k_sa_handler = (void *)sa.sa_sigaction;
+            ka_raw.k_sa_flags = (unsigned long)sa.sa_flags | SA_RESTORER;
+            ka_raw.k_sa_restorer = raw_rest;
+            memcpy(&ka_raw.k_sa_mask, &sa.sa_mask, sizeof ka_raw.k_sa_mask);
+            f.addr = (uintptr_t)raw_rest;
             dl_iterate_phdr(seg_cb, &f);
             raw_sigsys = true;
         }
@@ -2145,8 +2181,7 @@ static void sud_init(const char *exe)
         if (!do_sigact(SIGSYS, NULL, &now) && now.sa_restorer) { f.addr = (uintptr_t)now.sa_restorer; dl_iterate_phdr(seg_cb, &f); }
     }
     auto restore_sigsys = [&]() {
-        if (raw_sigsys) syscall(SYS_rt_sigaction, SIGSYS, &kprev, (void *)nullptr, (size_t)8);
-        else do_sigact(SIGSYS, &prev_sigsys, NULL);
+        if (!raw_sigsys) do_sigact(SIGSYS, &prev_sigsys, NULL);
     };
     seg_find g = {};
     g.addr = (uintptr_t)(void *)&syscall;
@@ -2169,10 +2204,18 @@ static void sud_init(const char *exe)
     sud_lo = f.lo; sud_len = f.hi - f.lo; sud_restorer = f.addr;
     if (f.full_hi > f.full_lo) { sud_eos_lo = f.full_lo; sud_eos_len = f.full_hi - f.full_lo; }
     vdso_range();
-    if (int perr = sud_probe_prctl(sud_lo, sud_len)) {
+    if (int perr = sud_probe_prctl(sud_lo, sud_len, raw_sigsys ? &ka_raw : nullptr,
+                                   raw_sigsys ? &kprev : nullptr, raw_rest, tt_raw_restore_rt)) {
         TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror(perr));
         restore_sigsys();
         return;
+    }
+    if (raw_sigsys) {
+        memset(&prev_sigsys, 0, sizeof prev_sigsys);
+        prev_sigsys.sa_sigaction = (sa_fn)kprev.k_sa_handler;
+        prev_sigsys.sa_flags = (int)(kprev.k_sa_flags & ~SA_RESTORER);
+        prev_sigsys.sa_restorer = kprev.k_sa_restorer;
+        memcpy(&prev_sigsys.sa_mask, &kprev.k_sa_mask, sizeof kprev.k_sa_mask);
     }
     sud_on = true;
     TT_TRACE("syscall: Syscall User Dispatch on, libc's code %#lx-%#lx\n", (unsigned long)sud_lo, (unsigned long)(sud_lo + sud_len));

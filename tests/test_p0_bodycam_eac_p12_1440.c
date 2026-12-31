@@ -45,7 +45,7 @@ static void check_eat_names(const char *tag, int expect_lower)
 {
     const char *dlls[3] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll" };
     const char *want_norm[3] = { "ntdll.dll", "KERNEL32.dll", "KERNELBASE.dll" };
-    const char *want_eos[3] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll" };
+    const char *want_eos[3] = { "ntdll.dll", "KERNEL32.dll", "kernelbase.dll" };
     for (int i = 0; i < 3; i++) {
         HMODULE m = GetModuleHandleA(dlls[i]);
         CHECK(m != NULL, "%s: GetModuleHandleA(%s) NULL", tag, dlls[i]);

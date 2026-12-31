@@ -967,7 +967,13 @@ uint32_t image_nt_off(const uint8_t *b, size_t n)
     } else if (lf == TT_BUILTIN_NT_OFF_WINE) {
         uint8_t want[TT_BUILTIN_NT_OFF_WINE] = {};
         tt_builtin_dos_header_wine(want);
-        if (memcmp(b, want, sizeof want) != 0 || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
+        bool dos_ok = !memcmp(b, want, sizeof want);
+        if (!dos_ok) {
+            /* Legacy P11-P24 Wine-signed header (e_lfanew = 0x80 with zeroed +0x60..0x7F). */
+            memset(want + 0x60, 0, TT_BUILTIN_NT_OFF_WINE - 0x60);
+            dos_ok = !memcmp(b, want, sizeof want);
+        }
+        if (!dos_ok || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
     } else {
         for (size_t i = 2; i < 0x3C; i++) if (b[i]) return 0;
     }
@@ -1649,7 +1655,8 @@ void tt_builtin_dos_header_wine(uint8_t *b)
     tt_builtin_dos_header(b);
     *(uint32_t *)(b + 0x3C) = TT_BUILTIN_NT_OFF_WINE;
     memcpy(b + 0x40, wine_sig, sizeof wine_sig);
-    memset(b + 0x60, 0, TT_BUILTIN_NT_OFF_WINE - 0x60);
+    /* Wine 11.23 leaves DOS_STUB[0x20..] ("t be run in DOS mode.\r\r\n$") intact at +0x60..+0x78 and zeros +0x79..+0x7F. */
+    memset(b + 0x40 + sizeof DOS_STUB, 0, TT_BUILTIN_NT_OFF_WINE - (0x40 + sizeof DOS_STUB));
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1, syscall.exe): the image of the builtin lname written to win_path as start-up writes
