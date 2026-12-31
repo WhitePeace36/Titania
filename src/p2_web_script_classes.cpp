@@ -10807,35 +10807,55 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    static inline thread_local unsigned s_release_nested_ = 0;
+    static inline thread_local ScriptDispatchObj *s_release_waiting_ = nullptr;
+    static void release_unwind(void *)
+    {
+        if (s_release_nested_ == 1 && s_release_waiting_) {
+            tt::UnwindUndo drain_undo((void *)1, release_unwind);
+            while (s_release_nested_ == 1 && s_release_waiting_) {
+                ScriptDispatchObj *o = s_release_waiting_;
+                s_release_waiting_ = o->next_waiting_;
+                o->next_waiting_ = nullptr;
+                o->Release();
+            }
+            drain_undo.back();
+            drain_undo.end();
+        }
+        if (s_release_nested_ > 0) --s_release_nested_;
+    }
     ULONG WINAPI Release() override
     {
         /* The end of an object ends those that only it has: a list of any length goes here one in the other. Near the end of the stack
          * the next one waits, with its last reference, for the outermost of these calls. */
-        static thread_local unsigned nested = 0;
-        static thread_local ScriptDispatchObj *waiting = nullptr;
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            if (nested > 1 && tt_stack_ends(SCRIPT_STACK_KEEP)) {
+            if (s_release_nested_ > 1 && tt_stack_ends(SCRIPT_STACK_KEEP)) {
                 __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
-                next_waiting_ = waiting;
-                waiting = this;
+                next_waiting_ = s_release_waiting_;
+                s_release_waiting_ = this;
                 return 0;
             }
-            struct Outermost {
-                Outermost() { nested++; }
-                ~Outermost()
-                {
-                    while (nested == 1 && waiting) { ScriptDispatchObj *o = waiting; waiting = o->next_waiting_; o->Release(); }
-                    nested--;
-                }
-            } outermost;
+            tt::UnwindUndo nested_undo((void *)1, release_unwind);
+            s_release_nested_++;
+            bool alive = false;
             if (__atomic_load_n(&vbs_tracked_, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&vbs_terminated_, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
                 run_vbs_terminate();
-                if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) != 0) return 0;
+                if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) != 0) alive = true;
             }
-            delete this;
+            if (!alive) delete this;
+            nested_undo.back();
+            while (s_release_nested_ == 1 && s_release_waiting_) {
+                ScriptDispatchObj *o = s_release_waiting_;
+                s_release_waiting_ = o->next_waiting_;
+                o->next_waiting_ = nullptr;
+                o->Release();
+            }
+            nested_undo.back();
+            nested_undo.end();
+            if (s_release_nested_ > 0) --s_release_nested_;
         }
         return (ULONG)r;
     }

@@ -177,7 +177,6 @@ struct hook_frame {
     const volatile uintptr_t *mark;
     uintptr_t serial;
     tt_hook *hook;
-    tt::UnwindUndo *undo;
     bool unicode; /* the kind its parameters are in */
     const void *cwp_src;
     size_t cwp_sz;
@@ -188,25 +187,24 @@ static bool hook_frames_key_ok = false;
 static pthread_once_t hook_frames_once = PTHREAD_ONCE_INIT;
 static __thread hook_frame *frames;
 static __thread int nframes;
-static __thread uintptr_t frame_serial;
-/* at_end=true UnwindUndo callback: atomic decrement avoids lock/TLS teardown hazards.
- * On same-thread SEH/RtlUnwind (!tt_unwind_ending), pop the topmost matching frames[] slot
- * so a later frames_unwound(sp) cannot double-unref h; on TerminateThread (tt_unwind_ending),
- * never touch victim TLS frames[]. */
+static std::atomic<uintptr_t> frame_serial{0};
+/* at_end=true UnwindUndo callback: h_undo is the sole owner of h->state on unwind/thread-exit,
+ * so frames[] never stores a raw UnwindUndo* or drops h->state itself. */
 static void hook_put_plain(void *p)
 {
-    if (!p) return;
-    tt_hook *h = (tt_hook *)p;
-    if (!tt_unwind_ending && frames) {
-        for (int i = nframes - 1; i >= 0; i--) {
-            if (frames[i].hook == h) {
-                nframes--;
-                memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
-                break;
-            }
+    if (p) __atomic_sub_fetch(&((tt_hook *)p)->state, 1u, __ATOMIC_SEQ_CST);
+}
+static void hook_frame_pop(void *p)
+{
+    uintptr_t ser = (uintptr_t)p;
+    if (!ser || !frames) return;
+    for (int i = nframes - 1; i >= 0; i--) {
+        if (frames[i].serial == ser) {
+            nframes--;
+            memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
+            break;
         }
     }
-    __atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST);
 }
 static void hook_frames_dtor(void *p) { frames = NULL; free(p); }
 static void hook_frames_init(void) { hook_frames_key_ok = pthread_key_create(&hook_frames_key, hook_frames_dtor) == 0; }
@@ -229,32 +227,20 @@ static inline bool on_stack(uintptr_t sp)
     const uintptr_t lo = tt_stack_low(tt_teb());
     return sp < TEB_FIELD(uintptr_t, TEB_StackBase) && (__builtin_expect(sp >= lo, 1) || sp >= stack_room_low_cold(lo, sp));
 }
-static void frame_drop(int i)   /* and the hook's hold */
+static WINAPI __attribute__((noinline, cold)) void frame_erase_cold(int i)
 {
-    bool reap;
-    {
-        tt::NoStop ns;
-        tt_hook *h = frames[i].hook;
-        tt::UnwindUndo *u = frames[i].undo;
-        nframes--;
-        memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
-        if (u) u->end();
-        reap = (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD);
-    }
-    if (reap) hooks_reap();
-}
-static WINAPI __attribute__((noinline, cold)) void frame_drop_cold(int i)
-{
-    frame_drop(i);
+    nframes--;
+    memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
 }
 static WINAPI TT_NOSP void frames_unwound(uintptr_t sp)
 {
     if (!frames || !on_stack(sp)) return;
-    for (int i = nframes - 1; i >= 0; i--)
-        if (on_stack(frames[i].sp) && __builtin_expect(frames[i].sp <= sp || *frames[i].mark != frames[i].serial, 0)) {
-            frame_drop_cold(i);
-            i = nframes;   /* (a DllMain may have called hooks) */
-        }
+    for (int i = nframes - 1; i >= 0; i--) {
+        if (on_stack(frames[i].sp) &&
+            __builtin_expect(frames[i].sp <= sp || (uintptr_t)frames[i].mark <= sp ||
+                             !on_stack((uintptr_t)frames[i].mark) || *frames[i].mark != frames[i].serial, 0))
+            frame_erase_cold(i);
+    }
 }
 static inline const hook_frame *current_frame(uintptr_t sp)
 {
@@ -287,18 +273,24 @@ static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARA
         LRESULT dbg_r = call_hooks(WH_DEBUG_, 0 /* HC_ACTION */, (WPARAM)h->id, (LPARAM)&dhi, true);
         if (dbg_r != 0) { hook_put_disarm(h, h_undo); return 0; }
     }
+    tt_undo_left_below();
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     frames_unwound(sp);
     if (nframes == HOOK_DEPTH || !ensure_frames()) { hook_put_disarm(h, h_undo); return 0; }
     bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
-    volatile uintptr_t mark = (uintptr_t)0x9E3779B97F4A7C15ull * ++frame_serial;   /* no value a stack is likely to hold */
-    {
-        tt::NoStop ns;
-        frames[nframes++] = { sp, &mark, mark, h, h_undo, create ? h->unicode : unicode, cwp_src, cwp_sz, cwp_copydata };
-    }
+    uintptr_t seq = frame_serial.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    uintptr_t my_serial = (uintptr_t)0x9E3779B97F4A7C15ull * seq;
+    if (!my_serial) my_serial = 1u;
+    volatile uintptr_t mark = my_serial;   /* no value a stack is likely to hold */
+    tt::UnwindUndo frame_undo((void *)nullptr, hook_frame_pop);
+    frames[nframes++] = { sp, &mark, my_serial, h, create ? h->unicode : unicode, cwp_src, cwp_sz, cwp_copydata };
+    frame_undo.held((void *)my_serial);
     LRESULT r;
     { tt::KernelCallback kernel; r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp); }
-    for (int i = nframes - 1; i >= 0; i--) if (frames[i].sp == sp) { frame_drop(i); break; }
+    frame_undo.back();
+    frame_undo.end();
+    hook_frame_pop((void *)my_serial);
+    hook_put_disarm(h, h_undo);
     return r;
 }
 static LRESULT call_hooks_cwp(int id, int code, WPARAM wp, LPARAM lp, bool unicode,
@@ -307,6 +299,7 @@ static LRESULT call_hooks_cwp(int id, int code, WPARAM wp, LPARAM lp, bool unico
     if (!hooked(id)) return 0;
     tt_thread *me = tt_ensure_thread();
     if (!(thread_mask_for_self(me) & HOOK_BIT(id))) return 0;
+    tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* outer of h_undo: runs after h_undo drops h->state on SEH/longjmp */
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h;
     {
@@ -321,6 +314,7 @@ __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM
     if (!hooked(id)) return 0;
     tt_thread *me = tt_ensure_thread();
     if (!(thread_mask_for_self(me) & HOOK_BIT(id))) return 0;
+    tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* outer of h_undo: runs after h_undo drops h->state on SEH/longjmp */
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h;
     {
@@ -351,6 +345,7 @@ TT_RETIRE_DRAIN_HOOK(g_ll_sent_drain_hook, ll_sent_drain_retired)
 /* on the installing thread (process_sent). The hook is looked up again: it may be gone since */
 static LRESULT ll_run(tt_sent *s)
 {
+    tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* outer of h_undo: runs after h_undo drops h->state on SEH/longjmp */
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h = NULL;
     {
@@ -674,14 +669,10 @@ static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
  * overlay hooks the game's thread from a short-lived one). They are only marked: no DllMain may run here any more. */
 void tt_user32::hooks_thread_exit(tt_thread *t)
 {
-    if (!nframes && !(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
+    nframes = 0;
+    if (!(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
     tt_shm_ensure_init();
     tt::ScopedWrLock wl(hook_rw);
-    while (nframes) {
-        hook_frame &f = frames[--nframes];
-        if (f.undo) f.undo->end();
-        __atomic_sub_fetch(&f.hook->state, 1u, __ATOMIC_SEQ_CST);   /* ended inside a hook, or hooks that never returned */
-    }
     bool changed = false;
     for (tt_hook *h = hook_list; h; h = h->next) {
         if ((h->target ? h->target : h->owner) == t && !(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD)) {
@@ -739,6 +730,7 @@ static WINAPI __attribute__((noinline)) LRESULT call_next_hook_chain(const hook_
 static WINAPI TT_NOSP LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
 {
     (void)hh;
+    tt_undo_left();
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     frames_unwound(sp);
     const hook_frame *f = current_frame(sp);

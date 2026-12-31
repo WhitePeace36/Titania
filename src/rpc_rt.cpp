@@ -639,6 +639,12 @@ bool listening, stop_requested;
 int listen_waiters;   /* waiters: threads in RpcServerListen and RpcMgmtWaitServerListen */
 int sctx_waiters;     /* waiters on srv_cond for SCtx holds (srv_lock) */
 __thread ServerCall *t_call;
+static __thread bool t_call_impersonating;
+static inline ServerCall *current_server_call(void)
+{
+    if (__builtin_expect(t_call != nullptr, 0)) tt_undo_left();
+    return t_call;
+}
 
 bool itf_init_locked(void)
 {
@@ -847,8 +853,21 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         msg.ProcNum = h.procnum;
         msg.RpcInterfaceInformation = (void *)itf->spec;
         msg.ManagerEpv = itf->epv;
-        ServerCall *outer = t_call;
+        static_assert(alignof(ServerCall) >= 2, "ServerCall alignment for tagged unwind undo");
+        ServerCall *outer = nullptr;
+        bool outer_imp = false;
+        tt::UnwindUndo call_undo([&]() -> void * {
+            outer = t_call;
+            outer_imp = t_call_impersonating;
+            return (void *)((uintptr_t)outer | (uintptr_t)(outer_imp ? 1u : 0u));
+        }, [](void *p) {
+            uintptr_t v = (uintptr_t)p;
+            if (t_call_impersonating) revert_thread();
+            t_call = (ServerCall *)(v & ~(uintptr_t)1u);
+            t_call_impersonating = (v & 1u) != 0;
+        });
         t_call = &call;
+        t_call_impersonating = false;
         if (itf->callback) {
             /* the interface's security callback: anything but RPC_S_OK refuses the call */
             struct CbArg { DWORD (WINAPI *fn)(const void *, void *); const void *spec; void *binding; DWORD r; };
@@ -859,9 +878,13 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
             else if (ca.r) st = RPC_S_ACCESS_DENIED;
         }
         if (!st) st = ndr::dispatch(&msg, itf->spec->DispatchTable->DispatchTable[h.procnum]);
+        call_undo.back();
         sctx_release_call(&call);   /* RCM-22: release [in] context handles unmarshalled by /Os stubs or faulted calls */
-        if (call.impersonating) revert_thread();   /* a routine that did not revert: the thread is the server again */
+        bool need_revert = call.impersonating || t_call_impersonating;
+        call_undo.end();
         t_call = outer;
+        t_call_impersonating = outer_imp;
+        if (need_revert) revert_thread();   /* a routine that did not revert: the thread is the server again */
     }
     uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
     if (st && msg.Buffer && msg.Buffer != payload) rpc_buf_free(msg.Buffer);   /* a /Os stub that faulted after I_RpcGetBuffer */
@@ -1565,7 +1588,7 @@ static int call_shared_count_locked(const ServerCall *call, const SCtx *s)
 NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *status, uint32_t flags)
 {
     *status = 0;
-    ServerCall *call = t_call;
+    ServerCall *call = current_server_call();
     if (!call) { *status = RPC_X_SS_CANNOT_GET_CALL_HANDLE; return nullptr; }
     uint8_t wbuf[20] = {};
     if (wire && !tt_peek_copy(wbuf, wire, 20)) { *status = RPC_S_INVALID_ARG; return nullptr; }
@@ -1661,7 +1684,7 @@ void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
 {
     if (!h) return;
     SCtx *s = (SCtx *)h;
-    ServerCall *call = t_call;
+    ServerCall *call = current_server_call();
     bool del = false;
     {
         tt::ScopedLock l(srv_lock);
@@ -1684,7 +1707,7 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)
     if (!tt_poke_zero(wire, 20)) return;
     if (!h) return;
     SCtx *s = (SCtx *)h;
-    ServerCall *call = t_call;
+    ServerCall *call = current_server_call();
     GUID fresh_uuid = {};
     if (call && fill_random(&fresh_uuid, sizeof fresh_uuid)) {
         fresh_uuid.d3 = (WORD)((fresh_uuid.d3 & 0x0FFFu) | 0x4000u);
@@ -2499,7 +2522,7 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
 /* ref pins a handle's server binding (and so its call) for the caller's scope */
 static ServerCall *call_of(void *h, BindingRef &ref)
 {
-    if (!h) return t_call;
+    if (!h) return current_server_call();
     ref = binding_acquire(h);
     return ref && ref->server ? ref->call : nullptr;
 }
@@ -2514,6 +2537,7 @@ static WINAPI LONG tt_RpcImpersonateClient(void *h)
     if (c->client_imp_level == 0) return RPC_S_ACCESS_DENIED;
     if (!tt_sec_impersonate_token(c->client_tok)) return RPC_S_INTERNAL_ERROR;
     c->impersonating = true;
+    if (c == t_call) t_call_impersonating = true;
     return 0;
 }
 LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
@@ -2589,6 +2613,7 @@ static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     if (c->impersonating) revert_thread();
     c->impersonating = false;
+    if (c == t_call) t_call_impersonating = false;
     return 0;
 }
 static WINAPI LONG tt_RpcRevertToSelf(void) { return tt_RpcRevertToSelfEx(nullptr); }
@@ -2775,7 +2800,8 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
     if (!server_out || !tt_mem_writable(server_out, sizeof(*server_out)) || !tt_poke(server_out, (void *)nullptr))
         return RPC_S_INVALID_ARG;
     BindingRef ref = binding_acquire(client_h);
-    Binding *b = client_h ? ref.p : (t_call ? &t_call->binding : nullptr);
+    ServerCall *cur_call = client_h ? nullptr : current_server_call();
+    Binding *b = client_h ? ref.p : (cur_call ? &cur_call->binding : nullptr);
     if (!b) return client_h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     Binding *c = new (std::nothrow) Binding;
     if (!c) return RPC_S_OUT_OF_MEMORY;
@@ -2798,7 +2824,8 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
 }
 void *tt_rpc_current_call_handle(void)
 {
-    return t_call ? (void *)&t_call->binding : nullptr;
+    ServerCall *call = current_server_call();
+    return call ? (void *)&call->binding : nullptr;
 }
 LONG tt_rpc_server_inq_if_ids(void **vec_out)
 {

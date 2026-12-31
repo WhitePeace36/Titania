@@ -42,6 +42,7 @@
 #include "util/owned_calls.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "util/url_pct.h"
 #include "util/win_id.h"
 #include <algorithm>
@@ -2072,6 +2073,15 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
     return h;
 }
 
+static void render_tid_undo_fn(void *p)
+{
+    uintptr_t tid = (uintptr_t)p;
+    if (!tid) return;
+    tt::ScopedLock l(clip_lock);
+    for (size_t i = clip_render_tids.size(); i-- > 0;)
+        if ((uintptr_t)clip_render_tids[i] == tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
+}
+static void render_flag_undo_fn(void *p) { if (p) in_render_format = false; }
 /* formats derived from others: text from text, images from images */
 HANDLE synthesize(UINT want);
 HANDLE get(UINT fmt)
@@ -2090,20 +2100,39 @@ HANDLE get(UINT fmt)
             if (!ow && !xpid) return nullptr;
             DWORD owner_tid = (ow && ow->thread) ? tt_win_id(ow->thread->tid) : (clip_owner_thread ? tt_win_id(clip_owner_thread->tid) : cur_tid());
             bool remote = !ow;
-            if (!remote) clip_render_tids.push_back(owner_tid);
+            tt::UnwindUndo render_tid_undo((void *)nullptr, render_tid_undo_fn, /*at_end=*/true);
+            tt::UnwindUndo render_flag_undo((void *)nullptr, render_flag_undo_fn);
+            if (!remote) {
+                clip_render_tids.push_back(owner_tid);
+                render_tid_undo.held((void *)(uintptr_t)owner_tid);
+            }
             in_render_format = true;
+            render_flag_undo.held((void *)1);
             pthread_mutex_unlock(&clip_lock);
             uint32_t prev_rpid = 0;
-            if (remote) shm_update_hdr([&](ShmClipHdr &hdr) { prev_rpid = hdr.render_pid; hdr.render_pid = (uint32_t)xpid; });
+            tt::UnwindUndo rpid_undo((void *)nullptr, [](void *p) {
+                uintptr_t v = (uintptr_t)p;
+                if (!v) return;
+                uint32_t prev = (uint32_t)((v - 1u) & 0xFFFFFFFFu);
+                shm_update_hdr([&](ShmClipHdr &hdr) { hdr.render_pid = prev; });
+            });
+            if (remote) {
+                shm_update_hdr([&](ShmClipHdr &hdr) { prev_rpid = hdr.render_pid; hdr.render_pid = (uint32_t)xpid; });
+                rpid_undo.held((void *)(uintptr_t)(prev_rpid + 1u));
+            }
             struct RenderArg { HWND owner; UINT fmt; } ra = { owner, fmt };
             DWORD code = 0;
             tt_seh_guard([](void *a) {
                 RenderArg *r = (RenderArg *)a;
                 u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(r->owner, 0x0305 /* WM_RENDERFORMAT */, r->fmt, 0);
             }, &ra, nullptr, nullptr, &code);
+            rpid_undo.back();
+            rpid_undo.end();
             if (remote) shm_update_hdr([&](ShmClipHdr &hdr) { hdr.render_pid = prev_rpid; });
             pthread_mutex_lock(&clip_lock);
+            render_flag_undo.end();
             in_render_format = false;
+            render_tid_undo.end();
             if (!remote) {
                 for (size_t i = clip_render_tids.size(); i-- > 0;)
                     if (clip_render_tids[i] == owner_tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
@@ -2556,10 +2585,13 @@ void render_delayed(void *p)
 thread_local bool in_draw_clipboard;
 void draw_clipboard(HWND viewer, HWND owner)
 {
+    if (__builtin_expect(in_draw_clipboard, 0)) tt_undo_left();
     if (in_draw_clipboard) return;
+    tt::UnwindUndo on_unwind((void *)1, [](void *) { in_draw_clipboard = false; });   /* a viewer of this thread may not come back */
     in_draw_clipboard = true;
-    tt_unwind_entry on_unwind(nullptr, [](void *) { in_draw_clipboard = false; });   /* a viewer of this thread may not come back */
     u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+    on_unwind.back();
+    on_unwind.end();
     in_draw_clipboard = false;
 }
 extern "C" bool tt_xproc_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool notify);
@@ -3279,6 +3311,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
 }
 static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
 {
+    if (__builtin_expect(in_render_format, 0)) tt_undo_left();
     tt::ScopedLock l(clip_lock);
     DWORD me = cur_tid();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }

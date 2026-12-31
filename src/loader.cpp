@@ -12268,9 +12268,49 @@ static void tls_callbacks_run(void *p)
  * dependencies of the same load that attached before it (Windows 11: fail_dep.dm0, then fail_init.dm0; bug: at once,
  * before them). It counts as not attached (no thread calls) and LoadLibrary fails with ERROR_DLL_INIT_FAILED. */
 struct tls_attaching_frame { tt_module *m; tls_attaching_frame *prev; };
-struct tls_snap_frame { std::vector<tt_module *> *snap; unsigned rel0; tls_snap_frame *prev; };
+struct tls_snap_frame { std::vector<tt_module *> snap; unsigned rel0 = 0; bool released = false; tls_snap_frame *prev = NULL; };
 static __thread tls_attaching_frame *tl_attaching_top = NULL;
 static __thread tls_snap_frame *tl_snap_top = NULL;
+static bool unlink_attaching_frame(tls_attaching_frame *target)
+{
+    if (!target) return false;
+    for (tls_attaching_frame **pp = &tl_attaching_top; *pp; pp = &(*pp)->prev) {
+        if (*pp == target) {
+            *pp = target->prev;
+            return true;
+        }
+    }
+    return false;
+}
+static void undo_attaching_frame(void *p)
+{
+    tls_attaching_frame *target = (tls_attaching_frame *)p;
+    if (!unlink_attaching_frame(target)) return;
+    if (target->m) target->m->attaching = false;
+    delete target;
+}
+static bool unlink_snap_frame(tls_snap_frame *target)
+{
+    if (!target) return false;
+    for (tls_snap_frame **pp = &tl_snap_top; *pp; pp = &(*pp)->prev) {
+        if (*pp == target) {
+            *pp = target->prev;
+            return true;
+        }
+    }
+    return false;
+}
+static void undo_snap_frame(void *p)
+{
+    tls_snap_frame *target = (tls_snap_frame *)p;
+    if (!unlink_snap_frame(target)) return;
+    bool first = !__atomic_exchange_n(&target->released, true, __ATOMIC_ACQ_REL);
+    std::vector<tt_module *> tmp;
+    if (first) tmp.swap(target->snap);
+    unsigned rel0 = target->rel0;
+    delete target;
+    if (first) release_snapshot(tmp, rel0);
+}
 
 static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, void *attach_reserved)
 {
@@ -12290,8 +12330,21 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         return deps_ok;
     }
     m->attaching = true;
-    tls_attaching_frame af = { m, tl_attaching_top };
-    tl_attaching_top = &af;
+    tt::UnwindUndo af_undo((void *)nullptr, undo_attaching_frame);
+    tls_attaching_frame *af = new (std::nothrow) tls_attaching_frame{ m, tl_attaching_top };
+    if (af) {
+        tl_attaching_top = af;
+        af_undo.held(af);
+    }
+    auto pop_af = [&]() {
+        af_undo.back();
+        af_undo.end();
+        if (af) {
+            if (unlink_attaching_frame(af)) delete af;
+            else __atomic_store_n(&af->m, (tt_module *)nullptr, __ATOMIC_RELEASE);
+            af = nullptr;
+        }
+    };
     visiting.push_back(m);
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
@@ -12304,7 +12357,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         LOAD_LOG("%s: a dependency failed to initialise\n", m->name);
         m->init_status = dep_status;
         if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
-        tl_attaching_top = af.prev;
+        pop_af();
         m->attaching = false; m->initialized = false; m->init_failed = true;
         return false;
     }
@@ -12339,12 +12392,12 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
                 __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_FAILED, __ATOMIC_RELEASE);   /* detach_module */
                 if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
             }
-            tl_attaching_top = af.prev;
+            pop_af();
             m->attaching = false; m->initialized = false; m->init_failed = true;
             return false;
         }
     }
-    tl_attaching_top = af.prev;
+    pop_af();
     m->attaching = false;
     m->initialized = true;
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToRun, __ATOMIC_RELEASE);
@@ -12419,15 +12472,18 @@ void tt_loader_unlock_for_thread_exit(void)
     tt_actctx_thread_ends();
     while (tls_attaching_frame *af = tl_attaching_top) {
         tl_attaching_top = af->prev;
-        if (af->m) af->m->attaching = false;
+        tt_module *m = __atomic_load_n(&af->m, __ATOMIC_ACQUIRE);
+        if (m) m->attaching = false;
+        delete af;
     }
     while (tls_snap_frame *sf = tl_snap_top) {
         tl_snap_top = sf->prev;
-        if (sf->snap) {
-            std::vector<tt_module *> tmp;
-            tmp.swap(*sf->snap);
-            release_snapshot(tmp, sf->rel0);
-        }
+        bool first = !__atomic_exchange_n(&sf->released, true, __ATOMIC_ACQ_REL);
+        std::vector<tt_module *> tmp;
+        if (first) tmp.swap(sf->snap);
+        unsigned rel0 = sf->rel0;
+        delete sf;
+        if (first) release_snapshot(tmp, rel0);
     }
     if (!owns_lock) {
         pthread_mutex_unlock(&tt_loader_lock);
@@ -12527,11 +12583,13 @@ void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loa
 void tt_process_attach_module(tt_module *m)
 {
     if (!m) return;
-    pthread_mutex_lock(&tt_loader_lock);
+    tt::UnwindLock lk(tt_loader_lock);
     loader_mirror_enter();
-    init_module(m);
+    {
+        tt_unwind_entry mirror_guard((void *)1, [](void *) { loader_mirror_leave(); });
+        init_module(m);
+    }
     loader_mirror_leave();
-    pthread_mutex_unlock(&tt_loader_lock);
 }
 
 static constexpr size_t kPebPostProcessInitRoutine = TT_64 ? 0x230u : 0x14Cu;
@@ -12574,34 +12632,55 @@ void tt_process_attach_all(void)
 #endif
     }
     tt_actctx_thread_init();   /* the first thread */
-    pthread_mutex_lock(&tt_loader_lock);
-    /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
-     * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
-    std::vector<tt_module *> snap;
-    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
-    for (tt_module *m = tt_modules; m; m = m->next) {
-        if (module_dying(m) || (m->builtin && m->refcount <= 0)) continue;   /* (freed: the pin would load it again) */
-        module_ref(m);
-        snap.push_back(m);
-    }
-    unsigned rel0 = module_releases;
-    tls_snap_frame sf = { &snap, rel0, tl_snap_top };
-    tl_snap_top = &sf;
-    alignas(16) CONTEXT static_ctx{};
-    static_ctx.ContextFlags = CONTEXT_FULL;
-    loader_mirror_enter();
-    for (tt_module *m : snap)
-        if (!init_module(m, &static_ctx) && m->init_failed) {
-            /* Windows does not start a process when a DLL it imports fails to initialise (bug: it ran on without) */
-            tt_log("%s failed to initialise (%s): the program cannot start (STATUS_DLL_INIT_FAILED)\n", m->name,
-                   m->init_status ? "an exception in its DllMain or in one of its imports'" : "its DllMain or one of its imports' returned FALSE");
-            tt_exit_process((int)0xC0000142);
+    {
+        tt::UnwindLock lk(tt_loader_lock);
+        tt::UnwindUndo sf_undo((void *)nullptr, undo_snap_frame);
+        /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
+         * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
+        tls_snap_frame *sf = new (std::nothrow) tls_snap_frame;
+        std::vector<tt_module *> fallback_snap;
+        std::vector<tt_module *> &snap = sf ? sf->snap : fallback_snap;
+        __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
+        for (tt_module *m = tt_modules; m; m = m->next) {
+            if (module_dying(m) || (m->builtin && m->refcount <= 0)) continue;   /* (freed: the pin would load it again) */
+            module_ref(m);
+            snap.push_back(m);
         }
-    loader_mirror_leave();
-    tl_snap_top = sf.prev;
-    release_snapshot(snap, rel0);
-    __atomic_store_n(&processes_attached, true, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&tt_loader_lock);
+        unsigned rel0 = module_releases;
+        if (sf) {
+            sf->rel0 = rel0;
+            sf->prev = tl_snap_top;
+            tl_snap_top = sf;
+            sf_undo.held(sf);
+        }
+        alignas(16) CONTEXT static_ctx{};
+        static_ctx.ContextFlags = CONTEXT_FULL;
+        loader_mirror_enter();
+        {
+            tt_unwind_entry mirror_guard((void *)1, [](void *) { loader_mirror_leave(); });
+            for (tt_module *m : snap)
+                if (!init_module(m, &static_ctx) && m->init_failed) {
+                    /* Windows does not start a process when a DLL it imports fails to initialise (bug: it ran on without) */
+                    tt_log("%s failed to initialise (%s): the program cannot start (STATUS_DLL_INIT_FAILED)\n", m->name,
+                           m->init_status ? "an exception in its DllMain or in one of its imports'" : "its DllMain or one of its imports' returned FALSE");
+                    tt_exit_process((int)0xC0000142);
+                }
+        }
+        loader_mirror_leave();
+        sf_undo.back();
+        sf_undo.end();
+        if (sf) {
+            bool unlinked = unlink_snap_frame(sf);
+            bool first = !__atomic_exchange_n(&sf->released, true, __ATOMIC_ACQ_REL);
+            std::vector<tt_module *> tmp;
+            if (first) tmp.swap(sf->snap);
+            if (unlinked) delete sf;
+            if (first) release_snapshot(tmp, rel0);
+        } else {
+            release_snapshot(snap, rel0);
+        }
+        __atomic_store_n(&processes_attached, true, __ATOMIC_SEQ_CST);
+    }
     /* GFX-22: if dcomp.dll was imported at load time, install the DXGI composition swapchain hook now (off loader lock) */
     if (__builtin_expect(__atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_SEQ_CST), 0)) {
         extern void tt_dcomp_attach(void);
@@ -12661,62 +12740,83 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     }
     if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
     else tt_actctx_thread_ends();
-    pthread_mutex_lock(&tt_loader_lock);
-    /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
-     * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.
-     * Walk PEB->Ldr->InInitializationOrderModuleList forward for DLL_THREAD_ATTACH and reverse for
-     * DLL_THREAD_DETACH (matching Windows LdrpInitializeThread / LdrShutdownThread), with fault-safe
-     * probing and cycle bounds in case guest code modified the list. */
-    std::vector<tt_module *> snap;
-    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
-    bool reverse = (reason == DLL_THREAD_DETACH);
-    if (ldr_data) {
-        LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
-        void *cur_raw = NULL, *prev = head;
-        bool changed = false;
-        const size_t max_steps = ldr_walk_cap_locked();
-        bool ok = tt_peek_ptr(reverse ? (const void *)&head->Blink : (const void *)&head->Flink, &cur_raw);
-        for (size_t steps = 0; ok && cur_raw && cur_raw != head && steps < max_steps; steps++) {
-            LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
-            LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
-            void *dll_base = NULL;
-            if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
-            void *next_raw = NULL, *back = NULL;
-            ok = tt_peek_ptr(reverse ? (const void *)&e->Blink : (const void *)&e->Flink, &next_raw);
-            tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
-            /* No entry comes twice as long as each points back at the one before it and is its module's own. Only behind a
-             * place that the program has changed is every module looked for among those before it. */
-            changed = changed || !tt_peek_ptr(reverse ? (const void *)&e->Flink : (const void *)&e->Blink, &back) || back != prev || (m && m->ldr != le);
-            prev = cur_raw;
-            if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base &&
-                (wants_thread_calls(m) || tls_callbacks(m))) {
-                if (!changed || std::find(snap.begin(), snap.end(), m) == snap.end()) {
-                    module_ref(m);
-                    snap.push_back(m);
+    {
+        tt::UnwindLock lk(tt_loader_lock);
+        tt::UnwindUndo sf_undo((void *)nullptr, undo_snap_frame);
+        /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
+         * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.
+         * Walk PEB->Ldr->InInitializationOrderModuleList forward for DLL_THREAD_ATTACH and reverse for
+         * DLL_THREAD_DETACH (matching Windows LdrpInitializeThread / LdrShutdownThread), with fault-safe
+         * probing and cycle bounds in case guest code modified the list. */
+        tls_snap_frame *sf = new (std::nothrow) tls_snap_frame;
+        std::vector<tt_module *> fallback_snap;
+        std::vector<tt_module *> &snap = sf ? sf->snap : fallback_snap;
+        __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
+        bool reverse = (reason == DLL_THREAD_DETACH);
+        if (ldr_data) {
+            LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
+            void *cur_raw = NULL, *prev = head;
+            bool changed = false;
+            const size_t max_steps = ldr_walk_cap_locked();
+            bool ok = tt_peek_ptr(reverse ? (const void *)&head->Blink : (const void *)&head->Flink, &cur_raw);
+            for (size_t steps = 0; ok && cur_raw && cur_raw != head && steps < max_steps; steps++) {
+                LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
+                LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
+                void *dll_base = NULL;
+                if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
+                void *next_raw = NULL, *back = NULL;
+                ok = tt_peek_ptr(reverse ? (const void *)&e->Blink : (const void *)&e->Flink, &next_raw);
+                tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
+                /* No entry comes twice as long as each points back at the one before it and is its module's own. Only behind a
+                 * place that the program has changed is every module looked for among those before it. */
+                changed = changed || !tt_peek_ptr(reverse ? (const void *)&e->Flink : (const void *)&e->Blink, &back) || back != prev || (m && m->ldr != le);
+                prev = cur_raw;
+                if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base &&
+                    (wants_thread_calls(m) || tls_callbacks(m))) {
+                    if (!changed || std::find(snap.begin(), snap.end(), m) == snap.end()) {
+                        module_ref(m);
+                        snap.push_back(m);
+                    }
                 }
+                cur_raw = next_raw;
             }
-            cur_raw = next_raw;
+        }
+        /* the program's TLS callbacks after every DLL's, for an attach and a detach alike (Windows: an MSVC program's
+         * thread_local destructors run after a DLL's DllMain(DLL_THREAD_DETACH); bug: before the DLLs on a detach) */
+        if (tt_main_module && tt_main_module->initialized) {
+            module_ref(tt_main_module);
+            snap.push_back(tt_main_module);
+        }
+        unsigned rel0 = module_releases;
+        if (sf) {
+            sf->rel0 = rel0;
+            sf->prev = tl_snap_top;
+            tl_snap_top = sf;
+            sf_undo.held(sf);
+        }
+        loader_mirror_enter();
+        {
+            tt_unwind_entry mirror_guard((void *)1, [](void *) { loader_mirror_leave(); });
+            for (tt_module *m : snap) {
+                if (!m->initialized) continue;
+                call_tls_callbacks(m, reason);
+                if (m != tt_main_module && wants_thread_calls(m)) call_dllmain(m, reason, NULL);
+            }
+        }
+        loader_mirror_leave();
+        sf_undo.back();
+        sf_undo.end();
+        if (sf) {
+            bool unlinked = unlink_snap_frame(sf);
+            bool first = !__atomic_exchange_n(&sf->released, true, __ATOMIC_ACQ_REL);
+            std::vector<tt_module *> tmp;
+            if (first) tmp.swap(sf->snap);
+            if (unlinked) delete sf;
+            if (first) release_snapshot(tmp, rel0);
+        } else {
+            release_snapshot(snap, rel0);
         }
     }
-    /* the program's TLS callbacks after every DLL's, for an attach and a detach alike (Windows: an MSVC program's
-     * thread_local destructors run after a DLL's DllMain(DLL_THREAD_DETACH); bug: before the DLLs on a detach) */
-    if (tt_main_module && tt_main_module->initialized) {
-        module_ref(tt_main_module);
-        snap.push_back(tt_main_module);
-    }
-    unsigned rel0 = module_releases;
-    tls_snap_frame sf = { &snap, rel0, tl_snap_top };
-    tl_snap_top = &sf;
-    loader_mirror_enter();
-    for (tt_module *m : snap) {
-        if (!m->initialized) continue;
-        call_tls_callbacks(m, reason);
-        if (m != tt_main_module && wants_thread_calls(m)) call_dllmain(m, reason, NULL);
-    }
-    loader_mirror_leave();
-    tl_snap_top = sf.prev;
-    release_snapshot(snap, rel0);
-    pthread_mutex_unlock(&tt_loader_lock);
     refs_left_check();
     if (reason == DLL_THREAD_DETACH) tt_actctx_thread_exit();
 }

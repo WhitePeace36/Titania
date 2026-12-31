@@ -10547,6 +10547,7 @@ run "test_h57_av_lim_tail_1440 (Hunt 57 H57-AV-02/03/04 & H57-LIM-02/03 tail: TO
 run "test_sib_fiber_tls_core_1440 (sib-fiber-tls-undo Wave 1: P0-D tt_unwind_locks + util/fiber_tls.h, 13 P0-A sites, H57-DLK-09 crypt_sip)" "TEST_SIB_FIBER_TLS_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_fiber_tls_core_1440.exe
 run "test_o3_safety_1440 (GCC -O3 warning audit: UIA dispatch_uia_event mutation/OOB, CRT strcoll_l SIZE_MAX, scrollbar SB_CTL vert, PropStg WritePropertyNames, CIDLData empty folder)" "TEST_O3_SAFETY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_o3_safety_1440.exe
 [ "$B" = build ] && run "test_build_conf_1440 (build.conf + build-conf.sh + apply-patches.sh + Makefile LTO/flags)" "TEST_BUILD_CONF_1440 OK" sh ../../tests/test_build_conf_1440.sh
+run "test_p0_fib_unguarded_1440 (sib-fiber-tls-undo #24/#25/#27/#41/#52: WM_RENDERFORMAT, HOOKPROC unwind/migration, DllMain unwind, ScriptDispatchObj::Release unwind/migration, RPC t_call)" "TEST_P0_FIB_UNGUARDED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_fib_unguarded_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
