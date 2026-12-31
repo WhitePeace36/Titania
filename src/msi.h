@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "cfb.h"
 #include "util/reg_name.h"
+#include "util/fiber_tls.h"
 #include <atomic>
 #include <functional>
 #include <map>
@@ -401,11 +402,11 @@ struct Journal {
     std::vector<Ptr<Obj>> keep;              /* nested packages kept alive while outer journal owns their undo steps */
     Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
 };
-extern __thread Journal *journal;            /* the running action's; null: nothing is recorded */
+extern tt::FiberVal<Journal *> journal;      /* the running action's; null: nothing is recorded */
 struct JournalScope {
     Journal *prev;
-    explicit JournalScope(Journal *j) : prev(journal) { journal = j; }
-    ~JournalScope() { journal = prev; }
+    explicit JournalScope(Journal *j) : prev(journal.get()) { journal.set(j); }
+    ~JournalScope() { journal.set(prev); }
     JournalScope(const JournalScope &) = delete;
     JournalScope &operator=(const JournalScope &) = delete;
 };
@@ -562,18 +563,18 @@ bool reg_key_empty(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* t
 /* the writes above run as the system's own (tt_reg_system) only while a per-machine package's action runs:
  * Windows does those in the installer service after consent; a per-user package's HKLM rows are the
  * caller's own writes and fail unelevated (1406) */
-extern __thread int machine_writes;
+extern tt::FiberVal<int> machine_writes;
 struct MachineWrites {
     int prev;
-    explicit MachineWrites(bool on) : prev(machine_writes) { machine_writes = on; }
-    ~MachineWrites() { machine_writes = prev; }
+    explicit MachineWrites(bool on) : prev(machine_writes.get()) { machine_writes.set(on); }
+    ~MachineWrites() { machine_writes.set(prev); }
     MachineWrites(const MachineWrites &) = delete;
     MachineWrites &operator=(const MachineWrites &) = delete;
 };
 /* tt_reg_system (titania.h) for a per-machine package's action only; reads too: what a delete or write is based on is
  * read with the same rights, or a list that programs may not read would count as empty */
 struct SysWrite {
-    bool on = machine_writes != 0;
+    bool on = machine_writes.get() != 0;
     SysWrite() { if (on) tt_reg_sys++; }
     ~SysWrite() { if (on) tt_reg_sys--; }
     SysWrite(const SysWrite &) = delete;
@@ -617,7 +618,7 @@ UINT r_view_modify(DWORD rh, int mode, Record *rec);
 /* custom action server (src/msi_remote.cpp) */
 bool remote_client_active();
 bool in_custom_action();
-extern thread_local int ca_depth;   /* in-process DLL custom action nesting depth (src/msi_package.cpp) */
+extern tt::FiberVal<int> ca_depth;   /* in-process DLL custom action nesting depth (src/msi_package.cpp) */
 int r_view_error(DWORD rh, ustr &col);
 UINT r_primary_keys(DWORD rh, const ustr &table, DWORD *phrec);
 int r_table_persistent(DWORD rh, const ustr &table);

@@ -28,6 +28,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/unwind_lock.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
@@ -2758,7 +2759,7 @@ void chain_unref_unwind(subclass_chain *c)
 }
 /* DefSubclassProc continues from the subclass currently running on this thread (borrowed ref: caller holds guarded ref for call_chain) */
 struct active { HWND hwnd; subclass_chain *chain; int level; };
-thread_local std::vector<active> running;
+static tt::FiberObj<std::vector<active>> running;
 
 /* Returns true if subclass_wndproc was restored (or window is gone), false if an external proc sits on top. */
 bool restore_wndproc(HWND h, WNDPROC_ orig, bool ansi)
@@ -2994,23 +2995,25 @@ LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPA
         if (level >= 0) s = c->procs[(size_t)level];
     }
     if (level < 0) return original ? cwp(original, h, msg, w, l) : 0;
+    auto *rv = running.get();
+    if (!rv) return 0;
     size_t base = 0;
     tt::UnwindUndo run_undo(
-        [&] { return (void *)(uintptr_t)(base = running.size()); },
+        [&] { auto *v = running.peek(); return (void *)(uintptr_t)(base = v ? v->size() : 0); },
         [](void *p) {
             size_t n = (size_t)(uintptr_t)p;
-            if (running.size() > n) running.resize(n);
+            if (auto *v = running.peek(); v && v->size() > n) v->resize(n);
         });
-    if (!tt_code_callable((const void *)s.proc) || !tt::try_vec_grow(running, running.size() + 1u)) {
+    if (!tt_code_callable((const void *)s.proc) || !tt::try_vec_grow(*rv, rv->size() + 1u)) {
         run_undo.back();
-        if (running.size() > base) running.resize(base);
+        if (rv->size() > base) rv->resize(base);
         return 0;
     }
-    running.push_back({ h, c, level });
+    rv->push_back({ h, c, level });
     LRESULT r;
     { tt::AppCall app; r = s.proc(h, msg, w, l, s.id, s.ref); }
     run_undo.back();
-    if (running.size() > base) running.resize(base);
+    if (rv->size() > base) rv->resize(base);
     return r;
 }
 }
@@ -3403,8 +3406,10 @@ static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     tt::UnwindUndo ref_undo((void *)nullptr, [](void *p) { chain_unref_unwind((subclass_chain *)p); }, /*at_end=*/true);
     {
         tt::NoStop ns;
-        for (auto it = running.rbegin(); it != running.rend(); ++it) {
-            if (it->hwnd == h) { raw = it->chain; chain_ref(raw); ref_undo.held(raw); next_level = it->level - 1; break; }
+        if (auto *rv = running.peek()) {
+            for (auto it = rv->rbegin(); it != rv->rend(); ++it) {
+                if (it->hwnd == h) { raw = it->chain; chain_ref(raw); ref_undo.held(raw); next_level = it->level - 1; break; }
+            }
         }
     }
     if (!raw) {

@@ -39,7 +39,7 @@
 
 namespace msi {
 
-__thread Journal *journal;
+tt::FiberVal<Journal *> journal;
 static __thread Package *replaying;          /* whose log an undo step's failure goes to */
 
 void rb_log(const char *fmt, ...)
@@ -280,7 +280,7 @@ static uint32_t predef_root_code(HKEY_ root)
  * of a per-machine product) are replayed by the outer one, maybe per-user (review 182 F6) */
 void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j || !j->seen.insert("k" + key_id(root, key, view)).second) return;
     /* the levels that do not exist yet go again, deepest first */
     std::vector<ustr> levels;
@@ -295,7 +295,7 @@ void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
     for (size_t i = first; i < levels.size(); i++) {
         if (!j->seen.insert("k" + key_id(root, levels[i], view)).second && i + 1 < levels.size()) continue;
         ustr k = levels[i];
-        int mw = machine_writes;
+        int mw = machine_writes.get();
         if (rcode) {
             std::vector<uint8_t> pl;
             mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw); mu_ustr(pl, k);
@@ -306,7 +306,7 @@ void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
 }
 bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return true;
     rb_reg_key(root, key, view);
     std::string id = "v" + key_id(root, key, view) + "|" + u8(upper(name));
@@ -318,7 +318,7 @@ bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
     if (!e) { e = tt_reg_nt_query_value(h, name, &v.type, &v.data, nullptr); close_key(h); }
     if (e && !tt_reg_gone(e)) return false;
     j->seen.insert(std::move(id));
-    int mw = machine_writes;
+    int mw = machine_writes.get();
     const uint32_t rcode = predef_root_code(root);
     if (!e) {
         if (rcode) {
@@ -344,12 +344,12 @@ bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 }
 bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return true;
     SharedRegTreeRef t(new (std::nothrow) SharedRegTree());
     if (!t) return false;
     if (LONG e = read_tree(root, key, view, t->tree)) return tt_reg_gone(e);
-    int mw = machine_writes;
+    int mw = machine_writes.get();
     if (uint32_t rcode = predef_root_code(root)) {
         std::vector<uint8_t> pl;
         mu_u32(pl, rcode); mu_u32(pl, view); mu_u32(pl, (uint32_t)mw); mu_ustr(pl, key);
@@ -572,7 +572,7 @@ bool rb_refused() { return refused; }
 bool rb_file(const ustr &win, bool keep)
 {
     refused = false;
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return false;
     std::string u = unix_path(win);
     if (u.empty() || !j->seen.insert("f" + u).second) return false;
@@ -607,21 +607,24 @@ bool rb_file(const ustr &win, bool keep)
 }
 void rb_dir_created(const ustr &win)
 {
-    if (!journal) return;
+    Journal *j = journal.get();
+    if (!j) return;
     std::string u = unix_path(win);
-    if (!u.empty()) journal->undo.push_back([u]() { rmdir(u.c_str()); });
+    if (!u.empty()) j->undo.push_back([u]() { rmdir(u.c_str()); });
 }
 void rb_dir_removed(const ustr &win)
 {
-    if (!journal) return;
+    Journal *j = journal.get();
+    if (!j) return;
     std::string u = unix_path(win);
-    if (!u.empty()) journal->undo.push_back([u]() { mkdir(u.c_str(), 0755); });
+    if (!u.empty()) j->undo.push_back([u]() { mkdir(u.c_str(), 0755); });
 }
 void rb_dir_retry(const ustr &win, Journal::Late f)
 {
-    if (!journal) return;
+    Journal *j = journal.get();
+    if (!j) return;
     const std::string u = unix_path(win) + "/";
-    for (auto &b : journal->backups) if (!b.compare(0, u.size(), u)) { journal->late.push_back(std::move(f)); return; }
+    for (auto &b : j->backups) if (!b.compare(0, u.size(), u)) { j->late.push_back(std::move(f)); return; }
 }
 void rb_dir_wanted(Journal *j, const ustr &win)
 {
@@ -629,7 +632,7 @@ void rb_dir_wanted(Journal *j, const ustr &win)
     while (!u.empty() && u.back() == '/') u.pop_back();
     outermost(j)->wanted.insert(std::move(u));
 }
-void rb_push(std::function<void()> f) { if (journal) journal->undo.push_back(std::move(f)); }
+void rb_push(std::function<void()> f) { if (Journal *j = journal.get()) j->undo.push_back(std::move(f)); }
 
 /* ------------------------------------------------------------------ persistent meta-undo (IND-1) */
 
@@ -682,7 +685,7 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
 
 void rb_note_registered(Journal *j)
 {
-    if (!j) j = journal;
+    if (!j) j = journal.get();
     if (!j || j->parent || j->lock < 0) return;
     int fd = tt_openat_eintr(j->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd >= 0) close(fd);
@@ -690,7 +693,7 @@ void rb_note_registered(Journal *j)
 
 void rb_note_shortcut(const ustr &lnk)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return;
     std::string u = unix_path(lnk);
     if (u.empty() || !j->seen.insert("sc" + u).second) return;
@@ -721,7 +724,7 @@ void rb_note_shortcut(const ustr &lnk)
 
 void rb_note_svc_new(const ustr &name)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return;
     std::vector<uint8_t> pl;
     mu_ustr(pl, name);
@@ -730,7 +733,7 @@ void rb_note_svc_new(const ustr &name)
 
 void rb_note_svc_state(const ustr &name, bool start)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return;
     std::vector<uint8_t> pl;
     pl.push_back(start ? 1 : 0);
@@ -746,7 +749,7 @@ void rb_note_svc_config(const ustr &name, DWORD type, DWORD start, DWORD errctl,
                         const std::vector<DWORD> &actions, const ustr &privs,
                         const std::vector<uint64_t> &sd)
 {
-    Journal *j = journal;
+    Journal *j = journal.get();
     if (!j) return;
     std::vector<uint8_t> pl;
     mu_ustr(pl, name);
@@ -865,8 +868,8 @@ static void replay_meta_undo(int dir_fd)
     }
     if (recs.empty()) return;
 
-    Journal *prev = journal;
-    journal = nullptr;
+    Journal *prev = journal.get();
+    journal.set(nullptr);
     typedef HANDLE (WINAPI *open_scm_t)(const WCHAR *, const WCHAR *, DWORD);
     typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
     typedef BOOL (WINAPI *close_svc_t)(HANDLE);
@@ -1016,7 +1019,7 @@ static void replay_meta_undo(int dir_fd)
         default: break;
         }
     }
-    journal = prev;
+    journal.set(prev);
 }
 
 /* ------------------------------------------------------------------ an installation that died */
@@ -1090,9 +1093,9 @@ static void clear(Journal &j, bool committed = false)
 }
 void rb_replay(Journal &j, Package *log)
 {
-    Journal *prev = journal;
+    Journal *prev = journal.get();
     Package *prev_log = replaying;
-    journal = nullptr;   /* undoing records nothing */
+    journal.set(nullptr);   /* undoing records nothing */
     replaying = log;
     std::vector<std::function<void()>> u;
     u.swap(j.undo);
@@ -1100,7 +1103,7 @@ void rb_replay(Journal &j, Package *log)
     u.clear();
     j.backups.clear();   /* what is still there could not be restored */
     clear(j);
-    journal = prev;
+    journal.set(prev);
     replaying = prev_log;
 }
 void rb_commit(Journal &j, Package *owner)

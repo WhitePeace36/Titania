@@ -27,6 +27,7 @@
 #include "util/ascii.h"
 #include "util/try_alloc.h"
 #include "util/guest_copy.h"
+#include "util/fiber_tls.h"
 #include "nls.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -511,7 +512,7 @@ static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd
 static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life);
 /* set around a CreateProcess that a system process does on Windows (a service, a COM server, WMI, BITS): in none of our jobs */
 __thread bool tt_spawn_no_job;
-namespace msi { extern constinit thread_local int ca_depth; }   /* msi_package.cpp */
+namespace msi { extern tt::FiberVal<int> ca_depth; }   /* msi_package.cpp */
 static constexpr uint32_t JOB_EXPORT_FD = 0x80000000u, JOB_EXPORT_LIFE = 0x40000000u;   /* with 'J': the descriptor is the state; the state and the life pipe */
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
 extern bool tt_object_sd_export(tt_object *o, std::string *out, size_t room);
@@ -6604,7 +6605,7 @@ static bool job_ends_member_locked(const job *j, pid_t pid)
 }
 /* what a system process starts on Windows. ca_depth: this thread runs a DLL or script action of an MSI, which has a process of its own there
  * (its job is not recorded, JBU-1: in doubt nobody ends it). shortcut: not on a thread the action makes itself */
-static bool spawn_no_job(void) { return tt_spawn_no_job || msi::ca_depth > 0; }
+static bool spawn_no_job(void) { return tt_spawn_no_job || msi::ca_depth.get() > 0; }
 /* parent: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS's process, or 0: its jobs, not ours (Win11 26100, question 133: explorer.exe as the
  * parent, no job; bug: in our jobs). shortcut: of its jobs those we are in, too; another one it is in is not looked up.
  * Asked before a job's rules (bug: our job's process limit and its denial to break away refused such a child) */

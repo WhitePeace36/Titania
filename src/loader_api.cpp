@@ -115,12 +115,12 @@ static void unload_freed_in_load(void)
 }
 extern const char *tt_loader_swap_explicit_path(const char *p);
 struct ExplicitPathClear {
-    const char *prev;
+    const char *prev = nullptr;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) ExplicitPathClear()
-        : prev(tt_loader_swap_explicit_path(nullptr)),
-          undo((void *)prev, [](void *p) { tt_loader_swap_explicit_path((const char *)p); }) {}
-    __attribute__((always_inline)) ~ExplicitPathClear() { undo.end(); tt_loader_swap_explicit_path(prev); }
+        : undo([&]() -> void * { return (void *)(prev = tt_loader_swap_explicit_path(nullptr)); },
+               [](void *p) { tt_loader_swap_explicit_path((const char *)p); }) {}
+    __attribute__((always_inline)) ~ExplicitPathClear() { undo.back(); undo.end(); tt_loader_swap_explicit_path(prev); }
 };
 static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
 {

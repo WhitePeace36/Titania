@@ -25,6 +25,7 @@
 #include "util/try_shared.h"
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
@@ -526,27 +527,31 @@ struct XmlQiScope {
         return false;
     }
 };
-static thread_local XmlQiScope *t_xml_qi_top = nullptr;
+static tt::FiberVal<XmlQiScope *> t_xml_qi_top;
 
 static inline void xml_qi_note(const void *obj, int delta)
 {
-    for (XmlQiScope *s = t_xml_qi_top; s; s = s->prev) s->note(obj, delta);
+    for (XmlQiScope *s = t_xml_qi_top.get(); s; s = s->prev) s->note(obj, delta);
 }
 
 struct XmlQiGuard {
     XmlQiScope scope;
     tt::UnwindUndo undo;
+    bool linked = false;
     __attribute__((always_inline)) XmlQiGuard()
-        : undo([&] { return (void *)(scope.prev = t_xml_qi_top); },
-               [](void *prev) { t_xml_qi_top = static_cast<XmlQiScope *>(prev); })
+        : undo([&] { return (void *)(scope.prev = t_xml_qi_top.get()); },
+               [](void *prev) { t_xml_qi_top.set(static_cast<XmlQiScope *>(prev)); })
     {
-        t_xml_qi_top = &scope;
+        linked = t_xml_qi_top.set(&scope);
+        if (!linked) undo.end();
     }
     __attribute__((always_inline)) ~XmlQiGuard()
     {
-        undo.back();
-        t_xml_qi_top = scope.prev;
-        undo.end();
+        if (linked) {
+            undo.back();
+            t_xml_qi_top.set(scope.prev);
+            undo.end();
+        }
     }
     XmlQiGuard(const XmlQiGuard &) = delete;
     XmlQiGuard &operator=(const XmlQiGuard &) = delete;
@@ -609,13 +614,13 @@ public:
     }
     ULONG WINAPI AddRef() override
     {
-        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+        if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0))
             xml_qi_note(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)), 1);
         return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
     }
     ULONG WINAPI Release() override
     {
-        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+        if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0))
             xml_qi_note(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)), -1);
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
@@ -732,13 +737,13 @@ public:
     }
     ULONG WINAPI AddRef() override
     {
-        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+        if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0))
             xml_qi_note(static_cast<const void *>(this), 1);
         return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
     }
     ULONG WINAPI Release() override
     {
-        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+        if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0))
             xml_qi_note(static_cast<const void *>(this), -1);
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {

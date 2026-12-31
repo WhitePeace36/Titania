@@ -1383,27 +1383,27 @@ void WINAPI TypeInfoImpl::ReleaseVarDesc(VARDESC *d)
 /* ------------------------------------------------------------------ names and documentation */
 /* calls on a base type info: a damaged library may make a type its own base (directly or through others) */
 struct BaseCall;
-static thread_local BaseCall *base_call_head;
+static tt::FiberVal<BaseCall *> base_call_head;
 struct BaseCall {
     struct Drain { __attribute__((always_inline)) Drain() { tt_undo_left(); } } drain_;
     const TypeInfoImpl *node;
-    BaseCall *prev;
+    BaseCall *prev = nullptr;
     tt::UnwindUndo undo;
     bool ok;
     __attribute__((always_inline)) explicit BaseCall(const TypeInfoImpl *ti)
         : node(ti),
-          prev(base_call_head),
-          undo(static_cast<void *>(prev), [](void *p) { base_call_head = static_cast<BaseCall *>(p); }),
+          undo([&] { return static_cast<void *>(prev = base_call_head.get()); },
+               [](void *p) { base_call_head.set(static_cast<BaseCall *>(p)); }),
           ok(!tt_stack_ends(65536))
     {
         for (BaseCall *c = prev; ok && c; c = c->prev)
             if (c->node == ti) ok = false;
-        if (ok) base_call_head = this;
-        else undo.end();
+        if (ok && !base_call_head.set(this)) ok = false;
+        if (!ok) undo.end();
     }
     __attribute__((always_inline)) ~BaseCall()
     {
-        if (ok) { undo.back(); base_call_head = prev; }
+        if (ok) { undo.back(); base_call_head.set(prev); }
     }
     BaseCall(const BaseCall &) = delete;
     BaseCall &operator=(const BaseCall &) = delete;

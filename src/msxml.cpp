@@ -21,6 +21,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/fiber_tls.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/stack_room.h"
@@ -1379,7 +1380,7 @@ struct LoadPolicy {
     bool resolve, prohibit_dtd;
     bool schema_imports;   /* only the main document of an xs:import/include; nothing it references */
 };
-static __thread const LoadPolicy *load_policy;
+static tt::FiberVal<const LoadPolicy *> load_policy;
 /* the loader goes in with the first policy, not at start: libxml2 (and ICU and libstdc++ behind it) loads on first
  * use (src/hostlibs.cpp), and a constructor here made every process load it (review 207b: ~2 ms per start) */
 static void msx_install_loader(void);
@@ -1392,20 +1393,20 @@ static WINAPI __attribute__((noinline, cold)) void msx_ensure_loader(void)
 }
 struct PolicyScope {
     const LoadPolicy *prev;
-    __attribute__((always_inline)) explicit PolicyScope(const LoadPolicy *p) : prev(load_policy)
+    __attribute__((always_inline)) explicit PolicyScope(const LoadPolicy *p) : prev(load_policy.get())
     {
         if (__builtin_expect(!__atomic_load_n(&loader_installed, __ATOMIC_ACQUIRE), 0))
             msx_ensure_loader();
-        load_policy = p;
+        load_policy.set(p);
     }
-    __attribute__((always_inline)) ~PolicyScope() { load_policy = prev; }
+    __attribute__((always_inline)) ~PolicyScope() { load_policy.set(prev); }
 };
 static const LoadPolicy no_loads = { false, true };
 static xmlExternalEntityLoader host_loader;
 static void prohibit_subset(void *c, const xmlChar *, const xmlChar *, const xmlChar *) { xmlStopParser((xmlParserCtxtPtr)c); }
 static xmlParserInputPtr msx_entity_loader(const char *url, const char *id, xmlParserCtxtPtr ctxt)
 {
-    const LoadPolicy *p = load_policy;
+    const LoadPolicy *p = load_policy.get();
     if (!p) return host_loader ? host_loader(url, id, ctxt) : NULL;
     if (!p->resolve || !url) return NULL;   /* ResolveExternals off: nothing outside the document is read */
     if (p->schema_imports) {
@@ -8369,13 +8370,14 @@ XsltLib xslt;
 static pthread_once_t xslt_once = PTHREAD_ONCE_INIT;
 /* the transform in progress on this thread (loader and error callbacks have no context of ours) */
 struct XsltRun { LoadPolicy pol; bool allow_doc_fn, imports; std::string error; };
-static __thread XsltRun *xslt_run;
+static tt::FiberVal<XsltRun *> xslt_run;
 
 static void xslt_error(void *, const char *fmt, ...)
 {
-    if (!xslt_run || !xslt_run->error.empty()) return;
+    XsltRun *run = xslt_run.get();
+    if (!run || !run->error.empty()) return;
     char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
-    xslt_run->error = buf;
+    run->error = buf;
 }
 /* a document read for XSLT (xsl:import/include, document()) under the stylesheet document's switches:
  * ProhibitDTD rejects one with a DOCTYPE; external DTDs are loaded and entities substituted only where the
@@ -8383,7 +8385,7 @@ static void xslt_error(void *, const char *fmt, ...)
 static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDictPtr dict, int options, const LoadPolicy &pol);
 static xmlDocPtr xslt_loader(const xmlChar *uri, xmlDictPtr dict, int options, void *ctxt, xsltLoadType type)
 {
-    XsltRun *run = xslt_run;
+    XsltRun *run = xslt_run.get();
     if (!uri || !run) return NULL;
     if (type == XSLT_LOAD_DOCUMENT && !run->allow_doc_fn) return NULL;
     if (type == XSLT_LOAD_STYLESHEET && !run->imports) return NULL;
@@ -8452,11 +8454,11 @@ static xsltStylesheetPtr xslt_compile(xmlNodePtr sheet, HRESULT *hr)
     *hr = E_FAIL;
     xmlDocPtr copy = xmlCopyDoc(sheet->doc, 1);
     if (!copy) { *hr = E_OUTOFMEMORY; return NULL; }
-    XsltRun run = xslt_settings(sheet->doc), *prev = xslt_run;
-    xslt_run = &run;
+    XsltRun run = xslt_settings(sheet->doc), *prev = xslt_run.get();
+    xslt_run.set(&run);
     PolicyScope ps(&run.pol);
     xsltStylesheetPtr st = xslt.parse_doc(copy);
-    xslt_run = prev;
+    xslt_run.set(prev);
     if (!st) { xmlFreeDoc(copy); return NULL; }
     if (st->errors) { xslt.free_style(st); return NULL; }   /* frees the copy too */
     *hr = S_OK;
@@ -8559,7 +8561,7 @@ struct XsltExtState {
     xmlXPathFuncLookupFunc prev_func = nullptr;
     void *prev_data = nullptr;
 };
-static __thread XsltExtState *g_xslt_ext_state = nullptr;
+static tt::FiberVal<XsltExtState *> g_xslt_ext_state;
 
 struct XsltExtArgsBox {
     int n = 0;
@@ -8590,7 +8592,7 @@ static void xslt_ext_args_free(void *p)
 static void msx_com_ext_func(xmlXPathParserContextPtr pctxt, int nargs)
 {
     if (!pctxt || nargs < 0) return;
-    XsltExtState *st = g_xslt_ext_state;
+    XsltExtState *st = g_xslt_ext_state.get();
     IDispatch *disp = nullptr;
     std::string mname;
     const xmlChar *fn_name = pctxt->context ? pctxt->context->function : NULL;
@@ -8804,11 +8806,12 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
     xmlNodePtr decl = !temp.d && is_xml_decl(in_doc->children) ? in_doc->children : NULL;
     if (decl) xmlUnlinkNode(decl);
     struct Relink { xmlDocPtr d; xmlNodePtr n; ~Relink() { if (n) link_before((xmlNodePtr)d, n, d->children); } } relink = { in_doc, decl };
-    XsltRun run = cfg, *prev = xslt_run; xslt_run = &run;
+    XsltRun run = cfg, *prev = xslt_run.get();
+    if (!xslt_run.set(&run)) return E_OUTOFMEMORY;
     run.error.clear();
     PolicyScope ps(&run.pol);
     xsltTransformContextPtr ctxt = xslt.new_ctxt(st, in_doc);
-    if (!ctxt) { xslt_run = prev; return E_OUTOFMEMORY; }
+    if (!ctxt) { xslt_run.set(prev); return E_OUTOFMEMORY; }
     xslt.set_ctxt_sec(run.allow_doc_fn ? xslt.sec_doc_on : xslt.sec_doc_off, ctxt);
     xslt.set_transform_error(ctxt, NULL, xslt_error);
     /* template recursion runs on this thread's stack: measured at no more than 350 bytes a level on x86-64
@@ -8821,34 +8824,38 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
             ctxt->modeURI = xmlDictLookup(ctxt->dict, (const xmlChar *)start_mode_uri->c_str(), (int)start_mode_uri->size());
     }
     XsltExtState ext_state;
-    XsltExtState *prev_ext = g_xslt_ext_state;
+    XsltExtState *prev_ext = g_xslt_ext_state.get();
     struct XsltCtxtGuard {
         xsltTransformContextPtr ctxt;
         XsltRun *prev_run;
         XsltExtState *prev_ext;
+        const LoadPolicy *prev_pol;
     };
-    auto *cguard = new (std::nothrow) XsltCtxtGuard{ ctxt, prev, prev_ext };
+    auto *cguard = new (std::nothrow) XsltCtxtGuard{ ctxt, prev, prev_ext, ps.prev };
     if (!cguard) {
         xslt.free_ctxt(ctxt);
-        xslt_run = prev;
+        xslt_run.set(prev);
         return E_OUTOFMEMORY;
     }
     tt::UnwindUndo xslt_undo(cguard, [](void *p) {
         auto *g = static_cast<XsltCtxtGuard *>(p);
-        g_xslt_ext_state = g->prev_ext;
+        g_xslt_ext_state.set(g->prev_ext);
         if (g->ctxt) xslt.free_ctxt(g->ctxt);
-        xslt_run = g->prev_run;
+        load_policy.set(g->prev_pol);
+        xslt_run.set(g->prev_run);
         delete g;
     });
+    bool params_ok = true;
     if (ext_objs && !ext_objs->empty() && ctxt->xpathCtxt) {
         ext_state.objs = ext_objs;
         ext_state.prev_func = ctxt->xpathCtxt->funcLookupFunc;
         ext_state.prev_data = ctxt->xpathCtxt->funcLookupData;
-        g_xslt_ext_state = &ext_state;
-        xmlXPathRegisterFuncLookup(ctxt->xpathCtxt, msx_ext_func_lookup, &ext_state);
+        if (g_xslt_ext_state.set(&ext_state))
+            xmlXPathRegisterFuncLookup(ctxt->xpathCtxt, msx_ext_func_lookup, &ext_state);
+        else
+            params_ok = false;
     }
     std::vector<const char *> pv;
-    bool params_ok = true;
     for (const XslParam &p : params) {
         if (!p.is_nodeset && p.uri.empty()) {
             pv.push_back(p.name.c_str());
@@ -8906,10 +8913,11 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
     xmlDocPtr result = NULL;
     if (params_ok) result = xslt.apply(st, in_doc, NULL, NULL, NULL, ctxt);
     bool failed = !params_ok || !result || ctxt->state == XSLT_STATE_ERROR || ctxt->state == XSLT_STATE_STOPPED;
+    xslt_undo.back();
     xslt_undo.end();
-    g_xslt_ext_state = prev_ext;
+    g_xslt_ext_state.set(prev_ext);
     xslt.free_ctxt(ctxt);
-    xslt_run = prev;
+    xslt_run.set(prev);
     delete cguard;
     if (failed) { if (result) xmlFreeDoc(result); return E_FAIL; }
     HRESULT hr = S_OK;

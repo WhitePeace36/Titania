@@ -21,6 +21,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/dib.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
@@ -2582,7 +2583,7 @@ struct MciWndCreateParam {
     std::u16string file;
 };
 
-static thread_local const MciWndCreateParam *t_mciwnd_create_param = nullptr;
+static tt::FiberVal<const MciWndCreateParam *> t_mciwnd_create_param;
 
 struct MciWndState {
     HWND           hwnd = nullptr;
@@ -2894,9 +2895,10 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         st->hwnd = hwnd;
         st->owner = has_cs ? cs_snap.hwndParent : nullptr;
         std::u16string init_file;
-        if (has_cs && cs_snap.lpCreateParams && cs_snap.lpCreateParams == t_mciwnd_create_param) {
-            st->styles = t_mciwnd_create_param->styles;
-            init_file = t_mciwnd_create_param->file;
+        const MciWndCreateParam *cur_param = t_mciwnd_create_param.get();
+        if (has_cs && cs_snap.lpCreateParams && cs_snap.lpCreateParams == cur_param) {
+            st->styles = cur_param->styles;
+            init_file = cur_param->file;
         }
         bool inserted = false;
         {
@@ -4827,16 +4829,19 @@ static CDECL HWND tt_MCIWndCreateW(HWND hwndParent, HINSTANCE hInstance, DWORD d
         auto get_mod = lookup_api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW");
         if (get_mod) hInstance = get_mod(nullptr);
     }
+    const MciWndCreateParam *prev_param = nullptr;
     tt::UnwindUndo undo_param(
-        []() -> void * { return const_cast<MciWndCreateParam *>(t_mciwnd_create_param); },
-        [](void *p) { t_mciwnd_create_param = static_cast<const MciWndCreateParam *>(p); });
-    const MciWndCreateParam *prev_param = t_mciwnd_create_param;
-    t_mciwnd_create_param = &param;
+        [&]() -> void * { prev_param = t_mciwnd_create_param.get(); return const_cast<MciWndCreateParam *>(prev_param); },
+        [](void *p) { t_mciwnd_create_param.set(static_cast<const MciWndCreateParam *>(p)); });
+    bool set_ok = t_mciwnd_create_param.set(&param);
+    if (!set_ok) undo_param.end();
     HWND hw = create_wnd(0, (LPCWSTR)u"MCIWndClass", (LPCWSTR)u"", win_style,
-                         0, 0, 300, 40, hwndParent, nullptr, hInstance, &param);
-    undo_param.back();
-    t_mciwnd_create_param = prev_param;
-    undo_param.end();
+                         0, 0, 300, 40, hwndParent, nullptr, hInstance, set_ok ? &param : nullptr);
+    if (set_ok) {
+        undo_param.back();
+        t_mciwnd_create_param.set(prev_param);
+        undo_param.end();
+    }
     return hw;
 }
 

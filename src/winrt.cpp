@@ -8,6 +8,7 @@
 #include "sxs_com.h"
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
@@ -1086,9 +1087,9 @@ static HRESULT read_ro_wstr(const WCHAR *p, std::u16string &out)
     default:               return E_INVALIDARG;
     }
 }
-thread_local RoBuilderState *pending;
+static tt::FiberVal<RoBuilderState *> pending;
 /* the builder's methods: validate self + args first, commit + set only on success */
-#define RB(self) if (!pending || !(self) || (self) != pending->builder) return E_INVALIDARG; RoBuilderState *b = pending; if (b->set) return E_UNEXPECTED
+#define RB(self) RoBuilderState *b = pending.get(); if (!b || !(self) || (self) != b->builder) return E_INVALIDARG; if (b->set) return E_UNEXPECTED
 WINAPI HRESULT rb_iface(RoBuilder *self, GUID g) { RB(self); b->sig = guid_sig(g); b->set = true; return S_OK; }
 WINAPI HRESULT rb_delegate(RoBuilder *self, GUID g) { RB(self); b->sig = "delegate(" + guid_sig(g) + ")"; b->set = true; return S_OK; }
 WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
@@ -1260,12 +1261,17 @@ HRESULT type_sig(SigCtx &c, std::string &out)
         tt::UnwindUndo fr_undo(fr, [](void *p) { delete static_cast<RoTypeFrame *>(p); });
         RoBuilderState *saved = nullptr;
         {
-            tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (RoBuilderState *)p; });
-            pending = &fr->b;
-            tt::AppCall call;
-            hr = locate_fn(c.loc, gbuf->name, &gbuf->b);
+            tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending.get()); }, [](void *p) { pending.set((RoBuilderState *)p); });
+            if (!pending.set(&fr->b)) {
+                on_unwind.end();
+                hr = E_OUTOFMEMORY;
+            } else {
+                { tt::AppCall call; hr = locate_fn(c.loc, gbuf->name, &gbuf->b); }
+                on_unwind.back();
+                pending.set(saved);
+                on_unwind.end();
+            }
         }
-        pending = saved;
         tt_heap_free(fr->gbuf);
         fr->gbuf = nullptr;
         if (SUCCEEDED_(hr)) {

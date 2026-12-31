@@ -4011,8 +4011,8 @@ struct MsiMtaGuard {
     MsiMtaGuard &operator=(const MsiMtaGuard &) = delete;
 };
 
-thread_local int ca_depth = 0;
-bool in_custom_action() { tt_undo_left(); return ca_depth > 0 || remote_client_active(); }
+tt::FiberVal<int> ca_depth;
+bool in_custom_action() { tt_undo_left(); return ca_depth.get() > 0 || remote_client_active(); }
 
 static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
@@ -4044,7 +4044,15 @@ static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ig
         struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hi; UINT r; };
         CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hi, E_INSTALL_FAILURE };
         DWORD ex = 0;
-        struct CaDepthGuard { CaDepthGuard() { ++ca_depth; } ~CaDepthGuard() { --ca_depth; } } ca_guard;
+        int saved_ca = 0;
+        tt::UnwindUndo ca_undo(
+            [&] { return (void *)(uintptr_t)(saved_ca = ca_depth.get()); },
+            [](void *up) { ca_depth.set((int)(uintptr_t)up); });
+        struct CaDepthGuard {
+            int saved; tt::UnwindUndo &u;
+            CaDepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { ca_depth.set(saved + 1); }
+            ~CaDepthGuard() { u.back(); ca_depth.set(saved); }
+        } ca_guard(saved_ca, ca_undo);
         if (tt_seh_guard([](void *a) { tt::AppCall app; CaCall *c = (CaCall *)a; c->r = c->fn(c->hi); }, &cc, nullptr, nullptr, &ex)) {
             r = cc.r;
             p->log("Custom action: %s!%s returned %u", u8(dll_path).c_str(), e.c_str(), r);
@@ -4115,8 +4123,8 @@ struct Wow64Redir {
 };
 /* the state the thread had when the outermost action started: custom actions get that one back (a
  * caller that turned redirection off before MsiInstallProduct keeps it off in its custom actions) */
-static __thread int action_depth;
-static __thread bool caller_redir_off;
+static tt::FiberVal<int> action_depth;
+static tt::FiberVal<bool> caller_redir_off;
 struct ActionRedir {
     DWORD saved = 0;
     int saved_depth = 0;
@@ -4124,12 +4132,12 @@ struct ActionRedir {
     __attribute__((always_inline)) ActionRedir()
         : undo_redir([&] { return (void *)(uintptr_t)(saved = tt_wow64_fsredir_off); },
                      [](void *up) { tt_wow64_fsredir_off = (DWORD)(uintptr_t)up; }),
-          undo_depth([&] { return (void *)(uintptr_t)(saved_depth = action_depth); },
-                     [](void *up) { action_depth = (int)(uintptr_t)up; })
-    { if (!action_depth++) caller_redir_off = saved; tt_wow64_fsredir_off = true; }
-    __attribute__((always_inline)) ~ActionRedir() { undo_depth.back(); undo_redir.back(); action_depth = saved_depth; tt_wow64_fsredir_off = saved; }
+          undo_depth([&] { return (void *)(uintptr_t)(saved_depth = action_depth.get()); },
+                     [](void *up) { action_depth.set((int)(uintptr_t)up); })
+    { if (!saved_depth) caller_redir_off.set(saved != 0); action_depth.set(saved_depth + 1); tt_wow64_fsredir_off = true; }
+    __attribute__((always_inline)) ~ActionRedir() { undo_depth.back(); undo_redir.back(); action_depth.set(saved_depth); tt_wow64_fsredir_off = saved; }
 };
-static bool custom_redir_off() { return action_depth ? caller_redir_off : tt_wow64_fsredir_off; }
+static bool custom_redir_off() { return action_depth.get() ? caller_redir_off.get() : tt_wow64_fsredir_off; }
 
 /* --- ActiveScript custom action host (VBScript / JScript) --- */
 struct MsiActiveScriptSite : IUnknown {
@@ -4508,13 +4516,13 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
         });
         int saved_ca_depth = 0;
         tt::UnwindUndo ca_undo(
-            [&] { return (void *)(uintptr_t)(saved_ca_depth = ca_depth); },
-            [](void *up) { ca_depth = (int)(uintptr_t)up; });
+            [&] { return (void *)(uintptr_t)(saved_ca_depth = ca_depth.get()); },
+            [](void *up) { ca_depth.set((int)(uintptr_t)up); });
         struct CaDepthGuard {
-            int &d; int saved; tt::UnwindUndo &u;
-            CaDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { ++d; }
-            ~CaDepthGuard() { u.back(); d = saved; }
-        } ca_guard(ca_depth, saved_ca_depth, ca_undo);
+            int saved; tt::UnwindUndo &u;
+            CaDepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { ca_depth.set(saved + 1); }
+            ~CaDepthGuard() { u.back(); ca_depth.set(saved); }
+        } ca_guard(saved_ca_depth, ca_undo);
         auto stage_wstr = [](const WCHAR *s, size_t n) -> WCHAR * {
             size_t bytes = (n + 1) * sizeof(WCHAR);
             WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
@@ -5397,8 +5405,8 @@ UINT Package::do_action(const ustr &a)
 {
     ActionRedir redir;
     tt::UnwindUndo mw_undo(
-        [] { return (void *)(uintptr_t)machine_writes; },
-        [](void *up) { machine_writes = (int)(uintptr_t)up; });
+        [] { return (void *)(uintptr_t)machine_writes.get(); },
+        [](void *up) { machine_writes.set((int)(uintptr_t)up); });
     MachineWrites machine_(per_machine());
     static const char *const nothing[] = {
         "FileCost", "InstallValidate", "AllocateRegistrySpace", "ResolveSource", "IsolateComponents",
@@ -5412,8 +5420,8 @@ UINT Package::do_action(const ustr &a)
         "RemoveDuplicateFiles_", "InstallExecuteAgain_", "SxsInstallCA", nullptr };
     ustr pc;
     tt::UnwindUndo journal_undo(
-        [] { return (void *)journal; },
-        [](void *up) { journal = (Journal *)up; });
+        [] { return (void *)journal.get(); },
+        [](void *up) { journal.set((Journal *)up); });
     JournalScope journal_(rb_off ? nullptr : &rb);
     if (a == u"Rollback") {   /* the sequence failed or was cancelled: undo what it did, newest first */
         script.clear();
@@ -5526,7 +5534,7 @@ UINT Package::do_action(const ustr &a)
         /* the property at once, as Windows sets it when the action runs in the sequence: conditions after it see it
          * (review 189 L1) */
         set_prop(u"RollbackDisabled", u"1");
-        auto off = [this]() { disable_rollback(); journal = nullptr; return (UINT)ERROR_SUCCESS; };
+        auto off = [this]() { disable_rollback(); journal.set(nullptr); return (UINT)ERROR_SUCCESS; };
         if (script_mode) script.push_back(off); else off();
         return ERROR_SUCCESS;
     }
@@ -6136,8 +6144,8 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     if (r) { log_error(r, full); return r; }
     p->ui_initialized = true;
     ui_owned = false;
-    p->rb.parent = journal;   /* RemoveExistingProducts: the outer installation undoes this one too */
-    if (!journal) rb_sweep(p.get());   /* backups of an installation that died (Windows: its rollback at the next start) */
+    p->rb.parent = journal.get();   /* RemoveExistingProducts: the outer installation undoes this one too */
+    if (!p->rb.parent) rb_sweep(p.get());   /* backups of an installation that died (Windows: its rollback at the next start) */
     ustr pc = p->prop(u"ProductCode");
     p->log("Installing %s (%s), command line: %s", u8(full).c_str(), u8(pc).c_str(), u8(cmdline).c_str());
     /* check case-insensitive REINSTALLMODE for 'v'/'V' (REINSTALLMODE_PACKAGE) */
@@ -6175,7 +6183,7 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
                 if (package_create(ldb.get(), full_path(local), cmdline, lp) == ERROR_SUCCESS) {
                     p->ui_initialized = false;
                     lp->ui_initialized = true;
-                    lp->rb.parent = journal;
+                    lp->rb.parent = journal.get();
                     p = lp;
                     db = ldb;
                     full = full_path(local);

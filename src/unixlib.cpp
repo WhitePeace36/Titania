@@ -31,6 +31,7 @@
 #include "titania.h"
 #include "nt_due.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/host_name.h"
@@ -540,30 +541,10 @@ __thread ucall_frame ucall_items[UCALL_MAX];
 
 /* ---- KeUserModeCallback / NtCallbackReturn ---- */
 struct cb_frame { sigjmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
-__thread cb_frame *cb_top;
-struct cb_buf_tls { void *ptr; size_t size; };
-pthread_key_t cb_buf_key;
-pthread_once_t cb_buf_key_once = PTHREAD_ONCE_INIT;
-int cb_buf_key_ready;
-void cb_buf_dtor(void *p) { auto *t = (cb_buf_tls *)p; free(t->ptr); free(t); }
-void cb_buf_key_init(void)
-{
-    if (pthread_key_create(&cb_buf_key, cb_buf_dtor) == 0)
-        __atomic_store_n(&cb_buf_key_ready, 1, __ATOMIC_RELEASE);
-}
-cb_buf_tls *cb_buf_get(void)
-{
-    if (!__atomic_load_n(&cb_buf_key_ready, __ATOMIC_ACQUIRE)) {
-        pthread_once(&cb_buf_key_once, cb_buf_key_init);
-        if (!__atomic_load_n(&cb_buf_key_ready, __ATOMIC_ACQUIRE)) return nullptr;
-    }
-    auto *t = (cb_buf_tls *)pthread_getspecific(cb_buf_key);
-    if (!t) {
-        t = (cb_buf_tls *)calloc(1, sizeof *t);
-        if (t && pthread_setspecific(cb_buf_key, t) != 0) { free(t); return nullptr; }
-    }
-    return t;
-}
+tt::FiberVal<cb_frame *> cb_top;
+struct cb_buf_tls { void *ptr = nullptr; size_t size = 0; ~cb_buf_tls() { free(ptr); } };
+tt::FiberObj<cb_buf_tls> cb_buf;
+cb_buf_tls *cb_buf_get(void) { return cb_buf.get(); }
 
 } // namespace
 
@@ -903,7 +884,7 @@ static CDECL NTSTATUS tt_wine_server_handle_to_fd(HANDLE handle, unsigned int ac
 static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS status)
 {
     tt_undo_left();   /* cb_top of a callback that a jump left */
-    cb_frame *f = cb_top;
+    cb_frame *f = cb_top.get();
     if (!f) return ST_NO_CALLBACK_ACTIVE;
     void *copy_buf = nullptr;
     if (ret_len) {
@@ -1184,8 +1165,8 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return ST_NOT_IMPLEMENTED;
     cb_frame f;
     f.ret = nullptr; f.ret_len = 0;
-    tt::UnwindUndo top_unwind([&] { return (void *)(f.prev = cb_top); }, [](void *p) { cb_top = (cb_frame *)p; });
-    cb_top = &f;
+    tt::UnwindUndo top_unwind([&] { return (void *)(f.prev = cb_top.get()); }, [](void *p) { cb_top.set((cb_frame *)p); });
+    if (!cb_top.set(&f)) { top_unwind.end(); return ST_NO_MEMORY; }
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
     bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
@@ -1195,7 +1176,8 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
         kcb_invoke(&f, fn, args, len, seh);
     }
     if (__builtin_expect(ucall_paused, 0)) tt_unix_call_unpause(ucall_slot);
-    cb_top = f.prev;
+    top_unwind.back();
+    cb_top.set(f.prev);
     if (ret) *ret = f.ret;
     if (ret_len) *ret_len = f.ret_len;
     return f.status;

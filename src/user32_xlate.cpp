@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "module_lookup.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/nosuspend.h"
 #include "util/peek_len.h"
@@ -1197,36 +1198,64 @@ struct sent_frame {   /* on the heap: a jump nobody reports (__builtin_longjmp) 
     tt_sent *xs;   /* another process's: referenced until the handler is done */
     bool run;      /* an operation of Titania's own (tt_sent.run): the program does not see it */
 };
-static __thread sent_frame *active_sent_frame;   /* the messages this thread is handling, the innermost first */
-static __thread sent_frame *frame_free_head;
-static __thread uint8_t frame_free_n;
+struct SentFiberTls {
+    sent_frame *active = nullptr;   /* the messages this fiber is handling, the innermost first */
+    sent_frame *free_head = nullptr;
+    uint8_t free_n = 0;
+    ~SentFiberTls()
+    {
+        tt_sent *drop_list = nullptr, *xunref_list = nullptr;
+        {
+            tt::NoSuspend whole;
+            while (sent_frame *f = active) {
+                active = f->prev;
+                tt_sent *s = f->replied ? nullptr : f->s;
+                tt_sent *xs = f->replied ? f->xs : nullptr;
+                f->s = f->xs = nullptr;
+                f->replied = true;
+                if (s && sent_drop_nofree(s)) { s->next = drop_list; drop_list = s; }
+                if (xs) { xs->next = xunref_list; xunref_list = xs; }
+                free(f);
+            }
+        }
+        while (tt_sent *s = drop_list) { drop_list = s->next; sent_drop_free_one(s); }
+        while (tt_sent *xs = xunref_list) { xunref_list = xs->next; sent_xunref(xs); }
+        while (sent_frame *f = free_head) { free_head = f->prev; free(f); }
+        free_n = 0;
+    }
+};
+static tt::FiberObj<SentFiberTls> sent_fiber_tls;
 static inline sent_frame *frame_alloc(void)
 {
-    if (sent_frame *f = frame_free_head) {
-        frame_free_head = f->prev;
-        frame_free_n--;
+    if (SentFiberTls *sft = sent_fiber_tls.peek(); sft && sft->free_head) {
+        sent_frame *f = sft->free_head;
+        sft->free_head = f->prev;
+        sft->free_n--;
         return f;
     }
     return (sent_frame *)malloc(sizeof(sent_frame));
 }
 static inline void frame_recycle(sent_frame *f)
 {
-    if (frame_free_n < 4) {
-        f->prev = frame_free_head;
-        frame_free_head = f;
-        frame_free_n++;
+    if (SentFiberTls *sft = sent_fiber_tls.peek(); sft && sft->free_n < 4) {
+        f->prev = sft->free_head;
+        sft->free_head = f;
+        sft->free_n++;
     } else free(f);
 }
 void tt_user32_sent_tls_cleanup(void)
 {
     while (tt_sent *s = sent_free_head) { sent_free_head = s->next; free(s); }
     sent_free_n = 0;
-    while (sent_frame *f = frame_free_head) { frame_free_head = f->prev; free(f); }
-    frame_free_n = 0;
+    if (SentFiberTls *sft = sent_fiber_tls.peek()) {
+        while (sent_frame *f = sft->free_head) { sft->free_head = f->prev; free(f); }
+        sft->free_n = 0;
+    }
 }
 static inline sent_frame *program_frame(void)
 {
-    sent_frame *f = active_sent_frame;
+    const SentFiberTls *sft = sent_fiber_tls.peek();
+    sent_frame *f = sft ? sft->active : nullptr;
     while (f && f->run) f = f->prev;
     return f;
 }
@@ -1315,9 +1344,11 @@ static void sent_frame_done(sent_frame *f, LRESULT r)
     sent_deferred def;
     {
         tt::NoSuspend whole;
-        sent_frame **p = &active_sent_frame;
-        while (*p && *p != f) p = &(*p)->prev;   /* (one that a jump left is ended with newer ones in front) */
-        if (*p) *p = f->prev;
+        if (SentFiberTls *sft = sent_fiber_tls.peek()) {
+            sent_frame **p = &sft->active;
+            while (*p && *p != f) p = &(*p)->prev;   /* (one that a jump left is ended with newer ones in front) */
+            if (*p) *p = f->prev;
+        }
         tt_sent *s = f->s, *xs = f->xs;
         const bool replied = f->replied;
         if (!replied) { s->result = r; sent_done_nofree(s, def); }
@@ -1336,7 +1367,9 @@ void tt_user32::sent_frames_ended(tt_thread *t)
     tt_sent *drop_list = nullptr, *xunref_list = nullptr;
     {
         tt::NoSuspend whole;
-        for (sent_frame *f = *(sent_frame **)((intptr_t)&active_sent_frame + there); f; f = f->prev) {
+        const tt_fiber_tls *ft = self ? tt_cur_fiber_tls : *(tt_fiber_tls *const *)((intptr_t)&tt_cur_fiber_tls + there);
+        const SentFiberTls *sft = sent_fiber_tls.peek_from(ft);
+        for (sent_frame *f = sft ? sft->active : nullptr; f; f = f->prev) {
             tt_sent *s = f->replied ? NULL : f->s, *xs = f->replied ? f->xs : NULL;
             f->s = f->xs = NULL; f->replied = true;
             if (s && sent_drop_nofree(s)) { s->next = drop_list; drop_list = s; }
@@ -1364,6 +1397,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
     tt::KernelCallback kernel;
     while (__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) {
         sent_frame *frame = frame_alloc();
+        SentFiberTls *sft = sent_fiber_tls.get();
         tt::NoSuspend taken;   /* until the message is in a frame: terminated in between, the thread would leave the sender waiting */
         msgq_lock(q);
         tt_sent *s = q->sent;
@@ -1422,16 +1456,17 @@ void tt_user32::process_sent(struct tt_msgq *q)
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
                       s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
-        if (!frame) {
+        if (!frame || !sft) {
             s->result = 0;
             sent_deferred def;
             sent_done_nofree(s, def);
             taken.leave();
+            if (frame) frame_recycle(frame);
             def.run();
             continue;
         }
-        *frame = { s, ismex, false, active_sent_frame, is_xproc ? s : nullptr, s->run != NULL };
-        active_sent_frame = frame;
+        *frame = { s, ismex, false, sft->active, is_xproc ? s : nullptr, s->run != NULL };
+        sft->active = frame;
         taken.leave();
         LRESULT res = 0;   /* (no window: destroyed meanwhile) */
         {

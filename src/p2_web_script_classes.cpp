@@ -9367,23 +9367,22 @@ static void script_exec_unwound(void *p)   /* an exception out of a script call:
     pthread_mutex_unlock(&s->mu);
 }
 
-static thread_local bool g_script_has_caller = false;
-static thread_local IServiceProvider_ *g_script_ext_caller = nullptr;
+static tt::FiberVal<uintptr_t> g_script_caller;   /* IServiceProvider_ * | (uintptr_t)has_caller */
+static inline bool script_has_caller() { return (g_script_caller.get() & 1u) != 0; }
+static inline IServiceProvider_ *script_ext_caller() { return (IServiceProvider_ *)(g_script_caller.get() & ~(uintptr_t)1u); }
 
 struct ScriptCallerGuard {
-    bool prev_has;
-    IServiceProvider_ *prev_sp;
+    uintptr_t prev_raw = 0;
     IServiceProvider_ *held_sp = nullptr;
     tt::UnwindUndo sp_unwind;   /* armed first -> runs after TLS restore on unwind */
     tt::UnwindUndo on_unwind;   /* both in one entry, has in bit 0 */
     __attribute__((always_inline)) ScriptCallerGuard(bool has, IServiceProvider_ *sp)
         : sp_unwind(nullptr, release_com_safe),
           on_unwind([this] {
-              prev_has = g_script_has_caller; prev_sp = g_script_ext_caller;
-              return (void *)((uintptr_t)prev_sp | prev_has);
+              prev_raw = g_script_caller.get();
+              return (void *)prev_raw;
           }, [](void *p) {
-              g_script_has_caller = (uintptr_t)p & 1;
-              g_script_ext_caller = (IServiceProvider_ *)((uintptr_t)p & ~(uintptr_t)1);
+              g_script_caller.set((uintptr_t)p);
           })
     {
         if (sp && !((uintptr_t)sp & 1) && probe_com_ptr(sp)) {
@@ -9391,13 +9390,12 @@ struct ScriptCallerGuard {
             held_sp = sp;
             sp_unwind.held(held_sp);
         }
-        g_script_has_caller = has;
-        g_script_ext_caller = held_sp;
+        g_script_caller.set((uintptr_t)held_sp | (uintptr_t)has);
     }
     ~ScriptCallerGuard()
     {
-        g_script_has_caller = prev_has;
-        g_script_ext_caller = prev_sp;
+        on_unwind.back();
+        g_script_caller.set(prev_raw);
         on_unwind.end();
         sp_unwind.end();
         if (held_sp) guest_release(held_sp);
@@ -9573,7 +9571,7 @@ static HRESULT guest_invoke_ex_or_disp(IDispatch *disp, const std::shared_ptr<Sc
     if (guest_qi_ex(disp, refs, &dex)) {
         IServiceProvider_ *use_sp = ext_sp;
         if (!use_sp && make_caller_sp) {
-            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
             if (sp) {
                 refs.hold(sp, release_com_safe);
                 use_sp = sp;
@@ -9675,7 +9673,7 @@ struct ScriptFlow {
     ScriptFlow &operator=(const ScriptFlow &) = delete;
 };
 
-static thread_local ScriptDispatchObj *g_js_cur_args = nullptr;
+static tt::FiberVal<ScriptDispatchObj *> g_js_cur_args;
 
 static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                  const std::u16string &code, bool is_expr, VARIANT *out, int depth, ULONG line_offset = 0);
@@ -11107,7 +11105,7 @@ public:
                         with_swapped = false;
                     }
                     if (js_args_set) {
-                        g_js_cur_args = saved_cur_args;
+                        g_js_cur_args.set(saved_cur_args);
                         if (frame) frame->detach_arguments();
                         if (self) {
                             if (had_prev_fn_args) self->set_member_force(u"arguments", prev_fn_args, false, false, false, {}, false);
@@ -11139,7 +11137,7 @@ public:
             } else {
                 cfu->self = this;
                 cfu->frame = frame;
-                cfu->saved_cur_args = g_js_cur_args;
+                cfu->saved_cur_args = g_js_cur_args.get();
                 cfu->state = state_;
                 cfu->is_vbs = is_vbs();
                 exec_refs.hold(cfu, CallFrameUndo::on_unwind);
@@ -11156,7 +11154,7 @@ public:
                         }
                     }
                 }
-                ScriptDispatchObj *saved_cur_args = g_js_cur_args;
+                ScriptDispatchObj *saved_cur_args = g_js_cur_args.get();
                 if (!is_vbs()) {
                     cfu->had_prev_fn_args = has_own_member(u"arguments") && get_member(u"arguments", &cfu->prev_fn_args);
                     auto *aobj = new (std::nothrow) ScriptDispatchObj(state_, u"Arguments");
@@ -11185,7 +11183,7 @@ public:
                         frame->set_member(u"arguments", av, true, false, false, {}, false);
                         frame->set_member_flags(u"arguments", true, false);
                         this->set_member_force(u"arguments", av, false, false, false, {}, false);
-                        g_js_cur_args = aobj;
+                        g_js_cur_args.set(aobj);
                         cfu->js_args_set = true;
                         for (size_t k = 0; k < params.size(); k++) {
                             if (k < args.size()) frame->set_member_impl(params[k], args[k], true, false, false, {}, true, false, false);
@@ -12093,7 +12091,7 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
         }
         IServiceProvider_ *use_sp = ext_sp;
         if (!use_sp && allow_default_sp) {
-            auto *owned_sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            auto *owned_sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
             if (owned_sp) {
                 refs.hold(owned_sp, release_com_safe);
                 use_sp = owned_sp;
@@ -13195,7 +13193,7 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
         HRESULT hr = S_OK;
         WORD call_flags = (out && (st->is_vbscript || !args.empty())) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
         if (dex) {
-            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
             if (!sp) return E_OUTOFMEMORY;
             refs.hold(sp, release_com_safe);
             hr = guest_dex_invoke(dex, id, 0, call_flags, &dp, out, &ei, sp);
@@ -13290,7 +13288,7 @@ static HRESULT script_put_host_global(const std::shared_ptr<ScriptRuntimeState> 
         EXCEPINFO ei = {};
         HRESULT hr = S_OK;
         if (dex) {
-            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
             if (!sp) return E_OUTOFMEMORY;
             refs.hold(sp, release_com_safe);
             hr = guest_dex_invoke(dex, id, 0, put_flag, &dp, nullptr, &ei, sp);
@@ -13372,7 +13370,7 @@ static bool script_get_host_ident(const std::shared_ptr<ScriptRuntimeState> &st,
         EXCEPINFO ei = {};
         HRESULT hr = S_OK;
         if (dex) {
-            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
             if (!sp) return false;
             refs.hold(sp, release_com_safe);
             hr = guest_dex_invoke(dex, id, 0, get_flags, &dp, out, &ei, sp);
@@ -13427,18 +13425,20 @@ struct ScriptPrimFrame {
     IDispatch *disp;
     ScriptPrimFrame *prev = nullptr;
     tt::UnwindUndo undo;
-    static inline thread_local ScriptPrimFrame *head = nullptr;
+    bool linked = false;
+    static inline tt::FiberVal<ScriptPrimFrame *> head;
     __attribute__((always_inline)) explicit ScriptPrimFrame(IDispatch *d)
         : disp(d),
-          undo([&] { return static_cast<void *>(prev = head); },
-               [](void *p) { head = static_cast<ScriptPrimFrame *>(p); })
+          undo([&] { return static_cast<void *>(prev = head.get()); },
+               [](void *p) { head.set(static_cast<ScriptPrimFrame *>(p)); })
     {
-        head = this;
+        linked = head.set(this);
+        if (!linked) undo.end();
     }
-    __attribute__((always_inline)) ~ScriptPrimFrame() { undo.back(); head = prev; }
+    __attribute__((always_inline)) ~ScriptPrimFrame() { if (linked) { undo.back(); head.set(prev); } }
     static bool active(IDispatch *d)
     {
-        for (ScriptPrimFrame *f = head; f; f = f->prev) if (f->disp == d) return true;
+        for (ScriptPrimFrame *f = head.get(); f; f = f->prev) if (f->disp == d) return true;
         return false;
     }
     ScriptPrimFrame(const ScriptPrimFrame &) = delete;
@@ -15712,7 +15712,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                                 DISPPARAMS dp = {};
                                 EXCEPINFO ei = {};
                                 VARIANT ls; tt_VariantInit(&ls);
-                                auto *csp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                auto *csp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                 if (csp) refs.hold(csp, release_com_safe);
                                 if (SUCCEEDED(guest_dex_invoke(dex, pid, 0, DISPATCH_METHOD_, &dp, &ls, &ei, csp))) {
                                     text = script_to_string(ls, false);
@@ -19399,7 +19399,7 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
                 DISPPARAMS dp = {};
                 EXCEPINFO ei = {};
                 WORD gf = vbs ? (DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_) : DISPATCH_PROPERTYGET_;
-                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                 if (sp) refs.hold(sp, release_com_safe);
                 ihr = guest_dex_invoke(dex, pid, 0, gf, &dp, out, &ei, sp);
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
@@ -19532,7 +19532,7 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
         DWORD grfdex = script_host_grfdex(st, (vbs ? 0x8u : 0x1u) | 2u /* fdexNameEnsure */);
         HRESULT ghr = pn ? guest_dex_get_id(dex, pn, grfdex, &pid) : E_OUTOFMEMORY;
         if (SUCCEEDED(ghr)) {
-            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
             if (sp) refs.hold(sp, release_com_safe);
             WORD pf = (!vbs && (val.vt == VT_DISPATCH || val.vt == VT_UNKNOWN))
                 ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
@@ -19846,7 +19846,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                 { tt::AppCall app; tt_VariantCopy(vcopy, &val); }
                                 DISPID putid = -3;
                                 DISPPARAMS dp = {}; dp.rgvarg = vcopy; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
-                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                 if (sp) refs.hold(sp, release_com_safe);
                                 WORD pf = (val.vt == VT_DISPATCH || val.vt == VT_UNKNOWN)
                                     ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
@@ -20003,7 +20003,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                 DISPPARAMS gdp = {}; gdp.rgvarg = grev.empty() ? nullptr : grev.data(); gdp.cArgs = (UINT)grev.size();
                                 EXCEPINFO gei = {};
                                 if (tdex) {
-                                    auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                    auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                     if (sp) refs.hold(sp, release_com_safe);
                                     hr = guest_dex_invoke(tdex, tid, 0, DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_, &gdp, &cur_v, &gei, sp);
                                     if (sp) refs.undo(sp);
@@ -20047,7 +20047,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                 WORD pf = (final_v.vt == VT_DISPATCH || final_v.vt == VT_UNKNOWN)
                                     ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
                                 if (tdex) {
-                                    auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                    auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                     if (sp) refs.hold(sp, release_com_safe);
                                     hr = guest_dex_invoke(tdex, tid, 0, pf, &pdp, nullptr, &pei, sp);
                                     if (sp) refs.undo(sp);
@@ -21899,7 +21899,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             DISPID pid = -1;
                             HRESULT ghr = bn ? guest_dex_get_id(dex, bn, script_host_grfdex(st, vbs ? 0x8u : 0x1u), &pid) : E_OUTOFMEMORY;
                             if (SUCCEEDED(ghr)) {
-                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                 if (sp) refs.hold(sp, release_com_safe);
                                 hr = guest_dex_invoke(dex, pid, 0, cf, &dp, want_res ? out : nullptr, &ei, sp);
                                 if (hr == DISP_E_EXCEPTION_) guest_deferred_fill_in(&ei);
@@ -22048,7 +22048,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                 DISPPARAMS dp = {}; dp.rgvarg = rev.empty() ? nullptr : rev.data(); dp.cArgs = (UINT)rev.size();
                                 EXCEPINFO ei = {};
                                 WORD cf = (want_res && !args.empty()) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
-                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                 if (sp) refs.hold(sp, release_com_safe);
                                 hr = guest_dex_invoke(wdex, pid, 0, cf, &dp, want_res ? out : nullptr, &ei, sp);
                                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
@@ -22264,7 +22264,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         HRESULT ghr = bn ? guest_dex_get_id(wdex, bn, script_host_grfdex(st, 0x5u), &pid) : E_OUTOFMEMORY;
                         if (SUCCEEDED(ghr)) {
                             DISPPARAMS dp = {}; EXCEPINFO ei = {};
-                            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                            auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                             if (sp) refs.hold(sp, release_com_safe);
                             HRESULT ihr = guest_dex_invoke(wdex, pid, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, sp);
                             if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
@@ -24371,7 +24371,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             BSTR pn = alloc_bstr(pnm); DISPID pid = -1;
                             if (pn) refs.hold(pn, free_bstr_safe);
                             if (pn && SUCCEEDED(guest_dex_get_id(dex, pn, script_host_grfdex(st, 0x8u), &pid))) {
-                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                 if (sp) refs.hold(sp, release_com_safe);
                                 hr = guest_dex_invoke(dex, pid, 0, pf, &dp, nullptr, ei, sp);
                             }
@@ -24548,7 +24548,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                     BSTR pn = alloc_bstr(prop_e); DISPID pid = -1;
                                     if (pn) refs.hold(pn, free_bstr_safe);
                                     if (pn && SUCCEEDED(guest_dex_get_id(dex, pn, script_host_grfdex(st, 0x8u), &pid))) {
-                                        auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                        auto *sp = new (std::nothrow) ScriptCallerSP(st, script_has_caller(), script_ext_caller());
                                         if (sp) refs.hold(sp, release_com_safe);
                                         hr = guest_dex_invoke(dex, pid, 0, pf, &dp, nullptr, &ei, sp);
                                         if (hr == DISP_E_MEMBERNOTFOUND)

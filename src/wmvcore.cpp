@@ -27,6 +27,7 @@
 #include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_box.h"
+#include "util/fiber_tls.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
@@ -4421,8 +4422,8 @@ struct AsyncState {
         {
             RpcWorker *w = (RpcWorker *)p;
             tt::UnwindUndo worker_guard(w, entry_unwound, /*at_end=*/true);
-            tt::UnwindUndo tl_guard(w, [](void *) { AsyncState::tl_state = nullptr; }, /*at_end=*/false);
-            AsyncState::tl_state = w->owner;
+            tt::UnwindUndo tl_guard(w, [](void *) { AsyncState::tl_state.set(nullptr); }, /*at_end=*/false);
+            AsyncState::tl_state.set(w->owner);
             for (;;) {
                 RpcJobBase *j = nullptr;
                 {
@@ -4458,7 +4459,7 @@ struct AsyncState {
                 if (drop_now) RpcJobBase::drain_retired();
             }
             tl_guard.end();
-            AsyncState::tl_state = nullptr;
+            AsyncState::tl_state.set(nullptr);
         }
         bool start(AsyncState *o)
         {
@@ -4900,7 +4901,7 @@ struct AsyncState {
         AsyncState *s = (AsyncState *)p;
         if (!s || tt_unwind_ending) return;
         tt::UnwindUndo retry(s, thread_unwind_guest, /*at_end=*/false);
-        tl_state = nullptr;
+        tl_state.set(nullptr);
         s->stop_out_workers();
         {
             auto do_close = [s]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
@@ -4927,13 +4928,13 @@ struct AsyncState {
         AsyncState *s = (AsyncState *)p;
         tt::UnwindUndo host_guard(s, thread_end_host, /*at_end=*/true);
         tt::UnwindUndo guest_guard(s, thread_unwind_guest, /*at_end=*/false);
-        tl_state = s;
+        tl_state.set(s);
         s->run();
         bool last = false;
         {
             tt::ScopedLock l(s->lock);
             tt::NoStop ns;
-            tl_state = nullptr;
+            tl_state.set(nullptr);
             guest_guard.end();
             host_guard.end();
             s->thread = s->closing = false;
@@ -4942,9 +4943,9 @@ struct AsyncState {
         }
         if (last) delete s;
     }
-    static __thread AsyncState *tl_state;   /* the delivery thread's reader (calls from callbacks) */
+    static tt::FiberVal<AsyncState *> tl_state;   /* the delivery fiber's reader (calls from callbacks) */
 };
-__thread AsyncState *AsyncState::tl_state;
+tt::FiberVal<AsyncState *> AsyncState::tl_state;
 static AsyncState::RpcJobBase *g_retired_wmv_rpc_jobs = nullptr;
 static void wmv_drain_retired_rpc_jobs() { AsyncState::RpcJobBase::drain_retired(); }
 TT_RETIRE_DRAIN_HOOK(g_wmv_rpc_job_drain_hook, wmv_drain_retired_rpc_jobs)
@@ -5307,7 +5308,7 @@ public:
         {
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
-            if (st_->opening || (st_->thread && (!st_->closing || AsyncState::tl_state == st_))) return E_UNEXPECTED_;
+            if (st_->opening || (st_->thread && (!st_->closing || AsyncState::tl_state.get() == st_))) return E_UNEXPECTED_;
             while (st_->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st_->cond, &st_->lock);
             if (st_->opening || st_->thread) return E_UNEXPECTED_;
             st_->opening = true;
@@ -5470,7 +5471,7 @@ public:
                 else st->close_pending = true;
                 pthread_cond_broadcast(&st->cond);
             }
-            if (AsyncState::tl_state != st) while (st->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st->cond, &st->lock);
+            if (AsyncState::tl_state.get() != st) while (st->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st->cond, &st->lock);
         }
         st->unref();
         return again ? NS_E_INVALID_REQUEST : S_OK;

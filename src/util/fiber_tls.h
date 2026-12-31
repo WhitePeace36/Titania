@@ -39,10 +39,9 @@ class FiberVal {
     }
 
 public:
-    __attribute__((always_inline)) T get() const
+    __attribute__((always_inline)) T get_from(const tt_fiber_tls *t) const
     {
         uint32_t k = __atomic_load_n(&key_, __ATOMIC_ACQUIRE);
-        tt_fiber_tls *t = tt_cur_fiber_tls;
         if (__builtin_expect(k != 0 && t != nullptr && (k - 1u) < t->cap, 1)) {
             T v{};
             memcpy(&v, &t->slots[k - 1u].val, sizeof(T));
@@ -50,6 +49,8 @@ public:
         }
         return T{};
     }
+
+    __attribute__((always_inline)) T get() const { return get_from(tt_cur_fiber_tls); }
 
     __attribute__((always_inline)) bool set(T v)
     {
@@ -95,14 +96,15 @@ class FiberObj {
     }
 
 public:
-    __attribute__((always_inline)) T *peek() const
+    __attribute__((always_inline)) T *peek_from(const tt_fiber_tls *t) const
     {
         uint32_t k = __atomic_load_n(&key_, __ATOMIC_ACQUIRE);
-        tt_fiber_tls *t = tt_cur_fiber_tls;
         if (__builtin_expect(k != 0 && t != nullptr && (k - 1u) < t->cap, 1))
             return static_cast<T *>((void *)t->slots[k - 1u].val);
         return nullptr;
     }
+
+    __attribute__((always_inline)) T *peek() const { return peek_from(tt_cur_fiber_tls); }
 
     __attribute__((always_inline)) T *get()
     {

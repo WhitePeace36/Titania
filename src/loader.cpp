@@ -26,6 +26,7 @@
 #include "util/x64_thunk.h"
 #include "util/win_id.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/diag_ring.h"
 #include "util/guest_copy.h"
 #include "util/stack_room.h"
@@ -8220,8 +8221,8 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
  * WindowsDesktop runtime's directory) did not find D3DCompiler_47_cor3.dll beside it (review N3). */
 __thread const char *tt_loader::load_dir;
 __thread DWORD tt_loader::load_flags;
-static __thread const char *explicit_search_path;
-const char *tt_loader_swap_explicit_path(const char *p) { const char *old = explicit_search_path; explicit_search_path = p; return old; }
+static tt::FiberVal<const char *> explicit_search_path;
+const char *tt_loader_swap_explicit_path(const char *p) { const char *old = explicit_search_path.get(); explicit_search_path.set(p); return old; }
 /* system: a path into the system directory; only where Titania keeps what Windows has there (TITANIA_DLL_PATH,
  * its own and Proton's DXVK etc., the prefix's system directory), never load_dir or the program's directories, and
  * whatever the LoadLibraryEx flags */
@@ -8281,8 +8282,9 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         }
         return true;
     };
-    if (!system && explicit_search_path && *explicit_search_path) {
-        char *copy = strdup(explicit_search_path), *save = NULL;
+    const char *exp_path = explicit_search_path.get();
+    if (!system && exp_path && *exp_path) {
+        char *copy = strdup(exp_path), *save = NULL;
         for (char *d = strtok_r(copy, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
             if (!*d) continue;
             char *u = !strcmp(d, ".") ? strdup(".") : tt_win_to_unix(d);
@@ -8914,7 +8916,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     }
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
     bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
-    bool restrict_rel = rel_subpath && ((explicit_search_path && *explicit_search_path) ||
+    const char *exp_path = explicit_search_path.get();
+    bool restrict_rel = rel_subpath && ((exp_path && *exp_path) ||
                         (load_flags & 0x1f00) || (!(load_flags & 8) && (tt_default_dll_dirs() & 0x1e00)));
     std::string full_name;   /* a relative path becomes a full one here, once: the file and the module's name come from the same */
     if (by_path && !restrict_rel && name[0] != '\\' && name[0] != '/' && (rel_subpath || (name[2] != '\\' && name[2] != '/'))) {
@@ -9466,7 +9469,7 @@ struct FwdAttachGuard {
 
 /* the module a chain of forwarders started at (a -> b.f -> c.g): it holds every target of the chain, b holds no
  * reference to c (Windows: freeing a unloads a, then c, then b; bug: b held c, so c went last) */
-static __thread tt_module *fwd_owner;
+static tt::FiberVal<tt_module *> fwd_owner;
 __thread bool tt_fwd_loop_err;
 struct fwd_visit {
     tt_module *m;
@@ -9474,11 +9477,12 @@ struct fwd_visit {
     WORD ord;
     const fwd_visit *prev;
 };
-static __thread const fwd_visit *fwd_visited;
+static tt::FiberVal<const fwd_visit *> fwd_visited;
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
     if (tt_stack_ends(65536)) { tt_fwd_loop_err = true; return NULL; }
-    tt_module *const owner = depth && fwd_owner ? fwd_owner : m;
+    tt_module *cur_owner = fwd_owner.get();
+    tt_module *const owner = depth && cur_owner ? cur_owner : m;
     const char *orig_dll = dll;
     bool from_apiset = false;
     char apiset_lname[128];
@@ -9519,23 +9523,27 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
         }
     }
     if (!t) return NULL;
-    for (const fwd_visit *v = fwd_visited; v; v = v->prev) {
+    for (const fwd_visit *v = fwd_visited.get(); v; v = v->prev) {
         if (v->m == t && ((name && v->name && !strcmp(v->name, name)) || (!name && !v->name && v->ord == ordinal))) {
             tt_fwd_loop_err = true;
             return NULL;
         }
     }
-    tt::UnwindUndo fwd_u([]() -> void * { return const_cast<fwd_visit *>(fwd_visited); },
-                         [](void *p) { fwd_visited = static_cast<const fwd_visit *>(p); }, false, true);
-    fwd_visit cur{ t, name, ordinal, fwd_visited };
-    fwd_visited = &cur;
-    tt_module *prev = fwd_owner;
-    fwd_owner = owner;
+    fwd_visit cur{ t, name, ordinal, nullptr };
+    tt::UnwindUndo fwd_u([&]() -> void * { cur.prev = fwd_visited.get(); return const_cast<fwd_visit *>(cur.prev); },
+                         [](void *p) { fwd_visited.set(static_cast<const fwd_visit *>(p)); }, false, true);
+    if (!fwd_visited.set(&cur)) { fwd_u.end(); return NULL; }
+    tt_module *prev = nullptr;
+    tt::UnwindUndo owner_u([&]() -> void * { prev = fwd_owner.get(); return prev; },
+                           [](void *p) { fwd_owner.set(static_cast<tt_module *>(p)); }, false, true);
+    fwd_owner.set(owner);
     void *r = find_export(t, name, ordinal, depth + 1);
-    fwd_owner = prev;
+    owner_u.back();
+    owner_u.end();
+    fwd_owner.set(prev);
     fwd_u.back();
     fwd_u.end();
-    fwd_visited = cur.prev;
+    fwd_visited.set(cur.prev);
     return r;
 }
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)

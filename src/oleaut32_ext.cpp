@@ -5248,39 +5248,44 @@ ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
     case VT_VOID: base_size = 0; base_align = 0; break;
     case VT_USERDEFINED: {
         struct LayoutFrame { const void *view; HREFTYPE href; LayoutFrame *prev; };
-        static __thread LayoutFrame *g_layout_top = nullptr;
+        static tt::FiberVal<LayoutFrame *> g_layout_top;
         if (view && !tt_stack_ends(65536)) {
             tt_undo_left();
             bool cyclic = false;
-            for (LayoutFrame *f = g_layout_top; f; f = f->prev) {
+            for (LayoutFrame *f = g_layout_top.get(); f; f = f->prev) {
                 if (f->view == view && f->href == cur->hreftype) { cyclic = true; break; }
             }
             if (!cyclic) {
-                LayoutFrame frame{ view, cur->hreftype, g_layout_top };
-                tt::UnwindUndo frame_undo(frame.prev, [](void *p) { g_layout_top = static_cast<LayoutFrame *>(p); });
-                g_layout_top = &frame;
-                ITypeInfo *ref = nullptr;
-                if (view->GetRefTypeInfo(cur->hreftype, &ref) >= 0 && ref) {
-                    tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
-                    if (tt_probe_com_slots(ref, { 3, 19 })) {
-                        TYPEATTR *ra = nullptr;
-                        HRESULT ghr;
-                        { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
-                        if (ghr >= 0 && ra) {
-                            TYPEATTR ra_copy{};
-                            if (tt_probe_peek_copy(&ra_copy, ra, sizeof(ra_copy))) {
-                                base_size = ra_copy.cbSizeInstance;
-                                base_align = ra_copy.cbAlignment;
+                LayoutFrame frame{ view, cur->hreftype, nullptr };
+                tt::UnwindUndo frame_undo(
+                    [&] { return (void *)(frame.prev = g_layout_top.get()); },
+                    [](void *p) { g_layout_top.set(static_cast<LayoutFrame *>(p)); });
+                if (g_layout_top.set(&frame)) {
+                    ITypeInfo *ref = nullptr;
+                    if (view->GetRefTypeInfo(cur->hreftype, &ref) >= 0 && ref) {
+                        tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
+                        if (tt_probe_com_slots(ref, { 3, 19 })) {
+                            TYPEATTR *ra = nullptr;
+                            HRESULT ghr;
+                            { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
+                            if (ghr >= 0 && ra) {
+                                TYPEATTR ra_copy{};
+                                if (tt_probe_peek_copy(&ra_copy, ra, sizeof(ra_copy))) {
+                                    base_size = ra_copy.cbSizeInstance;
+                                    base_align = ra_copy.cbAlignment;
+                                }
+                                { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                             }
-                            { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                         }
+                        ref_undo.end();
+                        tt::com_release_safe(ref);
                     }
-                    ref_undo.end();
-                    tt::com_release_safe(ref);
+                    frame_undo.back();
+                    frame_undo.end();
+                    g_layout_top.set(frame.prev);
+                } else {
+                    frame_undo.end();
                 }
-                frame_undo.back();
-                frame_undo.end();
-                g_layout_top = frame.prev;
             }
         }
         break;

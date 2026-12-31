@@ -57,7 +57,7 @@ typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
 typedef LONG (WINAPI *close_t)(HKEY_);
 static LONG close_key(HKEY_ h) { return api<close_t>("advapi32", "RegCloseKey")(h); }
 
-__thread int machine_writes;
+tt::FiberVal<int> machine_writes;
 
 bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view)
 {

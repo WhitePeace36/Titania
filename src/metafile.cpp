@@ -21,6 +21,7 @@
 #include "gdi.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
+#include "util/fiber_tls.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/host_io.h"
@@ -2000,7 +2001,7 @@ struct emf_play_state {
     std::vector<emf_map_state> saved;
     emf_play_state *prev = nullptr;
 };
-thread_local emf_play_state *emf_cur = nullptr;
+static tt::FiberVal<emf_play_state *> emf_cur;
 
 XFORM_ emf_page_xform(const emf_map_state &s)
 {
@@ -2290,6 +2291,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
 {
     if (!recp || !tt_mem_readable(recp, 8)) return FALSE;
     tt_undo_left();   /* emf_cur of a play that a jump left */
+    emf_play_state *const cur_emf = emf_cur.get();
     const gdi_fns &g = fns();
     const uint8_t *rec = (const uint8_t *)recp;
     DWORD type = get32(rec), size = get32(rec + 4);
@@ -2309,50 +2311,50 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 19: g.SetPolyFillMode(h, L(0)); break;
     case 21: g.SetStretchBltMode(h, L(0)); break;
     case 17: {
-        if (emf_cur && emf_cur->hdc == h) {
-            if (!emf_set_mapmode(*emf_cur, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; }
-            emf_apply_xform(h, *emf_cur);
+        if (cur_emf && cur_emf->hdc == h) {
+            if (!emf_set_mapmode(*cur_emf, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; }
+            emf_apply_xform(h, *cur_emf);
         } else if (!g.SetMapMode(h, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; }
         break;
     }
     case 22: g.SetTextAlign(h, (UINT)L(0)); break;
     case 16: g.SetMapperFlags(h, (DWORD)L(0)); break;
     case 33:
-        if (emf_cur && emf_cur->hdc == h) emf_cur->saved.push_back(emf_cur->cur);
+        if (cur_emf && cur_emf->hdc == h) cur_emf->saved.push_back(cur_emf->cur);
         g.SaveDC(h);
         break;
     case 34: {
         int lv = L(0);
-        if (emf_cur && emf_cur->hdc == h && !emf_cur->saved.empty()) {
-            int n = (int)emf_cur->saved.size();
+        if (cur_emf && cur_emf->hdc == h && !cur_emf->saved.empty()) {
+            int n = (int)cur_emf->saved.size();
             int target = lv < 0 ? n + lv : lv - 1;
             if (target >= 0 && target < n) {
-                emf_cur->cur = emf_cur->saved[(size_t)target];
-                emf_cur->saved.resize((size_t)target);
+                cur_emf->cur = cur_emf->saved[(size_t)target];
+                cur_emf->saved.resize((size_t)target);
             }
         }
         g.RestoreDC(h, lv);
-        if (emf_cur && emf_cur->hdc == h) emf_apply_xform(h, *emf_cur);
+        if (cur_emf && cur_emf->hdc == h) emf_apply_xform(h, *cur_emf);
         break;
     }
     case 24: g.SetTextColor(h, (COLORREF)L(0)); break;
     case 25: g.SetBkColor(h, (COLORREF)L(0)); break;
     case 10:
-        if (emf_cur && emf_cur->hdc == h) { emf_cur->cur.wnd_org = { L(0), L(1) }; emf_apply_xform(h, *emf_cur); }
+        if (cur_emf && cur_emf->hdc == h) { cur_emf->cur.wnd_org = { L(0), L(1) }; emf_apply_xform(h, *cur_emf); }
         else g.SetWindowOrgEx(h, L(0), L(1), nullptr);
         break;
     case 9:
-        if (emf_cur && emf_cur->hdc == h) {
-            if (emf_cur->cur.mapmode >= 7 && L(0) && L(1)) { emf_cur->cur.wnd_ext = { L(0), L(1) }; emf_fix_isotropic(emf_cur->cur); emf_apply_xform(h, *emf_cur); }
+        if (cur_emf && cur_emf->hdc == h) {
+            if (cur_emf->cur.mapmode >= 7 && L(0) && L(1)) { cur_emf->cur.wnd_ext = { L(0), L(1) }; emf_fix_isotropic(cur_emf->cur); emf_apply_xform(h, *cur_emf); }
         } else g.SetWindowExtEx(h, L(0), L(1), nullptr);
         break;
     case 12:
-        if (emf_cur && emf_cur->hdc == h) { emf_cur->cur.vp_org = { L(0), L(1) }; emf_apply_xform(h, *emf_cur); }
+        if (cur_emf && cur_emf->hdc == h) { cur_emf->cur.vp_org = { L(0), L(1) }; emf_apply_xform(h, *cur_emf); }
         else g.SetViewportOrgEx(h, L(0), L(1), nullptr);
         break;
     case 11:
-        if (emf_cur && emf_cur->hdc == h) {
-            if (emf_cur->cur.mapmode >= 7 && L(0) && L(1)) { emf_cur->cur.vp_ext = { L(0), L(1) }; emf_fix_isotropic(emf_cur->cur); emf_apply_xform(h, *emf_cur); }
+        if (cur_emf && cur_emf->hdc == h) {
+            if (cur_emf->cur.mapmode >= 7 && L(0) && L(1)) { cur_emf->cur.vp_ext = { L(0), L(1) }; emf_fix_isotropic(cur_emf->cur); emf_apply_xform(h, *cur_emf); }
         } else g.SetViewportExtEx(h, L(0), L(1), nullptr);
         break;
     case 13: g.SetBrushOrgEx(h, L(0), L(1), nullptr); break;
@@ -2385,7 +2387,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         uint32_t cb = (uint32_t)L(0); int mode = L(1);
         if (cb == 0) { g.ExtSelectClipRgn(h, nullptr, mode); break; }
         if ((uint64_t)16u + cb > size) return FALSE;
-        const XFORM_ *xf = (emf_cur && emf_cur->hdc == h) ? &emf_cur->init_xf : nullptr;
+        const XFORM_ *xf = (cur_emf && cur_emf->hdc == h) ? &cur_emf->init_xf : nullptr;
         HGDIOBJ rgn = g.ExtCreateRegion(xf, cb, p + 8);
         if (rgn) { g.ExtSelectClipRgn(h, rgn, mode); g.DeleteObject(rgn); }
         break;
@@ -2514,24 +2516,24 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 35: case 36: {   /* SETWORLDTRANSFORM / MODIFYWORLDTRANSFORM: relative to the playback's own mapping */
         if (size < 8 + sizeof(XFORM_) || (type == 36 && np < 7)) return FALSE;
         XFORM_ x; memcpy(&x, p, sizeof x);
-        if (emf_cur && emf_cur->hdc == h) {
+        if (cur_emf && cur_emf->hdc == h) {
             if (type == 35) {
-                emf_cur->cur.world = x;
-                emf_apply_xform(h, *emf_cur);
+                cur_emf->cur.world = x;
+                emf_apply_xform(h, *cur_emf);
             } else {
                 DWORD mode = (DWORD)L(6);
                 if (mode == 1 /* MWT_IDENTITY */) {
-                    emf_cur->cur.world = { 1, 0, 0, 1, 0, 0 };
-                    emf_apply_xform(h, *emf_cur);
+                    cur_emf->cur.world = { 1, 0, 0, 1, 0, 0 };
+                    emf_apply_xform(h, *cur_emf);
                 } else if (mode == 2 /* MWT_LEFTMULTIPLY */) {
-                    XFORM_ r; g.CombineTransform(&r, &x, &emf_cur->cur.world); emf_cur->cur.world = r;
+                    XFORM_ r; g.CombineTransform(&r, &x, &cur_emf->cur.world); cur_emf->cur.world = r;
                     g.ModifyWorldTransform(h, &x, 2);
                 } else if (mode == 3 /* MWT_RIGHTMULTIPLY */) {
-                    XFORM_ r; g.CombineTransform(&r, &emf_cur->cur.world, &x); emf_cur->cur.world = r;
-                    emf_apply_xform(h, *emf_cur);
+                    XFORM_ r; g.CombineTransform(&r, &cur_emf->cur.world, &x); cur_emf->cur.world = r;
+                    emf_apply_xform(h, *cur_emf);
                 } else if (mode == 4 /* MWT_SET */) {
-                    emf_cur->cur.world = x;
-                    emf_apply_xform(h, *emf_cur);
+                    cur_emf->cur.world = x;
+                    emf_apply_xform(h, *cur_emf);
                 }
             }
         } else {
@@ -2761,8 +2763,9 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     BOOL ok = TRUE;
     {
         tt::UnwindUndo state_undo(s, emf_enum_unwind);
-        tt::UnwindUndo cur_unwind([&] { return (void *)(s->st.prev = emf_cur); }, [](void *p) { emf_cur = (emf_play_state *)p; });
-        if (s->pushed) emf_cur = &s->st;
+        tt::UnwindUndo cur_unwind([&] { return (void *)(s->st.prev = emf_cur.get()); }, [](void *p) { emf_cur.set((emf_play_state *)p); });
+        bool pushed_cur = s->pushed && emf_cur.set(&s->st);
+        if (!pushed_cur) cur_unwind.end();
         for (size_t off = 0; s->d_len - off >= 8; ) {
             DWORD sz = get32(&s->d[off + 4]);
             if (sz < 8 || sz > s->d_len - off) break;
@@ -2772,9 +2775,9 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
             if (get32(&s->d[off]) == 14) break;
             off += sz;
         }
+        if (pushed_cur) { cur_unwind.back(); emf_cur.set(s->st.prev); cur_unwind.end(); }
     }
     dc_playing(h, -1);
-    if (s->pushed) emf_cur = s->st.prev;
     if (h) { g.RestoreDC(h, s->saved); s->restored = true; }
     emf_enum_unwind(s);
     return ok;

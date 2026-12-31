@@ -23,6 +23,7 @@
 #include "cab.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
+#include "util/fiber_tls.h"
 #include "util/com_box.h"
 #include "util/com_alloc.h"
 #include "util/crc32.h"
@@ -2801,11 +2802,13 @@ struct WimEnumState {
     u16str filter;
     WimEnumFileCtx ctx{ nullptr };
 };
-static thread_local std::vector<const WimEnumFileCtx *> tls_wim_enum_ctxs;
+static tt::FiberObj<std::vector<const WimEnumFileCtx *>> tls_wim_enum_ctxs;
 static void wim_enum_ctx_undo(void *p)
 {
-    auto it = std::find(tls_wim_enum_ctxs.rbegin(), tls_wim_enum_ctxs.rend(), static_cast<const WimEnumFileCtx *>(p));
-    if (it != tls_wim_enum_ctxs.rend()) tls_wim_enum_ctxs.erase(std::next(it).base());
+    auto *v = tls_wim_enum_ctxs.peek();
+    if (!v) return;
+    auto it = std::find(v->rbegin(), v->rend(), static_cast<const WimEnumFileCtx *>(p));
+    if (it != v->rend()) v->erase(std::next(it).base());
 }
 static void wim_enum_state_undo(void *p)
 {
@@ -2840,12 +2843,16 @@ static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb,
     if (enum_file) {
         /* Win11 PWIM_ENUM_FILE is an opaque handle passed into WIMEnumImageFilesCallback. */
         const WimEnumFileCtx *found = nullptr;
-        for (const WimEnumFileCtx *p : tls_wim_enum_ctxs) {
-            if (p == enum_file) { found = p; break; }
+        if (auto *v = tls_wim_enum_ctxs.peek()) {
+            for (const WimEnumFileCtx *p : *v) {
+                if (p == enum_file) { found = p; break; }
+            }
         }
         if (!found) { delete st; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         st->filter = *found->rel_path;
     }
+    auto *ctxs = tls_wim_enum_ctxs.get();
+    if (!ctxs) { delete st; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo state_undo(st, wim_enum_state_undo);
     /* Win11 WIMEnumImageFilesCallback: HRESULT CALLBACK cb(PWIM_FIND_DATA, PWIM_ENUM_FILE, PVOID). */
     typedef LONG (WINAPI *enum_cb_t)(WIM_FIND_DATA_ *, void *, void *);
@@ -2859,7 +2866,13 @@ static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb,
         WIM_FIND_DATA_ fd{};
         wim_fill_find_data(e, fd);
         st->ctx.rel_path = &e.rel_path;
-        tls_wim_enum_ctxs.push_back(&st->ctx);
+        if (!tt::try_vec_grow(*ctxs, ctxs->size() + 1u)) {
+            state_undo.end();
+            delete st;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        ctxs->push_back(&st->ctx);
         LONG hr;
         { tt::AppCall app; hr = ((enum_cb_t)cb)(&fd, &st->ctx, data); }
         state_undo.back();
