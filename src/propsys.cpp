@@ -523,8 +523,6 @@ struct DEC {
 };
 static_assert(sizeof(DEC) == 16, "DECIMAL size");
 
-template <class F> F lookup_api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
 void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 
@@ -555,97 +553,109 @@ HRESULT var_clear(void *v) { return tt_VariantClear((VARIANT *)v); }
 
 HRESULT var_copy_ind(void *dst, const void *src) { return tt_VariantCopyInd((VARIANT *)dst, (const VARIANT *)src); }
 
-HRESULT var_change_type(void *dst, const void *src, USHORT flags, USHORT vt)
+WINAPI TT_NOSP HRESULT var_change_type(void *dst, const void *src, USHORT flags, USHORT vt)
 {
     typedef HRESULT (WINAPI *fn_t)(void *, const void *, USHORT, USHORT);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "VariantChangeType");
-    return fn(dst, src, flags, vt);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "VariantChangeType");
+    return fn ? fn(dst, src, flags, vt) : E_FAIL_;
 }
 
-void *sa_create_vector(USHORT vt, LONG lbound, ULONG count)
+WINAPI TT_NOSP void *sa_create_vector(USHORT vt, LONG lbound, ULONG count)
 {
     typedef void *(WINAPI *fn_t)(USHORT, LONG, ULONG);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayCreateVector");
-    return fn(vt, lbound, count);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayCreateVector");
+    return fn ? fn(vt, lbound, count) : nullptr;
 }
 
-HRESULT sa_access(void *psa, void **data)
+WINAPI TT_NOSP HRESULT sa_access(void *psa, void **data)
 {
     typedef HRESULT (WINAPI *fn_t)(void *, void **);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayAccessData");
-    return fn(psa, data);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayAccessData");
+    return fn ? fn(psa, data) : E_FAIL_;
 }
 
-HRESULT sa_unaccess(void *psa)
+WINAPI TT_NOSP HRESULT sa_unaccess(void *psa)
 {
     typedef HRESULT (WINAPI *fn_t)(void *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayUnaccessData");
-    return fn(psa);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayUnaccessData");
+    return fn ? fn(psa) : E_FAIL_;
 }
 
-HRESULT sa_destroy(void *psa)
+WINAPI TT_NOSP HRESULT sa_destroy(void *psa)
 {
     typedef HRESULT (WINAPI *fn_t)(void *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayDestroy");
-    return fn(psa);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayDestroy");
+    return fn ? fn(psa) : E_FAIL_;
 }
 
-UINT sa_get_dim(void *psa)
+WINAPI TT_NOSP UINT sa_get_dim(void *psa)
 {
     typedef UINT (WINAPI *fn_t)(void *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayGetDim");
-    return fn(psa);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayGetDim");
+    return fn ? fn(psa) : 0;
 }
 
-UINT sa_get_elemsize(void *psa)
+WINAPI TT_NOSP UINT sa_get_elemsize(void *psa)
 {
     typedef UINT (WINAPI *fn_t)(void *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayGetElemsize");
-    return fn(psa);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayGetElemsize");
+    return fn ? fn(psa) : 0;
 }
 
-HRESULT sa_get_lbound(void *psa, UINT dim, LONG *out)
+WINAPI TT_NOSP HRESULT sa_get_lbound(void *psa, UINT dim, LONG *out)
 {
     typedef HRESULT (WINAPI *fn_t)(void *, UINT, LONG *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayGetLBound");
-    return fn(psa, dim, out);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayGetLBound");
+    return fn ? fn(psa, dim, out) : E_FAIL_;
 }
 
-HRESULT sa_get_ubound(void *psa, UINT dim, LONG *out)
+WINAPI TT_NOSP HRESULT sa_get_ubound(void *psa, UINT dim, LONG *out)
 {
     typedef HRESULT (WINAPI *fn_t)(void *, UINT, LONG *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayGetUBound");
-    return fn(psa, dim, out);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayGetUBound");
+    return fn ? fn(psa, dim, out) : E_FAIL_;
 }
 
-HRESULT sa_copy(void *psa, void **out)
+WINAPI TT_NOSP HRESULT sa_copy(void *psa, void **out)
 {
     typedef HRESULT (WINAPI *fn_t)(void *, void **);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SafeArrayCopy");
-    return fn(psa, out);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "oleaut32", "SafeArrayCopy");
+    return fn ? fn(psa, out) : E_FAIL_;
 }
 
 struct SYSTEMTIME_ps { WORD y, m, dow, d, hh, mm, ss, ms; };
 
-bool ft_to_date(const FILETIME_ps *ft, double *out)
+WINAPI TT_NOSP bool ft_to_date(const FILETIME_ps *ft, double *out)
 {
     typedef BOOL (WINAPI *ft2st_t)(const FILETIME_ps *, SYSTEMTIME_ps *);
     typedef INT (WINAPI *st2vt_t)(const SYSTEMTIME_ps *, double *);
-    static const ft2st_t ft2st = lookup_api<ft2st_t>("kernel32", "FileTimeToSystemTime");
-    static const st2vt_t st2vt = lookup_api<st2vt_t>("oleaut32", "SystemTimeToVariantTime");
+    static void *ft2st_slot, *st2vt_slot;
+    auto ft2st = (ft2st_t)tt_cached_builtin(&ft2st_slot, "kernel32", "FileTimeToSystemTime");
+    auto st2vt = (st2vt_t)tt_cached_builtin(&st2vt_slot, "oleaut32", "SystemTimeToVariantTime");
     SYSTEMTIME_ps st = {};
-    if (!ft2st(ft, &st)) return false;
+    if (!ft2st || !st2vt || !ft2st(ft, &st)) return false;
     return st2vt(&st, out) != 0;
 }
 
-bool date_to_ft(double d, FILETIME_ps *out)
+WINAPI TT_NOSP bool date_to_ft(double d, FILETIME_ps *out)
 {
     typedef INT (WINAPI *vt2st_t)(double, SYSTEMTIME_ps *);
     typedef BOOL (WINAPI *st2ft_t)(const SYSTEMTIME_ps *, FILETIME_ps *);
-    static const vt2st_t vt2st = lookup_api<vt2st_t>("oleaut32", "VariantTimeToSystemTime");
-    static const st2ft_t st2ft = lookup_api<st2ft_t>("kernel32", "SystemTimeToFileTime");
+    static void *vt2st_slot, *st2ft_slot;
+    auto vt2st = (vt2st_t)tt_cached_builtin(&vt2st_slot, "oleaut32", "VariantTimeToSystemTime");
+    auto st2ft = (st2ft_t)tt_cached_builtin(&st2ft_slot, "kernel32", "SystemTimeToFileTime");
     SYSTEMTIME_ps st = {};
-    if (!vt2st(d, &st)) return false;
+    if (!vt2st || !st2ft || !vt2st(d, &st)) return false;
     return st2ft(&st, out) != 0;
 }
 
@@ -2213,7 +2223,8 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
     case VT_FILETIME_: {
         struct SYSTIME_ { WORD y, m, dow, d, hh, mm, ss, ms; } st = {};
         typedef BOOL (WINAPI *ft2st_t)(const void *, void *);
-        static const ft2st_t fn = lookup_api<ft2st_t>("kernel32", "FileTimeToSystemTime");
+        static void *slot;
+        auto fn = (ft2st_t)tt_cached_builtin(&slot, "kernel32", "FileTimeToSystemTime");
         if (!fn || !fn(&v.uhVal, &st)) { *ok = false; return {}; }
         snprintf(buf, sizeof buf, "%04u/%02u/%02u:%02u:%02u:%02u.%03u",
                  st.y, st.m, st.d, st.hh, st.mm, st.ss, st.ms);
@@ -2222,7 +2233,8 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
     case VT_DATE: {
         struct SYSTIME_ { WORD y, m, dow, d, hh, mm, ss, ms; } st = {};
         typedef INT (WINAPI *vt2st_t)(double, void *);
-        static const vt2st_t fn = lookup_api<vt2st_t>("oleaut32", "VariantTimeToSystemTime");
+        static void *slot;
+        auto fn = (vt2st_t)tt_cached_builtin(&slot, "oleaut32", "VariantTimeToSystemTime");
         if (!fn || !fn(v.dblVal, &st)) { *ok = false; return {}; }
         snprintf(buf, sizeof buf, "%04u/%02u/%02u:%02u:%02u:%02u.%03u",
                  st.y, st.m, st.d, st.hh, st.mm, st.ss, st.ms);
@@ -2269,8 +2281,10 @@ int cmp_wstr_flags(const WCHAR *a, const WCHAR *b, int flags)
     if (!b) b = (const WCHAR *)u"";
     if (flags & PVCF_DIGITSASNUMBERS_CASESENSITIVE_) return wcscmp_logical(a, b, true);
     if (flags & PVCF_USESTRCMP_) {   /* StrCmp sorts as the locale does ("hello" before "Hello"), StrCmpC by code */
-        static const auto cmp = lookup_api<int (WINAPI *)(const WCHAR *, const WCHAR *)>("shlwapi", "StrCmpW");
-        return cmp(a, b);
+        typedef int (WINAPI *cmp_t)(const WCHAR *, const WCHAR *);
+        static void *slot;
+        auto cmp = (cmp_t)tt_cached_builtin(&slot, "shlwapi", "StrCmpW");
+        return cmp ? cmp(a, b) : wcscmp_w(a, b);
     }
     if (flags & PVCF_USESTRCMPC_) return wcscmp_w(a, b);
     if (flags & (PVCF_USESTRCMPI_ | PVCF_USESTRCMPIC_)) return wcsicmp_w(a, b);
@@ -3121,49 +3135,52 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
     return DISP_E_TYPEMISMATCH_;
 }
 
-static WINAPI HRESULT tt_PropVariantToInt16(const PROPVARIANT *p, SHORT *out)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToInt16(const PROPVARIANT *p, SHORT *out)
 {
     if (!p || !out) return E_INVALIDARG_;
     SHORT z = 0;
     if (!tt_mem_readable(p, sizeof(PV)) || !tt_poke_copy(out, &z, sizeof z)) return E_POINTER_;
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, LONGLONG *);
-    static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToInt64");
+    static void *slot;
+    auto to64 = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToInt64");
     LONGLONG v = 0;
-    HRESULT hr = to64(p, &v);
+    HRESULT hr = to64 ? to64(p, &v) : E_FAIL_;
     if (hr < 0) return hr;
     if (v < -32768LL || v > 32767LL) return HRESULT_ARITH_OVERFLOW_;
     SHORT sv = (SHORT)v;
     return tt_poke_copy(out, &sv, sizeof sv) ? S_OK : E_POINTER_;
 }
 
-static WINAPI HRESULT tt_PropVariantToUInt16(const PROPVARIANT *p, USHORT *out)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToUInt16(const PROPVARIANT *p, USHORT *out)
 {
     if (!p || !out) return E_INVALIDARG_;
     USHORT z = 0;
     if (!tt_mem_readable(p, sizeof(PV)) || !tt_poke_copy(out, &z, sizeof z)) return E_POINTER_;
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONGLONG *);
-    static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToUInt64");
+    static void *slot;
+    auto to64 = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToUInt64");
     ULONGLONG v = 0;
-    HRESULT hr = to64(p, &v);
+    HRESULT hr = to64 ? to64(p, &v) : E_FAIL_;
     if (hr < 0) return hr;
     if (v > 0xFFFFull) return HRESULT_ARITH_OVERFLOW_;
     USHORT uv = (USHORT)v;
     return tt_poke_copy(out, &uv, sizeof uv) ? S_OK : E_POINTER_;
 }
 
-static WINAPI ULONG tt_PropVariantToUInt32WithDefault(const PROPVARIANT *p, ULONG ulDefault)
+static WINAPI TT_NOSP ULONG tt_PropVariantToUInt32WithDefault(const PROPVARIANT *p, ULONG ulDefault)
 {
     PV pv = {};
     if (!try_read_pv(p, &pv)) return ulDefault;
     if (pv.vt == VT_EMPTY) return ulDefault;
     if (pv.vt == VT_NULL) return 0;
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONG *);
-    static const fn_t to32 = lookup_api<fn_t>("propsys", "PropVariantToUInt32");
+    static void *slot;
+    auto to32 = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToUInt32");
     ULONG v = 0;
-    return to32(p, &v) >= 0 ? v : ulDefault;
+    return (to32 && to32(p, &v) >= 0) ? v : ulDefault;
 }
 
-static WINAPI HRESULT tt_PropVariantToFileTime(const PROPVARIANT *p, DWORD flags, void *ftOut)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToFileTime(const PROPVARIANT *p, DWORD flags, void *ftOut)
 {
     (void)flags;
     if (!p || !ftOut) return E_INVALIDARG_;
@@ -3684,8 +3701,9 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
         BOOL b = FALSE;
         if (src.vt != VT_EMPTY && src.vt != VT_NULL) {
             typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, BOOL *);
-            static const fn_t to_bool = lookup_api<fn_t>("propsys", "PropVariantToBoolean");
-            HRESULT hr = to_bool(ppropvarSrc, &b);
+            static void *slot;
+            auto to_bool = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToBoolean");
+            HRESULT hr = to_bool ? to_bool(ppropvarSrc, &b) : E_FAIL_;
             if (hr < 0) return hr;
         }
         PV d = {}; d.vt = VT_BOOL; d.boolVal = b ? -1 : 0;
@@ -3716,8 +3734,9 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
             v = 0;
         } else {
             typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, LONGLONG *);
-            static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToInt64");
-            HRESULT hr = to64(ppropvarSrc, &v);
+            static void *slot;
+            auto to64 = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToInt64");
+            HRESULT hr = to64 ? to64(ppropvarSrc, &v) : E_FAIL_;
             if (hr < 0) return hr;
         }
         PV d = {}; d.vt = vt;
@@ -3767,8 +3786,9 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
             v = (ULONGLONG)uv;
         } else {
             typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONGLONG *);
-            static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToUInt64");
-            HRESULT hr = to64(ppropvarSrc, &v);
+            static void *slot;
+            auto to64 = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToUInt64");
+            HRESULT hr = to64 ? to64(ppropvarSrc, &v) : E_FAIL_;
             if (hr < 0) return hr;
         }
         PV d = {}; d.vt = vt;
@@ -3783,8 +3803,9 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
         double v = 0.0;
         if (src.vt != VT_EMPTY && src.vt != VT_NULL) {
             typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, double *);
-            static const fn_t tod = lookup_api<fn_t>("propsys", "PropVariantToDouble");
-            HRESULT hr = tod(ppropvarSrc, &v);
+            static void *slot;
+            auto tod = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToDouble");
+            HRESULT hr = tod ? tod(ppropvarSrc, &v) : E_FAIL_;
             if (hr < 0) return hr;
         }
         PV d = {}; d.vt = vt;
@@ -4930,13 +4951,14 @@ struct PropSysCreateObjectTearOff final : ICreateObject {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI CreateObject(const GUID *clsid, tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP CreateObject(const GUID *clsid, tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
         if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
         typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-        static cci_t fn = lookup_api<cci_t>("ole32", "CoCreateInstance");
+        static void *slot;
+        auto fn = (cci_t)tt_cached_builtin(&slot, "ole32", "CoCreateInstance");
         if (!fn) return E_FAIL_;
         return fn(clsid, pUnkOuter, 0x17u /* CLSCTX_ALL */, riid, ppv);
     }
@@ -5486,10 +5508,11 @@ static WINAPI HRESULT tt_PSUnregisterPropertySchema(const WCHAR *pszPath)
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     return unregister_schema_impl(pszPath);
 }
-static WINAPI HRESULT tt_PSRefreshPropertySchema()
+static WINAPI TT_NOSP HRESULT tt_PSRefreshPropertySchema()
 {
     typedef HRESULT (WINAPI *cgat_t)(int *, int *);
-    static cgat_t fn = lookup_api<cgat_t>("ole32", "CoGetApartmentType");
+    static void *slot;
+    auto fn = (cgat_t)tt_cached_builtin(&slot, "ole32", "CoGetApartmentType");
     if (fn) {
         int apt = 0, qual = 0;
         if (fn(&apt, &qual) == (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */)
@@ -5854,7 +5877,8 @@ static WINAPI HRESULT tt_InitPropVariantFromResource(HANDLE hinst, UINT id, PROP
     PV empty = {};
     write_pv(ppropvar, empty);
     typedef int (WINAPI *load_str_t)(HANDLE, UINT, WCHAR *, int);
-    static const load_str_t pLoad = lookup_api<load_str_t>("user32", "LoadStringW");
+    static void *slot;
+    auto pLoad = (load_str_t)tt_cached_builtin(&slot, "user32", "LoadStringW");
     if (!pLoad) return E_FAIL_;
     WCHAR buf[1024] = {};
     int n = pLoad(hinst, id, buf, 1024);
@@ -6068,7 +6092,7 @@ static HRESULT init_var_arr_raw(const T *elems, ULONG count, void *pvar)
     return S_OK;
 }
 
-static WINAPI HRESULT tt_InitVariantFromBooleanArray(const BOOL *prgf, ULONG cElems, void *pvar)
+static WINAPI TT_NOSP HRESULT tt_InitVariantFromBooleanArray(const BOOL *prgf, ULONG cElems, void *pvar)
 {
     if (!pvar || !tt_mem_writable(pvar, sizeof(VAR))) return E_POINTER_;
     VAR v = {};
@@ -6102,7 +6126,7 @@ static WINAPI HRESULT tt_InitVariantFromInt64Array(const int64_t *p, ULONG c, vo
 static WINAPI HRESULT tt_InitVariantFromUInt64Array(const uint64_t *p, ULONG c, void *v) { return init_var_arr_raw<uint64_t, VT_UI8>(p, c, v); }
 static WINAPI HRESULT tt_InitVariantFromDoubleArray(const double *p, ULONG c, void *v)   { return init_var_arr_raw<double, VT_R8>(p, c, v); }
 
-static WINAPI HRESULT tt_InitVariantFromFileTimeArray(const FILETIME_ps *prgf, ULONG cElems, void *pvar)
+static WINAPI TT_NOSP HRESULT tt_InitVariantFromFileTimeArray(const FILETIME_ps *prgf, ULONG cElems, void *pvar)
 {
     if (!pvar || !tt_mem_writable(pvar, sizeof(VAR))) return E_POINTER_;
     VAR v = {};
@@ -6206,50 +6230,56 @@ static WINAPI HRESULT tt_InitVariantFromVariantArrayElem(const void *varIn, ULON
 
 /* ---- Internal PropVariant scalar converters (calling existing mfplat/propsys exports) ---- */
 
-static HRESULT pv_to_bool(const PROPVARIANT *p, BOOL *o)
+static WINAPI TT_NOSP HRESULT pv_to_bool(const PROPVARIANT *p, BOOL *o)
 {
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, BOOL *);
-    static const fn_t fn = lookup_api<fn_t>("propsys", "PropVariantToBoolean");
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToBoolean");
     return fn ? fn(p, o) : E_FAIL_;
 }
-static HRESULT pv_to_i16(const PROPVARIANT *p, SHORT *o)   { return tt_PropVariantToInt16(p, o); }
-static HRESULT pv_to_u16(const PROPVARIANT *p, USHORT *o)  { return tt_PropVariantToUInt16(p, o); }
-static HRESULT pv_to_i32(const PROPVARIANT *p, LONG *o)
+static WINAPI TT_NOSP HRESULT pv_to_i16(const PROPVARIANT *p, SHORT *o)   { return tt_PropVariantToInt16(p, o); }
+static WINAPI TT_NOSP HRESULT pv_to_u16(const PROPVARIANT *p, USHORT *o)  { return tt_PropVariantToUInt16(p, o); }
+static WINAPI TT_NOSP HRESULT pv_to_i32(const PROPVARIANT *p, LONG *o)
 {
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, LONG *);
-    static const fn_t fn = lookup_api<fn_t>("propsys", "PropVariantToInt32");
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToInt32");
     return fn ? fn(p, o) : E_FAIL_;
 }
-static HRESULT pv_to_u32(const PROPVARIANT *p, ULONG *o)
+static WINAPI TT_NOSP HRESULT pv_to_u32(const PROPVARIANT *p, ULONG *o)
 {
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONG *);
-    static const fn_t fn = lookup_api<fn_t>("propsys", "PropVariantToUInt32");
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToUInt32");
     return fn ? fn(p, o) : E_FAIL_;
 }
-static HRESULT pv_to_i64(const PROPVARIANT *p, int64_t *o)
+static WINAPI TT_NOSP HRESULT pv_to_i64(const PROPVARIANT *p, int64_t *o)
 {
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, int64_t *);
-    static const fn_t fn = lookup_api<fn_t>("propsys", "PropVariantToInt64");
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToInt64");
     return fn ? fn(p, o) : E_FAIL_;
 }
-static HRESULT pv_to_u64(const PROPVARIANT *p, uint64_t *o)
+static WINAPI TT_NOSP HRESULT pv_to_u64(const PROPVARIANT *p, uint64_t *o)
 {
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, uint64_t *);
-    static const fn_t fn = lookup_api<fn_t>("propsys", "PropVariantToUInt64");
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToUInt64");
     return fn ? fn(p, o) : E_FAIL_;
 }
-static HRESULT pv_to_dbl(const PROPVARIANT *p, double *o)
+static WINAPI TT_NOSP HRESULT pv_to_dbl(const PROPVARIANT *p, double *o)
 {
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, double *);
-    static const fn_t fn = lookup_api<fn_t>("propsys", "PropVariantToDouble");
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "propsys", "PropVariantToDouble");
     return fn ? fn(p, o) : E_FAIL_;
 }
-static HRESULT pv_to_ft(const PROPVARIANT *p, FILETIME_ps *o) { return tt_PropVariantToFileTime(p, 0, o); }
+static WINAPI TT_NOSP HRESULT pv_to_ft(const PROPVARIANT *p, FILETIME_ps *o) { return tt_PropVariantToFileTime(p, 0, o); }
 
 /* ---- PropVariantGet*Elem ---- */
 
-template <class T, HRESULT (*Conv)(const PROPVARIANT *, T *)>
-static HRESULT pv_get_elem_t(const PROPVARIANT *p, ULONG idx, T *out)
+template <class T, HRESULT (WINAPI *Conv)(const PROPVARIANT *, T *)>
+static WINAPI TT_NOSP HRESULT pv_get_elem_t(const PROPVARIANT *p, ULONG idx, T *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(T))) return E_POINTER_;
     memset(out, 0, sizeof(T));
@@ -6261,19 +6291,19 @@ static HRESULT pv_get_elem_t(const PROPVARIANT *p, ULONG idx, T *out)
     return hr;
 }
 
-static WINAPI HRESULT tt_PropVariantGetBooleanElem(const PROPVARIANT *p, ULONG i, BOOL *o)        { return pv_get_elem_t<BOOL, pv_to_bool>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetInt16Elem(const PROPVARIANT *p, ULONG i, SHORT *o)         { return pv_get_elem_t<SHORT, pv_to_i16>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetUInt16Elem(const PROPVARIANT *p, ULONG i, USHORT *o)       { return pv_get_elem_t<USHORT, pv_to_u16>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetInt32Elem(const PROPVARIANT *p, ULONG i, LONG *o)          { return pv_get_elem_t<LONG, pv_to_i32>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetUInt32Elem(const PROPVARIANT *p, ULONG i, ULONG *o)        { return pv_get_elem_t<ULONG, pv_to_u32>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetInt64Elem(const PROPVARIANT *p, ULONG i, int64_t *o)       { return pv_get_elem_t<int64_t, pv_to_i64>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetUInt64Elem(const PROPVARIANT *p, ULONG i, uint64_t *o)     { return pv_get_elem_t<uint64_t, pv_to_u64>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetDoubleElem(const PROPVARIANT *p, ULONG i, double *o)       { return pv_get_elem_t<double, pv_to_dbl>(p, i, o); }
-static WINAPI HRESULT tt_PropVariantGetFileTimeElem(const PROPVARIANT *p, ULONG i, FILETIME_ps *o){ return pv_get_elem_t<FILETIME_ps, pv_to_ft>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetBooleanElem(const PROPVARIANT *p, ULONG i, BOOL *o)        { return pv_get_elem_t<BOOL, pv_to_bool>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetInt16Elem(const PROPVARIANT *p, ULONG i, SHORT *o)         { return pv_get_elem_t<SHORT, pv_to_i16>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetUInt16Elem(const PROPVARIANT *p, ULONG i, USHORT *o)       { return pv_get_elem_t<USHORT, pv_to_u16>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetInt32Elem(const PROPVARIANT *p, ULONG i, LONG *o)          { return pv_get_elem_t<LONG, pv_to_i32>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetUInt32Elem(const PROPVARIANT *p, ULONG i, ULONG *o)        { return pv_get_elem_t<ULONG, pv_to_u32>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetInt64Elem(const PROPVARIANT *p, ULONG i, int64_t *o)       { return pv_get_elem_t<int64_t, pv_to_i64>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetUInt64Elem(const PROPVARIANT *p, ULONG i, uint64_t *o)     { return pv_get_elem_t<uint64_t, pv_to_u64>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetDoubleElem(const PROPVARIANT *p, ULONG i, double *o)       { return pv_get_elem_t<double, pv_to_dbl>(p, i, o); }
+static WINAPI TT_NOSP HRESULT tt_PropVariantGetFileTimeElem(const PROPVARIANT *p, ULONG i, FILETIME_ps *o){ return pv_get_elem_t<FILETIME_ps, pv_to_ft>(p, i, o); }
 
 /* ---- PropVariantTo*Vector & VectorAlloc ---- */
 
-template <class T, HRESULT (*Conv)(const PROPVARIANT *, T *)>
+template <class T, HRESULT (WINAPI *Conv)(const PROPVARIANT *, T *)>
 static HRESULT pv_to_vec_t(const PROPVARIANT *p, T *prgn, ULONG crgn, ULONG *pcElem)
 {
     if (!pcElem || !tt_mem_writable(pcElem, sizeof(ULONG))) return E_POINTER_;
@@ -6296,7 +6326,7 @@ static HRESULT pv_to_vec_t(const PROPVARIANT *p, T *prgn, ULONG crgn, ULONG *pcE
     return S_OK;
 }
 
-template <class T, HRESULT (*Conv)(const PROPVARIANT *, T *)>
+template <class T, HRESULT (WINAPI *Conv)(const PROPVARIANT *, T *)>
 static HRESULT pv_to_vec_alloc_t(const PROPVARIANT *p, T **pprgn, ULONG *pcElem)
 {
     if (!pprgn || !tt_mem_writable(pprgn, sizeof(T *)) || !pcElem || !tt_mem_writable(pcElem, sizeof(ULONG)))
@@ -6353,13 +6383,13 @@ static bool var_is_empty(const void *p)
     return v.vt == VT_EMPTY || v.vt == VT_NULL;
 }
 
-static WINAPI BOOL     tt_PropVariantToBooleanWithDefault(const PROPVARIANT *p, BOOL def)         { if (pv_is_empty(p)) return def; BOOL v = def; return (pv_to_bool(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP BOOL     tt_PropVariantToBooleanWithDefault(const PROPVARIANT *p, BOOL def)         { if (pv_is_empty(p)) return def; BOOL v = def; return (pv_to_bool(p, &v) >= 0) ? v : def; }
 static WINAPI TT_NOSP SHORT    tt_PropVariantToInt16WithDefault(const PROPVARIANT *p, SHORT def)          { if (pv_is_empty(p)) return def; SHORT v = def; return (pv_to_i16(p, &v) >= 0) ? v : def; }
 static WINAPI TT_NOSP USHORT   tt_PropVariantToUInt16WithDefault(const PROPVARIANT *p, USHORT def)        { if (pv_is_empty(p)) return def; USHORT v = def; return (pv_to_u16(p, &v) >= 0) ? v : def; }
-static WINAPI LONG     tt_PropVariantToInt32WithDefault(const PROPVARIANT *p, LONG def)           { if (pv_is_empty(p)) return def; LONG v = def; return (pv_to_i32(p, &v) >= 0) ? v : def; }
-static WINAPI int64_t  tt_PropVariantToInt64WithDefault(const PROPVARIANT *p, int64_t def)        { if (pv_is_empty(p)) return def; int64_t v = def; return (pv_to_i64(p, &v) >= 0) ? v : def; }
-static WINAPI uint64_t tt_PropVariantToUInt64WithDefault(const PROPVARIANT *p, uint64_t def)      { if (pv_is_empty(p)) return def; uint64_t v = def; return (pv_to_u64(p, &v) >= 0) ? v : def; }
-static WINAPI double   tt_PropVariantToDoubleWithDefault(const PROPVARIANT *p, double def)        { if (pv_is_empty(p)) return def; double v = def; return (pv_to_dbl(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP LONG     tt_PropVariantToInt32WithDefault(const PROPVARIANT *p, LONG def)           { if (pv_is_empty(p)) return def; LONG v = def; return (pv_to_i32(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP int64_t  tt_PropVariantToInt64WithDefault(const PROPVARIANT *p, int64_t def)        { if (pv_is_empty(p)) return def; int64_t v = def; return (pv_to_i64(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP uint64_t tt_PropVariantToUInt64WithDefault(const PROPVARIANT *p, uint64_t def)      { if (pv_is_empty(p)) return def; uint64_t v = def; return (pv_to_u64(p, &v) >= 0) ? v : def; }
+static WINAPI TT_NOSP double   tt_PropVariantToDoubleWithDefault(const PROPVARIANT *p, double def)        { if (pv_is_empty(p)) return def; double v = def; return (pv_to_dbl(p, &v) >= 0) ? v : def; }
 
 static WINAPI TT_NOSP HRESULT tt_PropVariantToStrRet(const PROPVARIANT *p, void *pstrret_raw)
 {
@@ -6385,8 +6415,8 @@ static WINAPI ULONG tt_VariantGetElementCount(const void *pvar)
     return n;
 }
 
-template <class T, HRESULT (*PvConv)(const PROPVARIANT *, T *)>
-static HRESULT var_to_scalar_t(const void *pvar, T *out)
+template <class T, HRESULT (WINAPI *PvConv)(const PROPVARIANT *, T *)>
+static WINAPI TT_NOSP HRESULT var_to_scalar_t(const void *pvar, T *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(T))) return E_POINTER_;
     memset(out, 0, sizeof(T));
@@ -6399,8 +6429,8 @@ static HRESULT var_to_scalar_t(const void *pvar, T *out)
     return hr;
 }
 
-template <class T, HRESULT (*PvConv)(const PROPVARIANT *, T *)>
-static HRESULT var_get_elem_t(const void *pvar, ULONG idx, T *out)
+template <class T, HRESULT (WINAPI *PvConv)(const PROPVARIANT *, T *)>
+static WINAPI TT_NOSP HRESULT var_get_elem_t(const void *pvar, ULONG idx, T *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(T))) return E_POINTER_;
     memset(out, 0, sizeof(T));
@@ -6413,7 +6443,7 @@ static HRESULT var_get_elem_t(const void *pvar, ULONG idx, T *out)
     return hr;
 }
 
-template <class T, HRESULT (*PvConv)(const PROPVARIANT *, T *)>
+template <class T, HRESULT (WINAPI *PvConv)(const PROPVARIANT *, T *)>
 static HRESULT var_to_arr_t(const void *pvar, T *prgn, ULONG crgn, ULONG *pcElem)
 {
     if (!pcElem || !tt_mem_writable(pcElem, sizeof(ULONG))) return E_POINTER_;
@@ -6427,7 +6457,7 @@ static HRESULT var_to_arr_t(const void *pvar, T *prgn, ULONG crgn, ULONG *pcElem
     return hr;
 }
 
-template <class T, HRESULT (*PvConv)(const PROPVARIANT *, T *)>
+template <class T, HRESULT (WINAPI *PvConv)(const PROPVARIANT *, T *)>
 static HRESULT var_to_arr_alloc_t(const void *pvar, T **pprgn, ULONG *pcElem)
 {
     if (!pprgn || !tt_mem_writable(pprgn, sizeof(T *)) || !pcElem || !tt_mem_writable(pcElem, sizeof(ULONG)))
@@ -6443,14 +6473,14 @@ static HRESULT var_to_arr_alloc_t(const void *pvar, T **pprgn, ULONG *pcElem)
     return hr;
 }
 
-static WINAPI HRESULT tt_VariantGetBooleanElem(const void *v, ULONG i, BOOL *o)     { return var_get_elem_t<BOOL, pv_to_bool>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetInt16Elem(const void *v, ULONG i, SHORT *o)      { return var_get_elem_t<SHORT, pv_to_i16>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetUInt16Elem(const void *v, ULONG i, USHORT *o)    { return var_get_elem_t<USHORT, pv_to_u16>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetInt32Elem(const void *v, ULONG i, LONG *o)       { return var_get_elem_t<LONG, pv_to_i32>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetUInt32Elem(const void *v, ULONG i, ULONG *o)     { return var_get_elem_t<ULONG, pv_to_u32>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetInt64Elem(const void *v, ULONG i, int64_t *o)    { return var_get_elem_t<int64_t, pv_to_i64>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetUInt64Elem(const void *v, ULONG i, uint64_t *o)  { return var_get_elem_t<uint64_t, pv_to_u64>(v, i, o); }
-static WINAPI HRESULT tt_VariantGetDoubleElem(const void *v, ULONG i, double *o)    { return var_get_elem_t<double, pv_to_dbl>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetBooleanElem(const void *v, ULONG i, BOOL *o)     { return var_get_elem_t<BOOL, pv_to_bool>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetInt16Elem(const void *v, ULONG i, SHORT *o)      { return var_get_elem_t<SHORT, pv_to_i16>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetUInt16Elem(const void *v, ULONG i, USHORT *o)    { return var_get_elem_t<USHORT, pv_to_u16>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetInt32Elem(const void *v, ULONG i, LONG *o)       { return var_get_elem_t<LONG, pv_to_i32>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetUInt32Elem(const void *v, ULONG i, ULONG *o)     { return var_get_elem_t<ULONG, pv_to_u32>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetInt64Elem(const void *v, ULONG i, int64_t *o)    { return var_get_elem_t<int64_t, pv_to_i64>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetUInt64Elem(const void *v, ULONG i, uint64_t *o)  { return var_get_elem_t<uint64_t, pv_to_u64>(v, i, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantGetDoubleElem(const void *v, ULONG i, double *o)    { return var_get_elem_t<double, pv_to_dbl>(v, i, o); }
 
 static WINAPI HRESULT tt_VariantGetStringElem(const void *pvar, ULONG idx, WCHAR **ppszVal)
 {
@@ -6465,23 +6495,23 @@ static WINAPI HRESULT tt_VariantGetStringElem(const void *pvar, ULONG idx, WCHAR
     return hr;
 }
 
-static WINAPI HRESULT tt_VariantToBoolean(const void *v, BOOL *o)      { return var_to_scalar_t<BOOL, pv_to_bool>(v, o); }
-static WINAPI HRESULT tt_VariantToInt16(const void *v, SHORT *o)       { return var_to_scalar_t<SHORT, pv_to_i16>(v, o); }
-static WINAPI HRESULT tt_VariantToUInt16(const void *v, USHORT *o)     { return var_to_scalar_t<USHORT, pv_to_u16>(v, o); }
-static WINAPI HRESULT tt_VariantToInt32(const void *v, LONG *o)        { return var_to_scalar_t<LONG, pv_to_i32>(v, o); }
-static WINAPI HRESULT tt_VariantToUInt32(const void *v, ULONG *o)      { return var_to_scalar_t<ULONG, pv_to_u32>(v, o); }
-static WINAPI HRESULT tt_VariantToInt64(const void *v, int64_t *o)     { return var_to_scalar_t<int64_t, pv_to_i64>(v, o); }
-static WINAPI HRESULT tt_VariantToUInt64(const void *v, uint64_t *o)   { return var_to_scalar_t<uint64_t, pv_to_u64>(v, o); }
-static WINAPI HRESULT tt_VariantToDouble(const void *v, double *o)     { return var_to_scalar_t<double, pv_to_dbl>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToBoolean(const void *v, BOOL *o)      { return var_to_scalar_t<BOOL, pv_to_bool>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToInt16(const void *v, SHORT *o)       { return var_to_scalar_t<SHORT, pv_to_i16>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToUInt16(const void *v, USHORT *o)     { return var_to_scalar_t<USHORT, pv_to_u16>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToInt32(const void *v, LONG *o)        { return var_to_scalar_t<LONG, pv_to_i32>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToUInt32(const void *v, ULONG *o)      { return var_to_scalar_t<ULONG, pv_to_u32>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToInt64(const void *v, int64_t *o)     { return var_to_scalar_t<int64_t, pv_to_i64>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToUInt64(const void *v, uint64_t *o)   { return var_to_scalar_t<uint64_t, pv_to_u64>(v, o); }
+static WINAPI TT_NOSP HRESULT tt_VariantToDouble(const void *v, double *o)     { return var_to_scalar_t<double, pv_to_dbl>(v, o); }
 
-static WINAPI BOOL     tt_VariantToBooleanWithDefault(const void *v, BOOL def)       { if (var_is_empty(v)) return def; BOOL x = def; return (tt_VariantToBoolean(v, &x) >= 0) ? x : def; }
-static WINAPI SHORT    tt_VariantToInt16WithDefault(const void *v, SHORT def)        { if (var_is_empty(v)) return def; SHORT x = def; return (tt_VariantToInt16(v, &x) >= 0) ? x : def; }
-static WINAPI USHORT   tt_VariantToUInt16WithDefault(const void *v, USHORT def)      { if (var_is_empty(v)) return def; USHORT x = def; return (tt_VariantToUInt16(v, &x) >= 0) ? x : def; }
-static WINAPI LONG     tt_VariantToInt32WithDefault(const void *v, LONG def)         { if (var_is_empty(v)) return def; LONG x = def; return (tt_VariantToInt32(v, &x) >= 0) ? x : def; }
-static WINAPI ULONG    tt_VariantToUInt32WithDefault(const void *v, ULONG def)       { if (var_is_empty(v)) return def; ULONG x = def; return (tt_VariantToUInt32(v, &x) >= 0) ? x : def; }
-static WINAPI int64_t  tt_VariantToInt64WithDefault(const void *v, int64_t def)      { if (var_is_empty(v)) return def; int64_t x = def; return (tt_VariantToInt64(v, &x) >= 0) ? x : def; }
-static WINAPI uint64_t tt_VariantToUInt64WithDefault(const void *v, uint64_t def)    { if (var_is_empty(v)) return def; uint64_t x = def; return (tt_VariantToUInt64(v, &x) >= 0) ? x : def; }
-static WINAPI double   tt_VariantToDoubleWithDefault(const void *v, double def)      { if (var_is_empty(v)) return def; double x = def; return (tt_VariantToDouble(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP BOOL     tt_VariantToBooleanWithDefault(const void *v, BOOL def)       { if (var_is_empty(v)) return def; BOOL x = def; return (tt_VariantToBoolean(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP SHORT    tt_VariantToInt16WithDefault(const void *v, SHORT def)        { if (var_is_empty(v)) return def; SHORT x = def; return (tt_VariantToInt16(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP USHORT   tt_VariantToUInt16WithDefault(const void *v, USHORT def)      { if (var_is_empty(v)) return def; USHORT x = def; return (tt_VariantToUInt16(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP LONG     tt_VariantToInt32WithDefault(const void *v, LONG def)         { if (var_is_empty(v)) return def; LONG x = def; return (tt_VariantToInt32(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP ULONG    tt_VariantToUInt32WithDefault(const void *v, ULONG def)       { if (var_is_empty(v)) return def; ULONG x = def; return (tt_VariantToUInt32(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP int64_t  tt_VariantToInt64WithDefault(const void *v, int64_t def)      { if (var_is_empty(v)) return def; int64_t x = def; return (tt_VariantToInt64(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP uint64_t tt_VariantToUInt64WithDefault(const void *v, uint64_t def)    { if (var_is_empty(v)) return def; uint64_t x = def; return (tt_VariantToUInt64(v, &x) >= 0) ? x : def; }
+static WINAPI TT_NOSP double   tt_VariantToDoubleWithDefault(const void *v, double def)      { if (var_is_empty(v)) return def; double x = def; return (tt_VariantToDouble(v, &x) >= 0) ? x : def; }
 
 static WINAPI HRESULT tt_VariantToBooleanArray(const void *v, BOOL *a, ULONG c, ULONG *n)          { return var_to_arr_t<BOOL, pv_to_bool>(v, a, c, n); }
 static WINAPI HRESULT tt_VariantToBooleanArrayAlloc(const void *v, BOOL **a, ULONG *n)             { return var_to_arr_alloc_t<BOOL, pv_to_bool>(v, a, n); }
@@ -6577,7 +6607,7 @@ static WINAPI HRESULT tt_VariantToFileTime(const void *pvar, DWORD flags, FILETI
     return hr;
 }
 
-static WINAPI HRESULT tt_VariantToDosDateTime(const void *pvar, WORD *pwDate, WORD *pwTime)
+static WINAPI TT_NOSP HRESULT tt_VariantToDosDateTime(const void *pvar, WORD *pwDate, WORD *pwTime)
 {
     if (!pwDate || !tt_mem_writable(pwDate, sizeof(WORD)) || !pwTime || !tt_mem_writable(pwTime, sizeof(WORD)))
         return E_POINTER_;
@@ -6586,7 +6616,8 @@ static WINAPI HRESULT tt_VariantToDosDateTime(const void *pvar, WORD *pwDate, WO
     HRESULT hr = tt_VariantToFileTime(pvar, 0, &ft);
     if (hr < 0) return hr;
     typedef BOOL (WINAPI *ft_to_dos_t)(const FILETIME_ps *, WORD *, WORD *);
-    static const ft_to_dos_t pConv = lookup_api<ft_to_dos_t>("kernel32", "FileTimeToDosDateTime");
+    static void *slot;
+    auto pConv = (ft_to_dos_t)tt_cached_builtin(&slot, "kernel32", "FileTimeToDosDateTime");
     return (pConv && pConv(&ft, pwDate, pwTime)) ? S_OK : E_FAIL_;
 }
 

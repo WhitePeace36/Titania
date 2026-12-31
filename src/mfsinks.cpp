@@ -2000,7 +2000,7 @@ public:
         *out = nullptr;
         tt::ComBox<IMFMediaSink_> s;
         {
-            tt::UnwindLock l(lock_);
+            tt::CallLock l(&lock_);
             if (is_grabber_ && shut_down_) return MF_E_SHUTDOWN;
             s = sink_;
         }
@@ -2013,7 +2013,7 @@ public:
             tt::ComBox<IMFMediaSink_> discard;
             bool shut = false;
             {
-                tt::UnwindLock l(lock_);
+                tt::CallLock l(&lock_);
                 if (is_grabber_ && shut_down_) {
                     discard = std::move(nb);
                     shut = true;
@@ -2034,7 +2034,7 @@ public:
     {
         tt::ComBox<IMFMediaSink_> s;
         {
-            tt::UnwindLock l(lock_);
+            tt::CallLock l(&lock_);
             if (is_grabber_) {
                 shut_down_ = true;
                 s.swap(sink_);
@@ -2050,7 +2050,7 @@ public:
         if (is_grabber_) return E_NOTIMPL;
         tt::ComBox<IMFMediaSink_> detached;
         {
-            tt::UnwindLock l(lock_);
+            tt::CallLock l(&lock_);
             detached.swap(sink_);
         }
         return S_OK;

@@ -84,8 +84,8 @@ static WINAPI HRESULT tt_MFShutdown(void)
 static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 
-extern "C" [[gnu::noinline]] WINAPI HRESULT tt_mf_attr_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); return S_OK; }
-extern "C" [[gnu::noinline]] WINAPI HRESULT tt_mf_attr_unlock(pthread_mutex_t *m) { pthread_mutex_unlock(m); return S_OK; }
+extern "C" [[gnu::noinline]] WINAPI __attribute__((no_stack_protector)) HRESULT tt_mf_attr_lock(tt::CallMutex *m) { m->lock_blocking(); return S_OK; }
+extern "C" [[gnu::noinline]] WINAPI __attribute__((no_stack_protector)) HRESULT tt_mf_attr_unlock(tt::CallMutex *m) { if (m->owned_by_self()) m->unlock(); return S_OK; }
 
 /* ================================================================== attributes */
 
@@ -1125,7 +1125,8 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
     size_t ulen = 0;
     if (!url || !tt_peek_len(url, &ulen)) return E_POINTER;
     typedef HRESULT (WINAPI *pcfu_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
-    static const pcfu_t pcfu = (pcfu_t)tt_builtin_lookup("shlwapi", "PathCreateFromUrlW");
+    static void *pcfu_slot;
+    auto pcfu = (pcfu_t)tt_cached_builtin(&pcfu_slot, "shlwapi", "PathCreateFromUrlW");
     if (!pcfu) return E_FAIL;
     WCHAR stack_buf[512];
     DWORD len = (DWORD)(sizeof stack_buf / sizeof stack_buf[0]);
@@ -2034,9 +2035,12 @@ const void *WINAPI MediaType::GetFormat()
     const void *res = f;
     void *drop = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::CallLock l(&lock_);
         if (!formats_.empty() && formats_.back().second == size && !memcmp(formats_.back().first, f, size)) {
             res = formats_.back().first;
+            drop = f;
+        } else if (!tt::try_vec_grow(formats_, formats_.size() + 1)) {
+            res = nullptr;
             drop = f;
         } else {
             formats_.emplace_back(f, size);
@@ -2360,11 +2364,12 @@ HRESULT stm_read_guest_buf(IStream_ *s, uint32_t cb, BYTE **out)
 typedef HRESULT (WINAPI *co_marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
 typedef HRESULT (WINAPI *co_unmarshal_t)(IStream_ *, const GUID &, void **);
 typedef HRESULT (WINAPI *co_release_marshal_t)(IStream_ *);
+static void *g_co_marshal_slot, *g_co_unmarshal_slot, *g_co_rel_marshal_slot;
 
 void release_marshaled_unk(const void *data, size_t size)
 {
     if (!data || size <= 4) return;
-    static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
+    auto co_rel = (co_release_marshal_t)tt_cached_builtin(&g_co_rel_marshal_slot, "ole32", "CoReleaseMarshalData");
     if (!co_rel) return;
     IStream_ *ms = tt_create_memory_stream();
     if (!ms) return;
@@ -2549,7 +2554,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     st->marshaled_live = true;
     for (auto &it : st->items) {
         if (it.vt != VT_UNKNOWN) continue;
-        static const co_marshal_t co_marshal = (co_marshal_t)tt_builtin_lookup("ole32", "CoMarshalInterface");
+        auto co_marshal = (co_marshal_t)tt_cached_builtin(&g_co_marshal_slot, "ole32", "CoMarshalInterface");
         if (!co_marshal) { hr = E_FAIL; break; }
         IStream_ *ms = tt_create_memory_stream();
         if (!ms) { hr = E_OUTOFMEMORY; break; }
@@ -2571,7 +2576,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 }
                 if (hr < 0) {
                     (void)tt_istream_seek(ms, 0, 0);
-                    static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
+                    auto co_rel = (co_release_marshal_t)tt_cached_builtin(&g_co_rel_marshal_slot, "ole32", "CoReleaseMarshalData");
                     if (co_rel) co_rel(ms);
                     free(it.data); it.data = nullptr; it.size = 0;
                 }
@@ -2682,7 +2687,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_guest_buf(stm, cb, &mb);
             if (hr >= 0) {
                 refs.hold(mb, tt_heap_free);
-                static const co_unmarshal_t co_unmarshal = (co_unmarshal_t)tt_builtin_lookup("ole32", "CoUnmarshalInterface");
+                auto co_unmarshal = (co_unmarshal_t)tt_cached_builtin(&g_co_unmarshal_slot, "ole32", "CoUnmarshalInterface");
                 if (!co_unmarshal) { hr = E_FAIL; }
                 else {
                     IStream_ *ms = tt_create_memory_stream();

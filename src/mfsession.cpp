@@ -342,7 +342,7 @@ public:
         return false;
     }
     void grab_ref() { AddRef(); }
-    pthread_mutex_t &mutex() { return lock_; }
+    tt::CallMutex &mutex() { return lock_; }
 private:
     explicit Node(DWORD type) : type_(type), id_(next_node_id()) { self = this; }
 public:
@@ -804,7 +804,7 @@ public:
         return false;
     }
     void grab_ref() { AddRef(); }
-    pthread_mutex_t &mutex() { return lock_; }
+    tt::CallMutex &mutex() { return lock_; }
 private:
     Topology() { self = this; }
 public:

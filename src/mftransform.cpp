@@ -5409,7 +5409,7 @@ public:
         MftBox *factory = nullptr;
         GUID clsid = {};
         {
-            tt::UnwindLock l(lock_);
+            tt::CallLock l(&lock_);
             if (object_) {
                 existing = object_;
                 existing->pin();
@@ -5458,7 +5458,7 @@ public:
         refs.give(created);
         MftBox *use = nullptr, *discard = nullptr;
         {
-            tt::UnwindLock l(lock_);
+            tt::CallLock l(&lock_);
             if (!object_) { object_ = nb; use = object_; use->pin(); }
             else { use = object_; use->pin(); discard = nb; }
         }
@@ -5470,7 +5470,7 @@ public:
     HRESULT WINAPI ShutdownObject() override
     {
         MftBox *obj = nullptr;
-        { tt::UnwindLock l(lock_); obj = object_; object_ = nullptr; }
+        { tt::CallLock l(&lock_); obj = object_; object_ = nullptr; }
         if (obj) {
             IMFShutdown_ *sd = nullptr;
             GUID iid_sd = IID_IMFShutdown;
@@ -5487,7 +5487,7 @@ public:
     HRESULT WINAPI DetachObject() override
     {
         MftBox *obj = nullptr;
-        { tt::UnwindLock l(lock_); obj = object_; object_ = nullptr; }
+        { tt::CallLock l(&lock_); obj = object_; object_ = nullptr; }
         if (obj) obj->unpin();
         return S_OK;
     }

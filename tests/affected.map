@@ -27550,3 +27550,10 @@ src/dshow_classes.cpp                  ^test_h68_rem_misc_1440\b
 src/process_thread.cpp                 ^test_h68_rem_misc_1440\b
 src/kernel32_vm.cpp                    ^test_h68_rem_misc_1440\b
 tests/test_h68_rem_misc_1440.c         ^test_h68_rem_misc_1440\b
+src/propsys.cpp                        ^test_h68_propsys_mf_1440\b
+src/mfplat.cpp                         ^test_h68_propsys_mf_1440\b
+src/mf_attr.h                          ^test_h68_propsys_mf_1440\b
+src/mfsession.cpp                      ^test_h68_propsys_mf_1440\b
+src/mfsinks.cpp                        ^test_h68_propsys_mf_1440\b
+src/mftransform.cpp                    ^test_h68_propsys_mf_1440\b
+tests/test_h68_propsys_mf_1440.c       ^test_h68_propsys_mf_1440\b

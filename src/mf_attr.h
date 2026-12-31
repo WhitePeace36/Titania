@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-extern "C" WINAPI HRESULT tt_mf_attr_lock(pthread_mutex_t *m);
-extern "C" WINAPI HRESULT tt_mf_attr_unlock(pthread_mutex_t *m);
+extern "C" WINAPI HRESULT tt_mf_attr_lock(tt::CallMutex *m);
+extern "C" WINAPI HRESULT tt_mf_attr_unlock(tt::CallMutex *m);
 
 namespace tt_mfattr {
 inline void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
@@ -253,7 +253,7 @@ template <class Derived, class I> class Attributes : public I {
         return 0;
     }
 protected:
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    tt::CallMutex lock_;
     std::vector<std::pair<GUID, Value>> items_;
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
@@ -356,7 +356,6 @@ public:
     ~Attributes()
     {
         if (tt_unwind_ending) detach_attributes();
-        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI GetItem(const GUID &k, PROPVARIANT *value) override
     {
@@ -700,8 +699,8 @@ public:
         }
         return set_key(key, std::move(v));
     }
-    HRESULT WINAPI LockStore() override { return tt_mf_attr_lock(&lock_); }
-    HRESULT WINAPI UnlockStore() override { return tt_mf_attr_unlock(&lock_); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) LockStore() override { return tt_mf_attr_lock(&lock_); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) UnlockStore() override { return tt_mf_attr_unlock(&lock_); }
     HRESULT WINAPI GetCount(UINT *count) override
     {
         if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
@@ -739,7 +738,14 @@ public:
         std::vector<std::pair<GUID, Value>> snap;
         {
             CallLock l(&lock_);
-            snap = items_;
+            if (!items_.empty()) {
+                if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
+                for (const auto &it : items_) {
+                    Value copy;
+                    if (!copy_value(it.second, &copy)) return E_OUTOFMEMORY;
+                    snap.push_back({ it.first, std::move(copy) });
+                }
+            }
         }
         dest->DeleteAllItems();
         for (auto &i : snap) {
