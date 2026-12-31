@@ -40,11 +40,13 @@ static int g_fail = 0;
 
 static BYTE *g_na = NULL;
 static BYTE *g_ro = NULL;
+static BYTE *g_edge = NULL;
 
 static jmp_buf g_jmp;
 static volatile LONG g_expect_av = 0;
 static volatile DWORD g_last_exc = 0;
 static volatile ULONG_PTR g_last_fault_rw = 0;
+static volatile ULONG_PTR g_last_fault_addr = 0;
 
 static LONG CALLBACK veh_catch(EXCEPTION_POINTERS *ep)
 {
@@ -53,6 +55,7 @@ static LONG CALLBACK veh_catch(EXCEPTION_POINTERS *ep)
          ep->ExceptionRecord->ExceptionCode == EXCEPTION_GUARD_PAGE)) {
         g_last_exc = ep->ExceptionRecord->ExceptionCode;
         g_last_fault_rw = ep->ExceptionRecord->NumberParameters >= 1 ? ep->ExceptionRecord->ExceptionInformation[0] : 0;
+        g_last_fault_addr = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
         g_expect_av = 0;
         longjmp(g_jmp, 1);
     }
@@ -62,6 +65,7 @@ static LONG CALLBACK veh_catch(EXCEPTION_POINTERS *ep)
 #define EXPECT_AV(did_fault_var, stmt) do { \
     g_last_exc = 0; \
     g_last_fault_rw = 0; \
+    g_last_fault_addr = 0; \
     if (setjmp(g_jmp) == 0) { \
         g_expect_av = 1; \
         stmt; \
@@ -103,6 +107,9 @@ static void test_h62_av02_kernel32(void)
     CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION, "IsWow64Process(NOACCESS) raises AV");
     EXPECT_AV(faulted, (void)IsWow64Process(NULL, (BOOL *)g_ro));
     CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION, "IsWow64Process(NULL, RO) raises AV");
+    EXPECT_AV(faulted, (void)IsWow64Process(GetCurrentProcess(), (BOOL *)(g_edge + 4094)));
+    CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION && g_last_fault_addr == (ULONG_PTR)(g_edge + 4096),
+          "IsWow64Process(cross-page) reports faulting 2nd page");
 
     typedef BOOL (WINAPI *pfn_IsWow64Process2)(HANDLE, USHORT *, USHORT *);
     pfn_IsWow64Process2 pWow2 = (pfn_IsWow64Process2)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process2");
@@ -115,9 +122,12 @@ static void test_h62_av02_kernel32(void)
         CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION, "IsWow64Process2(RO native) raises AV");
         EXPECT_AV(faulted, (void)pWow2(NULL, (USHORT *)g_ro, NULL));
         CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION, "IsWow64Process2(NULL, RO) raises AV");
+        EXPECT_AV(faulted, (void)pWow2(GetCurrentProcess(), (USHORT *)(g_edge + 4095), NULL));
+        CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION && g_last_fault_addr == (ULONG_PTR)(g_edge + 4096),
+              "IsWow64Process2(cross-page) reports faulting 2nd page");
     }
 
-    /* SetThreadStackGuarantee: unmapped read AV, RO write AV, and valid query */
+    /* SetThreadStackGuarantee: unmapped read AV, RO write AV, cross-page AV, stale #GP check, and valid query */
     ULONG sg = 0;
     CHECK(SetThreadStackGuarantee(&sg), "SetThreadStackGuarantee(0) valid");
     EXPECT_AV(faulted, (void)SetThreadStackGuarantee((ULONG *)g_na));
@@ -125,6 +135,23 @@ static void test_h62_av02_kernel32(void)
     EXPECT_AV(faulted, (void)SetThreadStackGuarantee((ULONG *)g_ro));
     CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION && g_last_fault_rw == 1,
           "SetThreadStackGuarantee(RO) raises write AV");
+    EXPECT_AV(faulted, (void)SetThreadStackGuarantee((ULONG *)(g_edge + 4094)));
+    CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION && g_last_fault_addr == (ULONG_PTR)(g_edge + 4096),
+          "SetThreadStackGuarantee(cross-page) reports faulting 2nd page");
+#ifdef _WIN64
+    /* Trigger a non-canonical #GP in host peek path (sets tt_peek_fault_vm = -1) before NULL checks */
+    (void)IsBadReadPtr((const void *)(uintptr_t)0x0001000000000000ULL, 1);
+    EXPECT_AV(faulted, (void)*(volatile BYTE *)(uintptr_t)0x0001000000000000ULL);
+    EXPECT_AV(faulted, (void)SetThreadStackGuarantee(NULL));
+    CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION && g_last_fault_addr == 0,
+          "SetThreadStackGuarantee(NULL) after #GP reports addr 0");
+    if (pWow2) {
+        (void)IsBadReadPtr((const void *)(uintptr_t)0x0001000000000000ULL, 1);
+        EXPECT_AV(faulted, (void)pWow2(GetCurrentProcess(), NULL, NULL));
+        CHECK(faulted && g_last_exc == EXCEPTION_ACCESS_VIOLATION && g_last_fault_rw == 1 && g_last_fault_addr == 0,
+              "IsWow64Process2(NULL) after #GP reports write addr 0");
+    }
+#endif
 
     /* GetProcessGroupAffinity */
     typedef BOOL (WINAPI *pfn_GetProcGroupAff)(HANDLE, PUSHORT, PUSHORT);
@@ -719,10 +746,12 @@ int main(void)
 {
     g_na = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     g_ro = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    CHECK(g_na != NULL && g_ro != NULL, "VirtualAlloc probe pages");
-    if (!g_na || !g_ro) return 1;
+    g_edge = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(g_na != NULL && g_ro != NULL && g_edge != NULL, "VirtualAlloc probe pages");
+    if (!g_na || !g_ro || !g_edge) return 1;
     DWORD oldp = 0;
     VirtualProtect(g_ro, 4096, PAGE_READONLY, &oldp);
+    VirtualProtect(g_edge + 4096, 4096, PAGE_NOACCESS, &oldp);
 
     PVOID veh = AddVectoredExceptionHandler(1, veh_catch);
     CHECK(veh != NULL, "AddVectoredExceptionHandler");
@@ -749,6 +778,7 @@ int main(void)
 
     CoUninitialize();
     if (veh) RemoveVectoredExceptionHandler(veh);
+    VirtualFree(g_edge, 0, MEM_RELEASE);
     VirtualFree(g_ro, 0, MEM_RELEASE);
     VirtualFree(g_na, 0, MEM_RELEASE);
 

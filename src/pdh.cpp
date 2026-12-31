@@ -2222,6 +2222,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         if (!parse_counter_path_syntax(path_str, tmp_pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     }
     counter *c = nullptr;
+    uint64_t my_id = 0;
     {
         tt::ScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
@@ -2243,7 +2244,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
             return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         }
         c->magic = CMAGIC;
-        c->id = ++next_counter_id;
+        my_id = c->id = ++next_counter_id;
         c->q = q;
         c->obj = obj;
         c->desc = desc;
@@ -2284,7 +2285,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         {
             tt::ScopedLock l(pdh_lock);
             auto it = live_counters.find(c);
-            if (it != live_counters.end()) {
+            if (it != live_counters.end() && (*it)->id == my_id) {
                 doomed = *it;
                 live_counters.erase(it);
                 if (doomed->q) {

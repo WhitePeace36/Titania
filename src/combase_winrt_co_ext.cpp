@@ -2662,9 +2662,8 @@ static WINAPI HRESULT tt_CoRetireServer(const GUID *pguidProcessIdentifier)
 static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
 {
     NTSTATUS st = 0;
-    if (!ppvState || !tt_probe_write_range(ppvState, sizeof(void *), &st))
+    if (!ppvState || !tt_probe_write_val(ppvState, (void *)nullptr, &st))
         return E_INVALIDARG;
-    *ppvState = nullptr;
 
     VrfThreadState *vs = (VrfThreadState *)tt_heap_alloc(sizeof(VrfThreadState), true);
     if (!vs) return E_OUTOFMEMORY;

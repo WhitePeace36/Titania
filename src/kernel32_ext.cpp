@@ -159,10 +159,10 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentThreadStackL
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
-static __attribute__((noinline, cold)) void k32_raise_fault(bool write, const void *p, NTSTATUS pst)
+static __attribute__((noinline, cold)) void k32_raise_fault(bool write, NTSTATUS pst)
 {
     const bool gp = tt_peek_fault_vm < 0;
-    const ULONG_PTR fa = gp ? ~(ULONG_PTR)0 : (pst == (NTSTATUS)0x80000001 ? (ULONG_PTR)tt_peek_fault_addr : (ULONG_PTR)p);
+    const ULONG_PTR fa = gp ? ~(ULONG_PTR)0 : (ULONG_PTR)tt_peek_fault_addr;
     const ULONG_PTR info[2] = { !gp && write, fa };
     tt_RaiseException(pst == (NTSTATUS)0x80000001 ? 0x80000001u : 0xC0000005u, 0, 2, info);
 }
@@ -172,8 +172,10 @@ static WINAPI TT_NOSP BOOL tt_SetThreadStackGuarantee(ULONG *size)
     ULONG req = 0;
     for (;;) {
         NTSTATUS pst = 0;
+        tt_peek_fault_vm = 0;
+        tt_peek_fault_addr = (uintptr_t)size;
         if (tt_probe_read_val(size, &req, &pst)) break;
-        k32_raise_fault(false, size, pst);
+        k32_raise_fault(false, pst);
         if (pst != (NTSTATUS)0x80000001) return FALSE;
     }
     ULONG *guarantee = (ULONG *)(tt_teb() + TEB_GuaranteedStackBytes), old = *guarantee;
@@ -181,8 +183,10 @@ static WINAPI TT_NOSP BOOL tt_SetThreadStackGuarantee(ULONG *size)
     if (TT_64 && want == 0x1000) want = 0x2000;   /* two pages at least */
     for (;;) {
         NTSTATUS pst = 0;
+        tt_peek_fault_vm = 0;
+        tt_peek_fault_addr = (uintptr_t)size;
         if (tt_probe_write_val(size, old, &pst)) break;
-        k32_raise_fault(true, size, pst);
+        k32_raise_fault(true, pst);
         if (pst != (NTSTATUS)0x80000001) return FALSE;
     }
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
@@ -5846,16 +5850,20 @@ static BOOL write_wow64_proc2_out(USHORT *proc_machine, USHORT *native_machine, 
 {
     for (;;) {
         NTSTATUS pst = 0;
+        tt_peek_fault_vm = 0;
+        tt_peek_fault_addr = (uintptr_t)proc_machine;
         if (tt_probe_write_val(proc_machine, pm, &pst)) break;
-        k32_raise_fault(true, proc_machine, pst);
+        k32_raise_fault(true, pst);
         if (pst != (NTSTATUS)0x80000001) return FALSE;
     }
     if (native_machine) {
         USHORT nm = 0x8664;
         for (;;) {
             NTSTATUS pst = 0;
+            tt_peek_fault_vm = 0;
+            tt_peek_fault_addr = (uintptr_t)native_machine;
             if (tt_probe_write_val(native_machine, nm, &pst)) break;
-            k32_raise_fault(true, native_machine, pst);
+            k32_raise_fault(true, pst);
             if (pst != (NTSTATUS)0x80000001) return FALSE;
         }
     }

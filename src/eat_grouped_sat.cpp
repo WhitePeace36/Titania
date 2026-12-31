@@ -3993,12 +3993,14 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
         auto it = g_iso_containers.find(nm);
         if (it != g_iso_containers.end()) rid = it->second.rid;
         else {
-            std::u16string nm_val;
-            if (!tt::try_str_reserve(nm_val, nm.size()) || !tt::try_hash_insert_probe(g_iso_containers))
+            std::u16string nm_key, nm_val;
+            if (!tt::try_str_reserve(nm_key, nm.size()) || !tt::try_str_reserve(nm_val, nm.size()) ||
+                !tt::try_hash_insert_probe(g_iso_containers))
                 return ERR_OUTOFMEMORY_;
+            nm_key = nm;
             nm_val = nm;
             rid = g_iso_next_rid++;
-            g_iso_containers.emplace(nm, IsoContainerEntry{ std::move(nm_val), std::move(dp), std::move(ds), rid });
+            g_iso_containers.emplace(std::move(nm_key), IsoContainerEntry{ std::move(nm_val), std::move(dp), std::move(ds), rid });
             inserted = true;
         }
     }

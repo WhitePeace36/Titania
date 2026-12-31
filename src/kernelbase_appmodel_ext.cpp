@@ -3307,13 +3307,13 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
     std::u16string id = am_ascii_to_u16(tmp);
     WCHAR *dup = am_heap_dup_wstr(id);
     if (!dup) return (HRESULT_W705)0x8007000E;
-    std::u16string id_val;
-    if (!tt::try_str_reserve(id_val, id.size())) {
+    std::u16string id_val, id_key;
+    if (!tt::try_str_reserve(id_val, id.size()) || !tt::try_str_reserve(id_key, id.size())) {
         tt_heap_free(dup);
         return (HRESULT_W705)0x8007000E;
     }
     id_val = id;
-    std::u16string id_key = id;
+    id_key = id;
     {
         tt::ScopedLock lk(g_pkgdep_lock);
         if (!tt::try_hash_insert_probe(g_pkgdeps)) {

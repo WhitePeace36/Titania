@@ -5675,7 +5675,8 @@ static std::unordered_set<void *> g_wfp_filter_lists;
 static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **replica)
 {
     if (DWORD e = probe_write_out(replica)) return e;
-    *replica = nullptr;
+    void *z = nullptr;
+    if (!tt_probe_poke_copy(replica, &z, sizeof z)) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     {
         tt::ScopedLock g(eng.lock);

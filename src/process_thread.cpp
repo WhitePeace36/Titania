@@ -1415,9 +1415,11 @@ static BOOL write_wow64_out(BOOL *w, BOOL v)
 {
     for (;;) {
         NTSTATUS pst = 0;
+        tt_peek_fault_vm = 0;
+        tt_peek_fault_addr = (uintptr_t)w;
         if (!tt_probe_write_range(w, sizeof *w, &pst)) {
             if (pst == (NTSTATUS)0x80000001) { tt_raise_guest_fault(true); continue; }
-            tt_raise_av(true, w);
+            tt_raise_av(true, (const void *)tt_peek_fault_addr);
             return FALSE;
         }
         if (tt_poke_copy(w, &v, sizeof v)) return TRUE;
