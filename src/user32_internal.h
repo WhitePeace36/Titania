@@ -230,6 +230,7 @@ struct tt_msgq {
     uint32_t fg_gen;           /* monotonic generation for async cross-thread activate/deactivate cancellation */
     uint32_t fg_deact_pending; /* 1 when an async cross-thread deactivation is queued on this thread */
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
+    struct tt_sent_frame *active_frames;  /* active sent_frames received from this queue (under qlock) */
     int wev_n;                 /* SENT_WINEVENTs among them (capped: wev_queue) */
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
     tt_thread *owner;

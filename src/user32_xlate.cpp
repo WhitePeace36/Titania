@@ -1153,14 +1153,38 @@ enum : DWORD {
     ISMEX_CALLBACK_ = 0x00000004,
     ISMEX_REPLIED_  = 0x00000008,
 };
-struct sent_frame {   /* on the heap: a jump nobody reports (__builtin_longjmp) must not leave the thread with a dead frame's */
+struct tt_sent_frame {   /* on the heap: a jump nobody reports (__builtin_longjmp) must not leave the thread with a dead frame's */
     tt_sent *s;
     DWORD flags;
     bool replied;
-    sent_frame *prev;
-    tt_sent *xs;   /* another process's: referenced until the handler is done */
-    bool run;      /* an operation of Titania's own (tt_sent.run): the program does not see it */
+    tt_sent_frame *prev;      /* per-fiber stack (SentFiberTls::active) */
+    tt_sent *xs;              /* another process's: referenced until the handler is done */
+    bool run;                 /* an operation of Titania's own (tt_sent.run): the program does not see it */
+    bool in_q;                /* linked into q->active_frames (protected by msgq_lock(q)) */
+    tt_msgq *q;               /* receiving queue (pinned via q->users until frame is released) */
+    tt_sent_frame *q_prev;    /* doubly-linked in q->active_frames (protected by msgq_lock(q)) */
+    tt_sent_frame *q_next;
 };
+using sent_frame = tt_sent_frame;
+static inline void frame_q_link_locked(tt_msgq *q, sent_frame *f)
+{
+    f->q = q;
+    f->in_q = true;
+    f->q_prev = nullptr;
+    f->q_next = q->active_frames;
+    if (q->active_frames) q->active_frames->q_prev = f;
+    q->active_frames = f;
+    __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
+}
+static inline void frame_q_unlink_locked(tt_msgq *q, sent_frame *f)
+{
+    if (!f->in_q) return;
+    if (f->q_prev) f->q_prev->q_next = f->q_next;
+    else q->active_frames = f->q_next;
+    if (f->q_next) f->q_next->q_prev = f->q_prev;
+    f->q_prev = f->q_next = nullptr;
+    f->in_q = false;
+}
 struct SentFiberTls {
     sent_frame *active = nullptr;   /* the messages this fiber is handling, the innermost first */
     sent_frame *free_head = nullptr;
@@ -1168,19 +1192,31 @@ struct SentFiberTls {
     ~SentFiberTls()
     {
         tt_sent *drop_list = nullptr, *xunref_list = nullptr;
+        sent_frame *free_list = nullptr;
         {
             tt::NoSuspend whole;
             while (sent_frame *f = active) {
                 active = f->prev;
-                tt_sent *s = f->replied ? nullptr : f->s;
-                tt_sent *xs = f->replied ? f->xs : nullptr;
-                f->s = f->xs = nullptr;
-                f->replied = true;
+                tt_msgq *q = f->q;
+                tt_sent *s = nullptr, *xs = nullptr;
+                if (q) {
+                    msgq_lock(q);
+                    frame_q_unlink_locked(q, f);
+                    s = f->replied ? nullptr : f->s;
+                    xs = f->replied ? f->xs : nullptr;
+                    f->s = f->xs = nullptr;
+                    __atomic_store_n(&f->replied, true, __ATOMIC_RELEASE);
+                    f->q = nullptr;
+                    msgq_unlock(q);
+                    __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+                }
                 if (s && sent_drop_nofree(s)) { s->next = drop_list; drop_list = s; }
                 if (xs) { xs->next = xunref_list; xunref_list = xs; }
-                free(f);
+                f->prev = free_list;
+                free_list = f;
             }
         }
+        while (sent_frame *f = free_list) { free_list = f->prev; free(f); }
         while (tt_sent *s = drop_list) { drop_list = s->next; sent_drop_free_one(s); }
         while (tt_sent *xs = xunref_list) { xunref_list = xs->next; sent_xunref(xs); }
         while (sent_frame *f = free_head) { free_head = f->prev; free(f); }
@@ -1233,11 +1269,24 @@ WINAPI DWORD tt_user_in_send_message_ex(void *reserved)
 bool tt_user_query_active_sent(MSG *out)
 {
     sent_frame *f = program_frame();
-    if (!f || !f->s || !out) return false;
-    out->hwnd = f->s->hwnd;
-    out->message = f->s->msg;
-    out->wParam = f->s->w;
-    out->lParam = f->s->l;
+    if (!f || !out) return false;
+    HWND hwnd = nullptr; UINT msg = 0; WPARAM w = 0; LPARAM l = 0;
+    bool ok = false;
+    {
+        tt::NoSuspend whole;
+        tt_msgq *q = f->q;
+        if (q) msgq_lock(q);
+        if (!f->replied && f->s) {
+            hwnd = f->s->hwnd; msg = f->s->msg; w = f->s->w; l = f->s->l;
+            ok = true;
+        }
+        if (q) msgq_unlock(q);
+    }
+    if (!ok) return false;
+    out->hwnd = hwnd;
+    out->message = msg;
+    out->wParam = w;
+    out->lParam = l;
     out->time = msg_time();
     out->pt = cursor_pos_get();
     return true;
@@ -1261,19 +1310,25 @@ WINAPI BOOL tt_user_reply_message(LRESULT r)
 {
     sent_frame *f = program_frame();
     if (!f) return FALSE;
-    if (f->replied) return TRUE;
+    if (__atomic_load_n(&f->replied, __ATOMIC_ACQUIRE)) return TRUE;
     sent_deferred def;
     {
         tt::NoSuspend whole;   /* terminated in between, the thread would leave the sender waiting */
-        tt_sent *s = f->s;
-        f->s = nullptr;
-        f->replied = true;
+        tt_msgq *q = f->q;
+        tt_sent *s = nullptr;
+        if (q) msgq_lock(q);
+        if (!f->replied) {
+            s = f->s;
+            f->s = nullptr;
+            __atomic_store_n(&f->replied, true, __ATOMIC_RELEASE);
+            if (s && s->kind != SENT_NOTIFY) f->flags |= ISMEX_REPLIED_;
+        }
+        if (q) msgq_unlock(q);
         if (s) {
             if (s->kind == SENT_NOTIFY) {
                 /* On Windows, ReplyMessage during SendNotifyMessage returns TRUE without setting ISMEX_REPLIED */
                 def.free_raw = s;
             } else {
-                f->flags |= ISMEX_REPLIED_;
                 s->result = r;
                 if (s->kind == SENT_CALLBACK) {
                     if (s->cb) { s->kind = SENT_REPLY; def.queue_cb = s; }
@@ -1312,9 +1367,22 @@ static void sent_frame_done(sent_frame *f, LRESULT r)
             while (*p && *p != f) p = &(*p)->prev;   /* (one that a jump left is ended with newer ones in front) */
             if (*p) *p = f->prev;
         }
-        tt_sent *s = f->s, *xs = f->xs;
-        const bool replied = f->replied;
-        if (!replied) { s->result = r; sent_done_nofree(s, def); }
+        tt_msgq *q = f->q;
+        tt_sent *s = nullptr, *xs = nullptr;
+        bool replied = true;
+        if (q) {
+            msgq_lock(q);
+            frame_q_unlink_locked(q, f);
+            replied = f->replied;
+            s = replied ? nullptr : f->s;
+            xs = replied ? f->xs : nullptr;
+            f->s = f->xs = nullptr;
+            __atomic_store_n(&f->replied, true, __ATOMIC_RELEASE);
+            f->q = nullptr;
+            msgq_unlock(q);
+            __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+        }
+        if (!replied && s) { s->result = r; sent_done_nofree(s, def); }
         else if (xs) def.xunref = xs;
     }
     frame_recycle(f);
@@ -1324,17 +1392,49 @@ static void sent_frame_done(sent_frame *f, LRESULT r)
  * stopped for good. The frames stay: a later unwind of the thread's end may still find their entries. */
 void tt_user32::sent_frames_ended(tt_thread *t)
 {
+    if (!t) return;
     const bool self = pthread_equal(t->pthread, pthread_self());
     if (!self && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1) return;   /* (it could not be stopped) */
     const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();   /* (as tt_undo_thread_ended) */
     tt_sent *drop_list = nullptr, *xunref_list = nullptr;
     {
         tt::NoSuspend whole;
+        /* Drop every unreplied sent_frame received from t's queue, even if t switched to another fiber
+         * (Win11 xxxDestroyThreadInfo aborts all SMS owned by the dying thread regardless of active fiber). */
+        tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (q && q != &dead_queue) {
+            tt_sent *pending = nullptr;
+            msgq_lock(q);
+            while (sent_frame *f = q->active_frames) {
+                frame_q_unlink_locked(q, f);
+                if (!f->replied) {
+                    tt_sent *s = f->s;
+                    f->s = f->xs = nullptr;
+                    __atomic_store_n(&f->replied, true, __ATOMIC_RELEASE);
+                    if (s) { s->next = pending; pending = s; }
+                }
+            }
+            msgq_unlock(q);
+            while (tt_sent *s = pending) {
+                pending = s->next;
+                if (sent_drop_nofree(s)) { s->next = drop_list; drop_list = s; }
+            }
+        }
+        /* Also drop frames on t's currently executing fiber (replied xproc xs refs, or frames migrated from another queue). */
         const tt_fiber_tls *ft = self ? tt_cur_fiber_tls : *(tt_fiber_tls *const *)((intptr_t)&tt_cur_fiber_tls + there);
         const SentFiberTls *sft = sent_fiber_tls.peek_from(ft);
         for (sent_frame *f = sft ? sft->active : nullptr; f; f = f->prev) {
-            tt_sent *s = f->replied ? NULL : f->s, *xs = f->replied ? f->xs : NULL;
-            f->s = f->xs = NULL; f->replied = true;
+            tt_msgq *fq = f->q;
+            tt_sent *s = nullptr, *xs = nullptr;
+            if (fq) {
+                msgq_lock(fq);
+                frame_q_unlink_locked(fq, f);
+                s = f->replied ? nullptr : f->s;
+                xs = f->replied ? f->xs : nullptr;
+                f->s = f->xs = nullptr;
+                __atomic_store_n(&f->replied, true, __ATOMIC_RELEASE);
+                msgq_unlock(fq);
+            }
             if (s && sent_drop_nofree(s)) { s->next = drop_list; drop_list = s; }
             if (xs) { xs->next = xunref_list; xunref_list = xs; }
         }
@@ -1370,13 +1470,14 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
             if (q->wev_loc == s) q->wev_loc = NULL;
             if (s->kind == SENT_WINEVENT) q->wev_n--;
         }
-        msgq_unlock(q);
         if (!s) {
+            msgq_unlock(q);
             taken.leave();
             if (frame) frame_recycle(frame);
             return;
         }
         if (s->kind == SENT_REPLY) {
+            msgq_unlock(q);
             SENDASYNCPROC_ cb = s->cb; HWND sh = s->hwnd; UINT sm = s->msg; ULONG_PTR cd = s->cb_data; LRESULT sr = s->result;
             taken.leave();
             if (frame) frame_recycle(frame);
@@ -1388,6 +1489,7 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
             continue;
         }
         if (s->kind == SENT_WINEVENT) {
+            msgq_unlock(q);
             tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); });
             taken.leave();
             if (frame) frame_recycle(frame);
@@ -1402,12 +1504,14 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
             if (!s->xkind && pointer_message(s->msg, s->w, s->l)) {
                 int z = 0;
                 if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    msgq_unlock(q);
                     taken.leave();
                     if (frame) frame_recycle(frame);
                     free_local_sent(s);
                     continue;
                 }
             } else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2) {
+                msgq_unlock(q);
                 taken.leave();
                 if (frame) frame_recycle(frame);
                 free_local_sent(s);
@@ -1415,11 +1519,11 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
             }
         }
         bool is_xproc = !s->sender && s->xsock != 0;
-        tt_window *sw = tt_window_get(s->hwnd);
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
                       s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
         if (!frame || !sft) {
+            msgq_unlock(q);
             s->result = 0;
             sent_deferred def;
             sent_done_nofree(s, def);
@@ -1428,8 +1532,11 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
             def.run();
             continue;
         }
-        *frame = { s, ismex, false, sft->active, is_xproc ? s : nullptr, s->run != NULL };
+        *frame = { s, ismex, false, sft->active, is_xproc ? s : nullptr, s->run != NULL, false, nullptr, nullptr, nullptr };
         sft->active = frame;
+        frame_q_link_locked(q, frame);
+        msgq_unlock(q);
+        tt_window *sw = tt_window_get(s->hwnd);
         taken.leave();
         LRESULT res = 0;   /* (no window: destroyed meanwhile) */
         {

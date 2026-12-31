@@ -245,11 +245,14 @@ static void work_comctl_sub(void)
 
 static HWND g_sent_hwnd;
 static HANDLE g_sent_ready_ev;
+static HANDLE g_sent_parked_ev;
+static HANDLE g_sent_release_a_ev;
 static volatile DWORD g_sent_f2_ismex;
 static volatile LRESULT g_sent_result;
+static volatile DWORD g_sent_err;
 static void *volatile g_sent_f1;
 static void *volatile g_sent_f2;
-static volatile int g_sent_mode; /* 0 = isolate + reply + migrate, 1 = park & DeleteFiber */
+static volatile int g_sent_mode; /* 0 = isolate + reply + migrate (A alive), 1 = park & DeleteFiber (A alive), 2 = A exits while parked */
 
 static void WINAPI sent_f2_proc(void *p)
 {
@@ -275,16 +278,17 @@ static LRESULT CALLBACK sent_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 g_sent_f2 = NULL;
                 CHECK(g_sent_f2_ismex == ISMEX_NOSEND);
             }
-            /* Migrate Fiber 1 to Thread B while holding active_sent_frame! */
+            /* Migrate Fiber 1 to Thread B while Thread A stays alive and holds the window/queue! */
             mig_park_to_b();
             CHECK((InSendMessageEx(NULL) & ISMEX_SEND) != 0);
             CHECK(ReplyMessage(0x13579));
             CHECK((InSendMessageEx(NULL) & ISMEX_REPLIED) != 0);
             return 0x24680;
         } else {
-            /* Park without replying; Thread B will DeleteFiber(work_fiber).
-             * ~SentFiberTls() must drop the un-replied sent_frame so sender unblocks! */
+            /* Park without replying; Case B deletes work_fiber while A is alive, Case C exits A first. */
             mig_park_to_b();
+            if (g_sent_mode == 2)
+                ReplyMessage(0x999); /* already dropped by Thread A's exit: must be a safe no-op */
             return 0x999;
         }
     }
@@ -295,7 +299,26 @@ static DWORD WINAPI sent_sender_thread(void *p)
 {
     (void)p;
     WaitForSingleObject(g_sent_ready_ev, 10000);
+    SetLastError(0);
     g_sent_result = SendMessageW(g_sent_hwnd, WM_APP + 2, 0, 0);
+    g_sent_err = GetLastError();
+    return 0;
+}
+
+static DWORD WINAPI sent_thread_a(void *p)
+{
+    (void)p;
+    g_mig.tid_a = GetCurrentThreadId();
+    g_mig.main_a = ConvertThreadToFiber(NULL);
+    CHECK(g_mig.main_a != NULL);
+    g_mig.work_fiber = CreateFiber(0, mig_work_proc, NULL);
+    CHECK(g_mig.work_fiber != NULL);
+    if (g_mig.main_a && g_mig.work_fiber)
+        SwitchToFiber(g_mig.work_fiber);
+    SetEvent(g_sent_parked_ev);
+    if (g_sent_release_a_ev)
+        WaitForSingleObject(g_sent_release_a_ev, 15000);
+    CHECK(ConvertFiberToThread());
     return 0;
 }
 
@@ -331,26 +354,79 @@ static void work_sent_frame(void)
 
 static void test_user32_sent_frames(void)
 {
-    /* Case A: Same-thread sibling isolation + cross-thread migration + ReplyMessage */
+    /* Case A: Same-thread sibling isolation + cross-thread migration + ReplyMessage while Thread A stays alive */
     g_sent_mode = 0;
     g_sent_result = 0;
+    g_sent_err = 0;
+    memset(&g_mig, 0, sizeof g_mig);
+    g_mig.fn = work_sent_frame;
     g_sent_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_sent_parked_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_sent_release_a_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE sender = CreateThread(NULL, 0, sent_sender_thread, NULL, 0, NULL);
-    run_migrated(work_sent_frame, 0);
+    HANDLE ta = CreateThread(NULL, 0, sent_thread_a, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(g_sent_parked_ev, 15000) == WAIT_OBJECT_0);
+    HANDLE tb = CreateThread(NULL, 0, mig_thread_b, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(tb, 15000) == WAIT_OBJECT_0);
+    CloseHandle(tb);
     CHECK(WaitForSingleObject(sender, 10000) == WAIT_OBJECT_0);
     CHECK(g_sent_result == 0x13579);
+    SetEvent(g_sent_release_a_ev);
+    CHECK(WaitForSingleObject(ta, 15000) == WAIT_OBJECT_0);
+    CloseHandle(ta);
     CloseHandle(sender);
+    CloseHandle(g_sent_release_a_ev);
+    CloseHandle(g_sent_parked_ev);
     CloseHandle(g_sent_ready_ev);
 
-    /* Case B: Fiber parked mid-SendMessageW is deleted via DeleteFiber -> sender must unblock! */
+    /* Case B: Fiber parked mid-SendMessageW is deleted via DeleteFiber while Thread A is alive -> sender unblocks! */
     g_sent_mode = 1;
     g_sent_result = 0x77777;
+    g_sent_err = 0;
+    memset(&g_mig, 0, sizeof g_mig);
+    g_mig.fn = work_sent_frame;
+    g_mig.delete_parked = 1;
     g_sent_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_sent_parked_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_sent_release_a_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     sender = CreateThread(NULL, 0, sent_sender_thread, NULL, 0, NULL);
-    run_park_and_delete(work_sent_frame);
+    ta = CreateThread(NULL, 0, sent_thread_a, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(g_sent_parked_ev, 15000) == WAIT_OBJECT_0);
+    tb = CreateThread(NULL, 0, mig_thread_b, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(tb, 15000) == WAIT_OBJECT_0);
+    CloseHandle(tb);
     CHECK(WaitForSingleObject(sender, 10000) == WAIT_OBJECT_0);
     CHECK(g_sent_result == 0);
+    SetEvent(g_sent_release_a_ev);
+    CHECK(WaitForSingleObject(ta, 15000) == WAIT_OBJECT_0);
+    CloseHandle(ta);
     CloseHandle(sender);
+    CloseHandle(g_sent_release_a_ev);
+    CloseHandle(g_sent_parked_ev);
+    CloseHandle(g_sent_ready_ev);
+
+    /* Case C: Receiver Thread A exits while CreateFiber is parked mid-SendMessageW -> sender unblocks immediately
+     * with ERROR_INVALID_WINDOW_HANDLE BEFORE work_fiber is resumed or deleted on Thread B! */
+    g_sent_mode = 2;
+    g_sent_result = 0x77777;
+    g_sent_err = 0;
+    memset(&g_mig, 0, sizeof g_mig);
+    g_mig.fn = work_sent_frame;
+    g_sent_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_sent_parked_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_sent_release_a_ev = NULL;
+    sender = CreateThread(NULL, 0, sent_sender_thread, NULL, 0, NULL);
+    ta = CreateThread(NULL, 0, sent_thread_a, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(ta, 15000) == WAIT_OBJECT_0);
+    CloseHandle(ta);
+    CHECK(WaitForSingleObject(sender, 5000) == WAIT_OBJECT_0);
+    CHECK(g_sent_result == 0 && g_sent_err == ERROR_INVALID_WINDOW_HANDLE);
+    CloseHandle(sender);
+    tb = CreateThread(NULL, 0, mig_thread_b, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(tb, 15000) == WAIT_OBJECT_0);
+    CloseHandle(tb);
+    CHECK(g_mig.resumed_on_b == 1);
+    CloseHandle(g_sent_parked_ev);
     CloseHandle(g_sent_ready_ev);
     printf("user32_xlate sent_frame fiber ok\n"); fflush(stdout);
 }
