@@ -5,7 +5,7 @@
 cbuffer cb : register(b0) {
     float4 vp;      /* xy: 2/width, -2/height of the target; zw: mask texture origin in device pixels */
     float4 quad;    /* the quad: left, top, right, bottom in device pixels */
-    float4 color;   /* solid colour, premultiplied */
+    float4 color;   /* solid colour, premultiplied; bitmap (mode.z != 0): UV clamp rect (umin, vmin, umax, vmax) */
     float4 m0;      /* brush space u = dot(m0.xy, p) + m0.z (p: device pixel centre) */
     float4 m1;      /* v = dot(m1.xy, p) + m1.z */
     float4 grad;    /* radial: xy gradient origin in unit-circle space; bitmap: 1 - the premultiplied colour it is
@@ -14,7 +14,7 @@ cbuffer cb : register(b0) {
     float4 clip;    /* antialiased axis-aligned clip (device pixels) */
     uint4 mode;     /* x brush: 0 solid, 1 linear, 2 radial, 3 bitmap; y coverage: 0 full, 1 mask, 2 rect,
                        3 aliased rect, 4 rounded rectangle/ellipse, 5 glyphs (instanced, from the atlas);
-                       z gradient extend mode; w 1: antialiased clip */
+                       z gradient extend mode (bitmap: 1 clamps UV to color); w 1: antialiased clip */
     float4 misc;    /* x opacity; y 1: the bitmap's alpha is ignored (opaque); z 1: the target stores
                        linear light (sRGB or float formats); w 1: the source texture gives linear light */
     float4 shp0;    /* rounded rectangle: centre xy, half size zw (device pixels) */
@@ -116,6 +116,7 @@ float4 shade(VOut i)
         float t = a > 0 ? 1 / s : 0;
         c = tex.SampleLevel(smp, float2(extend(t, mode.z) * (255.0 / 256.0) + 0.5 / 256.0, 0.5), 0);
     } else if (mode.x == 3) {
+        if (mode.z != 0) b = clamp(b, color.xy, color.zw);
         c = tex.SampleLevel(smp, b, 0);
         if (misc.y > 0) c.a = 1;
         c *= 1 - grad;

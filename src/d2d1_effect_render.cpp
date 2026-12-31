@@ -840,12 +840,126 @@ void to_texels(const EffectResult &o, const Box &r, float out[4])
     out[0] = at(r.l, o.x, o.kx); out[1] = at(r.t, o.y, o.ky); out[2] = at(r.r, o.x, o.kx); out[3] = at(r.b, o.y, o.ky);
 }
 
+    static constexpr size_t SCRATCH_TRIM_BYTES = 64u << 20;
+    struct RenderState {
+        Device *dev = nullptr;
+        Graph g;
+        bool depth_inc = false;
+        std::vector<float> scratch_f[4]; /* reusable CPU pixel buffers: out, in0, in1, alpha */
+        std::vector<BYTE> scratch_b[2];  /* reusable CPU byte buffers: cpu_write, color-mgmt rgb */
+        void trim_scratch()
+        {
+            for (auto &v : scratch_f) {
+                v.clear();
+                if (v.capacity() * sizeof(float) > SCRATCH_TRIM_BYTES) std::vector<float>().swap(v);
+            }
+            for (auto &v : scratch_b) {
+                v.clear();
+                if (v.capacity() > SCRATCH_TRIM_BYTES) std::vector<BYTE>().swap(v);
+            }
+        }
+    };
+    struct CpuStagingCache final : tt::IUnknown {
+        static constexpr UINT32 kSlots = 8u;
+        struct Entry {
+            void *stg = nullptr;
+            UINT32 w = 0, h = 0, fmt = 0;
+            uint64_t lru = 0;
+        };
+        LONG refs = 1;
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        Entry slots[kSlots] = {};
+        uint64_t tick = 0;
+        RenderState *free_rs[4] = {};
+        size_t free_rs_n = 0;
+        ~CpuStagingCache()
+        {
+            for (size_t i = 0; i < free_rs_n; i++) delete free_rs[i];
+            pthread_mutex_destroy(&mu);
+        }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            (void)iid;
+            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override
+        {
+            LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+            if (r == 0) {
+                void *rel[kSlots] = {};
+                for (UINT32 i = 0; i < kSlots; i++) {
+                    rel[i] = slots[i].stg;
+                    slots[i].stg = nullptr;
+                }
+                delete this;
+                if (!tt_unwind_ending) {
+                    for (UINT32 i = 0; i < kSlots; i++)
+                        if (rel[i]) d3d::release(rel[i]);
+                }
+            }
+            return (ULONG)r;
+        }
+    };
+    static CpuStagingCache *get_cpu_staging_cache_locked(Device *d)
+    {
+        auto *c = static_cast<CpuStagingCache *>(d->cpu_stg_cache);
+        if (!c) {
+            c = new (std::nothrow) CpuStagingCache();
+            if (!c) return nullptr;
+            d->cpu_stg_cache = c;   /* Device keeps initial ref; released in ~Device() */
+        }
+        c->AddRef();
+        return c;
+    }
+    static RenderState *rs_acquire_locked(Device *d)
+    {
+        if (auto *c = static_cast<CpuStagingCache *>(d->cpu_stg_cache)) {
+            tt::ScopedLock l(c->mu);
+            if (c->free_rs_n > 0) {
+                RenderState *rs = c->free_rs[--c->free_rs_n];
+                c->free_rs[c->free_rs_n] = nullptr;
+                return rs;
+            }
+        }
+        return new (std::nothrow) RenderState();
+    }
+    static void rs_recycle_locked(Device *d, RenderState *rs)
+    {
+        if (!rs) return;
+        for (Node &n : rs->g.nodes) {
+            Bitmap *b = n.res.b;
+            n.res.b = nullptr;
+            if (b && b != n.bmp) pin_release(static_cast<ID2D1Bitmap1 *>(b));
+        }
+        rs->g.nodes.clear();
+        rs->g.pins.clear();
+        rs->trim_scratch();
+        rs->dev = nullptr;
+        rs->depth_inc = false;
+        auto *c = static_cast<CpuStagingCache *>(d->cpu_stg_cache);
+        if (!c) {
+            c = new (std::nothrow) CpuStagingCache();
+            if (c) d->cpu_stg_cache = c;
+        }
+        if (c) {
+            tt::ScopedLock l(c->mu);
+            if (c->free_rs_n < 4) {
+                c->free_rs[c->free_rs_n++] = rs;
+                return;
+            }
+        }
+        delete rs;
+    }
+
 struct Renderer {
     EffectHost &h;
     Device *dev;
+    RenderState &rs;
     Graph &g;
     HRESULT hr = S_OK;
-    Renderer(EffectHost &host, Graph &graph) : h(host), dev(host.dev), g(graph) {}
+    Renderer(EffectHost &host, RenderState &state) : h(host), dev(host.dev), rs(state), g(state.g) {}
 
     /* a texture for that part, whole texels of 1/kx by 1/ky pixels */
     EffectResult texture(const Box &whole, double kx, double ky, bool deep)
@@ -1132,54 +1246,6 @@ struct Renderer {
         if (!c) return D2D1_COLOR_SPACE_SRGB;
         return c->space;
     }
-    struct CpuStagingCache final : tt::IUnknown {
-        static constexpr UINT32 kSlots = 8u;
-        struct Entry {
-            void *stg = nullptr;
-            UINT32 w = 0, h = 0, fmt = 0;
-            uint64_t lru = 0;
-        };
-        LONG refs = 1;
-        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-        Entry slots[kSlots] = {};
-        uint64_t tick = 0;
-        ~CpuStagingCache() { pthread_mutex_destroy(&mu); }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-        {
-            (void)iid;
-            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-            return E_NOINTERFACE;
-        }
-        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override
-        {
-            LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-            if (r == 0) {
-                void *rel[kSlots] = {};
-                for (UINT32 i = 0; i < kSlots; i++) {
-                    rel[i] = slots[i].stg;
-                    slots[i].stg = nullptr;
-                }
-                delete this;
-                if (!tt_unwind_ending) {
-                    for (UINT32 i = 0; i < kSlots; i++)
-                        if (rel[i]) d3d::release(rel[i]);
-                }
-            }
-            return (ULONG)r;
-        }
-    };
-    static CpuStagingCache *get_cpu_staging_cache_locked(Device *d)
-    {
-        auto *c = static_cast<CpuStagingCache *>(d->cpu_stg_cache);
-        if (!c) {
-            c = new (std::nothrow) CpuStagingCache();
-            if (!c) return nullptr;
-            d->cpu_stg_cache = c;   /* Device keeps initial ref; released in ~Device() */
-        }
-        c->AddRef();
-        return c;
-    }
     struct CpuReadState {
         Device *dev = nullptr;
         Bitmap *src = nullptr;
@@ -1343,11 +1409,11 @@ struct Renderer {
         size_t total = 0;
         if (pitch64 > UINT32_MAX || !tt::checked_mul((size_t)pitch64, (size_t)h0, &total)) { hr = E_OUTOFMEMORY; return; }
         UINT32 pitch = (UINT32)pitch64;
-        tt::BoxVec<BYTE> out_bytes;
-        if (!out_bytes.v || !tt::try_vec_grow(*out_bytes.v, total)) { hr = E_OUTOFMEMORY; return; }
-        out_bytes.v->resize(total);
+        std::vector<BYTE> &out_bytes = rs.scratch_b[0];
+        if (!tt::try_vec_grow(out_bytes, total)) { hr = E_OUTOFMEMORY; return; }
+        out_bytes.resize(total);
         for (UINT32 y = 0; y < h0; y++) {
-            BYTE *row = out_bytes.v->data() + (size_t)y * pitch;
+            BYTE *row = out_bytes.data() + (size_t)y * pitch;
             const float *src = &rgba[(size_t)y * w * 4u];
             for (UINT32 x = 0; x < w; x++) {
                 if (is_f16) {
@@ -1373,7 +1439,7 @@ struct Renderer {
             FUnlock unl(d->factory);
             d->submit();
             OwnCtxLock cl(d);
-            d3d::update(d->ctx, dst_b->tex, nullptr, out_bytes.v->data(), pitch);
+            d3d::update(d->ctx, dst_b->tex, nullptr, out_bytes.data(), pitch);
         }
         dst_u.end();
         dst_b->Release();
@@ -1459,9 +1525,8 @@ struct Renderer {
         UINT32 ow = o.b->w, oh = o.b->h;
         size_t out_n = 0;
         if (!tt::checked_mul((size_t)ow, (size_t)oh, &out_n) || !tt::checked_mul(out_n, (size_t)4, &out_n)) { hr = E_OUTOFMEMORY; return; }
-        tt::BoxVec<float> out_buf_box;
-        if (!out_buf_box.v || !tt::try_vec_grow(*out_buf_box.v, out_n)) { hr = E_OUTOFMEMORY; return; }
-        std::vector<float> &out_buf = *out_buf_box.v;
+        std::vector<float> &out_buf = rs.scratch_f[0];
+        if (!tt::try_vec_grow(out_buf, out_n)) { hr = E_OUTOFMEMORY; return; }
         out_buf.assign(out_n, 0.f);
         if (ext == FX_EXT_BITMAP_SOURCE) {
             cpu_write(o, out_buf);
@@ -1492,9 +1557,8 @@ struct Renderer {
             cpu_write(o, out_buf);
             return;
         }
-        tt::BoxVec<float> in0_box, in1_box;
-        if (!in0_box.v || !in1_box.v) { hr = E_OUTOFMEMORY; return; }
-        std::vector<float> &in0 = *in0_box.v, &in1 = *in1_box.v;
+        std::vector<float> &in0 = rs.scratch_f[1], &in1 = rs.scratch_f[2];
+        in0.clear(); in1.clear();
         cpu_read(a, in0);
         if (b && b->b) cpu_read(*b, in1);
         auto unpre = [](float v[4]) { if (v[3] > 1e-6f) { v[0] /= v[3]; v[1] /= v[3]; v[2] /= v[3]; } else v[0] = v[1] = v[2] = 0; };
@@ -2010,18 +2074,16 @@ struct Renderer {
                 dm = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile && dc->profile_size >= 128)
                     ? IccRgbModel::parse(dc->profile.get(), dc->profile_size)
                     : IccRgbModel::make_srgb(to == D2D1_COLOR_SPACE_SCRGB);
-                tt::BoxVec<float> in0_box;
-                if (!in0_box.v) { hr = E_OUTOFMEMORY; return; }
-                std::vector<float> &in0 = *in0_box.v;
+                std::vector<float> &in0 = rs.scratch_f[1];
+                in0.clear();
                 if (cpu_read(a, in0)) {
                     UINT32 ow = o.b->w, oh = o.b->h;
                     size_t npix = 0, nfloats = 0;
                     if (!tt::checked_mul((size_t)ow, (size_t)oh, &npix) || !tt::checked_mul(npix, (size_t)4, &nfloats)) {
                         hr = E_OUTOFMEMORY; return;
                     }
-                    tt::BoxVec<float> out_buf_box;
-                    if (!out_buf_box.v || !tt::try_vec_grow(*out_buf_box.v, nfloats)) { hr = E_OUTOFMEMORY; return; }
-                    std::vector<float> &out_buf = *out_buf_box.v;
+                    std::vector<float> &out_buf = rs.scratch_f[0];
+                    if (!tt::try_vec_grow(out_buf, nfloats)) { hr = E_OUTOFMEMORY; return; }
                     out_buf.assign(nfloats, 0.f);
                     bool straight = (e.u(4) == 2);
                     if (!sm.valid || !dm.valid) {
@@ -2032,12 +2094,10 @@ struct Renderer {
                         const BYTE *dp_ptr = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile) ? dc->profile.get() : srgb_p;
                         UINT32 dp_sz = (to == D2D1_COLOR_SPACE_CUSTOM && dc && dc->profile) ? dc->profile_size : srgb_sz;
                         size_t nrgb = 0;
-                        tt::BoxVec<BYTE> rgb_box;
-                        tt::BoxVec<float> alpha_box;
-                        if (sp_ptr && dp_ptr && rgb_box.v && alpha_box.v && tt::checked_mul(npix, (size_t)3, &nrgb) &&
-                            tt::try_vec_grow(*rgb_box.v, nrgb) && tt::try_vec_grow(*alpha_box.v, npix)) {
-                            std::vector<BYTE> &rgb = *rgb_box.v;
-                            std::vector<float> &alpha = *alpha_box.v;
+                        std::vector<BYTE> &rgb = rs.scratch_b[1];
+                        std::vector<float> &alpha = rs.scratch_f[3];
+                        if (sp_ptr && dp_ptr && tt::checked_mul(npix, (size_t)3, &nrgb) &&
+                            tt::try_vec_grow(rgb, nrgb) && tt::try_vec_grow(alpha, npix)) {
                             rgb.resize(nrgb);
                             alpha.resize(npix);
                             for (UINT32 y = 0; y < oh; y++) {
@@ -2226,11 +2286,6 @@ HRESULT effect_bounds(const EffectHost &h, Effect *e, D2D1_RECT_F *out)
     *out = SUCCEEDED(hr) ? to_units(h, g.nodes.back().bounds) : D2D1_RECT_F{ 0, 0, 0, 0 };
     return hr;
 }
-struct RenderState {
-    Device *dev = nullptr;
-    Graph g;
-    bool depth_inc = false;
-};
 static void render_state_cleanup(void *p)
 {
     auto *rs = static_cast<RenderState *>(p);
@@ -2253,22 +2308,28 @@ static void render_state_cleanup(void *p)
 }
 HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, EffectResult *out)
 {
-    auto *rs = new (std::nothrow) RenderState();
+    RenderState *rs = rs_acquire_locked(h.dev);
     if (!rs) return E_OUTOFMEMORY;
     rs->dev = h.dev;
+    rs->depth_inc = false;
     tt::UnwindUndo rs_u(rs, render_state_cleanup);
+    auto finish = [&](HRESULT ret) -> HRESULT {
+        rs_u.end();
+        rs_recycle_locked(h.dev, rs);
+        return ret;
+    };
     Graph &g = rs->g;
     HRESULT hr = g.build(e, h.dev);
     if (SUCCEEDED(hr)) hr = g.measure(h);
-    if (FAILED(hr)) { rs_u.end(); delete rs; return hr; }
-    for (const Node &n : g.nodes) if (h.is_target(n.bmp)) { rs_u.end(); delete rs; return D2DERR_BITMAP_BOUND_AS_TARGET; }
-    if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) { rs_u.end(); delete rs; return S_OK; }
-    if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) { rs_u.end(); delete rs; return S_OK; }   /* SetDpi takes infinity */
+    if (FAILED(hr)) return finish(hr);
+    for (const Node &n : g.nodes) if (h.is_target(n.bmp)) return finish(D2DERR_BITMAP_BOUND_AS_TARGET);
+    if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) return finish(S_OK);
+    if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) return finish(S_OK);   /* SetDpi takes infinity */
     g.request(h, { region.left, region.top, region.right, region.bottom });
-    if (!effect_pipeline(h.dev)) { rs_u.end(); delete rs; return E_FAIL; }
+    if (!effect_pipeline(h.dev)) return finish(E_FAIL);
     Device *d = h.dev;
     if (d->fx_depth == 0) { d->fx_spent = 0; d->fx_passes = 0; }   /* the budget of the outermost draw */
-    Renderer r(h, g);
+    Renderer r(h, *rs);
     d->fx_depth++;
     rs->depth_inc = true;
     r.run();
@@ -2277,17 +2338,12 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
     Node &root = g.nodes.back();
     if (FAILED(r.hr)) {
         r.drop(root);
-        HRESULT rhr = r.hr;
-        rs_u.end();
-        delete rs;
-        return rhr;
+        return finish(r.hr);
     }
     for (Node &n : g.nodes) if (n.e) { n.e->dirty.clear(); n.e->dirty_all = false; }
     *out = root.res;
     root.res.b = nullptr;
-    rs_u.end();
-    delete rs;
-    return S_OK;
+    return finish(S_OK);
 }
 HRESULT effect_required(const EffectHost &h, Effect *e, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n)
 {

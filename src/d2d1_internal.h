@@ -1680,9 +1680,11 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     void WINAPI SetExtendModeX(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exx = m; }
     void WINAPI SetExtendModeY(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exy = m; }
     void WINAPI SetInterpolationMode(UINT32 m) override { if (core.frozen) return; if (m <= 1) core.interp = m; }
-    void WINAPI SetBitmap(ID2D1Bitmap *b) override
-    { if (core.frozen) return;
-        Bitmap *bm = bitmap_of(b).detach();
+    void WINAPI TT_NOSP SetBitmap(ID2D1Bitmap *b) override
+    {
+        if (core.frozen) return;
+        LiveEntry e{};
+        Bitmap *bm = (b && live_pin_raw(b, ObjKind::Bitmap, &e)) ? static_cast<Bitmap *>(e.obj) : nullptr;
         Bitmap *old = core.bmp;
         core.bmp = bm;
         if (old) old->Release();

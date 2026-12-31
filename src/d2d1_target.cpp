@@ -278,6 +278,7 @@ static inline const GdiUserFns &gdi_user()
 }
 
 struct TextRenderer;
+static void tr_release(TextRenderer *tr);
 static void scratch_release(struct ContextObj *c);
 /* Non-COMDAT vtable/poke helpers (route through out-of-line tt_probe_peek_copy/tt_probe_poke_copy). */
 static inline bool probe_com_vtable(const void *obj)
@@ -337,7 +338,54 @@ struct RT {
         }
         return false;
     }
-    std::vector<Bitmap *> tiles;            /* the last tiles; a draw uses at most one */
+    static constexpr size_t TILE_CACHE_MAX = 64;
+    static constexpr size_t TILE_CACHE_BYTES = 64u << 20;
+    struct TileEntry { Bitmap *b; UINT32 frame; };
+    std::vector<TileEntry> tiles;           /* LRU-ordered image-brush tiles (MRU at back) */
+    size_t tiles_bytes = 0;
+    UINT32 tile_frame = 0;
+    std::vector<TextRenderer *> tr_pool;    /* reusable TextRenderer instances (up to 4) */
+    std::vector<Mat> sprite_saved_xfs;      /* unwind-safe transform stack for DrawSpriteBatch */
+    std::vector<Sprite> sprite_scratch;     /* reusable scratch for MT/rotated DrawSpriteBatch */
+    bool sprite_scratch_busy = false;
+    static size_t tile_bytes(const Bitmap *b)
+    {
+        return (size_t)b->w * (size_t)b->h * (b->pf.format == (UINT32)FMT_RGBA16F ? 8u : 4u);
+    }
+    Bitmap *tile_pop(UINT32 w, UINT32 h, UINT32 fmt)
+    {
+        for (size_t i = tiles.size(); i-- > 0;) {
+            if (tiles[i].b->w == w && tiles[i].b->h == h && tiles[i].b->pf.format == fmt) {
+                Bitmap *t = tiles[i].b;
+                size_t tb = tile_bytes(t);
+                tiles_bytes = tiles_bytes >= tb ? tiles_bytes - tb : 0;
+                tiles.erase(tiles.begin() + i);
+                return t;
+            }
+        }
+        return nullptr;
+    }
+    void tile_trim(size_t add_bytes, size_t max_entries)
+    {
+        while (!tiles.empty() && (tiles.size() >= max_entries || tiles_bytes + add_bytes > TILE_CACHE_BYTES)) {
+            Bitmap *old = tiles.front().b;
+            size_t ob = tile_bytes(old);
+            tiles_bytes = tiles_bytes >= ob ? tiles_bytes - ob : 0;
+            tiles.erase(tiles.begin());
+            pin_release(static_cast<ID2D1Bitmap1 *>(old));
+        }
+    }
+    void tiles_end_frame()
+    {
+        tile_frame++;
+        while (!tiles.empty() && tile_frame - tiles.front().frame > 1u) {
+            Bitmap *old = tiles.front().b;
+            size_t ob = tile_bytes(old);
+            tiles_bytes = tiles_bytes >= ob ? tiles_bytes - ob : 0;
+            tiles.erase(tiles.begin());
+            pin_release(static_cast<ID2D1Bitmap1 *>(old));
+        }
+    }
     EffectPool effects;
     std::shared_ptr<VertexBufferCache> vb_cache = tt::try_make_shared<VertexBufferCache>();
     bool opacity = false;   /* the current draw has an opacity brush: */
@@ -915,11 +963,11 @@ struct RT {
         done();
         return true;
     }
-    /* tint: a colour the pixels are multiplied with (sprites) */
-    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src, const D2D1_COLOR_F *tint = nullptr)
+    /* tint: a colour the pixels are multiplied with (sprites); clamp_src: clamp linear UVs to src rect in shader */
+    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src, const D2D1_COLOR_F *tint = nullptr, bool clamp_src = false)
     {
         Params p; D2D1_RECT_F d; Pin<Bitmap> bm_pin;
-        if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm_pin)) return;
+        if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm_pin, clamp_src)) return;
         Bitmap *bm = bm_pin.get();
         p.misc[0] = std::clamp(alpha, 0.f, 1.f);
         if (tint) { p.grad[0] = 1 - tint->r * tint->a; p.grad[1] = 1 - tint->g * tint->a; p.grad[2] = 1 - tint->b * tint->a; p.grad[3] = 1 - tint->a; }
@@ -927,7 +975,7 @@ struct RT {
         fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
     }
     /* the bitmap's src rectangle stretched to dst (NULL: all of it, at its size) as a brush; false: nothing to draw */
-    bool setup_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, const D2D1_RECT_F *src, Params &p, D2D1_RECT_F *out, Pin<Bitmap> *obm)
+    bool setup_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, const D2D1_RECT_F *src, Params &p, D2D1_RECT_F *out, Pin<Bitmap> *obm, bool clamp_src = false)
     {
         auto bm = bitmap_of(bmp);
         if (!bm) { set_error(E_INVALIDARG); return false; }
@@ -955,6 +1003,15 @@ struct RT {
         p.m0[0] = inv._11 * kx; p.m0[1] = inv._21 * kx; p.m0[2] = inv._31 * kx + ox;
         p.m1[0] = inv._12 * ky; p.m1[1] = inv._22 * ky; p.m1[2] = inv._32 * ky + oy;
         p.mode[0] = 3;
+        if (clamp_src) {
+            float hx = 0.5f / (float)bm->w, hy = 0.5f / (float)bm->h;
+            float u0 = sl + hx, u1 = sr - hx;
+            float v0 = st + hy, v1 = sb - hy;
+            if (u0 > u1) u0 = u1 = 0.5f * (sl + sr);
+            if (v0 > v1) v0 = v1 = 0.5f * (st + sb);
+            p.color[0] = u0; p.color[1] = v0; p.color[2] = u1; p.color[3] = v1;
+            p.mode[2] = 1;
+        }
         p.misc[0] = 1;
         p.misc[1] = bm->pf.alphaMode == D2D1_ALPHA_MODE_IGNORE ? 1.f : 0.f;
         p.misc[3] = fmt_linear(bm->pf.format) ? 1.f : 0.f;
@@ -1618,12 +1675,22 @@ void RT::destroy_members()
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (b) b->Release();
     }
+    tiles_bytes = 0;
     while (!tiles.empty()) {
-        Bitmap *b = tiles.back();
+        Bitmap *b = tiles.back().b;
         tiles.pop_back();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (b) b->Release();
     }
+    while (!tr_pool.empty()) {
+        TextRenderer *tr = tr_pool.back();
+        tr_pool.pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (tr) tr_release(tr);
+    }
+    sprite_saved_xfs.clear();
+    sprite_scratch.clear();
+    sprite_scratch_busy = false;
     while (!effects.free.empty()) {
         Bitmap *b = effects.free.back().b;
         effects.free.pop_back();
@@ -2006,6 +2073,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     UINT32 options;
     std::vector<Mat> saved_xfs;
     TextRenderer(RT *r, ID2D1Brush *b, UINT32 o) : rt(r), brush(b), options(o) {}
+    void reset(RT *r, ID2D1Brush *b, UINT32 o) { rt = r; brush = b; options = o; saved_xfs.clear(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return qi(iid, out, { &IID_IDWritePixelSnapping_, &IID_IDWriteTextRenderer_, &IID_IDWriteTextRenderer1_ }); }
     HRESULT WINAPI IsPixelSnappingDisabled(void *, BOOL *d) override
@@ -2152,33 +2220,40 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, UINT32, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
     { return DrawInlineObject(ctx, x, y, o, sideways, rtl, effect); }
 };
+static void tr_release(TextRenderer *tr) { if (tr) tr->Release(); }
 struct RenderingParamsPin {
-    tt::ComBox<IDWriteRenderingParams> *box = nullptr;
+    tt::ComBoxNode<IDWriteRenderingParams> *node = nullptr;
     Factory *fac = nullptr;
     tt::UnwindUndo undo;
-    static void drop_box(void *p)
+    static void drop_node(void *p)
     {
         if (!p || tt_unwind_ending) return;
-        auto *b = static_cast<tt::ComBox<IDWriteRenderingParams> *>(p);
-        auto *node = b->detach();
-        delete b;
-        if (node) {
-            FUnlock u(t_flock_factory.get());
-            node->release();
+        auto *n = static_cast<tt::ComBoxNode<IDWriteRenderingParams> *>(p);
+        FUnlock u(t_flock_factory.get());
+        n->release();
+    }
+    __attribute__((always_inline)) explicit RenderingParamsPin(Factory *f)
+        : fac(f), undo(nullptr, drop_node) {}
+    __attribute__((always_inline)) void pin_from(const tt::ComBox<IDWriteRenderingParams> &box)
+    {
+        auto *n = box.node();
+        if (n) {
+            n->pin();
+            node = n;
+            undo.held(n);
         }
     }
-    __attribute__((always_inline)) RenderingParamsPin(tt::ComBox<IDWriteRenderingParams> *b, Factory *f)
-        : box(b), fac(f), undo(b, drop_box) {}
+    __attribute__((always_inline)) IDWriteRenderingParams *get() const { return node ? node->ptr : nullptr; }
+    __attribute__((always_inline)) explicit operator bool() const { return node != nullptr && node->ptr != nullptr; }
     __attribute__((always_inline)) void release_now()
     {
+        undo.back();
         undo.end();
-        if (auto *b = box) {
-            box = nullptr;
-            auto *node = b->detach();
-            delete b;
-            if (node && !tt_unwind_ending) {
+        if (auto *n = node) {
+            node = nullptr;
+            if (!tt_unwind_ending) {
                 FUnlock u(fac);
-                node->release();
+                n->release();
             }
         }
     }
@@ -2190,20 +2265,23 @@ struct RenderingParamsPin {
 void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
 {
     if (!layout || !tt_probe_com_slots(layout, { 58 }, true)) { FLock l(factory); set_error(E_INVALIDARG); return; }
-    auto *rp = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>();
-    if (!rp) { FLock l(factory); set_error(E_OUTOFMEMORY); return; }
     UINT32 taa = 0;
+    TextRenderer *r = nullptr;
     {
-        FLock l(factory);
-        if (!list && !can_draw()) { delete rp; return; }
-        *rp = params;
-        taa = text_aa;
-    }
-    {
-        RenderingParamsPin rp_pin(rp, factory);
-        if (*rp && tt_probe_com_iface(rp->get(), 8, true)) {
+        RenderingParamsPin rp_pin(factory);
+        {
+            FLock l(factory);
+            if (!list && !can_draw()) return;
+            rp_pin.pin_from(params);
+            taa = text_aa;
+            if (!rp_pin && !tr_pool.empty()) {
+                r = tr_pool.back();
+                tr_pool.pop_back();
+            }
+        }
+        if (rp_pin && tt_probe_com_iface(rp_pin.get(), 8, true)) {
             int rm;
-            { FUnlock u(factory); rm = d3d::call<int>(rp->get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
+            { FUnlock u(factory); rm = d3d::call<int>(rp_pin.get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
             rp_pin.release_now();
             bool bad = (taa == 1 /* CLEARTYPE */ && (rm == 1 /* ALIASED */ || rm == 6 /* OUTLINE */))
                     || (taa == 2 /* GRAYSCALE */ && rm == 1 /* ALIASED */)
@@ -2211,16 +2289,41 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
             if (bad) { FLock l(factory); set_error(E_INVALIDARG); return; }
         }
     }
-    auto *r = new (std::nothrow) TextRenderer(this, b, options);
-    if (!r) { FLock l(factory); set_error(E_OUTOFMEMORY); return; }
+    if (!r) {
+        FLock l(factory);
+        if (!tr_pool.empty()) {
+            r = tr_pool.back();
+            tr_pool.pop_back();
+        }
+    }
+    if (r) {
+        r->reset(this, b, options);
+    } else {
+        r = new (std::nothrow) TextRenderer(this, b, options);
+        if (!r) { FLock l(factory); set_error(E_OUTOFMEMORY); return; }
+    }
     HRESULT hr;
     {
         FUnlock u(factory);
-        tt::CallRefs refs;
-        refs.hold(r);
+        tt::UnwindUndo r_u(r, [](void *p) { if (p && !tt_unwind_ending) static_cast<TextRenderer *>(p)->Release(); });
         hr = d3d::call<HRESULT>(layout, 58 /* IDWriteTextLayout::Draw */, (void *)nullptr, (IDWriteTextRenderer *)r, origin.x, origin.y);
+        r_u.end();
     }
-    if (FAILED(hr)) { FLock l(factory); set_error(hr); }
+    r->AddRef();
+    bool solo = (r->Release() == 1);
+    if (solo) {
+        r->reset(nullptr, nullptr, 0);
+        if (r->saved_xfs.capacity() > 64) std::vector<Mat>().swap(r->saved_xfs);
+    }
+    {
+        FLock l(factory);
+        if (FAILED(hr)) set_error(hr);
+        if (solo && tr_pool.size() < 4 && tt::try_vec_grow(tr_pool, tr_pool.size() + 1u)) {
+            tr_pool.push_back(r);
+            r = nullptr;
+        }
+    }
+    if (r) r->Release();
 }
 void RT::draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options)
 {
@@ -3075,13 +3178,12 @@ static void WINAPI __attribute__((noinline)) rt_get_text_rendering_params(RT *r,
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return;
     ComPin pin(r->self);
-    auto *cur = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>();
-    if (!cur) return;
-    { RTL; *cur = r->params; }
-    IDWriteRenderingParams *raw = cur->get();
+    IDWriteRenderingParams *raw = nullptr;
     bool addref_ok = false;
     {
-        RenderingParamsPin rp_pin(cur, r->factory);
+        RenderingParamsPin rp_pin(r->factory);
+        { RTL; rp_pin.pin_from(r->params); }
+        raw = rp_pin.get();
         if (raw) {
             FUnlock u(r->factory);
             addref_ok = tt::com_addref_safe(raw);
@@ -3124,7 +3226,7 @@ static HRESULT WINAPI __attribute__((noinline)) rt_flush(RT *r, D2D1_TAG *t1, D2
     return hr;
 }
 
-static void WINAPI __attribute__((noinline)) rt_save_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_save_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
 {
     auto s = state_block_of(b);
     if (!s) return;
@@ -3137,7 +3239,7 @@ static void WINAPI __attribute__((noinline)) rt_save_drawing_state(RT *r, ID2D1D
     }
 }
 
-static void WINAPI __attribute__((noinline)) rt_restore_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
+static void WINAPI TT_NOSP __attribute__((noinline)) rt_restore_drawing_state(RT *r, ID2D1DrawingStateBlock *b)
 {
     auto s = state_block_of(b);
     if (!s) return;
@@ -4317,9 +4419,8 @@ void WINAPI DCFront::DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, 
 HRESULT WINAPI DCFront::CreateTransformedImageSource(tt::IUnknown *src, const void *props, tt::IUnknown **out)
 { ComPin pin(r->self); return transformed_image_source_create(r->dev, src, (const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES *)props, out); }
 HRESULT WINAPI DCFront::CreateSpriteBatch(tt::IUnknown **out) { return sprite_batch_create(r->dev, out); }
-/* each sprite: its part of the bitmap into its rectangle, under its transform, times its colour.
- * shortcut: CLAMP_TO_SOURCE_RECTANGLE is not applied (linear filtering at a sprite's edge reads the texels around
- * its source rectangle); a clamp in the bitmap shader would do it */
+/* each sprite: its part of the bitmap into its rectangle, under its transform, times its colour;
+ * CLAMP_TO_SOURCE_RECTANGLE clamps linear-filtered UVs to the sprite's source rectangle in the shader. */
 void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options)
 {
     ComPin self_pin(r->self);
@@ -4337,7 +4438,20 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
     RECORD(sprites(batch, start, n, bmp, interp, options));
     if (!r->can_draw()) return;
     if (r->aa != D2D1_ANTIALIAS_MODE_ALIASED) { r->set_error(D2DERR_WRONG_STATE); return; }   /* as documented, like FillMesh */
-    tt::BoxVec<Sprite> copy;
+    if (!n) {
+        const Sprite *s = nullptr;
+        HRESULT hr = sprites_of(batch, r->dev, start, 0, &s);
+        if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
+        if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
+        if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
+        if (FAILED(hr)) r->set_error(hr);
+        return;
+    }
+    r->dev->sampler(interp != 0, 0, 0);   /* pre-warm sampler so direct slice never drops FLock */
+    ComPin sb_pin_u;
+    const Sprite *sprites = nullptr;
+    tt::BoxVec<Sprite> fallback_copy;
+    bool using_rt_scratch = false;
     {
         tt::ComPtr<tt::IUnknown> sb_pin;
         const Sprite *s = nullptr;
@@ -4346,52 +4460,74 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
         if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
         if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
         if (FAILED(hr)) { r->set_error(hr); return; }
-        if (n) {
-            if (!copy.v || !tt::try_vec_grow(*copy.v, n)) { r->set_error(E_OUTOFMEMORY); return; }
-            copy.v->assign(s, s + n);
+        /* Direct slice when FLock is never dropped during the loop (ST factory, or axis-aligned batch that fits
+         * without hitting dev->full()); otherwise copy into RT's reusable scratch to stay safe across submit(). */
+        bool direct = !r->factory->mt;
+        if (!direct && r->xf._12 == 0 && r->xf._21 == 0 &&
+            r->dev->cmds.size() + (size_t)n + 2u < 16384u &&
+            r->dev->data.size() + (size_t)n * sizeof(Params) + 256u < (32u << 20)) {
+            direct = true;
+            for (UINT32 i = 0; i < n; i++) {
+                if (s[i].xf._12 != 0 || s[i].xf._21 != 0) { direct = false; break; }
+            }
+        }
+        if (direct) {
+            sb_pin_u.pin(sb_pin.get());
+            sprites = s;
+        } else if (!r->sprite_scratch_busy) {
+            if (!tt::try_vec_grow(r->sprite_scratch, n)) { r->set_error(E_OUTOFMEMORY); return; }
+            r->sprite_scratch.assign(s, s + n);
+            r->sprite_scratch_busy = true;
+            using_rt_scratch = true;
+            sprites = r->sprite_scratch.data();
+        } else {
+            if (!fallback_copy.v || !tt::try_vec_grow(*fallback_copy.v, n)) { r->set_error(E_OUTOFMEMORY); return; }
+            fallback_copy.v->assign(s, s + n);
+            sprites = fallback_copy.v->data();
         }
     }
-    if (!n) return;
-    struct XfGuard { RT *rt; Mat xf; };
-    auto *xfg = new (std::nothrow) XfGuard{ r, r->xf };
-    if (!xfg) { r->set_error(E_OUTOFMEMORY); return; }
-    tt::UnwindUndo xf_u(xfg, [](void *p) {
-        auto *g = static_cast<XfGuard *>(p);
-        if (!tt_unwind_ending) { FLock l(g->rt->factory); g->rt->xf = g->xf; }
-        delete g;
+    if (!tt::try_vec_grow(r->sprite_saved_xfs, r->sprite_saved_xfs.size() + 1u)) {
+        if (using_rt_scratch) { r->sprite_scratch.clear(); r->sprite_scratch_busy = false; }
+        r->set_error(E_OUTOFMEMORY);
+        return;
+    }
+    Mat xf = r->xf;
+    r->sprite_saved_xfs.push_back(xf);
+    tt::UnwindUndo scratch_u(using_rt_scratch ? r : nullptr, [](void *p) {
+        auto *rt = static_cast<RT *>(p);
+        if (!tt_unwind_ending && rt) {
+            FLock l(rt->factory);
+            rt->sprite_scratch.clear();
+            rt->sprite_scratch_busy = false;
+        }
+    });
+    tt::UnwindUndo xf_u(r, [](void *p) {
+        auto *rt = static_cast<RT *>(p);
+        if (!tt_unwind_ending && rt) {
+            FLock l(rt->factory);
+            if (!rt->sprite_saved_xfs.empty()) {
+                rt->xf = rt->sprite_saved_xfs.back();
+                rt->sprite_saved_xfs.pop_back();
+            }
+        }
     });
     float kx = 96.f / bm->dpix, ky = 96.f / bm->dpiy;   /* source pixels to the bitmap's DIPs */
-    Mat xf = xfg->xf;
+    bool want_clamp = (options & 1u) != 0 && interp != 0;
     for (UINT32 i = 0; i < n; i++) {
-        const Sprite &sp = (*copy.v)[i];
+        const Sprite &sp = sprites[i];
         D2D1_RECT_F src = { sp.src.left * kx, sp.src.top * ky, sp.src.right * kx, sp.src.bottom * ky };
         bool whole = !memcmp(&sp.src, &SPRITE_WHOLE, sizeof sp.src);
         r->xf = mul(sp.xf, xf);
-        if ((options & 1u) && !whole && interp != 0) {
-            UINT32 sl = std::min(sp.src.left, bm->w), sr = std::min(sp.src.right, bm->w);
-            UINT32 st = std::min(sp.src.top, bm->h), sb = std::min(sp.src.bottom, bm->h);
-            if (sl > sr) std::swap(sl, sr);
-            if (st > sb) std::swap(st, sb);
-            if (sl < sr && st < sb && (sl > 0 || st > 0 || sr < bm->w || sb < bm->h)) {
-                Bitmap *sub = nullptr;
-                if (SUCCEEDED(bitmap_create(r->dev, { sr - sl, sb - st }, nullptr, 0, bm->pf, bm->dpix, bm->dpiy, 0, &sub)) && sub) {
-                    tt::UnwindUndo sub_u(static_cast<ID2D1Bitmap1 *>(sub), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
-                    d3d::BOX bx = { sl, st, 0, sr, sb, 1 };
-                    r->dev->submit();
-                    { FUnlock unl(r->factory); OwnCtxLock cl(r->dev); d3d::copy_region(r->dev->ctx, sub->tex, 0, 0, bm->tex, &bx); }
-                    r->draw_bitmap(sub, &sp.dst, 1, true, nullptr, &sp.color);
-                    r->dev->submit();
-                    sub_u.end();
-                    sub->Release();
-                    continue;
-                }
-            }
-        }
-        r->draw_bitmap(bmp, &sp.dst, 1, interp != 0, whole ? nullptr : &src, &sp.color);
+        r->draw_bitmap(bmp, &sp.dst, 1, interp != 0, whole ? nullptr : &src, &sp.color, want_clamp && !whole);
     }
     r->xf = xf;
+    if (!r->sprite_saved_xfs.empty()) r->sprite_saved_xfs.pop_back();
     xf_u.end();
-    delete xfg;
+    if (using_rt_scratch) {
+        r->sprite_scratch.clear();
+        r->sprite_scratch_busy = false;
+    }
+    scratch_u.end();
 }
 HRESULT WINAPI DCFront::CreateSvgGlyphStyle(tt::IUnknown **out) { return svg_glyph_style_create(r->factory, out); }
 /* the SVG glyph style and palette only change SVG and colour glyphs, which are drawn as outlines here */
@@ -5320,7 +5456,10 @@ HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, doub
 /* also of the contexts that draw below this one */
 void RT::effects_end_frame()
 {
-    for (RT *x = this; x; x = x->scratch ? &x->scratch->core : nullptr) x->effects.end_frame();
+    for (RT *x = this; x; x = x->scratch ? &x->scratch->core : nullptr) {
+        x->effects.end_frame();
+        x->tiles_end_frame();
+    }
 }
 /* The source rectangle of an image brush as a texture the sampler can extend (the upper left corner of the
  * rectangle is the brush's origin): bitmaps with their own pixels, command lists and effects with the device's.
@@ -5344,15 +5483,20 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
     bool deep = fmt_linear(target->pf.format) || (bm && bm->pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ && bm->pf.format != DXGI_FORMAT_B8G8R8X8_UNORM_ && bm->pf.format != DXGI_FORMAT_R8G8B8A8_UNORM_);
     bm.reset();
     D2D1_PIXEL_FORMAT f = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
-    Bitmap *t = nullptr;
-    for (size_t i = 0; i < tiles.size(); i++)
-        if (tiles[i]->w == x.n && tiles[i]->h == y.n && tiles[i]->pf.format == f.format) { t = tiles[i]; tiles.erase(tiles.begin() + i); break; }
+    Bitmap *t = tile_pop(x.n, y.n, f.format);
     if (!t) {
         HRESULT hr = bitmap_create(dev, { x.n, y.n }, nullptr, 0, f, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &t);
         if (FAILED(hr)) { set_error(hr); return nullptr; }
-        if (tiles.size() >= 4) { tiles.front()->Release(); tiles.erase(tiles.begin()); }   /* commands keep their textures */
     }
-    tiles.push_back(t);
+    size_t tb = tile_bytes(t);
+    tile_trim(tb, TILE_CACHE_MAX);
+    if (!tt::try_vec_grow(tiles, tiles.size() + 1u)) {
+        pin_release(static_cast<ID2D1Bitmap1 *>(t));
+        set_error(E_OUTOFMEMORY);
+        return nullptr;
+    }
+    tiles.push_back({ t, tile_frame });
+    tiles_bytes += tb;
     UINT32 u = space ? space->unit : unit;
     float dx = space ? space->dpix : dpix, dy = space ? space->dpiy : dpiy;
     HRESULT hr = on_texture(t, [&](ContextObj &s) {
@@ -5422,11 +5566,18 @@ static void play_release_prebaked(PlayFrame &fr, RT *pool_rt, bool recycle)
         Bitmap *t = fr.prebaked[i].tile;
         fr.prebaked[i].tile = nullptr;
         if (!t) continue;
-        if (recycle && pool_rt && pool_rt->tiles.size() < 4 &&
-            tt::try_vec_grow(pool_rt->tiles, pool_rt->tiles.size() + 1u))
-            pool_rt->tiles.push_back(t);
-        else
-            pin_release(static_cast<ID2D1Bitmap1 *>(t));
+        if (recycle && pool_rt) {
+            size_t tb = RT::tile_bytes(t);
+            if (tb <= RT::TILE_CACHE_BYTES) {
+                pool_rt->tile_trim(tb, RT::TILE_CACHE_MAX);
+                if (tt::try_vec_grow(pool_rt->tiles, pool_rt->tiles.size() + 1u)) {
+                    pool_rt->tiles.push_back({ t, pool_rt->tile_frame });
+                    pool_rt->tiles_bytes += tb;
+                    continue;
+                }
+            }
+        }
+        pin_release(static_cast<ID2D1Bitmap1 *>(t));
     }
     fr.prebaked_count = 0;
 }
@@ -5742,14 +5893,7 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
         TileAxis y(h, sy, bc->exy == 0, vis.top, vis.bottom, bc->exy == 0 ? whole : repeat);
         bool deep = fmt_linear(tr->target->pf.format);
         D2D1_PIXEL_FORMAT f = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
-        Bitmap *tile = nullptr;
-        for (size_t i = 0; i < r->tiles.size(); i++) {
-            if (r->tiles[i]->w == x.n && r->tiles[i]->h == y.n && r->tiles[i]->pf.format == f.format) {
-                tile = r->tiles[i];
-                r->tiles.erase(r->tiles.begin() + i);
-                break;
-            }
-        }
+        Bitmap *tile = r->tile_pop(x.n, y.n, f.format);
         if (!tile) {
             HRESULT hr = bitmap_create(dev, { x.n, y.n }, nullptr, 0, f, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &tile);
             if (FAILED(hr)) { tr->set_error(hr); return -1; }

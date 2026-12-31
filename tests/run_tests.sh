@@ -2057,6 +2057,9 @@ wayland_tests() {  # compositor-label
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "wave_1187_d2d1_complete_100 (Direct2D 100% interface closure: Factory8/Device7/DC7, SvgGlyphStyle, GradientMesh, GdiMetafile, PrintControl, EffectAuthor transforms/infos/ResourceTexture)" "WAVE_1187_D2D1_COMPLETE_100 OK" env TITANIA_STRICT=1 ../titania wave_1187_d2d1_complete_100.exe
     else run "wave_1187_d2d1_complete_100 (Direct2D 100% interface closure without a GPU: Factory8, GdiMetafile)" "WAVE_1187_D2D1_COMPLETE_100 OK" env TITANIA_STRICT=1 ../titania wave_1187_d2d1_complete_100.exe nogpu; fi
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run "test_sib_ph1_d2d_1440 (PerfHunt 1 D2D1 siblings + ABI: SIB-PH1-CAP-03 64-entry/64MiB tile cache, SIB-PH1-ALC-15 text/sprite shader UV clamp/effect pool, PH1-ABI-07 geom QI/state/BitmapBrush/CheckWindowState 0-spill)" "TEST_SIB_PH1_D2D_1440 OK" env PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_ph1_d2d_1440.exe
+    else run "test_sib_ph1_d2d_1440 (PerfHunt 1 D2D1 siblings + ABI without a GPU: Geometry QI)" "TEST_SIB_PH1_D2D_1440 OK" env PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_ph1_d2d_1440.exe nogpu; fi
     # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
     if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
         for api in d3d8 d3d9 d3d10 d3d11; do

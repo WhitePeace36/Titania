@@ -1022,7 +1022,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     void publish() { live_reg_obj(static_cast<ID2D1Geometry *>(this), &core, static_cast<D *>(this), ObjKind::Geometry); }
     void unpublish() { live_unreg(static_cast<ID2D1Geometry *>(this)); }
     ~Geom() { unpublish(); factory_release(core.factory); }
-    HRESULT geo_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
+    HRESULT TT_NOSP geo_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -1312,20 +1312,20 @@ template <class D, class I> struct Geom : Com<D, I> {
 struct RectGeometry final : Geom<RectGeometry, ID2D1RectangleGeometry> {
     D2D1_RECT_F r;
     RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); core.simple = true; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
     void WINAPI GetRect(D2D1_RECT_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = r; }
     float stroke_hit_tol(float tol) const override { return fabsf(tol); }
 };
 struct RoundedRectGeometry final : Geom<RoundedRectGeometry, ID2D1RoundedRectangleGeometry> {
     D2D1_ROUNDED_RECT r;
     RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { path_rounded_rect(core.path, r); core.simple = true; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RoundedRectangleGeometry }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RoundedRectangleGeometry }); }
     void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = r; }
 };
 struct EllipseGeometry final : Geom<EllipseGeometry, ID2D1EllipseGeometry> {
     D2D1_ELLIPSE e;
     EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { path_ellipse(core.path, e); core.simple = true; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1EllipseGeometry }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1EllipseGeometry }); }
     void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = e; }
 };
 struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
@@ -1350,7 +1350,7 @@ struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
         }
         delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1GeometryGroup }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1GeometryGroup }); }
     UINT32 WINAPI GetFillMode() override { return fill; }
     UINT32 WINAPI GetSourceGeometryCount() override { return (UINT32)src.size(); }
     void WINAPI GetSourceGeometries(ID2D1Geometry **g, UINT32 n) override
@@ -1399,7 +1399,7 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
         }
         delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
     void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return; *g = src; src->AddRef(); }
     void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = m; }
 };
@@ -1414,7 +1414,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     bool in_figure = false, closed = false;
     UINT32 seg_flags = 0, segments = 0;
     ~Sink();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1SimplifiedGeometrySink, &IID_ID2D1GeometrySink });
     }
@@ -1603,7 +1603,7 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     int state = 0;   /* 0 new, 1 open (a sink is out), 2 closed */
     UINT32 segments = 0;
     explicit PathGeometry(Factory *f) : Geom(f) { core.ready = false; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1PathGeometry, &IID_ID2D1PathGeometry1 }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1PathGeometry, &IID_ID2D1PathGeometry1 }); }
     HRESULT WINAPI Open(ID2D1GeometrySink **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
