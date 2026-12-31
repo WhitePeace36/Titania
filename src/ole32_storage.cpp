@@ -43,6 +43,7 @@
 #include <sys/syscall.h>
 #include <unordered_set>
 #include <unistd.h>
+extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -480,9 +481,15 @@ class Storage;
 struct Copied {
     ElemRef src;
     Storage *by;                        /* held */
-    const void *thread = nullptr;       /* &asked of the thread in the copy (a new thread can get the address: null as soon as that one is ended) */
-    void in(const void *t) { __atomic_store_n(&thread, t, __ATOMIC_SEQ_CST); }
+    const void *thread = nullptr;       /* fiber token in the copy (null as soon as it ends) */
+    pid_t tid = 0;                      /* originating OS TID (for same-thread cross-fiber & off-fiber exit checks) */
+    void in(const void *t, pid_t owner_tid = 0)
+    {
+        __atomic_store_n(&tid, owner_tid, __ATOMIC_RELAXED);
+        __atomic_store_n(&thread, t, __ATOMIC_SEQ_CST);
+    }
     const void *in() const { return __atomic_load_n(&thread, __ATOMIC_SEQ_CST); }
+    pid_t owner_tid() const { return __atomic_load_n(&tid, __ATOMIC_ACQUIRE); }
 };
 struct Doc {
     LONG refs = 1;
@@ -1244,10 +1251,14 @@ public:
     {
         if (doc->copying.empty()) return false;
         uintptr_t id = copy_owner_id.get();
-        if (!id) return false;
-        const void *tok = reinterpret_cast<const void *>(id);
+        const void *tok = id ? reinterpret_cast<const void *>(id) : nullptr;
+        pid_t self_tid = tt_current()->tid;
         return std::any_of(doc->copying.begin(), doc->copying.end(),
-                           [&](const Copied &c) { return c.in() == tok && c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
+                           [&](const Copied &c) {
+                               const void *ct = c.in();
+                               return ct && ((tok && ct == tok) || c.owner_tid() == self_tid) &&
+                                      c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node);
+                           });
     }
     /* This thread is in another call of a document, in a copy (then in the program's IStorage) or with a lock (in its ILockBytes): it must
      * not wait for a copy, which may want that lock or be the same one. The innermost entry is the Lock of the caller */
@@ -1263,8 +1274,17 @@ public:
     HRESULT destroy_elem(uint32_t n)
     {
         if (in_a_copy()) return cfb::STG_E_ACCESSDENIED;
-        for (const Copied &c : doc->copying)
-            if (c.in() && c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return in_a_call() ? cfb::STG_E_ACCESSDENIED : IN_A_COPY;
+        uintptr_t id = copy_owner_id.get();
+        const void *tok = id ? reinterpret_cast<const void *>(id) : nullptr;
+        pid_t self_tid = tt_current()->tid;
+        for (const Copied &c : doc->copying) {
+            const void *ct = c.in();
+            if (!ct || !c.src.valid() || !reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) continue;
+            pid_t ctid = c.owner_tid();
+            if ((tok && ct == tok) || ctid == self_tid || in_a_call()) return cfb::STG_E_ACCESSDENIED;
+            if (ctid && tt_thread_tid_stopped(ctid, false)) continue;
+            return IN_A_COPY;
+        }
         return vt->destroy(n);
     }
     /* A call that leads to destroy_elem. Windows holds one lock for a whole copy, so the call waits until it has ended (Win11 26100, sweep256
@@ -1274,7 +1294,8 @@ public:
         for (;;) {
             const uint32_t seen = __atomic_load_n(&doc->copies_ended, __ATOMIC_SEQ_CST);
             if (HRESULT hr = call(); hr != IN_A_COPY) return hr;
-            { tt::KeepErrno keep_errno; syscall(SYS_futex, &doc->copies_ended, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0); }
+            struct timespec ts = { 0, 50000000 };
+            { tt::KeepErrno keep_errno; syscall(SYS_futex, &doc->copies_ended, FUTEX_WAIT_PRIVATE, seen, &ts, nullptr, 0); }
         }
     }
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
@@ -1433,7 +1454,7 @@ public:
     }
     static void left(Copied *c)   /* the last step of a copy or move: after_copies goes on. In the entry, so a thread that is ended here does it again */
     {
-        c->in(nullptr);
+        c->in(nullptr, 0);
         __atomic_add_fetch(&c->by->doc->copies_ended, 1, __ATOMIC_SEQ_CST);
         { tt::KeepErrno keep_errno; syscall(SYS_futex, &c->by->doc->copies_ended, FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0); }
     }
@@ -1757,7 +1778,7 @@ public:
                 Copied *c = copying(fc->src);
                 if (!c) { hr = cfb::STG_E_INSUFFICIENTMEMORY; }
                 else {
-                    { tt_unwind_entry u(c, copied); c->in(copy_owner_token()); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
+                    { tt_unwind_entry u(c, copied); c->in(copy_owner_token(), tt_current()->tid); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
                     copied(c);
                 }
             }
@@ -1814,7 +1835,7 @@ public:
                 else {
                     {
                         tt_unwind_entry u(c, copied);
-                        c->in(copy_owner_token());
+                        c->in(copy_owner_token(), tt_current()->tid);
                         hr = copy_one_foreign(fm->src.in, fm->src.tree, n, fm->src.gen, fm->in, dst, (const WCHAR *)fm->nn.c_str(), flags == 1 ? Over::replace : Over::no);
                         if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
                             Lock l(doc);

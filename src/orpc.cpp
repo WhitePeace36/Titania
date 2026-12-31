@@ -437,8 +437,104 @@ pthread_rwlock_t apts_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<long, Apt *> apts;
 __thread Apt *my_apt;
 }
-tt::FiberVal<DWORD> tt_com_call_client;   /* the client process of the incoming call this fiber runs, 0 outside one */
-tt::FiberVal<bool> tt_com_call_impersonating;   /* CoImpersonateClient in that call (src/misc.cpp) */
+extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
+namespace {
+struct ComCallCtx {
+    uintptr_t id;
+    uint64_t serial;
+    uintptr_t fiber_id;
+    DWORD client;
+    bool imp;
+};
+pthread_mutex_t g_com_call_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ComCallCtx> g_com_calls;
+uintptr_t g_com_call_seq = 0;
+int g_com_call_active = 0;
+tt::FiberVal<uintptr_t> exp_fiber_id;
+uintptr_t exp_fiber_seq = 0;
+inline uintptr_t exp_owner_id()
+{
+    uintptr_t id = exp_fiber_id.get();
+    if (!id) {
+        id = __atomic_add_fetch(&exp_fiber_seq, 1u, __ATOMIC_RELAXED);
+        if (!id) id = __atomic_add_fetch(&exp_fiber_seq, 1u, __ATOMIC_RELAXED);
+        if (!exp_fiber_id.set(id)) return 0;
+    }
+    return id;
+}
+uintptr_t com_call_ctx_push(DWORD client, tt::UnwindUndo *u)
+{
+    uintptr_t id = __atomic_add_fetch(&g_com_call_seq, 1u, __ATOMIC_RELAXED);
+    if (!id) id = __atomic_add_fetch(&g_com_call_seq, 1u, __ATOMIC_RELAXED);
+    uintptr_t fid = exp_owner_id();
+    uint64_t ser = tt_current()->serial;
+    tt::ScopedLock l(g_com_call_lock);
+    if (!tt::try_vec_grow(g_com_calls, g_com_calls.size() + 1)) return 0;
+    g_com_calls.push_back({ id, ser, fid, client, false });
+    __atomic_add_fetch(&g_com_call_active, 1, __ATOMIC_RELEASE);
+    u->held((void *)id);
+    return id;
+}
+void com_call_ctx_pop(uintptr_t id, bool plain, tt::UnwindUndo *u = nullptr)
+{
+    if (!id) return;
+    auto erase_locked = [](uintptr_t tok) {
+        for (size_t i = g_com_calls.size(); i-- > 0; ) {
+            if (g_com_calls[i].id == tok) {
+                g_com_calls.erase(g_com_calls.begin() + (ptrdiff_t)i);
+                __atomic_sub_fetch(&g_com_call_active, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    };
+    if (plain) {
+        tt::PlainLock l(g_com_call_lock);
+        erase_locked(id);
+    } else {
+        tt::ScopedLock l(g_com_call_lock);
+        erase_locked(id);
+        if (u) u->held(nullptr);
+    }
+}
+void com_call_ctx_pop_unwind(void *p) { if (p) com_call_ctx_pop((uintptr_t)p, tt_unwind_ending); }
+}
+DWORD tt_com_call_client_get(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_com_call_active, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    uint64_t ser = tt_current()->serial;
+    uintptr_t fid = exp_fiber_id.get();
+    tt::ScopedLock l(g_com_call_lock);
+    for (size_t i = g_com_calls.size(); i-- > 0; )
+        if (g_com_calls[i].serial == ser || (fid && g_com_calls[i].fiber_id == fid))
+            return g_com_calls[i].client;
+    return 0;
+}
+bool tt_com_call_impersonating_get(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_com_call_active, __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    uint64_t ser = tt_current()->serial;
+    uintptr_t fid = exp_fiber_id.get();
+    tt::ScopedLock l(g_com_call_lock);
+    for (size_t i = g_com_calls.size(); i-- > 0; )
+        if (g_com_calls[i].serial == ser || (fid && g_com_calls[i].fiber_id == fid))
+            return g_com_calls[i].imp;
+    return false;
+}
+bool tt_com_call_impersonating_set(bool v, DWORD expected_pid)
+{
+    if (__builtin_expect(__atomic_load_n(&g_com_call_active, __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    uint64_t ser = tt_current()->serial;
+    uintptr_t fid = exp_fiber_id.get();
+    tt::ScopedLock l(g_com_call_lock);
+    for (size_t i = g_com_calls.size(); i-- > 0; ) {
+        if (g_com_calls[i].serial == ser || (fid && g_com_calls[i].fiber_id == fid)) {
+            if (expected_pid ? g_com_calls[i].client != expected_pid : g_com_calls[i].client == 0) return false;
+            g_com_calls[i].imp = v;
+            return true;
+        }
+    }
+    return false;
+}
 extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
 void apt_free(Apt *a);
@@ -687,19 +783,7 @@ struct Export {
     int32_t holds;                   /* calls and QueryInterfaces in flight (each also counts in total) */
     bool disconnected, released;     /* its apartment ended: out of the maps; its interfaces were released */
 };
-struct ExpPinner { Export *e; uintptr_t fiber_id; };
-static tt::FiberVal<uintptr_t> exp_fiber_id;
-static uintptr_t exp_fiber_seq = 0;
-static inline uintptr_t exp_owner_id()
-{
-    uintptr_t id = exp_fiber_id.get();
-    if (!id) {
-        id = __atomic_add_fetch(&exp_fiber_seq, 1u, __ATOMIC_RELAXED);
-        if (!id) id = __atomic_add_fetch(&exp_fiber_seq, 1u, __ATOMIC_RELAXED);
-        if (!exp_fiber_id.set(id)) return 0;
-    }
-    return id;
-}
+struct ExpPinner { Export *e; uintptr_t fiber_id; pid_t tid; };
 pthread_mutex_t exp_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t exp_cv = PTHREAD_COND_INITIALIZER;
 std::vector<ExpPinner> exp_pinners;
@@ -774,7 +858,7 @@ void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 bool pin_export_locked(Export *e, uintptr_t fiber_id)
 {
     if (!tt::try_vec_grow(exp_pinners, exp_pinners.size() + 1)) return false;
-    exp_pinners.push_back({ e, fiber_id });
+    exp_pinners.push_back({ e, fiber_id, tt_current()->tid });
     return true;
 }
 void unpin_export_locked(Export *e, uintptr_t fiber_id)
@@ -1905,9 +1989,6 @@ struct ExecCallState {
     tt::IUnknown *saved_ei = nullptr;
     tt::IUnknown *call_ei = nullptr;
     bool has_saved_ei = false;
-    bool call_ctx_active = false;
-    DWORD outer_client = 0;
-    bool outer_imp = false;
     bool release_exported = true;
     bool frame_populated = false;
     uint16_t release_idx = 0;
@@ -1933,11 +2014,6 @@ void exec_call_cleanup(void *arg)
 {
     auto *st = (ExecCallState *)arg;
     tt::UnwindUndo self_undo(st, exec_call_cleanup);
-    if (st->call_ctx_active) {
-        st->call_ctx_active = false;
-        tt_com_call_client.set(st->outer_client);
-        tt_com_call_impersonating.set(st->outer_imp);
-    }
     if (st->has_saved_ei) {
         st->has_saved_ei = false;
         tt_com_ei_set(st->saved_ei);
@@ -2153,11 +2229,8 @@ void exec_call(void *arg)
         if (!tt_peek_com_slot(call_itf, j.idx, &f, false)) {
             j.st = RPC_E_DISCONNECTED_;
         } else {
-            st->outer_client = tt_com_call_client.get();
-            st->outer_imp = tt_com_call_impersonating.get();
-            st->call_ctx_active = true;
-            tt_com_call_client.set(j.client);   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
-            tt_com_call_impersonating.set(false);
+            tt::UnwindUndo call_ctx_u(nullptr, com_call_ctx_pop_unwind, /*at_end=*/true);
+            uintptr_t call_ctx_id = com_call_ctx_push(j.client, &call_ctx_u);   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
             st->saved_ei = tt_com_ei_take();
             st->has_saved_ei = true;
             struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
@@ -2172,9 +2245,8 @@ void exec_call(void *arg)
                 st->saved_ei = nullptr;
                 safe_release(sei);
             }
-            st->call_ctx_active = false;
-            tt_com_call_client.set(st->outer_client);
-            tt_com_call_impersonating.set(st->outer_imp);   /* a callee that did not revert: reverted with the call's end, as on Windows */
+            com_call_ctx_pop(call_ctx_id, false, &call_ctx_u);   /* a callee that did not revert: reverted with the call's end, as on Windows */
+            call_ctx_u.end();
             if (!ok) {
                 if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
                 j.st = tt_com_seh_hresult(code);
@@ -2653,18 +2725,8 @@ void exec_ndr(CallJob &j)
     msg.ProcNum = j.idx;
     msg.DataRepresentation = 0x10;
     ServerChannel chan;
-    DWORD outer = 0;
-    bool outer_imp = false;
-    tt::UnwindUndo call_ctx_u([&]() -> void * {
-        outer = tt_com_call_client.get();
-        outer_imp = tt_com_call_impersonating.get();
-        return (void *)(uintptr_t)outer;
-    }, [](void *client_pid) { tt_com_call_client.set((DWORD)(uintptr_t)client_pid); });
-    tt::UnwindUndo call_imp_u([&]() -> void * {
-        return (void *)(uintptr_t)outer_imp;
-    }, [](void *p) { tt_com_call_impersonating.set(p != nullptr); });
-    tt_com_call_client.set(j.client);   /* CoGetCallContext in the callee: the caller's process */
-    tt_com_call_impersonating.set(false);
+    tt::UnwindUndo call_ctx_u(nullptr, com_call_ctx_pop_unwind, /*at_end=*/true);
+    uintptr_t call_ctx_id = com_call_ctx_push(j.client, &call_ctx_u);   /* CoGetCallContext in the callee: the caller's process */
     tt::IUnknown *saved_ei = tt_com_ei_take();
     typedef HRESULT (WINAPI *invoke_t)(tt::IUnknown *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
@@ -2680,10 +2742,7 @@ void exec_ndr(CallJob &j)
     tt::IUnknown *call_ei = tt_com_ei_take();
     tt_com_ei_set(saved_ei);
     if (saved_ei) safe_release(saved_ei);
-    call_imp_u.back();
-    tt_com_call_client.set(outer);
-    tt_com_call_impersonating.set(outer_imp);
-    call_imp_u.end();
+    com_call_ctx_pop(call_ctx_id, false, &call_ctx_u);
     call_ctx_u.end();
     if (disconnect_stub) safe_disconnect(stub);
     safe_release(stub);
@@ -3747,6 +3806,7 @@ namespace {
 void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
 {
     uintptr_t self = exp_fiber_id.get();
+    pid_t self_tid = tt_current()->tid;
     for (Export *e : gone) {
         std::vector<tt::IUnknown *> drop, drop_stubs;
         std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
@@ -3756,7 +3816,9 @@ void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
                 bool wait_pin = false;
                 for (size_t i = 0; i < exp_pinners.size(); i++) {
                     const ExpPinner &p = exp_pinners[i];
-                    if (p.e == e && p.fiber_id != self) {
+                    bool same_tid_skip = (p.tid == self_tid && (e->apt > 0 || release_extconn));
+                    if (p.e == e && p.fiber_id != self && !same_tid_skip &&
+                        !(p.tid && tt_thread_tid_stopped(p.tid, false))) {
                         wait_pin = true;
                         break;
                     }

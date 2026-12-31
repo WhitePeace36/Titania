@@ -284,12 +284,40 @@ bool tp_valid(const void *p, uint8_t kind)
     return tp_valid_ms(p, kind);
 }
 
-struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; };
+enum : uint8_t {
+    TP_CB_OWN          = 1u << 0,
+    TP_CB_SIMPLE       = 1u << 1,
+    TP_CB_LET_GO       = 1u << 2,
+    TP_CB_OWN_DISASSOC = 1u << 3,
+};
+struct item_owner;
+struct cleanup_group;
+struct tp_worker_cb {
+    item_owner *current = nullptr;
+    cleanup_group *disassoc_group = nullptr;
+    uint8_t flags = 0;
+    uintptr_t gen = 0;
+    pid_t tid = 0;
+    tp_worker_cb *next_retired = nullptr;
+};
+static __thread tp_worker_cb *tp_thr_cb = nullptr;
+static tp_worker_cb *retired_worker_cbs = nullptr;
+static inline void tp_thr_cb_clear(tp_worker_cb *slot, uintptr_t gen)
+{
+    if (!slot || __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) != gen) return;
+    __atomic_store_n(&slot->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->flags, (uint8_t)0, __ATOMIC_RELEASE);
+}
+
+struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; tp_worker_cb *thr_cb; uintptr_t thr_cb_gen; };
 struct fin_unwind {
-    disassoc_frame df{ nullptr, nullptr };
+    disassoc_frame df{ nullptr, nullptr, nullptr, 0 };
     struct item_owner *owner = nullptr;
     struct cleanup_group *disassoc_group = nullptr;
     struct tp_pool *long_pool = nullptr;
+    tp_worker_cb *thr_cb = nullptr;
+    uintptr_t thr_cb_gen = 0;
     fin_unwind *next_retired = nullptr;
 };
 static tt::FiberVal<disassoc_frame *> tp_disassoc_head;
@@ -310,8 +338,17 @@ static inline void tp_disassoc_replace(disassoc_frame *old_n, disassoc_frame *ne
 static int self_disassoc_count(const struct cleanup_group *g)
 {
     int n = 0;
-    for (const disassoc_frame *f = tp_disassoc_head.get(); f; f = f->prev)
-        if (f->g == g) n++;
+    bool saw_slot = false;
+    tp_worker_cb *slot = tp_thr_cb;
+    uintptr_t slot_gen = slot ? __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) : 0;
+    cleanup_group *sg = slot ? __atomic_load_n(&slot->disassoc_group, __ATOMIC_ACQUIRE) : nullptr;
+    for (const disassoc_frame *f = tp_disassoc_head.get(); f; f = f->prev) {
+        if (f->g == g) {
+            n++;
+            if (slot && f->thr_cb == slot && f->thr_cb_gen == slot_gen) saw_slot = true;
+        }
+    }
+    if (sg == g && !saw_slot) n++;
     return n;
 }
 /* ---- callback instances: actions run after the callback returns ---- */
@@ -324,6 +361,8 @@ struct instance {
     struct cleanup_group *disassoc_group = nullptr;
     disassoc_frame *disassoc_node = nullptr;
     fin_unwind *fin_guard = nullptr;
+    tp_worker_cb *thr_cb = nullptr;
+    uintptr_t thr_cb_gen = 0;
     tt::UnwindUndo *long_undo = nullptr;
     void *finalization_cb = nullptr;
     void *finalization_ctx = nullptr;
@@ -487,6 +526,19 @@ WINAPI item_owner *tp_pin_owner(void *p, uint8_t kind)
 }
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 static tt::FiberVal<item_owner *> tp_current;
+static tt::FiberVal<uint8_t> tp_cb_flags;
+static tt::FiberVal<tp_worker_cb *> tp_cb_slot;
+static tt::FiberVal<uintptr_t> tp_cb_gen;
+static inline bool is_self_owner(const item_owner *o)
+{
+    tp_worker_cb *slot = tp_thr_cb;
+    if (slot && __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE) == o) return true;
+    if (tp_current.get() != o) return false;
+    /* Still on originating worker OS thread whose slot was cleared by a sibling fiber's Disassociate: not self. */
+    if (slot && tp_cb_slot.get() == slot && __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) == tp_cb_gen.get())
+        return false;
+    return true;
+}
 struct waiter;
 __thread waiter *tp_in_waiter;   /* a waiter thread: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
 __thread idle_worker *tp_idle_self;   /* a worker's entry in its pool's idle list */
@@ -559,7 +611,7 @@ WINAPI bool close_async(item_owner *o, int *others = nullptr, bool *closed_first
     if (closed_first) *closed_first = !was;
     /* (a registered waiter, CloseThreadpoolCleanupGroupMembers' claim included, frees it: the last one, wait_idle_keep) */
     bool idle = !was && !st_outstanding(prev) && !o->idle_waiters;
-    if (others) *others = st_queued(prev) + st_running(prev) + st_started(prev) - (tp_current.get() == o ? 1 : 0);
+    if (others) *others = st_queued(prev) + st_running(prev) + st_started(prev) - (is_self_owner(o) ? 1 : 0);
     if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
     if (idle) {
         if (plain) tp_retire_push(retired_owners, o);
@@ -737,13 +789,12 @@ inline bool leaves_state(const tt_thread *t)
     return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_cm.owned_by_self() || in_transaction() || tt_thread_nlangs || tt_actctx_used;
 }
 void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
-static tt::FiberVal<bool> tp_let_go;   /* DisassociateCurrentThreadFromCallback ran in the simple callback on this fiber (tp_current is null then) */
-static tt::FiberVal<bool> tp_own_disassoc;   /* DisassociateCurrentThreadFromCallback ran in one of our own DLLs' callbacks */
+static void disassociate_impl(instance *in, bool from_owner_fiber);
 WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in);
 
 /* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
- * -> CallbackMayRunLong ran in it */
-bool run_counted(item_owner *o, void *arg, tp_pool *p)
+ * -> CallbackMayRunLong ran in it. noinline keeps cb_undo's frame distinct from worker_main/waiter_main's cb_slot_undo. */
+__attribute__((noinline)) bool run_counted(item_owner *o, void *arg, tp_pool *p)
 {
     tp_drain_retired();
     uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
@@ -756,11 +807,45 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         return false;
     }
     instance in; in.owner = o; in.pool = p;
-    disassoc_frame df{ nullptr, nullptr };
+    disassoc_frame df{ nullptr, nullptr, nullptr, 0 };
     in.disassoc_node = &df;
+    tp_worker_cb *slot = tp_thr_cb;
+    uintptr_t slot_gen = 0;
+    uint8_t init_flags = (o->kind == 'P') ? TP_CB_SIMPLE : 0;
+    if (o->kind != 'S' && !o->free_legacy && tt_code_is_titania(o->cb))
+        init_flags |= TP_CB_OWN;
+    if (slot) {
+        slot_gen = __atomic_add_fetch(&slot->gen, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->flags, init_flags, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->current, o, __ATOMIC_RELEASE);
+        in.thr_cb = slot;
+        in.thr_cb_gen = slot_gen;
+    }
+    struct cb_unwind_state { tp_worker_cb *slot; uintptr_t gen; disassoc_frame *df; };
+    cb_unwind_state cus{ slot, slot_gen, &df };
+    /* at_end=false: on SEH unwind stack &cus is still live; on thread exit cb_slot_undo (heap) clears slot. */
+    tt::UnwindUndo cb_undo(&cus, [](void *ptr) {
+        auto *u = (cb_unwind_state *)ptr;
+        tp_thr_cb_clear(u->slot, u->gen);
+        if (u->df->g) { tp_disassoc_unlink(u->df); u->df->g = nullptr; }
+        tp_current.set(nullptr);
+        tp_cb_flags.set(0);
+        tp_cb_slot.set(nullptr);
+        tp_cb_gen.set(0);
+    }, /*at_end=*/false);
     tp_current.set(o);
+    tp_cb_flags.set(init_flags);
+    tp_cb_slot.set(slot);
+    tp_cb_gen.set(slot_gen);
     o->run(o, &in, arg);
     tp_current.set(nullptr);
+    tp_cb_flags.set((uint8_t)(tp_cb_flags.get() & (TP_CB_LET_GO | TP_CB_OWN_DISASSOC)));
+    if (slot && __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) == slot_gen) {
+        __atomic_store_n(&slot->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
+        uint8_t keep = (uint8_t)(__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_LET_GO | TP_CB_OWN_DISASSOC));
+        __atomic_store_n(&slot->flags, keep, __ATOMIC_RELEASE);
+    }
     tt_thread *t = tt_current();
     if (__builtin_expect(leaves_state(t), 0)) left_behind(in.disassociated ? nullptr : o, t);
     HMODULE last = nullptr;
@@ -771,7 +856,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         if (in.finalization_cb && (!last || given == -2) && tt_code_callable(in.finalization_cb)) {   /* (-2: not known) */
             /* WaitForThreadpoolWorkCallbacks returns before it (sweep440 dll.finalization_only, *.program_keeps_the_DLL); the close of a
              * cleanup group still waits for it, as for a callback that let go of its object */
-            if (!in.disassociated && o->kind == 'W') tt_DisassociateCurrentThreadFromCallback(&in);
+            if (!in.disassociated && o->kind == 'W') disassociate_impl(&in, true);
             tt::UnwindUndo dll_undo(nullptr, [](void *ptr) { if (ptr) race_free((HMODULE)ptr); }, /*at_end=*/false);
             tt::UnwindUndo wait_undo(nullptr, [](void *ptr) {
                 auto *s = (fin_unwind *)ptr;
@@ -792,8 +877,10 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
                     tp_disassoc_unlink(&s->df);
                     s->df.g = nullptr;
                 }
-                tp_let_go.set(false);
-                tp_own_disassoc.set(false);
+                tp_thr_cb_clear(s->thr_cb, s->thr_cb_gen);
+                tp_cb_flags.set(0);
+                tp_cb_slot.set(nullptr);
+                tp_cb_gen.set(0);
             }, /*at_end=*/false);
             fin_unwind *fs = new (std::nothrow) fin_unwind{};
             tt_nosuspend_enter();
@@ -806,6 +893,8 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
                 fs->owner = in.disassociated ? nullptr : o;
                 fs->disassoc_group = in.disassoc_group;
                 fs->long_pool = in.may_run_long ? p : nullptr;
+                fs->thr_cb = slot;
+                fs->thr_cb_gen = slot_gen;
                 in.disassoc_node = &fs->df;
                 in.fin_guard = fs;
                 wait_undo.held(fs);
@@ -842,11 +931,14 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
             df.g = nullptr;
         }
         if (in.disassoc_group) group_disassoc_done(in.disassoc_group);
-        tp_let_go.set(false);
-        tp_own_disassoc.set(false);
     } else {
         owner_done(o, DONE_RUNNING);
     }
+    tp_thr_cb_clear(slot, slot_gen);
+    tp_cb_flags.set(0);
+    tp_cb_slot.set(nullptr);
+    tp_cb_gen.set(0);
+    cb_undo.end();
     if (__builtin_expect(in.at_end, 0) && in.held) {
         tp_test_hold(200);
         in.owner = nullptr;   /* (it may be freed) */
@@ -940,9 +1032,40 @@ bool idle_wait_locked(tp_pool *p, idle_worker *self)
         return false;
     }
 }
+static void tp_worker_cb_end_undo(void *p)
+{
+    auto *cb = (tp_worker_cb *)p;
+    if (!cb) return;
+    __atomic_store_n(&cb->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&cb->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&cb->flags, (uint8_t)0, __ATOMIC_RELEASE);
+    if (tp_thr_cb == cb) tp_thr_cb = nullptr;
+    tp_retire_push(retired_worker_cbs, cb);
+    tt_retire_drain_mark(&g_tp_pool_drain_hook);
+}
+static inline void tp_worker_cb_leave(tp_worker_cb *cb, tt::UnwindUndo &undo)
+{
+    if (!cb) return;
+    bool same = (tt_current()->tid == cb->tid);
+    __atomic_store_n(&cb->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&cb->disassoc_group, (cleanup_group *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&cb->flags, (uint8_t)0, __ATOMIC_RELEASE);
+    if (tp_thr_cb == cb) tp_thr_cb = nullptr;
+    tt::NoStop ns;
+    undo.end();
+    if (same) delete cb;
+    else { tp_retire_push(retired_worker_cbs, cb); tt_retire_drain_mark(&g_tp_pool_drain_hook); }
+}
 DWORD WINAPI worker_main(void *arg)
 {
     tp_pool *p = (tp_pool *)arg;   /* the worker's reference was taken by its starter */
+    tt::UnwindUndo cb_slot_undo(nullptr, tp_worker_cb_end_undo, /*at_end=*/true);
+    tp_worker_cb *cb_slot = nullptr;
+    {
+        tt::NoStop ns;
+        cb_slot = new (std::nothrow) tp_worker_cb();
+        if (cb_slot) { cb_slot->tid = tt_current()->tid; tp_thr_cb = cb_slot; cb_slot_undo.held(cb_slot); }
+    }
     idle_worker local = { tt_current(), nullptr, false };
     idle_worker *self = new (std::nothrow) idle_worker(local);
     if (!self) self = &local;   /* (out of memory: on the stack, as long as no APC ends the thread) */
@@ -970,6 +1093,7 @@ DWORD WINAPI worker_main(void *arg)
         if (leave) {
             p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p);
             if (self != &local) delete self;
+            tp_worker_cb_leave(cb_slot, cb_slot_undo);
             return 0;
         }
         job j = p->jobs.front();
@@ -1376,10 +1500,44 @@ static void tp_drain_retired_pools()
     bool has_p = __atomic_load_n(&retired_pools, __ATOMIC_RELAXED) != nullptr;
     bool has_t = __atomic_load_n(&retired_spawn_toks, __ATOMIC_RELAXED) != nullptr;
     bool has_w = __atomic_load_n(&retired_waiters, __ATOMIC_RELAXED) != nullptr;
-    if (__builtin_expect(!has_p && !has_t && !has_w, 1)) return;
+    bool has_cb = __atomic_load_n(&retired_worker_cbs, __ATOMIC_RELAXED) != nullptr;
+    if (__builtin_expect(!has_p && !has_t && !has_w && !has_cb, 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
         tt_retire_drain_mark(&g_tp_pool_drain_hook);
         return;
+    }
+    if (has_cb) {
+        tt::UnwindUndo cb_u(nullptr, [](void *arg) {
+            auto *l = static_cast<tp_worker_cb *>(arg);
+            if (!l) return;
+            while (l) { auto *n = l->next_retired; tp_retire_push(retired_worker_cbs, l); l = n; }
+            tt_retire_drain_mark(&g_tp_pool_drain_hook);
+        }, /*at_end=*/true);
+        tp_worker_cb *cbs = nullptr;
+        {
+            tt::NoStop ns;
+            cbs = __atomic_exchange_n(&retired_worker_cbs, (tp_worker_cb *)nullptr, __ATOMIC_ACQ_REL);
+            cb_u.held(cbs);
+        }
+        pid_t self_tid = tt_thread_has_teb() ? tt_current()->tid : 0;
+        bool requeued = false;
+        while (cbs) {
+            tp_worker_cb *cur = cbs;
+            bool can_free = !cur->tid || cur->tid == self_tid || tt_thread_tid_stopped(cur->tid, false);
+            tt::NoStop ns;
+            cbs = cur->next_retired;
+            cb_u.held(cbs);
+            cur->next_retired = nullptr;
+            if (can_free) {
+                if (cur->tid == self_tid && tp_thr_cb == cur) tp_thr_cb = nullptr;
+                delete cur;
+            } else {
+                tp_retire_push(retired_worker_cbs, cur);
+                requeued = true;
+            }
+        }
+        cb_u.end();
+        if (requeued) tt_retire_drain_mark(&g_tp_pool_drain_hook);
     }
     if (has_t) {
         tt::UnwindUndo tok_u(nullptr, [](void *arg) {
@@ -1962,6 +2120,13 @@ void give_back_signal(HANDLE h, uint8_t kind, bool abandoned = false)
 DWORD WINAPI waiter_main(void *arg)
 {
     waiter *t = (waiter *)arg;
+    tt::UnwindUndo cb_slot_undo(nullptr, tp_worker_cb_end_undo, /*at_end=*/true);
+    tp_worker_cb *cb_slot = nullptr;
+    {
+        tt::NoStop ns;
+        cb_slot = new (std::nothrow) tp_worker_cb();
+        if (cb_slot) { cb_slot->tid = tt_current()->tid; tp_thr_cb = cb_slot; cb_slot_undo.held(cb_slot); }
+    }
     tp_in_waiter = t;
     tt_thread_ref(t->thread = tt_current());
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
@@ -2007,6 +2172,7 @@ DWORD WINAPI waiter_main(void *arg)
             while (sn_list) { stale_handle *nx = sn_list->next; ch(sn_list->h); delete sn_list; sn_list = nx; }
             if (t->wake_obj) tt_object_release(t->wake_obj);
             ch(t->wake); tt_thread_unref(t->thread); delete t;
+            tp_worker_cb_leave(cb_slot, cb_slot_undo);
             return 0;
         }
         int64_t now = mono_ns();
@@ -2380,7 +2546,7 @@ bool tt_tp_owns_thread(const tt_thread *t)
  * INVALID_HANDLE_VALUE (from the object's own callback it cannot wait for itself: freed afterwards) */
 static void close_wait(item_owner *o)
 {
-    if (tp_current.get() == o) { close_async(o); return; }
+    if (is_self_owner(o)) { close_async(o); return; }
     tt::UnwindUndo wait_undo(nullptr, idle_waiter_at_end, /*at_end=*/true);
     pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
@@ -2558,10 +2724,17 @@ static void free_simple_pair(void *arg) { simple_pair_pool.release((simple_pair 
 #define WT_EXECUTELONGFUNCTION 0x10
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in);
 typedef DWORD (WINAPI *LPTHREAD_START)(void *);
-static tt::FiberVal<void *> tp_shared_fn;   /* the function of the simple callback or work item that runs (tp_current is the owner all of them share) */
+static inline void tp_mark_shared_flags(instance *in, void *fn, uint8_t extra)
+{
+    uint8_t add = (uint8_t)(extra | (tt_code_is_titania(fn) ? TP_CB_OWN : 0));
+    if (!add) return;
+    tp_cb_flags.set((uint8_t)(tp_cb_flags.get() | add));
+    if (in->thr_cb && __atomic_load_n(&in->thr_cb->gen, __ATOMIC_ACQUIRE) == in->thr_cb_gen)
+        __atomic_fetch_or(&in->thr_cb->flags, add, __ATOMIC_RELEASE);
+}
 static void run_simple(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; simple_pair_pool.release(q); tp_shared_fn.set((void *)f); f(in, c);
+    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; simple_pair_pool.release(q); tp_mark_shared_flags(in, (void *)f, TP_CB_SIMPLE); f(in, c);
 }
 static __thread bool tp_old_left;   /* the contexts active on this thread were left by a callback of a timer queue or a registered wait */
 static __attribute__((noinline, cold)) void run_legacy_ctx(LPTHREAD_START f, void *c, void *actctx, ULONG fl)
@@ -2576,25 +2749,31 @@ static __attribute__((noinline, cold)) void run_legacy_ctx(LPTHREAD_START f, voi
 static void run_legacy(item_owner *, instance *in, void *arg)
 {
     simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; simple_pair_pool.release(q);
-    tp_shared_fn.set((void *)f);
+    tp_mark_shared_flags(in, (void *)f, 0);
     if (fl & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);   /* may block: callbacks queued behind it get workers */
     if (__builtin_expect(actctx || tt_actctx_used, 0)) { run_legacy_ctx(f, c, actctx, fl); return; }
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; o.free_arg = free_simple_pair; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
+inline bool is_simple(const item_owner *o) { return o == &simple_owner || o->kind == 'P'; }
 /* this thread runs a callback of one of our own DLLs (rtworkq's queues, rtutils, cfgmgr32, comsvcs ...): what it calls of the program is no
  * callback of a pool object of the program. (A registered wait or timer queue timer has our function in cb, but is the program's) */
 bool tt_tp_runs_own_callback(void)
 {
-    item_owner *o = tp_current.get();
-    if (!o) return tp_own_disassoc.get();
-    if (o->free_legacy) return false;
-    return tt_code_is_titania(o == &simple_owner || o == &legacy_owner ? tp_shared_fn.get() : o->cb);
+    if (tp_cb_flags.get() & (TP_CB_OWN | TP_CB_OWN_DISASSOC)) return true;
+    tp_worker_cb *slot = tp_thr_cb;
+    return slot && (__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_OWN | TP_CB_OWN_DISASSOC)) != 0;
 }
-inline bool is_simple(const item_owner *o) { return o == &simple_owner || o->kind == 'P'; }
 /* ... or a simple callback of the program: NtTerminateThread (ntdll_thread.cpp); the others are not recorded */
-bool tt_tp_in_simple_callback(void) { return tp_current.get() ? is_simple(tp_current.get()) && !tt_tp_runs_own_callback() : tp_let_go.get() && !tp_own_disassoc.get(); }
+bool tt_tp_in_simple_callback(void)
+{
+    if (!tt_tp_owns_thread(tt_current())) return false;
+    if (tt_tp_runs_own_callback()) return false;
+    if (tp_cb_flags.get() & (TP_CB_SIMPLE | TP_CB_LET_GO)) return true;
+    tp_worker_cb *slot = tp_thr_cb;
+    return slot && (__atomic_load_n(&slot->flags, __ATOMIC_ACQUIRE) & (TP_CB_SIMPLE | TP_CB_LET_GO)) != 0;
+}
 /* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
  * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
 namespace {
@@ -2751,14 +2930,25 @@ static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
     return ok;
 }
 namespace {
-WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
+static void disassociate_impl(instance *in, bool from_owner_fiber)
 {
     if (!in || in->disassociated || !in->owner) return;
     tt_nosuspend_enter();
     in->disassociated = true;
     item_owner *o = in->owner;
     in->owner = nullptr;
-    if (tp_current.get() == o) { tp_own_disassoc.set(tt_tp_runs_own_callback()); tp_let_go.set(is_simple(o)); tp_current.set(nullptr); }
+    bool on_owner_fiber = from_owner_fiber || tp_current.get() == o;
+    bool own_cb = tt_tp_runs_own_callback();
+    uint8_t dis_flags = (uint8_t)((own_cb ? TP_CB_OWN_DISASSOC : 0) | (is_simple(o) ? TP_CB_LET_GO : 0));
+    if (tp_current.get() == o) {
+        tp_cb_flags.set(dis_flags);
+        tp_current.set(nullptr);
+    }
+    if (in->thr_cb && __atomic_load_n(&in->thr_cb->gen, __ATOMIC_ACQUIRE) == in->thr_cb_gen &&
+        __atomic_load_n(&in->thr_cb->current, __ATOMIC_ACQUIRE) == o) {
+        __atomic_store_n(&in->thr_cb->flags, dis_flags, __ATOMIC_RELEASE);
+        __atomic_store_n(&in->thr_cb->current, (item_owner *)nullptr, __ATOMIC_RELEASE);
+    }
     /* Win11: TpReleaseCleanupGroupMembers still waits for active disassociated callbacks,
      * while WaitForThreadpool*Callbacks returns immediately on owner_done(DONE_RUNNING). */
     if (o->owner_group) {
@@ -2769,8 +2959,12 @@ WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
         pthread_mutex_unlock(&g->lock);
         in->disassoc_group = g;
         if (in->fin_guard) in->fin_guard->disassoc_group = g;
-        if (in->disassoc_node) {
+        if (in->thr_cb && __atomic_load_n(&in->thr_cb->gen, __ATOMIC_ACQUIRE) == in->thr_cb_gen)
+            __atomic_store_n(&in->thr_cb->disassoc_group, g, __ATOMIC_RELEASE);
+        if (on_owner_fiber && in->disassoc_node) {
             in->disassoc_node->prev = tp_disassoc_head.get();
+            in->disassoc_node->thr_cb = in->thr_cb;
+            in->disassoc_node->thr_cb_gen = in->thr_cb_gen;
             if (tp_disassoc_head.set(in->disassoc_node))
                 in->disassoc_node->g = g;
         }
@@ -2778,6 +2972,10 @@ WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
     if (in->fin_guard) in->fin_guard->owner = nullptr;
     owner_done(o, DONE_RUNNING);
     tt_nosuspend_leave();
+}
+WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
+{
+    disassociate_impl(in, false);
 }
 } // namespace
 
@@ -3611,7 +3809,7 @@ enum { CLAIM_NONE, CLAIM_SELF, CLAIM_WAIT, CLAIM_RETRY };
 static int group_claim(item_owner *o)
 {
     if (o->kind != 'W' && o->kind != 'T' && o->kind != 'I' && o->kind != 'A' && o->kind != 'P') return CLAIM_NONE;
-    if (tp_current.get() == o) return CLAIM_SELF;   /* from its own callback: cannot wait for itself */
+    if (is_self_owner(o)) return CLAIM_SELF;   /* from its own callback: cannot wait for itself */
     pthread_mutex_lock(&o->lock);
     uint64_t s = __atomic_load_n(&o->state, __ATOMIC_SEQ_CST);
     int r = CLAIM_RETRY;
@@ -4137,7 +4335,7 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
 {
     tp_timer *t = l->tp;
     item_owner *o = &t->owner;
-    bool own = tp_current.get() == o, in_timer_thread = l->flags & WT_EXECUTEINTIMERTHREAD;   /* (one callback at a time) */
+    bool own = is_self_owner(o), in_timer_thread = l->flags & WT_EXECUTEINTIMERTHREAD;   /* (one callback at a time) */
     if (completion == (HANDLE)(LONG_PTR)-1 && own) {
         /* the blocking form from the timer's own callback (review 242 M1, as UnregisterWaitEx): nothing of it may run
          * after this returns (bug: FALSE with ERROR_IO_PENDING while a periodic timer's other callbacks still ran or
@@ -4268,7 +4466,7 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
      * returns, so the call waits for the others only and deletes this one as its own blocking delete does; the queue
      * goes when the callback returns (bug: it waited for the queue's last timer, its own: a hang) */
     legacy_timer *self = nullptr;
-    if (wait) { item_owner *cur = tp_current.get(); for (legacy_timer *l = q->timers_head; l; l = l->q_next) if (cur == &l->tp->owner) self = l; }
+    if (wait) { for (legacy_timer *l = q->timers_head; l; l = l->q_next) if (is_self_owner(&l->tp->owner)) self = l; }
     bool self_dropping = false;   /* another callback of self is in its blocking self-delete, waiting for this one */
     if (self && !(self->flags & WT_EXECUTEINTIMERTHREAD)) self_dropping = (__atomic_load_n(&self->tp->owner.state, __ATOMIC_ACQUIRE) & ST_DROP) != 0;
     /* a queue being deleted already (a second DeleteTimerQueueEx; review 246 L2: it replaced the first one's event,
@@ -4436,7 +4634,7 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
     if (!tp_unreg(wait, TP_KIND_LWAIT)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     legacy_wait *l = (legacy_wait *)wait;
     wait_state *w = l->w;
-    bool self = tp_current.get() == &w->owner;
+    bool self = is_self_owner(&w->owner);
     /* from a callback a waiter runs, of a WT_EXECUTEINWAITTHREAD wait: its fires this waiter has queued cannot run
      * before the call returns, so they are dropped (as its own are) rather than waited for (a deadlock) */
     bool waiter_peer = !self && tp_in_waiter && w->in_waiter;

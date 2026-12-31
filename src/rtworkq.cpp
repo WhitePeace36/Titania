@@ -44,6 +44,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 
@@ -435,6 +436,8 @@ int live_async_results = 0;
 int async_result_locks = 0;
 bool platform_starting_up = false;
 bool platform_shutting_down = false;
+pid_t platform_start_tid = 0;
+pid_t platform_shut_tid = 0;
 
 inline void sync_platform_active_locked(void)
 {
@@ -681,6 +684,55 @@ struct WorkEntry {
     LONG priority;
 };
 
+struct QueueRunner { uintptr_t id; uint64_t fid; pid_t tid; };
+struct UserQueue;
+struct QueueRunTok { UserQueue *q; uintptr_t id; QueueRunTok *next_retired = nullptr; };
+uintptr_t next_runner_id = 0;
+QueueRunTok *retired_run_toks = nullptr;
+void drain_retired_run_toks(void);
+TT_RETIRE_DRAIN_HOOK(g_rtworkq_runtok_drain_hook, drain_retired_run_toks)
+inline uintptr_t alloc_runner_id(void)
+{
+    for (;;) {
+        uintptr_t id = __atomic_add_fetch(&next_runner_id, 1u, __ATOMIC_RELAXED);
+        if (id > 1u) return id;   /* 0 = none, 1 = periodic OOM fallback */
+    }
+}
+inline void retire_run_tok(QueueRunTok *t)
+{
+    if (!t) return;
+    QueueRunTok *h = __atomic_load_n(&retired_run_toks, __ATOMIC_RELAXED);
+    do { t->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_run_toks, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_rtworkq_runtok_drain_hook);
+}
+void drain_retired_run_toks(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_run_toks, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_rtworkq_runtok_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, [](void *arg) {
+        auto *l = static_cast<QueueRunTok *>(arg);
+        if (!l) return;
+        while (l) { auto *n = l->next_retired; retire_run_tok(l); l = n; }
+    }, /*at_end=*/true);
+    QueueRunTok *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&retired_run_toks, (QueueRunTok *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        tt::NoStop ns;
+        QueueRunTok *n = list->next_retired;
+        repush.held(n);
+        delete list;
+        list = n;
+    }
+    repush.end();
+}
 struct UserQueue {
     DWORD id = 0;
     int type = WQ_STANDARD;
@@ -691,6 +743,7 @@ struct UserQueue {
     pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
     std::deque<WorkEntry> items;
     int running = 0;          /* items currently inside Invoke */
+    std::vector<QueueRunner> runners;      /* active runners protected by m */
     bool draining = false;    /* WQ_STANDARD: drain job active; WQ_SERIAL: item dispatched to target */
     bool dead = false;
     bool closing = false;     /* unlocked: drain remaining items, then exit */
@@ -775,19 +828,35 @@ bool snapshot_sys_mmcss(DWORD queue, MmcssInfo *out)
     return true;
 }
 
-/* Stack-linked active queue frames on the current thread: supports arbitrary nesting
- * (e.g., serial queue running on a private target queue) without deadlock on self-unlock. */
-struct ActiveQueueFrame {
-    UserQueue *q;
-    ActiveQueueFrame *prev;
-};
-tt::FiberVal<ActiveQueueFrame *> active_queues;
-
-bool is_current_queue(UserQueue *q)
+/* Active queue runners tracked per-queue (and globally for periodic callbacks) so
+ * self-unlock/shutdown never deadlocks on same-thread fiber switches or off-fiber exits. */
+static inline bool runner_push_locked(std::vector<QueueRunner> &v, uintptr_t id, uint64_t fid, pid_t tid)
 {
-    for (ActiveQueueFrame *f = active_queues.get(); f; f = f->prev)
-        if (f->q == q) return true;
-    return false;
+    if (!tt::try_vec_grow(v, v.size() + 1)) return false;
+    v.push_back({ id, fid, tid });
+    return true;
+}
+static inline void runner_pop_locked(std::vector<QueueRunner> &v, uintptr_t id)
+{
+    if (id <= 1u) return;
+    for (size_t i = v.size(); i-- > 0; ) {
+        if (v[i].id == id) {
+            v[i] = v.back();
+            v.pop_back();
+            return;
+        }
+    }
+}
+static int count_skippable_runners_locked(const std::vector<QueueRunner> &v)
+{
+    uint64_t my_fid = tt_cur_fiber_tls ? tt_cur_fiber_tls->id : 0;
+    pid_t me = tt_current()->tid;
+    int n = 0;
+    for (const QueueRunner &r : v) {
+        if ((my_fid && r.fid == my_fid) || r.tid == me || (r.tid && tt_thread_tid_stopped(r.tid, false)))
+            n++;
+    }
+    return n;
 }
 
 struct Win32 {
@@ -900,31 +969,67 @@ DWORD publish_queue(UserQueue *q)
 bool call_item(UserQueue *q, IMFAsyncResult_ *r)
 {
     static constexpr auto done = [](UserQueue *p) { p->running--; if (p->dead) pthread_cond_broadcast(&p->idle); };   /* p->m held */
-    tt::UnwindUndo ended(nullptr, [](void *p) { if (p) { UserQueue *uq = (UserQueue *)p; tt_mutex_lock_plain(&uq->m); done(uq); tt_mutex_unlock_plain(&uq->m); } }, true);
+    drain_retired_run_toks();
+    uint64_t my_fid = tt_fiber_id();
+    pid_t my_tid = tt_current()->tid;
+    uintptr_t run_id = alloc_runner_id();
+    tt::UnwindUndo tok_u(nullptr, [](void *p) { retire_run_tok((QueueRunTok *)p); }, true);
+    QueueRunTok *tok = nullptr;
+    {
+        tt::NoStop ns;
+        tok = new (std::nothrow) QueueRunTok{ q, run_id, nullptr };
+        if (tok) tok_u.held(tok);
+    }
+    tt::UnwindUndo ended(nullptr, [](void *p) {
+        if (!p) return;
+        uintptr_t raw = (uintptr_t)p;
+        QueueRunTok *t = (raw & 1u) ? nullptr : (QueueRunTok *)p;
+        UserQueue *uq = t ? t->q : (UserQueue *)(raw & ~(uintptr_t)1u);
+        tt_mutex_lock_plain(&uq->m);
+        if (t) runner_pop_locked(uq->runners, t->id);
+        done(uq);
+        tt_mutex_unlock_plain(&uq->m);
+        if (t) retire_run_tok(t);
+    }, true);
+    bool pushed = false, run = false;
     {
         tt::ScopedLock l(q->m);
-        if (!r && (q->dead || q->items.empty())) { q->draining = false; return false; }
-        if (q->dead) return false;
-        if (!r) { r = q->items.front().r; q->items.pop_front(); }
-        q->running++;
-        ended.held(q);
+        if (!r && (q->dead || q->items.empty())) { q->draining = false; }
+        else if (!q->dead) {
+            if (!r) { r = q->items.front().r; q->items.pop_front(); }
+            q->running++;
+            pushed = tok && runner_push_locked(q->runners, run_id, my_fid, my_tid);
+            tt::NoStop ns;
+            if (pushed) { tok_u.held(nullptr); ended.held(tok); }
+            else ended.held((void *)((uintptr_t)q | 1u));
+            run = true;
+        }
     }
+    if (tok && !pushed) {
+        tt::NoStop ns;
+        tok_u.end();
+        delete tok;
+        tok = nullptr;
+    }
+    if (!run) return false;
     MmcssInfo info;
     void *mmcss_tok = snapshot_queue_mmcss(q, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
     tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
-    ActiveQueueFrame frame{ q, nullptr };
-    {
-        tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues.get()); },
-                               [](void *p) { active_queues.set((ActiveQueueFrame *)p); });
-        active_queues.set(&frame);
-        invoke_result(r);
-        aq_undo.back();
-        active_queues.set(frame.prev);
-    }
+    invoke_result(r);
     if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
-    tt::ScopedLock l(q->m);
-    done(q);
-    ended.end();
+    {
+        tt::ScopedLock l(q->m);
+        if (pushed) runner_pop_locked(q->runners, run_id);
+        done(q);
+        tt::NoStop ns;
+        if (pushed) tok_u.held(tok);
+        ended.end();
+    }
+    if (tok) {
+        tt::NoStop ns;
+        tok_u.end();
+        delete tok;
+    }
     return true;
 }
 
@@ -1179,11 +1284,12 @@ void serial_advance(UserQueue *sq)
     if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
 }
 /* an item of the serial queue sq is over: the next one's turn. ended guards end with the count, under the lock */
-void serial_done(UserQueue *sq, tt::UnwindUndo *host_ended, tt::UnwindUndo *guest_ended)
+void serial_done(UserQueue *sq, uintptr_t run_id, QueueRunTok *tok, tt::UnwindUndo *tok_u, tt::UnwindUndo *host_ended, tt::UnwindUndo *guest_ended)
 {
     WorkEntry next = { nullptr, 0 };
     {
         tt::ScopedLock l(sq->m);
+        if (run_id > 1u) runner_pop_locked(sq->runners, run_id);
         sq->running--;
         if (sq->dead) {
             sq->draining = false;
@@ -1195,8 +1301,15 @@ void serial_done(UserQueue *sq, tt::UnwindUndo *host_ended, tt::UnwindUndo *gues
         } else {
             sq->draining = false;
         }
+        tt::NoStop ns;
+        if (tok && tok_u) tok_u->held(tok);
         if (host_ended) host_ended->end();
         if (guest_ended) guest_ended->end();
+    }
+    if (tok && tok_u) {
+        tt::NoStop ns;
+        tok_u->end();
+        delete tok;
     }
     if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
 }
@@ -1263,11 +1376,25 @@ public:
             q_u.end();
             unref_queue(sq);
         });
+        drain_retired_run_toks();
+        uint64_t my_fid = tt_fiber_id();
+        pid_t my_tid = tt_current()->tid;
+        uintptr_t run_id = alloc_runner_id();
+        tt::UnwindUndo tok_u(nullptr, [](void *p) { retire_run_tok((QueueRunTok *)p); }, true);
+        QueueRunTok *tok = nullptr;
+        {
+            tt::NoStop ns;
+            tok = new (std::nothrow) QueueRunTok{ sq_, run_id, nullptr };
+            if (tok) tok_u.held(tok);
+        }
         tt::UnwindUndo host_ended(nullptr, [](void *p) {
             if (!p) return;
-            UserQueue *sq = (UserQueue *)p;
+            uintptr_t raw = (uintptr_t)p;
+            QueueRunTok *t = (raw & 1u) ? nullptr : (QueueRunTok *)p;
+            UserQueue *sq = t ? t->q : (UserQueue *)(raw & ~(uintptr_t)1u);
             bool need_worker = false;
             tt_mutex_lock_plain(&sq->m);
+            if (t) runner_pop_locked(sq->runners, t->id);
             sq->running--;
             if (sq->dead) {
                 sq->draining = false;
@@ -1277,6 +1404,7 @@ public:
                 else sq->draining = false;
             }
             tt_mutex_unlock_plain(&sq->m);
+            if (t) retire_run_tok(t);
             if (tt_unwind_ending) {
                 if (need_worker) {
                     if (rtwq_test_fail_handover() || !enqueue_handover_plain(sq, HO_SERIAL)) {
@@ -1291,12 +1419,27 @@ public:
                 }
             }
         }, true);
-        bool dead;
+        bool dead, pushed = false;
         {
             tt::ScopedLock l(sq_->m);
             dead = sq_->dead;
-            if (!dead) { sq_->running++; guest_ended.held(sq_); host_ended.held(sq_); }
-            else { sq_->draining = false; pthread_cond_broadcast(&sq_->idle); }
+            if (!dead) {
+                sq_->running++;
+                pushed = tok && runner_push_locked(sq_->runners, run_id, my_fid, my_tid);
+                tt::NoStop ns;
+                guest_ended.held(sq_);
+                if (pushed) { tok_u.held(nullptr); host_ended.held(tok); }
+                else host_ended.held((void *)((uintptr_t)sq_ | 1u));
+            } else {
+                sq_->draining = false;
+                pthread_cond_broadcast(&sq_->idle);
+            }
+        }
+        if (tok && !pushed) {
+            tt::NoStop ns;
+            tok_u.end();
+            delete tok;
+            tok = nullptr;
         }
         if (dead) {
             if (tt_probe_com_slots(inner, { 2 }, false)) { tt::AppCall app; inner->Release(); }
@@ -1305,17 +1448,9 @@ public:
         MmcssInfo info;
         void *mmcss_tok = snapshot_queue_mmcss(sq_, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
         tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
-        ActiveQueueFrame frame{ sq_, nullptr };
-        {
-            tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues.get()); },
-                                   [](void *p) { active_queues.set((ActiveQueueFrame *)p); });
-            active_queues.set(&frame);
-            invoke_result(inner);
-            aq_undo.back();
-            active_queues.set(frame.prev);
-        }
+        invoke_result(inner);
         if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
-        serial_done(sq_, &host_ended, &guest_ended);
+        serial_done(sq_, pushed ? run_id : 0u, pushed ? tok : nullptr, &tok_u, &host_ended, &guest_ended);
         return S_OK;
     }
 };
@@ -1459,7 +1594,7 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
     bool last = false;
     {
         tt::ScopedLock l(q->m);
-        while (q->running > (is_current_queue(q) ? 1 : 0) && !tt_process_is_shutting_down())
+        while (q->running > count_skippable_runners_locked(q->runners) && !tt_process_is_shutting_down())
             tt::cond_wait_answering(&q->idle, &q->m);
         q_host_undo.end();
         q_undo.end();
@@ -1492,18 +1627,7 @@ int periodic_waiters = 0;
 std::vector<TimedItem *> timed_items;
 DWORD next_timed_key = 0;
 
-struct PeriodicFrame {
-    TimedItem *it;
-    PeriodicFrame *prev;
-};
-tt::FiberVal<PeriodicFrame *> periodic_frames;
-
-int current_thread_periodic_depth(void)
-{
-    int n = 0;
-    for (PeriodicFrame *f = periodic_frames.get(); f; f = f->prev) n++;
-    return n;
-}
+std::vector<QueueRunner> active_periodic_runners;   /* protected by timed_lock */
 
 /* (waits are set with tt_threadpool_wait_quiet: SetThreadpoolWait raises for a bad handle, and timed_lock is held) */
 struct Tp {
@@ -1662,7 +1786,19 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
     if (!it) return;
     /* Increment active_periodic BEFORE try_addref (Dekker seq_cst pair with cancel_all_timed_items) so
      * RtwqShutdown never observes active_periodic == 0 while a tick is entering the callback. */
-    tt::UnwindUndo active_undo(nullptr, [](void *p) { if (p) periodic_dec_active(true); }, true);
+    uint64_t my_fid = tt_fiber_id();
+    pid_t my_tid = tt_current()->tid;
+    uintptr_t run_id = alloc_runner_id();
+    tt::UnwindUndo active_undo(nullptr, [](void *p) {
+        if (!p) return;
+        uintptr_t rid = (uintptr_t)p;
+        if (rid > 1u) {
+            tt_mutex_lock_plain(&timed_lock);
+            runner_pop_locked(active_periodic_runners, rid);
+            tt_mutex_unlock_plain(&timed_lock);
+        }
+        periodic_dec_active(true);
+    }, true);
     tt::UnwindUndo ref_undo_guest(nullptr, [](void *p) { if (p) release_periodic((TimedItem *)p); });
     tt::UnwindUndo ref_undo_host(nullptr, [](void *p) {
         if (p && tt_unwind_ending) {
@@ -1674,7 +1810,7 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
     {
         tt::NoSuspend ns;
         __atomic_add_fetch(&active_periodic, 1, __ATOMIC_SEQ_CST);
-        active_undo.held(it);
+        active_undo.held((void *)(uintptr_t)1u);
         int cur = __atomic_load_n(&it->refs, __ATOMIC_ACQUIRE);
         for (;;) {
             if (cur <= 0 || (cur & PERIODIC_STOPPED)) {
@@ -1693,13 +1829,15 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
      * (so RemovePeriodicCallback cannot deadlock on caller locks and RtwqShutdown cannot hang if
      * the guest callback exits its thread via ExitThread / TerminateThread). */
     tp().disassociate(inst);
-    PeriodicFrame frame{ it, nullptr };
+    bool pushed = false;
+    {
+        tt::ScopedLock l(timed_lock);
+        pushed = runner_push_locked(active_periodic_runners, run_id, my_fid, my_tid);
+        if (pushed) active_undo.held((void *)run_id);
+    }
     {
         bool com_ok = rtwq_com_mta_enter();
         tt::UnwindUndo com_undo(com_ok ? (void *)1 : nullptr, rtwq_com_mta_leave);
-        tt::UnwindUndo pf_undo([&] { return (void *)(frame.prev = periodic_frames.get()); },
-                               [](void *p) { periodic_frames.set((PeriodicFrame *)p); });
-        periodic_frames.set(&frame);
         { tt::AppCall app; invoke_periodic_callback(it->cb, it->ctx); }
         tt::UnwindUndo mem_u(nullptr, [](void *p) { if (p) periodic_mem_unref((TimedItem *)p); }, true);
         bool release_last = false;
@@ -1724,9 +1862,12 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
             }
             drain_retired_periodic();
         }
-        pf_undo.back();
-        periodic_frames.set(frame.prev);
         if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
+    }
+    if (pushed) {
+        tt::ScopedLock l(timed_lock);
+        runner_pop_locked(active_periodic_runners, run_id);
+        active_undo.held((void *)(uintptr_t)1u);
     }
     {
         tt::NoSuspend ns;
@@ -1829,11 +1970,10 @@ void cancel_all_timed_items(void)
     }
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
     tt_undo_left_below();
-    int mine = current_thread_periodic_depth();
     tt::ScopedLock l(timed_lock);
     __atomic_add_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST);
     tt::UnwindUndo pw_undo((void *)1, [](void *) { __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST); }, true);
-    while (__atomic_load_n(&active_periodic, __ATOMIC_SEQ_CST) > mine && !tt_process_is_shutting_down())
+    while (__atomic_load_n(&active_periodic, __ATOMIC_SEQ_CST) > count_skippable_runners_locked(active_periodic_runners) && !tt_process_is_shutting_down())
         tt::cond_wait_answering(&periodic_idle, &timed_lock);
     pw_undo.end();
     __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST);
@@ -1908,13 +2048,23 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_startup(void)
         if (!p) return;
         tt_mutex_lock_plain(&platform_lock_m);
         platform_starting_up = false;
+        platform_start_tid = 0;
         pthread_cond_broadcast(&platform_cv);
         tt_mutex_unlock_plain(&platform_lock_m);
     }, true);
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition.get()) {
-            while (platform_shutting_down && !tt_process_is_shutting_down()) tt::cond_wait_answering(&platform_cv, &platform_lock_m);
+            pid_t me = tt_current()->tid;
+            while (platform_shutting_down && !tt_process_is_shutting_down()) {
+                if (platform_shut_tid == me) break;
+                if (platform_shut_tid && tt_thread_tid_stopped(platform_shut_tid, false)) {
+                    platform_shutting_down = false;
+                    platform_shut_tid = 0;
+                    break;
+                }
+                tt::cond_wait_answering(&platform_cv, &platform_lock_m);
+            }
         }
         int prev = startup_count++;
         if (prev == 0) {
@@ -1922,6 +2072,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_startup(void)
             platform_lock_count++;
             if (!platform_starting_up) {
                 platform_starting_up = true;
+                platform_start_tid = tt_current()->tid;
                 set_starting = true;
                 start_undo.held((void *)1);
             }
@@ -1949,6 +2100,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_startup(void)
         if (set_starting) {
             tt::ScopedLock l(platform_lock_m);
             platform_starting_up = false;
+            platform_start_tid = 0;
             pthread_cond_broadcast(&platform_cv);
             start_undo.end();
         }
@@ -1966,14 +2118,29 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
         if (!p) return;
         tt_mutex_lock_plain(&platform_lock_m);
         platform_shutting_down = false;
+        platform_shut_tid = 0;
         pthread_cond_broadcast(&platform_cv);
         tt_mutex_unlock_plain(&platform_lock_m);
     }, true);
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition.get()) {
-            while ((platform_shutting_down || (platform_starting_up && startup_count == 1)) && !tt_process_is_shutting_down())
+            pid_t me = tt_current()->tid;
+            while ((platform_shutting_down || (platform_starting_up && startup_count == 1)) && !tt_process_is_shutting_down()) {
+                if (platform_shutting_down && platform_shut_tid == me) break;
+                if (platform_starting_up && platform_start_tid == me) break;
+                if (platform_shutting_down && platform_shut_tid && tt_thread_tid_stopped(platform_shut_tid, false)) {
+                    platform_shutting_down = false;
+                    platform_shut_tid = 0;
+                    continue;
+                }
+                if (platform_starting_up && platform_start_tid && tt_thread_tid_stopped(platform_start_tid, false)) {
+                    platform_starting_up = false;
+                    platform_start_tid = 0;
+                    continue;
+                }
                 tt::cond_wait_answering(&platform_cv, &platform_lock_m);
+            }
         }
         if (startup_count <= 0) return S_OK;
         if (--startup_count > 0) return S_OK;
@@ -1987,6 +2154,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
         sync_platform_active_locked();
         if (!platform_shutting_down) {
             platform_shutting_down = true;
+            platform_shut_tid = tt_current()->tid;
             set_shutting = true;
             shut_undo.held((void *)1);
         }
@@ -2067,6 +2235,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
         if (set_shutting) {
             tt::ScopedLock l(platform_lock_m);
             platform_shutting_down = false;
+            platform_shut_tid = 0;
             pthread_cond_broadcast(&platform_cv);
             shut_undo.end();
         }

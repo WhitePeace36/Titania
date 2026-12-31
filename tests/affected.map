@@ -26901,3 +26901,12 @@ src/user32_input.cpp                   ^test_sib_fiber_exit1_1440\b
 src/user32_rawinput.cpp                ^test_sib_fiber_exit1_1440\b
 src/user32_internal.h                  ^test_sib_fiber_exit1_1440\b
 tests/test_sib_fiber_exit1_1440.c      ^test_sib_fiber_exit1_1440\b
+src/threadpool.cpp                     ^test_sib_fiber_exit2_1440\b
+src/wmvcore.cpp                        ^test_sib_fiber_exit2_1440\b
+src/audio.cpp                          ^test_sib_fiber_exit2_1440\b
+src/dnsapi.cpp                         ^test_sib_fiber_exit2_1440\b
+src/rtworkq.cpp                        ^test_sib_fiber_exit2_1440\b
+src/orpc.cpp                           ^test_sib_fiber_exit2_1440\b
+src/misc.cpp                           ^test_sib_fiber_exit2_1440\b
+src/ole32_storage.cpp                  ^test_sib_fiber_exit2_1440\b
+tests/test_sib_fiber_exit2_1440.c      ^test_sib_fiber_exit2_1440\b

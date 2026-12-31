@@ -5653,7 +5653,7 @@ static WINAPI LONG tt_DnsStopMulticastQuery(MDNS_QUERY_HANDLE_ *pHandle)
         }
 
         /* Wait for any in-flight callback unless called from inside that callback or during shutdown. */
-        if (sd_in_cb_op.get() != op && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
+        if (sd_in_cb_op.get() != op && op->dispatch_tid != tt_current()->tid && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
             while (op->dispatching && !sd_shutdown_in_progress() && !tt_process_only_exiter()) {
                 if (op->dispatch_tid && tt_thread_tid_stopped(op->dispatch_tid, false)) break;
                 tt_cond_wait_look(&sd_cond, &sd_lock);

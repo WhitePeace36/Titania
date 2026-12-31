@@ -313,8 +313,9 @@ struct {
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
     Job *head, *tail, *retired;
-    bool started, busy, tid_set, crashed, pinned;
+    bool started, busy, tid_set, crashed;
     pthread_t tid;
+    pid_t os_tid;
     uint64_t seq;
     unsigned drain_waiters;
     UINT64 guess_due;   /* when a default that the server has not named is told (tell_guesses), 0: none */
@@ -419,9 +420,9 @@ static void notify_thread_exit_unwind(void *p)
     if (!p) return;
     tt::PlainLock l(nq.lock);
     nq.busy = false;
-    nq.pinned = false;
     nq.started = false;
     nq.tid_set = false;
+    nq.os_tid = 0;
     nq.crashed = true;
     if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
 }
@@ -467,6 +468,7 @@ DWORD WINAPI notify_main(void *)
     {
         tt::ScopedLock l(nq.lock);
         nq.tid = pthread_self();
+        nq.os_tid = tt_current()->tid;
         nq.tid_set = true;
     }
     nq_drain_retired();
@@ -493,7 +495,6 @@ DWORD WINAPI notify_main(void *)
                     nq.head = j->next;
                     if (!nq.head) nq.tail = nullptr;
                     nq.busy = true;
-                    nq.pinned = false;
                     nq.seq++;
                     job_unwind.held(j);
                     break;
@@ -505,10 +506,6 @@ DWORD WINAPI notify_main(void *)
         {
             bool nq_pinned = tt_pin_add(&nq);
             tt::UnwindUndo pin_u(nq_pinned ? (void *)&nq : nullptr, [](void *p) { if (p) tt_pin_drop(p); });
-            if (nq_pinned) {
-                tt::ScopedLock l(nq.lock);
-                nq.pinned = true;
-            }
             j->run();
             pin_u.end();
             if (nq_pinned) tt_pin_drop(&nq);
@@ -516,7 +513,6 @@ DWORD WINAPI notify_main(void *)
         {
             tt::ScopedLock l(nq.lock);
             nq.busy = false;
-            nq.pinned = false;
             job_unwind.held(nullptr);
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }
@@ -526,6 +522,7 @@ DWORD WINAPI notify_main(void *)
         tt::ScopedLock l(nq.lock);
         nq.started = false;
         nq.tid_set = false;
+        nq.os_tid = 0;
         thread_exit_undo.end();
         if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
     }
@@ -6483,12 +6480,22 @@ public:
         }, /*at_end=*/true);
         {
             tt::ScopedLock l(nq.lock);
-            if (nq.busy && tt_pin_count(&nq) == 0 && (nq.pinned || !nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
+            if (nq.busy && tt_pin_count(&nq) == 0 && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
                 uint64_t cur = nq.seq;
                 nq.drain_waiters++;
                 drain_undo.held((void *)1);
-                while (nq.busy && nq.seq == cur && !tt_process_only_exiter())
+                while (nq.busy && nq.seq == cur && !tt_process_only_exiter()) {
+                    if (nq.os_tid && tt_thread_tid_stopped(nq.os_tid, false)) {
+                        nq.busy = false;
+                        nq.started = false;
+                        nq.tid_set = false;
+                        nq.os_tid = 0;
+                        nq.crashed = true;
+                        pthread_cond_broadcast(&nq.done_cond);
+                        break;
+                    }
                     tt_cond_wait_look(&nq.done_cond, &nq.lock);
+                }
                 nq.drain_waiters--;
                 drain_undo.end();
             }

@@ -2454,8 +2454,9 @@ static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown
  * of the calling process; Microsoft's GameInput service checks its callers with it). Outside a call the
  * calls fail with RPC_E_CALL_COMPLETE as on Windows (MicrosoftEdgeUpdate.exe delay-loads them). */
 #define RPC_E_CALL_COMPLETE_ ((LONG)0x80010117)
-extern tt::FiberVal<DWORD> tt_com_call_client;
-extern tt::FiberVal<bool> tt_com_call_impersonating;   /* src/orpc.cpp: cleared for each call (Windows reverts at its end) */
+extern DWORD tt_com_call_client_get(void);
+extern bool tt_com_call_impersonating_get(void);
+extern bool tt_com_call_impersonating_set(bool v, DWORD expected_pid);   /* src/orpc.cpp: reverted at call end */
 TT_GUID(IID_IServerSecurity_, 0x0000013E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ICallingProcessInfo_, 0x68C6A1B9, 0xDE39, 0x42C3, 0x8D, 0x28, 0xBF, 0x40, 0xA5, 0x12, 0x65, 0x41);
 struct IServerSecurity_ : tt::IUnknown {
@@ -2509,11 +2510,11 @@ struct CallContext final : tt::Com<CallContext, IServerSecurity_> {
         if (imp) *imp = 3;        /* RPC_C_IMP_LEVEL_IMPERSONATE */
         if (privs) *privs = nullptr;
         if (caps) *caps = 0;
-        return tt_com_call_client.get() == pid ? S_OK : RPC_E_CALL_COMPLETE_;
+        return tt_com_call_client_get() == pid ? S_OK : RPC_E_CALL_COMPLETE_;
     }
-    HRESULT WINAPI ImpersonateClient() override { if (tt_com_call_client.get() != pid) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(true); return S_OK; }
-    HRESULT WINAPI RevertToSelf() override { if (tt_com_call_client.get() != pid) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(false); return S_OK; }
-    BOOL WINAPI IsImpersonating() override { return tt_com_call_client.get() == pid && tt_com_call_impersonating.get(); }
+    HRESULT WINAPI ImpersonateClient() override { return tt_com_call_impersonating_set(true, pid) ? S_OK : RPC_E_CALL_COMPLETE_; }
+    HRESULT WINAPI RevertToSelf() override { return tt_com_call_impersonating_set(false, pid) ? S_OK : RPC_E_CALL_COMPLETE_; }
+    BOOL WINAPI IsImpersonating() override { return tt_com_call_client_get() == pid && tt_com_call_impersonating_get(); }
 };
 CallingProcess::CallingProcess(CallContext *o) : outer(o) { outer->AddRef(); }
 CallingProcess::~CallingProcess() { outer->Release(); }
@@ -2554,7 +2555,7 @@ static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
     if (!iid) { *out = NULL; return E_INVALIDARG; }
     GUID giid;
     if (!tt_probe_read_guid(iid, &giid)) return E_POINTER;
-    DWORD client = tt_com_call_client.get();
+    DWORD client = tt_com_call_client_get();
     if (!t_switched_call_ctx && !client) return RPC_E_CALL_COMPLETE_;   /* *out is left alone */
     *out = NULL;
     if (t_switched_call_ctx) {
@@ -2575,8 +2576,8 @@ static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
     c->Release();
     return hr;
 }
-static WINAPI LONG tt_CoImpersonateClient(void) { if (!tt_com_call_client.get()) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(true); return S_OK; }
-static WINAPI LONG tt_CoRevertToSelf(void) { if (!tt_com_call_client.get()) return RPC_E_CALL_COMPLETE_; tt_com_call_impersonating.set(false); return S_OK; }
+static WINAPI LONG tt_CoImpersonateClient(void) { return tt_com_call_impersonating_set(true, 0) ? S_OK : RPC_E_CALL_COMPLETE_; }
+static WINAPI LONG tt_CoRevertToSelf(void) { return tt_com_call_impersonating_set(false, 0) ? S_OK : RPC_E_CALL_COMPLETE_; }
 /* the server process reference count (CoAddRefServerProcess/CoReleaseServerProcess) */
 static volatile LONG server_refs;
 static WINAPI ULONG tt_CoAddRefServerProcess(void) { return (ULONG)__atomic_add_fetch(&server_refs, 1, __ATOMIC_ACQ_REL); }

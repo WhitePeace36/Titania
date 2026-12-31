@@ -4425,6 +4425,8 @@ struct AsyncState {
         RpcJobBase *job = nullptr;
         bool running = false;
         bool stop_req = false;
+        pid_t tid = 0;
+        uint64_t run_id = 0;
         AsyncState *owner = nullptr;
 
         ~RpcWorker() { stop(); pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
@@ -4438,8 +4440,10 @@ struct AsyncState {
                 cur = w->job;
                 w->job = nullptr;
                 w->running = false;
+                __atomic_store_n(&w->tid, (pid_t)0, __ATOMIC_RELEASE);
                 pthread_cond_broadcast(&w->cv);
             }
+            if (w->run_id && AsyncState::tl_thr_run_id == w->run_id) AsyncState::tl_thr_run_id = 0;
             if (cur) {
                 {
                     tt::PlainLock jl(cur->mu);
@@ -4452,9 +4456,19 @@ struct AsyncState {
         static void entry(void *p)
         {
             RpcWorker *w = (RpcWorker *)p;
+            uint64_t rid = w->run_id;
             tt::UnwindUndo worker_guard(w, entry_unwound, /*at_end=*/true);
-            tt::UnwindUndo tl_guard(w, [](void *) { AsyncState::tl_state.set(nullptr); }, /*at_end=*/false);
+            tt::UnwindUndo tl_guard(w, [](void *x) {
+                auto *rw = static_cast<RpcWorker *>(x);
+                AsyncState::tl_state.set(nullptr);
+                if (rw->run_id && AsyncState::tl_thr_run_id == rw->run_id) AsyncState::tl_thr_run_id = 0;
+            }, /*at_end=*/false);
             AsyncState::tl_state.set(w->owner);
+            AsyncState::tl_thr_run_id = rid;
+            {
+                tt::ScopedLock l(w->mu);
+                __atomic_store_n(&w->tid, tt_current()->tid, __ATOMIC_RELEASE);
+            }
             for (;;) {
                 RpcJobBase *j = nullptr;
                 {
@@ -4463,6 +4477,7 @@ struct AsyncState {
                     if (!w->job && (w->stop_req || tt_process_only_exiter())) {
                         worker_guard.end();
                         w->running = false;
+                        __atomic_store_n(&w->tid, (pid_t)0, __ATOMIC_RELEASE);
                         pthread_cond_broadcast(&w->cv);
                         break;
                     }
@@ -4491,12 +4506,14 @@ struct AsyncState {
             }
             tl_guard.end();
             AsyncState::tl_state.set(nullptr);
+            if (rid && AsyncState::tl_thr_run_id == rid) AsyncState::tl_thr_run_id = 0;
         }
         bool start(AsyncState *o)
         {
             tt::ScopedLock l(mu);
             if (running) return true;
-            owner = o; stop_req = false; job = nullptr; running = true;
+            owner = o; run_id = __atomic_load_n(&o->run_id, __ATOMIC_ACQUIRE); stop_req = false; job = nullptr; running = true;
+            __atomic_store_n(&tid, (pid_t)0, __ATOMIC_RELEASE);
             if (!tt_mf_thread(entry, this)) { running = false; return false; }
             return true;
         }
@@ -4513,6 +4530,20 @@ struct AsyncState {
             }
             if (drop_now) RpcJobBase::drain_retired();
         }
+        bool mark_stopped_locked(RpcJobBase *drop_j)
+        {
+            pid_t wtid = __atomic_load_n(&tid, __ATOMIC_ACQUIRE);
+            if (!wtid || !tt_thread_tid_stopped(wtid, false)) return false;
+            running = false;
+            __atomic_store_n(&tid, (pid_t)0, __ATOMIC_RELEASE);
+            if (drop_j && job == drop_j) {
+                tt::NoStop ns;
+                job = nullptr;
+                RpcJobBase::drop_at_end(drop_j);
+            }
+            pthread_cond_broadcast(&cv);
+            return true;
+        }
         template <class F> bool call(F &&f)
         {
             using Fn = typename std::decay<F>::type;
@@ -4523,7 +4554,10 @@ struct AsyncState {
             bool submitted = false;
             {
                 tt::ScopedLock l(mu);
-                while (job && running && !stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+                while (job && running && !stop_req && !tt_process_only_exiter()) {
+                    if (mark_stopped_locked(nullptr)) break;
+                    tt_cond_wait_look(&cv, &mu);
+                }
                 if (running && !stop_req && !tt_process_only_exiter()) {
                     {
                         tt::NoStop ns;
@@ -4538,12 +4572,22 @@ struct AsyncState {
                 finish_caller(j, job_undo);
                 return false;
             }
+            bool done = false, worker_dead = false;
             {
                 tt::ScopedLock jl(j->mu);
-                while (!j->done && !tt_process_only_exiter()) tt_cond_wait_look(&j->cv, &j->mu);
+                while (!j->done && !tt_process_only_exiter()) {
+                    pid_t wtid = __atomic_load_n(&tid, __ATOMIC_ACQUIRE);
+                    if (wtid && tt_thread_tid_stopped(wtid, false)) { worker_dead = true; break; }
+                    tt_cond_wait_look(&j->cv, &j->mu);
+                }
+                done = j->done;
+            }
+            if (worker_dead && !done) {
+                tt::ScopedLock l(mu);
+                mark_stopped_locked(j);
             }
             finish_caller(j, job_undo);
-            return true;
+            return done;
         }
         template <class Out, class F> bool call(F &&f, Out &out_dst)
         {
@@ -4555,7 +4599,10 @@ struct AsyncState {
             bool submitted = false;
             {
                 tt::ScopedLock l(mu);
-                while (job && running && !stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+                while (job && running && !stop_req && !tt_process_only_exiter()) {
+                    if (mark_stopped_locked(nullptr)) break;
+                    tt_cond_wait_look(&cv, &mu);
+                }
                 if (running && !stop_req && !tt_process_only_exiter()) {
                     {
                         tt::NoStop ns;
@@ -4570,15 +4617,23 @@ struct AsyncState {
                 finish_caller(j, job_undo);
                 return false;
             }
-            bool done = false;
+            bool done = false, worker_dead = false;
             {
                 tt::ScopedLock jl(j->mu);
-                while (!j->done && !tt_process_only_exiter()) tt_cond_wait_look(&j->cv, &j->mu);
+                while (!j->done && !tt_process_only_exiter()) {
+                    pid_t wtid = __atomic_load_n(&tid, __ATOMIC_ACQUIRE);
+                    if (wtid && tt_thread_tid_stopped(wtid, false)) { worker_dead = true; break; }
+                    tt_cond_wait_look(&j->cv, &j->mu);
+                }
                 done = j->done;
+            }
+            if (worker_dead && !done) {
+                tt::ScopedLock l(mu);
+                mark_stopped_locked(j);
             }
             if (done) out_dst = j->out;
             finish_caller(j, job_undo);
-            return true;
+            return done;
         }
         void stop()
         {
@@ -4586,7 +4641,10 @@ struct AsyncState {
             if (!running) return;
             stop_req = true;
             pthread_cond_broadcast(&cv);
-            while (running && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+            while (running && !tt_process_only_exiter()) {
+                if (mark_stopped_locked(nullptr)) break;
+                tt_cond_wait_look(&cv, &mu);
+            }
         }
     };
 
@@ -4617,6 +4675,8 @@ struct AsyncState {
     void *ctx = nullptr;                     /* Start's context (for WMT_STARTED/STOPPED/CLOSED/samples) */
     bool opening = false;                    /* Open is in progress */
     bool thread = false;                     /* a delivery thread runs for this open */
+    pid_t thread_tid = 0;                    /* OS TID of the delivery thread */
+    uint64_t run_id = 0;                     /* monotonic non-zero token for this open (prevents tl_thr_run_id ABA) */
     bool closing = false;                    /* Close was called; the thread is ending */
     bool close_pending = false;              /* OOM fallback when OP_CLOSE cannot be queued */
     bool running = false, paused = false, eof = false;
@@ -4944,7 +5004,10 @@ struct AsyncState {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
         tt::PlainLock l(s->lock);
+        uint64_t rid = __atomic_exchange_n(&s->run_id, (uint64_t)0, __ATOMIC_ACQ_REL);
         s->thread = s->closing = false;
+        s->thread_tid = 0;
+        if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
         LONG cur = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
         while (cur > 1 && !__atomic_compare_exchange_n(&s->refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         pthread_cond_broadcast(&s->cond);
@@ -4955,6 +5018,8 @@ struct AsyncState {
         if (!s || tt_unwind_ending) return;
         tt::UnwindUndo retry(s, thread_unwind_guest, /*at_end=*/false);
         tl_state.set(nullptr);
+        uint64_t rid = __atomic_load_n(&s->run_id, __ATOMIC_ACQUIRE);
+        if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
         s->stop_out_workers();
         {
             auto do_close = [s]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
@@ -4979,26 +5044,50 @@ struct AsyncState {
     static void thread_main(void *p)
     {
         AsyncState *s = (AsyncState *)p;
+        uint64_t rid = __atomic_load_n(&s->run_id, __ATOMIC_ACQUIRE);
         tt::UnwindUndo host_guard(s, thread_end_host, /*at_end=*/true);
         tt::UnwindUndo guest_guard(s, thread_unwind_guest, /*at_end=*/false);
         tl_state.set(s);
+        tl_thr_run_id = rid;
+        {
+            tt::ScopedLock l(s->lock);
+            s->thread_tid = tt_current()->tid;
+        }
         s->run();
         bool last = false;
         {
             tt::ScopedLock l(s->lock);
             tt::NoStop ns;
             tl_state.set(nullptr);
+            if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
             guest_guard.end();
             host_guard.end();
             s->thread = s->closing = false;
+            s->thread_tid = 0;
+            __atomic_store_n(&s->run_id, (uint64_t)0, __ATOMIC_RELEASE);
             last = (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0);
             pthread_cond_broadcast(&s->cond);
         }
         if (last) delete s;
     }
+    static uint64_t alloc_run_id()
+    {
+        static uint64_t seq = 0;
+        for (;;) {
+            uint64_t id = __atomic_add_fetch(&seq, 1u, __ATOMIC_RELAXED);
+            if (id) return id;
+        }
+    }
+    static bool is_self(const AsyncState *s)
+    {
+        uint64_t rid = __atomic_load_n(&s->run_id, __ATOMIC_ACQUIRE);
+        return tl_state.get() == s || (rid && tl_thr_run_id == rid) || (s->thread_tid && s->thread_tid == tt_current()->tid);
+    }
     static tt::FiberVal<AsyncState *> tl_state;   /* the delivery fiber's reader (calls from callbacks) */
+    static __thread uint64_t tl_thr_run_id;       /* OS-thread monotonic run token for same-thread cross-fiber calls */
 };
 tt::FiberVal<AsyncState *> AsyncState::tl_state;
+__thread uint64_t AsyncState::tl_thr_run_id;
 static AsyncState *g_retired_wmv_states = nullptr;
 static void wmv_drain_retired_states() { AsyncState::drain_retired_states(); }
 TT_RETIRE_DRAIN_HOOK(g_wmv_state_drain_hook, wmv_drain_retired_states)
@@ -5368,6 +5457,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         if (!s) return;
         tt::PlainLock l(s->lock);
         s->opening = false;
+        __atomic_store_n(&s->run_id, (uint64_t)0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&s->cond);
     }
     static void open_fail_host(void *p)
@@ -5376,6 +5466,8 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         if (!s) return;
         tt::PlainLock l(s->lock);
         s->thread = s->closing = s->opening = false;
+        s->thread_tid = 0;
+        __atomic_store_n(&s->run_id, (uint64_t)0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&s->cond);
     }
     static void open_unwind_guest(void *p)
@@ -5408,10 +5500,19 @@ public:
         {
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
-            if (st_->opening || (st_->thread && (!st_->closing || AsyncState::tl_state.get() == st_))) return E_UNEXPECTED_;
-            while (st_->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st_->cond, &st_->lock);
+            if (st_->opening || (st_->thread && (!st_->closing || AsyncState::is_self(st_)))) return E_UNEXPECTED_;
+            while (st_->thread && !tt_process_only_exiter()) {
+                if (st_->thread_tid && tt_thread_tid_stopped(st_->thread_tid, false)) {
+                    st_->thread = st_->closing = false;
+                    st_->thread_tid = 0;
+                    __atomic_store_n(&st_->run_id, (uint64_t)0, __ATOMIC_RELEASE);
+                    break;
+                }
+                tt_cond_wait_look(&st_->cond, &st_->lock);
+            }
             if (st_->opening || st_->thread) return E_UNEXPECTED_;
             st_->opening = true;
+            __atomic_store_n(&st_->run_id, AsyncState::alloc_run_id(), __ATOMIC_RELEASE);
             host_guard.held(st_);
         }
         guest_guard.held(st_);
@@ -5459,6 +5560,7 @@ public:
             tt::ScopedLock l(st_->lock);
             host_guard.end();
             st_->opening = false;
+            __atomic_store_n(&st_->run_id, (uint64_t)0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&st_->cond);
             return hr;
         }
@@ -5493,6 +5595,7 @@ public:
                 st_->ops.clear();
                 st_->ops.push_back({ OP_OPENED });
                 st_->thread = true;
+                st_->thread_tid = 0;
                 st_->opening = false;
                 pthread_cond_broadcast(&st_->cond);
             }
@@ -5507,6 +5610,7 @@ public:
             tt::ScopedLock l(st_->lock);
             host_guard.end();
             st_->opening = false;
+            __atomic_store_n(&st_->run_id, (uint64_t)0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&st_->cond);
             return E_OUTOFMEMORY;
         }
@@ -5536,6 +5640,8 @@ public:
                 tt::ScopedLock l(st_->lock);
                 fail_host.end();
                 st_->thread = st_->closing = st_->opening = false;
+                st_->thread_tid = 0;
+                __atomic_store_n(&st_->run_id, (uint64_t)0, __ATOMIC_RELEASE);
                 pthread_cond_broadcast(&st_->cond);
             }
             return E_OUTOFMEMORY;
@@ -5577,7 +5683,17 @@ public:
                 else st->close_pending = true;
                 pthread_cond_broadcast(&st->cond);
             }
-            if (AsyncState::tl_state.get() != st) while (st->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st->cond, &st->lock);
+            if (!AsyncState::is_self(st)) {
+                while (st->thread && !tt_process_only_exiter()) {
+                    if (st->thread_tid && tt_thread_tid_stopped(st->thread_tid, false)) {
+                        st->thread = st->closing = false;
+                        st->thread_tid = 0;
+                        __atomic_store_n(&st->run_id, (uint64_t)0, __ATOMIC_RELEASE);
+                        break;
+                    }
+                    tt_cond_wait_look(&st->cond, &st->lock);
+                }
+            }
         }
         bool last = false;
         {
