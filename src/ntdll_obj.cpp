@@ -926,20 +926,32 @@ static NTSTATUS ntobj_sec_err_to_nt(DWORD e)
 }
 static tt::FastRwLock dyn_ns_lock;
 static int dyn_next_id = 100;
+template <int Tag, class T> struct NsColdMap {
+    static inline T *ptr = nullptr;
+    static WINAPI __attribute__((noinline, cold)) T *init_cold()
+    {
+        alignas(T) static unsigned char storage[sizeof(T)];
+        static T *s = new (storage) T();
+        __atomic_store_n(&ptr, s, __ATOMIC_RELEASE);
+        return s;
+    }
+    static T &get()
+    {
+        T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *init_cold();
+    }
+};
 static std::unordered_map<int, dyn_ns_node> &dyn_ns_by_id()
 {
-    static std::unordered_map<int, dyn_ns_node> m;
-    return m;
+    return NsColdMap<0, std::unordered_map<int, dyn_ns_node>>::get();
 }
 static std::unordered_map<int, std::vector<int>> &dyn_ns_by_parent()
 {
-    static std::unordered_map<int, std::vector<int>> m;
-    return m;
+    return NsColdMap<1, std::unordered_map<int, std::vector<int>>>::get();
 }
 static std::unordered_map<int, tt_object *> &static_dir_objs()
 {
-    static std::unordered_map<int, tt_object *> m;
-    return m;
+    return NsColdMap<2, std::unordered_map<int, tt_object *>>::get();
 }
 struct static_link_key {
     int parent_dir;
@@ -955,8 +967,7 @@ struct static_link_key_hash {
 };
 static std::unordered_map<static_link_key, tt_object *, static_link_key_hash> &static_symlink_objs()
 {
-    static std::unordered_map<static_link_key, tt_object *, static_link_key_hash> m;
-    return m;
+    return NsColdMap<3, std::unordered_map<static_link_key, tt_object *, static_link_key_hash>>::get();
 }
 static bool obj_alive(tt_object *o) { return o && __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0; }
 static bool dyn_ns_insert_locked(dyn_ns_node &&n)

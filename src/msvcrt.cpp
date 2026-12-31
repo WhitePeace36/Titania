@@ -994,13 +994,19 @@ static BOOL WINAPI signal_console_event(DWORD event)
     if (h != (void *)1 /* SIG_IGN */) ((void (CDECL *)(int))h)(sig);
     return TRUE;
 }
+static int8_t g_sig_console_reg = 0;
+static WINAPI __attribute__((noinline, cold)) void signal_console_register_cold(void)
+{
+    typedef BOOL (WINAPI *set_t)(BOOL (WINAPI *)(DWORD), BOOL);
+    static const BOOL registered = ((set_t)tt_builtin_lookup("kernel32", "SetConsoleCtrlHandler"))(signal_console_event, TRUE);
+    (void)registered;
+    __atomic_store_n(&g_sig_console_reg, 1, __ATOMIC_RELEASE);
+}
 template <crt_dll D> static CDECL void *tt_signal(int sig, void *h)
 {
     if (sig < 0 || sig >= 32 || h == (void *)-1) { if (D == CRT_UCRT) errno = EINVAL; return (void *)-1; }   /* (sweep324 p3.signal bad) */
-    if (sig == 2 || sig == 21) {
-        typedef BOOL (WINAPI *set_t)(BOOL (WINAPI *)(DWORD), BOOL);
-        [[maybe_unused]] static const BOOL registered = ((set_t)tt_builtin_lookup("kernel32", "SetConsoleCtrlHandler"))(signal_console_event, TRUE);
-    }
+    if ((sig == 2 || sig == 21) && __builtin_expect(!__atomic_load_n(&g_sig_console_reg, __ATOMIC_ACQUIRE), 0))
+        signal_console_register_cold();
     return __atomic_exchange_n(&sig_handlers[sig], h, __ATOMIC_ACQ_REL);
 }
 static CDECL int tt_raise(int sig)
@@ -2311,9 +2317,10 @@ static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg)
         else if (*c == '\\' || *c == '/' || *c == ':') dir_end = c + 1;
     }
     if (!wild) { out.push_back(arg); return; }
-    static FindFirstFileW_fn ff = (FindFirstFileW_fn)tt_builtin_lookup("kernel32", "FindFirstFileW");
-    static FindNextFileW_fn fn = (FindNextFileW_fn)tt_builtin_lookup("kernel32", "FindNextFileW");
-    static FindClose_fn fc = (FindClose_fn)tt_builtin_lookup("kernel32", "FindClose");
+    static void *ff_slot, *fn_slot, *fc_slot;
+    auto ff = (FindFirstFileW_fn)tt_cached_builtin(&ff_slot, "kernel32", "FindFirstFileW");
+    auto fn = (FindNextFileW_fn)tt_cached_builtin(&fn_slot, "kernel32", "FindNextFileW");
+    auto fc = (FindClose_fn)tt_cached_builtin(&fc_slot, "kernel32", "FindClose");
     crt_wfd w;
     HANDLE h = ff(arg, &w);
     size_t found = 0, pre = (size_t)(dir_end - arg);
@@ -2406,7 +2413,8 @@ template <crt_dll D> static intptr_t find_first(const WCHAR *spec, void *out, fi
     if (!spec || !out) return wide && spec ? find_refused<D == CRT_MSVCRT ? D : CRT_SHARED>() : find_refused<D>();   /* _wfindfirst64(name, NULL): no recording */
     const bool asked = D != CRT_SHARED && L == F64 && !wide;
     int saved = errno;
-    static FindFirstFileW_fn ff = (FindFirstFileW_fn)tt_builtin_lookup("kernel32", "FindFirstFileW");
+    static void *ff_slot;
+    auto ff = (FindFirstFileW_fn)tt_cached_builtin(&ff_slot, "kernel32", "FindFirstFileW");
     crt_wfd w;
     HANDLE h = ff(spec, &w);
     if (h == (HANDLE)(LONG_PTR)-1) return find_failed();
@@ -2418,7 +2426,8 @@ template <crt_dll D> static int find_next(intptr_t h, void *out, find_layout L, 
     const bool asked = D != CRT_SHARED && L == F64 && !wide;                    /* (sweep368 *._findnext64) */
     if (!out && !(asked && D == CRT_UCRT)) return find_refused<D>();
     int saved = errno;
-    static FindNextFileW_fn fn = (FindNextFileW_fn)tt_builtin_lookup("kernel32", "FindNextFileW");
+    static void *fn_slot;
+    auto fn = (FindNextFileW_fn)tt_cached_builtin(&fn_slot, "kernel32", "FindNextFileW");
     crt_wfd w;
     if (h == -1) { if (asked) return find_refused<D>(); errno = ENOENT; return -1; }
     if (!fn((HANDLE)h, &w)) { if (out) return find_failed(); errno = ENOENT; return -1; }
@@ -2428,7 +2437,8 @@ template <crt_dll D> static int find_next(intptr_t h, void *out, find_layout L, 
 }
 template <crt_dll D> static CDECL int tt__findclose(intptr_t h)
 {
-    static FindClose_fn fc = (FindClose_fn)tt_builtin_lookup("kernel32", "FindClose");
+    static void *fc_slot;
+    auto fc = (FindClose_fn)tt_cached_builtin(&fc_slot, "kernel32", "FindClose");
     if (h == -1 || !fc((HANDLE)h)) { errno = h == -1 && D != CRT_SHARED ? EINVAL : ENOENT; return -1; }
     return 0;
 }
@@ -2471,7 +2481,8 @@ static CDECL onexit_fn tt___dllonexit(onexit_fn fn, onexit_fn **begin, onexit_fn
 template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n)
 {
     typedef DWORD (WINAPI *gfpn_fn)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    static gfpn_fn gfpn = (gfpn_fn)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    static void *gfpn_slot;
+    auto gfpn = (gfpn_fn)tt_cached_builtin(&gfpn_slot, "kernel32", "GetFullPathNameW");
     WCHAR dot[] = { '.', 0 };
     if (!path || !*path) path = dot;
     DWORD need = gfpn(path, 0, NULL, NULL);

@@ -1785,17 +1785,27 @@ static CDECL char *tt___unDName(char *buf, const char *mangled, int len, void *(
 
 /* ---- std::exception's data ---- */
 struct exception_data { const char *what; bool do_free; };
+static int8_t g_vcrt_hooks = -1;
+static WINAPI __attribute__((noinline, cold)) bool vcrt_exc_copy_test_oom_cold(void)
+{
+    int8_t h = __atomic_load_n(&g_vcrt_hooks, __ATOMIC_RELAXED);
+    if (h < 0) {
+        const char *e = getenv("TITANIA_TEST_HOOKS");
+        h = (e && !strcmp(e, "1")) ? 1 : 0;
+        __atomic_store_n(&g_vcrt_hooks, h, __ATOMIC_RELAXED);
+    }
+    if (!h) return false;
+    char b[4];
+    static void *get_env_slot;
+    auto get_env = (DWORD (WINAPI *)(const char *, char *, DWORD))tt_cached_builtin(&get_env_slot, "kernel32", "GetEnvironmentVariableA");
+    return getenv("TITANIA_TEST_VCRT_OOM") != nullptr || (get_env && get_env("TITANIA_TEST_VCRT_OOM", b, sizeof b) != 0);
+}
 static CDECL void tt___std_exception_copy(const exception_data *src, exception_data *dst)
 {
     if (!src || !dst) return;
     if (src->do_free && src->what) {
-        static const bool hooks_on = [] { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && !strcmp(h, "1"); }();
-        bool fail_oom = false;
-        if (__builtin_expect(hooks_on, 0)) {
-            char b[4];
-            auto get_env = (DWORD (WINAPI *)(const char *, char *, DWORD))tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
-            fail_oom = getenv("TITANIA_TEST_VCRT_OOM") != nullptr || (get_env && get_env("TITANIA_TEST_VCRT_OOM", b, sizeof b) != 0);
-        }
+        bool fail_oom = __builtin_expect(__atomic_load_n(&g_vcrt_hooks, __ATOMIC_RELAXED) == 0, 1)
+            ? false : vcrt_exc_copy_test_oom_cold();
         size_t n = strlen(src->what) + 1;
         char *s = __builtin_expect(fail_oom, 0) ? nullptr : (char *)TT_BUILTIN_CDECL("msvcrt", malloc, void *, size_t)(n);
         if (s) { memcpy(s, src->what, n); dst->what = s; dst->do_free = true; return; }

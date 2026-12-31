@@ -162,9 +162,9 @@ bool build_table(int cp)
     if (discard) free(discard);
     return true;
 }
-UINT acp(void) { static UINT (WINAPI *f)(void) = (UINT (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetACP"); return f(); }
-UINT oemcp(void) { static UINT (WINAPI *f)(void) = (UINT (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetOEMCP"); return f(); }
-BOOL valid_cp(UINT cp) { static BOOL (WINAPI *f)(UINT) = (BOOL (WINAPI *)(UINT))tt_builtin_lookup("kernel32", "IsValidCodePage"); return f(cp); }
+UINT acp(void) { static void *slot; return ((UINT (WINAPI *)(void))tt_cached_builtin(&slot, "kernel32", "GetACP"))(); }
+UINT oemcp(void) { static void *slot; return ((UINT (WINAPI *)(void))tt_cached_builtin(&slot, "kernel32", "GetOEMCP"))(); }
+BOOL valid_cp(UINT cp) { static void *slot; return ((BOOL (WINAPI *)(UINT))tt_cached_builtin(&slot, "kernel32", "IsValidCodePage"))(cp); }
 /* the startup page is the ANSI page: UTF-8 until kernel32 knows the process's code pages, then
  * tt_crt_mbcs_startup, before any program code reads _mbctype */
 __attribute__((constructor)) void mb_startup(void) { build_table(65001); }

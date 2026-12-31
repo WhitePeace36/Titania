@@ -1613,13 +1613,21 @@ bool quota_fits(tt_pipe *p, size_t n)
     const uint64_t cap = (uint64_t)q + __atomic_load_n(slot_rd_pend_bytes(p, p->server ? 1 : 0), __ATOMIC_ACQUIRE);
     return used + n <= cap;
 }
+int8_t g_wmem_cap_ready = 0;
+int g_wmem_cap_val = 0;
+WINAPI __attribute__((noinline, cold)) int pipe_test_wmem_cap_cold()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_PIPE_WMEM_MAX");
+    int cap = h && h[0] == '1' && v ? atoi(v) : 0;
+    __atomic_store_n(&g_wmem_cap_val, cap, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wmem_cap_ready, 1, __ATOMIC_RELEASE);
+    return cap;
+}
 int pipe_test_wmem_cap()
 {
-    static int cap = [] {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_PIPE_WMEM_MAX");
-        return h && h[0] == '1' && v ? atoi(v) : 0;
-    }();
-    return cap;
+    if (__builtin_expect(__atomic_load_n(&g_wmem_cap_ready, __ATOMIC_ACQUIRE) != 0, 1))
+        return __atomic_load_n(&g_wmem_cap_val, __ATOMIC_RELAXED);
+    return pipe_test_wmem_cap_cold();
 }
 struct spill_hdr { uint64_t head, tail; };
 template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool msg, F retry_put)
@@ -5065,10 +5073,17 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
         bool ok = tt_poke_copy(buf, tmp, want);
         free(tmp);
         if (!ok) { close(fd); *st_out = (NTSTATUS)0xC0000005; *got = 0; return true; }
-        static const int xpw_pause_ms = [] {
+        static int8_t xpw_pause_ready = 0;
+        static int xpw_pause_val = 0;
+        int xpw_pause_ms;
+        if (__builtin_expect(__atomic_load_n(&xpw_pause_ready, __ATOMIC_ACQUIRE) != 0, 1)) {
+            xpw_pause_ms = __atomic_load_n(&xpw_pause_val, __ATOMIC_RELAXED);
+        } else {
             const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TITANIA_TEST_XPW_READ_PAUSE_MS");
-            return h && !strcmp(h, "1") && d ? atoi(d) : 0;
-        }();
+            xpw_pause_ms = h && !strcmp(h, "1") && d ? atoi(d) : 0;
+            __atomic_store_n(&xpw_pause_val, xpw_pause_ms, __ATOMIC_RELAXED);
+            __atomic_store_n(&xpw_pause_ready, 1, __ATOMIC_RELEASE);
+        }
         static uint32_t xpw_pause_used = 0;
         if (__builtin_expect(xpw_pause_ms > 0, 0) && !__atomic_exchange_n(&xpw_pause_used, 1u, __ATOMIC_ACQ_REL)) {
             struct timespec pts = { xpw_pause_ms / 1000, (long)(xpw_pause_ms % 1000) * 1000000L };
@@ -6287,8 +6302,22 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
         return r;
     }
     struct LiveGuard { tt_object *o; ~LiveGuard() { if (o) tt_object_release(o); } } lg{ live };
-    static tt_pipe &fallback = *[] { tt_pipe *p = new tt_pipe(); p->message = p->shared = true; return p; }();   /* (there is one such end in a process) */
-    tt_pipe *p = (live && live->u.file.pipe) ? live->u.file.pipe : &fallback;
+    static tt_pipe *g_raw_fallback = nullptr;
+    auto get_fallback = []() -> tt_pipe * {
+        tt_pipe *fp = __atomic_load_n(&g_raw_fallback, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(fp != nullptr, 1)) return fp;
+        struct Init {
+            static WINAPI __attribute__((noinline, cold)) tt_pipe *run()
+            {
+                alignas(tt_pipe) static unsigned char storage[sizeof(tt_pipe)];
+                static tt_pipe *s = [] { tt_pipe *q = new (storage) tt_pipe(); q->message = q->shared = true; return q; }();
+                __atomic_store_n(&g_raw_fallback, s, __ATOMIC_RELEASE);
+                return s;
+            }
+        };
+        return Init::run();
+    };
+    tt_pipe *p = (live && live->u.file.pipe) ? live->u.file.pipe : get_fallback();
     DWORD want = n > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)n;
     struct RdPendGuard {
         tt_pipe *p;
@@ -8379,8 +8408,9 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
 {
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static cf_t cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
-    static ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *cf_slot, *ch_slot;
+    auto cf = (cf_t)tt_cached_builtin(&cf_slot, "kernel32", "CreateFileW");
+    auto ch = (ch_t)tt_cached_builtin(&ch_slot, "kernel32", "CloseHandle");
     uint64_t start = tt_monotonic_100ns();
     DWORD limit = timeout;
     bool limit_resolved = (timeout != 0);

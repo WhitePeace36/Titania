@@ -120,7 +120,8 @@ template <crt_dll D> static CDECL int tt__chdrive(int drive)
     if (drive < 1 || drive > 26) { crt_refuse<D>(EACCES); return -1; }
     WCHAR buf[4] = { (WCHAR)('A' + drive - 1), ':', '\\', 0 };
     typedef BOOL (WINAPI *scd_t)(const WCHAR *);
-    static scd_t scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
+    static void *scd_slot;
+    auto scd = (scd_t)tt_cached_builtin(&scd_slot, "kernel32", "SetCurrentDirectoryW");
     if (!scd || !scd(buf)) return crt_dosmaperr(tt_get_last_error());   /* no such drive: 2 (sweep396 misc.*._chdrive(26)) */
     return 0;
 }
@@ -130,7 +131,8 @@ template <crt_dll D> static CDECL char *tt__getdcwd(int drive, char *buf, int si
     if (!buf && size < 0 && D != CRT_MSVCRT) { crt_refuse<D>(); return NULL; }   /* (sweep396 misc.*: msvcrt.dll gives the folder) */
     if (buf && size <= 0) { crt_refuse<D>(D == CRT_MSVCRT ? ERANGE : EINVAL); return NULL; }
     typedef WCHAR *(CDECL *wgetdcwd_t)(int, WCHAR *, int);
-    static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
+    static void *wg_slot;
+    auto wg = (wgetdcwd_t)tt_cached_builtin(&wg_slot, "msvcrt", "_wgetdcwd");
     WCHAR *w = wg ? wg(drive, NULL, 0) : NULL;
     if (!w) { if (D == CRT_UCRT && errno == EACCES) crt_refuse<D>(EACCES); return NULL; }   /* no such drive (sweep368 *._getdcwd(17,b,300)) */
     int need = crt_w_to_path(w, NULL, 0, D != CRT_MSVCRT);
@@ -157,8 +159,9 @@ static CDECL unsigned tt__getdiskfree(unsigned disk, ms_diskfree_t *d)
     DWORD spc = 0, bps = 0, free_c = 0, total_c = 0;
     typedef BOOL (WINAPI *gdfs_t)(const WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *);
     typedef DWORD (WINAPI *gle_t)(void);
-    static gdfs_t gdfs = (gdfs_t)tt_builtin_lookup("kernel32", "GetDiskFreeSpaceW");
-    static gle_t gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+    static void *gdfs_slot, *gle_slot;
+    auto gdfs = (gdfs_t)tt_cached_builtin(&gdfs_slot, "kernel32", "GetDiskFreeSpaceW");
+    auto gle = (gle_t)tt_cached_builtin(&gle_slot, "kernel32", "GetLastError");
     if (gdfs && gdfs(disk ? root : NULL, &spc, &bps, &free_c, &total_c)) {
         d->sectors_per_cluster = spc;
         d->bytes_per_sector = bps;
@@ -181,8 +184,8 @@ CDECL int tt_crt::u8_chdir(const char *p)
     /* through SetCurrentDirectoryW: a 32-bit process keeps the Windows name (C:\windows\system32, not the SysWOW64
      * that redirection makes of it). (Bug: a host chdir, so _getcwd and "=C:" named SysWOW64 there.) */
     typedef BOOL (WINAPI *scd_t)(const WCHAR *);
-    static scd_t scd;
-    if (!__atomic_load_n(&scd, __ATOMIC_ACQUIRE)) __atomic_store_n(&scd, (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"), __ATOMIC_RELEASE);
+    static void *scd_slot;
+    auto scd = (scd_t)tt_cached_builtin(&scd_slot, "kernel32", "SetCurrentDirectoryW");
     if (!p) { crt_einval(); return -1; }
     WCHAR *w = tt_u2w(p, -1);
     int r = w && scd && scd(w) ? 0 : -1;
@@ -656,7 +659,8 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     }
     struct { DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD size_hi, size_lo; } fa;
     typedef BOOL (WINAPI *gfaex_t)(const WCHAR *, int, void *);
-    static gfaex_t gfaex = (gfaex_t)tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    static void *gfaex_slot;
+    auto gfaex = (gfaex_t)tt_cached_builtin(&gfaex_slot, "kernel32", "GetFileAttributesExW");
     BOOL ok = gfaex(p, 0 /* GetFileExInfoStandard */, &fa);
     if (!ok) { free(p); errno = ENOENT; return -1; }
     errno = saved;

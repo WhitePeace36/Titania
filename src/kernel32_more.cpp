@@ -54,12 +54,12 @@ namespace {
 constexpr DWORD ERROR_NO_MORE_FILES_ = 18, ERROR_FILENAME_EXCED_RANGE_ = 206, ERROR_MORE_DATA_ = 234, ERROR_INVALID_NAME_ = 123,
     ERROR_FILE_NOT_FOUND_ = 2, ERROR_PATH_NOT_FOUND_ = 3, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_INVALID_PARAMETER_ = 87,
     ERROR_INVALID_HANDLE_ = 6, ERROR_NOACCESS_ = 998, ERROR_PRIVILEGE_NOT_HELD_ = 1314;
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define K32M_API(dll, name, ...) ({ static void *tt_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 /* the drives, in order (GetLogicalDrives) */
 std::string drives()
 {
     typedef DWORD (WINAPI *gld_t)(void);
-    DWORD m = api<gld_t>("kernel32", "GetLogicalDrives")();
+    DWORD m = K32M_API("kernel32", "GetLogicalDrives", gld_t)();
     std::string r;
     for (int i = 0; i < 26; i++) if (m >> i & 1) r += (char)('A' + i);
     return r;
@@ -354,42 +354,42 @@ static WINAPI int tt__lopen(const char *path, int mode)
     default: share = 3;                                            /* compat / deny none */
     }
     typedef HANDLE (WINAPI *cf_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    HANDLE h = api<cf_t>("kernel32", "CreateFileA")(path, access[(mode & 3) < 3 ? (mode & 3) : 0], share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    HANDLE h = K32M_API("kernel32", "CreateFileA", cf_t)(path, access[(mode & 3) < 3 ? (mode & 3) : 0], share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     return h == INVALID_HANDLE_VALUE ? HFILE_ERROR_ : (int)(LONG_PTR)h;
 }
 static WINAPI int tt__lcreat(const char *path, int attr)
 {
     typedef HANDLE (WINAPI *cf_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     DWORD a = (DWORD)attr & 0x27;                                  /* read-only, hidden, system, archive */
-    HANDLE h = api<cf_t>("kernel32", "CreateFileA")(path, 0xC0000000, 3, nullptr, 2 /* CREATE_ALWAYS */, a ? a : 0x80, nullptr);
+    HANDLE h = K32M_API("kernel32", "CreateFileA", cf_t)(path, 0xC0000000, 3, nullptr, 2 /* CREATE_ALWAYS */, a ? a : 0x80, nullptr);
     return h == INVALID_HANDLE_VALUE ? HFILE_ERROR_ : (int)(LONG_PTR)h;
 }
 static WINAPI UINT tt__lread(int f, void *buf, UINT n)
 {
     DWORD got = 0;
     typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    return api<rf_t>("kernel32", "ReadFile")((HANDLE)(LONG_PTR)f, buf, n, &got, nullptr) ? got : (UINT)HFILE_ERROR_;
+    return K32M_API("kernel32", "ReadFile", rf_t)((HANDLE)(LONG_PTR)f, buf, n, &got, nullptr) ? got : (UINT)HFILE_ERROR_;
 }
 static WINAPI UINT tt__lwrite(int f, const char *buf, UINT n)
 {
     HANDLE h = (HANDLE)(LONG_PTR)f;
     if (!n) {                                                       /* 0 bytes: truncate here */
         typedef BOOL (WINAPI *seof_t)(HANDLE);
-        return api<seof_t>("kernel32", "SetEndOfFile")(h) ? 0 : (UINT)HFILE_ERROR_;
+        return K32M_API("kernel32", "SetEndOfFile", seof_t)(h) ? 0 : (UINT)HFILE_ERROR_;
     }
     DWORD put = 0;
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    return api<wf_t>("kernel32", "WriteFile")(h, buf, n, &put, nullptr) ? put : (UINT)HFILE_ERROR_;
+    return K32M_API("kernel32", "WriteFile", wf_t)(h, buf, n, &put, nullptr) ? put : (UINT)HFILE_ERROR_;
 }
 static WINAPI LONG tt__llseek(int f, LONG off, int origin)
 {
     typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
-    return (LONG)api<sfp_t>("kernel32", "SetFilePointer")((HANDLE)(LONG_PTR)f, off, nullptr, (DWORD)origin);
+    return (LONG)K32M_API("kernel32", "SetFilePointer", sfp_t)((HANDLE)(LONG_PTR)f, off, nullptr, (DWORD)origin);
 }
 static WINAPI int tt__lclose(int f)
 {
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    return api<ch_t>("kernel32", "CloseHandle")((HANDLE)(LONG_PTR)f) ? 0 : HFILE_ERROR_;
+    return K32M_API("kernel32", "CloseHandle", ch_t)((HANDLE)(LONG_PTR)f) ? 0 : HFILE_ERROR_;
 }
 
 /* ------------------------------------------------------------------ processes, time */
@@ -408,7 +408,7 @@ static UINT wow64_dir2(WCHAR dir[MAX_PATH], WORD machine)
     const char *tail = machine == 0x14C ? "\\SysWOW64" : machine == 0x1C4 ? "\\SysArm32" : machine == 1 ? "\\system32" : nullptr;
     if (!tail) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return 0; }
     typedef UINT (WINAPI *gwd_t)(WCHAR *, UINT);
-    UINT len = api<gwd_t>("kernel32", "GetSystemWindowsDirectoryW")(dir, MAX_PATH);
+    UINT len = K32M_API("kernel32", "GetSystemWindowsDirectoryW", gwd_t)(dir, MAX_PATH);
     if (!len || len + 10 >= MAX_PATH) return 0;
     for (const char *t = tail; *t; t++) dir[len++] = (WCHAR)*t;
     dir[len] = 0;
@@ -492,7 +492,7 @@ static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, 
         return src ? pst : (LONG)0xC0000005u;
     KeepLastError_ keep;
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    ULONG out = (ULONG)api<w2m_t>("kernel32", "WideCharToMultiByte")(0, 0, src, (int)chars, nullptr, 0, nullptr, nullptr);
+    ULONG out = (ULONG)K32M_API("kernel32", "WideCharToMultiByte", w2m_t)(0, 0, src, (int)chars, nullptr, 0, nullptr, nullptr);
     if (!tt_poke(bytes, out)) return (LONG)0xC0000005u;
     return 0;
 }
@@ -502,7 +502,7 @@ static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
     if (!tt::with_module_by_addr(m, [m](tt_module *mod) { return mod && mod->base == (uint8_t *)m && (mod->refcount > 0 || mod->pinned); }))
         return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
     KeepLastError_ keep;
-    api<BOOL (WINAPI *)(HMODULE)>("kernel32", "DisableThreadLibraryCalls")(m);
+    K32M_API("kernel32", "DisableThreadLibraryCalls", BOOL (WINAPI *)(HMODULE))(m);
     return 0;
 }
 static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
@@ -737,7 +737,7 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
     if (!final_path(h, flags, &p)) return 0;
     WCHAR *w = tt_u2w(p.c_str(), -1);
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
+    w2m_t w2m = K32M_API("kernel32", "WideCharToMultiByte", w2m_t);
     int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
     if (need <= 0) { free(w); return 0; }
     if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(0); return (DWORD)need - 1; }
@@ -762,7 +762,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
         if (pn.empty()) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
         std::string full = "\\\\.\\pipe\\" + pn;
         typedef HANDLE (WINAPI *cfa_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        static cfa_t pCFA = (cfa_t)tt_builtin_lookup("kernel32", "CreateFileA");
+        cfa_t pCFA = K32M_API("kernel32", "CreateFileA", cfa_t);
         return pCFA ? pCFA(full.c_str(), acc, share, NULL, 3 /* OPEN_EXISTING */, flags, NULL) : INVALID_HANDLE_VALUE;
     }
     tt::Ref o = data_file(h);
@@ -776,7 +776,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
         char *wp = up ? tt_unix_to_win(up) : nullptr;
         if (!wp) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
         typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-        static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+        cfw_t pCFW = K32M_API("kernel32", "CreateFileW", cfw_t);
         tt::U16 w(wp);
         free(wp);
         tt::Wow64NoRedir nr;   /* NH-53: up is already the resolved link path; do not re-apply WOW64 redirection */
@@ -1270,14 +1270,15 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
     si.cb = sizeof si; si.flags = 1 /* STARTF_USESHOWWINDOW */; si.show = (WORD)show;
     std::string line = cmd;                                 /* CreateProcess may write to it */
     typedef BOOL (WINAPI *cp_t)(const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, SI *, PI *);
-    if (!api<cp_t>("kernel32", "CreateProcessA")(nullptr, &line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!K32M_API("kernel32", "CreateProcessA", cp_t)(nullptr, &line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         DWORD e = tt_get_last_error();
         return e && e < 32 ? e : 11 /* ERROR_BAD_FORMAT */;
     }
     typedef DWORD (WINAPI *wfii_t)(HANDLE, DWORD);
-    api<wfii_t>("user32", "WaitForInputIdle")(pi.proc, 30000);
+    K32M_API("user32", "WaitForInputIdle", wfii_t)(pi.proc, 30000);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    api<ch_t>("kernel32", "CloseHandle")(pi.thread); api<ch_t>("kernel32", "CloseHandle")(pi.proc);
+    ch_t ch = K32M_API("kernel32", "CloseHandle", ch_t);
+    ch(pi.thread); ch(pi.proc);
     return 33;
 }
 /* ------------------------------------------------------------------ console control handlers */
@@ -1420,21 +1421,21 @@ WINAPI DWORD ctrl_event_thread(void *arg)
         const int sig = __atomic_load_n(&ctrl_closing, __ATOMIC_ACQUIRE);
         __atomic_store_n(&tt_exit_signal, sig, __ATOMIC_RELEASE);
         /* a handler that returns TRUE: the system terminates the process */
-        if (handled) api<BOOL (WINAPI *)(HANDLE, UINT)>("kernel32", "TerminateProcess")((HANDLE)(LONG_PTR)-1, 0xC000013A);
-        api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0xC000013A);
+        if (handled) K32M_API("kernel32", "TerminateProcess", BOOL (WINAPI *)(HANDLE, UINT))((HANDLE)(LONG_PTR)-1, 0xC000013A);
+        K32M_API("kernel32", "ExitProcess", void (WINAPI *)(UINT))(0xC000013A);
     }
     if (handled) {
         if (raw & CTRL_EV_COUNTED) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);
         return 0;
     }
     __atomic_store_n(&tt_exit_signal, SIGINT, __ATOMIC_RELEASE);   /* after the cleanup: a SIGINT death */
-    api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0xC000013A);   /* STATUS_CONTROL_C_EXIT */
+    K32M_API("kernel32", "ExitProcess", void (WINAPI *)(UINT))(0xC000013A);   /* STATUS_CONTROL_C_EXIT */
     return 0;
 }
 void ctrl_raise(DWORD ev)
 {
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_event_thread, (void *)(ULONG_PTR)ev, 0, nullptr);
+    HANDLE h = K32M_API("kernel32", "CreateThread", ct_t)(nullptr, 0, ctrl_event_thread, (void *)(ULONG_PTR)ev, 0, nullptr);
     if (h) { if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get()); }
     else if (ev & CTRL_EV_COUNTED) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);
 }
@@ -1715,9 +1716,9 @@ static WINAPI void tt_FatalAppExitW(UINT action, const WCHAR *msg)
     free(u);
     if (tt::with_module_by_name("user32.dll", [](tt_module *m) { return m != nullptr; })) {
         typedef int (WINAPI *mb_t)(HWND, const WCHAR *, const WCHAR *, UINT);
-        if (mb_t mb = api<mb_t>("user32", "MessageBoxW")) mb(nullptr, msg ? msg : (const WCHAR *)u"", nullptr, 0x1000 /* MB_SYSTEMMODAL */);
+        if (mb_t mb = K32M_API("user32", "MessageBoxW", mb_t)) mb(nullptr, msg ? msg : (const WCHAR *)u"", nullptr, 0x1000 /* MB_SYSTEMMODAL */);
     }
-    api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0x40000015);   /* STATUS_FATAL_APP_EXIT */
+    K32M_API("kernel32", "ExitProcess", void (WINAPI *)(UINT))(0x40000015);   /* STATUS_FATAL_APP_EXIT */
 }
 static WINAPI void tt_FatalAppExitA(UINT action, const char *msg)
 {

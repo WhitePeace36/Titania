@@ -370,7 +370,8 @@ bool is_directory(const WCHAR *dir)
 {
     KeepLastError keep;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    static void *gfa_slot;
+    auto gfa = (gfa_t)tt_cached_builtin(&gfa_slot, "kernel32", "GetFileAttributesW");
     DWORD a = gfa ? gfa(dir) : 0xFFFFFFFF;
     return a != 0xFFFFFFFF && (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
 }
@@ -556,8 +557,9 @@ WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
     memcpy(s, dir->Buffer, n * sizeof(WCHAR)); s[n] = 0;
     typedef BOOL (WINAPI *scd_t)(const WCHAR *);
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    static const scd_t scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
-    static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    static void *scd_slot, *gfa_slot;
+    auto scd = (scd_t)tt_cached_builtin(&scd_slot, "kernel32", "SetCurrentDirectoryW");
+    auto gfa = (gfa_t)tt_cached_builtin(&gfa_slot, "kernel32", "GetFileAttributesW");
     auto err_to_status = [](DWORD le) -> NTSTATUS_ {
         if (le == 2 /* ERROR_FILE_NOT_FOUND */) return ST_OBJECT_NAME_NOT_FOUND;
         if (le == 123 /* ERROR_INVALID_NAME */) return ST_OBJECT_NAME_INVALID;

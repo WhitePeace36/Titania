@@ -9513,14 +9513,26 @@ static void fls_free_finish(void *p)
     }
     if (ctx) tt_retire_drain_mark(&g_fls_drain_hook);
 }
-static bool fls_free_test_oom(void)
+static int8_t g_fls_hooks = -1;
+static WINAPI __attribute__((noinline, cold)) bool fls_free_test_oom_cold(void)
 {
-    static const bool hooks = [] { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
-    if (__builtin_expect(!hooks, 1)) return false;
+    int8_t h = __atomic_load_n(&g_fls_hooks, __ATOMIC_RELAXED);
+    if (h < 0) {
+        const char *e = getenv("TITANIA_TEST_HOOKS");
+        h = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_fls_hooks, h, __ATOMIC_RELAXED);
+    }
+    if (!h) return false;
     char *v = tt_env_get("TITANIA_TEST_FLS_OOM");
     bool on = v && v[0] == '1';
     free(v);
     return on;
+}
+static inline bool fls_free_test_oom(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_fls_hooks, __ATOMIC_RELAXED) == 0, 1))
+        return false;
+    return fls_free_test_oom_cold();
 }
 /* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber;
  * keep the slot reserved (FLS_CB_FREEING_) until callbacks finish so FlsAlloc cannot reuse it mid-callback */

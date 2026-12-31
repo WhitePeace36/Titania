@@ -157,6 +157,21 @@ static NTSTATUS parent_attr_pid(HANDLE parent, DWORD *pid)
     return 0;
 }
 /* who we report as our parent (InheritedFromUniqueProcessId); trust decisions use tt_spawn_info->parent_pid, the creator */
+static int8_t g_top_ppid_init = 0;
+static uint32_t g_top_ppid = 0;
+static WINAPI __attribute__((noinline, cold)) uint32_t top_ppid_init_cold(void)
+{
+    static const uint32_t top = [] {
+        /* the shell's explorer.exe is nobody's child, as on Windows, whoever started it (services.cpp spawn_service_host; bug:
+         * the starter's id when that was listed first, else 0) */
+        if (getenv("TITANIA_SERVICE_LOCKFD")) return 0u;
+        uint32_t pp = initial_ppid ? initial_ppid : (uint32_t)getppid();
+        return tt_process_scope(pp) != TT_SCOPE_NONE ? pp : 0u;
+    }();
+    __atomic_store_n(&g_top_ppid, top, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_top_ppid_init, 1, __ATOMIC_RELEASE);
+    return top;
+}
 uint32_t tt_parent_pid(void)
 {
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_PARENT_ATTR)) return tt_spawn_info->attr_ppid;
@@ -168,14 +183,9 @@ uint32_t tt_parent_pid(void)
      * one proclist.cpp shows on purpose), else none, as under Proton. Bug: the id of a hidden host process sent a walk up
      * InheritedFromUniqueProcessId into a failing OpenProcess (THE FINALS, ARC Raiders: crash on the NULL result) */
     /* computed once: immutable like Windows' InheritedFromUniqueProcessId, and no syscalls on later calls */
-    static const uint32_t top = [] {
-        /* the shell's explorer.exe is nobody's child, as on Windows, whoever started it (services.cpp spawn_service_host; bug:
-         * the starter's id when that was listed first, else 0) */
-        if (getenv("TITANIA_SERVICE_LOCKFD")) return 0u;
-        uint32_t pp = initial_ppid ? initial_ppid : (uint32_t)getppid();
-        return tt_process_scope(pp) != TT_SCOPE_NONE ? pp : 0u;
-    }();
-    return top;
+    if (__builtin_expect(__atomic_load_n(&g_top_ppid_init, __ATOMIC_ACQUIRE), 1))
+        return __atomic_load_n(&g_top_ppid, __ATOMIC_RELAXED);
+    return top_ppid_init_cold();
 }
 uint32_t tt_host_parent_pid(uint64_t *start)
 {
@@ -214,20 +224,37 @@ extern DWORD tt_thread_id(tt_thread *t);
 static bool jobs_all_open(const tt_object *o);
 /* test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_LOOK_DELAY ms between the look at what a child publishes and the look whether
  * it lives, where a loaded machine preempts: the child gets on and ends in between */
+struct TestEnvInt { int8_t ready; int val; };
+static WINAPI __attribute__((noinline, cold)) int test_ms_load_cold(TestEnvInt *c, const char *var)
+{
+    const char *v = getenv("TITANIA_TEST_HOOKS") ? getenv(var) : nullptr;
+    int ms = v ? atoi(v) : 0;
+    __atomic_store_n(&c->val, ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+    return ms;
+}
+static inline int test_ms_cached(TestEnvInt *c, const char *var)
+{
+    if (__builtin_expect(__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) != 0, 1))
+        return __atomic_load_n(&c->val, __ATOMIC_RELAXED);
+    return test_ms_load_cold(c, var);
+}
+static WINAPI __attribute__((noinline, cold)) void test_usleep_cold(int ms) { usleep((useconds_t)ms * 1000); }
+static WINAPI __attribute__((noinline, cold)) pid_t test_getppid_cold(void) { return getppid(); }
 static void test_look_delay(void)
 {
-    static const int ms = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_LOOK_DELAY") ? atoi(getenv("TITANIA_TEST_LOOK_DELAY")) : 0;
+    static TestEnvInt c;
+    int ms = test_ms_cached(&c, "TITANIA_TEST_LOOK_DELAY");
     if (__builtin_expect(ms, 0)) { timespec t = { ms / 1000, (ms % 1000) * 1000000L }; while (nanosleep(&t, &t) && errno == EINTR) { } }   /* (the child's end interrupts it) */
 }
 /* the same: TITANIA_TEST_JOB_JOIN_DELAY ms before CreateProcess puts the new process into its jobs, TITANIA_TEST_JOB_END_DELAY ms
  * between the look at a job's members and their end */
-static int test_ms(const char *var) { return getenv("TITANIA_TEST_HOOKS") && getenv(var) ? atoi(getenv(var)) : 0; }
-static void test_job_join_delay(void) { static const int ms = test_ms("TITANIA_TEST_JOB_JOIN_DELAY"); if (__builtin_expect(ms, 0)) usleep((useconds_t)ms * 1000); }
-static void test_job_end_delay(void) { static const int ms = test_ms("TITANIA_TEST_JOB_END_DELAY"); if (__builtin_expect(ms, 0)) usleep((useconds_t)ms * 1000); }
+static void test_job_join_delay(void) { static TestEnvInt c; int ms = test_ms_cached(&c, "TITANIA_TEST_JOB_JOIN_DELAY"); if (__builtin_expect(ms, 0)) test_usleep_cold(ms); }
+static void test_job_end_delay(void) { static TestEnvInt c; int ms = test_ms_cached(&c, "TITANIA_TEST_JOB_END_DELAY"); if (__builtin_expect(ms, 0)) test_usleep_cold(ms); }
 /* ... _JOB_CLOSE_DELAY ms between the two proofs of a holder that CloseHandle takes back; _JOB_PUT_PARENT: as if the number of a process that
  * goes into another process's job were our creator's by now */
-static void test_job_close_delay(void) { static const int ms = test_ms("TITANIA_TEST_JOB_CLOSE_DELAY"); if (__builtin_expect(ms, 0)) usleep((useconds_t)ms * 1000); }
-static pid_t test_job_put_pid(pid_t pid) { static const int on = test_ms("TITANIA_TEST_JOB_PUT_PARENT"); return __builtin_expect(on, 0) ? getppid() : pid; }
+static void test_job_close_delay(void) { static TestEnvInt c; int ms = test_ms_cached(&c, "TITANIA_TEST_JOB_CLOSE_DELAY"); if (__builtin_expect(ms, 0)) test_usleep_cold(ms); }
+static pid_t test_job_put_pid(pid_t pid) { static TestEnvInt c; int on = test_ms_cached(&c, "TITANIA_TEST_JOB_PUT_PARENT"); return __builtin_expect(on, 0) ? test_getppid_cold() : pid; }
 /* poll() on a pidfd with EINTR retry and monotonic deadline recomputation: returns true ONLY when
  * poll() reported revents > 0 (never treats -1 / EINTR as readable). */
 static bool pidfd_readable(int pfd, int timeout_ms)

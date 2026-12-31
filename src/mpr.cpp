@@ -179,10 +179,9 @@ struct DISCDLGSTRUCTW_ {
 };
 
 /* ---- String & probing helpers ---- */
-static const std::u16string &default_provider_u16()
+static constexpr std::u16string_view default_provider_u16()
 {
-    static const std::u16string p = u"Microsoft Windows Network";
-    return p;
+    return u"Microsoft Windows Network";
 }
 
 static std::u16string upper_u16(const std::u16string &s)
@@ -192,7 +191,7 @@ static std::u16string upper_u16(const std::u16string &s)
     return r;
 }
 
-static bool ieq_u16(const std::u16string &a, const std::u16string &b)
+static bool ieq_u16(std::u16string_view a, std::u16string_view b)
 {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); i++) {
@@ -414,13 +413,21 @@ static void ensure_provider_order_keys()
     }
 }
 
-static MprState &mpr_state()
+static MprState *g_mpr_state = nullptr;
+static WINAPI __attribute__((noinline, cold)) MprState *mpr_state_init_cold()
 {
+    alignas(MprState) static unsigned char storage[sizeof(MprState)];
     static MprState *s = []() {
         ensure_provider_order_keys();
-        return new MprState();
+        return new (storage) MprState();
     }();
-    return *s;
+    __atomic_store_n(&g_mpr_state, s, __ATOMIC_RELEASE);
+    return s;
+}
+static MprState &mpr_state()
+{
+    MprState *s = __atomic_load_n(&g_mpr_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *mpr_state_init_cold();
 }
 
 static thread_local WNetExtError g_tl_ext_error{};
@@ -452,7 +459,7 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
         return wnet_ret(WN_BAD_POINTER_);
 
     auto &st = mpr_state();
-    std::u16string prov_ready = provider_in.empty() ? default_provider_u16() : provider_in;
+    std::u16string prov_ready = provider_in.empty() ? std::u16string(default_provider_u16()) : provider_in;
     std::u16string user_ready = username_in.empty() ? tt_utf8_to_u16(tt_user_name()) : username_in;
     std::u16string rem_ready = remote_in;
     std::u16string cmt_ready = comment_in;
@@ -1389,7 +1396,7 @@ static DWORD compute_resource_info(const std::u16string &remote, const std::u16s
     std::u16string &res_remote, std::u16string &res_prov, std::u16string &sys_part)
 {
     if (remote.empty()) return WN_BAD_NETNAME_;
-    res_prov = prov_in.empty() ? default_provider_u16() : prov_in;
+    if (prov_in.empty()) res_prov = default_provider_u16(); else res_prov = prov_in;
     if (remote.size() >= 2 && remote[0] == '\\' && remote[1] == '\\') {
         if (remote.size() == 2) return WN_BAD_NETNAME_;
         size_t s1 = remote.find(u'\\', 2);
@@ -1557,7 +1564,7 @@ static WINAPI DWORD tt_WNetGetResourceInformationA(NETRESOURCEA_ *res, LPVOID bu
 static void compute_parent_info(const std::u16string &remote, const std::u16string &prov_in,
     DWORD &disp_out, DWORD &usage_out, std::u16string &parent_rem, std::u16string &parent_prov)
 {
-    parent_prov = prov_in.empty() ? default_provider_u16() : prov_in;
+    if (prov_in.empty()) parent_prov = default_provider_u16(); else parent_prov = prov_in;
     usage_out   = RESOURCEUSAGE_CONTAINER_;
     if (remote.size() >= 2 && remote[0] == '\\' && remote[1] == '\\') {
         size_t s1 = remote.find(u'\\', 2);
@@ -2559,7 +2566,7 @@ static DWORD mpr_save_conn_reg(HANDLE parent_key, const std::u16string &provider
         return rset(hSub, (const WCHAR *)name, 0, 4u /* REG_DWORD */, (const BYTE *)&val, sizeof(val));
     };
 
-    const std::u16string &prov = provider_name.empty() ? default_provider_u16() : provider_name;
+    std::u16string prov = provider_name.empty() ? std::u16string(default_provider_u16()) : provider_name;
     DWORD ptype = provider_type ? provider_type : WNNC_NET_LANMAN_;
     DWORD ctype = conn_type ? conn_type : RESOURCETYPE_DISK_;
 

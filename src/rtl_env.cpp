@@ -25,8 +25,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, S
     ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_VARIABLE_NOT_FOUND = (NTSTATUS)0xC0000100;
 constexpr size_t MAX_USTR_CHARS = 32767;   /* UNICODE_STRING_MAX_CHARS */
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, "" dll, #name)
 using tt::KeepLastError;
 
 typedef std::u16string ustring;

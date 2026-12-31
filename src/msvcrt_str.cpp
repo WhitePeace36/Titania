@@ -416,11 +416,13 @@ template <bool U> static CDECL WCHAR towctrans_(WCHAR c, unsigned short cat)
     typedef WCHAR (CDECL *wmap_t)(WCHAR);
     const char *dll = U ? "ucrtbase" : "msvcrt";
     if (cat == 1) {
-        static wmap_t f = (wmap_t)tt_builtin_lookup(dll, "towupper");
+        static void *slot;
+        auto f = (wmap_t)tt_cached_builtin(&slot, dll, "towupper");
         return f ? f(c) : (WCHAR)towupper(c);
     }
     if (cat == 2) {
-        static wmap_t f = (wmap_t)tt_builtin_lookup(dll, "towlower");
+        static void *slot;
+        auto f = (wmap_t)tt_cached_builtin(&slot, dll, "towlower");
         return f ? f(c) : (WCHAR)towlower(c);
     }
     return c;
@@ -687,8 +689,9 @@ template <class C> static bool env_ensure(CrtEnv<C> &t)
     if (*tp || (t.made && !env_other(t))) return true;
     /* the live PEB block (GetEnvironmentStringsW: what a program wrote into it too), tt_env if it cannot be read */
     typedef WCHAR *(WINAPI *ges_t)(void); typedef BOOL (WINAPI *fes_t)(WCHAR *);
-    static const ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
-    static const fes_t fes = (fes_t)tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+    static void *ges_slot, *fes_slot;
+    auto ges = (ges_t)tt_cached_builtin(&ges_slot, "kernel32", "GetEnvironmentStringsW");
+    auto fes = (fes_t)tt_cached_builtin(&fes_slot, "kernel32", "FreeEnvironmentStringsW");
     if (WCHAR *blk = ges && fes ? ges() : nullptr) {
         std::vector<char *> u8;
         for (const WCHAR *p = blk; *p; p += wcslen16(p) + 1) if (char *e = tt_w2u(p, -1)) u8.push_back(e);

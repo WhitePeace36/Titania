@@ -3806,7 +3806,8 @@ static const void *build_cert_chain(const std::vector<std::string> &certs, const
 {
     if (certs.empty()) return nullptr;
     using get_chain_t = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, const void *, void *, const void *, DWORD, void *, const void **);
-    static const get_chain_t get_chain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    static void *get_chain_slot;
+    auto get_chain = (get_chain_t)tt_cached_builtin(&get_chain_slot, "crypt32", "CertGetCertificateChain");
     const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)certs[0].data(), certs[0].size());
     void *others = leaf ? cr::store_new_memory() : nullptr;
     const void *chain = nullptr;
@@ -3827,7 +3828,8 @@ bool compute_cert_sec_flags(const std::vector<std::string> &certs, const std::st
 {
     out_flags = 0;
     using free_chain_t = void (WINAPI *)(const void *);
-    static const free_chain_t free_chain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    static void *free_chain_slot;
+    auto free_chain = (free_chain_t)tt_cached_builtin(&free_chain_slot, "crypt32", "CertFreeCertificateChain");
     if (!free_chain || certs.empty()) return false;
     const cr::CERT_CONTEXT *leaf = nullptr;
     const void *chain = build_cert_chain(certs, &leaf);
@@ -3897,9 +3899,10 @@ static BOOL query_tls_opt(inet *h, DWORD opt, void *buf, DWORD *len)
         d[0] = tm[0] = 0;
         using ft2st_t = BOOL (WINAPI *)(const cr::FT *, tt_systemtime *);
         using fmt_t = int (WINAPI *)(DWORD, DWORD, const tt_systemtime *, const char *, char *, int);
-        static const ft2st_t p_ft2st = (ft2st_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime");
-        static const fmt_t p_date = (fmt_t)tt_builtin_lookup("kernel32", "GetDateFormatA");
-        static const fmt_t p_time = (fmt_t)tt_builtin_lookup("kernel32", "GetTimeFormatA");
+        static void *ft2st_slot, *date_slot, *time_slot;
+        auto p_ft2st = (ft2st_t)tt_cached_builtin(&ft2st_slot, "kernel32", "FileTimeToSystemTime");
+        auto p_date = (fmt_t)tt_cached_builtin(&date_slot, "kernel32", "GetDateFormatA");
+        auto p_time = (fmt_t)tt_cached_builtin(&time_slot, "kernel32", "GetTimeFormatA");
         tt_systemtime st{};
         if (p_ft2st && p_ft2st(&ft, &st)) {
             if (!p_date || !p_date(0x0400 /* LOCALE_USER_DEFAULT */, 0, &st, nullptr, d, 32))
@@ -5836,7 +5839,8 @@ static BOOL get_sec_info_by_url(const std::string &url, void **cert_chain, DWORD
         return TRUE;
     }
     using free_chain_t = void (WINAPI *)(const void *);
-    static const free_chain_t free_chain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    static void *free_chain_slot;
+    auto free_chain = (free_chain_t)tt_cached_builtin(&free_chain_slot, "crypt32", "CertFreeCertificateChain");
     const cr::CERT_CONTEXT *leaf = nullptr;
     const void *chain = free_chain ? build_cert_chain(e.certs, &leaf) : nullptr;
     bool cn_bad = !e.has_flags && leaf && !cr::ssl_name_matches(leaf, https_host(url));

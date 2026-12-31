@@ -4066,9 +4066,10 @@ void *local_cert(sch_ctx *c)
     typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     typedef BOOL (WINAPI *add_fn)(void *, DWORD, const BYTE *, DWORD, DWORD, void **);
     typedef BOOL (WINAPI *close_fn)(void *, DWORD);
-    static open_fn open = (open_fn)tt_builtin_lookup("crypt32", "CertOpenStore");
-    static add_fn add = (add_fn)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-    static close_fn close = (close_fn)tt_builtin_lookup("crypt32", "CertCloseStore");
+    static void *open_slot, *add_slot, *close_slot;
+    auto open = (open_fn)tt_cached_builtin(&open_slot, "crypt32", "CertOpenStore");
+    auto add = (add_fn)tt_cached_builtin(&add_slot, "crypt32", "CertAddEncodedCertificateToStore");
+    auto close = (close_fn)tt_cached_builtin(&close_slot, "crypt32", "CertCloseStore");
     X509 *leaf = c->ssl ? SSL_get_certificate(c->ssl) : nullptr;
     if (!leaf || !open || !add) return nullptr;
     void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);

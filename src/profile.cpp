@@ -251,7 +251,8 @@ static ws win_path(const ws &name)
 static std::string cache_key(const ws &full)
 {
     typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    static gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    static void *gfpn_slot;
+    auto gfpn = (gfpn_t)tt_cached_builtin(&gfpn_slot, "kernel32", "GetFullPathNameW");
     ws abs = full;
     if (gfpn) {
         WCHAR buf[1024];
@@ -342,14 +343,23 @@ static bool open_ini(const ws &full, ini_handle &fh)
 }
 static void ensure_index(ini_file &f);
 
-static std::shared_ptr<const ini_file> empty_ini_snap()
+static const ini_file *g_empty_ini_val = nullptr;
+static WINAPI __attribute__((noinline, cold)) const ini_file *empty_ini_init_cold()
 {
-    static const ini_file empty_val = [] {
-        ini_file f;
-        f.indexed = true;
+    alignas(ini_file) static unsigned char storage[sizeof(ini_file)];
+    static const ini_file *s = [] {
+        ini_file *f = new (storage) ini_file();
+        f->indexed = true;
         return f;
     }();
-    return std::shared_ptr<const ini_file>(std::shared_ptr<const ini_file>(), &empty_val);
+    __atomic_store_n(&g_empty_ini_val, s, __ATOMIC_RELEASE);
+    return s;
+}
+static std::shared_ptr<const ini_file> empty_ini_snap()
+{
+    const ini_file *p = __atomic_load_n(&g_empty_ini_val, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = empty_ini_init_cold();
+    return std::shared_ptr<const ini_file>(std::shared_ptr<const ini_file>(), p);
 }
 static bool ini_fresh(const ini_file &f, const struct stat &st)
 {
@@ -1465,7 +1475,8 @@ static WINAPI BOOL tt_WriteProfileSectionA(LPCSTR sec, LPCSTR list) { return tt_
 static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPSTR fs, DWORD fl)
 {
     typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
-    static gvi_t gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
+    static void *gvi_slot;
+    auto gvi = (gvi_t)tt_cached_builtin(&gvi_slot, "kernel32", "GetVolumeInformationW");
     ws r;
     if (!safe_from_a(root, r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     WCHAR wn[MAX_PATH + 1] = {}, wf[MAX_PATH + 1] = {};
@@ -1510,7 +1521,8 @@ static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
     w.product = a.product;
     w.reserved = a.reserved;
     typedef BOOL (WINAPI *vvi_t)(void *, DWORD, ULONGLONG);
-    static vvi_t f = (vvi_t)tt_builtin_lookup("kernel32", "VerifyVersionInfoW");
+    static void *f_slot;
+    auto f = (vvi_t)tt_cached_builtin(&f_slot, "kernel32", "VerifyVersionInfoW");
     return f ? f(&w, t, c) : TRUE;
 }
 

@@ -3897,8 +3897,10 @@ typedef unsigned (WINAPI *beginthread_fn)(void *);
 void tt_crt_close_own(tt_thread *t)
 {
     if (!t) return;
-    if (HANDLE h = __atomic_exchange_n(&t->crt_own, (HANDLE)NULL, __ATOMIC_ACQ_REL))
-        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+    if (HANDLE h = __atomic_exchange_n(&t->crt_own, (HANDLE)NULL, __ATOMIC_ACQ_REL)) {
+        static void *slot;
+        ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&slot, "kernel32", "CloseHandle"))(h);
+    }
 }
 /* The UCRT keeps the module of a _beginthread[ex] start routine loaded while the thread runs (a DLL may be freed
  * by its owner while its worker is still inside it) and drops the reference when the thread returns or calls
@@ -3908,7 +3910,8 @@ void tt_crt_close_own(tt_thread *t)
  * a DLL tells its worker to stop. */
 static void crt_module_free(void *m)
 {
-    static const auto fl = (BOOL (WINAPI *)(void *))tt_builtin_lookup("kernel32", "FreeLibrary");
+    static void *slot;
+    auto fl = (BOOL (WINAPI *)(void *))tt_cached_builtin(&slot, "kernel32", "FreeLibrary");
     fl(m);
 }
 void tt_crt_thread_module_release(tt_thread *t)
@@ -3920,7 +3923,8 @@ void tt_crt_thread_module_release(tt_thread *t)
 static void *crt_module_of(void *fn)
 {
     void *m = nullptr;
-    static const auto gm = (BOOL (WINAPI *)(DWORD, const void *, void **))tt_builtin_lookup("kernel32", "GetModuleHandleExW");
+    static void *slot;
+    auto gm = (BOOL (WINAPI *)(DWORD, const void *, void **))tt_cached_builtin(&slot, "kernel32", "GetModuleHandleExW");
     return gm(4 /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */, fn, &m) ? m : nullptr;   /* NULL: not in a module (JIT code) */
 }
 /* h must still be the creator's handle (not a _beginthread handle, which the running thread may close) */
@@ -3940,7 +3944,8 @@ extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));   /
 static uintptr_t begin_thread(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid, bool own, bool hold_module)
 {
     if (!fn) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; }
-    HANDLE (WINAPI *ct)(void *, SIZE_T, void *, void *, DWORD, DWORD *) = ((void* (WINAPI *)(void*, SIZE_T, void*, void*, DWORD, DWORD*))tt_builtin_lookup("kernel32", "CreateThread"));
+    static void *ct_slot;
+    HANDLE (WINAPI *ct)(void *, SIZE_T, void *, void *, DWORD, DWORD *) = ((void* (WINAPI *)(void*, SIZE_T, void*, void*, DWORD, DWORD*))tt_cached_builtin(&ct_slot, "kernel32", "CreateThread"));
     /* _beginthread (all arches) and _beginthreadex (i386 esp=8 mod 16): start suspended so crt_kind/crt_own are
      * visible before the thread runs; on x64 _beginthreadex needs no wrapper or suspend round-trip at all. */
     bool need_setup = own || !TT_64;
@@ -3955,7 +3960,8 @@ static uintptr_t begin_thread(void *sec, unsigned stack, beginthread_fn fn, void
             if (own) __atomic_store_n(&o->u.thread.t->crt_own, h, __ATOMIC_RELEASE);
         }
         if (own || !(flags & 4u /* CREATE_SUSPENDED */)) {
-            if (((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "ResumeThread"))(h) == (DWORD)-1)
+            static void *rt_slot;
+            if (((DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&rt_slot, "kernel32", "ResumeThread"))(h) == (DWORD)-1)
                 TT_TRACE("_beginthread%s: ResumeThread of thread %u failed, it stays suspended\n", own ? "" : "ex", (unsigned)t);
         }
     }
@@ -3972,7 +3978,8 @@ static CDECL uintptr_t ucrt__beginthreadex(void *sec, unsigned stack, beginthrea
 }
 static CDECL void tt__endthreadex(unsigned code)
 {
-    static const auto et = (void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread");
+    static void *slot;
+    auto et = (void (WINAPI *)(DWORD))tt_cached_builtin(&slot, "kernel32", "ExitThread");
     tt_crt_thread_module_release(tt_thread_has_teb() ? tt_current() : NULL);
     et(code);
 }

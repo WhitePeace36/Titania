@@ -28,8 +28,8 @@
 namespace tt_crt { WINAPI int crt_einval(int e = EINVAL); }   /* msvcrt.cpp: the invalid-parameter handler, then errno */
 using tt_crt::crt_einval;
 namespace {
-template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
-WINAPI int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
+#define CRT_API(name, ...) ({ static void *tt_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "msvcrt", "" name); })
+WINAPI int *crt_errno() { return CRT_API("_errno", int *(CDECL *)(void))(); }
 static CDECL __attribute__((noinline, cold)) int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* a forbidden argument: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
@@ -264,10 +264,10 @@ namespace { struct lldiv_ms { long long quot, rem; }; }
 static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_lldiv(long long n, long long d) { lldiv_ms r = { n / d, n % d }; return r; }
 static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_imaxdiv(long long n, long long d) { return tt_lldiv(n, d); }
 static CDECL long long tt_imaxabs(long long v) { return v < 0 ? -v : v; }
-static CDECL long long tt_strtoimax(const char *s, char **e, int b) { return crt<long long (CDECL *)(const char *, char **, int)>("strtoll")(s, e, b); }
-static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b) { return crt<unsigned long long (CDECL *)(const char *, char **, int)>("strtoull")(s, e, b); }
-static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return crt<long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoi64")(s, e, b); }
-static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return crt<unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoui64")(s, e, b); }
+static CDECL long long tt_strtoimax(const char *s, char **e, int b) { return CRT_API("strtoll", long long (CDECL *)(const char *, char **, int))(s, e, b); }
+static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b) { return CRT_API("strtoull", unsigned long long (CDECL *)(const char *, char **, int))(s, e, b); }
+static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return CRT_API("_wcstoi64", long long (CDECL *)(const WCHAR *, WCHAR **, int))(s, e, b); }
+static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return CRT_API("_wcstoui64", unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int))(s, e, b); }
 template <crt_dll D> CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
 extern "C" WINAPI void tt_crt_invalid_parameter(void) __attribute__((cold));
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) int wmemcpy_s_overflow_ms(WCHAR *d, size_t dn, int e)
