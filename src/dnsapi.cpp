@@ -555,8 +555,10 @@ uint16_t test_mdns_loopback_port()
     if (ev && *ev) {
         snprintf(v, sizeof v, "%s", ev);
     } else if (tt_thread_has_teb()) {
+#define DNS_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
         typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-        gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+        gev_t gev = (gev_t)DNS_CACHED_API("kernel32", "GetEnvironmentVariableA");
         DWORD n = gev ? gev("TITANIA_TEST_MDNS_PORT", v, sizeof v) : 0;
         if (!n || n >= sizeof v) return 0;
     } else {
@@ -571,7 +573,7 @@ bool has_test_dns_server()
     if (!h || h[0] != '1') return false;
     char v[64];
     typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-    gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+    gev_t gev = (gev_t)DNS_CACHED_API("kernel32", "GetEnvironmentVariableA");
     DWORD n = gev ? gev("TITANIA_TEST_DNS_SERVER", v, sizeof v) : 0;
     return n > 0 && n < sizeof v;
 }
@@ -682,7 +684,7 @@ void test_server(struct __res_state *st)
     if (!h || h[0] != '1') return;
     char v[64];
     typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
-    gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+    gev_t gev = (gev_t)DNS_CACHED_API("kernel32", "GetEnvironmentVariableA");
     DWORD n = gev ? gev("TITANIA_TEST_DNS_SERVER", v, sizeof v) : 0;
     if (!n || n >= sizeof v) return;
     char *colon = strchr(v, ':');
@@ -1309,8 +1311,7 @@ typedef BOOL (WINAPI *QueueUserWorkItem_t)(DWORD (WINAPI *)(void *), void *, ULO
 bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
 {
     if (!tt_thread_has_teb()) return tt_tp_queue_work_internal(fn, arg);
-    static void *quwi_s;
-    const QueueUserWorkItem_t quwi = (QueueUserWorkItem_t)tt_cached_builtin(&quwi_s, "kernel32", "QueueUserWorkItem");
+    auto quwi = (QueueUserWorkItem_t)DNS_CACHED_API("kernel32", "QueueUserWorkItem");
     if (!quwi) return tt_tp_queue_work_internal(fn, arg);
     DWORD saved = tt_get_last_error();
     BOOL ok = quwi(fn, arg, 0x10 /* WT_EXECUTELONGFUNCTION */);

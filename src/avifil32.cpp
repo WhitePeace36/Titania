@@ -5612,11 +5612,13 @@ static HRESULT WINAPI tt_avifil32_DllUnregisterServer(void) { return S_OK; }
 
 static thread_local LONG tl_avifile_ole_inits = 0;
 
+#define AVI_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 static void WINAPI tt_AVIFileInit(void)
 {
     LONG prev = __atomic_fetch_add(&g_init_count, 1, __ATOMIC_ACQ_REL);
     typedef HRESULT (WINAPI *ole_init_fn)(void *);
-    ole_init_fn fn = (ole_init_fn)tt_builtin_lookup("ole32", "OleInitialize");
+    ole_init_fn fn = (ole_init_fn)AVI_CACHED_API("ole32", "OleInitialize");
     if (fn && fn(nullptr) >= 0) {
         tl_avifile_ole_inits++;
     }
@@ -5633,7 +5635,7 @@ static void WINAPI tt_AVIFileExit(void)
     if (tl_avifile_ole_inits > 0) {
         tl_avifile_ole_inits--;
         typedef void (WINAPI *ole_uninit_fn)(void);
-        ole_uninit_fn fn = (ole_uninit_fn)tt_builtin_lookup("ole32", "OleUninitialize");
+        ole_uninit_fn fn = (ole_uninit_fn)AVI_CACHED_API("ole32", "OleUninitialize");
         if (fn) fn();
     }
 }
@@ -5644,7 +5646,7 @@ static bool avi_com_initialized(void)
 {
     if (__atomic_load_n(&g_init_count, __ATOMIC_ACQUIRE) > 0) return true;
     typedef HRESULT (WINAPI *cgat_t)(int *, int *);
-    auto fn = (cgat_t)tt_builtin_lookup("ole32", "CoGetApartmentType");
+    auto fn = (cgat_t)AVI_CACHED_API("ole32", "CoGetApartmentType");
     if (!fn) return true;
     int apt = 0, qual = 0;
     return fn(&apt, &qual) != (HRESULT)0x800401f0u;
@@ -6341,7 +6343,7 @@ static INT_PTR WINAPI tt_AVISaveOptions(HANDLE hwnd, UINT uFlags, int nStreams, 
     (void)uFlags;
     if (hwnd) {
         typedef BOOL (WINAPI *is_win_fn)(HANDLE);
-        is_win_fn is_win = (is_win_fn)tt_builtin_lookup("user32", "IsWindow");
+        is_win_fn is_win = (is_win_fn)AVI_CACHED_API("user32", "IsWindow");
         if (is_win && !is_win(hwnd)) {
             tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
             return FALSE;

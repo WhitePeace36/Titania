@@ -1568,6 +1568,8 @@ bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn)
     return true;
 }
 /* "MACHINE\Software", "CURRENT_USER\...", "CLASSES_ROOT\...", "USERS\..." (GetNamedSecurityInfo's key names) */
+#define SEC_OBJ_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 static HANDLE open_named_key(const char *n, int type, DWORD access, DWORD *err)
 {
     static const struct { const char *p; uintptr_t k; } roots[] = { { "CLASSES_ROOT", 0x80000000 }, { "CURRENT_USER", 0x80000001 }, { "MACHINE", 0x80000002 },
@@ -1575,7 +1577,7 @@ static HANDLE open_named_key(const char *n, int type, DWORD access, DWORD *err)
     /* n is UTF-8 (the A entry points converted it): RegOpenKeyExW, never the A function (bug: a
      * non-ASCII key name was converted from the ANSI code page a second time) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    open_t op = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    open_t op = (open_t)SEC_OBJ_CACHED_API("advapi32", "RegOpenKeyExW");
     DWORD view = type == 12 /* SE_REGISTRY_WOW64_32KEY */ ? 0x0200u /* KEY_WOW64_32KEY */
                : type == 13 /* SE_REGISTRY_WOW64_64KEY */ ? 0x0100u /* KEY_WOW64_64KEY */ : 0u;
     for (auto &r : roots) {
@@ -1799,7 +1801,7 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
         if (!key) return e;
         k = tt_key_sd(key, what & 0x1F, &e);
         typedef LONG (WINAPI *close_t)(HANDLE);
-        ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(key);
+        if (auto cl = (close_t)SEC_OBJ_CACHED_API("advapi32", "RegCloseKey")) cl(key);
         if (e) return e;
     } else if (type == 1 /* SE_FILE_OBJECT */) {
         tt::KeepErrno ke;
@@ -1932,7 +1934,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
         if (!key) return e;
         e = tt_key_store(key, what, &sd, true);
         typedef LONG (WINAPI *close_t)(HANDLE);
-        ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(key);
+        if (auto cl = (close_t)SEC_OBJ_CACHED_API("advapi32", "RegCloseKey")) cl(key);
         return e;
     }
     if (type == 6 /* SE_KERNEL_OBJECT */) {

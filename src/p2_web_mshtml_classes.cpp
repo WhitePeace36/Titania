@@ -351,11 +351,8 @@ TT_GUID(CLSID_XHTMLDocumentClass,        0x30590067, 0x98B5, 0x11CF, 0xBB,0x82, 
 
 /* ================================================================== Utility helpers */
 
-template <class Fn>
-inline Fn lookup_api(const char *dll, const char *name)
-{
-    return (Fn)tt_builtin_lookup(dll, name);
-}
+#define MSH_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 template <class T>
 struct MshPreallocAlloc {
@@ -1747,15 +1744,15 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
     if (first_slash == std::u16string::npos || first_slash == 0 || first_slash + 1 >= rest.size())
         return fail((HRESULT)0x80070715u /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */);
 
-    auto llx = lookup_api<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW");
-    auto gmh = lookup_api<HMODULE (WINAPI *)(const WCHAR *)>("kernel32", "GetModuleHandleW");
-    auto gmf = lookup_api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW");
-    auto fl  = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
-    auto fr  = lookup_api<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW");
-    auto lr  = lookup_api<HANDLE (WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource");
-    auto lkr = lookup_api<void *(WINAPI *)(HANDLE)>("kernel32", "LockResource");
-    auto sr  = lookup_api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource");
-    auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+    auto llx = reinterpret_cast<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>(MSH_CACHED_API("kernel32", "LoadLibraryExW"));
+    auto gmh = reinterpret_cast<HMODULE (WINAPI *)(const WCHAR *)>(MSH_CACHED_API("kernel32", "GetModuleHandleW"));
+    auto gmf = reinterpret_cast<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>(MSH_CACHED_API("kernel32", "GetModuleFileNameW"));
+    auto fl  = reinterpret_cast<BOOL (WINAPI *)(HMODULE)>(MSH_CACHED_API("kernel32", "FreeLibrary"));
+    auto fr  = reinterpret_cast<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>(MSH_CACHED_API("kernel32", "FindResourceW"));
+    auto lr  = reinterpret_cast<HANDLE (WINAPI *)(HMODULE, HANDLE)>(MSH_CACHED_API("kernel32", "LoadResource"));
+    auto lkr = reinterpret_cast<void *(WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "LockResource"));
+    auto sr  = reinterpret_cast<DWORD (WINAPI *)(HMODULE, HANDLE)>(MSH_CACHED_API("kernel32", "SizeofResource"));
+    auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(MSH_CACHED_API("kernel32", "GetLastError"));
     if (!llx || !fl || !fr || !lr || !lkr || !sr) return fail(E_FAIL);
 
     std::u16string exe_norm;
@@ -3686,7 +3683,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         vflags.vt = VT_I4;
                         vflags.lVal = 0x40 /* navHyperlink */;
                         using cbc_t = HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **);
-                        auto cbc = reinterpret_cast<cbc_t>(tt_builtin_lookup("ole32", "CreateBindCtx"));
+                        auto cbc = reinterpret_cast<cbc_t>(MSH_CACHED_API("ole32", "CreateBindCtx"));
                         ttcom::IBindCtx *bc = nullptr;
                         if (cbc) cbc(0, &bc);
                         if (bc) refs.hold(bc, com_rel_m);
@@ -4590,7 +4587,7 @@ public:
         lk2.unlock();
         if (has_mk) return;
         using cum_t = HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **);
-        auto cum = reinterpret_cast<cum_t>(tt_builtin_lookup("urlmon", "CreateURLMoniker"));
+        auto cum = reinterpret_cast<cum_t>(MSH_CACHED_API("urlmon", "CreateURLMoniker"));
         if (!cum) return;
         static const WCHAR kBlank[] = { 'a','b','o','u','t',':','b','l','a','n','k', 0 };
         ttcom::IMoniker *mk = nullptr;
@@ -5784,7 +5781,7 @@ static std::unordered_map<std::u16string, DWORD> g_zone_store;
 static std::u16string normalize_zone_path(const std::u16string &p)
 {
     std::u16string src = p;
-    auto gfp = lookup_api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+    auto gfp = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>(MSH_CACHED_API("kernel32", "GetFullPathNameW"));
     if (gfp && !p.empty()) {
         WCHAR buf[1024];
         DWORD n = gfp((const WCHAR *)p.c_str(), (DWORD)(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
@@ -5847,9 +5844,9 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 if (path.empty()) return E_INVALIDARG;
             }
             /* Verify file exists via CreateFileW (matching Windows/Wine) */
-            auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+            auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(MSH_CACHED_API("kernel32", "CreateFileW"));
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle"));
+            auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(MSH_CACHED_API("kernel32", "GetLastError"));
             if (cf && ch) {
                 HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000u /* GENERIC_READ */, 7 /* SHARE_RWD */,
                               nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -5902,9 +5899,9 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             lk2.unlock();
             if (!removed && !is_known_zone(z)) return E_INVALIDARG;
 
-            auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+            auto cf = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(MSH_CACHED_API("kernel32", "CreateFileW"));
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle"));
+            auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(MSH_CACHED_API("kernel32", "GetLastError"));
             if (cf && ch) {
                 HANDLE h = cf((const WCHAR *)path.c_str(), 0xC0000000u /* READ|WRITE */, 7 /* SHARE_RWD */,
                               nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
@@ -6041,7 +6038,7 @@ class CUriObj final : public IUri_m {
         lk2.unlock();
         if (b) return b;
 
-        auto create_b = lookup_api<HRESULT (WINAPI *)(IUri_m *, DWORD, ULONG_PTR, IUriBuilder_m **)>("urlmon", "CreateIUriBuilder");
+        auto create_b = reinterpret_cast<HRESULT (WINAPI *)(IUri_m *, DWORD, ULONG_PTR, IUriBuilder_m **)>(MSH_CACHED_API("urlmon", "CreateIUriBuilder"));
         IUriBuilder_m *nb = nullptr;
         if (create_b) create_b(u.get(), 0, 0, &nb);
         if (!nb) return {};
@@ -6156,7 +6153,7 @@ class CUriObj final : public IUri_m {
             raw_u.end();
             raw_uri.reset();
 
-            auto create_u = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri_m **)>("urlmon", "CreateUri");
+            auto create_u = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri_m **)>(MSH_CACHED_API("urlmon", "CreateUri"));
             if (!create_u) return E_FAIL;
             IUri_m *nu = nullptr;
             hr = create_u((const WCHAR *)s.c_str(), flags, 0, &nu);
@@ -6482,7 +6479,7 @@ static HRESULT mshtml_proto_parse_url(ProtoKind kind, const WCHAR *pwzUrl, DWORD
         size_t sl = rest.find(u'/');
         std::u16string mod = (sl == std::u16string::npos) ? rest : rest.substr(0, sl);
         if (mod.empty()) return (HRESULT)0x800401E4u /* MK_E_SYNTAX */;
-        auto spw = lookup_api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+        auto spw = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>(MSH_CACHED_API("kernel32", "SearchPathW"));
         if (!spw) return (HRESULT)0x800401E4u /* MK_E_SYNTAX */;
         std::vector<WCHAR> full_buf;
         DWORD cap = MAX_PATH;
@@ -6741,7 +6738,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             c = hConn; hConn = nullptr;
             i = hInet; hInet = nullptr;
             lk2.unlock();
-            if (auto iclose = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle")) {
+            if (auto iclose = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("wininet", "InternetCloseHandle"))) {
                 if (r) iclose(r);
                 if (c) iclose(c);
                 if (i) iclose(i);
@@ -6833,7 +6830,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             }
 
             /* Standard urlmon schemes: delegate to urlmon!CoInternetParseUrl */
-            auto parse_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, DWORD)>("urlmon", "CoInternetParseUrl");
+            auto parse_fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, DWORD)>(MSH_CACHED_API("urlmon", "CoInternetParseUrl"));
             if (parse_fn) {
                 return parse_fn(pwzUrl, ParseAction, dwParseFlags, pwzResult, cchResult, pcchResult, 0);
             }
@@ -6855,7 +6852,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 return write_wstr_result(rel.empty() ? base : rel, pwzResult, cchResult, pcchResult);
             }
 
-            auto comb_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD *, DWORD)>("urlmon", "CoInternetCombineUrl");
+            auto comb_fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD *, DWORD)>(MSH_CACHED_API("urlmon", "CoInternetCombineUrl"));
             if (comb_fn) {
                 return comb_fn(pwzBaseUrl, pwzRelativeUrl, dwCombineFlags, pwzResult, cchResult, pcchResult, 0);
             }
@@ -6869,7 +6866,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             if (!pwzUrl1 || !pwzUrl2) return E_INVALIDARG;
             std::u16string u1, u2;
             if (!read_wstr(pwzUrl1, u1) || !read_wstr(pwzUrl2, u2)) return E_INVALIDARG;
-            auto cmp_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("urlmon", "CoInternetCompareUrl");
+            auto cmp_fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(MSH_CACHED_API("urlmon", "CoInternetCompareUrl"));
             if (cmp_fn) return cmp_fn(pwzUrl1, pwzUrl2, dwCompareFlags);
             return (to_lower_ascii(u1) == to_lower_ascii(u2)) ? S_OK : S_FALSE;
         }
@@ -6925,7 +6922,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             case 16: /* QUERY_IS_CACHED_AND_USABLE_OFFLINE */ return write_dw(0u);
             default: break;
             }
-            auto q_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD *, DWORD)>("urlmon", "CoInternetQueryInfo");
+            auto q_fn = reinterpret_cast<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD *, DWORD)>(MSH_CACHED_API("urlmon", "CoInternetQueryInfo"));
             if (q_fn && pwzUrl) return q_fn(pwzUrl, QueryOption, dwQueryFlags, pBuffer, cbBuffer, pcbBuf, 0);
             return INET_E_DEFAULT_ACTION_m;
         }
@@ -7015,7 +7012,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             lk2.unlock();
             if (!hh) return S_FALSE;
             HANDLE hrq = hh->req();
-            auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *)>("wininet", "InternetQueryOptionA");
+            auto fn = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *)>(MSH_CACHED_API("wininet", "InternetQueryOptionA"));
             BOOL ok = (hrq && fn) ? fn(hrq, dwOption, pBuffer, pcbBuf) : FALSE;
             hh->drop();
             return ok ? S_OK : S_FALSE;
@@ -7031,7 +7028,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             lk2.unlock();
             if (!hh) return S_FALSE;
             HANDLE hrq = hh->req();
-            auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoA");
+            auto fn = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>(MSH_CACHED_API("wininet", "HttpQueryInfoA"));
             DWORD idx = 0;
             DWORD *pidx = pdwFlags;
             if (pidx && !tt_mem_writable(pidx, sizeof(DWORD))) { hh->drop(); return E_POINTER; }
@@ -7220,7 +7217,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         cp = std::move(http_cache_path_);
         lk2.unlock();
         if (!cp.empty()) {
-            if (auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW"))
+            if (auto df = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(MSH_CACHED_API("kernel32", "DeleteFileW")))
                 df((const WCHAR *)cp.c_str());
         }
     }
@@ -7265,7 +7262,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         }
         th_pin.reset();
         if (raw_h) {
-            if (auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")) ch(raw_h);
+            if (auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle"))) ch(raw_h);
         }
         old_sink.reset();
         old_neg.reset();
@@ -7305,10 +7302,10 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         BOOL (WINAPI *ch)(HANDLE),
         std::u16string &cache_path, HANDLE &cache_hf)
     {
-        auto gtp = lookup_api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
-        auto gtf = lookup_api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
-        auto cf  = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
-        auto df  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+        auto gtp = reinterpret_cast<DWORD (WINAPI *)(DWORD, WCHAR *)>(MSH_CACHED_API("kernel32", "GetTempPathW"));
+        auto gtf = reinterpret_cast<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>(MSH_CACHED_API("kernel32", "GetTempFileNameW"));
+        auto cf  = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(MSH_CACHED_API("kernel32", "CreateFileW"));
+        auto df  = reinterpret_cast<BOOL (WINAPI *)(const WCHAR *)>(MSH_CACHED_API("kernel32", "DeleteFileW"));
         if (!gtp || !gtf || !cf || !ch) return;
         static const WCHAR kPfx[] = { 'u','r','l',0 };
         std::vector<WCHAR> tdir;
@@ -7341,7 +7338,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             cache_path.assign((const char16_t *)tfile.data());
             cache_hf = hf;
             refs.hold(cache_hf, [](void *x) {
-                if (auto cfn = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle"))
+                if (auto cfn = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle")))
                     cfn(static_cast<HANDLE>(x));
             });
             if (eof_now) {
@@ -7355,15 +7352,15 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
 
     void http_worker_main(bool sync_mode)
     {
-        auto iopen   = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
-        auto iconn   = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetConnectW");
-        auto hopen   = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD, DWORD_PTR)>("wininet", "HttpOpenRequestW");
-        auto haddh   = lookup_api<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD)>("wininet", "HttpAddRequestHeadersW");
-        auto hsend   = lookup_api<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD)>("wininet", "HttpSendRequestW");
-        auto hqinfo  = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoW");
-        auto iread   = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
-        auto iclose  = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
-        auto gle     = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+        auto iopen   = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>(MSH_CACHED_API("wininet", "InternetOpenW"));
+        auto iconn   = reinterpret_cast<HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>(MSH_CACHED_API("wininet", "InternetConnectW"));
+        auto hopen   = reinterpret_cast<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD, DWORD_PTR)>(MSH_CACHED_API("wininet", "HttpOpenRequestW"));
+        auto haddh   = reinterpret_cast<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD)>(MSH_CACHED_API("wininet", "HttpAddRequestHeadersW"));
+        auto hsend   = reinterpret_cast<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD)>(MSH_CACHED_API("wininet", "HttpSendRequestW"));
+        auto hqinfo  = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>(MSH_CACHED_API("wininet", "HttpQueryInfoW"));
+        auto iread   = reinterpret_cast<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>(MSH_CACHED_API("wininet", "InternetReadFile"));
+        auto iclose  = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("wininet", "InternetCloseHandle"));
+        auto gle     = reinterpret_cast<DWORD (WINAPI *)(void)>(MSH_CACHED_API("kernel32", "GetLastError"));
 
         struct HttpWorkerState {
             std::u16string url, ua, addl_hdrs, host, path, cur_url, cur_verb;
@@ -7650,7 +7647,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
 
             /* Create temp cache file when BINDF_NEEDFILE is requested; keep open to append streamed chunks */
             cache_path.clear();
-            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle"));
             HANDLE cache_hf = INVALID_HANDLE_VALUE;
             auto close_cache_file = [&]() {
                 if (cache_hf != INVALID_HANDLE_VALUE) {
@@ -7982,7 +7979,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                         auto *b = static_cast<BINDINFO_m *>(x);
                         BINDINFO_m local = *b;
                         delete b;
-                        if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                        if (auto rel = reinterpret_cast<void (WINAPI *)(void *)>(MSH_CACHED_API("urlmon", "ReleaseBindInfo")))
                             rel(&local);
                     });
                 }
@@ -8016,7 +8013,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                     }
                 }
                 if (bi_copy) refs.undo(bi_copy);
-                else if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                else if (auto rel = reinterpret_cast<void (WINAPI *)(void *)>(MSH_CACHED_API("urlmon", "ReleaseBindInfo")))
                     rel(&bi);
                 if (body_oom) return E_OUTOFMEMORY;
             }
@@ -8269,7 +8266,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             StartToken::drain_refs();
             return E_OUTOFMEMORY;
         }
-        auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
+        auto gtid = reinterpret_cast<DWORD (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "GetThreadId"));
         pid_t wtid = gtid ? tt_linux_id(gtid(hTh)) : 0;
         bool stale = false;
         uint64_t self_fid = tt_fiber_id();
@@ -8350,9 +8347,9 @@ public:
         }
         if (old_h) { old_h->close_now(); old_h->drop(); }
         if (hTh) {
-            auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-            auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-            auto ch    = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto gctid = reinterpret_cast<DWORD (WINAPI *)(void)>(MSH_CACHED_API("kernel32", "GetCurrentThreadId"));
+            auto wfso  = reinterpret_cast<DWORD (WINAPI *)(HANDLE, DWORD)>(MSH_CACHED_API("kernel32", "WaitForSingleObject"));
+            auto ch    = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle"));
             if (!tt_process_only_exiter() && wfso && (!gctid || gctid() != wtid)) wfso(hTh, 0xFFFFFFFFu /* INFINITE */);
             if (ch) ch(hTh);
         }
@@ -8438,7 +8435,7 @@ public:
             HRESULT bhr = E_FAIL;
             { tt::AppCall ac; bhr = bi_iface->GetBindInfo(&bindf, bi); }
             if (bhr >= 0) {
-                if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                if (auto rel = reinterpret_cast<void (WINAPI *)(void *)>(MSH_CACHED_API("urlmon", "ReleaseBindInfo")))
                     rel(bi);
             }
             return bindf;
@@ -8468,8 +8465,8 @@ public:
                 tt::AppCall ac;
                 pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, gempty);
             }
-            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+            auto ch = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("kernel32", "CloseHandle"));
+            auto gle = reinterpret_cast<DWORD (WINAPI *)(void)>(MSH_CACHED_API("kernel32", "GetLastError"));
             std::u16string &p = ss->p;
             HANDLE hf = tt_open_local_url_file(url, true, &p);
             if (hf == INVALID_HANDLE_VALUE || !ch) {
@@ -8499,7 +8496,7 @@ public:
             }
             ULONG sz = (ULONG)body.size();
             WCHAR *mime_alloc = nullptr;
-            auto fmd = lookup_api<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
+            auto fmd = reinterpret_cast<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>(MSH_CACHED_API("urlmon", "FindMimeFromData"));
             if (fmd) {
                 if (err_hr(fmd(nullptr, (const WCHAR *)p.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0)) || !mime_alloc)
                     fmd(nullptr, (const WCHAR *)p.c_str(), body.size() == 0 ? nullptr : body.data(), sz < 256u ? sz : 256u, nullptr, 0, &mime_alloc, 0);
@@ -8616,7 +8613,7 @@ public:
                     parse_name = rest.substr(1);
                 }
             }
-            auto fmd = lookup_api<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
+            auto fmd = reinterpret_cast<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>(MSH_CACHED_API("urlmon", "FindMimeFromData"));
             if (fmd && pOIProtSink) {
                 WCHAR *mime_alloc = nullptr;
                 HRESULT mhr = fmd(nullptr, (const WCHAR *)cache_name.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0);
@@ -8628,8 +8625,8 @@ public:
                 mime_u.end();
                 if (mime_alloc) tt_CoTaskMemFree(mime_alloc);
             }
-            auto cbc = lookup_api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
-            auto mkp = lookup_api<HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **)>("ole32", "MkParseDisplayName");
+            auto cbc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>(MSH_CACHED_API("ole32", "CreateBindCtx"));
+            auto mkp = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **)>(MSH_CACHED_API("ole32", "MkParseDisplayName"));
             tt::CallRefs mk_refs;
             auto *body = new (std::nothrow) tt::TryBuf();
             if (!body) return E_OUTOFMEMORY;
@@ -8715,11 +8712,11 @@ public:
         expected = std::u16string(proto_scheme_name(kind_)) + u":";
         if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
         query_bind_info(pOIBindInfo);
-        auto iopen = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
-        auto isetopt = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD)>("wininet", "InternetSetOptionW");
-        auto iopenurl = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
-        auto iread = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
-        auto iclose = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
+        auto iopen = reinterpret_cast<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>(MSH_CACHED_API("wininet", "InternetOpenW"));
+        auto isetopt = reinterpret_cast<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD)>(MSH_CACHED_API("wininet", "InternetSetOptionW"));
+        auto iopenurl = reinterpret_cast<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>(MSH_CACHED_API("wininet", "InternetOpenUrlW"));
+        auto iread = reinterpret_cast<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>(MSH_CACHED_API("wininet", "InternetReadFile"));
+        auto iclose = reinterpret_cast<BOOL (WINAPI *)(HANDLE)>(MSH_CACHED_API("wininet", "InternetCloseHandle"));
         if (!iopen || !iopenurl || !iread || !iclose) return INET_E_CANNOT_CONNECT_m;
         static const char16_t kUa[] = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
         HANDLE hInet = iopen((const WCHAR *)kUa, 0, nullptr, nullptr, 0);
@@ -9293,7 +9290,7 @@ public:
         bmi.biCompression = 0; /* BI_RGB */
         bmi.biSizeImage = (DWORD)f->px.size();
         using fn_sdib = int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD);
-        if (auto pStretch = (fn_sdib)tt_builtin_lookup("gdi32", "StretchDIBits")) {
+        if (auto pStretch = (fn_sdib)MSH_CACHED_API("gdi32", "StretchDIBits")) {
             pStretch(hdc, dstX, dstY, dstXE, dstYE, srcX, srcY, srcXE, srcYE,
                      f->px.data(), &bmi, 0 /* DIB_RGB_COLORS */, dwROP ? dwROP : 0x00CC0020u /* SRCCOPY */);
         }

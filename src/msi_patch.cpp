@@ -996,10 +996,12 @@ static UINT apply_binary_deltas(Package *p, Database *db, const PatchFile &pf, b
         return extract_cab_entry_buf(*bc, upper(file_key), src_out);
     };
 
+#define MSI_PATCH_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
     using apply_delta_b_t = BOOL (WINAPI *)(int64_t, MsiDeltaInput, MsiDeltaInput, MsiDeltaOutput *);
     using delta_free_t = BOOL (WINAPI *)(void *);
-    auto pApplyDeltaB = (apply_delta_b_t)tt_builtin_lookup("msdelta", "ApplyDeltaB");
-    auto pDeltaFree = (delta_free_t)tt_builtin_lookup("msdelta", "DeltaFree");
+    auto pApplyDeltaB = (apply_delta_b_t)MSI_PATCH_CACHED_API("msdelta", "ApplyDeltaB");
+    auto pDeltaFree = (delta_free_t)MSI_PATCH_CACHED_API("msdelta", "DeltaFree");
     if (!pApplyDeltaB || !pDeltaFree) return E_PATCH_PACKAGE_UNSUPPORTED;
 
     ustr pc = db_property(db, "ProductCode");
@@ -1102,8 +1104,8 @@ static UINT apply_binary_deltas(Package *p, Database *db, const PatchFile &pf, b
 
         typedef BOOL (WINAPI *pa19_apply_t)(BYTE *, ULONG, BYTE *, ULONG, BYTE **, ULONG, ULONG *, void *, ULONG, void *, void *);
         typedef BOOL (WINAPI *vfree_t)(void *, SIZE_T, DWORD);
-        auto pPa19Apply = (pa19_apply_t)tt_builtin_lookup("mspatcha", "ApplyPatchToFileByBuffers");
-        auto pVFree = (vfree_t)tt_builtin_lookup("kernel32", "VirtualFree");
+        auto pPa19Apply = (pa19_apply_t)MSI_PATCH_CACHED_API("mspatcha", "ApplyPatchToFileByBuffers");
+        auto pVFree = (vfree_t)MSI_PATCH_CACHED_API("kernel32", "VirtualFree");
 
         auto try_apply_one = [&](const tt::TryBuf &src, const tt::TryBuf &delta, tt::TryBuf &res) -> bool {
             const uint8_t *out_ptr = nullptr;

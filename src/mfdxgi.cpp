@@ -91,11 +91,13 @@ struct D3D12Staging {
     BYTE *cpu_buf = nullptr;
     size_t cpu_cap = 0;
 
+#define MFDXGI_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
     ~D3D12Staging()
     {
         if (HANDLE h = ev) {
             ev = nullptr;
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto ch = (BOOL (WINAPI *)(HANDLE))MFDXGI_CACHED_API("kernel32", "CloseHandle");
             if (ch) ch(h);
         }
         free(cpu_buf);
@@ -108,7 +110,7 @@ struct D3D12Staging {
         if (!s) return;
         if (HANDLE h = s->ev) {
             s->ev = nullptr;
-            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            auto ch = (BOOL (WINAPI *)(HANDLE))MFDXGI_CACHED_API("kernel32", "CloseHandle");
             if (ch) ch(h);
         }
         if (BYTE *b = s->cpu_buf) {
@@ -821,7 +823,7 @@ public:
         if (done < st->fence_val) {
             hr = tt_d3d::call<HRESULT>(st->fence, D12F_SetEventOnCompletion, st->fence_val, st->ev);
             if (hr < 0) return hr;
-            auto wfso = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            auto wfso = (DWORD (WINAPI *)(HANDLE, DWORD))MFDXGI_CACHED_API("kernel32", "WaitForSingleObject");
             if (!wfso || !st->ev) return E_FAIL;
             DWORD wr = 0;
             {
@@ -901,7 +903,7 @@ public:
         if (!tt_probe_com_slots(tmp, { D12F_GetCompletedValue, D12F_SetEventOnCompletion })) { tt::com_release_safe(tt_d3d::unk(tmp)); return E_FAIL; }
         st->fence = tmp;
 
-        auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+        auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))MFDXGI_CACHED_API("kernel32", "CreateEventW");
         st->ev = ce ? ce(nullptr, FALSE, FALSE, nullptr) : nullptr;
         if (!st->ev) return E_OUTOFMEMORY;
 

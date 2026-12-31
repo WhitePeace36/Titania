@@ -393,22 +393,20 @@ struct DS_D3D12_TEXTURE_COPY_LOCATION {
 
 /* ---- Kernel32 dynamic lookup helpers ---- */
 
-struct K32Api {
-    HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, LPCWSTR);
-    HANDLE (WINAPI *CreateThread)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    DWORD  (WINAPI *WaitForSingleObject)(HANDLE, DWORD);
-    BOOL   (WINAPI *CloseHandle)(HANDLE);
-};
+#define DS_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
-static const K32Api &k32()
+static inline HANDLE (WINAPI *k32_create_event())(void *, BOOL, BOOL, LPCWSTR)
 {
-    static const K32Api a = {
-        (decltype(K32Api::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
-        (decltype(K32Api::CreateThread))tt_builtin_lookup("kernel32", "CreateThread"),
-        (decltype(K32Api::WaitForSingleObject))tt_builtin_lookup("kernel32", "WaitForSingleObject"),
-        (decltype(K32Api::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
-    };
-    return a;
+    return (HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCWSTR))DS_CACHED_API("kernel32", "CreateEventW");
+}
+static inline DWORD (WINAPI *k32_wfso())(HANDLE, DWORD)
+{
+    return (DWORD (WINAPI *)(HANDLE, DWORD))DS_CACHED_API("kernel32", "WaitForSingleObject");
+}
+static inline BOOL (WINAPI *k32_close_handle())(HANDLE)
+{
+    return (BOOL (WINAPI *)(HANDLE))DS_CACHED_API("kernel32", "CloseHandle");
 }
 
 /* ---- Guest COM safe helpers (always off-lock, under tt::AppCall) ---- */
@@ -1102,7 +1100,8 @@ class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
     void ensure_event_locked()
     {
         if (ev_handle_) return;
-        HANDLE h = k32().CreateEventW ? k32().CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+        auto ce = k32_create_event();
+        HANDLE h = ce ? ce(nullptr, TRUE, FALSE, nullptr) : nullptr;
         if (h) {
             ev_handle_ = h;
             ev_obj_ = tt_handle_get(h, TT_OBJ_EVENT);
@@ -1468,7 +1467,8 @@ private:
         if (hr < 0 || !tmp) { cleanup(); return false; }
         fence_ = tmp;
 
-        ev_ = k32().CreateEventW ? k32().CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
+        auto ce = k32_create_event();
+        ev_ = ce ? ce(nullptr, FALSE, FALSE, nullptr) : nullptr;
         if (!ev_) { cleanup(); return false; }
         return true;
     }
@@ -1523,7 +1523,8 @@ private:
     HRESULT wait_value(uint64_t target)
     {
         if (target == 0 || completed_val_ >= target) return S_OK;
-        if (!fence_ || !ev_ || !k32().WaitForSingleObject)
+        auto wfso = k32_wfso();
+        if (!fence_ || !ev_ || !wfso)
             return E_FAIL;
         auto f_done = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence_, 8);
         auto f_ev = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence_, 9, false);
@@ -1543,7 +1544,7 @@ private:
             uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now >= deadline) return hr_from_win32(1460u /* ERROR_TIMEOUT */);
             uint64_t rem_ms = (deadline - now + 999999ull) / 1000000ull;
-            DWORD wr = k32().WaitForSingleObject(ev_, rem_ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (DWORD)rem_ms);
+            DWORD wr = wfso(ev_, rem_ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (DWORD)rem_ms);
             if (wr != 0u /* WAIT_OBJECT_0 */)
                 return hr_from_win32(wr == 0x00000102u ? 1460u /* ERROR_TIMEOUT */ : 6u /* ERROR_INVALID_HANDLE */);
             { tt::AppCall app; cur = f_done(fence_); }
@@ -1689,7 +1690,7 @@ public:
         if (fence_)   { tt::IUnknown *p = fence_;   fence_   = nullptr; safe_guest_release(p); }
         if (cl_)      { tt::IUnknown *p = cl_;      cl_      = nullptr; safe_guest_release(p); }
         if (cq_)      { tt::IUnknown *p = cq_;      cq_      = nullptr; safe_guest_release(p); }
-        if (ev_)      { HANDLE h = ev_; ev_ = nullptr; if (k32().CloseHandle) k32().CloseHandle(h); }
+        if (ev_)      { HANDLE h = ev_; ev_ = nullptr; if (auto ch = k32_close_handle()) ch(h); }
         if (dev_)     { tt::IUnknown *p = dev_;     dev_     = nullptr; safe_guest_release(p); }
         fp_scratch_.reset();
         cur_slot_ = 0;
@@ -2927,7 +2928,8 @@ public:
         pthread_condattr_destroy(&a);
 
         if (factory_ref_) factory_ref_->AddRef();
-        err_ev_handle_ = k32().CreateEventW ? k32().CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+        auto ce = k32_create_event();
+        err_ev_handle_ = ce ? ce(nullptr, TRUE, FALSE, nullptr) : nullptr;
         if (err_ev_handle_) err_ev_obj_ = tt_handle_get(err_ev_handle_, TT_OBJ_EVENT);
 
         {
@@ -3213,8 +3215,9 @@ public:
         }
         if (th) {
             bool joined = false;
-            if (k32().WaitForSingleObject && !tt_process_is_shutting_down())
-                joined = (k32().WaitForSingleObject(th, INFINITE) == 0);
+            auto wfso = k32_wfso();
+            if (wfso && !tt_process_is_shutting_down())
+                joined = (wfso(th, INFINITE) == 0);
             HANDLE close_th = nullptr;
             tt_object *close_th_obj = nullptr;
             {

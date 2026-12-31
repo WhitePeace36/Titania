@@ -1034,14 +1034,16 @@ static void destroy_small_icon(HICON sm)
     if (auto di = (di_t)tt_cached_builtin(&di_slot, "user32", "DestroyIcon")) { DWORD err = tt_get_last_error(); di(sm); tt_set_last_error(err); }
 }
 /* Populate ntdll's NtUserPfn A/W tables once with user32's built-in class procedures (user32:class:950,952). */
+#define USER32_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 static void init_ntuser_pfn_body(void)
 {
     typedef NTSTATUS (WINAPI *ret_t)(const void **, const void **, const void **);
     typedef NTSTATUS (WINAPI *rst_t)(void);
     typedef NTSTATUS (WINAPI *ini_t)(const void *, ULONG, const void *, ULONG, const void *, ULONG);
-    auto pRet = (ret_t)tt_builtin_lookup("ntdll", "RtlRetrieveNtUserPfn");
-    auto pRst = (rst_t)tt_builtin_lookup("ntdll", "RtlResetNtUserPfn");
-    auto pIni = (ini_t)tt_builtin_lookup("ntdll", "RtlInitializeNtUserPfn");
+    auto pRet = (ret_t)USER32_CACHED_API("ntdll", "RtlRetrieveNtUserPfn");
+    auto pRst = (rst_t)USER32_CACHED_API("ntdll", "RtlResetNtUserPfn");
+    auto pIni = (ini_t)USER32_CACHED_API("ntdll", "RtlInitializeNtUserPfn");
     if (!pRet || !pRst || !pIni) return;
     struct pfn_scratch {
         const void *curA, *curW, *curWkr;
@@ -2048,13 +2050,7 @@ bool tt_user_set_fullscreen(HWND hwnd, int mon, bool enter, int w, int h)
     using namespace tt_user32;
     typedef LONG (WINAPI *swl_t)(HWND, int, LONG);
     auto set_win_long = []() -> swl_t {
-        static swl_t pSwl;
-        swl_t fn = __atomic_load_n(&pSwl, __ATOMIC_ACQUIRE);
-        if (!fn) {
-            fn = (swl_t)tt_builtin_lookup("user32", "SetWindowLongW");
-            if (fn) __atomic_store_n(&pSwl, fn, __ATOMIC_RELEASE);
-        }
-        return fn;
+        return (swl_t)USER32_CACHED_API("user32", "SetWindowLongW");
     };
     if (!hwnd) {
         if (!enter) { restore_fs_mode(mon); return true; }

@@ -641,8 +641,10 @@ static HWND ensure_quartz_ui_thread()
             cond_wait_ms(&g_ui_cv, &g_ui_lock, 50);
         }
     }
+#define DSHOW_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
     typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
-    static const wfmo_t wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjects");
+    auto wfmo = (wfmo_t)DSHOW_CACHED_API("kernel32", "WaitForMultipleObjects");
     tt::UnwindUndo init_undo(nullptr, quartz_ui_init_retire, /*at_end=*/true);
     QuartzUiInit *init = new (std::nothrow) QuartzUiInit{ nullptr, nullptr };
     if (init) {
@@ -6371,10 +6373,10 @@ public:
         HANDLE new_wo = nullptr;
         if (dsound_) {
             typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
-            create_t create = (create_t)tt_builtin_lookup("dsound", "DirectSoundCreate");
+            create_t create = (create_t)DSHOW_CACHED_API("dsound", "DirectSoundCreate");
             if (!create || create(&ds_guid, &new_ds, nullptr) < 0 || !new_ds) return VFW_E_NO_AUDIO_HARDWARE;
             typedef HWND (WINAPI *desk_t)(void);
-            desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
+            desk_t desk = (desk_t)DSHOW_CACHED_API("user32", "GetDesktopWindow");
             new_ds->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
             uint64_t min_buf = (uint64_t)local_wf.nBlockAlign * 16;
             new_size = (DWORD)(bps < min_buf ? min_buf : bps);   /* >= 16 frames and exact multiple of nBlockAlign */
@@ -6394,7 +6396,7 @@ public:
             }
             new_buf->SetCurrentPosition(0);
         } else {
-#define L(fn) new_mm.fn = (decltype(new_mm.fn))tt_builtin_lookup("winmm", #fn)
+#define L(fn) new_mm.fn = (decltype(new_mm.fn))DSHOW_CACHED_API("winmm", #fn)
             L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
             L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
 #undef L

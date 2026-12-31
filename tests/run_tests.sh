@@ -10866,6 +10866,7 @@ run "test_sib_stl_t3b_1440 (sib-h69-locked-stl Tier 3 Part B: OOM-guarded locked
 run "test_sib_stl_t3c_1440 (locked STL OOM guards across Tier 3 Part C: ODBC/OLE/RPC/URLMon/WebSocket/WinINet/WinRT/VFW/WBEM/WinTrust)" "TEST_SIB_STL_T3C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t3c_1440.exe
 run "test_sib_cxa_api_direct11_1440 (SIB-CXA-API-DIRECT11: per-call-site literal-enforced tt_cached_builtin across 22 files)" "TEST_SIB_CXA_API_DIRECT11_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_direct11_1440.exe
 run "test_sib_cxa_api_direct10_1440 (cached per-call-site tt_cached_builtin slots across 22 direct10 modules: cold->hot resolution, split ternaries, guard elimination, MT race)" "TEST_SIB_CXA_API_DIRECT10_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_direct10_1440.exe
+run "test_sib_cxa_api_direct7_1440 (w1440-sib-cxa-api-direct7: per-call-site tt_cached_builtin across 14 modules)" "TEST_SIB_CXA_API_DIRECT7_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_sib_cxa_api_direct7_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -234,11 +234,12 @@ namespace {
 typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
 typedef BOOL (WINAPI *h_t)(HANDLE);
 enum { FILE_SHARE_RW_ = 3 };
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+#define PROFILE_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 struct ini_handle {   /* a file open for writing, with its lock */
     HANDLE h = INVALID_HANDLE_VALUE;
     tt_save_lock lk;
-    ~ini_handle() { lk.unlock(); if (h != INVALID_HANDLE_VALUE) k32<h_t>("CloseHandle")(h); }
+    ~ini_handle() { lk.unlock(); if (h != INVALID_HANDLE_VALUE) { if (auto ch = (h_t)PROFILE_CACHED_API("kernel32", "CloseHandle")) ch(h); } }
 };
 }
 
@@ -251,8 +252,7 @@ static ws win_path(const ws &name)
 static std::string cache_key(const ws &full)
 {
     typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    static void *gfpn_slot;
-    auto gfpn = (gfpn_t)tt_cached_builtin(&gfpn_slot, "kernel32", "GetFullPathNameW");
+    auto gfpn = (gfpn_t)PROFILE_CACHED_API("kernel32", "GetFullPathNameW");
     ws abs = full;
     if (gfpn) {
         WCHAR buf[1024];
@@ -330,8 +330,10 @@ static bool open_ini(const ws &full, ini_handle &fh)
 {
     /* an empty name is the Windows directory itself: no file to open */
     if (full.size() == 11 && ieq(full, u"C:\\windows\\")) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
-    fh.h = k32<cf_t>("CreateFileW")((LPCWSTR)full.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_RW_, nullptr, OPEN_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    auto cf = (cf_t)PROFILE_CACHED_API("kernel32", "CreateFileW");
+    fh.h = cf ? cf((LPCWSTR)full.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_RW_, nullptr, OPEN_ALWAYS,
+                   FILE_ATTRIBUTE_NORMAL, nullptr)
+              : INVALID_HANDLE_VALUE;
     if (fh.h == INVALID_HANDLE_VALUE) return false;
     OVERLAPPED all = {};
     {
@@ -339,7 +341,8 @@ static bool open_ini(const ws &full, ini_handle &fh)
         if (!o || !io_lock_conflict(o.get(), o->u.file.fd, &all, true, ~0u, true, 0)) return true;
     }
     typedef BOOL (WINAPI *lf_t)(HANDLE, DWORD, DWORD, DWORD, DWORD, OVERLAPPED *);
-    return k32<lf_t>("LockFileEx")(fh.h, 2 /* LOCKFILE_EXCLUSIVE_LOCK */, 0, ~0u, 0, &all);
+    auto lf = (lf_t)PROFILE_CACHED_API("kernel32", "LockFileEx");
+    return lf ? lf(fh.h, 2 /* LOCKFILE_EXCLUSIVE_LOCK */, 0, ~0u, 0, &all) : FALSE;
 }
 static void ensure_index(ini_file &f);
 
@@ -1475,13 +1478,12 @@ static WINAPI BOOL tt_WriteProfileSectionA(LPCSTR sec, LPCSTR list) { return tt_
 static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPSTR fs, DWORD fl)
 {
     typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
-    static void *gvi_slot;
-    auto gvi = (gvi_t)tt_cached_builtin(&gvi_slot, "kernel32", "GetVolumeInformationW");
+    auto gvi = (gvi_t)PROFILE_CACHED_API("kernel32", "GetVolumeInformationW");
     ws r;
     if (!safe_from_a(root, r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     WCHAR wn[MAX_PATH + 1] = {}, wf[MAX_PATH + 1] = {};
     DWORD s_tmp = 0, mc_tmp = 0, fl_tmp = 0;
-    if (!gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, &s_tmp, &mc_tmp, &fl_tmp, wf, MAX_PATH + 1)) return FALSE;
+    if (!gvi || !gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, &s_tmp, &mc_tmp, &fl_tmp, wf, MAX_PATH + 1)) return FALSE;
     tt::Malloc<char> un(name ? tt_w2acp(wn, -1) : nullptr);
     tt::Malloc<char> uf(fs ? tt_w2acp(wf, -1) : nullptr);
     if ((name && !un) || (fs && !uf)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
@@ -1521,8 +1523,7 @@ static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
     w.product = a.product;
     w.reserved = a.reserved;
     typedef BOOL (WINAPI *vvi_t)(void *, DWORD, ULONGLONG);
-    static void *f_slot;
-    auto f = (vvi_t)tt_cached_builtin(&f_slot, "kernel32", "VerifyVersionInfoW");
+    auto f = (vvi_t)PROFILE_CACHED_API("kernel32", "VerifyVersionInfoW");
     return f ? f(&w, t, c) : TRUE;
 }
 

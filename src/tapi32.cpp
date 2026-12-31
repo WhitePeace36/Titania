@@ -308,13 +308,12 @@ WINAPI LONG phone_dispatch_err(LONG err)
 }
 bool tapi_valid_api_ver(DWORD v) { return v >= 0x00010003u && v <= 0x00030001u; }
 bool tapi_api_ver_too_high(DWORD v) { return v > 0x00030001u; }
+#define TAPI_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 bool tapi_is_valid_hwnd(void *hwnd)
 {
     if (!hwnd) return true;
-    static std::atomic<void *> fn { nullptr };
-    void *f = fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("user32", "IsWindow"); fn.store(f, std::memory_order_release); }
-    auto iw = (BOOL (WINAPI *)(void *))f;
+    auto iw = (BOOL (WINAPI *)(void *))TAPI_CACHED_API("user32", "IsWindow");
     return iw ? (iw(hwnd) != 0) : false;
 }
 bool tapi_in_buf_ok(const void *p, size_t sz) { return sz == 0 || (p && tt_mem_readable(p, sz)); }
@@ -343,19 +342,13 @@ LONG phone_get_struct_stub(void *p, size_t hdr_sz, LONG err)
 
 HANDLE tapi_create_event()
 {
-    static std::atomic<void *> fn { nullptr };
-    void *f = fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("kernel32", "CreateEventW"); fn.store(f, std::memory_order_release); }
-    auto cf = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))f;
+    auto cf = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))TAPI_CACHED_API("kernel32", "CreateEventW");
     return cf ? cf(nullptr, FALSE, FALSE, nullptr) : nullptr;
 }
 void tapi_close_handle(HANDLE h)
 {
     if (!h) return;
-    static std::atomic<void *> fn { nullptr };
-    void *f = fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("kernel32", "CloseHandle"); fn.store(f, std::memory_order_release); }
-    auto cf = (BOOL (WINAPI *)(HANDLE))f;
+    auto cf = (BOOL (WINAPI *)(HANDLE))TAPI_CACHED_API("kernel32", "CloseHandle");
     if (cf) cf(h);
 }
 

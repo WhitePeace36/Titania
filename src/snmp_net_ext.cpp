@@ -1828,8 +1828,10 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                 do r = write(st->pipe_w, &b, 1); while (r < 0 && errno == EINTR);
                 (void)r;
             }
+#define SNMP_CACHED_API(dll, name) \
+    ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-            static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            auto wfso = (wfso_t)SNMP_CACHED_API("kernel32", "WaitForSingleObject");
             bool on_listener = st->self && (st->self->listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
             if (!on_listener && !tt_process_only_exiter() && wfso) wfso(st->th, 0xFFFFFFFFu);
         }
@@ -2303,7 +2305,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             do r = write(p[1], &b, 1); while (r < 0 && errno == EINTR);
             (void)r;
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-            static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            auto wfso = (wfso_t)SNMP_CACHED_API("kernel32", "WaitForSingleObject");
             bool on_listener = (listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
             if (!on_listener && !tt_process_only_exiter() && wfso) wfso(th, 0xFFFFFFFFu);
             {
@@ -2360,8 +2362,8 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             bool on_listener = (self->listen_fid_.load(std::memory_order_acquire) == tt_fiber_id());
             typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
             typedef BOOL (WINAPI *ch_t)(HANDLE);
-            static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
-            static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            auto wfso = (wfso_t)SNMP_CACHED_API("kernel32", "WaitForSingleObject");
+            auto ch = (ch_t)SNMP_CACHED_API("kernel32", "CloseHandle");
             if (!on_listener && wfso) wfso(th, 0xFFFFFFFFu);
             if (ch) ch(th);
         }
