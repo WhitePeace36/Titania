@@ -27325,3 +27325,6 @@ src/crypt_cmsg_internal.h              ^test_h63_p0_dlk_rec_1440\b
 src/winspool.cpp                       ^test_h63_p0_dlk_rec_1440\b
 src/dssenh.cpp                         ^test_h63_p0_dlk_rec_1440\b
 tests/test_h63_p0_dlk_rec_1440.c       ^test_h63_p0_dlk_rec_1440\b
+src/process_env.cpp                    ^test_sib_ph1_cap_env_1440\b
+src/msvcrt_file.cpp                    ^test_sib_ph1_cap_env_1440\b
+tests/test_sib_ph1_cap_env_1440.c      ^test_sib_ph1_cap_env_1440\b

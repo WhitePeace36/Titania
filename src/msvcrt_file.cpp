@@ -56,6 +56,8 @@ template <bool U = false> static CDECL int tt__unlink(const char *p) { return tt
  * the READONLY attribute, which on Windows only marks a customised folder (deliberately not copied). A symlink is
  * followed (a dangling one is missing). A device ("NUL"): msvcrt.dll says it exists, the UCRT gives the error of
  * GetFileAttributesEx (Windows 11 26100, run18 sweep222 crt). */
+extern bool tt_dev_is_no_xattr(dev_t dev);
+extern void tt_dev_mark_no_xattr(dev_t dev);
 static int u8_access(const char *p, int m, bool ucrt)
 {
     int saved = errno;
@@ -78,9 +80,16 @@ static int u8_access(const char *p, int m, bool ucrt)
     bool ro = false;
     if ((m & 2) && !S_ISDIR(st.st_mode)) {
         ro = !(st.st_mode & S_IWUSR);
-        char v[32];
-        ssize_t n = ro ? -1 : getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);
-        if (n > 0) { v[n] = 0; ro = strtoul(v, nullptr, 0) & 1 /* FILE_ATTRIBUTE_READONLY */; }
+        if (!ro && !tt_dev_is_no_xattr(st.st_dev)) {
+            char v[32];
+            ssize_t n = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);
+            if (n > 0) {
+                v[n] = 0;
+                ro = strtoul(v, nullptr, 0) & 1 /* FILE_ATTRIBUTE_READONLY */;
+            } else if (n < 0 && S_ISREG(st.st_mode) && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
+                tt_dev_mark_no_xattr(st.st_dev);
+            }
+        }
     }
     free(u);
     if (ro) return crt_dosmaperr(ERROR_ACCESS_DENIED);

@@ -35,6 +35,9 @@
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
 
 /* ------------------------------------------------------------------ paths */
@@ -135,15 +138,18 @@ struct CiDirCache {
     static constexpr size_t MAX_DIR_ENTRIES = 131072;
     static constexpr size_t MAX_SHARD_ENTRIES = MAX_DIR_ENTRIES;
     static constexpr size_t MIN_WATCH = 128;              /* a smaller folder is read again faster than it is watched */
-    static constexpr size_t MAX_WATCHES = 64;
+    static constexpr size_t MAX_WATCHES = 512;
     CiDirShard shards[SHARDS];
     std::atomic<size_t> cached_dirs{ 0 };
     /* Lock order: always ino_mu -> shard.mu (never reverse, never two shards at once). */
     pthread_mutex_t ino_mu = PTHREAD_MUTEX_INITIALIZER;
     int ino = -1;                                         /* inotify, one for the process, from the first watched folder on */
+    std::list<int> watch_lru;                             /* MRU at front, LRU at back; guarded by ino_mu */
+    std::atomic<int> watch_mru_wd{ -1 };                  /* fast-path skip for repeated hits on current MRU watch */
     struct WatchedWd {
         CiDirKey key;
         uint64_t token = 0;
+        std::list<int>::iterator lru_it;
     };
     std::unordered_map<int, WatchedWd> watched;
     struct LoadingWatch {
@@ -309,13 +315,38 @@ static DroppedWatch ci_drop_shard(CiDirCache &c, CiDirShard &s, std::list<CiDirE
     return dw;
 }
 /* ino_mu held (never called with shard.mu held). */
+static void ci_watch_lru_erase_locked(CiDirCache &c, std::unordered_map<int, CiDirCache::WatchedWd>::iterator it)
+{
+    int wd = it->first;
+    c.watch_lru.erase(it->second.lru_it);
+    c.watched.erase(it);
+    if (c.watch_mru_wd.load(std::memory_order_relaxed) == wd)
+        c.watch_mru_wd.store(c.watch_lru.empty() ? -1 : c.watch_lru.front(), std::memory_order_relaxed);
+}
+static void ci_watch_lru_touch_locked(CiDirCache &c, int wd, uint64_t tok)
+{
+    auto it = c.watched.find(wd);
+    if (it != c.watched.end() && it->second.token == tok) {
+        if (it->second.lru_it != c.watch_lru.begin())
+            c.watch_lru.splice(c.watch_lru.begin(), c.watch_lru, it->second.lru_it);
+        c.watch_mru_wd.store(wd, std::memory_order_relaxed);
+    }
+}
+static void ci_touch_watch(CiDirCache &c, int wd, uint64_t tok)
+{
+    if (wd < 0 || c.watch_mru_wd.load(std::memory_order_relaxed) == wd) return;
+    if (tt_mutex_trylock_ns(&c.ino_mu) == 0) {
+        ci_watch_lru_touch_locked(c, wd, tok);
+        tt_mutex_unlock_ns(&c.ino_mu);
+    }
+}
 static void ci_rm_watch_locked(CiDirCache &c, int wd, uint64_t tok)
 {
     if (wd < 0) return;
     auto it = c.watched.find(wd);
     if (it != c.watched.end() && it->second.token == tok) {
         if (c.ino >= 0) inotify_rm_watch(c.ino, wd);
-        c.watched.erase(it);
+        ci_watch_lru_erase_locked(c, it);
     }
 }
 static void ci_rm_watch(CiDirCache &c, DroppedWatch dw)
@@ -332,6 +363,18 @@ static void ci_drop_watched_key_locked(CiDirCache &c, const CiDirKey &key, uint6
     auto it = s.map.find(key);
     if (it != s.map.end() && it->second->watch_tok == tok)
         (void)ci_drop_shard(c, s, it->second);
+}
+/* Detach an evicted watch without dropping the cached CiDirEntry; clearing settled keeps misses/reloads sound. */
+static void ci_unwatch_key_locked(CiDirCache &c, const CiDirKey &key, uint64_t tok)
+{
+    CiDirShard &s = c.shard_for(key);
+    tt::ScopedFastWrLock l(s.mu);
+    auto it = s.map.find(key);
+    if (it != s.map.end() && it->second->watch_tok == tok) {
+        it->second->wd = -1;
+        it->second->watch_tok = 0;
+        it->second->settled = false;
+    }
 }
 /* the list says what is in the folder now (dst: its stat) */
 static bool ci_current(const CiDirEntry &e, const struct stat &dst)
@@ -364,6 +407,8 @@ static int ci_watch_locked(CiDirCache &c, int fd)
     if (c.ino < 0) {
         auto old = std::move(c.watched);
         c.watched.clear();
+        c.watch_lru.clear();
+        c.watch_mru_wd.store(-1, std::memory_order_relaxed);
         for (const auto &[owd, w] : old) ci_drop_watched_key_locked(c, w.key, w.token);
         c.loading_wds.clear();
         c.loading_count.store(0, std::memory_order_release);
@@ -373,13 +418,14 @@ static int ci_watch_locked(CiDirCache &c, int fd)
         (void)once;
     }
     if (c.watched.size() + c.loading_wds.size() >= CiDirCache::MAX_WATCHES) {
-        if (!c.watched.empty()) {
-            auto victim = c.watched.begin();
-            int vwd = victim->first;
+        while (!c.watch_lru.empty() && c.watched.size() + c.loading_wds.size() >= CiDirCache::MAX_WATCHES) {
+            int vwd = c.watch_lru.back();
+            auto victim = c.watched.find(vwd);
+            if (victim == c.watched.end()) { c.watch_lru.pop_back(); continue; }
             CiDirCache::WatchedWd vw = victim->second;
             inotify_rm_watch(c.ino, vwd);
-            c.watched.erase(victim);
-            ci_drop_watched_key_locked(c, vw.key, vw.token);
+            ci_watch_lru_erase_locked(c, victim);
+            ci_unwatch_key_locked(c, vw.key, vw.token);
         }
         if (c.watched.size() + c.loading_wds.size() >= CiDirCache::MAX_WATCHES) return -1;
     }
@@ -396,7 +442,7 @@ static bool ci_all_events(int fd)
     /* a disk of this computer: nobody else can change it, whatever stamps its folders have (bug: each new file read the whole folder) */
     case 0x7366746E /* ntfs3 */: case 0x5346544E /* ntfs */: case EXFAT_SUPER_MAGIC: case MSDOS_SUPER_MAGIC: return true;
     case FUSE_SUPER_MAGIC: return !fstat(fd, &st) && major(st.st_dev);   /* fuseblk (ntfs-3g) lies on a device; sshfs, rclone and others: 0 */
-    case BTRFS_SUPER_MAGIC: case EXT4_SUPER_MAGIC: case XFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case TMPFS_MAGIC: case 0xCA451A4E /* bcachefs */: return true;
+    case BTRFS_SUPER_MAGIC: case EXT4_SUPER_MAGIC: case XFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case TMPFS_MAGIC: case 0xCA451A4E /* bcachefs */: case 0x2FC12FC1u /* ZFS_SUPER_MAGIC */: return true;
     default: return false;
     }
 }
@@ -421,6 +467,8 @@ static void ci_events_locked(CiDirCache &c)
     auto all_gone = [&] {
         auto old = std::move(c.watched);
         c.watched.clear();
+        c.watch_lru.clear();
+        c.watch_mru_wd.store(-1, std::memory_order_relaxed);
         for (const auto &[owd, w] : old) {
             if (c.ino >= 0) inotify_rm_watch(c.ino, owd);
             ci_drop_watched_key_locked(c, w.key, w.token);
@@ -463,18 +511,19 @@ static void ci_events_locked(CiDirCache &c)
             const CiDirCache::WatchedWd ww = w->second;
             if (!(ev->mask & (IN_CREATE | IN_MOVED_TO))) {
                 if (!(ev->mask & IN_IGNORED) && c.ino >= 0) inotify_rm_watch(c.ino, ev_wd);
-                c.watched.erase(w);
+                ci_watch_lru_erase_locked(c, w);
                 ci_drop_watched_key_locked(c, ww.key, ww.token);
                 continue;
             }
             std::string name(ev->name), folded = ci_fold(ev->name, name.size());
             if (name.ends_with('.') || name.ends_with(' ')) {
                 if (c.ino >= 0) inotify_rm_watch(c.ino, ev_wd);
-                c.watched.erase(w);
+                ci_watch_lru_erase_locked(c, w);
                 ci_drop_watched_key_locked(c, ww.key, ww.token);
                 continue;
             }
-            std::vector<DroppedWatch> to_rm;
+            DroppedWatch to_rm[CiDirCache::MAX_SHARD_DIRS + 1];
+            size_t to_rm_n = 0;
             bool drop_self = false;
             {
                 CiDirShard &s = c.shard_for(ww.key);
@@ -499,14 +548,14 @@ static void ci_events_locked(CiDirCache &c)
                                 auto back = std::prev(s.lru.end());
                                 if (back == it->second) break;
                                 DroppedWatch dw = ci_drop_shard(c, s, back);
-                                if (dw.wd >= 0) to_rm.push_back(dw);
+                                if (dw.wd >= 0 && to_rm_n < CiDirCache::MAX_SHARD_DIRS + 1) to_rm[to_rm_n++] = dw;
                             }
                         }
                     }
                 }
             }
             if (drop_self) ci_rm_watch_locked(c, ev_wd, ww.token);
-            for (DroppedWatch dw : to_rm) ci_rm_watch_locked(c, dw.wd, dw.token);
+            for (size_t i = 0; i < to_rm_n; i++) ci_rm_watch_locked(c, to_rm[i].wd, to_rm[i].token);
         }
         if ((size_t)n < sizeof c.events - sizeof(struct inotify_event) - NAME_MAX - 1) return;   /* there were no more */
     }
@@ -586,6 +635,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         }
         if (known && ci_current(*it->second, dst)) r = look(*it->second);
     }
+    if (watched && r != READ) ci_touch_watch(c, watched_wd, watched_tok);
     if (r == NEED_SHORTS) {
         auto sh = ci_short_names(*names_for_shorts);
         if (sh) {
@@ -619,24 +669,29 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             tt::ScopedLock il(c.ino_mu);
             if (c.ino >= 0) {
                 ci_events_locked(c);
-                tt::ScopedFastWrLock l(shard.mu);
-                auto it = shard.map.find(key);
-                if (it != shard.map.end() && it->second->wd == watched_wd &&
-                    it->second->watch_tok == watched_tok && it->second->names) {
-                    CiDirEntry &e = *it->second;
-                    e.mtim = dst.st_mtim; e.ctim = dst.st_ctim; e.nlink = dst.st_nlink; e.size = dst.st_size;
-                    e.settled = settled;
-                    e.more = true;
-                    auto ni = e.names->find(low);
-                    if (ni == e.names->end()) r = MISS;
-                    else {
-                        found(ni->second);
-                        chk_wd = e.wd;
-                        chk_tok = e.watch_tok;
-                        chk_gen = e.event_gen;
-                        need_check_gone = true;
+                bool touched = false;
+                {
+                    tt::ScopedFastWrLock l(shard.mu);
+                    auto it = shard.map.find(key);
+                    if (it != shard.map.end() && it->second->wd == watched_wd &&
+                        it->second->watch_tok == watched_tok && it->second->names) {
+                        CiDirEntry &e = *it->second;
+                        e.mtim = dst.st_mtim; e.ctim = dst.st_ctim; e.nlink = dst.st_nlink; e.size = dst.st_size;
+                        e.settled = settled;
+                        e.more = true;
+                        touched = true;
+                        auto ni = e.names->find(low);
+                        if (ni == e.names->end()) r = MISS;
+                        else {
+                            found(ni->second);
+                            chk_wd = e.wd;
+                            chk_tok = e.watch_tok;
+                            chk_gen = e.event_gen;
+                            need_check_gone = true;
+                        }
                     }
                 }
+                if (touched) ci_watch_lru_touch_locked(c, watched_wd, watched_tok);
             }
         }
         if (need_check_gone) {
@@ -723,10 +778,14 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 if (!peer_loading) {
                     int nwd = ci_watch_locked(c, dirfd(d));
                     if (nwd >= 0 && !c.watched.count(nwd) && !c.loading_wds.count(nwd)) {
-                        wd = nwd;
-                        loading_tok = ++c.watch_seq;
-                        c.loading_wds.emplace(wd, CiDirCache::LoadingWatch{ fkey, loading_tok, false, false, {} });
-                        c.loading_count.store(c.loading_wds.size(), std::memory_order_release);
+                        if (ci_map_can_insert(c.loading_wds, sizeof(CiDirCache::LoadingWatch) + 64u)) {
+                            wd = nwd;
+                            loading_tok = ++c.watch_seq;
+                            c.loading_wds.emplace(wd, CiDirCache::LoadingWatch{ fkey, loading_tok, false, false, {} });
+                            c.loading_count.store(c.loading_wds.size(), std::memory_order_release);
+                        } else if (c.ino >= 0) {
+                            inotify_rm_watch(c.ino, nwd);
+                        }
                     }
                 }
             }
@@ -772,13 +831,13 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
 
     if (wd >= 0 || cacheable) {
         CiDirShard &fshard = c.shard_for(fkey);
-        auto insert_into_shard = [&](bool more_flag, int pub_wd, uint64_t pub_tok, std::vector<DroppedWatch> &evicted) {
+        auto insert_into_shard = [&](bool more_flag, int pub_wd, uint64_t pub_tok, DroppedWatch *evicted, size_t &evicted_n) -> bool {
             size_t add = names.size();
             auto it = fshard.map.find(fkey);
             if (it != fshard.map.end()) {
-                if (pub_wd < 0 && it->second->wd >= 0) return;
+                if (pub_wd < 0 && it->second->wd >= 0) return false;
                 DroppedWatch dw = ci_drop_shard(c, fshard, it->second);
-                if (dw.wd >= 0) evicted.push_back(dw);
+                if (dw.wd >= 0 && evicted_n < CiDirCache::MAX_SHARD_DIRS + 1) evicted[evicted_n++] = dw;
             }
             while (!fshard.lru.empty() && (fshard.lru.size() >= CiDirCache::MAX_SHARD_DIRS || fshard.total_entries + add > CiDirCache::MAX_SHARD_ENTRIES)) {
                 size_t tries = fshard.lru.size();
@@ -787,12 +846,14 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                     fshard.lru.splice(fshard.lru.begin(), fshard.lru, std::prev(fshard.lru.end()));
                 }
                 DroppedWatch dw = ci_drop_shard(c, fshard, std::prev(fshard.lru.end()));
-                if (dw.wd >= 0) evicted.push_back(dw);
+                if (dw.wd >= 0 && evicted_n < CiDirCache::MAX_SHARD_DIRS + 1) evicted[evicted_n++] = dw;
             }
+            if (!ci_map_can_insert(fshard.map, sizeof(CiDirEntry) + 96u)) return false;
             fshard.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names_sp), 0, settled, std::move(shorts), pub_wd, pub_tok, 0, more_flag, twin });
             fshard.map[fkey] = fshard.lru.begin();
             fshard.total_entries += add;
             c.cached_dirs.fetch_add(1, std::memory_order_release);
+            return true;
         };
         if (wd >= 0) {
             tt::ScopedLock il(c.ino_mu);
@@ -837,14 +898,30 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                     if (lw.key == fkey) { cacheable = false; break; }
             }
             if (cacheable) {
+                if (wd >= 0 && !ci_map_can_insert(c.watched, sizeof(CiDirCache::WatchedWd) + 96u)) {
+                    if (c.ino >= 0) inotify_rm_watch(c.ino, wd);
+                    wd = -1;
+                    settled = false;
+                }
                 uint64_t pub_tok = (wd >= 0) ? loading_tok : 0;
-                if (wd >= 0) c.watched[wd] = { fkey, pub_tok };
-                std::vector<DroppedWatch> evicted;
+                if (wd >= 0) {
+                    c.watch_lru.push_front(wd);
+                    auto [wit, ok] = c.watched.emplace(wd, CiDirCache::WatchedWd{ fkey, pub_tok, c.watch_lru.begin() });
+                    if (!ok) {
+                        c.watch_lru.erase(wit->second.lru_it);
+                        wit->second = { fkey, pub_tok, c.watch_lru.begin() };
+                    }
+                    c.watch_mru_wd.store(wd, std::memory_order_relaxed);
+                }
+                DroppedWatch evicted[CiDirCache::MAX_SHARD_DIRS + 1];
+                size_t evicted_n = 0;
+                bool inserted = false;
                 {
                     tt::ScopedFastWrLock sl(fshard.mu);
-                    insert_into_shard(more, wd, pub_tok, evicted);
+                    inserted = insert_into_shard(more, wd, pub_tok, evicted, evicted_n);
                 }
-                for (DroppedWatch dw : evicted) ci_rm_watch_locked(c, dw.wd, dw.token);
+                if (!inserted && wd >= 0) ci_rm_watch_locked(c, wd, pub_tok);
+                for (size_t i = 0; i < evicted_n; i++) ci_rm_watch_locked(c, evicted[i].wd, evicted[i].token);
             }
         } else {
             bool skip = false;
@@ -853,22 +930,24 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 for (const auto &[lwd, lw] : c.loading_wds)
                     if (lw.key == fkey) { skip = true; break; }
                 if (!skip) {
-                    std::vector<DroppedWatch> evicted;
+                    DroppedWatch evicted[CiDirCache::MAX_SHARD_DIRS + 1];
+                    size_t evicted_n = 0;
                     {
                         tt::ScopedFastWrLock sl(fshard.mu);
-                        insert_into_shard(false, -1, 0, evicted);
+                        (void)insert_into_shard(false, -1, 0, evicted, evicted_n);
                     }
-                    for (DroppedWatch dw : evicted) ci_rm_watch_locked(c, dw.wd, dw.token);
+                    for (size_t i = 0; i < evicted_n; i++) ci_rm_watch_locked(c, evicted[i].wd, evicted[i].token);
                 }
             } else {
-                std::vector<DroppedWatch> evicted;
+                DroppedWatch evicted[CiDirCache::MAX_SHARD_DIRS + 1];
+                size_t evicted_n = 0;
                 {
                     tt::ScopedFastWrLock sl(fshard.mu);
-                    insert_into_shard(false, -1, 0, evicted);
+                    (void)insert_into_shard(false, -1, 0, evicted, evicted_n);
                 }
-                if (!evicted.empty()) {
+                if (evicted_n) {
                     tt::ScopedLock il(c.ino_mu);
-                    for (DroppedWatch dw : evicted) ci_rm_watch_locked(c, dw.wd, dw.token);
+                    for (size_t i = 0; i < evicted_n; i++) ci_rm_watch_locked(c, evicted[i].wd, evicted[i].token);
                 }
             }
         }
@@ -3560,11 +3639,19 @@ static const WCHAR *peb_env_nul(const WCHAR *p, const WCHAR *end)
     }
     return NULL;
 }
+static WINAPI __attribute__((noinline, cold)) WCHAR *env_alloc_w_cold(size_t n)
+{
+    return (WCHAR *)malloc(n * sizeof(WCHAR));
+}
+static WINAPI __attribute__((noinline, cold)) void env_free_w_cold(WCHAR *p)
+{
+    free(p);
+}
 /* Look up name in live PEB->ProcessParameters->Environment, in place: the block is scanned on every call, so what the
  * program wrote there itself counts at once (caller holds env_rwlock).
  * Returns true if PEB Environment exists (setting *val_out to malloc'd WCHAR value or NULL if absent). What the block
  * does not say up to where it gets unreadable is absent: tt_env may be out of date. */
-static bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out)
+static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out)
 {
     const WCHAR *p = peb_env_ptr_locked();
     if (!p) return false;
@@ -3585,9 +3672,9 @@ static bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_o
         if (hit) {
             const WCHAR *v = p + nl + 1;
             size_t vl = (size_t)(e - v);
-            WCHAR *out = (sbuf && vl + 1 <= scap) ? sbuf : (WCHAR *)malloc((vl + 1) * sizeof(WCHAR));
+            WCHAR *out = (sbuf && vl + 1 <= scap) ? sbuf : env_alloc_w_cold(vl + 1);
             for (size_t k = 0; out && k < vl; k++) {
-                if (!tt_peek_u16(v + k, &ch)) { if (out != sbuf) free(out); return true; }
+                if (!tt_peek_u16(v + k, &ch)) { if (out != sbuf) env_free_w_cold(out); return true; }
                 out[k] = (WCHAR)ch;
             }
             if (out) out[vl] = 0;
@@ -3608,7 +3695,7 @@ bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
     tt::ScopedFastRdLock rl(env_rwlock);
     return peb_env_get_w_sbo_locked(name, nl, val_out, NULL, 0, NULL);
 }
-static bool env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out)
+static inline WINAPI __attribute__((always_inline)) bool env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out)
 {
     tt::ScopedFastRdLock rl(env_rwlock);
     return peb_env_get_w_sbo_locked(name, nl, val_out, sbuf, scap, len_out);
@@ -3717,20 +3804,47 @@ static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableA(LPCSTR nam
     memcpy(buf, v, n + 1); free(v);
     return n;
 }
-static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noinline, cold)) DWORD get_env_w_long_cold(LPCWSTR name, LPWSTR buf, DWORD size, const void *caller)
+{
+    size_t nlen = tt_wcslen(name);
+    if (nlen > SIZE_MAX / sizeof(WCHAR)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    WCHAR *kheap = (WCHAR *)malloc(nlen * sizeof(WCHAR));
+    if (!kheap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    memcpy(kheap, name, nlen * sizeof(WCHAR));
+    WCHAR vstack[256];
+    WCHAR *w = NULL;
+    size_t vlen = 0;
+    const bool from_peb = env_peb_get_w_sbo(kheap, nlen, vstack, 256, &w, &vlen);
+    free(kheap);
+    if (__builtin_expect(from_peb, 1)) {
+        if (__builtin_expect(tt_debug, 0)) trace_env_w_cold(name, caller, w != NULL);
+    } else {
+        w = env_get_fallback_w_cold(name, caller, &vlen);
+    }
+    if (!w) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    DWORD n = (DWORD)vlen;
+    if (n + 1 > size) { if (w != vstack) free(w); if (buf && size) buf[0] = 0; return n + 1; }
+    if (!buf) { if (w != vstack) free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    memcpy(buf, w, (n + 1) * sizeof(WCHAR));
+    if (w != vstack) free(w);
+    return n;
+}
+static WINAPI TT_NOSP __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR kstack[128], vstack[256];
-    /* Snapshot key before env_rwlock (guest memory may fault): stack fast buffer, dynamic spill for long names. */
-    size_t nlen = tt_wcslen(name);
-    WCHAR *kheap = nlen > 128 ? (WCHAR *)malloc(nlen * sizeof(WCHAR)) : NULL;
-    if (__builtin_expect(nlen > 128 && !kheap, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    WCHAR *kptr = kheap ? kheap : kstack;
-    memcpy(kptr, name, nlen * sizeof(WCHAR));
+    /* Snapshot key before env_rwlock (guest memory may fault): single-pass SBO avoids tt_wcslen + SysV memcpy. */
+    size_t nlen = 0;
+    for (;;) {
+        WCHAR c = name[nlen];
+        if (!c) break;
+        if (__builtin_expect(nlen == 128, 0))
+            return get_env_w_long_cold(name, buf, size, __builtin_return_address(0));
+        kstack[nlen++] = c;
+    }
     WCHAR *w = NULL;
     size_t vlen = 0;
-    const bool from_peb = env_peb_get_w_sbo(kptr, nlen, vstack, 256, &w, &vlen);
-    free(kheap);
+    const bool from_peb = env_peb_get_w_sbo(kstack, nlen, vstack, 256, &w, &vlen);
     if (__builtin_expect(from_peb, 1)) {
         if (__builtin_expect(tt_debug, 0)) trace_env_w_cold(name, __builtin_return_address(0), w != NULL);
     } else {
@@ -3738,10 +3852,14 @@ static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR na
     }
     if (!w) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     DWORD n = (DWORD)vlen;
-    if (n + 1 > size) { if (w != vstack) free(w); if (buf && size) buf[0] = 0; return n + 1; }   /* too small: an empty string (Vista on) */
-    if (!buf) { if (w != vstack) free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(buf, w, (n + 1) * sizeof(WCHAR));
-    if (w != vstack) free(w);
+    if (n + 1 > size) { if (__builtin_expect(w != vstack, 0)) env_free_w_cold(w); if (buf && size) buf[0] = 0; return n + 1; }   /* too small: an empty string (Vista on) */
+    if (!buf) { if (__builtin_expect(w != vstack, 0)) env_free_w_cold(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    for (size_t i = 0; i <= (size_t)n; i++) {
+        WCHAR c = w[i];
+        buf[i] = c;
+        if (!c) break;
+    }
+    if (__builtin_expect(w != vstack, 0)) env_free_w_cold(w);
     return n;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
