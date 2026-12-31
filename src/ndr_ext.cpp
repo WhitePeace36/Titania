@@ -13,6 +13,7 @@
  */
 #include "ndr_engine.h"
 #include "orpc.h"
+#include "util/builtin_api.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
@@ -80,7 +81,7 @@ using namespace ttndr_ext;
 
 namespace {
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+TT_DEFINE_CACHED_API(api)
 
 void raise_rpc(DWORD status)
 {

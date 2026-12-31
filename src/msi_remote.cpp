@@ -26,8 +26,8 @@ extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 namespace msi {
 
-template <class F> static F k32(const char *n) { return api<F>("kernel32", n); }
-template <class F> static F mapi(const char *n) { return api<F>("msi", n); }
+TT_DEFINE_CACHED_DLL_API(k32, "kernel32")
+TT_DEFINE_CACHED_DLL_API(mapi, "msi")
 
 enum : uint32_t {
     OP_CALL = 1, OP_DONE, OP_GET_PROP, OP_SET_PROP, OP_EVAL, OP_DO_ACTION, OP_SEQUENCE, OP_GET_TARGET, OP_SET_TARGET,

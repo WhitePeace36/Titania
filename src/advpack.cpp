@@ -278,9 +278,9 @@ static_assert(sizeof(STATEMGRSTATUS_) == 12, "STATEMGRSTATUS size");
 
 /* ------------------------------------------------------------------ Win32 helpers */
 
-template <class F> F k32(const char *n) { return api<F>("kernel32", n); }
-template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
-template <class F> F sp(const char *n) { return api<F>("setupapi", n); }
+TT_DEFINE_CACHED_DLL_API(k32, "kernel32")
+TT_DEFINE_CACHED_DLL_API(adv, "advapi32")
+TT_DEFINE_CACHED_DLL_API(sp, "setupapi")
 DWORD last_err() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
 
 bool probe_wstr(const WCHAR *s, ustr &out)

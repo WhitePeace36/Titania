@@ -180,8 +180,8 @@ static_assert(offsetof(SP_INF_INFORMATION, VersionData) == 8, "SP_INF_INFORMATIO
 inline const WCHAR *W(const char16_t *s) { return (const WCHAR *)s; }
 void set_error(DWORD e) { tt_set_last_error(e); }
 DWORD last_error() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")(); }
-template <class F> F k32(const char *n) { return api<F>("kernel32", n); }
-template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
+TT_DEFINE_CACHED_DLL_API(k32, "kernel32")
+TT_DEFINE_CACHED_DLL_API(adv, "advapi32")
 
 ustr from_a(const char *s) { return s ? ansi_to_u16(s) : ustr(); }
 bool ieq(const ustr &a, const ustr &b) { return tt_u16_ieq(a, b); }

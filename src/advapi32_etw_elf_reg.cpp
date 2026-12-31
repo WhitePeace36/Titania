@@ -15,6 +15,7 @@
  *      Wow64Win32ApiEntry
  */
 #include "titania.h"
+#include "util/builtin_api.h"
 #include "util/keep_last_error.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
@@ -105,11 +106,7 @@ constexpr ULONG REG_MULTI_SZ_ = 7;
 
 constexpr ULONG MAX_ETW_DATA_DESCS_ = 128; /* [MS-ETW] MAX_EVENT_DATA_DESCRIPTORS (evntprov.h) */
 
-template <typename Fn>
-static Fn lookup_api(const char *dll, const char *name)
-{
-    return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
-}
+TT_DEFINE_CACHED_API(lookup_api)
 
 static NTSTATUS win32_to_ntstatus(DWORD err)
 {

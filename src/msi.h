@@ -10,6 +10,7 @@
 #pragma once
 #include "titania.h"
 #include "cfb.h"
+#include "util/builtin_api.h"
 #include "util/reg_name.h"
 #include "util/fiber_tls.h"
 #include <atomic>
@@ -361,7 +362,7 @@ UINT copy_out_a_rpc(const ustr &s, char *buf, DWORD *len, bool dbl);
 bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = 32768);
 bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768);
 
-template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+TT_DEFINE_CACHED_API(api)
 
 struct Package;
 /* MsiFormatRecord: [property], [#file], [!file], [$component], [%env], [\x], [~], {groups}; pkg may be null */

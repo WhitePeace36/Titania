@@ -13,9 +13,8 @@ typedef DWORD COLORREF;
 
 namespace tt_ui {
 
-template <class F> inline F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 /* a cached pointer to a builtin export: UI(dll, name, type) declares name_ */
-#define UI(dll, n, ...) using n##_t = __VA_ARGS__; static n##_t n##_ = nullptr; if (!n##_) n##_ = tt_ui::api<n##_t>(dll, #n)
+#define UI(dll, n, ...) using n##_t = __VA_ARGS__; static void *n##_slot_; void *n##_raw_ = __atomic_load_n(&n##_slot_, __ATOMIC_RELAXED); [[maybe_unused]] n##_t n##_ = (n##_t)(__builtin_expect(n##_raw_ != nullptr, 1) ? n##_raw_ : tt_builtin_lookup_slot(&n##_slot_, dll, #n))
 
 #define UI_LOWORD(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
 #define UI_HIWORD(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))

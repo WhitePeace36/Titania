@@ -27,6 +27,7 @@
 #include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/builtin_api.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -86,7 +87,7 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 
 namespace {
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+TT_DEFINE_CACHED_API(api)
 
 constexpr ULONG RPC_S_ASYNC_CALL_PENDING_ = 997;
 constexpr ULONG RPC_S_CALL_CANCELLED_ = 1818;

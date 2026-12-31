@@ -27,6 +27,7 @@
  */
 #include "titania.h"
 #include "util/box_vec.h"
+#include "util/builtin_api.h"
 #include "util/call_refs.h"
 #include <set>
 #include "util/rwlock.h"
@@ -124,10 +125,7 @@ TT_GUID(IID_IComCatalog_,                0x000001E0, 0x0000, 0x0000, 0xC0, 0x00,
 TT_GUID(IID_IComCatalogSCM_,             0x000001FD, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_TT_DeactivationCookie_,      0x7C9A4E21, 0x3F82, 0x4B6A, 0x9E, 0x11, 0x2D, 0x5F, 0x8A, 0x43, 0xC1, 0x09);
 
-template <class F> inline F cb_api(const char *dll, const char *n)
-{
-    return (F)tt_builtin_lookup(dll, n);
-}
+TT_DEFINE_CACHED_API(cb_api)
 
 /* Fault-safe page-walking probes for COM interface methods callable by BOTH guest code
  * and internal host callers (non-clamped via tt_mem_readable/tt_mem_writable, matching util/guest_probe.h). */

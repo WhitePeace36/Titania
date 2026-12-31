@@ -23,6 +23,7 @@
  *      InternalRegisterWindowPropInterface, InternalSetOleThunkWowPtr
  */
 #include "titania.h"
+#include "util/builtin_api.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
@@ -100,10 +101,7 @@ TT_GUID(IID_IMarshal_,      0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 
 TT_GUID(IID_IStdIdentity_,  0x0000001B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_StdMarshal_,  0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
-template <class F> inline F cb_api(const char *dll, const char *n)
-{
-    return (F)tt_builtin_lookup(dll, n);
-}
+TT_DEFINE_CACHED_API(cb_api)
 
 /* Fault-safe page-walking probes for COM interface methods callable by BOTH guest code
  * and internal host callers (non-clamped via tt_mem_readable/tt_mem_writable, matching util/guest_probe.h). */

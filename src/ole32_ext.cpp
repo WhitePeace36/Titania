@@ -21,6 +21,7 @@
 #include "orpc.h"
 #include "ndr.h"
 #include "util/base64.h"
+#include "util/builtin_api.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
@@ -266,7 +267,7 @@ struct IMarshal_e : tt::IUnknown {
     virtual HRESULT WINAPI DisconnectObject(DWORD reserved) = 0;
 };
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+TT_DEFINE_CACHED_API(api)
 
 static void *guest_copy_alloc(const void *src, size_t n)
 {

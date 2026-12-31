@@ -84,9 +84,9 @@ struct LogState {
 pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 LogState g_log;
 
-template <class F> F k32(const char *n) { return api<F>("kernel32", n); }
-template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
-template <class F> F sp(const char *n) { return api<F>("setupapi", n); }
+TT_DEFINE_CACHED_DLL_API(k32, "kernel32")
+TT_DEFINE_CACHED_DLL_API(adv, "advapi32")
+TT_DEFINE_CACHED_DLL_API(sp, "setupapi")
 
 bool probe_wstr(const WCHAR *s, ustr &out)
 {

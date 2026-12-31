@@ -13,6 +13,7 @@
  *    InternalTlsAllocData, InternalIsProcessInitialized, InternalCoStdMarshalObject, InternalIrot*)
  */
 #include "titania.h"
+#include "util/builtin_api.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
@@ -40,7 +41,7 @@ void tt_ole_tls_cleanup(void *tls); /* misc.cpp */
 
 namespace {
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+TT_DEFINE_CACHED_API(api)
 
 /* Must match src/session.cpp's hstr layout identically */
 struct hstr_ {

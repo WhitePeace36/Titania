@@ -4,6 +4,7 @@
  */
 #include "crypt_int.h"
 #include "http.h"
+#include "util/builtin_api.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/filetime.h"
@@ -38,7 +39,7 @@ using namespace cr;
 
 namespace {
 
-template <class F> inline F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+TT_DEFINE_CACHED_API(api)
 
 constexpr DWORD CERT_SYS_STORE_RELOCATE_FLAG_   = 0x80000000u;
 constexpr DWORD CERT_SYS_STORE_LOC_MASK_        = 0x00FF0000u;
