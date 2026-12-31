@@ -6242,10 +6242,19 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             cache_registered = true;
         }
     }
-    ~CreateTypeLib2Impl()
+    ~CreateTypeLib2Impl() { pthread_mutex_destroy(&lock); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        if (cache_registered) tt_typelib_ctl_unregister(this);
-        for (auto *t : types) {
+        auto *self = static_cast<CreateTypeLib2Impl *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (self->cache_registered) {
+            self->cache_registered = false;
+            tt_typelib_ctl_unregister(self);
+        }
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->types.empty()) {
+            auto *t = self->types.back();
+            self->types.pop_back();
             {
                 tt::ScopedLock tl(t->lock);
                 t->owner = nullptr;
@@ -6253,10 +6262,17 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             }
             t->disown();
         }
-        custdata.clear();
-        for (auto &ie : imp_entries) tt::com_release_safe(ie.ti);
-        pthread_mutex_destroy(&lock);
+        self->custdata.clear();
+        while (!self->imp_entries.empty()) {
+            auto *ti = self->imp_entries.back().ti;
+            self->imp_entries.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (ti) tt::com_release_safe(ti);
+        }
+        retry.end();
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(CreateTypeLib2Impl *self) { destroy(self); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -6286,7 +6302,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI CreateTypeInfo(WCHAR *szName, int tkind, ICreateTypeInfo_ **ppCTInfo) override

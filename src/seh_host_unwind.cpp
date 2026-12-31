@@ -415,11 +415,18 @@ void tt_undo_thread_ended(tt_thread *t)
     const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();   /* (glibc: pthread_t is the thread pointer) */
     auto &undos = *(tt_undo_list *)((intptr_t)&tt_undos + there);
     auto &pins = *(tt_pin_list *)((intptr_t)&tt_pins + there);
+    auto &fiber_tls = *(tt_fiber_tls **)((intptr_t)&tt_cur_fiber_tls + there);
     if (!undos.cap || undos.top == undos.e) return;
     tt_nosuspend_enter();
-    if (!self) std::swap(tt_pins, pins);
+    if (!self) {
+        std::swap(tt_pins, pins);
+        std::swap(tt_cur_fiber_tls, fiber_tls);
+    }
     run_at_end(undos);
-    if (!self) std::swap(tt_pins, pins);
+    if (!self) {
+        std::swap(tt_cur_fiber_tls, fiber_tls);
+        std::swap(tt_pins, pins);
+    }
     tt_nosuspend_leave();
 }
 static void free_at_thread_end()

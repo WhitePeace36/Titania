@@ -6785,28 +6785,47 @@ public:
     explicit BindProtocolObj(InternetSession *sess) : sess_(sess) {}
     ~BindProtocolObj()
     {
-        /* Detach filter_shim_ FIRST while refs_ is still 0 so no concurrent caller can pin this,
-         * then pin refcount above try_pin()'s ceiling so teardown Release() calls never re-enter delete. */
-        if (filter_shim_) filter_shim_->detach();
-        __atomic_store_n(&refs_, 0x40000000L, __ATOMIC_RELEASE);
-        filter_proto_.reset();
-        filter_sink_.reset();
-        if (filter_shim_) { filter_shim_->Release(); filter_shim_ = nullptr; }
-        inner_.reset();
-        inner_unk_.reset();
-        outer_sink_.reset();
-        outer_bi_.reset();
-        redirect_cb_.reset();
         for (PROTOCOLDATA_um *c : switch_copies_) tt_heap_free(c);
         switch_copies_.clear();
         pthread_cond_destroy(&cont_cv_);
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<BindProtocolObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        /* Detach filter_shim_ FIRST while refs_ is still 0 so no concurrent caller can pin this,
+         * then pin refcount above try_pin()'s ceiling so teardown Release() calls never re-enter destroy. */
+        if (self->filter_shim_) self->filter_shim_->detach();
+        __atomic_store_n(&self->refs_, 0x40000000L, __ATOMIC_RELEASE);
+        tt::UnwindUndo retry(self, destroy, false, true);
+        auto drop_slot = [](auto &slot) {
+            if (auto *n = slot.take_node()) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                n->release();
+            }
+        };
+        drop_slot(self->filter_proto_);
+        drop_slot(self->filter_sink_);
+        if (auto *fs = self->filter_shim_) {
+            self->filter_shim_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            fs->Release();
+        }
+        drop_slot(self->inner_);
+        drop_slot(self->inner_unk_);
+        drop_slot(self->outer_sink_);
+        drop_slot(self->outer_bi_);
+        drop_slot(self->redirect_cb_);
+        retry.end();
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(BindProtocolObj *self) { destroy(self); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

@@ -37,19 +37,46 @@ static_assert(sizeof(poll_params) == 16 && sizeof(poll_sock) == sizeof(ULONG_PTR
 constexpr NTSTATUS STATUS_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
 struct afd_nt_req_retire { tt_nt_req *q; afd_nt_req_retire *next; };
 afd_nt_req_retire *g_afd_nt_req_retired = nullptr;
+void afd_nt_req_drain(void);
+TT_RETIRE_DRAIN_HOOK(g_afd_nt_req_drain_hook, afd_nt_req_drain)
+void afd_nt_req_repush(void *p)
+{
+    auto *list = static_cast<afd_nt_req_retire *>(p);
+    if (!list) return;
+    afd_nt_req_retire *tail = list;
+    while (tail->next) tail = tail->next;
+    afd_nt_req_retire *h = __atomic_load_n(&g_afd_nt_req_retired, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_afd_nt_req_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_afd_nt_req_drain_hook);
+}
 void afd_nt_req_drain(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_afd_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    afd_nt_req_retire *list = __atomic_exchange_n(&g_afd_nt_req_retired, (afd_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        afd_nt_req_retire *nx = list->next;
-        tt_nt_req_unpin(list->q);
-        delete list;
-        list = nx;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_afd_nt_req_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, afd_nt_req_repush, /*at_end=*/true);
+    afd_nt_req_retire *list = nullptr;
+    {
+        tt::NoSuspend ns;
+        list = __atomic_exchange_n(&g_afd_nt_req_retired, (afd_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        afd_nt_req_retire *cur = list;
+        {
+            tt::NoSuspend ns;
+            list = cur->next;
+            repush.held(list);
+            cur->next = nullptr;
+        }
+        tt_nt_req_unpin(cur->q);
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_afd_nt_req_drain_hook, afd_nt_req_drain)
 void afd_nt_req_at_end(void *p)
 {
     auto *n = (afd_nt_req_retire *)p;
@@ -643,19 +670,45 @@ static void afd_retire_probe_batch(afd_probe_batch *b)
     while (!__atomic_compare_exchange_n(&g_retired_afd_probes, &head, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_afd_probe_drain_hook);
 }
+static void afd_probe_repush(void *p)
+{
+    auto *list = static_cast<afd_probe_batch *>(p);
+    if (!list) return;
+    afd_probe_batch *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    afd_probe_batch *head = __atomic_load_n(&g_retired_afd_probes, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_afd_probes, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_afd_probe_drain_hook);
+}
 static void afd_drain_retired_probes()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_afd_probes, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    afd_probe_batch *list = __atomic_exchange_n(&g_retired_afd_probes, (afd_probe_batch *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        afd_probe_batch *next = list->next_retired;
-        ULONG n = __atomic_load_n(&list->probed, __ATOMIC_ACQUIRE);
-        for (ULONG i = 0; i < n; i++)
-            if (list->items[i].o) tt_object_release(list->items[i].o);
-        afd_probe_free(list);
-        list = next;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_afd_probe_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, afd_probe_repush, /*at_end=*/true);
+    afd_probe_batch *list = nullptr;
+    {
+        tt::NoSuspend ns;
+        list = __atomic_exchange_n(&g_retired_afd_probes, (afd_probe_batch *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        afd_probe_batch *cur = list;
+        {
+            tt::NoSuspend ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        ULONG n = __atomic_load_n(&cur->probed, __ATOMIC_ACQUIRE);
+        for (ULONG i = 0; i < n; i++)
+            if (cur->items[i].o) tt_object_release(cur->items[i].o);
+        afd_probe_free(cur);
+    }
+    repush.end();
 }
 static void afd_probe_undo(void *p)
 {

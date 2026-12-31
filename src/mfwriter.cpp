@@ -238,12 +238,34 @@ class Writer;
 /* a stream sink's events, for the writer while it lives */
 class SinkEvents final : public tt::Com<SinkEvents, IMFAsyncCallback_> {
 public:
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     Writer *w_;
     IMFStreamSink_ *sink_;
     DWORD index_;
     SinkEvents(Writer *w, IMFStreamSink_ *s, DWORD i) : w_(w), sink_(s), index_(i) { s->AddRef(); }
-    ~SinkEvents() { sink_->Release(); pthread_mutex_destroy(&lock_); }
+    ~SinkEvents() { pthread_mutex_destroy(&lock_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<SinkEvents *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (auto *s = self->sink_) {
+            self->sink_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo retry(self, destroy, false, true);
+            tt::com_release_safe(s);
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(SinkEvents *self) { destroy(self); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
+    }
     void detach() { tt::ScopedLock l(lock_); w_ = nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }

@@ -3529,13 +3529,43 @@ static void thread_create_sd_kill_locked(tt_object *o)
         __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
 }
 static tt_retire_obj_node *g_thread_create_sd_retired;
+static void thread_create_sd_drain(void);
+TT_RETIRE_DRAIN_HOOK(g_thread_create_sd_drain_hook, thread_create_sd_drain)
+static void thread_create_sd_repush(void *p)
+{
+    auto *list = static_cast<tt_retire_obj_node *>(p);
+    if (!list) return;
+    tt_retire_obj_node *tail = list;
+    while (tail->next) tail = tail->next;
+    tt_retire_obj_node *head = __atomic_load_n(&g_thread_create_sd_retired, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_thread_create_sd_retired, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_thread_create_sd_drain_hook);
+}
 static void thread_create_sd_drain(void)
 {
-    tt_retire_obj_node *list = __atomic_exchange_n(&g_thread_create_sd_retired, (tt_retire_obj_node *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(!__atomic_load_n(&g_thread_create_sd_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_thread_create_sd_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, thread_create_sd_repush, /*at_end=*/true);
+    tt_retire_obj_node *list = nullptr;
+    {
+        tt_nosuspend_enter();
+        list = __atomic_exchange_n(&g_thread_create_sd_retired, (tt_retire_obj_node *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+        tt_nosuspend_leave();
+    }
     while (list) {
         tt_retire_obj_node *rn = list;
-        list = rn->next;
-        rn->next = nullptr;
+        {
+            tt_nosuspend_enter();
+            list = rn->next;
+            repush.held(list);
+            rn->next = nullptr;
+            tt_nosuspend_leave();
+        }
         tt_object *o = __atomic_load_n(&rn->obj, __ATOMIC_ACQUIRE);
         if (o) {
             thread_create_sd_kill_locked(o);
@@ -3543,8 +3573,8 @@ static void thread_create_sd_drain(void)
         }
         tt_retire_obj_free(rn);
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_thread_create_sd_drain_hook, thread_create_sd_drain)
 /* at_end=true UnwindUndo: runs under tt_nosuspend >= 1 (tt_undo_take), so strictly lock-free/alloc-free retire. */
 static void thread_create_sd_unwind(void *p)
 {

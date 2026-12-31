@@ -1309,18 +1309,25 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
     tt::IUnknown *change_handler_ = nullptr;
     tt::IUnknown *int_change_handler_ = nullptr;
 
-    ~UIAnimationVariableImpl()
+    ~UIAnimationVariableImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        pthread_mutex_lock(&g_uianim_live_mu);
-        g_live_uianim_vars.erase(static_cast<const void *>(static_cast<IUIAnimationVariable_ *>(this)));
-        g_live_uianim_vars.erase(static_cast<const void *>(static_cast<IUIAnimationVariable2_ *>(&var2_)));
-        pthread_mutex_unlock(&g_uianim_live_mu);
-        if (tag_box_) tag_box_->unpin();
-        if (cur_sb_box_) cur_sb_box_->unpin();
-        if (change_handler_) guest_release(change_handler_);
-        if (int_change_handler_) guest_release(int_change_handler_);
-        pthread_mutex_destroy(&mu_);
+        auto *self = static_cast<UIAnimationVariableImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        {
+            tt::ScopedLock l(g_uianim_live_mu);
+            g_live_uianim_vars.erase(static_cast<const void *>(static_cast<IUIAnimationVariable_ *>(self)));
+            g_live_uianim_vars.erase(static_cast<const void *>(static_cast<IUIAnimationVariable2_ *>(&self->var2_)));
+        }
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *b = self->tag_box_) { self->tag_box_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->unpin(); }
+        if (auto *b = self->cur_sb_box_) { self->cur_sb_box_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->unpin(); }
+        if (auto *h = self->change_handler_) { self->change_handler_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); guest_release(h); }
+        if (auto *h = self->int_change_handler_) { self->int_change_handler_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); guest_release(h); }
+        retry.end();
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(UIAnimationVariableImpl *self) { destroy(self); }
 
     double clamp_idx_locked(double v, size_t idx) const
     {
@@ -1456,7 +1463,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
 
@@ -1764,16 +1771,24 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
     bool has_tag_ = false;
     tt::IUnknown *event_handler_ = nullptr;
 
-    ~UIAnimationStoryboardImpl()
+    ~UIAnimationStoryboardImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        for (auto &e : entries_) {
-            if (e.var) e.var->Release();
-            if (e.trans) e.trans->Release();
+        auto *self = static_cast<UIAnimationStoryboardImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
+        while (!self->entries_.empty()) {
+            auto &e = self->entries_.back();
+            if (auto *v = e.var) { e.var = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); v->Release(); }
+            if (auto *tr = e.trans) { e.trans = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tr->Release(); }
+            self->entries_.pop_back();
         }
-        if (tag_box_) tag_box_->unpin();
-        if (event_handler_) guest_release(event_handler_);
-        pthread_mutex_destroy(&mu_);
+        if (auto *b = self->tag_box_) { self->tag_box_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->unpin(); }
+        if (auto *h = self->event_handler_) { self->event_handler_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); guest_release(h); }
+        retry.end();
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(UIAnimationStoryboardImpl *self) { destroy(self); }
 
     double keyframe_time_locked(UI_ANIMATION_KEYFRAME_ kf) const
     {
@@ -1807,7 +1822,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
 
@@ -9741,14 +9756,20 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         pthread_mutex_unlock(&mu_);
     }
 
-    ~AutoCompleteImpl()
+    ~AutoCompleteImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        detach_subclass();
-        if (ac_box_) ac_box_->unpin();
-        if (enum_box_) enum_box_->unpin();
-        if (acl_) guest_release(acl_);
-        pthread_mutex_destroy(&mu_);
+        auto *self = static_cast<AutoCompleteImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->detach_subclass();
+        tt::UnwindUndo retry(self, destroy, false, true);
+        if (auto *b = self->ac_box_) { self->ac_box_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->unpin(); }
+        if (auto *b = self->enum_box_) { self->enum_box_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); b->unpin(); }
+        if (auto *a = self->acl_) { self->acl_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); guest_release(a); }
+        retry.end();
+        delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(AutoCompleteImpl *self) { destroy(self); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -9845,7 +9866,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI Init(HWND hwndEdit, tt::IUnknown *punkACL, const WCHAR *regPath, const WCHAR *quick) override
     {
         if (!hwndEdit || !punkACL) return E_INVALIDARG;

@@ -3475,6 +3475,17 @@ struct file_nt_req_retire { tt_nt_req *q; file_nt_req_retire *next; };
 static file_nt_req_retire *g_file_nt_req_retired = nullptr;
 static void file_nt_req_drain(void);
 TT_RETIRE_DRAIN_HOOK(g_file_nt_req_drain_hook, file_nt_req_drain)
+static void file_nt_req_repush(void *p)
+{
+    auto *list = static_cast<file_nt_req_retire *>(p);
+    if (!list) return;
+    file_nt_req_retire *tail = list;
+    while (tail->next) tail = tail->next;
+    file_nt_req_retire *h = __atomic_load_n(&g_file_nt_req_retired, __ATOMIC_RELAXED);
+    do { tail->next = h; }
+    while (!__atomic_compare_exchange_n(&g_file_nt_req_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_file_nt_req_drain_hook);
+}
 static void file_nt_req_drain(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_file_nt_req_retired, __ATOMIC_ACQUIRE), 1)) return;
@@ -3482,13 +3493,25 @@ static void file_nt_req_drain(void)
         tt_retire_drain_mark(&g_file_nt_req_drain_hook);
         return;
     }
-    file_nt_req_retire *list = __atomic_exchange_n(&g_file_nt_req_retired, (file_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        file_nt_req_retire *nx = list->next;
-        tt_nt_req_unpin(list->q);
-        delete list;
-        list = nx;
+    tt::UnwindUndo repush(nullptr, file_nt_req_repush, /*at_end=*/true);
+    file_nt_req_retire *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_file_nt_req_retired, (file_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
+    while (list) {
+        file_nt_req_retire *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            repush.held(list);
+            cur->next = nullptr;
+        }
+        tt_nt_req_unpin(cur->q);
+        delete cur;
+    }
+    repush.end();
 }
 static void file_nt_req_at_end(void *p)
 {

@@ -687,7 +687,19 @@ struct Export {
     int32_t holds;                   /* calls and QueryInterfaces in flight (each also counts in total) */
     bool disconnected, released;     /* its apartment ended: out of the maps; its interfaces were released */
 };
-struct ExpPinner { Export *e; pthread_t thread; pid_t tid; };   /* tid 0: a host thread, which nobody terminates */
+struct ExpPinner { Export *e; uintptr_t fiber_id; };
+static tt::FiberVal<uintptr_t> exp_fiber_id;
+static uintptr_t exp_fiber_seq = 0;
+static inline uintptr_t exp_owner_id()
+{
+    uintptr_t id = exp_fiber_id.get();
+    if (!id) {
+        id = __atomic_add_fetch(&exp_fiber_seq, 1u, __ATOMIC_RELAXED);
+        if (!id) id = __atomic_add_fetch(&exp_fiber_seq, 1u, __ATOMIC_RELAXED);
+        if (!exp_fiber_id.set(id)) return 0;
+    }
+    return id;
+}
 pthread_mutex_t exp_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t exp_cv = PTHREAD_COND_INITIALIZER;
 std::vector<ExpPinner> exp_pinners;
@@ -710,16 +722,47 @@ static bool orpc_hash_insert_oom_ok(const C &c) noexcept
 {
     return tt::try_hash_insert_probe(c);
 }
-struct ExpPinTok { Export *e; pthread_t thread; ExpPinTok *next_retired = nullptr; };
+struct ExpPinTok { Export *e; uintptr_t fiber_id; ExpPinTok *next_retired = nullptr; };
 static ExpPinTok *g_exp_pin_retired = nullptr;
+static void drain_retired_exp_pins(void);
+TT_RETIRE_DRAIN_HOOK(g_orpc_exp_pin_drain_hook, drain_retired_exp_pins)
+static void repush_retired_exp_pins(void *p)
+{
+    auto *list = static_cast<ExpPinTok *>(p);
+    if (!list) return;
+    ExpPinTok *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    ExpPinTok *h = __atomic_load_n(&g_exp_pin_retired, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_exp_pin_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_orpc_exp_pin_drain_hook);
+}
 static void drain_retired_exp_pins(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_exp_pin_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
-    ExpPinTok *list = __atomic_exchange_n(&g_exp_pin_retired, (ExpPinTok *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { ExpPinTok *nx = list->next_retired; delete list; list = nx; }
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_orpc_exp_pin_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_exp_pins, /*at_end=*/true);
+    ExpPinTok *list = nullptr;
+    {
+        tt::NoSuspend ns;
+        list = __atomic_exchange_n(&g_exp_pin_retired, (ExpPinTok *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        ExpPinTok *cur = list;
+        {
+            tt::NoSuspend ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_orpc_exp_pin_drain_hook, drain_retired_exp_pins)
 static void retire_exp_pin(ExpPinTok *tok)
 {
     ExpPinTok *h = __atomic_load_n(&g_exp_pin_retired, __ATOMIC_RELAXED);
@@ -728,11 +771,16 @@ static void retire_exp_pin(ExpPinTok *tok)
     tt_retire_drain_mark(&g_orpc_exp_pin_drain_hook);
 }
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
-void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
-void unpin_export_locked(Export *e, pthread_t self)
+bool pin_export_locked(Export *e, uintptr_t fiber_id)
+{
+    if (!tt::try_vec_grow(exp_pinners, exp_pinners.size() + 1)) return false;
+    exp_pinners.push_back({ e, fiber_id });
+    return true;
+}
+void unpin_export_locked(Export *e, uintptr_t fiber_id)
 {
     for (size_t i = 0; i < exp_pinners.size(); i++) {
-        if (exp_pinners[i].e == e && pthread_equal(exp_pinners[i].thread, self)) {
+        if (exp_pinners[i].e == e && exp_pinners[i].fiber_id == fiber_id) {
             exp_pinners[i] = exp_pinners.back();
             exp_pinners.pop_back();
             break;
@@ -747,7 +795,7 @@ static void unpin_export_unwind(void *p)
     {
         tt::PlainLock l(exp_lock);
         for (size_t i = 0; i < exp_pinners.size(); i++) {
-            if (exp_pinners[i].e == tok->e && pthread_equal(exp_pinners[i].thread, tok->thread)) {
+            if (exp_pinners[i].e == tok->e && exp_pinners[i].fiber_id == tok->fiber_id) {
                 exp_pinners[i] = exp_pinners.back();
                 exp_pinners.pop_back();
                 pthread_cond_broadcast(&exp_cv);
@@ -758,11 +806,17 @@ static void unpin_export_unwind(void *p)
     retire_exp_pin(tok);
 }
 
-int32_t &refs_of(Export *e, DWORD pid)
+int32_t *find_refs_of(Export *e, DWORD pid)
 {
-    for (auto &r : e->refs) if (r.first == pid) return r.second;
+    for (auto &r : e->refs) if (r.first == pid) return &r.second;
+    return nullptr;
+}
+int32_t *refs_of_try(Export *e, DWORD pid)
+{
+    if (int32_t *p = find_refs_of(e, pid)) return p;
+    if (!tt::try_vec_grow(e->refs, e->refs.size() + 1)) return nullptr;
     e->refs.push_back({ pid, 0 });
-    return e->refs.back().second;
+    return &e->refs.back().second;
 }
 void release_thunk(void *arg) { tt::AppCall app; static_cast<tt::IUnknown *>(arg)->Release(); }
 void disconnect_thunk(void *arg)
@@ -834,14 +888,20 @@ void unhold_locked(Export *e, tt::ScopedLock &lk)
 static constexpr DWORD TABLE_BUCKET = 0xFFFFFFFFu;   /* REF_TABLE marshal refs (isolated from bucket 0 M_CLAIM) */
 void watch_client(DWORD pid);
 /* count n references of pid (negative: release); exp_lock held, dropped */
-void adjust_locked(Export *e, tt::ScopedLock &lk, DWORD pid, int32_t n, bool sync_drop = false)
+bool adjust_locked(Export *e, tt::ScopedLock &lk, DWORD pid, int32_t n, bool sync_drop = false)
 {
-    int32_t &r = refs_of(e, pid);
+    int32_t *rp = n > 0 ? refs_of_try(e, pid) : find_refs_of(e, pid);
+    if (!rp) {
+        lk.unlock();
+        return n <= 0;
+    }
+    int32_t &r = *rp;
     if (n < 0 && r < -n) n = -r;   /* a client never releases more than it held */
     r += n; e->total += n;
-    if (e->total <= 0) { unexport_locked(e, lk, sync_drop); return; }
+    if (e->total <= 0) { unexport_locked(e, lk, sync_drop); return true; }
     lk.unlock();
     if (n > 0 && pid) watch_client(pid);
+    return true;
 }
 Export *find_export_locked(uint64_t oid)
 {
@@ -855,8 +915,9 @@ Export *find_export_locked(uint64_t oid)
 bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true)
 {
     tt::IUnknown *id = nullptr;
-    bool upgrade_ec = false, already_ok = false;
-    pthread_t self = pthread_self();
+    bool upgrade_ec = false, already_ok = false, oom = false;
+    uintptr_t self = exp_owner_id();
+    if (!self) { *hr = E_OUTOFMEMORY; return false; }
     ExpPinTok *pin_tok = new (std::nothrow) ExpPinTok{ e, self, nullptr };
     if (!pin_tok) { *hr = E_OUTOFMEMORY; return false; }
     tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
@@ -866,23 +927,26 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
             if (x->iid == iid) {
                 if (!extconn || x->extconn) { already_ok = true; break; }
                 if (e->disconnected || !e->identity) break;
+                if (!pin_export_locked(e, self)) { oom = true; break; }
                 id = e->identity;
-                pin_export_locked(e, self);
                 pin_undo.held(pin_tok);
                 upgrade_ec = true;
                 break;
             }
         }
-        if (!already_ok && !upgrade_ec && !e->disconnected && e->identity) {
-            id = e->identity;   /* pinned against apartment_ended releasing it while AddRef runs unlocked */
-            pin_export_locked(e, self);
-            pin_undo.held(pin_tok);
+        if (!already_ok && !upgrade_ec && !oom && !e->disconnected && e->identity) {
+            if (pin_export_locked(e, self)) {
+                id = e->identity;   /* pinned against apartment_ended releasing it while AddRef runs unlocked */
+                pin_undo.held(pin_tok);
+            } else {
+                oom = true;
+            }
         }
     }
     if (!id) {
         delete pin_tok;
         if (already_ok) return true;
-        *hr = RPC_E_DISCONNECTED_;
+        *hr = oom ? E_OUTOFMEMORY : RPC_E_DISCONNECTED_;
         return false;
     }
     { tt::AppCall app; id->AddRef(); }
@@ -965,7 +1029,7 @@ void client_died(DWORD pid)
         Export *hit = nullptr;
         if (exports) for (auto &kv : *exports) for (auto &r : kv.second->refs) if (r.first == pid && r.second > 0) hit = kv.second;
         if (!hit) return;
-        adjust_locked(hit, lk, pid, -refs_of(hit, pid));
+        if (int32_t *rp = find_refs_of(hit, pid)) adjust_locked(hit, lk, pid, -*rp);
     }
 }
 typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
@@ -1968,19 +2032,24 @@ void exec_call(void *arg)
     if (d->ps) { exec_ndr(j); return; }
     if (j.idx >= d->nmethods || j.idx < 3 || !d->m[j.idx].ok) { j.st = RPC_S_PROCNUM_OUT_OF_RANGE_; return; }
     tt::IUnknown *call_itf = nullptr;
-    pthread_t self_thr = pthread_self();
+    uintptr_t self_thr = exp_owner_id();
+    if (!self_thr) { j.st = E_OUTOFMEMORY; return; }
     ExpPinTok *pin_tok = new (std::nothrow) ExpPinTok{ j.e, self_thr, nullptr };
     if (!pin_tok) { j.st = E_OUTOFMEMORY; return; }
+    bool pin_oom = false;
     tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(exp_lock);
         if (!j.e->disconnected && j.x->itf) {
-            call_itf = j.x->itf;
-            pin_export_locked(j.e, self_thr);
-            pin_undo.held(pin_tok);
+            if (pin_export_locked(j.e, self_thr)) {
+                call_itf = j.x->itf;
+                pin_undo.held(pin_tok);
+            } else {
+                pin_oom = true;
+            }
         }
     }
-    if (!call_itf) { delete pin_tok; j.st = RPC_E_DISCONNECTED_; return; }
+    if (!call_itf) { delete pin_tok; j.st = pin_oom ? E_OUTOFMEMORY : RPC_E_DISCONNECTED_; return; }
     if (!tt_probe_com_slots(call_itf, { 1, 2, j.idx }, false)) {
         {
             tt::ScopedLock l(exp_lock);
@@ -2438,17 +2507,28 @@ void exec_ndr(CallJob &j)
     /* references of the call's own: pinned under exp_lock, AddRef'd unlocked (apartment_ended waits for pins) */
     tt::IUnknown *stub = nullptr, *itf = nullptr;
     bool disconnect_stub = false;
-    pthread_t self = pthread_self();
+    uintptr_t self = exp_owner_id();
+    if (!self) { j.st = E_OUTOFMEMORY; return; }
     {
         ExpPinTok *pin_tok = new (std::nothrow) ExpPinTok{ j.e, self, nullptr };
         if (!pin_tok) { j.st = E_OUTOFMEMORY; return; }
+        bool pin_oom = false;
         tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(exp_lock);
             stub = x->stub;
             itf = stub ? nullptr : x->itf;
-            if (stub || itf) { pin_export_locked(j.e, self); pin_undo.held(pin_tok); }
+            if (stub || itf) {
+                if (pin_export_locked(j.e, self)) {
+                    pin_undo.held(pin_tok);
+                } else {
+                    stub = nullptr;
+                    itf = nullptr;
+                    pin_oom = true;
+                }
+            }
         }
+        if (pin_oom) { delete pin_tok; j.st = E_OUTOFMEMORY; return; }
         if (stub) {
             if (!tt_probe_com_slots(stub, { 1, 2, 5 }, false)) {
                 { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_undo.end(); }
@@ -2503,18 +2583,28 @@ void exec_ndr(CallJob &j)
         bool release_extra = false;
         ExpPinTok *ex_tok = new (std::nothrow) ExpPinTok{ j.e, self, nullptr };
         if (!ex_tok) { safe_release(s); safe_disconnect(s); safe_release(s); j.st = E_OUTOFMEMORY; return; }
+        bool ex_oom = false;
         tt::UnwindUndo ex_pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(exp_lock);
             if (!x->stub && x->itf && !j.e->disconnected) {
                 x->stub = s;   /* export takes one ref, we keep the other */
             } else if (x->stub) {
-                existing = x->stub;
-                pin_export_locked(j.e, self);
-                ex_pin_undo.held(ex_tok);
+                if (pin_export_locked(j.e, self)) {
+                    existing = x->stub;
+                    ex_pin_undo.held(ex_tok);
+                } else {
+                    ex_oom = true;
+                }
             } else {
                 release_extra = true;
             }
+        }
+        if (ex_oom) {
+            delete ex_tok;
+            safe_release(s); safe_disconnect(s); safe_release(s);
+            j.st = E_OUTOFMEMORY;
+            return;
         }
         if (existing) {
             tt::CallRefs crefs;
@@ -2731,11 +2821,16 @@ void serve(Conn &c, DWORD client)
                 Export *e = find_export_locked(h.oid);
                 if (!e) { st = CO_E_OBJNOTCONNECTED_; }
                 else if (h.type == M_CLAIM) {
-                    int32_t &u = refs_of(e, 0);
-                    if (u <= 0) { st = CO_E_OBJNOTCONNECTED_; }
-                    else { u--; refs_of(e, client)++; lk.unlock(); watch_client(client); }
+                    int32_t *up = find_refs_of(e, 0);
+                    if (!up || *up <= 0) { st = CO_E_OBJNOTCONNECTED_; }
+                    else if (int32_t *cp = refs_of_try(e, client)) {
+                        (*cp)++;
+                        (*find_refs_of(e, 0))--;
+                        lk.unlock();
+                        watch_client(client);
+                    } else { st = E_OUTOFMEMORY; }
                 } else if (!h.aux || h.aux > 65535 || e->total > INT32_MAX - 65536) { st = E_INVALIDARG; }
-                else adjust_locked(e, lk, h.method, (int32_t)h.aux);
+                else if (!adjust_locked(e, lk, h.method, (int32_t)h.aux)) st = E_OUTOFMEMORY;
             }
             if (!send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st)) return;
             break;
@@ -2873,7 +2968,8 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
                 out->flags = table ? REF_TABLE : REF_UNCLAIMED;
                 if (table) bucket = TABLE_BUCKET;
             }
-            refs_of(e, bucket)++; e->total++;
+            if (int32_t *rp = refs_of_try(e, bucket)) { (*rp)++; e->total++; }
+            else { hr = E_OUTOFMEMORY; ok = false; }
         } else if (ok) hr = RPC_E_DISCONNECTED_;
         hold_undo.end();
         unhold_locked(e, lk);
@@ -2920,9 +3016,9 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
             if (e->apt == cur_apt) {
                 unclaimed = (ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER));
                 if (unclaimed) {
-                    int32_t &u = refs_of(e, 0);
-                    if (u <= 0) return CO_E_OBJNOTCONNECTED_;
-                    u--; e->total--;
+                    int32_t *up = find_refs_of(e, 0);
+                    if (!up || *up <= 0) return CO_E_OBJNOTCONNECTED_;
+                    (*up)--; e->total--;
                 }
                 hold_locked(e);
                 q = OwnQi{ e->identity, iid, out, E_NOINTERFACE };
@@ -2938,8 +3034,8 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
             tt::ScopedLock lk(exp_lock);
             if (!unclaimed && !(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
                 DWORD bucket = (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
-                int32_t &r = refs_of(e, bucket);
-                if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
+                int32_t *rp = find_refs_of(e, bucket);
+                if (rp && *rp > 0) { (*rp)--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
             }
             hold_undo.end();
             unhold_locked(e, lk);
@@ -3414,32 +3510,79 @@ struct MtaCall {
 pthread_mutex_t retired_call_lock = PTHREAD_MUTEX_INITIALIZER;
 StaCall *retired_sta_head = nullptr;
 MtaCall *retired_mta_head = nullptr;
+void drain_retired_calls();
+TT_RETIRE_DRAIN_HOOK(g_orpc_call_drain_hook, drain_retired_calls)
+static void repush_retired_sta(void *p)
+{
+    auto *list = static_cast<StaCall *>(p);
+    if (!list) return;
+    StaCall *tail = list;
+    while (tail->retired_next) tail = tail->retired_next;
+    {
+        tt::PlainLock l(retired_call_lock);
+        tail->retired_next = retired_sta_head;
+        __atomic_store_n(&retired_sta_head, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_orpc_call_drain_hook);
+}
+static void repush_retired_mta(void *p)
+{
+    auto *list = static_cast<MtaCall *>(p);
+    if (!list) return;
+    MtaCall *tail = list;
+    while (tail->retired_next) tail = tail->retired_next;
+    {
+        tt::PlainLock l(retired_call_lock);
+        tail->retired_next = retired_mta_head;
+        __atomic_store_n(&retired_mta_head, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_orpc_call_drain_hook);
+}
 void drain_retired_calls()
 {
     if (!__atomic_load_n(&retired_sta_head, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&retired_mta_head, __ATOMIC_ACQUIRE))
         return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_orpc_call_drain_hook);
+        return;
+    }
+    tt::UnwindUndo sta_u(nullptr, repush_retired_sta, /*at_end=*/true);
+    tt::UnwindUndo mta_u(nullptr, repush_retired_mta, /*at_end=*/true);
     StaCall *sl = nullptr;
     MtaCall *ml = nullptr;
     {
         tt::ScopedLock l(retired_call_lock);
         sl = retired_sta_head; __atomic_store_n(&retired_sta_head, (StaCall *)nullptr, __ATOMIC_RELEASE);
         ml = retired_mta_head; __atomic_store_n(&retired_mta_head, (MtaCall *)nullptr, __ATOMIC_RELEASE);
+        sta_u.held(sl);
+        mta_u.held(ml);
     }
     while (sl) {
-        StaCall *n = sl->retired_next;
-        sl->close_done();
-        delete sl;
-        sl = n;
+        StaCall *cur = sl;
+        {
+            tt::NoSuspend ns;
+            sl = cur->retired_next;
+            sta_u.held(sl);
+            cur->retired_next = nullptr;
+        }
+        cur->close_done();
+        delete cur;
     }
     while (ml) {
-        MtaCall *n = ml->retired_next;
-        ml->close_thread();
-        delete ml;
-        ml = n;
+        MtaCall *cur = ml;
+        {
+            tt::NoSuspend ns;
+            ml = cur->retired_next;
+            mta_u.held(ml);
+            cur->retired_next = nullptr;
+        }
+        cur->close_thread();
+        delete cur;
     }
+    mta_u.end();
+    sta_u.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_orpc_call_drain_hook, drain_retired_calls)
 void sta_call_run(void *p)
 {
     StaCall *c = (StaCall *)p;
@@ -3599,7 +3742,7 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 namespace {
 void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
 {
-    pthread_t self = pthread_self();
+    uintptr_t self = exp_fiber_id.get();
     for (Export *e : gone) {
         std::vector<tt::IUnknown *> drop, drop_stubs;
         std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
@@ -3607,16 +3750,12 @@ void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
             tt::ScopedLock l(exp_lock);
             for (;;) {
                 bool wait_pin = false;
-                for (size_t i = 0; i < exp_pinners.size();) {
+                for (size_t i = 0; i < exp_pinners.size(); i++) {
                     const ExpPinner &p = exp_pinners[i];
-                    const bool other = p.e == e && !pthread_equal(p.thread, self);
-                    if (other && tt_thread_tid_stopped(p.tid, false)) {
-                        if (i + 1 < exp_pinners.size()) exp_pinners[i] = exp_pinners.back();
-                        exp_pinners.pop_back();
-                        continue;
+                    if (p.e == e && p.fiber_id != self) {
+                        wait_pin = true;
+                        break;
                     }
-                    wait_pin |= other;
-                    i++;
                 }
                 if (!wait_pin) break;
                 tt_cond_wait_look(&exp_cv, &exp_lock);

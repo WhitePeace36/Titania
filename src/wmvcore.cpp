@@ -4581,6 +4581,22 @@ struct AsyncState {
     };
 
     LONG refs = 1;
+    AsyncState *next_retired = nullptr;
+    static void retire_state(AsyncState *s);
+    static void drain_retired_states();
+    static void unref_at_end(void *p)
+    {
+        auto *s = static_cast<AsyncState *>(p);
+        if (!s) return;
+        if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_state(s);
+    }
+    static void retire_self_at_end(void *p)
+    {
+        auto *s = static_cast<AsyncState *>(p);
+        if (!s || !tt_unwind_ending) return;
+        retire_state(s);
+    }
     WmCore core;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* below: never held while core.lock is taken */
     pthread_cond_t cond;
@@ -4623,6 +4639,7 @@ struct AsyncState {
         s->io_worker.stop();
         if (s->pending.smp || s->cb || s->cba || s->core.has_com_refs()) {
             tt::UnwindUndo retry(s, destroy);
+            tt::UnwindUndo end_retire(s, retire_self_at_end, /*at_end=*/true);
             if (s->pending.smp) {
                 auto *smp = s->pending.smp;
                 s->pending = RawSample();
@@ -4642,7 +4659,12 @@ struct AsyncState {
                 tt::com_release_safe(ca);
             }
             s->core.drain_com_refs();
-            retry.end();
+            {
+                tt::NoStop ns;
+                end_retire.held(nullptr);
+                end_retire.end();
+                retry.end();
+            }
         }
         delete s;
     }
@@ -4967,6 +4989,53 @@ struct AsyncState {
     static tt::FiberVal<AsyncState *> tl_state;   /* the delivery fiber's reader (calls from callbacks) */
 };
 tt::FiberVal<AsyncState *> AsyncState::tl_state;
+static AsyncState *g_retired_wmv_states = nullptr;
+static void wmv_drain_retired_states() { AsyncState::drain_retired_states(); }
+TT_RETIRE_DRAIN_HOOK(g_wmv_state_drain_hook, wmv_drain_retired_states)
+static void wmv_repush_retired_states(void *p)
+{
+    auto *list = static_cast<AsyncState *>(p);
+    if (!list) return;
+    AsyncState *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    AsyncState *head = __atomic_load_n(&g_retired_wmv_states, __ATOMIC_RELAXED);
+    do { tail->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_wmv_states, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wmv_state_drain_hook);
+}
+void AsyncState::retire_state(AsyncState *s)
+{
+    AsyncState *head = __atomic_load_n(&g_retired_wmv_states, __ATOMIC_RELAXED);
+    do { s->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_wmv_states, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_wmv_state_drain_hook);
+}
+void AsyncState::drain_retired_states()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_wmv_states, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_wmv_state_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, wmv_repush_retired_states, /*at_end=*/true);
+    AsyncState *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_retired_wmv_states, (AsyncState *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        AsyncState *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            repush.held(list);
+            cur->next_retired = nullptr;
+        }
+        AsyncState::destroy(cur);
+    }
+    repush.end();
+}
 static AsyncState::RpcJobBase *g_retired_wmv_rpc_jobs = nullptr;
 static void wmv_drain_retired_rpc_jobs() { AsyncState::RpcJobBase::drain_retired(); }
 TT_RETIRE_DRAIN_HOOK(g_wmv_rpc_job_drain_hook, wmv_drain_retired_rpc_jobs)
@@ -5480,8 +5549,14 @@ public:
     /* stops the delivery thread: waits for WMT_CLOSED unless called from the thread itself */
     HRESULT close()
     {
+        AsyncState::drain_retired_states();
         AsyncState *st = st_;   /* the program may release this reader in WMT_CLOSED */
-        st->ref();
+        tt::UnwindUndo st_undo(nullptr, AsyncState::unref_at_end, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            st->ref();
+            st_undo.held(st);
+        }
         bool again;
         {
             tt::ScopedLock l(st->lock);
@@ -5494,7 +5569,14 @@ public:
             }
             if (AsyncState::tl_state.get() != st) while (st->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st->cond, &st->lock);
         }
-        st->unref();
+        bool last = false;
+        {
+            tt::NoStop ns;
+            st_undo.held(nullptr);
+            st_undo.end();
+            last = (__atomic_sub_fetch(&st->refs, 1, __ATOMIC_ACQ_REL) == 0);
+        }
+        if (last) AsyncState::destroy(st);
         return again ? NS_E_INVALID_REQUEST : S_OK;
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)

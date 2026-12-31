@@ -45,6 +45,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "nt_due.h"
 #include "util/named_object.h"
 #include "util/nosuspend.h"
+#include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include "util/sa_copy.h"
 #include "util/exit_code.h"
@@ -796,6 +797,12 @@ __attribute__((noinline, cold)) void late_set(tt_thread *t)
 /* An event from the calling thread: sent, then the thread waits for the debugger's answer. ctx: the thread's context
  * at the event (GetThreadContext shows it; SetThreadContext changes it). The status, or what goes without a
  * debugger. */
+static void exc_waiting_undo(void *p)
+{
+    if (!p) return;
+    if (__atomic_sub_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL) == 0)
+        tt_futex_wake(&ev_exc_waiting, INT32_MAX);
+}
 uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered = nullptr, const tt_module *dll = nullptr)
 {
     struct img_close { int fd; ~img_close() { if (fd >= 0) close(fd); } } img_owner = { img_fd };   /* (sent with every try) */
@@ -818,16 +825,27 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
             }
         }
         bool counted_exc = (m->code == 1 /* EXCEPTION_DEBUG_EVENT */);
-        if (counted_exc) __atomic_add_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL);
+        tt::UnwindUndo exc_undo((void *)nullptr, exc_waiting_undo, /*at_end=*/true);
+        if (counted_exc) {
+            tt::NoSuspend ns;
+            __atomic_add_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL);
+            exc_undo.held((void *)1);
+        }
         ev_lock();
         if (m->code == 4 && __atomic_load_n(&ev_exc_waiting, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0) {
+            exc_undo.end();
             ev_unlock_local();
             continue;
         }
         if (counted_exc) {
+            tt::NoSuspend ns;
+            exc_undo.held(nullptr);
+            exc_undo.end();
             if (__atomic_sub_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL) == 0)
                 tt_futex_wake(&ev_exc_waiting, INT32_MAX);
+        } else {
+            exc_undo.end();
         }
         const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);

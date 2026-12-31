@@ -7050,26 +7050,17 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
         if (drop) tt::com_release_safe(drop);
         return S_OK;
     }
-    ~CoreTextEditContextImpl()
-    {
-        if (!tt_unwind_ending) {
-            while (!handlers_.empty()) {
-                tt::IUnknown *h = handlers_.back().second;
-                handlers_.pop_back();
-                if (h) tt::com_release_safe(h);
-            }
-        }
-        pthread_mutex_destroy(&mu_);
-    }
-    static void drop_self(void *q)
+    ~CoreTextEditContextImpl() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void drop_self(void *q)
     {
         auto *p = static_cast<CoreTextEditContextImpl *>(q);
-        if (!p) return;
-        if (!tt_unwind_ending && !p->handlers_.empty()) {
-            tt::UnwindUndo retry(p, drop_self);
+        if (!p || tt_unwind_ending) return;
+        if (!p->handlers_.empty()) {
+            tt::UnwindUndo retry(p, drop_self, false, true);
             while (!p->handlers_.empty()) {
                 tt::IUnknown *h = p->handlers_.back().second;
                 p->handlers_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 if (h) tt::com_release_safe(h);
             }
             retry.end();
@@ -15708,22 +15699,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     /* H2: items removed while a reader is between its copy and its AddRef wait in retired_ for the last reader */
     uint32_t readers_ = 0;
     std::vector<tt::IInspectable *> retired_;
-    ~ConstraintVectorImpl()
-    {
-        if (!tt_unwind_ending) {
-            while (!items_.empty()) {
-                tt::IInspectable *q = items_.back();
-                items_.pop_back();
-                if (q) tt::com_release_safe(q);
-            }
-            while (!retired_.empty()) {
-                tt::IInspectable *q = retired_.back();
-                retired_.pop_back();
-                if (q) tt::com_release_safe(q);
-            }
-        }
-        pthread_mutex_destroy(&mu_);
-    }
+    ~ConstraintVectorImpl() { pthread_mutex_destroy(&mu_); }
     /* under mu_: true if p was retired (the caller must not release it) */
     bool retire_locked(tt::IInspectable *p) { if (!p || !readers_) return false; retired_.push_back(p); return true; }
     static void drain_inspectables(std::vector<tt::IInspectable *> *v)
@@ -15814,18 +15790,29 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ConstraintVectorImpl *p)
+    [[gnu::noinline, gnu::cold]] static void destroy(void *q)
     {
-        auto *d1 = p->items_.empty() ? nullptr : new (std::nothrow) std::vector<tt::IInspectable *>();
-        auto *d2 = p->retired_.empty() ? nullptr : new (std::nothrow) std::vector<tt::IInspectable *>();
-        if (d1) d1->swap(p->items_);
-        if (d2) d2->swap(p->retired_);
+        auto *p = static_cast<ConstraintVectorImpl *>(q);
+        if (!p || tt_unwind_ending) return;
+        if (!p->items_.empty() || !p->retired_.empty()) {
+            tt::UnwindUndo retry(p, destroy, false, true);
+            while (!p->items_.empty()) {
+                tt::IInspectable *x = p->items_.back();
+                p->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (x) tt::com_release_safe(x);
+            }
+            while (!p->retired_.empty()) {
+                tt::IInspectable *x = p->retired_.back();
+                p->retired_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (x) tt::com_release_safe(x);
+            }
+            retry.end();
+        }
         delete p;
-        tt::UnwindUndo u2(d2, drop_drain);
-        drop_drain(d1);
-        u2.end();
-        drop_drain(d2);
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ConstraintVectorImpl *p) { destroy(p); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);

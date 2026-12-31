@@ -43,6 +43,8 @@
 #include "util/oa_probe.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "iocp_post.h"
 #include <algorithm>
 #include <cstddef>
@@ -1110,28 +1112,40 @@ void rm_retire_ref(void *p)
     tt_retire_drain_mark(&g_rm_drain_hook);
 }
 
+static void rm_rearm_drain(void *p)
+{
+    if (p) tt_retire_drain_mark(&g_rm_drain_hook);
+}
+
 void rm_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&g_rm_retire_pending, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_rm_drain_hook);
+        return;
+    }
+    tt::UnwindUndo rearm(nullptr, rm_rearm_drain, /*at_end=*/true);
     for (;;) {
         tt_object *o = nullptr;
-        uint32_t n = 0;
         {
             tt::ScopedLock lk(g_rm_retire_mu);
             rm_state *rm = g_rm_retire_head;
             if (!rm) {
                 __atomic_store_n(&g_rm_retire_pending, 0u, __ATOMIC_RELAXED);
+                rearm.held(nullptr);
                 break;
             }
-            g_rm_retire_head = rm->retire_next;
-            rm->retire_next = nullptr;
             o = rm->retire_obj;
-            rm->retire_obj = nullptr;
-            n = rm->retired_refs;
-            rm->retired_refs = 0;
+            if (--rm->retired_refs == 0) {
+                g_rm_retire_head = rm->retire_next;
+                rm->retire_next = nullptr;
+                rm->retire_obj = nullptr;
+            }
+            rearm.held(g_rm_retire_head ? (void *)1 : nullptr);
         }
-        for (uint32_t i = 0; i < n; i++) tt_object_release(o);
+        if (o) tt_object_release(o);
     }
+    rearm.end();
 }
 
 void rm_last_close(void *p)

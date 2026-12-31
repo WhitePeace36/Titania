@@ -499,18 +499,30 @@ struct Doc {
     uint32_t copies_ended = 0;          /* futex (Storage::after_copies) */
     Doc *next_retired = nullptr;
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    static void retire_self_at_end(void *p);
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<Doc *>(p);
         if (!self || tt_unwind_ending) return;
         if (self->bk_destroy && self->bk) {
             tt::UnwindUndo retry(self, destroy);
-            auto fn = self->bk_destroy;
-            self->bk_destroy = nullptr;
-            void *raw = self->bk.release();
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::UnwindUndo end_retire(nullptr, retire_self_at_end, /*at_end=*/true);
+            void (*fn)(void *) = nullptr;
+            void *raw = nullptr;
+            {
+                tt::NoStop ns;
+                fn = self->bk_destroy;
+                self->bk_destroy = nullptr;
+                raw = self->bk.release();
+                end_retire.held(self);
+            }
             fn(raw);
-            retry.end();
+            {
+                tt::NoStop ns;
+                end_retire.held(nullptr);
+                end_retire.end();
+                retry.end();
+            }
         }
         delete self;
     }
@@ -535,6 +547,15 @@ static void doc_unref_at_end(void *x)
     auto *d = static_cast<Doc *>(x);
     if (!d) return;
     if (__atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
+    do { d->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_docs, &head, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_ole32_doc_drain_hook);
+}
+void Doc::retire_self_at_end(void *p)
+{
+    auto *d = static_cast<Doc *>(p);
+    if (!d || !tt_unwind_ending) return;
     Doc *head = __atomic_load_n(&g_retired_docs, __ATOMIC_RELAXED);
     do { d->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_docs, &head, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
@@ -570,8 +591,8 @@ static void ole32_drain_retired_docs(void)
         {
             tt::NoStop ns;
             list = cur->next_retired;
-            cur->next_retired = nullptr;
             repush_u.held(list);
+            cur->next_retired = nullptr;
         }
         Doc::destroy(cur);
     }

@@ -3122,6 +3122,14 @@ class DirectMusicPortObj final : public DMComBase<DirectMusicPortObj, IDirectMus
 public:
     DirectMusicPortObj(const DMUS_PORTCAPS_ &caps, ComRef<DMReferenceClock> clk, DirectMusicObj *parent = nullptr);
     ~DirectMusicPortObj();
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DirectMusicPortObj *self) { destroy(self); }
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
+        return r;
+    }
 
     void clear_parent_locked() { parent_ = nullptr; }
 
@@ -3685,32 +3693,54 @@ DirectMusicPortObj::DirectMusicPortObj(const DMUS_PORTCAPS_ &caps, ComRef<DMRefe
 
 DirectMusicPortObj::~DirectMusicPortObj()
 {
+    pthread_mutex_destroy(&mtx_);
+}
+
+[[gnu::noinline, gnu::cold]] void DirectMusicPortObj::destroy(void *p)
+{
+    auto *self = static_cast<DirectMusicPortObj *>(p);
+    if (!self || tt_unwind_ending) return;
     bool was_active = false;
-    std::map<DWORD, ComRef<IDirectMusicDownload_>> dls;
-    std::map<IDirectMusicInstrument_ *, DlInstSlot> dinsts;
-    ComRef<DMUnknown> d1, d2, dp;
     {
-        tt::ScopedLock l(mtx_);
-        was_active = active_;
-        active_ = false;
-        dls.swap(downloaded_buffers_);
-        dinsts.swap(downloaded_insts_);
-        d1 = std::move(act_ds1_);
-        d2 = std::move(act_ds2_);
-        dp = std::move(port_dsound_);
+        tt::ScopedLock l(self->mtx_);
+        was_active = self->active_;
+        self->active_ = false;
     }
     {
         tt::ScopedLock pl(g_dm_parent_mtx);
-        if (parent_) {
-            if (was_active) parent_->adjust_active_ports(-1);
-            parent_->unregister_port_locked(this);
-            parent_ = nullptr;
+        if (self->parent_) {
+            if (was_active) self->parent_->adjust_active_ports(-1);
+            self->parent_->unregister_port_locked(self);
+            self->parent_ = nullptr;
         }
     }
-    dls.clear();
-    dinsts.clear();
-    if (synth_) { synth_->Close(); synth_->Release(); synth_ = nullptr; }
-    pthread_mutex_destroy(&mtx_);
+    tt::UnwindUndo retry(self, destroy, false, true);
+    while (!self->downloaded_buffers_.empty()) {
+        auto it = self->downloaded_buffers_.begin();
+        auto *n = it->second.detach();
+        self->downloaded_buffers_.erase(it);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (n) n->release();
+    }
+    while (!self->downloaded_insts_.empty()) {
+        auto it = self->downloaded_insts_.begin();
+        auto *n = it->second.obj.detach();
+        self->downloaded_insts_.erase(it);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (n) n->release();
+    }
+    if (auto *n = self->act_ds1_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+    if (auto *n = self->act_ds2_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+    if (auto *n = self->port_dsound_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+    if (auto *n = self->clock_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+    if (auto *sy = self->synth_) {
+        self->synth_ = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        sy->Close();
+        sy->Release();
+    }
+    retry.end();
+    delete self;
 }
 
 HRESULT WINAPI DirectMusicPortObj::Activate(BOOL fActive)

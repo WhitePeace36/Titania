@@ -267,24 +267,50 @@ void unlist_sync(tt_xusbh *h, tt_xusbh::sync *me)
 {
     for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
 }
+void drain_deferred_syncs();
+TT_RETIRE_DRAIN_HOOK(g_xusb_sync_drain_hook, drain_deferred_syncs)
+static void repush_deferred_syncs(void *p)
+{
+    auto *list = static_cast<tt_xusbh::sync *>(p);
+    if (!list) return;
+    tt_xusbh::sync *tail = list;
+    while (tail->next_drop) tail = tail->next_drop;
+    {
+        tt::PlainLock l(xs.lock);
+        tail->next_drop = xs.deferred_syncs;
+        __atomic_store_n(&xs.deferred_syncs, list, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_xusb_sync_drain_hook);
+}
 void drain_deferred_syncs()
 {
     if (__builtin_expect(!__atomic_load_n(&xs.deferred_syncs, __ATOMIC_ACQUIRE), 1)) return;
-    tt_xusbh::sync *list;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_xusb_sync_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_deferred_syncs, /*at_end=*/true);
+    tt_xusbh::sync *list = nullptr;
     {
         tt::ScopedLock l(xs.lock);
         list = xs.deferred_syncs;
-        __atomic_store_n(&xs.deferred_syncs, nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&xs.deferred_syncs, (tt_xusbh::sync *)nullptr, __ATOMIC_RELAXED);
+        repush.held(list);
     }
     while (list) {
-        tt_xusbh::sync *next = list->next_drop;
-        tt_object *drop = list->obj;
-        delete list;
+        tt_xusbh::sync *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_drop;
+            repush.held(list);
+            cur->next_drop = nullptr;
+        }
+        tt_object *drop = cur->obj;
+        delete cur;
         if (drop) tt_object_release(drop);
-        list = next;
     }
+    repush.end();
 }
-TT_RETIRE_DRAIN_HOOK(g_xusb_sync_drain_hook, drain_deferred_syncs)
 void sync_undo(void *p)
 {
     auto *s = (tt_xusbh::sync *)p;

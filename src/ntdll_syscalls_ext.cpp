@@ -611,18 +611,44 @@ void port_wait_retire(void *p)
     tt_retire_drain_mark(&g_port_drain_hook);
 }
 
+static void port_repush_retired(void *p)
+{
+    auto *list = static_cast<PortWaitState *>(p);
+    if (!list) return;
+    PortWaitState *tail = list;
+    while (tail->retire_next) tail = tail->retire_next;
+    {
+        tt::PlainLock lk(g_port_retire_mu);
+        tail->retire_next = g_port_retire_head;
+        g_port_retire_head = list;
+        __atomic_store_n(&g_port_retire_pending, 1u, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_port_drain_hook);
+}
+
 static WINAPI __attribute__((noinline, cold)) void port_drain_retired_slow()
 {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_port_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, port_repush_retired, /*at_end=*/true);
     PortWaitState *list = nullptr;
     {
         tt::ScopedLock lk(g_port_retire_mu);
         list = g_port_retire_head;
         g_port_retire_head = nullptr;
         __atomic_store_n(&g_port_retire_pending, 0u, __ATOMIC_RELAXED);
+        repush.held(list);
     }
     while (list) {
         PortWaitState *ws = list;
-        list = ws->retire_next;
+        {
+            tt::NoSuspend ns;
+            list = ws->retire_next;
+            repush.held(list);
+            ws->retire_next = nullptr;
+        }
         if (ws->connect_mid && ws->peer) {
             {
                 tt::ScopedLock slk(ws->peer->mu);
@@ -649,6 +675,7 @@ static WINAPI __attribute__((noinline, cold)) void port_drain_retired_slow()
         }
         delete ws;
     }
+    repush.end();
 }
 void port_drain_retired()
 {
