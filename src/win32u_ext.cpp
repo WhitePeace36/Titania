@@ -8,6 +8,9 @@
  * and lock-free dispatch outside any guest callbacks.
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "user.h"
 #include "util/dib.h"
 #include "util/endian.h"
@@ -397,7 +400,7 @@ static bool w32_probe_wstr(const WCHAR *s, std::u16string &out, size_t max_chars
 }
 
 /* Safely probe a guest BITMAPINFO / BITMAPCOREHEADER buffer (minimum biSize >= 12, honoring max_info). */
-static bool w32_probe_dib_info(const void *bmi, UINT max_info, bool writable)
+static WINAPI TT_NOSP bool w32_probe_dib_info(const void *bmi, UINT max_info, bool writable)
 {
     if (!bmi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     DWORD bi_size = 0;
@@ -921,7 +924,7 @@ static WINAPI INT w32_enum_fonts_cb(const void *lf, const void *tm, DWORD type, 
     return 1;
 }
 
-static WINAPI BOOL tt_NtGdiEnumFonts(HDC hdc, ULONG type, ULONG win32_compat, ULONG face_name_len,
+static WINAPI TT_NOSP BOOL tt_NtGdiEnumFonts(HDC hdc, ULONG type, ULONG win32_compat, ULONG face_name_len,
     const WCHAR *face_name, ULONG charset, ULONG *count, void *buf)
 {
     (void)type; (void)win32_compat;
@@ -958,7 +961,7 @@ static WINAPI INT tt_NtGdiExcludeClipRect(HDC hdc, INT left, INT top, INT right,
     return fn ? fn(hdc, left, top, right, bottom) : 0;
 }
 
-static WINAPI HANDLE tt_NtGdiExtCreatePen(DWORD style, DWORD width, ULONG brush_style, ULONG color,
+static WINAPI TT_NOSP HANDLE tt_NtGdiExtCreatePen(DWORD style, DWORD width, ULONG brush_style, ULONG color,
     ULONG_PTR client_hatch, ULONG_PTR hatch, DWORD style_count, const DWORD *style_bits,
     ULONG dib_size, BOOL old_style, HANDLE brush)
 {
@@ -1231,7 +1234,7 @@ static WINAPI INT tt_NtGdiGetDIBitsInternal(HDC hdc, HANDLE hbitmap, UINT starts
     return fn ? fn(hdc, hbitmap, startscan, lines, bits, info, coloruse) : 0;
 }
 
-static WINAPI BOOL tt_NtGdiGetFontFileData(DWORD instance_id, DWORD file_index, uint64_t *offset, void *buff, SIZE_T buff_size)
+static WINAPI TT_NOSP BOOL tt_NtGdiGetFontFileData(DWORD instance_id, DWORD file_index, uint64_t *offset, void *buff, SIZE_T buff_size)
 {
     uint64_t off = 0;
     if (!offset || !w32_read_val(offset, &off)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1751,7 +1754,7 @@ static WINAPI BOOL tt_NtGdiScaleWindowExtEx(HDC hdc, INT x_num, INT x_denom, INT
     return fn ? fn(hdc, x_num, x_denom, y_num, y_denom, size) : FALSE;
 }
 
-static HGDIOBJ w32_select_typed(HDC hdc, HGDIOBJ handle, DWORD want1, DWORD want2)
+static WINAPI TT_NOSP HGDIOBJ w32_select_typed(HDC hdc, HGDIOBJ handle, DWORD want1, DWORD want2)
 {
     if (!handle) return nullptr;
     W32_FN(DWORD, "gdi32", GetObjectType, HGDIOBJ);
@@ -2327,7 +2330,7 @@ static WINAPI LRESULT tt_NtUserCallNextHookEx(HANDLE hhook, INT code, WPARAM wpa
     return fn ? fn(hhook, code, wparam, lparam) : 0;
 }
 
-static WINAPI ULONG_PTR tt_NtUserCallNoParam(ULONG code)
+static WINAPI TT_NOSP ULONG_PTR tt_NtUserCallNoParam(ULONG code)
 {
     switch (code) {
     case 0: { /* GetDesktopWindow */
@@ -2865,7 +2868,7 @@ static WINAPI LRESULT tt_NtUserDispatchMessage(const W32_MSG *msg)
     return fn ? fn(msg) : 0;
 }
 
-static WINAPI NTSTATUS tt_NtUserDisplayConfigGetDeviceInfo(void *packet)
+static WINAPI TT_NOSP NTSTATUS tt_NtUserDisplayConfigGetDeviceInfo(void *packet)
 {
     if (!packet) return W32_ST_INVALID_PARAM;
     NTSTATUS pst = 0;
@@ -3050,7 +3053,7 @@ static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *n
     return tt_user32::find_class_of(nw, instance, true, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
 }
 
-static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *name)
+static WINAPI TT_NOSP INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *name)
 {
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -3182,7 +3185,7 @@ static WINAPI BOOL tt_NtUserGetIconInfo(HANDLE icon, W32_ICONINFO *info, UNICODE
     return ok;
 }
 
-static WINAPI BOOL tt_NtUserGetIconSize(HANDLE handle, UINT step, LONG *width, LONG *height)
+static WINAPI TT_NOSP BOOL tt_NtUserGetIconSize(HANDLE handle, UINT step, LONG *width, LONG *height)
 {
     (void)step;
     if (!width || !height || !w32_probe_w(width, sizeof(LONG)) || !w32_probe_w(height, sizeof(LONG))) {
@@ -3307,7 +3310,7 @@ static WINAPI ULONG tt_NtUserGetProcessDpiAwarenessContext(HANDLE process)
     return v;
 }
 
-static WINAPI HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
+static WINAPI TT_NOSP HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
 {
     if (!str || (uintptr_t)str > 0xFFFFu) return nullptr;
     W32_FN(HANDLE, "user32", GetPropW, HWND, const WCHAR *);
@@ -3325,7 +3328,7 @@ static WINAPI HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
     return fn(hwnd, str);
 }
 
-static WINAPI ULONG_PTR tt_NtUserGetThreadState(DWORD cls)
+static WINAPI TT_NOSP ULONG_PTR tt_NtUserGetThreadState(DWORD cls)
 {
     W32_FN2(DWORD, "kernel32", GetCurrentThreadId, void);
     DWORD tid = p_GetCurrentThreadId ? p_GetCurrentThreadId() : 0;
@@ -3916,7 +3919,7 @@ static WINAPI WORD tt_NtUserRegisterWindowMessage(UNICODE_STRING *name)
     return fn ? (WORD)fn(nw) : 0;
 }
 
-static WINAPI HANDLE tt_NtUserRemoveProp(HWND hwnd, const WCHAR *str)
+static WINAPI TT_NOSP HANDLE tt_NtUserRemoveProp(HWND hwnd, const WCHAR *str)
 {
     if (!str || (uintptr_t)str > 0xFFFFu) return nullptr;
     W32_FN(HANDLE, "user32", RemovePropW, HWND, const WCHAR *);
@@ -3966,7 +3969,7 @@ static WINAPI ULONG_PTR tt_NtUserSetClassLongPtr(HWND hwnd, INT offset, LONG_PTR
     return fn ? fn(hwnd, offset, newval) : 0;
 }
 
-static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32_SET_CLIPBOARD_PARAMS *params)
+static WINAPI TT_NOSP NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32_SET_CLIPBOARD_PARAMS *params)
 {
     W32_SET_CLIPBOARD_PARAMS snap{};
     NTSTATUS pst = 0;
@@ -4062,7 +4065,7 @@ static WINAPI BOOL tt_NtUserSetProcessDpiAwarenessContext(ULONG awareness, ULONG
     return ok;
 }
 
-static WINAPI BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
+static WINAPI TT_NOSP BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
 {
     if (!str || (uintptr_t)str > 0xFFFFu) return FALSE;
     W32_FN(BOOL, "user32", SetPropW, HWND, const WCHAR *, HANDLE);
@@ -4261,7 +4264,7 @@ static WINAPI BOOL tt_NtUserUnregisterClass(UNICODE_STRING *name, HINSTANCE inst
     return fn ? fn(nw, instance) : FALSE;
 }
 
-static WINAPI BOOL tt_NtUserUpdateLayeredWindow(HWND hwnd, HDC hdc_dst, const W32_POINT *pts_dst, const W32_SIZE *size,
+static WINAPI TT_NOSP BOOL tt_NtUserUpdateLayeredWindow(HWND hwnd, HDC hdc_dst, const W32_POINT *pts_dst, const W32_SIZE *size,
     HDC hdc_src, const W32_POINT *pts_src, DWORD key, const W32_BLEND *blend, DWORD flags, const W32_RECT *dirty)
 {
     if (pts_dst && !w32_probe_r(pts_dst, sizeof(*pts_dst))) return FALSE;
@@ -4344,7 +4347,7 @@ static WINAPI HWND tt_NtUserFindWindowEx(HWND parent, HWND after, UNICODE_STRING
     return fn ? fn(parent, after, cw, tw) : nullptr;
 }
 
-static WINAPI ULONG_PTR tt_NtUserQueryWindow(HWND hwnd, ULONG cls)
+static WINAPI TT_NOSP ULONG_PTR tt_NtUserQueryWindow(HWND hwnd, ULONG cls)
 {
     W32_FN(DWORD, "user32", GetWindowThreadProcessId, HWND, DWORD *);
     DWORD pid = 0;
@@ -4633,7 +4636,7 @@ static WINAPI ULONG_PTR tt_NtGdiGetPath(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3
 static WINAPI ULONG_PTR tt_NtGdiGetPixel(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GetPixel, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetRandomRgn(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GetRandomRgn, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetRasterizerCaps(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetRasterizerCaps, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
-static WINAPI BOOL tt_NtGdiGetRealizationInfo(HDC hdc, void *info)
+static WINAPI TT_NOSP BOOL tt_NtGdiGetRealizationInfo(HDC hdc, void *info)
 {
     DWORD sz = 0;
     if (!info || !w32_read_val((const DWORD *)info, &sz) || (sz != 16u && sz != 24u) || !w32_probe_w(info, sz))

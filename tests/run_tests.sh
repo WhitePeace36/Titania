@@ -10539,6 +10539,7 @@ run "test_d3d_native_bridge_1440 (Phase 3a native-host D3D bridge: RTLD_LOCAL mo
   echo "TEST_D3D_NATIVE_BRIDGE_1440 ALL OK"
 '
 run "test_h57_p0_av_par_1440 (Hunt 57 P0/P1: H57-AV-01 core NT syscall peek/poke, H57-PAR-01 probe-before-handle, H57-PAR-02 KTM query access, H57-LIM-01 >1MiB env & >64MiB DdCreateSurface)" "TEST_H57_P0_AV_PAR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h57_p0_av_par_1440.exe
+run "test_h57_p1_perf_1440 (Hunt 57 P1/P2 perf wave H57-PRF-01..08: Winsock ep_wake ONESHOT, XMM6-15 TT_NOSP/WINAPI, audio staging, vulkan raw-bias cache, O(1) swap-pop)" "TEST_H57_P1_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h57_p1_perf_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

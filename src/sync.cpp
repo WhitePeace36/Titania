@@ -122,7 +122,10 @@ static inline __attribute__((always_inline)) uint32_t my_hstripe(void)
     }
     return p - 1u;
 }
-WINAPI __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);
 static WINAPI __attribute__((noinline, cold)) void handle_lock_slow(uint32_t *l)
 {
     tt_count_lock_acquire_slow(l, 64);
@@ -236,7 +239,9 @@ static uint32_t block_pop_slot(uint32_t s, uint32_t limit)
  * (..._behind): in the first one the compiler then knows that it is an index of the arrays wherever that matters. */
 #define BEHIND_ARRAYS(h) __builtin_expect((uintptr_t)(h) / 4 >= MAX_HANDLES, 0)
 #define TT_BEHIND static __attribute__((noinline, cold)) WINAPI
+#ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
+#endif
 /* the rights of an open handle there (0 for all others). It is called from the middle of hot functions: it saves every register
  * it uses, so that the compiler makes the same code around it as without it */
 static WINAPI __attribute__((noinline, cold, no_caller_saved_registers, target("general-regs-only"))) DWORD block_access(uintptr_t v)
@@ -3294,7 +3299,7 @@ int tt_wait_spin_budget(void)
  * Respects single-CPU spin skip (wait_spin == 0), breaks immediately without spin-stealing when kernel
  * sleepers are queued ((v & ~1u) != 0), and yields briefly (<= 100 us) when the lock just unlocked with
  * sleepers queued so a waking sleeper acquires before a busy re-locker can barge ahead. */
-WINAPI __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t *l, int max_spin)
+WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t *l, int max_spin)
 {
     int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
     if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
@@ -3883,7 +3888,7 @@ static TT_AI void wait_deadline(DWORD timeout, struct timespec *end)
 }
 
 /* Win32 WaitFor{Single,Multiple}Object(s)Ex retries on STATUS_ALERTED (0x101), which is NT-only. */
-static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object **objs, DWORD count, bool all, DWORD timeout, const struct timespec *end, bool alertable, bool (*extra)(void), DWORD *err, tt::UnwindUndo *u_obj = nullptr, sync_multi_refs *mr = nullptr)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object **objs, DWORD count, bool all, DWORD timeout, const struct timespec *end, bool alertable, bool (*extra)(void), DWORD *err, tt::UnwindUndo *u_obj = nullptr, sync_multi_refs *mr = nullptr)
 {
     struct timespec rel = {};
     DWORD r;
@@ -4638,7 +4643,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 /* ------------------------------------------------------------------ sleep */
 
 static WINAPI __attribute__((noinline, noipa, used)) TT_NOSP DWORD ms_sched_yield(void) { sched_yield(); return 0; }
-static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
     if (!alertable && ms == 0) {
         tt_thread *me = tt_current();
@@ -8207,13 +8212,13 @@ static WINAPI TT_NOSP void tt_WakeByAddressSingle(void *addr)
 typedef union { void *Ptr; } INIT_ONCE;
 TT_COLD_FN static uintptr_t init_once_wait(uintptr_t p, uintptr_t v) { return (uintptr_t)tt_WaitOnAddress((void *)p, &v, sizeof v, INFINITE); }
 
-TT_COLD_FN static uintptr_t init_once_bad_pending(uintptr_t p, uintptr_t st)
+TT_COLD_FN TT_NOSP static uintptr_t init_once_bad_pending(uintptr_t p, uintptr_t st)
 {
     ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
     tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);
     return FALSE;
 }
-TT_COLD_FN static uintptr_t init_once_bad_read(uintptr_t p, uintptr_t st)
+TT_COLD_FN TT_NOSP static uintptr_t init_once_bad_read(uintptr_t p, uintptr_t st)
 {
     ULONG_PTR info[2] = { 0, (ULONG_PTR)p };
     tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);

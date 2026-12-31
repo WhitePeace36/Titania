@@ -126,6 +126,7 @@ extern bool tt_pipe_dir_no_slash_has(const tt_object *o);
 extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
 extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *is_dir);
+bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 namespace tt_k32 { extern uint64_t vm_free_bytes; }
 namespace {
 
@@ -477,8 +478,10 @@ bool cmapi_has(tt_object *o)
 }
 __attribute__((noinline, cold)) void trace_cmapi_ioctl(ULONG code, ULONG inl, ULONG outl)
 {
-    TT_TRACE("NtDeviceIoControlFile(\\Device\\DeviceApi\\CMApi, ioctl=0x%lx, in=%lu, out=%lu) -> STATUS_INVALID_DEVICE_REQUEST\n",
-             (unsigned long)code, (unsigned long)inl, (unsigned long)outl);
+    static unsigned cmapi_n[64];
+    if (::tt_trace_budget(&cmapi_n[code % 64u], "NtDeviceIoControlFile CMApi"))
+        TT_TRACE("NtDeviceIoControlFile(\\Device\\DeviceApi\\CMApi, ioctl=0x%lx, in=%lu, out=%lu) -> STATUS_INVALID_DEVICE_REQUEST\n",
+                 (unsigned long)code, (unsigned long)inl, (unsigned long)outl);
 }
 
 /* \Device\{GUID} NDIS adapter file objects (freed on TT_OBJ_FILE destroy) */
@@ -6666,7 +6669,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
 /* STATUS_SUCCESS when another thread got the processor, STATUS_NO_YIELD_PERFORMED when none was ready */
 extern "C" WINAPI bool tt_yield_ms(void);   /* process_thread.cpp: 0-spill ms_abi yield */
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtYieldExecution(void) { return tt_yield_ms() ? ST_SUCCESS : 0x40000024; }
-static WINAPI NTSTATUS_ tt_NtAlertThread(HANDLE h)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtAlertThread(HANDLE h)
 {
     tt::Ref r; DWORD rights;
     if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_THREAD, r, &rights)) return st;
@@ -8569,7 +8572,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtQueryVirtualMem
 }
 /* x86 keeps instruction caches coherent with stores, so there is nothing to flush: what is left are Windows' checks,
  * a process handle with PROCESS_VM_WRITE and a range that does not wrap around */
-static WINAPI NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE_T n)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE_T n)
 {
     {
         tt::Ref r; DWORD rights;
@@ -9450,7 +9453,7 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *
     s->Length = (USHORT)(n * 2); s->MaximumLength = (USHORT)(n * 2 + 2); s->Buffer = b;
     return TRUE;
 }
-static WINAPI NTSTATUS_ tt_RtlAnsiStringToUnicodeString(UNICODE_STRING *dst, const ANSI_STRING_ *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS_ tt_RtlAnsiStringToUnicodeString(UNICODE_STRING *dst, const ANSI_STRING_ *src, BOOLEAN alloc)
 {
     NTSTATUS pst = 0;
     if (!dst || !src) return ST_ACCESS_VIOLATION;

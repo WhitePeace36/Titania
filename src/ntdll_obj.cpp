@@ -2002,7 +2002,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
          st == ST_ACCESS_DENIED) && tt_probe_write_range(out, sizeof zero, &bad)) (void)tt_poke_copy(out, &zero, sizeof zero);
     return tt_wow64_out(st, out, oa);
 }
-static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK access, const OA *oa,
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK access, const OA *oa,
                                                     HANDLE shadow_dir, ULONG flags)
 {
     NTSTATUS pst = 0;
@@ -2436,7 +2436,7 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
 }
 static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenSymbolicLinkObject(out, access, oa), out, oa); }
 
-static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_STRING *link_target, ULONG *ret_length)
+static WINAPI TT_NOSP NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_STRING *link_target, ULONG *ret_length)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(link_target, sizeof(UNICODE_STRING), &pst)) return pst;
@@ -2467,7 +2467,7 @@ static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG info_class,
+static WINAPI TT_NOSP NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG info_class,
                                                        const void *info, ULONG len)
 {
     NTSTATUS pst = 0;
@@ -2764,7 +2764,7 @@ static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const
     return tt_wow64_out(TT_TRACED(nt_NtOpenSemaphore, TRACE_OBJ("NtOpenSemaphore", false), out, access, oa), out, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { return tt_nt_release_semaphore(h, n, prev); }
-static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS pst = 0;
 #if !TT_64
@@ -3111,7 +3111,7 @@ static inline __attribute__((always_inline)) void keyed_nosuspend_leave(void)
 static WINAPI __attribute__((noinline, cold)) void keyed_wake_peer_slow(uint32_t *seq) { tt_futex_wake(seq, 1); }
 static WINAPI __attribute__((noinline, cold)) void keyed_wake_non_teb_slow(uint32_t *done) { futex_wake(done); }
 static WINAPI __attribute__((noinline, cold)) void keyed_thread_unref_slow(tt_thread *t) { tt_thread_unref(t); }
-static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_pseudo_slow(HANDLE h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) NTSTATUS keyed_pseudo_slow(HANDLE h)
 {
     tt::Ref ref; DWORD rights = 0;
     NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_CUSTOM, ref, &rights);
@@ -3654,6 +3654,9 @@ static __attribute__((noinline, cold)) void trace_direct_keyed_wait(NTSTATUS st,
     if (!tt_debug) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (caller == ra) return;   /* direct raw syscall (SUD) only */
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned keyed_wait_n[64];
+    if (!tt_trace_budget(&keyed_wait_n[(unsigned)st % 64u], "NtWaitForKeyedEvent")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -3918,7 +3921,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted);
 }
 
-static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_seq, const int64_t *timestamp,
+static WINAPI TT_NOSP NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_seq, const int64_t *timestamp,
                                                 ULONG event, ULONG new_state, ULONG prev_state,
                                                 const void *payload, ULONG payload_size)
 {
@@ -4093,7 +4096,7 @@ static WINAPI NTSTATUS tt_NtCreateCrossVmMutant(HANDLE *out, ACCESS_MASK access,
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }
 
-static WINAPI NTSTATUS tt_NtAcquireCrossVmMutant(HANDLE mutant_h, const int64_t *timeout)
+static WINAPI TT_NOSP NTSTATUS tt_NtAcquireCrossVmMutant(HANDLE mutant_h, const int64_t *timeout)
 {
     /* Validate handle BEFORE probing optional timeout */
     tt::Ref mr;

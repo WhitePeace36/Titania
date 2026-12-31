@@ -147,7 +147,7 @@ static bool snap_sid_read(const void *sid, sid_buf &out, DWORD *len_out, NTSTATU
 }
 
 /* Insert a standard (non-object) ACE into an ACL with NTSTATUS return */
-static NTSTATUS rtl_add_std_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, const void *sid, BYTE type)
+static WINAPI NTSTATUS rtl_add_std_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, const void *sid, BYTE type)
 {
     NTSTATUS st = ST_SUCCESS;
     sid_buf sid_local;
@@ -179,7 +179,7 @@ static NTSTATUS rtl_add_std_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, c
 }
 
 /* Insert an object ACE (type 5 = allowed, 6 = denied, 7 = audit) into an ACL */
-static NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
+static WINAPI NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
                                 const GUID *obj_type, const GUID *inh_type,
                                 const void *sid, BYTE type)
 {

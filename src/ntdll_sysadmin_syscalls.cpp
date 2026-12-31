@@ -1434,7 +1434,8 @@ void cpu_part_last_close(void *p)
         for (size_t i = 0; i < g_cpu_parts.size(); ++i) {
             if (g_cpu_parts[i] == cp->owner) {
                 drop = g_cpu_parts[i];
-                g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
+                g_cpu_parts[i] = g_cpu_parts.back();
+                g_cpu_parts.pop_back();
                 break;
             }
         }
@@ -1678,7 +1679,8 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
                     break;
                 }
                 stale = e;
-                g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
+                g_cpu_parts[i] = g_cpu_parts.back();
+                g_cpu_parts.pop_back();
                 break;
             }
         }
@@ -1747,7 +1749,8 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
                 break;
             }
             stale = e;
-            g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
+            g_cpu_parts[i] = g_cpu_parts.back();
+            g_cpu_parts.pop_back();
             break;
         }
         pthread_mutex_unlock(&g_cpu_part_mu);

@@ -1139,28 +1139,31 @@ static WINAPI BOOL unregister_class(const void *name, HINSTANCE inst, bool unico
     if (err) tt_set_last_error(err);
     return !err;
 }
-static WINAPI ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI TT_NOSP ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
 {
     if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
     if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return register_class_ms(&local, true);
 }
-static WINAPI ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc)
+static WINAPI TT_NOSP ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc)
 {
     if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
     if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return register_class_ms(&local, false);
 }
-static WINAPI ATOM tt_RegisterClassW(const WNDCLASSW *w)
+static WINAPI TT_NOSP ATOM tt_RegisterClassW(const WNDCLASSW *w)
 {
     if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
     return register_class_ms(&e, true);
 }
-static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w)
+static WINAPI TT_NOSP ATOM tt_RegisterClassA(const WNDCLASSW *w)
 {
     if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
@@ -1183,7 +1186,7 @@ static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *w
     memcpy(wc, &out, sizeof out);
     return c->atom;
 }
-static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
+static WINAPI TT_NOSP BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
 {
     struct wcw { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCWSTR menu, name; };
     if (!wcp || !tt_mem_writable(wcp, sizeof(wcw))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }

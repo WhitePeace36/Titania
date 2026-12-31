@@ -1096,6 +1096,12 @@ void refresh_filter(bool force = false)   /* no lock held */
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
 }
 
+static const char *xinput_sysfs_root(void)
+{
+    static const char *const root = getenv("TITANIA_SYSFS");
+    return root;
+}
+
 void open_device(const std::string &path)
 {
     for (Pad *q : xi.pads) if (q->path == path) return;
@@ -1108,7 +1114,7 @@ void open_device(const std::string &path)
     p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
     /* keyboards and mice are not opened: the close of an evdev node waits for the kernel (RCU, 8 ms and more), here on the
      * thread of the game's first call */
-    if (!p->synthetic || getenv("TITANIA_SYSFS")) {
+    if (!p->synthetic || xinput_sysfs_root()) {
         /* by device number: a link or a container may give the node the name of another device */
         std::string dev = p->synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
                         : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
@@ -1172,7 +1178,7 @@ void open_device(const std::string &path)
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
     find_axes(*p);
     sync_evdev(*p, nullptr, true);
-    if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
+    if (!p->synthetic || xinput_sysfs_root()) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     RumbleJobs rjobs;
     pthread_mutex_lock(&xi.lock);
     apply_filter_locked(pol, std::move(src), rjobs);
@@ -1666,7 +1672,16 @@ static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, 
 }
 
 namespace {
-std::string sysfs(const std::string &p) { const char *r = getenv("TITANIA_SYSFS"); return (r ? r : "") + p; }
+std::string sysfs(const std::string &p)
+{
+    const char *r = xinput_sysfs_root();
+    if (!r || !*r) return p;
+    std::string out;
+    out.reserve(strlen(r) + p.size());
+    out.append(r);
+    out.append(p);
+    return out;
+}
 bool read_line(const std::string &path, std::string *out)
 {
     FILE *f = fopen(path.c_str(), "re");
@@ -2138,7 +2153,14 @@ template <class F> static auto with_filtered_lock(F &&fn)
         if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs);
     }
 }
-const char *tt_joy_dev_dir(void) { const char *d = getenv("TITANIA_INPUT_DIR"); return d && *d ? d : "/dev/input"; }
+const char *tt_joy_dev_dir(void)
+{
+    static const char *const dir = []() -> const char * {
+        const char *d = getenv("TITANIA_INPUT_DIR");
+        return d && *d ? d : "/dev/input";
+    }();
+    return dir;
+}
 int tt_joy_list(tt_joy_info *out, int max)
 {
     return with_filtered_lock([&] {

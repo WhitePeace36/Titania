@@ -483,7 +483,10 @@ void tt_wl_embed_destroy(struct tt_wl_embed *e)
 {
     if (!e) return;
     tt_wl_lock();
-    wl_embeds.erase(std::remove(wl_embeds.begin(), wl_embeds.end(), e), wl_embeds.end());
+    for (size_t i = 0; i < wl_embeds.size(); ) {
+        if (wl_embeds[i] == e) { wl_embeds[i] = wl_embeds.back(); wl_embeds.pop_back(); }
+        else i++;
+    }
     if (e->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj);
     if (e->vp) wp_viewport_destroy(e->vp);
     if (e->sub) wl_subsurface_destroy(e->sub);

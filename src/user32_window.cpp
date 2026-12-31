@@ -3048,42 +3048,42 @@ static inline __attribute__((always_inline)) bool shown_on_screen_fast(const tt_
 /* another process's window (xwindow.cpp): what its owner says about it */
 WINAPI bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
 static WINAPI __attribute__((noinline, cold)) BOOL is_window_foreign(HWND h) { return tt_xwin_owner(h, NULL) != 0; }
-static WINAPI __attribute__((noinline, cold)) BOOL is_window_visible_slow(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_window_visible_slow(HWND h)
 {
     tt_xwin_info xi;
     if (foreign(h, &xi)) return xi.visible;
     tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) BOOL is_window_enabled_slow(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_window_enabled_slow(HWND h)
 {
     tt_xwin_info xi;
     if (foreign(h, &xi)) return xi.enabled;
     tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) BOOL is_iconic_slow(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_iconic_slow(HWND h)
 {
     tt_xwin_info xi;
     if (foreign(h, &xi)) return xi.iconic;
     tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) BOOL is_zoomed_slow(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_zoomed_slow(HWND h)
 {
     tt_xwin_info xi;
     if (foreign(h, &xi)) return xi.zoomed;
     tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) BOOL is_window_unicode_slow(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_window_unicode_slow(HWND h)
 {
     tt_xwin_info xi;
     if (foreign(h, &xi)) return xi.unicode;
     tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) HWND get_parent_slow(HWND h)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) HWND get_parent_slow(HWND h)
 {
     tt_xwin_info xi;
     if (foreign(h, &xi)) {
@@ -3174,7 +3174,7 @@ static HWND any_parent(HWND h)
     return foreign(h, &xi) ? (HWND)(uintptr_t)xi.parent : NULL;
 }
 static bool any_window(HWND h) { return tt_window_get(h) || tt_xwin_owner(h, NULL); }
-static WINAPI __attribute__((noinline, cold)) BOOL is_child_slow(HWND p, HWND c)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_child_slow(HWND p, HWND c)
 {
     if ((!any_window(p) && p != tt_GetDesktopWindow()) || (!any_window(c) && c != tt_GetDesktopWindow())) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);

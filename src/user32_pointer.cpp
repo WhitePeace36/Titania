@@ -2311,7 +2311,8 @@ static __attribute__((noinline)) void destroy_synthetic_pointer_device_body(HAND
     pthread_mutex_lock(&pointer_lock);
     for (size_t i = 0; i < pointer_devices.size(); i++) {
         if (pointer_devices[i].handle == device && pointer_devices[i].synthetic) {
-            pointer_devices.erase(pointer_devices.begin() + (ptrdiff_t)i);
+            pointer_devices[i] = std::move(pointer_devices.back());
+            pointer_devices.pop_back();
             removed = true;
             break;
         }
@@ -2418,7 +2419,7 @@ static WINAPI TT_NOSP BOOL tt_SetWindowFeedbackSetting(HWND h, UINT32 type, DWOR
     return TRUE;
 }
 
-static WINAPI __attribute__((noinline, cold)) BOOL get_feedback_xwin_body(HWND h, UINT32 type, DWORD flags, UINT32 *size, void *config)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_feedback_xwin_body(HWND h, UINT32 type, DWORD flags, UINT32 *size, void *config)
 {
     if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (type < 1 || type > FEEDBACK_LAST_ || (flags & ~1u /* GWFS_INCLUDE_ANCESTORS */) || !size) return no_pointer();
@@ -2548,7 +2549,8 @@ static __attribute__((noinline)) BOOL close_gesture_info_handle_body(HANDLE hGes
     pthread_mutex_lock(&gesture_lock);
     for (size_t i = 0; i < gesture_handles.size(); i++) {
         if (gesture_handles[i].handle == hGestureInfo) {
-            gesture_handles.erase(gesture_handles.begin() + (ptrdiff_t)i);
+            gesture_handles[i] = std::move(gesture_handles.back());
+            gesture_handles.pop_back();
             pthread_mutex_unlock(&gesture_lock);
             return TRUE;
         }

@@ -1281,7 +1281,7 @@ static WINAPI [[gnu::noinline]] bool hid_code_callable(const void *fn)
 }
 
 #ifdef __x86_64__
-static WINAPI [[gnu::noinline]] BOOLEAN insert_codes_app(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
+static WINAPI TT_NOSP [[gnu::noinline]] BOOLEAN insert_codes_app(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
 {
     struct CodesBuf { uint8_t b[16]; };
     tt::GuestScratch<CodesBuf> sc;
@@ -2052,7 +2052,12 @@ static void *writer(void *arg)
         ssize_t r;
         do r = write(h->fd, data.data(), data.size()); while (r < 0 && errno == EINTR);
         int er = r < 0 ? errno : 0;
-        if (er) TT_TRACE("hid: write: %s\n", strerror(er));
+        if (er && __builtin_expect(tt_debug, 0)) {
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            static unsigned hid_wr_n[64];
+            if (tt_trace_budget(&hid_wr_n[(unsigned)er % 64u], "hid write failures"))
+                TT_TRACE("hid: write: %s\n", strerror(er));
+        }
         DWORD e = er ? xfer_errno(er) : 0;
         DWORD st = !e ? 0 : e == 1167 ? ST_NOT_CONNECTED : e == 121 ? 0xC00000B5u /* STATUS_IO_TIMEOUT */ : 0xC0000001u /* STATUS_UNSUCCESSFUL */;
         pthread_mutex_lock(&h->m);
@@ -2748,7 +2753,18 @@ BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, voi
         return FALSE;
     }
     if (how == WR_NOW) do r = write(h->fd, b, wlen); while (r < 0 && errno == EINTR);
-    if (r < 0) { DWORD e = xfer_errno(errno); TT_TRACE("hid: write: %s\n", strerror(errno)); tt_set_last_error(e); return FALSE; }
+    if (r < 0) {
+        int er = errno;
+        DWORD e = xfer_errno(er);
+        if (__builtin_expect(tt_debug, 0)) {
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            static unsigned hid_wr2_n[64];
+            if (tt_trace_budget(&hid_wr2_n[(unsigned)er % 64u], "hid write failures"))
+                TT_TRACE("hid: write: %s\n", strerror(er));
+        }
+        tt_set_last_error(e);
+        return FALSE;
+    }
     if (written && !tt_poke_copy(written, &L, sizeof L)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }
@@ -3073,7 +3089,7 @@ static inline __attribute__((always_inline)) tt::Ref hid_handle(HANDLE h)
 {
     return tt::Ref(hid_handle_raw(h));
 }
-static WINAPI __attribute__((noinline)) BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, bool probe_in = true)
+static WINAPI TT_NOSP __attribute__((noinline)) BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, bool probe_in = true)
 {
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;
@@ -3164,7 +3180,7 @@ static WINAPI BOOLEAN tt_HidD_SetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, 
     return hidd_ioctl(f, IOCTL_HID_SET_DRIVER_CONFIG, &c->cfg, sizeof c->cfg, NULL, 0);
 }
 /* hid.dll's self-test: copies "Hello\n" (truncated, always terminated) and returns its size */
-static WINAPI ULONG tt_HidD_Hello(char *b, ULONG n)
+static WINAPI TT_NOSP ULONG tt_HidD_Hello(char *b, ULONG n)
 {
     static const char hello[] = "Hello\n";
     if (b && n) {

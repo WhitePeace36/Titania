@@ -12,6 +12,9 @@
  * TT_EXPORTS("kernel32", ...).
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/keep_last_error.h"
 #include "nt_io.h"
 #include "util/filetime.h"
@@ -574,7 +577,7 @@ static bool cal_to_greg_year(DWORD calId, UINT year, UINT era, int &gy)
     return false;
 }
 
-static bool cal_is_leap_year(DWORD calId, UINT year, UINT era, bool &out)
+static WINAPI TT_NOSP bool cal_is_leap_year(DWORD calId, UINT year, UINT era, bool &out)
 {
     if (!is_supported_calid(calId)) return false;
     if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
@@ -626,7 +629,7 @@ static bool cal_supported_rd_range(DWORD calId, int64_t &min_rd, int64_t &max_rd
     return true;
 }
 
-static bool cal_date_to_rd(const CALDATETIME_K2 &dt, int64_t &rd_out)
+static WINAPI TT_NOSP bool cal_date_to_rd(const CALDATETIME_K2 &dt, int64_t &rd_out)
 {
     if (!is_supported_calid(dt.CalId)) return false;
     if (dt.Hour > 23 || dt.Minute > 59 || dt.Second > 59 || dt.Tick > 9999999u) return false;
@@ -1115,7 +1118,7 @@ static CDECL SIZE_T tt_uaw_wcslen(const void *String)
  * Exported Functions — Group 2: Calendar / NLS / Sort / MUI / Daylight / UAW (40)
  * ================================================================== */
 
-static WINAPI BOOL tt_IsValidCalDateTime(CALDATETIME_K2 *lpCalDateTime, DWORD calId)
+static WINAPI TT_NOSP BOOL tt_IsValidCalDateTime(CALDATETIME_K2 *lpCalDateTime, DWORD calId)
 {
     if (!lpCalDateTime) {
         tt_set_last_error(ERR_INVALID_PARAMETER_K2);
@@ -1224,7 +1227,7 @@ static WINAPI UINT tt_ConvertNLSDayOfWeekToWin32DayOfWeek(UINT nlsDayOfWeek)
     return (nlsDayOfWeek + 1u) % 7u;
 }
 
-static WINAPI BOOL tt_UpdateCalendarDayOfWeek(CALDATETIME_K2 *lpCalDateTime)
+static WINAPI TT_NOSP BOOL tt_UpdateCalendarDayOfWeek(CALDATETIME_K2 *lpCalDateTime)
 {
     if (!lpCalDateTime) {
         tt_set_last_error(ERR_INVALID_PARAMETER_K2);
@@ -1245,7 +1248,7 @@ static WINAPI BOOL tt_UpdateCalendarDayOfWeek(CALDATETIME_K2 *lpCalDateTime)
     return TRUE;
 }
 
-static WINAPI BOOL tt_CompareCalendarDates(const CALDATETIME_K2 *lpCalDateTime1,
+static WINAPI TT_NOSP BOOL tt_CompareCalendarDates(const CALDATETIME_K2 *lpCalDateTime1,
                                            const CALDATETIME_K2 *lpCalDateTime2,
                                            LONG *lpCompareResult)
 {
@@ -1275,7 +1278,7 @@ static WINAPI BOOL tt_CompareCalendarDates(const CALDATETIME_K2 *lpCalDateTime1,
     return TRUE;
 }
 
-static WINAPI BOOL tt_GetCalendarDifferenceInDays(const CALDATETIME_K2 *lpCalDateTime1,
+static WINAPI TT_NOSP BOOL tt_GetCalendarDifferenceInDays(const CALDATETIME_K2 *lpCalDateTime1,
                                                   const CALDATETIME_K2 *lpCalDateTime2,
                                                   LONG *lpResult)
 {
@@ -1449,7 +1452,7 @@ static WINAPI UINT tt_GetCalendarDaysInMonth(DWORD calId, UINT month, UINT year,
     return d;
 }
 
-static WINAPI UINT tt_GetCalendarMonthsInYear(DWORD calId, UINT year, UINT era)
+static WINAPI TT_NOSP UINT tt_GetCalendarMonthsInYear(DWORD calId, UINT year, UINT era)
 {
     UINT m = cal_months_in_year(calId, year, era);
     if (m == 0) tt_set_last_error(ERR_INVALID_PARAMETER_K2);
@@ -1572,7 +1575,7 @@ static WINAPI BOOL tt_GetCalendarWeekNumber(const CALDATETIME_K2 *lpCalDateTime,
     return TRUE;
 }
 
-static WINAPI BOOL tt_IsCalendarLeapYear(DWORD calId, UINT year, UINT era)
+static WINAPI TT_NOSP BOOL tt_IsCalendarLeapYear(DWORD calId, UINT year, UINT era)
 {
     bool leap = false;
     if (!cal_is_leap_year(calId, year, era, leap)) {
@@ -1583,7 +1586,7 @@ static WINAPI BOOL tt_IsCalendarLeapYear(DWORD calId, UINT year, UINT era)
     return leap ? TRUE : FALSE;
 }
 
-static WINAPI BOOL tt_IsCalendarLeapMonth(DWORD calId, UINT year, UINT month, UINT era)
+static WINAPI TT_NOSP BOOL tt_IsCalendarLeapMonth(DWORD calId, UINT year, UINT month, UINT era)
 {
     /* None of the supported solar/lunar calendars here (Gregorian, Japan, Taiwan, Korea, Thai, Hijri)
      * have intercalary leap months, so validate arguments and return FALSE (preserving LastError=0 on valid). */

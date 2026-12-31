@@ -1652,7 +1652,12 @@ template <class T, int InitCap> struct vm_span_tab {
         void *p = vm_internal_mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, region_in_fault);
         if (p == MAP_FAILED) return false;
         if (!tt_in_fault_handler && !region_in_fault) {
-            if (!getenv("EAC_LAUNCHERDIR"))
+            int eos = __atomic_load_n(&region_pool_eos, __ATOMIC_RELAXED);
+            if (eos < 0) {
+                eos = getenv("EAC_LAUNCHERDIR") ? 1 : 0;
+                __atomic_store_n(&region_pool_eos, eos, __ATOMIC_RELAXED);
+            }
+            if (eos == 0)
                 prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
             else if (gettid() != getpid())
                 syscall(SYS_prctl, PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");

@@ -9,6 +9,9 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "custom_kinds.h"
 #include "util/rwlock.h"
 #include "console_session.h"
@@ -156,7 +159,7 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentThreadStackL
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 /* the stack kept for the handlers of an overflow (kernel32_vm.cpp stack_room): it only grows */
-static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
+static WINAPI TT_NOSP BOOL tt_SetThreadStackGuarantee(ULONG *size)
 {
     if (!size) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     ULONG req = *size;
@@ -196,7 +199,7 @@ static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp: 0-XMM rdtscp/sched_getcpu */
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
-static WINAPI __attribute__((noinline, cold)) bool proc_num_fault_ms(void *p, NTSTATUS st)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) bool proc_num_fault_ms(void *p, NTSTATUS st)
 {
     /* x86 asks the system and drops its status: no exception, nothing written (q1440.procnum.*.null and .100, own-tests
      * test_hunt5_vm_sync:244/269 for a guard page). A read-only page is not recorded there: it raises as before */
@@ -553,7 +556,7 @@ static WINAPI DWORD tt_GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
     buf[o] = 0;
     return need;
 }
-static WINAPI DWORD tt_GetLogicalDriveStringsA(DWORD len, char *buf)
+static WINAPI TT_NOSP DWORD tt_GetLogicalDriveStringsA(DWORD len, char *buf)
 {
     WCHAR w[26 * 4 + 1]; DWORD n = tt_GetLogicalDriveStringsW(sizeof w / 2, w);
     if (len < n + 1) return n + 1;
@@ -764,7 +767,7 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
 /* NeedCurrentDirectoryForExePath: whether CreateProcess/SearchPath may look in the current directory
  * for this executable name: always for names with a backslash, otherwise unless the
  * NoDefaultCurrentDirectoryInExePath variable exists (Node's child_process asks) */
-static WINAPI BOOL tt_NeedCurrentDirectoryForExePathW(const WCHAR *name)
+static WINAPI TT_NOSP BOOL tt_NeedCurrentDirectoryForExePathW(const WCHAR *name)
 {
     typedef DWORD (WINAPI *gev_fn)(const WCHAR *, WCHAR *, DWORD);
     K32(gev, gev_fn, "GetEnvironmentVariableW");
@@ -958,7 +961,7 @@ static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
     }
     return ERROR_SUCCESS;
 }
-static WINAPI DWORD tt_PssWalkMarkerGetPosition(pss_marker *m, ULONG_PTR *pos)
+static WINAPI TT_NOSP DWORD tt_PssWalkMarkerGetPosition(pss_marker *m, ULONG_PTR *pos)
 {
     if (!m || !pos || !tt_mem_readable(m, sizeof(*m)) || !tt_mem_writable(pos, sizeof(*pos)))
         return ERROR_INVALID_PARAMETER;
@@ -973,7 +976,7 @@ static WINAPI DWORD tt_PssWalkMarkerSetPosition(pss_marker *m, ULONG_PTR pos)
         return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI DWORD tt_PssWalkMarkerSeekToBeginning(pss_marker *m)
+static WINAPI TT_NOSP DWORD tt_PssWalkMarkerSeekToBeginning(pss_marker *m)
 {
     ULONG_PTR z = 0;
     if (!m || !tt_mem_writable(m, sizeof(*m)) || !tt_poke_copy(&m->pos, &z, sizeof(z)))
@@ -1737,7 +1740,7 @@ static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self, DWORD 
 }
 }   /* namespace */
 
-static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flags, HANDLE *out)
+static WINAPI TT_NOSP DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flags, HANDLE *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     { HANDLE z = NULL; if (!tt_poke_copy(out, &z, sizeof z)) return ERROR_NOACCESS; }
@@ -2860,7 +2863,7 @@ static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
     return TRUE;
 }
 static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
-static WINAPI BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
+static WINAPI TT_NOSP BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -2884,7 +2887,7 @@ static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
     return TRUE;
 }
 static WINAPI BOOL tt_Module32FirstW(HANDLE h, MODULEENTRY32W_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32NextW(h, me); }
-static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
+static WINAPI TT_NOSP BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -3079,7 +3082,7 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 /* ------------------------------------------------------------------ psapi (K32*) */
 
 /* The rights Windows 11 26100 asks for (run17 sweep212 q1440.limited.*): one of `query`, and `read`. bug: PROCESS_QUERY_LIMITED_INFORMATION was never enough */
-static bool psapi_check_proc(HANDLE p, DWORD query = 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */, DWORD read = 0x10 /* PROCESS_VM_READ */)
+static WINAPI TT_NOSP bool psapi_check_proc(HANDLE p, DWORD query = 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */, DWORD read = 0x10 /* PROCESS_VM_READ */)
 {
     if (p == (HANDLE)(LONG_PTR)-1) return true;
     DWORD granted; tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &granted);
@@ -3920,7 +3923,7 @@ void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
     }
 }
 
-static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
+static WINAPI TT_NOSP BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
 {
     bool is_self = (p == (HANDLE)(LONG_PTR)-1);
     tt::Ref pr; DWORD rights = 0;
@@ -5604,8 +5607,8 @@ static WINAPI BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *
     if (buf && size && !*size) { NTSTATUS st = thread_languages(f, num, nullptr, size); return ui_result(st ? st : (NTSTATUS)0xC0000023); }
     return ui_result(thread_languages(f, num, buf, size));
 }
-static WINAPI BOOL tt_GetSystemPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1)); }
-static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1)); }
+static WINAPI TT_NOSP BOOL tt_GetSystemPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1)); }
+static WINAPI TT_NOSP BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size) { WORD l = ui_langid(); return ui_result(ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1)); }
 static BOOL ui_nt_result(NTSTATUS st)
 {
     if (!st) return TRUE;
@@ -5619,7 +5622,7 @@ static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR 
     return fn ? ui_nt_result(fn(f, num, buf, size)) : FALSE;
 }
 static WINAPI NTSTATUS tt_RtlGetSystemPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1); }
-static WINAPI NTSTATUS tt_RtlGetUserPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetUserPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1); }
 static WINAPI NTSTATUS tt_RtlGetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
 {
     if (buf && size && !*size) { NTSTATUS st = thread_languages(f, num, nullptr, size); return st ? st : (NTSTATUS)0xC0000023; }
@@ -5823,7 +5826,7 @@ static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
 
 /* ------------------------------------------------------------------ NUMA: the nodes of GetLogicalProcessorInformation(Ex) */
 
-extern ULONG tt_numa_highest(void);                /* kernel32_sysinfo.cpp */
+extern WINAPI ULONG tt_numa_highest(void);                /* kernel32_sysinfo.cpp */
 extern ULONGLONG tt_numa_mask(ULONG node), tt_numa_avail(ULONG node);
 static UCHAR node_of_cpu(int cpu) { for (ULONG n = tt_numa_highest(); n; n--) if (tt_numa_mask(n) >> cpu & 1) return (UCHAR)n; return 0; }
 static WINAPI BOOL tt_GetNumaHighestNodeNumber(ULONG *n) { if (!n) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *n = tt_numa_highest(); return TRUE; }
@@ -5910,7 +5913,7 @@ static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node)
     *node = (USHORT)prox;
     return TRUE;
 }
-static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
+static WINAPI TT_NOSP BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
 {
     USHORT n = 0;
     if (!node || !tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -8022,7 +8025,7 @@ static WINAPI BOOL tt_DeleteProfileA(const char *lpSidString, const char *lpProf
     if (!lpSidString || !tt_mem_readable(lpSidString, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName(void *psidAppContainerSid,
+static WINAPI TT_NOSP LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName(void *psidAppContainerSid,
     const WCHAR *pszRestrictedAppContainerName, void **ppsidRestrictedAppContainerSid)
 {
     if (!ppsidRestrictedAppContainerSid || !tt_mem_writable(ppsidRestrictedAppContainerSid, sizeof(void *))) return (LONG)0x80070057u;

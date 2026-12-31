@@ -1219,8 +1219,14 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
         extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
         if (tt_reparse_custom_get(st.st_dev, st.st_ino, nullptr)) rp = 0x400u;
     } else if (stat_win(u, &st, &rp, &birth) != 0) {
-        TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno));
-        tt_set_last_error(tt_path_error(u, errno));
+        int e = errno;
+        if (__builtin_expect(tt_debug, 0)) {
+            extern bool tt_trace_budget(unsigned *n, const char *what);
+            static unsigned gfa_fail_n[64];
+            if (tt_trace_budget(&gfa_fail_n[(unsigned)e % 64u], "GetFileAttributesEx failures"))
+                TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(e));
+        }
+        tt_set_last_error(tt_path_error(u, e));
         free_u();
         return FALSE;
     }

@@ -4486,7 +4486,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     lfh_free(p, s);
     return q;
 }
-static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_ms_slow(void *p, size_t n, bool zero_new)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void *ms_heap_realloc_ms_slow(void *p, size_t n, bool zero_new)
 {
     DWORD e;
     return heap_realloc_status(p, n, zero_new, &e);

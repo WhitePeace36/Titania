@@ -3360,7 +3360,7 @@ static WINAPI BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n,
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
     return FALSE;
 }
-static __attribute__((noinline)) WINAPI BOOL scatter_gather_via_nt(void *fn, HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL scatter_gather_via_nt(void *fn, HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
 {
     if (!ov || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::GuestScratch<long long> off;
@@ -3866,7 +3866,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, voi
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
 
 
-static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL set_fp_via_nt(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
 {
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -4003,7 +4003,7 @@ static WINAPI TT_NOSP DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD
     if ((DWORD)np == 0xFFFFFFFF) tt_set_last_error(0);   /* tells a valid INVALID_SET_FILE_POINTER apart; else GLE stays */
     return (DWORD)np;
 }
-static __attribute__((noinline)) WINAPI BOOL get_fsize_via_nt(void *fn, HANDLE h, LONGLONG *sz)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL get_fsize_via_nt(void *fn, HANDLE h, LONGLONG *sz)
 {
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     struct stdi_t { LONGLONG Alloc, EndOfFile; ULONG Links; BYTE DelPend, IsDir, Pad[2]; };
@@ -4285,7 +4285,7 @@ static WINAPI TT_NOSP DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
     }
     return (DWORD)s;
 }
-static __attribute__((noinline)) WINAPI DWORD get_ftype_via_nt(void *fn, HANDLE h)
+static __attribute__((noinline)) WINAPI TT_NOSP DWORD get_ftype_via_nt(void *fn, HANDLE h)
 {
     struct sc_t { IO_STATUS_BLOCK_ io; ULONG dev_type, chars; };
     tt::GuestScratch<sc_t> sc;
@@ -4370,7 +4370,7 @@ static WINAPI TT_NOSP DWORD tt_GetFileType(HANDLE h)
     file_oref_drop(o);
     return get_file_type_miss_ms(h);
 }
-static __attribute__((noinline)) WINAPI BOOL flush_via_nt(void *fn, HANDLE h)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL flush_via_nt(void *fn, HANDLE h)
 {
     tt::GuestScratch<IO_STATUS_BLOCK_> io;
     if (!io) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -4420,7 +4420,7 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     tt::ObjRetireGuard og(o.get());
     return tt_file_flush_obj(o.get(), acc);
 }
-static __attribute__((noinline)) WINAPI BOOL set_eof_via_nt(HANDLE h)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL set_eof_via_nt(HANDLE h)
 {
     static void *s_qif, *s_sif;
     void *qif = tt_ntdll_export_in_image(&s_qif, "NtQueryInformationFile");
@@ -4890,7 +4890,7 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
 }
 
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;
-static __attribute__((noinline)) WINAPI BOOL get_finfo_via_nt(void *fn, HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL get_finfo_via_nt(void *fn, HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
 {
     if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     struct sc_t { IO_STATUS_BLOCK_ io; uint8_t all[128]; uint8_t vol[64]; };
@@ -5009,7 +5009,7 @@ static bool ft_to_ftime_val(int64_t v, tt_ftime *t)
     *t = tt_ft100_to_ftime((uint64_t)v);
     return true;
 }
-static __attribute__((noinline)) WINAPI BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)
 {
     struct fbasic_t { int64_t Creation, LastAccess, LastWrite, Change; DWORD Attributes, Pad; };
     struct sc_t { IO_STATUS_BLOCK_ io; fbasic_t fb; };
@@ -5065,7 +5065,7 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
     tt_file_update_time_freeze(o.get(), av, wv);
     return TRUE;
 }
-static __attribute__((noinline)) WINAPI BOOL get_finfo_ex_via_nt(void *fn, HANDLE h, int cls, void *buf, DWORD size)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL get_finfo_ex_via_nt(void *fn, HANDLE h, int cls, void *buf, DWORD size)
 {
     int nt_cls = -1;
     switch (cls) {

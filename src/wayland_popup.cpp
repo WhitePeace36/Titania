@@ -1539,7 +1539,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
         ww->sub_parent_surface = NULL;
     }
     for (struct tt_wl_window *p : all_popups) if (p->parent == ww) p->parent = NULL;
-    all_popups.erase(std::remove(all_popups.begin(), all_popups.end(), ww), all_popups.end());
+    for (size_t i = 0; i < all_popups.size(); ) {
+        if (all_popups[i] == ww) { all_popups[i] = all_popups.back(); all_popups.pop_back(); }
+        else i++;
+    }
     /* a confinement, idle inhibitor or pointer lock made for its surfaces ends with them: kept, it
      * blocked the next one (each is made only while none exists), and its surface pointer could
      * match a later surface at the same address (replace_surface would move it there) */

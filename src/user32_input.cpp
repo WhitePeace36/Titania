@@ -395,7 +395,7 @@ static UINT map_vk_ex_a(UINT c, UINT t, HANDLE l)
     return r;
 }
 static WINAPI __attribute__((noinline, cold)) UINT map_vk_ex_w_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_w(c, t, l); }
-static WINAPI __attribute__((noinline, cold)) UINT map_vk_ex_a_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
+static WINAPI TT_NOSP __attribute__((noinline, cold)) UINT map_vk_ex_a_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
 static inline UINT map_vk_fast(UINT c, UINT t, HANDLE l, bool ansi)
 {
     if (__builtin_expect(!tt_debug, 1)) {
@@ -538,9 +538,13 @@ void tt_user32::kbd_thread_exit(tt_thread *t)
     if (!t || !__atomic_load_n(&thread_hkls_n, __ATOMIC_ACQUIRE)) return;
     uint64_t ser = t->serial;
     tt::ScopedLock g(thread_hkl_lock);
-    thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
-        return e.first == ser;
-    }), thread_hkls.end());
+    for (size_t i = 0; i < thread_hkls.size(); i++) {
+        if (thread_hkls[i].first == ser) {
+            thread_hkls[i] = thread_hkls.back();
+            thread_hkls.pop_back();
+            break;
+        }
+    }
     __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
 static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
@@ -791,7 +795,7 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
     }
     return nh;
 }
-static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
+static WINAPI TT_NOSP HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 {
     size_t len = 0;
     if (!n || !tt_safe_strnlen(n, 1, 16, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }

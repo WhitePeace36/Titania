@@ -1352,7 +1352,12 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
 static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
 {
     NTSTATUS st = unmap_view(process, addr);
-    if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
+    if (__builtin_expect(tt_debug, 0) && st < 0) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned unmap_fail_n[64];
+        if (tt_trace_budget(&unmap_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSection failures"))
+            TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
+    }
     return st;
 }
 /* flags: MEM_UNMAP_WITH_TRANSIENT_BOOST (1) changes nothing here; MEM_PRESERVE_PLACEHOLDER (2): a view mapped into a
@@ -1366,7 +1371,12 @@ static NTSTATUS unmap_view_preserve(HANDLE process, void *addr)
 static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULONG flags)
 {
     NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER : (flags & 2) ? unmap_view_preserve(process, addr) : unmap_view(process, addr);
-    if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
+    if (__builtin_expect(tt_debug, 0) && st < 0) {
+        extern bool tt_trace_budget(unsigned *n, const char *what);
+        static unsigned unmapex_fail_n[64];
+        if (tt_trace_budget(&unmapex_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSectionEx failures"))
+            TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
+    }
     return st;
 }
 void tt_known_sec_forget(tt_object *obj) { forget_known_sec(obj); }
@@ -1966,7 +1976,7 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 
 bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
 
-static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
+static WINAPI TT_NOSP void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     LARGE_INTEGER off; off.QuadPart = (LONGLONG)offset;
     /* a NULL process is the current one (Windows 10.0.26100), as for VirtualAlloc2 */
@@ -1974,7 +1984,7 @@ static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULON
     if (st < 0) { tt_set_last_nt_error(st); return NULL; }   /* STATUS_IMAGE_NOT_AT_BASE / _MACHINE_TYPE_MISMATCH: mapped */
     return base;
 }
-static WINAPI void *tt_MapViewOfFile3FromApp(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
+static WINAPI TT_NOSP void *tt_MapViewOfFile3FromApp(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     if (prot & 0xF0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* no executable views from apps */
     return tt_MapViewOfFile3(h, process, base, offset, size, type, prot, params, count);

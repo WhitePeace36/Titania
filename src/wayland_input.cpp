@@ -1705,7 +1705,10 @@ static void tool_removed(void *d, struct zwp_tablet_tool_v2 *t)
 {
     wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
     tt_wl_lock();
-    tablet_tools.erase(std::remove(tablet_tools.begin(), tablet_tools.end(), st), tablet_tools.end());
+    for (size_t i = 0; i < tablet_tools.size(); ) {
+        if (tablet_tools[i] == st) { tablet_tools[i] = tablet_tools.back(); tablet_tools.pop_back(); }
+        else i++;
+    }
     zwp_tablet_tool_v2_destroy(t);
     wl_mark_flush();
     tt_wl_unlock();

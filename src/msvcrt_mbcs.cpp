@@ -8,6 +8,9 @@
  * locales do not carry one).
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "crt_refuse.h"
 #include "crt_locale.h"
 #include "nls.h"
@@ -285,7 +288,7 @@ unsigned next(const mb_snapshot *mb, const unsigned char *s, size_t *len)
     return s[0];
 }
 /* the 932 conversions between full-width and ASCII, hiragana and katakana, upper and lower case */
-unsigned dbcs_case(const mb_snapshot *mb, unsigned c, bool upper)
+WINAPI TT_NOSP unsigned dbcs_case(const mb_snapshot *mb, unsigned c, bool upper)
 {
     if (!mb->dbcs || c <= 0xff || c > 0xffff) return c;
     if (mb->is932()) {
@@ -891,7 +894,7 @@ static CDECL unsigned char *tt__mbsrev(unsigned char *s)
 static CDECL unsigned char *tt__mbsrev_l(unsigned char *s, void *) { return tt__mbsrev(s); }
 /* _mbsset/_mbsnset/_mbsnbset: fill with c; a double-byte c that does not fit leaves a space */
 namespace {
-unsigned char *fill(unsigned char *s, unsigned c, size_t limit, bool chars)
+WINAPI TT_NOSP unsigned char *fill(unsigned char *s, unsigned c, size_t limit, bool chars)
 {
     unsigned char *p = s;
     size_t done = 0;

@@ -6,6 +6,9 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
@@ -1314,7 +1317,7 @@ static inline int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, boo
     }
     return la < lb ? -1 : la > lb;
 }
-static WINAPI __attribute__((noinline)) bool peek_wchars_len_ms(const WCHAR *s, int len, int *out)
+static WINAPI TT_NOSP __attribute__((noinline)) bool peek_wchars_len_ms(const WCHAR *s, int len, int *out)
 {
     if (len == 0) { *out = 0; return true; }
     if (len < 0) {
@@ -1350,8 +1353,8 @@ static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return tt_downcase16_ho
 static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_upcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_upcase16_hot((WCHAR)(uintptr_t)s); }
 static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_downcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_downcase16_hot((WCHAR)(uintptr_t)s); }
 /* the ANSI code page's case pairs (a single character when the high word is 0) */
-static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case(s, len, true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
-static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case(s, len, false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
+static WINAPI TT_NOSP LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case(s, len, true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
+static WINAPI TT_NOSP LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, SIZE_MAX, &len)) tt_acp_case(s, len, false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
 
 /* The lstr functions run under an exception handler on Windows: a string that cannot be read has length 0, a copy
  * from or to memory that cannot be used returns NULL (ERROR_INVALID_PARAMETER) instead of raising the access
@@ -2228,7 +2231,7 @@ static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f)
     tt_set_last_error(ERROR_ACCESS_DENIED);
     return FALSE;
 }
-static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanent)
+static WINAPI TT_NOSP BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanent)
 {
     bool own = h == (HANDLE)(LONG_PTR)-1;
     if (!own) {

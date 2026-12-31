@@ -710,7 +710,11 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
     if (!(flags & WSA_FLAG_OVERLAPPED)) { o->u.file.sock->sync_io = true; o->u.file.overlapped = false; }
     SOCKET s = sock_publish(o, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
-    TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
+    if (__builtin_expect(tt_debug, 0)) {
+        static unsigned sock_n;
+        if (::tt_trace_budget(&sock_n, "winsock socket"))
+            TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
+    }
     if (s == INVALID_SOCKET) { close(fd); return s; }
     if (__builtin_expect(!__atomic_load_n(&provider_loaded, __ATOMIC_RELAXED), 0)) provider_load();
     wsa_ok(0);
@@ -1949,9 +1953,12 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
             pthread_mutex_unlock(&r.s->m);
         }
         if (__builtin_expect(tt_debug && (e != EALREADY || tt_debug >= 3), 0)) {
-            char b[80] = "";
-            tt_ws_fmt_peer(ss, b, sizeof b);
-            TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e));
+            static unsigned conn_fail_n[64];
+            if (::tt_trace_budget(&conn_fail_n[(unsigned)e % 64u], "winsock connect failures")) {
+                char b[80] = "";
+                tt_ws_fmt_peer(ss, b, sizeof b);
+                TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e));
+            }
         }
         errno = e;
         return fail();
@@ -1961,7 +1968,16 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     /* getpeername names the target while connecting (not for ConnectEx); saved first: the reactor may end the attempt at once */
     if (r.s->type == SOCK_STREAM) { tt::ScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }
     set_state(r.s, ST_CONNECTING);
-    if (__builtin_expect(tt_debug, 0)) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
+    if (__builtin_expect(tt_debug, 0)) {
+        static unsigned conn_prog_n;
+        int e = errno;
+        if (::tt_trace_budget(&conn_prog_n, "winsock connect")) {
+            char b[80] = "";
+            tt_ws_fmt_peer(ss, b, sizeof b);
+            TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed);
+        }
+        errno = e;
+    }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     if (!wait_fd(r, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     pthread_mutex_lock(&r.s->m);
@@ -1978,6 +1994,8 @@ static WINAPI int tt_WSAConnect(SOCKET h, const void *a, int len, void *caller, 
 static __attribute__((noinline, cold)) void trace_data(const char *what, SOCKET h, const char *b, long n)
 {
     if (__builtin_expect(tt_debug < 3, 1) || n <= 0) return;
+    static unsigned data_n;
+    if (!::tt_trace_budget(&data_n, "winsock data")) return;
     char out[310]; int o = 0;
     for (long i = 0; i < n && o < 300; i++) { unsigned char c = (unsigned char)b[i]; out[o++] = c >= 32 && c < 127 ? (char)c : c == '\n' ? '|' : '.'; }
     out[o] = 0;

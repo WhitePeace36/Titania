@@ -414,7 +414,7 @@ void owner_set_locked(const GUID &g, const std::string &u)
     for (DevOwner &o : g_owners) if (o.guid == g) { o.user = u; return; }
     g_owners.push_back({ g, u });
 }
-bool valid_hwnd(HWND h);
+WINAPI TT_NOSP bool valid_hwnd(HWND h);
 HWND ensure_di_emwin()
 {
     HWND h = __atomic_load_n(&g_di_emwin, __ATOMIC_ACQUIRE);
@@ -592,7 +592,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
             return E_POINTER_;
         return DIERR_UNSUPPORTED;
     }
-    HRESULT WINAPI Escape(DIEFFESCAPE_ *p) override { return validate_escape(p); }
+    HRESULT WINAPI TT_NOSP Escape(DIEFFESCAPE_ *p) override { return validate_escape(p); }
     HRESULT build(struct ff_effect *fe);
     bool play(uint32_t joy, int id, DWORD n);           /* NO locks held */
     bool still_playing_locked();                        /* dev->lock held: false once its time is over, too */
@@ -1408,7 +1408,7 @@ T *lazy_slot(T **slot, Make make, Free del)
     return exp;
 }
 
-bool valid_hwnd(HWND h)
+WINAPI TT_NOSP bool valid_hwnd(HWND h)
 {
     auto fn = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
     return fn && fn(h);
@@ -4443,7 +4443,7 @@ public:
         LONG r = ((RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HKEY)(ULONG_PTR)0x80000002, path, 0, access, key);
         return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
     }
-    HRESULT WINAPI OpenAppStatusKey(HKEY *key) override
+    HRESULT WINAPI TT_NOSP OpenAppStatusKey(HKEY *key) override
     {
         if (!key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER_;
         *key = nullptr;

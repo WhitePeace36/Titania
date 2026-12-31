@@ -2308,7 +2308,7 @@ static CDECL int tt__putw(int v, void *fp)
 }
 
 /* fn(arg) with the stream's lock (msvcrt_scanf.cpp) */
-extern "C" int tt_crt_with_stream(void *fp, int (*fn)(void *), void *arg) { FLock l(fp); return fn(arg); }
+extern "C" TT_CRT_WINAPI int tt_crt_with_stream(void *fp, int (TT_CRT_WINAPI *fn)(void *), void *arg) { FLock l(fp); return fn(arg); }
 
 /* printf's output (msvcrt_printf.cpp): narrow bytes, or wide characters converted as fputwc does */
 extern "C" int tt_crt_write_file(void *fp, const char *s, size_t n)
@@ -2500,7 +2500,7 @@ static CDECL TT_NOSP void tt_rewind(void *fp)
     seek_file(f, 0, 0, false);
     f.flag() &= ~(f.fl_err() | f.fl_eof());
 }
-static CDECL int tt_fgetpos(void *f, int64_t *pos)
+static CDECL TT_NOSP int tt_fgetpos(void *f, int64_t *pos)
 {
     if (!f || !pos) return fail_pmt(EINVAL_);
     int64_t p = tt__ftelli64(f);
@@ -2527,7 +2527,7 @@ inline void clear_err_eof(const FView &f)
 static CDECL TT_NOSP void tt_clearerr(void *f) { if (!f) { fail_pmt(EINVAL_); return; } FLock l(f); clear_err_eof(FView(f)); }
 static CDECL TT_NOSP int tt_clearerr_s(void *f) { if (!f) { fail_pmt(EINVAL_); return EINVAL_; } FLock l(f); clear_err_eof(FView(f)); return 0; }
 static CDECL int tt__fileno(void *f) { if (!f) return fail_pmt(EINVAL_); return FView(f).file(); }
-static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
+static CDECL TT_NOSP int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
 {
     if (!fp) return fail_pmt(EINVAL_);
     if (mode != 4 && mode != 0 && mode != 0x40) return fail_pmt(EINVAL_);   /* _IONBF, _IOFBF, _IOLBF */
@@ -2590,7 +2590,7 @@ namespace {
     return n;
 }
 }
-[[gnu::noinline, gnu::cold]] static CDECL int flush_null(void) { int bad; flush_all(IOWRT, &bad); return bad; }
+[[gnu::noinline, gnu::cold]] static CDECL TT_NOSP int flush_null(void) { int bad; flush_all(IOWRT, &bad); return bad; }
 static CDECL TT_NOSP int tt__fflush_nolock(void *fp)
 {
     if (!fp) return flush_null();

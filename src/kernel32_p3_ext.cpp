@@ -3504,18 +3504,19 @@ void tt_mailslot_thread_gone(tt_thread *t)
         std::vector<mailslot_pending> hit;
         std::vector<mailslot_core *> drop_cores;
         pthread_mutex_lock(&c->mu);
-        for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ) {
-            mailslot_sync_wait *sw = *it;
+        for (size_t i = 0; i < c->sync_waits.size(); ) {
+            mailslot_sync_wait *sw = c->sync_waits[i];
             if (sw->issuer == serial) {
                 sw->cancelled = true;
                 sw->linked = false;
-                it = c->sync_waits.erase(it);
+                c->sync_waits[i] = c->sync_waits.back();
+                c->sync_waits.pop_back();
                 if (--sw->refs == 0) {
                     if (tt::try_vec_grow(drop_cores, drop_cores.size() + 1)) drop_cores.push_back(sw->core);
                     delete sw;
                 }
             } else {
-                ++it;
+                i++;
             }
         }
         for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
@@ -4079,8 +4080,8 @@ static void mailslot_sync_undo(void *p)
     {
         tt::PlainLock l(c->mu);
         if (sw->linked) {
-            for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ++it) {
-                if (*it == sw) { c->sync_waits.erase(it); break; }
+            for (size_t i = 0; i < c->sync_waits.size(); i++) {
+                if (c->sync_waits[i] == sw) { c->sync_waits[i] = c->sync_waits.back(); c->sync_waits.pop_back(); break; }
             }
             sw->linked = false;
             sw->refs--;
@@ -4250,7 +4251,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         was_cancelled = sw->cancelled;
         if (sw->linked) {
             for (size_t i = 0; i < c->sync_waits.size(); i++) {
-                if (c->sync_waits[i] == sw) { c->sync_waits.erase(c->sync_waits.begin() + (long)i); break; }
+                if (c->sync_waits[i] == sw) { c->sync_waits[i] = c->sync_waits.back(); c->sync_waits.pop_back(); break; }
             }
             sw->linked = false;
             sw->refs--;

@@ -536,7 +536,7 @@ static CDECL int tt__pclose(void *f)
     if (!f) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
     HANDLE proc = NULL;
     pthread_mutex_lock(&popen_lock);
-    for (size_t i = 0; i < popen_list.size(); i++) if (popen_list[i].file == f) { proc = popen_list[i].proc; popen_list.erase(popen_list.begin() + (long)i); break; }
+    for (size_t i = 0; i < popen_list.size(); i++) if (popen_list[i].file == f) { proc = popen_list[i].proc; popen_list[i] = std::move(popen_list.back()); popen_list.pop_back(); break; }
     pthread_mutex_unlock(&popen_lock);
     if (!proc) { errno = EBADF; return -1; }                                   /* not a _popen stream */
     ((int (CDECL *)(void *))tt_builtin_lookup("msvcrt", "fclose"))(f);

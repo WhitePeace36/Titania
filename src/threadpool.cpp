@@ -10,6 +10,9 @@
  * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "nt_due.h"
@@ -2591,7 +2594,7 @@ ULONG tt_tp_timer_outstanding_callbacks(void *t)
     owner_unref(o);
     return cnt;
 }
-static WINAPI void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL cancel)
+static WINAPI TT_NOSP void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL cancel)
 {
     if (!t) return;
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
@@ -3499,7 +3502,7 @@ static WINAPI NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, voi
     if (!tt_poke_copy(out, &w, sizeof w)) { tt_CloseThreadpoolWait(w); return STATUS_ACCESS_VIOLATION; }
     return 0;
 }
-static WINAPI NTSTATUS tt_TpAllocCleanupGroup(cleanup_group **out)
+static WINAPI TT_NOSP NTSTATUS tt_TpAllocCleanupGroup(cleanup_group **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;

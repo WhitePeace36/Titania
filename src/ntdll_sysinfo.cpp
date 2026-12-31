@@ -686,7 +686,7 @@ void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
     if (limit) *limit = m.limit_kb;
 }
 
-extern ULONG tt_numa_highest(void);   /* kernel32_sysinfo.cpp */
+extern WINAPI ULONG tt_numa_highest(void);   /* kernel32_sysinfo.cpp */
 extern ULONGLONG tt_numa_mask(ULONG node), tt_numa_avail(ULONG node);
 /* SYSTEM_NUMA_INFORMATION { ULONG HighestNodeNumber, Reserved; GROUP_AFFINITY or ULONGLONG per node }: the processors (55)
  * and the free memory (60) of the nodes GetNumaHighestNodeNumber and GetLogicalProcessorInformationEx know. As many nodes as fit are written

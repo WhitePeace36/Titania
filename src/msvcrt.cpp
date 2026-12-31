@@ -14,6 +14,9 @@
  *    functions go through ms_abi wrappers (the compiler saves/restores those registers).
  */
 #include "msvcrt_internal.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "crt_refuse.h"
 #include "crt_o.h"
 #include "crt_locale.h"
@@ -855,7 +858,7 @@ static bool onexit_table_bounds_ok(const onexit_table &tab, size_t cap)
     if (e - f > max_bytes) return false;
     return true;
 }
-static CDECL int tt__initialize_onexit_table(onexit_table *t)
+static CDECL TT_NOSP int tt__initialize_onexit_table(onexit_table *t)
 {
     onexit_table tab;
     if (!t || !tt_peek_copy(&tab, t, sizeof tab)) return -1;
@@ -1349,7 +1352,7 @@ template <class F> static inline __attribute__((always_inline)) F k32f_cached(vo
 }
 static CDECL void *tt___crtSetUnhandledExceptionFilter(void *f) { static void *s; return ((void *(WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "SetUnhandledExceptionFilter"))(f); }
 /* the nCmdShow the program was started with: STARTUPINFO's wShowWindow when STARTF_USESHOWWINDOW, else SW_SHOWDEFAULT */
-static CDECL WORD tt___crtGetShowWindowMode(void)
+static CDECL TT_NOSP WORD tt___crtGetShowWindowMode(void)
 {
     struct { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
@@ -1387,7 +1390,7 @@ static CDECL __attribute__((no_stack_protector)) BOOL tt___crtGetStringTypeW(DWO
 static CDECL void tt__seterrormode(int mode) { k32f<UINT (WINAPI *)(UINT)>("SetErrorMode")((UINT)mode); }
 static CDECL void tt__beep(unsigned freq, unsigned duration) { k32f<BOOL (WINAPI *)(DWORD, DWORD)>("Beep")(freq, duration); }
 /* a packaged (Store) app: GetCurrentPackageId knows its package */
-static CDECL BOOL tt___crtIsPackagedApp(void)
+static CDECL TT_NOSP BOOL tt___crtIsPackagedApp(void)
 {
     auto f = k32f<LONG (WINAPI *)(UINT32 *, BYTE *)>("GetCurrentPackageId");
     UINT32 n = 0;
@@ -1637,7 +1640,9 @@ static double domain_nan(const char *name) { return !strcmp(name, "tgamma") || (
  * sets its flag, and one of a signalling NaN "invalid": where Windows sets neither, only the bits of x are looked at. */
 static const bool crt_sse41 = __builtin_cpu_supports("sse4.1");
 #define SLOW [[gnu::noinline]]
+#ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #define FAST1(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \
     static CDECL TT_NOSP T tt_m_##n(T x) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x); }
 #define FAST2(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \

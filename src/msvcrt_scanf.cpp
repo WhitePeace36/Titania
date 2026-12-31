@@ -16,11 +16,14 @@
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include "crt_refuse.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <math.h>
 #include <string>
 #include <type_traits>
 
-extern "C" int tt_crt_with_stream(void *fp, int (*fn)(void *), void *arg);   /* msvcrt_io.cpp */
+extern "C" TT_CRT_WINAPI int tt_crt_with_stream(void *fp, int (TT_CRT_WINAPI *fn)(void *), void *arg);   /* msvcrt_io.cpp */
 
 namespace {
 
@@ -376,7 +379,8 @@ template <class Src, class C> int scan_stream(void *f, const C *fmt, const void 
 {
     if (!f || !fmt) return refuse_null(opt);
     auto run = [&]() { Src in{ f }; args_cursor ap{ (const uint8_t *)va }; return scan(in, fmt, ap, wide_fn, opt, loc); };
-    return tt_crt_with_stream(f, [](void *r) { return (*(decltype(run) *)r)(); }, &run);
+    struct thunk { decltype(run) &fn; static TT_CRT_WINAPI int call(void *r) { return ((thunk *)r)->fn(); } } t{ run };
+    return tt_crt_with_stream(f, &thunk::call, &t);
 }
 
 } // namespace
@@ -386,9 +390,9 @@ static CDECL int tt___stdio_common_vsscanf(uint64_t opt, const char *s, size_t n
 { return scan_string(s, n, fmt, va, false, opt, loc); }
 static CDECL int tt___stdio_common_vswscanf(uint64_t opt, const WCHAR *s, size_t n, const WCHAR *fmt, void *loc, const void *va)
 { return scan_string(s, n, fmt, va, true, opt, loc); }
-static CDECL int tt___stdio_common_vfscanf(uint64_t opt, void *f, const char *fmt, void *loc, const void *va)
+static CDECL TT_NOSP int tt___stdio_common_vfscanf(uint64_t opt, void *f, const char *fmt, void *loc, const void *va)
 { return scan_stream<file_src>(f, fmt, va, false, opt, loc); }
-static CDECL int tt___stdio_common_vfwscanf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, const void *va)
+static CDECL TT_NOSP int tt___stdio_common_vfwscanf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, const void *va)
 { return scan_stream<wfile_src>(f, fmt, va, true, opt, loc); }
 
 /* ---- msvcrt entry points (legacy wide specifiers) ---- */
@@ -413,24 +417,24 @@ static CDECL int tt__snwscanf_s(const WCHAR *s, size_t n, const WCHAR *fmt, ...)
 static CDECL int tt__snwscanf_s_l(const WCHAR *s, size_t n, const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = scan_string(s, n, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, loc); tt_va_end(ap); return r; }
 static CDECL int tt_vsscanf(const char *s, const char *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, false, SCANF_MSVCRT); }
 static CDECL int tt_vswscanf(const WCHAR *s, const WCHAR *fmt, const void *va) { return scan_string(s, (size_t)-1, fmt, va, true, SCANF_LEGACY_WIDE | SCANF_MSVCRT); }
-static CDECL int tt_fscanf(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__fscanf_l(void *f, const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_fscanf_s(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__fscanf_s_l(void *f, const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_fwscanf(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__fwscanf_l(void *f, const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_fwscanf_s(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__fwscanf_s_l(void *f, const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_vfscanf(void *f, const char *fmt, const void *va) { return tt___stdio_common_vfscanf(0, f, fmt, nullptr, va); }
+static CDECL TT_NOSP int tt_fscanf(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__fscanf_l(void *f, const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_fscanf_s(void *f, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__fscanf_s_l(void *f, const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_fwscanf(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__fwscanf_l(void *f, const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_fwscanf_s(void *f, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__fwscanf_s_l(void *f, const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, f, fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_vfscanf(void *f, const char *fmt, const void *va) { return tt___stdio_common_vfscanf(0, f, fmt, nullptr, va); }
 static void *crt_stdin() { return crt<void *(CDECL *)(unsigned)>("__acrt_iob_func")(0); }
-static CDECL int tt_scanf(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_scanf_s(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__scanf_l(const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__scanf_s_l(const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_wscanf(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt_wscanf_s(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__wscanf_l(const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
-static CDECL int tt__wscanf_s_l(const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_scanf(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_scanf_s(const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__scanf_l(const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__scanf_s_l(const char *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfscanf(SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_wscanf(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt_wscanf_s(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, nullptr, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__wscanf_l(const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
+static CDECL TT_NOSP int tt__wscanf_s_l(const WCHAR *fmt, void *loc, ...) { tt_va_list ap; tt_va_start(ap, loc); int r = tt___stdio_common_vfwscanf(SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT, crt_stdin(), fmt, loc, (const void *)ap); tt_va_end(ap); return r; }
 static int scan_con(const char *fmt, const void *va, uint64_t opt, void *loc = nullptr)
 {
     if (!fmt) return refuse_null(opt);

@@ -1,5 +1,8 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/keep_errno.h"
@@ -21,7 +24,7 @@
 #include <sys/auxv.h>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-static WINAPI __attribute__((noinline, cold)) void raise_write_av(const void *p)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void raise_write_av(const void *p)
 {
     ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
     tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
@@ -518,7 +521,7 @@ static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n)
     if (tt_get_last_error() == 234) tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
     return FALSE;
 }
-static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n)
+static WINAPI TT_NOSP BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n)
 {
     DWORD cap = 0;
     if (n) (void)tt_peek_u32(n, &cap);
@@ -637,7 +640,7 @@ static const tt_cpu_topo &get_topo_full(void)
  * NUMA_NO_PREFERRED_NODE */
 bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_nodes().size(); }
 /* the same nodes for the GetNuma* queries and SystemNumaProcessorMap (bug: they knew one node, the records several) */
-ULONG tt_numa_highest(void) { size_t n = get_nodes().size(); return n ? (ULONG)(n - 1) : 0; }
+WINAPI TT_NOSP ULONG tt_numa_highest(void) { size_t n = get_nodes().size(); return n ? (ULONG)(n - 1) : 0; }
 ULONGLONG tt_numa_mask(ULONG node) { const auto &ns = get_nodes(); return node < ns.size() ? ns[node] : 1; }   /* node <= tt_numa_highest() */
 /* a node's free memory; of the only one what GlobalMemoryStatusEx calls available */
 ULONGLONG tt_numa_avail(ULONG node)
@@ -1230,7 +1233,7 @@ static WINAPI BOOL tt_QueryIdleProcessorCycleTimeEx(USHORT group, ULONG *len, UL
     return idle_cycles(len, times);
 }
 /* the thread's previous EXECUTION_STATE (NtSetThreadExecutionState keeps it); 0 and ERROR_INVALID_PARAMETER for bad flags */
-static WINAPI DWORD tt_SetThreadExecutionState(DWORD s)
+static WINAPI TT_NOSP DWORD tt_SetThreadExecutionState(DWORD s)
 {
     typedef LONG (WINAPI *set_t)(ULONG, ULONG *);
     static void *slot;

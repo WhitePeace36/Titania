@@ -1,5 +1,8 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/ascii.h"
 #include "nt_hook_call.h"
 
@@ -3925,7 +3928,7 @@ static WCHAR *res_id_w(LPCSTR id, bool *faulted)
     return tt_acp2w(id, -1);
 }
 static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
-static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
+static WINAPI TT_NOSP BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
 {
     enum_a_ctx c = { fn, p, false, false };
     BOOL r = tt_EnumResourceTypesW(h, fn ? types_a_thunk : nullptr, (LONG_PTR)&c);

@@ -4263,7 +4263,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_ktm_thread_gone(t->serial);
     tt_qwave_thread_gone(t->serial);
 }
-static __attribute__((noinline)) WINAPI BOOL cancel_io_via_nt(void *fn, HANDLE h, OVERLAPPED_ *ov, bool ex)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL cancel_io_via_nt(void *fn, HANDLE h, OVERLAPPED_ *ov, bool ex)
 {
     struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
     tt::GuestScratch<iosb_t> io;

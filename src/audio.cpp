@@ -2132,7 +2132,8 @@ public:
     /* ---- render (IAudioRenderClient) */
     WINAPI __attribute__((noinline, cold)) BYTE *get_buffer_wrap_ms(UINT32 n)
     {
-        staging_.resize((size_t)n * fmt_.block);
+        size_t need = (size_t)n * fmt_.block;
+        if (staging_.size() < need) staging_.resize(need);
         return staging_.data();
     }
     WINAPI __attribute__((noinline, cold)) void release_buffer_copy_ms(UINT32 n, DWORD flags)
@@ -2185,7 +2186,8 @@ public:
     /* ---- capture (IAudioCaptureClient): one packet of a period at a time, like the shared engine */
     WINAPI __attribute__((noinline, cold)) BYTE *cap_buffer_wrap_ms(UINT32 rpos, UINT32 n)
     {
-        staging_.resize((size_t)n * fmt_.block);
+        size_t need = (size_t)n * fmt_.block;
+        if (staging_.size() < need) staging_.resize(need);
         UINT32 first = bufsize_ - rpos;
         memcpy(staging_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
         memcpy(staging_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
@@ -2367,6 +2369,12 @@ private:
             return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "buffer size");
         BYTE *new_ring = (BYTE *)calloc(1, (size_t)ring_bytes);
         if (!new_ring) return fail(E_OUTOFMEMORY, "ring alloc");
+        if (!tt::try_vec_grow(staging_, (size_t)ring_bytes) || !tt::try_vec_grow(staging2_, (size_t)ring_bytes)) {
+            free(new_ring);
+            return fail(E_OUTOFMEMORY, "staging alloc");
+        }
+        staging_.resize((size_t)ring_bytes);
+        staging2_.resize((size_t)ring_bytes);
         free(ring_);
         ring_ = new_ring;
         period_ = period;
@@ -2698,7 +2706,8 @@ private:
                 } else if (periodic) {
                     cap_full_ = true;
                 }
-                staging2_.resize((size_t)period_frames_ * fmt_.block);
+                size_t need = (size_t)period_frames_ * fmt_.block;
+                if (staging2_.size() < need) staging2_.resize(need);
                 float pk[32] = {};
                 bool any = false, got_any = false;
                 while (budget) {
@@ -2721,7 +2730,8 @@ private:
             n = stream_->writable();   /* the server's demand paces us to the device clock */
             if (n > held_) n = held_;
             if (n) {
-                staging2_.resize((size_t)n * fmt_.block);
+                size_t need = (size_t)n * fmt_.block;
+                if (staging2_.size() < need) staging2_.resize(need);
                 BYTE *dst = staging2_.data();
                 UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
                 UINT32 first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
@@ -2741,7 +2751,8 @@ private:
             if (meter) {
                 float pk[32] = {};
                 if (n) {
-                    staging2_.resize((size_t)n * fmt_.block);
+                    size_t need = (size_t)n * fmt_.block;
+                    if (staging2_.size() < need) staging2_.resize(need);
                     UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
                     memcpy(staging2_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
                     if (n > first) memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
@@ -2799,7 +2810,8 @@ private:
         const bool meter = meter_active();
         float pk[32] = {};
         if (n) {
-            staging2_.resize((size_t)n * fmt_.block);
+            size_t need = (size_t)n * fmt_.block;
+            if (staging2_.size() < need) staging2_.resize(need);
             UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
             if (fmt_.fmt == tt_audio_be::FMT_F32) {
                 const float *ring = (const float *)ring_;
@@ -5678,7 +5690,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
         ULONG WINAPI Release() override { return t_->Release(); }
         HRESULT WINAPI TT_NOSP GetType(int *type) override { return type && tt_poke(type, 0 /* Unknown_Connector */) ? S_OK : E_POINTER; }
         HRESULT WINAPI TT_NOSP GetDataFlow(int *flow) override { return flow && tt_poke(flow, t_->flow()) ? S_OK : E_POINTER; }
-        HRESULT WINAPI ConnectTo(IConnector *to) override
+        HRESULT WINAPI TT_NOSP ConnectTo(IConnector *to) override
         {
             if (!to || !tt_probe_com_slots(to, { 0 }, false)) return E_POINTER;
             tt::SelfPin<EndpointTopology> pin(t_);
@@ -5800,7 +5812,7 @@ public:
         return id == PART_ID ? part_qi(IID_IPart, (void **)out) : E_INVALIDARG;
     }
     HRESULT WINAPI GetDeviceId(LPWSTR *id) override { return id ? dup(d_->id, id) : E_POINTER; }
-    HRESULT WINAPI GetSignalPath(IPart *from, IPart *to, BOOL, tt::IUnknown **out) override
+    HRESULT WINAPI TT_NOSP GetSignalPath(IPart *from, IPart *to, BOOL, tt::IUnknown **out) override
     {
         if (!zero_out(out)) return E_POINTER;
         if (!from || !to || !tt_probe_com_slots(from, { 0 }, false) || !tt_probe_com_slots(to, { 0 }, false))
@@ -5972,7 +5984,7 @@ public:
         if (!tt_probe_poke_copy(id, &res, sizeof res)) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetState(DWORD *s) override
+    HRESULT WINAPI TT_NOSP GetState(DWORD *s) override
     {
         if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
         DWORD v;

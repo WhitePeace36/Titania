@@ -1,5 +1,8 @@
 /* file_lock.cpp: byte-range locks (LockFile/LockFileEx, NtLockFile), the session hint page (split from file.cpp) */
 #include "file_internal.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "nt_io.h"
 #include "iocp_post.h"
 #include <optional>
@@ -245,7 +248,14 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
     }
     if (fd < 0) { fl_pause(l); return; }
     tt_iowake_prepare();
-    w = { fd, (pid_t)syscall(SYS_gettid), excl, true, false };
+    pid_t self_tid = 0;
+    if (tt_thread_has_teb()) self_tid = __atomic_load_n(&tt_current()->tid, __ATOMIC_RELAXED);
+    if (self_tid <= 0) {
+        static __thread pid_t tls_tid;
+        if (!tls_tid) tls_tid = (pid_t)syscall(SYS_gettid);
+        self_tid = tls_tid;
+    }
+    w = { fd, self_tid, excl, true, false };
     l->kw.push_back(&w);
     tt_nosuspend_enter();
     fl_unlock(l);
@@ -1371,7 +1381,7 @@ static __attribute__((noinline)) WINAPI BOOL lock_file_via_nt(void *fn, HANDLE h
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
-static __attribute__((noinline)) WINAPI BOOL unlock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, OVERLAPPED *o)
+static __attribute__((noinline)) WINAPI TT_NOSP BOOL unlock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, OVERLAPPED *o)
 {
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off, len; };
     tt::GuestScratch<sc_t> sc;
@@ -1494,7 +1504,7 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     tt_set_last_error(saved);
     return st;
 }
-static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off, const LARGE_INTEGER_ *len, ULONG key)
+static WINAPI TT_NOSP NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off, const LARGE_INTEGER_ *len, ULONG key)
 {
     if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;

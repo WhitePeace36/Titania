@@ -7775,7 +7775,8 @@ void drain_app_unloads_locked()
         if (i < mounts.size()) {
             if (mounts[i].file_lock_fd >= 0) close(mounts[i].file_lock_fd);
             Key *mr = mounts[i].root;
-            mounts.erase(mounts.begin() + (long)i);
+            mounts[i] = std::move(mounts.back());
+            mounts.pop_back();
             key_unref_deferred(mr);
             free_tree(r);
         }
@@ -10088,7 +10089,8 @@ void tt_reg_key_closed(tt_object *o)
                     if (mount_hrefs[i].refs > 0 && --mount_hrefs[i].refs == 0) {
                         if (mount_hrefs[i].lock_fd >= 0) { while (flock(mount_hrefs[i].lock_fd, LOCK_UN) < 0 && errno == EINTR) {} close(mount_hrefs[i].lock_fd); }
                         Key *mr = mount_hrefs[i].root;
-                        mount_hrefs.erase(mount_hrefs.begin() + (long)i);
+                        mount_hrefs[i] = std::move(mount_hrefs.back());
+                        mount_hrefs.pop_back();
                         key_unref_wl_held(mr);
                     }
                     break;

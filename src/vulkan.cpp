@@ -10,6 +10,9 @@
  *   currentExtent is reported as the client size like Windows drivers do.
  */
 #include "amd_gpu.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "display.h"
 #include "user.h"
 #include "xwindow.h"
@@ -2508,7 +2511,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceLayerProperties(uint
     if (!n || !tt_poke_copy(n, &zero, sizeof zero)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return VK_SUCCESS;
 }
-static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p)
+static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p)
 {
     (void)pd; (void)p;
     uint32_t zero = 0;
@@ -3890,7 +3893,7 @@ static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceExternalFencePropertiesK
     ext_fence_props_impl(__atomic_load_n(&tt_real_vkGetPhysicalDeviceExternalFencePropertiesKHR, __ATOMIC_ACQUIRE), pd, info, props);
 }
 
-static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceExternalImageFormatPropertiesNV(
+static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetPhysicalDeviceExternalImageFormatPropertiesNV(
     VkPhysicalDevice pd, VkFormat format, VkImageType type, VkImageTiling tiling,
     VkImageUsageFlags usage, VkImageCreateFlags flags, VkExternalMemoryHandleTypeFlagsNV externalHandleType,
     VkExternalImageFormatPropertiesNV *props)
@@ -7610,7 +7613,7 @@ static inline uint64_t vk_ns_bias_to_qpc(uint64_t ns, int64_t bias)
     int64_t total = (int64_t)ns + bias;
     return total > 0 ? (uint64_t)total / 100ull : 0;
 }
-static inline int64_t vk_boottime_minus_mono_raw_ns(void)
+static int64_t vk_boottime_minus_mono_raw_measure(void)
 {
     int64_t best_span = INT64_MAX, best_off = 0;
     for (int k = 0; k < 3; k++) {
@@ -7628,6 +7631,54 @@ static inline int64_t vk_boottime_minus_mono_raw_ns(void)
         }
     }
     return best_off;
+}
+struct vk_raw_bias_cache_t {
+    uint32_t seq;
+    int64_t off_ns;
+    int64_t mono_ns;
+    int64_t sbias_ns;
+};
+static vk_raw_bias_cache_t vk_raw_bias_cache;
+static pthread_mutex_t vk_raw_bias_mu = PTHREAD_MUTEX_INITIALIZER;
+static __attribute__((noinline, cold)) int64_t vk_boottime_minus_mono_raw_refresh(void)
+{
+    int64_t off = vk_boottime_minus_mono_raw_measure();
+    struct timespec mt;
+    clock_gettime(CLOCK_MONOTONIC, &mt);
+    int64_t now_mono = (int64_t)mt.tv_sec * 1000000000LL + mt.tv_nsec;
+    int64_t sbias = tt_suspend_bias_ns_at(now_mono);
+    tt::ScopedLock lk(vk_raw_bias_mu);
+    uint32_t s = __atomic_load_n(&vk_raw_bias_cache.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&vk_raw_bias_cache.seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&vk_raw_bias_cache.off_ns, off, __ATOMIC_RELAXED);
+    __atomic_store_n(&vk_raw_bias_cache.mono_ns, now_mono, __ATOMIC_RELAXED);
+    __atomic_store_n(&vk_raw_bias_cache.sbias_ns, sbias, __ATOMIC_RELAXED);
+    uint32_t next = s + 2u;
+    if (!next) next = 2u;
+    __atomic_store_n(&vk_raw_bias_cache.seq, next, __ATOMIC_RELEASE);
+    return off;
+}
+static inline int64_t vk_boottime_minus_mono_raw_ns(void)
+{
+    struct timespec mt;
+    clock_gettime(CLOCK_MONOTONIC, &mt);
+    int64_t now_mono = (int64_t)mt.tv_sec * 1000000000LL + mt.tv_nsec;
+    int64_t sbias = tt_suspend_bias_ns_at(now_mono);
+    for (int tries = 0; tries < 2; tries++) {
+        uint32_t s1 = __atomic_load_n(&vk_raw_bias_cache.seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1u) || !s1) break;
+        int64_t off = __atomic_load_n(&vk_raw_bias_cache.off_ns, __ATOMIC_RELAXED);
+        int64_t cm = __atomic_load_n(&vk_raw_bias_cache.mono_ns, __ATOMIC_RELAXED);
+        int64_t cs = __atomic_load_n(&vk_raw_bias_cache.sbias_ns, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&vk_raw_bias_cache.seq, __ATOMIC_RELAXED) == s1) {
+            if (cs == sbias && now_mono >= cm && (now_mono - cm) < 50000000LL)
+                return off;
+            break;
+        }
+    }
+    return vk_boottime_minus_mono_raw_refresh();
 }
 static inline uint64_t vk_qpc_to_clock_ns(uint64_t qpc, int64_t bias)
 {

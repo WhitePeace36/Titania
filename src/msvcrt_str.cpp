@@ -1481,22 +1481,22 @@ template <class T, bool Ntdll = false> static T wto_wrap(const WCHAR *s)
 }
 static CDECL int tt__wtoi(const WCHAR *s) { if (!s) return 0; *tt__errno() = 0; return wto_wrap<int32_t>(s); }
 static CDECL LONG tt__wtol(const WCHAR *s) { return tt__wtoi(s); }
-static CDECL int64_t tt__wtoi64(const WCHAR *s) { return s ? wto_signed<int64_t>(s, nullptr, 10) : 0; }
+static CDECL TT_NOSP int64_t tt__wtoi64(const WCHAR *s) { return s ? wto_signed<int64_t>(s, nullptr, 10) : 0; }
 /* ntdll wide-integer parsers: same Unicode digits as msvcrt, but Latin-1 whitespace only (matching ntdll!iswspace) */
-static CDECL LONG ntdll_wcstol(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int32_t, true>(s, e, b); }
-static CDECL ULONG ntdll_wcstoul(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint32_t, true>(s, e, b); }
-static CDECL int64_t ntdll__wcstoi64(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int64_t, true>(s, e, b); }
-static CDECL uint64_t ntdll__wcstoui64(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint64_t, true>(s, e, b); }
+static CDECL TT_NOSP LONG ntdll_wcstol(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int32_t, true>(s, e, b); }
+static CDECL TT_NOSP ULONG ntdll_wcstoul(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint32_t, true>(s, e, b); }
+static CDECL TT_NOSP int64_t ntdll__wcstoi64(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int64_t, true>(s, e, b); }
+static CDECL TT_NOSP uint64_t ntdll__wcstoui64(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint64_t, true>(s, e, b); }
 static CDECL int ntdll__wtoi(const WCHAR *s) { return wto_wrap<int32_t, true>(s); }
 static CDECL LONG ntdll__wtol(const WCHAR *s) { return wto_wrap<int32_t, true>(s); }
 static CDECL int64_t ntdll__wtoi64(const WCHAR *s) { return wto_wrap<int64_t, true>(s); }
 static CDECL int64_t tt__wtoi64_l(const WCHAR *s, void *l) { (void)l; return wto_wrap<int64_t>(s); }
-static CDECL int tt__wtoi_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
-static CDECL LONG tt__wtol_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
-static CDECL int64_t tt__wtoll(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
-static CDECL int64_t tt__wtoll_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int64_t>(s, nullptr, 10); }
-CDECL int tt_crt::ucrt__wtoi(const WCHAR *s) { return wto_signed<int32_t>(s, nullptr, 10); }
-CDECL int64_t tt_crt::ucrt__wtoi64(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
+static CDECL TT_NOSP int tt__wtoi_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
+static CDECL TT_NOSP LONG tt__wtol_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
+static CDECL TT_NOSP int64_t tt__wtoll(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
+static CDECL TT_NOSP int64_t tt__wtoll_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int64_t>(s, nullptr, 10); }
+CDECL TT_NOSP int tt_crt::ucrt__wtoi(const WCHAR *s) { return wto_signed<int32_t>(s, nullptr, 10); }
+CDECL TT_NOSP int64_t tt_crt::ucrt__wtoi64(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
 /* narrow atoi/atol: msvcrt.dll wraps ("4294967296" is 0), the UCRT and _atoi_l/_atol_l clamp */
 static __attribute__((noinline, cold)) CDECL int ato_null(void) { crt_einval(); return 0; }   /* off the ms_abi fast path */
 template <class T> static inline __attribute__((always_inline)) T ato_wrap(const char *s)   /* inline: a SysV call would spill XMM6-15 in the ms_abi exports */
@@ -1617,7 +1617,7 @@ static CDECL TT_SCAN_FN __attribute__((noinline)) size_t narrow8_ascii_run(const
         k += 8;
     return k;
 }
-static CDECL __attribute__((noinline, cold)) int cp_wc_one_ms(const cp_table *t, WCHAR c, char *b)
+static CDECL TT_NOSP __attribute__((noinline, cold)) int cp_wc_one_ms(const cp_table *t, WCHAR c, char *b)
 {
     BOOL used = FALSE;
     int l = tt_cp_wcstombs(t, 0, &c, 1, b, 4, nullptr, &used);

@@ -1306,6 +1306,8 @@ static void *reactor(void *arg)
         for (int i = 0; i < n; i++) {
             if (!evs[i].data.ptr) {
                 uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
+                epoll_event re = {}; re.events = EPOLLIN | EPOLLONESHOT; re.data.ptr = nullptr;
+                epoll_ctl(ep_fd, EPOLL_CTL_MOD, ep_wake, &re);
                 continue;
             }
             if (evs[i].data.ptr == &nt_fd) {
@@ -1333,8 +1335,8 @@ static bool reactor_start()
 {
     int efd = epoll_create1(EPOLL_CLOEXEC), wfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), nfd = epoll_create1(EPOLL_CLOEXEC), tfd = epoll_create1(EPOLL_CLOEXEC), err = 0;
     epoll_event e = {}, n = {}, te = {};
-    e.events = EPOLLIN | EPOLLET;
-    n.events = te.events = EPOLLIN | EPOLLONESHOT;   /* nested epoll rejects EPOLLEXCLUSIVE; ONESHOT wakes one reactor */
+    e.events = EPOLLIN | EPOLLONESHOT;
+    n.events = te.events = EPOLLIN | EPOLLONESHOT;   /* ONESHOT wakes one reactor per fd without thundering herd */
     e.data.ptr = nullptr; n.data.ptr = &nt_fd; te.data.ptr = &et_fd;
     if (efd < 0 || wfd < 0 || nfd < 0 || tfd < 0 || epoll_ctl(efd, EPOLL_CTL_ADD, wfd, &e) || epoll_ctl(efd, EPOLL_CTL_ADD, nfd, &n) || epoll_ctl(efd, EPOLL_CTL_ADD, tfd, &te)) err = errno;
     if (!err) {
@@ -1565,7 +1567,11 @@ int tt_ws2::update_interest(tt_sock *s)
                           : !epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &e) || (errno == EEXIST && !epoll_ctl(ep_fd, EPOLL_CTL_MOD, fd, &e));
     if (!ok) {
         int err = errno;
-        if (__builtin_expect(tt_debug, 0)) TT_TRACE("socket fd %d: arming epoll %#x failed: errno %d\n", fd, want, err);
+        if (__builtin_expect(tt_debug, 0)) {
+            static unsigned ep_arm_n[64];
+            if (tt_trace_budget(&ep_arm_n[(unsigned)err % 64u], "winsock epoll arm failures"))
+                TT_TRACE("socket fd %d: arming epoll %#x failed: errno %d\n", fd, want, err);
+        }
         s->armed = 0;
         return err;
     }
@@ -2647,7 +2653,11 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLOUT | POLLERR | POLLHUP))) {
                 int err = connect_result_locked(s);
                 fire |= WS_FD_CONNECT;
-                if (__builtin_expect(tt_debug, 0)) TT_TRACE("socket fd %d: connected (error %d), mask %#x enabled %#x ev %p\n", fd, err, (unsigned)s->mask, (unsigned)s->enabled, (void *)s->ev);
+                if (__builtin_expect(tt_debug, 0)) {
+                    static unsigned conn_done_n[64];
+                    if (tt_trace_budget(&conn_done_n[(unsigned)err % 64u], "winsock connected"))
+                        TT_TRACE("socket fd %d: connected (error %d), mask %#x enabled %#x ev %p\n", fd, err, (unsigned)s->mask, (unsigned)s->enabled, (void *)s->ev);
+                }
                 if (!err) fire |= WS_FD_WRITE;
             }
         }
