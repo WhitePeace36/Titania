@@ -429,4 +429,30 @@ for m in auto thin full; do
         "clang host i386 LTO=$m"
 done
 
+# ---- 8. RUNPATH $ORIGIN quoting under set -eu (vkd3d.sh, ffmpeg.sh, corelibs.sh) ----
+# Static check: no packaging script leaves an unescaped $ORIGIN outside single quotes (which fails under set -u).
+for s in "$top"/packaging/*.sh; do
+    bad=$(sed -e "s/'[^']*'//g" -e 's/#.*//' "$s" | grep -nE '(^|[^\\])(\\\\)*\$ORIGIN([^A-Za-z0-9_]|$)' || true)
+    [ -z "$bad" ] || fail "$(basename "$s") has unescaped \$ORIGIN outside single quotes: $bad"
+done
+
+# Runtime eval under set -eu with ORIGIN unset: exact literal LDFLAGS expressions from vkd3d.sh, ffmpeg.sh, corelibs.sh.
+vk_ld_expr=$(sed -n '/ORIGIN/s/^[[:space:]]*\(LDFLAGS=.*\)[[:space:]]*\\$/\1/p' "$top/packaging/vkd3d.sh")
+[ -n "$vk_ld_expr" ] || fail "failed to extract LDFLAGS expression from packaging/vkd3d.sh"
+for lto_val in "" "-flto=auto"; do
+    got=$(env -u ORIGIN lto_ld="$lto_val" sh -eu -c 'eval "$1"; printf "%s" "$LDFLAGS"' _ "$vk_ld_expr")
+    exp="${lto_val:+$lto_val }"'-static-libgcc -Wl,--as-needed -Wl,-rpath,\$$ORIGIN'
+    assert_eq "$got" "$exp" "vkd3d.sh LDFLAGS (lto_ld='$lto_val')"
+done
+
+ff_ld_expr=$(sed -n '/ORIGIN/s/^[[:space:]]*\(--extra-ldflags=.*\)[[:space:]]*\\$/\1/p' "$top/packaging/ffmpeg.sh")
+[ -n "$ff_ld_expr" ] || fail "failed to extract --extra-ldflags expression from packaging/ffmpeg.sh"
+got=$(env -u ORIGIN ff_ldflags="-fno-lto -static-libgcc -Wl,--as-needed" sh -eu -c 'eval "val=$1"; printf "%s" "$val"' _ "$ff_ld_expr")
+assert_eq "$got" '--extra-ldflags=-fno-lto -static-libgcc -Wl,--as-needed -Wl,-rpath,\\\$\$\$\$ORIGIN' "ffmpeg.sh --extra-ldflags"
+
+cl_rpath_line=$(grep -F 'rpath.ld' "$top/packaging/corelibs.sh" | grep -F 'ORIGIN' | head -n 1)
+[ -n "$cl_rpath_line" ] || fail "failed to extract rpath.ld line from packaging/corelibs.sh"
+got=$(env -u ORIGIN w="$T" sh -eu -c "$cl_rpath_line && cat \"\$w/rpath.ld\"")
+assert_eq "$got" '-rpath=$ORIGIN --enable-new-dtags' "corelibs.sh rpath.ld"
+
 echo "TEST_BUILD_CONF_1440 OK"

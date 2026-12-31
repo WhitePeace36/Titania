@@ -79,7 +79,7 @@ for a in $todo; do
         nice -n 10 "$src/configure" --prefix=/usr --libdir=/usr/lib --disable-static --disable-tests --disable-demos --disable-doxygen-doc \
         --without-spirv-tools --without-ncurses --without-xcb --without-opengl "$@" \
         CFLAGS="$OPT_LEVEL -march=$march${lto_c:+ $lto_c}" SONAME_LIBVULKAN=libvulkan.so.1 \
-        LDFLAGS="${lto_ld:+$lto_ld }-static-libgcc -Wl,--as-needed -Wl,-rpath,\$$ORIGIN" \
+        LDFLAGS="${lto_ld:+$lto_ld }"'-static-libgcc -Wl,--as-needed -Wl,-rpath,\$$ORIGIN' \
         CPPFLAGS="-I$top/third_party/vulkan -I$spirv/include -DVKD3D_NO_DEBUG_MESSAGES" &&
      env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS PERL5LIB="$work/perl5lib${PERL5LIB:+:$PERL5LIB}" \
         nice -n 10 make -j"${JOBS:-4}" &&
