@@ -139,7 +139,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
      * local port; Linux briefly refuses connect to the same peer with EADDRNOTAVAIL while the old 4-tuple settles.
      * Offload retries asynchronously to the Winsock reactor timer instead of blocking the calling thread. */
     bool defer_retry = false;
-    if (rc < 0 && errno == EADDRNOTAVAIL && r.s->ex_connector && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
+    if (rc < 0 && errno == EADDRNOTAVAIL && r.s->ex_connector && r.s->type == SOCK_STREAM && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
         bool is_bad_dest = (ss.ss_family == AF_INET && (!((const sockaddr_in *)&ss)->sin_addr.s_addr || !((const sockaddr_in *)&ss)->sin_port)) ||
                            (ss.ss_family == AF_INET6 && (IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)&ss)->sin6_addr) || !((const sockaddr_in6 *)&ss)->sin6_port));
         if (!is_bad_dest) defer_retry = true;
@@ -188,7 +188,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     if (!op) { free(sbuf); set_wsa(WSAENOBUFS); return FALSE; }
-    set_state(r.s, ST_CONNECTING);
+    if (!defer_retry) set_state(r.s, ST_CONNECTING);
     op->kind = OP_CONNECT;
     if (defer_retry) {
         struct timespec ts;
@@ -214,33 +214,25 @@ namespace tt_ws2 { bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero
 static int submit_pending(tt_sock *s, sock_op *op)
 {
     WSAOV *ov = op->ov;
-    if (!user_writable(ov, sizeof *ov)) {
-        if (op->connect_retry) set_state(s, ST_FRESH);
-        discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
-    }
-    if (op->connect_retry && !reactor_ensure()) {
-        set_state(s, ST_FRESH);
-        discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR;
-    }
+    if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (op->connect_retry && !reactor_ensure()) { discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     SndSlowGuard sg(s);
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-    if (op->connect_retry && !s->wq.empty()) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (!s->wq.push_back(op)) {
-        if (op->connect_retry && s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR;
+    if (op->connect_retry && (s->state != ST_FRESH || !s->wq.empty())) {
+        pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
+    if (!s->wq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     if (!ov_init_pending_locked(ov, op->cb != nullptr, true)) {
         s->wq.pop_back();
-        if (op->connect_retry && s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
     if (op->connect_retry && !connect_retry_register_locked(s, op)) {
         s->wq.pop_back();
-        if (s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR;
     }
     bool wake_retry = op->connect_retry;
+    if (wake_retry) set_state_connecting_locked(s);
     op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     int r = queued_unlock(s);

@@ -184,6 +184,7 @@ struct sock_op {
     bool late = false;   /* completes through the OVERLAPPED even when it is done at once (AcceptEx taking a deferred connection) */
     bool busy_owner = false;   /* incremented owner->nt_busy for event-less overlapped I/O */
     bool connect_retry = false;   /* ConnectEx deferred EADDRNOTAVAIL retry after TF_REUSE_SOCKET (PH1-ION-13) */
+    uint64_t connect_retry_gen = 0;
     int64_t connect_retry_next_ns = 0, connect_retry_deadline_ns = 0;
     WSAMSG_ *msg = nullptr; char *ctl_buf = nullptr; size_t ctl_len = 0; char *send_buf = nullptr;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
     bool set_ctl(const char *ctl, size_t len)
@@ -379,6 +380,7 @@ uintptr_t cur_sp();
 bool reactor_ensure();
 bool connect_retry_register_locked(tt_sock *s, sock_op *op);
 void connect_retry_wake();
+void set_state_connecting_locked(tt_sock *s);
 void finishing_begin();
 void finishing_end();
 void wait_reactor_finishing();

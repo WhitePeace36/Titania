@@ -563,6 +563,7 @@ static WINAPI __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64
         if (seen != INT64_MIN) {
             __atomic_add_fetch(&tt_suspend_bias_epoch, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&tt_suspend_bias_epoch, 1u, __ATOMIC_RELEASE);
         }
         if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
             if (seen != INT64_MIN)

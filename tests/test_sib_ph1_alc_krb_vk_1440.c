@@ -154,7 +154,7 @@ static void test_kerberos_cached_ctx(void)
                   "AES%lu in-place dec len=%lu", klens[e] * 8, n);
         }
 
-        /* Error recovery: invalid calls leave cached ctx healthy */
+        /* Error recovery + PAGE_GUARD/unmapped-tail fault safety (no EVP_CIPHER_CTX/KrbCtxPtr leak) */
         {
             BYTE buf[32] = { 1, 2, 3, 4 };
             BYTE ct[32] = { 0 }, dec[32] = { 0 };
@@ -162,6 +162,38 @@ static void test_kerberos_cached_ctx(void)
             CHECK(cs->Encrypt(ctx, buf, 15, ct, &olen) == (NTSTATUS)0xC000000D, "AES short len rejected");
             CHECK(cs->Encrypt(ctx, NULL, 16, ct, &olen) == (NTSTATUS)0xC000000D, "AES NULL in rejected");
             CHECK(cs->Decrypt(ctx, buf, 16, NULL, &olen) == (NTSTATUS)0xC000000D, "AES NULL out rejected");
+
+            BYTE *vp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(vp != NULL, "VirtualAlloc guard test");
+            if (vp) {
+                DWORD oldp = 0;
+                memset(vp, 0x5A, 4096);
+                CHECK(VirtualProtect(vp + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect PAGE_GUARD");
+                /* Straddle into PAGE_GUARD on both rem == 0 (32 B) and CBC-CS3 rem != 0 (37 B) */
+                CHECK(cs->Encrypt(ctx, vp + 4096 - 16, 32, ct, &olen) == (NTSTATUS)0xC000000D, "AES PAGE_GUARD in rem==0");
+                CHECK(VirtualProtect(vp + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "re-arm PAGE_GUARD 1");
+                CHECK(cs->Encrypt(ctx, buf, 32, vp + 4096 - 16, &olen) == (NTSTATUS)0xC000000D, "AES PAGE_GUARD out rem==0");
+                CHECK(VirtualProtect(vp + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "re-arm PAGE_GUARD 2");
+                CHECK(cs->Encrypt(ctx, vp + 4096 - 16, 37, vp, &olen) == (NTSTATUS)0xC000000D, "AES PAGE_GUARD in CS3");
+                CHECK(VirtualProtect(vp + 4096, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect PAGE_NOACCESS");
+                CHECK(cs->Decrypt(ctx, vp + 4096 - 16, 37, vp, &olen) == (NTSTATUS)0xC000000D, "AES PAGE_NOACCESS in CS3");
+                CHECK(cs->Encrypt(ctx, vp, 37, vp + 4096 - 16, &olen) == (NTSTATUS)0xC000000D, "AES PAGE_NOACCESS out CS3");
+                VirtualFree(vp, 0, MEM_RELEASE);
+            }
+
+            /* Multi-chunk (> 4096 B) CBC & CBC-CS3 round-trip after faults proves cached ctx is intact */
+            {
+                static BYTE big_pt[5000], big_ct[5000], big_dec[5000];
+                for (int bi = 0; bi < 5000; bi++) big_pt[bi] = (BYTE)((bi * 29 + e) & 0xFF);
+                ULONG blen = 0;
+                CHECK(cs->Encrypt(ctx, big_pt, 4128, big_ct, &blen) == 0 && blen == 4128, "AES multi-chunk CBC enc");
+                CHECK(cs->Decrypt(ctx, big_ct, 4128, big_dec, &blen) == 0 && blen == 4128 && memcmp(big_dec, big_pt, 4128) == 0,
+                      "AES multi-chunk CBC dec");
+                CHECK(cs->Encrypt(ctx, big_pt, 4141, big_ct, &blen) == 0 && blen == 4141, "AES multi-chunk CS3 enc");
+                CHECK(cs->Decrypt(ctx, big_ct, 4141, big_dec, &blen) == 0 && blen == 4141 && memcmp(big_dec, big_pt, 4141) == 0,
+                      "AES multi-chunk CS3 dec");
+            }
+
             CHECK(cs->Encrypt(ctx, buf, 19, ct, &olen) == 0 && olen == 19, "AES enc after error");
             CHECK(cs->Decrypt(ctx, ct, 19, dec, &olen) == 0 && olen == 19 && memcmp(dec, buf, 19) == 0,
                   "AES dec after error");
@@ -246,7 +278,7 @@ static void test_clock_monotonic_and_coherent(void)
 
 static void test_clock_live_resume(void)
 {
-    /* Run under TITANIA_TEST_SUSPEND_OFFSET_MS=2000@120:
+    /* Run under TITANIA_TEST_SUSPEND_OFFSET_MS=2000@600:
      * unbiased stays continuous & monotonic; biased jumps forward by ~2000 ms (20,000,000 100ns ticks). */
     HMODULE kbase = GetModuleHandleA("kernelbase.dll");
     if (!kbase) kbase = GetModuleHandleA("kernel32.dll");
@@ -263,8 +295,9 @@ static void test_clock_live_resume(void)
     ULONGLONG prev_u = u0;
     ULONGLONG max_u_step = 0;
     ULONGLONG u_end = u0, b_end = b0;
+    ULONGLONG jumped_at_u = 0;
     DWORD t0 = GetTickCount();
-    while (GetTickCount() - t0 < 2600 && (u_end - u0) < 4000000ULL /* 400 ms unbiased */) {
+    while (GetTickCount() - t0 < 5000 && (u_end - u0) < 15000000ULL /* 1500 ms unbiased */) {
         ULONGLONG u = 0, b = 0;
         pQUIPT(&u);
         pQIPT(&b);
@@ -274,6 +307,9 @@ static void test_clock_live_resume(void)
         prev_u = u;
         u_end = u;
         b_end = b;
+        LONGLONG cur_delta_ms = (((LONGLONG)b - (LONGLONG)u) - init_gap) / 10000LL;
+        if (!jumped_at_u && cur_delta_ms >= 1700) jumped_at_u = u;
+        if (jumped_at_u && (u - jumped_at_u) >= 800000ULL /* 80 ms post-resume stability */) break;
         Sleep(1);
     }
     LONGLONG final_gap = (LONGLONG)b_end - (LONGLONG)u_end;
@@ -391,42 +427,91 @@ static void test_connectex_async_retry(void)
               "reuse payload iter=%d got=%d", iter, rgot);
     }
 
-    /* 3. CancelIoEx on a pending async ConnectEx retry while old peer stays open */
+    /* 3. ConnectEx async retry with WSAEventSelect(FD_CONNECT) active:
+     *    Must NOT spuriously flip ST_CONNECTED / signal FD_CONNECT while peer holds old 4-tuple. */
     {
-        CHECK(fn_dex(cs, NULL, TF_REUSE_SOCKET, 0), "DisconnectEx before cancel err=%d", WSAGetLastError());
+        WSAEVENT wev = WSACreateEvent();
+        CHECK(wev != WSA_INVALID_EVENT, "WSACreateEvent");
+        close_arg ca = { acc, 40 };
+        HANDLE th = CreateThread(NULL, 0, delayed_close_proc, &ca, 0, NULL);
+        CHECK(th != NULL, "CreateThread delayed_close wsaev");
+        CHECK(fn_dex(cs, NULL, TF_REUSE_SOCKET, 0), "DisconnectEx before WSAEventSelect err=%d", WSAGetLastError());
+        CHECK(WSAEventSelect(cs, wev, FD_CONNECT) == 0, "WSAEventSelect(FD_CONNECT) err=%d", WSAGetLastError());
+        WSAResetEvent(wev);
+
         memset(&ov, 0, sizeof ov);
         ov.hEvent = ev;
         ResetEvent(ev);
-        ok = fn_cex(cs, (struct sockaddr *)&lsa, lsal, NULL, 0, &sent, &ov);
+        LARGE_INTEGER t1 = { 0 }, t2 = { 0 };
+        QueryPerformanceCounter(&t1);
+        ok = fn_cex(cs, (struct sockaddr *)&lsa, lsal, (void *)payload, (DWORD)sizeof(payload), &sent, &ov);
+        QueryPerformanceCounter(&t2);
         ce = ok ? 0 : WSAGetLastError();
-        CHECK(!ok && ce == WSA_IO_PENDING, "cancel-case ConnectEx pending err=%d", ce);
-        if (!ok && ce == WSA_IO_PENDING) {
-            BOOL canceled = CancelIoEx((HANDLE)cs, &ov);
-            DWORD tr = 0, fl = 0;
-            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "cancel-case wait");
-            BOOL res = WSAGetOverlappedResult(cs, &ov, &tr, FALSE, &fl);
-            int werr = res ? 0 : WSAGetLastError();
-            if (canceled) {
-                CHECK(!res && werr == WSA_OPERATION_ABORTED, "cancel-case err=%d want 995", werr);
+        double call_ms = (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        CHECK(!ok && ce == WSA_IO_PENDING, "WSAEventSelect ConnectEx pending err=%d", ce);
+        CHECK(call_ms < 20.0, "WSAEventSelect ConnectEx blocked %.2f ms", call_ms);
+        /* While peer still holds acc open (~40 ms), neither ov nor FD_CONNECT may falsely fire */
+        CHECK(WaitForSingleObject(wev, 8) == WAIT_TIMEOUT, "WSAEventSelect FD_CONNECT must not fire spuriously on unconnected retry");
+        DWORD tr = 0, fl = 0;
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(cs, &ov, &tr, FALSE, &fl) && tr == sizeof(payload),
+              "WSAEventSelect ConnectEx complete tr=%lu err=%d", tr, WSAGetLastError());
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+        acc = accept(ls, NULL, NULL);
+        CHECK(acc != INVALID_SOCKET, "WSAEventSelect retry accept");
+        memset(rbuf, 0, sizeof rbuf);
+        rgot = recv(acc, rbuf, sizeof(rbuf), 0);
+        CHECK(rgot == (int)sizeof(payload) && memcmp(rbuf, payload, sizeof(payload)) == 0, "WSAEventSelect retry payload got=%d", rgot);
+        WSAEventSelect(cs, NULL, 0);
+        WSACloseEvent(wev);
+    }
+
+    /* 4. CancelIoEx + immediate back-to-back re-ConnectEx retry (LIFO sock_op * ABA pin) */
+    {
+        CHECK(fn_dex(cs, NULL, TF_REUSE_SOCKET, 0), "DisconnectEx before cancel-ABA err=%d", WSAGetLastError());
+        for (int round = 0; round < 5; round++) {
+            memset(&ov, 0, sizeof ov);
+            ov.hEvent = ev;
+            ResetEvent(ev);
+            ok = fn_cex(cs, (struct sockaddr *)&lsa, lsal, NULL, 0, &sent, &ov);
+            ce = ok ? 0 : WSAGetLastError();
+            CHECK(!ok && ce == WSA_IO_PENDING, "cancel-ABA round=%d ConnectEx pending err=%d", round, ce);
+            if (!ok && ce == WSA_IO_PENDING) {
+                BOOL canceled = CancelIoEx((HANDLE)cs, &ov);
+                DWORD tr = 0, fl = 0;
+                CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "cancel-ABA round=%d wait", round);
+                BOOL res = WSAGetOverlappedResult(cs, &ov, &tr, FALSE, &fl);
+                int werr = res ? 0 : WSAGetLastError();
+                if (canceled) {
+                    CHECK(!res && werr == WSA_OPERATION_ABORTED, "cancel-ABA round=%d err=%d want 995", round, werr);
+                }
             }
         }
-        closesocket(acc);
-        Sleep(20);
-        /* Socket must still be usable for a subsequent ConnectEx after cancellation */
+        /* Immediate re-ConnectEx reusing the LIFO sock_op * while old peer stays open for 30 ms */
+        close_arg ca = { acc, 30 };
+        HANDLE th = CreateThread(NULL, 0, delayed_close_proc, &ca, 0, NULL);
+        CHECK(th != NULL, "CreateThread delayed_close ABA");
         memset(&ov, 0, sizeof ov);
         ov.hEvent = ev;
         ResetEvent(ev);
-        ok = fn_cex(cs, (struct sockaddr *)&lsa, lsal, NULL, 0, &sent, &ov);
+        ok = fn_cex(cs, (struct sockaddr *)&lsa, lsal, (void *)payload, (DWORD)sizeof(payload), &sent, &ov);
         ce = ok ? 0 : WSAGetLastError();
-        CHECK(ok || ce == WSA_IO_PENDING, "post-cancel ConnectEx err=%d", ce);
+        CHECK(!ok && ce == WSA_IO_PENDING, "post-ABA ConnectEx pending err=%d", ce);
         if (!ok && ce == WSA_IO_PENDING) {
             DWORD tr = 0, fl = 0;
-            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(cs, &ov, &tr, FALSE, &fl),
-                  "post-cancel ConnectEx complete err=%d", WSAGetLastError());
+            CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(cs, &ov, &tr, FALSE, &fl) && tr == sizeof(payload),
+                  "post-ABA ConnectEx complete tr=%lu err=%d", tr, WSAGetLastError());
         }
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
         SOCKET acc2 = accept(ls, NULL, NULL);
-        CHECK(acc2 != INVALID_SOCKET, "post-cancel accept");
-        if (acc2 != INVALID_SOCKET) closesocket(acc2);
+        CHECK(acc2 != INVALID_SOCKET, "post-ABA accept");
+        if (acc2 != INVALID_SOCKET) {
+            memset(rbuf, 0, sizeof rbuf);
+            rgot = recv(acc2, rbuf, sizeof(rbuf), 0);
+            CHECK(rgot == (int)sizeof(payload) && memcmp(rbuf, payload, sizeof(payload)) == 0, "post-ABA payload got=%d", rgot);
+            closesocket(acc2);
+        }
     }
 
     CloseHandle(ev);

@@ -1132,10 +1132,11 @@ void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
 
 /* Deferred async ConnectEx retry on transient EADDRNOTAVAIL after DisconnectEx(TF_REUSE_SOCKET) (PH1-ION-13).
  * Lock order: s->m -> g_connect_retry_lock (g_connect_retry_lock never acquires s->m). */
-struct connect_retry_entry { tt_object *o; sock_op *op; int64_t next_ns; };
+struct connect_retry_entry { tt_object *o; sock_op *op; int64_t next_ns; uint64_t gen; };
 static pthread_mutex_t g_connect_retry_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<connect_retry_entry> g_connect_retries;
 static uint32_t g_connect_retry_count = 0;
+static uint64_t g_connect_retry_next_gen = 0;
 
 static inline bool connect_retrying_locked(const tt_sock *s)
 {
@@ -1151,8 +1152,11 @@ bool tt_ws2::connect_retry_register_locked(tt_sock *s, sock_op *op)
 {
     tt::ScopedLock l(g_connect_retry_lock);
     if (!tt::try_vec_grow(g_connect_retries, g_connect_retries.size() + 1u)) return false;
+    uint64_t gen = ++g_connect_retry_next_gen;
+    if (!gen) gen = ++g_connect_retry_next_gen;
+    op->connect_retry_gen = gen;
     __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
-    g_connect_retries.push_back({ s->o, op, op->connect_retry_next_ns });
+    g_connect_retries.push_back({ s->o, op, op->connect_retry_next_ns, gen });
     __atomic_store_n(&g_connect_retry_count, (uint32_t)g_connect_retries.size(), __ATOMIC_RELEASE);
     return true;
 }
@@ -1161,7 +1165,8 @@ void tt_ws2::connect_retry_wake()
     int w = ep_wake;
     if (w >= 0) {
         uint64_t one = 1;
-        (void)!write(w, &one, sizeof one);
+        ssize_t r;
+        do { r = write(w, &one, sizeof one); } while (r < 0 && errno == EINTR);
     }
 }
 static inline void qlen_store_wake(tt_sock *s, uint32_t *qlen, uint32_t *waiting, uint32_t v);
@@ -1195,12 +1200,15 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
         sock_op *fail_op = nullptr;
         DWORD fail_st = 0;
         pthread_mutex_lock(&s->m);
-        if (!s->closed && !s->wq.empty() && s->wq.front() == e.op && e.op->connect_retry) {
+        if (!s->closed && !s->wq.empty() && s->wq.front() == e.op && e.op->connect_retry && e.op->connect_retry_gen == e.gen) {
             int rc = sock_connect(s, e.o->u.file.fd, (const sockaddr *)&e.op->to, e.op->tolen);
             int err = rc < 0 ? errno : 0;
             if (rc == 0 || err == EINPROGRESS) {
                 e.op->connect_retry = false;
+                e.op->connect_retry_gen = 0;
+                e.op->tolen = 0;
                 run_queue(s, s->wq, &s->wq_len, &s->wq_waiting, done);
+                if (s->afd_polls) afd_ready(s, 0, pdone);
                 if (int aerr = update_interest(s)) arm_failed_locked(s, aerr, done, pdone);
                 has_done = !done.empty();
                 if (has_done) finishing_begin();
@@ -1211,7 +1219,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
                 {
                     tt::ScopedLock rl(g_connect_retry_lock);
                     if (tt::try_vec_grow(g_connect_retries, g_connect_retries.size() + 1u)) {
-                        g_connect_retries.push_back({ e.o, e.op, next });
+                        g_connect_retries.push_back({ e.o, e.op, next, e.gen });
                         __atomic_store_n(&g_connect_retry_count, (uint32_t)g_connect_retries.size(), __ATOMIC_RELEASE);
                         requeued = true;
                         int64_t rem = next > now ? next - now : 0;
@@ -1221,6 +1229,8 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
             }
             if (!requeued && e.op->connect_retry) {
                 e.op->connect_retry = false;
+                e.op->connect_retry_gen = 0;
+                e.op->tolen = 0;
                 s->wq.pop_front();
                 qlen_store_wake(s, &s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
                 s->connect_err = err;
@@ -1228,7 +1238,8 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
                 s->err_told = true;
                 if (s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
                 s->afd_mute = 0;
-                update_interest(s);
+                if (s->afd_polls) afd_ready(s, 0, pdone);
+                if (int aerr = update_interest(s)) arm_failed_locked(s, aerr, done, pdone);
                 fail_op = e.op;
                 fail_st = errno_status(err);
                 has_done = true;
@@ -3918,6 +3929,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
                 if (!tt::try_vec_grow(c, c.size() + 1)) break;
                 if ((*it)->connect_retry) {
                     (*it)->connect_retry = false;
+                    (*it)->connect_retry_gen = 0;
                     if (s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
                 }
                 c.push_back(*it);
@@ -4546,6 +4558,13 @@ int tt_ws2::finish_connecting(tt_sock *s, uint32_t revents)
 static void notify_leave_fresh_locked(tt_sock *s)
 {
     if (s->state == ST_FRESH && s->notify && s->notify->enabled) notify_arm_locked(s, s->o->u.file.fd);
+}
+void tt_ws2::set_state_connecting_locked(tt_sock *s)
+{
+    notify_leave_fresh_locked(s);
+    syn_limit_locked(s, true);
+    __atomic_store_n(&s->state, ST_CONNECTING, __ATOMIC_RELEASE);
+    s->afd_mute = 0;
 }
 void tt_ws2::set_state(tt_sock *s, int state)
 {
