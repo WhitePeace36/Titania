@@ -1668,14 +1668,24 @@ static std::u16string netpipe_win32_name(const std::string &host, const std::str
 }
 
 struct PipeIoStage {
+    void *alloc_base;
     HANDLE hPipe;
     tt_object *abandonPipeObj;
     WsOverlapped ov;
     DWORD done;
     bool pending;
     PipeIoStage *next_retired;
-    BYTE buf[1];
 };
+
+static PipeIoStage *pipe_io_stage_alloc(size_t buf_cap, BYTE **buf_out = nullptr) {
+    const size_t meta_off = (buf_cap + 15u) & ~(size_t)15u;
+    auto *base = static_cast<BYTE *>(tt_heap_alloc(meta_off + sizeof(PipeIoStage), false));
+    if (!base) return nullptr;
+    auto *st = reinterpret_cast<PipeIoStage *>(base + meta_off);
+    st->alloc_base = base;
+    if (buf_out) *buf_out = base;
+    return st;
+}
 
 static PipeIoStage *g_retired_pipe_stages = nullptr;
 static void ws_drain_retired_pipe_stages();
@@ -1687,9 +1697,10 @@ static void ws_drain_retired_pipe_stages() {
     PipeIoStage *list = __atomic_exchange_n(&g_retired_pipe_stages, (PipeIoStage *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         PipeIoStage *next = list->next_retired;
+        void *base = list->alloc_base;
         HANDLE hp = list->hPipe;
         tt_object *ab = list->abandonPipeObj;
-        tt_heap_free(list);
+        tt_heap_free(base);
         if (ab) {
             tt_handle_close_if(hp, ab);
             tt_object_release(ab);
@@ -1716,10 +1727,11 @@ static void pipe_io_stage_cleanup(void *raw) {
         if (k.GetOverlappedResult) k.GetOverlappedResult(st->hPipe, &st->ov, &st->done, TRUE);
         st->pending = false;
     }
+    void *base = st->alloc_base;
     HANDLE hp = st->hPipe;
     tt_object *ab = st->abandonPipeObj;
     st->abandonPipeObj = nullptr;
-    tt_heap_free(st);
+    tt_heap_free(base);
     if (ab) {
         tt_handle_close_if(hp, ab);
         tt_object_release(ab);
@@ -1754,7 +1766,8 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
         return false;
     if (len == 0) return true;
     const size_t stage_cap = std::min<size_t>(len, 65536u);
-    auto *st = static_cast<PipeIoStage *>(tt_heap_alloc(offsetof(PipeIoStage, buf) + stage_cap, false));
+    BYTE *stage_buf = nullptr;
+    auto *st = pipe_io_stage_alloc(stage_cap, &stage_buf);
     if (!st) return false;
     st->hPipe = hPipe;
     st->abandonPipeObj = nullptr;
@@ -1771,8 +1784,8 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
         st->ov.hEvent = wEv;
         st->done = 0;
         DWORD chunk = (DWORD)std::min<size_t>(len - sent, stage_cap);
-        memcpy(st->buf, data + sent, chunk);
-        BOOL ok = k.WriteFile(hPipe, st->buf, chunk, &st->done, &st->ov);
+        memcpy(stage_buf, data + sent, chunk);
+        BOOL ok = k.WriteFile(hPipe, stage_buf, chunk, &st->done, &st->ov);
         if (!ok) {
             DWORD err = k.GetLastError ? k.GetLastError() : 0;
             if (err != 997u /* ERROR_IO_PENDING */) { res = false; break; }
@@ -1787,7 +1800,7 @@ static bool pipe_write_all(HANDLE hPipe, HANDLE wEv, HANDLE wakeEv, const BYTE *
     }
     st_end.end();
     st_undo.end();
-    tt_heap_free(st);
+    tt_heap_free(st->alloc_base);
     return res;
 }
 
@@ -1798,7 +1811,8 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
     if (ws_remaining_ms(deadline) == 0) return -2;
     DWORD chunk = (DWORD)std::min<size_t>(maxLen, 65536u);
     const size_t stage_cap = chunk ? (size_t)chunk : 1u;
-    auto *st = static_cast<PipeIoStage *>(tt_heap_alloc(offsetof(PipeIoStage, buf) + stage_cap, false));
+    BYTE *stage_buf = nullptr;
+    auto *st = pipe_io_stage_alloc(stage_cap, &stage_buf);
     if (!st) return -1;
     st->hPipe = hPipe;
     st->abandonPipeObj = nullptr;
@@ -1811,7 +1825,7 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
     st->ov.hEvent = rEv;
     st->done = 0;
     ssize_t ret = 0;
-    BOOL ok = k.ReadFile(hPipe, st->buf, chunk, &st->done, &st->ov);
+    BOOL ok = k.ReadFile(hPipe, stage_buf, chunk, &st->done, &st->ov);
     if (!ok) {
         DWORD err = k.GetLastError ? k.GetLastError() : 0;
         if (err == 109u /* ERROR_BROKEN_PIPE */ || err == 38u /* ERROR_HANDLE_EOF */) {
@@ -1832,19 +1846,19 @@ static ssize_t pipe_read_some(HANDLE hPipe, HANDLE rEv, HANDLE wakeEv, BYTE *buf
             } else {
                 DWORD done = st->done;
                 if (done > chunk) done = chunk;
-                if (done) memcpy(buf, st->buf, done);
+                if (done) memcpy(buf, stage_buf, done);
                 ret = (ssize_t)done;
             }
         }
     } else {
         DWORD done = st->done;
         if (done > chunk) done = chunk;
-        if (done) memcpy(buf, st->buf, done);
+        if (done) memcpy(buf, stage_buf, done);
         ret = (ssize_t)done;
     }
     st_end.end();
     st_undo.end();
-    tt_heap_free(st);
+    tt_heap_free(st->alloc_base);
     return ret;
 }
 
@@ -6378,7 +6392,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         if (!hPipe) {
             acceptHr = WS_E_OTHER;
         } else {
-            auto *st = static_cast<PipeIoStage *>(tt_heap_alloc(sizeof(PipeIoStage), false));
+            auto *st = pipe_io_stage_alloc(0);
             if (!st) {
                 acceptHr = E_OUTOFMEMORY;
             } else {
@@ -6430,7 +6444,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                     st_end.end();
                     st_undo.end();
                 }
-                tt_heap_free(st);
+                tt_heap_free(st->alloc_base);
                 if (dropPipe) tt_object_release(dropPipe);
             }
         }

@@ -671,10 +671,11 @@ static void test_guardpage_faults(BYTE *noacc, BYTE *ro, BYTE *ro_edge, BYTE *rw
     {
         HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
         SetLastError(0);
-        BOOL ok = GetNumberOfConsoleInputEvents(hin, (DWORD *)ro);
-        DWORD le = GetLastError();
-        CHECK(!ok && (le == ERROR_NOACCESS || le == ERROR_INVALID_HANDLE),
-              "GetNumberOfConsoleInputEvents(ro) ok=%d le=%lu", ok, (unsigned long)le);
+        volatile BOOL ok = TRUE;
+        volatile DWORD le = 0;
+        EXPECT_AV_OR_ERR(ok = GetNumberOfConsoleInputEvents(hin, (DWORD *)ro); le = GetLastError(),
+                         !ok && (le == ERROR_NOACCESS || le == ERROR_INVALID_HANDLE),
+                         "GetNumberOfConsoleInputEvents(ro)");
     }
     /* process_thread: SetThreadGroupAffinity */
     {

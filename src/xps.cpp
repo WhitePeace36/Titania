@@ -987,19 +987,17 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         using write_fn_t = HRESULT (WINAPI *)(void *, const void *, ULONG, ULONG *);
         auto write_fn = reinterpret_cast<write_fn_t>(write_fn_ptr);
         constexpr ULONG kChunk = 65536u;
-        struct CopyStage {
-            ULONG wr;
-            BYTE buf[1];
-        };
-        ULONG bufsz = cb < kChunk ? (ULONG)cb : kChunk;
-        auto *st = static_cast<CopyStage *>(tt_heap_alloc(offsetof(CopyStage, buf) + bufsz, false));
-        if (!st) return E_OUTOFMEMORY;
+        const ULONG bufsz = cb < kChunk ? (ULONG)cb : kChunk;
+        const size_t wr_off = ((size_t)bufsz + 7u) & ~(size_t)7u;
+        auto *buf = static_cast<BYTE *>(tt_heap_alloc(wr_off + sizeof(ULONG), false));
+        if (!buf) return E_OUTOFMEMORY;
+        auto *wr_p = reinterpret_cast<ULONG *>(buf + wr_off);
 
         ULONGLONG rem = cb, total_rd = 0, total_wr = 0;
         HRESULT hr = S_OK;
         {
             tt::SelfPin<FileHandleStream> pin_self(this);
-            tt::UnwindUndo undo_st(st, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }, false);
+            tt::UnwindUndo undo_st(buf, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }, false);
             const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
             while (rem > 0) {
                 ULONG want = rem < bufsz ? (ULONG)rem : bufsz;
@@ -1015,12 +1013,12 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                     } else if (!sfpe(h_file_, (LONGLONG)pos_, nullptr, 0 /* FILE_BEGIN */)) {
                         io_hr = hr_from_win32(tt_get_last_error());
                     } else {
-                        ok = rf(h_file_, st->buf, want, &rd, nullptr);
+                        ok = rf(h_file_, buf, want, &rd, nullptr);
                         if (!ok) io_hr = hr_from_win32(tt_get_last_error());
                         else pos_ += rd;
                     }
                 } else {
-                    ok = rf(h_file_, st->buf, want, &rd, nullptr);
+                    ok = rf(h_file_, buf, want, &rd, nullptr);
                     if (!ok) io_hr = hr_from_win32(tt_get_last_error());
                 }
                 if (!ok) { hr = io_hr; break; }
@@ -1029,11 +1027,11 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                 rem -= rd;
                 ULONG sub = 0;
                 while (sub < rd) {
-                    st->wr = 0;
+                    *wr_p = 0;
                     HRESULT whr = E_FAIL;
-                    { tt::AppCall app; whr = write_fn(pstm, st->buf + sub, rd - sub, &st->wr); }
+                    { tt::AppCall app; whr = write_fn(pstm, buf + sub, rd - sub, wr_p); }
                     if (whr < 0) { hr = whr; break; }
-                    ULONG wr = st->wr;
+                    ULONG wr = *wr_p;
                     if (!wr || wr > rd - sub) { hr = STG_E_MEDIUMFULL_; break; }
                     sub += wr;
                     total_wr += wr;
@@ -1041,7 +1039,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                 if (hr < 0) break;
             }
             undo_st.end();
-            tt_heap_free(st);
+            tt_heap_free(buf);
         }
         if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return STG_E_INVALIDPOINTER_;

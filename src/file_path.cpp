@@ -1896,8 +1896,8 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     int err = errno;
     BOOL r = FALSE;
     if (fd >= 0 || (u && (err == EMFILE || err == ENFILE))) {
-        /* Bug: two threads left GetCurrentDirectory with the folder of one and relative names with that of the other;
-         * serialize fchdir/chdir + tt_cwd_set under set_cwd_lock, precomputing cw/host off-lock without NoSuspend. */
+        /* Bug: two threads left GetCurrentDirectory with the folder of one and relative names with that of the other; one that was
+         * suspended or ended in between did, too. Precompute cw/host off-lock, then keep NoSuspend across fchdir + tt_cwd_set + publish. */
         std::string cw = full;
         if ((!strncmp(cw.c_str(), "\\\\?\\", 4) || !strncmp(cw.c_str(), "\\\\.\\", 4)) &&
             cw.size() >= 6 && isalpha((unsigned char)cw[4]) && cw[5] == ':')
@@ -1913,6 +1913,7 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
                 (host_pre.size() < 10 || host_pre.compare(host_pre.size() - 10, 10, " (deleted)") != 0))
                 have_host = true;
         }
+        tt::NoSuspend whole;
         {
             tt::ScopedLock l(set_cwd_lock);
             r = (fd >= 0 ? fchdir(fd) : chdir(u)) == 0;
@@ -1922,11 +1923,8 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
                     tt_cwd_set(cw.c_str(), host_pre.c_str());   /* also the same directory in another case (Win11 26100) */
                 } else {
                     char host_sbo[4096];
-                    if (getcwd(host_sbo, sizeof host_sbo)) {
+                    if (getcwd(host_sbo, sizeof host_sbo))
                         tt_cwd_set(cw.c_str(), host_sbo);
-                    } else if (errno == ERANGE) {
-                        if (char *host = getcwd(nullptr, 0)) { tt_cwd_set(cw.c_str(), host); free(host); }
-                    }
                 }
             }
         }

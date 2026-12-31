@@ -323,26 +323,28 @@ struct LockBytesBacking final : cfb::Backing {
             if (n > end - off) n = (size_t)(end - off);
         }
         if (!n) return S_OK;
-        struct ReadStage { ULONG r; uint8_t buf[1]; };
-        ReadStage *stage = nullptr;
+        uint8_t *stage = nullptr;
+        ULONG *stage_r = nullptr;
         size_t bcap = 0;
         if (!own) {
             bcap = std::min<size_t>(n, 65536u);
-            stage = static_cast<ReadStage *>(tt_heap_alloc(offsetof(ReadStage, buf) + bcap, false));
+            const size_t roff = (bcap + 7u) & ~(size_t)7u;
+            stage = static_cast<uint8_t *>(tt_heap_alloc(roff + sizeof(ULONG), false));
             if (!stage) return cfb::STG_E_INSUFFICIENTMEMORY;
+            stage_r = reinterpret_cast<ULONG *>(stage + roff);
         }
         tt::UnwindUndo b_u(stage, tt_heap_free, false);
         HRESULT res = S_OK;
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), r = 0;
-            void *dst = own ? buf : (void *)stage->buf;
-            ULONG *pr = own ? &r : &stage->r;
+            void *dst = own ? buf : (void *)stage;
+            ULONG *pr = own ? &r : stage_r;
             *pr = 0;
             HRESULT hr = call([&] { return lb->ReadAt(off, dst, k, pr); });
             if (hr < 0) { res = hr; break; }
             r = *pr;
             if (r > k) r = k;
-            if (!own && r) memcpy(buf, stage->buf, r);
+            if (!own && r) memcpy(buf, stage, r);
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
             if (!r || hr == S_FALSE || (!end_known && r < k)) break;   /* the end: no ReadAt at it (bug: one more, the Guild Wars 2 crash class) */
         }
@@ -353,21 +355,23 @@ struct LockBytesBacking final : cfb::Backing {
     HRESULT write(uint64_t off, const void *buf, size_t n) override
     {
         if (!n) return S_OK;
-        struct WriteStage { ULONG w; uint8_t buf[1]; };
-        WriteStage *stage = nullptr;
+        uint8_t *stage = nullptr;
+        ULONG *stage_w = nullptr;
         size_t bcap = 0;
         if (!own) {
             bcap = std::min<size_t>(n, 65536u);
-            stage = static_cast<WriteStage *>(tt_heap_alloc(offsetof(WriteStage, buf) + bcap, false));
+            const size_t woff = (bcap + 7u) & ~(size_t)7u;
+            stage = static_cast<uint8_t *>(tt_heap_alloc(woff + sizeof(ULONG), false));
             if (!stage) return cfb::STG_E_INSUFFICIENTMEMORY;
+            stage_w = reinterpret_cast<ULONG *>(stage + woff);
         }
         tt::UnwindUndo b_u(stage, tt_heap_free, false);
         HRESULT res = S_OK;
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), w = 0;
-            if (!own) memcpy(stage->buf, buf, k);
-            const void *src = own ? buf : (const void *)stage->buf;
-            ULONG *pw = own ? &w : &stage->w;
+            if (!own) memcpy(stage, buf, k);
+            const void *src = own ? buf : (const void *)stage;
+            ULONG *pw = own ? &w : stage_w;
             *pw = 0;
             HRESULT hr = call([&] { return lb->WriteAt(off, src, k, pw); });
             if (hr < 0) { res = hr; break; }

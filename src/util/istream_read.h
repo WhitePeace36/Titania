@@ -36,39 +36,37 @@ static inline HRESULT tt_istream_read_all(void *stm, tt::TryBuf &out, uint64_t m
     if (append && !out.empty()) acc->swap(out);
 
     constexpr size_t kChunk = 16384u;
-    struct ReadStage {
-        ULONG got;
-        uint8_t buf[1];
-    };
     const size_t chunk_cap = max_bytes < kChunk ? (size_t)max_bytes : kChunk;
-    auto *st = static_cast<ReadStage *>(tt_heap_alloc(offsetof(ReadStage, buf) + chunk_cap, false));
-    if (!st) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_undo(st, tt_heap_free);
+    const size_t count_off = (chunk_cap + 7u) & ~(size_t)7u;
+    auto *buf = static_cast<uint8_t *>(tt_heap_alloc(count_off + sizeof(ULONG), false));
+    if (!buf) return E_OUTOFMEMORY;
+    auto *got_p = reinterpret_cast<ULONG *>(buf + count_off);
+    tt::UnwindUndo st_undo(buf, tt_heap_free);
 
     uint64_t done = 0;
     HRESULT res = S_OK;
     while (done < max_bytes) {
         uint64_t rem = max_bytes - done;
         ULONG want = rem < chunk_cap ? (ULONG)rem : (ULONG)chunk_cap;
-        st->got = 0;
+        *got_p = 0;
         HRESULT hr = E_FAIL;
         {
             tt::AppCall ac;
-            hr = read_fn(stm, st->buf, want, &st->got);
+            hr = read_fn(stm, buf, want, got_p);
         }
         if (hr < 0) { res = hr; break; }
-        ULONG got = st->got;
+        ULONG got = *got_p;
         if (got > want) {
             if (!clamp_overread) { res = E_FAIL; break; }
             got = want;
         }
-        if (got && !acc->append(st->buf, got)) { res = E_OUTOFMEMORY; break; }
+        if (got && !acc->append(buf, got)) { res = E_OUTOFMEMORY; break; }
         done += got;
         if (got == 0 || hr == S_FALSE) break;
     }
 
     st_undo.end();
-    tt_heap_free(st);
+    tt_heap_free(buf);
     if (res >= 0) out.swap(*acc);
     return res;
 }
@@ -84,31 +82,29 @@ static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t l
     auto write_fn = reinterpret_cast<write_fn_t>(fn_ptr);
 
     constexpr size_t kChunk = 16384u;
-    struct WriteStage {
-        ULONG put;
-        uint8_t buf[1];
-    };
     const size_t chunk_cap = len < kChunk ? len : kChunk;
-    auto *st = static_cast<WriteStage *>(tt_heap_alloc(offsetof(WriteStage, buf) + chunk_cap, false));
-    if (!st) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_undo(st, tt_heap_free);
+    const size_t count_off = (chunk_cap + 7u) & ~(size_t)7u;
+    auto *buf = static_cast<uint8_t *>(tt_heap_alloc(count_off + sizeof(ULONG), false));
+    if (!buf) return E_OUTOFMEMORY;
+    auto *put_p = reinterpret_cast<ULONG *>(buf + count_off);
+    tt::UnwindUndo st_undo(buf, tt_heap_free);
 
     const uint8_t *p = static_cast<const uint8_t *>(data);
     size_t off = 0;
     HRESULT res = S_OK;
     while (off < len) {
         ULONG n = (ULONG)((len - off) < chunk_cap ? (len - off) : chunk_cap);
-        memcpy(st->buf, p + off, n);
+        memcpy(buf, p + off, n);
         ULONG sub = 0;
         while (sub < n) {
-            st->put = 0;
+            *put_p = 0;
             HRESULT hr = E_FAIL;
             {
                 tt::AppCall ac;
-                hr = write_fn(stm, st->buf + sub, n - sub, &st->put);
+                hr = write_fn(stm, buf + sub, n - sub, put_p);
             }
             if (hr < 0) { res = hr; break; }
-            ULONG put = st->put;
+            ULONG put = *put_p;
             if (!put || put > n - sub) { res = E_FAIL; break; }
             sub += put;
             if (written_total) *written_total += put;
@@ -118,7 +114,7 @@ static inline HRESULT tt_istream_write_all(void *stm, const void *data, size_t l
     }
 
     st_undo.end();
-    tt_heap_free(st);
+    tt_heap_free(buf);
     return res;
 }
 
@@ -135,49 +131,47 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
     auto read_fn = reinterpret_cast<read_fn_t>(fn_ptr);
 
     constexpr size_t kChunk = 16384u;
-    struct ReadStage {
-        ULONG got;
-        uint8_t buf[1];
-    };
     const size_t chunk_cap = len == 0 ? 1u : (len < kChunk ? len : kChunk);
-    auto *st = static_cast<ReadStage *>(tt_heap_alloc(offsetof(ReadStage, buf) + chunk_cap, false));
-    if (!st) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_undo(st, tt_heap_free);
+    const size_t count_off = (chunk_cap + 7u) & ~(size_t)7u;
+    auto *buf = static_cast<uint8_t *>(tt_heap_alloc(count_off + sizeof(ULONG), false));
+    if (!buf) return E_OUTOFMEMORY;
+    auto *got_p = reinterpret_cast<ULONG *>(buf + count_off);
+    tt::UnwindUndo st_undo(buf, tt_heap_free);
 
     size_t done = 0;
     HRESULT res = S_OK;
     const HRESULT bad_got_hr = short_hr < 0 ? short_hr : E_FAIL;
     if (len == 0) {
-        st->got = 0;
+        *got_p = 0;
         HRESULT hr = E_FAIL;
         {
             tt::AppCall ac;
-            hr = read_fn(stm, st->buf, 0, &st->got);
+            hr = read_fn(stm, buf, 0, got_p);
         }
         if (hr < 0) res = hr;
-        else if (st->got != 0) res = bad_got_hr;
+        else if (*got_p != 0) res = bad_got_hr;
     } else {
         uint8_t *out = static_cast<uint8_t *>(dst);
         while (done < len) {
             size_t rem = len - done;
             ULONG want = (ULONG)(rem < chunk_cap ? rem : chunk_cap);
-            st->got = 0;
+            *got_p = 0;
             HRESULT hr = E_FAIL;
             {
                 tt::AppCall ac;
-                hr = read_fn(stm, st->buf, want, &st->got);
+                hr = read_fn(stm, buf, want, got_p);
             }
             if (hr < 0) { res = hr; break; }
-            ULONG got = st->got;
+            ULONG got = *got_p;
             if (got > want) {
                 if (!clamp_overread) { res = bad_got_hr; break; }
                 got = want;
             }
             if (got) {
                 if (dst_is_guest) {
-                    if (!tt_poke_copy(out + done, st->buf, got)) { res = E_POINTER; break; }
+                    if (!tt_poke_copy(out + done, buf, got)) { res = E_POINTER; break; }
                 } else {
-                    memcpy(out + done, st->buf, got);
+                    memcpy(out + done, buf, got);
                 }
                 done += got;
             }
@@ -189,7 +183,7 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
     }
     if (got_out) *got_out = done;
     st_undo.end();
-    tt_heap_free(st);
+    tt_heap_free(buf);
     return res;
 }
 
@@ -205,46 +199,44 @@ static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t 
     auto write_fn = reinterpret_cast<write_fn_t>(fn_ptr);
 
     constexpr size_t kChunk = 16384u;
-    struct WriteStage {
-        ULONG put;
-        uint8_t buf[1];
-    };
     const size_t chunk_cap = len == 0 ? 1u : (len < kChunk ? len : kChunk);
-    auto *st = static_cast<WriteStage *>(tt_heap_alloc(offsetof(WriteStage, buf) + chunk_cap, false));
-    if (!st) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_undo(st, tt_heap_free);
+    const size_t count_off = (chunk_cap + 7u) & ~(size_t)7u;
+    auto *buf = static_cast<uint8_t *>(tt_heap_alloc(count_off + sizeof(ULONG), false));
+    if (!buf) return E_OUTOFMEMORY;
+    auto *put_p = reinterpret_cast<ULONG *>(buf + count_off);
+    tt::UnwindUndo st_undo(buf, tt_heap_free);
 
     size_t done = 0;
     HRESULT res = S_OK;
     const HRESULT fail_short_hr = short_hr < 0 ? short_hr : E_FAIL;
     if (len == 0) {
-        st->put = 0;
+        *put_p = 0;
         HRESULT hr = E_FAIL;
         {
             tt::AppCall ac;
-            hr = write_fn(stm, st->buf, 0, &st->put);
+            hr = write_fn(stm, buf, 0, put_p);
         }
         if (hr < 0) res = hr;
-        else if (st->put != 0) res = fail_short_hr;
+        else if (*put_p != 0) res = fail_short_hr;
     } else {
         const uint8_t *p = static_cast<const uint8_t *>(src);
         while (done < len) {
             ULONG n = (ULONG)((len - done) < chunk_cap ? (len - done) : chunk_cap);
             if (src_is_guest) {
-                if (!tt_peek_copy(st->buf, p + done, n)) { res = E_POINTER; break; }
+                if (!tt_peek_copy(buf, p + done, n)) { res = E_POINTER; break; }
             } else {
-                memcpy(st->buf, p + done, n);
+                memcpy(buf, p + done, n);
             }
             ULONG sub = 0;
             while (sub < n) {
-                st->put = 0;
+                *put_p = 0;
                 HRESULT hr = E_FAIL;
                 {
                     tt::AppCall ac;
-                    hr = write_fn(stm, st->buf + sub, n - sub, &st->put);
+                    hr = write_fn(stm, buf + sub, n - sub, put_p);
                 }
                 if (hr < 0) { res = hr; break; }
-                ULONG put = st->put;
+                ULONG put = *put_p;
                 if (!put || put > n - sub) { res = fail_short_hr; break; }
                 sub += put;
                 done += put;
@@ -254,7 +246,7 @@ static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t 
     }
     if (put_out) *put_out = done;
     st_undo.end();
-    tt_heap_free(st);
+    tt_heap_free(buf);
     return res;
 }
 

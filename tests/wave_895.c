@@ -222,6 +222,7 @@ static void test_private_multiseg_and_heap32(void)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* avoid lazy GetProcessHeap() stdio buffer allocation between HeapWalk and RtlWalkHeap */
     HANDLE ph = GetProcessHeap();
     CHECK(ph != NULL, "GetProcessHeap");
 

@@ -275,7 +275,7 @@ static void test_lru_eviction_caches(void)
         }
     }
 
-    /* 3. p3_nobuiltin_a.cpp drmclien g_drm_licenses (cap 4096): 4150 keys -> extract+splice+insert */
+    /* 3. p3_nobuiltin_a.cpp drmclien g_drm_licenses (unbounded per 4dff0b5c0): 4150 keys retained without artificial cap */
     HMODULE drm = LoadLibraryA("drmclien.dll");
     CHECK(drm != NULL, "LoadLibrary drmclien");
     if (drm) {
@@ -289,8 +289,8 @@ static void test_lru_eviction_caches(void)
                 wsprintfA(kid, "h46_drm_%05d", i);
                 CHECK(fnStore(kid, payload, sizeof(payload)) == S_OK, "CreatePMLicense %d", i);
             }
-            BOOL can0 = TRUE, canLast = FALSE;
-            CHECK(fnCan("h46_drm_00000", 1, &can0) == S_OK && !can0, "oldest DRM license evicted");
+            BOOL can0 = FALSE, canLast = FALSE;
+            CHECK(fnCan("h46_drm_00000", 1, &can0) == S_OK && can0, "oldest DRM license retained (>4096 without artificial eviction)");
             CHECK(fnCan("h46_drm_04149", 1, &canLast) == S_OK && canLast, "newest DRM license retained");
         }
     }
